@@ -10,7 +10,6 @@ remains outside that store because it is frequency independent.
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import dataclasses
 from dataclasses import dataclass, replace
@@ -2077,7 +2076,6 @@ def _count_invalid_qhost_spills(
     max_workers: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Unified threaded, flushed, 1-slot-prefetched ``(n_total_q, n_invalid_q)`` count on ``QSpillBase``s."""
-    from concurrent.futures import ThreadPoolExecutor
     from common import collectives as _coll
     from .mpa.sigma import _cpu_pool_workers
 
@@ -2086,43 +2084,35 @@ def _count_invalid_qhost_spills(
     n_invalid_q = np.zeros(nq_h, dtype=np.int64)
     if nq_h <= 0:
         return n_total_q, n_invalid_q
-    pool: ThreadPoolExecutor | None = None
-    try:
-        for q, (om_slot, val_slot) in _coll.iter_q_spill_slots(omega_q, valid_mask_q, flush_in=True):
-            q_tasks: list[tuple[np.ndarray, np.ndarray | None]] = []
-            q_bytes = 0
-            for dev, om_buf in om_slot.items():
-                om_arr = np.asarray(om_buf)
-                val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
-                q_bytes += int(om_arr.nbytes) + (0 if val_arr is None else int(val_arr.nbytes))
-                for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
-                    q_tasks.append((
-                        om_arr[sl] if sl else om_arr,
-                        (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
-                    ))
-            if pool is None and len(q_tasks) > 1:
-                nw = (
-                    max(1, min(int(max_workers), len(q_tasks)))
-                    if max_workers is not None
-                    else _cpu_pool_workers(len(q_tasks) * nq_h, q_bytes * nq_h)
-                )
-                if nw > 1:
-                    pool = ThreadPoolExecutor(max_workers=nw)
-            results = (
-                list(pool.map(lambda t: _count_invalid_qhost_chunk(t[0], t[1]), q_tasks))
-                if (pool is not None and len(q_tasks) > 1)
-                else [_count_invalid_qhost_chunk(t[0], t[1]) for t in q_tasks]
-            )
-            nt_q = ni_q = 0
-            for nt_c, ni_c in results:
-                nt_q += nt_c
-                ni_q += ni_c
-            n_total_q[q] = nt_q
-            n_invalid_q[q] = ni_q
-            del om_slot, val_slot
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
+    for q, (om_slot, val_slot) in _coll.iter_q_spill_slots(omega_q, valid_mask_q, flush_in=True):
+        q_tasks: list[tuple[np.ndarray, np.ndarray | None]] = []
+        q_bytes = 0
+        for dev, om_buf in om_slot.items():
+            om_arr = np.asarray(om_buf)
+            val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+            q_bytes += int(om_arr.nbytes) + (0 if val_arr is None else int(val_arr.nbytes))
+            for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                q_tasks.append((
+                    om_arr[sl] if sl else om_arr,
+                    (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
+                ))
+        nw = (
+            max(1, min(int(max_workers), len(q_tasks)))
+            if max_workers is not None
+            else _cpu_pool_workers(len(q_tasks) * nq_h, q_bytes * nq_h)
+        )
+        results = _coll._host_pool_map(
+            lambda t: _count_invalid_qhost_chunk(t[0], t[1]),
+            q_tasks,
+            workers=nw,
+        )
+        nt_q = ni_q = 0
+        for nt_c, ni_c in results:
+            nt_q += nt_c
+            ni_q += ni_c
+        n_total_q[q] = nt_q
+        n_invalid_q[q] = ni_q
+        del om_slot, val_slot
     return n_total_q, n_invalid_q
 
 
@@ -2232,7 +2222,6 @@ def _mask_live_poles_qhost_spills(
     when ``consume_ppm=True``, selective copy on dirty read-only shards, and O(1 slot)
     streaming with 1-slot prefetch on ``QDiskSpill``.
     """
-    from concurrent.futures import ThreadPoolExecutor
     from common import collectives as _coll
     from .mpa.sigma import _cpu_pool_workers
 
@@ -2253,24 +2242,17 @@ def _mask_live_poles_qhost_spills(
         or (d_out_host is not None and _coll.is_disk_spill(d_out_host))
     )
 
-    pool: ThreadPoolExecutor | None = None
-
     def _run_map(fn, items, approx_bytes: int = 0):
-        nonlocal pool
         if not items:
             return []
-        if pool is None and len(items) > 1:
-            nw = (
-                max(1, min(int(max_workers), len(items)))
-                if max_workers is not None
-                else _cpu_pool_workers(len(items) * nq_h, approx_bytes * nq_h)
-            )
-            if nw > 1:
-                pool = ThreadPoolExecutor(max_workers=nw)
-        if pool is not None and len(items) > 1:
-            return list(pool.map(fn, items))
-        return [fn(it) for it in items]
+        nw = (
+            max(1, min(int(max_workers), len(items)))
+            if max_workers is not None
+            else _cpu_pool_workers(len(items) * nq_h, approx_bytes * nq_h)
+        )
+        return _coll._host_pool_map(fn, items, workers=nw)
 
+    loop_err: BaseException | None = None
     try:
         for q, (om_slot, b_slot, d_slot, val_slot) in _coll.iter_q_spill_slots(
             omega_q, b_q, b_odd_q, (valid_mask_q if need_val else None), flush_in=True,
@@ -2392,13 +2374,20 @@ def _mask_live_poles_qhost_spills(
             if consume_ppm and has_valid_mask and _coll.is_q_spill(valid_mask_q):
                 valid_mask_q.release_slot(q)
             del om_slot, b_slot, d_slot, val_slot, om_out_map, b_out_map, d_out_map
+    except BaseException as exc:  # noqa: BLE001
+        loop_err = exc
+        raise
     finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
-
-    for _dst in (om_out_host, b_out_host, d_out_host):
-        if _dst is not None:
-            _dst.flush(agree=True)
+        for _dst in (om_out_host, b_out_host, d_out_host):
+            if _dst is None:
+                continue
+            if _coll.is_disk_spill(_dst):
+                try:
+                    _dst.flush(agree=False)
+                except BaseException as fl_exc:  # noqa: BLE001
+                    if hasattr(_dst, "record_io_error"):
+                        _dst.record_io_error(fl_exc)
+                _dst.agree_io("flush", context_error=loop_err)
     if consume_ppm and not out_is_disk:
         om_out_host.dtype = np.dtype(np.float64)
         b_out_host.dtype = np.dtype(np.complex128)

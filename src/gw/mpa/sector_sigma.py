@@ -851,13 +851,15 @@ def compute_sector_sigma(handle, families, bases, meta, mesh_xy, *,
     # only at each sector's pole extremes, and the in-process scope serves any
     # rule whose certified box contains the request, so TT and CT reuse CC's fits (Fe 4^3
     # bispinor: 27 cold fits -> 9 per map). Deterministic: fixed sector order.
-    from file_io.tangential_store import read_tangential_census
-    census=[]
-    for name in ('CC','TT','CT_C'):
-        with open_tangential_model(sectors[name]['path'],mesh_xy=mesh_xy) as io:
-            poles,counts=read_tangential_census(io,header=headers[name],
-                                                 capacity=meta.tangential_capacity)
-        census.append(tuple(np.asarray(a) for a in jax.device_get((poles,counts))))
+    from file_io.tangential_store import read_tangential_poles_host
+    census = [
+        read_tangential_poles_host(
+            sectors[name]['path'],
+            header=headers[name],
+            capacity=meta.tangential_capacity,
+        )
+        for name in ('CC', 'TT', 'CT_C')
+    ]
     rule_census=([np.concatenate([p[q,:int(c[q])] for p,c in census]) for q in range(len(census[0][1]))],
                  [sum(int(c[q]) for _,c in census) for q in range(len(census[0][1]))])
     total=counts=None

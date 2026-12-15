@@ -340,24 +340,38 @@ def test_w28e_agree_io_error_before_collectives_writer_and_prefetcher(tmp_path, 
     monkeypatch.setattr(coll, "agree_io_error", _spy_agree)
     monkeypatch.setattr(coll, "barrier", _spy_barrier)
 
-    wr = contig.ContiguousH5RowAsyncWriter(
-        path, "W0_qmunu", nq=nq, mu_logical=mu, mu_pad=mu, mesh_xy=mesh, dtype=np.complex128
+    file_off = contig.create_contiguous_3d_dataset_early_alloc(
+        path, "W0_qmunu", shape=(nq, mu, mu), dtype=np.complex128, mesh=mesh,
     )
-    wr.__enter__()
+    wr = contig._ContigMultiDatasetWriter(
+        path,
+        mesh=mesh,
+        dataset_infos={"W0_qmunu": (file_off, (nq, mu, mu), np.complex128)},
+    )
     monkeypatch.setattr(restart_bundle, "_pwrite_exact", _boom_pwrite)
     try:
-        wr.submit(0, coll.device_put_process_local(np.zeros((1, mu, mu), np.complex128), sh3), overlap=True)
+        wr.write_3d_face_1q(
+            "W0_qmunu",
+            coll.device_put_process_local(np.zeros((1, mu, mu), np.complex128), sh3),
+            q_row=0,
+            overlap=True,
+        )
         # Must NOT raise on submit(1): sticky _worker_err lets collective gather finish!
-        wr.submit(1, coll.device_put_process_local(np.zeros((1, mu, mu), np.complex128), sh3), overlap=True)
+        wr.write_3d_face_1q(
+            "W0_qmunu",
+            coll.device_put_process_local(np.zeros((1, mu, mu), np.complex128), sh3),
+            q_row=1,
+            overlap=True,
+        )
         events.clear()
         with pytest.raises(RuntimeError, match="injected ENOSPC"):
-            wr.sync_writes()
+            wr.sync_writes(stage="posix_pwrite_sync.W0_qmunu")
         assert events and events[0].startswith("agree:OSError:posix_pwrite_sync"), events
         assert not any(ev.startswith("barrier:") for ev in events), (
             f"barrier must NOT run after agree_io_error raises: {events}"
         )
     finally:
-        wr._cleanup(commit=False, suppress_worker_err=True)
+        wr.close(fsync=False, agree_errors=False, commit=False, suppress_error=True)
 
     # B) Prefetcher (row3d + nd): single-rank pread failure MUST invoke agree_io_error BEFORE scatter!
     good_path = str(tmp_path / "deadlock_guard_read.h5")

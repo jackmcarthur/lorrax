@@ -1003,6 +1003,29 @@ def _get_host_copy_pool(workers: int) -> ThreadPoolExecutor:
         return _HOST_COPY_POOL
 
 
+def _host_pool_map(fn, items, *, workers: int | None = None):
+    """Map ``fn`` over ``items`` using the shared host-copy pool with guaranteed future drain."""
+    seq = list(items)
+    if not seq:
+        return []
+    nw = _host_copy_workers() if workers is None else int(workers)
+    if nw <= 1 or len(seq) <= 1:
+        return [fn(item) for item in seq]
+    from concurrent.futures import wait as _wait
+
+    pool = _get_host_copy_pool(min(nw, len(seq)))
+    futs = []
+    try:
+        for item in seq:
+            futs.append(pool.submit(fn, item))
+        return [f.result() for f in futs]
+    finally:
+        for f in futs:
+            f.cancel()
+        if futs:
+            _wait(futs)
+
+
 def _contiguous_col_runs(src_cols, dst_cols) -> list[tuple[int, int, int, int]]:
     """Decompose ``(src_cols, dst_cols)`` index pairs into maximal contiguous ``+1`` runs."""
     import numpy as np
@@ -2816,17 +2839,6 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
         arr.delete()
 
 
-def _shutdown_async_qhost_exec_state(state: list) -> None:
-    """GC finalizer for :class:`AsyncQHostWriter` holding ONLY ``[exec_ref]`` (never ``self``)."""
-    ex = state[0]
-    state[0] = None
-    if ex is not None:
-        try:
-            ex.shutdown(wait=True)
-        except (OSError, RuntimeError):
-            pass
-
-
 class AsyncQHostWriter:
     """Asynchronous pipelined D2H writer into :class:`QHostSpill` containers.
 
@@ -2854,9 +2866,7 @@ class AsyncQHostWriter:
         self._pending: list[tuple[Any, int, Any, list[tuple[Any, Any]], bool]] = []
         self._pending_strips: list[tuple[Any, int, int, tuple, list[tuple[Any, Any]]]] = []
         self._copy_futs: list[Any] = []
-        self._copy_exec: ThreadPoolExecutor | None = None
-        self._exec_state: list = [None]
-        self._finalizer = weakref.finalize(self, _shutdown_async_qhost_exec_state, self._exec_state)
+        self._copy_exec = None
         self._disk_spills: list[Any] = []
         if disk_spills is not None:
             for sp in disk_spills:
@@ -2890,10 +2900,9 @@ class AsyncQHostWriter:
                 _parallel_copy_2d(dst_view, src_view)
             return
         if self._copy_exec is None:
-            self._copy_exec = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="lorrax-qhost-copy",
-            )
-            self._exec_state[0] = self._copy_exec
+            from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
+
+            self._copy_exec = SerialLane(_get_shared_io_pool)
         # Bound live detached host staging strips to <= 2 (<= 512 MiB host staging).
         while len(self._copy_futs) >= 2:
             self._copy_futs.pop(0).result()
@@ -3245,12 +3254,11 @@ class AsyncQHostWriter:
     def _shutdown_exec(self) -> None:
         ex = self._copy_exec
         self._copy_exec = None
-        self._exec_state[0] = None
         if ex is not None:
             ex.shutdown(wait=True)
 
     def close(self, *, suppress_error: bool = False) -> None:
-        """Drain pending copies, shut down the background copy executor, and detach finalizer."""
+        """Drain pending copies and clear the FIFO copy lane."""
         try:
             if suppress_error:
                 self.discard()
@@ -3259,8 +3267,6 @@ class AsyncQHostWriter:
         finally:
             self._disk_spills.clear()
             self._shutdown_exec()
-            if self._finalizer is not None:
-                self._finalizer.detach()
 
     def __enter__(self) -> "AsyncQHostWriter":
         return self
@@ -3280,23 +3286,23 @@ class AsyncQHostWriter:
                 self.discard()
 
             active_err = exc if exc_type is not None else flush_err
-            if active_err is None:
-                for ds in disk_spills:
-                    if not ds.closed:
-                        ds.flush(agree=True)
-            else:
-                # Deadlock immunity: if 1 rank raises inside the with-block (including
-                # before any submit() on pre-registered disk_spills) or during self.flush()
-                # while peers reach ds.flush(agree=True), participate in agree_io_error
-                # for every tracked QDiskSpill using the identical (ds._agree_path, stage)
-                # key — catching BaseException on ds.flush(agree=False) too!
-                for ds in disk_spills:
-                    if not ds.closed:
-                        local_err: BaseException = active_err
-                        try:
-                            ds.flush(agree=False)
-                        except BaseException as io_exc:  # noqa: BLE001
-                            local_err = io_exc
+            for ds in disk_spills:
+                if ds.closed:
+                    continue
+                if active_err is None:
+                    ds.flush(agree=True)
+                else:
+                    # Deadlock immunity: participate in agree_io_error for every tracked
+                    # QDiskSpill using the identical (ds._agree_path, 'q_disk_spill.flush')
+                    # key so peers never hang while this rank preserves active_err!
+                    local_err: BaseException = active_err
+                    try:
+                        ds.flush(agree=False)
+                    except BaseException as io_exc:  # noqa: BLE001
+                        local_err = io_exc
+                    if hasattr(ds, "agree_io"):
+                        ds.agree_io("flush", context_error=local_err, full_stage="q_disk_spill.flush")
+                    else:
                         try:
                             agree_io_error(
                                 local_err,
@@ -3304,15 +3310,11 @@ class AsyncQHostWriter:
                                 stage="q_disk_spill.flush",
                             )
                         except BaseException:  # noqa: BLE001
-                            # Healthy peers now raise the agreed error; let Python
-                            # propagate the original local exception cleanly here.
                             continue
-                if exc_type is None and flush_err is not None:
-                    raise flush_err
+            if exc_type is None and flush_err is not None:
+                raise flush_err
         finally:
             self._shutdown_exec()
-            if self._finalizer is not None:
-                self._finalizer.detach()
         return False
 
 
@@ -3677,6 +3679,7 @@ def _iter_disk_read_strips(spill, tasks, *, stage: str, dontneed: bool = True):
     nxt_tok = None
     submit_kw = {} if dontneed else {"dontneed": False}
     finish_kw = {} if dontneed else {"dontneed": False}
+    ctx_err: BaseException | None = None
     try:
         _, q0, off0, sh0 = tasks[0]
         cur_tok = spill.submit_read_strip(q0, off0, sh0, **submit_kw)
@@ -3693,6 +3696,9 @@ def _iter_disk_read_strips(spill, tasks, *, stage: str, dontneed: bool = True):
             nxt_tok = None
             yield meta, buf_map
             del buf_map
+    except BaseException as exc:  # noqa: BLE001
+        ctx_err = exc
+        raise
     finally:
         for tok in (cur_tok, nxt_tok):
             if tok is not None:
@@ -3700,9 +3706,18 @@ def _iter_disk_read_strips(spill, tasks, *, stage: str, dontneed: bool = True):
                     spill.finish_read_strip(
                         tok, agree=False, raise_err=False, **finish_kw,
                     )
-                except Exception:  # noqa: BLE001
-                    pass
-    spill.check_errors(agree=True, stage=stage)
+                except BaseException as fin_exc:  # noqa: BLE001
+                    if hasattr(spill, "record_io_error"):
+                        spill.record_io_error(fin_exc)
+        if hasattr(spill, "agree_io"):
+            spill.agree_io(stage, context_error=ctx_err, full_stage=stage)
+        else:
+            err = getattr(spill, "worker_err", None) or ctx_err
+            try:
+                agree_io_error(err, path=getattr(spill, "_agree_path", ""), stage=stage)
+            except RuntimeError:
+                if ctx_err is None:
+                    raise
 
 
 def _get_stream_restore_q_fn(mesh, sh):

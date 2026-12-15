@@ -281,6 +281,212 @@ def ordered_infinity_pencil_column(finite, infinity, *, matmul, matrix_sharding=
     return tuple(_matrix_layout(a, ms) for a in (g, h, gii, hii, 2 * tile_join((m0qi, m1qi), -1, ms)))
 
 
+def _finite_block_gh(a, b, derivative, z_row, z_col):
+    """(G, H) of one finite resolvent-identity block from precomputed products."""
+    denominator = z_col[:, None, :] - jnp.conj(z_row[:, :, None])
+    scale = jnp.maximum(1.0, jnp.maximum(jnp.abs(z_row[:, :, None]),
+                                        jnp.abs(z_col[:, None, :])))
+    confluent = jnp.abs(denominator) <= 8 * jnp.finfo(jnp.float64).eps * scale
+    safe = jnp.where(confluent, 1.0 + 0j, denominator)
+    g = jnp.where(confluent, -derivative, (a - b) / safe)
+    return g, z_col[:, None, :] * g - a
+
+
+def _eval_finite_block_gh(a, b, derivative, z_row, z_col, ms):
+    """Evaluate ``_finite_block_gh`` on whole matrices or face tiles without replication."""
+    if ms is None:
+        face = face_sharding(a)
+        out = None if face is None else (face, face)
+        return on_face(_finite_block_gh, out, a, b, derivative, z_row, z_col)
+    g, h = on_tiles(_finite_block_gh, ms, (a, b, derivative),
+                    rows=(z_row,), cols=(z_col,), outputs=2)
+    return _matrix_layout(g, ms), _matrix_layout(h, ms)
+
+
+def _paired_finite_blocks_tile(m_pp, m_pm, m_mp, m_mm, row_inv, col_inv):
+    """Direct (ww, wv, vv) paired-basis congruence on 4 (half x half) blocks."""
+    ww = 0.25 * (m_pp + m_pm + m_mp + m_mm)
+    wv = 0.5 * (m_pp - m_pm + m_mp - m_mm) * col_inv[:, None, :]
+    vv = jnp.conj(row_inv)[:, :, None] * (m_pp - m_pm - m_mp + m_mm) * col_inv[:, None, :]
+    return ww, wv, vv
+
+
+def _inf_gh_rows_tile(fi_p, fi_m, q0_h, q1_h, z_p, z_m):
+    """Infinity-finite rows of (G, H) for the (+) and (-) finite halves."""
+    zp = z_p[:, None, :]
+    zm = z_m[:, None, :]
+    gk1_p = fi_p * zp - q0_h
+    gk1_m = fi_m * zm - q0_h
+    hk1_p = gk1_p * zp - q1_h
+    hk1_m = gk1_m * zm - q1_h
+    return fi_p, fi_m, gk1_p, gk1_m, gk1_p, gk1_m, hk1_p, hk1_m
+
+
+def _paired_inf_rows_tile(k0_p, k0_m, k1_p, k1_m, col_inv):
+    """Paired-column infinity-finite rows (w_inf/v_inf vs w_f/v_f)."""
+    return (
+        0.5 * (k1_p + k1_m),
+        (k1_p - k1_m) * col_inv[:, None, :],
+        0.5 * (k0_p + k0_m),
+        (k0_p - k0_m) * col_inv[:, None, :],
+    )
+
+
+def _paired_output_halves_tile(o_p, o_m, col_inv):
+    """Finite paired output columns (O_w, O_v) from (O_+, O_-)."""
+    return 0.5 * (o_p + o_m), (o_p - o_m) * col_inv[:, None, :]
+
+
+def _concat_ordered_states(states, matrix_sharding):
+    """Join ``states`` tuples into ``(z, q, output, derivative)`` pinned to ``matrix_sharding``."""
+    if len(states) == 1:
+        z_raw, q, output, derivative = states[0]
+        z = jnp.broadcast_to(jnp.asarray(z_raw, jnp.complex128), (q.shape[0], q.shape[-1]))
+    else:
+        q = jnp.concatenate([state[1] for state in states], axis=-1)
+        output = jnp.concatenate([state[2] for state in states], axis=-1)
+        derivative = jnp.concatenate([state[3] for state in states], axis=-1)
+        z = jnp.concatenate([jnp.broadcast_to(jnp.asarray(state[0], jnp.complex128),
+                             (state[1].shape[0], state[1].shape[-1]))
+                             for state in states], axis=-1)
+    q, output, derivative = (_matrix_layout(a, matrix_sharding) for a in (q, output, derivative))
+    return z, q, output, derivative
+
+
+def _ordered_finite_half_blocks(z, q, output, derivative, *, matmul, matrix_sharding):
+    """Compute symmetrized (half x half) finite blocks of G and H via 4 half-size GEMMs.
+
+    Exploits paired direction equality ``Q_mirror == Q_orig`` in ``select_round_states(ordered=True)``
+    to cut Stage-1 finite GEMMs in half (4 ``half x half`` products instead of 2 ``(2*half)^2``)
+    and avoid materializing ``(2*half)^2`` intermediates.
+    """
+    ms = matrix_sharding
+    p = tile_count(ms)
+    half = int(q.shape[-1]) // 2
+    q_p, _ = tile_split(q, (half, half), -1, ms)
+    o_p, o_m = tile_split(output, (half, half), -1, ms)
+    d_p, d_m = tile_split(derivative, (half, half), -1, ms)
+    z_p, z_m = split_vectors(z, (half, half), p)
+    a_p = matmul(o_p, q_p, transa="C")
+    a_m = matmul(o_m, q_p, transa="C")
+    ah_p = tile_adjoint(a_p, ms)
+    ah_m = tile_adjoint(a_m, ms)
+    b_p = matmul(q_p, d_p, transa="C")
+    b_m = matmul(q_p, d_m, transa="C")
+    g_pp, h_pp = _eval_finite_block_gh(a_p, ah_p, b_p, z_p, z_p, ms)
+    g_pm, h_pm = _eval_finite_block_gh(a_p, ah_m, b_m, z_p, z_m, ms)
+    g_mp, h_mp = _eval_finite_block_gh(a_m, ah_p, b_p, z_m, z_p, ms)
+    g_mm, h_mm = _eval_finite_block_gh(a_m, ah_m, b_m, z_m, z_m, ms)
+    del a_p, a_m, ah_p, ah_m, b_p, b_m
+    g_pp = tile_hermitian(g_pp, ms)
+    g_mm = tile_hermitian(g_mm, ms)
+    g_pm = 0.5 * (g_pm + tile_adjoint(g_mp, ms))
+    g_mp = tile_adjoint(g_pm, ms)
+    h_pp = tile_hermitian(h_pp, ms)
+    h_mm = tile_hermitian(h_mm, ms)
+    h_pm = 0.5 * (h_pm + tile_adjoint(h_mp, ms))
+    h_mp = tile_adjoint(h_pm, ms)
+    return (g_pp, g_pm, g_mp, g_mm), (h_pp, h_pm, h_mp, h_mm), (q_p, o_p, o_m, z_p, z_m)
+
+
+def assemble_ordered_paired_pencil(states, infinity, active_columns, *, matmul, matrix_sharding=None):
+    """Assemble the ordered pencil directly into ``(hvv x hvv)`` paired blocks ``(ww, wv, vv)``.
+
+    Avoids materializing the full ``(2*hvv)^2`` ``(G, H)`` matrices (2x fewer Stage-1 GEMMs
+    and ~4x lower Stage-1 peak VRAM on large ordered pencils while remaining mathematically
+    identical to ``paired_members(assemble_ordered_tangential_pencil(...), ...)`` to < 1e-13).
+    """
+    ms = matrix_sharding
+    p = tile_count(ms)
+    z, q, output, derivative = _concat_ordered_states(states, ms)
+    finite = int(z.shape[-1])
+    side = int(active_columns.shape[-1])
+    if finite % 2 or (side - finite) % 2:
+        raise ValueError(
+            f"GATE tangential_orientation_pair: got: {finite} finite and {side - finite} infinity "
+            "columns; want: even counts; why: the ordered cut acts in the paired basis"
+        )
+    half, n_inf = finite // 2, (side - finite) // 2
+    nodes, mirror = split_vectors(z, (half, half), p)
+    live_f, live_mirror, live_inf, live_inf1 = split_vectors(
+        active_columns, (half, half, n_inf, n_inf), p)
+    paired = jnp.all(mirror == -nodes) & jnp.all(live_mirror == live_f) & jnp.all(live_inf1 == live_inf)
+    inverse = jnp.where(live_f, 1 / jnp.where(live_f, 2 * nodes, 1), 0)
+
+    g_halves, h_halves, (q_p, o_p, o_m, z_p, z_m) = _ordered_finite_half_blocks(
+        z, q, output, derivative, matmul=matmul, matrix_sharding=ms)
+    del q, output, derivative
+
+    def _pair_fin(halves):
+        if ms is None:
+            face = face_sharding(halves[0])
+            out = None if face is None else (face,) * 3
+            return on_face(_paired_finite_blocks_tile, out, *halves, inverse, inverse)
+        return on_tiles(_paired_finite_blocks_tile, ms, halves,
+                        rows=(inverse,), cols=(inverse,), outputs=3)
+
+    g_ww, g_wv, g_vv = _pair_fin(g_halves)
+    del g_halves
+    h_ww, h_wv, h_vv = _pair_fin(h_halves)
+    del h_halves
+
+    if ms is None:
+        face = face_sharding(o_p)
+        out2 = None if face is None else (face, face)
+        o_w, o_v = on_face(_paired_output_halves_tile, out2, o_p, o_m, inverse)
+    else:
+        o_w, o_v = on_tiles(_paired_output_halves_tile, ms, (o_p, o_m), cols=(inverse,), outputs=2)
+
+    if infinity is not None:
+        qi, m0qi, m1qi, m2qi, m3qi = infinity
+        fi_p = matmul(qi, o_p, transa="C")
+        fi_m = matmul(qi, o_m, transa="C")
+        q0_h = 2 * matmul(m0qi, q_p, transa="C")
+        q1_h = 2 * matmul(m1qi, q_p, transa="C")
+        if ms is None:
+            gk0_p, gk0_m, gk1_p, gk1_m, hk0_p, hk0_m, hk1_p, hk1_m = _inf_gh_rows_tile(
+                fi_p, fi_m, q0_h, q1_h, z_p, z_m)
+            g_winf_wf, g_winf_vf, g_vinf_wf, g_vinf_vf = _paired_inf_rows_tile(
+                gk0_p, gk0_m, gk1_p, gk1_m, inverse)
+            h_winf_wf, h_winf_vf, h_vinf_wf, h_vinf_vf = _paired_inf_rows_tile(
+                hk0_p, hk0_m, hk1_p, hk1_m, inverse)
+        else:
+            gk0_p, gk0_m, gk1_p, gk1_m, hk0_p, hk0_m, hk1_p, hk1_m = on_tiles(
+                _inf_gh_rows_tile, ms, (fi_p, fi_m, q0_h, q1_h), cols=(z_p, z_m), outputs=8)
+            g_winf_wf, g_winf_vf, g_vinf_wf, g_vinf_vf = on_tiles(
+                _paired_inf_rows_tile, ms, (gk0_p, gk0_m, gk1_p, gk1_m), cols=(inverse,), outputs=4)
+            h_winf_wf, h_winf_vf, h_vinf_wf, h_vinf_vf = on_tiles(
+                _paired_inf_rows_tile, ms, (hk0_p, hk0_m, hk1_p, hk1_m), cols=(inverse,), outputs=4)
+        del fi_p, fi_m, q0_h, q1_h, gk0_p, gk0_m, gk1_p, gk1_m, hk0_p, hk0_m, hk1_p, hk1_m
+        p0_h, p1_h, p2_h, p3_h = (
+            tile_hermitian(2 * matmul(qi, m, transa="C"), ms)
+            for m in (m0qi, m1qi, m2qi, m3qi)
+        )
+        g_ww = tile_block(((g_ww, tile_adjoint(g_winf_wf, ms)), (g_winf_wf, p2_h)), ms)
+        g_wv = tile_block(((g_wv, tile_adjoint(g_vinf_wf, ms)), (g_winf_vf, p1_h)), ms)
+        g_vv = tile_block(((g_vv, tile_adjoint(g_vinf_vf, ms)), (g_vinf_vf, p0_h)), ms)
+        del g_winf_wf, g_winf_vf, g_vinf_wf, g_vinf_vf, p0_h
+        h_ww = tile_block(((h_ww, tile_adjoint(h_winf_wf, ms)), (h_winf_wf, p3_h)), ms)
+        h_wv = tile_block(((h_wv, tile_adjoint(h_vinf_wf, ms)), (h_winf_vf, p2_h)), ms)
+        h_vv = tile_block(((h_vv, tile_adjoint(h_vinf_vf, ms)), (h_vinf_vf, p1_h)), ms)
+        del h_winf_wf, h_winf_vf, h_vinf_wf, h_vinf_vf, p1_h, p2_h, p3_h
+        o_w = tile_join((o_w, 2 * m1qi), -1, ms)
+        o_v = tile_join((o_v, 2 * m0qi), -1, ms)
+    del q_p, o_p, o_m
+
+    g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v = (
+        _matrix_layout(a, ms) for a in (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v))
+    return dict(
+        _paired_pencil=True,
+        g_ww=g_ww, g_wv=g_wv, g_vv=g_vv,
+        h_ww=h_ww, h_wv=h_wv, h_vv=h_vv,
+        o_w=o_w, o_v=o_v,
+        points=z, nodes=nodes, inverse=inverse,
+        live_f=live_f, live_inf=live_inf, paired=paired,
+        side=side, half=half,
+    )
+
+
 def assemble_ordered_tangential_pencil(states, infinity, *, matmul, matrix_sharding=None):
     """Assemble G=X^H s3 X, H=X^H M X and O=C X for time-reversal-broken data.
 
@@ -295,19 +501,22 @@ def assemble_ordered_tangential_pencil(states, infinity, *, matmul, matrix_shard
     tile-interleaved order of ``matrix_sharding`` (whole matrices: finite columns,
     then k0, then k1).
     """
-    q = jnp.concatenate([state[1] for state in states], axis=-1)
-    output = jnp.concatenate([state[2] for state in states], axis=-1)
-    derivative = jnp.concatenate([state[3] for state in states], axis=-1)
-    z = jnp.concatenate([jnp.broadcast_to(jnp.asarray(state[0], jnp.complex128),
-                         (state[1].shape[0], state[1].shape[-1]))
-                         for state in states], axis=-1)
-    q, output, derivative = (_matrix_layout(a, matrix_sharding) for a in (q, output, derivative))
-    finite = (z, q, output)
-    g, h = finite_pencil_column(finite, (z, q, output, derivative), matmul=matmul, matrix_sharding=matrix_sharding)
-    del derivative
+    ms = matrix_sharding
+    z, q, output, derivative = _concat_ordered_states(states, ms)
+    if int(q.shape[-1]) % 2 == 0:
+        (g_pp, g_pm, g_mp, g_mm), (h_pp, h_pm, h_mp, h_mm), _ = _ordered_finite_half_blocks(
+            z, q, output, derivative, matmul=matmul, matrix_sharding=ms)
+        del derivative
+        g = tile_block(((g_pp, g_pm), (g_mp, g_mm)), ms)
+        h = tile_block(((h_pp, h_pm), (h_mp, h_mm)), ms)
+        del g_pp, g_pm, g_mp, g_mm, h_pp, h_pm, h_mp, h_mm
+        finite = (z, q, output)
+    else:
+        finite = (z, q, output)
+        g, h = finite_pencil_column(finite, (z, q, output, derivative), matmul=matmul, matrix_sharding=ms)
+        del derivative
     # The finite and infinity blocks join on every rank's own tiles (the infinity rows'
     # adjoint is one exchange across the grid's diagonal), so no rank holds more than its tile.
-    ms = matrix_sharding
     if infinity is not None:
         gi, hi, gii, hii, oi = ordered_infinity_pencil_column(finite, infinity, matmul=matmul, matrix_sharding=ms)
         g = tile_block(((g, tile_adjoint(gi, ms)), (gi, gii)), ms)

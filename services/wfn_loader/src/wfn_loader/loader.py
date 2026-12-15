@@ -84,8 +84,7 @@ import math
 import os
 import sys
 import warnings
-import weakref
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import wait
 from dataclasses import dataclass
 import types
 from pathlib import Path
@@ -324,7 +323,7 @@ def _contig_fill_local_band_slab(
     ibz_unique_sorted: np.ndarray,
     position_in_reads: np.ndarray,
     unfold_mode: bool,
-    stripe_pool: ThreadPoolExecutor | None = None,
+    stripe_pool=None,
     io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
 ) -> np.ndarray:
     """Pure-POSIX/NumPy build of one local device's contiguous band slab."""
@@ -421,19 +420,6 @@ def _contig_fill_local_band_slab(
     return out
 
 
-def _shutdown_executor_quietly(pool: ThreadPoolExecutor | None) -> None:
-    """Shut down a worker ThreadPoolExecutor during GC / finalization without raising."""
-    if pool is None:
-        return
-    try:
-        pool.shutdown(wait=False)
-    except BaseException as exc:
-        _LOG.debug(
-            "WfnLoader worker pool finalizer shutdown ignored %s: %s",
-            type(exc).__name__, exc,
-        )
-
-
 def _contig_read_plan_worker(
     handle,
     dev_tasks: tuple[tuple[object, int, int, int], ...],
@@ -447,7 +433,7 @@ def _contig_read_plan_worker(
     position_in_reads: np.ndarray,
     unfold_mode: bool,
     io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
-    stripe_pool: ThreadPoolExecutor | None = None,
+    stripe_pool=None,
 ) -> list[tuple[object, np.ndarray]]:
     """Pure-POSIX/NumPy worker building ``[(dev, host_ndarray), ...]`` for one read chunk."""
     unique_keys: list[tuple[int, int, int]] = []
@@ -482,28 +468,27 @@ def _contig_read_plan_worker(
                 io_threads=n_thr,
             )
     elif use_pool:
-        with ThreadPoolExecutor(
-            max_workers=min(n_thr, max_real),
-            thread_name_prefix="wfn-pread",
-        ) as local_pool:
-            for key in unique_keys:
-                b_rank_lo, n_real, local_nb = key
-                built[key] = _contig_fill_local_band_slab(
-                    handle,
-                    b_rank_lo=b_rank_lo,
-                    n_real=n_real,
-                    local_nb=local_nb,
-                    ns=ns,
-                    ngkmax=ngkmax,
-                    ngktot=ngktot,
-                    kpt_starts=kpt_starts,
-                    ngk_arr=ngk_arr,
-                    ibz_unique_sorted=ibz_unique_sorted,
-                    position_in_reads=position_in_reads,
-                    unfold_mode=unfold_mode,
-                    stripe_pool=local_pool,
-                    io_threads=n_thr,
-                )
+        from file_io._rank_local_scratch import _get_shared_stripe_pool
+
+        shared_pool = _get_shared_stripe_pool()
+        for key in unique_keys:
+            b_rank_lo, n_real, local_nb = key
+            built[key] = _contig_fill_local_band_slab(
+                handle,
+                b_rank_lo=b_rank_lo,
+                n_real=n_real,
+                local_nb=local_nb,
+                ns=ns,
+                ngkmax=ngkmax,
+                ngktot=ngktot,
+                kpt_starts=kpt_starts,
+                ngk_arr=ngk_arr,
+                ibz_unique_sorted=ibz_unique_sorted,
+                position_in_reads=position_in_reads,
+                unfold_mode=unfold_mode,
+                stripe_pool=shared_pool,
+                io_threads=n_thr,
+            )
     else:
         for key in unique_keys:
             b_rank_lo, n_real, local_nb = key
@@ -537,7 +522,14 @@ def _contig_read_plan_worker(
     return shards
 
 
-class _WfnContigBandPrefetcher:
+try:
+    from file_io._collective_io_guard import CollectiveIOGuard as _CollectiveIOGuard
+except ImportError:  # standalone service import without src/ on sys.path
+    class _CollectiveIOGuard:  # type: ignore[no-redef]
+        pass
+
+
+class _WfnContigBandPrefetcher(_CollectiveIOGuard):
     """Depth-1 async pure-POSIX band-chunk host prefetcher for :class:`WfnLoader`.
 
     Background thread executes ONLY :func:`_contig_read_plan_worker` (POSIX
@@ -563,6 +555,8 @@ class _WfnContigBandPrefetcher:
         bispinor_lift: str | None,
         phase_rows: np.ndarray | None,
     ) -> None:
+        from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
+
         self._loader = loader
         self._handle = handle
         self._k = k
@@ -576,14 +570,21 @@ class _WfnContigBandPrefetcher:
         self._bispinor = bool(bispinor)
         self._bispinor_lift = bispinor_lift
         self._phase_rows = phase_rows
-        self._exec: ThreadPoolExecutor | None = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="wfn-prefetch",
+        self._init_io_guard(
+            io_path=str(loader._path),
+            io_stage_prefix="wfn_loader.contig_prefetch",
+            collective_close=True,
         )
-        self._exec_finalizer = weakref.finalize(
-            self, _shutdown_executor_quietly, self._exec,
-        )
+        self._exec = SerialLane(_get_shared_io_pool)
         self._in_flight = None
-        self._closed = False
+
+    @property
+    def _closed(self) -> bool:
+        return self._io_closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._io_closed = bool(value)
 
     def submit(self, b_lo: int, b_hi: int, *, pad_to: int | None = None):
         if self._closed or self._exec is None:
@@ -640,10 +641,7 @@ class _WfnContigBandPrefetcher:
             try:
                 prev_fut.result()
             except BaseException as exc:
-                _LOG.debug(
-                    "WfnLoader contig prefetch ignored stale future error: %s: %s",
-                    type(exc).__name__, exc,
-                )
+                self.record_io_error(exc)
         fut = self._exec.submit(
             _contig_read_plan_worker,
             self._handle,
@@ -665,7 +663,7 @@ class _WfnContigBandPrefetcher:
     def get(self, token) -> jax.Array | None:
         if token is None:
             return None
-        from common.collectives import HostSpill, agree_io_error, restore_from_host
+        from common.collectives import HostSpill, restore_from_host
 
         fut, global_shape, read_sharding, nb_read, nb_out = token
         if self._in_flight is fut:
@@ -676,11 +674,8 @@ class _WfnContigBandPrefetcher:
             shards = fut.result()
         except BaseException as exc:
             read_err = exc
-        agree_io_error(
-            read_err,
-            path=self._loader._path,
-            stage="wfn_loader.contig_prefetch",
-        )
+            self.record_io_error(exc)
+        self.agree_io("get", extra_error=read_err, full_stage="wfn_loader.contig_prefetch")
         if shards is None:
             raise RuntimeError("_WfnContigBandPrefetcher returned no shards")
         arr = restore_from_host(
@@ -726,35 +721,20 @@ class _WfnContigBandPrefetcher:
             )
         return psi
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+    def _drain_io_workers(self) -> None:
         fut = self._in_flight
         self._in_flight = None
         if fut is not None:
             try:
                 fut.result()
             except BaseException as exc:
-                _LOG.debug(
-                    "WfnLoader contig prefetch close ignored in-flight error: %s: %s",
-                    type(exc).__name__, exc,
-                )
-        fin = getattr(self, "_exec_finalizer", None)
-        self._exec_finalizer = None
-        if fin is not None:
-            fin.detach()
+                self.record_io_error(exc)
         ex = self._exec
-        self._exec = None
         if ex is not None:
             ex.shutdown(wait=True)
 
-    def __enter__(self) -> "_WfnContigBandPrefetcher":
-        return self
-
-    def __exit__(self, *args) -> bool:
-        self.close()
-        return False
+    def _release_io_resources(self) -> None:
+        self._exec = None
 
 
 def uniform_band_windows(b_lo: int, b_hi: int, width: int) -> list:
@@ -837,7 +817,8 @@ class WfnLoader:
         self._slab_io = None
         self._contig_handle = None
         self._contig_probed = False
-        self._contig_io_pool: ThreadPoolExecutor | None = None
+        self._contig_io_pool = None
+        self._contig_io_pool_held = False
         self._contig_io_pool_finalizer = None
         self._phdf5_static_dev: dict | None = None
         self._coeffs_ds = None
@@ -1088,33 +1069,29 @@ class WfnLoader:
 
     def _ensure_contig_io_pool(
         self, io_threads: int | None = None,
-    ) -> ThreadPoolExecutor | None:
-        """Lazily create and reuse a persistent stripe pread worker pool on this loader."""
+    ):
+        """Return a refcounted hold on the process-wide shared stripe I/O pool."""
         n_thr = _contig_io_threads() if io_threads is None else max(1, int(io_threads))
         if n_thr <= 1 or getattr(self, "_closed", False):
             return None
         pool = getattr(self, "_contig_io_pool", None)
         if pool is None:
-            pool = ThreadPoolExecutor(
-                max_workers=n_thr,
-                thread_name_prefix="wfn-pread",
-            )
+            from file_io._rank_local_scratch import acquire_shared_stripe_pool
+
+            pool = acquire_shared_stripe_pool()
             self._contig_io_pool = pool
-            self._contig_io_pool_finalizer = weakref.finalize(
-                self, _shutdown_executor_quietly, pool,
-            )
+            self._contig_io_pool_held = True
         return pool
 
     def _shutdown_contig_io_pool(self, *, wait: bool = True) -> None:
-        """Shut down the persistent contig stripe worker pool if active."""
-        fin = getattr(self, "_contig_io_pool_finalizer", None)
-        self._contig_io_pool_finalizer = None
-        if fin is not None:
-            fin.detach()
-        pool = getattr(self, "_contig_io_pool", None)
+        """Release this loader's refcounted hold on the shared stripe I/O pool."""
+        del wait
         self._contig_io_pool = None
-        if pool is not None:
-            pool.shutdown(wait=wait)
+        if getattr(self, "_contig_io_pool_held", False):
+            self._contig_io_pool_held = False
+            from file_io._rank_local_scratch import release_shared_stripe_pool
+
+            release_shared_stripe_pool()
 
     def _close_local_file(self) -> None:
         handle = getattr(self, "_file_handle", None)

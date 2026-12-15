@@ -388,37 +388,172 @@ def _panel_contraction(mesh, active=True, *, fp64=True):
 
 
 
-def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
-    """``W[q] = b[q][:, lo:hi]·diag(w[q])·c[q][:, lo:hi]†`` with whole parents per rank, out on the face.
+@lru_cache(maxsize=64)
+def _batch_gram_kernel(
+    mesh,
+    nbatch: int,
+    m: int,
+    n: int,
+    s_mu: int,
+    s_nu: int,
+    has_right: bool,
+    partner: bool,
+    fp64: bool,
+    factors_complex: bool,
+    w_is_complex: bool,
+):
+    """Cached ``shard_map`` kernel for whole-parent and slab-sliced ``batch_gram``."""
+    from ._batch_reshard import _batch_spec, _batch_to_face, _real_rows
+
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
+    nb = int(nbatch)
+    pad = (-nb) % ndev
+    l_r = m // px
+    l_c = n // py
+    slice_row = (s_mu < l_r)
+    slice_col = (s_nu < l_c)
+    contract = _panel_contraction(mesh, fp64=fp64)
+    face = P(None, "x", "y")
+
+    def _slice_axis1(arr, start, s_len, p_side, l_side):
+        b_l, _, k_l = arr.shape
+        return jax.lax.dynamic_slice_in_dim(
+            arr.reshape(b_l, p_side, l_side, k_l), start, s_len, axis=2
+        ).reshape(b_l, p_side * s_len, k_l)
+
+    def _work(*args):
+        b_loc, w_loc, lim_loc = args[0], args[1], args[2]
+        idx = 3
+        c_loc = b_loc
+        if has_right:
+            c_loc = args[idx]
+            idx += 1
+        rs_val = args[idx] if slice_row else None
+        if slice_row:
+            idx += 1
+        cs_val = args[idx] if slice_col else None
+
+        def _gram(b_in, c_in, w_in, limits):
+            b_i = _slice_axis1(b_in, rs_val, s_mu, px, l_r) if slice_row else b_in
+            c_j = _slice_axis1(c_in, cs_val, s_nu, py, l_c) if slice_col else c_in
+            if not factors_complex and w_is_complex:
+                b_i = b_i.astype(w_in.dtype)
+                c_j = c_j.astype(w_in.dtype)
+            ct = jnp.swapaxes(c_j, -1, -2)
+            value = contract(b_i, ct, limits, None, weights=w_in, conj_b=True)
+            if not partner:
+                return value
+            if not factors_complex:
+                part = value
+            elif not w_is_complex:
+                part = jnp.conj(value)
+            else:
+                # conj(b_I diag(conj(d)) c_J^H) = conj(b_I) diag(d) c_J^T — zero copy of b_I.
+                part = jnp.conj(contract(b_i, ct, limits, None, weights=jnp.conj(w_in), conj_b=True))
+            return value, part
+
+        if has_right:
+            local_ops = (b_loc, c_loc, w_loc, lim_loc)
+            result = _gram(*local_ops) if pad == 0 else _real_rows(_gram, local_ops, nbatch=nb, py=py)
+        else:
+            local_ops = (b_loc, w_loc, lim_loc)
+            _self_gram = lambda b_in, w_in, limits: _gram(b_in, b_in, w_in, limits)
+            result = _self_gram(*local_ops) if pad == 0 else _real_rows(_self_gram, local_ops, nbatch=nb, py=py)
+        return jax.tree.map(lambda a: _batch_to_face(a, px=px, py=py)[:nb], result)
+
+    in_specs = (
+        (_batch_spec(3), _batch_spec(2), _batch_spec(2))
+        + ((_batch_spec(3),) if has_right else ())
+        + ((P(),) if slice_row else ())
+        + ((P(),) if slice_col else ())
+    )
+    out_specs = (face, face) if partner else face
+    return jax.jit(shard_map(
+        _work, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False,
+    ))
+
+
+def batch_gram(
+    b, weights, bounds, *, mesh, nbatch, right=None, partner=False,
+    row_slice=None, col_slice=None,
+):
+    """``W[q] = b[q][I, lo:hi]·diag(w[q])·c[q][J, lo:hi]†`` with whole parents per rank, out on the face.
 
     ``b`` ``(Bp,m,K)``, ``weights`` ``(Bp,K)`` and int32 ``bounds`` ``(Bp,2)`` are
     in the batch layout (:func:`distrib_la.batch_layout`; ``nbatch`` real rows of
     ``Bp``); ``right`` ``c`` ``(Bp,n,K)`` likewise, ``b`` itself when ``None``.
-    Each rank contracts its own rows over their intervals with the same local
-    active-range GEMM a :func:`panel_matmul` panel uses (fusing per-column weights
-    and right-operand conjugation on load), and only ``W`` moves,
-    batch to face (:func:`distrib_la.local_batch`): per call a rank sends its
-    ``W`` rows, never the factors, which stay resident.  Returns
-    ``(nbatch,m,n)`` at ``P(None,'x','y')``.  ``partner``: also the
-    conjugate-factor product ``conj(b)·diag(w)·c^T`` from the same resident
-    rows (the pair :func:`panel_matmul` returns with ``partner=True``), both
-    moved in the one exchange.
+    Optional ``row_slice=(rs, S_mu)`` and ``col_slice=(cs, S_nu)`` slice each X-rank's
+    local row range ``[rs : rs + S_mu]`` and each Y-rank's local col range
+    ``[cs : cs + S_nu]`` inside the resident whole-parent factor before the local
+    active-range GEMM, returning ONLY the ``(nbatch, px*S_mu, py*S_nu)`` slab on
+    ``P(None,'x','y')`` via ONE ``all_to_all`` (ZERO SUMMA!).  ``partner=True``
+    computes ``conj(b_I) diag(w) c_J^T = conj(b_I diag(conj(w)) c_J^H)`` directly
+    from ``(b_I, c_J, w)`` with zero copy of ``b_I`` and zero ``transpose_xy``.
     """
-    from ._batch_reshard import local_batch
-    contract = _panel_contraction(mesh, fp64=(b.dtype in (jnp.float64, jnp.complex128)))
-    bounds = bounds.astype(jnp.int32)
+    from ._batch_reshard import is_batch_layout
 
-    def gram(b, c, w, limits):
-        ct = jnp.swapaxes(c, -1, -2)
-        value = contract(b, ct, limits, None, weights=w, conj_b=True)
-        if not partner:
-            return value
-        b_conj = jnp.conj(b) if b.dtype.kind == "c" else b
-        return value, contract(b_conj, ct, limits, None, weights=w)
-    if right is None:
-        return local_batch(lambda b, w, limits: gram(b, b, w, limits), mesh, resident=(0, 1, 2),
-                           nbatch=nbatch)(b, weights, bounds)
-    return local_batch(gram, mesh, resident=(0, 1, 2, 3), nbatch=nbatch)(b, right, weights, bounds)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
+    nb = int(nbatch)
+    pad = (-nb) % ndev
+    if b.ndim != 3 or int(b.shape[0]) != nb + pad:
+        raise ValueError(
+            f"batch_gram: expected b of shape ({nb + pad}, m, K), got {tuple(b.shape)}"
+        )
+    m = int(b.shape[1])
+    c_arr = b if right is None else right
+    n = int(c_arr.shape[1])
+    if m % px or n % py:
+        raise ValueError(
+            f"batch_gram: matrix extents ({m}, {n}) must tile the {px}x{py} mesh"
+        )
+    check_ops = (b, weights, bounds) + (() if right is None else (right,))
+    for idx, op in enumerate(check_ops):
+        if not isinstance(op, jax.core.Tracer) and not is_batch_layout(op, mesh):
+            raise ValueError(
+                f"batch_gram: operand {idx} is not in batch layout P(('x','y'), None, ...) "
+                "on this mesh; place it once with distrib_la.batch_layout"
+            )
+    def _place_slice_start(val):
+        if isinstance(val, jax.core.Tracer):
+            return jnp.asarray(val, dtype=jnp.int32)
+        if isinstance(val, jax.Array):
+            sh = getattr(val, "sharding", None)
+            if isinstance(sh, NamedSharding) and sh.mesh == mesh and tuple(sh.spec) == ():
+                return val.astype(jnp.int32)
+            val = int(np.asarray(val))
+        from ._collectives import device_put_process_local_cached
+        return device_put_process_local_cached(np.int32(val), NamedSharding(mesh, P()))
+
+    l_r, l_c = m // px, n // py
+    if row_slice is None:
+        rs_arg, s_mu = None, l_r
+    else:
+        s_mu = int(row_slice[1])
+        if not 1 <= s_mu <= l_r:
+            raise ValueError(f"batch_gram: row_slice width {s_mu} outside [1, {l_r}]")
+        rs_arg = _place_slice_start(row_slice[0]) if s_mu < l_r else None
+    if col_slice is None:
+        cs_arg, s_nu = None, l_c
+    else:
+        s_nu = int(col_slice[1])
+        if not 1 <= s_nu <= l_c:
+            raise ValueError(f"batch_gram: col_slice width {s_nu} outside [1, {l_c}]")
+        cs_arg = _place_slice_start(col_slice[0]) if s_nu < l_c else None
+    bounds = bounds.astype(jnp.int32)
+    kernel = _batch_gram_kernel(
+        mesh, nb, m, n, s_mu, s_nu, right is not None, bool(partner),
+        b.dtype in (jnp.float64, jnp.complex128),
+        (b.dtype.kind == "c") or (c_arr.dtype.kind == "c"), weights.dtype.kind == "c",
+    )
+    args = (
+        (b, weights, bounds)
+        + (() if right is None else (right,))
+        + ((rs_arg,) if s_mu < l_r else ())
+        + ((cs_arg,) if s_nu < l_c else ())
+    )
+    return kernel(*args)
 
 @lru_cache(maxsize=64)
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,

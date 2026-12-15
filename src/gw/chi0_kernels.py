@@ -1128,6 +1128,17 @@ class ChiSubTile2DPlan(SubTile2DGrid):
 
     out_host_spill: bool = False
     peak_bytes: float | None = None
+    chunk_cap_bytes: int | None = None
+
+
+def _chi_direct_chunk_cap_bytes(room_bytes: float | None) -> int:
+    """Quantized cap for ``_get_chi_direct_kernel_subtile_2d`` node-chunk buffer: ``<= min(TILE_BYTES, 0.25 * room)``."""
+    from lxkit import memory as _mem
+    from runtime.tiles import TILE_BYTES
+    if room_bytes is None or float(room_bytes) <= 0.0:
+        return int(TILE_BYTES)
+    raw = min(float(TILE_BYTES), 0.25 * float(room_bytes))
+    return int(_mem.snap_pow2_bucket(raw, floor=64 << 20, ceil=int(TILE_BYTES)))
 
 
 def _chi_row_bytes_for(*, nk: int, nk_in: int, nb_full: int, ns: int,
@@ -1267,23 +1278,24 @@ def choose_chi_subtile_2d(
     if platform == "CPU":
         return None
 
+    from lxkit import memory as _mem
     ranks = max(1, int(mesh_xy.size))
     _n_faces = 1.0 if (px == py and ns != 4) else 2.0
     F_default = _n_faces * 16.0 * float(nk_in) * float(nb_full) * float(ns) * float(n_rmu) / float(ranks)
     f_b = F_default if F_bytes is None else float(F_bytes)
     b_eff: float | None
     if live_room_bytes is not None:
-        room = max(0.0, float(live_room_bytes))
+        # Warm-cache invariant: quantize planning room so allocator jitter never changes compiled sub-tile shapes.
+        room = float(_mem.bucket(max(0.0, float(live_room_bytes))))
         b_eff = None if budget_bytes is None else float(budget_bytes)
     elif budget_bytes is not None:
         b_eff = float(budget_bytes)
-        room = max(0.0, b_eff - f_b)
+        room = float(_mem.bucket(max(0.0, b_eff - f_b)))
     else:
-        from lxkit import memory as _mem
         b_eff = float(device_budget_bytes())
-        live = float(_mem.room(bucketed=False)) if _mem.run() else None
-        room = max(0.0, min(b_eff - f_b, live) if live is not None else (b_eff - f_b))
+        room = float(_mem.bucket(max(0.0, b_eff - f_b)))
     headroom_target = None if b_eff is None else max(0.0, 0.84 * b_eff - f_b)
+    chunk_cap = _chi_direct_chunk_cap_bytes(room) if bool(direct_stream) else None
 
     g_tables = k_unfold_plan.unfold_load_tables()
     g_rsrc = getattr(g_tables, "rsrc", None)
@@ -1302,9 +1314,19 @@ def choose_chi_subtile_2d(
             row_cuts_cache = sorted(orbit_cuts(g_tables.lsrc, px, ns))
         return row_cuts_cache
 
+    def _direct_chunk_buf(s_nu: int, r_val: int) -> float:
+        if not bool(direct_stream):
+            return 0.0
+        import minimax as _minimax
+        from runtime.tiles import tile_units as _tile_units
+        cb = 2 * 16 * int(n_q_out) * int(r_val) * int(s_nu)
+        ch = max(1, int(_tile_units(cb, int(_minimax.RESPONSE_NODE_CAPACITY), cap_bytes=chunk_cap)))
+        return float(ch * cb)
+
     def _pass_need(s_mu: int, s_nu: int, r_val: int) -> float:
         psi_b = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(s_mu + s_nu)
-        acc_b = (16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
+        # StreamedBank overlaps D2H drain of slab k-1 with compute of slab k (in_flight = 2).
+        acc_b = (2.0 * 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
                  if out_host_spill else acc_full)
         rb = _chi_row_bytes_for(
             nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
@@ -1313,7 +1335,7 @@ def choose_chi_subtile_2d(
         scr = float(chi0_kconv_scratch(
             kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(r_val),
             n_right=py * int(s_nu), ns=ns, mesh=mesh_xy))
-        return psi_b + acc_b + float(r_val) * float(rb) + scr
+        return psi_b + acc_b + float(r_val) * float(rb) + _direct_chunk_buf(s_nu, r_val) + scr
 
     rb_1x1 = _chi_row_bytes_for(
         nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
@@ -1377,7 +1399,11 @@ def choose_chi_subtile_2d(
     )
     if cand is not None:
         from dataclasses import replace as _dc_replace
-        cand = _dc_replace(cand, peak_bytes=float(_pass_need(cand.S_rows, cand.S_cols, cand.R)))
+        cand = _dc_replace(
+            cand,
+            peak_bytes=float(_pass_need(cand.S_rows, cand.S_cols, cand.R)),
+            chunk_cap_bytes=chunk_cap,
+        )
     return cand
 
 
@@ -1640,11 +1666,15 @@ def _get_chi_direct_kernel_subtile_2d(
     S_rows = int(plan_2d.S_rows)
     S_cols = int(plan_2d.S_cols)
     W_max = int(plan_2d.W_max)
+    n_cap = int(minimax.RESPONSE_NODE_CAPACITY)
+    chunk_bytes = 2 * 16 * len(q_sel) * R * S_cols
+    chunk_cap = None if plan_2d.chunk_cap_bytes is None else int(plan_2d.chunk_cap_bytes)
+    chunk = max(1, int(tile_units(chunk_bytes, n_cap, cap_bytes=chunk_cap)))
     br_key = None if band_ranges is None else tuple((int(a), int(b)) for a, b in band_ranges)
     plan_ref = weakref.ref(k_unfold_plan)
     key = (
         _mesh_key(mesh_xy), kgrid_t, int(n_out), bool(ordered), bool(node_poly),
-        tuple(int(v) for v in face_shape), plan_ref, R, S_rows, S_cols, W_max,
+        tuple(int(v) for v in face_shape), plan_ref, R, S_rows, S_cols, W_max, int(chunk),
         q_sel, br_key, ffi_dial_key(), kconv_backend(mesh_xy, kgrid_t),
     )
     hit = _CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE.get(key)
@@ -1679,15 +1709,13 @@ def _get_chi_direct_kernel_subtile_2d(
     rep0, rep1, rep2 = (NamedSharding(mesh_xy, s) for s in (P(), P(None), P(None, None)))
     g_plan = gemm_plan(
         mesh_xy, m=px * R * ns, k=nb_full, n=py * S_cols * ns, nq=nk_in,
-        dtype=jnp.complex128, layout="axis", enable_active_range=(br_key is not None), warmup=False,
+        dtype=jnp.complex128, layout="axis",
+        enable_active_range=(br_key is not None or use_conj_right), warmup=False,
     )
     pass_active = (
         tuple(g_plan.prepare_active_range(*bounds) for bounds in br_key)
-        if br_key is not None else (None, None)
+        if (br_key is not None and not use_conj_right) else (None, None)
     )
-    n_cap = int(minimax.RESPONSE_NODE_CAPACITY)
-    chunk_bytes = 2 * 16 * n_q_out * R * S_cols
-    chunk = max(1, int(tile_units(chunk_bytes, n_cap)))
     spec_c = P(None, None, "x", "y")
 
     def _integrate_direct_subtile(
@@ -1772,6 +1800,7 @@ def _get_chi_direct_kernel_subtile_2d(
                             band_weight=weight, layout="axis", gemm=g_plan,
                             k_unfold_plan=k_unfold_plan, unfold=False,
                             prepared_active_gemm=pass_active[int(current)],
+                            band_range=(br_key[int(current)] if (br_key is not None and use_conj_right) else None),
                             real_weights=False, right=psi_right_c,
                             conj_right=use_conj_right,
                         )
@@ -2190,11 +2219,15 @@ def _get_chi_fractional_contour_kernel_face(
                                     n_nodes=minimax.RESPONSE_NODE_CAPACITY)
         # Every pass is one window of subtile.rows rows: one kconv call, one GEMM plan.
         pass_kconv, pass_arrays = _charge_window_kconv(mesh_xy, grid, k_unfold_plan, subtile.rows)
+        from .greens_function_kernel import uses_device_conj_b as _uses_conj_b
+        _direct_conj_right = (sum_layout == "axis" and _uses_conj_b(mesh_xy))
         pass_gemm = gemm_plan(mesh_xy, m=px * subtile.rows * ns, k=nb_full, n=n_rmu * ns,
                               nq=nk_shape, dtype=jnp.complex128, layout=sum_layout,
-                              enable_active_range=band_ranges is not None, warmup=False)
+                              enable_active_range=(band_ranges is not None or _direct_conj_right),
+                              warmup=False)
         pass_active = (tuple(pass_gemm.prepare_active_range(*bounds) for bounds in band_ranges)
-                       if band_ranges is not None and sum_layout == "axis" else (None, None))
+                       if band_ranges is not None and sum_layout == "axis" and not _direct_conj_right
+                       else (None, None))
         chi_tables = pass_arrays
         if jax.process_index() == 0 and not stream_pass:
             log.debug(f"Response direct stream: {len(subtile.passes)} row pass(es) of "
@@ -2698,17 +2731,21 @@ def _get_chi_fractional_contour_kernel_face(
             the pass, the transform and its q and -q rows, oriented as
             :func:`correlation_rows`.
             """
-            from .greens_function_kernel import green_right_operand
+            from .greens_function_kernel import green_right_operand, merge_spin_centroid, uses_device_conj_b
             from .subtile_stream import (band_complete, stream_passes, window_load,
                                          window_mun_rows_from_nmu, window_rows)
             rows_all, cols_all = (
                 band_complete(psi_mun, psi_nmu, mesh_xy, input_layout=layout, left_is_nmu=left_is_nmu)
                 if sum_layout == "axis" else (psi_mun, psi_nmu)
             )
-            # In axis layout pre-form the conjugated right operand once; in face
-            # layout borrow cols_all directly via panel_matmul's face_raw_b+conj_b
-            # path (zero +F/P copy).
-            right = green_right_operand(cols_all) if sum_layout == "axis" else None
+            use_conj_right = (sum_layout == "axis" and uses_device_conj_b(mesh_xy))
+            # In axis layout borrow cols_all with device conj_b on load when supported
+            # (zero +F/P copy), else pre-form the conjugated right operand once; in face
+            # layout borrow cols_all directly via panel_matmul's face_raw_b+conj_b path.
+            right = (
+                merge_spin_centroid(cols_all, 2, 3) if use_conj_right
+                else (green_right_operand(cols_all) if sum_layout == "axis" else None)
+            )
             px, R = int(mesh_xy.shape["x"]), int(subtile.rows)
 
             def prepare(window):
@@ -2741,8 +2778,10 @@ def _get_chi_fractional_contour_kernel_face(
                                        k_unfold_plan=k_unfold_plan, unfold=False,
                                        prepared_active_gemm=pass_active[int(current)],
                                        band_range=(band_ranges[int(current)]
-                                           if sum_layout == "face" and band_ranges is not None else None),
+                                           if (band_ranges is not None and (sum_layout == "face" or use_conj_right))
+                                           else None),
                                        real_weights=False, right=right,
+                                       conj_right=use_conj_right,
                                        left_is_nmu=left_nmu_pass)
                 lower = parent(lower_w, -time, energy_reference[0], False)
                 upper = parent(upper_w, jnp.conj(time), energy_reference[1], True)

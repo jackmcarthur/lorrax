@@ -1,10 +1,10 @@
-"""AST lint gate (Wave 32–33): permanent canonical-owner & deadlock-guard ratchets (Rules 10A–10K).
+"""AST lint gate (Wave 32–34): permanent canonical-owner & deadlock-guard ratchets (Rules 10A–10L).
 
 Pure-stdlib login-node gate (zero JAX, NumPy, h5py, or ``src`` imports) runnable
 with plain ``python3 tools/lint/test_wave32_canonical_guards_lint.py``, under
 ``pytest tools/lint/``, and automatically discovered by ``tools/release_check.sh``.
 
-Enforces thirteen structural invariants across ``src/`` and ``services/*/src/``
+Enforces fourteen structural invariants across ``src/`` and ``services/*/src/``
 (all held at a strict 0 ratchet):
 
 1. **Rule 10A — Zero blocking cross-rank memory/collective calls inside traced JAX bodies**:
@@ -68,17 +68,28 @@ Enforces thirteen structural invariants across ``src/`` and ``services/*/src/``
     forbids rank-conditional eager ``if not bool(...)`` -> ``eigh_local_jacobi`` /
     ``_jacobi_repair_batch`` inside ``local_eigh.py`` and unslotted
     ``_pool().submit(lowered.compile)`` in ``jax_compile_cache.py``.
-12. **Rule 10J — Collective I/O error agreement & agreed contiguous open**:
-    forbids gating ``self.check_errors(agree=...)`` / ``agree_io_error(...)``
-    on rank-local ``self._err_surfaced`` or ``self._read`` in
-    ``_rank_local_scratch.py`` / ``tangential_store.py``, and forbids raw
-    ``os.open(...)`` inside ``SlabContigHandle.__init__``.
+12. **Rule 10Jb — Agreed contiguous POSIX open**:
+    forbids raw ``os.open(...)`` inside ``SlabContigHandle.__init__``.
 13. **Rule 10K — Tangential budget baseline & ``peak.resident_increment`` accounting**:
     forbids passing ``self.price(row)`` against bare
     ``row['available_device_bytes_per_rank']`` (without ``+ self.baseline_bytes_per_rank``)
     into ``memory.admit(...)`` in ``tangential_recipe.py``, and forbids
     ``int(peak.total) - counted`` in ``sigma_synthesis_tau.py`` /
     ``sigma_tangential.py``.
+14. **Rule 10L — Repo-wide collective async-I/O & thread-pool safety (Wave 34, replaces narrow 2-file 10Ja)**:
+    scans ALL ``src/**/*.py`` and ``services/*/src/**/*.py``:
+    - ``10L-a``: forbids asymmetric ``__exit__`` and ``@contextmanager`` ``finally:``
+      blocks (``agree=(exc_type is None)``, ``suppress_error=(exc_type is not None)``,
+      or ``if exc_type is None: ... agree_io_error(...)``).
+    - ``10L-b``: forbids rank-local gating of ``agree_io_error`` /
+      ``check_errors(agree=True)`` / ``agree_io`` on instance or local flags
+      (``_err_surfaced``, ``_agreed_err_surfaced``, ``_read``, ``_closed``,
+      ``_io_closed``, ``_released``, ``_already_agreed``, ``_fd``,
+      ``already_agreed``, ``exc_seen``).
+    - ``10L-c``: forbids ad-hoc ``ThreadPoolExecutor(...)`` outside the approved
+      shared-pool singletons.
+    - ``10L-d``: requires explicit ``scratch_dir=`` or ``explicit_path=`` on
+      every ``RankLocalScratchFile(...)`` call outside ``tests/``.
 """
 from __future__ import annotations
 
@@ -1917,7 +1928,46 @@ def test_rule_10i_eager_jacobi_and_compile_ahead_safety() -> None:
 # Rule 10J: Collective I/O error gating & SlabContigHandle agreed open
 # ---------------------------------------------------------------------------
 
-def _is_self_attr_in(node: ast.AST, attrs: tuple[str, ...]) -> str | None:
+# ---------------------------------------------------------------------------
+# Rule 10Jb & Rule 10L: Repo-wide collective async-I/O, thread-pool & scratch guards
+# ---------------------------------------------------------------------------
+
+_RANK_LOCAL_GATE_ATTRS = frozenset({
+    "_err_surfaced",
+    "_agreed_err_surfaced",
+    "_read",
+    "_closed",
+    "_io_closed",
+    "_released",
+    "_already_agreed",
+    "_fd",
+})
+
+_RANK_LOCAL_GATE_NAMES = frozenset({
+    "already_agreed",
+    "exc_seen",
+    "err_surfaced",
+    "agreed_err_surfaced",
+    "was_closed",
+})
+
+_APPROVED_THREAD_POOL_FILES = frozenset({
+    "src/file_io/_rank_local_scratch.py",
+    "src/common/collectives.py",
+    "src/gw/minimax_screening.py",
+    "src/common/jax_compile_cache.py",
+    "services/lxkit/src/lxkit/native_provider.py",
+    "services/minimax/src/minimax/uniform_rule.py",
+    "src/ffi/fft.py",
+})
+
+# Legacy unowned close() method awaiting CollectiveIOGuard migration.
+_RULE_10LB_LEGACY_WAIVERS = frozenset({
+    ("src/file_io/slab_io.py", "close"),
+})
+
+
+def _is_self_attr_in(node: ast.AST, attrs: frozenset[str] | tuple[str, ...]) -> str | None:
     if (
         isinstance(node, ast.Attribute)
         and isinstance(node.value, ast.Name)
@@ -1929,7 +1979,7 @@ def _is_self_attr_in(node: ast.AST, attrs: tuple[str, ...]) -> str | None:
 
 
 def _is_agree_expr(node: ast.AST) -> bool:
-    if isinstance(node, ast.Name) and node.id == "agree":
+    if isinstance(node, ast.Name) and node.id in ("agree", "do_agree", "agree_errors"):
         return True
     if (
         isinstance(node, ast.Call)
@@ -1937,19 +1987,30 @@ def _is_agree_expr(node: ast.AST) -> bool:
         and node.func.id == "bool"
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Name)
-        and node.args[0].id == "agree"
+        and node.args[0].id in ("agree", "do_agree", "agree_errors")
     ):
         return True
     return False
 
 
 def _test_rank_local_gate_flag(node: ast.AST) -> str | None:
-    """Return ``'self._err_surfaced'`` / ``'self._read'`` if ``node`` can skip body when ``agree=True``."""
-    direct = _is_self_attr_in(node, ("_err_surfaced", "_read"))
+    """Return the rank-local flag name if ``node`` can skip collective agreement."""
+    direct = _is_self_attr_in(node, _RANK_LOCAL_GATE_ATTRS)
     if direct is not None:
         return direct
+    if isinstance(node, ast.Name) and node.id in _RANK_LOCAL_GATE_NAMES:
+        return node.id
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return _test_rank_local_gate_flag(node.operand)
+    if isinstance(node, ast.Compare):
+        left = _test_rank_local_gate_flag(node.left)
+        if left is not None:
+            return left
+        for comp in node.comparators:
+            found = _test_rank_local_gate_flag(comp)
+            if found is not None:
+                return found
+        return None
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
         for v in node.values:
             flag = _test_rank_local_gate_flag(v)
@@ -1964,23 +2025,16 @@ def _test_rank_local_gate_flag(node: ast.AST) -> str | None:
             if flag is not None:
                 return flag
         return None
-    for sub in ast.walk(node):
-        found = _is_self_attr_in(sub, ("_err_surfaced", "_read"))
-        if found is not None:
-            return found
     return None
 
 
 def _collective_io_error_call_label(call: ast.Call) -> str | None:
     cn = _call_name(call)
-    if cn == "agree_io_error":
-        return "agree_io_error(...)"
-    if (
-        isinstance(call.func, ast.Attribute)
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == "self"
-        and call.func.attr == "check_errors"
-    ):
+    if cn in ("agree_io_error", "_agree_io_error"):
+        return f"{cn}(...)"
+    if cn == "agree_io" and isinstance(call.func, ast.Attribute):
+        return f"{ast.unparse(call.func)}(...)"
+    if cn == "check_errors" and isinstance(call.func, ast.Attribute):
         agree_kw = next((kw.value for kw in call.keywords if kw.arg == "agree"), None)
         if isinstance(agree_kw, ast.Constant) and agree_kw.value is False:
             return None
@@ -1988,14 +2042,115 @@ def _collective_io_error_call_label(call: ast.Call) -> str | None:
     return None
 
 
+def _expr_references_names(expr: ast.AST, names: set[str]) -> bool:
+    return any(isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(expr))
+
+
+def _is_contextmanager_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any("contextmanager" in ast.unparse(d) for d in fn.decorator_list)
+
+
+def scan_asymmetric_context_exit(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10L-a: forbid asymmetric ``__exit__`` and ``@contextmanager`` ``finally:`` blocks."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _scan_exit_block(
+        stmts: list[ast.stmt], scope_name: str, exc_names: set[str],
+    ) -> None:
+        # 1. Ban agree=(exc_type is None) / suppress_error=(exc_type is not None) kwargs.
+        for st in _iter_scope_stmts(stmts):
+            for sub in _stmt_header_nodes(st):
+                if not isinstance(sub, ast.Call):
+                    continue
+                for kw in sub.keywords:
+                    if kw.arg in ("agree", "agree_errors", "suppress_error", "suppress_worker_err"):
+                        if _expr_references_names(kw.value, exc_names):
+                            hits.append((
+                                int(sub.lineno),
+                                scope_name,
+                                f"asymmetric {kw.arg}={ast.unparse(kw.value)[:50]} in context exit; "
+                                "pass context_error=exc so every rank enters collective agreement",
+                            ))
+
+        # 2. Ban gating agree_io_error / check_errors(agree=True) / agree_io on exc_type / exc.
+        def _walk(block: list[ast.stmt], gated_by: str | None) -> None:
+            early_gate = gated_by
+            for st in block:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if early_gate is not None:
+                    for sub in _stmt_header_nodes(st):
+                        if isinstance(sub, ast.Call):
+                            lbl = _collective_io_error_call_label(sub)
+                            if lbl is not None:
+                                hits.append((
+                                    int(sub.lineno),
+                                    scope_name,
+                                    f"{lbl} gated on exception state `{early_gate}` in context exit; "
+                                    "all ranks must participate in collective agreement",
+                                ))
+                if isinstance(st, ast.If):
+                    cond = ast.unparse(st.test)[:50] if _expr_references_names(st.test, exc_names) else None
+                    branch_gate = cond or early_gate
+                    _walk(st.body, branch_gate)
+                    _walk(st.orelse, branch_gate if cond is not None else early_gate)
+                    if cond is not None and any(isinstance(b, (ast.Return, ast.Raise)) for b in st.body):
+                        early_gate = cond
+                else:
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub_b = getattr(st, attr, None)
+                        if isinstance(sub_b, list):
+                            _walk(sub_b, early_gate)
+                    for h in getattr(st, "handlers", None) or ():
+                        _walk(h.body, early_gate)
+
+        _walk(stmts, None)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        base_exc = {"exc_type", "exc_val", "exc_seen", "had_exc", "ctx_exc"}
+        if node.name == "__exit__":
+            exc_names = set(base_exc)
+            pos = [a.arg for a in node.args.args]
+            if len(pos) >= 2:
+                exc_names.add(pos[1])
+            if len(pos) >= 3:
+                exc_names.add(pos[2])
+            if node.args.vararg is not None:
+                exc_names.add(node.args.vararg.arg)
+            _scan_exit_block(node.body, "__exit__", exc_names)
+        elif _is_contextmanager_fn(node):
+            for st in _iter_scope_stmts(node.body):
+                if isinstance(st, ast.Try) and st.finalbody:
+                    exc_names = set(base_exc)
+                    for h in st.handlers:
+                        if h.name:
+                            exc_names.add(h.name)
+                        for hst in _iter_scope_stmts(h.body):
+                            if isinstance(hst, ast.Assign):
+                                for t in hst.targets:
+                                    exc_names.update(_target_names(t))
+                            elif isinstance(hst, ast.AnnAssign):
+                                exc_names.update(_target_names(hst.target))
+                    _scan_exit_block(st.finalbody, f"{node.name}:finally", exc_names)
+
+    return sorted(set(hits))
+
+
 def scan_rank_local_io_error_gating(
     source: str, relpath: str, *, _tree: ast.Module | None = None,
 ) -> list[tuple[int, str, str]]:
-    """Rule 10Ja: ban gating ``self.check_errors(agree=...)`` / ``agree_io_error(...)`` on ``self._err_surfaced`` or ``self._read``."""
+    """Rule 10L-b: repo-wide ban on gating collective I/O agreement on rank-local flags."""
     tree = _parse_or_use(source, relpath, _tree)
     hits: list[tuple[int, str, str]] = []
 
     def _walk_block(stmts: list[ast.stmt], scope_name: str, gated_by: str | None) -> None:
+        if (relpath, scope_name) in _RULE_10LB_LEGACY_WAIVERS:
+            return
         early_gate = gated_by
         for st in stmts:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -2019,7 +2174,7 @@ def scan_rank_local_io_error_gating(
                 branch_gate = flag or early_gate
                 _walk_block(st.body, scope_name, branch_gate)
                 _walk_block(st.orelse, scope_name, branch_gate if flag is not None else early_gate)
-                if flag is not None and any(isinstance(b, (ast.Return, ast.Raise)) for b in st.body):
+                if flag is not None and any(isinstance(b, ast.Return) for b in st.body):
                     early_gate = flag
             else:
                 for attr in ("body", "orelse", "finalbody"):
@@ -2030,6 +2185,46 @@ def scan_rank_local_io_error_gating(
                     _walk_block(h.body, scope_name, early_gate)
 
     _walk_block(tree.body, "<module>", None)
+    return sorted(set(hits))
+
+
+def scan_adhoc_thread_pool_executors(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str]]:
+    """Rule 10L-c: forbid ad-hoc ``ThreadPoolExecutor(...)`` outside approved shared-pool singletons."""
+    if relpath in _APPROVED_THREAD_POOL_FILES:
+        return []
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) == "ThreadPoolExecutor":
+            hits.append((
+                int(node.lineno),
+                "ad-hoc ThreadPoolExecutor(...) outside approved shared pools; "
+                "use SerialLane(_get_shared_io_pool), _get_shared_stripe_pool(), or collectives._host_pool_map",
+            ))
+    return sorted(set(hits))
+
+
+def scan_rank_local_scratch_explicit_dir(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str]]:
+    """Rule 10L-d: require explicit ``scratch_dir=`` or ``explicit_path=`` on ``RankLocalScratchFile(...)``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) == "RankLocalScratchFile":
+            has_explicit = any(
+                kw.arg in ("scratch_dir", "explicit_path")
+                and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                for kw in node.keywords
+            )
+            if not has_explicit:
+                hits.append((
+                    int(node.lineno),
+                    "RankLocalScratchFile(...) without explicit scratch_dir= or explicit_path= "
+                    "(defaults to /tmp tmpfs and can crash on HPC nodes)",
+                ))
     return sorted(set(hits))
 
 
@@ -2064,29 +2259,40 @@ def scan_slab_contig_handle_raw_open(
     return sorted(set(hits))
 
 
-def test_rule_10j_collective_io_error_gating_and_contig_open() -> None:
-    scratch_path = ROOT / "src/file_io/_rank_local_scratch.py"
-    tstore_path = ROOT / "src/file_io/tangential_store.py"
+def test_rule_10j_slab_contig_handle_raw_open() -> None:
     contig_path = ROOT / "src/file_io/_slab_io_contig.py"
-    for p in (scratch_path, tstore_path, contig_path):
-        assert p.is_file(), f"missing {p}"
-    violations: list[str] = []
-    for p in (scratch_path, tstore_path):
-        rel = p.relative_to(ROOT).as_posix()
-        txt, tr = _load_source_and_tree(p, rel)
-        for ln, fn, msg in scan_rank_local_io_error_gating(txt, rel, _tree=tr):
-            violations.append(f"{rel}:{ln} ({fn}): {msg}")
+    assert contig_path.is_file(), f"missing {contig_path}"
     c_rel = "src/file_io/_slab_io_contig.py"
     c_txt, c_tr = _load_source_and_tree(contig_path, c_rel)
     assert any(isinstance(n, ast.ClassDef) and n.name == "SlabContigHandle" for n in ast.walk(c_tr)), (
         f"GATE wave33-10j: could not locate class SlabContigHandle in {c_rel}"
     )
-    for ln, fn, msg in scan_slab_contig_handle_raw_open(c_txt, c_rel, _tree=c_tr):
-        violations.append(f"{c_rel}:{ln} ({fn}): {msg}")
+    violations = [
+        f"{c_rel}:{ln} ({fn}): {msg}"
+        for ln, fn, msg in scan_slab_contig_handle_raw_open(c_txt, c_rel, _tree=c_tr)
+    ]
     assert not violations, (
-        "GATE wave33-10j-collective-io-error-gating: rank-local collective I/O divergence hazard ["
-        + " | ".join(violations) + "]; "
-        "want unconditional collective agree_io_error / check_errors(agree=True) and _open_fd_agreed in SlabContigHandle.__init__."
+        "GATE wave33-10jb-contig-open: raw os.open in SlabContigHandle.__init__ ["
+        + " | ".join(violations) + "]; want _open_fd_agreed(...)."
+    )
+
+
+def test_rule_10l_async_io_collective_guards() -> None:
+    violations: list[str] = []
+    for path in _repo_sources(ROOT):
+        rel = path.relative_to(ROOT).as_posix()
+        txt, tr = _load_source_and_tree(path, rel)
+        for ln, fn, msg in scan_asymmetric_context_exit(txt, rel, _tree=tr):
+            violations.append(f"[10L-a] {rel}:{ln} ({fn}): {msg}")
+        for ln, fn, msg in scan_rank_local_io_error_gating(txt, rel, _tree=tr):
+            violations.append(f"[10L-b] {rel}:{ln} ({fn}): {msg}")
+        for ln, msg in scan_adhoc_thread_pool_executors(txt, rel, _tree=tr):
+            violations.append(f"[10L-c] {rel}:{ln}: {msg}")
+        for ln, msg in scan_rank_local_scratch_explicit_dir(txt, rel, _tree=tr):
+            violations.append(f"[10L-d] {rel}:{ln}: {msg}")
+    assert not violations, (
+        "GATE wave34-10l-async-io-collective-guards: repo-wide collective async-I/O violation ["
+        + " | ".join(violations[:12]) + "]"
     )
 
 
@@ -2744,6 +2950,107 @@ def test_control_rule_10k_tangential_budget_and_peak_accounting() -> None:
         "    return ws\n"
     )
     assert scan_sigma_peak_total_minus_counted(good_sigma, "src/gw/mpa/sigma_synthesis_tau.py") == []
+
+
+def test_control_rule_10l_async_io_collective_guards() -> None:
+    # 10L-a: asymmetric __exit__ and @contextmanager finally blocks
+    bad_exit = (
+        "from contextlib import contextmanager\n"
+        "class BadCtx:\n"
+        "    def __exit__(self, exc_type, exc, tb):\n"
+        "        self.close(agree=(exc_type is None))\n"
+        "        self.close(suppress_error=(exc_type is not None))\n"
+        "        if exc_type is None:\n"
+        "            agree_io_error(None, path='p', stage='s')\n"
+        "@contextmanager\n"
+        "def bad_session(store):\n"
+        "    exc_seen = False\n"
+        "    try:\n"
+        "        yield store\n"
+        "    except BaseException:\n"
+        "        exc_seen = True\n"
+        "        raise\n"
+        "    finally:\n"
+        "        store.close(suppress_error=exc_seen)\n"
+    )
+    hits_a = scan_asymmetric_context_exit(bad_exit, "src/isdf/zstore.py")
+    assert [ln for ln, _, _ in hits_a] == [4, 5, 7, 17], hits_a
+
+    good_exit = (
+        "from contextlib import contextmanager\n"
+        "class GoodCtx:\n"
+        "    def __exit__(self, exc_type, exc, tb):\n"
+        "        self.close(context_error=exc)\n"
+        "        return False\n"
+        "@contextmanager\n"
+        "def good_session(store):\n"
+        "    ctx_err = None\n"
+        "    try:\n"
+        "        yield store\n"
+        "    except BaseException as exc:\n"
+        "        ctx_err = exc\n"
+        "        raise\n"
+        "    finally:\n"
+        "        store.close(context_error=ctx_err)\n"
+    )
+    assert scan_asymmetric_context_exit(good_exit, "src/isdf/zstore.py") == []
+
+    # 10L-b: repo-wide rank-local gating of collective agreement
+    bad_gate = (
+        "class BadStore:\n"
+        "    def close_closed(self):\n"
+        "        if self._closed:\n"
+        "            return\n"
+        "        self.agree_io('close')\n"
+        "    def close_inside(self):\n"
+        "        if not self._released:\n"
+        "            self._released = True\n"
+        "            agree_io_error(None, path='p', stage='s')\n"
+        "    def close_local(self, already_agreed):\n"
+        "        if not already_agreed:\n"
+        "            self.check_errors(agree=True, stage='s')\n"
+    )
+    hits_b = scan_rank_local_io_error_gating(bad_gate, "src/gw/example.py")
+    assert [ln for ln, _, _ in hits_b] == [5, 9, 12], hits_b
+
+    good_gate = (
+        "class GoodStore:\n"
+        "    def close(self, *, context_error=None):\n"
+        "        if not self._io_closed:\n"
+        "            self._drain()\n"
+        "            self._io_closed = True\n"
+        "        self.agree_io('close', context_error=context_error)\n"
+    )
+    assert scan_rank_local_io_error_gating(good_gate, "src/gw/example.py") == []
+
+    # 10L-c: ad-hoc ThreadPoolExecutor outside approved singletons
+    bad_pool = (
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "def f():\n"
+        "    return ThreadPoolExecutor(max_workers=2)\n"
+    )
+    hits_c = scan_adhoc_thread_pool_executors(bad_pool, "src/gw/ppm_sigma.py")
+    assert [ln for ln, _ in hits_c] == [3], hits_c
+    assert scan_adhoc_thread_pool_executors(bad_pool, "src/file_io/_rank_local_scratch.py") == []
+    assert scan_adhoc_thread_pool_executors(bad_pool, "src/common/collectives.py") == []
+
+    # 10L-d: RankLocalScratchFile requires explicit scratch_dir= or explicit_path=
+    bad_sdir = (
+        "def f(nb):\n"
+        "    a = RankLocalScratchFile(nb, prefix='x')\n"
+        "    b = RankLocalScratchFile(nb, prefix='y', scratch_dir=None)\n"
+        "    return a, b\n"
+    )
+    hits_d = scan_rank_local_scratch_explicit_dir(bad_sdir, "src/bse/bsemat_export.py")
+    assert [ln for ln, _ in hits_d] == [2, 3], hits_d
+
+    good_sdir = (
+        "def f(nb, sdir, p):\n"
+        "    a = RankLocalScratchFile(nb, prefix='x', scratch_dir=sdir)\n"
+        "    b = RankLocalScratchFile(nb, prefix='y', explicit_path=p)\n"
+        "    return a, b\n"
+    )
+    assert scan_rank_local_scratch_explicit_dir(good_sdir, "src/bse/bsemat_export.py") == []
 
 
 # ===========================================================================

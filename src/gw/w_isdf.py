@@ -212,11 +212,8 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             qm_est = float(n_q_out) * 16.0 * float(n_rmu_p) * float(n_rmu_p) / float(ranks_p)
             residents_est = f_est if bool(return_host_spill) else (qm_est + f_est)
             b_cur = float(device_budget_bytes())
-            live_cur = float(_mem.room(bucketed=False)) if _mem.run() else None
-            room_cur = max(
-                0.0,
-                min(b_cur - residents_est, live_cur) if live_cur is not None else (b_cur - residents_est),
-            )
+            # Warm-cache invariant: quantize static budget room instead of live allocator jitter.
+            room_cur = float(_mem.bucket(max(0.0, b_cur - residents_est)))
             try:
                 plan_ref = weakref.ref(k_unfold_plan)
             except TypeError:

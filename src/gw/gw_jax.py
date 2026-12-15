@@ -572,6 +572,9 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None, *, include_fourier_pair: b
             extra_kw["plane_spec"] = plane_spec
         if fourier_pair is not None:
             extra_kw["fourier_pair"] = fourier_pair
+        if sym is not None:
+            extra_kw["include_active_gemm"] = True
+            extra_kw["include_lg_project"] = bool(cm.is_dynamic)
         prewarm_fn(
             mesh_xy, kgrid, ns,
             pair_variant=pair_variant,
@@ -1807,7 +1810,6 @@ def _diagonalize_qp_hamiltonian(
     from common import sanity
     from distrib_la import Plan, mesh_platform
     from gw.sc_iteration import (
-        _is_small_band_stack,
         qp_eigh,
         qp_hamiltonian_sum,
     )
@@ -1817,40 +1819,29 @@ def _diagonalize_qp_hamiltonian(
         getattr(_sc_cfg, "force_distributed_eigh", False)
         or _requested_eigh in ("cusolvermp", "scalapack", "elpa")
     )
-    _small_host_qp = (
-        not _force_dist_qp
-        and _is_small_band_stack(kin_ion)
-        and _is_small_band_stack(sigma_total)
-    )
-    _kin_check = _fast_host_array(kin_ion) if _small_host_qp else kin_ion
-    _sig_check = _fast_host_array(sigma_total) if _small_host_qp else sigma_total
-    sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", _kin_check,
+    sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", kin_ion,
                             print_fn=print0,
                             detail="kin_ion.h5 is the mean-field side of H0; "
                                    "regenerate it from THIS run's input file.")
     sanity.refuse_nonfinite(
-        "Σ_total (Σ_xc + V_H)", _sig_check, print_fn=print0,
+        "Σ_total (Σ_xc + V_H)", sigma_total, print_fn=print0,
         detail="A finite, well-conditioned pole set producing a non-finite "
                "Σ is a defect in the contraction or in what was handed to "
                "it, not a convergence problem.")
     with timing.section("gw_jax.qp_eigh") as _sec_eigh:
-        # Small replicated QP stacks (nb <= 128, <= 32 MiB) solve directly on host
-        # LAPACK even under linalg=distributed (ZERO XLA compiles, ZERO AllReduce
-        # collectives), unless an explicit vendor backend or audit flag forces
-        # distributed sc.eigh.
-        if _small_host_qp:
-            H_raw = np.asarray(_kin_check) + np.asarray(_sig_check)
-            H_qp = 0.5 * (H_raw + np.conj(np.swapaxes(H_raw, -1, -2)))
-            E_full, U_full = np.linalg.eigh(H_qp)
-            _route, _ws = "replicated", int(H_qp.nbytes) * 3
-            _reason = f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (0 AllReduce)"
-        else:
-            H_qp = qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy)
-            E_full, U_full = qp_eigh(
-                H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
-            _route = "distributed-face"
-            _ws = int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size))
-            _reason = f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)")
+        # All one-shot and QSGW QP solves route through canonical qp_eigh
+        # (rank-0 LAPACK + broadcast for small stacks, distributed face above).
+        H_qp = qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy)
+        E_full, U_full = qp_eigh(
+            H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
+        _is_host_qp = isinstance(U_full, np.ndarray)
+        _route = "replicated" if _is_host_qp else "distributed-face"
+        _ws = (int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3
+               if _is_host_qp else
+               int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size)))
+        _reason = (f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (rank-0 + bcast)"
+                   if _is_host_qp else
+                   f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)"))
         Plan.record_routing_decision(
             stage="gw_jax.qp_bands", op="qp_eigh",
             shape=f"{tuple(H_qp.shape)} {H_qp.dtype}", workspace_bytes=_ws,

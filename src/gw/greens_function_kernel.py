@@ -85,16 +85,24 @@ def _face_green_kernel(mesh, tile_bytes: int, partner: bool, conj_b: bool = Fals
 def green_panel_bytes(*, n_rows, m, n, mesh, room=None):
     """The transient band-panel budget of one Green build, per rank.
 
-    One Green tile, ``16·n_rows·(m/p_x)·(n/p_y)`` (the stage reserves it), which
-    bounds the two live SUMMA panels (each at most ``N_b/p_x`` bands, so the tile
-    rarely binds); at most ``room`` when the caller's ledger has less beside its
-    live stages; never below one contraction column ``16·n_rows·(m/p_x + n/p_y)``
-    (``distrib_la.panel_matmul``'s floor).
+    Decoupled from tiny ``(n_rows, R, S_cols)`` output tiles so ``panel_matmul``
+    never collapses ``_interleaved_width`` to ``cap=1`` (hundreds of tiny
+    all-gathers) on narrow row windows or sub-tiles.  Sized from static
+    quantized budget tiers (``min(TILE_BYTES, 0.25 * quantized_room)``,
+    compile-safe and warm-cache invariant) and never below one contraction
+    column ``16·n_rows·(m/p_x + n/p_y)`` (``distrib_la.panel_matmul``'s floor).
     """
+    from runtime.tiles import TILE_BYTES, static_cap_bytes
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    tile = 16 * int(n_rows) * (int(m) // px) * (int(n) // py)
     column = 16 * int(n_rows) * (int(m) // px + int(n) // py)
-    return int(max(column, tile if room is None else min(tile, int(room))))
+    floor_b = 64 << 20 if room is None else min(64 << 20, max(column, int(0.25 * max(0.0, float(room)))))
+    cap = static_cap_bytes(
+        0.25, floor=floor_b, ceil=int(TILE_BYTES),
+        budget_bytes=room, default=int(TILE_BYTES),
+    )
+    if room is not None:
+        cap = min(cap, max(0, int(0.25 * float(room))))
+    return int(max(column, cap))
 
 
 def _phases_on_face_carrier(phases, band_range, nb):

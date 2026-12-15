@@ -1036,6 +1036,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             and restart_tensor_writes_enabled(config, tensors_filename))
         model_rule = None
         if (resident is not None
+                and residence.get("residence") == "device"
                 and not (config.debug.write_w or config.write_poles)
                 and (sc_scratch or not need_restart_member)):
             model_rule = partial(_scalar_model_residence, meta, mesh_xy=mesh_xy,

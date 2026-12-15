@@ -259,8 +259,17 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
             gw_jax = importlib.import_module("gw.gw_jax")
     kin, sig = _rand_herm(rng, 8, 16), _rand_herm(rng, 8, 16)
     cfg_d = SimpleNamespace(sc=SimpleNamespace(eigh="distributed"), debug=SimpleNamespace(write_wfn_h5=False))
-    with patch("gw.sc_iteration.qp_eigh", side_effect=AssertionError("must use host LAPACK for nb<=128")):
+    # Wave 34 B-1: all QP diagonalizations route through canonical rank-0-broadcast gw.sc_iteration.qp_eigh
+    # (which uses rank-0 host LAPACK + broadcast for small nb <= 128, zero XLA compiles, identical gauge across ranks).
+    import gw.sc_iteration as _sc_iter
+    _qp_calls = [0]
+    _orig_qp_eigh = _sc_iter.qp_eigh
+    def _spy_qp_eigh(*a, **k):
+        _qp_calls[0] += 1
+        return _orig_qp_eigh(*a, **k)
+    with patch("gw.sc_iteration.qp_eigh", side_effect=_spy_qp_eigh):
         Eg, Ug, _ = gw_jax._diagonalize_qp_hamiltonian(band_slices=None, config=cfg_d, input_dir="", kin_ion=wf.put_rep(kin, mesh2x2), mesh_xy=mesh2x2, print0=lambda *a, **k: None, qp_solver=None, sigma_total=wf.put(sig, mesh2x2, P(None, "x", "y")), wfn=SimpleNamespace(kgrid=(2, 2, 2), kpoints=np.zeros((8, 3))), sc_result=None, stages=SimpleNamespace(result=lambda _: None))
+    assert _qp_calls[0] == 1
     np.testing.assert_allclose(Eg, np.linalg.eigvalsh(0.5 * ((kin + sig) + (kin + sig).conj().transpose(0, 2, 1))), rtol=1e-13, atol=1e-13)
     l_si, r_si = pr.memory_budget_table_lines(nk=64, nq_irr=10, nb_sigma=16, nb_chi=200, n_mu=1104, nspinor=2, mesh_shape=(2, 2), budget_bytes=31.58 * (1 << 30), linalg="distributed", platform="CUDA", ngkmax=4000)
     l_10k, r_10k = pr.memory_budget_table_lines(nk=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=12000, nspinor=2, mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), linalg="distributed", platform="ROCM", ngkmax=20000)

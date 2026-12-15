@@ -41,6 +41,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from ._rank_local_scratch import (
+    CollectiveIOGuard,
     RankLocalScratchFile,
     RankLocalScratchMixin,
     SerialLane,
@@ -905,7 +906,7 @@ def _trim_4d_band_axis_program(mesh_xy: Mesh, b_loc: int):
 # ---------------------------------------------------------------------------
 
 
-class AsyncContiguousH5RowPrefetcher:
+class AsyncContiguousH5RowPrefetcher(CollectiveIOGuard):
     """Strictly 1-q bounded POSIX ``os.pread`` background prefetcher for contiguous 3D HDF5 tensors.
 
     Zero MPI, zero HDF5, and zero JAX/NCCL calls execute on background threads.
@@ -934,6 +935,11 @@ class AsyncContiguousH5RowPrefetcher:
     ) -> None:
         self._path = os.fspath(path)
         self._dataset_name = str(dataset_name)
+        self._init_io_guard(
+            io_path=self._path,
+            io_stage_prefix=f"slab_io.contig_prefetch.{self._dataset_name}",
+            collective_close=True,
+        )
         self._file_offset = int(file_offset)
         self._nq_disk = int(nq_disk)
         self._mu_l = int(mu_logical)
@@ -1026,6 +1032,7 @@ class AsyncContiguousH5RowPrefetcher:
         self._fd = _open_fd_agreed(
             self._path, os.O_RDONLY, stage=f"slab_io.row_prefetch_open.{self._dataset_name}",
         )
+        open_err: BaseException | None = None
         try:
             self._bufs = [
                 (dev, np.zeros((self._r_loc, self._mu_p), dtype=self._dtype))
@@ -1039,8 +1046,13 @@ class AsyncContiguousH5RowPrefetcher:
             pool = acquire_shared_stripe_pool()
             self._pool_ref_held = True
             self._stripe_pool = pool if self._io_threads > 1 else None
+        except BaseException as exc:  # noqa: BLE001
+            open_err = exc
+            self.record_io_error(exc)
+        try:
+            self.agree_io("open", extra_error=open_err)
         except BaseException:
-            self.close()
+            self._release_io_resources()
             raise
         return self
 
@@ -1192,8 +1204,12 @@ class AsyncContiguousH5RowPrefetcher:
             raise
         return dst
 
-    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
-        first_err = self._drain_pending(suppress_error=suppress_error)
+    def _drain_io_workers(self) -> None:
+        err = self._drain_pending(suppress_error=False)
+        if err is not None:
+            self.record_io_error(err)
+
+    def _release_io_resources(self) -> None:
         self._lane = None
         self._stripe_pool = None
         if getattr(self, "_pool_ref_held", False):
@@ -1208,169 +1224,6 @@ class AsyncContiguousH5RowPrefetcher:
                 pass
         self._bufs = None
         self._scratch = None
-        if not suppress_error:
-            if agree:
-                from common.collectives import agree_io_error
-
-                agree_io_error(
-                    first_err,
-                    path=self._path,
-                    stage=f"slab_io.contig_prefetch_close.{self._dataset_name}",
-                )
-            elif first_err is not None:
-                raise first_err
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
-        return False
-
-
-class ContiguousH5RowAsyncWriter:
-    """Deprecated thin compatibility shim delegating to :class:`_ContigMultiDatasetWriter`.
-
-    Retained strictly for legacy tests and :mod:`file_io.restart_bundle` re-exports;
-    new code must use :meth:`file_io.slab_io.SlabIO.write_slab(..., async_contig=True)`.
-    """
-
-    d2h_done_on_submit: bool = True
-
-    def __init__(
-        self,
-        path: str,
-        dataset_name: str,
-        *,
-        nq: int,
-        mu_logical: int,
-        mu_pad: int,
-        dtype,
-        mesh_xy: Mesh,
-        attrs: dict | None = None,
-        strip_bytes: int = _DEFAULT_STRIP_BYTES,
-        io_threads: int = 4,
-        stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
-        preallocated_offset: int | None = None,
-        commit_on_exit: bool = True,
-    ) -> None:
-        dt = np.dtype(dtype)
-        layout = _device_row_blocks(mesh_xy, int(mu_pad))
-        if layout is None or not _is_native_byteorder(dt):
-            raise ValueError(
-                f"ContiguousH5RowAsyncWriter({dataset_name!r}): "
-                f"mu_pad={mu_pad} must be divisible by P={int(mesh_xy.size)} with native dtype"
-            )
-        self._path = os.fspath(path)
-        self._dataset_name = str(dataset_name)
-        self._nq = int(nq)
-        self._mu_l = int(mu_logical)
-        self._mu_p = int(mu_pad)
-        self._dtype = dt
-        self._mesh = mesh_xy
-        self._attrs = dict(attrs or {})
-        self._strip_bytes = int(strip_bytes)
-        self._io_threads = max(1, int(io_threads))
-        self._stripe_bytes = max(4096, int(stripe_bytes))
-        self._preallocated_offset = (
-            None if preallocated_offset is None else int(preallocated_offset)
-        )
-        self._commit_on_exit = bool(commit_on_exit)
-        self._file_offset: int | None = None
-        self._writer: _ContigMultiDatasetWriter | None = None
-
-    @property
-    def _fd(self) -> int | None:
-        return None if self._writer is None else self._writer._fd
-
-    @property
-    def _executor(self):
-        return None if self._writer is None else self._writer._lane
-
-    @property
-    def _worker_err(self) -> BaseException | None:
-        return None if self._writer is None else self._writer._worker_err
-
-    def __enter__(self) -> "ContiguousH5RowAsyncWriter":
-        if self._preallocated_offset is not None:
-            self._file_offset = int(self._preallocated_offset)
-        else:
-            self._file_offset = create_contiguous_3d_dataset_early_alloc(
-                self._path,
-                self._dataset_name,
-                shape=(self._nq, self._mu_l, self._mu_l),
-                dtype=self._dtype,
-                attrs=self._attrs,
-                mesh=self._mesh,
-            )
-        self._writer = _ContigMultiDatasetWriter(
-            self._path,
-            mesh=self._mesh,
-            dataset_infos={
-                self._dataset_name: (
-                    self._file_offset,
-                    (self._nq, self._mu_l, self._mu_l),
-                    self._dtype,
-                )
-            },
-            strip_bytes=self._strip_bytes,
-            io_threads=self._io_threads,
-            stripe_bytes=self._stripe_bytes,
-        )
-        return self
-
-    def flush(self) -> None:
-        if self._writer is not None:
-            self._writer.flush()
-
-    def sync_writes(self) -> None:
-        if self._writer is None:
-            raise RuntimeError("ContiguousH5RowAsyncWriter is closed")
-        self._writer.sync_writes(stage=f"posix_pwrite_sync.{self._dataset_name}")
-
-    def submit(
-        self,
-        q_row: int,
-        slab_1q: jax.Array,
-        *,
-        delete: bool = True,
-        overlap: bool = True,
-    ) -> None:
-        if self._writer is None:
-            raise RuntimeError("ContiguousH5RowAsyncWriter.submit called outside context")
-        self._writer.write_3d_face_1q(
-            self._dataset_name,
-            slab_1q,
-            q_row=int(q_row),
-            delete=delete,
-            overlap=overlap,
-        )
-
-    def _cleanup(
-        self,
-        *,
-        commit: bool,
-        suppress_worker_err: bool,
-        context_error: BaseException | None = None,
-    ) -> None:
-        w = self._writer
-        self._writer = None
-        if w is not None:
-            w.close(
-                fsync=commit,
-                agree_errors=(not suppress_worker_err),
-                commit=(commit and self._commit_on_exit),
-                context_error=context_error,
-                stage=f"posix_pwrite_commit.{self._dataset_name}",
-            )
-
-    def close(self, *, commit: bool | None = None, suppress_worker_err: bool = False) -> None:
-        do_commit = self._commit_on_exit if commit is None else bool(commit)
-        self._cleanup(commit=do_commit, suppress_worker_err=suppress_worker_err)
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc_type is not None:
-            self._cleanup(commit=False, suppress_worker_err=False, context_error=exc)
-        else:
-            self._cleanup(commit=self._commit_on_exit, suppress_worker_err=False)
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1606,7 +1459,7 @@ class PrefetchToken:
     valid_shape: tuple[int, ...] | None
 
 
-class SlabPrefetcher:
+class SlabPrefetcher(CollectiveIOGuard):
     """Double-buffered async contiguous reader with transparent ``SlabIO.read_slab`` fallback.
 
     Created via :meth:`file_io.slab_io.SlabIO.open_prefetch`.
@@ -1645,6 +1498,11 @@ class SlabPrefetcher:
         self._path = slab_io.path
         self._mesh = slab_io.mesh
         self._name = str(name)
+        self._init_io_guard(
+            io_path=self._path,
+            io_stage_prefix=f"slab_io.prefetch.{self._name}",
+            collective_close=True,
+        )
         self._partition_spec = partition_spec
         self._shard_shape = None if shard_shape is None else tuple(int(s) for s in shard_shape)
         self._req_dtype = None if dtype is None else np.dtype(dtype)
@@ -1676,7 +1534,6 @@ class SlabPrefetcher:
         self._pending: dict[int, tuple[int, object, tuple[int, ...], NamedSharding | None, list]] = {}
         self._fallback_reqs: dict[int, PrefetchToken] = {}
         self._seq: int = 0
-        self._closed: bool = False
         self._opened: bool = False
         self.prefetched_count: int = 0
         self.served_from_prefetch: int = 0
@@ -1688,6 +1545,14 @@ class SlabPrefetcher:
                 require_committed=require_committed,
                 preprobed_info=preprobed_info,
             )
+
+    @property
+    def _closed(self) -> bool:
+        return self._io_closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._io_closed = bool(value)
 
     @property
     def is_contig(self) -> bool:
@@ -1909,6 +1774,7 @@ class SlabPrefetcher:
             except BaseException:
                 self._opened = False
                 raise
+            open_err: BaseException | None = None
             try:
                 self._face4d_bufs = [
                     (dev, np.zeros((r_loc, s_l, mu_p), dtype=self._ds_dtype, order="C"))
@@ -1924,8 +1790,14 @@ class SlabPrefetcher:
                 pool = acquire_shared_stripe_pool()
                 self._pool_ref_held = True
                 self._stripe_pool = pool if self._io_threads > 1 else None
+            except BaseException as exc:  # noqa: BLE001
+                open_err = exc
+                self.record_io_error(exc)
+            try:
+                self.agree_io("open", extra_error=open_err)
             except BaseException:
-                self.close(suppress_error=True)
+                self._opened = False
+                self._release_io_resources()
                 raise
             return self
         if self._mode == "nd":
@@ -1936,13 +1808,20 @@ class SlabPrefetcher:
             except BaseException:
                 self._opened = False
                 raise
+            open_err_nd: BaseException | None = None
             try:
                 self._lane = SerialLane(_get_shared_io_pool)
                 pool = acquire_shared_stripe_pool()
                 self._pool_ref_held = True
                 self._stripe_pool = pool if self._io_threads > 1 else None
+            except BaseException as exc:  # noqa: BLE001
+                open_err_nd = exc
+                self.record_io_error(exc)
+            try:
+                self.agree_io("open", extra_error=open_err_nd)
             except BaseException:
-                self.close(suppress_error=True)
+                self._opened = False
+                self._release_io_resources()
                 raise
         return self
 
@@ -2372,36 +2251,36 @@ class SlabPrefetcher:
             as_numpy=self._as_numpy,
         )
 
-    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        reg = getattr(self._slab_io, "_contig_prefetchers", None)
-        if reg is not None:
-            reg.discard(self)
-        first_err: BaseException | None = None
+    def _drain_io_workers(self) -> None:
         if self._row3d_pf is not None:
             pf3 = self._row3d_pf
             self._row3d_pf = None
             try:
-                pf3.close(suppress_error=suppress_error, agree=False)
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
-        f4_err = self._drain_face4d_pending(suppress_error=suppress_error)
-        if f4_err is not None and first_err is None:
-            first_err = f4_err
+                pf3.close(agree=False)
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
+        f4_err = self._drain_face4d_pending(suppress_error=False)
+        if f4_err is not None:
+            self.record_io_error(f4_err)
         pending = list(self._pending.values())
         self._pending.clear()
-        self._fallback_reqs.clear()
         for _, fut, _, _, _ in pending:
             try:
                 fut.result()
-            except BaseException as exc:
-                if first_err is None:
-                    first_err = exc
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
             finally:
                 wait([fut])
+
+    def _release_io_resources(self) -> None:
+        reg = getattr(self._slab_io, "_contig_prefetchers", None)
+        if reg is not None:
+            reg.discard(self)
+        if self._row3d_pf is not None:
+            pf3 = self._row3d_pf
+            self._row3d_pf = None
+            pf3.close(suppress_error=True, agree=False)
+        self._fallback_reqs.clear()
         self._lane = None
         self._stripe_pool = None
         if getattr(self, "_pool_ref_held", False):
@@ -2417,21 +2296,6 @@ class SlabPrefetcher:
         self._buf_slots = None
         self._face4d_bufs = None
         self._face4d_scratch = None
-        if not suppress_error:
-            if agree:
-                from common.collectives import agree_io_error
-
-                agree_io_error(
-                    first_err,
-                    path=self._path,
-                    stage=f"slab_io.prefetch_close.{self._name}",
-                )
-            elif first_err is not None:
-                raise first_err
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
-        return False
 
 
 class SlabContigHandle:
@@ -2549,7 +2413,7 @@ class SlabContigHandle:
         return False
 
 
-class _ContigMultiDatasetWriter:
+class _ContigMultiDatasetWriter(CollectiveIOGuard):
     """Multi-dataset async pure-POSIX writer owned internally by :class:`SlabIO`.
 
     Supports:
@@ -2579,12 +2443,16 @@ class _ContigMultiDatasetWriter:
         stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
     ) -> None:
         self._path = os.fspath(path)
+        self._init_io_guard(
+            io_path=self._path,
+            io_stage_prefix="slab_io.contig",
+            collective_close=True,
+        )
         self._mesh = mesh
         self._strip_bytes = int(strip_bytes)
         self._io_threads = max(1, int(io_threads))
         self._stripe_bytes = max(4096, int(stripe_bytes))
         self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in self._mesh.local_devices)
-        self._closed = False
         self._infos: dict[str, tuple[int, tuple[int, ...], np.dtype, tuple[int, ...]]] = {}
         for name, (off, sh, dt) in dataset_infos.items():
             sh_t = tuple(int(s) for s in sh)
@@ -2619,7 +2487,6 @@ class _ContigMultiDatasetWriter:
                     pass
             raise
         self._pending_fut: Future | None = None
-        self._worker_err: BaseException | None = None
         self._trailing_lock = threading.Lock()
         self._trailing_dirty: tuple[int, int] | None = None
         # Single shared reusable host staging buffer across datasets (serial FIFO lane
@@ -2631,6 +2498,23 @@ class _ContigMultiDatasetWriter:
             tuple[int, int, int, int, str],
             tuple[int, int, list[tuple[object, int, int, np.ndarray]]],
         ] = {}
+
+    @property
+    def _closed(self) -> bool:
+        return self._io_closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._io_closed = bool(value)
+
+    @property
+    def _worker_err(self) -> BaseException | None:
+        return self.current_io_error()
+
+    @_worker_err.setter
+    def _worker_err(self, value: BaseException | None) -> None:
+        with self._io_lock:
+            self._io_err = value
 
     @property
     def offsets(self) -> dict[str, int]:
@@ -2664,10 +2548,31 @@ class _ContigMultiDatasetWriter:
             try:
                 fut.result()
             except BaseException as exc:
-                if self._worker_err is None:
-                    self._worker_err = exc
+                self.record_io_error(exc)
             finally:
                 wait([fut])
+
+    def _drain_io_workers(self) -> None:
+        self._drain_pending_sticky()
+
+    def _close_fd_now(self) -> None:
+        fd_loc = self._fd
+        self._fd = None
+        if fd_loc is not None:
+            try:
+                os.close(fd_loc)
+            except OSError:
+                pass
+
+    def _release_io_resources(self) -> None:
+        self._lane = None
+        self._stripe_pool = None
+        if getattr(self, "_pool_ref_held", False):
+            self._pool_ref_held = False
+            release_shared_stripe_pool()
+        self._face3d_bufs.clear()
+        self._face4d_bufs.clear()
+        self._close_fd_now()
 
     def flush(self) -> None:
         """Drain the single in-flight write task (sticky error held for sync/close)."""
@@ -3241,9 +3146,6 @@ class _ContigMultiDatasetWriter:
                 f"SlabContigWriter.write_slab({name!r}): unsupported array shape/sharding"
             )
 
-    def __enter__(self) -> "_ContigMultiDatasetWriter":
-        return self
-
     def __exit__(self, exc_type, exc, tb) -> bool:
         self._context_error = exc
         self.close(
@@ -3261,61 +3163,51 @@ class _ContigMultiDatasetWriter:
         agree_errors: bool = True,
         commit: bool | None = None,
         context_error: BaseException | None = None,
+        suppress_error: bool = False,
         stage: str = "slab_io.contig_close",
     ) -> BaseException | None:
         """Drain background writer, agree on errors (deadlock-free), rank-0 fsync, close fd, and commit."""
-        from common.collectives import agree_io_error, barrier, process_count, process_rank
-
-        if self._closed:
-            return self._worker_err
-        self._closed = True
+        from common.collectives import barrier, process_count, process_rank
 
         ctx_err = context_error if context_error is not None else getattr(self, "_context_error", None)
+        first_close = not self._io_closed
+        if first_close:
+            self._drain_pending_sticky()
+            if ctx_err is None and self.current_io_error() is None:
+                self._flush_trailing_eviction()
+            else:
+                with self._trailing_lock:
+                    self._trailing_dirty = None
+            self._lane = None
+            self._stripe_pool = None
+            if getattr(self, "_pool_ref_held", False):
+                self._pool_ref_held = False
+                release_shared_stripe_pool()
+            self._face3d_bufs.clear()
+            self._face4d_bufs.clear()
+            self._io_closed = True
+
+        if suppress_error:
+            self._close_fd_now()
+            return self.current_io_error()
+
         do_commit = (
             False
-            if ctx_err is not None
+            if (ctx_err is not None or not first_close)
             else (bool(getattr(self, "_commit_on_close", False)) if commit is None else bool(commit))
         )
-
-        self._drain_pending_sticky()
-        if ctx_err is None and self._worker_err is None:
-            self._flush_trailing_eviction()
-        else:
-            with self._trailing_lock:
-                self._trailing_dirty = None
-        self._lane = None
-        self._stripe_pool = None
-        if getattr(self, "_pool_ref_held", False):
-            self._pool_ref_held = False
-            release_shared_stripe_pool()
-        self._face3d_bufs.clear()
-        self._face4d_bufs.clear()
-
-        local_err = self._worker_err if self._worker_err is not None else ctx_err
-        do_fsync = bool(fsync) and (ctx_err is None) and (local_err is None)
-
-        def _close_fd_now() -> None:
-            fd_loc = self._fd
-            self._fd = None
-            if fd_loc is not None:
-                try:
-                    os.close(fd_loc)
-                except OSError:
-                    pass
+        local_err = self.current_io_error() or ctx_err
+        do_fsync = bool(first_close and fsync and ctx_err is None and local_err is None)
 
         if agree_errors:
             try:
-                agree_io_error(local_err, path=self._path, stage=stage)
+                self.agree_io(stage, context_error=ctx_err, full_stage=stage)
             except BaseException:
-                _close_fd_now()
-                if ctx_err is not None:
-                    # Context manager will propagate the original local ctx_err while
-                    # peer ranks already received the agreed RuntimeError cleanly.
-                    return local_err
+                self._close_fd_now()
                 raise
 
         if local_err is not None:
-            _close_fd_now()
+            self._close_fd_now()
             return local_err
 
         fsync_err: BaseException | None = None
@@ -3327,24 +3219,23 @@ class _ContigMultiDatasetWriter:
                     os.fsync(self._fd)
                 except BaseException as exc:
                     fsync_err = exc
-                    if self._worker_err is None:
-                        self._worker_err = exc
-            _close_fd_now()
+                    self.record_io_error(exc)
+            self._close_fd_now()
             if agree_errors and (process_count() > 1 or fsync_err is not None):
-                agree_io_error(fsync_err, path=self._path, stage=f"{stage}.fsync")
+                self.agree_io(f"{stage}.fsync", extra_error=fsync_err, full_stage=f"{stage}.fsync")
             elif fsync_err is not None:
                 raise fsync_err
         else:
-            _close_fd_now()
+            self._close_fd_now()
 
-        if do_commit and self._worker_err is None:
+        if do_commit and self.current_io_error() is None:
             commit_stage = (
                 "slab_io.contig_commit"
                 if stage == "slab_io.contig_close"
                 else stage
             )
             commit_posix_h5_file(self._path, stage=commit_stage)
-        return self._worker_err
+        return self.current_io_error()
 
 
 @functools.lru_cache(maxsize=16)
@@ -4138,15 +4029,18 @@ class QDiskSpill(RankLocalScratchMixin):
         slot_bytes_total = self.dev_slot_bytes * len(self.local_devices)
         full_prefetch_cap = min(self.max_stage_bytes, int(_pinned_burst_cap()))
         if slot_bytes_total <= full_prefetch_cap:
-            buf_map: dict = {}
-            reads: list[tuple[int, np.ndarray, int]] = []
-            for dev_idx, dev in enumerate(self.local_devices):
-                buf = np.empty(self.local_shape, dtype=self.dtype, order="C")
-                buf_map[dev] = buf
-                reads.append((self._slot_dev_offset(q_i, dev_idx), buf, self.dev_slot_bytes))
-            fut = self._scratch.submit_read_segments(reads)
-            if fut is not None:
-                self._prefetch_state = ("full", q_i, fut, buf_map)
+            try:
+                buf_map: dict = {}
+                reads: list[tuple[int, np.ndarray, int]] = []
+                for dev_idx, dev in enumerate(self.local_devices):
+                    buf = np.empty(self.local_shape, dtype=self.dtype, order="C")
+                    buf_map[dev] = buf
+                    reads.append((self._slot_dev_offset(q_i, dev_idx), buf, self.dev_slot_bytes))
+                fut = self._scratch.submit_read_segments(reads)
+                if fut is not None:
+                    self._prefetch_state = ("full", q_i, fut, buf_map)
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
         else:
             strip_cap = max(
                 int(self.dtype.itemsize),
@@ -4159,19 +4053,22 @@ class QDiskSpill(RankLocalScratchMixin):
             else:
                 st_shape = self.local_shape
             st_bytes = int(math.prod(st_shape)) * int(self.dtype.itemsize)
-            buf_map = {}
-            reads = []
-            for dev_idx, dev in enumerate(self.local_devices):
-                buf = np.empty(st_shape, dtype=self.dtype, order="C")
-                buf_map[dev] = buf
-                reads.append((self._slot_dev_offset(q_i, dev_idx), buf, st_bytes))
-            slot_off = int(q_i) * self.slot_stride_bytes
-            willneed_bytes = min(self.slot_stride_bytes, self.max_stage_bytes, _DEFAULT_QSPILL_STAGE_BYTES)
-            fut = self._scratch.submit_read_segments(
-                reads, willneed_range=(slot_off, willneed_bytes),
-            )
-            if fut is not None:
-                self._prefetch_state = ("strip", q_i, 0, st_shape, fut, buf_map)
+            try:
+                buf_map = {}
+                reads = []
+                for dev_idx, dev in enumerate(self.local_devices):
+                    buf = np.empty(st_shape, dtype=self.dtype, order="C")
+                    buf_map[dev] = buf
+                    reads.append((self._slot_dev_offset(q_i, dev_idx), buf, st_bytes))
+                slot_off = int(q_i) * self.slot_stride_bytes
+                willneed_bytes = min(self.slot_stride_bytes, self.max_stage_bytes, _DEFAULT_QSPILL_STAGE_BYTES)
+                fut = self._scratch.submit_read_segments(
+                    reads, willneed_range=(slot_off, willneed_bytes),
+                )
+                if fut is not None:
+                    self._prefetch_state = ("strip", q_i, 0, st_shape, fut, buf_map)
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
 
     def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict:
         """Read full slot ``q_idx`` into ``{dev: np.ndarray}``, consuming any pending prefetch."""
@@ -4255,15 +4152,19 @@ class QDiskSpill(RankLocalScratchMixin):
         buf_map: dict = {}
         reads: list[tuple[int, np.ndarray, int]] = []
         dn_ranges: list[tuple[int, int]] = []
-        for dev_idx, dev in enumerate(self.local_devices):
-            buf = np.empty(sh_t, dtype=self.dtype, order="C")
-            buf_map[dev] = buf
-            off = self._slot_dev_offset(q_i, dev_idx) + off_i
-            reads.append((off, buf, st_bytes))
-            if dontneed:
-                dn_ranges.append((off, st_bytes))
-        fut = self._scratch.submit_read_segments(reads)
-        return (fut, buf_map, tuple(dn_ranges) if dn_ranges else None)
+        try:
+            for dev_idx, dev in enumerate(self.local_devices):
+                buf = np.empty(sh_t, dtype=self.dtype, order="C")
+                buf_map[dev] = buf
+                off = self._slot_dev_offset(q_i, dev_idx) + off_i
+                reads.append((off, buf, st_bytes))
+                if dontneed:
+                    dn_ranges.append((off, st_bytes))
+            fut = self._scratch.submit_read_segments(reads)
+            return (fut, buf_map, tuple(dn_ranges) if dn_ranges else None)
+        except BaseException as exc:  # noqa: BLE001
+            self._scratch.record_err(exc)
+            return (None, buf_map, None)
 
     def finish_read_strip(
         self,
@@ -4439,17 +4340,13 @@ class QDiskSpill(RankLocalScratchMixin):
         self._wait_slot_writes(q_i)
         self._slot_valid[q_i] = False
 
-    def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
-        """Drain all pending work, close fd, and immediately unlink the scratch file."""
+    def _drain_io_workers(self) -> None:
         self._drop_prefetch()
+
+    def _release_io_resources(self) -> None:
         self._deferred_evict_slots.clear()
         for i in range(len(self._slot_valid)):
             self._slot_valid[i] = False
-        self._scratch.close(
-            suppress_error=suppress_error,
-            agree=agree,
-            stage="q_disk_spill.close",
-        )
 
     def delete(self) -> None:
         self.close(suppress_error=True, agree=False)
@@ -4584,11 +4481,16 @@ def _zspill_read_multiq_tile_chunk_worker(
                     _dispatch_pread_exact(fd, dst[iq, beta], off, int(atom_bytes))
 
 
-class _ZDiskSpillTilePrefetcher:
+class _ZDiskSpillTilePrefetcher(CollectiveIOGuard):
     """Scoped handle for double-buffered async (``k_gt``-coalesced) tile reads from :class:`ZDiskSpill`."""
 
     def __init__(self, spill: "ZDiskSpill") -> None:
         self._spill = spill
+        self._init_io_guard(
+            io_path=spill._scratch.agree_key,
+            io_stage_prefix="z_disk_spill",
+            collective_close=True,
+        )
 
     @property
     def _fd(self) -> int | None:
@@ -4612,14 +4514,21 @@ class _ZDiskSpillTilePrefetcher:
     def get_tile(self, token: tuple, *, agree: bool = True) -> dict:
         return self._spill.get_tile(token, agree=agree)
 
-    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
-        self._spill.close_tile_prefetcher(suppress_error=suppress_error, agree=agree)
-
-    def __enter__(self) -> "_ZDiskSpillTilePrefetcher":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
+    def close(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+        stage: str = "close_tile_pf",
+    ) -> None:
+        del stage
+        do_agree = self._collective_close if agree is None else bool(agree)
+        self._spill.close_tile_prefetcher(
+            context_error=context_error,
+            agree=do_agree,
+            suppress_error=suppress_error,
+        )
 
 
 class ZDiskSpill(RankLocalScratchMixin):
@@ -5134,34 +5043,31 @@ class ZDiskSpill(RankLocalScratchMixin):
         eff_threads = self._tile_pf_io_threads if self._tile_pf_open else threads
 
         if q_i is not None:
-            win_map = {
-                dev: np.empty((self.n_batch, 1, self.c, self.g_tile), dtype=self.dtype, order="C")
-                for dev in self.local_devices
-            }
-            dev_bufs = tuple((idx, win_map[dev]) for idx, dev in enumerate(self.local_devices))
-            use_pool = (
-                (self._tile_pf_open and self.n_batch > 1)
-                or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
-                or (threads > 1 and self.n_batch == 1 and self.atom_bytes > _DEFAULT_STRIPE_BYTES)
-            )
-            if use_pool:
-                try:
+            win_map: dict = {}
+            try:
+                win_map = {
+                    dev: np.empty((self.n_batch, 1, self.c, self.g_tile), dtype=self.dtype, order="C")
+                    for dev in self.local_devices
+                }
+                dev_bufs = tuple((idx, win_map[dev]) for idx, dev in enumerate(self.local_devices))
+                use_pool = (
+                    (self._tile_pf_open and self.n_batch > 1)
+                    or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
+                    or (threads > 1 and self.n_batch == 1 and self.atom_bytes > _DEFAULT_STRIPE_BYTES)
+                )
+                if use_pool:
                     futs = self._submit_1q_window_tasks(
                         fd, q_i, t_i, 1, written_snap, dev_bufs, eff_threads,
                     )
-                except BaseException as exc:  # noqa: BLE001
-                    self._scratch.record_err(exc)
-                else:
                     self._drain_tile_futures(futs)
-            else:
-                try:
+                else:
                     _zspill_read_1q_window_chunk_worker(
                         fd, self.batch_stride_bytes, self.dev_batch_stride_bytes,
                         self.q_slab_bytes, self.atom_bytes, q_i, t_i, 1,
                         0, self.n_batch, written_snap, dev_bufs,
                     )
-                except BaseException as exc:  # noqa: BLE001
-                    self._scratch.record_err(exc)
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
             self._evict_1q_window_dontneed(q_i, t_i, 1)
             self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
             return {
@@ -5169,33 +5075,30 @@ class ZDiskSpill(RankLocalScratchMixin):
                 for dev, arr in win_map.items()
             }
 
-        buf_map = {
-            dev: np.empty(tile_shape, dtype=self.dtype, order="C")
-            for dev in self.local_devices
-        }
-        dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
-        use_pool = (
-            (self._tile_pf_open and self.n_batch > 1)
-            or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
-        )
-        if use_pool:
-            try:
+        buf_map: dict = {}
+        try:
+            buf_map = {
+                dev: np.empty(tile_shape, dtype=self.dtype, order="C")
+                for dev in self.local_devices
+            }
+            dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
+            use_pool = (
+                (self._tile_pf_open and self.n_batch > 1)
+                or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
+            )
+            if use_pool:
                 futs = self._submit_multiq_tile_tasks(
                     fd, t_i, written_snap, dev_bufs, eff_threads,
                 )
-            except BaseException as exc:  # noqa: BLE001
-                self._scratch.record_err(exc)
-            else:
                 self._drain_tile_futures(futs)
-        else:
-            try:
+            else:
                 _zspill_read_multiq_tile_chunk_worker(
                     fd, self.batch_stride_bytes, self.dev_batch_stride_bytes,
                     self.q_slab_bytes, self.atom_bytes, self.Q, self.n_Gt, t_i,
                     0, self.n_batch, written_snap, dev_bufs, self.dtype, self.c, self.g_tile,
                 )
-            except BaseException as exc:  # noqa: BLE001
-                self._scratch.record_err(exc)
+        except BaseException as exc:  # noqa: BLE001
+            self._scratch.record_err(exc)
         self._evict_multiq_tile_dontneed(t_i)
         self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
         return buf_map
@@ -5265,17 +5168,21 @@ class ZDiskSpill(RankLocalScratchMixin):
                 }
                 self._tile_pf_windows[wkey] = [[], buf_map, set(range(t_i, t_i + k_gt)), False]
                 return ("window", wkey, t_i, q_i)
-            buf_map = {
-                dev: np.empty(win_shape, dtype=self.dtype, order="C")
-                for dev in self.local_devices
-            }
-            dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
-            written_snap = tuple(self._batch_written)
-            futs = self._submit_1q_window_tasks(
-                fd, q_i, t_i, k_gt, written_snap, dev_bufs, self._tile_pf_io_threads,
-            )
-            self._tile_pf_windows[wkey] = [futs, buf_map, set(range(t_i, t_i + k_gt)), False]
-            return ("window", wkey, t_i, q_i)
+            try:
+                buf_map = {
+                    dev: np.empty(win_shape, dtype=self.dtype, order="C")
+                    for dev in self.local_devices
+                }
+                dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
+                written_snap = tuple(self._batch_written)
+                futs = self._submit_1q_window_tasks(
+                    fd, q_i, t_i, k_gt, written_snap, dev_bufs, self._tile_pf_io_threads,
+                )
+                self._tile_pf_windows[wkey] = [futs, buf_map, set(range(t_i, t_i + k_gt)), False]
+                return ("window", wkey, t_i, q_i)
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
+                return ("deferred", seq, t_i, q_i)
 
         # Multi-q (q_idx is None)
         active_slots = len(self._tile_pf_windows) + len(self._tile_pf_pending)
@@ -5289,16 +5196,20 @@ class ZDiskSpill(RankLocalScratchMixin):
             }
             self._tile_pf_pending[seq] = ([], buf_map, t_i)
             return ("prefetched", seq, t_i, q_i)
-        buf_map = {
-            dev: np.empty(tile_shape, dtype=self.dtype, order="C")
-            for dev in self.local_devices
-        }
-        dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
-        futs = self._submit_multiq_tile_tasks(
-            fd, t_i, tuple(self._batch_written), dev_bufs, self._tile_pf_io_threads,
-        )
-        self._tile_pf_pending[seq] = (futs, buf_map, t_i)
-        return ("prefetched", seq, t_i, q_i)
+        try:
+            buf_map = {
+                dev: np.empty(tile_shape, dtype=self.dtype, order="C")
+                for dev in self.local_devices
+            }
+            dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
+            futs = self._submit_multiq_tile_tasks(
+                fd, t_i, tuple(self._batch_written), dev_bufs, self._tile_pf_io_threads,
+            )
+            self._tile_pf_pending[seq] = (futs, buf_map, t_i)
+            return ("prefetched", seq, t_i, q_i)
+        except BaseException as exc:  # noqa: BLE001
+            self._scratch.record_err(exc)
+            return ("deferred", seq, t_i, q_i)
 
     def get_tile(self, token: tuple, *, agree: bool = True) -> dict:
         """Complete a :meth:`submit_tile` token and return ``{dev: np.ndarray}``."""
@@ -5335,7 +5246,13 @@ class ZDiskSpill(RankLocalScratchMixin):
             t_i, q_idx=q_i, io_threads=self._tile_pf_io_threads, agree=agree,
         )
 
-    def close_tile_prefetcher(self, *, suppress_error: bool = False, agree: bool = True) -> None:
+    def close_tile_prefetcher(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        suppress_error: bool = False,
+        agree: bool = True,
+    ) -> None:
         """Drain all pending tile prefetcher futures (shared pool stays live)."""
         self._tile_pf_open = False
         pending = list(self._tile_pf_pending.values())
@@ -5352,24 +5269,26 @@ class ZDiskSpill(RankLocalScratchMixin):
                 f.cancel()
             all_futs.extend(entry[0])
         self._drain_tile_futures(all_futs, skip_cancelled=True)
-        if not suppress_error:
-            self.check_errors(agree=agree, stage="z_disk_spill.close_tile_pf")
+        self._scratch.drain_hints()
+        if suppress_error:
+            return
+        if agree:
+            self.agree_io("close_tile_pf", context_error=context_error)
+        elif context_error is None:
+            err = self.current_io_error()
+            if err is not None:
+                raise err
 
-    def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
-        """Drain all pending work, close fd, and unlink the rank-local scratch file."""
-        self.close_tile_prefetcher(suppress_error=True)
+    def _drain_io_workers(self) -> None:
+        self.close_tile_prefetcher(suppress_error=True, agree=False)
+
+    def _release_io_resources(self) -> None:
         for i in range(len(self._batch_written)):
             self._batch_written[i] = False
-        self._scratch.close(
-            suppress_error=suppress_error,
-            agree=agree,
-            stage="z_disk_spill.close",
-        )
 
 
 __all__ = [
     "AsyncContiguousH5RowPrefetcher",
-    "ContiguousH5RowAsyncWriter",
     "PrefetchToken",
     "QDiskSpill",
     "SlabContigHandle",

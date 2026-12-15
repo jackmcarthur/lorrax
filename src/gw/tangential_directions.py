@@ -795,8 +795,34 @@ _RSVD_RESIDUAL_TOL = 1e-13
 _RSVD_SEED = 20261203
 
 
+def _rsvd_oversampled_rank(
+    n: int, cap: int | None, *, mesh=None, face_mode: bool = False,
+) -> int | None:
+    """Block Krylov oversampled probe width ``ell = min(n//2 - 1, max(cap + 32, 2*cap))``.
+
+    Returns ``None`` when ``n < _RSVD_MIN_N``, ``cap < 1``, or ``cap + 32 >= n // 2``
+    (exact dense SVD is cheaper or cleaner than randomized projection).
+    """
+    if cap is None:
+        return None
+    n = int(n)
+    cap = int(cap)
+    if n < _RSVD_MIN_N or cap < 1 or cap + 32 >= n // 2:
+        return None
+    ell = min(n // 2 - 1, max(cap + 32, 2 * cap))
+    if face_mode:
+        if mesh is None:
+            raise ValueError("mesh is required when face_mode=True")
+        step = math.lcm(int(mesh.shape["x"]), int(mesh.shape["y"]))
+        ell_up = -(-ell // step) * step
+        ell = ell_up if ell_up < n // 2 else ((n // 2 - 1) // step) * step
+        if ell < cap + 32 or ell >= n // 2:
+            return None
+    return int(ell)
+
+
 def _rsvd_cert_width(ell: int) -> int:
-    """Upper bound on the requested cap implied by ``ell = cap + max(32, cap // 2)``."""
+    """Upper bound on the requested cap implied by ``ell`` (covers both 1.5x and 2x oversampling)."""
     ell = int(ell)
     if ell > 32:
         return max(1, min(ell - 32, (2 * ell + 1) // 3))
@@ -812,10 +838,10 @@ def _close_rsvd_cut(row, count, multiplet_tol):
 
 
 def _rsvd_max_extra(n: int, ell: int) -> int:
-    """FLOP-breakeven cap on extra rSVD subspace-iteration rounds."""
-    return max(1, min(
+    """FLOP-breakeven cap on extra rSVD block-Krylov rounds."""
+    return max(4, min(
         _RSVD_MAX_EXTRA_ROUNDS,
-        int(math.ceil(0.6 * float(n) / max(1.0, float(ell)) / float(_RSVD_EXTRA_CHUNK))),
+        int(math.ceil(2.0 * float(n) / max(1.0, float(ell)) / float(_RSVD_EXTRA_CHUNK))),
     ))
 
 
@@ -881,36 +907,45 @@ def _guard_dilation_zero_rows(dil, r_u):
 
 
 def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
-    """True when another subspace-iteration chunk can plausibly certify at least one unconverged row."""
-    rem_steps = jnp.maximum(0, (max_extra - rnd) * _RSVD_EXTRA_CHUNK).astype(jnp.float64)
-    can_reach = (~ok) & (
+    """True when another Krylov/subspace round can plausibly certify at least one unconverged row."""
+    rem_rounds = jnp.maximum(0, max_extra - rnd).astype(jnp.float64)
+    rho_c = jnp.clip(rho, 1e-30, 1.0)
+    # Chebyshev contraction per Krylov degree in W^H W: (1 - sqrt(1 - rho)) / sqrt(rho).
+    cheb_step = (1.0 - jnp.sqrt(jnp.maximum(0.0, 1.0 - rho_c))) / jnp.sqrt(rho_c)
+    rem_deg = rem_rounds * float(2 * _RSVD_EXTRA_CHUNK - 1)
+    can_reach = (~ok) & (rho < 0.99) & (
         jnp.isfinite(worst_ratio)
-        & (worst_ratio * jnp.power(jnp.maximum(rho, 1e-30), rem_steps) <= 100.0)
+        & (worst_ratio * jnp.power(jnp.maximum(cheb_step, 1e-30), rem_deg) <= 100.0)
     )
     return jnp.any(can_reach) & (rnd < max_extra)
 
 
 @lru_cache(maxsize=32)
 def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
-    """Self-certified rank-local block subspace iteration for batch-layout W ``[B, n, n]``.
+    """Self-certified rank-local block Arnoldi-Krylov iteration for batch-layout W ``[B, n, n]``.
 
-    Runs ``n_power - 1`` pure BLAS-3 CholQR2 power steps ``v <- qr(W^H qr(W v))``
-    followed by a ``(2*ell x 2*ell)`` Hermitian dilation ``eigh_local`` on ``R``
-    (zero ``gesvd``), then certifies the exact right-singular residual
-    ``||W^H u_j - s_j v_j||_2`` against backward-stable machine precision so
-    complex-symmetric conjugate-port closure (``span(W V) = span(conj(V))``) is
-    preserved to machine precision.  Unconverged rows iterate extra power chunks
-    and, if still uncertified, fall back transparently inside ``lax.cond`` to
-    exact ``eigh_local(W^H W)`` (zero overhead on well-separated spectra).
+    Builds a reorthogonalized block Krylov basis ``Q_U = [U_0, ..., U_{q-1}]`` in
+    ``range(W)`` via CGS2 + CholQR2, projects ``Z = W^H Q_U`` into the small
+    ``(q*ell x q*ell)`` Ritz subspace, applies a 1-step QR polish to eliminate
+    ``O(eps * kappa^2)`` Gram squaring, and extracts/certifies the ``ell``
+    singular triplets via a ``(2*ell x 2*ell)`` Jordan-Wielandt Hermitian dilation
+    (zero ``gesvd``).  Chebyshev-optimal convergence certifies slowly decaying
+    metallic spectra (``s_k ~ k^{-1/2}``) without hitting the serial ``lax.map``
+    exact fallback, while flat spectra (``rho >= 0.99``) bail cleanly on round 0.
     """
     from jax import shard_map
     py = int(mesh.shape["y"])
     batch = P(("x", "y"), None, None)
     rep = NamedSharding(mesh, P())
     out_v = NamedSharding(mesh, batch)
-    n_iters = max(0, int(n_power) - 1)
+    q_max = max(2, int(n_power) - 2)
+    # Keep Krylov Ritz Gram m = q_blocks * ell strictly below n (<= 3n/4, or 2*ell)
+    # so eigh(gram) stays much cheaper than dense n x n eigh while converging in <= 4 rounds.
+    q_fit = max(2 if 2 * int(ell) < int(n) else 1, (3 * int(n)) // (4 * max(1, int(ell))))
+    q_blocks = min(q_max, q_fit, max(1, int(n) // max(1, int(ell))))
     k_cert = _rsvd_cert_width(ell)
     max_extra = _rsvd_max_extra(n, ell)
+    roundoff_floor = max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps)
 
     def _local(w_loc, real_rows):
         local_b = int(w_loc.shape[0])
@@ -924,11 +959,51 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
         v0 = distrib_la.batched_chol_qr2(omega, return_r=False)
         v_init = jnp.broadcast_to(v0[None], (local_b, n, ell))
         eye2 = jnp.eye(2 * ell, dtype=jnp.complex128)
+        m_krylov = q_blocks * ell
+        eye_m = jnp.eye(m_krylov, dtype=jnp.complex128)
         sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
-        def _power_step(_, v_cur):
-            u_cur = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cur), return_r=False)
-            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_cur), return_r=False)
+        def _krylov_round(v_in):
+            if q_blocks <= 1:
+                u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
+                return distrib_la.batched_chol_qr2(jnp.matmul(wh, u0), return_r=False)
+            u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
+            z0 = jnp.matmul(wh, u0)
+            u_list = [u0]
+            z_list = [z0]
+            z_prev = z0
+            for _ in range(1, q_blocks):
+                vj = distrib_la.batched_chol_qr2(z_prev, return_r=False)
+                yj = jnp.matmul(w, vj)
+                q_prev = jnp.concatenate(u_list, axis=-1)
+                q_prev_h = jnp.conj(jnp.swapaxes(q_prev, -1, -2))
+                # Two-pass classical Gram-Schmidt (CGS2) preserves Krylov block independence.
+                yj = yj - jnp.matmul(q_prev, jnp.matmul(q_prev_h, yj))
+                yj = yj - jnp.matmul(q_prev, jnp.matmul(q_prev_h, yj))
+                uj = distrib_la.batched_chol_qr2(yj, return_r=False)
+                zj = jnp.matmul(wh, uj)
+                u_list.append(uj)
+                z_list.append(zj)
+                z_prev = zj
+            bh = jnp.concatenate(z_list, axis=-1)  # (local_b, n, m_krylov)
+            gram = jnp.matmul(jnp.conj(jnp.swapaxes(bh, -1, -2)), bh)
+            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
+            dead = jnp.all(gram == 0, axis=-1)
+            diag_g = jnp.diagonal(gram, axis1=-2, axis2=-1)
+            scale = jnp.max(jnp.abs(diag_g), axis=-1)
+            scale = jnp.where(scale > 0.0, scale, 1.0)
+            sent = -scale[:, None] * (
+                0.25 + 0.5 * jnp.arange(m_krylov, dtype=jnp.float64)[None, :] / m_krylov
+            )
+            idx_m = jnp.arange(m_krylov)
+            gram = gram.at[:, idx_m, idx_m].set(jnp.where(dead, sent.astype(gram.dtype), diag_g))
+            gram = jnp.where(live[:, None, None], gram, eye_m[None])
+            _, evec_m = distrib_la.checked_local_eigh(gram)
+            e_top = evec_m[:, :, ::-1][:, :, :ell]
+            v_cand = distrib_la.batched_chol_qr2(jnp.matmul(bh, e_top), return_r=False)
+            # One QR polish step eliminates O(eps * kappa^2) Gram squaring on small singular modes.
+            u_pol = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cand), return_r=False)
+            return distrib_la.batched_chol_qr2(jnp.matmul(wh, u_pol), return_r=False)
 
         def _extract_and_certify(v_cur):
             q_u, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w, v_cur), return_r=True)
@@ -948,7 +1023,9 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=live)
+                s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=live,
+                roundoff_floor=roundoff_floor,
+            )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
                 & jnp.all(jnp.isfinite(evec_d), axis=(-2, -1))
@@ -958,7 +1035,7 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             ok = ok & ((~live) | eigh_fin)
             return wh_u, s_cur, v_rot, ok, worst_ratio, rho
 
-        v_start = jax.lax.fori_loop(0, n_iters, _power_step, v_init) if n_iters > 0 else v_init
+        v_start = _krylov_round(v_init)
         wh_q0, s0, v_rot0, ok0, ratio0, rho0 = _extract_and_certify(v_start)
 
         def _need_more(carry):
@@ -967,11 +1044,8 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
 
         def _extra_round(carry):
             wh_q_cur, _, _, _, _, _, rnd = carry
-            v_step1 = distrib_la.batched_chol_qr2(wh_q_cur, return_r=False)
-            v_next = (
-                jax.lax.fori_loop(0, _RSVD_EXTRA_CHUNK - 1, _power_step, v_step1)
-                if _RSVD_EXTRA_CHUNK > 1 else v_step1
-            )
+            v_seed = distrib_la.batched_chol_qr2(wh_q_cur, return_r=False)
+            v_next = _krylov_round(v_seed)
             wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_next)
             return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, rnd + 1
 
@@ -1232,7 +1306,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
                 out_specs=P(), check_vma=False)(wh_u - v_scaled)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
                 s, res_col, n=n, ell=ell, k_cert=k_cert,
-                roundoff_floor=16.0 * float(np.finfo(np.float64).eps),
+                roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -1450,7 +1524,7 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int):
             out_specs=P(), check_vma=False)(wh_u - v_scaled)
         ok, worst_ratio, rho = _rsvd_certify_residuals(
             s, res_col, n=n, ell=ell, k_cert=k_cert,
-            roundoff_floor=16.0 * float(np.finfo(np.float64).eps),
+            roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
         )
         evec_fin = shard_map(
             _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
@@ -1680,15 +1754,8 @@ def _randomized_right_singular_vectors(
         return fallback()
     n = int(W.shape[-1])
     cap = int(max_rank)
-    if n < _RSVD_MIN_N or cap < 1:
-        return fallback()
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    oversample = max(32, cap // 2)
-    ell = cap + oversample
-    if face_mode:
-        step = math.lcm(px, py)
-        ell = -(-ell // step) * step
-    if ell >= n // 2:
+    ell = _rsvd_oversampled_rank(n, cap, mesh=mesh, face_mode=face_mode)
+    if ell is None:
         return fallback()
     tau = float(tau)
     multiplet_tol = float(multiplet_tol)
@@ -2043,21 +2110,17 @@ class LineSelection:
         """Overlap line-selection rSVD XLA compilation with upstream bank GPU execution."""
         from jax.sharding import NamedSharding, PartitionSpec as P
         S = jax.ShapeDtypeStruct
-        px, py = int(self.mesh.shape["x"]), int(self.mesh.shape["y"])
         n_batch = -(-self.nq // int(self.mesh.size)) * int(self.mesh.size) if self.execution == "local" else self.nq
         futures = []
         for family in self.families:
             n = int(family["rows"])
             cap = family["recipe"].get("line_direction_cap")
-            if cap is None or n < _RSVD_MIN_N or int(cap) < 1:
+            ell = _rsvd_oversampled_rank(
+                n, cap, mesh=self.mesh, face_mode=(self.execution == "face"),
+            )
+            if ell is None:
                 continue
             cap = int(cap)
-            ell = cap + max(32, cap // 2)
-            if self.execution == "face":
-                step = math.lcm(px, py)
-                ell = -(-ell // step) * step
-            if ell >= n // 2:
-                continue
             if self.execution == "face":
                 if _should_use_distributed_rsvd_dilation(n_batch, ell):
                     continue

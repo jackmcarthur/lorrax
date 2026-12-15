@@ -863,6 +863,8 @@ class PsiGStore:
 
     def close(self) -> None:
         """Release all store resources; the shared loader remains caller-owned."""
+        if hasattr(jax, "effects_barrier"):
+            jax.effects_barrier()
         self.release_host_tiles()
         self._g_index_dev = None
         self._kvecs_frac_dev = None

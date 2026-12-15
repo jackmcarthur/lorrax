@@ -453,7 +453,7 @@ def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monke
         try:
             zs._ensure_open()
         finally:
-            zs.close()
+            zs.close(agree=False)
         assert len(recorded) == 1
         assert recorded[0][1:] == (want_sc, want_ss, None)
 
@@ -465,7 +465,7 @@ def test_w29f_rank_local_stripe_policy_zdiskspill_and_qdiskspill(tmp_path, monke
         try:
             qs._ensure_open()
         finally:
-            qs.close()
+            qs.close(agree=False)
         assert len(recorded) == 1
         assert recorded[0][1:] == (want_sc, want_ss, None)
 

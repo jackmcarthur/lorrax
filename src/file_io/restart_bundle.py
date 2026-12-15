@@ -3374,7 +3374,6 @@ def write_1q_face_sharded(
 
 from ._slab_io_contig import (  # noqa: E402, F401
     AsyncContiguousH5RowPrefetcher,
-    ContiguousH5RowAsyncWriter,
     _POSIX_IO_CHUNK_BYTES,
     _contig_strip_gather_y_program,
     _contig_strip_scatter_y_program,

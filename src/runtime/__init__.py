@@ -2119,8 +2119,10 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     install_failfast_excepthook()
     # -- 1..5 ---------------------------------------------------------------
     bootstrap(platform=platform)
+    _t_dist = time.perf_counter()
     # -- 5b -----------------------------------------------------------------
     _enforce_supported_jax(say)
+    _t_jax_support = time.perf_counter()
     # -- 5c -----------------------------------------------------------------
     _enforce_cpu_mpi_thread_multiple(say)
     _enforce_gpu_placement()
@@ -2196,17 +2198,19 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     enforce_x64(facts["x64"], say=say,
                 where="jax.config.read('jax_enable_x64'), read back off the "
                       "live client at step 8")
-    # ``jax_import`` is CARVED OUT of ``env_and_distributed``, not added
-    # beside it: the rows have to keep summing to ``total`` or every driver
-    # epilogue that re-records them (htransform, gw_jax, bse_jax) breaks its
-    # "rows + (untimed) == wall" property.  See ``_JAX_IMPORT_SECONDS``.
-    _jax_import = min(_JAX_IMPORT_SECONDS[0], _t_boot - _t0)
+    # ``jax_import`` is CARVED OUT of ``dist_init``, not added beside it: the
+    # non-``total`` rows partition ``total`` exactly so every driver epilogue
+    # that re-records them (htransform, gw_jax, bse_jax) preserves
+    # "rows + (untimed) == wall".  See ``_JAX_IMPORT_SECONDS``.
+    _jax_import = min(_JAX_IMPORT_SECONDS[0], _t_dist - _t0)
     _t_end = time.perf_counter()
     facts["elapsed"] = {
         "jax_import": _jax_import,
-        "env_and_distributed": (_t_boot - _t0) - _jax_import,
+        "dist_init": (_t_dist - _t0) - _jax_import,
+        "jax_support": _t_jax_support - _t_dist,
+        "native_closure": _t_boot - _t_jax_support,
         "compile_cache": _t_cache_arm - _t_boot,
-        "mesh_and_warmup": _t_mesh - _t_cache_arm,
+        "nccl_warmup": _t_mesh - _t_cache_arm,
         "ffi_gates": _t_cache - _t_mesh,
         "measurement": _t_end - _t_cache,
         "total": _t_end - _t0,
@@ -3400,7 +3404,8 @@ def format_startup_report(f: dict) -> list:
     el = f.get("elapsed")
     if el:
         parts = [f"{k}={el[k]:.2f}s" for k in (
-            "jax_import", "env_and_distributed", "compile_cache",
+            "jax_import", "jax_support", "dist_init", "native_closure",
+            "env_and_distributed", "compile_cache", "nccl_warmup",
             "mesh_and_warmup", "ffi_gates", "measurement", "total") if el.get(k) is not None]
         add("Startup timing | " + " | ".join(parts))
 
@@ -3564,8 +3569,28 @@ def format_production_startup_report(f: dict) -> list:
          f"{compile_agreement_text}"),
     ]
     lines += _device_memory_lines(f.get("device_memory"))
+    el_map = f.get("elapsed") or {}
     if elapsed is not None:
-        lines.append(f"Runtime startup | {float(elapsed):.1f} s")
+        _bringup_labels = (
+            ("import", "jax_import"),
+            ("jax_support", "jax_support"),
+            ("dist_init", "dist_init"),
+            ("native_closure", "native_closure"),
+            ("env_dist", "env_and_distributed"),
+            ("compile_cache", "compile_cache"),
+            ("nccl_warmup", "nccl_warmup"),
+            ("mesh_warmup", "mesh_and_warmup"),
+            ("ffi_gates", "ffi_gates"),
+        )
+        _parts = [
+            f"{lbl}={float(el_map[k]):.2f}s"
+            for lbl, k in _bringup_labels
+            if el_map.get(k) is not None
+        ]
+        if _parts:
+            lines.append(f"Runtime startup | {float(elapsed):.1f} s ({', '.join(_parts)})")
+        else:
+            lines.append(f"Runtime startup | {float(elapsed):.1f} s")
     for demotion in f.get("demotions", ()):
         lines.append(f"WARNING         | {demotion}")
     lines += _install_verification_lines(f, "WARNING         | ")

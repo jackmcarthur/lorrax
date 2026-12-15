@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
 
 import jax
@@ -658,26 +657,17 @@ def _run_pole_census_reduction(
     g_min = np.full(n_sel, np.inf, dtype=np.float64)
     g_max = np.full(n_sel, -np.inf, dtype=np.float64)
 
-    pool: ThreadPoolExecutor | None = None
     read_err: BaseException | None = None
     try:
         for tasks, batch_bytes in batch_iter:
             if not tasks:
                 continue
-            if pool is None and len(tasks) > 1:
-                nw = _cpu_pool_workers(len(tasks), int(batch_bytes))
-                if nw > 1:
-                    pool = ThreadPoolExecutor(max_workers=nw)
-            if pool is not None and len(tasks) > 1:
-                res = list(pool.map(
-                    lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
-                    tasks,
-                ))
-            else:
-                res = [
-                    _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
-                    for t in tasks
-                ]
+            nw = _cpu_pool_workers(len(tasks), int(batch_bytes)) if len(tasks) > 1 else 1
+            res = _coll._host_pool_map(
+                lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
+                tasks,
+                workers=nw,
+            )
             for (c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
                  c_has, c_amin, c_amax, c_gmin, c_gmax) in res:
                 nf_om += c_nf_om
@@ -696,9 +686,6 @@ def _run_pole_census_reduction(
             read_err = exc
         else:
             raise
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
 
     if io_err_guard is not None:
         io_err_guard[1](read_err)
@@ -881,7 +868,7 @@ class MemoryPoleSource:
 
                     _CPU_CHUNK_BYTES = 16 * 1024 * 1024
 
-                    def _slot_is_dirty(arr: np.ndarray, rm, cm, all_r: bool, all_c: bool, pool) -> bool:
+                    def _slot_is_dirty(arr: np.ndarray, rm, cm, all_r: bool, all_c: bool, n_workers: int) -> bool:
                         if all_r and all_c:
                             return False
                         loc_r, loc_c = int(arr.shape[1]), int(arr.shape[2])
@@ -891,16 +878,13 @@ class MemoryPoleSource:
                              rm[r0:min(loc_r, r0 + step_r)], cm, all_r, all_c)
                             for r0 in range(0, loc_r, step_r)
                         ]
-                        if pool is not None and len(chk_tasks) > 1:
-                            from concurrent.futures import wait
-                            futs = []
-                            try:
-                                futs = [pool.submit(_pad_chunk_has_nonzero, *t) for t in chk_tasks]
-                                return any(f.result() for f in futs)
-                            finally:
-                                if futs:
-                                    wait(futs)
-                        return any(_pad_chunk_has_nonzero(*t) for t in chk_tasks)
+                        return any(
+                            _coll._host_pool_map(
+                                lambda t: _pad_chunk_has_nonzero(*t),
+                                chk_tasks,
+                                workers=n_workers,
+                            )
+                        )
 
                     local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
                     om_inplace, b_inplace, d_inplace = (om_dst is Omega_p), (b_dst is B_p), (d_dst is B_odd_p)
@@ -918,7 +902,7 @@ class MemoryPoleSource:
                         max(2, (_sample_bytes * max(1, nq_tot)) // _CPU_CHUNK_BYTES),
                         _sample_bytes * max(1, nq_tot),
                     )
-                    _slot_pool = ThreadPoolExecutor(max_workers=_n_workers) if _n_workers > 1 else None
+                    loop_err: BaseException | None = None
                     try:
                         def _prep_field(buf, is_disk: bool, in_place: bool, dst_disk: bool,
                                         rm, cm, all_r: bool, all_c: bool, cur_write: bool):
@@ -927,13 +911,13 @@ class MemoryPoleSource:
                             if not is_disk and not (in_place and all_r and all_c):
                                 if (not in_place) or (
                                     not arr.flags.writeable
-                                    and _slot_is_dirty(arr, rm, cm, all_r, all_c, _slot_pool)
+                                    and _slot_is_dirty(arr, rm, cm, all_r, all_c, _n_workers)
                                 ):
                                     c_arr = np.empty(arr.shape, dtype=arr.dtype, order="C")
                                     _coll._parallel_copy_2d(c_arr, arr)
                                     arr = c_arr
                             if in_place and dst_disk and not need_w:
-                                if _slot_is_dirty(arr, rm, cm, all_r, all_c, _slot_pool):
+                                if _slot_is_dirty(arr, rm, cm, all_r, all_c, _n_workers):
                                     need_w = True
                             return arr, need_w
 
@@ -979,10 +963,10 @@ class MemoryPoleSource:
                                         True if not need_zero else all_r,
                                         True if not need_zero else all_c,
                                     ))
-                            q_res = (
-                                list(_slot_pool.map(lambda t: _zero_and_validate_pole_chunk(*t), q_tasks))
-                                if (_slot_pool is not None and len(q_tasks) > 1)
-                                else [_zero_and_validate_pole_chunk(*t) for t in q_tasks]
+                            q_res = _coll._host_pool_map(
+                                lambda t: _zero_and_validate_pole_chunk(*t),
+                                q_tasks,
+                                workers=_n_workers,
                             )
                             for nf_c, bc_c in q_res:
                                 local_counts[q, 0] += nf_c
@@ -993,13 +977,30 @@ class MemoryPoleSource:
                                 b_dst.put_slot_host(q, b_out_map)
                             if d_dst is not None and ((not d_dst_disk) or d_need_w):
                                 d_dst.put_slot_host(q, d_out_map)
+                    except BaseException as exc:  # noqa: BLE001
+                        loop_err = exc
+                        raise
                     finally:
-                        if _slot_pool is not None:
-                            _slot_pool.shutdown(wait=True)
-
-                    for _dst in (om_dst, b_dst, d_dst):
-                        if _dst is not None:
-                            _dst.flush(agree=True)
+                        for _dst in (om_dst, b_dst, d_dst):
+                            if _dst is None:
+                                continue
+                            if _coll.is_disk_spill(_dst):
+                                try:
+                                    _dst.flush(agree=False)
+                                except BaseException as fl_exc:  # noqa: BLE001
+                                    if hasattr(_dst, "record_io_error"):
+                                        _dst.record_io_error(fl_exc)
+                                _dst.agree_io("flush", context_error=loop_err)
+                        if not (om_dst_disk or b_dst_disk or d_dst_disk):
+                            try:
+                                _coll.agree_io_error(
+                                    loop_err,
+                                    path="memory_pole_source",
+                                    stage="memory_pole_source.init",
+                                )
+                            except RuntimeError:
+                                if loop_err is None:
+                                    raise
                     local_totals = np.asarray(
                         [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
                         dtype=np.int64,

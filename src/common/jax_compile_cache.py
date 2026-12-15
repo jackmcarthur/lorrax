@@ -62,6 +62,7 @@ import json
 import os
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -116,11 +117,14 @@ class _CacheState:
         self.proc_idx = 0
         self.is_cache_writer = True
         self.node_local = False
+        self.node_has_writer = False
+        self.node_writer_rank = -1
         self.probes = 0        # persistent-cache lookups JAX asked for
         self.hits = 0          # lookups served from disk
         self.compiles = 0      # actual XLA compiles (backend_compile_and_load)
         self.compile_secs = 0.0
         self.fg_compile_secs = 0.0
+        self.window_miss_modules: dict[str, list] = {}  # module_name -> [count, secs]
         self.cpu_heap_rss = None  # RSS after the last compile heap release
         self.cpu_heap_trims = 0
         self.cpu_heap_trim_bytes = 0
@@ -388,13 +392,91 @@ def _install_shard_slice_patch() -> None:
 # ---------------------------------------------------------------------------
 # the one jax._src lookup this file observes (counts only; JAX decides)
 # ---------------------------------------------------------------------------
+def _compile_lock_path(cache_dir: str, cache_key: str) -> Path | None:
+    """User-private node-local flock path for intra-node writer-first compile dedup."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "getuid") or not cache_dir:
+        return None
+    try:
+        uid = os.getuid()
+        root = Path(f"/tmp/lorrax-{uid}")
+        if root.is_symlink():
+            return None
+        if not root.exists():
+            root.mkdir(mode=0o700, exist_ok=True)
+        st = root.lstat()
+        if st.st_uid != uid or not os.path.isdir(root):
+            return None
+        lock_dir = root / "jax-compile-locks"
+        if not lock_dir.exists():
+            lock_dir.mkdir(mode=0o700, exist_ok=True)
+        digest = hashlib.sha256(f"{cache_dir}|{cache_key}".encode("utf-8")).hexdigest()[:24]
+        return lock_dir / f"{digest}.lock"
+    except OSError:
+        return None
+
+
+def _release_writer_lock(req) -> None:
+    """Release and close any held writer-first compile ``flock`` (100% exception-safe)."""
+    if req is None:
+        return
+    fh = getattr(req, "writer_lock_fh", None)
+    if fh is None:
+        return
+    req.writer_lock_fh = None
+    try:
+        import fcntl
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    except Exception:                                      # noqa: BLE001
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def _await_writer_agreement_key(req, cache_key: str) -> bool:
+    """Best-effort check that the node's writer has entered the same ``cache_key`` (and holds LOCK_EX).
+
+    Returns ``False`` only if the writer published a DIFFERENT key (genuine compile
+    divergence — skip ``LOCK_SH`` immediately so ``_check_compile_record`` refuses).
+    """
+    s = _STATE
+    if not (s.compile_agreement_enabled and s._compile_client is not None
+            and req is not None and s.node_writer_rank >= 0):
+        return True
+    try:
+        from ffi.common.broadcast import wait_for_key
+        prefix = _compile_event_prefix(req.occurrence)
+        wait_ms = _timeout_ms(s.compile_agreement_timeout_s) if s.compile_agreement_timeout_s > 0 else 60_000
+        payload = wait_for_key(
+            s._compile_client,
+            f"{prefix}/rank/{s.node_writer_rank}",
+            wait_ms,
+            what=f"node writer rank {s.node_writer_rank} compile key for {req.module_name}",
+        )
+        rec = _decode_compile_record(payload, s.node_writer_rank)
+        return rec.get("key") == f"ck:{cache_key}" and rec.get("module") == req.module_name
+    except Exception:                                      # noqa: BLE001
+        return True
+
+
 def _install_observation_patch() -> None:
-    """Count persistent-cache probes and hits under ``_compile_event_lock``.
+    """Count persistent-cache probes/hits and run intra-node writer-first compile dedup.
 
     ``get_executable_and_time`` is ``(cache_key, compile_options, backend,
     executable_devices, host_callbacks)`` on the supported 0.12 wheel (``runtime.jax_support``
     asserts the arity at startup). ``*passthrough`` forwards the rest
     untouched; ``wraps`` keeps ``__wrapped__`` for that startup check.
+
+    On a cold miss when ``n_proc > 1`` and the cache directory has a writer on
+    this node (all nodes when ``node_local=True``, rank 0's node on shared FS):
+    - The node's writer acquires an exclusive node-local ``flock(LOCK_EX)`` on
+      ``<key>.lock`` (released in ``_requested``'s ``finally:`` AFTER both
+      ``backend_compile_and_load`` and ``_cache_write`` finish or on any error),
+      cutting cold LLVM CPU/RAM contention by 4x-8x per node.
+    - Peer ranks on the same node publish their compile-agreement record first
+      (preventing any AB-BA deadlock with rank 0's ``_check_compile_record``),
+      wait on ``flock(LOCK_SH)``, and re-probe ``_orig_get`` for a ~2 ms disk hit.
     """
     from jax._src import compilation_cache as _cc
 
@@ -402,17 +484,10 @@ def _install_observation_patch() -> None:
         return
     _orig_get = _cc.get_executable_and_time
 
-    @functools.wraps(_orig_get)
-    def _observed_get(cache_key, *passthrough):
-        with _STATE._compile_event_lock:
-            _STATE.probes += 1
-            _STATE.probe_keys.add(cache_key)
-        req = getattr(_STATE._compile_local, "current", None)
-        if req is not None:
-            req.cache_key = cache_key
+    def _probe_once(cache_key, passthrough):
         t0 = time.monotonic()
         try:
-            executable, compile_time = _orig_get(cache_key, *passthrough)
+            return _orig_get(cache_key, *passthrough)
         finally:
             dt = time.monotonic() - t0
             is_main = threading.current_thread() is threading.main_thread()
@@ -420,10 +495,82 @@ def _install_observation_patch() -> None:
                 _STATE.read_secs += dt
                 if is_main:
                     _STATE.fg_read_secs += dt
+
+    @functools.wraps(_orig_get)
+    def _observed_get(cache_key, *passthrough):
+        s = _STATE
+        with s._compile_event_lock:
+            s.probes += 1
+            s.probe_keys.add(cache_key)
+        req = getattr(s._compile_local, "current", None)
+        if req is not None:
+            req.cache_key = cache_key
+        executable, compile_time = _probe_once(cache_key, passthrough)
+
+        # Intra-node writer-first compile dedup on miss (0 overhead on warm hit).
+        if (executable is None and s.enabled and s.n_proc > 1
+                and s.node_has_writer and req is not None):
+            lock_path = _compile_lock_path(s.dir, str(cache_key))
+            if lock_path is not None:
+                try:
+                    import fcntl
+                except ImportError:
+                    lock_path = None
+            if lock_path is not None:
+                if s.is_cache_writer:
+                    fh = None
+                    try:
+                        fh = open(lock_path, "a", encoding="utf-8")
+                        fcntl.flock(fh, fcntl.LOCK_EX)
+                        req.writer_lock_fh = fh
+                        fh = None
+                    except OSError:
+                        if fh is not None:
+                            try:
+                                fh.close()
+                            except OSError:
+                                pass
+                    else:
+                        # Re-probe once under LOCK_EX in case a sibling thread just wrote it.
+                        executable, compile_time = _probe_once(cache_key, passthrough)
+                        if executable is not None:
+                            _release_writer_lock(req)
+                        elif s.compile_agreement_enabled and not req.published:
+                            # Publish WHILE holding LOCK_EX so followers waiting for writer's
+                            # record are guaranteed LOCK_EX is already held before LOCK_SH.
+                            _publish_compile_record(
+                                req.module_name, f"ck:{cache_key}", req.occurrence)
+                            req.published = True
+                else:
+                    # Publish follower's compile-agreement record BEFORE blocking on LOCK_SH
+                    # so rank 0's _check_compile_record never waits on a locked follower.
+                    if s.compile_agreement_enabled and not req.published:
+                        _publish_compile_record(
+                            req.module_name, f"ck:{cache_key}", req.occurrence)
+                        req.published = True
+                    if _await_writer_agreement_key(req, str(cache_key)):
+                        fh = None
+                        try:
+                            fh = open(lock_path, "a", encoding="utf-8")
+                            fcntl.flock(fh, fcntl.LOCK_SH)
+                        except OSError:
+                            pass
+                        finally:
+                            if fh is not None:
+                                try:
+                                    fcntl.flock(fh, fcntl.LOCK_UN)
+                                except OSError:
+                                    pass
+                                try:
+                                    fh.close()
+                                except OSError:
+                                    pass
+                        executable, compile_time = _probe_once(cache_key, passthrough)
+
         if executable is not None:
-            with _STATE._compile_event_lock:
-                _STATE.hits += 1
-            if (_STATE.compile_agreement_enabled and req is not None
+            with s._compile_event_lock:
+                s.hits += 1
+            if (s.compile_agreement_enabled and req is not None
                     and not req.published):
                 req.published = True
                 _enqueue_compile_record(
@@ -537,35 +684,27 @@ def _is_single_node_job(n_proc: int) -> bool:
     return False
 
 
-def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
-                         client) -> tuple[bool, bool]:
-    """Detect whether ``cache_path`` is shared across nodes or node-local.
+def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
+                              client) -> tuple[bool, bool, int]:
+    """Detect whether ``cache_path`` is shared across nodes or node-local in ONE KV exchange.
 
-    Returns ``(is_cache_writer, is_node_local)``.
+    Returns ``(is_cache_writer, is_node_local, node_writer_rank)`` where
+    ``node_writer_rank`` is the global rank of the cache writer on THIS host
+    (or ``-1`` if no writer resides on this host, e.g. Nodes 1..N-1 on a shared FS).
 
-    On a single-node job (``n_proc <= 1`` or launcher reports 1 node for all
-    ``n_proc`` ranks), every rank shares the same filesystem so rank 0 is the
-    sole writer with zero KV-store barriers or probe files.
-
-    Otherwise rank 0 creates one unique probe file in ``cache_path`` and publishes its
-    nonce over the JAX coordination KV store.  Every other rank checks whether
-    it sees rank 0's probe file:
-    * On a shared filesystem (Lustre / GPFS / shared NFS / single-node ``/tmp``),
-      every rank sees it, zero extra files are created, and only rank 0 writes.
-    * On a node-local filesystem (e.g., per-node ``/tmp`` on multi-node runs),
-      ranks on Nodes 1..N-1 do not see rank 0's probe file; each touches one
-      0-byte peer marker in its local ``cache_path`` and after one KV arrival
-      exchange the lowest global rank visible in each local directory becomes
-      that node's sole writer.  All marker files are removed after cleanup sync.
+    Uses 1 KV barrier, 0 peer marker files, and 0 ``os.scandir`` calls:
+    rank 0 creates one unique probe file and publishes its nonce; every rank
+    checks ``probe_file.exists()`` and publishes ``(rank, host, dir_id, sees_rank0)``
+    in a single arrival exchange.  All ranks compute identical writer election
+    locally from that one table, and rank 0 removes its probe file in ``finally:``.
     """
     if n_proc <= 1 or client is None or _is_single_node_job(n_proc):
-        return (proc_idx == 0), False
+        return (proc_idx == 0), False, 0
     from ffi.common.broadcast import (
-        _arrive, publish_rank_record, rank_records, wait_for_key,
+        publish_rank_record, rank_records, wait_for_key,
     )
     timeout_ms = 60_000
     probe_file = None
-    peer_file = None
     try:
         if proc_idx == 0:
             nonce = uuid.uuid4().hex[:16]
@@ -590,74 +729,64 @@ def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
                 client, f"{_CACHE_SCOPE_KV}/nonce", timeout_ms,
                 what="compile-cache visibility probe nonce")
             if nonce_bytes == b"ERR":
-                return False, False
+                return False, False, -1
             nonce = nonce_bytes.decode("ascii")
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
 
         sees_rank0 = (proc_idx == 0) or probe_file.exists()
-        if not sees_rank0:
-            peer_file = cache_path / f".lorrax_cache_peer_{nonce}_{proc_idx}"
-            try:
-                peer_file.write_text(f"{proc_idx}\n", encoding="ascii")
-            except OSError:
-                peer_file = None
+        host = socket.gethostname()
+        try:
+            st = os.stat(cache_path)
+            dir_id = f"{host}:{st.st_dev}:{st.st_ino}"
+        except OSError:
+            dir_id = f"{host}:{cache_path}"
 
         vis_dir = f"{_CACHE_SCOPE_KV}/{nonce}/vis"
-        publish_rank_record(
-            client, vis_dir, proc_idx, n_proc, b"1" if sees_rank0 else b"0")
+        rec_bytes = json.dumps(
+            {"r": int(proc_idx), "h": host, "d": dir_id, "s": int(sees_rank0)},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        publish_rank_record(client, vis_dir, proc_idx, n_proc, rec_bytes)
         wait_for_key(
             client, f"{vis_dir}/complete", timeout_ms,
             what="compile-cache visibility probe arrivals")
 
-        nl_key = f"{_CACHE_SCOPE_KV}/{nonce}/node_local"
-        if proc_idx == 0:
-            recs = rank_records(client, vis_dir, n_proc)
-            node_local = any(r == b"0" for r in recs)
-            client.key_value_set_bytes(nl_key, b"1" if node_local else b"0")
-            is_writer = True
+        parsed = [json.loads(r.decode("utf-8")) for r in rank_records(client, vis_dir, n_proc)]
+        node_local = any(not item["s"] for item in parsed)
+        if not node_local:
+            is_writer = (proc_idx == 0)
+            r0_host = next((item["h"] for item in parsed if int(item["r"]) == 0), "")
+            node_writer_rank = 0 if host == r0_host else -1
+        elif sees_rank0:
+            is_writer = (proc_idx == 0)
+            node_writer_rank = 0
         else:
-            if sees_rank0:
-                is_writer = False
-            else:
-                prefix = f".lorrax_cache_peer_{nonce}_"
-                peers = []
-                try:
-                    for entry in os.scandir(cache_path):
-                        if entry.name.startswith(prefix):
-                            tail = entry.name[len(prefix):]
-                            if tail.isdigit():
-                                peers.append(int(tail))
-                except OSError:
-                    peers = [proc_idx]
-                is_writer = (proc_idx == min(peers)) if peers else True
-            node_local = (
-                wait_for_key(
-                    client, nl_key, timeout_ms,
-                    what="compile-cache node-local verdict") == b"1"
-            )
-
-        done_dir = f"{_CACHE_SCOPE_KV}/{nonce}/done"
-        _arrive(client, done_dir, n_proc)
-        wait_for_key(
-            client, f"{done_dir}/complete", timeout_ms,
-            what="compile-cache probe cleanup")
-        return is_writer, node_local
+            same_dir = [int(item["r"]) for item in parsed if not item["s"] and item["d"] == dir_id]
+            node_writer_rank = min(same_dir) if same_dir else int(proc_idx)
+            is_writer = (int(proc_idx) == node_writer_rank)
+        return is_writer, node_local, node_writer_rank
     except Exception as exc:                               # noqa: BLE001
         if proc_idx == 0:
             _say(f"cache-scope probe failed ({type(exc).__name__}: {exc}); "
                  f"falling back to process-0-only writes.")
-        return (proc_idx == 0), False
+        return (proc_idx == 0), False, (0 if proc_idx == 0 else -1)
     finally:
         if proc_idx == 0 and probe_file is not None:
             try:
                 probe_file.unlink(missing_ok=True)
             except OSError:
                 pass
-        if peer_file is not None:
-            try:
-                peer_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+
+
+def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
+                         client) -> tuple[bool, bool]:
+    """Detect whether ``cache_path`` is shared across nodes or node-local.
+
+    Returns ``(is_cache_writer, is_node_local)``.
+    """
+    is_writer, node_local, _writer_rank = _detect_cache_writer_info(
+        cache_path, proc_idx, n_proc, client)
+    return is_writer, node_local
 
 
 def _install_rank_invariant_cpu_key() -> None:
@@ -803,7 +932,7 @@ def _module_sym_name(module) -> str:
 class _CompileRequest:
     """Per-thread state of one in-flight ``compile_or_get_cached`` call."""
 
-    __slots__ = ("module", "module_name", "occurrence", "cache_key", "published")
+    __slots__ = ("module", "module_name", "occurrence", "cache_key", "published", "writer_lock_fh")
 
     def __init__(self, module, module_name: str, occurrence: int) -> None:
         self.module = module
@@ -811,6 +940,7 @@ class _CompileRequest:
         self.occurrence = occurrence
         self.cache_key: str | None = None
         self.published = False
+        self.writer_lock_fh = None
 
 
 def _compile_module_identity(module) -> tuple[str, str, float]:
@@ -1273,7 +1403,8 @@ def _install_compile_counter() -> None:
     @functools.wraps(_orig_request)
     def _requested(*args, **kwargs):
         s = _STATE
-        if not (s.compile_agreement_enabled or s._pool is not None):
+        if not (s.compile_agreement_enabled or s._pool is not None
+                or (s.enabled and s.n_proc > 1 and s.node_has_writer)):
             return _orig_request(*args, **kwargs)
         module = args[1] if len(args) > 1 else kwargs.get("computation")
         with s._compile_event_lock:
@@ -1322,6 +1453,7 @@ def _install_compile_counter() -> None:
                 ahead.executable.set_exception(exc)
             raise
         finally:
+            _release_writer_lock(req)
             if (s.compile_agreement_enabled and not req.published
                     and req.cache_key is not None):
                 req.published = True
@@ -1355,11 +1487,22 @@ def _install_compile_counter() -> None:
         finally:
             _cpu_compile_heap(backend, after=True)
             dt = time.monotonic() - t0
+            mod_name = (
+                req.module_name
+                if req is not None
+                else (_module_sym_name(args[1]) if len(args) > 1 else "<unnamed-module>")
+            )
             with _STATE._compile_event_lock:
                 _STATE.compiles += 1
                 _STATE.compile_secs += dt
                 if threading.current_thread() is threading.main_thread():
                     _STATE.fg_compile_secs += dt
+                entry = _STATE.window_miss_modules.get(mod_name)
+                if entry is None:
+                    _STATE.window_miss_modules[mod_name] = [1, dt]
+                else:
+                    entry[0] += 1
+                    entry[1] += dt
 
     setattr(_compiler, _COMPILE_REQUEST_POINT, _requested)
     setattr(_compiler, _COMPILE_ENTRY_POINT, _counting)
@@ -1562,7 +1705,18 @@ def _check_cross_rank_hit_divergence(
         return None
     hits_list = [int(r["hits"]) for r in recs]
     comp_list = [int(r["compiles"]) for r in recs]
-    if len(set(hits_list)) <= 1 and len(set(comp_list)) <= 1:
+    totals = [h + c for h, c in zip(hits_list, comp_list)]
+    request_divergence = len(set(totals)) > 1
+    writer_hits = [int(r["hits"]) for r in recs if r.get("writer")]
+    follower_hits = [int(r["hits"]) for r in recs if not r.get("writer")]
+    # Cross-node writer skew (different nodes' cache writers saw different hit counts)
+    # or broken peer cache visibility (followers missed what a writer hit).  Do NOT
+    # warn when intra-node followers legitimately hit entries their local writer just wrote.
+    writer_skew = len(set(writer_hits)) > 1
+    follower_underhit = bool(
+        writer_hits and follower_hits and min(follower_hits) < max(writer_hits)
+    )
+    if not (request_divergence or writer_skew or follower_underhit):
         return None
     n_writers = sum(int(r.get("writer", 0)) for r in recs)
     event = {
@@ -1600,6 +1754,8 @@ def compile_receipt(label: str, emit=None) -> str:
         cur_secs = s.compile_secs
         cur_hits = s.hits
         demotions = sorted(s.demotions)
+        miss_mods = {k: (v[0], v[1]) for k, v in s.window_miss_modules.items()}
+        s.window_miss_modules.clear()
         s.receipt_mark = (cur_compiles, cur_secs, cur_hits)
     delta_compiles = cur_compiles - compiles
     delta_hits = cur_hits - hits
@@ -1608,6 +1764,13 @@ def compile_receipt(label: str, emit=None) -> str:
             + (f", demoted {', '.join(demotions)}" if demotions else ""))
     if s.proc_idx == 0:
         (emit or _say)(line)
+        if delta_hits > 0 and delta_compiles > 0 and miss_mods:
+            top5 = sorted(
+                miss_mods.items(),
+                key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
+            )[:5]
+            detail = ", ".join(f"{name}({cnt}, {sec:.2f}s)" for name, (cnt, sec) in top5)
+            (emit or _say)(f"{label} warm-miss top-{len(top5)}: {detail}")
     _check_cross_rank_hit_divergence(label, delta_compiles, delta_hits, emit=emit)
     return line
 
@@ -2071,6 +2234,10 @@ def ensure_jax_compile_cache() -> None:
             # executables on the MoS2 bispinor deck.
             if os.environ.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS") is None:
                 _jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+            # Persist small executables (slicers, padders, micro-JITs) unconditionally
+            # instead of letting JAX's default 0-byte threshold skip tiny entries.
+            if os.environ.get("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES") is None:
+                _jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
             # JAX binds its cache object at the first compile that consults it
             # (the mesh warm-up runs before this step) and a later config update
             # does not rebind it; the reset makes the next compile read this dir.
@@ -2092,10 +2259,12 @@ def ensure_jax_compile_cache() -> None:
     _install_observation_patch()
     if n_proc > 1:
         _install_rank_invariant_cpu_key()
-    is_writer, node_local = _detect_cache_writer(
+    is_writer, node_local, node_writer_rank = _detect_cache_writer_info(
         cache_path, proc_idx, n_proc, _STATE._compile_client)
     _STATE.is_cache_writer = is_writer
     _STATE.node_local = node_local
+    _STATE.node_writer_rank = node_writer_rank
+    _STATE.node_has_writer = (node_writer_rank >= 0)
     if node_local and is_writer and proc_idx != 0:
         _install_node_local_cache_writer_patch()
     _STATE.enabled = True

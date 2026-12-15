@@ -7,8 +7,11 @@
 #                    <prefix>/images, point <prefix>/current at it, write <prefix>/bin/lorrax-run)
 #   runtime_image.sh pack    <tree> <archive.tar.zst|.tar>
 #   runtime_image.sh restore <archive>                       (each node, idempotent)
-#   runtime_image.sh run     <archive> [--all-gpus] [--] <command...>
-#   runtime_image.sh clean   [<archive>]                     (drop unused images)
+#   runtime_image.sh run        <archive> [--all-gpus] [--] <command...>
+#   runtime_image.sh clean      [<archive>]                  (drop unused images)
+#   runtime_image.sh venv-digest <venv_or_archive>           (deterministic 16-hex digest)
+#   runtime_image.sh stage-venv <venv_or_archive> [<base>]   (stage to /tmp/lorrax-venv/<digest>)
+#   runtime_image.sh run-venv   <venv_or_archive> [--all-gpus] [--] <command...>
 #
 # WHY.  A run reads thousands of small files (the interpreter, the venv with its
 # nvidia/* wheels, ptxas/libdevice, the MathDx headers, the source tree, both FFI
@@ -280,15 +283,131 @@ cmd_install() {
     _say "installed: srun ... $install/bin/lorrax-run <command>"
 }
 
+# Deterministic content-digest staging for a live .venv or archive into
+# /tmp/lorrax-venv/<digest> (NOT per-job-ID!) so mathdx_root() and site-packages
+# paths remain 100% persistent-XLA-cache-invariant across Slurm jobs.
+cmd_venv_digest() {
+    local src=${1:?venv_or_archive}
+    [ -e "$src" ] || _die "venv-digest: $src does not exist"
+    if [ -f "$src" ]; then
+        if [ -f "$src.meta" ]; then
+            local mid
+            mid=$(_meta "$src" id)
+            if [ -n "$mid" ]; then
+                printf '%s' "$mid" | sha256sum | cut -c1-16
+                return 0
+            fi
+        fi
+        { stat -c '%s' "$src"; sha256sum "$src" | awk '{print $1}'; } | sha256sum | cut -c1-16
+        return 0
+    fi
+    [ -d "$src" ] || _die "venv-digest: $src must be a directory or archive"
+    local real
+    real=$(cd "$src" && pwd -P)
+    # Single-level metadata digest (pyvenv.cfg + site-packages/*.dist-info names):
+    # zero recursive CFS/Lustre traversal, deterministic across jobs & nodes.
+    {
+        printf 'real=%s\n' "$real"
+        [ -f "$real/pyvenv.cfg" ] && cat "$real/pyvenv.cfg"
+        local sp
+        for sp in "$real"/lib/python3*/site-packages; do
+            [ -d "$sp" ] || continue
+            LC_ALL=C ls -1 "$sp" 2>/dev/null | grep -E '\.dist-info$' || true
+        done
+    } | sha256sum | cut -c1-16
+}
+
+# Stage a .venv directory or archive to deterministic <base>/<digest>
+# (default: /tmp/lorrax-venv/<digest>), once per node under flock.
+# Sets STAGED_VENV and holds a SHARED use lock on fd 9.
+cmd_stage_venv() {
+    local src=${1:?venv_or_archive}
+    local base=${2:-${LORRAX_VENV_STAGE_BASE:-/tmp/lorrax-venv}}
+    local digest dest parent
+    digest=$(cmd_venv_digest "$src")
+    parent="$base"
+    dest="$parent/$digest"
+    STAGED_VENV=$dest
+    mkdir -p -m 700 "$parent" 2>/dev/null \
+        || _die "stage-venv: cannot create $parent on $(hostname)"
+    exec 9>>"$parent/.$digest.use.lock"
+    flock -s 9
+    [ "$(cat "$dest/.lorrax-venv" 2>/dev/null)" = "$digest" ] && return 0
+    exec 8>>"$parent/.$digest.install.lock"
+    flock -x 8
+    local have
+    have=$(cat "$dest/.lorrax-venv" 2>/dev/null || true)
+    if [ "$have" = "$digest" ]; then
+        exec 8>&-; return 0
+    fi
+    local t0 tmp
+    t0=$(_now)
+    tmp="$parent/.$digest.tmp.$$"
+    rm -rf "$tmp" "$dest"
+    mkdir -p "$tmp"
+    if [ -f "$src" ]; then
+        case "$src" in
+            *.zst) zstd -dc -q "$src" | tar -C "$tmp" -xf - ;;
+            *)     tar -C "$tmp" -xf "$src" ;;
+        esac
+        # If archive contained a single top-level directory, unwrap it into $dest.
+        local entries
+        entries=("$tmp"/*)
+        if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            mv "${entries[0]}" "$dest"
+            rmdir "$tmp" 2>/dev/null || rm -rf "$tmp"
+        else
+            mv "$tmp" "$dest"
+        fi
+    else
+        tar --format=posix -C "$src" -cf - . | tar -C "$tmp" -xf -
+        mv "$tmp" "$dest"
+    fi
+    printf '%s\n' "$digest" > "$dest/.lorrax-venv"
+    echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: staged venv $src -> $dest in $(_since "$t0") s" >&2
+    exec 8>&-
+}
+
+cmd_run_venv() {
+    local src=${1:?venv_or_archive}; shift
+    local select=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all-gpus) select=0; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    [ $# -gt 0 ] || _die "run-venv: no command"
+    cmd_stage_venv "$src"
+    local venv=$STAGED_VENV cudart
+    export VIRTUAL_ENV="$venv"
+    export PATH="$venv/bin:$PATH"
+    for cudart in "$venv"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
+        [ -e "$cudart" ] || continue
+        local ldir="$venv/.lorrax-launch"
+        [ -e "$ldir/libcudart.so" ] || { mkdir -p "$ldir"; ln -sfn "$cudart" "$ldir/libcudart.so" 2>/dev/null || true; }
+        export LD_LIBRARY_PATH="$ldir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        break
+    done
+    if ((select)) && [ -n "${LORRAX_ROOT:-}" ] && [ -x "$LORRAX_ROOT/src/ffi/cpp/select_gpu.sh" ]; then
+        exec "$LORRAX_ROOT/src/ffi/cpp/select_gpu.sh" "$@"
+    fi
+    exec "$@"
+}
+
 if [ "$(basename "$0")" = lorrax-run ]; then
     _LORRAX_RUN_BIN=$(cd "$(dirname "$0")" && pwd)
     cmd_run "${LORRAX_IMAGE:-$(readlink -f "$_LORRAX_RUN_BIN/../current")}" "$@"
 fi
 case "${1:-}" in
-    pack)    shift; cmd_pack "$@" ;;
-    install) shift; cmd_install "$@" ;;
-    restore) shift; cmd_restore "$@"; echo "$IMAGE_TREE" ;;
-    run)     shift; cmd_run "$@" ;;
-    clean)   shift; cmd_clean "$@" ;;
-    *) sed -n '3,12p' "$0" >&2; exit 2 ;;
+    pack)        shift; cmd_pack "$@" ;;
+    install)     shift; cmd_install "$@" ;;
+    restore)     shift; cmd_restore "$@"; echo "$IMAGE_TREE" ;;
+    run)         shift; cmd_run "$@" ;;
+    clean)       shift; cmd_clean "$@" ;;
+    venv-digest) shift; cmd_venv_digest "$@" ;;
+    stage-venv)  shift; cmd_stage_venv "$@"; echo "$STAGED_VENV" ;;
+    run-venv)    shift; cmd_run_venv "$@" ;;
+    *) sed -n '3,15p' "$0" >&2; exit 2 ;;
 esac

@@ -17,6 +17,8 @@ Roofline & zero-re-read design:
 """
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -53,6 +55,127 @@ _SHARDED_PROBE_CACHE: dict = {}  # bounded compiled kernels for lockstep Sharded
 _SHARDED_STAGE_BYTES = 256 << 20  # max H2D strip / chunk transfer in project_probes_sharded (<= 512 MiB PJRT)
 
 
+@lru_cache(maxsize=64)
+def _jit_zeros(mesh, spec: PartitionSpec, shape: tuple[int, ...], dtype_name: str):
+    """Cached zero-array allocator with explicit ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    dt = getattr(jnp, dtype_name)
+
+    def _alloc():
+        return jnp.zeros(shape, dt)
+
+    return jax.jit(_alloc, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_slice_axis0(mesh, spec: PartitionSpec, stop0: int):
+    """Cached leading axis-0 slice ``a[:stop0]`` onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    n0 = int(stop0)
+
+    def _slice0(a):
+        return a[:n0]
+
+    return jax.jit(_slice0, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_slice_axis1(mesh, spec: PartitionSpec, p0: int, p1: int):
+    """Cached axis-1 slice ``x[:, p0:p1]`` onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    s0, s1 = int(p0), int(p1)
+
+    def _slice1(x):
+        return x[:, s0:s1]
+
+    return jax.jit(_slice1, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_slice_4d_k_b(mesh, spec: PartitionSpec, k_stop: int | None, b0: int | None, b1: int | None,
+                      kpad: int = 0):
+    """Cached 4D slice ``a[:k_stop, b0:b1]`` with optional trailing axis-0 pad ``kpad``."""
+    sh = NamedSharding(mesh, spec)
+    ks = None if k_stop is None else int(k_stop)
+    s0 = None if b0 is None else int(b0)
+    s1 = None if b1 is None else int(b1)
+    kp = int(kpad)
+
+    def _slice_pad(a):
+        sub = a[:ks, s0:s1] if (s0 is not None or s1 is not None) else a[:ks]
+        return sub if kp == 0 else jnp.pad(sub, ((0, kp), (0, 0), (0, 0), (0, 0)))
+
+    return jax.jit(_slice_pad, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_take0_slice1(mesh, spec: PartitionSpec, b0: int, b1: int):
+    """Cached index gather and axis-1 slice ``a[i, b0:b1]`` onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    s0, s1 = int(b0), int(b1)
+
+    def _take_slice(a, i):
+        return a[i, s0:s1]
+
+    return jax.jit(_take_slice, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_unfold_band_slice(mesh, b0: int, b1: int, n_g_sph: int, ibz_do_ng: bool):
+    """Cached IBZ G-space unfold for band slice ``[b0, b1)`` on ``mesh``."""
+    axes = tuple(mesh.axis_names)
+    sh_spec = PartitionSpec(axes)
+    rep_spec = PartitionSpec()
+    psi_spec = PartitionSpec(None, None, None, axes) if ibz_do_ng else rep_spec
+    s0, s1, ng_i, do_ng = int(b0), int(b1), int(n_g_sph), bool(ibz_do_ng)
+
+    def _body(psi_p_loc, p_loc, s_idx_loc, s_ph_loc, d_sp_loc, tr_loc):
+        return lax.map(
+            lambda a: _unfold_g_one(
+                _fetch_ibz_parent_gpu(psi_p_loc, a[0], s0, s1, ng_i, do_ng, axes),
+                a[1], a[2], a[3], a[4]),
+            (p_loc, s_idx_loc, s_ph_loc, d_sp_loc, tr_loc),
+        )
+
+    return jax.jit(shard_map(
+        _body, mesh=mesh, in_specs=(psi_spec,) + (sh_spec,) * 5, out_specs=sh_spec, check_vma=False,
+    ))
+
+
+@lru_cache(maxsize=64)
+def _jit_gather_par_sh(mesh, l0: int, l1: int, n_g_sph: int):
+    """Cached ng-sharded IBZ parent gather ``all_to_all`` to k-sharded ``P(axes)``."""
+    axes = tuple(mesh.axis_names)
+    sh_spec = PartitionSpec(axes)
+    rep_spec = PartitionSpec()
+    psi_spec = PartitionSpec(None, None, None, axes)
+    s0, s1, ng_i = int(l0), int(l1), int(n_g_sph)
+
+    def _gather_par_sh(psi_p_loc, l_pos):
+        p_l = psi_p_loc[l_pos, s0:s1]
+        return lax.all_to_all(p_l, axes, split_axis=0, concat_axis=3, tiled=True)[..., :ng_i]
+
+    return jax.jit(shard_map(
+        _gather_par_sh, mesh=mesh, in_specs=(psi_spec, rep_spec), out_specs=sh_spec, check_vma=False,
+    ))
+
+
+@lru_cache(maxsize=64)
+def _jit_gather_par_rep(mesh, l0: int, l1: int, n_g_sph: int):
+    """Cached ng-sharded IBZ parent ``all_gather`` to replicated ``PartitionSpec()``."""
+    axes = tuple(mesh.axis_names)
+    rep_spec = PartitionSpec()
+    psi_spec = PartitionSpec(None, None, None, axes)
+    s0, s1, ng_i = int(l0), int(l1), int(n_g_sph)
+
+    def _gather_par_rep(psi_p_loc):
+        return lax.all_gather(psi_p_loc[:, s0:s1], axes, axis=3, tiled=True)[..., :ng_i]
+
+    return jax.jit(shard_map(
+        _gather_par_rep, mesh=mesh, in_specs=(psi_spec,), out_specs=rep_spec, check_vma=False,
+    ))
+
+
 def release_probe_caches() -> None:
     """Release all module-level probe projection GPU caches and compiled kernels."""
     _KERNEL.clear()
@@ -60,6 +183,11 @@ def release_probe_caches() -> None:
     _PROBE_TBL_CACHE.clear()
     _SLICE_Q_CACHE.clear()
     _SHARDED_PROBE_CACHE.clear()
+    for fn in (
+        _jit_zeros, _jit_slice_axis0, _jit_slice_axis1, _jit_slice_4d_k_b,
+        _jit_take0_slice1, _jit_unfold_band_slice, _jit_gather_par_sh, _jit_gather_par_rep,
+    ):
+        fn.cache_clear()
 
 
 def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int, *,
@@ -242,25 +370,12 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
 
     sh_spec = PartitionSpec(axes)
     rep_spec = PartitionSpec()
-    sh = NamedSharding(mesh, sh_spec)
     rep = NamedSharding(mesh, rep_spec)
     dummy = device_put_process_local(np.zeros((1,), dtype=np.complex128), rep)
 
     if has_ibz_gpu:
-        psi_spec = PartitionSpec(None, None, None, axes) if ibz_do_ng else rep_spec
-
         def _unfold_band_slice(b0: int, b1: int):
-            def _body(psi_p_loc, p_loc, s_idx_loc, s_ph_loc, d_sp_loc, tr_loc):
-                return lax.map(
-                    lambda a: _unfold_g_one(
-                        _fetch_ibz_parent_gpu(psi_p_loc, a[0], b0, b1, n_g_sph, ibz_do_ng, axes),
-                        a[1], a[2], a[3], a[4]),
-                    (p_loc, s_idx_loc, s_ph_loc, d_sp_loc, tr_loc),
-                )
-
-            return jax.jit(shard_map(
-                _body, mesh=mesh, in_specs=(psi_spec,) + (sh_spec,) * 5, out_specs=sh_spec, check_vma=False,
-            ))(ibz_psi_p, *ibz_g_dev)
+            return _jit_unfold_band_slice(mesh, b0, b1, n_g_sph, ibz_do_ng)(ibz_psi_p, *ibz_g_dev)
 
         cr_arg = _unfold_band_slice(r0, r1) if dev_cr else dummy
 
@@ -269,35 +384,24 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
                 nk_l_pad = -(-nk_l // n_dev) * n_dev
                 l_pos_d = device_put_process_local(np.arange(nk_l_pad, dtype=np.int32) % nk_l, rep)
                 if ibz_do_ng:
-                    def _gather_par_sh(psi_p_loc, l_pos):
-                        p_l = psi_p_loc[l_pos, l0:l1]
-                        return lax.all_to_all(p_l, axes, split_axis=0, concat_axis=3, tiled=True)[..., :n_g_sph]
-
-                    cl_arg = jax.jit(shard_map(
-                        _gather_par_sh, mesh=mesh, in_specs=(psi_spec, rep_spec), out_specs=sh_spec, check_vma=False,
-                    ))(ibz_psi_p, l_pos_d)
+                    cl_arg = _jit_gather_par_sh(mesh, l0, l1, n_g_sph)(ibz_psi_p, l_pos_d)
                 else:
-                    cl_arg = jax.jit(lambda a, i: a[i, l0:l1], out_shardings=sh)(ibz_psi_p, l_pos_d)
+                    cl_arg = _jit_take0_slice1(mesh, sh_spec, l0, l1)(ibz_psi_p, l_pos_d)
             elif dev_cr and r0 <= l0 and l1 <= r1:
-                cl_arg = cr_arg if (l0 == r0 and l1 == r1) else jax.jit(
-                    lambda a: a[:, l0 - r0:l1 - r0], out_shardings=sh)(cr_arg)
+                cl_arg = (cr_arg if (l0 == r0 and l1 == r1)
+                          else _jit_slice_4d_k_b(mesh, sh_spec, None, l0 - r0, l1 - r0)(cr_arg))
             else:
                 cl_arg = _unfold_band_slice(l0, l1)
         elif dev_cl:
             if use_ibz_l:
                 if ibz_do_ng:
-                    def _gather_par_rep(psi_p_loc):
-                        return lax.all_gather(psi_p_loc[:, l0:l1], axes, axis=3, tiled=True)[..., :n_g_sph]
-
-                    cl_arg = jax.jit(shard_map(
-                        _gather_par_rep, mesh=mesh, in_specs=(psi_spec,), out_specs=rep_spec, check_vma=False,
-                    ))(ibz_psi_p)
+                    cl_arg = _jit_gather_par_rep(mesh, l0, l1, n_g_sph)(ibz_psi_p)
                 else:
-                    cl_arg = jax.jit(lambda a: a[:, l0:l1], out_shardings=rep)(ibz_psi_p)
+                    cl_arg = _jit_slice_4d_k_b(mesh, rep_spec, None, l0, l1)(ibz_psi_p)
             elif dev_cr and r0 <= l0 and l1 <= r1:
-                cl_arg = jax.jit(lambda a: a[:nk, l0 - r0:l1 - r0], out_shardings=rep)(cr_arg)
+                cl_arg = _jit_slice_4d_k_b(mesh, rep_spec, nk, l0 - r0, l1 - r0)(cr_arg)
             else:
-                cl_arg = jax.jit(lambda a: a[:nk], out_shardings=rep)(_unfold_band_slice(l0, l1))
+                cl_arg = _jit_slice_4d_k_b(mesh, rep_spec, nk, None, None)(_unfold_band_slice(l0, l1))
         else:
             cl_arg = dummy
     else:
@@ -314,16 +418,14 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
         kpad = nk_pad - nk
         if dev_cr:
             if psi_k is not None:
-                cr_arg = psi_k if (r0 == 0 and r1 == n_band) else jax.jit(
-                    lambda a: a[:, r0:r1], out_shardings=sh)(psi_k)
+                cr_arg = (psi_k if (r0 == 0 and r1 == n_band)
+                          else _jit_slice_4d_k_b(mesh, sh_spec, None, r0, r1)(psi_k))
             elif psi_rep is not None:
                 if kpad == 0:
                     cr_arg = (psi_rep if (n_dev == 1 and r0 == 0 and r1 == n_band)
-                              else jax.jit(lambda a: a[:, r0:r1], out_shardings=sh)(psi_rep))
+                              else _jit_slice_4d_k_b(mesh, sh_spec, None, r0, r1)(psi_rep))
                 else:
-                    cr_arg = jax.jit(
-                        lambda a: jnp.pad(a[:, r0:r1], ((0, kpad), (0, 0), (0, 0), (0, 0))),
-                        out_shardings=sh)(psi_rep)
+                    cr_arg = _jit_slice_4d_k_b(mesh, sh_spec, None, r0, r1, kpad=kpad)(psi_rep)
             else:
                 sds_r = jax.ShapeDtypeStruct((nb, n_s, n_g_sph), jnp.complex128)
                 zero_r = np.zeros((nb, n_s, n_g_sph), dtype=np.complex128)
@@ -337,18 +439,16 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
 
         if hoist_ul and n_dev > 1:
             if dev_cr and r0 <= l0 and l1 <= r1:
-                cl_arg = cr_arg if (l0 == r0 and l1 == r1) else jax.jit(
-                    lambda a: a[:, l0 - r0:l1 - r0], out_shardings=sh)(cr_arg)
+                cl_arg = (cr_arg if (l0 == r0 and l1 == r1)
+                          else _jit_slice_4d_k_b(mesh, sh_spec, None, l0 - r0, l1 - r0)(cr_arg))
             elif psi_k is not None:
-                cl_arg = psi_k if (l0 == 0 and l1 == n_band) else jax.jit(
-                    lambda a: a[:, l0:l1], out_shardings=sh)(psi_k)
+                cl_arg = (psi_k if (l0 == 0 and l1 == n_band)
+                          else _jit_slice_4d_k_b(mesh, sh_spec, None, l0, l1)(psi_k))
             elif psi_rep is not None:
                 if kpad == 0:
-                    cl_arg = jax.jit(lambda a: a[:, l0:l1], out_shardings=sh)(psi_rep)
+                    cl_arg = _jit_slice_4d_k_b(mesh, sh_spec, None, l0, l1)(psi_rep)
                 else:
-                    cl_arg = jax.jit(
-                        lambda a: jnp.pad(a[:, l0:l1], ((0, kpad), (0, 0), (0, 0), (0, 0))),
-                        out_shardings=sh)(psi_rep)
+                    cl_arg = _jit_slice_4d_k_b(mesh, sh_spec, None, l0, l1, kpad=kpad)(psi_rep)
             else:
                 sds_l = jax.ShapeDtypeStruct((nl, n_s, n_g_sph), jnp.complex128)
                 zero_l = np.zeros((nl, n_s, n_g_sph), dtype=np.complex128)
@@ -359,10 +459,10 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
                 ))(kps_d)
         elif dev_cl:
             if psi_rep is not None:
-                cl_arg = psi_rep if (l0 == 0 and l1 == n_band) else jax.jit(
-                    lambda a: a[:, l0:l1], out_shardings=rep)(psi_rep)
+                cl_arg = (psi_rep if (l0 == 0 and l1 == n_band)
+                          else _jit_slice_4d_k_b(mesh, rep_spec, None, l0, l1)(psi_rep))
             elif psi_k is not None:
-                cl_arg = jax.jit(lambda a: a[:nk, l0:l1], out_shardings=rep)(psi_k)
+                cl_arg = _jit_slice_4d_k_b(mesh, rep_spec, nk, l0, l1)(psi_k)
             else:
                 sds_l = jax.ShapeDtypeStruct((nl, n_s, n_g_sph), jnp.complex128)
                 fetch_l = lambda k: np.asarray(read_psi_G(int(k))[l0:l1], np.complex128)
@@ -877,9 +977,9 @@ def _crc_zeros_g_mesh(mesh, nr: int, ns: int, ng_pad: int):
     if hit is None:
         if len(_SHARDED_PROBE_CACHE) >= 64:
             _SHARDED_PROBE_CACHE.clear()
-        g_sh = NamedSharding(mesh, PartitionSpec(None, None, tuple(mesh.axis_names)))
+        g_spec = PartitionSpec(None, None, tuple(mesh.axis_names))
         shape = (int(nr), int(ns), int(ng_pad))
-        hit = jax.jit(lambda: jnp.zeros(shape, dtype=jnp.complex128), out_shardings=g_sh)
+        hit = _jit_zeros(mesh, g_spec, shape, "complex128")
         _SHARDED_PROBE_CACHE[key] = hit
     return hit()
 
@@ -1054,7 +1154,7 @@ def split_probe_couplings(c_both, n_first: int, mesh, *, keep_padded: bool = Fal
         if fn is None:
             if len(_SHARDED_PROBE_CACHE) >= 64:
                 _SHARDED_PROBE_CACHE.clear()
-            fn = jax.jit(lambda x: x[:, p0:p1], out_shardings=NamedSharding(mesh, out_sp))
+            fn = _jit_slice_axis1(mesh, out_sp, p0, p1)
             _SHARDED_PROBE_CACHE[skey] = fn
         return fn(arr)
 
@@ -1150,7 +1250,7 @@ def _trim_c_pad(c_pad, nq: int, nq_pad: int, n_k: int, n_p: int, mesh, *, keep_p
     if slice_key not in _SLICE_Q_CACHE:
         if len(_SLICE_Q_CACHE) >= 8:
             _SLICE_Q_CACHE.clear()
-        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=NamedSharding(mesh, out_spec))
+        _SLICE_Q_CACHE[slice_key] = _jit_slice_axis0(mesh, out_spec, nq)
     c_out = _SLICE_Q_CACHE[slice_key](c_pad)
     c_pad.delete()
     return c_out
@@ -1745,20 +1845,4 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
         ((ibz_psi_p,) + ibz_g_dev,) if need_ibz_stream else ()
     )
     c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg, *extra)
-    if nq_pad == nq or keep_padded:
-        return c_pad
-    axes = tuple(mesh.axis_names)
-    if n_dev > 1 and n_k % n_dev == 0:
-        out_spec = PartitionSpec(None, None, axes)
-    elif n_dev > 1 and n_p % n_dev == 0:
-        out_spec = PartitionSpec(None, axes)
-    else:
-        out_spec = PartitionSpec()
-    slice_key = (mesh, int(nq), out_spec)
-    if slice_key not in _SLICE_Q_CACHE:
-        if len(_SLICE_Q_CACHE) >= 8:
-            _SLICE_Q_CACHE.clear()
-        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=NamedSharding(mesh, out_spec))
-    c_out = _SLICE_Q_CACHE[slice_key](c_pad)
-    c_pad.delete()
-    return c_out
+    return _trim_c_pad(c_pad, nq, nq_pad, n_k, n_p, mesh, keep_padded=keep_padded)

@@ -449,6 +449,19 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
     return _pack_finish(*key)(accs)
 
 
+def _pack_bucket_width(width: int) -> int:
+    """Bucket panel width for ``_pack_round_place`` to prevent per-multiplet compile storms.
+
+    Small test widths (< 32) stay exact; production widths (>= 32) snap up to the
+    next power of 2 so all line panels and all imaginary panels each share ONE
+    compiled ``_pack_round_place`` executable across every round.
+    """
+    w = int(width)
+    if w < 32:
+        return w
+    return 1 << (w - 1).bit_length()
+
+
 def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halves, blocks, real,
                mesh_xy, column_extent):
     """A batch round's packed pencil columns AND its tables, built on the devices.
@@ -466,11 +479,13 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     them) with an exact zero tail past the count (the selection's mask, the store's panels,
     ``_times_zero`` for an empty partner), and synthetic slots count none (``live``).  Each
     panel's program places its columns at the slot's running position in its half, on the
-    carrier ``column_extent(count)`` (a static ladder table), sets ``points`` to its node
+    carrier ``column_extent(count)`` (a traced int32 ladder table), sets ``points`` to its node
     (read from the shared frequency array at the panel's device index) and ``active`` on its count,
     and advances the position: the host loop of ``round_tables``, element for element.
     """
     import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local_cached
     from common.device_index import device_index
     from gw.tangential_directions import device_points
     slots, states = int(fields[0][0].shape[0]), len(widths)
@@ -481,18 +496,20 @@ def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halve
     live = _live_mask(mesh_xy, slots, int(real))
     table = device_points(mesh_xy, nodes)
     per_half = states // int(halves)
-    # Keep each distinct panel width native (e.g. narrow 72-col line panels vs
-    # 288-col imaginary panels): ``precompile_reduce_round_ahead`` already
-    # precompiles every distinct width concurrently on background threads (0 ms
-    # foreground), avoiding 4x scatter overhead and extra padding allocations.
     widths_i = [int(w) for w in widths]
-    top = max(max(widths_i), int(infinity_width))
-    rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    for s, width in enumerate(widths_i):
-        ladder = rungs[:width + 1]
+    bucket_widths = [_pack_bucket_width(w) for w in widths_i]
+    top = max(max(bucket_widths), int(infinity_width))
+    rungs = np.asarray([int(column_extent(c)) if c else 0 for c in range(top + 1)], dtype=np.int32)
+    ladder_dev = device_put_process_local_cached(rungs, NamedSharding(mesh_xy, P()))
+    for s, (width, bwidth) in enumerate(zip(widths_i, bucket_widths)):
         half = min(s // per_half, int(halves) - 1)
-        accs, state = _pack_round_place(*key, width, int(halves), int(extent), ladder)(
-            accs, tuple(panels[s] for panels in fields), live, state, table,
+        panel_tuple = tuple(
+            panels[s] if int(panels[s].shape[-1]) == bwidth
+            else _pad_columns(panels[s].sharding, panels[s].shape, bwidth)(panels[s])
+            for panels in fields
+        )
+        accs, state = _pack_round_place(*key, bwidth, int(halves), int(extent))(
+            accs, panel_tuple, live, state, table, ladder_dev,
             device_index(mesh_xy, s), device_index(mesh_xy, half))
     out = _pack_round_finish(*key, int(blocks), int(infinity_width))(accs, state, live, infinity[0])
     return out
@@ -529,19 +546,19 @@ def _retained_count(panel):
 
 
 @lru_cache(maxsize=None)
-def _pack_round_place(mesh_xy, layout, slots, columns, shapes, width, halves, extent, ladder):
+def _pack_round_place(mesh_xy, layout, slots, columns, shapes, width, halves, extent):
     """One state panel of :func:`pack_round`: its columns, points and active flags at the slot's
     running position in its half (a device index, so one program serves both halves);
-    accumulators and tables donated."""
+    accumulators and tables donated. ``ladder`` is passed as a traced int32 operand."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
     from jax import shard_map
 
-    def body(accs, panels, live, state, table, index, half):
+    def body(accs, panels, live, state, table, ladder, index, half):
         position, points, active = state
         count = jnp.where(live, _retained_count(panels[0]), 0)
-        carrier = jnp.asarray(ladder, jnp.int32)[count]
+        carrier = ladder[count]
         mine = jnp.arange(halves, dtype=jnp.int32)[None, :] == half
         start = half * extent + jnp.sum(jnp.where(mine, position, 0), axis=1)
         j = jnp.arange(width, dtype=jnp.int32)[None, :]
@@ -558,7 +575,7 @@ def _pack_round_place(mesh_xy, layout, slots, columns, shapes, width, halves, ex
         return (tuple(_place_rows(a, p, dest, columns) for a, p in zip(accs, panels)),
                 (position, points, active))
     batch = P(BATCH)
-    specs = ((batch,) * len(shapes), (batch,) * len(shapes), batch, (batch,) * 3, P(), P(), P())
+    specs = ((batch,) * len(shapes), (batch,) * len(shapes), batch, (batch,) * 3, P(), P(), P(), P())
     out = ((batch,) * len(shapes), (batch,) * 3)
     return jax.jit(shard_map(body, mesh=mesh_xy, in_specs=specs, out_specs=out, check_vma=False),
                    donate_argnums=(0, 3))
@@ -894,14 +911,14 @@ def precompile_reduce_round_ahead(
     live_abs = S((slots,), jnp.bool_, sharding=bsh)
     table_abs = S((len(tables["nodes"]),), jnp.complex128, sharding=rep)
     idx_abs = S((), jnp.int32, sharding=rep)
-    top = max(max(widths_i), infinity_width)
-    rungs = tuple(int(column_extent(c)) if c else 0 for c in range(top + 1))
-    for w in dict.fromkeys(widths_i):
-        ladder = rungs[:w + 1]
-        panels_abs = tuple(S((slots, n, w), jnp.complex128, sharding=bsh) for _ in range(3))
+    bucket_widths = [_pack_bucket_width(w) for w in widths_i]
+    top = max(max(bucket_widths), infinity_width)
+    ladder_abs = S((top + 1,), jnp.int32, sharding=rep)
+    for bw in dict.fromkeys(bucket_widths):
+        panels_abs = tuple(S((slots, n, bw), jnp.complex128, sharding=bsh) for _ in range(3))
         futs.append(_local_compile_ahead_once(
-            _pack_round_place(*key, w, halves, extent, ladder),
-            accs_abs, panels_abs, live_abs, state_abs, table_abs, idx_abs, idx_abs,
+            _pack_round_place(*key, bw, halves, extent),
+            accs_abs, panels_abs, live_abs, state_abs, table_abs, ladder_abs, idx_abs, idx_abs,
         ))
     qi_abs = S((slots, n, infinity_width), jnp.complex128, sharding=bsh)
     futs.append(_local_compile_ahead_once(
@@ -989,14 +1006,14 @@ def solve_parent_pencil(points, q, o, d, infinity, active, *, eigh, matmul,
     import jax.numpy as jnp
     from gw.tangential_gates import (apply_tangential_zero_policy, ordered_moment_identity,
                                      retained_moment_identity)
-    from gw.tangential_pencil import assemble_ordered_tangential_pencil, assemble_tangential_pencil
+    from gw.tangential_pencil import assemble_ordered_paired_pencil, assemble_tangential_pencil
     from gw.tangential_reduction import reduce_ordered_tangential_pencil, reduce_tangential_pencil
     finite = [(points, q, o, d)]
     # Support geometry of the even route's Gram validity floor (tangential_reduction.gram_rounding_floor).
     rounding = dict(points=points, derivative_norm=jnp.linalg.norm(d, axis=-2), rows=int(q.shape[-2]))
     if ordered:
-        pencil = assemble_ordered_tangential_pencil(finite, infinity if odd_moments else None,
-                                                     matmul=matmul, matrix_sharding=matrix_sharding)
+        pencil = assemble_ordered_paired_pencil(finite, infinity if odd_moments else None, active,
+                                                matmul=matmul, matrix_sharding=matrix_sharding)
         reduced = reduce_ordered_tangential_pencil(
             pencil, active, eigh=eigh, matmul=matmul, gates=gates, keep_budget=keep_budget,
             retain_span=retain_span, matrix_sharding=matrix_sharding, gram_keep=gram_keep, carrier=carrier,

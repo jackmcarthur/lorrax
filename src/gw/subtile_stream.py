@@ -434,21 +434,25 @@ def window_green_rows(rows, mesh, s=None, R=None):
 def _window_table(windows):
     """Keep the tiny pass schedule opaque before any counter-indexed read.
 
-    XLA's GPU small-loop transform otherwise tries to evaluate the inner
-    scalar barrier while specializing a constant schedule (JAX 0.12), which
-    its HloEvaluator refuses. The outer barrier keeps that table a runtime
-    value; the inner read barrier still protects the R82 read ordering.
-    The table has only three int32 entries per row pass, never matrix data.
+    Accepts either a traced ``jax.Array`` operand of shape ``(W, 3)`` int32
+    (keeping the schedule out of HLO constants for warm-cache invariance) or
+    a host sequence of ``(s, lo, hi)`` triples.  The outer barrier keeps the
+    table a runtime value; the inner read barrier still protects R82 read
+    ordering.
     """
-    return jax.lax.optimization_barrier(jnp.asarray(np.asarray(windows, np.int32)))
+    if isinstance(windows, (jax.Array, jax.core.Tracer)):
+        arr = jnp.asarray(windows, dtype=jnp.int32)
+    else:
+        arr = jnp.asarray(np.asarray(windows, np.int32))
+    return jax.lax.optimization_barrier(arr)
 
 
 def scan_passes(windows, step, carry):
     """``carry = step(s, lo, hi, carry)`` over every window (:func:`plan_windows`) in one ``lax.scan``.
 
-    The windows' ``(s, lo, hi)`` rows are the scanned operand, so the program
-    is one body whatever the pass count, and one window's temporaries are live
-    at a time.
+    ``windows`` may be a traced ``(W, 3)`` int32 device operand (preferred:
+    zero HLO constant so warm caches hit across tile/orbit shifts with equal
+    pass count ``W``) or a host sequence of ``(s, lo, hi)`` triples.
     """
     table = _window_table(windows)
 
@@ -1464,34 +1468,66 @@ def _compiled_green_placement(mesh, layout, operands, *, ahead=False,
     return compiled
 
 
+def _analytic_axis_green_bytes(operands, mesh) -> int:
+    """Analytic per-rank retained bytes of ``axis`` Green + projection operands (0 compiles)."""
+    if not operands or len(operands) < 2 or not hasattr(mesh, "shape"):
+        return 0
+    left, right = operands[0], operands[1]
+    if getattr(left, "ndim", 0) != 4 or getattr(right, "ndim", 0) != 4:
+        return 0
+    px = max(1, int(mesh.shape["x"]))
+    py = max(1, int(mesh.shape["y"]))
+    total = (
+        int(math.prod(int(d) for d in left.shape)) * int(jnp.dtype(left.dtype).itemsize) // px
+        + int(math.prod(int(d) for d in right.shape)) * int(jnp.dtype(right.dtype).itemsize) // py
+    )
+    if len(operands) >= 4:
+        pl, pr = operands[2], operands[3]
+        if pr is None and pl is not None and getattr(pl, "ndim", 0) == 4:
+            pl_b = int(math.prod(int(d) for d in pl.shape)) * int(jnp.dtype(pl.dtype).itemsize)
+            total += pl_b // px + pl_b // py
+        else:
+            if pl is not None and getattr(pl, "ndim", 0) == 4:
+                total += int(math.prod(int(d) for d in pl.shape)) * int(jnp.dtype(pl.dtype).itemsize) // px
+            if pr is not None and getattr(pr, "ndim", 0) == 4:
+                total += int(math.prod(int(d) for d in pr.shape)) * int(jnp.dtype(pr.dtype).itemsize) // py
+    return int(total)
+
+
 def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
                            receipt_stage=None, _force_layout=None,
                            materialize_left_face: bool = False):
-    """Choose and admit a shared Green layout from placement and consumer AOT.
+    """Choose and admit a shared Green layout from analytic pre-gating + consumer AOT.
 
     ``operands`` are two canonical Green faces, optionally followed by two
     projection faces. ``build(layout, abstract)`` returns the consumer context,
-    compiled consumer programs and their native scratch bytes. Only the chosen
-    placement executes; ``compile_only`` compiles/admit-checks without making ψ
-    banks. The context must contain programs/geometry, never operand values.
-    ``receipt_stage`` names an already-open timing section: book the selected
-    admitted price there before placement adds its retained outputs to the floor.
-    Set ``materialize_left_face=True`` only for consumers whose face fallback
-    requires canonical ``psi_mun`` (tangential synthesis ``gw.mpa.sigma._kernel``);
-    all other face consumers (including static COHSEX / ``Sigma_x``) accept 1×
-    ``psi_nmu`` natively with zero ``+F`` materialization.
+    compiled consumer programs and their native scratch bytes.  Analytic
+    per-rank ``axis`` retained bytes gate out ``axis`` BEFORE compiling any
+    ``axis`` placement or consumer executable when ``axis`` cannot fit the
+    quantized budget; live ``memory.room(bucketed=False)`` is read ONCE strictly
+    for post-compile ``memory.admit``.
     """
     from common.gpu_utils import device_budget_bytes
     from common.log import get_logger
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
 
-    device_budget_bytes()
-    # The programs do not key on room; no rounding is needed for this choice.
-    # No device allocations occur between abstract compiles, and room() already
-    # agrees the minimum across ranks.
+    static_budget = float(device_budget_bytes())
     room = memory.room(bucketed=False)
-    layouts = ("axis", "face") if _force_layout is None else (_force_layout,)
+    if _force_layout is not None:
+        layouts = (_force_layout,)
+    else:
+        axis_est = _analytic_axis_green_bytes(operands, mesh)
+        static_cap = (
+            0.85 * float(memory.bucket(int(static_budget)))
+            if static_budget >= float(1 << 30) else (0.85 * static_budget if static_budget > 0.0 else float("inf"))
+        )
+        # Skip compiling "axis" altogether when analytic retained bytes already
+        # exceed the static quantized budget ceiling (or live admission room).
+        if axis_est > 0 and (axis_est > static_cap or axis_est > float(room)):
+            layouts = ("face",)
+        else:
+            layouts = ("axis", "face")
     _left_is_nmu = bool(operands) and is_psi_nmu_sharding(operands[0])
     _need_mat_left_face = bool(_left_is_nmu and materialize_left_face)
     candidates = []
@@ -1582,7 +1618,8 @@ def segment_blocks(plan, p, cols):
     return blocks, len(row) * R, c, rects
 
 
-def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only=None):
+def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only=None,
+                  windows_dev=None):
     """``carry[o, q, μ, ν] += Σ_n Σ_s weights[s, o, n] P_p(n)[s]`` over every pass ``p``.
 
     ``carry`` ``[n_out, q, μ, ν]`` at ``P(None, None, 'x', 'y')`` is updated in
@@ -1620,7 +1657,7 @@ def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only
     live_outputs = jnp.max(jnp.where(jnp.any(weights != 0, axis=(0, 2)),
                                      jnp.arange(1, n_out + 1, dtype=jnp.int32), 0)).astype(jnp.int32)
     spec_c = P(None, None, "x", "y")
-    table = _window_table(plan.windows)
+    table = _window_table(plan.windows if windows_dev is None else windows_dev)
 
     def window_body(acc, window, segment):
         blocks = segment_blocks(plan, 0, 0)[0] if segment else plan.blocks

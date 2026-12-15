@@ -53,15 +53,17 @@ def round_up(n: int, divisor: int) -> int:
 
 
 def ladder_extent(n: int, cap: int | None = None) -> int:
-    """``n`` rounded up to an eighth of its leading power of two, at most ``cap``.
+    """``n`` rounded up to an octave rung, at most ``cap``.
 
-    For an extent that moves from call to call (a retained rank, a round's
-    selection): at most 12.5 % padding and eight values per octave, so the
-    carrier, and every program keyed by it, repeats across rounds and SC maps.
-    Round to a mesh divisor afterwards (``padded_axis``).
+    For small ``n < 1024`` (retained ranks, round selections): quarter of its
+    leading power of two (4 rungs per octave, at most 25 % padding) so minor
+    round-to-round fluctuations do not recompile the round suite.
+    For ``n >= 1024``: eighth of its leading power of two (8 rungs per octave,
+    at most 12.5 % padding).  Round to a mesh divisor afterwards (``padded_axis``).
     """
     n = int(n)
-    value = round_up(n, 1 << max(0, n.bit_length() - 4))
+    shift = max(0, n.bit_length() - (3 if n < 1024 else 4))
+    value = round_up(n, 1 << shift)
     return value if cap is None else min(int(cap), value)
 
 

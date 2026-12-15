@@ -12,8 +12,8 @@ Covers all 7 surgical P0/P1 fixes:
 4. P0-C1: Zero-replication per-tile ``fold_in`` rSVD probe in ``_rsvd_face_kernel``
    and distributed face ``eigh_plan.batched`` dilation routing ``_rsvd_face_distributed``.
 5. P0-C2 & C8: Shared Stage-4 ``20*M`` floor (``tangential_stage4_ritz_1q_ws``),
-   sequential-stage max ``face_reduction_bytes``, and huge-``N_mu`` room-aware
-   direction/pole cap (``tangential_room_pencil_cap``).
+   sequential-stage max ``face_reduction_bytes``, and Wave-34 tier/P physics
+   invariance (``tangential_room_pencil_cap`` removed).
 6. P0-C3, C7, C10: ``select_subtile_2d_grid`` min-width (128) & SUMMA crossover guards,
    k-batched ``all_gather`` in ``subtile_stream`` chunked band gathers, ``r_est``
    clamping to ``est_sm``, ``w_isdf`` resident ``QM + F`` parity, and shared
@@ -490,9 +490,9 @@ def test_w31_8_c1_rsvd_zero_rep_probe_and_distributed_dilation_p4():
 
 def test_w31_8_c2_c8_stage4_floor_face_reduction_and_room_cap():
     from common.memory_plan import build_gw_memory_plan
+    from gw import tangential_recipe
     from gw.screening import tangential_stage4_ritz_1q_ws
     from gw.tangential_execution import face_reduction_bytes
-    from gw.tangential_recipe import tangential_room_pencil_cap
     from gw.tangential_screening import _tangential_stage4_peak_with_f
 
     # (a) Runtime _tangential_stage4_peak_with_f includes the 20*M floor for mu > 256,
@@ -530,15 +530,9 @@ def test_w31_8_c2_c8_stage4_floor_face_reduction_and_room_cap():
     new_ord = face_reduction_bytes(mesh_16, 1, rows=n_test, side=r_test, carrier=r_test // 2, ordered=True)
     assert 0 < new_ord < 0.50 * old_monolithic_ord
 
-    # (c) Room-aware pencil cap is None for Si/Al2O3/Fe/MoS2 4x4 (<= 16384),
-    #     and strictly prevents 500-1000-atom r=687,500 (482 GB/rank) OOM!
-    for small_n in (256, 1024, 4096, 11280, 16384):
-        assert tangential_room_pencil_cap(n_mu=small_n, ranks=4, budget_bytes=28.67e9) is None
-    r_cap_1000 = tangential_room_pencil_cap(n_mu=250000, ranks=144, budget_bytes=63.43e9)
-    assert r_cap_1000 is not None
-    assert 10000 < r_cap_1000 < 200000  # kills r=687,500 OOM!
-    # Check Stage-4 staged peak at r_cap_1000 stays well inside 63.43 GB/rank!
-    assert (12 * 16 * r_cap_1000 * r_cap_1000 / 144.0) <= 0.45 * 63.43e9
+    # (c) Tier & P physics invariance (Wave 34): tangential_room_pencil_cap is removed so
+    #     device memory budget and rank count P NEVER silently mutate tangential basis widths.
+    assert not hasattr(tangential_recipe, "tangential_room_pencil_cap")
 
 
 # ===========================================================================
@@ -795,9 +789,12 @@ def test_w31_8_c9_c12_head_wing_kblock_parity_and_dyson_room_scaling(monkeypatch
     # Default room=None preserves exact 128 MiB / 256 MiB floor!
     assert w_dyson.dyson_a_build_q_block(8, m_256, None) == 1
     assert w_dyson.dyson_panel_cap_bytes(2 << 30, None, width=1) == (256 << 20)
-    # With 40 GB room: 0.15 * 40 GB = 6 GB -> qb = 8 (full qc!), panel_cap = min(4 GB, 4 GB) = 4 GB!
+    # With 40 GB room (snapped to power-of-2 bucket for warm-cache stability):
+    # 0.15 * 40 GB = 6 GB -> snaps to 4 GiB -> qb = 8 (full qc!);
+    # 0.10 * 40 GB = 4.0 GB < 4 GiB -> snaps to 2 GiB (and 44 GB -> 4 GiB).
     assert w_dyson.dyson_a_build_q_block(8, m_256, 40e9) == 8
-    assert w_dyson.dyson_panel_cap_bytes(2 << 30, 40e9, width=1) == int(4.0e9)
+    assert w_dyson.dyson_panel_cap_bytes(2 << 30, 40e9, width=1) == (2 << 30)
+    assert w_dyson.dyson_panel_cap_bytes(2 << 30, 44e9, width=1) == (4 << 30)
 
     # dyson_q_chunk with donate_lu=True gives larger qc on MoS2 8x8 (budget=66.23 GB, alloc_room=33.4 GB)
     # while donate_lu=False preserves exact existing qc=1!

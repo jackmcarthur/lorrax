@@ -461,7 +461,7 @@ class DiskPoleStore(RankLocalScratchMixin):
         self._scratch.check_errors(agree=True, stage=stage)
 
     def _is_io_err(self, exc: BaseException) -> bool:
-        return isinstance(exc, OSError) or exc is self._scratch.worker_err
+        return isinstance(exc, (OSError, MemoryError)) or exc is self._scratch.worker_err
 
     @property
     def posix_write_active(self) -> bool:
@@ -531,17 +531,29 @@ class DiskPoleStore(RankLocalScratchMixin):
         self._open_for_write = False
         self._scratch.flush(agree=True, stage="disk_poles.finish_writes")
 
-    def release(self, *, unlink: bool | None = None) -> None:
-        if self._released:
-            return
+    def _release_io_resources(self) -> None:
+        self._clear_row_slab_cache()
+        self._open_for_write = False
+        self._released = True
+
+    def release(
+        self,
+        *,
+        unlink: bool | None = None,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+    ) -> None:
         if unlink is False:
             # P1-1: Honor unlink=False so borrowed stores are never closed/destroyed.
             self.close_io()
             return
-        self._clear_row_slab_cache()
-        self._open_for_write = False
-        self._released = True
-        self._scratch.close(suppress_error=True, agree=False)
+        self.close(
+            context_error=context_error,
+            agree=agree,
+            suppress_error=suppress_error,
+            stage="release",
+        )
 
     def _submit_field_buf(self, target: str, buf: np.ndarray, *, p_idx: int, q_idx: int, dev_idx: int, r0: int) -> None:
         off = self._slot_offset(target, p_idx=p_idx, q_idx=q_idx, dev_idx=dev_idx, r0=r0)
@@ -1001,7 +1013,13 @@ class DiskPoleStore(RankLocalScratchMixin):
             # P1-1: Bound row_scratch + output buf(s) together <= strip_cap (<= 256 MiB).
             scratch_cap = max(int(self._row_bytes[name]), strip_cap // 2)
             sr_row = max(1, min(sm, scratch_cap // max(1, self._row_bytes[name])))
-            row_scratch = np.empty((sr_row, self.nl), dtype=dt, order="C")
+            alloc_err: BaseException | None = None
+            row_scratch = None
+            try:
+                row_scratch = np.empty((sr_row, self.nl), dtype=dt, order="C")
+            except MemoryError as exc:
+                alloc_err = exc
+            self._agree_error(alloc_err, stage=f"disk_poles.read_subtile.{name}")
             scratch_bytes = int(row_scratch.nbytes)
         buf_cap = max(4096, strip_cap - scratch_bytes)
 
@@ -1031,19 +1049,15 @@ class DiskPoleStore(RankLocalScratchMixin):
         rep0 = NamedSharding(self.mesh_xy, P())
         insert_prog = _insert_4d_strip_program(self.mesh_xy)
         sr = max(1, min(sm, buf_cap // max(1, n_loc * sn * int(dt.itemsize))))
-        read_err = None
         try:
             for p_rel, p_src in enumerate(range(p0, p1)):
-                if read_err is not None:
-                    break
                 p_d = _coll.device_put_process_local_cached(np.int32(p_rel), rep0)
                 for q_rel, q_src in enumerate(qs):
-                    if read_err is not None:
-                        break
                     q_d = _coll.device_put_process_local_cached(np.int32(q_rel), rep0)
                     for r_rel in range(0, sm, sr):
                         h = min(sr, sm - r_rel)
                         pairs = []
+                        strip_err: BaseException | None = None
                         try:
                             for dev_idx, dev in enumerate(self._local_devs):
                                 s_buf = np.empty((1, 1, h, sn), dtype=dt, order="C")
@@ -1055,9 +1069,12 @@ class DiskPoleStore(RankLocalScratchMixin):
                                 pairs.append((dev, s_buf))
                         except Exception as exc:  # noqa: BLE001
                             if self._is_io_err(exc):
-                                read_err = exc
-                                break
-                            raise
+                                strip_err = exc
+                            else:
+                                raise
+                        # Agree every strip read BEFORE insert_prog so 1-rank OSError/MemoryError
+                        # never breaks early and causes a compile-agreement deadlock!
+                        self._agree_error(strip_err, stage=f"disk_poles.read_subtile.{name}")
                         strip_dev = _coll.put_local_device_shards(
                             (1, 1, self.px * h, self.py * sn), self.sharding_4d, pairs,
                         )
@@ -1065,7 +1082,6 @@ class DiskPoleStore(RankLocalScratchMixin):
                             dst = insert_prog(dst, strip_dev, p_d, q_d, _coll.device_put_process_local_cached(np.int32(r_rel), rep0))
                         finally:
                             _delete_array(strip_dev)
-            self._agree_error(read_err, stage=f"disk_poles.read_subtile.{name}")
             return dst
         except BaseException:
             _delete_array(dst)
@@ -1163,20 +1179,24 @@ class DiskPoleStore(RankLocalScratchMixin):
         om_s = b_s = val_s = None
         rep0 = NamedSharding(self.mesh_xy, P())
         insert_prog = _insert_3d_row_strip_program(self.mesh_xy)
-        read_err = None
         try:
             om_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.omega_dtype)()
             b_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.b_dtype)()
             val_s = _sharded_zeros_program(self.mesh_xy, shape_3d, np.bool_)()
             for r_rel in range(0, h_i, sr):
                 bh = min(sr, h_i - r_rel)
+                om_p = b_p = v_p = None
+                strip_err: BaseException | None = None
                 try:
                     om_p, b_p, v_p = _read_chunk_pairs(r0_i + r_rel, bh)
                 except Exception as exc:  # noqa: BLE001
                     if self._is_io_err(exc):
-                        read_err = exc
-                        break
-                    raise
+                        strip_err = exc
+                    else:
+                        raise
+                # Agree every strip read BEFORE insert_prog so 1-rank OSError/MemoryError
+                # never breaks early and causes a compile-agreement deadlock!
+                self._agree_error(strip_err, stage="disk_poles.read_strip_invalid_static")
                 sh_c = (1, self.px * bh, self.py * w_i)
                 r_d = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
                 om_c = b_c = v_c = None
@@ -1196,7 +1216,6 @@ class DiskPoleStore(RankLocalScratchMixin):
                 finally:
                     for arr in (v_c, b_c, om_c):
                         _delete_array(arr)
-            self._agree_error(read_err, stage="disk_poles.read_strip_invalid_static")
             return om_s, b_s, val_s
         except BaseException:
             for arr in (val_s, b_s, om_s):
@@ -1351,9 +1370,9 @@ class DiskPoleSource:
         def _cleanup_on_err() -> None:
             if not consume:
                 store.close_io()
-                dst_store.release(unlink=True)
+                dst_store.release(unlink=True, suppress_error=True)
             elif owns_dst:
-                dst_store.release(unlink=True)
+                dst_store.release(unlink=True, suppress_error=True)
             else:
                 store.close_io()
 
@@ -1435,8 +1454,16 @@ class DiskPoleSource:
         if io_err is None:
             io_err = store._scratch.worker_err or dst_store._scratch.worker_err
         try:
-            _coll.agree_io_error(io_err, path=dst_store._scratch.agree_key, stage="disk_poles.from_ppm_disk_store")
+            dst_store._scratch.agree_io(
+                "from_ppm_disk_store",
+                extra_error=io_err,
+                full_stage="disk_poles.from_ppm_disk_store",
+            )
         except BaseException:
+            if io_err is not None and store is not dst_store:
+                with store._scratch._io_lock:
+                    if store._scratch._io_err is io_err:
+                        store._scratch._io_err = None
             _cleanup_on_err()
             raise
 
@@ -1506,8 +1533,8 @@ class DiskPoleSource:
                 mesh_xy=mesh_xy, provenance=provenance, q_wedge=q_wedge, axis=axis,
                 already_packed=already_packed, active_mask=active_mask, apply_live_mask=False,
             )
-        except BaseException:
-            store.release(unlink=True)
+        except BaseException as exc:
+            store.release(unlink=True, context_error=exc)
             raise
 
     def __enter__(self) -> "DiskPoleSource":
@@ -1663,8 +1690,8 @@ class DiskPoleSource:
                             if sl is not None:
                                 _delete_array(sl)
             dst_store.finish_writes()
-        except BaseException:
-            dst_store.release(unlink=True)
+        except BaseException as exc:
+            dst_store.release(unlink=True, context_error=exc)
             raise
         if consume:
             self.release()

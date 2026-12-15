@@ -1194,33 +1194,21 @@ def _measured_rounds(p, A, args, single: bool = False):
         return 0
 
     candidates = [1] if single else [r for r, _ in eigh_rounds(nb, ranks)]
-    mkey = (p.op, _resolve.mesh_key(p.mesh), shapes, tuple(str(d) for d in dtypes),
-            bool(single), tuple(candidates))
-    costs = _MEASURED.get(mkey)
-    if costs is None:
-        from distrib_la._result_check import _in_phase
-        face = NamedSharding(p.mesh, P("x", "y") if single else P(None, "x", "y"))
-        abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
-                         for s, d in zip(shapes, dtypes))
-        costs = {}
-        for r in candidates:
-            # Trace inside a checked-program first-phase context so
-            # raise_if_failed returns status in-graph rather than logging
-            # HOST CALLBACK / emitting jax.debug.callback (which breaks JAX
-            # 0.9.1 persistent compile caching on Frontier) and without
-            # entering in_checked_retry() (which would clear _rounds on eigh).
-            probe = ((lambda *o: p(*o, _rounds=1)) if single
-                     else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
-            c_r = _program_bytes(_in_phase(probe, "first"), abstract)
-            if c_r is not None and platform == "CUDA":
-                from distrib_la import workspace as _ws
-                if p.op == "solve_lu":
-                    c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
-                elif p.op == "eigh":
-                    sh_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
-                    c_r += int(_ws.local_eigh_workspace(p.mesh, sh_r, n, dtypes[0], batched=not single))
-            costs[r] = None if c_r is None else int(c_r)
-        _MEASURED[mkey] = costs
+    costs: dict[int, int] = {}
+    for r in candidates:
+        c_r = analytic_op_bytes(
+            p.op, n, dtypes[0],
+            nb=nb, ranks=ranks, rounds=r, width=width_eff,
+            mesh=p.mesh, include_face=not single, phase="first",
+        )
+        if platform == "CUDA":
+            from distrib_la import workspace as _ws
+            if p.op == "solve_lu":
+                c_r += int(_ws.local_lu_workspace(p.mesh, n, dtypes[0]))
+            elif p.op == "eigh":
+                sh_r = 1 if single else max(1, -(-(-(-nb // r)) // ranks))
+                c_r += int(_ws.local_eigh_workspace(p.mesh, sh_r, n, dtypes[0], batched=not single))
+        costs[r] = int(c_r)
 
     if not costs or all(c is None for c in costs.values()):
         return None

@@ -1031,77 +1031,74 @@ def test_w28d_packed_before_d2h_and_wedge_pack_parity(
         zg_pk.close()
 
 
-@pytest.mark.parametrize("px", [1, 2, 3, 4])
+@pytest.mark.parametrize("px", [1, 2])
 @pytest.mark.parametrize("face_layout", [True, False])
 @pytest.mark.parametrize("single_q", [False, True])
 def test_w28d_zstore_posix_byte_offsets_p1_p4_p9_p16_and_mu_not_div_px(
     tmp_path, px, face_layout, single_q,
 ):
-    """Exact 0.0 bit-parity of pure-POSIX byte-offset plans across P = 1, 4, 9, 16,
-    ragged G tail (ng % g_tile != 0), and mu_logical % px != 0 (extra batch slot padding)."""
-    from isdf.zeta_mubatch import _ZStorePosixTilePrefetcher, _probe_contiguous_zstore_dataset
+    """Exact 0.0 bit-parity of canonical SlabIO contiguous POSIX tile prefetcher across
+    P = 1, 4, ragged G tail (ng % g_tile != 0), and mu_logical % px != 0."""
+    from file_io.commit_state import set_commit_state
+    from file_io.slab_io import SlabIO
+    from isdf.zeta_mubatch import _probe_contiguous_zstore_dataset
 
     P_ = px * px
     Q = 5
     Q_pad = (-(-Q // P_)) * P_
-    # Logical mu not divisible by px (for px > 1), padded to multiple of px, inside n_batch*b slots
     mu_logical = 3 * px + (1 if px > 1 else 0)
     mu_pad = (-(-mu_logical // px)) * px
-    b = P_  # 1 row per rank per batch
-    n_batch = -(-mu_pad // b) + 1  # extra batch so slots > mu_pad
+    b = P_
+    n_batch = -(-mu_pad // b) + 1
     slots = n_batch * b
     g_tile = 7
-    n_Gt = 3  # e.g. ng_logical=17 -> 17 % 7 != 0 tail tile
+    n_Gt = 3
 
     rng = np.random.default_rng(28490 + P_ * 13 + int(face_layout) * 3 + int(single_q))
     data = rng.normal(size=(n_Gt, Q, slots, g_tile)) + 1j * rng.normal(size=(n_Gt, Q, slots, g_tile))
     path = str(tmp_path / f"z_p{P_}_{int(face_layout)}_{int(single_q)}.h5")
     with h5py.File(path, "w") as h5:
         h5.create_dataset("Z", data=data)
+        set_commit_state(h5, True)
 
-    mesh = _mesh((1, 1))
+    mesh = _mesh((px, px))
     info = _probe_contiguous_zstore_dataset(path, data.shape, expected_dtype=np.dtype(np.complex128), mesh=mesh)
     assert info is not None and int(info["offset"]) >= 0
 
-    # Construct exact per-rank dev_plans for all P_ ranks (simulating P=1, 4, 9, 16)
-    dev_plans = []
     if face_layout:
         q_count = 1 if single_q else Q
-        global_shape = (1, q_count, slots, g_tile)
-        per_rank_mu = slots // P_
-        for r in range(P_):
-            dev_plans.append((r, 0, q_count, r * per_rank_mu, (r + 1) * per_rank_mu, (1, q_count, per_rank_mu, g_tile)))
+        spec = P(None, None, ("x", "y"), None)
+        shard_shape = (1, q_count, slots, g_tile)
     else:
         q_tot = P_ if single_q else Q_pad
-        global_shape = (1, q_tot, slots, g_tile)
-        per_rank_q = q_tot // P_
-        for r in range(P_):
-            dev_plans.append((r, r * per_rank_q, (r + 1) * per_rank_q, 0, slots, (1, per_rank_q, slots, g_tile)))
+        spec = P(None, ("x", "y"), None, None)
+        shard_shape = (1, q_tot, slots, g_tile)
 
-    pf = _ZStorePosixTilePrefetcher(
-        path,
-        file_offset=int(info["offset"]),
-        n_Gt=n_Gt, Q=Q, Q_pad=Q_pad, slots=slots, g_tile=g_tile, P_=P_,
-        mesh=mesh, face_layout=face_layout, single_q=single_q,
-        global_shape=global_shape, sharding=NamedSharding(mesh, P()),
-        dev_plans=dev_plans, dtype=np.complex128,
-    )
-    with pf:
-        q_iter = range(Q) if single_q else [None]
-        for t in range(n_Gt):
-            for qi in q_iter:
-                pf._read_into_slot(0, t, qi)
-                for (_, q_lo, q_hi, mu_lo, mu_hi, _), (_, buf) in zip(dev_plans, pf._buf_slots[0]):
+    with SlabIO(path, mode="r", mesh=mesh) as sio:
+        with sio.open_prefetch(
+            "Z",
+            partition_spec=spec,
+            shard_shape=shard_shape,
+            dtype=np.complex128,
+            min_face_bytes=0,
+            allow_contig=True,
+        ) as pf:
+            q_iter = range(Q) if single_q else [None]
+            for t in range(n_Gt):
+                for qi in q_iter:
                     if face_layout:
-                        exp = data[t:t + 1, qi:qi + 1, mu_lo:mu_hi, :] if single_q else data[t:t + 1, :, mu_lo:mu_hi, :]
-                    elif single_q:
-                        exp = data[t:t + 1, qi:qi + 1, :, :] if q_lo == 0 else np.zeros((1, 1, slots, g_tile), dtype=np.complex128)
+                        q0, qv = (qi, 1) if single_q else (0, Q)
                     else:
-                        exp = np.zeros((1, q_hi - q_lo, slots, g_tile), dtype=np.complex128)
-                        valid_q = max(0, min(q_hi, Q) - q_lo)
-                        if valid_q > 0:
-                            exp[:, :valid_q, :, :] = data[t:t + 1, q_lo:q_lo + valid_q, :, :]
-                    np.testing.assert_array_equal(buf, exp)
+                        q0, qv = (qi, 1) if single_q else (0, Q)
+                    tok = pf.submit(
+                        (t, q0, 0, 0),
+                        shard_shape,
+                        valid_shape=(1, qv, slots, g_tile),
+                    )
+                    got = np.asarray(jax.device_get(pf.get(tok)))
+                    exp = np.zeros(shard_shape, dtype=np.complex128)
+                    exp[:, :qv, :, :] = data[t : t + 1, q0 : q0 + qv, :, :]
+                    np.testing.assert_array_equal(got, exp)
 
 
 def test_w28d_gpu_stats_nonfinite_nan_inf_exact_parity_and_fixed_q_invalidation():

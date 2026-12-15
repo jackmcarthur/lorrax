@@ -60,6 +60,7 @@ __all__ = [
     "KCONV_KLEAD_OUTER_DECODE_TARGET", "klead_outer_decode_refusal", "make_local_kconv_klead_outer_decode",
     "PLANE_FFT_GATHER_TARGET", "plane_fft_split", "plane_resident_bytes", "make_plane_fft_gather",
     "prewarm_gw_kgrid", "prewarm_bse_kgrid", "prewarm_plane_fft", "prewarm_fourier_pair",
+    "prewarm_active_gemm", "prewarm_lg_project",
 ]
 
 #: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
@@ -1974,6 +1975,79 @@ def prewarm_bse_kgrid(mesh: Mesh, kgrid, ns: int = 1, *, leader_partition: bool 
         logging.getLogger(__name__).debug("[ffi.fft] prewarm_bse_kgrid skipped: %s", exc)
 
 
+def _prewarm_device_rtc_symbol(
+    mesh: Mesh,
+    *,
+    sym_name: str,
+    cache_name: str,
+    leader_rank: int | None = None,
+) -> bool:
+    """Best-effort background RTC precompile of a standalone device kernel (CUDA/ROCM)."""
+    try:
+        import ctypes
+        from ffi.common import ffi_loader
+        from ffi.gate import device_vendor, mesh_ffi_platform
+        from lxkit import user_cache_dir
+
+        if mesh is not None:
+            platform = mesh_ffi_platform(mesh)
+        else:
+            vendor = device_vendor(jax.devices()[0])
+            platform = "CUDA" if vendor == "cuda" else ("ROCM" if vendor == "rocm" else "cpu")
+        if platform not in ("CUDA", "ROCM"):
+            return False
+        lib = ffi_loader.get_lib(platform)
+        fn = getattr(lib, sym_name, None)
+        if fn is None:
+            return False
+        try:
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p]
+            fn.restype = None
+        except (AttributeError, TypeError):
+            pass
+        cdir = str(user_cache_dir(cache_name))
+        if not cdir:
+            return False
+        dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0) if mesh is not None else 0
+        n_proc = int(jax.process_count())
+        if n_proc > 1:
+            _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+            owner = 0 if leader_rank is None else (int(leader_rank) % eff_world)
+            try:
+                if eff_rank == owner:
+                    fn(dev, cdir.encode("utf-8"))
+                    return True
+                return False
+            finally:
+                if leader_rank is None:
+                    scope = _prewarm_scope_digest(cache_name, platform, host_tag)
+                    _register_prewarm_coordination(scope, (owner,), my_rank=eff_rank)
+        fn(dev, cdir.encode("utf-8"))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def prewarm_active_gemm(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
+    """Best-effort background RTC precompile of ``lorrax_active_gemm_device`` (CUDA/ROCM)."""
+    return _prewarm_device_rtc_symbol(
+        mesh,
+        sym_name="lrx_active_gemm_prewarm",
+        cache_name="active_gemm",
+        leader_rank=leader_rank,
+    )
+
+
+def prewarm_lg_project(mesh: Mesh, *, leader_rank: int | None = None) -> bool:
+    """Best-effort background RTC precompile of ``lorrax_lg_project`` (CUDA/ROCM)."""
+    return _prewarm_device_rtc_symbol(
+        mesh,
+        sym_name="lrx_lg_project_prewarm",
+        cache_name="lg_project",
+        leader_rank=leader_rank,
+    )
+
+
 def prewarm_gw_kgrid(
     mesh: Mesh,
     kgrid,
@@ -1985,14 +2059,17 @@ def prewarm_gw_kgrid(
     include_m7: bool = True,
     plane_spec: tuple[int, int, int] | None = None,
     fourier_pair: tuple[int, int, int, int] | None = None,
+    include_active_gemm: bool = False,
+    include_lg_project: bool = False,
 ) -> None:
-    """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only).
+    """Best-effort background NVRTC precompile of GWJAX kconv + zeta + active_gemm/lg_project cubins.
 
     At ``P > 1``, partitions independent prewarm targets (mode-10 plane FFT,
-    cuBLASDx pair, and per-branch kconv modes) round-robin across leader ranks
-    ``0..min(P, K)-1`` (or per node when the cubin cache is node-local) and
-    registers a KV-store cold-cache coordination token so follower ranks wait
-    with 0 Lustre MDS RPCs while leaders drain NVRTC compiles.
+    cuBLASDx pair, per-branch kconv modes prioritizing tangential mode-3/7 ahead
+    of auxiliary minimax branches, and optional ``active_gemm``/``lg_project``)
+    round-robin across leader ranks ``0..min(P, K)-1`` (or per node when the
+    cubin cache is node-local) and registers a KV-store cold-cache coordination
+    token so follower ranks wait with 0 Lustre MDS RPCs while leaders drain.
     """
     try:
         n_proc = int(jax.process_count())
@@ -2018,6 +2095,10 @@ def prewarm_gw_kgrid(
                     | (8 if include_m7 else 0)
                 )
                 _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
+            if include_active_gemm:
+                prewarm_active_gemm(mesh)
+            if include_lg_project:
+                prewarm_lg_project(mesh)
             return
 
         # Seed cubin cache up front on every rank before target partitioning so
@@ -2034,13 +2115,19 @@ def prewarm_gw_kgrid(
             targets.append(("pair", n1, k1, n2, k2))
         if kconv_ok:
             targets.append(("run", *kg, int(ns), int(pair_variant), 0))
-            if minimax:
-                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
-                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
+            # Prioritize tangential (m11q) and mode-7/mode-3 ahead of auxiliary minimax
+            # branches so 4-GPU node-local partitions drain critical Stage 2/3 cubins first.
             if tangential:
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 4))
             if include_m7:
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 8))
+            if minimax:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
+        if include_active_gemm:
+            targets.append(("active_gemm",))
+        if include_lg_project:
+            targets.append(("lg_project",))
         if not targets:
             return
         leaders = tuple(range(min(eff_world, len(targets))))
@@ -2058,12 +2145,17 @@ def prewarm_gw_kgrid(
                         prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4], has_pre_k=True, leader_rank=eff_rank)
                     except TypeError:
                         prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4])
+                elif kind == "active_gemm":
+                    prewarm_active_gemm(mesh, leader_rank=eff_rank)
+                elif kind == "lg_project":
+                    prewarm_lg_project(mesh, leader_rank=eff_rank)
                 else:
                     _prewarm_mathdx(mesh, *t)
         finally:
             scope = _prewarm_scope_digest(
                 "gw", kg, int(ns), int(pair_variant), bool(minimax),
-                bool(tangential), bool(include_m7), plane_spec, fourier_pair, host_tag,
+                bool(tangential), bool(include_m7), plane_spec, fourier_pair,
+                bool(include_active_gemm), bool(include_lg_project), host_tag,
             )
             _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
     except Exception:  # noqa: BLE001
@@ -2091,7 +2183,10 @@ def prewarm_fourier_pair(
             return
         # Validate build attributes and symbol availability BEFORE leader/follower
         # branching so ranks never register a KV wait key when the owner returns early.
-        attrs = pair_build_attrs(wait_prewarm=False)
+        try:
+            attrs = pair_build_attrs(wait_prewarm=False)
+        except TypeError:
+            attrs = pair_build_attrs()
         root, cdir = attrs.get("mathdx_root", ""), attrs.get("cubin_dir", "")
         if not root or not cdir:
             return

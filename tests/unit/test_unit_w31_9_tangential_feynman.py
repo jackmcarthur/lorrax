@@ -4,7 +4,7 @@ Covers every P0/P1 defect fixed in Wave 31.9:
 1. ``tangential_recipe`` variable-shadowing fix (large compact ``N_mu=86910`` keeps real
    device budget instead of 14 bytes -> ``pole_budget`` not crushed to 256).
 2. ``relaxed`` tier explicit ``line_direction_cap_fraction=0.0625`` (preserving R5
-   ``RECIPE_HASH``) and universal ``tangential_room_pencil_cap(..., conservative_side=...)``.
+   ``RECIPE_HASH``) and Wave-34 tier/P physics invariance (``tangential_room_pencil_cap`` removed).
 3. ``tangential_directions`` rSVD fixes: ``_rsvd_need_more`` wired into batch kernel,
    ``_rsvd_max_extra`` wired everywhere, ``lax.map`` + ``lax.cond`` zero-``syevd(I_n)``
    fallback, zero double ``O(N^3)`` on flat spectra, static ``device_budget_bytes()``
@@ -160,17 +160,17 @@ def test_w31_9_2_relaxed_line_direction_cap_and_universal_room_pencil_cap(monkey
     assert rec["recipe_hash"] == tr.RECIPE_HASH
     assert rec["line_direction_cap"] == 100  # ceil(1600 * 0.0625)
 
-    # (c) tangential_room_pencil_cap guards ANY n_mu when conservative_side > room,
-    #     while leaving normal/small runs untouched (returns None).
-    assert tr.tangential_room_pencil_cap(
-        n_mu=2000, ranks=4, budget_bytes=28.67e9, conservative_side=4000,
-    ) is None
-    tight_cap = tr.tangential_room_pencil_cap(
-        n_mu=8000, ranks=1, budget_bytes=8.0e9, conservative_side=16000,
+    # (c) Wave 34 tier & P physics invariance: tangential_room_pencil_cap is removed and
+    #     resolve_tangential_recipe returns bit-identical widths & pole_budget across budgets.
+    assert not hasattr(tr, "tangential_room_pencil_cap")
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 4.0e9)
+    monkeypatch.setattr(lx_mem, "room", lambda bucketed=False: int(3.5e9))
+    rec_tight = tr.resolve_tangential_recipe(
+        config, wfns, meta, mesh_xy=mesh, print_fn=lambda *a, **k: None,
+        support_reads_ev=[-10.0, 10.0],
     )
-    assert tight_cap is not None and 256 <= tight_cap < 16000
-    # Backward compatibility without conservative_side: <= 16384 returns None.
-    assert tr.tangential_room_pencil_cap(n_mu=16384, ranks=4, budget_bytes=28.67e9) is None
+    for k in ("imaginary_width", "infinity_width", "line_direction_cap", "pole_budget", "recipe_hash"):
+        assert rec_tight[k] == rec[k], f"Tier non-invariance on {k}: {rec_tight[k]} vs {rec[k]}"
 
 
 # ===========================================================================

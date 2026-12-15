@@ -3828,21 +3828,43 @@ def _pad_mu_xy_program(mesh_xy, mu_xy_pad: int):
 
 
 @lru_cache(maxsize=8)
-def _reshard_wfn_k0_program(mesh_xy, axis_name: str):
-    """Slice ``k=0`` and reshard ``(1, nb_pad, ns, ngkmax)`` from ``('x','y')`` to ``axis_name``.
+def _reshard_wfn_ki_program(mesh_xy, axis_name: str):
+    """Dynamically select ``k_idx`` from a ``(nk_chunk, nb_pad, ns, ngkmax)`` WFN chunk and reshard to ``axis_name``.
 
     Loading ``WFN.h5`` with ``P(None, ('x','y'), None, None)`` satisfies PHDF5's
     ``nb_padded % world == 0`` invariant on every mesh and tail band chunk; this
     program then promotes the single-``k`` tile to ``P('x', None, None)`` or
-    ``P('y', None, None)`` for the 2D band-chunk contraction.
+    ``P('y', None, None)`` for the 2D band-chunk contraction with 1 compile per chunk size.
     """
     _load_deps()
     in_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+    rep_sh = NamedSharding(mesh_xy, P())
     out_sh = NamedSharding(mesh_xy, P(axis_name, None, None))
 
-    @partial(jax.jit, in_shardings=in_sh, out_shardings=out_sh)
-    def _go(c4d):
-        return jax.lax.with_sharding_constraint(c4d[0], out_sh)
+    @partial(jax.jit, in_shardings=(in_sh, rep_sh), out_shardings=out_sh)
+    def _go(c4d, k_idx):
+        return jax.lax.with_sharding_constraint(
+            jax.lax.dynamic_index_in_dim(c4d, k_idx, axis=0, keepdims=False),
+            out_sh,
+        )
+
+    return _go
+
+
+@lru_cache(maxsize=8)
+def _slice_psi_ki_program(mesh_xy):
+    """Dynamically select ``k_idx`` from ``(nk, nb_pad, ns, mu_xy_pad)`` at ``P(None, None, None, ('x','y'))``."""
+    _load_deps()
+    in_sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
+    rep_sh = NamedSharding(mesh_xy, P())
+    out_sh = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+
+    @partial(jax.jit, in_shardings=(in_sh, rep_sh), out_shardings=out_sh)
+    def _go(psi4d, k_idx):
+        return jax.lax.with_sharding_constraint(
+            jax.lax.dynamic_index_in_dim(psi4d, k_idx, axis=0, keepdims=False),
+            out_sh,
+        )
 
     return _go
 
@@ -3917,7 +3939,12 @@ def _project_lr_Z_distributed(
     supercells.
     """
     _load_deps()
-    from common.collectives import release_host_spill, restore_from_host, spill_to_host
+    from common.collectives import (
+        release_host_spill,
+        slice_host_spill,
+        spill_to_q_host,
+    )
+    from lxkit import memory
     from runtime.padding import padded_axis
 
     wfn.adopt_mesh(mesh_xy)
@@ -3959,8 +3986,10 @@ def _project_lr_Z_distributed(
 
     rep_sh = NamedSharding(mesh_xy, P())
     sh_wfn = P(None, ("x", "y"), None, None)
-    reshard_c1 = _reshard_wfn_k0_program(mesh_xy, "x")
-    reshard_c2 = _reshard_wfn_k0_program(mesh_xy, "y")
+    reshard_c1 = _reshard_wfn_ki_program(mesh_xy, "x")
+    reshard_c2 = _reshard_wfn_ki_program(mesh_xy, "y")
+    slice_psi_k = _slice_psi_ki_program(mesh_xy)
+    idx0_dev = device_put_process_local(np.int32(0), rep_sh)
 
     pad_mu_xy = _pad_mu_xy_program(mesh_xy, mu_xy_pad)
 
@@ -3986,9 +4015,16 @@ def _project_lr_Z_distributed(
 
     _is_cpu_mesh = all(getattr(d, "platform", "") == "cpu" for d in mesh_xy.local_devices)
 
-    psi_L_spills: list[list] = [[None] * len(m_blocks) for _ in range(nk)]
-    c_L_spills: list[list] | None = None
+    psi_L_spills: list = [None] * len(m_blocks)
+    c_L_chunks: list = []
+    c_L_map: list[list] | None = None
     Z_acc: list = []
+    wfn_k_cap_bytes = int(memory.room_cap_bytes(0.25, floor=64 << 20, ceil=512 << 20, default=512 << 20))
+
+    def _wfn_k_chunk_size(b0: int, b1: int) -> int:
+        nb_pad_blk = ((b1 - b0 + b_align - 1) // b_align) * b_align
+        per_k_dev = max(1, (nb_pad_blk // max(1, world)) * ns_wfn * max(1, ngkmax) * 16)
+        return max(1, min(nk, wfn_k_cap_bytes // per_k_dev))
 
     def _build_stacked_tables_presorted(gv_src, gv_dst_sorted, dst_order, lo, span, shifts_nL):
         nv1, nv2 = int(gv_src.shape[0]), int(gv_dst_sorted.size)
@@ -4016,15 +4052,10 @@ def _project_lr_Z_distributed(
         return dst_arr, val_arr, any_hit
 
     try:
-        # Spill per-k slices of psi_L so inner loop restores ONLY 1 k-point (nkx less H2D traffic!).
+        # Spill each band block as ONE QHostSpill (zero O(nk) device-slice/sync storm).
         for mi, (m0, m1) in enumerate(m_blocks):
             p_dev = _unfold_band_chunk(m0, m1, b_align)
-            try:
-                for k in range(nk):
-                    pk = p_dev[k]
-                    psi_L_spills[k][mi] = spill_to_host(pk)
-            finally:
-                p_dev.delete()
+            psi_L_spills[mi] = spill_to_q_host(p_dev, delete=True)
 
         # Account for BOTH psi_L_spills and c_L_spills against the collectively-agreed
         # host RAM budget (50% of live per-process MemAvailable); else stream c_L on demand.
@@ -4049,22 +4080,35 @@ def _project_lr_Z_distributed(
                 f"{c_l_host_budget / (1 << 30):.2f} GiB/proc budget)"
             )
         if cache_c_l:
-            c_L_spills = [[None] * len(m_blocks) for _ in range(nk)]
-            for k in range(nk):
-                for mi, (m0, m1) in enumerate(m_blocks):
-                    c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_wfn)
-                    c_L_spills[k][mi] = spill_to_host(c_dev)
+            c_L_map = [[None] * len(m_blocks) for _ in range(nk)]
+            for mi, (m0, m1) in enumerate(m_blocks):
+                k_chunk_m = _wfn_k_chunk_size(m0, m1)
+                for k0 in range(0, nk, k_chunk_m):
+                    k1 = min(nk, k0 + k_chunk_m)
+                    c_chunk = wfn.load(bands=(m0, m1), k=list(range(k0, k1)), sharding=sh_wfn)
+                    c_qspill = spill_to_q_host(c_chunk, delete=True)
+                    c_L_chunks.append(c_qspill)
+                    for ki in range(k1 - k0):
+                        c_L_map[k0 + ki][mi] = (c_qspill, ki)
 
         def _get_c_l(k_idx: int, mi: int):
-            if c_L_spills is not None:
-                c1_4d = restore_from_host(c_L_spills[k_idx][mi])
+            if c_L_map is not None:
+                c_qspill, ki = c_L_map[k_idx][mi]
+                c1_4d = slice_host_spill(c_qspill, ki, ki + 1)
             else:
                 m0, m1 = m_blocks[mi]
                 c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_wfn)
-            c1_dev = reshard_c1(c1_4d)
-            if c_L_spills is None or not _is_cpu_mesh:
+            c1_dev = reshard_c1(c1_4d, idx0_dev)
+            if c1_dev is not c1_4d and not c1_4d.is_deleted():
                 c1_4d.delete()
             return c1_dev
+
+        def _get_psi_l(k_idx: int, mi: int):
+            p1_4d = slice_host_spill(psi_L_spills[mi], k_idx, k_idx + 1)
+            p1_k = slice_psi_k(p1_4d, idx0_dev)
+            if p1_k is not p1_4d and not p1_4d.is_deleted():
+                p1_4d.delete()
+            return p1_k
 
         sh_z_q = NamedSharding(mesh_xy, P(None, ("x", "y")))
         Z_acc = [
@@ -4079,97 +4123,109 @@ def _project_lr_Z_distributed(
         # host RAM instead of O(nk * n_q * n_L * ngkmax) = 326-652 GB/node!).
         for ni, (n0, n1) in enumerate(n_blocks):
             psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
+            k_chunk_n = _wfn_k_chunk_size(n0, n1)
             try:
-                for k_big in range(nk):
-                    gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
-                    if gv_big.shape[0] > 0:
-                        lo_b = int(gv_big.min())
-                        span_b = int(gv_big.max()) - lo_b + 1
-                        key2 = (
-                            ((gv_big[:, 0] - lo_b) * span_b + (gv_big[:, 1] - lo_b)) * span_b
-                            + (gv_big[:, 2] - lo_b)
-                        )
-                        ord_b = np.argsort(key2)
-                        srt_b = key2[ord_b]
-                    else:
-                        lo_b, span_b = 0, 1
-                        ord_b = np.empty((0,), dtype=np.int64)
-                        srt_b = np.empty((0,), dtype=np.int64)
-
-                    c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_wfn)
-                    c2_dev = reshard_c2(c2_dev_4d)
-                    c2_dev_4d.delete()
-                    p2_k = psi_R_allk[k_big]
+                for k0 in range(0, nk, k_chunk_n):
+                    k1_hi = min(nk, k0 + k_chunk_n)
+                    c2_chunk_4d = wfn.load(bands=(n0, n1), k=list(range(k0, k1_hi)), sharding=sh_wfn)
                     try:
-                        for q_slot in range(n_q):
-                            q_int = q_int_all[q_slot]
-                            q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
-
-                            # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
-                            k1_int = (k_int[k_big] - q_int) % kg
-                            k1 = k_lut[tuple(int(v) for v in k1_int)]
-                            g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
-                            gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
-                            shifts_lr = [
-                                g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)
-                                for a in range(n_L)
-                            ]
-                            dst_lr, val_lr, has_lr = _build_stacked_tables_presorted(
-                                gv_k1, srt_b, ord_b, lo_b, span_b, shifts_lr,
-                            )
-                            if has_lr:
-                                dst_dev = device_put_process_local(dst_lr, rep_sh)
-                                val_dev = device_put_process_local(val_lr, rep_sh)
-                                try:
-                                    for mi in range(len(m_blocks)):
-                                        c1_dev = _get_c_l(k1, mi)
-                                        p1_k = restore_from_host(psi_L_spills[k1][mi])
-                                        try:
-                                            Z_acc[q_slot] = prog_lr(
-                                                Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
-                                            )
-                                        finally:
-                                            c1_dev.delete()
-                                            if not _is_cpu_mesh:
-                                                p1_k.delete()
-                                finally:
-                                    dst_dev.delete()
-                                    val_dev.delete()
-
-                            # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
-                            if complete_lr:
-                                k2_int = (k_int[k_big] + q_int) % kg
-                                k2 = k_lut[tuple(int(v) for v in k2_int)]
-                                g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
-                                gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
-                                shifts_rl = [
-                                    -(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64))
-                                    for a in range(n_L)
-                                ]
-                                dst_rl, val_rl, has_rl = _build_stacked_tables_presorted(
-                                    gv_k2, srt_b, ord_b, lo_b, span_b, shifts_rl,
+                        for ki_off, k_big in enumerate(range(k0, k1_hi)):
+                            gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
+                            if gv_big.shape[0] > 0:
+                                lo_b = int(gv_big.min())
+                                span_b = int(gv_big.max()) - lo_b + 1
+                                key2 = (
+                                    ((gv_big[:, 0] - lo_b) * span_b + (gv_big[:, 1] - lo_b)) * span_b
+                                    + (gv_big[:, 2] - lo_b)
                                 )
-                                if has_rl:
-                                    dst_dev = device_put_process_local(dst_rl, rep_sh)
-                                    val_dev = device_put_process_local(val_rl, rep_sh)
-                                    try:
-                                        for mi in range(len(m_blocks)):
-                                            c1_dev = _get_c_l(k2, mi)
-                                            p1_k = restore_from_host(psi_L_spills[k2][mi])
+                                ord_b = np.argsort(key2)
+                                srt_b = key2[ord_b]
+                            else:
+                                lo_b, span_b = 0, 1
+                                ord_b = np.empty((0,), dtype=np.int64)
+                                srt_b = np.empty((0,), dtype=np.int64)
+
+                            c2_dev = reshard_c2(
+                                c2_chunk_4d,
+                                device_put_process_local(np.int32(ki_off), rep_sh),
+                            )
+                            p2_k = slice_psi_k(
+                                psi_R_allk,
+                                device_put_process_local(np.int32(k_big), rep_sh),
+                            )
+                            try:
+                                for q_slot in range(n_q):
+                                    q_int = q_int_all[q_slot]
+                                    q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
+
+                                    # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
+                                    k1_int = (k_int[k_big] - q_int) % kg
+                                    k1 = k_lut[tuple(int(v) for v in k1_int)]
+                                    g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
+                                    gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
+                                    shifts_lr = [
+                                        g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)
+                                        for a in range(n_L)
+                                    ]
+                                    dst_lr, val_lr, has_lr = _build_stacked_tables_presorted(
+                                        gv_k1, srt_b, ord_b, lo_b, span_b, shifts_lr,
+                                    )
+                                    if has_lr:
+                                        dst_dev = device_put_process_local(dst_lr, rep_sh)
+                                        val_dev = device_put_process_local(val_lr, rep_sh)
+                                        try:
+                                            for mi in range(len(m_blocks)):
+                                                c1_dev = _get_c_l(k1, mi)
+                                                p1_k = _get_psi_l(k1, mi)
+                                                try:
+                                                    Z_acc[q_slot] = prog_lr(
+                                                        Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
+                                                    )
+                                                finally:
+                                                    c1_dev.delete()
+                                                    if not _is_cpu_mesh and not p1_k.is_deleted():
+                                                        p1_k.delete()
+                                        finally:
+                                            dst_dev.delete()
+                                            val_dev.delete()
+
+                                    # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
+                                    if complete_lr:
+                                        k2_int = (k_int[k_big] + q_int) % kg
+                                        k2 = k_lut[tuple(int(v) for v in k2_int)]
+                                        g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
+                                        gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
+                                        shifts_rl = [
+                                            -(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64))
+                                            for a in range(n_L)
+                                        ]
+                                        dst_rl, val_rl, has_rl = _build_stacked_tables_presorted(
+                                            gv_k2, srt_b, ord_b, lo_b, span_b, shifts_rl,
+                                        )
+                                        if has_rl:
+                                            dst_dev = device_put_process_local(dst_rl, rep_sh)
+                                            val_dev = device_put_process_local(val_rl, rep_sh)
                                             try:
-                                                Z_acc[q_slot] = prog_rl(
-                                                    Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
-                                                )
+                                                for mi in range(len(m_blocks)):
+                                                    c1_dev = _get_c_l(k2, mi)
+                                                    p1_k = _get_psi_l(k2, mi)
+                                                    try:
+                                                        Z_acc[q_slot] = prog_rl(
+                                                            Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
+                                                        )
+                                                    finally:
+                                                        c1_dev.delete()
+                                                        if not _is_cpu_mesh and not p1_k.is_deleted():
+                                                            p1_k.delete()
                                             finally:
-                                                c1_dev.delete()
-                                                if not _is_cpu_mesh:
-                                                    p1_k.delete()
-                                    finally:
-                                        dst_dev.delete()
-                                        val_dev.delete()
+                                                dst_dev.delete()
+                                                val_dev.delete()
+                            finally:
+                                c2_dev.delete()
+                                p2_k.delete()
                     finally:
-                        c2_dev.delete()
-                        p2_k.delete()
+                        if not c2_chunk_4d.is_deleted():
+                            c2_chunk_4d.delete()
             finally:
                 psi_R_allk.delete()
             if process_rank() == 0 and (ni == 0 or (ni + 1) % max(1, len(n_blocks) // 5) == 0 or ni + 1 == len(n_blocks)):
@@ -4183,17 +4239,18 @@ def _project_lr_Z_distributed(
         Z_acc.clear()
         return Z_all
     finally:
-        if c_L_spills is not None:
-            for row in c_L_spills:
-                for sp in row:
-                    if sp is not None:
-                        release_host_spill(sp)
-            c_L_spills.clear()
-        for row in psi_L_spills:
-            for sp in row:
-                if sp is not None:
-                    release_host_spill(sp)
+        for sp in c_L_chunks:
+            if sp is not None:
+                release_host_spill(sp)
+        c_L_chunks.clear()
+        if c_L_map is not None:
+            c_L_map.clear()
+        for sp in psi_L_spills:
+            if sp is not None:
+                release_host_spill(sp)
         psi_L_spills.clear()
+        if isinstance(idx0_dev, jax.Array) and not idx0_dev.is_deleted():
+            idx0_dev.delete()
         for z_a in Z_acc:
             if isinstance(z_a, jax.Array) and not z_a.is_deleted():
                 z_a.delete()

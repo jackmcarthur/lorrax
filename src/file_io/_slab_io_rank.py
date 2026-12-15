@@ -56,6 +56,7 @@ from ._rank_local_scratch import (
     _PROMISED_BY_DEV,
     _PROMISE_LOCK,
     _SHARED_FS_TYPES,
+    CollectiveIOGuard,
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
     _dev_of_path,
@@ -129,13 +130,6 @@ _COMPILED: dict = {}
 _LFS_QUOTA_LOCK = threading.Lock()
 _LFS_QUOTA_CACHE: dict[tuple[int, int], tuple[float, int | None]] = {}
 _LFS_QUOTA_TTL_S = 30.0
-
-
-@lru_cache(maxsize=8)
-def _empty_read_fallback(mesh, out_shape):
-    """Cached zero fallback array on read-start OOM (avoids secondary host OOM before agree_io_error)."""
-    sh = NamedSharding(mesh, P(None, None, "x", "y"))
-    return jax.jit(lambda: jnp.zeros(out_shape, dtype=jnp.complex128), out_shardings=sh)
 
 
 def remove_stale_streamed_banks(paths):
@@ -279,6 +273,7 @@ class _Store:
             use_fallocate=True,
             track_promised=False,
             check_free_space=False,
+            collective_close=False,
         )
         try:
             self._scratch.ensure_open(record_err=False)
@@ -359,7 +354,7 @@ class _Store:
             self.host = None
 
 
-class StreamedBank:
+class StreamedBank(CollectiveIOGuard):
     """``n_out`` outputs of a ``[q, tile_r, tile_c]``-per-device operator, one store per device.
 
     ``segments`` ``((rows, cols, rects), ...)``: each segment's local shape and the
@@ -380,6 +375,11 @@ class StreamedBank:
         self.rects = tuple(tuple(tuple(int(v) for v in r) for r in places) for _, _, places in segments)
         self.tile = tuple(int(v) for v in tile)
         self.dir, self.label = Path(root or ".") / "streamed_bank", str(label)
+        self._init_io_guard(
+            io_path=str(self.dir),
+            io_stage_prefix="streamed_bank",
+            collective_close=True,
+        )
         # A store that is read before every record is written (the W bank) reads
         # unwritten records as the zeros the reservation holds (digest 0).
         self.unwritten_zero = bool(unwritten_zero)
@@ -430,11 +430,10 @@ class StreamedBank:
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
-        self.stores, self._inflight, self._error = {}, deque(), None
+        self.stores, self._inflight = {}, deque()
         self._write_bufs = []
         self._row_scratch_lock = threading.Lock()
         self._row_scratch_pool: list[mmap.mmap] = []
-        self._released = False
         self._pool = None
         error = None
         try:
@@ -485,8 +484,22 @@ class StreamedBank:
             _PROMISED[0] += self.promised
             _adjust_dev_promised_locked(self._promised_dev, self.promised)
 
-    def __enter__(self):
-        return self
+    @property
+    def _error(self) -> BaseException | None:
+        return self.current_io_error()
+
+    @_error.setter
+    def _error(self, value: BaseException | None) -> None:
+        with self._io_lock:
+            self._io_err = value
+
+    @property
+    def _released(self) -> bool:
+        return self._io_closed
+
+    @_released.setter
+    def _released(self, value: bool) -> None:
+        self._io_closed = bool(value)
 
     def __exit__(self, exc_type, exc, tb):
         self.release(context_error=exc)
@@ -573,10 +586,14 @@ class StreamedBank:
                 # Main-thread JAX dispatch + synchronous D2H copy (never off-thread!).
                 host = (program(carry, np.int64(row)) if a is None
                         else program(carry, np.int64(row), np.int64(a)))
+                if self.current_io_error() is not None:
+                    del host
+                    continue
                 a_off = 0 if a is None else int(a)
                 file_offset = int(o) * self.S + self.starts[p] + 16 * a_off
                 entries = []
                 held_mmaps = []
+                stage_failed = False
                 try:
                     for shard in host.addressable_shards:
                         store = self.stores[shard.device]
@@ -595,14 +612,26 @@ class StreamedBank:
                             nbytes = int(len(owned))
                             view = memoryview(owned)
                         entries.append((store, view, file_offset, nbytes))
+                except (OSError, MemoryError) as exc:
+                    for buf in held_mmaps:
+                        self._write_bufs.append(buf)
+                    self.record_io_error(exc)
+                    stage_failed = True
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
                     raise
                 finally:
                     del host
+                if stage_failed:
+                    continue
                 try:
                     fut = self._pool.submit(self._land_host_piece, entries)
+                except (OSError, MemoryError) as exc:
+                    for buf in held_mmaps:
+                        self._write_bufs.append(buf)
+                    self.record_io_error(exc)
+                    continue
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
@@ -633,7 +662,7 @@ class StreamedBank:
             # may be routed away on a production rank).
             frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
             where = f" [{Path(frame.filename).name}:{frame.lineno} in {frame.name}]" if frame else ""
-            self._error = self._error or RuntimeError(f"{type(exc).__name__}: {exc}{where}")
+            self.record_io_error(RuntimeError(f"{type(exc).__name__}: {exc}{where}"))
         finally:
             for buf in held_mmaps:
                 self._write_bufs.append(buf)
@@ -642,13 +671,14 @@ class StreamedBank:
     def commit(self):
         while self._inflight:
             self._retire()
-        error = self._error
+        extra_err: BaseException | None = None
         try:
             for store in self.stores.values():
                 store.flush_eviction()
         except BaseException as exc:
-            error = error or exc
-        agree_io_error(error, path=self.dir, stage="streamed_bank.commit")
+            extra_err = exc
+            self.record_io_error(exc)
+        self.agree_io("commit", extra_error=extra_err)
 
     def reader(self, spans, run=None):
         """Each ``(o0, o1)`` or ``(o0, o1, (qa, qb))`` of ``spans`` in turn as one device array
@@ -686,7 +716,17 @@ class StreamedBank:
         runs = tuple((int(a), int(b)) for a, b in runs)
         q_span = None if q_span is None or tuple(q_span) == (0, self.q) else tuple(int(v) for v in q_span)
         key, started = (runs, q_span), time.monotonic()
-        local, futures = self._ahead.pop(key, None) or self._start(*key)
+        start_err: BaseException | None = None
+        cached = self._ahead.pop(key, None)
+        if cached is not None:
+            local, futures = cached
+        else:
+            try:
+                local, futures = self._start(*key)
+            except BaseException as exc:  # noqa: BLE001
+                local, futures = {}, ()
+                start_err = exc
+                self._read_error = self._read_error or exc
         for future in futures:
             try:
                 future.result()
@@ -694,26 +734,30 @@ class StreamedBank:
                 self._read_error = self._read_error or OSError(
                     f"GATE streamed_bank: {self.label} outputs {list(runs)} rows {q_span} unread: {exc!r}")
         self.seconds["wait"] += time.monotonic() - started
-        if then is not None and self.kind != "host":
+        if start_err is None and then is not None and self.kind != "host":
             ahead = (tuple((int(a), int(b)) for a, b in then[0]),
                      None if then[1] is None or tuple(then[1]) == (0, self.q) else tuple(int(v) for v in then[1]))
             if ahead not in self._ahead:
                 while len(self._ahead) >= 2:
                     self._settle(self._ahead.pop(next(iter(self._ahead))))
-                self._ahead[ahead] = self._start(*ahead)
+                try:
+                    self._ahead[ahead] = self._start(*ahead)
+                except BaseException as exc:  # noqa: BLE001
+                    start_err = exc
+                    self._read_error = self._read_error or exc
         qa, qb = (0, self.q) if q_span is None else q_span
         records16 = tuple((qb - qa) * r * c for r, c in self.shapes)
         n_out = sum(b - a for a, b in runs)
         count = n_out * sum(records16) if q_span is not None else n_out * self.S // 16
-        if any(d not in local for d in self.devices):
+        if start_err is None and any(d not in local for d in self.devices):
             self._settle((local, ()))
-            out_shape = (
-                n_out,
-                qb - qa,
-                int(self.mesh.shape["x"]) * self.tile[0],
-                int(self.mesh.shape["y"]) * self.tile[1],
+            start_err = self._read_error or OSError(
+                f"GATE streamed_bank: {self.label} outputs {list(runs)} rows {q_span} start failed"
             )
-            return _empty_read_fallback(self.mesh, out_shape)()
+        elif start_err is not None and local:
+            self._settle((local, ()))
+        # Agree _start() BEFORE entering _unpack so a 1-rank start OOM/OSError never skips JIT.
+        agree_io_error(start_err, path=self.dir, stage="streamed_bank.read_start")
         flat = jax.make_array_from_callback(
             (int(self.mesh.shape["x"]), int(self.mesh.shape["y"]), count),
             NamedSharding(self.mesh, P("x", "y", None)),
@@ -877,40 +921,43 @@ class StreamedBank:
                 freed += store.advise_dontneed(off, length)
         return freed
 
-    def release(self, *, suppress_error: bool = False, context_error: BaseException | None = None):
-        if self._released:
-            return
-        self._released = True
-        error = None
-        try:
-            while self._inflight:
-                self._retire()
-            self._drop_ahead()
-            self._pool = None
-            write_bufs, self._write_bufs = self._write_bufs, []
-            for buf in write_bufs:
-                if isinstance(buf, mmap.mmap) and not buf.closed:
-                    buf.close()
-            free, self._free = self._free, []
-            for buf in free:
-                if isinstance(buf, mmap.mmap) and not buf.closed:
-                    buf.close()
-            with self._row_scratch_lock:
-                row_bufs, self._row_scratch_pool = self._row_scratch_pool, []
-            for buf in row_bufs:
-                if isinstance(buf, mmap.mmap) and not buf.closed:
-                    buf.close()
-            self._close_stores()
-        except BaseException as exc:
-            error = exc
-        if not suppress_error:
-            agreed_err = error or context_error
-            try:
-                agree_io_error(agreed_err, path=self.dir, stage="streamed_bank.release")
-            except RuntimeError:
-                if context_error is not None:
-                    return
-                raise
+    def _drain_io_workers(self) -> None:
+        while self._inflight:
+            self._retire()
+        self._drop_ahead()
+        if self._read_error is not None:
+            self.record_io_error(self._read_error)
+
+    def _release_io_resources(self) -> None:
+        self._pool = None
+        write_bufs, self._write_bufs = self._write_bufs, []
+        for buf in write_bufs:
+            if isinstance(buf, mmap.mmap) and not buf.closed:
+                buf.close()
+        free, self._free = self._free, []
+        for buf in free:
+            if isinstance(buf, mmap.mmap) and not buf.closed:
+                buf.close()
+        with self._row_scratch_lock:
+            row_bufs, self._row_scratch_pool = self._row_scratch_pool, []
+        for buf in row_bufs:
+            if isinstance(buf, mmap.mmap) and not buf.closed:
+                buf.close()
+        self._close_stores()
+
+    def release(
+        self,
+        *,
+        suppress_error: bool = False,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+    ):
+        self.close(
+            context_error=context_error,
+            agree=agree,
+            suppress_error=suppress_error,
+            stage="release",
+        )
 
     def _close_stores(self):
         with _PROMISE_LOCK:

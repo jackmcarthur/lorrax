@@ -283,12 +283,15 @@ class _RestartQStreamer:
         return tile
 
 
-class _DownfoldWProvider:
+from file_io._collective_io_guard import CollectiveIOGuard as _CollectiveIOGuard
+
+
+class _DownfoldWProvider(_CollectiveIOGuard):
     """1-q provider for downfolded ``W_S(q)`` faces: in-memory when small, else ``RankLocalScratchFile``."""
 
     _PJRT_STRIP_BYTES = 256 << 20
 
-    def __init__(self, nk, mu_pad, mesh_xy, *, spill: bool):
+    def __init__(self, nk, mu_pad, mesh_xy, *, spill: bool, scratch_dir: str | None = None):
         self.nk = int(nk)
         self.mu_pad = int(mu_pad)
         self.mesh_xy = mesh_xy
@@ -302,29 +305,40 @@ class _DownfoldWProvider:
         self._record_bytes = int(np.prod(self._shard_shape)) * 16
         self._tiles: dict[int, object] = {}
         self._scratch = None
+        self._init_io_guard(
+            io_path="bsemat_ws_q",
+            io_stage_prefix="bsemat.ws_scratch",
+            collective_close=self.spill,
+        )
         if self.spill:
+            from common.collectives import resolve_scratch_dir
             from file_io._rank_local_scratch import RankLocalScratchFile
+
+            sdir = resolve_scratch_dir(scratch_dir)
             self._scratch = RankLocalScratchFile(
+                scratch_dir=sdir,
                 tag="bsemat_ws_q",
                 agree_prefix="bsemat_ws_q",
                 total_bytes=self.nk * self._record_bytes,
                 unlink_on_open=True,
             )
-            self._scratch.ensure_open(record_err=True)
-            self._scratch.check_errors(agree=True, stage="bsemat.ws_scratch.open")
+            self._io_path = self._scratch.agree_key
+            try:
+                self._scratch.ensure_open(record_err=True)
+                self._scratch.check_errors(agree=True, stage="bsemat.ws_scratch.open")
+            except BaseException:
+                self._scratch.close(suppress_error=True, agree=False)
+                self._scratch = None
+                raise
 
     def _device_get_bounded(self, arr_2d) -> np.ndarray:
         """Pull one process-local 2-D shard in <=256 MiB strips (PJRT pinned-pool cap)."""
-        nrows, ncols = int(arr_2d.shape[0]), int(arr_2d.shape[1])
-        row_bytes = max(1, ncols * 16)
-        if nrows * row_bytes <= self._PJRT_STRIP_BYTES:
-            return np.asarray(jax.device_get(arr_2d), dtype=np.complex128)
-        step = max(1, self._PJRT_STRIP_BYTES // row_bytes)
-        out = np.empty((nrows, ncols), dtype=np.complex128)
-        for r0 in range(0, nrows, step):
-            r1 = min(nrows, r0 + step)
-            out[r0:r1] = np.asarray(jax.device_get(arr_2d[r0:r1]), dtype=np.complex128)
-        return out
+        from common.collectives import _spill_shard_strip_chunked
+
+        host = _spill_shard_strip_chunked(arr_2d, strip_cap=self._PJRT_STRIP_BYTES)
+        if host.dtype != np.complex128:
+            return np.asarray(host, dtype=np.complex128)
+        return host
 
     def put(self, iq: int, tile_2d):
         if not self.spill:
@@ -355,11 +369,19 @@ class _DownfoldWProvider:
             lambda idx: packed[self._idx_to_pos[idx]],
         )
 
-    def close(self):
-        self._tiles.clear()
+    def _drain_io_workers(self) -> None:
         if self._scratch is not None:
-            self._scratch.close()
-            self._scratch = None
+            self._scratch._drain_io_workers()
+            err = self._scratch.current_io_error()
+            if err is not None:
+                self.record_io_error(err)
+
+    def _release_io_resources(self) -> None:
+        self._tiles.clear()
+        sc = self._scratch
+        self._scratch = None
+        if sc is not None:
+            sc.close(suppress_error=True, agree=False)
 
 
 @lru_cache(maxsize=None)
@@ -1499,7 +1521,10 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
 
         ws_bytes_per_rank = nk * 16 * mu_S_pad * mu_S_pad // max(int(mesh_xy.size), 1)
         spill_ws = ws_bytes_per_rank > DIRECT_CHUNK_BYTES
-        w_provider = _DownfoldWProvider(nk, mu_S_pad, mesh_xy, spill=spill_ws)
+        ws_scratch_dir = os.path.dirname(os.path.abspath(str(restart))) if restart else None
+        w_provider = _DownfoldWProvider(
+            nk, mu_S_pad, mesh_xy, spill=spill_ws, scratch_dir=ws_scratch_dir,
+        )
         q0_update_tile = _j(mesh_xy, ("x", "y"), _q0_update_tile_op)
         eig = dla.plan("eigh", mesh_xy, backend="auto", n=mu_S_pad,
                        budget_bytes=shared_device_room("bsemat downfold eigh"))
@@ -1990,15 +2015,25 @@ def _write_direct_and_exchange_1q(
     stage_buf = None
     _PJRT_ROW_STRIP_BYTES = 256 << 20
     if use_scratch:
+        from common.collectives import resolve_scratch_dir
         from file_io._rank_local_scratch import RankLocalScratchFile
+
+        direct_scratch_dir = resolve_scratch_dir(
+            os.path.dirname(os.path.abspath(str(out_path))) if out_path else None
+        )
         scratch = RankLocalScratchFile(
+            scratch_dir=direct_scratch_dir,
             tag="bsemat_direct_stage",
             agree_prefix="bsemat_direct_stage",
             total_bytes=nk * nk * pair_rec_bytes,
             unlink_on_open=True,
         )
-        scratch.ensure_open(record_err=True)
-        scratch.check_errors(agree=True, stage="bsemat.direct_scratch.open")
+        try:
+            scratch.ensure_open(record_err=True)
+            scratch.check_errors(agree=True, stage="bsemat.direct_scratch.open")
+        except BaseException:
+            scratch.close(suppress_error=True, agree=False)
+            raise
     else:
         stage_buf = np.empty((nk, nk, *pair_rec_shape), dtype=np.float64)
 
@@ -2057,6 +2092,7 @@ def _write_direct_and_exchange_1q(
                         stage_buf[kp_i, k_i, 2, di] = b_shards[di][bi]
         del W_iq_3d
 
+    ctx_err: BaseException | None = None
     try:
         with timing.section("rows"):
             if w_provider is not None:
@@ -2117,9 +2153,12 @@ def _write_direct_and_exchange_1q(
                 del arr_x
             with timing.section("write"):
                 io.sync_writes()
+    except BaseException as exc:
+        ctx_err = exc
+        raise
     finally:
         if scratch is not None:
-            scratch.close()
+            scratch.close(context_error=ctx_err)
         stage_buf = None
     return np.asarray(jax.device_get(fro_dev), dtype=np.float64)
 

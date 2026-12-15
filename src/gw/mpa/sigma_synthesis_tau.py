@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import jax
 import jax.numpy as jnp
@@ -19,12 +19,9 @@ from gw.wavefunction_bundle import parent_sigma_operands, sigma_face_kernel_kwar
 from runtime.padding import pad_to_axis
 
 from .sigma_tangential import (
-    _W_PAIR_TILES,
     _admit,
-    _tangential_lg_cuts,
-    _tangential_row_realizer,
     _tangential_subtile_realizer,
-    synthesize_tangential_row_window,
+    synthesize_tangential_slab,
 )
 
 log = get_logger("gw")
@@ -440,115 +437,100 @@ def _sigma_window_spec(
     )
 
 
-def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout,
-                                         meta, mesh_xy, *, slab_plan=None):
-    """Build fused 1D μ-row or 2D ``SubTile2DGrid`` ``"axis"`` tangential W(τ) + ``realize_pair`` Σ kernel.
+def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout,
+                                meta, mesh_xy, *, slab_plan=None):
+    """Unified slab-aware tangential W(τ) + Σ(τ) builder (``1×1`` and ``N_r×N_c`` slabs).
 
-    When ``slab_plan is None``, builds the 1D row-window synthesis kernel
-    (returning ``None`` when no orbit cut splits the local rows).
-    When ``slab_plan`` is a 2D ``SigmaSubTile2DPlan``, builds the unified 2D
-    ``(μ_b, ν_c)`` sub-tile ``"axis"`` synthesis kernel sharing ``SubTile2DGrid``'s
-    Col-Outer ``c`` / Row-Inner ``b`` loop and ``window_load_2d`` tables with GN-PPM.
+    Decouples W-synthesis + native ``lorrax_lg_project`` FFI OUT of the inner
+    ``R``-window loop:
+      - ``slab_plan is None`` (full ``1×1`` panel): synthesizes ``(W, Wt)`` ONCE
+        per τ-node via ``w_synthesis.w_kernel`` and delegates the inner ``R``-window
+        scan (with traced device ``pass_windows``) to ``_get_sigma_kij_kernel``.
+      - ``slab_plan is not None`` (outer ``(S_rows, S_cols)`` slab): synthesizes
+        and native-FFI projects ``(W_slab, Wt_slab)`` ONCE per outer slab and τ-node
+        (supporting ``"local"``, ``"axis"``, and ``"face"`` layouts), then hands
+        ``(W_slab, Wt_slab)`` to ``_get_sigma_kij_kernel(..., pole_slab_spec=slab_plan.spec)``
+        so the inner ``R``-window scan ONLY slices ``(W_slab, Wt_slab)`` and runs
+        ``build_G -> kconv -> Sigma_c`` (with P3 shared ``kconv9`` across brackets).
     """
-    from common.contract_bands import contract_bands_block_reshard
-    from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
-                                    make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows)
     from distrib_la import gemm_plan
-    from gw.greens_function_kernel import (build_G_parents, has_antiunitary_rows,
-                                           sigma_kconv_scratch, uses_device_conj_b)
     from gw.ppm_accumulators import window_pairing
-    from gw.ppm_tau_kernel import (_compact_bracket_intervals, _finish_brackets,
-                                   _sigma_row_bytes, _tau_bracket_phases,
-                                   sigma_kconv_tables, sigma_pass_bytes)
-    from gw.subtile_stream import (GREEN_ROWS_SPEC, _window_table, is_psi_nmu_sharding, orbit_cuts,
-                                   plan_windows, projection_complete, scan_passes,
-                                   window_green_rows, window_load, window_load_2d,
-                                   window_mun_rows_from_nmu, window_rows, window_tables,
-                                   window_tables_2d)
+    from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
+    from gw.subtile_stream import is_psi_nmu_sharding
     from .sector_sigma import _zeros
 
-    is_2d = slab_plan is not None
-    rs = (getattr(w_synthesis, "_subtile_synth", None) if is_2d
-          else getattr(w_synthesis, "_row_synth", None))
+    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    is_slab = slab_plan is not None
+    eff_sum_layout = "axis" if is_slab else sum_layout
+    g_load = sigma_kconv_tables(mesh_xy, spec.k_unfold_plan)
+    w_layout_attr = getattr(w_synthesis, "layout", None)
+
+    face_kw = dict(spec.face_kwargs)
+    face_kw.setdefault("k_unfold_plan", spec.k_unfold_plan)
+    sigma_kij = _get_sigma_kij_kernel(
+        mesh_xy=mesh_xy, kgrid=kgrid, brackets=spec.brackets,
+        q_wedge=w_synthesis.q_wedge, sum_layout=eff_sum_layout,
+        defer_finish=spec.defer_finish,
+        pole_slab_spec=(slab_plan.spec if is_slab else None),
+        **face_kw)
+    left_face_is_nmu = bool((not is_slab) and eff_sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
+    sigma_kij_fn = (
+        sigma_kij.for_left_nmu(left_face_is_nmu)
+        if (eff_sum_layout == "face" and hasattr(sigma_kij, "for_left_nmu"))
+        else sigma_kij
+    )
+
+    if not is_slab:
+        pass_windows_host = getattr(sigma_kij, "_pass_windows_host", None)
+        pass_windows_dev = (
+            None if pass_windows_host is None
+            else device_put_process_local_cached(pass_windows_host, NamedSharding(mesh_xy, P()))
+        )
+        if pass_windows_dev is None:
+            def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
+                               kconv_t, sigma_kij=sigma_kij_fn):
+                return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions, kconv_t)
+            kc_tables = g_load
+        else:
+            def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
+                               kconv_t, sigma_kij=sigma_kij_fn):
+                g_l, pw_dev = kconv_t
+                return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions,
+                                 g_l, pass_windows=pw_dev)
+            kc_tables = (g_load, pass_windows_dev)
+        scalar_spatial.price = sigma_pass_price(sigma_kij)
+        spatial_key = (
+            "scalar-parent", mesh_xy, kgrid, spec.brackets, eff_sum_layout,
+            bool(left_face_is_nmu), bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
+            pass_windows_dev is not None,
+            tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+        return SynthesisTau(
+            scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
+            "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
+            kconv_tables=kc_tables,
+            overlap=window_pairing(mesh_xy),
+            uses_face_summa=(eff_sum_layout == "face" or w_layout_attr == "face"))
+
+    # Decoupled outer slab (S_rows, S_cols) + inner R-slice.
+    rs = getattr(w_synthesis, "_subtile_synth", None)
     if rs is None:
         return None
-    if is_2d:
-        sum_layout = "axis"
-    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    nk = int(np.prod(kgrid))
-    _, nb, n_rmu, ns = (int(v) for v in spec.face_kwargs["face_shape"])
-    nb_sig = nb if spec.face_kwargs.get("face_band_extent") is None else int(spec.face_kwargs["face_band_extent"])
-    n_parent = int(spec.k_unfold_plan.n_parent)
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    local_rows, nu = n_rmu // px, n_rmu // py
-    g_tables = spec.k_unfold_plan.unfold_load_tables()
-    pair = dataclasses.replace(w_synthesis.q_wedge, values=None, load=None, trs_rule="pair_transpose")
-    w_tables = pair.load_tables(mesh_xy)
-    n_w = int(w_tables.n_parent)
-    partner = int(has_antiunitary_rows(spec.k_unfold_plan))
-    backend = kconv_backend(mesh_xy, kgrid)
-    use_fused_w_plan = (backend == "mathdx")
-    b_max = max(p["count"] for p in rs["panels"])
-    from distrib_la import active_weights_on_load, mesh_platform
-    _all_id_rs = all(bool(p.get("identity", False)) for p in rs["panels"])
-    _weights_on_load_rs = bool(active_weights_on_load(mesh_platform(mesh_xy)))
-    _w_col_rs = 0.0 if _all_id_rs else max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(b_max)
-    _w_const_rs = (
-        16.0 * float(b_max) * float(rs["width"])
-        if (rs["layout"] == "axis" and not _weights_on_load_rs) else 0.0
-    )
-    if is_2d:
-        R = int(slab_plan.R)
-        S_rows = int(slab_plan.S_rows)
-        S_cols = int(slab_plan.S_cols)
-        n_passes = int(slab_plan.W_max)
-        windows = None
-    else:
-        S_rows = local_rows
-        S_cols = nu
-        row_sigma = _sigma_row_bytes(
-            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-            ns=ns, nu=nu, partner=partner, static=False, fused_w=use_fused_w_plan)
-        row_w_extra = int(math.ceil(_w_col_rs * float(nu) + _w_const_rs))
-
-        def _combined_cuts():
-            g_c = set(orbit_cuts(g_tables.lsrc, px, ns))
-            w_c = set(orbit_cuts(w_tables.lsrc, px, 1))
-            lg_c = set(_tangential_lg_cuts(meta, rs["header"], (0, n_w), mesh_xy=mesh_xy))
-            return sorted(g_c & w_c & lg_c)
-
-        _row_tile_cap = rs.get("tile_bytes")
-        if _row_tile_cap is None:
-            from lxkit import memory as _lx_mem_st
-            from runtime.tiles import TILE_BYTES as _ST_TILE_BYTES
-            _row_tile_cap = _lx_mem_st.room_cap_bytes(
-                0.35, floor=_ST_TILE_BYTES, ceil=1 << 50,
-            )
-        R, windows = plan_windows(local_rows, row_sigma + row_w_extra, _combined_cuts,
-                                  tile_bytes=_row_tile_cap)
-        if len(windows) <= 1 or int(R) >= local_rows:
-            return None
-        R = int(R)
-        n_passes = len(windows)
-
-    row_w_extra_eff = int(math.ceil(_w_col_rs * float(S_cols) + _w_const_rs))
-    has_col_subtile = bool(is_2d and S_cols < nu)
+    m = int(rs["m"])
+    local_rows, nu = m // px, m // py
+    n_w = int(rs["nq"])
+    S_rows, S_cols, R = int(slab_plan.S_rows), int(slab_plan.S_cols), int(slab_plan.R)
+    has_col_subtile = bool(S_cols < nu)
+    is_full_1x1 = (S_rows == local_rows and S_cols == nu)
+    w_layout = str(rs["layout"])
+    is_local_w = (w_layout == "local")
     n_right_global = py * S_cols
-    w_synthesis.tile_bytes = 16 * n_w * R * S_cols
-    w_layout = rs["layout"]
-    in_layout = str(spec.face_kwargs.get("layout", "face") or "face")
-    left_face_is_nmu = bool((not is_2d) and sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
-    if is_2d:
-        spatial_key = (
-            "scalar-parent-subtile-2d-synth", mesh_xy, kgrid, spec.brackets, "axis",
-            bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(), slab_plan.spec,
-            tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
-    else:
-        spatial_key = (
-            "scalar-parent-row-synth", mesh_xy, kgrid, spec.brackets, sum_layout, in_layout,
-            bool(left_face_is_nmu), bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
-            R, n_passes, tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+    w_synthesis.tile_bytes = 16 * n_w * S_rows * S_cols
 
+    spatial_key = (
+        "scalar-parent-slab-synth", mesh_xy, kgrid, spec.brackets, "axis",
+        bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(), slab_plan.spec, w_layout,
+        tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
     reuse = _cached_windowed_reuse(spatial_key, w_synthesis.key)
     if reuse is not None:
         price, lg_host_specs, cached_spatial_for = reuse
@@ -560,95 +542,74 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
         return SynthesisTau(
             _SpatialPriceCarrier(price), w_synthesis, prepared[1], prepared[3], w_synthesis.native,
             "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
-            kconv_tables=(sigma_kconv_tables(mesh_xy, spec.k_unfold_plan), placed_lg_tables),
-            overlap=(False if is_2d else window_pairing(mesh_xy)),
+            kconv_tables=(g_load, placed_lg_tables),
+            overlap=False,
             row_spatial_for=cached_spatial_for,
-            uses_face_summa=((w_layout == "face") if is_2d else (sum_layout == "face" or w_layout == "face")),
-            has_slab_args=is_2d,
+            uses_face_summa=(w_layout == "face"),
+            has_slab_args=True,
             _windowed_reuse=reuse)
 
-    selectors = (None,) if spec.brackets is None else tuple(
-        (int(lo), None if hi is None else int(hi)) for lo, hi in spec.brackets)
-    n_br = len(selectors)
-    mult = -1.0 / np.sqrt(float(nk))
-    if has_col_subtile:
-        tables = window_tables_2d(g_tables, R, S_cols, px, py, ns)
-        w_win_tables = window_tables_2d(w_tables, R, S_cols, px, py, 1)
-    else:
-        tables = window_tables(g_tables, R, px, ns)
-        w_win_tables = window_tables(w_tables, R, px, 1)
-    use_fused_w = (backend == "mathdx") or (n_br == 1)
-    kconv9 = None if use_fused_w else make_kfft_klead_unfold(
-        mesh_xy, kgrid, w_win_tables if has_col_subtile else w_tables, norm="ortho")
-    g_gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_right_global * ns, nq=n_parent,
-                       dtype=jnp.complex128, layout=sum_layout, enable_active_range=True,
-                       warmup=False)
-    conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
-                                   store_rows=spec.k_unfold_plan.parent_full_rows,
-                                   norm="ortho", mult=mult,
-                                   w_tables=(w_win_tables if use_fused_w else None))
-    use_conj_right = (sum_layout == "axis" and uses_device_conj_b(mesh_xy))
-    sizes = dict(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, n_rmu=n_rmu, ns=ns,
-                 px=px, py=py, partner=partner, static=False)
-    price = sigma_pass_bytes(
-        **sizes, R=R, passes=n_passes, sum_layout=sum_layout,
-        stores_rows_in_kernel=conv.stores_rows_in_kernel, fused_w=use_fused_w,
-        conj_on_load=use_conj_right,
-        local_rows_override=(S_rows if is_2d else None),
-        nu_override=(S_cols if has_col_subtile else None),
-        scratch=lambda rows: (
-            klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(S_cols), fused_w=True)
-            if (use_fused_w and backend == "mathdx")
-            else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=S_cols, mesh=mesh_xy)))
-    output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
-    price["new"] = float(price["new"]) + float(R * row_w_extra_eff)
+    price = dict(sigma_pass_price(sigma_kij) or {})
+    price["new"] = float(price.get("new", 0.0)) + 2.0 * 16.0 * float(n_w) * float(S_rows) * float(S_cols)
     price["R"] = int(R)
     price["nu_eff"] = int(S_cols)
-    project = contract_bands_block_reshard(
-        mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
-        right_face_shape=(n_parent, nb, n_right_global, ns), face_band_extent=nb_sig,
-        row_block=None if output_blocks == (None,) else stored_rows)
-    finish = project.finish
-    defer_finish = bool(spec.defer_finish)
-    energy_windows = bool(spec.face_kwargs.get("energy_windows", False))
-    partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
 
     panel_plans = []
-    for p in rs["panels"]:
-        lo_q, hi_q = p["span"]
-        count = int(p["count"])
-        w_gemm = gemm_plan(mesh_xy, m=px * R, k=rs["width"], n=n_right_global, nq=count,
-                           dtype=np.complex128, layout=rs["layout"],
-                           enable_active_range=True, warmup=False)
-        if is_2d:
-            win_realize = _tangential_subtile_realizer(
-                meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R, S_nu=S_cols,
-                tables=p["tables"], traced_tables=True)
-        else:
-            win_realize = _tangential_row_realizer(
-                meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R,
-                tables=p["tables"], traced_tables=True)
-        panel_plans.append((lo_q, hi_q, count, w_gemm, win_realize))
+    if not is_full_1x1:
+        for p in rs["panels"]:
+            lo_q, hi_q = p["span"]
+            count = int(p["count"])
+            pad_count = int(p.get("pad_count", count))
+            w_gemm = None if is_local_w else gemm_plan(
+                mesh_xy, m=px * S_rows, k=rs["width"], n=n_right_global, nq=pad_count,
+                dtype=np.complex128, layout=w_layout, enable_active_range=True, warmup=False)
+            slab_realize = _tangential_subtile_realizer(
+                meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=S_rows, S_nu=S_cols,
+                tables=p["tables"], traced_tables=True,
+                pad_to=(pad_count if pad_count > count else None),
+                used_ops_override=p.get("used_ops_override"),
+                pad_op_entries=p.get("pad_op_entries"),
+                force_csr=bool(p.get("force_csr", False)))
+            panel_plans.append((lo_q, hi_q, count, pad_count, w_gemm, slab_realize))
 
     width_k, n_chunks_k, chunked_k = int(rs["width"]), int(rs["n_chunks"]), bool(rs["chunked"])
     weights_fn = rs["weights_fn"]
 
-    def _make_windowed_spatial(orientation):
-        def _synth_window(factors_by_panel, poles_by_panel, intervals, lg_tables_list,
-                          e_ref_b, t_node, s_full, lo, hi, cs=None, clo=None, chi=None):
+    def _w_kernel_for_orient(orientation):
+        if orientation == "pair":
+            return w_synthesis.w_kernel
+        pick = getattr(w_synthesis, "branch_orientation", None)
+        wk_for = getattr(w_synthesis, "w_kernel_for", None)
+        if pick is not None and wk_for is not None:
+            for sp in ("cond", "val"):
+                if pick(sp) == orientation:
+                    return wk_for(sp)
+        return w_synthesis.w_kernel
+
+    def _make_slab_spatial(orientation):
+        full_w_kernel = _w_kernel_for_orient(orientation) if is_full_1x1 else None
+
+        def _synth_slab(factors_by_panel, poles_by_panel, intervals, lg_tables_list,
+                        e_ref_b, t_node, rs_s, rlo_s, rhi_s, cs_s, clo_s, chi_s):
             pair_w = None
-            for (lo_q, hi_q, count, w_gemm, win_realize), factors, poles2, rr_lg in zip(
+            for (lo_q, hi_q, count, pad_count, w_gemm, slab_realize), factors, poles2, rr_lg in zip(
                     panel_plans, factors_by_panel, poles_by_panel, lg_tables_list):
                 ranges = intervals[lo_q:hi_q]
+                if pad_count > count:
+                    ranges = jnp.pad(ranges, ((0, pad_count - count), (0, 0)))
                 if pair_w is not None:
                     pair_w, factors, poles2 = jax.lax.optimization_barrier((pair_w, factors, poles2))
+                cs_arg = cs_s if is_local_w else None
+                snu_arg = S_cols if is_local_w else None
                 if not chunked_k:
-                    raw_plus, raw_part = synthesize_tangential_row_window(
+                    raw_plus, raw_part = synthesize_tangential_slab(
                         *factors, poles2, jnp.clip(ranges, 0, width_k), e_ref_b, t_node,
-                        mesh_xy=mesh_xy, gemm=w_gemm, s=s_full, R=R, layout=w_layout,
+                        mesh_xy=mesh_xy, gemm=w_gemm, rs=rs_s, S_mu=S_rows,
+                        cs=cs_arg, S_nu=snu_arg, layout=w_layout,
                         weights_fn=weights_fn, active_range=True, orientation=orientation)
                 else:
-                    def _chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, w_gemm=w_gemm):
+                    def _chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges,
+                               w_gemm=w_gemm, cs_arg=cs_arg, snu_arg=snu_arg):
                         selected = jnp.clip(ranges - j * width_k, 0, width_k)
 
                         def _add(acc):
@@ -656,9 +617,10 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
                                 tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
                                       for f in factors),
                                 jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
-                            p_plus, p_part = synthesize_tangential_row_window(
+                            p_plus, p_part = synthesize_tangential_slab(
                                 *faces, poles_j, selected, e_ref_b, t_node,
-                                mesh_xy=mesh_xy, gemm=w_gemm, s=s_full, R=R, layout=w_layout,
+                                mesh_xy=mesh_xy, gemm=w_gemm, rs=rs_s, S_mu=S_rows,
+                                cs=cs_arg, S_nu=snu_arg, layout=w_layout,
                                 weights_fn=weights_fn, active_range=True, orientation=orientation)
                             return acc[0] + p_plus, acc[1] + p_part
                         return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
@@ -666,268 +628,85 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
 
                     raw_plus, raw_part = jax.lax.fori_loop(
                         0, n_chunks_k, _chunk,
-                        (_zeros(mesh_xy, (count, px * R, n_right_global))(),) * 2)
-                if orientation == "pair" or getattr(win_realize, "is_identity", False):
-                    part = (win_realize(raw_plus, raw_part, s_full, lo, hi, cs, clo, chi, rr_lg)
-                            if is_2d else win_realize(raw_plus, raw_part, s_full, lo, hi, rr_lg))
+                        (_zeros(mesh_xy, (pad_count, px * S_rows, n_right_global))(),) * 2)
+                if orientation == "pair" or getattr(slab_realize, "is_identity", False):
+                    part = slab_realize(raw_plus, raw_part, rs_s, rlo_s, rhi_s, cs_s, clo_s, chi_s, rr_lg)
                 else:
                     part = (raw_plus, raw_part)
-                if pair_w is None and (lo_q, hi_q) == (0, n_w):
+                if pair_w is None and (lo_q, hi_q) == (0, n_w) and pad_count == count:
                     pair_w = part
                 else:
-                    base = (_zeros(mesh_xy, (n_w, px * R, n_right_global))(),) * 2 if pair_w is None else pair_w
-                    pair_w = tuple(b.at[lo_q:hi_q].add(v) for b, v in zip(base, part))
+                    base = (_zeros(mesh_xy, (n_w, px * S_rows, n_right_global))(),) * 2 if pair_w is None else pair_w
+                    pair_w = tuple(
+                        b.at[lo_q:hi_q].add(v[:count] if pad_count > count else v)
+                        for b, v in zip(base, part))
             return pair_w
 
-        def _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                  E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
-                  slab_windows=None, col_spec=None):
-            factors_by_panel, poles_by_panel, intervals, w_load = w_operands[:4]
-            g_load, lg_tables_list = kconv_tables
-            if sum_layout == "axis":
-                rows_spec = GREEN_ROWS_SPEC
-            elif left_face_is_nmu:
-                rows_spec = P(None, None, None, "y") if in_layout == "axis" else P(None, "x", None, "y")
+        @jax.jit
+        def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                    E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
+                    slab_windows, col_spec):
+            g_l, lg_tables_list = kconv_tables
+            if is_full_1x1:
+                W_slab, Wt_slab, w_load = full_w_kernel(*w_operands, E_ref_B, t_node)
             else:
-                rows_spec = P(None, None, "x", None) if in_layout == "axis" else P(None, None, "x", "y")
-            right_spec = (
-                P(None, None, "y") if sum_layout == "axis"
-                else (P(None, None, None, "y") if in_layout == "axis" else P(None, "x", None, "y"))
+                factors_by_panel, poles_by_panel, intervals, w_load = w_operands[:4]
+                cs_s, clo_s, chi_s = col_spec[0], col_spec[1], col_spec[2]
+                if int(col_spec.shape[0]) >= 6:
+                    rs_s, rlo_s, rhi_s = col_spec[3], col_spec[4], col_spec[5]
+                else:
+                    # Fallback for 3-int col_spec: recover outer slab [rs, rlo, rhi) from slab_windows.
+                    active_w = slab_windows[:, 3] > slab_windows[:, 2]
+                    rs_s = slab_windows[0, 0] - slab_windows[0, 1]
+                    rlo_s = jnp.min(jnp.where(active_w, slab_windows[:, 1] + slab_windows[:, 2], S_rows))
+                    rhi_s = jnp.max(jnp.where(active_w, slab_windows[:, 1] + slab_windows[:, 3], 0))
+                W_slab, Wt_slab = _synth_slab(
+                    factors_by_panel, poles_by_panel, intervals, lg_tables_list,
+                    E_ref_B, t_node, rs_s, rlo_s, rhi_s, cs_s, clo_s, chi_s)
+            # Decoupling barrier: (W_slab, Wt_slab) is synthesized & FFI-projected ONCE per
+            # outer slab; inner R-window scan inside sigma_kij_fn ONLY slices (W_slab, Wt_slab).
+            W_slab, Wt_slab = jax.lax.optimization_barrier((W_slab, Wt_slab))
+            return sigma_kij_fn(
+                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                E_A, mask_A, E_ref_A, t_node, W_slab, Wt_slab, w_load, g_l,
+                slab_windows=slab_windows,
+                col_spec=(col_spec[:3] if has_col_subtile else None),
             )
-            rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
-            g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
-            left_all, right_all = projection_complete(
-                psi_proj_xr, psi_proj_yn, mesh_xy, input_layout=in_layout)
-            n_live, live_idx, live_lo, live_hi = _compact_bracket_intervals(
-                E_A, mask_A, selectors, energy_windows=energy_windows)
-            phases_all = _tau_bracket_phases(E_A, mask_A, E_ref_A, t_node)
-            accs = jax.lax.with_sharding_constraint(
-                jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
-            output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
-                (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
-
-            def _green_window(s_in):
-                if sum_layout == "axis":
-                    return window_green_rows(rows_all, mesh_xy, s_in, R)
-                if left_face_is_nmu:
-                    return window_mun_rows_from_nmu(rows_all, mesh_xy, s_in, R, input_layout=in_layout)
-                return window_rows(rows_all, mesh_xy, s_in, R, axis=2, spec=rows_spec)
-
-            def _one_pass(accs, Wp, Wtp, g_rows, left_w, w_pass, g_pass, rows_live):
-                w_prep = None if use_fused_w else kconv9(Wp, Wtp, w_pass, live=rows_live)
-                faces = (left_w, right_all)
-
-                def _call_conv(G_in, Gt_in, *, conj_partner, block_rows=None, live_in=None):
-                    if use_fused_w:
-                        return conv(G_in, Gt_in, Wp, Wt=Wtp, conj_partner=conj_partner,
-                                    rows=block_rows, load=g_pass, w_load=w_pass, live=live_in)
-                    return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
-                                rows=block_rows, load=g_pass, live=live_in)
-
-                def _eval_bracket(acc, bounds_b):
-                    G = build_G_parents(
-                        g_rows, g_right if sum_layout == "face" else None,
-                        phases=phases_all, layout=sum_layout, gemm=g_gemm,
-                        k_unfold_plan=spec.k_unfold_plan, real_weights=False,
-                        band_range=bounds_b, right=g_right if sum_layout == "axis" else None,
-                        conj_right=use_conj_right)
-                    if output_blocks == (None,):
-                        sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                           live_in=rows_live)
-                        return project.accumulate(faces, sigma, acc=acc)
-
-                    out_idx_tbl = jax.lax.optimization_barrier(
-                        jnp.arange(len(output_blocks), dtype=jnp.int32))
-
-                    def _obody(total, j):
-                        total, j, bounds = jax.lax.optimization_barrier((
-                            total, j, jax.lax.dynamic_index_in_dim(
-                                output_bounds, j, 0, keepdims=False)))
-                        lo_b = jnp.maximum(bounds[0], rows_live[0])
-                        live_r = jnp.stack((lo_b, jnp.maximum(lo_b, jnp.minimum(bounds[1], rows_live[1]))))
-
-                        def _blk(total, block_rows):
-                            source_rows = jnp.asarray(x_block_rows(block_rows))
-                            stored_live = jnp.stack((jnp.sum(source_rows < live_r[0]),
-                                                     jnp.sum(source_rows < live_r[1]))).astype(jnp.int32)
-                            sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                               block_rows=block_rows, live_in=stored_live)
-                            return project.accumulate(faces, sigma, rows=block_rows, acc=total)
-                        branches = tuple(partial(_blk, block_rows=blk) for blk in output_blocks)
-                        return jax.lax.switch(j, branches, total), None
-                    return jax.lax.scan(_obody, acc, out_idx_tbl, unroll=1)[0]
-
-                if n_br == 1:
-                    bounds_0 = (live_lo[0], live_hi[0])
-                    if spec.brackets is None:
-                        return _eval_bracket(accs, bounds_0)
-                    return jax.lax.cond(
-                        n_live > 0, lambda a: _eval_bracket(a, bounds_0), lambda a: a, accs)
-
-                def _bracket_step(j, accs_cur):
-                    b_id, lo_b, hi_b = jax.lax.optimization_barrier((
-                        jax.lax.dynamic_index_in_dim(live_idx, j, axis=0, keepdims=False),
-                        jax.lax.dynamic_index_in_dim(live_lo, j, axis=0, keepdims=False),
-                        jax.lax.dynamic_index_in_dim(live_hi, j, axis=0, keepdims=False),
-                    ))
-                    acc_b = jax.lax.with_sharding_constraint(
-                        jax.lax.dynamic_slice_in_dim(accs_cur, b_id, 1, axis=0), partial_spec)
-                    acc_b = _eval_bracket(acc_b, (lo_b, hi_b))
-                    return jax.lax.with_sharding_constraint(
-                        jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_b, b_id, axis=0),
-                        partial_spec)
-
-                return jax.lax.fori_loop(0, n_live, _bracket_step, accs)
-
-            if is_2d:
-                cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
-
-                def _slab_step(accs_cur, row_spec):
-                    s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
-                        (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
-
-                    def _do_pass(a):
-                        Wp, Wtp = _synth_window(
-                            factors_by_panel, poles_by_panel, intervals, lg_tables_list,
-                            E_ref_B, t_node, s_full, lo, hi, cs, clo, chi)
-                        if has_col_subtile:
-                            w_pass = window_load_2d(
-                                w_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, 1)
-                            g_pass = window_load_2d(
-                                g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, ns)
-                        else:
-                            w_pass = window_load(w_load, mesh_xy, s_full, lo, hi, R)
-                            g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
-                        return _one_pass(
-                            a, Wp, Wtp,
-                            _green_window(s_rel),
-                            jnp.conj(window_rows(left_all, mesh_xy, s_rel, R, axis=3, live=(lo, hi))),
-                            w_pass,
-                            g_pass,
-                            jnp.stack([lo, hi]).astype(jnp.int32),
-                        )
-
-                    return jax.lax.cond(hi > lo, _do_pass, lambda a: a, accs_cur), None
-
-                accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
-            else:
-                def _step(s, lo, hi, accs):
-                    Wp, Wtp = _synth_window(
-                        factors_by_panel, poles_by_panel, intervals, lg_tables_list,
-                        E_ref_B, t_node, s, lo, hi)
-                    return _one_pass(accs, Wp, Wtp, _green_window(s),
-                                     jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
-                                     window_load(w_load, mesh_xy, s, lo, hi, R),
-                                     window_load(g_load, mesh_xy, s, lo, hi, R, ns),
-                                     jnp.stack([lo, hi]).astype(jnp.int32))
-
-                accs = scan_passes(windows, _step, accs)
-
-            if defer_finish:
-                if spec.brackets is None:
-                    return jax.lax.with_sharding_constraint(
-                        accs[0], NamedSharding(mesh_xy, P(("x", "y"), None, None)))
-                return jax.lax.with_sharding_constraint(
-                    accs, NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
-            if spec.brackets is None:
-                return finish(accs)
-            return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
-
-        if is_2d:
-            @jax.jit
-            def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                        E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
-                        slab_windows, col_spec):
-                return _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                             E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
-                             slab_windows=slab_windows, col_spec=col_spec)
-        else:
-            @jax.jit
-            def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                        E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables):
-                return _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                             E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables)
 
         _kernel.price = price
         return _kernel
 
     orient_cache: dict = {}
 
-    def _windowed_spatial_for(orientation):
+    def _slab_spatial_for(orientation):
         if orientation not in orient_cache:
-            orient_cache[orientation] = _make_windowed_spatial(orientation)
+            orient_cache[orientation] = _make_slab_spatial(orientation)
         return orient_cache[orientation]
 
-    if is_2d:
-        log.debug(
-            f"Sigma tangential 2D sub-tile axis synthesis: "
-            f"{slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} "
-            f"(S={S_rows}x{S_cols}, R={R}, W_max={n_passes})")
-    else:
-        log.debug(f"Sigma tangential 1D row synthesis: {n_passes} row pass(es) of {R}/{local_rows} rows")
-    lg_host_specs = tuple((rr.lg_tables_host, rr.lg_tables_specs) for _, _, _, _, rr in panel_plans)
+    log.debug(
+        f"Sigma tangential decoupled slab synthesis ({w_layout}): "
+        f"{slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} "
+        f"(S={S_rows}x{S_cols}, R={R}, W_max={slab_plan.W_max})")
+    lg_host_specs = tuple((rr.lg_tables_host, rr.lg_tables_specs) for _, _, _, _, _, rr in panel_plans)
     placed_lg_tables = tuple(
         tuple(device_put_process_local_cached(a, NamedSharding(mesh_xy, sp))
               for a, sp in zip(host_t, spec_t))
         for host_t, spec_t in lg_host_specs
     )
-    reuse = (price, lg_host_specs, _windowed_spatial_for)
+    reuse = (price, lg_host_specs, _slab_spatial_for)
     return SynthesisTau(
         _SpatialPriceCarrier(price), w_synthesis, prepared[1], prepared[3], w_synthesis.native,
         "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
-        kconv_tables=(sigma_kconv_tables(mesh_xy, spec.k_unfold_plan), placed_lg_tables),
-        overlap=(False if is_2d else window_pairing(mesh_xy)),
-        row_spatial_for=_windowed_spatial_for,
-        uses_face_summa=((w_layout == "face") if is_2d else (sum_layout == "face" or w_layout == "face")),
-        has_slab_args=is_2d,
+        kconv_tables=(g_load, placed_lg_tables),
+        overlap=False,
+        row_spatial_for=_slab_spatial_for,
+        uses_face_summa=(w_layout == "face"),
+        has_slab_args=True,
         _windowed_reuse=reuse)
 
 
-def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
-    """Build fused 1D μ-row W(τ) synthesis + ``realize_pair`` inside the Σ row scan."""
-    return _build_scalar_windowed_synthesis_tau(
-        spec, w_synthesis, prepared, sum_layout, meta, mesh_xy, slab_plan=None)
-
-
-def _build_scalar_subtile_2d_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, slab_plan, meta, mesh_xy):
-    """Build unified 2D ``SubTile2DGrid`` ``"axis"`` tangential W(τ) + ``realize_pair`` Σ kernel."""
-    return _build_scalar_windowed_synthesis_tau(
-        spec, w_synthesis, prepared, "axis", meta, mesh_xy, slab_plan=slab_plan)
-
-
-def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
-    """Build the scalar parent-k :class:`SynthesisTau` (shared by compile-ahead and sweep)."""
-    row_tau = _build_scalar_row_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
-    if row_tau is not None:
-        return row_tau
-    from gw.ppm_accumulators import window_pairing
-    from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
-    from gw.subtile_stream import is_psi_nmu_sharding
-    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    sigma_kij = _get_sigma_kij_kernel(
-        mesh_xy=mesh_xy, kgrid=kgrid, brackets=spec.brackets,
-        q_wedge=w_synthesis.q_wedge, sum_layout=sum_layout,
-        defer_finish=spec.defer_finish, **spec.face_kwargs)
-    left_face_is_nmu = bool(sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
-    if sum_layout == "face" and hasattr(sigma_kij, "for_left_nmu"):
-        sigma_kij_fn = sigma_kij.for_left_nmu(left_face_is_nmu)
-    else:
-        sigma_kij_fn = sigma_kij
-
-    def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
-                       g_load, sigma_kij=sigma_kij_fn):
-        return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions, g_load)
-    scalar_spatial.price = sigma_pass_price(sigma_kij)
-    spatial_key = (
-        "scalar-parent", mesh_xy, kgrid, spec.brackets, sum_layout,
-        bool(left_face_is_nmu), bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
-        tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
-    return SynthesisTau(
-        scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
-        "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
-        kconv_tables=sigma_kconv_tables(mesh_xy, spec.k_unfold_plan),
-        overlap=window_pairing(mesh_xy),
-        uses_face_summa=(sum_layout == "face" or getattr(w_synthesis, "layout", None) == "face"))
+# Unified alias (preserves W31C modular-DAG contract without duplicate builders).
+_build_scalar_windowed_synthesis_tau = _build_scalar_synthesis_tau
 
 
 def _unique_synthesis_branches(kernel, plan, lead_space, args_for_space):

@@ -130,7 +130,79 @@ _SHA_LOCK = threading.Lock()
 _SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
 _DISK_SHA_CACHE: dict[str, str] = {}
 _DISK_SHA_LOADED = False
+_KV_SHA_SYNCED: set[str] = set()
 _BUNDLE_CACHE: dict[tuple[str, int], tuple[tuple[tuple[Path, tuple], ...], BundleAttestation]] = {}
+
+
+def _is_node_local_path(path: Path) -> bool:
+    """True when ``path`` resolves under a node-local mount (``/tmp``, ``/dev/shm``, local scratch)."""
+    rp = os.path.realpath(path)
+    return (
+        rp == "/tmp" or rp.startswith("/tmp/")
+        or rp == "/dev/shm" or rp.startswith("/dev/shm/")
+        or rp == "/local/scratch" or rp.startswith("/local/scratch/")
+        or rp == "/lscratch" or rp.startswith("/lscratch/")
+    )
+
+
+@contextlib.contextmanager
+def _node_local_flock(lock_name: str):
+    """Hold an exclusive user-private node-local ``fcntl.flock`` under ``/tmp/lorrax-<uid>/``."""
+    cache_path = _disk_sha_cache_path()
+    if cache_path is None:
+        yield False
+        return
+    lock_fh = None
+    try:
+        import fcntl
+        lock_path = cache_path.with_name(lock_name)
+        lock_fh = open(lock_path, "a", encoding="utf-8")
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
+
+
+def _distributed_kv_context():
+    """Return ``(proc_idx, n_proc, client)`` when JAX distributed is live, else ``None``.
+
+    Inspects ``sys.modules`` only — never imports ``jax``, preserving the
+    stdlib-only pre-JAX guarantee of ``lxkit.native_provider``.
+    """
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return None
+    try:
+        n_proc = int(jax_mod.process_count())
+        if n_proc <= 1:
+            return None
+        proc_idx = int(jax_mod.process_index())
+        dist_mod = sys.modules.get("jax._src.distributed")
+        if dist_mod is None:
+            return None
+        client = getattr(getattr(dist_mod, "global_state", None), "client", None)
+        if client is None:
+            return None
+        # Never enter a collective KV wait inside a rank-local I/O callback.
+        coll_mod = sys.modules.get("common.collectives")
+        in_local_io = getattr(coll_mod, "in_rank_local_io", None) if coll_mod is not None else None
+        if callable(in_local_io) and in_local_io():
+            return None
+        return proc_idx, n_proc, client
+    except Exception:                                         # noqa: BLE001
+        return None
 
 
 def _stat_sig(path: Path) -> tuple[str, int, int, int, int, int] | None:
@@ -330,7 +402,113 @@ def _collect_sha_misses(
     return misses
 
 
-def _prefetch_sha256(paths: Sequence[Path]) -> None:
+def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_000) -> bool:
+    """Hash ``paths`` once on rank 0 and broadcast ``realpath -> (size, mtime_ns, sha256)`` via JAX KV.
+
+    Peers verify each path's local ``(size, mtime_ns)`` stat signature before accepting
+    rank 0's digest, gracefully falling back to local hashing on any mismatch, racy
+    timestamp, or KV failure.  Single-process or pre-distributed calls return ``False``
+    immediately with zero overhead.
+    """
+    ctx = _distributed_kv_context()
+    if ctx is None or not paths:
+        return False
+    proc_idx, _n_proc, client = ctx
+    kv_key = f"lorrax/native_closure/sha256/v1/{scope}"
+    with _SHA_LOCK:
+        if kv_key in _KV_SHA_SYNCED:
+            return True
+    if proc_idx == 0:
+        payload: dict[str, list] = {}
+        try:
+            _prefetch_sha256_local(paths)
+            seen: set[str] = set()
+            for p in paths:
+                try:
+                    sig = _stat_sig(p)
+                except OSError:
+                    continue
+                if sig is None or sig[0] in seen:
+                    continue
+                seen.add(sig[0])
+                try:
+                    digest = _sha256(p)
+                except OSError:
+                    continue
+                payload[sig[0]] = [int(sig[3]), int(sig[4]), digest]
+            client.key_value_set_bytes(
+                kv_key,
+                json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            )
+            with _SHA_LOCK:
+                _KV_SHA_SYNCED.add(kv_key)
+            return True
+        except Exception:                                     # noqa: BLE001
+            try:
+                client.key_value_set_bytes(kv_key, b"ERR")
+            except Exception:                                 # noqa: BLE001
+                pass
+            return False
+
+    try:
+        raw = client.blocking_key_value_get_bytes(kv_key, int(timeout_ms))
+    except Exception:                                         # noqa: BLE001
+        return False
+    if not raw or raw == b"ERR":
+        return False
+    try:
+        entries = json.loads(raw.decode("utf-8"))
+        if not isinstance(entries, dict):
+            return False
+    except (UnicodeDecodeError, ValueError):
+        return False
+
+    disk_updates: dict[str, str] = {}
+    for p in paths:
+        try:
+            sig = _stat_sig(p)
+        except OSError:
+            continue
+        if sig is None:
+            continue
+        rec = entries.get(sig[0])
+        if not (isinstance(rec, list) and len(rec) == 3):
+            continue
+        sz, mt, digest = rec
+        if (
+            int(sz) == sig[3]
+            and int(mt) == sig[4]
+            and isinstance(digest, str)
+            and _SHA_HEX_RE.match(digest)
+        ):
+            skey = _sig_key(sig)
+            with _SHA_LOCK:
+                _SHA256_CACHE[sig] = digest
+                if sig[3] >= _DISK_SHA_MIN_BYTES:
+                    _DISK_SHA_CACHE[skey] = digest
+            if sig[3] >= _DISK_SHA_MIN_BYTES:
+                disk_updates[skey] = digest
+    if disk_updates:
+        _flush_disk_sha_entries(disk_updates)
+    with _SHA_LOCK:
+        _KV_SHA_SYNCED.add(kv_key)
+    return True
+
+
+def _prefetch_sha256(paths: Sequence[Path], *, sync_scope: str | None = None) -> None:
+    """Hash uncached closure files once globally (JAX KV) or once per node under flock.
+
+    When JAX distributed is live and ``sync_scope`` is given, rank 0 hashes once
+    and broadcasts ``realpath -> (size, mtime_ns, sha256)`` over the coordination KV
+    store so peers verify local stat metadata without streaming 1.5 GB+ over CFS/DVS.
+    Otherwise falls back to node-local ``flock`` + 4-thread parallel hashing.
+    """
+    if sync_scope is not None:
+        _kv_sync_sha256(paths, scope=sync_scope)
+    _prefetch_sha256_local(paths)
+
+
+def _prefetch_sha256_local(paths: Sequence[Path]) -> None:
     """Hash uncached large (>= 1 MiB) files once per node under node-local flock.
 
     Holds ``fcntl.flock`` on ``/tmp/lorrax-<uid>/native_sha256_v1.lock`` across
@@ -622,7 +800,7 @@ def _read_bundle_locked(manifest: Path, *, expected_abi: int,
                             unusable_cls=unusable_cls))
             except OSError:
                 pass
-    _prefetch_sha256(prefetch_paths)
+    _prefetch_sha256(prefetch_paths, sync_scope=f"bundle:{bundle_id[:16]}")
     paths: dict[str, Path] = {}
     hashes: dict[str, str] = {}
     for platform in sorted(records):
@@ -1212,6 +1390,15 @@ def read_checkout_closure(leg: Path, platform: str, *,
                     "a JSON record", _rebuild_fix(leg, build_hint)) from exc
     record = parse_closure(body, origin=side, leg=leg, platform=platform,
                            unusable_cls=unusable_cls)
+    sync_paths: list[Path] = [leg]
+    for e in record.entries:
+        try:
+            st = e.path.stat()
+        except OSError:
+            continue
+        if st.st_size == e.bytes and (not e.mtime_ns or st.st_mtime_ns != e.mtime_ns):
+            sync_paths.append(e.path)
+    _prefetch_sha256(sync_paths, sync_scope=f"closure:{platform}:{record.digest[:16]}")
     actual = _sha256(leg)
     if actual != record.leg_sha256:
         raise _gate(unusable_cls, f"stale closure record {side}: it was written "
@@ -1243,8 +1430,11 @@ def check_record_files(record: ClosureRecord, *,
                         _rebuild_fix(record.leg, build_hint))
         if not e.mtime_ns or st.st_mtime_ns != e.mtime_ns:
             to_hash.append(e)
-    if hasher is None and len(to_hash) >= 2:
-        _prefetch_sha256([e.path for e in to_hash])
+    if hasher is None and to_hash:
+        _prefetch_sha256(
+            [e.path for e in to_hash],
+            sync_scope=f"record:{record.platform}:{record.digest[:16]}",
+        )
     hash_fn = hasher or _sha256
     for e in to_hash:
         if hash_fn(e.path) != e.sha256:
@@ -1610,24 +1800,34 @@ def _enforced_records() -> list[ClosureRecord]:
 def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None:
     """Open the record's files by exact path, dependencies first, skipping a
     family an already-enforced leg answers for (merged by the same rule the gate
-    applies).  Handles stay open for the life of the process."""
+    applies).  Handles stay open for the life of the process.
+
+    When any library lives on a shared/non-node-local filesystem (e.g. CFS/DVS),
+    acquires a node-local ``flock`` around ``dlopen`` so local rank 0 populates
+    the OS page cache cleanly instead of triggering a 4x-16x DVS read storm.
+    """
     key = f"closure:{record.leg}"
     with _STATE_LOCK:
         if key in _PRIVATE_HANDLES:
             return
         _merge_expectations(_in_dlopen_order([*_enforced_records(), record]), unusable_cls)
         prior = _merge_expectations(_enforced_records(), unusable_cls)
+        to_open = [
+            e for e in record.entries
+            if e.family not in prior and e.role != "attest"
+        ]
+        needs_lock = any(not _is_node_local_path(e.path) for e in to_open)
+        lock_cm = _node_local_flock("native_dlopen_v1.lock") if needs_lock else contextlib.nullcontext()
         handles: list[ctypes.CDLL] = []
-        for e in record.entries:
-            if e.family in prior or e.role == "attest":
-                continue      # already open (the same file, or yielded); attest: JAX's to map
-            try:
-                handles.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
-            except OSError as exc:
-                raise _gate(unusable_cls, f"{e.path} (recorded for {e.soname} in "
-                            f"{record.origin}) failed to load: {exc}",
-                            "every recorded library loadable", _rebuild_fix(record.leg)
-                            ) from exc
+        with lock_cm:
+            for e in to_open:
+                try:
+                    handles.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
+                except OSError as exc:
+                    raise _gate(unusable_cls, f"{e.path} (recorded for {e.soname} in "
+                                f"{record.origin}) failed to load: {exc}",
+                                "every recorded library loadable", _rebuild_fix(record.leg)
+                                ) from exc
         _PRIVATE_HANDLES[key] = tuple(handles)
 
 
@@ -1943,6 +2143,7 @@ def open_and_attest(
     abi_symbols: Mapping[str, str],
     build_hint: str,
     strict_unstamped: bool = False,
+    prefer_process_hdf5: bool = False,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -1951,7 +2152,9 @@ def open_and_attest(
         return _open_and_attest_locked(
             path, platform=platform, expected_abi=expected_abi,
             abi_symbols=abi_symbols, build_hint=build_hint,
-            strict_unstamped=strict_unstamped, unusable_cls=unusable_cls,
+            strict_unstamped=strict_unstamped,
+            prefer_process_hdf5=prefer_process_hdf5,
+            unusable_cls=unusable_cls,
             mismatch_cls=mismatch_cls)
 
 
@@ -1963,6 +2166,7 @@ def _open_and_attest_locked(
     abi_symbols: Mapping[str, str],
     build_hint: str,
     strict_unstamped: bool = False,
+    prefer_process_hdf5: bool = False,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -1979,7 +2183,10 @@ def _open_and_attest_locked(
                 return prior.lib, prior.origin
         except OSError:
             pass
-    _prefer_process_hdf5(unusable_cls=unusable_cls)
+    # Defer ``import h5py`` past Step 5e bring-up: auditwheel h5py carries a
+    # private mangled SONAME and eager multi-rank h5py imports stall CFS/DVS.
+    if prefer_process_hdf5:
+        _prefer_process_hdf5(unusable_cls=unusable_cls)
     manifest = _discover_manifest(selected)
     att = (_read_bundle(manifest, expected_abi=expected_abi,
                         unusable_cls=unusable_cls)
@@ -2047,8 +2254,17 @@ def _open_and_attest_locked(
     enforced.origin = origin
     enforced.expected_abi = expected_abi
     enforced.strict_unstamped = strict_unstamped or att is not None
+    # Step 5e just parsed /proc/self/maps and verified every recorded family in
+    # ``live_sonames``.  When no unmapped ``attest`` entries remain, memoize
+    # ``reverified=True`` so Step 6's immediate ``native_closure_identity`` call
+    # skips a redundant second ``/proc/self/maps`` + ``realpath`` scan.
+    all_verified = all(e.family in (enforced.verified or {}) for e in record.entries)
+    if all_verified:
+        enforced.reverified = True
     _ENFORCED[selected] = enforced
     _PLATFORM_LEG[platform] = selected
+    if all_verified and all(e.reverified for e in _ENFORCED.values()):
+        _REVERIFIED[0] = True
     _announce_loaded(selected, origin, att)
     _announce_closure(enforced)
     return lib, origin

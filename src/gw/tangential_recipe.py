@@ -502,11 +502,11 @@ class CapacityLedger:
         return copy.deepcopy(row)
 
     def at_phase(self):
-        """Read the device room (``lxkit.memory.room``) at an agreed phase point: the ledger
-        bind, a constructor phase's entry, a bank kernel's admission (every process enters)."""
+        """Read the quantized device room (``lxkit.memory.room``) at an agreed phase point:
+        the ledger bind, a constructor phase's entry, a bank kernel's admission (every process enters)."""
         from lxkit import memory
         if "budget" in memory.run():
-            self.room_bytes = int(memory.room(bucketed=False))
+            self.room_bytes = int(memory.bucket(memory.room(bucketed=True)))
 
     def price(self, row):
         """A ledger row as THE Price admission, receipt and sizing use: its own bytes and its
@@ -590,6 +590,11 @@ class CapacityLedger:
                            concurrent_with=concurrent_with)
         return max(0, int(row['available_device_bytes_per_rank'])
                    - int(row['aggregate_bytes_per_rank']))
+
+    def planning_room_bytes_per_rank(self, concurrent_with=()):
+        """Quantized static planning room beside ``concurrent_with`` (warm-cache invariant)."""
+        from lxkit import memory
+        return int(memory.bucket(self.room_bytes_per_rank(concurrent_with=concurrent_with)))
 
     _MAX_RECEIPT_ENTRIES = 512
 
@@ -1437,51 +1442,6 @@ def matsubara_indices(beta_ry_inv, bandwidth_ry, tier, recipe=shared_real_pole_v
     return np.concatenate(([0], positive)).astype(np.int64)
 
 
-#: Centroid count above which room-aware tangential direction/pole caps engage.
-#: Leaves all small/medium systems (Si, Al2O3, Fe, MoS2 4x4 at N_mu <= 11280)
-#: 100% untouched in accuracy and recipe hash while preventing 500-1000-atom runs
-#: (N_mu ~ 100k-250k) from requesting an OOM r = 687,500 pencil (~482 GB/rank).
-_HUGE_NMU_CAP_THRESHOLD = 16384
-
-
-def tangential_room_pencil_cap(
-    *,
-    n_mu: int,
-    ranks: int,
-    budget_bytes: float,
-    ordered: bool = False,
-    conservative_side: int | None = None,
-) -> int | None:
-    """Room-aware upper cap on total tangential pencil side ``r``.
-
-    Bounds Stage-4 staged face reduction (``~12 * 16 * r^2 / P`` bytes/rank)
-    within ``0.40 * budget_bytes``, guaranteeing large or tight-budget runs stay
-    cleanly below per-GPU HBM limits.
-
-    When ``conservative_side`` is provided, returns ``None`` whenever
-    ``conservative_side`` already fits inside the room cap (keeping normal and
-    small-system runs 100% untouched) and returns the cap for ANY ``n_mu`` when
-    a tight device budget causes ``conservative_side`` to exceed room. When
-    ``conservative_side`` is omitted, engages only for huge ``n_mu > 16384``.
-    """
-    n_i = int(n_mu)
-    b = float(budget_bytes)
-    p = max(1, int(ranks))
-    if b <= 0.0:
-        return None
-    # Staged face reduction peak across stacked members + Gram/Ritz eigh ~ 12 * 16 * r^2 / P.
-    r_max = int(math.sqrt((0.40 * b * float(p)) / 192.0))
-    min_floor = 512 if ordered else 256
-    if r_max > 0:
-        min_floor = min(min_floor, r_max)
-    cap = max(min_floor, r_max)
-    if conservative_side is not None:
-        return cap if int(conservative_side) > cap else None
-    if n_i <= _HUGE_NMU_CAP_THRESHOLD:
-        return None
-    return cap
-
-
 def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                               support_reads_ev, support_session=None, occupation_state=None,
                               required_reads_ev=None):
@@ -1536,7 +1496,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     baseline = max(0, device_budget - memory.room(bucketed=False))
     meta.tangential_capacity = CapacityLedger(
         meta, mesh_xy=mesh_xy, device_budget_bytes=device_budget, baseline_bytes=baseline)
-    meta.tangential_capacity.room_bytes = device_budget - baseline
+    meta.tangential_capacity.room_bytes = int(memory.bucket(max(0, device_budget - baseline)))
     log.debug(f"tangential ledger: budget {device_budget / 1e9:.2f} GB/rank, {baseline / 1e9:.2f} GB/rank "
              f"live outside the ledger at bind (the driver's arrays); admissions see "
              f"{(device_budget - baseline) / 1e9:.2f} GB/rank")
@@ -1778,43 +1738,14 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
     gate_table = (charge4_gates(not census['trs_allowed']) if charge4 else
                   shared_real_pole_gates_v1_r3b if census['trs_allowed'] else
                   shared_real_pole_gates_ordered_v1)
+    # Physics parameters (imaginary_width, infinity_width, line_direction_cap,
+    # pole_budget) are strictly invariant to device memory budget and rank count P.
     nom_imag = math.ceil(n * policy['imaginary_width_fraction'])
     nom_inf = math.ceil(n * policy['infinity_width_fraction'])
     nom_line = (math.ceil(n * policy['line_direction_cap_fraction'])
                 if 'line_direction_cap_fraction' in policy else None)
     nom_pole = (math.ceil(n * policy['pole_budget_fraction'])
                 if 'pole_budget_fraction' in policy else None)
-    # Room-aware upper cap whenever nominal pencil side exceeds device room
-    # (for any n_mu on tight budgets, and for huge supercells), while leaving
-    # normal/small-system runs whose conservative side fits room 100% untouched.
-    ordered_mult = 1 if census['trs_allowed'] else 2
-    ranks_i = max(1, int(mesh_xy.shape['x']) * int(mesh_xy.shape['y']))
-    line_for_est = nom_imag if nom_line is None else nom_line
-    nom_r = ordered_mult * (len(line) * line_for_est + count * nom_imag)
-    room_r_cap = tangential_room_pencil_cap(
-        n_mu=n, ranks=ranks_i,
-        budget_bytes=float(meta.tangential_capacity.device_budget_bytes_per_rank),
-        ordered=(not census['trs_allowed']),
-        conservative_side=nom_r,
-    )
-    eff_imag, eff_inf, eff_line, eff_pole = nom_imag, nom_inf, nom_line, nom_pole
-    room_capped_pole_max = None
-    if room_r_cap is not None:
-        if nom_r > room_r_cap:
-            alpha = float(room_r_cap) / float(max(1, nom_r))
-            eff_imag = max(64, min(nom_imag, int(math.floor(nom_imag * alpha))))
-            eff_inf = max(32, min(eff_imag, nom_inf, int(math.floor(nom_inf * alpha))))
-            eff_line = max(32, min(line_for_est, int(math.floor(line_for_est * alpha))))
-            room_capped_pole_max = max(64, room_r_cap // ordered_mult)
-            eff_pole = (
-                room_capped_pole_max if nom_pole is None
-                else max(64, min(nom_pole, room_capped_pole_max))
-            )
-            log.info(
-                f"  tangential room cap (N_mu={n}, P={ranks_i}): scaled pencil "
-                f"r={nom_r} -> <= {room_r_cap} (imag={eff_imag}, inf={eff_inf}, "
-                f"line_cap={eff_line}, pole_budget={eff_pole})"
-            )
     result = {
         'role_codes': dict(ROLE_CODES),
         'recipe_version': version, 'recipe_hash': table,
@@ -1846,10 +1777,10 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         'unique_evaluations': len(points), 'fit_count': len(fit_ids),
         'held_count': len(held_ids), 'role_count': len(role_codes),
         'n': n, 'direction_cutoff': policy['direction_cutoff'],
-        'imaginary_width': eff_imag,
-        'infinity_width': eff_inf,
-        'line_direction_cap': eff_line,
-        'pole_budget': eff_pole,
+        'imaginary_width': nom_imag,
+        'infinity_width': nom_inf,
+        'line_direction_cap': nom_line,
+        'pole_budget': nom_pole,
         'multiplet_relative_tolerance': recipe['multiplet_relative_tolerance'],
         'bank_rule_tolerance': policy['bank_rule_tolerance'],
         'moment_convention': recipe['moment_convention'], 'census': dict(census),
@@ -1871,10 +1802,7 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             result['density_gram'] = True
         if wide or not census['trs_allowed']:
             # The tighter budget preserves more of a sampling-limited or signed response.
-            cons_pole = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
-            if room_capped_pole_max is not None:
-                cons_pole = min(cons_pole, room_capped_pole_max)
-            result['pole_budget'] = cons_pole
+            result['pole_budget'] = min(n, 2 * math.ceil(n * policy['conservative_pole_fraction'] / 2))
         if wide:
             result['line_height_slope'] = slope
     elif tier == 'relaxed' and not (photon or charge4) and float(policy['bank_rule_tolerance']) >= 1.0e-8:

@@ -204,7 +204,10 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
             row_max <= row_tol,
             jnp.all(a == 0, axis=-1),
         )
-        has_dead = jnp.any(dead)
+        # Reduce across the full mesh BEFORE branching so a 1-ULP per-rank
+        # threshold difference can never split ranks between _deflate_and_solve
+        # (distributed collectives) and _plain (compile/collective deadlock).
+        has_dead = _any_rank(jnp.any(dead), mesh)
 
         def _deflate_and_solve(mat, dead_rows):
             n = mat.shape[-1]
@@ -818,18 +821,19 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
     every stack on the whole mesh, refused by name if a solve fails every
     attempt. The notices print on the host from the returned tables. A
     program with no checked solve returns no flag and is never synced on.
-    ``call.lower`` lowers the whole-chain program (cached per operand signature
-    so repeated ``lower(*args).compile()`` calls reuse JAX's memoized
-    executable), so a caller that admits it by its compiled size has sized the
-    retry, and a first program run beside that size fits. A caller that runs
-    ``call.lower(*args).compile()`` itself hands that executable's
-    ``(out, status)`` to ``call.finish(args, result)``, which prints the
-    notices, refuses by name and returns ``out``.
+    ``call.lower`` lowers the first-attempt program (matching ``call.compiled``
+    and cached per operand signature so pricing via ``lower(*args).compile()``
+    and executing via ``call(*args)`` / ``call.compiled(*args)`` compile ONCE,
+    reserving the whole-chain retry program strictly for failed-check retries).
+    A caller that runs ``call.lower(*args).compile()`` itself hands that
+    executable's ``(out, status)`` to ``call.finish(args, result)``, which
+    fast-returns ``out`` on a passing first attempt or triggers the retry chain,
+    prints notices, and refuses by name if every attempt fails.
     ``call.compiled(*args)`` caches the first-phase executable per operand
-    signature and shares it with direct ``call(*args)`` invocations.
-    ``donate_argnums`` donates to the whole-chain program only: it is the last program
-    that reads the arguments (``call.lower`` and every retry), while the first attempt
-    never donates, so its retry reads them intact.
+    signature and shares it with direct ``call(*args)`` and ``call.lower(*args)``
+    invocations.
+    ``donate_argnums`` donates to the whole-chain retry program only: the first
+    attempt never donates, so its retry reads the operands intact.
     """
     rep = NamedSharding(mesh, P())
     phases = {phase: _in_phase(fn, phase) for phase in ("first", "all")}
@@ -841,7 +845,7 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
                             donate_argnums=tuple(donate_argnums) if phase == "all" else (), **shardings)
                     for phase in ("first", "all"))
     _first_compiled: dict = {}
-    _all_lowered: dict = {}
+    _first_lowered: dict = {}
 
     def _put(cache, key, value, limit=32):
         if len(cache) >= limit:
@@ -853,38 +857,39 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
         try:
             ckey = _cache_key(args)
         except TypeError:
-            return again.lower(*args)
-        hit = _all_lowered.get(ckey)
+            return first.lower(*args)
+        hit = _first_lowered.get(ckey)
         if hit is not None:
             return hit
-        return _put(_all_lowered, ckey, again.lower(*args))
+        return _put(_first_lowered, ckey, first.lower(*args))
 
     def _run_retry(args, retry=None):
         if retry is not None:
             return retry(*args)
-        try:
-            ckey = _cache_key(args)
-        except TypeError:
-            ckey = None
-        low = None if ckey is None else _all_lowered.get(ckey)
-        if low is not None:
-            return low.compile()(*args)
         return again(*args)
 
     def report(phase, args, status, final):
         for (op, n, dtype, site), table in zip(phases[phase].infos[_signature(args)], status[1]):
             _notices((status[0], table), op, n, dtype, site, final=final)
 
-    def finish(args, result):
+    def finish(args, result, *, _from_retry: bool = False):
         out, status = result
-        if status:
-            infos = phases["all"].infos[_signature(args)]
+        if not status:
+            return out
+        sig = _signature(args)
+        if _from_retry or (sig in phases["all"].infos and sig not in phases["first"].infos):
+            infos = phases["all"].infos[sig]
             _read_status(status[0], tuple(status[1]), [(n, dtype) for _, n, dtype, _ in infos])
             report("all", args, status, final=True)
             if _flag(status):
                 raise ValueError(f"GATE distrib_la_result_check: a checked solve in the program at "
                                  f"{call_site()} failed every attempt (named above); result set to NaN")
-        return out
+            return out
+        if not _flag(status):
+            return out
+        report("first", args, status, final=False)
+        del out
+        return finish(args, _run_retry(args), _from_retry=True)
 
     def call(*args):
         traced = any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(args))
@@ -899,7 +904,7 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
             return out
         report("first", args, status, final=False)
         del out
-        return finish(args, _run_retry(args))
+        return finish(args, _run_retry(args), _from_retry=True)
 
     def runner(executable, retry=None):
         """Run the first program, reusing an admitted ``retry`` executable when supplied."""
@@ -909,7 +914,7 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
                 return out
             report("first", a, status, final=False)
             del out
-            return finish(a, _run_retry(a, retry=retry))
+            return finish(a, _run_retry(a, retry=retry), _from_retry=True)
         return run
 
     def compiled(*args):
@@ -921,7 +926,8 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
             ckey = None
         executable = None if ckey is None else _first_compiled.get(ckey)
         if executable is None:
-            executable = first.lower(*args).compile()
+            low = None if ckey is None else _first_lowered.get(ckey)
+            executable = (first.lower(*args) if low is None else low).compile()
             if ckey is not None:
                 _put(_first_compiled, ckey, executable)
         return executable, runner(executable)

@@ -302,20 +302,13 @@ def test_w26_p1_measured_rounds_solve_lu_no_host_callback_and_cacheable_hlo(
     rounds = plan_mod._measured_rounds(p, abstract[0], (abstract[1],))
     err = capsys.readouterr().err
 
-    # Confirmed we genuinely entered the boundary-band AOT compile probe loop.
-    assert len(probed_hlos) >= 2
+    # Wave 34: _measured_rounds uses closed-form analytic_op_bytes (ZERO throwaway AOT compiles!).
+    assert len(probed_hlos) == 0
     assert rounds in (0, 1, 2)
     # Zero HOST CALLBACK warnings, zero registered fallback sites, zero debug callbacks!
     assert "HOST CALLBACK" not in err
     assert rc._HOST_CALLBACK_SITES == set()
     assert callback_calls == []
-    for hlo in probed_hlos:
-        for line in hlo.splitlines():
-            if "custom_call_target=" in line:
-                assert "callback" not in line.lower(), line
-    # More rounds never requires more memory than 1 round (monotone non-increasing).
-    assert probed_bytes[0] > 0
-    assert probed_bytes[-1] <= probed_bytes[0]
 
     # Eager solve through the same plan remains numerically exact with zero warnings.
     rng = np.random.default_rng(2601)
@@ -393,8 +386,9 @@ def test_w26_p1_measured_rounds_eigh_single_batched_and_nested_checked_program(
     n_after_single = len(eigh_probe_calls)
     r_batch = plan_mod._measured_rounds(p_eigh, ab, (), single=False)
     err = capsys.readouterr().err
-    assert n_after_single >= 1
-    assert len(eigh_probe_calls) > n_after_single
+    # Wave 34: analytic _measured_rounds runs with ZERO throwaway _program_bytes compiles.
+    assert n_after_single == 0
+    assert len(eigh_probe_calls) == 0
     assert r_single in (0, 1)
     assert r_batch in (0, 1, 2)
     assert "HOST CALLBACK" not in err

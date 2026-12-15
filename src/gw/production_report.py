@@ -3079,6 +3079,44 @@ class GWProductionReport(ProductionReport):
             host_peak_stage=(top_host.label if top_host is not None else None),
             ranks_per_node=(rpn_local if (rpn_local and rpn_local > 1) else None),
             n_ranks=n_ranks))
+        rt_phase_map = {
+            str(r["name"])[len("gw_jax.runtime_stack."):]: float(r["inclusive"])
+            for r in rows
+            if str(r["name"]).startswith("gw_jax.runtime_stack.")
+        }
+        if rt_phase_map:
+            import textwrap
+            from common import report_blocks as _rb
+            _ordered_keys = (
+                ("import", "jax_import"),
+                ("jax_support", "jax_support"),
+                ("dist_init", "dist_init"),
+                ("native_closure", "native_closure"),
+                ("env_dist", "env_and_distributed"),
+                ("compile_cache", "compile_cache"),
+                ("nccl_warmup", "nccl_warmup"),
+                ("mesh_warmup", "mesh_and_warmup"),
+                ("ffi_gates", "ffi_gates"),
+            )
+            _seen_keys: set[str] = set()
+            _bp_parts: list[str] = []
+            for _lbl, _k in _ordered_keys:
+                if _k in rt_phase_map:
+                    _seen_keys.add(_k)
+                    _bp_parts.append(f"{_lbl}={rt_phase_map[_k]:.2f}s")
+            for _k, _v in rt_phase_map.items():
+                if _k not in _seen_keys and _v >= 0.005:
+                    _bp_parts.append(f"{_k}={_v:.2f}s")
+            if _bp_parts:
+                _wrapped = textwrap.wrap(
+                    ", ".join(_bp_parts),
+                    width=int(_rb.WIDTH),
+                    initial_indent="  bring-up: ",
+                    subsequent_indent="            ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                self.emit_lines(_wrapped)
         if self._verbose():
             self._stage_memory(rows, stages, wall=wall)
             taken = memory.routes()

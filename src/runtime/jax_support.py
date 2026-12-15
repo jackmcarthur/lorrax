@@ -363,6 +363,163 @@ def describe_window(leg: str) -> str:
     return " or ".join(one(lo, hi) for lo, hi in SUPPORTED_WINDOWS[leg])
 
 
+_DIST_INFO_INDEX: dict[tuple[str, ...], dict[str, str]] = {}
+_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...]], str | None] = {}
+_KV_GPU_PKGS_CACHE: dict[tuple[str, tuple[str, ...]], dict[str, str | None]] = {}
+
+
+def _canonical_dist_name(name: str) -> str:
+    return "-".join(p for p in name.lower().replace("_", "-").replace(".", "-").split("-") if p)
+
+
+def _scan_dist_info_paths(paths: tuple[str, ...]) -> dict[str, str]:
+    """Single-pass ``os.scandir`` index ``canonical_name -> dist-info dir`` over ``sys.path``."""
+    cached = _DIST_INFO_INDEX.get(paths)
+    if cached is not None:
+        return cached
+    import os
+    index: dict[str, str] = {}
+    for base in paths:
+        if not base:
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    ename = entry.name
+                    if not ename.endswith(".dist-info"):
+                        continue
+                    dist_part, sep, _ = ename[:-10].rpartition("-")
+                    if not sep or not dist_part:
+                        continue
+                    key = _canonical_dist_name(dist_part)
+                    if key not in index:
+                        index[key] = entry.path
+        except OSError:
+            continue
+    if len(_DIST_INFO_INDEX) >= 4:
+        _DIST_INFO_INDEX.clear()
+    _DIST_INFO_INDEX[paths] = index
+    return index
+
+
+def _read_dist_info_version(dist_info_dir: str) -> str | None:
+    import os
+    meta_path = os.path.join(dist_info_dir, "METADATA")
+    try:
+        with open(meta_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Version:"):
+                    return line.partition(":")[2].strip() or None
+                if not line.strip():
+                    break
+    except OSError:
+        pass
+    base = os.path.basename(dist_info_dir)
+    if base.endswith(".dist-info"):
+        _, sep, ver = base[:-10].rpartition("-")
+        if sep and ver:
+            return ver
+    return None
+
+
+def _monkeypatched_metadata_version():
+    """Return monkeypatched ``importlib.metadata.version`` callable if tests patched it, else None."""
+    md = sys.modules.get("importlib.metadata")
+    if md is None:
+        return None
+    ver_fn = getattr(md, "version", None)
+    if ver_fn is None:
+        return None
+    if (
+        getattr(ver_fn, "__module__", "") != "importlib.metadata"
+        or getattr(ver_fn, "__qualname__", "") != "version"
+    ):
+        return ver_fn
+    return None
+
+
+def _pkg_version_cached(name: str) -> str | None:
+    """Memoized wheel version lookup without CFS ``importlib.metadata`` walks."""
+    paths = tuple(sys.path)
+    key = (name, paths)
+    if key in _PKG_VERSION_CACHE:
+        return _PKG_VERSION_CACHE[key]
+    index = _scan_dist_info_paths(paths)
+    dist_dir = index.get(_canonical_dist_name(name))
+    ver = _read_dist_info_version(dist_dir) if dist_dir is not None else None
+    if len(_PKG_VERSION_CACHE) >= 32:
+        _PKG_VERSION_CACHE.clear()
+    _PKG_VERSION_CACHE[key] = ver
+    return ver
+
+
+def _resolve_gpu_package_versions(names: tuple[str, ...]) -> dict[str, str | None]:
+    """Resolve versions for ``names`` via rank-0 KV broadcast (when distributed) or cached dist-info."""
+    patched = _monkeypatched_metadata_version()
+    if patched is not None:
+        out: dict[str, str | None] = {}
+        for name in names:
+            try:
+                out[name] = patched(name)
+            except Exception:                                 # noqa: BLE001
+                out[name] = None
+        return out
+
+    # When JAX distributed is live, scan .dist-info ONCE on rank 0 and broadcast
+    # over the coordination KV store so peers do ZERO CFS site-packages walks.
+    jax_mod = sys.modules.get("jax")
+    dist_mod = sys.modules.get("jax._src.distributed")
+    if jax_mod is not None and dist_mod is not None:
+        try:
+            n_proc = int(jax_mod.process_count())
+            client = getattr(getattr(dist_mod, "global_state", None), "client", None)
+            if n_proc > 1 and client is not None:
+                import hashlib
+                import json
+                proc_idx = int(jax_mod.process_index())
+                ckey = (sys.prefix, names)
+                hit = _KV_GPU_PKGS_CACHE.get(ckey)
+                if hit is not None:
+                    return dict(hit)
+                digest = hashlib.sha256("|".join(names).encode("utf-8")).hexdigest()[:16]
+                kv_key = f"lorrax/jax_support/gpu_pkgs/v1/{digest}"
+                if proc_idx == 0:
+                    try:
+                        vers = {name: _pkg_version_cached(name) for name in names}
+                        payload = json.dumps(
+                            {"prefix": sys.prefix, "versions": vers},
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        client.key_value_set_bytes(kv_key, payload)
+                        _KV_GPU_PKGS_CACHE[ckey] = vers
+                        return dict(vers)
+                    except Exception:                         # noqa: BLE001
+                        try:
+                            client.key_value_set_bytes(kv_key, b"ERR")
+                        except Exception:                     # noqa: BLE001
+                            pass
+                else:
+                    raw = client.blocking_key_value_get_bytes(kv_key, 30_000)
+                    if raw and raw != b"ERR":
+                        doc = json.loads(raw.decode("utf-8"))
+                        if (
+                            isinstance(doc, dict)
+                            and doc.get("prefix") == sys.prefix
+                            and isinstance(doc.get("versions"), dict)
+                        ):
+                            vers = {
+                                name: (doc["versions"].get(name)
+                                       if isinstance(doc["versions"].get(name), str) else None)
+                                for name in names
+                            }
+                            _KV_GPU_PKGS_CACHE[ckey] = vers
+                            return dict(vers)
+        except Exception:                                     # noqa: BLE001
+            pass
+
+    return {name: _pkg_version_cached(name) for name in names}
+
+
 def check_gpu_packages(jaxlib_version: str, plugin_prefix: str, plugin_names) -> list[str]:
     """Check the selected leg's plugin/PJRT wheel releases without importing them.
 
@@ -374,7 +531,6 @@ def check_gpu_packages(jaxlib_version: str, plugin_prefix: str, plugin_names) ->
     """
     if not plugin_prefix:
         return []
-    from importlib import metadata
 
     families = sorted({"jax-" + name.removeprefix("xla_") for name in plugin_names
                        if re.fullmatch(re.escape(plugin_prefix) + r"\d+", name)})
@@ -384,16 +540,19 @@ def check_gpu_packages(jaxlib_version: str, plugin_prefix: str, plugin_names) ->
         problems.append(f"jaxlib {jaxlib_version!r} is not a final public release")
     if not families:
         return problems + [f"{plugin_prefix} plugin/PJRT namespace is not installed"]
-    for family in families:
-        for component in ("plugin", "pjrt"):
-            name = f"{family}-{component}"
-            try:
-                version = metadata.version(name)
-            except metadata.PackageNotFoundError:
-                problems.append(f"{name} is not installed")
-                continue
-            if expected is None or _public_release(version) != expected:
-                problems.append(f"{name} version {version!r}; want jaxlib public version {jaxlib_version!r}")
+    pkg_names = tuple(
+        f"{family}-{component}"
+        for family in families
+        for component in ("plugin", "pjrt")
+    )
+    versions = _resolve_gpu_package_versions(pkg_names)
+    for name in pkg_names:
+        version = versions.get(name)
+        if version is None:
+            problems.append(f"{name} is not installed")
+            continue
+        if expected is None or _public_release(version) != expected:
+            problems.append(f"{name} version {version!r}; want jaxlib public version {jaxlib_version!r}")
     return problems
 
 

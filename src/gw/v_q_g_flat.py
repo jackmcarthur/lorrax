@@ -1635,8 +1635,7 @@ def _zero_imag_inplace_parallel(buf: np.ndarray) -> None:
     """Zero imaginary component of complex128 ``buf`` in place (multi-threaded on large arrays)."""
     if not np.iscomplexobj(buf) or not buf.size:
         return
-    from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers
+    from common.collectives import _host_copy_workers, _host_pool_map
 
     n_workers = _host_copy_workers()
     if n_workers <= 1 or buf.nbytes < (4 << 20):
@@ -1654,8 +1653,7 @@ def _zero_imag_inplace_parallel(buf: np.ndarray) -> None:
     def _zero_chunk(ch: np.ndarray) -> None:
         ch.imag = 0.0
 
-    with ThreadPoolExecutor(max_workers=len(slices)) as pool:
-        list(pool.map(_zero_chunk, slices))
+    _host_pool_map(_zero_chunk, slices, workers=len(slices))
 
 
 def _max_nan_prop(cur: float, val: float) -> float:
@@ -1674,8 +1672,7 @@ def _scan_max_abs_and_2imag_parallel(
     buf = np.asarray(buf)
     if not buf.size:
         return 0.0, 0.0
-    from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers
+    from common.collectives import _host_copy_workers, _host_pool_map
 
     want_im = bool(want_imag and np.iscomplexobj(buf))
 
@@ -1694,8 +1691,7 @@ def _scan_max_abs_and_2imag_parallel(
     n_chunks = min(n_workers, n_rows)
     step = (n_rows + n_chunks - 1) // n_chunks
     slices = [view[r0:min(n_rows, r0 + step)] for r0 in range(0, n_rows, step)]
-    with ThreadPoolExecutor(max_workers=len(slices)) as pool:
-        parts = list(pool.map(_scan_chunk, slices))
+    parts = _host_pool_map(_scan_chunk, slices, workers=len(slices))
     s_max = 0.0
     d_max = 0.0
     for s_p, d_p in parts:

@@ -1181,51 +1181,53 @@ def reduce_ordered_tangential_pencil(pencil, active_columns, *, eigh, matmul, ga
     signed model's columns past K are zero padding, so Y carries none.
     This map stays inside the parent-local round.
     """
-    g, h, output, points = pencil
-    mesh = _face_mesh_for(g, matrix_sharding)
-    if mesh is not None and int(g.shape[0]) >= 1:
-        plan = _local_batch_plan(eigh, mesh)
-        if plan is not None:
-            px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-            nb, side, n_out = int(g.shape[0]), int(g.shape[-1]), int(output.shape[-2])
-            finite = int(points.shape[-1])
-            half, n_inf = finite // 2, (side - finite) // 2
-            local_carrier = (side // 2) if (keep_budget is not None and carrier is None) else carrier
-            w_half = (min(side // 2, max(1, int(keep_budget if local_carrier is None else local_carrier)))
-                      if keep_budget is not None else side // 2)
-            if (px == py and finite % 2 == 0 and (side - finite) % 2 == 0
-                    and half % py == 0 and n_inf % py == 0
-                    and side % px == 0 and side % py == 0 and n_out % px == 0
-                    and (not retain_span or (2 * w_half) % py == 0)):
-                ranks = px * py
-                share = -(-nb // ranks)
-                item = int(g.dtype.itemsize)
-                ws = share * (16 * side * side + 6 * n_out * side) * item + (32 << 20)
-                admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
-                Plan.record_routing_decision(
-                    stage="spole.gram_reduction",
-                    op="ordered_ritz",
-                    shape=f"({nb}, {side}, {side}) {g.dtype}",
-                    workspace_bytes=ws,
-                    room_bytes=plan.budget_bytes,
-                    route="local-batch" if admitted else "distributed-face",
-                    reason=reason,
-                    platform=mesh_platform(mesh),
-                )
-                if admitted:
-                    return _reduce_ordered_local_batch(
-                        pencil, active_columns, mesh=mesh, gates=gates,
-                        keep_budget=keep_budget, retain_span=retain_span,
-                        gram_keep=gram_keep, local_carrier=local_carrier,
-                        density_gram=density_gram,
+    if not isinstance(pencil, dict):
+        g, h, output, points = pencil
+        mesh = _face_mesh_for(g, matrix_sharding)
+        if mesh is not None and int(g.shape[0]) >= 1:
+            plan = _local_batch_plan(eigh, mesh)
+            if plan is not None:
+                px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+                nb, side, n_out = int(g.shape[0]), int(g.shape[-1]), int(output.shape[-2])
+                finite = int(points.shape[-1])
+                half, n_inf = finite // 2, (side - finite) // 2
+                local_carrier = (side // 2) if (keep_budget is not None and carrier is None) else carrier
+                w_half = (min(side // 2, max(1, int(keep_budget if local_carrier is None else local_carrier)))
+                          if keep_budget is not None else side // 2)
+                if (px == py and finite % 2 == 0 and (side - finite) % 2 == 0
+                        and half % py == 0 and n_inf % py == 0
+                        and side % px == 0 and side % py == 0 and n_out % px == 0
+                        and (not retain_span or (2 * w_half) % py == 0)):
+                    ranks = px * py
+                    share = -(-nb // ranks)
+                    item = int(g.dtype.itemsize)
+                    ws = share * (16 * side * side + 6 * n_out * side) * item + (32 << 20)
+                    admitted, reason = plan.admits_local_batch(ws, nb=nb, n=side, dtype=g.dtype)
+                    Plan.record_routing_decision(
+                        stage="spole.gram_reduction",
+                        op="ordered_ritz",
+                        shape=f"({nb}, {side}, {side}) {g.dtype}",
+                        workspace_bytes=ws,
+                        room_bytes=plan.budget_bytes,
+                        route="local-batch" if admitted else "distributed-face",
+                        reason=reason,
+                        platform=mesh_platform(mesh),
                     )
+                    if admitted:
+                        return _reduce_ordered_local_batch(
+                            pencil, active_columns, mesh=mesh, gates=gates,
+                            keep_budget=keep_budget, retain_span=retain_span,
+                            gram_keep=gram_keep, local_carrier=local_carrier,
+                            density_gram=density_gram,
+                        )
     stage = paired_members(pencil, active_columns, gates=gates, matrix_sharding=matrix_sharding, density_gram=density_gram)
     if density_gram == 'incident-2eV':
         from gw.tangential_incident import condition_incident_gram
-        stage = condition_incident_gram(stage, pencil, active_columns, gates=gates,
+        inc_pencil = (None, None, None, pencil["points"]) if isinstance(pencil, dict) else pencil
+        stage = condition_incident_gram(stage, inc_pencil, active_columns, gates=gates,
                                         matrix_sharding=matrix_sharding, eigh=eigh)
     cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
-    gamma, u = eigh(tile_hermitian(stage["h_vv"], matrix_sharding), cut=cut)     # checked where kept
+    gamma, u = eigh(stage["h_vv"], cut=cut)     # already tile_hermitian from paired_members
     stage = keep_stage(stage, gamma, u, matmul=matmul, gates=gates, keep_budget=keep_budget,
                        retain_span=retain_span, matrix_sharding=matrix_sharding, gram_keep=gram_keep,
                        carrier=carrier)
@@ -1287,26 +1289,36 @@ def _ordered_density_scale(v_energy, w_energy, o_w, o_v, nodes, live_f, live_inf
 
 def paired_members(pencil, active_columns, *, gates, matrix_sharding=None, density_gram=False):
     """Stage 1: the paired-basis members of (G, H, O), equilibrated; ``h_vv`` goes to the first eigh."""
-    g, h, output, points = pencil
-    side, finite = int(g.shape[-1]), int(points.shape[-1])
-    half, n_inf = finite // 2, (side - finite) // 2
-    if finite % 2 or (side - finite) % 2:
-        raise ValueError(f"GATE tangential_orientation_pair: got: {finite} finite and {side - finite} infinity columns; want: even counts; why: the ordered cut acts in the paired basis")
     p = tile_count(matrix_sharding)
-    paired, nodes, live_f, live_inf = _pairing(points, active_columns, p)
-    # Traced (a round program): the caller refuses on diagnostics["orientation_paired"].
-    if not isinstance(paired, jax.core.Tracer) and not bool(paired):
-        raise ValueError(ORIENTATION_PAIR_REFUSAL)
-    statics = dict(half=half // p, finite=finite // p, n_inf=n_inf // p)
-    inverse = jnp.where(live_f, 1 / jnp.where(live_f, 2 * nodes, 1), 0)
-    # The congruence takes each tile's own pieces of the halves (the tile-interleaved order
-    # keeps a state's original and mirror columns on one rank), so it moves no byte.
-    g_ww, g_wv, g_vv = _paired_blocks(g, inverse, statics, matrix_sharding)
-    h_ww, h_wv, h_vv = _paired_blocks(h, inverse, statics, matrix_sharding)
-    o_w, o_v = _paired_columns(output, inverse, statics, matrix_sharding)
-    g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v = (
-        _matrix_layout(a, matrix_sharding) for a in
-        (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v))
+    if isinstance(pencil, dict) and pencil.get("_paired_pencil"):
+        paired = pencil["paired"]
+        if not isinstance(paired, jax.core.Tracer) and not bool(paired):
+            raise ValueError(ORIENTATION_PAIR_REFUSAL)
+        nodes, live_f, live_inf = pencil["nodes"], pencil["live_f"], pencil["live_inf"]
+        inverse, side, half = pencil["inverse"], int(pencil["side"]), int(pencil["half"])
+        g_ww, g_wv, g_vv = pencil["g_ww"], pencil["g_wv"], pencil["g_vv"]
+        h_ww, h_wv, h_vv = pencil["h_ww"], pencil["h_wv"], pencil["h_vv"]
+        o_w, o_v = pencil["o_w"], pencil["o_v"]
+    else:
+        g, h, output, points = pencil
+        side, finite = int(g.shape[-1]), int(points.shape[-1])
+        half, n_inf = finite // 2, (side - finite) // 2
+        if finite % 2 or (side - finite) % 2:
+            raise ValueError(f"GATE tangential_orientation_pair: got: {finite} finite and {side - finite} infinity columns; want: even counts; why: the ordered cut acts in the paired basis")
+        paired, nodes, live_f, live_inf = _pairing(points, active_columns, p)
+        # Traced (a round program): the caller refuses on diagnostics["orientation_paired"].
+        if not isinstance(paired, jax.core.Tracer) and not bool(paired):
+            raise ValueError(ORIENTATION_PAIR_REFUSAL)
+        statics = dict(half=half // p, finite=finite // p, n_inf=n_inf // p)
+        inverse = jnp.where(live_f, 1 / jnp.where(live_f, 2 * nodes, 1), 0)
+        # The congruence takes each tile's own pieces of the halves (the tile-interleaved order
+        # keeps a state's original and mirror columns on one rank), so it moves no byte.
+        g_ww, g_wv, g_vv = _paired_blocks(g, inverse, statics, matrix_sharding)
+        h_ww, h_wv, h_vv = _paired_blocks(h, inverse, statics, matrix_sharding)
+        o_w, o_v = _paired_columns(output, inverse, statics, matrix_sharding)
+        g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v = (
+            _matrix_layout(a, matrix_sharding) for a in
+            (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv, o_w, o_v))
     active = join_vectors((live_f, live_inf), p)
     diagonal = _face_diagonal_real(h_vv, matrix_sharding)
     diagonal_ok = jnp.all(jnp.where(active, jnp.isfinite(diagonal) & (diagonal > 0), diagonal == 0), axis=-1)
@@ -1316,6 +1328,8 @@ def paired_members(pencil, active_columns, *, gates, matrix_sharding=None, densi
         scale = _ordered_density_scale(diagonal, w_energy, o_w, o_v, nodes, live_f, live_inf, p)
     sandwich = lambda a: scale[:, :, None] * a * scale[:, None, :]
     g_ww, g_wv, g_vv, h_ww, h_wv, h_vv = (sandwich(a) for a in (g_ww, g_wv, g_vv, h_ww, h_wv, h_vv))
+    # Symmetrize h_vv inside Stage 1 so decoupled eigh_hvv needs zero 7th hvv^2 copy.
+    h_vv = _matrix_layout(tile_hermitian(h_vv, matrix_sharding), matrix_sharding)
     o_w, o_v = o_w * scale[:, None, :], o_v * scale[:, None, :]
     return dict(g_ww=g_ww, g_wv=g_wv, g_vv=g_vv, h_ww=h_ww, h_wv=h_wv, h_vv=h_vv, o_w=o_w, o_v=o_v,
                 scale=scale, inverse=inverse, diagonal_ok=diagonal_ok, paired=paired, side=side, half=half)

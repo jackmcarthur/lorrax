@@ -8,7 +8,6 @@ are collective over the supplied mesh, including validation and publication.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from functools import lru_cache, partial
 from contextlib import contextmanager
@@ -25,14 +24,16 @@ from runtime.padding import combined_divisor, padded_axis, spec_divisor
 from common import timing
 from common.log import get_logger, record as log_record
 from runtime.renames import disk_name
-from common.collectives import (agree_io_error, device_put_process_local,
+from common.collectives import (_host_pool_map,
+                                device_put_process_local,
                                 device_put_process_local_cached,
                                 device_put_process_tiles,
                                 process_rank, psum_replicate,
                                 rank0_read, rank0_transaction)
+from file_io._collective_io_guard import CollectiveIOGuard
 from file_io.slab_io import SlabIO, iter_device_shard_strips, mesh_divisible_shape
 from file_io.commit_state import (agree_io_refusal, assert_committed, open_h5_settled,
-                                  set_commit_state)
+                                  rank0_read_payload, set_commit_state)
 from symmetry_maps import QirrTables, validate_qirr_tables
 
 log = get_logger(__name__)
@@ -892,7 +893,6 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
         path.final_commit = header["digest"]
         return _read_header(path)
     staged_hashes = {}
-    rep = NamedSharding(mesh, P())
     with SlabIO(path, mode="a", mesh=mesh) as io:
         io.create_dataset(
             "factor", shape=(nq, nmu, components, kmax),
@@ -1028,11 +1028,11 @@ def _hash_strip_rows(mv, n_rows_total: int, row_bytes: int, zero_tail: bytes) ->
             (lo, min(lo + step, n_rows_total))
             for lo in range(0, n_rows_total, step)
         ]
-        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-            parts = list(pool.map(
-                lambda r: _hash_row_range(mv, r[0], r[1], row_bytes, zero_tail),
-                ranges,
-            ))
+        parts = _host_pool_map(
+            lambda r: _hash_row_range(mv, r[0], r[1], row_bytes, zero_tail),
+            ranges,
+            workers=len(ranges),
+        )
         buf = b"".join(parts)
     else:
         buf = _hash_row_range(mv, 0, n_rows_total, row_bytes, zero_tail)
@@ -1536,6 +1536,73 @@ def _require_finalized_model_header(header, role):
         _refuse(f"{role} requires a validated finalized model")
 
 
+_FINALIZED_POLES_CACHE: dict[tuple[str, str], np.ndarray] = {}
+_FINALIZED_POLES_CACHE_MAX = 64
+
+
+def _poles_cache_key(source, header) -> tuple[str, str] | None:
+    """Stable host-only cache key for immutable finalized ``poles2_ry2`` metadata."""
+    if not header or not header.get("finalized"):
+        return None
+    digest = header.get("digest")
+    if not isinstance(digest, str) or not digest:
+        return None
+    if isinstance(source, ResidentSectorModel):
+        return (f"resident:{id(source)}", digest)
+    raw_path = getattr(source, "path", None) if not isinstance(source, (str, os.PathLike)) else source
+    if raw_path is None:
+        return None
+    try:
+        resolved = str(Path(raw_path).resolve())
+    except (OSError, TypeError, ValueError):
+        return None
+    return (resolved, digest)
+
+
+def _cached_poles_host(source, header) -> np.ndarray | None:
+    key = _poles_cache_key(source, header)
+    return None if key is None else _FINALIZED_POLES_CACHE.get(key)
+
+
+def _store_cached_poles_host(source, header, poles_h: np.ndarray) -> None:
+    key = _poles_cache_key(source, header)
+    if key is None:
+        return
+    arr = np.array(poles_h, dtype=np.float64, copy=True, order="C")
+    arr.setflags(write=False)
+    if len(_FINALIZED_POLES_CACHE) >= _FINALIZED_POLES_CACHE_MAX and key not in _FINALIZED_POLES_CACHE:
+        _FINALIZED_POLES_CACHE.pop(next(iter(_FINALIZED_POLES_CACHE)))
+    _FINALIZED_POLES_CACHE[key] = arr
+
+
+def read_tangential_poles_host(path, *, header, capacity=None) -> tuple[np.ndarray, np.ndarray]:
+    """Read immutable ``(poles2_ry2, counts)`` on host ONCE without opening ``SlabIO``.
+
+    Populates the digest-keyed host cache so subsequent ``read_tangential_census``
+    and ``read_tangential_faces`` calls reuse the exact same ``poles2_ry2`` without
+    re-reading HDF5 or opening redundant ``SlabIO`` handles.
+    """
+    _require_finalized_model_header(header, "pole census")
+    counts_h = np.asarray(header["K"], dtype=np.int64)
+    if not header["Kmax"]:
+        return np.ones((header["n_q_irr"], 0), dtype=np.float64), counts_h
+    cached = _cached_poles_host(path, header)
+    if cached is not None:
+        return cached, counts_h
+    if isinstance(path, ResidentSectorModel):
+        _check_io_capacity(capacity, path.mesh, header)
+        poles_h = _live_poles_host(_read_poles_host(path), counts_h)
+    else:
+        def _read_rank0():
+            with open_h5_settled(path, "r") as f:
+                return np.asarray(f["poles2_ry2"][:], dtype=np.float64)
+
+        poles_raw = rank0_read_payload(path, stage="tangential_model/poles2_ry2", read=_read_rank0)
+        poles_h = _live_poles_host(np.asarray(poles_raw, dtype=np.float64), counts_h)
+    _store_cached_poles_host(path, header, poles_h)
+    return poles_h, counts_h
+
+
 def read_tangential_census(io, *, header, capacity=None):
     """Return replicated float64 poles² [Nq,Kmax] and int64 counts [Nq].
 
@@ -1550,11 +1617,57 @@ def read_tangential_census(io, *, header, capacity=None):
            device_panel=amount, native_host=True, io=io)
     rep = NamedSharding(io.mesh, P())
     counts_h = np.asarray(header["K"], dtype=np.int64)
-    poles_h = (_read_poles_host(io) if header["Kmax"]
-               else np.ones((header["n_q_irr"], 0), dtype=np.float64))
-    poles_h = _live_poles_host(poles_h, counts_h)
+    if not header["Kmax"]:
+        poles_h = np.ones((header["n_q_irr"], 0), dtype=np.float64)
+    else:
+        cached = _cached_poles_host(io, header)
+        if cached is not None:
+            poles_h = cached
+        else:
+            poles_h = _live_poles_host(_read_poles_host(io), counts_h)
+            _store_cached_poles_host(io, header, poles_h)
     counts = device_put_process_local_cached(counts_h, rep)
     return device_put_process_local(poles_h, rep), counts
+
+
+@lru_cache(maxsize=16)
+def _swap_face_orientation_fn(mesh, src_axis: str):
+    """Cached device orientation swap ``P(None, src, None, other) -> P(None, other, None, src)``.
+
+    On square meshes (``px == py``), executes ONE 1-hop ``to_transpose_partner``
+    ppermute (1/P bytes, zero disk read, zero ``pack_axis``). On rectangular
+    meshes (``px != py``), executes a single cached XLA reshard.
+    """
+    other = "y" if src_axis == "x" else "x"
+    in_spec = P(None, src_axis, None, other)
+    out_spec = P(None, other, None, src_axis)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px == py:
+        if px == 1:
+            def _copy_1x1(x):
+                return jnp.array(x, copy=True)
+
+            return jax.jit(_copy_1x1, out_shardings=NamedSharding(mesh, out_spec))
+        from common.collectives import to_transpose_partner
+        from jax import shard_map
+
+        def _swap_sq(x):
+            return to_transpose_partner(x, px)
+
+        return jax.jit(
+            shard_map(
+                _swap_sq,
+                mesh=mesh,
+                in_specs=in_spec,
+                out_specs=out_spec,
+                check_vma=False,
+            )
+        )
+
+    def _reshard_rect(x):
+        return x
+
+    return jax.jit(_reshard_rect, out_shardings=NamedSharding(mesh, out_spec))
 
 
 @jax.jit
@@ -1658,31 +1771,37 @@ def read_tangential_faces(io, q_span, *, meta, header, column_span=None, basis=N
         totals[axis] = _conversion_bytes(
             basis,shape,P(None,axis,None,"y" if axis == "x" else "x"),unpack=False)
     metadata = 32*(hi-lo)*width+8*(hi-lo)
+    raw0, packed0, temporary0 = totals[orientations[0]]
     resident = sum(totals[axis][1] for axis in orientations)
-    held = 0
-    peak = 0
-    for axis in orientations:
-        raw, packed, temporary = totals[axis]
-        peak = max(peak, held+raw+packed+temporary, held+2*packed)
-        held += packed
+    peak = max(raw0 + packed0 + temporary0, 2 * packed0, resident)
+    if len(orientations) > 1:
+        packed1 = totals[orientations[1]][1]
+        peak = max(peak, packed0 + 2 * packed1)
     _admit(ledger,"read_faces",resident+metadata,max(0,peak-resident),
-           device_panel=max(*(totals[axis][0] for axis in orientations),
-                            8*(hi-lo)*width),native_host=True,io=io)
+           device_panel=max(raw0, 8*(hi-lo)*width),native_host=True,io=io)
     counts = np.clip(np.asarray(header["K"][lo:hi])-c0,0,c1-c0).astype(np.int64)
     rep = NamedSharding(io.mesh, P())
     counts_d = device_put_process_local_cached(counts, rep)
-    faces = {}
-    for axis in orientations:
-        spec = P(None,axis,None,"y" if axis == "x" else "x")
-        b = io.read_slab("factor", shape=(hi-lo,basis.n_canonical,components,width),
-                         offset=(lo,0,0,c0), valid_shape=(hi-lo,basis.n_logical,components,c1-c0),
-                         partition_spec=spec)
-        # Finalized models passed _check_factor (exact zero past K[q]) and
-        # read_slab exact-zero-fills past valid_shape (n_logical and c1-c0), so
-        # pack_axis already yields exact zeros on ~active_mask and >= counts[q].
-        faces[axis] = basis.pack_axis(b, 1, spec=spec)
-        del b
-    poles_h = _read_poles_host(io, shape=(hi-lo,width), offset=(lo,c0), valid_shape=(hi-lo,c1-c0))
+    # Read factor and pack_axis ONCE for orientations[0]; derive the second
+    # orientation directly on device via 1-hop to_transpose_partner swap (50% I/O cut).
+    axis0 = orientations[0]
+    spec0 = P(None, axis0, None, "y" if axis0 == "x" else "x")
+    b = io.read_slab("factor", shape=(hi-lo,basis.n_canonical,components,width),
+                     offset=(lo,0,0,c0), valid_shape=(hi-lo,basis.n_logical,components,c1-c0),
+                     partition_spec=spec0)
+    # Mask once on axis0 (donated in-place) before 1-hop orientation swap.
+    faces = {axis0: _live_face(basis.pack_axis(b, 1, spec=spec0), counts_d, basis.active_mask)}
+    del b
+    if len(orientations) > 1:
+        axis1 = orientations[1]
+        faces[axis1] = _swap_face_orientation_fn(io.mesh, axis0)(faces[axis0])
+    cached_poles = _cached_poles_host(io, header)
+    if cached_poles is not None and cached_poles.shape == (header["n_q_irr"], header["Kmax"]):
+        poles_h = np.ones((hi - lo, width), dtype=np.float64)
+        if c1 > c0:
+            poles_h[:, : c1 - c0] = cached_poles[lo:hi, c0:c1]
+    else:
+        poles_h = _read_poles_host(io, shape=(hi-lo,width), offset=(lo,c0), valid_shape=(hi-lo,c1-c0))
     poles_d = device_put_process_local(_live_poles_host(poles_h, counts), rep)
     return (faces.get("x"), faces.get("y"), poles_d, counts_d)
 
@@ -1814,7 +1933,7 @@ def _bank_moment_fields(header):
             + (("constant",) if "photon_layout" in header else ()))
 
 
-class ResidentBankPayload:
+class ResidentBankPayload(CollectiveIOGuard):
     """One map's construction scratch held on the devices instead of a file.
 
     The bank is produced frequency-major (one Green/FFT stream per sample for
@@ -1865,6 +1984,11 @@ class ResidentBankPayload:
         self._packed_fields = set()
         self._pending = set()
         self._depth, self._read = 0, False
+        self._init_io_guard(
+            io_path=str(root),
+            io_stage_prefix="resident_bank",
+            collective_close=(memory_kind != "device"),
+        )
         # name -> replicated device bool: every ``require_finite`` write of the
         # field was all-finite.  Read ONCE, when the masks publish (write_attr).
         self._finite = {}
@@ -1892,18 +2016,13 @@ class ResidentBankPayload:
         self._read = False
         if self.memory_kind == "device":
             return
-        error: BaseException | None = context_error
+        store_err: BaseException | None = None
         for store in self._fields.values():
             if hasattr(store, "check_reads"):
-                store_err = store.check_reads()
-                if error is None and store_err is not None:
-                    error = store_err
-        try:
-            agree_io_error(error, path=str(self.root), stage="resident_bank.read")
-        except RuntimeError:
-            if context_error is not None:
-                return
-            raise
+                err_i = store.check_reads()
+                if store_err is None and err_i is not None:
+                    store_err = err_i
+        self.agree_io("read", context_error=context_error, extra_error=store_err)
 
     def payload_bytes_per_rank(self):
         return sum(_local_bytes(shape, np.complex128, self.mesh, self._spec(len(shape)))

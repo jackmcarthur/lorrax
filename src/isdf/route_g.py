@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import NamedTuple
 
@@ -22,6 +21,8 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from common import timing
 from common.log import get_logger
 from common.wfn_transforms import _plane_geometry
+from file_io._collective_io_guard import CollectiveIOGuard
+from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
 from runtime.padding import padded_axis
 from isdf.zstore import (
     _XY,
@@ -1276,7 +1277,7 @@ def _route_g_stage0_scale_kernel(mesh: Mesh):
     return fn
 
 
-class RouteGHostPipeline:
+class RouteGHostPipeline(CollectiveIOGuard):
     """Double-buffered async H2D Route-G executor (replaces synchronous ``io_callback``).
 
     Stages host ``ψ(G)`` band chunks onto local devices via
@@ -1393,9 +1394,13 @@ class RouteGHostPipeline:
         self._p0_devs = [self._cached_i32(p0) for p0 in self.p0s]
         self._rings: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._step_ex_cache: dict[tuple, object] = {}
-        self._executor: ThreadPoolExecutor | None = None
-        self._executor_finalizer = None
-        self._active_executor: ThreadPoolExecutor | None = None
+        self._executor: SerialLane | None = None
+        self._active_executor: SerialLane | None = None
+        self._init_io_guard(
+            io_path="route_g_host_pipeline",
+            io_stage_prefix="route_g",
+            collective_close=False,
+        )
         self.h2d_bytes: int = 0
         self.h2d_enqueue_s: float = 0.0
         self.h2d_chunks: int = 0
@@ -1426,12 +1431,10 @@ class RouteGHostPipeline:
                 _route_g_stage0_scale_kernel(mesh), d_loc_abs, f64_abs)
             self._inc_one_dev = device_put_process_local_cached(np.float64(1.0), self.rep)
 
-    def _get_executor(self) -> ThreadPoolExecutor:
-        """Lazily create and reuse ONE persistent 1-thread H2D executor across mu-batches."""
+    def _get_executor(self) -> SerialLane:
+        """Lazily create and reuse ONE shared-pool FIFO lane across mu-batches."""
         if self._executor is None:
-            ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route_g_h2d")
-            self._executor = ex
-            self._executor_finalizer = weakref.finalize(self, ex.shutdown, wait=True)
+            self._executor = SerialLane(_get_shared_io_pool)
         return self._executor
 
     def _cached_i32(self, val: int):
@@ -1717,8 +1720,16 @@ class RouteGHostPipeline:
                 hi_devs = [self._cached_i32(min(width, eff_end - b0)) for b0 in abs_b0s]
                 for k in range(len(abs_b0s)):
                     g_idx = lo_g + k
-                    packed_chunk = nxt_fut.result()
-                    nxt_fut = None
+                    chunk_err: BaseException | None = None
+                    packed_chunk = None
+                    try:
+                        packed_chunk = nxt_fut.result()
+                    except BaseException as exc:  # noqa: BLE001
+                        chunk_err = exc
+                        self.record_io_error(exc)
+                    finally:
+                        nxt_fut = None
+                    self.agree_io("stage0_chunk", extra_error=chunk_err)
                     # Place worker-packed host buffers on device strictly on the main thread
                     # (ZERO JAX / PJRT off-thread calls!).
                     cur_chunk = self._enqueue_device_chunk(packed_chunk)
@@ -1751,6 +1762,7 @@ class RouteGHostPipeline:
                     cur_chunk = None
                 return acc
 
+            ctx_err: BaseException | None = None
             try:
                 if n_total > 0:
                     nxt_fut = _submit_task(0)
@@ -1801,7 +1813,8 @@ class RouteGHostPipeline:
                         if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
                             _d.delete()
                     D_l = D_r = None
-            except BaseException:
+            except BaseException as exc:
+                ctx_err = exc
                 if nxt_fut is not None:
                     if not nxt_fut.cancel():
                         try:
@@ -1826,6 +1839,7 @@ class RouteGHostPipeline:
                     prev_chunk.delete()
                     prev_chunk = None
                 self._active_executor = None
+                self.agree_io("run_batch", context_error=ctx_err)
 
         with timing.section("zeta_fit.mubatch.planes") as _sec_planes:
             rows = self.planes_ex(D, kvecs, cyl, zt, unf, lt)
@@ -1833,27 +1847,18 @@ class RouteGHostPipeline:
         del D
         return rows
 
-    def __enter__(self) -> "RouteGHostPipeline":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
     def _shutdown_executor(self) -> None:
-        """Tear down the persistent H2D worker executor (if live)."""
+        """Drain and clear the FIFO H2D lane (if live)."""
         self._active_executor = None
-        fin = self._executor_finalizer
         ex = self._executor
-        self._executor_finalizer = None
         self._executor = None
-        if fin is not None:
-            fin()
-        elif ex is not None:
+        if ex is not None:
             ex.shutdown(wait=True)
 
-    def close(self) -> None:
-        """Shut down persistent H2D worker and release reusable host ring buffers."""
+    def _drain_io_workers(self) -> None:
         self._shutdown_executor()
+
+    def _release_io_resources(self) -> None:
         self._rings.clear()
 
 

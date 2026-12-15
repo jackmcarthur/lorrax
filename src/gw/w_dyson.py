@@ -813,7 +813,7 @@ def dyson_a_build_q_block(
     from runtime.tiles import tile_units
     cap = memory.room_cap_bytes(
         0.15, floor=128 << 20, ceil=1 << 50,
-        room_bytes=0 if room_bytes is None else room_bytes, snap=False,
+        room_bytes=0 if room_bytes is None else room_bytes, snap=True,
     )
     return tile_units(tile_bytes, max(1, int(qc)), cap_bytes=cap)
 
@@ -828,7 +828,7 @@ def dyson_panel_cap_bytes(
     from lxkit import memory
     cap = memory.room_cap_bytes(
         0.10, floor=256 << 20, ceil=1 << 50,
-        room_bytes=0 if room_bytes is None else room_bytes, snap=False,
+        room_bytes=0 if room_bytes is None else room_bytes, snap=True,
     )
     return max(1, int(min(2.0 * float(max(1, int(width))) * float(tile_bytes), float(cap))))
 

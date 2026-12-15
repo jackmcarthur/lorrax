@@ -314,7 +314,14 @@ def _window_density_on_grid(wfn, sym, band_range: tuple[int, int],
     fft_grid = tuple(int(v) for v in wfn.fft_grid)
     k_spec = IBZRows(tuple(int(p) for p in parents))
     box_index = wfn.box_index(k=k_spec, cache=False)
-    rho_k = np.zeros((len(parents),) + fft_grid, dtype=np.float64)
+    sym_rows = np.unique(np.concatenate([star_plan[int(p)][0] for p in parents]))
+    row_slot = {int(r): i for i, r in enumerate(sym_rows)}
+    row_w = np.zeros((len(parents), len(sym_rows)), np.float64)
+    for i, p in enumerate(parents):
+        for r, wt in zip(*star_plan[int(p)]):
+            row_w[i, row_slot[int(r)]] += float(wt)
+    n_r = int(np.prod(fft_grid))
+    row_fields = np.zeros((len(sym_rows), n_r), dtype=np.float64)
     for lo in range(b0, b1, int(band_chunk)):
         hi = min(lo + int(band_chunk), b1)
         psi_g = wfn.load(bands=(lo, hi), k=k_spec, sharding=band_sphere_spec())
@@ -323,16 +330,9 @@ def _window_density_on_grid(wfn, sym, band_range: tuple[int, int],
             psi_g, unit, np.ones(len(parents)), mesh=mesh, box_index=box_index,
             fft_grid=fft_grid, cell_volume=float(wfn.cell_volume),
             spin_degeneracy=float(2 // ns), per_k=True))
-        rho_k += part
+        row_fields += row_w.T @ part.reshape(len(parents), n_r)
         del psi_g, part
-    sym_rows = np.unique(np.concatenate([star_plan[int(p)][0] for p in parents]))
-    row_slot = {int(r): i for i, r in enumerate(sym_rows)}
-    row_w = np.zeros((len(parents), len(sym_rows)), np.float64)
-    for i, p in enumerate(parents):
-        for r, wt in zip(*star_plan[int(p)]):
-            row_w[i, row_slot[int(r)]] += float(wt)
-    row_fields = np.einsum("kg,kr->gr", row_w, rho_k.reshape(len(parents), -1))
-    out = np.zeros(int(np.prod(fft_grid)), dtype=np.float64)
+    out = np.zeros(n_r, dtype=np.float64)
     for slot, r in enumerate(sym_rows):
         pb = sym.fft_grid_pullback(
             np.asarray([int(r)], dtype=np.int32), fft_grid,
@@ -1088,15 +1088,24 @@ def _save_ws_disk_cache(cache_path, kgrid_t, patterns, img, valid, tiles) -> Non
 
 def _put_ws_code_host_spill(shape: tuple[int, ...], sharding: NamedSharding,
                             payload: dict, index_key_fn):
-    """Stage ``(n_c, r0, r1)`` int16 WS tiles into a 1-R ``QHostSpill`` (<= 1-R HBM)."""
+    """Stage ``(n_c, r0, r1)`` int16 WS tiles directly into a 1-R ``QHostSpill`` on host (0 GPU round-trips)."""
     n_c = int(shape[0])
     spill = allocate_q_host_spill(shape, np.int16, sharding, preallocate=True)
-    slab_shape = (1,) + tuple(shape[1:])
+    dev_map = sharding.addressable_devices_indices_map(shape)
+    dev_arrays = [
+        (dev, np.asarray(payload[index_key_fn(ix[1:])], dtype=np.int16))
+        for dev, ix in dev_map.items()
+    ]
     for r in range(n_c):
-        sub = {k: np.ascontiguousarray(v[r:r + 1]) for k, v in payload.items()}
-        slab = jax.make_array_from_callback(
-            slab_shape, sharding, lambda ix, p=sub: p[index_key_fn(ix[1:])])
-        write_q_host_slice(spill, r, slab, delete=True)
+        slot = spill.q_shards[r]
+        if slot is None:
+            slot = spill.q_shards[r] = {}
+        for dev, arr in dev_arrays:
+            dst = slot.get(dev)
+            if dst is not None and dst.shape == (1,) + arr.shape[1:]:
+                np.copyto(dst, arr[r:r + 1])
+            else:
+                slot[dev] = np.ascontiguousarray(arr[r:r + 1], dtype=np.int16)
     return spill
 
 

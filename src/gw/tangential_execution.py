@@ -180,13 +180,10 @@ def line_selection_price(rows, *, mesh, nq, execution, eigh_backend,
     plan = constructor_price_plan(mesh, largest, execution, backend=eigh_backend)
     rsvd_ell = None
     if line_direction_cap is not None and int(line_direction_cap) >= 1 and largest >= 64:
-        _cap = int(line_direction_cap)
-        _ell = _cap + max(32, _cap // 2)
-        if execution == 'face':
-            _step = math.lcm(int(mesh.shape['x']), int(mesh.shape['y']))
-            _ell = -(-_ell // _step) * _step
-        if _ell < largest // 2:
-            rsvd_ell = _ell
+        from gw.tangential_directions import _rsvd_oversampled_rank
+        rsvd_ell = _rsvd_oversampled_rank(
+            largest, int(line_direction_cap), mesh=mesh, face_mode=(execution == 'face'),
+        )
     if execution == 'local':
         n_loc = math.ceil(int(nq) / ranks)
         if rsvd_ell is not None:
@@ -1015,11 +1012,11 @@ def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infin
         restricted = 2 * two * two + 2 * c * c + n * two
         ritz = 2 * two * two + n * two
         outputs = n * int(side) + n * two
-        stacks = max(members + hvv * hvv + restricted,
+        stacks = max(members + restricted,
                      restricted + c * c + 2 * two * two,
                      ritz + two * two + outputs)
         return per_rank(stacks), (
-            (hvv, per_rank(members + hvv * hvv)),
+            (hvv, per_rank(members)),
             (c, per_rank(restricted)),
             (two, per_rank(ritz)),
         )
@@ -1238,7 +1235,7 @@ def _run_stages(mesh, nq, width, program, *stacks):
 def _stage_programs(mesh, ordered, odd_moments, keep_budget, retain_span, gram_keep, carrier,
                     density_gram=False):
     """The four stage programs of the ordered staged face reduction, each jitted on the face."""
-    from gw.tangential_pencil import assemble_ordered_tangential_pencil
+    from gw.tangential_pencil import assemble_ordered_paired_pencil
     from gw.tangential_reduction import paired_members, keep_stage, paired_stage, output_stage
     from gw.tangential_gates import sort_tangential_columns, apply_tangential_zero_policy, ordered_moment_identity
     from gw.tangential_recipe import shared_real_pole_gates_ordered_v1 as gates
@@ -1266,8 +1263,8 @@ def _stage_programs(mesh, ordered, odd_moments, keep_budget, retain_span, gram_k
                     **({'width': int(stage['kept'].shape[-1])} if 'kept' in stage else {}))
 
     def stage1(points, active, q, o, d, infinity):
-        pencil = assemble_ordered_tangential_pencil(
-            [(points, q, o, d)], infinity if odd_moments else None,
+        pencil = assemble_ordered_paired_pencil(
+            [(points, q, o, d)], infinity if odd_moments else None, active,
             matmul=mm, matrix_sharding=ms)
         stage = paired_members(pencil, active, gates=gates, matrix_sharding=ms,
                                density_gram=density_gram)
@@ -1276,7 +1273,7 @@ def _stage_programs(mesh, ordered, odd_moments, keep_budget, retain_span, gram_k
             from gw.tangential_incident import condition_incident_gram
             rep = NamedSharding(mesh, P())
             stage = condition_incident_gram(
-                stage, pencil, active, gates=gates, matrix_sharding=ms,
+                stage, (None, None, None, points), active, gates=gates, matrix_sharding=ms,
                 eigh=lambda a: checked_local_eigh(jax.lax.with_sharding_constraint(a, rep)))
         stage['paired'] = jnp.broadcast_to(stage['paired'], (points.shape[0],))
         return arrays(stage)
@@ -1425,11 +1422,9 @@ def face_reduce_decoupled(states, infinity, tables, *, mesh, eigh_plans, width, 
         new = run(program, stage, *operands)
         return {**{k: stage[k] for k in passthrough[name]}, **new}
 
-    with timing.section('decoupled.eigh_hvv'):
-        hermitian = _hermitian_stack(mesh)(stage['h_vv'])
-        with priced(0, eigh_plans[0], hermitian):
-            gamma, u = hvv_eigh(hermitian, cut=cut)
-        del hermitian
+    # stage['h_vv'] is already tile_hermitian from paired_members (zero 7th hvv^2 copy).
+    with timing.section('decoupled.eigh_hvv'), priced(0, eigh_plans[0], stage['h_vv']):
+        gamma, u = hvv_eigh(stage['h_vv'], cut=cut)
     with timing.section('decoupled.keep'):
         stage = advance('keep', stage2, stage, gamma, u)
     del gamma, u

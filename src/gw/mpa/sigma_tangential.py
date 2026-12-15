@@ -320,23 +320,23 @@ def _tangential_contract(b_X, b_Y, weights, *, gemm, layout="face", intervals=No
 
 
 def _tangential_contract_local(b, weights, intervals, *, mesh_xy, n_parent, right=None,
-                                partner=False):
+                                partner=False, row_slice=None, col_slice=None):
     """W(τ) = b d b† with whole parents per rank: one local GEMM each, one exchange out.
 
     ``b`` ``[Bp,mu,K]``, ``weights`` ``[Bp,K]`` and ``intervals`` ``[Bp,2]`` are
     in ``distrib_la``'s batch layout (``Bp``: the ``n_parent`` parents padded
-    to the mesh, empty intervals).  Each rank contracts its own parents over
-    their live pole columns (``distrib_la.batch_gram``, the local active-range
-    GEMM of G's face panels) and only W moves, batch to face: per τ node a
-    rank sends its W rows, not the K-complete factor panels that a face SUMMA
-    re-gathers at every node (2·(μ/p)·K per parent; at Ni 20³ P64, 18.6 GB per
-    rank per node across nodes, against 0.85 GB).  The factor is held once,
-    not as two faces.  ``right``: a two-factor sector's right factor ``[Bp,nu,K]``
-    (``b d right†``); ``partner`` adds ``conj(b) d rightᵀ`` from the same rows.
+    to the mesh, empty intervals).  Optional ``row_slice=(rs, S_mu)`` and
+    ``col_slice=(cs, S_nu)`` contract only the outer slab ``[rs:rs+S_mu] x
+    [cs:cs+S_nu]`` per rank and exchange ONLY the slab output via ONE
+    ``all_to_all`` (ZERO SUMMA!).  ``right``: a two-factor sector's right
+    factor ``[Bp,nu,K]`` (``b d right†``); ``partner`` adds ``conj(b) d rightᵀ``
+    from the same rows.
     """
     from distrib_la import batch_gram
-    return batch_gram(b, weights, intervals, mesh=mesh_xy, nbatch=n_parent, right=right,
-                      partner=partner)
+    return batch_gram(
+        b, weights, intervals, mesh=mesh_xy, nbatch=n_parent, right=right,
+        partner=partner, row_slice=row_slice, col_slice=col_slice,
+    )
 
 
 def _tangential_fixed_q_policy(header):
@@ -373,14 +373,21 @@ def _tangential_panel_tables(meta, header, q_span, *, mesh_xy):
 
 
 def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
-                           local_x, local_y, wraps, fixed_mask):
+                           local_x, local_y, wraps, fixed_mask,
+                           pad_to: int | None = None,
+                           used_ops_override: tuple[int, ...] | None = None,
+                           pad_op_entries: int | None = None):
     """Build host CSR tables for ``ffi.lg_project.lg_project_local`` (traced device operands)."""
-    b = len(stabilizers)
+    b_real = len(stabilizers)
+    b = max(b_real, int(pad_to)) if pad_to is not None else b_real
     wraps_i64 = np.asarray(wraps, dtype=np.int64)
     op_offsets = np.zeros(b + 1, dtype=np.int32)
-    parent_mode = np.zeros(b, dtype=np.int32)
-    parent_scale = np.zeros(b, dtype=np.float64)
+    parent_mode = np.full(b, 3, dtype=np.int32)
+    parent_scale = np.ones(b, dtype=np.float64)
     q2_int = np.zeros((b, 3), dtype=np.int32)
+    qfrac_out = np.zeros((b, 3), dtype=np.float64)
+    if b_real > 0:
+        qfrac_out[:b_real] = qfrac_f64
     op_ids_list: list[int] = []
     op_anti_list: list[int] = []
 
@@ -436,74 +443,62 @@ def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
                 op_anti_list.append(1)
         op_offsets[p + 1] = len(op_ids_list)
 
-    if op_ids_list:
+    for p in range(b_real, b):
+        op_offsets[p + 1] = len(op_ids_list)
+
+    if used_ops_override is not None and len(used_ops_override) > 0:
+        used_rows = list(used_ops_override)
+        remap = {orig: idx for idx, orig in enumerate(used_rows)}
+        n_entries = max(1, len(op_ids_list), int(pad_op_entries or 0))
+        op_ids = np.zeros((n_entries,), dtype=np.int32)
+        op_anti = np.zeros((n_entries,), dtype=np.int32)
+        if op_ids_list:
+            op_ids[:len(op_ids_list)] = [remap[s] for s in op_ids_list]
+            op_anti[:len(op_anti_list)] = op_anti_list
+        used_idx = np.asarray(used_rows, dtype=np.intp)
+        local_x_c = np.ascontiguousarray(local_x[used_idx], dtype=np.int32)
+        local_y_c = np.ascontiguousarray(local_y[used_idx], dtype=np.int32)
+        wraps_c = np.ascontiguousarray(wraps[used_idx], dtype=np.int32)
+    elif op_ids_list:
         used_rows = sorted(set(op_ids_list))
         remap = {orig: idx for idx, orig in enumerate(used_rows)}
-        op_ids = np.asarray([remap[s] for s in op_ids_list], dtype=np.int32)
-        op_anti = np.asarray(op_anti_list, dtype=np.int32)
+        n_entries = max(len(op_ids_list), int(pad_op_entries or 0))
+        op_ids = np.zeros((n_entries,), dtype=np.int32)
+        op_anti = np.zeros((n_entries,), dtype=np.int32)
+        op_ids[:len(op_ids_list)] = [remap[s] for s in op_ids_list]
+        op_anti[:len(op_anti_list)] = op_anti_list
         used_idx = np.asarray(used_rows, dtype=np.intp)
         local_x_c = np.ascontiguousarray(local_x[used_idx], dtype=np.int32)
         local_y_c = np.ascontiguousarray(local_y[used_idx], dtype=np.int32)
         wraps_c = np.ascontiguousarray(wraps[used_idx], dtype=np.int32)
     else:
-        op_ids = np.zeros((1,), dtype=np.int32)
-        op_anti = np.zeros((1,), dtype=np.int32)
+        n_entries = max(1, int(pad_op_entries or 0))
+        op_ids = np.zeros((n_entries,), dtype=np.int32)
+        op_anti = np.zeros((n_entries,), dtype=np.int32)
         local_x_c = np.ascontiguousarray(local_x[:1], dtype=np.int32)
         local_y_c = np.ascontiguousarray(local_y[:1], dtype=np.int32)
         wraps_c = np.ascontiguousarray(wraps[:1], dtype=np.int32)
 
     return (
         local_x_c, local_y_c, wraps_c, op_offsets, op_ids, op_anti,
-        parent_mode, parent_scale, np.ascontiguousarray(qfrac_f64, dtype=np.float64), q2_int,
+        parent_mode, parent_scale, np.ascontiguousarray(qfrac_out, dtype=np.float64), q2_int,
     )
 
 
-def _build_tangential_lg_realizer(
-    meta, header, q_span, *, mesh_xy, R=None, S_nu=None,
-    col_args: bool = False, tables=None,
-    partner_is_untransposed: bool = False, traced_tables: bool = False,
+def _make_lg_local_fn(
+    R_i: int,
+    S_nu_i: int,
+    is_window: bool,
+    col_args: bool,
+    mode: str,
+    partner_is_untransposed: bool,
+    has_fixed: bool,
+    nsp: int,
+    b_eff: int,
+    segments: tuple,
 ):
-    """Unified little-group + fixed-q TRS realizer for full panels, 1D row windows, and 2D sub-tiles.
-
-    ``R is None`` builds the full-panel realizer (preserving the native FFI fast
-    path when available and optional raw-partner transpose fusion); ``R is not None``
-    builds the orbit-aligned 1D ``(R,)`` or 2D ``(R, S_nu)`` window realizer.
-    When ``traced_tables=True``, symmetry/wrap/CSR tables ride as traced device
-    operands (zero inline HLO constants); ``traced_tables=False`` wraps the same
-    local kernel with closed-over shard-sliced constants.
-    """
-    from jax import shard_map
-    from symmetry_maps import self_negative_q_mask
-    from gw.qgrid_symmetry import tangential_operator_realizer
+    """Build the shard-local LG projection body shared by traced and closed realizers."""
     from ffi import lg_project as _lg_ffi
-
-    if tables is None:
-        tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
-    _require_local_maps(tables["certificates"])
-    policy = tables["policy"]
-    qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
-    realize = tangential_operator_realizer(meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
-
-    is_window = R is not None
-    partner_is_untransposed = (not is_window) and bool(partner_is_untransposed)
-    trs_measured = bool(getattr(policy, "trs_measured", True))
-    fixed_mask = (
-        np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
-        if trs_measured else np.zeros(qids.size, dtype=bool)
-    )
-    has_fixed = bool(np.any(fixed_mask))
-    is_identity = bool(getattr(realize, "is_identity", False))
-    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
-    m = int(perm.shape[1])
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    local_rows, nl = m // px, m // py
-    R_i = local_rows if not is_window else int(R)
-    S_nu_i = nl if (not is_window or S_nu is None) else int(S_nu)
-    spec = P(None, "x", "y")
-    base_in = (
-        (spec, spec) if not is_window
-        else ((spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P()))
-    )
 
     def _unpack(args):
         if not is_window:
@@ -523,124 +518,59 @@ def _build_tangential_lg_realizer(
             mask = rlive[None, :, None]
         return jnp.where(mask, arr, jnp.zeros((), arr.dtype))
 
-    def _finalize(local_fn, tbl_host, tbl_specs, *, is_id: bool = False, raw_partner: bool = False):
-        if traced_tables:
-            def _traced(*args):
-                return local_fn(*args[:-1], args[-1])
-            fn = jax.jit(shard_map(
-                _traced, mesh=mesh_xy, in_specs=(*base_in, tbl_specs),
-                out_specs=(spec, spec), check_vma=False))
-            fn.lg_tables_host = tbl_host
-            fn.lg_tables_specs = tbl_specs
-        else:
-            def _closed(*args):
-                x_idx, y_idx = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-                local_tbls = tuple(
-                    jax.lax.dynamic_slice_in_dim(jnp.asarray(a), x_idx * local_rows, local_rows, axis=1)
-                    if (len(sp) > 1 and sp[1] == "x") else (
-                        jax.lax.dynamic_slice_in_dim(jnp.asarray(a), y_idx * nl, nl, axis=1)
-                        if (len(sp) > 1 and sp[1] == "y") else jnp.asarray(a)
-                    )
-                    for a, sp in zip(tbl_host, tbl_specs)
-                )
-                return local_fn(*args, local_tbls)
-            fn = jax.jit(shard_map(
-                _closed, mesh=mesh_xy, in_specs=base_in,
-                out_specs=(spec, spec), check_vma=False))
-        fn.is_identity = is_id
-        if not is_window:
-            fn.accepts_raw_partner = raw_partner
-        return fn
-
-    def _identity_realizer():
-        if not is_window:
-            if traced_tables:
-                def realize_pair(plus, transposed, _lg_tables=()):
-                    return plus, transposed
-                realize_pair.lg_tables_host = ()
-                realize_pair.lg_tables_specs = ()
-            else:
-                def realize_pair(plus, transposed):
-                    return plus, transposed
-            realize_pair.is_identity = True
-            realize_pair.accepts_raw_partner = False
-            return realize_pair
-
-        def _id_local(*args):
+    if mode == "identity":
+        def _local(*args):
             plus, partner, _s, lo, hi, _cs, clo, chi = _unpack(args[:-1])
             return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+        return _local
 
-        return _finalize(_id_local, (), (), is_id=True)
-
-    if is_identity and not has_fixed:
-        return _identity_realizer()
-
-    grid = tuple(int(v) for v in header["grid"])
-    qt, operations = header["qirr"], header["operations"]
-    nsp = int(qt["n_sym_spatial"])
-    rotations = np.asarray(operations["rotation"])
-    active = np.asarray(operations["authorized_rows"], dtype=np.int32)
-    wraps_raw = np.asarray(tables["wraps"])
-    wraps_dev = (
-        np.ascontiguousarray(wraps_raw, dtype=np.int32)
-        if wraps_raw.dtype.kind in "iu"
-        else np.ascontiguousarray(wraps_raw, dtype=np.float64)
-    )
-    b = int(qids.size)
-    qfrac_f64 = np.ascontiguousarray(
-        np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :],
-        dtype=np.float64,
-    )
-    stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
-    identity = [
-        int(s) for s in active if s < nsp
-        and np.array_equal(rotations[s], np.eye(3, dtype=int))
-        and np.array_equal(perm[s], np.arange(m))
-        and np.all(wraps_raw[s] == 0)
-    ]
-    counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
-    steps = int(counts.max())
-    identity_set = set(identity)
-    local_x_np = np.ascontiguousarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
-    local_y_np = np.ascontiguousarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
-    all_id = (steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers))
-
-    if all_id and not has_fixed and not partner_is_untransposed:
-        return _identity_realizer()
-
-    wraps_fit_i32 = (
-        wraps_raw.dtype.kind in "iu"
-        and (wraps_raw.size == 0 or int(np.max(np.abs(wraps_raw))) < (1 << 30))
-    )
-    can_ffi = (
-        (not is_window)
-        and _lg_ffi.is_lg_project_available(mesh_xy)
-        and wraps_fit_i32
-        and m % px == 0 and m % py == 0
-        and b <= 65535 and ((m // px) + 31) // 32 <= 65535
-        and (not partner_is_untransposed or px == py)
-    )
-    if can_ffi and (not all_id or partner_is_untransposed):
-        csr = _lg_project_csr_tables(
-            stabilizers, qfrac_f64, nsp=nsp, identity_set=identity_set,
-            local_x=local_x_np, local_y=local_y_np, wraps=wraps_raw,
-            fixed_mask=fixed_mask if has_fixed else None)
-        csr_specs = (P(),) * len(csr)
-
-        def _ffi_local(plus, partner, lg_tables):
+    if mode == "ffi_full":
+        def _local(plus, partner, lg_tables):
             return _lg_ffi.lg_project_local(
                 plus, partner,
                 jax.lax.axis_index("x"), jax.lax.axis_index("y"),
                 *lg_tables, partner_transposed=partner_is_untransposed)
+        return _local
 
-        return _finalize(_ffi_local, csr, csr_specs, raw_partner=partner_is_untransposed)
+    if mode == "ffi_win":
+        # Verified lorrax_lg_project C++ contract (partner_transposed=False):
+        # never checks x_rank == y_rank; only requires m_global >= max(ml, nl),
+        # local_x[op, x_rank*ml + r] in [0, ml), local_y[op, y_rank*nl + c] in [0, nl).
+        ml, nl_w = int(R_i), int(S_nu_i)
+        y_rank_w = (ml + nl_w - 1) // nl_w
+        m_glob_w = (y_rank_w + 1) * nl_w
+        gap_w = y_rank_w * nl_w - ml
 
-    fm_arr = fixed_mask.reshape((-1, 1, 1))
-    if all_id:
-        fm_host = (fm_arr,) if has_fixed else ()
-        fm_specs = (P(),) if has_fixed else ()
+        def _local(*args):
+            plus, partner, s, lo, hi, cs, clo, chi = _unpack(args[:-1])
+            lx_sh, ly_sh, wx_sh, wy_sh, *tail = args[-1]
+            n_ops = int(lx_sh.shape[0])
+            lx_w = jnp.clip(jax.lax.dynamic_slice_in_dim(lx_sh, s, ml, axis=1) - s, 0, ml - 1)
+            wx_w = jax.lax.dynamic_slice_in_dim(wx_sh, s, ml, axis=1)
+            if col_args:
+                ly_w = jnp.clip(jax.lax.dynamic_slice_in_dim(ly_sh, cs, nl_w, axis=1) - cs, 0, nl_w - 1)
+                wy_w = jax.lax.dynamic_slice_in_dim(wy_sh, cs, nl_w, axis=1)
+            else:
+                ly_w = ly_sh
+                wy_w = wy_sh
+            lx_pack = jnp.pad(lx_w, ((0, 0), (0, m_glob_w - ml)))
+            ly_pack = jnp.pad(ly_w, ((0, 0), (y_rank_w * nl_w, 0)))
+            if gap_w > 0:
+                w_pack = jnp.concatenate(
+                    (wx_w, jnp.zeros((n_ops, gap_w, 3), dtype=wx_w.dtype), wy_w), axis=1)
+            else:
+                w_pack = jnp.concatenate((wx_w, wy_w), axis=1)
+            w_out, wt_out = _lg_ffi.lg_project_local(
+                plus, partner,
+                jnp.int32(0), jnp.int32(y_rank_w),
+                lx_pack, ly_pack, w_pack, *tail,
+                partner_transposed=False,
+            )
+            return _mask_live(w_out, lo, hi, clo, chi), _mask_live(wt_out, lo, hi, clo, chi)
+        return _local
 
-        def _fixed_local(*args):
+    if mode == "fixed":
+        def _local(*args):
             plus, partner, _s, lo, hi, _cs, clo, chi = _unpack(args[:-1])
             lg_tables = args[-1]
             if partner_is_untransposed:
@@ -652,23 +582,10 @@ def _build_tangential_lg_realizer(
                 m_a = lg_tables[0]
                 plus, partner = jnp.where(m_a, avg, plus), jnp.where(m_a, avg, partner)
             return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+        return _local
 
-        return _finalize(_fixed_local, fm_host, fm_specs, raw_partner=partner_is_untransposed)
-
-    ops = np.full((steps, b), identity[0] if identity else int(active[0]), dtype=np.int32)
-    valid = np.zeros((steps, b), dtype=np.float64)
-    for parent, rows in enumerate(stabilizers):
-        ops[:rows.size, parent] = rows
-        valid[:rows.size, parent] = 1.0 / rows.size
-    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R_i * S_nu_i))
-    xla_host = (wraps_dev, wraps_dev, local_x_np, local_y_np, ops, valid, qfrac_f64, fm_arr)
-    xla_specs = (
-        P(None, "x", None), P(None, "y", None),
-        P(None, "x"), P(None, "y"),
-        P(), P(), P(), P(),
-    )
-
-    def _xla_local(*args):
+    # "xla": test reference under ffi.lg_project.xla_reference() (or FFI-less CPU)
+    def _local(*args):
         plus, partner, s, lo, hi, cs, clo, chi = _unpack(args[:-1])
         wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = args[-1]
         if partner_is_untransposed:
@@ -690,7 +607,7 @@ def _build_tangential_lg_realizer(
         cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
         totals = (jnp.zeros_like(plus),) * 2
         for seg_lo, seg_hi, members in segments:
-            whole = len(members) == b
+            whole = len(members) == b_eff
             sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
             sub_plus = plus if whole else plus[sel]
             sub_partner = partner if whole else partner[sel]
@@ -739,15 +656,283 @@ def _build_tangential_lg_realizer(
             totals = (jnp.where(fm_d, avg, w_out), jnp.where(fm_d, avg, wt_out))
         return _mask_live(totals[0], lo, hi, clo, chi), _mask_live(totals[1], lo, hi, clo, chi)
 
-    return _finalize(_xla_local, xla_host, xla_specs, raw_partner=partner_is_untransposed)
+    return _local
+
+
+@lru_cache(maxsize=64)
+def _compiled_traced_lg_kernel(
+    mesh_xy,
+    R_i: int,
+    S_nu_i: int,
+    is_window: bool,
+    col_args: bool,
+    mode: str,
+    partner_is_untransposed: bool,
+    has_fixed: bool,
+    nsp: int,
+    b_eff: int,
+    segments: tuple,
+    tbl_specs: tuple,
+):
+    """Cached ``jax.jit(shard_map(...))`` LG realizer kernel for traced-table execution.
+
+    Closes over structural shapes/modes ONLY (zero host table arrays), so all
+    panels and SC maps sharing ``(mesh_xy, R_i, S_nu_i, mode, ...)`` reuse ONE
+    compiled XLA executable with zero re-tracing.
+    """
+    from jax import shard_map
+
+    spec = P(None, "x", "y")
+    base_in = (
+        (spec, spec) if not is_window
+        else ((spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P()))
+    )
+    _local = _make_lg_local_fn(
+        R_i, S_nu_i, is_window, col_args, mode,
+        partner_is_untransposed, has_fixed, nsp, b_eff, segments)
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy, in_specs=(*base_in, tbl_specs),
+        out_specs=(spec, spec), check_vma=False))
+
+
+_CLOSED_LG_REALIZER_CACHE: dict = {}
+
+
+def _build_tangential_lg_realizer(
+    meta, header, q_span, *, mesh_xy, R=None, S_nu=None,
+    col_args: bool = False, tables=None,
+    partner_is_untransposed: bool = False, traced_tables: bool = False,
+    pad_to: int | None = None, used_ops_override: tuple[int, ...] | None = None,
+    pad_op_entries: int | None = None, force_csr: bool = False,
+):
+    """Unified little-group + fixed-q TRS realizer for full panels, 1D row windows, and 2D slabs.
+
+    Invokes native ``lorrax_lg_project`` FFI on BOTH full panels AND arbitrary
+    square/rectangular 1D/2D slabs/windows (zero production ``_xla_local``
+    fallback; ``_xla_local`` is kept strictly for ``ffi.lg_project.xla_reference()``
+    and FFI-less CPU tests).  Compiled traced kernels are ``@lru_cache``d by
+    structural signature so panels and SC maps share ONE executable.
+    """
+    from jax import shard_map
+    from symmetry_maps import self_negative_q_mask
+    from gw.qgrid_symmetry import tangential_operator_realizer
+    from ffi import lg_project as _lg_ffi
+
+    if tables is None:
+        tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
+    _require_local_maps(tables["certificates"])
+    policy = tables["policy"]
+    qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
+    realize = tangential_operator_realizer(meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
+
+    is_window = R is not None
+    partner_is_untransposed = (not is_window) and bool(partner_is_untransposed)
+    trs_measured = bool(getattr(policy, "trs_measured", True))
+    fixed_mask = (
+        np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
+        if trs_measured else np.zeros(qids.size, dtype=bool)
+    )
+    has_fixed = bool(np.any(fixed_mask))
+    is_identity = bool(getattr(realize, "is_identity", False))
+    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
+    m = int(perm.shape[1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows, nl = m // px, m // py
+    R_i = local_rows if not is_window else int(R)
+    S_nu_i = nl if (not is_window or S_nu is None) else int(S_nu)
+    b = int(qids.size)
+    b_eff = max(b, int(pad_to)) if pad_to is not None else b
+    spec = P(None, "x", "y")
+    base_in = (
+        (spec, spec) if not is_window
+        else ((spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P()))
+    )
+
+    def _wrap(mode, tbl_host, tbl_specs, *, is_id: bool = False, raw_partner: bool = False,
+              uses_ffi: bool = False, nsp: int = 0, segments: tuple = ()):
+        has_fixed_k = False if mode in ("identity", "ffi_full", "ffi_win") else has_fixed
+        if traced_tables:
+            kfn = _compiled_traced_lg_kernel(
+                mesh_xy, R_i, S_nu_i, is_window, col_args, mode,
+                raw_partner, has_fixed_k, nsp, b_eff, segments, tbl_specs)
+            kkey = (mode, R_i, S_nu_i, is_window, col_args, raw_partner, has_fixed_k, nsp, b_eff, segments, tbl_specs)
+
+            def _bound(*args):
+                return kfn(*args)
+
+            _bound.lg_tables_host = tbl_host
+            _bound.lg_tables_specs = tbl_specs
+            _bound._kernel_fn = kfn
+            _bound._kernel_key = kkey
+            _bound.is_identity = is_id
+            _bound.uses_ffi = uses_ffi
+            if not is_window:
+                _bound.accepts_raw_partner = raw_partner
+            return _bound
+
+        ckey = (mesh_xy, m, R_i, S_nu_i, is_window, col_args, mode, raw_partner,
+                has_fixed_k, nsp, b_eff, segments, tbl_specs, _static_key(tbl_host))
+        cached = _CLOSED_LG_REALIZER_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+        local_fn = _make_lg_local_fn(
+            R_i, S_nu_i, is_window, col_args, mode,
+            raw_partner, has_fixed_k, nsp, b_eff, segments)
+
+        def _closed(*args):
+            x_idx, y_idx = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+            local_tbls = tuple(
+                jax.lax.dynamic_slice_in_dim(jnp.asarray(a), x_idx * local_rows, local_rows, axis=1)
+                if (len(sp) > 1 and sp[1] == "x") else (
+                    jax.lax.dynamic_slice_in_dim(jnp.asarray(a), y_idx * nl, nl, axis=1)
+                    if (len(sp) > 1 and sp[1] == "y") else jnp.asarray(a)
+                )
+                for a, sp in zip(tbl_host, tbl_specs)
+            )
+            return local_fn(*args, local_tbls)
+
+        fn = jax.jit(shard_map(
+            _closed, mesh=mesh_xy, in_specs=base_in,
+            out_specs=(spec, spec), check_vma=False))
+        fn.is_identity = is_id
+        fn.uses_ffi = uses_ffi
+        if not is_window:
+            fn.accepts_raw_partner = raw_partner
+        if len(_CLOSED_LG_REALIZER_CACHE) >= 64:
+            _CLOSED_LG_REALIZER_CACHE.pop(next(iter(_CLOSED_LG_REALIZER_CACHE)))
+        _CLOSED_LG_REALIZER_CACHE[ckey] = fn
+        return fn
+
+    def _identity_realizer():
+        if not is_window:
+            if traced_tables:
+                def realize_pair(plus, transposed, _lg_tables=()):
+                    return plus, transposed
+                realize_pair.lg_tables_host = ()
+                realize_pair.lg_tables_specs = ()
+                realize_pair._kernel_key = ("identity_full",)
+            else:
+                def realize_pair(plus, transposed):
+                    return plus, transposed
+            realize_pair.is_identity = True
+            realize_pair.accepts_raw_partner = False
+            realize_pair.uses_ffi = False
+            return realize_pair
+        return _wrap("identity", (), (), is_id=True)
+
+    if is_identity and not has_fixed and not force_csr:
+        return _identity_realizer()
+
+    grid = tuple(int(v) for v in header["grid"])
+    qt, operations = header["qirr"], header["operations"]
+    nsp = int(qt["n_sym_spatial"])
+    rotations = np.asarray(operations["rotation"])
+    active = np.asarray(operations["authorized_rows"], dtype=np.int32)
+    wraps_raw = np.asarray(tables["wraps"])
+    wraps_dev = (
+        np.ascontiguousarray(wraps_raw, dtype=np.int32)
+        if wraps_raw.dtype.kind in "iu"
+        else np.ascontiguousarray(wraps_raw, dtype=np.float64)
+    )
+    qfrac_f64 = np.ascontiguousarray(
+        np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :],
+        dtype=np.float64,
+    )
+    stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
+    identity = [
+        int(s) for s in active if s < nsp
+        and np.array_equal(rotations[s], np.eye(3, dtype=int))
+        and np.array_equal(perm[s], np.arange(m))
+        and np.all(wraps_raw[s] == 0)
+    ]
+    counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
+    steps = int(counts.max()) if counts.size else 1
+    identity_set = set(identity)
+    local_x_np = np.ascontiguousarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
+    local_y_np = np.ascontiguousarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
+    all_id = (steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers))
+
+    if all_id and not has_fixed and not partner_is_untransposed and not force_csr:
+        return _identity_realizer()
+
+    wraps_fit_i32 = (
+        wraps_raw.dtype.kind in "iu"
+        and (wraps_raw.size == 0 or int(np.max(np.abs(wraps_raw))) < (1 << 30))
+    )
+    can_ffi = (
+        _lg_ffi.is_lg_project_available(mesh_xy)
+        and wraps_fit_i32
+        and m % px == 0 and m % py == 0
+        and b_eff <= 65535 and ((R_i + 31) // 32) <= 65535
+        and (not partner_is_untransposed or px == py)
+    )
+    if can_ffi and (not all_id or partner_is_untransposed or force_csr):
+        csr = _lg_project_csr_tables(
+            stabilizers, qfrac_f64, nsp=nsp, identity_set=identity_set,
+            local_x=local_x_np, local_y=local_y_np, wraps=wraps_raw,
+            fixed_mask=fixed_mask if has_fixed else None,
+            pad_to=b_eff, used_ops_override=used_ops_override,
+            pad_op_entries=pad_op_entries)
+        if not is_window:
+            csr_specs = (P(),) * len(csr)
+            return _wrap("ffi_full", csr, csr_specs, raw_partner=partner_is_untransposed, uses_ffi=True)
+        local_x_c, local_y_c, wraps_c, *csr_tail = csr
+        win_csr_host = (local_x_c, local_y_c, wraps_c, wraps_c, *csr_tail)
+        win_csr_specs = (
+            P(None, "x"), P(None, "y"), P(None, "x", None), P(None, "y", None),
+            *((P(),) * len(csr_tail)),
+        )
+        return _wrap("ffi_win", win_csr_host, win_csr_specs, uses_ffi=True)
+
+    fm_full = np.zeros(b_eff, dtype=bool)
+    if b > 0:
+        fm_full[:b] = fixed_mask
+    fm_arr = fm_full.reshape((-1, 1, 1))
+    if all_id:
+        fm_host = (fm_arr,) if has_fixed else ()
+        fm_specs = (P(),) if has_fixed else ()
+        return _wrap("fixed", fm_host, fm_specs, raw_partner=partner_is_untransposed)
+
+    # Guard: on GPU outside explicit ffi.lg_project.xla_reference(), never silently fall back to XLA.
+    if (not _lg_ffi._XLA_REFERENCE
+            and _lg_ffi._mesh_platform(mesh_xy) in ("CUDA", "ROCM")
+            and wraps_fit_i32 and b_eff <= 65535 and ((R_i + 31) // 32) <= 65535):
+        raise RuntimeError(
+            "lorrax_lg_project FFI is unavailable on GPU; production never falls back "
+            "to _xla_local (use ffi.lg_project.xla_reference() for test reference only)."
+        )
+
+    id_op = identity[0] if identity else int(active[0])
+    ops = np.full((steps, b_eff), id_op, dtype=np.int32)
+    valid = np.zeros((steps, b_eff), dtype=np.float64)
+    counts_eff = np.ones(b_eff, dtype=np.int32)
+    for parent, rows in enumerate(stabilizers):
+        ops[:rows.size, parent] = rows
+        valid[:rows.size, parent] = 1.0 / rows.size
+        counts_eff[parent] = rows.size
+    for parent in range(b, b_eff):
+        ops[0, parent] = id_op
+        valid[0, parent] = 1.0
+    qfrac_pad = np.zeros((b_eff, 3), dtype=np.float64)
+    if b > 0:
+        qfrac_pad[:b] = qfrac_f64
+    segments = _lg_segments(counts_eff, tile_bytes=max(16, 16 * R_i * S_nu_i))
+    xla_host = (wraps_dev, wraps_dev, local_x_np, local_y_np, ops, valid, qfrac_pad, fm_arr)
+    xla_specs = (
+        P(None, "x", None), P(None, "y", None),
+        P(None, "x"), P(None, "y"),
+        P(), P(), P(), P(),
+    )
+    return _wrap("xla", xla_host, xla_specs, raw_partner=partner_is_untransposed,
+                 nsp=nsp, segments=segments)
 
 
 def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
-                               partner_is_untransposed=False, traced_tables=False):
+                               partner_is_untransposed=False, traced_tables=False, **kwargs):
     """The physical parent pair of one panel: ``(plus, transposed) -> (W, Wt)`` on its parent rows."""
     return _build_tangential_lg_realizer(
         meta, header, q_span, mesh_xy=mesh_xy, tables=tables,
-        partner_is_untransposed=partner_is_untransposed, traced_tables=traced_tables)
+        partner_is_untransposed=partner_is_untransposed, traced_tables=traced_tables, **kwargs)
 
 
 def _lg_stabilizers(qids, *, grid, rotations, active):
@@ -823,76 +1008,88 @@ def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int):
     return _slice
 
 
-def synthesize_tangential_row_window(
-    b_X, b_Y, poles2, intervals, E_ref_B, t_node, *, mesh_xy, gemm, s, R,
+def synthesize_tangential_slab(
+    b_X, b_Y, poles2, intervals, E_ref_B, t_node, *, mesh_xy, gemm,
+    rs, S_mu, cs=None, S_nu=None,
     layout="face", weights_fn=_tangential_weights, active_range=True,
     orientation="pair",
 ):
-    """Synthesize raw parent strip ``(W+, W^T)`` on X-local rows ``[s, s + R)``.
+    """Synthesize raw parent slab ``(W+, W^T)`` on local rows ``[rs, rs + S_mu)``
+    and cols ``[cs, cs + S_nu)`` (or all cols when ``cs is None``).
 
-    Contracts only the ``R`` rows of ``b_X`` against the columns of ``b_Y``
-    (all ``M`` columns on 1D row windows, or pre-sliced ``py * S_cols`` columns
-    on 2D sub-tiles), avoiding full-face ``(Q, M, M)`` materialization and
-    ``transpose_xy``.
+    Supports all three tangential factor layouts:
+      - ``"local"``: slab-sliced whole-parent :func:`distrib_la.batch_gram`
+        with ONE slab ``all_to_all`` (ZERO SUMMA) and exact zero-copy
+        off-diagonal partner ``conj(b_I diag(conj(d)) b_J^H)``.
+      - ``"axis"`` / ``"face"``: slices ``b_X`` (and ``b_Y`` if unsliced) to the
+        slab extents and contracts through ``gemm``.
     """
     from gw.subtile_stream import window_rows
+
     if orientation not in ("pair", "plus", "transpose"):
-        raise ValueError(f"tangential row synthesis orientation {orientation!r}")
-    b_x_spec = _tangential_factor_specs(layout)[0]
-    b_x_win = window_rows(b_X, mesh_xy, s, int(R), axis=1, spec=b_x_spec)
+        raise ValueError(f"tangential slab synthesis orientation {orientation!r}")
     one = (lambda w: jnp.conj(w)) if orientation == "transpose" else (lambda w: w)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if layout == "local":
+        n_parent, rows = int(intervals.shape[0]), int(b_X.shape[0])
+        iv_pad = jax.lax.with_sharding_constraint(
+            jnp.pad(intervals, ((0, rows - n_parent), (0, 0))),
+            NamedSharding(mesh_xy, P(("x", "y"), None)))
+        weights = one(weights_fn(poles2, iv_pad, E_ref_B, t_node))
+        row_sl = None if (rs is None or int(S_mu) >= int(b_X.shape[1]) // px) else (rs, int(S_mu))
+        col_sl = (None if (cs is None or S_nu is None or int(S_nu) >= int(b_X.shape[1]) // py)
+                  else (cs, int(S_nu)))
+        if orientation == "plus":
+            tile = _tangential_contract_local(
+                b_X, weights, iv_pad, mesh_xy=mesh_xy, n_parent=n_parent,
+                partner=False, row_slice=row_sl, col_slice=col_sl)
+            return tile, tile
+        if orientation == "transpose":
+            tile = jnp.conj(_tangential_contract_local(
+                b_X, weights, iv_pad, mesh_xy=mesh_xy, n_parent=n_parent,
+                partner=False, row_slice=row_sl, col_slice=col_sl))
+            return tile, tile
+        return _tangential_contract_local(
+            b_X, weights, iv_pad, mesh_xy=mesh_xy, n_parent=n_parent,
+            partner=True, row_slice=row_sl, col_slice=col_sl)
+
+    b_x_spec, b_y_spec = _tangential_factor_specs(layout)
+    b_x_win = (
+        window_rows(b_X, mesh_xy, rs, int(S_mu), axis=1, spec=b_x_spec)
+        if (rs is not None and int(S_mu) < int(b_X.shape[1]) // px) else b_X
+    )
+    b_y_win = (
+        _slice_tangential_col_factor_program(mesh_xy, int(S_nu), b_y_spec, 1)(b_Y, cs)
+        if (cs is not None and S_nu is not None and int(S_nu) < int(b_Y.shape[1]) // py) else b_Y
+    )
     weights = one(weights_fn(poles2, intervals, E_ref_B, t_node))
     iv = intervals if active_range else None
     if orientation == "plus":
-        tile = _tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+        tile = _tangential_contract(b_x_win, b_y_win, weights, gemm=gemm, layout=layout,
                                     intervals=iv, partner=False)
         return tile, tile
     if orientation == "transpose":
-        tile = jnp.conj(_tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+        tile = jnp.conj(_tangential_contract(b_x_win, b_y_win, weights, gemm=gemm, layout=layout,
                                              intervals=iv, partner=False))
         return tile, tile
-    return _tangential_contract(b_x_win, b_Y, weights, gemm=gemm, layout=layout,
+    return _tangential_contract(b_x_win, b_y_win, weights, gemm=gemm, layout=layout,
                                 intervals=iv, partner=True)
 
 
-def _build_tangential_window_realizer(meta, header, q_span, *, mesh_xy, R, S_nu=None,
-                                      col_args: bool = False, tables=None,
-                                      traced_tables: bool = False):
-    """Shared little-group + fixed-q TRS realizer for 1D ``R``-row and 2D ``(R, S_nu)`` sub-tiles."""
-    return _build_tangential_lg_realizer(
-        meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=S_nu,
-        col_args=col_args, tables=tables, traced_tables=traced_tables)
-
-
 def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
-                             traced_tables=False):
-    """Little-group + fixed-q TRS realization on an orbit-aligned ``R``-row window.
-
-    ``realize_window(plus_win, partner_win, s, lo, hi[, lg_tables]) -> (W_win, Wt_win)``
-    matches ``project_little_group_operator(plus, partner)`` on every live row
-    ``[lo, hi)`` of window ``[s, s + R)`` to machine precision whenever
-    ``s + lo`` and ``s + hi`` are cuts from :func:`_tangential_lg_cuts`.
-    Dead rows outside ``[lo, hi)`` are zeroed.
-    """
-    return _build_tangential_window_realizer(
+                             traced_tables=False, **kwargs):
+    """Compat wrapper for 1D ``R``-row native FFI LG realizer (uses ``_build_tangential_lg_realizer``)."""
+    return _build_tangential_lg_realizer(
         meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=None, col_args=False,
-        tables=tables, traced_tables=traced_tables)
+        tables=tables, traced_tables=traced_tables, **kwargs)
 
 
 def _tangential_subtile_realizer(meta, header, q_span, *, mesh_xy, R, S_nu, tables=None,
-                                 traced_tables=False):
-    """Little-group + fixed-q TRS realization on an orbit-aligned 2D ``(R, S_nu)`` sub-tile.
-
-    ``realize_subtile(plus_sub, partner_sub, s, lo, hi, cs, clo, chi[, lg_tables])``
-    matches ``project_little_group_operator(plus, partner)`` on every live entry
-    ``[lo, hi) x [clo, chi)`` of sub-tile ``[s, s + R) x [cs, cs + S_nu)`` to
-    machine precision whenever row and column spans are cuts from
-    :func:`_tangential_lg_cuts` (``axis='x'`` and ``axis='y'``).
-    Dead rows/columns outside ``[lo, hi) x [clo, chi)`` are zeroed.
-    """
-    return _build_tangential_window_realizer(
+                                 traced_tables=False, **kwargs):
+    """Little-group + fixed-q TRS realization on an orbit-aligned 2D ``(R, S_nu)`` slab via native FFI."""
+    return _build_tangential_lg_realizer(
         meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=S_nu, col_args=True,
-        tables=tables, traced_tables=traced_tables)
+        tables=tables, traced_tables=traced_tables, **kwargs)
 
 
 def _require_local_maps(certificates):
@@ -933,6 +1130,7 @@ def clear_w_loads() -> None:
                     leaf.delete()
     _W_LOADS.clear()
     _W_LOAD_TRS.clear()
+    _CLOSED_LG_REALIZER_CACHE.clear()
     w_isdf_mod = sys.modules.get("gw.w_isdf")
     if w_isdf_mod is not None and hasattr(w_isdf_mod, "clear_chi_precompile_cache"):
         w_isdf_mod.clear_chi_precompile_cache()
@@ -1165,6 +1363,23 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
     ]
 
 
+@lru_cache(maxsize=64)
+def _pad_panel_axis0(mesh_xy, spec, target_len: int, fill_value: float):
+    """Pad axis 0 of a panel factor/pole array to ``target_len`` with ``fill_value``."""
+    t_len = int(target_len)
+    f_val = float(fill_value)
+    out_sh = NamedSharding(mesh_xy, spec)
+
+    def _pad(a):
+        pad = t_len - int(a.shape[0])
+        if pad <= 0:
+            return a
+        pads = ((0, pad),) + ((0, 0),) * (a.ndim - 1)
+        return jnp.pad(a, pads, constant_values=jnp.asarray(f_val, a.dtype))
+
+    return jax.jit(_pad, out_shardings=out_sh)
+
+
 def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy, layout="face",
                              weights_fn=_tangential_weights, stage="sigma", on_planned=None):
     """Read the factors once and bind W(τ) on the irreducible q for the window executable.
@@ -1200,6 +1415,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         bcap, ccap = int(schedule["parent_capacity"]), int(schedule["column_capacity"])
         if bcap < 1 or ccap < 1:
             raise ValueError("tangential panel capacities must be positive")
+        bcap = min(bcap, max(nq, 1))
         # Ordered stores: conduction windows use W_+(q), valence windows W_+(-q)^T.
         ordered = header.get("representation") == "scalar-ordered-ph"
         q_wedge, loads, particle_trs = _tangential_q_wedge(
@@ -1226,6 +1442,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 lambda _result=None: None, 0, ("zero", mesh_xy, nq, m))
             synthesis.q_wedge = q_wedge
             synthesis.lg_tables = ()
+            synthesis.layout = layout
             return synthesis
         local = layout == "local"
         if local and (bcap < nq or ccap < kmax):
@@ -1240,19 +1457,19 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         # every distributed GEMM), asked of the GEMM service directly: no eigh
         # is planned here, so no eigh backend is requested.
         from distrib_la import matmul_workspace_bytes_per_rank
-        from ffi import lg_project as _lg_ffi
+        from ffi import ffi_dial_key, lg_project as _lg_ffi
         px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         can_fuse_raw_partner = (
             layout != "face" and px_m == py_m
             and _lg_ffi.is_lg_project_available(mesh_xy)
         )
-        def _make_panel_program(count, realize_pair, raw_p, orientation="pair"):
+        def _make_panel_program(pad_count, realize_pair, raw_p, orientation="pair"):
             from distrib_la import gemm_plan
             # As G's plan: pole columns outside a window's interval are
             # never contracted, and no warm-up (the plan runs inside the
             # window executable).  Whole parents per rank contract locally.
             gemm = None if local else gemm_plan(
-                mesh_xy, m=m, k=width, n=m, nq=count, dtype=np.complex128, layout=layout,
+                mesh_xy, m=m, k=width, n=m, nq=pad_count, dtype=np.complex128, layout=layout,
                 enable_active_range=True, warmup=False)
 
             def body(factors, poles2, ranges, e, t, lg_tables):
@@ -1271,38 +1488,71 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 return realize_pair(plus, transposed, lg_tables)
             return jax.jit(body)
 
+        spans_list = [(lo, min(lo + bcap, nq)) for lo in range(0, nq, bcap)]
+        multi_panel = (not local) and len(spans_list) > 1
+        all_used_ops = None
+        max_op_entries = None
+        use_uniform_csr = False
+        if multi_panel:
+            qids_all = np.asarray(header["q_irr_full_idx"])[:nq]
+            grid_h = tuple(int(v) for v in header["grid"])
+            ops_h = header["operations"]
+            stabs_all = _lg_stabilizers(
+                qids_all, grid=grid_h, rotations=ops_h["rotation"],
+                active=np.asarray(ops_h["authorized_rows"], dtype=np.int32))
+            used_set = sorted({int(s) for rows in stabs_all for s in rows})
+            all_used_ops = tuple(used_set) if used_set else (0,)
+            max_op_entries = max(
+                1, max(sum(int(rows.size) for rows in stabs_all[lo:hi]) for lo, hi in spans_list))
+            use_uniform_csr = _lg_ffi.is_lg_project_available(mesh_xy)
+
         native_workspace = 0
         panels = []
-        for lo in range(0, nq, bcap):
-            hi = min(lo + bcap, nq)
+        dial_k = ffi_dial_key()
+        for lo, hi in spans_list:
             tables = _tangential_panel_tables(meta, header, (lo, hi), mesh_xy=mesh_xy)
             static = _tangential_static_key(meta, header, tables, mesh_xy=mesh_xy, layout=layout)
             count = hi - lo
+            pad_count = bcap if multi_panel else count
             if not local:
                 native_workspace = max(native_workspace, matmul_workspace_bytes_per_rank(
-                    mesh_xy, ((count, m, width), (count, width, m)), np.complex128,
+                    mesh_xy, ((pad_count, m, width), (pad_count, width, m)), np.complex128,
                     backend="distributed", batched_route="auto"))
 
             realize_pair = _tangential_panel_realizer(
                 meta, header, (lo, hi), mesh_xy=mesh_xy, tables=tables,
-                partner_is_untransposed=can_fuse_raw_partner, traced_tables=True)
+                partner_is_untransposed=can_fuse_raw_partner, traced_tables=True,
+                pad_to=pad_count if multi_panel else None,
+                used_ops_override=all_used_ops,
+                pad_op_entries=max_op_entries,
+                force_csr=use_uniform_csr)
             identity = bool(realize_pair.is_identity)
             raw_p = bool(getattr(realize_pair, "accepts_raw_partner", False))
             kind = ("synthesis" if weights_fn is _tangential_weights
                     else "synthesis." + weights_fn.__name__)
             panel_cache = {}
+            r_kkey = getattr(realize_pair, "_kernel_key", None)
 
-            def get_kernel(o, static=static, kind=kind, count=count, raw_p=raw_p,
-                           realize_pair=realize_pair, panel_cache=panel_cache):
+            def get_kernel(o, kind=kind, pad_count=pad_count, raw_p=raw_p,
+                           realize_pair=realize_pair, panel_cache=panel_cache, r_kkey=r_kkey):
                 if o not in panel_cache:
+                    # Structural key (no per-span tables/q_frac): all panels, including
+                    # a padded tail panel, share ONE (bcap, m, width) compiled executable.
+                    prog_key = (
+                        "panel_synth", mesh_xy, layout, dial_k, kind, pad_count, m, width,
+                        raw_p, o, r_kkey if o == "pair" else None,
+                    )
                     panel_cache[o] = _synthesis_program(
-                        (static, kind, count, m, width, raw_p) + (() if o == "pair" else (o,)),
-                        partial(_make_panel_program, count, realize_pair, raw_p, orientation=o))
+                        prog_key,
+                        partial(_make_panel_program, pad_count, realize_pair, raw_p, orientation=o))
                 return panel_cache[o]
 
             panels.append(dict(span=(lo, hi), get_kernel=get_kernel,
                                identity=identity, static=static, count=count,
-                               tables=tables,
+                               pad_count=pad_count, tables=tables,
+                               used_ops_override=all_used_ops,
+                               pad_op_entries=max_op_entries,
+                               force_csr=use_uniform_csr,
                                lg_tables_host=realize_pair.lg_tables_host,
                                lg_tables_specs=realize_pair.lg_tables_specs))
         schedule["native_gemm_workspace_bytes_per_rank"] = native_workspace
@@ -1314,27 +1564,33 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         def branch_orientation(space):
             return _w_orientation(all_identity, *branch_reads(space), weights_on_load=weights_on_load)
         def _w_kernel_for(orientation):
-            spans = tuple((p["span"], p["get_kernel"](orientation)) for p in panels)
+            spans = tuple((p["span"], p["count"], p["pad_count"], p["get_kernel"](orientation))
+                          for p in panels)
             def w_kernel(factors_by_panel, poles_by_panel, intervals, load, lg_tables_by_panel, e_ref, t_node):
                 pair = None
-                for ((lo, hi), kernel), factors, poles2, lg_t in zip(
+                for ((lo, hi), count, pad_count, kernel), factors, poles2, lg_t in zip(
                         spans, factors_by_panel, poles_by_panel, lg_tables_by_panel):
                     ranges = intervals[lo:hi]
+                    if pad_count > count:
+                        ranges = jnp.pad(ranges, ((0, pad_count - count), (0, 0)))
                     if pair is not None:
                         # One panel's temporaries at a time: the next panel's
                         # synthesis waits for the running pair.
                         pair, factors, poles2 = jax.lax.optimization_barrier((pair, factors, poles2))
                     if not chunked:
                         part = kernel(factors, poles2, jnp.clip(ranges, 0, width), e_ref, t_node, lg_t)
-                        if pair is None and (lo, hi) == (0, nq):
+                        if pair is None and (lo, hi) == (0, nq) and pad_count == count:
                             # The one all-parent panel IS the parent pair.
                             pair = part
                         else:
                             base = (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair
-                            pair = tuple(b.at[lo:hi].add(v) for b, v in zip(base, part))
+                            pair = tuple(
+                                b.at[lo:hi].add(v[:count] if pad_count > count else v)
+                                for b, v in zip(base, part))
                         continue
 
-                    def chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, lo=lo, hi=hi,
+                    def chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges,
+                              lo=lo, hi=hi, count=count, pad_count=pad_count,
                               kernel=kernel, lg_t=lg_t):
                         selected = jnp.clip(ranges - j*width, 0, width)
 
@@ -1347,7 +1603,9 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                                 jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
                                 selected))
                             part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
-                            return tuple(a.at[lo:hi].add(v) for a, v in zip(acc, part))
+                            return tuple(
+                                a.at[lo:hi].add(v[:count] if pad_count > count else v)
+                                for a, v in zip(acc, part))
                         # A chunk with no active column in this window adds nothing.
                         return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
                                             add, lambda acc: acc, acc)
@@ -1374,25 +1632,17 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             # its window table (placed once per Σ call, read on device per window).
             return tangential_intervals(frequencies, np.asarray(indices), np.asarray(bounds))
 
-        row_win_hint = schedule.get("row_window")
         subtile_synth_spec = (
             dict(
                 header=header, layout=layout, width=int(width), n_chunks=int(n_chunks),
                 chunked=bool(chunked), panels=tuple(panels), weights_fn=weights_fn,
                 nq=int(nq), m=int(m), factor_specs=factor_specs,
             )
-            if (weights_fn is _tangential_weights and not local and kmax > 0)
+            if (weights_fn is _tangential_weights and kmax > 0)
             else None
         )
-        row_synth_spec = (
-            dict(subtile_synth_spec, row_window=int(row_win_hint))
-            if (subtile_synth_spec is not None and row_win_hint is not None)
-            else None
-        )
-        key = ("scalar-parent", mesh_xy, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
-               tuple((p["span"], p["count"], p["static"]) for p in panels))
-        if row_synth_spec is not None:
-            key += ("row_window", int(row_win_hint))
+        key = ("scalar-parent", mesh_xy, layout, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
+               tuple((p["span"], p["count"], p["pad_count"], p["static"]) for p in panels))
         if weights_fn is not _tangential_weights:
             key += (weights_fn.__name__,)
         if on_planned is not None:
@@ -1410,7 +1660,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 abs_pf, abs_pp = [], []
                 lead = (n_chunks,) if chunked else ()
                 for panel in panels:
-                    cnt_p = panel["span"][1] - panel["span"][0]
+                    cnt_p = int(panel["pad_count"])
                     fx_p = tuple(
                         S((*lead, cnt_p, m, 1, width), jnp.complex128,
                           sharding=(_face_factor_format(mesh_xy, spec)
@@ -1438,9 +1688,9 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 window_intervals=window_intervals)
             abs_syn.q_wedge = q_wedge
             abs_syn.lg_tables = abs_lg_tables
+            abs_syn.layout = layout
             abs_syn.branch_orientation = branch_orientation
             abs_syn.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
-            abs_syn._row_synth = row_synth_spec
             abs_syn._subtile_synth = subtile_synth_spec
             on_planned(abs_syn)
     _band_fence('tau.factor_read', sync_ranks=timing.stage_sync())
@@ -1489,7 +1739,8 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             # copies in VRAM simultaneously.
             for panel in panels:
                 lo, hi = panel["span"]
-                width_p = int(hi) - int(lo)
+                width_p = int(panel["pad_count"])
+                needs_pad = width_p > (int(hi) - int(lo))
                 x_raw, y_raw, pp, _ = read_tangential_faces(
                     io, (lo, hi), meta=meta, header=header,
                     column_span=(0, kmax) if chunked else None,
@@ -1499,6 +1750,10 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     for spec, a in zip(factor_specs, (x_raw, y_raw))),
                     "factor faces placed beside the read faces", increment=True))
                 if layout == "face" and not chunked:
+                    if needs_pad:
+                        x_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_raw), x_raw)
+                        y_raw = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[1], width_p, 0.0)(y_raw), y_raw)
+                        pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
                     fx_x = _face_factor_panel(mesh_xy, factor_specs[0], width_p)(x_raw, _zero_i32)
                     if fx_x is not x_raw:
                         _coll_st.release_host_spill(x_raw)
@@ -1517,6 +1772,10 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     if y_p is not y_raw:
                         _coll_st.release_host_spill(y_raw)
                     del y_raw
+                    if needs_pad:
+                        x_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[0], width_p, 0.0)(x_p), x_p)
+                        y_p = _swap_rel(_pad_panel_axis0(mesh_xy, factor_specs[1], width_p, 0.0)(y_p), y_p)
+                        pp = _swap_rel(_pad_panel_axis0(mesh_xy, P(), width_p, 1.0)(pp), pp)
                     if chunked:
                         x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
                         y_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[1], n_chunks, width)(y_p), y_p)
@@ -1563,9 +1822,9 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                            window_intervals=window_intervals)
     synthesis.q_wedge = q_wedge
     synthesis.lg_tables = panel_lg_tables
+    synthesis.layout = layout
     synthesis.branch_orientation = branch_orientation
     synthesis.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
-    synthesis._row_synth = row_synth_spec
     synthesis._subtile_synth = subtile_synth_spec
     def _rows(space):
         trs = hole_trs if (ordered and space == 'val') else particle_trs
@@ -1697,202 +1956,182 @@ def _w_extents(meta, extents):
     return tuple(int(e) for e in extents)
 
 
-#: Parent tiles the Σ window holds at its W(τ) realization peak, per parent of the panel:
-#: the compiled window's temp on Al₂O₃ 4×4×4, N_μ 6000, P4 (13 parents, 5224 pole
-#: columns; LORRAX_MEMORY_TRACE and its scheduled HLO), 21.10 GB on the face route and
-#: 24.36 GB less the relaid axis factor (3.26) on the axis route, against 1.872 GB of
-#: parent tiles: 11.27 on both.
-_W_PAIR_TILES = 11.3
+def choose_tangential_w_layout(
+    nq: int,
+    m: int,
+    kmax: int,
+    *,
+    mesh_xy,
+    budget_bytes: float,
+    linalg: str | None = "local",
+    factor_components: int = 1,
+    prefer_axis: bool = True,
+    extents: tuple[int, int] | None = None,
+    factors: int = 1,
+) -> tuple[str, int]:
+    """Axis 1 of the unified 3-axis Sigma tiling law: deterministic W factor layout.
 
-
-def tangential_row_window(meta, header, *, mesh_xy, budget=None, cuts=None):
-    """Automatic 1D μ-row window ``R < L`` for tangential W(τ) + ``realize_pair``, or ``None``.
-
-    Returns ``None`` (keep the fast full-face 1-GEMM + ``lorrax_lg_project`` path)
-    when full-face ``realize_pair`` (``_W_PAIR_TILES * Q * M``) fits within the safe
-    envelope ``max(TILE_BYTES, 0.35 * budget)`` (or when no orbit cut splits ``L``);
-    otherwise returns the orbit-aligned row window height ``R < L`` so W(τ) synthesis
-    and ``realize_pair`` run inside the existing 1D μ-row Sigma scan.
+    Returns ``(layout, resident_bytes_per_rank)``:
+      1. ``"axis"``  iff ``prefer_axis`` and ``res_axis <= 0.35 * budget_bytes``
+      2. ``"local"`` iff ``prefer_axis`` and ``linalg != "distributed"`` and
+         ``nq >= P // 2`` and ``factor_components == 1`` and
+         ``res_local <= 0.40 * budget_bytes``
+      3. ``"face"``  otherwise.
     """
-    from runtime.tiles import TILE_BYTES
-    from gw.subtile_stream import plan_windows
-    rows, cols = _w_extents(meta, None)
-    nq = int(header["n_q_irr"])
+    from file_io.tangential_store import face_width
+
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    L, nu = rows // px, cols // py
-    if nq < 1 or L <= 1:
-        return None
-    full_pair = _W_PAIR_TILES * nq * (16 * L * nu)
-    limit = float(TILE_BYTES) if budget is None else max(0.0, 0.35 * float(budget))
-    if full_pair <= limit:
-        return None
-    row_w_bytes = int(math.ceil(_W_PAIR_TILES * 16 * nq * nu))
-    cut_fn = cuts if callable(cuts) else (lambda: () if cuts is None else cuts)
-    tile_cap = min(float(TILE_BYTES), limit) if (budget is not None and limit > 0.0) else float(TILE_BYTES)
-    R, windows = plan_windows(L, row_w_bytes, cut_fn, tile_bytes=max(float(row_w_bytes), tile_cap))
-    return int(R) if len(windows) > 1 and int(R) < L else None
+    ranks = px * py
+    rows_w, cols_w = (int(m), int(m)) if extents is None else (int(extents[0]), int(extents[1]))
+    nq_i = int(nq)
+    k = face_width(mesh_xy, int(kmax))
+    budget = max(0.0, float(budget_bytes))
+
+    pair_axis = (16 * rows_w * k * (1.0 / px + 1.0 / py) if rows_w == cols_w
+                 else 16 * k * (rows_w / px + cols_w / py))
+    res_axis = int(math.ceil(nq_i * pair_axis + 8 * nq_i * k))
+    if prefer_axis and res_axis <= 0.35 * budget:
+        return "axis", res_axis
+
+    q_rows = -(-nq_i // ranks)
+    res_local = int(16 * q_rows * (rows_w if factors == 1 else rows_w + cols_w) * k + 8 * q_rows * k)
+    if (prefer_axis and linalg != "distributed" and nq_i >= ranks // 2
+            and int(factor_components) == 1 and res_local <= 0.40 * budget):
+        return "local", res_local
+
+    res_face = int(math.ceil(nq_i * (16 * (rows_w + cols_w) * k / ranks) + 8 * nq_i * k))
+    return "face", res_face
 
 
 def _tangential_panel_cost(meta, header, b, c, *, mesh_xy, layout="face", extents=None,
                            row_window=None):
     """Price the new buffers of one b-parent x c-column synthesis panel.
 
-    Coordinator ruling12 separates unchanged spatial/ψ/Σ peak regression
-    from this three-U admission.  W stays on the parent rows (the Σ kconv call
-    unfolds it on its load), so no child W tile is priced.  ``extents``: a
-    photon sector's ``(rows, cols)`` (:func:`_w_extents`).  ``row_window``:
-    when synthesizing inside the 1D μ-row pass, the window's local row count ``R``
-    replaces full-shard height ``rows / px`` for the pair and relaid factor copy.
+    Native ``lorrax_lg_project`` FFI projects ``(W_slab, Wt_slab)`` in-place with
+    zero intermediate copies (``2.0 * b * tile``, no legacy 11.3x XLA bloat).
+    ``row_window`` is accepted only as a legacy keyword compatibility argument.
     """
-    # Factors and W tiles are mu x mu charge operators (factor spin axis 1)
-    # on scalar and two-component decks; G alone carries the spinor axes.
     rows, cols = _w_extents(meta, extents)
-    _ = int(header["n_q_irr"])
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    tile = 16 * rows*cols // (px*py)
-    multiple = combined_divisor(px,py)
-    c = padded_axis(c,multiple,name="tangential_K_chunk").carrier
-    faces = 16 * b * c*(rows+cols) / (px*py)
-    # (The square form is the scalar's own float expression.)
-    axis_faces = (16*b*rows*c*(1/px+1/py) if rows == cols
-                  else 16*b*c*(rows/px + cols/py))
+    tile = 16 * rows * cols // (px * py)
+    multiple = combined_divisor(px, py)
+    c = padded_axis(c, multiple, name="tangential_K_chunk").carrier
+    faces = 16 * b * c * (rows + cols) / (px * py)
+    axis_faces = (16 * b * rows * c * (1 / px + 1 / py) if rows == cols
+                  else 16 * b * c * (rows / px + cols / py))
     if extents is not None:
-        # A photon sector (sector_sigma's own realization, not measured here):
-        # parent, partner and fixed-size group accumulators coexist; on the axis
-        # layout the retained axis factors, the reader's face carrier and the
-        # weighted GEMM operands.
-        peak = 6*b*tile + 8*b + 40*b*c*(rows+cols)/(px*py) + 64*b*c
+        peak = 6 * b * tile + 8 * b + 40 * b * c * (rows + cols) / (px * py) + 64 * b * c
         if layout == "axis":
-            peak += 2*axis_faces
+            peak += 2 * axis_faces
             faces = axis_faces
         return dict(resident_bytes_per_rank=int(np.ceil(faces)),
-                    workspace_bytes_per_rank=int(np.ceil(peak-faces)))
-    # The scalar window's peak is the W(τ) pair's realization (realize_pair:
-    # the little-group realization and the fixed-q TRS projection), past the
-    # GEMM: its two output tiles, their masked copies, the projected pair and
-    # the per-group partials, _W_PAIR_TILES parent tiles in all.  Under 1D
-    # row-window synthesis, both the pair and the relaid axis factor copy scale
-    # with the window height ``row_window`` instead of the full local height.
+                    workspace_bytes_per_rank=int(np.ceil(peak - faces)))
     eff_rows = rows / px if row_window is None else float(min(int(row_window), rows // px))
     eff_tile = tile if row_window is None else 16 * eff_rows * (cols / py)
-    workspace = _W_PAIR_TILES*b*eff_tile + 8*b + 64*b*c
+    workspace = 2.0 * b * eff_tile + 8 * b + 64 * b * c
     if layout == "axis":
         faces = axis_faces
-        # The GEMM's relaid copy of one axis factor stays live across the
-        # window's node loop, beside the pair.
-        workspace += 16*b*c*eff_rows
+        workspace += 16 * b * c * eff_rows
     return dict(resident_bytes_per_rank=int(np.ceil(faces)),
                 workspace_bytes_per_rank=int(np.ceil(workspace)))
 
 
 def _tangential_resident_bytes(meta, header, *, mesh_xy, layout, extents=None):
-    """Per-rank bytes of the factors the synthesis holds for a whole Σ call.
-
-    All n_q_irr parent faces at the store's whole-K carrier K̄, both
-    orientations: 32·n·μ·K̄/P on the face layout, 16·n·μ·K̄·(1/Px+1/Py) with
-    the pole columns replicated (axis layout), plus the replicated poles
-    8·n·K̄ (a sector: μ·K̄ and ν·K̄ for its two endpoints, ``extents``).
-    """
+    """Per-rank bytes of the factors the synthesis holds for a whole Σ call."""
     from file_io.tangential_store import face_width
 
     rows, cols = _w_extents(meta, extents)
     nq = int(header["n_q_irr"])
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     k = face_width(mesh_xy, int(header["Kmax"]))
-    pair = (16*(rows+cols)*k/(px*py) if layout == "face" else
-            16*rows*k*(1/px + 1/py) if rows == cols else 16*k*(rows/px + cols/py))
-    return int(np.ceil(nq*pair + 8*nq*k))
+    if layout == "local":
+        q_rows = -(-nq // (px * py))
+        return int(16 * q_rows * rows * k + 8 * q_rows * k)
+    pair = (16 * (rows + cols) * k / (px * py) if layout == "face" else
+            16 * rows * k * (1 / px + 1 / py) if rows == cols else 16 * k * (rows / px + cols / py))
+    return int(np.ceil(nq * pair + 8 * nq * k))
 
 
-def _tangential_local_price(meta, header, *, mesh_xy, extents=None, factors=1):
-    """Per-rank ``(resident, workspace)`` bytes of the synthesis with whole parents per rank.
+def _tangential_local_price(meta, header, *, mesh_xy, extents=None, factors=1,
+                            slab_extents: tuple[int, int] | None = None):
+    """Per-rank ``(resident, workspace)`` bytes of slab-sliced whole-parent synthesis.
 
-    Resident: the one factor ``[ceil(nq/P), μ, K̄]`` (a two-factor sector,
-    ``factors=2``: both, ``μ + ν``) and its poles.  Workspace: one parent's two
-    GEMM operands, the rank's W rows (and a two-factor sector's partner rows)
-    before the exchange, and the parent pair on the face with its realization
-    temporaries (as :func:`_tangential_panel_cost`'s ``6·tile``).
+    Resident: the one whole-parent factor ``[ceil(nq/P), μ, K̄]`` (HALF of ``"face"``!)
+    and its poles.  Workspace: per-slab ``batch_gram`` operands + slab output +
+    native FFI ``(W_slab, Wt_slab)`` pair (``2 * tile`` for scalar FFI; ``6 * tile``
+    for photon sectors).
     """
     from file_io.tangential_store import face_width
 
     m, n = _w_extents(meta, extents)
     nq = int(header["n_q_irr"])
-    ranks = int(mesh_xy.size)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = px * py
     k = face_width(mesh_xy, int(header["Kmax"]))
     rows = -(-nq // ranks)
     resident = 16 * rows * (m if factors == 1 else m + n) * k + 8 * rows * k
-    workspace = (16 * (m + n) * k + 2 * factors * 16 * rows * m * n
-                 + 6 * -(-16 * nq * m * n // ranks))
+    if extents is not None:
+        workspace = (16 * (m + n) * k + 2 * factors * 16 * rows * m * n
+                     + 6 * -(-16 * nq * m * n // ranks))
+        return int(resident), int(workspace)
+    s_mu, s_nu = ((m // px, n // py) if slab_extents is None
+                  else (min(int(slab_extents[0]), m // px), min(int(slab_extents[1]), n // py)))
+    s_m, s_n = px * s_mu, py * s_nu
+    workspace = (16 * (s_m + s_n) * k + 2 * 16 * rows * s_m * s_n
+                 + 2 * -(-16 * nq * s_m * s_n // ranks))
     return int(resident), int(workspace)
 
 
 def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, extents=None,
                            prefer_axis=True, row_window=None):
-    """``(layout, best)``: the factor placement and synthesis panel the budget admits.
-
-    ``best`` is ``(cost, -b·c, b, c)`` (``cost``: panel passes per τ node) for
-    ``b`` parents × ``c`` pole columns a panel, or None when none fits beside
-    the resident factors.  ``budget``: the bytes per rank left beside the Σ
-    call's ambient stages; ``unit``: the ledger's U, the bound on one NEW
-    projector panel.  Pure in the shapes, so :func:`_tangential_memory_schedule`
-    and the memory planner (``gw.stage_inventory``) take one route.  ``prefer_axis=False``
-    keeps ``layout`` (the planner pricing a route the run was held to).
-    """
+    """``(layout, best)``: the factor placement and synthesis panel the budget admits."""
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     nq, kmax = int(header["n_q_irr"]), int(header["Kmax"])
     sector = extents is not None
-    multiple = combined_divisor(px,py)
+    multiple = combined_divisor(px, py)
 
-    def workspace(b, c, layout):
-        return _tangential_panel_cost(meta,header,b,c,mesh_xy=mesh_xy,
-                                       layout=layout,extents=extents,
-                                       row_window=row_window)["workspace_bytes_per_rank"]
+    def workspace(b, c, lay):
+        return _tangential_panel_cost(meta, header, b, c, mesh_xy=mesh_xy,
+                                      layout=lay, extents=extents,
+                                      row_window=row_window)["workspace_bytes_per_rank"]
 
-    def search(layout):
+    def search(lay):
         best = None
         if sector:
             left = budget - _tangential_resident_bytes(
-                meta, header, mesh_xy=mesh_xy, layout=layout, extents=extents)
-            return (1, -nq*kmax, nq, kmax) if workspace(nq, kmax, layout) <= left else None
+                meta, header, mesh_xy=mesh_xy, layout=lay, extents=extents)
+            return (1, -nq * kmax, nq, kmax) if workspace(nq, kmax, lay) <= left else None
         rows_w = meta.mu_basis.n_packed
         eff_tile = (16 * rows_w * rows_w / (px * py) if row_window is None
                     else 16 * min(int(row_window), rows_w // px) * (rows_w / py))
-        for b in range(1,nq+1):
-            left = budget - _tangential_resident_bytes(
-                meta, header, mesh_xy=mesh_xy, layout=layout)
-            # The physical logical-U bound applies to multi-parent panels, even
-            # when orbit packing pads the endpoint carrier. Keep b=1 eligible so
-            # a padded Gamma-only (nq=1) supercell sizes c=Kmax (1 chunk) instead
-            # of falling back to c=multiple.
+        left = budget - _tangential_resident_bytes(
+            meta, header, mesh_xy=mesh_xy, layout=lay)
+        for b in range(1, nq + 1):
             if b > 1 and b * eff_tile > unit:
                 continue
-            # workspace(j column multiples) = intercept + j*slope; both ends are
-            # ceilinged byte counts, so a non-positive slope carries no width
-            # information. Integer floor division keeps the sizing exact.
-            p1, p2 = workspace(b, multiple, layout), workspace(b, 2*multiple, layout)
-            slope, intercept = p2 - p1, 2*p1 - p2
+            p1, p2 = workspace(b, multiple, lay), workspace(b, 2 * multiple, lay)
+            slope, intercept = p2 - p1, 2 * p1 - p2
             if slope <= 0:
                 continue
-            c = min(kmax, multiple*((left - intercept)//slope))
+            c = min(kmax, multiple * ((left - intercept) // slope))
             if c < 1:
                 continue
-            cost = ((nq+b-1)//b)*((kmax+c-1)//c)
-            candidate = (cost,-b*c,b,c)
+            cost = ((nq + b - 1) // b) * ((kmax + c - 1) // c)
+            candidate = (cost, -b * c, b, c)
             if best is None or candidate[:2] < best[:2]:
                 best = candidate
         return best
 
     best = search(layout)
-    # The factors do not depend on tau; only the causal weight does. Face
-    # factors make every tau's GEMM a per-q distributed SUMMA that
-    # re-broadcasts the same panels; pole columns replicated (axis
-    # orientation) make it local. Take that placement whenever it needs no
-    # more panel passes than the face schedule (the sector route measured
-    # Fe 4^3 Sigma tau 69.4 -> 42.0 s).
     if layout == "face" and prefer_axis:
-        replicated = search("axis")
-        if replicated is not None and (best is None or replicated[0] <= best[0]):
-            layout, best = "axis", replicated
+        axis_ok = True
+        if not sector:
+            res_ax = _tangential_resident_bytes(meta, header, mesh_xy=mesh_xy, layout="axis")
+            axis_ok = res_ax <= 0.35 * max(0.0, float(budget))
+        if axis_ok:
+            replicated = search("axis")
+            if replicated is not None and (best is None or replicated[0] <= best[0]):
+                layout, best = "axis", replicated
     return layout, best
 
 
@@ -1901,27 +2140,13 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                                  allow_row_window=True, prefer_axis=True):
     """Price the resident factors, size the τ panels from what is left, admit.
 
-    The factors are read once per Σ call and stay resident
-    (:func:`_tangential_resident_bytes`); only the synthesis workspace of one
-    parent panel × pole-column chunk depends on (b, c), and the chunk count
-    degenerates to one when everything fits (TASTE 96).  Caller-bound
-    live_stages charge other NEW tangential objects. Per coordinator
-    ruling12, the unchanged spatial/ψ/Σ footprint and its one full-q W are
-    reported separately against the incumbent (<=1.05x).
-
-    Placement, in order: the replicated pole columns (``axis``) when the panel
-    search admits them (no exchange per node); else, on a ``linalg = local``
-    deck (the resolved ``linalg``) whose whole parents fit per rank
-    (``tangential_execution.whole_parent_execution``, the bank's rule), whole
-    parents (``factor_layout='local'``, :func:`_tangential_contract_local`:
-    only W(τ) moves); else the face SUMMA panels.
-
-    A photon sector (``gw.mpa.sector_sigma.sector_synthesis``) takes the same
-    rule with its tile ``extents`` (rows, cols) and ``factors`` (2: a mixed
-    CT/TC sector's two factors): its synthesis is one panel of every parent
-    and pole column, so only that panel is admissible (the face route always
-    is: its SUMMA panels are bounded by one W tile from the shapes).
+    Follows Axis 1 of the unified 3-axis Sigma tiling law for scalar stores:
+    ``"axis"`` when resident factors <= 0.35 * budget (and panels fit);
+    else ``"local"`` (slab-sliced ``batch_gram``) when ``nq >= P // 2`` and
+    ``local_res <= 0.40 * budget`` (and ``linalg != "distributed"``);
+    else ``"face"``.
     """
+    del allow_row_window
     capacity = getattr(meta, "tangential_capacity", None)
     if capacity is None:
         raise ValueError("GATE tangential_capacity: missing current-map CapacityLedger")
@@ -1933,9 +2158,6 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     n, spin, Q = (int(header[key]) for key in
                   ("n_mu_logical", "nspinor", "n_q_full"))
     nq, kmax = int(header["n_q_irr"]), int(header["Kmax"])
-    # Compare the geometry itself, in integers. The derived unit is
-    # 16*Q*(spin*mu)^2 before the mesh divides it; that numerator passes 2**53
-    # at the sizes LORRAX targets, where float equality stops being exact.
     sector = extents is not None
     if not sector and tuple(int(capacity.geometry[key]) for key in
              ("nq", "nspinor", "nmu", "px", "py")) != (Q, spin, n, px, py):
@@ -1944,36 +2166,20 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     if kmax == 0:
         receipt = capacity.reserve(f"{stage}.synthesis", resident_bytes_per_rank=0,
                                    workspace_bytes_per_rank=0, concurrent_with=concurrent)
-        return dict(status=receipt["status"],parent_capacity=nq,column_capacity=1,
-                    capacity_receipt=receipt,route="empty")
+        return dict(status=receipt["status"], parent_capacity=nq, column_capacity=1,
+                    capacity_receipt=receipt, route="empty")
     if not sector:
-        tables = _tangential_panel_tables(meta, header, (0,nq), mesh_xy=mesh_xy)
+        tables = _tangential_panel_tables(meta, header, (0, nq), mesh_xy=mesh_xy)
         _require_local_maps(tables["certificates"])
     rows_w, cols_w = _w_extents(meta, extents)
-    # The ledger owns the hardware limit (ruling24); 3U is a scaling
-    # receipt. A zero-byte planning reservation prices the existing ambient set.
     admission = capacity.reserve(
         f"{stage}.panel_budget", resident_bytes_per_rank=0,
         workspace_bytes_per_rank=0, concurrent_with=concurrent)
     budget = math.floor(admission["available_device_bytes_per_rank"]
                         - admission["aggregate_bytes_per_rank"])
-    multiple = combined_divisor(px,py)
-    row_win = (
-        tangential_row_window(
-            meta, header, mesh_xy=mesh_xy, budget=budget,
-            cuts=lambda: _tangential_lg_cuts(meta, header, (0, nq), mesh_xy=mesh_xy, tables=tables))
-        if (not sector and allow_row_window) else None
-    )
+    multiple = combined_divisor(px, py)
 
-    layout, best = tangential_panel_route(meta, header, mesh_xy=mesh_xy, layout=layout,
-                                          budget=budget, unit=U, extents=extents,
-                                          prefer_axis=prefer_axis, row_window=row_win)
-    # Where the replicated columns do not fit, whole parents per rank keep
-    # the contraction local and move only W (one tile per node), against the
-    # face SUMMA's per-node re-gather of every factor panel. Require at least
-    # half the ranks to hold a parent so sparse-q supercells (e.g. nq=1) stay
-    # on distributed face GEMMs instead of idling P - 1 GPUs.
-    def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes, *, row_win_val=None):
+    def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes):
         out = dict(
             status=receipt["device_budget_status"], unit_bytes=U, factor_layout=layout_val,
             peak_live_bytes_per_rank=receipt["aggregate_bytes_per_rank"],
@@ -1984,31 +2190,96 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
             route="local_parent", inherited_sigma_peak_status="NOT_MEASURED",
             projection_matrix_bytes_per_rank=int(proj_bytes),
         )
-        if row_win_val is not None or layout_val != "local":
-            out["row_window"] = row_win_val
+        if layout_val != "local":
+            out["row_window"] = None
         return out
 
-    if (prefer_axis and layout != "axis" and linalg == "local" and nq >= (px * py) // 2
-            and (sector or int(header.get("factor_components", 1)) == 1)):
-        from gw.tangential_execution import whole_parent_execution
-        execution, whole_resident, whole_workspace = whole_parent_execution(
-            lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy, extents=extents,
-                                                factors=factors) if e == "local"
-                       else (_tangential_resident_bytes(meta, header, mesh_xy=mesh_xy,
-                                                         layout=layout, extents=extents), 0)),
-            ledger=capacity, whole=int(meta.n_rmu))
-        if execution == "local":
-            receipt = capacity.reserve(
-                f"{stage}.synthesis", resident_bytes_per_rank=whole_resident,
-                workspace_bytes_per_rank=whole_workspace, concurrent_with=concurrent)
-            return _schedule_reply(receipt, "local", nq, kmax, whole_resident, 16 * nq * rows_w * cols_w / (px * py))
-    b,c = (nq,kmax) if sector else (1,multiple) if best is None else best[2:]
-    footprint = _tangential_panel_cost(meta,header,b,c,mesh_xy=mesh_xy,layout=layout,
-                                        extents=extents,row_window=row_win)
+    if not sector:
+        axis1_layout, _ = choose_tangential_w_layout(
+            nq, rows_w, kmax, mesh_xy=mesh_xy, budget_bytes=budget,
+            linalg=linalg, factor_components=int(header.get("factor_components", 1)),
+            prefer_axis=prefer_axis, factors=factors)
+        if axis1_layout == "axis":
+            layout, best = tangential_panel_route(
+                meta, header, mesh_xy=mesh_xy, layout="axis",
+                budget=budget, unit=U, extents=None, prefer_axis=False)
+            if best is None:
+                # Axis panels did not fit; re-evaluate local vs face.
+                axis1_layout, _ = choose_tangential_w_layout(
+                    nq, rows_w, kmax, mesh_xy=mesh_xy, budget_bytes=budget,
+                    linalg=linalg, factor_components=int(header.get("factor_components", 1)),
+                    prefer_axis=False if linalg == "distributed" else True,
+                    factors=factors)
+                if axis1_layout == "axis":
+                    axis1_layout = ("local" if (prefer_axis and linalg != "distributed"
+                                                and nq >= (px * py) // 2
+                                                and int(header.get("factor_components", 1)) == 1
+                                                and _tangential_resident_bytes(
+                                                    meta, header, mesh_xy=mesh_xy, layout="local") <= 0.40 * budget)
+                                    else "face")
+        if axis1_layout == "local":
+            # Price slab-sliced local workspace cleanly (starts at 1x1; shrinks by 2x
+            # per axis for sigma if full-face W_slab exceeds remaining room).
+            slab_est = None
+            res_l, ws_l = _tangential_local_price(
+                meta, header, mesh_xy=mesh_xy, factors=factors, slab_extents=None)
+            if stage != "w0" and res_l + ws_l > budget:
+                lr, lc = rows_w // px, cols_w // py
+                d = 2
+                while d <= min(lr, lc):
+                    cand_s = (max(1, (lr + d - 1) // d), max(1, (lc + d - 1) // d))
+                    res_l, ws_l = _tangential_local_price(
+                        meta, header, mesh_xy=mesh_xy, factors=factors, slab_extents=cand_s)
+                    slab_est = cand_s
+                    if res_l + ws_l <= budget:
+                        break
+                    d *= 2
+            from gw.tangential_execution import whole_parent_execution
+            execution, whole_resident, whole_workspace = whole_parent_execution(
+                lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy,
+                                                   factors=factors, slab_extents=slab_est)
+                           if e == "local"
+                           else (_tangential_resident_bytes(meta, header, mesh_xy=mesh_xy,
+                                                             layout="face"), 0)),
+                ledger=capacity, whole=int(meta.n_rmu))
+            if execution == "local":
+                receipt = capacity.reserve(
+                    f"{stage}.synthesis", resident_bytes_per_rank=whole_resident,
+                    workspace_bytes_per_rank=whole_workspace, concurrent_with=concurrent)
+                return _schedule_reply(
+                    receipt, "local", nq, kmax, whole_resident,
+                    16 * nq * rows_w * cols_w / (px * py))
+            axis1_layout = "face"
+        if axis1_layout == "face":
+            layout, best = tangential_panel_route(
+                meta, header, mesh_xy=mesh_xy, layout="face",
+                budget=budget, unit=U, extents=None, prefer_axis=False)
+    else:
+        layout, best = tangential_panel_route(
+            meta, header, mesh_xy=mesh_xy, layout=layout,
+            budget=budget, unit=U, extents=extents, prefer_axis=prefer_axis)
+        if (prefer_axis and layout != "axis" and linalg == "local" and nq >= (px * py) // 2):
+            from gw.tangential_execution import whole_parent_execution
+            execution, whole_resident, whole_workspace = whole_parent_execution(
+                lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy, extents=extents,
+                                                   factors=factors) if e == "local"
+                           else (_tangential_resident_bytes(meta, header, mesh_xy=mesh_xy,
+                                                             layout=layout, extents=extents), 0)),
+                ledger=capacity, whole=int(meta.n_rmu))
+            if execution == "local":
+                receipt = capacity.reserve(
+                    f"{stage}.synthesis", resident_bytes_per_rank=whole_resident,
+                    workspace_bytes_per_rank=whole_workspace, concurrent_with=concurrent)
+                return _schedule_reply(
+                    receipt, "local", nq, kmax, whole_resident,
+                    16 * nq * rows_w * cols_w / (px * py))
+
+    b, c = (nq, kmax) if sector else (1, multiple) if best is None else best[2:]
+    footprint = _tangential_panel_cost(meta, header, b, c, mesh_xy=mesh_xy, layout=layout,
+                                       extents=extents)
     resident = _tangential_resident_bytes(meta, header, mesh_xy=mesh_xy, layout=layout,
-                                           extents=extents)
-    projection_bytes = (16*b*rows_w*cols_w/(px*py) if row_win is None
-                        else 16*b*min(int(row_win), rows_w // px)*(cols_w / py))
+                                          extents=extents)
+    projection_bytes = 16 * b * rows_w * cols_w / (px * py)
     if not sector and projection_bytes > U:
         from lxkit import memory
         memory.admit(f"{stage} parent star (all-P logical bound)",
@@ -2017,7 +2288,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         f"{stage}.synthesis", resident_bytes_per_rank=resident,
         workspace_bytes_per_rank=footprint["workspace_bytes_per_rank"],
         concurrent_with=concurrent)
-    return _schedule_reply(receipt, layout, b, c, resident, projection_bytes, row_win_val=row_win)
+    return _schedule_reply(receipt, layout, b, c, resident, projection_bytes)
 
 
 def _admit(compiled, meta, stage, *, native=0, resident=0, counted=0, peak=None):

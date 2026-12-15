@@ -1209,7 +1209,125 @@ def _current_rank() -> int:
     return 0
 
 
-class RankLocalScratchFile:
+class CollectiveIOGuard:
+    """Single transferable lifecycle contract for collective async/deferred I/O.
+
+    Invariants (enforced by construction):
+      1. Sticky error latch: first worker or local error is retained in ``_io_err``
+         under ``_io_lock`` and NEVER overwritten or dropped by drain/retire.
+      2. Unconditional symmetric agreement: ``agree_io(stage, context_error=exc)``
+         ALWAYS executes ``agree_io_error`` on ALL ranks regardless of local flags,
+         previous local reads, or whether THIS rank raised ``context_error``.
+         When ``context_error is not None``, peer ranks receive the agreed error
+         while the failing rank suppresses the duplicate agreed ``RuntimeError`` so
+         Python preserves its original exception traceback.
+      3. Leak-free idempotent close: ``close(context_error=None, agree=None)``
+         drains workers -> releases fds/mmaps/buffers inside ``try/finally`` ONCE
+         (guarded by ``_io_closed``), then unconditionally runs ``agree_io`` when
+         ``do_agree=True`` (never skipping collective agreement on ``_io_closed`` or
+         rank-local flags!).
+      4. Canonical context manager: ``__exit__(exc_type, exc, tb)`` ALWAYS calls
+         ``self.close(context_error=exc)`` — NEVER ``agree=(exc_type is None)`` or
+         ``suppress_error=(exc_type is not None)``.
+    """
+
+    _collective_close: bool = True
+
+    def _init_io_guard(
+        self,
+        *,
+        io_path: str,
+        io_stage_prefix: str,
+        collective_close: bool = True,
+    ) -> None:
+        self._io_lock = threading.Lock()
+        self._io_err: BaseException | None = None
+        self._io_closed: bool = False
+        self._io_path: str = str(io_path)
+        self._io_stage_prefix: str = str(io_stage_prefix)
+        self._collective_close: bool = bool(collective_close)
+
+    def record_io_error(self, exc: BaseException) -> None:
+        with self._io_lock:
+            if self._io_err is None:
+                self._io_err = exc
+
+    def current_io_error(self) -> BaseException | None:
+        with self._io_lock:
+            return self._io_err
+
+    def _drain_io_workers(self) -> None:
+        """Subclass hook: wait/cancel in-flight futures; record failures via record_io_error()."""
+
+    def _release_io_resources(self) -> None:
+        """Subclass hook: close fds, munmap, clear host buffers (must be idempotent)."""
+
+    def agree_io(
+        self,
+        stage: str,
+        *,
+        context_error: BaseException | None = None,
+        extra_error: BaseException | None = None,
+        full_stage: str | None = None,
+    ) -> None:
+        from common.collectives import agree_io_error
+
+        err = self.current_io_error() or extra_error or context_error
+        if full_stage is not None:
+            stage_name = full_stage
+        elif "." in stage:
+            stage_name = stage
+        else:
+            stage_name = f"{self._io_stage_prefix}.{stage}"
+        try:
+            agree_io_error(err, path=self._io_path, stage=stage_name)
+        except RuntimeError:
+            if context_error is None:
+                raise
+            # context_error already propagating on this rank; peers have been notified.
+        finally:
+            if err is not None:
+                with self._io_lock:
+                    if self._io_err is err:
+                        self._io_err = None
+
+    def close(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+        stage: str = "close",
+    ) -> None:
+        do_agree = self._collective_close if agree is None else bool(agree)
+        if not self._io_closed:
+            try:
+                self._drain_io_workers()
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
+            finally:
+                try:
+                    self._release_io_resources()
+                except BaseException as exc:  # noqa: BLE001
+                    self.record_io_error(exc)
+                self._io_closed = True
+        if suppress_error:
+            return
+        if do_agree:
+            self.agree_io(stage, context_error=context_error)
+        elif context_error is None:
+            err = self.current_io_error()
+            if err is not None:
+                raise err
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(context_error=exc)
+
+
+class RankLocalScratchFile(CollectiveIOGuard):
     """Rank-local binary scratch file enforcing all 7 LORRAX survival invariants.
 
     Used by :class:`QDiskSpill`, :class:`ZDiskSpill`, and :class:`_Store` /
@@ -1237,6 +1355,7 @@ class RankLocalScratchFile:
         tmp_dir: str | None = None,
         track_promised: bool = True,
         check_free_space: bool = True,
+        collective_close: bool = True,
     ) -> None:
         self._total_bytes = max(0, int(total_bytes))
         self.max_stage_bytes = max(_ALIGN_BYTES, int(max_stage_bytes))
@@ -1294,20 +1413,20 @@ class RankLocalScratchFile:
                 self._scratch_dir, f"{fname_pfx}_r{rank}_{pid}_{uid}_{seq}.bin",
             )
         # Rank/PID/seq-independent deterministic logical key for collective agree_io_error().
-        self.agree_key = (
+        resolved_agree_key = (
             str(agree_key)
             if (agree_key is not None and str(agree_key))
             else f"{agree_prefix}:{safe_tag}:logical"
         )
-
-        self._lock = threading.Lock()
+        self._init_io_guard(
+            io_path=resolved_agree_key,
+            io_stage_prefix=str(agree_prefix),
+            collective_close=bool(collective_close),
+        )
+        self._lock = self._io_lock
         self._fd_lock = threading.Lock()
         self._fd: int | None = None
         self._unlinked = False
-        self._closed = False
-        self._worker_err: BaseException | None = None
-        self._err_surfaced = False
-        self._agreed_err_surfaced = False
 
         # Per-file FIFO lanes on shared bounded pools (ZERO per-instance threads).
         self._write_lane = SerialLane(_get_shared_io_pool)
@@ -1348,8 +1467,24 @@ class RankLocalScratchFile:
         return self._unlinked
 
     @property
+    def agree_key(self) -> str:
+        return self._io_path
+
+    @agree_key.setter
+    def agree_key(self, value: str) -> None:
+        self._io_path = str(value)
+
+    @property
+    def _closed(self) -> bool:
+        return self._io_closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._io_closed = bool(value)
+
+    @property
     def closed(self) -> bool:
-        return self._closed
+        return self._io_closed
 
     @property
     def total_bytes(self) -> int:
@@ -1360,22 +1495,25 @@ class RankLocalScratchFile:
         return int(self._in_flight_write_bytes)
 
     @property
+    def _worker_err(self) -> BaseException | None:
+        return self.current_io_error()
+
+    @_worker_err.setter
+    def _worker_err(self, value: BaseException | None) -> None:
+        with self._io_lock:
+            self._io_err = value
+
+    @property
     def worker_err(self) -> BaseException | None:
-        with self._lock:
-            return self._worker_err
+        return self.current_io_error()
 
     @worker_err.setter
     def worker_err(self, value: BaseException | None) -> None:
-        with self._lock:
-            self._worker_err = value
-            if value is None:
-                self._err_surfaced = False
-                self._agreed_err_surfaced = False
+        with self._io_lock:
+            self._io_err = value
 
     def record_err(self, exc: BaseException) -> None:
-        with self._lock:
-            if self._worker_err is None:
-                self._worker_err = exc
+        self.record_io_error(exc)
 
     def stripe_pool(self, op_bytes: int = 0) -> ThreadPoolExecutor | None:
         if self._stripe_workers <= 1:
@@ -1868,19 +2006,12 @@ class RankLocalScratchFile:
 
     def check_errors(self, *, agree: bool = True, stage: str = "rank_local_scratch") -> None:
         """Raise sticky background/open POSIX error (agreed across ranks when ``agree=True``)."""
-        with self._lock:
-            err = self._worker_err
         if agree:
-            from common.collectives import agree_io_error
-            try:
-                agree_io_error(err, path=self.agree_key, stage=stage)
-            except BaseException:
-                self._err_surfaced = True
-                self._agreed_err_surfaced = True
-                raise
-        elif err is not None:
-            self._err_surfaced = True
-            raise err
+            self.agree_io(stage, full_stage=stage)
+        else:
+            err = self.current_io_error()
+            if err is not None:
+                raise err
 
     def flush(self, *, agree: bool = False, stage: str = "rank_local_scratch.flush") -> None:
         """Drain all pending writes, reads, trailing evictions, and hints, then check errors."""
@@ -1961,61 +2092,43 @@ class RankLocalScratchFile:
         elif self.worker_err is not None:
             self.check_errors(agree=False, stage=stage)
 
-    def close(
-        self,
-        *,
-        suppress_error: bool = False,
-        agree: bool = False,
-        stage: str = "rank_local_scratch.close",
-    ) -> None:
-        """Drain all pending work, close fd, unlink if needed, detach finalizer, check errors."""
-        if not self._closed:
-            self.drain_all_writes()
-            self.drain_all_reads()
-            self.drain_hints()
-            with self._trailing_lock:
-                self._trailing_dirty = None
-            fd = self._fd
-            self._fd = None
-            self._fd_state[0] = None
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+    def _drain_io_workers(self) -> None:
+        self.drain_all_writes()
+        self.drain_all_reads()
+        self.drain_hints()
+        with self._trailing_lock:
+            self._trailing_dirty = None
+
+    def _release_io_resources(self) -> None:
+        fd = self._fd
+        self._fd = None
+        self._fd_state[0] = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _SCRATCH_LOCK:
+            _ATEXIT_UNLINK_PATHS.discard(self.path)
+        if not self._unlinked:
+            try:
+                if os.path.lexists(self.path):
+                    os.unlink(self.path)
+            except OSError:
+                pass
+            self._unlinked = True
+            self._fd_state[2] = True
+        if self._fd_state[3]:
+            self._fd_state[3] = False
+            global _ACTIVE_SCRATCH_COUNT
             with _SCRATCH_LOCK:
-                _ATEXIT_UNLINK_PATHS.discard(self.path)
-            if not self._unlinked:
-                try:
-                    if os.path.lexists(self.path):
-                        os.unlink(self.path)
-                except OSError:
-                    pass
-                self._unlinked = True
-                self._fd_state[2] = True
-            if self._fd_state[3]:
-                self._fd_state[3] = False
-                global _ACTIVE_SCRATCH_COUNT
-                with _SCRATCH_LOCK:
-                    _ACTIVE_SCRATCH_COUNT = max(0, _ACTIVE_SCRATCH_COUNT - 1)
-            _release_promised_state(self._fd_state)
-            if self._finalizer is not None:
-                self._finalizer.detach()
-            self._closed = True
-        if not suppress_error:
-            if agree:
-                self.check_errors(agree=True, stage=stage)
-            elif not self._err_surfaced:
-                self.check_errors(agree=False, stage=stage)
-
-    def __enter__(self) -> "RankLocalScratchFile":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None), agree=False)
+                _ACTIVE_SCRATCH_COUNT = max(0, _ACTIVE_SCRATCH_COUNT - 1)
+        _release_promised_state(self._fd_state)
+        if self._finalizer is not None:
+            self._finalizer.detach()
 
 
-class RankLocalScratchMixin:
+class RankLocalScratchMixin(CollectiveIOGuard):
     """Shared delegation mixin for stores backed by ``self._scratch: RankLocalScratchFile``."""
 
     _scratch: RankLocalScratchFile
@@ -2052,13 +2165,29 @@ class RankLocalScratchMixin:
     def _record_err(self, exc: BaseException) -> None:
         self._scratch.record_err(exc)
 
-    @property
-    def _err_surfaced(self) -> bool:
-        return bool(self._scratch._err_surfaced)
+    def record_io_error(self, exc: BaseException) -> None:
+        self._scratch.record_io_error(exc)
 
-    @property
-    def _agreed_err_surfaced(self) -> bool:
-        return bool(self._scratch._agreed_err_surfaced)
+    def current_io_error(self) -> BaseException | None:
+        return self._scratch.current_io_error()
+
+    def agree_io(
+        self,
+        stage: str,
+        *,
+        context_error: BaseException | None = None,
+        extra_error: BaseException | None = None,
+        full_stage: str | None = None,
+    ) -> None:
+        st = full_stage if full_stage is not None else (
+            stage if "." in stage else f"{self._scratch_stage_prefix}.{stage}"
+        )
+        self._scratch.agree_io(
+            stage,
+            context_error=context_error,
+            extra_error=extra_error,
+            full_stage=st,
+        )
 
     @property
     def nbytes_disk(self) -> int:
@@ -2079,17 +2208,38 @@ class RankLocalScratchMixin:
     def flush(self, *, agree: bool = False) -> None:
         self._scratch.flush(agree=agree, stage=f"{self._scratch_stage_prefix}.flush")
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if hasattr(self, "close"):
-            self.close(suppress_error=(exc_type is not None), agree=False)
-        else:
-            self.release()
+    def close(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+        stage: str = "close",
+    ) -> None:
+        do_agree = self._scratch._collective_close if agree is None else bool(agree)
+        if not self._scratch._io_closed:
+            try:
+                self._drain_io_workers()
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_io_error(exc)
+            finally:
+                try:
+                    self._release_io_resources()
+                except BaseException as exc:  # noqa: BLE001
+                    self._scratch.record_io_error(exc)
+                self._scratch.close(suppress_error=True, agree=False)
+        if suppress_error:
+            return
+        if do_agree:
+            self.agree_io(stage, context_error=context_error)
+        elif context_error is None:
+            err = self._scratch.current_io_error()
+            if err is not None:
+                raise err
 
 
 __all__ = [
+    "CollectiveIOGuard",
     "RankLocalScratchFile",
     "RankLocalScratchMixin",
     "SerialLane",

@@ -1642,15 +1642,43 @@ def qp_eigh(H: jax.Array, *, mesh_xy: Mesh, config, print_fn):
     staged over the mesh (or each tile distributed, per
     :func:`_resolve_sc_eigh`), ``E`` returns replicated and ``U`` is
     replicated for the host writers -- 16 nk nb^2 B per device, the TASTE 1
-    Σ-window figure the kin_ion loader states.  Small replicated stacks
-    (``nb <= 128`` and ``<= 32 MiB``) solve directly on host with ``np.linalg.eigh``
-    (bit-identical across ranks, zero XLA compiles, zero collectives).
+    Σ-window figure the kin_ion loader states.  Small stacks (``nb <= 128`` and
+    ``<= 32 MiB``) solve on host with ``np.linalg.eigh`` on rank 0 ONLY and
+    broadcast ``(E_host, U_host)`` via :func:`broadcast_from_process` so
+    degenerate multiplets have bit-identical gauge on every rank.
     """
-    requested = str(getattr(getattr(config, "sc", None), "eigh", "auto"))
-    if requested != "distributed" and _is_small_replicated_band_stack(H):
-        H_host = np.asarray(_replicated_to_host(H), dtype=np.complex128)
-        H_host = 0.5 * (H_host + np.swapaxes(np.conj(H_host), -1, -2))
-        E_host, U_host = np.linalg.eigh(H_host)
+    sc_cfg = getattr(config, "sc", None)
+    requested = str(getattr(sc_cfg, "eigh", "auto")).strip().lower()
+    force_dist = bool(
+        getattr(sc_cfg, "force_distributed_eigh", False)
+        or requested in ("cusolvermp", "scalapack", "elpa")
+    )
+    if not force_dist and _is_small_band_stack(H):
+        from common.collectives import broadcast_from_process, gather_to_host
+        nk, nb = int(H.shape[0]), int(H.shape[1])
+        is_rank0 = (int(jax.process_index()) == 0)
+        if _is_small_replicated_band_stack(H):
+            H_local = _replicated_to_host(H) if is_rank0 else None
+        else:
+            H_all = gather_to_host(H)
+            H_local = H_all if is_rank0 else None
+        if is_rank0:
+            H_host = np.asarray(H_local, dtype=np.complex128)
+            H_host = 0.5 * (H_host + np.swapaxes(np.conj(H_host), -1, -2))
+            E_host, U_host = np.linalg.eigh(H_host)
+            E_host = np.asarray(E_host, dtype=np.float64)
+            U_host = np.asarray(U_host, dtype=np.complex128)
+        else:
+            E_host = np.empty((nk, nb), dtype=np.float64)
+            U_host = np.empty((nk, nb, nb), dtype=np.complex128)
+        E_host = np.asarray(
+            broadcast_from_process(E_host, src_rank=0, mesh=mesh_xy),
+            dtype=np.float64,
+        )
+        U_host = np.asarray(
+            broadcast_from_process(U_host, src_rank=0, mesh=mesh_xy),
+            dtype=np.complex128,
+        )
         return E_host, U_host
     kind = _resolve_sc_eigh(int(H.shape[1]), mesh_xy, config, print_fn=print_fn,
                             nk=int(H.shape[0]))

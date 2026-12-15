@@ -870,56 +870,45 @@ def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
             gpu_stats["max_abs_fin"],
         ), axis=0)
 
-    from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes, iter_q_spill_slots
+    from common.collectives import _host_copy_workers, _host_pool_map, all_gather_processes, iter_q_spill_slots
 
     nq = int(values.shape[0])
     n_bad_loc = np.zeros((nq,), dtype=np.float64)
     n_nan_loc = np.zeros((nq,), dtype=np.float64)
     max_abs_loc = np.zeros((nq,), dtype=np.float64)
     n_workers = _host_copy_workers()
-    pool: ThreadPoolExecutor | None = None
-    try:
-        for q, (slot,) in iter_q_spill_slots(values, flush_in=True, skip_missing=True):
-            if not slot:
+    for q, (slot,) in iter_q_spill_slots(values, flush_in=True, skip_missing=True):
+        if not slot:
+            continue
+        q_tasks: list[np.ndarray] = []
+        q_bytes = 0
+        for buf in slot.values():
+            arr = np.asarray(buf)
+            if not arr.size:
                 continue
-            q_tasks: list[np.ndarray] = []
-            q_bytes = 0
-            for buf in slot.values():
-                arr = np.asarray(buf)
-                if not arr.size:
-                    continue
-                q_bytes += int(arr.nbytes)
-                if n_workers > 1 and arr.nbytes >= (4 << 20):
-                    if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
-                        n_rows = int(arr.shape[1])
-                        step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
-                        for r0 in range(0, n_rows, step):
-                            q_tasks.append(arr[:, r0:min(n_rows, r0 + step)])
-                    elif arr.ndim >= 1 and arr.shape[0] > 1:
-                        n_rows = int(arr.shape[0])
-                        step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
-                        for r0 in range(0, n_rows, step):
-                            q_tasks.append(arr[r0:min(n_rows, r0 + step)])
-                    else:
-                        q_tasks.append(arr)
+            q_bytes += int(arr.nbytes)
+            if n_workers > 1 and arr.nbytes >= (4 << 20):
+                if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
+                    n_rows = int(arr.shape[1])
+                    step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
+                    for r0 in range(0, n_rows, step):
+                        q_tasks.append(arr[:, r0:min(n_rows, r0 + step)])
+                elif arr.ndim >= 1 and arr.shape[0] > 1:
+                    n_rows = int(arr.shape[0])
+                    step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
+                    for r0 in range(0, n_rows, step):
+                        q_tasks.append(arr[r0:min(n_rows, r0 + step)])
                 else:
                     q_tasks.append(arr)
-            if pool is None and len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20):
-                pool = ThreadPoolExecutor(max_workers=min(n_workers, len(q_tasks)))
-            results = (
-                list(pool.map(_finite_max_abs_slice, q_tasks))
-                if (pool is not None and len(q_tasks) > 1)
-                else [_finite_max_abs_slice(v) for v in q_tasks]
-            )
-            for nb_i, nn_i, m_val in results:
-                n_bad_loc[q] += float(nb_i)
-                n_nan_loc[q] += float(nn_i)
-                if m_val > max_abs_loc[q]:
-                    max_abs_loc[q] = m_val
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
+            else:
+                q_tasks.append(arr)
+        eff_w = min(n_workers, len(q_tasks)) if (len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20)) else 1
+        results = _host_pool_map(_finite_max_abs_slice, q_tasks, workers=eff_w)
+        for nb_i, nn_i, m_val in results:
+            n_bad_loc[q] += float(nb_i)
+            n_nan_loc[q] += float(nn_i)
+            if m_val > max_abs_loc[q]:
+                max_abs_loc[q] = m_val
 
     gathered = np.asarray(
         all_gather_processes(np.stack((n_bad_loc, n_nan_loc, max_abs_loc), axis=0)),
@@ -971,8 +960,7 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
 
     Streams 16 MiB row strips across worker threads with 1-slot disk prefetch.
     """
-    from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes, as_q_spill_view
+    from common.collectives import _host_copy_workers, _host_pool_map, all_gather_processes, as_q_spill_view
     from symmetry_maps import q_negation_index
 
     v_view = as_q_spill_view(values)
@@ -984,7 +972,6 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
     strip_bytes = 16 << 20
     dev_loc = 0.0
     scale_loc = 0.0
-    pool: ThreadPoolExecutor | None = None
     read_err: OSError | None = None
     try:
         if pair_qs and v_view.slot_valid(pair_qs[0]):
@@ -1028,13 +1015,8 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
                         q_tasks.append((arr_q[r0:r1], None if arr_n is None else arr_n[r0:r1], is_self))
                 else:
                     q_tasks.append((arr_q, arr_n, is_self))
-            if pool is None and len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20):
-                pool = ThreadPoolExecutor(max_workers=min(n_workers, len(q_tasks)))
-            results = (
-                list(pool.map(lambda t: _reciprocity_strip_stats(*t), q_tasks))
-                if (pool is not None and len(q_tasks) > 1)
-                else [_reciprocity_strip_stats(*t) for t in q_tasks]
-            )
+            eff_w = min(n_workers, len(q_tasks)) if (len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20)) else 1
+            results = _host_pool_map(lambda t: _reciprocity_strip_stats(*t), q_tasks, workers=eff_w)
             for d_val, s_val in results:
                 if d_val > dev_loc:
                     dev_loc = d_val
@@ -1042,9 +1024,6 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
                     scale_loc = s_val
     except OSError as exc:
         read_err = exc
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True)
 
     v_view.check_errors(agree=True, stage="gw_init_vcoul.reciprocity")
     if read_err is not None:

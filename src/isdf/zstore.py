@@ -12,8 +12,6 @@ import contextlib
 import math
 import os
 import time
-import weakref
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
 
 import numpy as np
@@ -23,6 +21,8 @@ from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.log import get_logger
+from file_io._collective_io_guard import CollectiveIOGuard
+from file_io._rank_local_scratch import SerialLane, _get_shared_io_pool
 from runtime.padding import pad_to_axis, padded_axis
 
 log = get_logger(__name__)
@@ -328,113 +328,13 @@ def _probe_contiguous_zstore_dataset(
     )
 
 
-class _ZStorePosixTilePrefetcher:
-    """Thin compatibility adapter delegating contiguous ``Z`` reads to ``SlabIO.open_contig_local``.
-
-    Production ``ZStore`` prefetching routes directly through :meth:`SlabIO.open_prefetch`;
-    this adapter exists solely to preserve unit-test contracts exercising per-rank offset plans
-    without any raw POSIX calls in ``zeta_mubatch.py``.
-    """
-
-    def __init__(
-        self,
-        path: str,
-        *,
-        file_offset: int,
-        n_Gt: int,
-        Q: int,
-        Q_pad: int,
-        slots: int,
-        g_tile: int,
-        P_: int,
-        mesh: Mesh,
-        face_layout: bool,
-        single_q: bool,
-        global_shape: tuple[int, int, int, int],
-        sharding: NamedSharding,
-        dev_plans: list[tuple[object, int, int, int, int, tuple[int, int, int, int]]],
-        dtype=np.complex128,
-    ) -> None:
-        del file_offset, P_, global_shape, sharding
-        self._path = os.fspath(path)
-        self._n_Gt = int(n_Gt)
-        self._Q = int(Q)
-        self._Q_pad = int(Q_pad)
-        self._slots = int(slots)
-        self._g_tile = int(g_tile)
-        self._mesh = mesh
-        self._face_layout = bool(face_layout)
-        self._single_q = bool(single_q)
-        self._dev_plans = list(dev_plans)
-        self._dtype = np.dtype(dtype)
-        self._handle = None
-        self._buf_slots: tuple[list[tuple[object, np.ndarray]], list[tuple[object, np.ndarray]]] | None = None
-
-    def __enter__(self) -> "_ZStorePosixTilePrefetcher":
-        from file_io.slab_io import SlabIO
-
-        self._handle = SlabIO.open_contig_local(
-            self._path,
-            {"Z": ((self._n_Gt, self._Q, self._slots, self._g_tile), self._dtype)},
-            mode="r",
-            mesh=self._mesh,
-            require_committed=False,
-        )
-        if self._handle is None:
-            raise RuntimeError(f"_ZStorePosixTilePrefetcher: {self._path} is not contiguous")
-        slot0 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
-                 for dev, _, _, _, _, sh in self._dev_plans]
-        slot1 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
-                 for dev, _, _, _, _, sh in self._dev_plans]
-        self._buf_slots = (slot0, slot1)
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def _read_into_slot(self, slot_idx: int, t: int, q_idx: int | None) -> None:
-        h = self._handle
-        slots_pair = self._buf_slots
-        if h is None or slots_pair is None:
-            raise RuntimeError("_ZStorePosixTilePrefetcher is closed")
-        bufs = slots_pair[slot_idx]
-        t_i = int(t)
-        for (_, q_lo, q_hi, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
-            if self._face_layout:
-                if self._single_q:
-                    arr = h.read_block("Z", (t_i, int(q_idx), mu_lo, 0), (1, 1, mu_hi - mu_lo, self._g_tile))
-                else:
-                    arr = h.read_block("Z", (t_i, 0, mu_lo, 0), (1, self._Q, mu_hi - mu_lo, self._g_tile))
-                np.copyto(buf, arr)
-            elif self._single_q:
-                if q_lo == 0:
-                    arr = h.read_block("Z", (t_i, int(q_idx), 0, 0), (1, 1, self._slots, self._g_tile))
-                    np.copyto(buf, arr)
-                else:
-                    buf.fill(0)
-            else:
-                valid_q = max(0, min(q_hi, self._Q) - q_lo)
-                if valid_q > 0:
-                    arr = h.read_block("Z", (t_i, q_lo, 0, 0), (1, valid_q, self._slots, self._g_tile))
-                    np.copyto(buf[0, :valid_q], arr[0])
-                if valid_q < (q_hi - q_lo):
-                    buf[0, valid_q:] = 0
-
-    def close(self) -> None:
-        h = self._handle
-        self._handle = None
-        if h is not None:
-            h.close()
-        self._buf_slots = None
-
-
 def _safe_delete_array(arr) -> None:
     """Release a device ``jax.Array`` if it is still live."""
     if isinstance(arr, jax.Array) and hasattr(arr, "delete") and not arr.is_deleted():
         arr.delete()
 
 
-class ZStore:
+class ZStore(CollectiveIOGuard):
     """Write-once ``Z_q(μ, G)``; the GPU holds only the batch being written.
 
     Tile-major: G is cut into ``n_Gt`` tiles of ``G_tile`` slots, so a batch
@@ -509,7 +409,11 @@ class ZStore:
         self._pending_future = None
         self._prev_ffi_tiled: jax.Array | None = None
         self._stage_buf: np.ndarray | None = None
-        self._closed = False
+        self._init_io_guard(
+            io_path=str(scratch_path or "zstore"),
+            io_stage_prefix="zstore",
+            collective_close=True,
+        )
         self.g_tile = g_axis.divisor
         self.n_Gt = g_axis.carrier // g_axis.divisor
         self.n_batch = (-(-self.mu_pad // self.b) if n_batch is None
@@ -549,16 +453,10 @@ class ZStore:
         self._batch_pf_tokens: dict[int, object] = {}
         self._posix_tiles_read: int = 0
         self._slabio_tiles_read: int = 0
-        self._writer_exec: ThreadPoolExecutor | None = None
-        self._exec_finalizer = None
+        self._writer_exec: SerialLane | None = None
         if self.placement == 'host':
             if self._async_write:
-                self._writer_exec = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="zstore-write",
-                )
-                self._exec_finalizer = weakref.finalize(
-                    self, self._writer_exec.shutdown, wait=True,
-                )
+                self._writer_exec = SerialLane(_get_shared_io_pool)
             # One tile-major numpy block per addressable device, exact bytes
             # (Q·n_batch·c·N_G·16 per rank): a G tile's rows for every batch
             # are one contiguous (Q, n_batch·c, G_tile) read.  ponytail:
@@ -574,6 +472,7 @@ class ZStore:
             if scratch_path is None:
                 raise ValueError("ZStore(disk) needs scratch_path")
             self.path = str(scratch_path)
+            self._io_path = self.path
             if self._is_rank_local_disk:
                 from file_io.slab_io import ZDiskSpill
                 scratch_dir = os.path.dirname(os.path.abspath(self.path)) or "."
@@ -596,17 +495,13 @@ class ZStore:
                     async_write=self._async_write,
                     unlink_on_open=bool(unlink_on_open),
                 )
+                self._io_path = self._zspill._scratch.agree_key
                 if self._async_write:
                     self._writer_exec = self._zspill._ensure_write_exec()
             else:
                 from file_io.slab_io import SlabIO
                 if self._async_write:
-                    self._writer_exec = ThreadPoolExecutor(
-                        max_workers=1, thread_name_prefix="zstore-write",
-                    )
-                    self._exec_finalizer = weakref.finalize(
-                        self, self._writer_exec.shutdown, wait=True,
-                    )
+                    self._writer_exec = SerialLane(_get_shared_io_pool)
                 expected_bytes = (
                     int(self.n_Gt) * int(self.Q) * int(self.n_batch) * int(self.b)
                     * int(self.g_tile) * 16
@@ -630,15 +525,20 @@ class ZStore:
                             io.close()
                         except BaseException as _close_exc:
                             log.debug("ZStore.__init__ unwind io.close() failed: %s", _close_exc)
-                    if self._exec_finalizer is not None:
-                        self._exec_finalizer.detach()
-                        self._exec_finalizer = None
                     if self._writer_exec is not None:
                         self._writer_exec.shutdown(wait=True)
                         self._writer_exec = None
                     raise
         else:
             raise ValueError(f"ZStore: unknown placement {placement!r}")
+
+    @property
+    def _closed(self) -> bool:
+        return self._io_closed
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._io_closed = bool(value)
 
     @property
     def _uses_rank_local_slots(self) -> bool:
@@ -1017,7 +917,12 @@ class ZStore:
         self._tile_pf_tokens = {}
         return True
 
-    def close_read_prefetcher(self, *, suppress_error: bool = False) -> None:
+    def close_read_prefetcher(
+        self,
+        *,
+        suppress_error: bool = False,
+        context_error: BaseException | None = None,
+    ) -> None:
         """Drain & close the active ``SlabPrefetcher`` tile reader."""
         pf = self._tile_prefetcher
         sio = self._tile_pf_io
@@ -1028,7 +933,7 @@ class ZStore:
         self._tile_prefetcher_probed = None
         try:
             if pf is not None:
-                pf.close(suppress_error=suppress_error)
+                pf.close(context_error=context_error, suppress_error=suppress_error)
         finally:
             if sio is not None:
                 sio.close()
@@ -1044,14 +949,14 @@ class ZStore:
         active = self.open_read_prefetcher(
             single_q=single_q, host_avail_bytes=host_avail_bytes,
         )
-        exc_seen = False
+        ctx_err: BaseException | None = None
         try:
             yield active
-        except BaseException:
-            exc_seen = True
+        except BaseException as exc:
+            ctx_err = exc
             raise
         finally:
-            self.close_read_prefetcher(suppress_error=exc_seen)
+            self.close_read_prefetcher(context_error=ctx_err)
 
     def prefetch_tile(self, t: int, *, q_idx: int | None = None) -> bool:
         """Schedule background read of tile ``(t, q_idx)`` via ``SlabPrefetcher``."""
@@ -1128,26 +1033,31 @@ class ZStore:
         self._batch_pf_tokens = {}
         return True
 
-    def close_batch_prefetcher(self, *, suppress_error: bool = False) -> None:
+    def close_batch_prefetcher(
+        self,
+        *,
+        suppress_error: bool = False,
+        context_error: BaseException | None = None,
+    ) -> None:
         """Drain & close the Pass-2 batch prefetcher."""
         pf = self._batch_prefetcher
         self._batch_prefetcher = None
         self._batch_pf_tokens.clear()
         if pf is not None and not self._is_rank_local_disk:
-            pf.close(suppress_error=suppress_error)
+            pf.close(context_error=context_error, suppress_error=suppress_error)
 
     @contextlib.contextmanager
     def batch_prefetch_session(self, *, host_avail_bytes: float | None = None):
         """Scoped Pass-2 ``accumulate=True`` batch prefetcher with guaranteed cleanup."""
         active = self.open_batch_prefetcher(host_avail_bytes=host_avail_bytes)
-        exc_seen = False
+        ctx_err: BaseException | None = None
         try:
             yield active
-        except BaseException:
-            exc_seen = True
+        except BaseException as exc:
+            ctx_err = exc
             raise
         finally:
-            self.close_batch_prefetcher(suppress_error=exc_seen)
+            self.close_batch_prefetcher(context_error=ctx_err)
 
     def prefetch_batch(self, beta: int) -> bool:
         """Schedule background contiguous read/readahead of Pass-2 prior batch ``beta``."""
@@ -1933,92 +1843,101 @@ class ZStore:
         self.t_read += time.perf_counter() - t0
         return out
 
-    def close(self, *, collective: bool = True, suppress_error: bool = False) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        write_err = None
+    def _drain_io_workers(self) -> None:
         try:
             self._wait_async(drain_zspill=False)
-        except BaseException as exc:
-            write_err = exc
-        finally:
-            try:
-                self.close_read_prefetcher(suppress_error=True)
-            finally:
-                self.close_batch_prefetcher(suppress_error=True)
-            if self._exec_finalizer is not None:
-                self._exec_finalizer.detach()
-                self._exec_finalizer = None
-            if self._is_rank_local_disk:
-                zspill = self._zspill
-                self._zspill = None
-                # ZDiskSpill owns the write lane and shuts it down in zspill.close().
-                self._writer_exec = None
+        except BaseException as exc:  # noqa: BLE001
+            self.record_io_error(exc)
+        try:
+            self.close_read_prefetcher(suppress_error=True)
+        except BaseException as exc:  # noqa: BLE001
+            self.record_io_error(exc)
+        try:
+            self.close_batch_prefetcher(suppress_error=True)
+        except BaseException as exc:  # noqa: BLE001
+            self.record_io_error(exc)
+        if self._is_rank_local_disk:
+            zspill = self._zspill
+            if zspill is not None:
                 try:
-                    if zspill is not None:
-                        already_agreed = bool(
-                            getattr(zspill, "_agreed_err_surfaced", False)
-                            or getattr(zspill, "_err_surfaced", False)
-                        )
-                        if write_err is not None and not already_agreed:
-                            zspill._scratch.record_err(write_err)
-                        use_agree = bool(collective and not suppress_error and not already_agreed)
-                        zspill.close(
-                            suppress_error=bool(
-                                suppress_error or already_agreed or (write_err is not None and not use_agree)
-                            ),
-                            agree=use_agree,
-                        )
-                except BaseException as exc:
-                    if write_err is None:
-                        write_err = exc
-                finally:
-                    self._stage_buf = None
-            else:
-                if self._writer_exec is not None:
-                    self._writer_exec.shutdown(wait=True)
-                    self._writer_exec = None
-                self._stage_buf = None
-                if self.placement == 'host':
-                    self._host.clear()
-                else:
-                    if self._io is not None:
-                        io = self._io
-                        self._io = None
-                        abort_err = write_err
-                        if abort_err is None and (suppress_error or not collective):
-                            abort_err = RuntimeError("ZStore aborted before close")
-                        if abort_err is not None:
-                            io._context_error = abort_err
-                            if getattr(io, "_backend", None) is not None:
-                                io._backend._context_error = abort_err
-                        try:
-                            io.close()
-                        except BaseException as exc:
-                            if write_err is None:
-                                write_err = exc
-                    elif collective:
-                        from common.collectives import agree_io_error, barrier
+                    zspill._drain_io_workers()
+                    zspill._scratch.drain_all_writes()
+                    zspill._scratch.drain_all_reads()
+                except BaseException as exc:  # noqa: BLE001
+                    self.record_io_error(exc)
+                z_err = zspill.current_io_error()
+                if z_err is not None:
+                    self.record_io_error(z_err)
+        elif self._writer_exec is not None:
+            try:
+                self._writer_exec.shutdown(wait=True)
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
 
-                        try:
-                            agree_io_error(
-                                write_err,
-                                path=str(self.path or "zstore"),
-                                stage="zstore.close",
-                            )
-                        except BaseException as exc:  # noqa: BLE001
-                            if write_err is None:
-                                write_err = exc
-                        else:
-                            barrier("zstore_posix_close_unlink")
-                    if jax.process_index() == 0:
-                        try:
-                            os.unlink(self.path)
-                        except OSError:
-                            pass
-        if write_err is not None and not suppress_error:
-            raise write_err
+    def _release_io_resources(self) -> None:
+        self._writer_exec = None
+        self._stage_buf = None
+        if self._is_rank_local_disk:
+            zspill = self._zspill
+            self._zspill = None
+            if zspill is not None:
+                zspill.close(suppress_error=True, agree=False)
+        elif self.placement == 'host':
+            self._host.clear()
+        else:
+            io = self._io
+            self._io = None
+            if io is not None:
+                abort_err = self.current_io_error() or getattr(self, "_close_abort_err", None)
+                if abort_err is not None:
+                    io._context_error = abort_err
+                    if getattr(io, "_backend", None) is not None:
+                        io._backend._context_error = abort_err
+                try:
+                    io.close()
+                except BaseException as exc:  # noqa: BLE001
+                    self.record_io_error(exc)
+
+    def close(
+        self,
+        *,
+        collective: bool = True,
+        suppress_error: bool = False,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        stage: str = "close",
+    ) -> None:
+        do_agree = bool(collective) if agree is None else bool(agree)
+        first_close = not self._io_closed
+        had_io = self._io is not None
+        self._close_abort_err = (
+            context_error
+            if context_error is not None
+            else (RuntimeError("ZStore aborted before close") if (suppress_error or not do_agree) else None)
+        )
+        try:
+            super().close(
+                context_error=context_error,
+                agree=(do_agree and not had_io),
+                suppress_error=suppress_error,
+                stage=stage,
+            )
+        finally:
+            self._close_abort_err = None
+            if first_close and self.placement == 'disk' and not self._is_rank_local_disk:
+                if do_agree and not had_io and not suppress_error and self.current_io_error() is None and context_error is None:
+                    from common.collectives import barrier
+
+                    barrier("zstore_posix_close_unlink")
+                if jax.process_index() == 0:
+                    try:
+                        os.unlink(self.path)
+                    except OSError:
+                        pass
+        if had_io and not suppress_error and context_error is None:
+            err = self.current_io_error()
+            if err is not None:
+                raise err
 
     def receipt(self) -> str:
         pl = (f"{self.placement}({self._disk_backend})"

@@ -29,6 +29,7 @@ and ``dJ/du (N, 3)``, with (spin index ``s`` summed wherever it appears):
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import sys
 from typing import Callable, NamedTuple
 
@@ -3384,6 +3385,84 @@ _STASH_RESHARD_CACHE: dict = {}
 _SKETCH_LOAD_CACHE: dict = {}
 
 
+@lru_cache(maxsize=64)
+def _jit_zeros(mesh, spec: PartitionSpec, shape: tuple[int, ...], dtype_name: str):
+    """Cached zero-array allocator with explicit ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    dt = getattr(jnp, dtype_name)
+
+    def _alloc():
+        return jnp.zeros(shape, dt)
+
+    return jax.jit(_alloc, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_reshard_identity(mesh, spec: PartitionSpec):
+    """Cached identity reshard onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+
+    def _ident(x):
+        return x
+
+    return jax.jit(_ident, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_pad_4d(mesh, spec: PartitionSpec, kpad: int, gpad: int):
+    """Cached 4D trailing pad along axes 0 (``kpad``) and 3 (``gpad``) onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    kp, gp = int(kpad), int(gpad)
+
+    def _pad(x):
+        if kp == 0 and gp == 0:
+            return x
+        return jnp.pad(x, ((0, kp), (0, 0), (0, 0), (0, gp)))
+
+    return jax.jit(_pad, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_slice_axis0(mesh, spec: PartitionSpec, stop0: int):
+    """Cached leading axis-0 slice ``a[:stop0]`` onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    n0 = int(stop0)
+
+    def _slice0(a):
+        return a[:n0]
+
+    return jax.jit(_slice0, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_take_axis0_pad3(mesh, spec: PartitionSpec, gpad: int):
+    """Cached index gather ``a[i]`` with optional trailing axis-3 pad onto ``NamedSharding(mesh, spec)``."""
+    sh = NamedSharding(mesh, spec)
+    gp = int(gpad)
+
+    def _take_pad(a, i):
+        sub = a[i]
+        return sub if gp == 0 else jnp.pad(sub, ((0, 0), (0, 0), (0, 0), (0, gp)))
+
+    return jax.jit(_take_pad, out_shardings=sh)
+
+
+@lru_cache(maxsize=64)
+def _jit_transpose_q_kf_blp(mesh, spec: PartitionSpec, gather_idx: bool):
+    """Cached ``(q, P, k, L, B) -> (q, k, B, L, P)`` transpose (with optional q-pad gather)."""
+    sh = NamedSharding(mesh, spec)
+    if gather_idx:
+        def _pad_tr(a, i):
+            return jnp.transpose(a[i], (0, 2, 4, 3, 1))
+
+        return jax.jit(_pad_tr, out_shardings=sh)
+
+    def _tr(a):
+        return jnp.transpose(a, (0, 2, 4, 3, 1))
+
+    return jax.jit(_tr, out_shardings=sh)
+
+
 def release_refine_caches() -> None:
     """Release all module-level GPU/host refinement caches (objective, probes, and descent)."""
     for cache in (
@@ -3393,6 +3472,11 @@ def release_refine_caches() -> None:
         _SKETCH_LOAD_CACHE, _STASH_RESHARD_CACHE,
     ):
         cache.clear()
+    for fn in (
+        _jit_zeros, _jit_reshard_identity, _jit_pad_4d,
+        _jit_slice_axis0, _jit_take_axis0_pad3, _jit_transpose_q_kf_blp,
+    ):
+        fn.cache_clear()
     pkg = __package__ or "centroid"
     rp = sys.modules.get(f"{pkg}.refine_probes")
     if rp is not None and hasattr(rp, "release_probe_caches"):
@@ -3567,10 +3651,9 @@ def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
             arr_e.delete()
 
     if s_vir is not None and exact_hi < int(h1):
-        out_sh = NamedSharding(mesh, out_spec)
         acc_shape = ((int(nk_logical), r_v, ns, ng_pad) if mode == "ng"
                      else ((nk_pad, r_v, ns, ng) if mode == "k" else (int(nk_logical), r_v, ns, ng)))
-        acc = jax.jit(lambda: jnp.zeros(acc_shape, jnp.complex128), out_shardings=out_sh)()
+        acc = _jit_zeros(mesh, out_spec, acc_shape, "complex128")()
         for b0 in range(exact_hi, int(h1), b_chunk):
             b1 = min(b0 + b_chunk, int(h1))
             nb_log = b1 - b0
@@ -3621,13 +3704,12 @@ def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kin
         out = np.zeros((n_out, nb_hull, ns, ng), dtype=np.complex128)
         reshard_fn = None
         if jax.process_count() > 1:
-            rep_sh = NamedSharding(mesh, PartitionSpec())
             rkey = ("full_rep", mesh)
             reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
             if reshard_fn is None:
                 if len(_STASH_RESHARD_CACHE) >= 8:
                     _STASH_RESHARD_CACHE.clear()
-                reshard_fn = jax.jit(lambda x: x, out_shardings=rep_sh)
+                reshard_fn = _jit_reshard_identity(mesh, PartitionSpec())
                 _STASH_RESHARD_CACHE[rkey] = reshard_fn
         for c0, c1, lo, hi, b_sl, _ in chunks:
             b_clip0 = max(lo, int(h0))
@@ -3658,7 +3740,7 @@ def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kin
     if target_kind == "ng":
         ng_pad = -(-ng // n_dev) * n_dev
         ng_loc = ng_pad // n_dev
-        target_sh = NamedSharding(mesh, PartitionSpec(None, None, None, axes) if n_dev > 1 else PartitionSpec())
+        target_spec = PartitionSpec(None, None, None, axes) if n_dev > 1 else PartitionSpec()
         local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
         if not local_ords:
             local_ords = [0]
@@ -3671,9 +3753,7 @@ def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kin
         if reshard_fn is None:
             if len(_STASH_RESHARD_CACHE) >= 8:
                 _STASH_RESHARD_CACHE.clear()
-            reshard_fn = jax.jit(
-                lambda x: x if gpad == 0 else jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, gpad))),
-                out_shardings=target_sh)
+            reshard_fn = _jit_pad_4d(mesh, target_spec, 0, gpad)
             _STASH_RESHARD_CACHE[rkey] = reshard_fn
         for c0, c1, lo, hi, _, _ in chunks:
             b_clip0 = max(lo, int(h0))
@@ -3802,7 +3882,7 @@ def _resident(problem: RefineProblem, mesh):
         nk_pad = -(-nk // n_dev) * n_dev
         psi_k = _resident_k_psi_cached(problem, mesh, nk_pad)
         if psi_k is not None:
-            psi = jax.jit(lambda a: a[:nk], out_shardings=rep)(psi_k)
+            psi = _jit_slice_axis0(mesh, PartitionSpec(), nk)(psi_k)
             _RESIDENT_K.clear()
         else:
             psi = load_psi_resident(problem.read_psi_G, nk, shape, mesh)
@@ -3833,7 +3913,7 @@ def _resident_k_sharded(problem: RefineProblem, mesh, nk_pad: int):
     kpad = int(nk_pad) - nk
     psi_rep = _resident_psi_cached(problem, mesh)
     if psi_rep is not None:
-        psi_pad = (jax.jit(lambda a: jnp.pad(a, ((0, kpad), (0, 0), (0, 0), (0, 0))), out_shardings=by_k)(psi_rep)
+        psi_pad = (_jit_pad_4d(mesh, by_k_spec, kpad, 0)(psi_rep)
                    if kpad > 0 else device_put_process_local(psi_rep, by_k))
     else:
         psi_pad = _load_psi_indices(problem.read_psi_G, np.arange(nk_pad, dtype=np.int32), nk, shape, mesh, by_k_spec)
@@ -3862,7 +3942,8 @@ def _q_side(problem: RefineProblem, mesh):
     w = np.concatenate([np.asarray(problem.q_weight, np.float64), np.zeros(len(sel) - n_q)])
     kq_sel = kq[sel]
     kinv_sel = k_minus_q(kq)[sel]
-    by_q = NamedSharding(mesh, PartitionSpec(axes))
+    by_q_spec = PartitionSpec(axes)
+    by_q = NamedSharding(mesh, by_q_spec)
     rep = NamedSharding(mesh, PartitionSpec())
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), by_q)
     c = problem.couplings
@@ -3870,13 +3951,11 @@ def _q_side(problem: RefineProblem, mesh):
     if isinstance(c, jax.Array) and getattr(c.sharding, "mesh", None) == mesh:
         if int(c.shape[0]) == len(sel):
             if ("tr_q_kf_blp", mesh) not in _PROGRAMS:
-                _PROGRAMS["tr_q_kf_blp", mesh] = jax.jit(
-                    lambda a: jnp.transpose(a, (0, 2, 4, 3, 1)), out_shardings=by_q)
+                _PROGRAMS["tr_q_kf_blp", mesh] = _jit_transpose_q_kf_blp(mesh, by_q_spec, False)
             c_kf = _PROGRAMS["tr_q_kf_blp", mesh](c)
         else:
             if ("pad_q_kf_blp", mesh) not in _PROGRAMS:
-                _PROGRAMS["pad_q_kf_blp", mesh] = jax.jit(
-                    lambda a, i: jnp.transpose(a[i], (0, 2, 4, 3, 1)), out_shardings=by_q)
+                _PROGRAMS["pad_q_kf_blp", mesh] = _jit_transpose_q_kf_blp(mesh, by_q_spec, True)
             c_kf = _PROGRAMS["pad_q_kf_blp", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
     else:
         c_kf = put(np.transpose(np.asarray(c, np.complex128)[sel], (0, 2, 4, 3, 1)))
@@ -3930,14 +4009,12 @@ def _ibz_psi_resident(problem: RefineProblem, tbl: IBZKTable, mesh, g_bounds, *,
     if do_ng:
         ng_pad = -(-ng // n_dev) * n_dev
         gpad = ng_pad - ng
-        sh_psi = NamedSharding(mesh, PartitionSpec(None, None, None, axes))
+        sh_psi_spec = PartitionSpec(None, None, None, axes)
         sh_mil = NamedSharding(mesh, PartitionSpec(None, axes, None))
         sh_liv = NamedSharding(mesh, PartitionSpec(None, axes))
         if psi_src is not None:
             p_idx_d = device_put_process_local(p_idx, rep)
-            psi_p = (jax.jit(lambda a, i: jnp.pad(a[i], ((0, 0), (0, 0), (0, 0), (0, gpad))),
-                             out_shardings=sh_psi)(psi_src, p_idx_d)
-                     if gpad > 0 else jax.jit(lambda a, i: a[i], out_shardings=sh_psi)(psi_src, p_idx_d))
+            psi_p = _jit_take_axis0_pad3(mesh, sh_psi_spec, gpad)(psi_src, p_idx_d)
         else:
             psi_p = _load_psi_indices_ng_sharded(problem.read_psi_G, p_idx, nk, shape, mesh)
         if gpad > 0:
@@ -3951,7 +4028,7 @@ def _ibz_psi_resident(problem: RefineProblem, tbl: IBZKTable, mesh, g_bounds, *,
         )
     else:
         if psi_src is not None:
-            psi_p = jax.jit(lambda a, i: a[i], out_shardings=rep)(psi_src, device_put_process_local(p_idx, rep))
+            psi_p = _jit_take_axis0_pad3(mesh, PartitionSpec(), 0)(psi_src, device_put_process_local(p_idx, rep))
         else:
             psi_p = _load_psi_indices(problem.read_psi_G, p_idx, nk, shape, mesh, PartitionSpec())
         psi_ibz = (psi_p,) + tuple(device_put_process_local(a, rep) for a in (miller_p, live_p, kpts_p))
