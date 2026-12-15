@@ -74,14 +74,17 @@ def gram_owner(mesh, left, right, n_log, x, t, src, ridge_d, *, room, stream):
         return original()
     si, sj = plan
     ni, nj = -(-li // si), -(-lj // sj)
-    triangular = px == py and ni > 1
     if ni * nj > 65536:
         return original()
     table = tuple(tuple(map(int, row)) for row in kq)
     parents, conj_k, keep = tuple(map(int, parent)), tuple(map(bool, is_conj)), tuple(map(int, fwd))
     # _tile_plan already budgets two stacks of q outputs. This layout's
     # fused five-way concatenate re-reads the same projectors for every q.
-    separate_q = nq == 5 and nk == 9 and px == py == 2 and nb == 192
+    separate_q = nq == 5 and nk == 9 and px == py and px in (2, 3) and nb == 192
+    # On three nodes the 3x3 mesh can build the upper tiles from its local
+    # orbitals more cheaply than exchanging five faces per transpose.
+    local_upper = separate_q and px == 3 and len(keep) == 5
+    triangular = px == py and ni > 1 and not local_upper
     key = ("gram_owner", separate_q, mesh, left, right, n_log, n_pad, table, parents, conj_k, keep, plan, triangular)
     if key not in rf._PROGRAMS:
         # The only shape-dependent constants are the host schedules.

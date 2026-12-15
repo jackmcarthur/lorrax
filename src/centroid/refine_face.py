@@ -5790,7 +5790,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
             gshape = src.get("u_grid_shape") or tuple(int(v) for v in src["u_grid_cur"][1].shape[2:5])
             nufft_weights = _nufft_prepare_weights_program(
                 mesh, gshape, int(w_k), float(sigma), need_grad=bool(grad))(u)
-        # In the opt-in balanced owner path, share the grid read between value and gradient.
+        # In the balanced owner path, share the grid read between value and gradient.
         # The retained derivatives replace x_stored and follow its existing trial cleanup.
         sampled = None
         if grad and reuse_gram and how == "owners" and directions is None:
@@ -5812,7 +5812,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
                 np.shape(problem.couplings)[1], problem.left[1] - problem.left[0], problem.right[1] - problem.right[0])
             if extra >= card or route_verdict(n_log, n_q, mesh, how, card - extra)[2] is not None:
                 raise ValueError(f"GATE refine_curvature: {extra / 1e9:.2f} GB extra per card leaves too little "
-                                 f"room for {how} solves. Use --refine-descent scipy or more GPU memory.")
+                                 f"room for {how} solves. Use --refine-descent balanced or more GPU memory.")
             dx = tangent_orbitals(problem, rows, lattice, mesh, orbitals, chunk_bytes, route, budget, directions,
                                   context=(src, u, int(t["n_pad"]), use_chol_mesh), nufft_weights=nufft_weights)
         grad_host = a_out = None
@@ -6123,7 +6123,7 @@ def refine_face_two_phase(
     chunk_bytes: int = 24 << 20,
     route: str = "auto",
     budget: float | None = None,
-    method: str = "scipy",
+    method: str = "balanced",
     multiplicity_precond: bool = True,
     accept_cap: bool = False,
     met=None,
@@ -6140,7 +6140,7 @@ def refine_face_two_phase(
     whenever ``n_q >= 3`` and ``max_iters >= 8``; explicit ``two_phase=False`` disables it.
 
     Phase A optimizes on ``[Gamma, diag-edge]`` weighted ``[w_0, sum(w_{q>0})]`` at ``FACE_PHASE_A_RIDGE``
-    (``1e-9``), then resets L-BFGS-B cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel``,
+    (``1e-9``), then resets L-BFGS cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel``,
     reusing the already-built ``u_grid`` orbital source across both phases.
     """
     from . import refine_descent as _descent
@@ -6166,9 +6166,10 @@ def refine_face_two_phase(
         ):
             phase_b_state["near_stop"] = True
 
-    descend = _descent.refine_points_scipy if str(method).lower() == "scipy" else _descent.refine_points
-
-    balanced = str(method).lower() == "balanced"
+    method = str(method).lower()
+    if method not in ("balanced", "block", "subspace"):
+        raise ValueError(f"GATE refine_options: invalid face descent {method!r}")
+    balanced = method == "balanced"
 
     def obj_b(trial, lat, directions=None, *, block=False):
         t_e = time.perf_counter()
@@ -6192,16 +6193,11 @@ def refine_face_two_phase(
             return out.value, out.grad, normal
         return out.value, out.grad
 
+    descend = _descent.refine_points_face
     descend_kw = {}
-    if balanced:
-        from .face_metric import fit_diagonal
-        descend = _descent.refine_points_subspace
-        descend_kw["fit_metric"] = fit_diagonal
-    elif str(method).lower() == "subspace":
-        descend = _descent.refine_points_subspace
+    if method == "subspace":
         descend_kw["curvature_objective"] = obj_b
-    elif str(method).lower() == "block":
-        descend = _descent.refine_points_subspace
+    elif method == "block":
         descend_kw["block_objective"] = lambda trial, lat: obj_b(trial, lat, block=True)
 
     if not use_2p:

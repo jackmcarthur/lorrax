@@ -37,7 +37,7 @@ def test_small_objective_first_step_and_one_call_zoom():
     def unused(*_):
         pytest.fail("A terminal trial does not need curvature")
 
-    result = rd.refine_points_subspace(
+    result = rd.refine_points_face(
         objective, *args, fine_lattice=(2**18,) * 3, max_iters=1, stop=(4, 0.01),
         curvature_objective=unused, accept_cap=True)
     # The tiny unscaled gradient would snap to the starting row. Match L-BFGS-B's unit
@@ -74,7 +74,7 @@ def test_snapped_orbits_and_cartesian_unit_directions():
         jac = (directions * np.sqrt(weights)).reshape(3, -1)
         return *objective(rows, lat), jac @ jac.T
 
-    result = rd.refine_points_subspace(
+    result = rd.refine_points_face(
         objective, start, (16,) * 3, ops, np.zeros((3, 3)), cell,
         fine_lattice=(2**19,) * 3, max_iters=25, stop=(4, 0.001), accept_cap=True,
         curvature_objective=measure, on_iter=lambda i, hist, cap: steps.append((i, hist[-1])))
@@ -103,7 +103,7 @@ def test_phase_restart_and_rejected_trial(phase_curvature):
         J = directions[:, 0]
         return value, grad, J @ J.T
 
-    result = rd.refine_points_subspace(
+    result = rd.refine_points_face(
         objective, *args, fine_lattice=(2**18,) * 3, max_iters=12, stop=(4, 0.01),
         curvature_objective=measure, phase_a_objective=objective,
         phase_a_curvature_objective=measure if phase_curvature else None,
@@ -123,7 +123,7 @@ def test_nonfinite_normal_and_fixed_site():
         return *objective(rows, lat), np.full((3, 3), np.nan)
 
     def solve(ops):
-        return rd.refine_points_subspace(
+        return rd.refine_points_face(
             objective, np.zeros((1, 3), dtype=int), (8,) * 3, ops, np.zeros((len(ops), 3)), np.eye(3),
             fine_lattice=(2**12,) * 3, max_iters=8, stop=(3, 0.01), curvature_objective=broken)
 
@@ -181,14 +181,15 @@ def test_block_callback_is_used_only_on_phase_b_start():
         return value, grad, np.diag([1.0, 0.02, 0.5])[None]
 
     def solve(**kwargs):
-        return rd.refine_points_subspace(
+        return rd.refine_points_face(
             objective, *args, fine_lattice=(2**18,) * 3, max_iters=20, stop=(3, 0.01),
             phase_a_objective=phase_a, on_phase_switch=lambda: calls.append("switch"), **kwargs)
 
     with pytest.raises(ValueError, match="exactly one"):
         solve(curvature_objective=first, block_objective=first)
-    with pytest.raises(ValueError, match="exactly one"):
-        solve()
+    default = solve()
+    assert default.value < default.value_start and "block" not in calls
+    calls.clear()
     result = solve(block_objective=first)
     assert calls.count("block") == 1 and calls[calls.index("switch") + 1] == "block"
     assert calls[0] == "a" and calls[-1] == "trial"

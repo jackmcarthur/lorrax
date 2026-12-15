@@ -538,10 +538,10 @@ The series adds points to one cell, at fixed bands, plane waves and $\bk$ grid. 
 
 ### <span class="n">6.15</span> Choosing the face optimizer {: #cs-face-curvature }
 
-The default is SciPy L-BFGS-B. To use orbit scaling and require a final near-gap exchange estimate below 1 meV, add
+The face step uses balanced L-BFGS by default. To require a final near-gap exchange estimate below 1 meV, add
 
 ```bash
---refine coulomb --refine-descent balanced --require-probe-rms 1
+--refine coulomb --require-probe-rms 1
 ```
 
 **Balanced L-BFGS.** NumPy chooses trial steps and JAX evaluates the same $J$ and gradient on the device mesh. In the full-$q$ phase, the displacement $s_{ti}$ and gradient change $y_{ti}$ of orbit $i$ at accepted step $t$ give a relative inverse scale
@@ -554,7 +554,9 @@ $$
 
 The optimizer checks this estimate on alternating steps, damps it and keeps scalar scaling when the history is uninformative. It needs no extra solve. On a supported four-device layout, each rank solves one nonzero $q$ and one of four independent $\Gamma$ probes. A real $\Gamma$ factor serves both parts of the complex right-hand side. A failed reality check restores the ordinary complex solve.
 
-**Final check.** `--require-probe-rms` tests the unrounded held-out estimate (§6.11) strictly. Automatic starts can retry eligible seeds. Use `--starts 1` for one attempt. Failure preserves any previous table, so check the exit status. The bound does not set the point count or certify the final GW error. Reusing probes to select a seed can bias the estimate.
+**Final check.** `--require-probe-rms` tests the unrounded held-out estimate (§6.11) strictly. The check requires occupied right bands and near-gap left bands. Automatic starts can retry eligible seeds. Use `--starts 1` for one attempt. Failure preserves any previous table, so check the exit status. The bound does not set the point count or certify the final GW error. Reusing probes to select a seed can bias the estimate.
+
+The weighted random initializer uses a separate random stream per grid shard. For reproducible starts, keep both the seed and the device count fixed.
 
 For experiments, `block` estimates a local $3\times3$ inverse metric once and `subspace` adds a solve for directional residual derivatives. Both need additional memory and either $q$ owners or mesh Cholesky.
 

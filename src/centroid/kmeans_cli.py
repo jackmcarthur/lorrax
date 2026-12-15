@@ -144,9 +144,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "every band of the windows (a sketch of the empty "
                         "ones above 256), on a coarser k grid and its "
                         "irreducible wedge where the crystal allows.")
-    p.add_argument("--refine-descent", choices=("scipy", "balanced", "block", "subspace"), default=None,
-                   help="Optimizer for --refine-step face. 'scipy' (default) runs L-BFGS-B. "
-                        "'balanced' scales L-BFGS from past steps per orbit and reuses "
+    p.add_argument("--refine-descent", choices=("balanced", "block", "subspace"), default=None,
+                   help="Optimizer for --refine-step face. "
+                        "'balanced' (default) scales L-BFGS from past steps per orbit and reuses "
                         "Gram tiles on supported q owners. Experimental "
                         "'block' uses three initial orbital derivatives to approximate "
                         "a preconditioner for each point without an extra solve. "
@@ -891,8 +891,8 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: The figures above are those of ``--refine-step kernel`` as it landed on
 #: 2026-12-07; its estimate reads the probes the points were moved on.  The
 #: face step (the default) estimates with 8 validation probes of another
-#: seed stream on the exact bands near the gap, and descends with SciPy's
-#: L-BFGS-B on J.  On the same fifteen cells, with that descent (ADAPT_ASM3,
+#: seed stream on the exact bands near the gap. Historical results with
+#: L-BFGS-B on J on those fifteen cells (ADAPT_ASM3,
 #: before the merge with the Wave 20 kernel): estimate over the exact figure
 #: 0.86 / 1.20 / 1.46 (smallest / median / largest), thirteen cells at or
 #: under 5 meV and one above 6 (hBN 6.09).  With the log-J descent of the

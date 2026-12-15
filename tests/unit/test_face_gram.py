@@ -74,6 +74,40 @@ def test_owner_gram_guards(mesh_2x2, monkeypatch):
         assert 16 * (24 * si * sj + 4 * 5 * 192 * si) <= fg._MAX_TILE_BYTES
 
 
+def test_nine_owner_gram_builds_both_triangles_locally(monkeypatch):
+    """Use JAX_NUM_CPU_DEVICES=9 to exercise the three-node tile schedule."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from centroid import face_gram as fg, refine_face as rf
+    from common.collectives import device_put_process_local
+    from tests.conftest import get_session_mesh
+    from tests.unit.test_unit_w28a_refine_face_gen2 import _build_trs_3x3x1_fixture
+
+    mesh = get_session_mesh(3, 3)
+    n = 71
+    problem, *_ = _build_trs_3x3x1_fixture(n_pts=n)
+    keep, parent, flip = rf._extract_trs_k_meta(problem.read_psi_G, 9)
+    src = dict(k_indices=keep, trs_parent_h=parent, trs_is_conj_h=flip)
+    rng = np.random.default_rng(17)
+    shape = (len(keep), 192, 1, n)
+    x = (rng.normal(size=shape) + 1j * rng.normal(size=shape))[parent]
+    x[flip] = x[flip].conj()
+
+    def put(a, spec=P()):
+        return device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))
+
+    idx = np.arange(rf._padded_extent(n, mesh), dtype=np.int32)
+    t = dict(n_pad=len(idx), idx_x=put(idx, P("x")), idx_y=put(idx, P("y")),
+             kq=put(problem.kq), kq_h=problem.kq)
+    args = mesh, (0, 48), (48, 192), n
+    values, ridge = put(x), put(1.e-9)
+    expected = rf._gram_program(*args)(values, t["kq"], t["idx_x"], t["idx_y"], ridge)
+    monkeypatch.setattr(fg, "_MAX_TILE_BYTES", 600 << 10)
+    monkeypatch.setattr(fg, "to_transpose_partner", lambda *a: pytest.fail("Unexpected transpose exchange"))
+    monkeypatch.setattr(rf, "_gram_program", lambda *a, **kw: pytest.fail("Unexpected fallback"))
+    actual = fg.gram_owner(*args, values, t, src, ridge, room=1e9, stream=False)
+    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-12, atol=1e-10)
+
+
 def test_owner_gram_opt_in(mesh_2x2, monkeypatch):
     """Both continuation phases keep the original objective and analytic gradient."""
     from centroid import face_gram as fg

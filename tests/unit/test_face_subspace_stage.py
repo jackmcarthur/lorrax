@@ -8,13 +8,14 @@ def test_face_descent_cli():
     from centroid import kmeans_cli, refine_stage as stage
 
     parser = kmeans_cli.build_parser()
-    assert stage._face_descent(parser.parse_args([])) == stage.FACE_DESCENT == "scipy"
-    for name in ("balanced", "block", "subspace", "scipy"):
+    assert stage._face_descent(parser.parse_args([])) == stage.FACE_DESCENT == "balanced"
+    for name in ("balanced", "block", "subspace"):
         args = parser.parse_args(["--refine-descent", name])
         stage.step_options(args)
         assert stage._face_descent(args) == name
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--refine-descent", "host"])
+    for retired in ("host", "scipy"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--refine-descent", retired])
 
 
 @pytest.mark.parametrize("method", ["block", "subspace"])
@@ -52,7 +53,7 @@ def test_subspace_prices_the_same_sketch():
         return stage.face_sketch_sizes(_args(refine_descent=method), wfn, (t.LEFT, t.RIGHT),
                                        t.BOX, 15000, mesh, 80e9)
 
-    base, sub = plan("scipy"), plan("subspace")
+    base, sub = plan("balanced"), plan("subspace")
     assert plan("balanced") == base
     assert plan("block") == sub
     assert base[:3] == sub[:3]
@@ -124,3 +125,14 @@ def test_face_stage_runs_optional_descent(monkeypatch, route, method):
         assert np.isfinite(receipt["x_near"]) and receipt["estimates"] == 1
     finally:
         ctx.release()
+
+
+@pytest.mark.parametrize("judged,total", [(0, 3), (3, 3)])
+def test_empty_validation_cannot_satisfy_required_rms(judged, total):
+    from types import SimpleNamespace
+    from centroid import refine_stage as stage
+    face = SimpleNamespace(n_judged=judged, n_exact=total)
+    with pytest.raises(ValueError, match="GATE refine_probe_rms.*empty validation"):
+        stage._refine_selection_face(
+            SimpleNamespace(require_probe_rms=1.), None, None, None, None, ctx=SimpleNamespace(face=face),
+            deck=None, mesh=None, log=None, accept_cap=False, t0=0.)

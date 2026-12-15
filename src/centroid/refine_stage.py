@@ -25,8 +25,8 @@ full k grid in the file they are formed while the sampling stage sweeps the file
 lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe sets: the descent's
 (``FACE_PROBES`` per q unless ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES``
 independent ones, never descended on, on the sketched pairs and on the exact pairs of the estimate (left bands
-within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is SciPy's L-BFGS-B on the host
-(``refine_descent.refine_points_scipy``, the default), or host L-BFGS with orbit scaling (``balanced``),
+within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 uses host L-BFGS
+with orbit scaling (``balanced``, the default),
 an initial per-point metric (``block``), or directional Gauss-Newton curvature (``subspace``).
 All minimize the same ``J`` on the sketched bands. The exchange-error estimate is
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
@@ -604,7 +604,7 @@ VALIDATION_PROBES = 8           # probes per q of the face step's estimate, inde
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
-FACE_DESCENT = "scipy"          # default face optimizer, with "host" retained for internal comparisons
+FACE_DESCENT = "balanced"
 _TANGENT_METHODS = ("block", "subspace")
 
 
@@ -624,11 +624,11 @@ def _face_descent(args) -> str:
     method = getattr(args, "refine_descent", None)
     if method is None:
         return FACE_DESCENT
-    if (method not in ("scipy", "balanced", *_TANGENT_METHODS) or refine_step(args) != "face"
+    if (method not in ("balanced", *_TANGENT_METHODS) or refine_step(args) != "face"
             or getattr(args, "refine", None) == "none"):
         _refuse("refine_options", f"--refine-descent {method} with --refine-step {refine_step(args)} "
                 f"and --refine {getattr(args, 'refine', 'auto')}",
-                "scipy, balanced, block or subspace with --refine-step face and --refine auto or coulomb",
+                "balanced, block or subspace with --refine-step face and --refine auto or coulomb",
                 "only the face step supports choosing its optimizer",
                 "use the face step with refinement enabled or drop --refine-descent")
     return method
@@ -648,7 +648,7 @@ def _check_descent_route(method, how, n_points, mesh):
             _refuse("refine_face_route", f"--refine-descent {method} on a mesh using LU",
                     "q owners or whole-mesh Cholesky",
                     "the distributed LU path does not evaluate orbital tangents",
-                    "choose --refine-descent scipy or --refine-face-route owners when it fits")
+                    "choose --refine-descent balanced or --refine-face-route owners when it fits")
 
 
 def probe_count(args) -> int:
@@ -1764,7 +1764,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                 return skip("refine_memory", f"{_face_descent(args)} descent with band sketch {sketch} needs about "
                             f"{est / 1e9:.1f} GB per card", f"at most {DEVICE_FRACTION:.0%} of a card",
                             "the three orbital tangents require additional memory",
-                            "use --refine-descent scipy, more devices or a smaller --refine-sketch")
+                            "use --refine-descent balanced, more devices or a smaller --refine-sketch")
             smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
                         f"the smallest with {SKETCH_FLOOR_PAIRS:g} pairs per point")
             holds = ("a q owner whole N x N matrices" if how == "owners" else
@@ -2674,8 +2674,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                            t0: float):
     """:func:`refine_selection` on the face step, the default (``ctx.face`` set; same arguments and return).
 
-    Every k and q of the file's grid with unit weight and no symmetry reduction (the sketched pair set is not
-    symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
+    Sum over the full k and q grids, pairing time-reversed terms where allowed.
+    Two sets of probes: the descent's on the sketched pairs, what J and its
     gradient see; and ``VALIDATION_PROBES`` of another seed stream, which the points are never moved on, on the
     sketched pairs and on the exact pairs (judged left bands x occupied right bands). The selected host
     optimizer minimizes the face residual. The estimate is
@@ -2694,6 +2694,12 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from .refine_probes import draw_probes, project_probes, split_probe_couplings
 
     face = ctx.face
+    if getattr(args, "require_probe_rms", None) is not None and (
+            face.n_judged <= 0 or face.n_exact <= face.n_judged):
+        _refuse("refine_probe_rms", "empty validation window",
+                "near-gap left bands and occupied right bands",
+                "an empty exchange sample cannot certify the RMS bound",
+                "expand the fit windows or drop --require-probe-rms")
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
     n_probe = probe_count(args)
     qs, weights, q_is_trim, use_trs_q = _trs_q_selection(
