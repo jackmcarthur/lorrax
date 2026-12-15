@@ -112,14 +112,16 @@ def _check_round_stationarity(
 def _slice_face_rows_host(public_full, span_slots, mesh_xy):
     """Slice leading unsharded parent rows of a 4D ``P(None,'x',None,'y')`` factor without compiling tail XLA."""
     import numpy as np
-    from common.collectives import detach_host_array
+    from common.collectives import put_local_device_shards
+    from file_io.slab_io import detach_host_array
+    del mesh_xy
     idx = np.asarray(span_slots, dtype=np.int64)
     out_shape = (int(idx.size),) + tuple(int(d) for d in public_full.shape[1:])
-    remapped = {
-        (slice(0, int(idx.size)),) + shard.index[1:]: np.ascontiguousarray(detach_host_array(shard.data)[idx])
+    local_shards = [
+        (shard.device, np.ascontiguousarray(detach_host_array(shard.data)[idx]))
         for shard in public_full.addressable_shards
-    }
-    return jax.make_array_from_callback(out_shape, public_full.sharding, lambda sl: remapped[sl])
+    ]
+    return put_local_device_shards(out_shape, public_full.sharding, local_shards)
 
 
 def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordered,
