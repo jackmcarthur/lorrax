@@ -76,8 +76,10 @@ from .commit_state import (
     set_commit_state,
 )
 
-_DEFAULT_STRIP_BYTES = 256 * 1024 * 1024  # 256 MiB GPU H2D/D2H strip cap
-_MAX_CONTIG_STRIP_BYTES = 512 * 1024 * 1024  # 512 MiB hard staging strip ceiling
+from runtime.tiles import PJRT_DOUBLE_BUF_BYTES, PJRT_H2D_CHUNK_BYTES
+
+_DEFAULT_STRIP_BYTES = PJRT_DOUBLE_BUF_BYTES    # 256 MiB GPU H2D/D2H strip cap
+_MAX_CONTIG_STRIP_BYTES = PJRT_H2D_CHUNK_BYTES  # 512 MiB hard staging strip ceiling
 
 
 def _is_native_byteorder(dtype) -> bool:

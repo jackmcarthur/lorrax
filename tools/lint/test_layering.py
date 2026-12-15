@@ -122,7 +122,7 @@ _L3_MODULES = frozenset({
     # R9) -- ``runtime`` was reaching UP into it through a function-local
     # import, and a startup fact that only ``runtime`` consumes is a sibling
     # of ``runtime``, not something above it.
-    "runtime", "runtime.aot_memory", "runtime.padding",
+    "runtime", "runtime.aot_memory", "runtime.padding", "runtime.tiles",
     "common.grouped_layout",
     "runtime.production_stream", "runtime.xla_memory",
     # the one driver session (report, stdout, timing, refusal, file table);

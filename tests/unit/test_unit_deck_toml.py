@@ -347,7 +347,6 @@ write_zeta_file      = false
 [centroids]
 n_centroids = 600
 refine      = "coulomb"
-refine_step = "face"
 seed        = 7
 
 [bands]

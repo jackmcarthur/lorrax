@@ -618,7 +618,7 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
     # ---- [centroids] --------------------------------------------------------
     c_tbl = raw.get("centroids", {})
     _check_allowed_keys(
-        c_tbl, {"n_centroids", "refine", "refine_step", "density_mode", "seed", "fit_window"}, "centroids", path,
+        c_tbl, {"n_centroids", "refine", "density_mode", "seed", "fit_window"}, "centroids", path,
     )
     meta["toml_centroids"] = dict(c_tbl)
 

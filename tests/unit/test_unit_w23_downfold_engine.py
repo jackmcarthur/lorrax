@@ -499,7 +499,7 @@ def test_downfold_config_defaults_autodiscovery_and_gates(tmp_path):
     """Verify DEFAULT_RCOND=1e-8, auto-discovery, BSE band inheritance, and GATE refusals."""
     assert DEFAULT_RCOND == 1e-8
     assert DOWNFOLD_DEFAULTS["downfold_rcond"] == 1e-8
-    assert DOWNFOLD_DEFAULTS["mode"] == "overlap"
+    assert DOWNFOLD_DEFAULTS["mode"] == "auto"
     assert DOWNFOLD_DEFAULTS["write_bse_deck"] is True
 
     parent_dir = tmp_path / "gw_run"
@@ -530,7 +530,7 @@ def test_downfold_config_defaults_autodiscovery_and_gates(tmp_path):
         "mu_small = 16x\n"
     )
     cfg = DownfoldConfig.from_input_file(str(df_in))
-    assert cfg.mode == "overlap"
+    assert cfg.mode == "auto"
     assert cfg.downfold_rcond == 1e-8
     assert cfg.parent_input_file == os.path.abspath(str(gw_in))
     assert cfg.bse_val_bands == 3 and cfg.bse_cond_bands == 4

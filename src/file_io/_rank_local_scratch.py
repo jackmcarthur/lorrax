@@ -55,13 +55,20 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from runtime.tiles import (
+    CPU_SCAN_CHUNK_BYTES,
+    IO_STRIPE_BYTES,
+    PJRT_DOUBLE_BUF_BYTES,
+    PJRT_H2D_CHUNK_BYTES,
+)
+
 from .commit_state import prestripe_new_file, rank_local_stripe_policy
 from .paths import DVS_COLLECTIVE_LIMIT, _mount_table, _under, dvs_reason
 
-_POSIX_IO_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB per syscall (16x Lustre 1 MiB stripe)
-_DEFAULT_STRIPE_BYTES = 64 * 1024 * 1024  # 64 MiB per parallel POSIX stripe
-_DEFAULT_STAGE_BYTES = 512 * 1024 * 1024  # 512 MiB host staging & WILLNEED ceiling
-_TMPFS_REFUSE_BYTES = 256 * 1024 * 1024   # > 256 MiB on tmpfs/ramfs refused; <= 64 MiB unit tests ok
+_POSIX_IO_CHUNK_BYTES = CPU_SCAN_CHUNK_BYTES  # 16 MiB per syscall (16x Lustre 1 MiB stripe)
+_DEFAULT_STRIPE_BYTES = IO_STRIPE_BYTES       # 64 MiB per parallel POSIX stripe
+_DEFAULT_STAGE_BYTES = PJRT_H2D_CHUNK_BYTES   # 512 MiB host staging & WILLNEED ceiling
+_TMPFS_REFUSE_BYTES = PJRT_DOUBLE_BUF_BYTES   # > 256 MiB on tmpfs/ramfs refused; <= 64 MiB unit tests ok
 _ALIGN_BYTES = 4096
 
 # Linux <fcntl.h> sync_file_range(2) flags

@@ -425,126 +425,63 @@ def test_p0_4_consume_fit_factor_uniform_and_release_fit_factor_contract(monkeyp
 # =============================================================================
 
 
-class _FakeSlabIO:
-    """Faithful SlabIO stub (writes real COMMIT_STATE on close iff _context_error is None)."""
-
-    instances: list["_FakeSlabIO"] = []
-    fail_on_create: bool = False
-
-    def __init__(self, path, mode="w", mesh=None, **_kw):
-        self.path = str(path)
-        self.mode = mode
-        self.mesh = mesh
-        self._context_error = None
-        self._backend = SimpleNamespace(_context_error=None)
-        self.closed = False
-        self.commit_state_written = None
-        _FakeSlabIO.instances.append(self)
-
-    def create_dataset(self, name, shape, dtype):
-        if _FakeSlabIO.fail_on_create and name == "Z":
-            raise RuntimeError("simulated ENOSPC on create_dataset('Z')")
-
-    def close(self):
-        self.closed = True
-        err = self._context_error or self._backend._context_error
-        self.commit_state_written = 0 if err is not None else 1
-
-
-def test_p0_zstore_init_closes_io_on_create_dataset_failure(tmp_path, monkeypatch):
-    """If ``SlabIO.create_dataset('Z', ...)`` raises in ``ZStore.__init__``, ``_io`` is
-    closed with ``_context_error`` stamped so ``COMMIT_STATE=1`` is NEVER written."""
-    from file_io import slab_io
+def test_p0_zstore_refuses_removed_phdf5_backend(tmp_path):
+    """Legacy ``disk_backend='phdf5'`` is pruned and refuses clearly with ``ValueError``."""
     from isdf.zeta_mubatch import ZStore
     from runtime.padding import padded_axis
 
-    _FakeSlabIO.instances.clear()
-    _FakeSlabIO.fail_on_create = True
-    monkeypatch.setattr(slab_io, "SlabIO", _FakeSlabIO)
     mesh = _mesh((1, 1))
-    try:
-        with pytest.raises(RuntimeError, match="simulated ENOSPC"):
-            ZStore(
-                mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
-                g_axis=padded_axis(8, 4, name="g"), b=4,
-                placement="disk", scratch_path=str(tmp_path / "z_init_fail.h5"), n_batch=1,
-                disk_backend="phdf5",
-            )
-    finally:
-        _FakeSlabIO.fail_on_create = False
-    assert len(_FakeSlabIO.instances) == 1
-    io_inst = _FakeSlabIO.instances[0]
-    assert io_inst.closed is True
-    assert io_inst._context_error is not None
-    assert io_inst._backend._context_error is not None
-    assert io_inst.commit_state_written == 0
+    with pytest.raises(ValueError, match="phdf5.*removed|rank_local"):
+        ZStore(
+            mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
+            g_axis=padded_axis(8, 4, name="g"), b=4,
+            placement="disk", scratch_path=str(tmp_path / "z_phdf5.h5"), n_batch=1,
+            disk_backend="phdf5",
+        )
+    with pytest.raises(ValueError, match="unknown disk_backend"):
+        ZStore(
+            mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
+            g_axis=padded_axis(8, 4, name="g"), b=4,
+            placement="disk", scratch_path=str(tmp_path / "z_bad.h5"), n_batch=1,
+            disk_backend="bogus",
+        )
 
 
-def test_p0_zstore_close_propagates_async_err_no_commit_and_collective_guard(
+def test_p0_zstore_close_propagates_async_err_and_no_barrier(
     tmp_path, monkeypatch,
 ):
     """Verify:
-    1) Pending async write errors stamp ``_context_error`` on ``_io`` & ``_backend``
-       before ``io.close()`` (so ``COMMIT_STATE=1`` is never written on abort).
-    2) ``close(collective=False, suppress_error=True)`` NEVER invokes ``barrier``.
-    3) ``close(collective=True)`` invokes ``barrier('zstore_posix_close_unlink')``
-       when ``_io`` is closed/None on PHDF5 disk mode.
+    1) Pending async host-write errors propagate from ``close(suppress_error=False)``.
+    2) ``close(collective=False, suppress_error=True)`` NEVER invokes ``barrier`` on host or rank_local disk.
     """
     from common import collectives as coll
-    from file_io import slab_io
     from isdf.zeta_mubatch import ZStore
     from runtime.padding import padded_axis
 
-    _FakeSlabIO.instances.clear()
-    _FakeSlabIO.fail_on_create = False
-    monkeypatch.setattr(slab_io, "SlabIO", _FakeSlabIO)
     barrier_tags = []
     monkeypatch.setattr(coll, "barrier", lambda tag="": barrier_tags.append(tag))
 
     mesh = _mesh((1, 1))
-    st = ZStore(
+    st_host = ZStore(
         mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
         g_axis=padded_axis(8, 4, name="g"), b=4,
-        placement="disk", scratch_path=str(tmp_path / "z_abort_commit.h5"), n_batch=1,
-        disk_backend="phdf5",
+        placement="host", n_batch=1, async_write=True,
     )
     fut = Future()
-    fut.set_exception(OSError("simulated async HDF5 write EIO"))
-    st._pending_future = fut
-    io_ref = st._io
+    fut.set_exception(OSError("simulated async host write EIO"))
+    st_host._pending_future = fut
 
-    with pytest.raises(OSError, match="simulated async HDF5 write EIO"):
-        st.close(collective=False, suppress_error=False)
-    assert io_ref.closed is True
-    assert isinstance(io_ref._context_error, OSError)
-    assert isinstance(io_ref._backend._context_error, OSError)
-    assert io_ref.commit_state_written == 0, "aborted ZStore MUST NOT write COMMIT_STATE=1"
-    assert barrier_tags == [], "collective=False must NEVER call barrier()"
+    with pytest.raises(OSError, match="simulated async host write EIO"):
+        st_host.close(collective=False, suppress_error=False)
+    assert barrier_tags == [], "close() must NEVER call barrier() when collective=False"
 
-    # collective=False vs collective=True barrier guard when _io is None (POSIX-sealed)
-    st2 = ZStore(
+    st_disk = ZStore(
         mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
         g_axis=padded_axis(8, 4, name="g"), b=4,
-        placement="disk", scratch_path=str(tmp_path / "z_posix2.h5"), n_batch=1,
-        disk_backend="phdf5",
+        placement="disk", scratch_path=str(tmp_path / "z_rl_close"), n_batch=1,
     )
-    st2._io.close()
-    st2._io = None
-    barrier_tags.clear()
-    st2.close(collective=False, suppress_error=True)
+    st_disk.close(collective=False, suppress_error=True)
     assert barrier_tags == []
-
-    st3 = ZStore(
-        mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
-        g_axis=padded_axis(8, 4, name="g"), b=4,
-        placement="disk", scratch_path=str(tmp_path / "z_posix3.h5"), n_batch=1,
-        disk_backend="phdf5",
-    )
-    st3._io.close()
-    st3._io = None
-    barrier_tags.clear()
-    st3.close(collective=True, suppress_error=False)
-    assert barrier_tags == ["zstore_posix_close_unlink"]
 
 
 def test_p0_zstore_wait_async_awaits_zspill_and_no_double_shutdown(tmp_path):

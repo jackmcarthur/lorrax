@@ -14,6 +14,14 @@ listed under "Not yet conforming" in docs/architecture/decisions.md
 
 #: Per-rank bytes of one tile's scaling set.
 TILE_BYTES = 1 << 30
+#: Single-buffered PJRT pinned H2D/D2H staging cap (512 MiB).
+PJRT_H2D_CHUNK_BYTES = 512 << 20
+#: Double-buffered / per-rank host/disk strip cap (256 MiB).
+PJRT_DOUBLE_BUF_BYTES = 256 << 20
+#: Collective HDF5 / Lustre / scratch stripe size (64 MiB).
+IO_STRIPE_BYTES = 64 << 20
+#: CPU L2 scan / POSIX chunk / zero-tile fast-path (16 MiB).
+CPU_SCAN_CHUNK_BYTES = 16 << 20
 
 
 def tile_units(per_unit_bytes: float, n_units: int, *, floor: int = 1) -> int:

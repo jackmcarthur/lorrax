@@ -82,7 +82,7 @@ def test_1q_cholesky_mesh_and_recycled_pcg_hits_and_parity(monkeypatch):
     """Point-sharded 1-q Cholesky + Subtiled Gram + Recycled-L PCG matches kernel/owners to < 1e-10 and gets PCG hits."""
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face as rf
-    from centroid.refine_objective import value_and_grad
+    from centroid.refine_objective import band_caps
 
     probe_miller, xi = t.complete_probes()
     problem = t._problem(t.brute_couplings(xi, probe_miller))
@@ -93,8 +93,10 @@ def test_1q_cholesky_mesh_and_recycled_pcg_hits_and_parity(monkeypatch):
     rows1[0, 0] = (rows1[0, 0] + 100) % fine_big[0]
     rows1[3, 1] = (rows1[3, 1] + 100) % fine_big[1]
 
-    ref0 = value_and_grad(problem, rows0, fine_big, mesh=t._mesh((1, 1)), use_ub=False, use_kconv=False, ibz=False)
-    ref1 = value_and_grad(problem, rows1, fine_big, mesh=t._mesh((1, 1)), use_ub=False, use_kconv=False, ibz=False)
+    one = t._mesh((1, 1))
+    ref0 = rf.value_and_grad_face(problem, rows0, fine_big, mesh=one, orbitals="direct", route="owners")
+    ref0_caps = band_caps(problem, rows0, fine_big, mesh=one, ibz=False)
+    rf.release()
 
     monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
     monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
@@ -136,10 +138,10 @@ def test_1q_cholesky_mesh_and_recycled_pcg_hits_and_parity(monkeypatch):
 
         # Step 2b: switching orbitals -> "direct" invalidates pcg_key cleanly and matches exact ref0 to < 1e-10!
         est0 = rf.exchange_sums_face(problem, problem, rows0, fine_big, mesh=mesh, orbitals="direct", route="mesh")
-        np.testing.assert_allclose(est0.band_caps, ref0.band_caps, rtol=1e-10,
-                                   atol=1e-12 * np.abs(ref0.band_caps).max())
-        np.testing.assert_allclose(est_nufft.band_caps, ref0.band_caps, rtol=1e-6,
-                                   atol=1e-8 * np.abs(ref0.band_caps).max())
+        np.testing.assert_allclose(est0.band_caps, ref0_caps, rtol=1e-10,
+                                   atol=1e-12 * np.abs(ref0_caps).max())
+        np.testing.assert_allclose(est_nufft.band_caps, ref0_caps, rtol=1e-6,
+                                   atol=1e-8 * np.abs(ref0_caps).max())
     finally:
         rf.release()
 

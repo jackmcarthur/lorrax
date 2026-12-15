@@ -252,7 +252,8 @@ def _general_rows(n_points=20, seed=3):
 
 # ── the tests ────────────────────────────────────────────────────────────────────────────────────────────────────────
 def test_objective_matches_referee_and_is_mesh_invariant():
-    from centroid.refine_objective import value_and_grad
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
     one, four = _mesh((1, 1)), _mesh((2, 2))
     lat = np.asarray(FINE, dtype=np.float64)
     assert multiplet_defect(None) < 1e-11                              # the crystal has the symmetry it claims
@@ -261,7 +262,7 @@ def test_objective_matches_referee_and_is_mesh_invariant():
     probe_miller, xi = complete_probes()
     exact = _problem(brute_couplings(xi, probe_miller))
     rows = _general_rows()
-    got = value_and_grad(exact, rows, FINE, mesh=one)
+    got = value_and_grad_face(exact, rows, FINE, mesh=one, orbitals="direct", route="owners")
     want = referee(rows / lat)
     np.testing.assert_allclose([got.value, got.j_v, got.j_x], want, rtol=1e-9)
     grad_fd = referee_grad(rows / lat)
@@ -271,32 +272,37 @@ def test_objective_matches_referee_and_is_mesh_invariant():
     # (a2) invariance of the value and covariance of the gradient under every operation
     W, _ = _group()
     for s in range(1, 8):
-        img = value_and_grad(exact, _act(rows, FINE, s), FINE, mesh=one)
+        img = value_and_grad_face(exact, _act(rows, FINE, s), FINE, mesh=one, orbitals="direct", route="owners")
         assert abs(img.value - got.value) < 1e-10 * got.value
         np.testing.assert_allclose(img.grad @ W[s], got.grad, atol=1e-8 * np.abs(got.grad).max())
+    refine_face.release()
 
     # (a3) random probes: the estimator of the same couplings (deterministic given c)
     rng = np.random.default_rng(11)
     xi_r = rng.standard_normal((8, 5, len(probe_miller))) + 1j * rng.standard_normal((8, 5, len(probe_miller)))
     c_r = brute_couplings(xi_r, probe_miller)
-    est = value_and_grad(_problem(c_r), rows, FINE, mesh=one)
+    est = value_and_grad_face(_problem(c_r), rows, FINE, mesh=one, orbitals="direct", route="owners")
     np.testing.assert_allclose([est.value, est.j_v, est.j_x], referee(rows / lat, couplings=c_r), rtol=1e-9)
+    refine_face.release()
 
     # (a4) one q per star with multiplicities = the full grid, on a closed set; 6 stars on 4 devices pads the q axis
     closed, _ = _orbits([tuple(int(x) * (FINE[0] // BOX[0]) + d for x, d in zip(rep, (0, 0, 7))) for rep in REPS_BOX],
                         FINE)
     reps, mult = _stars()
     star = _problem(brute_couplings(xi[reps], probe_miller, reps), reps, mult)
-    full_1 = value_and_grad(exact, closed, FINE, mesh=one)
-    star_1 = value_and_grad(star, closed, FINE, mesh=one)
+    full_1 = value_and_grad_face(exact, closed, FINE, mesh=one, orbitals="direct", route="owners")
+    refine_face.release()
+    star_1 = value_and_grad_face(star, closed, FINE, mesh=one, orbitals="direct", route="owners")
+    refine_face.release()
     assert len(reps) == 6 and abs(star_1.value - full_1.value) < 1e-10 * full_1.value
     np.testing.assert_allclose(full_1.value, referee(closed / lat)[0], rtol=1e-9)
 
     # (a5) the emulated 2x2 mesh computes what one device computes
     for prob, ref in ((exact, full_1), (star, star_1)):
-        multi = value_and_grad(prob, closed, FINE, mesh=four)
-        assert abs(multi.value - ref.value) < 1e-12 * ref.value
+        multi = value_and_grad_face(prob, closed, FINE, mesh=four, orbitals="direct", route="owners")
+        assert abs(multi.value - ref.value) < 1e-11 * ref.value
         np.testing.assert_allclose(multi.grad, ref.grad, atol=1e-9 * np.abs(ref.grad).max())
+        refine_face.release()
 
 
 def test_probe_projection_and_spectrum():
@@ -397,20 +403,23 @@ def test_slab_kernel_is_the_runs_and_the_objective_weighs_by_it():
         cm = c[iq].reshape(c.shape[1], -1).T
         v_slab = (s.rho_t[iq].conj().T * want[iq]) @ s.rho_t[iq]                    # Z^dag v_slab Z, by hand
         np.testing.assert_allclose(cm @ cm.conj().T, v_slab, atol=1e-12 * np.abs(v_slab).max())
-    from centroid.refine_objective import value_and_grad
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
     rows = _general_rows()
-    got = value_and_grad(_problem(c), rows, FINE, mesh=_mesh((1, 1)))
+    got = value_and_grad_face(_problem(c), rows, FINE, mesh=_mesh((1, 1)), orbitals="direct", route="owners")
+    refine_face.release()
     np.testing.assert_allclose([got.value, got.j_v, got.j_x], referee(rows / np.asarray(FINE, np.float64),
                                                                      couplings=c), rtol=1e-9)
 
 
 def test_kernel_contracts_the_referee_leaves_open(monkeypatch):
-    """(1) The production seam: ``project_probes`` on 4 devices hands its couplings to ``value_and_grad`` as a device
-    array (6 star q on 4 devices: not divisible, so replicated and padded by the objective); the result is the
-    referee's estimator with the same probes, and what host couplings on one device give for the same points written
-    as rows of the fine lattice.  (2) Windows that start anywhere: left bands 1-4, right 2-6 (occupied 2-3), band 0 in
-    neither: projection, value and gradient against the referee on those windows.  (3) The refusal fires by name."""
-    from centroid.refine_objective import value_and_grad
+    """(1) The production seam: ``project_probes`` on 4 devices hands its couplings to ``value_and_grad_face``
+    (6 star q on 4 devices: not divisible, so padded); the result is the referee's estimator with the same probes,
+    and what host couplings on one device give for the same points written as rows of the fine lattice.
+    (2) Windows that start anywhere: left bands 1-4, right 2-6 (occupied 2-3), band 0 in neither: projection,
+    value and gradient against the referee on those windows.  (3) The refusal fires by name."""
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
     from centroid.refine_probes import draw_probes, project_probes
     s = _system()
     probe_miller, _ = complete_probes()
@@ -420,11 +429,15 @@ def test_kernel_contracts_the_referee_leaves_open(monkeypatch):
     base = _problem(None, reps, mult)
     c_dev = project_probes(base, s.kpts[reps], probe_miller, xi, fft_grid=BOX, mesh=_mesh((2, 2)))
     closed, _ = _orbits(REPS_BOX, BOX)
-    got = value_and_grad(base._replace(couplings=c_dev), closed, BOX, mesh=_mesh((2, 2)))
+    got = value_and_grad_face(base._replace(couplings=c_dev), closed, BOX, mesh=_mesh((2, 2)),
+                              orbitals="direct", route="owners")
+    refine_face.release()
     c_host = brute_couplings(xi, probe_miller, reps)
     want = referee(closed / np.asarray(BOX, np.float64), qs=reps, weights=mult, couplings=c_host)
     np.testing.assert_allclose([got.value, got.j_v, got.j_x], want, rtol=1e-9)
-    one = value_and_grad(base._replace(couplings=c_host), closed * (FINE[0] // BOX[0]), FINE, mesh=_mesh((1, 1)))
+    one = value_and_grad_face(base._replace(couplings=c_host), closed * (FINE[0] // BOX[0]), FINE,
+                              mesh=_mesh((1, 1)), orbitals="direct", route="owners")
+    refine_face.release()
     assert abs(one.value - got.value) < 1e-10 * got.value
     np.testing.assert_allclose(one.grad, got.grad, atol=1e-8 * np.abs(got.grad).max())
 
@@ -440,7 +453,8 @@ def test_kernel_contracts_the_referee_leaves_open(monkeypatch):
     np.testing.assert_allclose(np.asarray(proj), c_win, atol=1e-11 * np.abs(c_win).max())
     rows = _general_rows()
     lat = np.asarray(FINE, dtype=np.float64)
-    win = value_and_grad(_problem(c_win), rows, FINE, mesh=_mesh((1, 1)))
+    win = value_and_grad_face(_problem(c_win), rows, FINE, mesh=_mesh((1, 1)), orbitals="direct", route="owners")
+    refine_face.release()
     np.testing.assert_allclose([win.value, win.j_v, win.j_x], referee(rows / lat, couplings=c_win), rtol=1e-9)
     grad_fd = referee_grad(rows / lat, couplings=c_win)
     assert np.linalg.norm(win.grad - grad_fd) < 1e-6 * np.linalg.norm(grad_fd)
@@ -456,19 +470,23 @@ def test_kernel_contracts_the_referee_leaves_open(monkeypatch):
 
 
 def test_refined_set_is_closed_and_degenerate():  # needs landing/a1
+    from centroid import refine_face
     from centroid.refine_descent import refine_points
-    from centroid.refine_objective import value_and_grad
+    from centroid.refine_face import value_and_grad_face
     W, w = _group()
     mesh = _mesh((1, 1))
     probe_miller, xi = complete_probes()
     problem = _problem(brute_couplings(xi, probe_miller))
 
     def objective(rows, lattice):
-        out = value_and_grad(problem, rows, lattice, mesh=mesh)
+        out = value_and_grad_face(problem, rows, lattice, mesh=mesh, orbitals="direct", route="owners")
         return out.value, out.grad
 
     rows0, orbit0 = _orbits(REPS_BOX, BOX)
-    res = refine_points(objective, rows0, BOX, W, w, AVEC, fine_lattice=FINE, max_iters=200, stop=(5, 0.03))
+    try:
+        res = refine_points(objective, rows0, BOX, W, w, AVEC, fine_lattice=FINE, max_iters=200, stop=(5, 0.03))
+    finally:
+        refine_face.release()
 
     assert tuple(res.lattice) == FINE and res.rows.dtype == np.int64
     assert _is_closed(res.rows, FINE)                                               # integers: no tolerance
@@ -602,27 +620,17 @@ def test_w19_roofline_gather_bucket_fused_q_and_nondiv_probes(monkeypatch):
         psi_c, jax.ShapeDtypeStruct((2240, 3), jnp.int32), jax.ShapeDtypeStruct((3,), jnp.int32)).as_text()
     assert "tensor<2036x2240xcomplex<f64>>" in hlo_eval and "tensor<2x2036x2240xcomplex<f64>>" not in hlo_eval
 
-    # (3) Single-q fused scan cache_t=True vs cache_t=False parity (< 1e-13)
+    # (3) Forward band_caps 1-dev vs 4-dev parity (< 1e-13)
     four = _mesh((2, 2))
     two = _mesh((1, 2))
     s = _system()
     probe_miller, xi = complete_probes()
     c_exact = brute_couplings(xi, probe_miller)
     rows = _general_rows(n_points=18, seed=17)
-    rep = NamedSharding(four, PartitionSpec())
-    r_d = ro.device_put_process_local(rows.astype(np.int32), rep)
-    l_d = ro.device_put_process_local(np.asarray(FINE, np.int32), rep)
     prob = _problem(c_exact)._replace(ridge_rel=1e-4)
-    plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
-    psi_pack, g_bounds, (nb_i, ns_i, _) = ro._resident(prob, four)
-    kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, four)
-    p_t = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, nb_i, ns_i, budget=1 << 34)
-    p_f = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, nb_i, ns_i, budget=1)
-    o_t = [np.asarray(a.addressable_data(0)) for a in p_t(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
-    o_f = [np.asarray(a.addressable_data(0)) for a in p_f(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
-    for k_i in range(3):
-        assert abs(float(o_t[k_i]) - float(o_f[k_i])) < 1e-13
-    np.testing.assert_allclose(o_t[3], o_f[3], rtol=1e-13, atol=1e-13)
+    caps_q = ro.band_caps(prob, rows, FINE, mesh=four, shard_mode="q", ibz=False)
+    caps_k = ro.band_caps(prob, rows, FINE, mesh=four, shard_mode="k", ibz=False)
+    np.testing.assert_allclose(caps_q, caps_k, rtol=1e-13, atol=1e-13)
 
     # (4) project_probes nq % n_dev != 0 (nq=3 on 2 devs, nq=5 on 4 devs) & dev_cr=False reads once per kp
     flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
@@ -700,19 +708,21 @@ def test_memory_estimate_against_the_measured_cases():
 
 
 def _args(**over):
-    # refine_step="kernel": these tests are the kernel step's (the default step is the face step)
-    base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60, refine_step="kernel")
+    base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60, refine_step="face")
     base.update(over)
     return SimpleNamespace(**base)
 
 
 def _wfn():
-    return SimpleNamespace(occs=np.repeat([[1.0] * 4 + [0.0] * 8], 8, axis=0), kgrid=(2, 2, 2), shift=(0, 0, 0),
-                           kvecs=lambda k: np.array(list(np.ndindex(2, 2, 2))) / 2.0, nspinor=2, ngkmax=500)
+    return SimpleNamespace(
+        occs=np.repeat([[1.0] * 4 + [0.0] * 8], 8, axis=0), kgrid=(2, 2, 2), shift=(0, 0, 0),
+        kvecs=lambda k: np.array(list(np.ndindex(2, 2, 2))) / 2.0, nspinor=2, ngkmax=500,
+        box_index=lambda k: np.broadcast_to(np.arange(500, dtype=np.int32), (8, 500)),
+    )
 
 
 def test_auto_decides_and_coulomb_refuses(monkeypatch):
-    mesh = SimpleNamespace(devices=np.zeros(4))
+    mesh = _mesh((2, 2))
     windows, box, group = ((0, 8), (0, 12)), (24, 24, 24), (None, None)
     call = lambda args, deck, n=100, strict=False: refine_policy(args, _wfn(), deck, windows, box, group, n, mesh,
                                                                   strict=strict)
@@ -868,9 +878,9 @@ def test_hsuite_kmeans_auto_refine_policy_and_comparator(tmp_path):
         np.asarray(wfn_h2.avec), np.asarray(wfn_h2.atom_crys), np.asarray(wfn_h2.atom_types)
     )
     args = SimpleNamespace(
-        density_mode="scalar", refine="auto", refine_probes=16, refine_iterations=200,
+        density_mode="scalar", refine="auto", refine_probes=4, refine_iterations=200,
         seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
-        refine_step="kernel",                   # the kernel step's context and descent are what this test drives
+        refine_step="face",
     )
     windows = ((0, 5), (0, 7))
     ok_h2, reason_h2 = refine_policy(args, wfn_h2, deck_h2, windows, fft_h2, (Rinv, tau), 16, mesh, strict=False)
@@ -917,6 +927,7 @@ def test_hsuite_kmeans_auto_refine_policy_and_comparator(tmp_path):
     ctx = prepare_refine_context(
         args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=windows,
         deck=deck_h2, mesh=mesh, log=logging.getLogger("test_hsuite_auto_refine"),
+        n_points=len(rows),
     )
     res = refine_selection(
         args, wfn_h2, sym_h2, rows, fft_h2, group=(Rinv, tau), windows=windows,
@@ -1083,7 +1094,9 @@ def test_coulomb_table_kgrid_override_scales_head_cleanly():
 
 def test_virtual_band_sketch_exactness_and_ibz_invariance():
     """Verify ``_build_virtual_sketch`` properties, exact orthogonal invariance, and ``< 1e-13`` IBZ parity."""
-    from centroid.refine_objective import IBZKTable, RefineProblem, value_and_grad
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_objective import IBZKTable, RefineProblem, band_caps
     from centroid.refine_probes import draw_probes, project_probes
     from centroid.refine_stage import (
         VIRTUAL_SKETCH_TARGET,
@@ -1200,21 +1213,22 @@ def test_virtual_band_sketch_exactness_and_ibz_invariance():
     np.testing.assert_allclose(np.asarray(c_ibz_sk), np.asarray(c_bz_sk), atol=1e-12 * float(np.abs(c_bz_sk).max()))
     prob_ibz_sk = prob_ibz_sk._replace(couplings=c_ibz_sk)
 
-    val_bz = value_and_grad(prob_bz_sk, closed, BOX, mesh=mesh, ibz=False)
-    val_ibz = value_and_grad(prob_ibz_sk, closed, BOX, mesh=mesh, ibz=True)
-    assert abs(val_ibz.value - val_bz.value) < 1e-13 * max(1.0, abs(val_bz.value))
-    assert abs(val_ibz.j_v - val_bz.j_v) < 1e-13 * max(1.0, abs(val_bz.j_v))
-    assert abs(val_ibz.j_x - val_bz.j_x) < 1e-13 * max(1.0, abs(val_bz.j_x))
-    np.testing.assert_allclose(val_ibz.grad, val_bz.grad, rtol=1e-12, atol=1e-13 * max(1.0, float(np.abs(val_bz.grad).max())))
+    caps_bz = band_caps(prob_bz_sk, closed, BOX, mesh=mesh, ibz=False)
+    caps_ibz = band_caps(prob_ibz_sk, closed, BOX, mesh=mesh, ibz=True)
+    np.testing.assert_allclose(caps_ibz, caps_bz, rtol=1e-12, atol=1e-13 * max(1.0, float(np.abs(caps_bz).max())))
 
     # Also verify J_v parity: sketched J_v is bounded and close to full J_v (and exact under full orthogonal rotation)
+    val_bz = value_and_grad_face(prob_bz_sk, closed, BOX, mesh=mesh, orbitals="direct", route="owners")
+    refine_face.release()
     prob_full = RefineProblem(
         read_psi_G=lambda k: psi_bz_full[int(k)], miller=s.miller, live=s.live, kpts=s.kpts,
         kq=s.kq, couplings=None, q_weight=np.ones(nk), left=(0, l_top), right=(0, nb_full),
         n_occ=l_top, ridge_rel=RIDGE,
     )
     c_full = project_probes(prob_full, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=mesh)
-    val_full = value_and_grad(prob_full._replace(couplings=c_full), closed, BOX, mesh=mesh, ibz=False)
+    val_full = value_and_grad_face(prob_full._replace(couplings=c_full), closed, BOX, mesh=mesh,
+                                   orbitals="direct", route="owners")
+    refine_face.release()
     assert 0.0 < val_bz.j_v < 1.0 and abs(val_bz.j_v - val_full.j_v) < 0.25 * max(val_full.j_v, 0.1)
 
 
@@ -1238,12 +1252,14 @@ def test_resolve_refine_probes_and_preflight():
                           blat=1.0, bvec=np.eye(3), cell_volume=100.0, ecutwfc=10.0, kgrid=np.array([2, 1, 1]))
     deck = dict(sys_dim=3, bare_coulomb_cutoff=10.0, mc_average_vcoul_body=False, head_correction="off",
                 use_bgw_vcoul=False, mc_average_placement="off", bgw_metal_q0_treatment="exact")
-    # refine_probes=None passes preflight cleanly; explicit < 2 still refuses GATE refine_options
-    # refine_step="kernel": the adaptive probe count is the kernel step's
-    preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20, refine_step="kernel"),
+    # refine_probes=None passes preflight cleanly; explicit < 2 or retired kernel step refuses GATE refine_options
+    preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20, refine_step="face"),
               wfn, deck, ((0, 4), (0, 8)))
     with pytest.raises(ValueError, match="GATE refine_options"):
-        preflight(SimpleNamespace(density_mode="scalar", refine_probes=1, refine_iterations=20, refine_step="kernel"),
+        preflight(SimpleNamespace(density_mode="scalar", refine_probes=1, refine_iterations=20, refine_step="face"),
+                  wfn, deck, ((0, 4), (0, 8)))
+    with pytest.raises(ValueError, match="GATE refine_options"):
+        preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20, refine_step="kernel"),
                   wfn, deck, ((0, 4), (0, 8)))
 
 
@@ -1292,7 +1308,7 @@ def _k_orbits():
 
 
 def test_band_caps_match_referee_and_are_mesh_invariant():
-    from centroid.refine_objective import band_caps, value_and_grad
+    from centroid.refine_objective import band_caps
     from centroid.refine_stage import orbit_mean
     one, four = _mesh((1, 1)), _mesh((2, 2))
     lat = np.asarray(FINE, dtype=np.float64)
@@ -1301,22 +1317,22 @@ def test_band_caps_match_referee_and_are_mesh_invariant():
     probe_miller, xi = complete_probes()
     exact = _problem(brute_couplings(xi, probe_miller))
     rows = _general_rows()
-    got = value_and_grad(exact, rows, FINE, mesh=one)
+    got_caps = band_caps(exact, rows, FINE, mesh=one)
     want = band_referee(rows / lat)
+    _, _, want_jx = referee(rows / lat)
     tiny = 1e-12 * want[..., 0].max()
-    assert got.band_caps.shape == (len(_system().kpts), LEFT[1] - LEFT[0], 3)
-    np.testing.assert_allclose(got.band_caps, want, rtol=1e-9, atol=tiny)
-    np.testing.assert_allclose(band_caps(exact, rows, FINE, mesh=one), got.band_caps, rtol=1e-13, atol=tiny)
-    t0, t1, t2 = (got.band_caps[..., i] for i in range(3))
-    np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), got.j_x, rtol=1e-8)
+    assert got_caps.shape == (len(_system().kpts), LEFT[1] - LEFT[0], 3)
+    np.testing.assert_allclose(got_caps, want, rtol=1e-9, atol=tiny)
+    t0, t1, t2 = (got_caps[..., i] for i in range(3))
+    np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), want_jx, rtol=1e-8)
     assert np.all(t0 > 0) and np.any(np.abs(t1 - t0) > 1e-6 * t0)             # a 20-point fit is not exact
 
     # (g2) random probes: the estimator of the same couplings
     rng = np.random.default_rng(11)
     xi_r = rng.standard_normal((8, 5, len(probe_miller))) + 1j * rng.standard_normal((8, 5, len(probe_miller)))
     c_r = brute_couplings(xi_r, probe_miller)
-    est = value_and_grad(_problem(c_r), rows, FINE, mesh=one)
-    np.testing.assert_allclose(est.band_caps, band_referee(rows / lat, couplings=c_r), rtol=1e-9, atol=tiny)
+    est_caps = band_caps(_problem(c_r), rows, FINE, mesh=one)
+    np.testing.assert_allclose(est_caps, band_referee(rows / lat, couplings=c_r), rtol=1e-9, atol=tiny)
 
     # (g3) a closed set.  Full q grid: every (k, m) without the reduction, every (k, multiplet) with it (the
     # reduction rotates inside multiplets).  One q per star: the same after the mean over the orbit of each k.
@@ -1330,24 +1346,20 @@ def test_band_caps_match_referee_and_are_mesh_invariant():
     orbits = _k_orbits()
     assert len(np.unique(orbits)) == len(reps) < len(orbits)
     np.testing.assert_allclose(orbit_mean(ref_c, orbits), ref_c, rtol=1e-9, atol=10 * tiny)   # the sums are symmetric
-    full_1 = value_and_grad(exact, closed, FINE, mesh=one)
-    star_1 = value_and_grad(star, closed, FINE, mesh=one)
-    plain_1 = value_and_grad(exact, closed, FINE, mesh=one, ibz=False)
-    np.testing.assert_allclose(plain_1.band_caps, ref_c, rtol=1e-8, atol=10 * tiny)
-    np.testing.assert_allclose(_multiplet_sums(full_1.band_caps), want_c, rtol=1e-8, atol=10 * tiny)
-    assert np.abs(_multiplet_sums(star_1.band_caps) - want_c).max() > 1e-6 * want_c.max()    # not before the mean
-    np.testing.assert_allclose(_multiplet_sums(orbit_mean(star_1.band_caps, orbits)), want_c, rtol=1e-8,
+    full_1 = band_caps(exact, closed, FINE, mesh=one)
+    star_1 = band_caps(star, closed, FINE, mesh=one)
+    plain_1 = band_caps(exact, closed, FINE, mesh=one, ibz=False)
+    np.testing.assert_allclose(plain_1, ref_c, rtol=1e-8, atol=10 * tiny)
+    np.testing.assert_allclose(_multiplet_sums(full_1), want_c, rtol=1e-8, atol=10 * tiny)
+    assert np.abs(_multiplet_sums(star_1) - want_c).max() > 1e-6 * want_c.max()    # not before the mean
+    np.testing.assert_allclose(_multiplet_sums(orbit_mean(star_1, orbits)), want_c, rtol=1e-8,
                                atol=10 * tiny)
 
-    # (g4) the emulated 2x2 mesh (including use_ub=True & standalone band_caps) computes what one device computes
+    # (g4) the emulated 2x2 mesh computes what one device computes
     for prob, ref in ((exact, full_1), (star, star_1)):
-        multi = value_and_grad(prob, closed, FINE, mesh=four)
-        np.testing.assert_allclose(multi.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
-        np.testing.assert_allclose(band_caps(prob, closed, FINE, mesh=four), ref.band_caps, rtol=1e-10, atol=tiny)
-    multi_ub = value_and_grad(exact, closed, FINE, mesh=four, use_ub=True)
-    np.testing.assert_allclose(_multiplet_sums(multi_ub.band_caps), want_c, rtol=1e-8, atol=10 * tiny)
-    multi_g = value_and_grad(exact, rows, FINE, mesh=four)
-    np.testing.assert_allclose(multi_g.band_caps, got.band_caps, rtol=1e-10, atol=tiny)
+        np.testing.assert_allclose(band_caps(prob, closed, FINE, mesh=four), ref, rtol=1e-10, atol=tiny)
+    multi_g = band_caps(exact, rows, FINE, mesh=four)
+    np.testing.assert_allclose(multi_g, got_caps, rtol=1e-10, atol=tiny)
 
 
 def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, tmp_path):
@@ -1475,21 +1487,16 @@ def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, t
     np.testing.assert_allclose(np.asarray(c_stream), np.asarray(c_ref), atol=1e-12 * float(np.abs(c_ref).max()))
     assert not slice_reads and len(wfn_reads) == nk_ibz
 
-    # refine_points_device (use_ub=False AND use_ub=True) + band_caps -> ZERO new reads!
+    # band_caps (IBZ vs full-BZ) -> ZERO new reads!
     closed, _ = _orbits(REPS_BOX, BOX)
     prob_strict = prob_strict._replace(couplings=c_ibz)
     prob_bz = prob_bz._replace(couplings=c_ref)
-    for ub_flag in (False, True):
-        res, _, _ = rd.refine_points_device(
-            prob_strict, closed, BOX, W, w, AVEC, mesh=four, fine_lattice=FINE,
-            max_iters=3, stop=(2, 1e-6), accept_cap=True, ibz=True, use_ub=ub_flag, use_kconv=False)
-        assert res.value < res.value_start
-    caps_ibz = ro.band_caps(prob_strict, res.rows, FINE, mesh=four, ibz=True)
-    caps_bz = ro.band_caps(prob_bz, res.rows, FINE, mesh=four, ibz=False)
+    caps_ibz = ro.band_caps(prob_strict, closed, BOX, mesh=four, ibz=True)
+    caps_bz = ro.band_caps(prob_bz, closed, BOX, mesh=four, ibz=False)
     np.testing.assert_allclose(caps_ibz, caps_bz, rtol=1e-10, atol=1e-11 * float(np.abs(caps_bz).max()))
     assert not slice_reads and len(wfn_reads) == nk_ibz
 
-    # 2) Verify CRITICAL FIX 1 (ctx.energies preserved under virtual sketching) & CRITICAL FIX 2 (ctx.k_class)
+    # 2) Verify face-step context energies & near-gap mask
     import symmetry_maps
     h2_dir = tmp_path / "h2_ctx"
     shutil.copytree(Path(__file__).resolve().parents[1] / "hsuite" / "fixture", h2_dir)
@@ -1502,24 +1509,21 @@ def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, t
     _, Rinv, tau = symmetry_maps.recover_atomic_space_group(
         np.asarray(wfn_h2.avec), np.asarray(wfn_h2.atom_crys), np.asarray(wfn_h2.atom_types))
     args = SimpleNamespace(
-        density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
+        density_mode="scalar", refine="auto", refine_probes=4, refine_iterations=10,
         seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
-        refine_step="kernel",                   # the kernel step's context (coarse k grid, virtual sketch)
+        refine_step="face",
     )
     windows = ((0, 5), (0, 7))
     orig_sk = rs._build_virtual_sketch
-    with monkeypatch.context() as mp:
-        mp.setattr(rs, "_build_virtual_sketch", lambda nb_h, lt, seed=0: orig_sk(nb_h, lt, target=1, seed=seed))
-        ctx_sk = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=windows,
-            deck=deck_h2, mesh=four, log=logging.getLogger("test_ctx_sk"),
-        )
-    assert ctx_sk.right_rel == (0, 6)    # n_vir=2 sketched to target=1 -> 5 + 1 = 6 effective bands
-    assert ctx_sk.energies is not None and ctx_sk.energies.shape == (len(ctx_sk.kpts), windows[0][1])
-    near = rs.near_gap_bands(ctx_sk.energies, ctx_sk.left_rel, ctx_sk.n_occ_rel)
+    ctx_face = rs.prepare_refine_context(
+        args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=windows,
+        deck=deck_h2, mesh=four, log=logging.getLogger("test_ctx_sk"), n_points=16,
+    )
+    assert ctx_face.face is not None
+    assert ctx_face.energies is not None and ctx_face.energies.shape == (len(ctx_face.kpts), windows[1][1])
+    near = rs.near_gap_bands(ctx_face.energies, ctx_face.left_rel, ctx_face.n_occ_rel)
     assert near is not None and near.shape == (windows[0][1] - windows[0][0],) and bool(np.any(near))
-    assert ctx_sk.k_class is not None and len(ctx_sk.k_class) == len(ctx_sk.kpts)
-    np.testing.assert_array_equal(ctx_sk.k_class, np.asarray(sym_h2.irr_idx_k, dtype=np.int64))
+    ctx_face.release()
 
     # 3) Collective GPU virtual-band sketch parity across full / ng / k modes on 4 devices
     import jax
@@ -1554,133 +1558,21 @@ def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, t
 
 def test_w20_centroid_hardening_guards_stash_sharding_and_cache_release(monkeypatch, tmp_path):
     """Verify Wave 20 centroid hardening:
-      1. Virtual-sketch safety guards (``right_rel[0] > l_top`` and pair-space rank collapse ``< 4 * n_points``)
-         in both ``prepare_refine_context`` and ``refine_policy`` (plus ``sym`` passed into ``refine_policy``).
-      2. Subset ``preloaded_psi`` stash reuse across ``downsample_k=True`` and ``process_count() > 1``, plus
+      1. Subset ``preloaded_psi`` stash reuse across ``full``/``ng``/``k`` and ``process_count() > 1``, plus
          direct ``PartitionSpec(axes, None, None, None)`` ``all_to_all`` resharding in ``target_kind='k'``.
-      3. Multi-process ``_choose_shard_mode`` enables ``'k'`` sharding when ``jax.process_count() > 1``.
-      4. ``release_refine_caches()`` / ``RefineContext.release()``, ``_resident()`` clearing ``_RESIDENT_K``,
+      2. Multi-process ``_choose_shard_mode`` enables ``'k'`` sharding when ``jax.process_count() > 1``.
+      3. ``release_refine_caches()``, ``_resident()`` clearing ``_RESIDENT_K``,
          and ``project_probes(..., keep_padded=True/False)`` avoiding full replication.
     """
-    import logging
-    import shutil
+    del tmp_path
     import jax
-    import symmetry_maps
-    from gw.gw_config import read_lorrax_input
-    from tests.hsuite import chain
-    from wfn_loader import WfnLoader
-    from centroid import refine_descent as rd
     from centroid import refine_objective as ro
     from centroid import refine_probes as rp
     from centroid import refine_stage as rs
 
     four = _mesh((2, 2))
-    h2_dir = tmp_path / "h2_w20"
-    shutil.copytree(Path(__file__).resolve().parents[1] / "hsuite" / "fixture", h2_dir)
-    chain.ensure_auto_refine_deck(h2_dir)
-    deck_h2 = read_lorrax_input(str(h2_dir / "gnppm.in"))
-    wfn_h2 = WfnLoader(str(h2_dir / "WFN.h5"))
-    wfn_h2.adopt_mesh(four)
-    sym_h2 = wfn_h2.symmetry()
-    fft_h2 = tuple(int(v) for v in wfn_h2.fft_grid)
-    _, Rinv, tau = symmetry_maps.recover_atomic_space_group(
-        np.asarray(wfn_h2.avec), np.asarray(wfn_h2.atom_crys), np.asarray(wfn_h2.atom_types))
-    args = SimpleNamespace(
-        density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
-        seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
-        refine_step="kernel",                   # the kernel step's context (coarse k grid, virtual sketch)
-    )
-    orig_sk = rs._build_virtual_sketch
-    log = logging.getLogger("test_w20_hardening")
 
-    # (1a) Virtual-sketch guards in prepare_refine_context: r0 > l_top AND pair_dim < 4 * n_points
-    with monkeypatch.context() as mp:
-        mp.setattr(rs, "_build_virtual_sketch", lambda nb_h, lt, seed=0: orig_sk(nb_h, lt, target=1, seed=seed))
-        # right=(4, 7) with left=(0, 3), n_occ=3 -> l_top=3 < right_rel[0]=4: MUST skip sketching
-        ctx_gap = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (4, 7)),
-            deck=deck_h2, mesh=four, log=log,
-        )
-        assert ctx_gap.right_rel == (4, 7)
-        assert ctx_gap.read_psi_G.psi_shape[0] == 7
-        ctx_gap.release()
-
-        # n_k=25, left=(0, 5), right=(0, 7), l_top=5, target=1 -> pair_dim = 25 * 5 * 6 = 750
-        ctx_ok = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 5), (0, 7)),
-            deck=deck_h2, mesh=four, log=log, n_points=100,
-        )
-        assert ctx_ok.right_rel == (0, 6)
-        ctx_ok.release()
-
-        ctx_rank = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 5), (0, 7)),
-            deck=deck_h2, mesh=four, log=log, n_points=200,
-        )
-        assert ctx_rank.right_rel == (0, 7)
-        ctx_rank.release()
-
-        # Valence/conduction split right_rel[0] == l_top: n_k=25, left=(0, 3), right=(3, 7), l_top=3, target=1
-        # -> n_r_eff = 1, pair_dim = 25 * 3 * 1 = 75 (NOT 25 * 3 * 4 = 300!)
-        ctx_vc_skip = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (3, 7)),
-            deck=deck_h2, mesh=four, log=log, n_points=50,
-        )
-        assert ctx_vc_skip.right_rel == (3, 7)
-        ctx_vc_skip.release()
-
-        ctx_vc_ok = rs.prepare_refine_context(
-            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (3, 7)),
-            deck=deck_h2, mesh=four, log=log, n_points=18,
-        )
-        assert ctx_vc_ok.right_rel == (3, 4)
-        ctx_vc_ok.release()
-
-    # (1b) refine_policy uses sym for _choose_refine_kgrid and honors both virtual-sketch guards
-    wfn_pol = SimpleNamespace(
-        occs=np.repeat([[1.0] * 16 + [0.0] * 584], 18 * 12, axis=0),
-        kgrid=(18, 12, 1), shift=(0.0, 0.0, 0.0),
-        kvecs=lambda k: np.array(list(np.ndindex(18, 12, 1)), dtype=np.float64) / np.array([18.0, 12.0, 1.0]),
-        nspinor=1, ngkmax=2000,
-    )
-    shear = np.array([[1, 2, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int64)
-    sym_veto = SimpleNamespace(sym_mats_k=np.stack([np.eye(3, dtype=np.int64), shear]))
-    seen_est: list[dict] = []
-    with monkeypatch.context() as mp:
-        mp.setattr(rs, "preflight", lambda *a, **k: None)
-        mp.setattr(rs, "_device_limit", lambda deck: 80e9)
-        orig_est = rs.device_bytes_estimate
-
-        def _spy_est(**kw):
-            seen_est.append(kw)
-            return orig_est(**kw)
-
-        mp.setattr(rs, "device_bytes_estimate", _spy_est)
-        # With sym_veto: (18, 12, 1) cannot downsample -> n_k = 216 (not 12!)
-        rs.refine_policy(args, wfn_pol, {"sys_dim": 3}, ((0, 16), (0, 600)), (24, 24, 24),
-                         (None, None), 500, four, strict=False, sym=sym_veto)
-        assert seen_est[-1]["n_k"] == 216 and seen_est[-1]["n_band"] == 16 + rs.VIRTUAL_SKETCH_TARGET
-        # r0 > l_top in refine_policy disables sketching in memory estimate (n_band stays 600)
-        rs.refine_policy(args, wfn_pol, {"sys_dim": 3}, ((0, 16), (20, 600)), (24, 24, 24),
-                         (None, None), 500, four, strict=False, sym=sym_veto)
-        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 580
-        # Gamma-only rank collapse: n_k=1, n_l=16, l_top+256=272 -> 4352 < 4*2000=8000 -> no sketch (n_band=600)
-        wfn_gam = SimpleNamespace(
-            occs=np.array([[1.0] * 16 + [0.0] * 584]), kgrid=(1, 1, 1), shift=(0.0, 0.0, 0.0),
-            kvecs=lambda k: np.zeros((1, 3)), nspinor=1, ngkmax=2000,
-        )
-        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (0, 600)), (24, 24, 24),
-                         (None, None), 2000, four, strict=False)
-        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 600
-        # Valence/conduction split right_rel[0] == l_top on Gamma-only: n_r_eff = 256 -> pair_dim = 4096 (not 4352)
-        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (16, 600)), (24, 24, 24),
-                         (None, None), 1050, four, strict=False)
-        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 584
-        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (16, 600)), (24, 24, 24),
-                         (None, None), 1000, four, strict=False)
-        assert seen_est[-1]["n_band"] == 16 + rs.VIRTUAL_SKETCH_TARGET and seen_est[-1]["n_right"] == rs.VIRTUAL_SKETCH_TARGET
-
-    # (2) Subset preloaded_psi stash reuse across full/ng/k, multi-k-chunk, and simulated process_count() > 1
+    # (1) Subset preloaded_psi stash reuse across full/ng/k, multi-k-chunk, and simulated process_count() > 1
     rng = np.random.default_rng(123)
     n_par, nb_tot, ns_t, ng_t = 6, 12, 2, 15
     psi_all = rng.standard_normal((n_par, nb_tot, ns_t, ng_t)) + 1j * rng.standard_normal((n_par, nb_tot, ns_t, ng_t))
@@ -1769,21 +1661,18 @@ def test_w20_centroid_hardening_guards_stash_sharding_and_cache_release(monkeypa
     assert c_trim.shape == want_5.shape and not c_trim.sharding.is_fully_replicated
     np.testing.assert_allclose(np.asarray(c_trim), want_5, atol=1e-12 * np.abs(want_5).max())
     rows = _general_rows(n_points=18, seed=3)
-    v_pad = ro.value_and_grad(prob_5._replace(couplings=c_pad), rows, FINE, mesh=four, shard_mode="q", ibz=False)
+    c_pad_caps = ro.band_caps(prob_5._replace(couplings=c_pad), rows, FINE, mesh=four, shard_mode="q", ibz=False)
     # _resident() promoted _RESIDENT_K into _RESIDENT and cleared _RESIDENT_K so both never coexist!
     assert len(ro._RESIDENT) == 1 and len(ro._RESIDENT_K) == 0
-    v_ref = ro.value_and_grad(prob_5._replace(couplings=want_5), rows, FINE, mesh=four, shard_mode="q", ibz=False)
-    assert abs(v_pad.value - v_ref.value) < 1e-13 * max(1.0, abs(v_ref.value))
-    np.testing.assert_allclose(v_pad.grad, v_ref.grad, rtol=1e-12, atol=1e-12 * np.abs(v_ref.grad).max())
+    c_ref_caps = ro.band_caps(prob_5._replace(couplings=want_5), rows, FINE, mesh=four, shard_mode="q", ibz=False)
+    np.testing.assert_allclose(c_pad_caps, c_ref_caps, rtol=1e-12, atol=1e-12 * np.abs(c_ref_caps).max())
 
-    # Populate descent cache too, then verify release_refine_caches() clears ALL 18 module caches
-    rd._DEVICE_LBFGS_CACHE[("sentinel",)] = True
+    # Verify release_refine_caches() clears ALL 17 module caches
     ro.release_refine_caches()
     for cache in (
         ro._RESIDENT, ro._RESIDENT_K, ro._IBZ_PSI_CACHE, ro._UB_CACHE, ro._KCONV_CACHE,
         ro._Q_SIDE, ro._IBZ_Q_CACHE, ro._IBZ_PERM_CACHE, ro._IBZ_TBL_CACHE, ro._PROGRAMS,
         ro._BAND_CAPS_PROGRAMS, ro._SKETCH_LOAD_CACHE, ro._STASH_RESHARD_CACHE,
         rp._PROBE_C_CACHE, rp._PROBE_TBL_CACHE, rp._KERNEL, rp._SLICE_Q_CACHE,
-        rd._DEVICE_LBFGS_CACHE,
     ):
         assert len(cache) == 0

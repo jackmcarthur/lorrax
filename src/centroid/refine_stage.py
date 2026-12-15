@@ -576,9 +576,9 @@ def is_bispinor(deck) -> bool:
     return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
 
 
-# ── the face step (the default): the band sketch, the wavefunction intake, where the orbitals come from ────────────
-REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_objective, or refine_face (default)
-REFINE_STEP_DEFAULT = "face"        # ... also for a caller whose arguments carry no refine_step
+# ── the face step (sole supported refinement step): band sketch, intake, orbital interpolation ────────────────────
+REFINE_STEPS = ("face",)        # --refine-step: only the 2-D face step (refine_face) is supported
+REFINE_STEP_DEFAULT = "face"    # ... also for a caller whose arguments carry no refine_step
 FACE_NUFFT = (6, 1.5)           # orbital interpolation: kernel half-width 6 (12 pts/axis, exp(-beta)=1.2e-11 kills cusp) and oversampling 1.5
 FACE_GRID_FRACTION = 0.45       # share of a card the interpolation grids may fill
 FACE_GRID_MIN_PW = 20000        # grids only when a k has at least this many plane waves
@@ -593,47 +593,41 @@ FACE_DESCENT = "scipy"          # the face step's host descent: "scipy" (L-BFGS-
 
 
 def refine_step(args) -> str:
-    """``--refine-step``: ``"face"`` (default: ``refine_face.value_and_grad_face`` on a band sketch) or
-    ``"kernel"`` (``refine_objective.value_and_grad`` on every band).  Arguments without the attribute get the
-    default, as the parser gives it.  Refuses ``GATE refine_options``."""
+    """``--refine-step``: ``"face"`` (sole supported step: ``refine_face.value_and_grad_face`` on a band sketch).
+    Arguments without the attribute get ``"face"``; retired/unknown values refuse ``GATE refine_options``."""
     step = str(getattr(args, "refine_step", None) or REFINE_STEP_DEFAULT)
     if step not in REFINE_STEPS:
         _refuse("refine_options", f"--refine-step {step}", " or ".join(REFINE_STEPS),
-                "these are the two steps the descent can evaluate", "name one of them")
+                "the retired 'kernel' step was removed; only the 2-D face step is supported",
+                "use --refine-step face or drop --refine-step")
     return step
 
 
 def probe_count(args) -> int:
     """Probes per q of the descent ON THE FACE STEP: ``--refine-probes`` when it was given (the parser's default
     is ``None``), otherwise ``FACE_PROBES`` (4, the setting of the measured runs); the estimate has
-    ``VALIDATION_PROBES`` further probes of its own.  The kernel step keeps :func:`resolve_refine_probes`."""
+    ``VALIDATION_PROBES`` further probes of its own."""
     given = getattr(args, "refine_probes", None)
     return int(given) if given is not None and int(given) > 0 else FACE_PROBES
 
 
 def step_options(args) -> None:
-    """Refuse (``GATE refine_options``) an option of the face step that cannot be honoured: ``--refine-sketch``
-    or ``--refine-face-route`` without ``--refine-step face``, a malformed sketch, an unknown step or route.
+    """Refuse (``GATE refine_options``) an unsupported step, malformed sketch, or unknown factorization route.
     :func:`refine_policy` calls this outside its ``auto`` handling, so ``--refine auto`` refuses too instead of
     writing the unrefined selection with the option ignored."""
-    step = refine_step(args)
+    refine_step(args)
     sketch_text = getattr(args, "refine_sketch", None)
     route = str(getattr(args, "refine_face_route", None) or "auto")
-    if step != "face" and (sketch_text not in (None, "") or route != "auto"):
-        _refuse("refine_options", f"--refine-sketch {sketch_text} / --refine-face-route {route} with --refine-step "
-                f"{step}", "--refine-step face", "the band sketch and the factorization route belong to the face "
-                "step", "add --refine-step face, or drop the option")
-    if step == "face":
-        from .refine_sketch import parse_sketch
-        try:
-            parse_sketch(sketch_text)
-        except ValueError as err:
-            _refuse("refine_options", str(err), "three non-negative integers L,O,V (0 keeps a block exact)",
-                    "they are the numbers of random band combinations of the left, occupied and empty blocks",
-                    "fix the value, or drop --refine-sketch for the rule")
-        if route not in ("auto", "owners", "mesh"):
-            _refuse("refine_options", f"--refine-face-route {route}", "auto, owners or mesh",
-                    "these are the two places the pair Gram can be factored", "name one of them")
+    from .refine_sketch import parse_sketch
+    try:
+        parse_sketch(sketch_text)
+    except ValueError as err:
+        _refuse("refine_options", str(err), "three non-negative integers L,O,V (0 keeps a block exact)",
+                "they are the numbers of random band combinations of the left, occupied and empty blocks",
+                "fix the value, or drop --refine-sketch for the rule")
+    if route not in ("auto", "owners", "mesh"):
+        _refuse("refine_options", f"--refine-face-route {route}", "auto, owners or mesh",
+                "these are the two places the pair Gram can be factored", "name one of them")
 
 
 @dataclass
@@ -1659,7 +1653,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
         return False, text[len("GATE "):].split("; want:")[0][:160]
     limit = _device_limit(deck)
     face_route = str(getattr(args, "refine_face_route", None) or "auto")
-    if refine_step(args) == "face" and face_route == "mesh":
+    if face_route == "mesh":
         # a route named on the command line that this mesh cannot run is refused under auto as well, as any
         # option that cannot be honoured: the whole mesh needs distrib_la's distributed LU solve
         from . import refine_face as _face
@@ -1670,7 +1664,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                     "build with ScaLAPACK)", "on the whole-mesh route the pair Grams stay spread over the devices "
                     "and the library solves there; the q owners are the only route on this mesh",
                     "drop the option (auto takes the q owners), or --refine-face-route owners")
-    if limit and refine_step(args) == "face":
+    if limit:
         # the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
         # q owners or the solver's copies on the mesh) on the file's full k grid; the rule's band sketch is
         # lowered as far as 1.5 pairs per point (never below K = 32) before the refinement is given up
@@ -1704,36 +1698,6 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                         "and the pair values at the points (n_k K_L K_R N), and every card the orbital grids of "
                         "its k", "fewer points, " + ("" if by_rule else "a smaller --refine-sketch, ")
                         + "more devices, or --refine none")
-    elif limit:
-        (l0, l1), (r0, r1) = windows
-        h0, h1 = min(l0, r0), max(l1, r1)
-        nb_hull = h1 - h0
-        left_rel = (l0 - h0, l1 - h0)
-        right_rel = (r0 - h0, r1 - h0)
-        kgrid_c, _ = _choose_refine_kgrid(kgrid, sym, shift=shift)
-        n_k = int(np.prod(kgrid_c))
-        n_occ_eff = occupied_count(wfn.occs) if (getattr(wfn, "occs", None) is not None and nb_hull > VIRTUAL_SKETCH_TARGET) else l1
-        l_top = max(l1 - h0, n_occ_eff - h0)
-        n_r_eff_cand = min(right_rel[1], l_top + VIRTUAL_SKETCH_TARGET) - right_rel[0]
-        can_sketch = (
-            right_rel[0] <= l_top
-            and (nb_hull - l_top) > VIRTUAL_SKETCH_TARGET
-            and (n_points is None
-                 or n_k * (left_rel[1] - left_rel[0]) * n_r_eff_cand >= 4 * int(n_points))
-        )
-        nb_eff = (l_top + VIRTUAL_SKETCH_TARGET) if can_sketch else nb_hull
-        n_right_eff = n_r_eff_cand if can_sketch else (r1 - r0)
-        n_probes = resolve_refine_probes(getattr(args, "refine_probes", None), n_k, n_g=int(wfn.ngkmax))
-        est = device_bytes_estimate(
-            n_k=n_k, n_band=nb_eff, n_s=int(wfn.nspinor), n_g=int(wfn.ngkmax),
-            n_points=int(n_points), n_q=n_k, n_probes=n_probes, n_left=l1 - l0, n_right=n_right_eff,
-            n_dev=int(mesh.devices.size), limit_bytes=limit)
-        if est > DEVICE_FRACTION * limit:
-            return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
-                        f"({limit / 1e9:.0f} GB available)", f"at most {DEVICE_FRACTION:.0%} of a card",
-                        "the Gram stacks grow as N^2 n_k and every card holds them",
-                        "fewer points, or select on a coarser k grid of the same cell (the positions serve the "
-                        "dense grid), or --refine none")
     return True, None
 
 
@@ -2271,27 +2235,14 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
                            downsample_k: bool = True, sketch_virtual: bool = True,
                            n_points: int | None = None, kept: KeptBands | None = None,
                            miller=None, live=None, g_bounds=None, cells=None) -> RefineContext:
-    """Build a reusable :class:`RefineContext` shared across all ``n_starts``.
+    """Build a reusable face-step :class:`RefineContext` shared across all ``n_starts``.
 
-    Loads only the ``nk_ibz`` parent wavefunctions via ``wfn_loader.IBZRows`` and builds ``IBZKTable`` directly
-    from ``SymMaps`` (< 1 ms, zero full-BZ WFN scan/load) whenever supported; falls back cleanly to ``k="full_bz"``.
-    Applies symmetry-preserving k-grid downsampling (``downsample_k``) and real orthonormalized virtual-band
-    sketching (``sketch_virtual``) while keeping 100% exact plane waves.
-    For large WFNs (``> 1 GiB``) at ``n_dev > 1``, loads only each rank's local ``k``- or ``ng``-slice
-    (``O(WFN / P)`` host RAM) and reuses ``preloaded_psi`` from ``sampling_metric`` when available.
-
-    ``--refine-step face`` (the default): none of the above; :func:`_face_context` builds the context of the face
-    step instead (the file's full k grid, the band sketch of :mod:`centroid.refine_sketch`, no symmetry
-    reduction; ``n_points`` sizes the sketch and is required; ``kept``, from :func:`keep_face_bands`, are the
-    bands the weight sweep mixed, so that the file is not read here).  ``kept`` is ignored on the kernel step.
+    Delegates to :func:`_face_context` (the file's full k grid, the band sketch of :mod:`centroid.refine_sketch`;
+    ``n_points`` sizes the sketch and is required; ``kept``, from :func:`keep_face_bands`, are the bands the
+    weight sweep mixed so that the file is not read here). ``downsample_k`` and ``sketch_virtual`` are retained
+    as ignored keyword arguments for call-site compatibility.
     """
-    import jax
-    from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
-    from symmetry_maps import fine_lattice
-    from wfn_loader import IBZRows
-
-    from .refine_objective import _load_sketched_sharded_gpu, _reshard_stash_to_local_host, build_ibz_k_table_from_sym
-
+    del downsample_k, sketch_virtual
     preflight(args, wfn, deck, windows)
     Rinv, tau = group
     if Rinv is None:
@@ -2305,281 +2256,12 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     kpts_full = grid_kpoints(kvecs_full, kgrid, shift)
     k_node_dev = float(np.max(np.abs(kvecs_full - kpts_full)))
 
-    if refine_step(args) == "face":
-        # the face step's own context; the kernel's stash, IBZ table, coarse grid and virtual sketch
-        # below are not built
-        if preloaded_psi is not None:
-            preloaded_psi.clear()
-        return _face_context(args, wfn, sym, fft_grid, Rinv=Rinv, tau=tau, kgrid=kgrid, shift=shift,
-                             kvecs_full=kvecs_full, kpts=kpts_full, k_node_dev=k_node_dev, windows=windows,
-                             deck=deck, mesh=mesh, log=log, n_points=n_points, kept=kept,
-                             miller=miller, live=live, g_bounds=g_bounds, cells=cells)
-
-    kgrid_c, stride = _choose_refine_kgrid(kgrid, sym, shift=shift) if downsample_k else (kgrid, (1, 1, 1))
-    coarse_k_idx = None
-    if stride != (1, 1, 1):
-        kg_arr_i = np.asarray(kgrid, dtype=np.int64)
-        st_arr_i = np.asarray(stride, dtype=np.int64)
-        node_full = np.rint(kpts_full * kg_arr_i - shift).astype(np.int64) % kg_arr_i
-        keep_k = np.flatnonzero(np.all(node_full % st_arr_i == 0, axis=1))
-        if keep_k.size == int(np.prod(kgrid_c)):
-            coarse_k_idx = keep_k.astype(np.int64)
-        else:
-            kgrid_c, stride = kgrid, (1, 1, 1)
-    kpts = kpts_full if coarse_k_idx is None else np.ascontiguousarray(kpts_full[coarse_k_idx])
-    if coarse_k_idx is not None and log is not None:
-        log.info(f"  [refine] k-grid downsample: {kgrid} -> {kgrid_c} "
-                 f"(stride {stride}, nk {len(kpts_full)} -> {len(kpts)})")
-
-    n_occ = occupied_count(wfn.occs)
-    (l0, l1), (r0, r1) = windows
-    h0, h1 = min(l0, r0), max(l1, r1)
-    nb_hull = h1 - h0
-    left_rel = (l0 - h0, l1 - h0)
-    right_rel = (r0 - h0, r1 - h0)
-    n_occ_rel = n_occ - h0
-
-    l_top = max(int(left_rel[1]), int(n_occ_rel))
-    s_vir = None
-    if sketch_virtual and right_rel[0] <= l_top:
-        s_cand = _build_virtual_sketch(nb_hull, l_top, seed=int(getattr(args, "seed", 0)))
-        if s_cand is not None:
-            n_l = int(left_rel[1]) - int(left_rel[0])
-            n_r_eff = min(int(right_rel[1]), l_top + int(s_cand.shape[0])) - int(right_rel[0])
-            pair_dim = len(kpts) * n_l * n_r_eff
-            if n_points is not None and pair_dim < 4 * int(n_points):
-                if log is not None:
-                    log.info(f"  [refine] virtual-band sketch skipped: pair dim {pair_dim} "
-                             f"< 4 * {int(n_points)} points")
-            else:
-                s_vir = s_cand
-    nb_eff = l_top + int(s_vir.shape[0]) if s_vir is not None else nb_hull
-    right_rel_eff = (right_rel[0], min(right_rel[1], nb_eff)) if s_vir is not None else right_rel
-    if s_vir is not None and log is not None:
-        log.info(f"  [refine] virtual-band sketch: [0..{l_top}) exact + [{l_top}..{nb_hull}) -> "
-                 f"{s_vir.shape[0]} (nb {nb_hull} -> {nb_eff})")
-
-    if cells is None:
-        cells = np.asarray(wfn.box_index(k="full_bz"))
-    else:
-        cells = np.asarray(cells)
-    refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
-    if miller is None or live is None:
-        miller, live = box_cells_to_miller(cells, fft_grid)
-    if coarse_k_idx is not None:
-        miller = np.ascontiguousarray(miller[coarse_k_idx])
-        live = np.ascontiguousarray(live[coarse_k_idx])
-
-    energies = None
-    el_ibz_full = None
-    wfn_el = getattr(wfn, "energies", None)
-    irr_idx_k = getattr(sym, "irr_idx_k", None)
-    sym_idx_k = getattr(sym, "sym_idx_k", None)
-    if wfn_el is not None and irr_idx_k is not None:
-        el_np = np.asarray(wfn_el, dtype=np.float64)
-        irr_k = np.asarray(irr_idx_k, dtype=np.int64)
-        if el_np.ndim == 3 and el_np.shape[0] >= 1 and el_np.shape[2] >= h1:
-            e_hi = (h0 + l_top) if s_vir is not None else h1
-            energies = np.ascontiguousarray(el_np[0, irr_k, h0:e_hi])
-            if coarse_k_idx is not None:
-                energies = np.ascontiguousarray(energies[coarse_k_idx])
-            used_irr_el = np.unique(irr_k)
-            el_ibz_full = np.ascontiguousarray(el_np[0, used_irr_el])
-    k_class = (
-        np.ascontiguousarray(np.asarray(irr_idx_k, dtype=np.int64)[coarse_k_idx])
-        if (irr_idx_k is not None and coarse_k_idx is not None)
-        else (np.ascontiguousarray(np.asarray(irr_idx_k, dtype=np.int64))
-              if irr_idx_k is not None else None)
-    )
-
-    trs_allowed = bool(getattr(sym, "trs_allowed", False))
-    n_dev = int(mesh.devices.size)
-    ns_wfn = int(wfn.nspinor)
-    ng_wfn = int(wfn.ngkmax)
-    ibz_table = None
-    psi = None
-    read_psi_G = None
-    if irr_idx_k is not None and sym_idx_k is not None:
-        used_irr = np.unique(np.asarray(irr_idx_k, dtype=np.int64))
-        if len(used_irr) < len(kpts_full):
-            try:
-                ibz_sel = IBZRows(tuple(int(x) for x in used_irr))
-                k_raw_stored = np.asarray(wfn.kvecs(k=ibz_sel), dtype=np.float64)
-                kg_arr = np.asarray(kgrid, dtype=np.float64)
-                k_raw_exact = (np.rint(k_raw_stored * kg_arr - shift) + shift) / kg_arr
-                ibz_table = build_ibz_k_table_from_sym(
-                    sym, kpts_full, left_rel, right_rel, n_occ_rel, nb_hull,
-                    nspinor=ns_wfn, k_raw_exact=k_raw_exact,
-                    energies_full=el_ibz_full, h0=h0,
-                )
-                used_irr_use = used_irr
-                if ibz_table is not None and coarse_k_idx is not None:
-                    ibz_table, used_irr_use = _restrict_ibz_table_to_coarse(ibz_table, used_irr, coarse_k_idx)
-                if ibz_table is not None and s_vir is not None:
-                    ibz_table = _sketch_ibz_table(ibz_table, nb_eff, l_top)
-                if ibz_table is not None:
-                    ibz_sel_use = IBZRows(tuple(int(x) for x in used_irr_use))
-                    ibz_bytes = int(ibz_table.nk_ibz) * nb_eff * ns_wfn * ng_wfn * 16
-                    if n_dev > 1 and ibz_bytes > _SHARD_HOST_WFN_BYTES:
-                        psi, read_psi_G = _make_sharded_ibz_reader(
-                            wfn, used_irr_use, ibz_table, h0, h1, miller, live, kpts, mesh,
-                            preloaded_psi=preloaded_psi, k_indices=coarse_k_idx, l_top=l_top, s_vir=s_vir)
-                    else:
-                        stash_slots = _match_stash_parents(preloaded_psi, used_irr_use, h0, h1)
-                        has_col_load = (hasattr(wfn, "load") and getattr(wfn, "_mesh", None) is not None
-                                        and int(wfn._mesh.devices.size) == n_dev)
-                        if stash_slots is not None:
-                            psi = _reshard_stash_to_local_host(
-                                preloaded_psi, h0, h1, mesh, "full", parent_slots=stash_slots)
-                            preloaded_psi.clear()
-                            if s_vir is not None:
-                                psi = _sketch_psi_bands(psi, l_top, s_vir)
-                        elif (s_vir is not None or jax.process_count() > 1) and has_col_load:
-                            psi = _load_sketched_sharded_gpu(
-                                wfn, h0, h1, ibz_sel_use, int(ibz_table.nk_ibz), l_top, s_vir, mesh, "full")
-                        elif s_vir is not None:
-                            psi = np.empty((int(ibz_table.nk_ibz), nb_eff, ns_wfn, ng_wfn), dtype=np.complex128)
-                            for p_slot, raw_k in enumerate(used_irr_use):
-                                psi[p_slot] = _load_one_k_sketched(
-                                    wfn, h0, h1, IBZRows((int(raw_k),)), l_top, s_vir)
-                        else:
-                            psi = _load_host_free_dev(wfn, bands=(h0, h1), k=ibz_sel_use)
-                        parent_map = {int(ibz_table.parent_k[p]): p for p in range(ibz_table.nk_ibz)}
-
-                        def _read_psi_ibz(k):
-                            ki = int(k)
-                            slot = parent_map.get(ki)
-                            if slot is not None:
-                                return psi[slot]
-                            return _unfold_child_psi_G(psi, ibz_table, ki, miller, live, kpts)
-
-                        _read_psi_ibz.psi_shape = (nb_eff, ns_wfn, ng_wfn)
-                        read_psi_G = _read_psi_ibz
-            except (TypeError, ValueError, KeyError, AttributeError):
-                ibz_table = None
-                psi = None
-                read_psi_G = None
-
-    if read_psi_G is None:
-        # Full-BZ path (|G|=1 supercells, nosym CrI3, coarse fallback, or loader lacking IBZRows)
-        nk_use = len(kpts)
-        full_bytes = nk_use * nb_eff * ns_wfn * ng_wfn * 16
-        wanted_full_k = np.arange(len(kpts_full), dtype=np.int64) if coarse_k_idx is None else coarse_k_idx
-        full_stash_slots = None
-        if (preloaded_psi is not None and bool(preloaded_psi.get("shards"))
-                and irr_idx_k is not None and sym_idx_k is not None
-                and int(wfn.nkpts) == len(kpts_full)
-                and np.array_equal(np.asarray(irr_idx_k, dtype=np.int64), np.arange(len(kpts_full)))
-                and np.all(np.asarray(sym_idx_k, dtype=np.int64) == 0)):
-            full_stash_slots = _match_stash_parents(preloaded_psi, wanted_full_k, h0, h1)
-        if n_dev > 1 and full_bytes > _SHARD_HOST_WFN_BYTES:
-            psi, read_psi_G = _make_sharded_full_reader(
-                wfn, nk_use, h0, h1, mesh, preloaded_psi=preloaded_psi,
-                can_use_stash=(full_stash_slots is not None), stash_slots=full_stash_slots,
-                k_indices=coarse_k_idx, l_top=l_top, s_vir=s_vir)
-        else:
-            has_col_load = (hasattr(wfn, "load") and getattr(wfn, "_mesh", None) is not None
-                            and int(wfn._mesh.devices.size) == n_dev)
-            if full_stash_slots is not None:
-                psi = _reshard_stash_to_local_host(
-                    preloaded_psi, h0, h1, mesh, "full", parent_slots=full_stash_slots)
-                preloaded_psi.clear()
-                if s_vir is not None:
-                    psi = _sketch_psi_bands(psi, l_top, s_vir)
-            elif (s_vir is not None or jax.process_count() > 1) and has_col_load:
-                k_spec_f = "full_bz" if coarse_k_idx is None else [int(x) for x in coarse_k_idx]
-                psi = _load_sketched_sharded_gpu(wfn, h0, h1, k_spec_f, nk_use, l_top, s_vir, mesh, "full")
-            elif s_vir is not None:
-                psi = np.empty((nk_use, nb_eff, ns_wfn, ng_wfn), dtype=np.complex128)
-                for ki in range(nk_use):
-                    wfn_k = ki if coarse_k_idx is None else int(coarse_k_idx[ki])
-                    psi[ki] = _load_one_k_sketched(wfn, h0, h1, [wfn_k], l_top, s_vir)
-            elif coarse_k_idx is not None:
-                psi = _load_host_free_dev(wfn, bands=(h0, h1), k=[int(x) for x in coarse_k_idx])
-            else:
-                psi = _load_host_free_dev(wfn, bands=(h0, h1), k="full_bz")
-
-            def _read_psi_k(k):
-                return psi[int(k)]
-
-            _read_psi_k.psi_shape = (nb_eff, ns_wfn, ng_wfn)
-            read_psi_G = _read_psi_k
     if preloaded_psi is not None:
         preloaded_psi.clear()
-
-    shift_c = shift / np.asarray(stride, dtype=np.float64)
-    kq_all, q_all = _pair_q_table(kpts, kgrid_c, shift_c)
-    probe_miller_all = _probe_sphere(fft_grid)
-    avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
-    sym_group = None
-    if len(Rinv) > 1:
-        R_mat = np.rint(np.linalg.inv(np.asarray(Rinv, dtype=np.float64))).astype(np.int64)
-        sym_group = (R_mat, np.asarray(Rinv, dtype=np.int64), np.asarray(tau, dtype=np.float64), avec)
-    k_hint = (
-        (np.asarray(irr_idx_k, dtype=np.int32), np.asarray(sym_idx_k, dtype=np.int32))
-        if (coarse_k_idx is None and irr_idx_k is not None and sym_idx_k is not None)
-        else None
-    )
-    fine = fine_lattice(fft_grid, Rinv, tau)
-    refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
-    return RefineContext(
-        Rinv=Rinv, tau=tau, kpts=kpts, k_node_dev=k_node_dev,
-        left_rel=left_rel, right_rel=right_rel_eff, n_occ_rel=n_occ_rel,
-        psi=psi, read_psi_G=read_psi_G, miller=miller, live=live,
-        kq_all=kq_all, q_all=q_all, probe_miller_all=probe_miller_all,
-        avec=avec, sym_group=sym_group, energies=energies, k_hint=k_hint, fine=fine,
-        trs_allowed=trs_allowed, ibz_table=ibz_table,
-        kgrid_full=kgrid, kgrid_refine=kgrid_c, coarse_k_idx=coarse_k_idx, k_class=k_class,
-    )
-
-
-def _kernel_descent_until(stop_at: float, problem, rows, fft_grid, ctx: RefineContext, *, mesh, max_iters: int,
-                          accept_cap: bool, orbit_grad: bool, use_ibz: bool, weights):
-    """EXPERIMENT, ``--refine-stop-at`` on the kernel step: ``(result, J_v, J_x, band_caps)`` at the rows written.
-
-    The host L-BFGS (``refine_descent.refine_points``) on ``refine_objective.value_and_grad`` of the same
-    ``problem`` the device descent would take, ended at the first accepted iterate whose probe estimate of the
-    near-gap exchange error is at or below ``stop_at`` (meV); the estimate is :func:`exchange_score` of the
-    sums that the evaluation at that iterate returned, so it costs nothing extra.  Without the option
-    :func:`refine_selection` never comes here.
-    """
-    from .refine_descent import refine_points
-    from .refine_objective import value_and_grad
-
-    near = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
-    k_class = None
-    if use_ibz:                             # one q per star: the sums belong to (m, k) after their orbit mean
-        if ctx.k_class is not None and len(ctx.k_class) == len(ctx.kpts):
-            k_class = ctx.k_class
-        elif ctx.k_hint is not None and len(ctx.k_hint[0]) == len(ctx.kpts):
-            k_class = np.asarray(ctx.k_hint[0])
-        else:
-            k_class = np.zeros(len(ctx.kpts), dtype=np.int64)
-    w_sum = float(np.sum(weights))
-    last_eval: dict[bytes, tuple] = {}
-
-    def key_of(trial) -> bytes:
-        return np.ascontiguousarray(trial, dtype=np.int64).tobytes()
-
-    def objective(trial, lattice):
-        out = value_and_grad(problem, trial, lattice, mesh=mesh, orbit_grad=orbit_grad)
-        if len(last_eval) >= 32:
-            last_eval.pop(next(iter(last_eval)))
-        last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x), out.band_caps)
-        return out.value, out.grad
-
-    def met(trial) -> bool:
-        hit = last_eval.get(key_of(trial))
-        return hit is not None and float(exchange_score(hit[2], near, q_weight_sum=w_sum,
-                                                        k_class=k_class)["near_rms"]) <= stop_at
-
-    res = refine_points(objective, rows, fft_grid, ctx.Rinv, ctx.tau, ctx.avec, fine_lattice=ctx.fine,
-                        max_iters=max_iters, stop=STOP_RULE, accept_cap=accept_cap, met=met)
-    hit = last_eval.get(key_of(res.rows))
-    if hit is None:                         # the result's evaluation left the cache
-        out = value_and_grad(problem, res.rows, res.lattice, mesh=mesh, orbit_grad=orbit_grad)
-        hit = (float(out.j_v), float(out.j_x), out.band_caps)
-    return res, hit[0], hit[1], hit[2]
+    return _face_context(args, wfn, sym, fft_grid, Rinv=Rinv, tau=tau, kgrid=kgrid, shift=shift,
+                         kvecs_full=kvecs_full, kpts=kpts_full, k_node_dev=k_node_dev, windows=windows,
+                         deck=deck, mesh=mesh, log=log, n_points=n_points, kept=kept,
+                         miller=miller, live=live, g_bounds=g_bounds, cells=cells)
 
 
 def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext, deck, mesh, log, accept_cap,
@@ -2823,7 +2505,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
 def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log, accept_cap=False,
                      context: RefineContext | None = None):
-    """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
+    """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J on the 2-D face step.
 
     Parameters
     ----------
@@ -2845,133 +2527,17 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     ``refine_point_count``, ``refine_not_converged``.
     """
     import time
-    from types import SimpleNamespace
-
-    from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
-
-    from .refine_descent import refine_points_device
-    from .refine_objective import RefineProblem, band_caps
-    from .refine_probes import draw_probes, project_probes
 
     t0 = time.perf_counter()
     ctx = (prepare_refine_context(args, wfn, sym, fft_grid, group=group, windows=windows, deck=deck, mesh=mesh, log=log,
                                   n_points=int(len(rows)))
            if context is None else context)
-    if ctx.face is not None:                # the face step (default): the band sketch on refine_face's step
-        return _refine_selection_face(args, wfn, sym, rows, fft_grid, ctx=ctx, deck=deck, mesh=mesh, log=log,
-                                      accept_cap=accept_cap, t0=t0)
-    Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
-
-    # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
-    qs, weights, use_ibz = q_stars_for_context(sym, rows, fft_grid, ctx)
-    n_probe = resolve_refine_probes(getattr(args, "refine_probes", None), len(ctx.q_all), n_g=int(wfn.ngkmax))
-    q_key = (bool(use_ibz), tuple(int(x) for x in qs), int(n_probe))
-    cached = ctx.by_q_key.get(q_key)
-    if cached is not None:
-        qs, weights, use_ibz, n_g, problem, _ = cached
-        t_probe = 0.0
-    else:
-        v = coulomb_table(deck, wfn, ctx.q_all[qs], ctx.probe_miller_all, kgrid=ctx.kgrid_refine)
-        keep = np.any(v > 0.0, axis=0)
-        probe_miller, v = ctx.probe_miller_all[keep], v[:, keep]
-        n_g = int(len(probe_miller))
-        xi = draw_probes(np.sqrt(v), n_random=n_probe - N_DETERMINISTIC_PROBES, n_det=N_DETERMINISTIC_PROBES,
-                         seed=int(args.seed))
-        extra = {}
-        if "k_hint" in RefineProblem._fields:
-            extra["k_hint"] = ctx.k_hint
-        if "trs_allowed" in RefineProblem._fields:
-            extra["trs_allowed"] = ctx.trs_allowed
-        if "ibz_table" in RefineProblem._fields:
-            extra["ibz_table"] = ctx.ibz_table
-        problem = RefineProblem(
-            read_psi_G=ctx.read_psi_G, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=ctx.kq_all[qs],
-            couplings=None, q_weight=weights, left=ctx.left_rel, right=ctx.right_rel, n_occ=ctx.n_occ_rel,
-            ridge_rel=RIDGE_REL, sym_group=ctx.sym_group, energies=ctx.energies, **extra)
-        t_p0 = time.perf_counter()
-        couplings = project_probes(problem, ctx.q_all[qs], probe_miller, xi, fft_grid=fft_grid, mesh=mesh,
-                                   keep_padded=True)
-        problem = problem._replace(couplings=couplings)
-        t_probe = time.perf_counter() - t_p0
-        ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
-
-    # GPU-resident L-BFGS descent on the fine invariant lattice (zero per-iteration host syncs)
-    use_orbit_grad = len(Rinv) > 1
-    t_desc = time.perf_counter()
-    stop_at = float(getattr(args, "refine_stop_at", 0.0) or 0.0) * float(getattr(args, "tolerance", 5.0))
-    if stop_at > 0.0:
-        # EXPERIMENT --refine-stop-at: the criterion is checked on the host at every accepted iterate, so this
-        # descent is the host L-BFGS on the same kernel (off by default: the device descent below is untouched)
-        res, j_v_end, j_x_end, caps_end = _kernel_descent_until(
-            stop_at, problem, rows, fft_grid, ctx, mesh=mesh, max_iters=int(args.refine_iterations),
-            accept_cap=accept_cap, orbit_grad=use_orbit_grad, use_ibz=use_ibz, weights=weights)
-    else:
-        res, j_v_end, j_x_end = refine_points_device(
-            problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,
-            max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad)
-        caps_end = band_caps(problem, res.rows, res.lattice, mesh=mesh, ibz=True)
-    t_desc = time.perf_counter() - t_desc
-    # every rank ran the device descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
-    import hashlib
-    from common.collectives import all_gather_processes
-    every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(
-        res.rows, dtype=np.int64).tobytes()).digest(), dtype=np.uint8))
-    if np.any(every != every[0]):
-        _refuse("refine_rank_agreement", f"{len(np.unique(every, axis=0))} different refined sets on "
-                f"{len(every)} processes", "the same rows on every process", "each process runs the device L-BFGS "
-                "on the same replicated J and gradient; arithmetic that differs between processes changes "
-                "the path, and the file would depend on the rank that writes it",
-                "rerun with the same threads per process; report it; --refine none writes the selection")
-
-    # the verdict of the RESULT under the wavefunction's operations, by the service (A2's reader tolerance)
-    n_tran = int(np.asarray(sym.sym_matrices).shape[0])
-    verdict = [verify_centroid_orbit_closure(
-        r / np.asarray(m, dtype=np.float64), np.asarray(sym.sym_matrices)[:n_tran],
-        tnp=np.asarray(sym.translations)[:n_tran], tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(m))))
-        for r, m in ((rows, fft_grid), (res.rows, res.lattice))]
-    if verdict[0].closed and not verdict[1].closed:
-        _refuse("centroid_orbit_closure", f"refined set: worst image residual {verdict[1].worst_residual:.3g} "
-                f"(operation {verdict[1].worst_op})", f"closed under the {n_tran} operations of the wavefunction "
-                "file, as the selection was", "degeneracies are exact only on closed sets",
-                "this is a bug of the refinement: report it; --refine none writes the selection")
-    hist = res.history
-    last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
-    # the exchange error of the result, band by band, as the probes see it (one forward pass on res.rows)
-    k_class = None
-    if use_ibz:
-        if ctx.k_class is not None and len(ctx.k_class) == len(ctx.kpts):
-            k_class = ctx.k_class
-        elif ctx.k_hint is not None and len(ctx.k_hint[0]) == len(ctx.kpts):
-            k_class = np.asarray(ctx.k_hint[0])
-        else:
-            k_class = np.zeros(len(ctx.kpts), dtype=np.int64)
-    score = exchange_score(caps_end, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel),
-                           q_weight_sum=float(np.sum(weights)), k_class=k_class)
-    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end,
-                   evals=res.n_evals, iterates=len(hist) - 1,
-                   last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
-                   q_eval=len(qs), n_q=len(ctx.q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
-                   n_g=n_g, lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),
-                   n_wfn_ops=n_tran, n_set_ops=int(len(Rinv)), seconds=time.perf_counter() - t0,
-                   seconds_probes=t_probe, seconds_descent=t_desc,
-                   k_node_dev=ctx.k_node_dev,
-                   x_near=score["near_rms"], x_near_max=score["near_max"], x_near_kmean=score["near_kmean"],
-                   x_all=score["all_rms"], x_near_resid=score["near_resid"], x_near_sx=score["near_sx"],
-                   x_near_bands=score["near_bands"], x_signed=score["signed"])
-    _log_detail = getattr(log, "debug", log.info)
-    log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
-             f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
-             f"rule < {STOP_RULE[1]:g}); "
-             f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {n_g} G, "
-             f"q {len(qs)}/{len(ctx.q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
-             f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
-             f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
-             f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
-    _log_detail(f"  [refine] exchange error by the probes: {score['near_rms']:.2f} meV rms (max {score['near_max']:.2f}) "
-                f"over k and the {score['near_bands']} left bands within {NEAR_GAP_EV:g} eV of the gap (mean |Sigma_x| "
-                f"{score['near_sx']:.2f} eV; rms of the k-means {score['near_kmean']:.2f}), {score['all_rms']:.2f} meV "
-                f"over all {score['signed'].shape[1]}; residual norm of the near-gap bands {score['near_resid']:.3f} meV")
-    return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
+    if ctx.face is None:
+        _refuse("refine_options", "RefineContext without face data", "a face-step RefineContext",
+                "the retired 'kernel' step was removed; only the 2-D face step is supported",
+                "build the context via prepare_refine_context(..., n_points=len(rows))")
+    return _refine_selection_face(args, wfn, sym, rows, fft_grid, ctx=ctx, deck=deck, mesh=mesh, log=log,
+                                  accept_cap=accept_cap, t0=t0)
 
 
 def receipt_line(receipt) -> str:

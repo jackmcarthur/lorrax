@@ -899,3 +899,135 @@ def test_p0_6_parent_gw_header_bse_coarse_clamp_head_attrs_and_magnetic_trs(tmp_
         f"got {child_tables.sym_perm.shape[0]}"
     )
 
+
+def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path):
+    """mode='auto' (default) picks 'overlap' on DFT parents and 'cur' on QP-rotated parents;
+    explicit mode='overlap' still refuses GATE downfold_overlap_qp_wfn on QP-rotated parents."""
+    h5py = pytest.importorskip("h5py")
+    from common.parallel_transport import WFN_FINGERPRINT_SCHEME, wfn_fingerprint
+    from file_io.centroids import write_centroid_file
+    from file_io.commit_state import set_commit_state
+    from file_io.qp_wfn import (
+        QP_STATE_SOURCE_DATASET,
+        QP_STATE_SOURCE_SCHEMA,
+        encode_qp_state_source_provenance,
+    )
+    from gw.downfold_config import DOWNFOLD_DEFAULTS, DownfoldConfig
+    from gw.downfold_report import peek_downfold_memory_inputs
+    from gw.downfold_run import run_downfold
+    from tests.unit.test_unit_w23_downfold_engine import (
+        _build_fixture_na_gw_parent,
+        _make_orbit_closed_set,
+    )
+    from wfn_loader import WfnLoader
+
+    assert DOWNFOLD_DEFAULTS["mode"] == "auto"
+
+    mesh2x2 = _require_mesh2x2()
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        fft_grid = tuple(int(v) for v in wfn.fft_grid)
+        idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
+        idx_S = _make_orbit_closed_set(wfn, np.array([[4, 4, 4], [2, 5, 7]]))
+        wfn_fp = str(wfn_fingerprint(wfn))
+
+    # 1. DFT-orbital parent bundle: omitted mode (= "auto") -> overlap
+    parent_dft = _build_fixture_na_gw_parent(
+        mesh2x2, tmp_path / "parent_dft", indices_L=idx_L,
+        include_w0_lr=False, include_head_wings=False,
+    )
+    cent_S_file = tmp_path / "cent_small_auto.txt"
+    write_centroid_file(str(cent_S_file), idx_S, fft_grid, fft_grid, header="auto small")
+
+    df_dft = tmp_path / "df_dft_auto.in"
+    df_dft.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent_dft['parent_dir']}\n"
+        f"output_restart = {tmp_path / 'child_dft_auto'}\n"
+        f"centroids_file_small = {cent_S_file}\n"
+        "band_range = 1:7\n"
+        "downfold_rcond = 1e-8\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    cfg_dft = DownfoldConfig.from_input_file(str(df_dft))
+    assert cfg_dft.mode == "auto"
+    pf_dft = peek_downfold_memory_inputs(cfg_dft)
+    assert pf_dft["is_qp_rotated"] is False
+    assert pf_dft["resolved_mode"] == "overlap"
+    res_dft = run_downfold(cfg_dft, mesh2x2)
+    assert res_dft.mode == "overlap"
+
+    # 2. QP-rotated parent bundle: mode = "auto" -> cur; explicit mode = "overlap" -> GATE downfold_overlap_qp_wfn
+    parent_qp = _build_fixture_na_gw_parent(
+        mesh2x2, tmp_path / "parent_qp", indices_L=idx_L,
+        include_w0_lr=False, include_head_wings=False,
+    )
+    qp_record = {
+        "schema": QP_STATE_SOURCE_SCHEMA,
+        "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
+        "wfn_fingerprint": wfn_fp,
+        "qp_wfn_stamp": {
+            "scheme": "lorrax.qp-wfn.v1",
+            "band_start": 0,
+            "band_stop": 10,
+            "source": "unit_test_qsgw",
+        },
+    }
+    with h5py.File(parent_qp["bundle_h5"], "r+") as fh:
+        if QP_STATE_SOURCE_DATASET in fh:
+            del fh[QP_STATE_SOURCE_DATASET]
+        fh.create_dataset(QP_STATE_SOURCE_DATASET, data=encode_qp_state_source_provenance(qp_record))
+        set_commit_state(fh, True)
+
+    df_qp = tmp_path / "df_qp_auto.in"
+    df_qp.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent_qp['parent_dir']}\n"
+        f"output_restart = {tmp_path / 'child_qp_auto'}\n"
+        "band_range = 1:7\n"
+        "mu_small = 49\n"
+        "downfold_rcond = 1e-8\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    cfg_qp = DownfoldConfig.from_input_file(str(df_qp))
+    assert cfg_qp.mode == "auto"
+    pf_qp = peek_downfold_memory_inputs(cfg_qp)
+    assert pf_qp["is_qp_rotated"] is True
+    assert pf_qp["resolved_mode"] == "cur"
+    res_qp = run_downfold(cfg_qp, mesh2x2)
+    assert res_qp.mode == "cur"
+
+    # Explicit mode = overlap on QP-rotated parent MUST still refuse GATE downfold_overlap_qp_wfn
+    df_qp_ov = tmp_path / "df_qp_overlap.in"
+    df_qp_ov.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent_qp['parent_dir']}\n"
+        f"output_restart = {tmp_path / 'child_qp_overlap'}\n"
+        "mode = overlap\n"
+        "band_range = 1:7\n"
+        "mu_small = 32\n"
+        "downfold_rcond = 1e-8\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    cfg_qp_ov = DownfoldConfig.from_input_file(str(df_qp_ov))
+    with pytest.raises(ValueError, match="GATE downfold_overlap_qp_wfn"):
+        run_downfold(cfg_qp_ov, mesh2x2)
+
+    # mode = auto with overlap-only multiplier (e.g. 16x) refuses cleanly when resolved to cur
+    df_qp_mult = tmp_path / "df_qp_mult.in"
+    df_qp_mult.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent_qp['parent_dir']}\n"
+        f"output_restart = {tmp_path / 'child_qp_mult'}\n"
+        "band_range = 1:7\n"
+        "mu_small = 16x\n"
+        "downfold_rcond = 1e-8\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    cfg_qp_mult = DownfoldConfig.from_input_file(str(df_qp_mult))
+    with pytest.raises(ValueError, match="GATE downfold_mu_small_multiplier_mode"):
+        run_downfold(cfg_qp_mult, mesh2x2)
+

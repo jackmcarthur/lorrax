@@ -118,25 +118,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="EXPERIMENTAL. End the descent of a start at the first "
                         "checked iterate whose estimated exchange error near "
                         "the gap is at or below F x --tolerance (for example "
-                        "0.8). 0 (default): descend until J stalls. The face "
-                        "step checks every 5th accepted iterate (a check "
-                        "costs about one evaluation); with --refine-step "
-                        "kernel every accepted iterate is checked, and the "
-                        "descent then runs on the host instead of on the "
-                        "devices.")
-    p.add_argument("--refine-step", choices=("kernel", "face"),
+                        "0.8). 0 (default): descend until J stalls. Checked "
+                        "every 5th accepted iterate (a check costs about one "
+                        "evaluation).")
+    p.add_argument("--refine-step", choices=("face",),
                    default="face",
                    help="How --refine coulomb evaluates J and its gradient. "
-                        "'face' (default): on a band sketch (random "
-                        "combinations of the left, occupied and empty bands, "
-                        "sized by the point count), with the pair Gram built "
-                        "tile by tile on the 2-D device mesh; every k and q "
-                        "of the file's grid, no symmetry reduction; the "
-                        "exchange-error estimate is made on the exact bands "
-                        "near the gap with probes of its own. 'kernel': on "
-                        "every band of the windows (a sketch of the empty "
-                        "ones above 256), on a coarser k grid and its "
-                        "irreducible wedge where the crystal allows.")
+                        "'face' (default): sole supported step; on a band sketch "
+                        "(random combinations of the left, occupied and empty "
+                        "bands, sized by the point count), with the pair Gram "
+                        "built tile by tile on the 2-D device mesh; every k "
+                        "and q of the file's grid; the exchange-error "
+                        "estimate is made on the exact bands near the gap "
+                        "with probes of its own.")
     p.add_argument("--refine-sketch", default=None, metavar="L,O,V",
                    help="Expert override, on the face step: the numbers of "
                         "random combinations that "
@@ -165,11 +159,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "only, and 'mesh' refuses there by name.")
     p.add_argument("--refine-probes", type=int, default=None, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
-                        "random, 1 on the largest v_q(G). Default on the "
-                        "face step: 4 for the descent, and 8 further probes "
-                        "of its own for the exchange-error estimate; with "
-                        "--refine-step kernel adaptive, max(8, min(16, "
-                        "ceil(64 / n_q))). --seed seeds them.")
+                        "random, 1 on the largest v_q(G). Default: 4 for the "
+                        "descent, and 8 further probes of its own for the "
+                        "exchange-error estimate. --seed seeds them.")
     p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
@@ -455,8 +447,6 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
             args.n_centroids = AUTO_COUNT if str(raw_nc).strip().lower() == "auto" else int(raw_nc)
         if _unset("refine", "auto") and "refine" in tc:
             args.refine = str(tc["refine"]).strip().lower()
-        if _unset("refine_step", "face") and "refine_step" in tc:
-            args.refine_step = str(tc["refine_step"]).strip().lower()
         if _unset("density_mode", "scalar") and "density_mode" in tc:
             dm = str(tc["density_mode"]).strip().lower()
             if dm != "auto":
@@ -1096,29 +1086,25 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         row("refine", "coulomb (auto)" if refine else f"none (auto): {reason}")
 
     # The weight, and from the same sweep the densities of the two
-    # pair-density windows, which the count rule reads (and sharded psi stash for --refine coulomb).
+    # pair-density windows, which the count rule reads.
     densities = {} if args.density_mode == "scalar" else None
-    psi_stash = {} if (refine and args.density_mode == "scalar") else None
-    # The face step (the default --refine-step): the sweep mixes the bands
-    # that step needs as it loads them (the band sink), and the whole-window
-    # stash is not made: it is the memory that step exists to avoid.  With
-    # --refine-step kernel the stash is made and nothing here changes.
+    psi_stash = None
+    # The face step: the sweep mixes the bands that step needs as it loads them
+    # (the band sink), and no whole-window stash is made.
     kept_bands, weight_kw = None, {}
     if refine:
-        from .refine_stage import keep_face_bands, refine_step
-        if refine_step(args) == "face":
-            psi_stash = None
-            kept_bands = keep_face_bands(
-                args, wfn, sym, mesh,
-                windows=prune_band_ranges(args, n_val, n_cond)[:2],
-                deck=getattr(args, "sigma_deck", None),
-                n_points_hint=_points_hint(args, wfn),
-                cells_full=cells_full_shared)
-            if kept_bands is not None and kept_bands.mixer is not None:
-                weight_kw["band_sink"] = kept_bands.mixer
-                sk_unocc = _sketched_unoccupied_spec(kept_bands)
-                if sk_unocc is not None:
-                    weight_kw["sketch_unoccupied"] = sk_unocc
+        from .refine_stage import keep_face_bands
+        kept_bands = keep_face_bands(
+            args, wfn, sym, mesh,
+            windows=prune_band_ranges(args, n_val, n_cond)[:2],
+            deck=getattr(args, "sigma_deck", None),
+            n_points_hint=_points_hint(args, wfn),
+            cells_full=cells_full_shared)
+        if kept_bands is not None and kept_bands.mixer is not None:
+            weight_kw["band_sink"] = kept_bands.mixer
+            sk_unocc = _sketched_unoccupied_spec(kept_bands)
+            if sk_unocc is not None:
+                weight_kw["sketch_unoccupied"] = sk_unocc
     vacuum_meta: dict = {}
     with timing.section("setup.weight"):
         if density_start:

@@ -2156,6 +2156,7 @@ def _create_coeffs_dataset_nofill(
     Disabling HDF5 fill writes avoids writing 100% zeros before streaming a
     multi-hundred-GB wavefunction tensor.
     """
+    _load_deps()
     wfns_grp = h5f["wfns"]
     dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
     dcpl.set_layout(h5py.h5d.CONTIGUOUS)
@@ -2182,6 +2183,7 @@ def _create_aligned_h5(
     comm=None,
 ) -> h5py.File:
     """Create a new HDF5 file with optional file-offset alignment and MPI-IO driver."""
+    _load_deps()
     fapl = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
     if comm is not None:
         from mpi4py import MPI  # type: ignore[import-not-found]

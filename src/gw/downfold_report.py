@@ -80,9 +80,11 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
 
     Performs zero JAX work and zero collectives; call on rank 0 only.
     """
+    import json
     import numpy as np
     from file_io.centroids import count_centroid_rows
     from file_io.commit_state import assert_committed, open_h5_settled
+    from file_io.qp_wfn import QP_STATE_SOURCE_DATASET, _validate_qp_state_source
 
     src = _resolve_restart_file_host(cfg.source_restart)
     with open_h5_settled(src, "r") as fh:
@@ -118,6 +120,18 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
             if raw_qs is not None
             else ("ibz" if nq_disk < nk_tot else "full_bz")
         )
+        qp_rec = None
+        if QP_STATE_SOURCE_DATASET in fh:
+            raw_qp = fh[QP_STATE_SOURCE_DATASET][()]
+            payload_qp = raw_qp if isinstance(raw_qp, bytes) else np.asarray(raw_qp).tobytes()
+            qp_rec = _validate_qp_state_source(
+                json.loads(payload_qp.decode("utf-8", "strict").rstrip("\x00")),
+                path=str(src),
+            )
+        is_qp_rotated = isinstance(qp_rec, dict) and qp_rec.get("qp_wfn_stamp") is not None
+
+    req_mode = str(getattr(cfg, "mode", "auto") or "auto").strip().lower()
+    resolved_mode = ("cur" if is_qp_rotated else "overlap") if req_mode == "auto" else req_mode
 
     if cfg.band_range_left is not None and cfg.band_range_right is not None:
         b_lo = min(int(cfg.band_range_left[0]), int(cfg.band_range_right[0]))
@@ -139,7 +153,7 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
         mu_small = max(1, int(round(mult * nb_window)))
     else:
         mu_small_is_est = True
-        if str(cfg.mode).strip().lower() == "cur":
+        if resolved_mode == "cur":
             mu_small = min(mu_large, max(1, mu_large // 4))
         else:
             mu_small = min(mu_large, max(1, 16 * nb_window))
@@ -159,6 +173,8 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
         "n_occ": n_occ,
         "has_w0_lr": has_w0_lr,
         "q_storage": q_storage,
+        "is_qp_rotated": is_qp_rotated,
+        "resolved_mode": resolved_mode,
     }
 
 
@@ -207,11 +223,21 @@ class DownfoldProductionReport(ScientificProductionReport):
 
     def input_parameters(self, cfg: Any, preflight: dict[str, Any] | None = None) -> None:
         """Render the ``INPUT PARAMETERS`` block (<= 92 cols)."""
-        mode_desc = (
-            "overlap (fresh-centroid overlap projection)"
-            if cfg.mode == "overlap"
-            else "cur (orbit-closed CUR subset)"
-        )
+        req_mode = str(getattr(cfg, "mode", "auto") or "auto").strip().lower()
+        resolved_mode = str((preflight or {}).get("resolved_mode") or req_mode).strip().lower()
+        if req_mode == "auto":
+            if resolved_mode == "cur":
+                mode_desc = "auto -> cur (QP-rotated parent; orbit-closed CUR subset)"
+            elif resolved_mode == "overlap":
+                mode_desc = "auto -> overlap (DFT parent; fresh-centroid overlap projection)"
+            else:
+                mode_desc = "auto (cur on QP-rotated parent, overlap on DFT parent)"
+        else:
+            mode_desc = (
+                "overlap (fresh-centroid overlap projection)"
+                if resolved_mode == "overlap"
+                else "cur (orbit-closed CUR subset)"
+            )
         plan_desc = f"{cfg.plan} (1-q Q_ibz streaming, 2D sharded)"
         res_desc = "yes" if cfg.report_residual else "no"
         if cfg.residual_refuse_above is not None:
@@ -233,7 +259,7 @@ class DownfoldProductionReport(ScientificProductionReport):
             rows.append(("small centroids", blocks.display_path(cfg.centroids_file_small, self.directory)))
         if cfg.parent_centroids_file:
             rows.append(("parent centroids", blocks.display_path(cfg.parent_centroids_file, self.directory)))
-        if cfg.mode == "cur" and cfg.downfold_select_tol is not None:
+        if resolved_mode == "cur" and cfg.downfold_select_tol is not None:
             rows.append(("select_tol", f"{cfg.downfold_select_tol:g}"))
         if cfg.memory_per_device_gb > 0.0:
             rows.append(("memory budget", f"{cfg.memory_per_device_gb:g} GB/device"))

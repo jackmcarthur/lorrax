@@ -103,12 +103,12 @@ __all__ = ["Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
            "BATCHED_ROUTE_DEFAULT", "ROUTE_SCAN",
            "ROUTE_BACKEND_BATCHED", "ROUTE_BATCH_RESHARD"]
 
-#: Analytic per-rank workspace tile target (2 GiB; matches runtime.budget.TILE_BYTES
+#: Analytic per-rank workspace tile target (1 GiB; matches runtime.tiles.TILE_BYTES
 #: without crossing the L3 service boundary).
-ANALYTIC_TILE_BYTES = 2 << 30
+ANALYTIC_TILE_BYTES = 1 << 30
 #: Pure byte-driven threshold above which an under-subscribed FP64 batch (nb < P)
 #: prefers a whole-mesh distributed provider when available and within room
-#: (3.0 GiB = 1.5 * ANALYTIC_TILE_BYTES; zero hardcoded matrix dimensions, uniform
+#: (1.5 GiB = 1.5 * ANALYTIC_TILE_BYTES; zero hardcoded matrix dimensions, uniform
 #: across CUDA, ROCm, and CPU).
 SINGLE_MATRIX_DISTRIBUTE_BYTES = (3 * ANALYTIC_TILE_BYTES) // 2
 #: Whole n^2 tiles a rank holds per local matrix across ops (single source of truth):

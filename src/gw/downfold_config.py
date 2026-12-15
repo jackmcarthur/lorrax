@@ -3,10 +3,12 @@
 The downfold reads a finished GW calculation's restart bundle off disk and writes
 a smaller, natively wedge-stored restart bundle on the retained BSE window.
 
-Two modes are supported:
-- ``overlap`` (default): fresh-centroid overlap projection onto a precomputed
-  small centroid table (``centroids_file_small``) or fresh orbit-closed BSE-window
-  centroids generated on the fly using the interior count rule / ``mu_small``.
+Three modes are supported:
+- ``auto`` (default): selects ``cur`` automatically on QP-rotated parent bundles
+  (whose orbitals differ from ``WFN.h5``) and ``overlap`` on DFT-orbital parents.
+- ``overlap``: fresh-centroid overlap projection onto a precomputed small centroid
+  table (``centroids_file_small``) or fresh orbit-closed BSE-window centroids
+  generated on the fly using the interior count rule / ``mu_small``.
 - ``cur``: orbit-closed CUR subset selection from the parent's centroids.
 
 FORMAT.  One ``[downfold]`` section, ``key = value``, ``#`` comments.
@@ -72,7 +74,7 @@ DOWNFOLD_DEFAULTS = {
     "downfold_tolerance_mev": 1.0,
 
     # ---- how it runs -------------------------------------------------
-    "mode": "overlap",
+    "mode": "auto",
     "plan": "auto",
     "linalg": "",
     "report_residual": False,
@@ -519,13 +521,13 @@ class DownfoldConfig:
 
         # -- mode / plan ---------------------------------------------------
         mode = str(params["mode"]).strip().lower()
-        if mode not in ("overlap", "cur"):
+        if mode not in ("auto", "overlap", "cur"):
             raise _gate(
                 "mode",
                 got=f"mode={mode!r}",
-                want="'overlap' (fresh-centroid overlap projection) or 'cur' (orbit-closed subset)",
-                why="only overlap and cur are implemented downfold modes",
-                fix="set mode = overlap (default) or mode = cur",
+                want="'auto' (default: 'cur' on QP-rotated parents, 'overlap' on DFT parents), 'overlap', or 'cur'",
+                why="only auto, overlap, and cur are implemented downfold modes",
+                fix="set mode = auto (default), mode = overlap, or mode = cur",
             )
         plan = str(params["plan"]).strip().lower()
         if plan == "local":
@@ -557,7 +559,7 @@ class DownfoldConfig:
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()
         if raw_mu in ("", "none"):
-            if mode == "overlap":
+            if mode in ("auto", "overlap"):
                 mu_small: int | str = "from_file" if centroids_small else "auto"
             else:
                 raise _gate(
@@ -570,7 +572,7 @@ class DownfoldConfig:
         elif raw_mu == "auto":
             mu_small = "auto"
         elif _MULT_RE.match(raw_mu):
-            if mode != "overlap":
+            if mode not in ("auto", "overlap"):
                 raise _gate(
                     "mu_small_multiplier_mode",
                     got=f"mu_small={raw_mu!r} with mode={mode!r}",

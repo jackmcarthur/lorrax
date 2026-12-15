@@ -23,8 +23,8 @@ from common import report_blocks as blocks
 GB = 1e9
 #: Default streaming tile cap (1 GiB, matching ``runtime.tiles.TILE_BYTES``).
 DEFAULT_TILE_BYTES = float(1 << 30)
-#: Single-matrix distribution threshold (3 GiB, matching ``distrib_la.SINGLE_MATRIX_DISTRIBUTE_BYTES``).
-DEFAULT_SINGLE_DIST_BYTES = float(3 << 30)
+#: Single-matrix distribution threshold (1.5 GiB, matching ``distrib_la.SINGLE_MATRIX_DISTRIBUTE_BYTES``).
+DEFAULT_SINGLE_DIST_BYTES = float(3 << 29)
 
 
 def _single_dist_bytes() -> float:
@@ -2842,7 +2842,7 @@ def build_kmeans_memory_plan(
     m_cand = max(nc, int(math.ceil(float(oversample) * nc)))
     nw = max(1, int(n_windows))
     tile = _tile_bytes_default()
-    step_mode = str(refine_step or "face").strip().lower()
+    del refine_step
     lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
     backend_u = str(backend).upper()
     is_cuda = backend_u == "CUDA"
@@ -2956,21 +2956,10 @@ def build_kmeans_memory_plan(
             r_sk = nc + max(64, int(math.ceil(0.1 * nc)))
             s_qrcp = c128 * r_sk * m_cand / p + 2.0 * tile + c128 * ns * nb * m_cand / p
             out.append(StageEstimate("3. Sketched QRCP", s_qrcp, "O(1)", f"sketch Y [{r_sk},{m_cand}]/P"))
-        # 4. Coulomb refinement (unified with refine_stage.face_bytes_estimate / device_bytes_estimate)
+        # 4. Coulomb refinement (unified with refine_stage.face_bytes_estimate)
         if refine:
-            host_ref: float | None = None
-            if step_mode == "face":
-                s_ref, host_ref_v, order_ref, note_ref = _face_refine_bytes(p)
-                host_ref = host_ref_v if host_ref_v > 0.0 else None
-            else:
-                nq_loc = -(-nk // p)
-                nb_eff = min(nb, (int(n_judged) or min(nb, 1216)) + 256)
-                grams = 4.0 * nq_loc * c128 * nc * nc
-                psi_dev = (-(-nk // p)) * c128 * nb_eff * ns * ng
-                at_pts = 2.0 * nk * c128 * nb_eff * ns * nc
-                s_ref = 1.3 * (grams + psi_dev + at_pts)
-                order_ref = "O(P)"
-                note_ref = "kernel owners Grams + psi(k,b,mu)"
+            s_ref, host_ref_v, order_ref, note_ref = _face_refine_bytes(p)
+            host_ref: float | None = host_ref_v if host_ref_v > 0.0 else None
             out.append(StageEstimate(
                 f"{len(out) + 1}. Coulomb refine", s_ref, order_ref, note_ref,
                 host_peak_bytes=host_ref,

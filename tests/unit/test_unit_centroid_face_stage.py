@@ -154,7 +154,7 @@ def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False, deck=N
 def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
-    from centroid.refine_objective import value_and_grad
+    from centroid.refine_objective import band_caps
     from centroid.refine_stage import exchange_score, near_gap_bands
     args = _args(refine_sketch="0,0,0")
     out, ctx, wfn, lines = _run(args, energy_scale=40.0)                    # 4 of the 6 left bands are near the gap
@@ -205,29 +205,31 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     # ... and the exact pairs carry the validation probes: judged left bands x occupied right bands
     np.testing.assert_allclose(exact.couplings, c_val[:, :, :, 2:6, :4], rtol=1e-10, atol=1e-12 * np.abs(c_val).max())
 
-    # J is the kernel's on the descent's probes
+    # J is the referee's on the descent's probes
     one = t._mesh((1, 1))
     lattice = np.asarray(out.lattice)
     host = problem._replace(couplings=c_descent)
-    start = value_and_grad(host, rows0 * (lattice // np.asarray(t.BOX)), out.lattice, mesh=one,
-                           use_ub=False, use_kconv=False, ibz=False)
-    end = value_and_grad(host, out.rows, out.lattice, mesh=one, use_ub=False, use_kconv=False, ibz=False)
+    start = refine_face.value_and_grad_face(
+        host, rows0 * (lattice // np.asarray(t.BOX)), out.lattice, mesh=one, orbitals="direct", route="owners")
+    end = refine_face.value_and_grad_face(host, out.rows, out.lattice, mesh=one, orbitals="direct", route="owners")
     assert r["j_end"] < 0.5 * start.value and r["j_start"] <= start.value
     np.testing.assert_allclose([r["j_end"], r["j_v_end"], r["j_x_end"]],
                                [end.value, end.j_v, end.j_x], rtol=1e-10)
-    # the estimate is the kernel's for the VALIDATION probes at the rows written, on the near-gap bands ...
+    np.testing.assert_allclose([r["j_end"], r["j_v_end"], r["j_x_end"]],
+                               t.referee(out.rows / lattice, couplings=c_descent), rtol=1e-9)
+    # the estimate is band_caps for the VALIDATION probes at the rows written, on the near-gap bands ...
     near = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
     assert near.tolist() == [False, False, True, True, True, True]
     assert ctx.left_rel == t.LEFT and ctx.n_occ_rel == t.N_OCC              # the context keeps the original axis
-    end_val = value_and_grad(validation._replace(couplings=c_val), out.rows, out.lattice, mesh=one,
-                             use_ub=False, use_kconv=False, ibz=False)
-    want = exchange_score(end_val.band_caps, near, q_weight_sum=8.0)
+    end_val_caps = band_caps(validation._replace(couplings=c_val), out.rows, out.lattice, mesh=one, ibz=False)
+    _, end_val_jv, end_val_jx = t.referee(out.rows / lattice, couplings=c_val)
+    want = exchange_score(end_val_caps, near, q_weight_sum=8.0)
     for mine, theirs in (("x_near", "near_rms"), ("x_near_max", "near_max"), ("x_near_kmean", "near_kmean"),
                          ("x_near_resid", "near_resid"), ("x_near_sx", "near_sx")):
         assert abs(r[mine] - want[theirs]) <= 1e-8 * abs(want[theirs]), mine
     np.testing.assert_allclose(r["x_signed"], want["signed"][:, near], rtol=1e-8,
                                atol=1e-8 * np.abs(want["signed"]).max())
-    np.testing.assert_allclose([r["j_v_validation"], r["j_x_validation"]], [end_val.j_v, end_val.j_x], rtol=1e-10)
+    np.testing.assert_allclose([r["j_v_validation"], r["j_x_validation"]], [end_val_jv, end_val_jx], rtol=1e-9)
     # ... which is the dense referee's exchange error of the fit for those couplings (projector by dense algebra)
     dense = t.band_referee(out.rows / lattice, couplings=c_val)[:, near]
     brute = exchange_score(dense, None, q_weight_sum=8.0)
@@ -235,7 +237,8 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     np.testing.assert_allclose(r["x_signed"], 1e3 * 13.605693122994 / 8.0 * (dense[..., 1] - dense[..., 0]),
                                rtol=1e-7, atol=1e-7 * np.abs(brute["signed"]).max())
     # ... and not the in-sample figure of the probes the points were moved on
-    in_sample = exchange_score(end.band_caps, near, q_weight_sum=8.0)
+    end_caps = band_caps(host, out.rows, out.lattice, mesh=one, ibz=False)
+    in_sample = exchange_score(end_caps, near, q_weight_sum=8.0)
     assert abs(r["x_near"] - in_sample["near_rms"]) > 1e-3 * in_sample["near_rms"]
 
     # the context releases the device tables of the face step
@@ -390,11 +393,13 @@ def test_bands_kept_from_the_weight_sweep_serve_the_stage():
     assert wfn.calls[0] == ("context",) and {c[0] for c in wfn.calls[1:]} == {"local"}
     assert "read as each process the window of its own k" in "\n".join(lines) and "weight sweep" not in "\n".join(lines)
     ctx.release()
-    # the kernel step keeps nothing and asks nothing of the file or the devices
+    # the retired kernel step refuses cleanly before touching the file or the devices
     mesh = t._mesh((2, 2))
     wfn = _Loader(mesh)
-    assert refine_stage.keep_face_bands(_args(refine_step="kernel"), wfn, wfn.symmetry(), mesh,
-                                        windows=(t.LEFT, t.RIGHT), deck=_deck()) is None and not wfn.calls
+    with pytest.raises(ValueError, match="GATE refine_options"):
+        refine_stage.keep_face_bands(_args(refine_step="kernel"), wfn, wfn.symmetry(), mesh,
+                                     windows=(t.LEFT, t.RIGHT), deck=_deck())
+    assert not wfn.calls
 
 
 def test_the_input_files_memory_key_moves_the_step():
@@ -479,8 +484,9 @@ def test_face_options_and_its_memory_gate(monkeypatch):
     mesh = t._mesh((2, 2))
     wfn = _Loader(mesh)
     windows = (t.LEFT, t.RIGHT)
-    # options of the face step refuse without it; a malformed sketch, an unknown step or route refuse by name
-    for bad in (_args(refine_step="kernel", refine_sketch="3,2,2"),
+    # the retired kernel step, malformed sketch, or unknown step/route refuse by name
+    for bad in (_args(refine_step="kernel"),
+                _args(refine_step="kernel", refine_sketch="3,2,2"),
                 _args(refine_step="kernel", refine_face_route="mesh"),
                 _args(refine_sketch="3,2"), _args(refine_step="tiles"), _args(refine_face_route="rows")):
         with pytest.raises(ValueError, match="GATE refine_options"):
@@ -488,11 +494,11 @@ def test_face_options_and_its_memory_gate(monkeypatch):
         with pytest.raises(ValueError, match="GATE refine_options"):       # under --refine auto as well: no silent skip
             refine_stage.refine_policy(bad, wfn, _deck(), windows, t.BOX, (None, None), 25, mesh, strict=False)
     refine_stage.preflight(_args(refine_sketch="3,2,2"), wfn, _deck(), windows)
-    refine_stage.preflight(_args(refine_step="kernel"), wfn, _deck(), windows)
-    # the face step is the default, also for arguments that carry no refine_step; the kernel is named
+    # the face step is the sole supported step, also for arguments that carry no refine_step
     assert refine_stage.refine_step(SimpleNamespace()) == "face" and refine_stage.refine_step(_args()) == "face"
     assert refine_stage.refine_step(SimpleNamespace(refine_step=None)) == "face"
-    assert refine_stage.refine_step(SimpleNamespace(refine_step="kernel")) == "kernel"
+    with pytest.raises(ValueError, match="GATE refine_options"):
+        refine_stage.refine_step(SimpleNamespace(refine_step="kernel"))
     # the descent's probes on the face step: --refine-probes when given (the parser's default is None), else 4;
     # the kernel step keeps its own adaptive count, which the face step does not touch
     count = lambda **kw: refine_stage.probe_count(SimpleNamespace(refine_step="face", **kw))
@@ -563,8 +569,8 @@ def test_refine_step_flags():
     assert (args.refine_step, args.refine_sketch, args.refine_face_route) == ("face", None, "auto")
     assert args.refine_probes is None and args.refine_stop_at == 0.0 and refine_step(args) == "face"
     assert probe_count(args) == 4
-    args = p.parse_args(["16", "--refine-step", "kernel"])
-    assert args.refine_step == "kernel" and refine_step(args) == "kernel" and args.refine_stop_at == 0.0
+    with pytest.raises(SystemExit):
+        p.parse_args(["16", "--refine-step", "kernel"])
     # the exchange error row and the start rows: validation probes on the face step, the descent's on the kernel
     r = dict(x_near=3.21, x_near_max=7.5, x_near_bands=12)
     face = dict(r, step="face", validation_probes=(7, 1))
@@ -900,49 +906,3 @@ def test_face_stage_behind_the_real_loader(tmp_path):
     assert np.isnan(r["x_all"]) and r["x_signed"].shape == (25, r["x_near_bands"])
     ctx.release()
     assert not refine_face._STATE
-
-
-def test_stop_at_on_the_kernel_step_runs_the_host_descent(tmp_path, monkeypatch):
-    """``--refine-step kernel``: without ``--refine-stop-at`` it is the device descent of the other branch and
-    nothing of the host descent runs.  With it (EXPERIMENT) the same kernel is descended on the host and the
-    descent ends at the first accepted iterate whose estimate holds; the receipt says ``tolerance``."""
-    from centroid import refine_descent, refine_stage
-    from centroid.refine_stage import prepare_refine_context, refine_selection
-    wfn, sym, deck, fft, mesh, group, rows = _hsuite_h2(tmp_path)
-    windows = ((0, 5), (0, 7))
-    log = SimpleNamespace(info=lambda s: None)
-    kw = dict(group=group, windows=windows, deck=deck, mesh=mesh, log=log)
-    args = lambda **over: SimpleNamespace(**dict(dict(density_mode="scalar", refine="auto", refine_probes=16,
-                                                      refine_iterations=200, seed=42, tolerance=5.0,
-                                                      refine_step="kernel"), **over))
-    calls = dict(device=0, host=0)
-    real_device, real_host = refine_descent.refine_points_device, refine_descent.refine_points
-
-    def device(*a, **k):
-        calls["device"] += 1
-        return real_device(*a, **k)
-
-    def host(*a, **k):
-        calls["host"] += 1
-        return real_host(*a, **k)
-    monkeypatch.setattr(refine_descent, "refine_points_device", device)
-    monkeypatch.setattr(refine_descent, "refine_points", host)
-
-    ctx = prepare_refine_context(args(), wfn, sym, fft, n_points=len(rows), **kw)
-    assert ctx.face is None
-    plain = refine_selection(args(), wfn, sym, rows, fft, accept_cap=True, context=ctx, **kw)
-    assert calls == dict(device=1, host=0) and plain.receipt["stop"] != "tolerance"
-    assert plain.receipt["j_end"] < plain.receipt["j_start"] and "step" not in plain.receipt
-    # a bar far above the estimate: the first accepted iterate meets it
-    stopped = refine_selection(args(refine_stop_at=1e6), wfn, sym, rows, fft, accept_cap=True, context=ctx, **kw)
-    assert calls == dict(device=1, host=1)
-    assert stopped.receipt["stop"] == "tolerance" and stopped.receipt["iterates"] == 1
-    assert stopped.receipt["j_end"] < stopped.receipt["j_start"] == pytest.approx(plain.receipt["j_start"], rel=1e-10)
-    assert stopped.receipt["x_near"] <= 1e6 * 5.0 and np.isfinite(stopped.receipt["x_all"])
-    # a bar never met: the host descent runs to its own end and the estimate is the kernel's at its rows
-    free = refine_selection(args(refine_stop_at=1e-12), wfn, sym, rows, fft, accept_cap=True, context=ctx, **kw)
-    assert calls == dict(device=1, host=2) and free.receipt["stop"] != "tolerance"
-    assert free.receipt["j_end"] < 0.9 * free.receipt["j_start"]
-    caps = refine_stage.near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
-    assert free.receipt["x_near_bands"] == (int(np.count_nonzero(caps)) if caps is not None and caps.any() else 5)
-    ctx.release()

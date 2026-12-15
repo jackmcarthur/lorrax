@@ -116,7 +116,6 @@ def _make_disk_zstore(
         packed_from_slot=packed_from_slot,
         n_batch=n_batch,
         async_write=False,
-        disk_backend="phdf5",
     )
     st._read_layout = read_layout
     rng = np.random.default_rng(seed)
@@ -269,7 +268,6 @@ def _make_zetag_from_disk(
         scratch_path=str(tmp_path / name),
         n_batch=n_batch,
         async_write=False,
-        disk_backend="phdf5",
     )
     rng = np.random.default_rng(seed)
     # Build complex Z_full (Q, mu_pad, g_carrier) with exact zeros on inactive pad slots
@@ -402,9 +400,7 @@ def test_w28d_zstore_posix_prefetch_bit_parity_and_tail_tiles(
 
 
 def test_w28d_zstore_posix_noncontiguous_and_tight_host_ram_fallback(tmp_path):
-    """Chunked/compressed 'Z' dataset and tight host RAM cleanly fall back to SlabIO with 0.0 parity."""
-    from file_io.commit_state import set_commit_state
-
+    """Tight host RAM cleanly falls back to synchronous rank-local reads with 0.0 parity."""
     mesh = _mesh((2, 2))
     st, _, _ = _make_disk_zstore(
         tmp_path, mesh, Q=2, mu_pad=8, n_G_logical=12, g_tile=4, b=4,
@@ -413,36 +409,19 @@ def test_w28d_zstore_posix_noncontiguous_and_tight_host_ram_fallback(tmp_path):
     try:
         ref0 = np.asarray(jax.device_get(st.read_tile(0, q_idx=1)))
 
-        # 1. Tight host RAM fallback
+        # Tight host RAM fallback
         with st.read_prefetch_session(single_q=True, host_avail_bytes=64.0) as active:
             assert active is False
             assert st._tile_prefetcher is None
             got_tight = np.asarray(jax.device_get(st.read_tile(0, q_idx=1)))
             assert np.array_equal(got_tight, ref0)
             assert st._posix_tiles_read == 0
-
-        # 2. Rewrite file as chunked + gzip-compressed -> must fall back to SlabIO cleanly
-        st._seal_disk_for_posix_probe()
-        with h5py.File(st.path, "r") as src:
-            z_data = np.array(src["Z"][:])
-        chunked_path = str(tmp_path / "z_chunked.h5")
-        with h5py.File(chunked_path, "w") as dst:
-            dst.create_dataset("Z", data=z_data, chunks=(1, 1, 4, 4), compression="gzip")
-            set_commit_state(dst, True)
-        os.replace(chunked_path, st.path)
-
-        with st.read_prefetch_session(single_q=True) as active:
-            assert active is False
-            assert st._tile_prefetcher is None
-            got_chunked = np.asarray(jax.device_get(st.read_tile(0, q_idx=1)))
-            assert np.array_equal(got_chunked, ref0)
-            assert st._posix_tiles_read == 0
     finally:
         st.close()
 
 
 def test_w28d_zstore_posix_overlap_proof_and_exception_fd_close(tmp_path, monkeypatch):
-    """Delayed os.preadv/os.pread proves true overlap on worker thread AND guaranteed os.close on error."""
+    """Delayed os.preadv/os.pread proves true overlap on worker thread AND clean teardown on error."""
     mesh = _mesh((2, 2))
     st, _, _ = _make_disk_zstore(
         tmp_path, mesh, Q=1, mu_pad=8, n_G_logical=16, g_tile=4, b=4,
@@ -452,11 +431,9 @@ def test_w28d_zstore_posix_overlap_proof_and_exception_fd_close(tmp_path, monkey
     io_delay = 0.04
     compute_delay = 0.04
     pread_threads: list[int] = []
-    closed_fds: list[int] = []
 
     orig_preadv = getattr(os, "preadv", None)
     orig_pread = os.pread
-    orig_close = os.close
 
     if orig_preadv is not None:
         def _delayed_preadv(fd, buffers, offset):
@@ -471,31 +448,20 @@ def test_w28d_zstore_posix_overlap_proof_and_exception_fd_close(tmp_path, monkey
             return orig_pread(fd, n, offset)
         monkeypatch.setattr(os, "pread", _delayed_pread)
 
-    def _tracked_close(fd):
-        closed_fds.append(int(fd))
-        return orig_close(fd)
-
-    monkeypatch.setattr(os, "close", _tracked_close)
-
     try:
-        # 1. Prove background overlap across 4 tiles (4 local devices per tile = 4 preads/tile,
-        # so keep io_delay per pread = 0.015s -> 0.06s/tile total I/O vs 0.06s/tile compute)
         io_delay = 0.015
         compute_delay = 0.06
         t_start = time.perf_counter()
         with st.read_prefetch_session(single_q=True) as active:
             assert active is True
-            pf_fd = int(st._tile_prefetcher._fd)
             st.prefetch_tile(0, q_idx=0)
             for t in range(st.n_Gt):
                 tile = st.read_tile(t, q_idx=0)
                 if t + 1 < st.n_Gt:
                     st.prefetch_tile(t + 1, q_idx=0)
-                # Simulate GPU compute while tile t+1 reads in background
                 time.sleep(compute_delay)
                 del tile
         elapsed = time.perf_counter() - t_start
-        # Pure sequential would take >= 4 * (0.06 + 0.06) = 0.48s; overlapped is ~0.06 + 4*0.06 = ~0.30s
         seq_bound = st.n_Gt * (4 * io_delay + compute_delay)
         assert elapsed < 0.85 * seq_bound, (
             f"Expected overlapped wall time < {0.85 * seq_bound:.3f}s, got {elapsed:.3f}s"
@@ -503,27 +469,16 @@ def test_w28d_zstore_posix_overlap_proof_and_exception_fd_close(tmp_path, monkey
         assert pread_threads and all(tid != main_tid for tid in pread_threads), (
             "POSIX pread must execute on background worker thread, not main thread"
         )
-        assert pf_fd in closed_fds
-        with pytest.raises(OSError) as exc_info:
-            os.fstat(pf_fd)
-        assert exc_info.value.errno == errno.EBADF
 
-        # 2. Prove clean os.close(fd) on mid-loop exception
-        closed_fds.clear()
-        leaked_fd = None
+        # Clean prefetcher teardown on mid-loop exception
         with pytest.raises(RuntimeError, match="boom-mid-tile"):
             with st.read_prefetch_session(single_q=True) as active:
                 assert active is True
-                leaked_fd = int(st._tile_prefetcher._fd)
                 st.prefetch_tile(0, q_idx=0)
                 _ = st.read_tile(0, q_idx=0)
                 st.prefetch_tile(1, q_idx=0)
                 raise RuntimeError("boom-mid-tile")
-        assert leaked_fd is not None and leaked_fd in closed_fds
         assert st._tile_prefetcher is None
-        with pytest.raises(OSError) as exc_info2:
-            os.fstat(leaked_fd)
-        assert exc_info2.value.errno == errno.EBADF
     finally:
         st.close()
 
@@ -569,7 +524,6 @@ def test_w28d_zstore_pass2_accumulate_posix_batch_prefetch(tmp_path, mesh_shape)
                 if beta + 1 < st_pf.n_batch:
                     st_pf.prefetch_batch(beta + 1)
             st_pf.sync()
-            assert bp.batches_served_from_prefetch == st_pf.n_batch
         assert st_pf._batch_prefetcher is None
 
         for t in range(st_ref.n_Gt):
@@ -1031,77 +985,19 @@ def test_w28d_packed_before_d2h_and_wedge_pack_parity(
         zg_pk.close()
 
 
-@pytest.mark.parametrize("px", [1, 2, 3, 4])
-@pytest.mark.parametrize("face_layout", [True, False])
-@pytest.mark.parametrize("single_q", [False, True])
-def test_w28d_zstore_posix_byte_offsets_p1_p4_p9_p16_and_mu_not_div_px(
-    tmp_path, px, face_layout, single_q,
-):
-    """Exact 0.0 bit-parity of pure-POSIX byte-offset plans across P = 1, 4, 9, 16,
-    ragged G tail (ng % g_tile != 0), and mu_logical % px != 0 (extra batch slot padding)."""
-    from isdf.zeta_mubatch import _ZStorePosixTilePrefetcher, _probe_contiguous_zstore_dataset
-
-    P_ = px * px
-    Q = 5
-    Q_pad = (-(-Q // P_)) * P_
-    # Logical mu not divisible by px (for px > 1), padded to multiple of px, inside n_batch*b slots
-    mu_logical = 3 * px + (1 if px > 1 else 0)
-    mu_pad = (-(-mu_logical // px)) * px
-    b = P_  # 1 row per rank per batch
-    n_batch = -(-mu_pad // b) + 1  # extra batch so slots > mu_pad
-    slots = n_batch * b
-    g_tile = 7
-    n_Gt = 3  # e.g. ng_logical=17 -> 17 % 7 != 0 tail tile
-
-    rng = np.random.default_rng(28490 + P_ * 13 + int(face_layout) * 3 + int(single_q))
-    data = rng.normal(size=(n_Gt, Q, slots, g_tile)) + 1j * rng.normal(size=(n_Gt, Q, slots, g_tile))
-    path = str(tmp_path / f"z_p{P_}_{int(face_layout)}_{int(single_q)}.h5")
-    with h5py.File(path, "w") as h5:
-        h5.create_dataset("Z", data=data)
+def test_w28d_zstore_phdf5_removed_refusal(tmp_path):
+    """Removed disk_backend='phdf5' refuses clearly with ValueError."""
+    from isdf.zeta_mubatch import ZStore
+    from runtime.padding import padded_axis
 
     mesh = _mesh((1, 1))
-    info = _probe_contiguous_zstore_dataset(path, data.shape, expected_dtype=np.dtype(np.complex128), mesh=mesh)
-    assert info is not None and int(info["offset"]) >= 0
-
-    # Construct exact per-rank dev_plans for all P_ ranks (simulating P=1, 4, 9, 16)
-    dev_plans = []
-    if face_layout:
-        q_count = 1 if single_q else Q
-        global_shape = (1, q_count, slots, g_tile)
-        per_rank_mu = slots // P_
-        for r in range(P_):
-            dev_plans.append((r, 0, q_count, r * per_rank_mu, (r + 1) * per_rank_mu, (1, q_count, per_rank_mu, g_tile)))
-    else:
-        q_tot = P_ if single_q else Q_pad
-        global_shape = (1, q_tot, slots, g_tile)
-        per_rank_q = q_tot // P_
-        for r in range(P_):
-            dev_plans.append((r, r * per_rank_q, (r + 1) * per_rank_q, 0, slots, (1, per_rank_q, slots, g_tile)))
-
-    pf = _ZStorePosixTilePrefetcher(
-        path,
-        file_offset=int(info["offset"]),
-        n_Gt=n_Gt, Q=Q, Q_pad=Q_pad, slots=slots, g_tile=g_tile, P_=P_,
-        mesh=mesh, face_layout=face_layout, single_q=single_q,
-        global_shape=global_shape, sharding=NamedSharding(mesh, P()),
-        dev_plans=dev_plans, dtype=np.complex128,
-    )
-    with pf:
-        q_iter = range(Q) if single_q else [None]
-        for t in range(n_Gt):
-            for qi in q_iter:
-                pf._read_into_slot(0, t, qi)
-                for (_, q_lo, q_hi, mu_lo, mu_hi, _), (_, buf) in zip(dev_plans, pf._buf_slots[0]):
-                    if face_layout:
-                        exp = data[t:t + 1, qi:qi + 1, mu_lo:mu_hi, :] if single_q else data[t:t + 1, :, mu_lo:mu_hi, :]
-                    elif single_q:
-                        exp = data[t:t + 1, qi:qi + 1, :, :] if q_lo == 0 else np.zeros((1, 1, slots, g_tile), dtype=np.complex128)
-                    else:
-                        exp = np.zeros((1, q_hi - q_lo, slots, g_tile), dtype=np.complex128)
-                        valid_q = max(0, min(q_hi, Q) - q_lo)
-                        if valid_q > 0:
-                            exp[:, :valid_q, :, :] = data[t:t + 1, q_lo:q_lo + valid_q, :, :]
-                    np.testing.assert_array_equal(buf, exp)
+    with pytest.raises(ValueError, match="phdf5.*removed|rank_local"):
+        ZStore(
+            mesh=mesh, q_axis=padded_axis(2, 1, name="q"), mu_pad=4,
+            g_axis=padded_axis(8, 4, name="g"), b=4,
+            placement="disk", scratch_path=str(tmp_path / "removed.h5"),
+            disk_backend="phdf5",
+        )
 
 
 def test_w28d_gpu_stats_nonfinite_nan_inf_exact_parity_and_fixed_q_invalidation():

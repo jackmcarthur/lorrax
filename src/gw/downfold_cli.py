@@ -245,7 +245,7 @@ def _emit_preflight(cfg, mesh, report, df_linalg: str) -> None:
             nb_window=int(preflight["nb_window"]),
             nb_parent=int(preflight["nb_parent"]),
             nspinor=int(preflight["nspinor"]),
-            mode=cfg.mode,
+            mode=str(preflight.get("resolved_mode") or cfg.mode),
             report_residual=bool(cfg.report_residual),
             mesh_shape=mesh_shape,
             budget_bytes=budget_b,
@@ -313,7 +313,7 @@ def main(argv=None) -> int:
         stages.end()
 
         report.downfold_results(cfg, result)
-        if getattr(result.selection, "requested_auto", False) and cfg.mode == "cur":
+        if getattr(result.selection, "requested_auto", False) and str(getattr(result, "mode", cfg.mode)).strip().lower() == "cur":
             from gw.downfold import AUTO_HAZARD
 
             report.warn(

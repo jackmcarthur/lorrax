@@ -440,36 +440,31 @@ def test_stream_parent_psi_and_zstores_m1_matches_m2_and_resident(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_zstore_disk_passes_exact_expected_bytes_to_slab_io(tmp_path, monkeypatch):
+def test_zstore_disk_passes_exact_expected_bytes_to_slab_io(tmp_path):
     from file_io import _slab_io_ffi as sff
-    from file_io import slab_io as slab_io_mod
     from isdf.zeta_mubatch import ZStore
     from runtime.padding import padded_axis
 
     mesh = _mesh2x2()
-    recorded = []
-    real_slab_io = slab_io_mod.SlabIO
-
-    def spy_slab_io(path, *, mode, mesh=None, expected_bytes=None):
-        recorded.append((path, mode, expected_bytes))
-        return real_slab_io(path, mode=mode, mesh=mesh, expected_bytes=expected_bytes)
-
-    monkeypatch.setattr(slab_io_mod, "SlabIO", spy_slab_io)
-
     Q, mu_pad, ngkmax, b, g_tile = 5, 24, 30, 8, 12
     q_axis = padded_axis(Q, 4, name="q")
     g_axis = padded_axis(ngkmax, g_tile, name="g")
-    scratch = tmp_path / "zstore_expected.h5"
+    scratch = tmp_path / "zstore_expected"
+
+    with pytest.raises(ValueError, match="phdf5.*removed|rank_local"):
+        ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
+            placement="disk", disk_backend="phdf5", scratch_path=str(scratch),
+        )
 
     st = ZStore(
         mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
-        placement="disk", disk_backend="phdf5", scratch_path=str(scratch),
+        placement="disk", scratch_path=str(scratch),
     )
     try:
-        want_bytes = st.n_Gt * st.Q * st.n_batch * st.b * st.g_tile * 16
-        assert len(recorded) == 1
-        assert recorded[0] == (str(scratch), "w", want_bytes)
-        assert st._io.expected_bytes == want_bytes
+        want_per_dev = st.n_Gt * st.Q * st.n_batch * st.c * st.g_tile * 16
+        assert st._is_rank_local_disk is True
+        assert st._zspill.n_batch * st._zspill.batch_bytes == want_per_dev
     finally:
         st.close()
 

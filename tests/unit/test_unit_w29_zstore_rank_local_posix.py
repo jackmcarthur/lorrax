@@ -94,7 +94,7 @@ def _make_non_identity_pfs(mu_pad: int, slots: int, rng: np.random.Generator) ->
 def test_w29f_zstore_rank_local_layout_c_bit_exact_multipass(
     tmp_path, mesh_shape, read_layout, single_q, non_identity_pfs,
 ):
-    """Exact 0.0 bit-parity: ZStore(disk, rank_local) vs ZStore(host) AND ZStore(disk, phdf5)
+    """Exact 0.0 bit-parity: ZStore(disk, rank_local) vs ZStore(host)
     across Pass 1 + Pass 2 + Pass 3 accumulate=True, ragged tail tiles, and -1 pad slots."""
     from common.collectives import device_put_process_local
     from isdf.zeta_mubatch import ZStore
@@ -135,13 +135,6 @@ def test_w29f_zstore_rank_local_layout_c_bit_exact_multipass(
         async_write=True, async_stage_bytes=stage_cap,
     )
     st_host._read_layout = read_layout
-    st_h5 = ZStore(
-        mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
-        placement="disk", disk_backend="phdf5",
-        scratch_path=str(tmp_path / "ref.h5"), n_batch=n_batch,
-        packed_from_slot=pfs, async_write=False,
-    )
-    st_h5._read_layout = read_layout
 
     sh_row = NamedSharding(mesh, P(None, ("x", "y"), None))
     # 3 full passes (Pass 1 write, Pass 2 & Pass 3 accumulate=True)
@@ -162,10 +155,8 @@ def test_w29f_zstore_rank_local_layout_c_bit_exact_multipass(
             st_rl.write_batch(beta, prep_rl, accumulate=False, consume_rows=True)
             prep_h = st_host.prepare_rows(device_put_process_local(arr, sh_row), consume=True)
             st_host.write_batch(beta, prep_h, accumulate=False, consume_rows=True)
-            st_h5.write_batch(beta, device_put_process_local(arr, sh_row), accumulate=False, consume_rows=True)
         st_rl.sync()
         st_host.sync()
-        st_h5.sync()
 
         # Pass 2 & Pass 3: accumulate=True via batch_prefetch_session
         for p_idx in (1, 2):
@@ -184,10 +175,8 @@ def test_w29f_zstore_rank_local_layout_c_bit_exact_multipass(
                     if beta + 1 < n_batch:
                         st_rl.prefetch_batch(beta + 1)
                     st_host.write_batch(beta, device_put_process_local(arr, sh_row), accumulate=True, consume_rows=True)
-                    st_h5.write_batch(beta, device_put_process_local(arr, sh_row), accumulate=True, consume_rows=True)
             st_rl.sync()
             st_host.sync()
-            st_h5.sync()
 
         # Verify bit-exact 0.0 parity across every tile (and every q for single_q)
         q_list = list(range(Q)) if single_q else [None]
@@ -200,15 +189,12 @@ def test_w29f_zstore_rank_local_layout_c_bit_exact_multipass(
                         st_rl.prefetch_tile(t + 1, q_idx=q_i)
                     got_rl = np.asarray(jax.device_get(st_rl.read_tile(t, q_idx=q_i)))
                     got_h = np.asarray(jax.device_get(st_host.read_tile(t, q_idx=q_i)))
-                    got_h5 = np.asarray(jax.device_get(st_h5.read_tile(t, q_idx=q_i)))
                     assert float(np.max(np.abs(got_rl - got_h))) == 0.0
-                    assert float(np.max(np.abs(got_rl - got_h5))) == 0.0
             assert st_rl._tile_prefetcher.tiles_served_from_prefetch == len(q_list) * st_rl.n_Gt
         assert st_rl._posix_tiles_read == len(q_list) * st_rl.n_Gt
     finally:
         st_rl.close()
         st_host.close()
-        st_h5.close()
 
 
 def test_w29f_zstore_rank_local_gt_split_and_unsplit_4d_fallback(tmp_path):

@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 
 from common import timing
 from common.log import get_logger, message
+from runtime.tiles import CPU_SCAN_CHUNK_BYTES, PJRT_DOUBLE_BUF_BYTES
 
 log = get_logger(__name__)
 
@@ -262,7 +263,7 @@ def _safe_delete_written(arr) -> None:
     if not isinstance(arr, jax.Array) or arr.is_deleted():
         return
     sh = getattr(arr, "sharding", None)
-    if getattr(sh, "is_fully_replicated", False) and int(arr.nbytes) <= (16 << 20):
+    if getattr(sh, "is_fully_replicated", False) and int(arr.nbytes) <= CPU_SCAN_CHUNK_BYTES:
         return
     arr.delete()
 
@@ -650,7 +651,7 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int, scatter_xy: bool = False):
     return contract, g0_slice
 
 
-_ZETA_G_CHUNK_BYTES = 256 * 1024 * 1024
+_ZETA_G_CHUNK_BYTES = PJRT_DOUBLE_BUF_BYTES
 
 
 def _stream_transport_zeta_1q(
@@ -1762,7 +1763,7 @@ def _resolve_downfold_linalg_runtime(
 def run_downfold(
     cfg, mesh_xy, *, print_fn=print, stages=None, linalg: str | None = None
 ) -> DownfoldResult:
-    """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'overlap'`` and ``mode = 'cur'``."""
+    """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
@@ -1818,8 +1819,8 @@ def run_downfold(
         read=lambda: resolve_restart_file(cfg.source_restart),
         mesh=mesh_xy,
     )
-    mode = str(getattr(cfg, "mode", "overlap")).strip().lower()
-    log.info(f"  [downfold] parent bundle: {src}  (mode={mode})")
+    req_mode = str(getattr(cfg, "mode", "auto")).strip().lower()
+    log.info(f"  [downfold] parent bundle: {src}  (mode={req_mode})")
 
     out_dir = os.path.abspath(cfg.output_restart)
     tmp_dir = os.path.join(out_dir, "tmp")
@@ -1867,15 +1868,43 @@ def run_downfold(
             else ("batch_reshard" if df_linalg == "local" else "auto")
         )
 
-    # Refuse mode="overlap" on QP-rotated parent bundles (WFN.h5 carries DFT orbitals, not QP-rotated)
+    # Resolve mode="auto" from parent QP-rotation provenance, and keep explicit
+    # mode="overlap" refusing on QP-rotated parents (WFN.h5 carries DFT orbitals).
     qp_src = geom.get("qp_state_source")
-    if mode == "overlap" and isinstance(qp_src, dict) and qp_src.get("qp_wfn_stamp") is not None:
+    is_qp_rotated = isinstance(qp_src, dict) and qp_src.get("qp_wfn_stamp") is not None
+    if req_mode == "auto":
+        mode = "cur" if is_qp_rotated else "overlap"
+        log.info(
+            f"  [downfold] mode=auto -> {mode} "
+            f"({'QP-rotated parent bundle' if is_qp_rotated else 'DFT-orbital parent bundle'})"
+        )
+    else:
+        mode = req_mode
+    if mode == "overlap" and is_qp_rotated:
         raise ValueError(
             "GATE downfold_overlap_qp_wfn: got: mode='overlap' on a QP-rotated parent bundle; "
-            "want: mode='cur' (or DFT-orbital parent for mode='overlap'); "
+            "want: mode='cur' (or mode='auto', or DFT-orbital parent for mode='overlap'); "
             "why: overlap mode resamples psi_S from WFN.h5 (DFT orbitals), which disagrees with "
-            "QP-rotated parent psi_L; fix: set mode = cur in [downfold]."
+            "QP-rotated parent psi_L; fix: set mode = cur or mode = auto in [downfold]."
         )
+    if mode == "cur":
+        raw_mu_s = cfg.mu_small
+        if isinstance(raw_mu_s, str) and _MULT_RE.match(raw_mu_s):
+            raise ValueError(
+                f"GATE downfold_mu_small_multiplier_mode: got: mu_small={raw_mu_s!r} with "
+                f"resolved mode='cur' (requested mode={req_mode!r}); "
+                "want: integer or 'auto' for mode = cur (multipliers like '16x' apply to mode = overlap); "
+                "why: band-multiplier sizing scales fresh BSE-window centroid generation; "
+                "fix: pass an explicit integer mu_small or mu_small = auto."
+            )
+        if str(raw_mu_s).strip().lower() == "from_file":
+            raise ValueError(
+                "GATE downfold_cur_centroids_file_small: got: centroids_file_small set with "
+                f"mu_small unset under resolved mode='cur' (requested mode={req_mode!r}); "
+                "want: integer or 'auto' mu_small without centroids_file_small; "
+                "why: CUR selects a subset of parent centroids rather than projecting onto an external table; "
+                "fix: omit centroids_file_small and set mu_small = <int> or mu_small = auto."
+            )
 
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     zl_src = None

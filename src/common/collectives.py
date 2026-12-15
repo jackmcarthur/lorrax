@@ -94,6 +94,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple, Sequence
 
+from runtime.tiles import (
+    IO_STRIPE_BYTES,
+    PJRT_DOUBLE_BUF_BYTES,
+    PJRT_H2D_CHUNK_BYTES,
+)
+
 from ffi import _services
 
 _services.ensure_on_path()
@@ -679,7 +685,7 @@ def _is_cpu_devices(devices) -> bool:
 #: QHostSpill restores.  Keeps PJRT's non-shrinking ``host_memory_allocator_``
 #: pinned BFC pool bounded at ``<= 512 MiB`` per rank instead of extending to
 #: ``16 GiB`` on large monolithic restores.
-_H2D_CHUNK_BYTES = 512 * 1024 * 1024
+_H2D_CHUNK_BYTES = PJRT_H2D_CHUNK_BYTES
 
 #: Shared threshold above which 1-q streaming loops flush ``q - 1`` async D2H
 #: before issuing ``q`` H2D so multi-GB D2H and H2D bursts never overlap inside
@@ -688,7 +694,7 @@ PINNED_BURST_FLUSH_BYTES = int(_H2D_CHUNK_BYTES)
 
 #: Upper bound on total reusable host staging buffer memory cached in
 #: :data:`_REUSABLE_STAGE_BUF` (plain ``np.ndarray`` host bytes, never device arrays).
-_REUSABLE_STAGE_MAX_BYTES = 512 * 1024 * 1024
+_REUSABLE_STAGE_MAX_BYTES = PJRT_H2D_CHUNK_BYTES
 _REUSABLE_STAGE_BUF: dict[int, Any] = {}
 _REUSABLE_STAGE_CHECKED_OUT: dict[int, int] = {}
 _REUSABLE_STAGE_EPOCH = 0
@@ -699,7 +705,7 @@ _LIBC_MADVISE: Any = None
 _LIBC_MADVISE_INIT = False
 _LIBC_MADVISE_LOCK = threading.Lock()
 _MADV_HUGEPAGE = 14
-_HUGEPAGE_MIN_BYTES = 64 * 1024 * 1024
+_HUGEPAGE_MIN_BYTES = IO_STRIPE_BYTES
 
 _HOST_COPY_POOL_LOCK = threading.Lock()
 _HOST_COPY_POOL: ThreadPoolExecutor | None = None
@@ -720,7 +726,7 @@ def _pinned_burst_cap() -> int:
 def _double_buf_strip_cap(cap: int | None = None) -> int:
     """Per-strip ceiling for 2-strip double-buffered transfers (``2 * strip <= cap``)."""
     eff = _pinned_burst_cap() if cap is None else max(1, int(cap))
-    return max(1, min(eff // 2, 256 * 1024 * 1024))
+    return max(1, min(eff // 2, PJRT_DOUBLE_BUF_BYTES))
 
 
 def prefetch_small_shards_to_host_async(arr) -> bool:
@@ -3708,7 +3714,7 @@ def _stream_q_host_slice_to_device(
     # <= _H2D_CHUNK_BYTES AND 2 concurrent in-flight strips stay <= PINNED_BURST_FLUSH_BYTES
     # (<= 256 MiB/strip -> <= 512 MiB in flight at production defaults).
     strip_cap = max(
-        1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, 256 * 1024 * 1024)
+        1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, PJRT_DOUBLE_BUF_BYTES)
     )
     j_dtype = jnp.dtype(q0_sample.dtype)
     shape_t = (nq_out, *tuple(int(s) for s in spill.shape[1:]))
