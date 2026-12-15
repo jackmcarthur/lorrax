@@ -5,190 +5,147 @@ page: keywords
 
 # Input keywords
 
-`bse.bse_jax` Every input key of the BSE driver.
+`bse.bse_jax` Input keys in `[bse]` and `[expert]` of `lorrax.toml`, plus command-line flags.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="keywords"></div>
 
-The BSE settings are lines in the GW input file, the file passed with `-i`. A key is written `key = value`. BerkeleyGW's forms are accepted as well, `key value` and a bare flag such as `full_bse`, so lines of an `absorption.inp` can be pasted. A key that means the same as in BerkeleyGW has BerkeleyGW's name. The few keys most runs set are in the table on the [Overview](index.md#keys); this page lists all of them.
+All physics settings for the BSE go in the `[bse]` table of `lorrax.toml`, alongside `[system]` and `[gw]`. Legacy `[cohsex]` INI decks with BerkeleyGW `absorption.inp` spellings remain supported, and you can convert an existing INI deck with `python -m common.deck_toml gw.in -o lorrax.toml`. The handful of keys most runs set are summarized on the [Overview](index.md#keys).
 
 ## Bands and energies {: #bands }
 
-### `number_val_bands_fine` {: .kw data-type="int" data-default="required" }
-Number of valence bands in the BSE, counted down from the highest occupied band. Spinor bands count one each.
+Required
+{: .kw-group }
 
-### `number_cond_bands_fine` {: .kw data-type="int" data-default="required" }
-Number of conduction bands in the BSE, counted up from the lowest empty band.
+### `nval` {: #number_val_bands_fine .kw data-type="int" data-default="required" }
+Number of valence bands included in the BSE, counted down from the highest occupied band, with spinor bands counting one each.
 
-Both must lie inside the bands the GW run fitted. A count larger than the bands available stops the run.
+### `ncond` {: #number_cond_bands_fine .kw data-type="int" data-default="required" }
+Number of conduction bands included in the BSE, counted up from the lowest empty band.
+
+Both counts must lie inside the band windows of the parent GW (or downfolded) $\zeta$-fit; asking for more bands than are available stops the run. BerkeleyGW aliases `number_val_bands` and `number_cond_bands` (and legacy INI names `number_val_bands_fine` and `number_cond_bands_fine`) are also accepted.
 {: .kw-details }
 
-### `eqp_corrections` {: .kw data-type="path" data-default="none: DFT energies" }
-File of quasiparticle energies in BerkeleyGW's `eqp1.dat` format, on the GW grid. LORRAX's GW writes it as `eqp1.dat`. The energies replace the DFT ones on the diagonal of the Hamiltonian; the wavefunctions do not change.
+Optional
+{: .kw-group }
 
-A bare `eqp_corrections` reads `eqp.dat` beside the input file, as in BerkeleyGW. The file may hold the irreducible wedge or the full zone.
-{: .kw-details }
+### `number_eigenvalues` {: #number_eigenvalues .kw data-type="int" data-default="5" }
+Number of lowest excitons to converge.
 
-### `eqp_co_corrections` {: .kw data-type="path" data-default="none" }
-The same file for a run with `kgrid_fine`: the energies are interpolated to the fine grid together with the bands. Use this key with `kgrid_fine` and `eqp_corrections` without it.
+### `eqp_corrections` {: #eqp_corrections .kw data-type="str | bool" data-default="none (DFT)" }
+<span id="eqp_co_corrections"></span><span id="qp_rotations_file"></span>Quasiparticle energies or QSGW state rotations applied to the BSE Hamiltonian. Omitting this key (or setting `"none"` or `false`) uses the DFT band energies stored in the restart bundle.
 
-### `qp_rotations_file` {: .kw data-type="path" data-default="none" }
-The file `qp_wfn_rotations.h5` of a GW run. The BSE is then solved in the eigenbasis of that run's quasiparticle Hamiltonian, so the states as well as the energies are quasiparticle ones. It cannot be combined with the eqp keys or with `haydock`.
-
-Under `kgrid_fine` the quasiparticle Hamiltonian is what is interpolated. Set `dipole_position_fix = true` there, and raise `number_cond_bands_coarse` until the quasiparticle bands lie inside the interpolated set.
-{: .kw-details }
-
-### `highest_occupied_band` {: .kw data-type="int" data-default="from the WFN" }
-Number of occupied bands, when it should differ from the count stored in the WFN.
-
-### `band_degeneracy` {: .kw data-type="enum" data-default="strict" }
-What to do when an edge of the band window falls inside a degenerate multiplet, such as a Kramers pair. `strict` stops and names band counts that work. `snap` widens the window to the edge of the multiplet. `off` goes on with the multiplet cut.
-
-`strict` `snap` `off`
-{: .kw-values }
-
-Two bands belong to one multiplet when their energies differ by less than `degeneracy_tol_ry`, 1 meV by default.
+- Setting `"auto"` or `true` detects `qp_wfn_rotations.h5` for a QSGW run, or `eqp1.dat` for a $G_0W_0$ run (falling back to `eqp_co.dat` or `eqp.dat`), and routes the energies through coarse-to-fine interpolation automatically when `kgrid_fine` is set.
+- Passing an explicit `.dat` path such as `"eqp1.dat"` applies diagonal quasiparticle energies (unfolded from the irreducible wedge if needed) without changing the wavefunctions. In legacy INI decks, use `eqp_co_corrections` with `kgrid_fine` and `eqp_corrections` without it.
+- Passing an explicit `.h5` path such as `"qp_wfn_rotations.h5"` (legacy INI `qp_rotations_file`) solves the BSE in the rotated QSGW eigenbasis. This mode cannot be combined with `haydock = true`; under `kgrid_fine`, raise `number_cond_bands_coarse` until all rotated quasiparticle states lie inside the interpolated window, and consider enabling `dipole_position_fix = true` in `[expert]`.
 {: .kw-details }
 
 ## Fine grid {: #fine-grid }
 
-### `kgrid_fine` {: .kw data-type="int[3]" data-default="none: the GW grid" }
-The k grid of the BSE, `NX NY NZ`, when it is finer than the GW grid. The bands, the energies, the dipoles and $W$ are interpolated to it before the solve. It takes the place of BerkeleyGW's `WFN_fi`, and no wavefunction file on the fine grid is needed.
+### `kgrid_fine` {: #kgrid_fine .kw data-type="int[3]" data-default="GW grid" }
+Fine BSE $\bk$-grid `[Nx, Ny, Nz]`, used for standard production calculations. Wavefunctions, quasiparticle energies, dipoles, and static $W(0)$ are interpolated from the coarse GW grid in memory via H-transform and direct real-space `srlr` assembly, taking the place of BerkeleyGW's `WFN_fi` without requiring a fine-grid DFT run.
 
-Each axis must be at least as dense as the GW grid; the two grids need not be commensurate. The GW run must have included the $\bq \to 0$ head and stored the long-range part of $W$. The plasmon-pole, static and one-shot tangential runs do; self-consistent and bispinor tangential runs do not.
+Each axis must be at least as dense as the GW grid, though the two grids do not need to be commensurate. The GW (or downfolded) restart bundle must include the $\bq \to 0$ head and the long-range `W0_lr` channels.
 {: .kw-details }
 
-### `kgrid_fine_shift` {: .kw data-type="float[3]" data-default="0 0 0" }
-Shift of the fine grid in units of one grid step, as `kgrid.x` defines it: $\bk_i = (i + \delta)/N$. A shifted grid has no symmetry-equivalent points and samples the zone more evenly. BerkeleyGW's silicon example uses `0.47 0.37 0.31`.
+### `kshift_fine` {: #kgrid_fine_shift .kw data-type="float[3]" data-default="[0, 0, 0]" }
+Subgrid shift `[dx, dy, dz]` of the fine grid in units of one grid step, $\bk_i = (i + \delta)/N$ (legacy INI `kgrid_fine_shift`). A shifted grid breaks symmetry degeneracies among $\bk$-points and samples the Brillouin zone more evenly; BerkeleyGW's silicon example uses `[0.47, 0.37, 0.31]`.
 
-### `number_cond_bands_coarse` {: .kw data-type="int" data-default="ncond" }
-Number of conduction bands of the GW grid that enter the band interpolation. Keep it at least four above `number_cond_bands_fine`, because the highest interpolated bands are the least accurate.
+### `number_cond_bands_coarse` {: #number_cond_bands_coarse .kw data-type="int" data-default="[gw] ncond" }
+Number of coarse-grid conduction bands that enter the H-transform interpolation basis. Keep this at least four bands above `[bse] ncond`, because the highest interpolated conduction bands are the least accurate.
 
-## Kernel {: #kernel }
+## Kernel and spin {: #kernel }
 
-| Keys | Hamiltonian | BerkeleyGW |
+| `[bse]` settings | Hamiltonian | BerkeleyGW equivalent |
 |---|---|---|
-| none (the default) | $A = D + w_x V - W$ | the default: Tamm–Dancoff, `spin_singlet` |
-| `full_bse = true` | $\begin{pmatrix}A & B\\ -B^* & -A^*\end{pmatrix}$ | `full_bse` |
-| `spin_triplet = true` | $D - W$ | `spin_triplet` |
-| `local_fields = true` | $D + w_x V$ | `local_fields` |
+| default (`full_bse = false`, `spin_channel = "auto"`) | $A = D + w_x V - W$ | TDA, `spin_singlet` (or `spinor`) |
+| `full_bse = true` | $\begin{pmatrix}A & B \\ -B^* & -A^*\end{pmatrix}$ | `full_bse` |
+| `spin_channel = "triplet"` | $D - W$ | `spin_triplet` |
+| `spin_channel = "rpa"` | $D + w_x V$ | `local_fields` |
 
-$D$ is the diagonal of quasiparticle transition energies, $V$ the bare exchange and $W$ the screened direct interaction. The exchange weight $w_x$ is 2 for the singlet of a calculation without spinors and 1 with spinors.
+Here $D$ is the diagonal of quasiparticle transition energies, $V$ is the bare exchange, and $W$ is the statically screened direct interaction. The exchange spin weight is $w_x = 2$ for spin-restricted singlets, $1$ for two-component spinors, and $0$ for triplets.
 
-### `full_bse` {: .kw data-type="bool" data-default="false" }
-Solve the full BSE, which couples excitations to de-excitations, instead of the Tamm–Dancoff approximation. The eigenvectors are then pairs $(X, Y)$ with $X^\dagger X - Y^\dagger Y = 1$, and each exciton's dipole takes both halves. `haydock` needs the Tamm–Dancoff approximation.
+### `full_bse` {: #full_bse .kw data-type="bool" data-default="false" }
+Couple resonant excitations $X^S$ to antiresonant de-excitations $Y^S$ instead of using the Tamm–Dancoff approximation; this option cannot be combined with `haydock = true`.
 
-### `spin_triplet` {: .kw data-type="bool" data-default="false" }
-Triplet excitons of a calculation without spinors: the exchange term is left out. The default there is the singlet. A calculation with spinors has a single kernel and does not accept the key.
+### `spin_channel` {: #spin_triplet .kw data-type="enum" data-default="auto" }
+<span id="local_fields"></span>Selects the exchange and direct kernel channel. The default `"auto"` chooses singlet for `nspinor = 1` and the spinor kernel for `nspinor = 2`. Legacy INI flags `spin_singlet`, `spin_triplet`, `spinor`, and `local_fields` remain accepted.
 
-### `local_fields` {: .kw data-type="bool" data-default="false" }
-Leave out the screened direct term. This is the RPA with local fields, without excitons.
-
-### `bse_screening_diagrams` {: .kw data-type="enum" data-default="w_rpa" }
-Which static $W$ the direct term uses. `w_rpa` is the RPA $W(0)$. `w_bse` is the $W(0)$ with ladder vertex corrections, which a GW run with [`screening_diagrams = w_bse`](../gw/keywords.md#screening_diagrams) stores under `cohsex` or `gn_ppm`; the self-energy and the BSE kernel then use the same $W$. `w_bse` is not available with `kgrid_fine`.
-
-`w_rpa` `w_bse`
+`auto` `singlet` `triplet` `spinor` `rpa`
 {: .kw-values }
 
-## Excitons {: #excitons }
+## Dipoles, eigenvectors, and spectra {: #spectra }
 
-### `number_eigenvalues` {: .kw data-type="int" data-default="5" }
-Number of lowest excitons to compute.
+### `dipole_file` {: #dipole_file .kw data-type="path" data-default="auto (dipole.h5)" }
+Velocity matrix elements from [`psp.get_dipole_mtxels`](../../utilities/dipole.md). If `dipole.h5` is present in the run directory it is discovered automatically; set `dipoles = false` to skip optical post-processing altogether.
 
-### `write_eigenvectors` {: .kw data-type="int" data-default="0" }
-Number of eigenvectors written to `eigenvectors.h5`: 0 writes none, $N > 0$ the lowest $N$, a negative number all that were computed. The convention is BerkeleyGW's.
+Set `use_velocity = false` (legacy INI `use_momentum`) to verify a momentum-only file built with `--skip-vnl`, or `use_velocity = true` to verify the full velocity operator $p + i[V^{\mathrm{NL}}, r]$.
+{: .kw-details }
 
-### `write_noeh_transitions` {: .kw data-type="bool" data-default="false" }
-Write per-transition independent-particle ASCII tables (`eigenvalues*_noeh.dat`) alongside `eigenvalues*.dat` when `dipole_file` is set. Off by default because dense fine-grid windows can emit gigabytes of ASCII; the broadened independent-particle spectrum (`absorption*_noeh.dat`) is always written.
+### `write_eigenvectors` {: #write_eigenvectors .kw data-type="int | bool" data-default="0" }
+Number of exciton states to write to `eigenvectors.h5`: `0` or `false` writes none, a positive integer $N$ writes the lowest $N$ states, and `-1` or `true` writes all computed states.
 
-## Dipoles and spectra {: #spectra }
+### `energy_resolution` {: #energy_resolution .kw data-type="float" data-default="0.1" }
+Spectral broadening width $\eta$ in eV (standard deviation for Gaussian broadening, half-width at half-maximum for Lorentzian broadening and Haydock recursion).
 
-### `dipole_file` {: .kw data-type="path" data-default="none" }
-The dipole file `dipole.h5`, made by [`psp.get_dipole_mtxels`](../../utilities/dipole.md). With it every exciton gets its dipole $\langle 0|\hat r|S\rangle$ and oscillator strength, and the spectra are written. With `kgrid_fine` it is still the file of the GW grid; the dipoles are interpolated with the bands.
+### `broadening_type` {: .kw data-type="enum" data-default="gaussian" }
+Line shape for sum-over-states spectra (`"gaussian"` or `"lorentzian"`). Haydock spectra always use Lorentzian broadening with half-width `energy_resolution`.
 
-### `polarization` {: .kw data-type="float[3]" data-default="none: three spectra" }
-Polarization of the light, three components along the reciprocal lattice vectors $\mathbf b_1$, $\mathbf b_2$, $\mathbf b_3$ as in BerkeleyGW. Without the key the driver writes one spectrum for each Cartesian axis, in files with the suffixes `_b1`, `_b2`, `_b3`. With it there is one spectrum, in files without a suffix.
+`gaussian` `lorentzian`
+{: .kw-values }
 
-### `haydock` {: .kw data-type="bool" data-default="false" }
-After the eigensolve, compute $\varepsilon_2(\omega)$ of the whole band window by Haydock recursion, without eigenvectors. Needs `dipole_file` and the Tamm–Dancoff approximation. `number_iterations` sets the number of recursion steps, 200 by default.
+### `omega_range_ev` {: .kw data-type="float[]" data-default="[0.0, 15.0]" }
+Frequency grid for output spectra in eV, written either as `[min_ev, max_ev]` (1500 evenly spaced points) or `[min_ev, max_ev, step_ev]`.
 
-### `energy_resolution` {: .kw data-type="float" data-default="0.1" }
-Broadening of the spectra in eV. The spectra of the computed excitons use a Gaussian of this standard deviation, or a Lorentzian of this half width with `lorentzian_broadening`. The Haydock spectrum is always a Lorentzian of this half width.
+### `polarization` {: #polarization .kw data-type="float[3]" data-default="3 Cartesian axes" }
+Light polarization vector in reciprocal-lattice coordinates $(\mathbf{b}_1, \mathbf{b}_2, \mathbf{b}_3)$. Leaving it unset writes three Cartesian spectra (`_b1`, `_b2`, `_b3`); setting it writes a single unsuffixed spectrum.
 
-### `omega_min_ev`, `omega_max_ev`, `delta_frequency` {: .kw data-type="float" data-default="0, 15, 1500 points" }
-The frequency grid of the spectra in eV. Without `delta_frequency` the grid has 1500 points.
+### `haydock` {: #haydock .kw data-type="bool" data-default="false" }
+When `true`, runs a Haydock recursion after the Davidson solve to compute the full-window $\varepsilon_2(\omega)$ without needing all eigenvectors. Requires TDA and dipoles, and cannot be combined with `qp_wfn_rotations.h5` or `spin_channel = "rpa"`.
 
-### `no_eps1` {: .kw data-type="bool" data-default="false" }
-Skip the Kramers–Kronig transform. The $\varepsilon_1$ column is then written as 1.
+### `number_iterations` {: .kw data-type="int" data-default="200" }
+Number of Haydock Lanczos steps when `haydock = true`.
 
-### `helicity_table` {: .kw data-type="bool" data-default="false" }
-Add each exciton's strength for the two in-plane circular polarizations to the report.
+## Shared GW keys {: #gw-keys }
 
-## Numerical controls {: #numerics }
-
-The defaults are meant to serve every run. The keys are listed so that a run can be reproduced.
-
-??? treatment "All numerical controls"
-    | Key | Default | Meaning |
-    |---|---|---|
-    | `davidson_tol_mev` | 0.01 | The eigensolver stops when the residual $\lVert Hx - \Omega x\rVert$ of every exciton is below this value, in meV. |
-    | `solver_max_iter` | $\max(30, \min(200, N/2))$ | Cap on the eigensolver's iterations, for $N$ transitions. A run that reaches it stops without writing results. |
-    | `davidson_margin` | 8 | Extra excitons carried above `number_eigenvalues`, so that a multiplet at the top converges whole. They are not reported. |
-    | `davidson_m_max` | 10 × `number_eigenvalues` | Size of the search space before it is restarted. 20 × for the full BSE. |
-    | `davidson_precond`, `davidson_olsen`, `davidson_eps_shift`, `davidson_margin_tol_mev` | `exact`, false, 0.001 Ry, the tolerance | The preconditioner and its regularization, and the tolerance of the extra excitons. |
-    | `full_bse_solver` | `davidson` | `dense` builds the matrices of the full BSE and diagonalizes them, for at most 4096 transitions. It is the reference the Davidson is checked against. |
-    | `full_bse_instability` | `refuse` | With `full_bse`, when the ground state is unstable, that is when the stability matrix has a negative eigenvalue: `refuse` stops and prints the eigenvalue; `continue` reports the unstable modes and returns the excitons above them. |
-    | `dipole_position_fix` | false | With `kgrid_fine` and quasiparticle energies: take the dipoles from the position matrix elements of the fine-grid states, instead of the velocity divided by the energy difference. |
-    | `head_minibz_average` | false | With `kgrid_fine`: average the $\bq \to 0$ head of the exchange over the central cell of the fine grid. It must have the value the GW run had. |
-    | `wfn_fi_q_chunk` | 0 | Fine-grid points in each batch of the band interpolation; 0 takes the number of GW k points. It changes memory use only. |
-    | `htransform_qr_eps` | 0.001 | Cutoff of the band interpolation, on the [htransform](../../utilities/htransform.md#htransform_qr_eps) page. |
-    | `vhead`, `whead_0freq` | none | Replace the stored $\bq \to 0$ head of $V$ and of $W(0)$, in Ry bohr³. For comparisons with another code. |
-
-## BerkeleyGW keys that are accepted {: #bgw }
-
-These keys of `absorption.inp` are accepted so that the file can be pasted. They do not change the calculation.
-
-??? treatment "The accepted keys"
-    | Key | What happens |
-    |---|---|
-    | `spin_singlet`, `gaussian_broadening` | The defaults. |
-    | `spinor` | Checked against the WFN; a mismatch stops the run. |
-    | `use_momentum`, `use_velocity` | Checked against the dipole file. The operator is chosen when `dipole.h5` is made: the velocity $p + i[V^{\mathrm{NL}}, r]$ by default, the momentum with `--skip-vnl`. |
-    | `degeneracy_check_override` | The same as `band_degeneracy = off`. |
-    | `number_val_bands_coarse` | Ignored with a warning: every valence band of the GW run enters the band interpolation. |
-    | `extended_kernel` | No effect here: `full_bse` alone selects the full problem. The [kernel export](../berkeleygw-export.md#bsemat) reads it. |
-
-## Keys of the GW run {: #gw-keys }
-
-The BSE reads `nval`, `ncond` (or `number_bands_protected`), `number_bands`, `centroids_file` and `wfn_file` from the GW part of the input file. Leave them as the GW run had them: the ISDF tensor file is checked against them, and a mismatch stops the run.
+The BSE driver also reads `coulomb_truncation`, `kgrid`, `kshift`, and `wfn_file` from `[system]`, along with `nval`, `ncond`, `number_bands`, and `centroids_file` from `[gw]` (auto-discovered whenever a unique `centroids_frac_*.txt` file exists in the run directory). Leave these settings identical to the GW run; any mismatch against `tmp/isdf_tensors_*.h5` stops the calculation before solving.
 
 ## Command line {: #cli }
 
-### `-i`, `--input` {: .kw data-type="path" data-default="required" }
-The GW input file. Exactly one ISDF tensor file `isdf_tensors_*.h5` must lie beside it or in its `tmp/`.
+| Flag | Default | Meaning |
+|---|---|---|
+| `-i`, `--input` | required | Path to `lorrax.toml` (or legacy INI deck). |
+| `--px`, `--py` | startup mesh | Assert square 2D processor-grid dimensions (`px == py`, `px * py == ranks`). |
+| `--report-file` | `bse.out` | Path for the human-readable run report. |
+| `--out-prefix` | `absorption` | Prefix for output spectra `<prefix>*_{eh,noeh}.dat` and Haydock files `<prefix>_haydock.h5` and `<prefix>_haydock*_eh.dat`. |
+| `--write-noeh-transitions` | `false` | Emit per-transition ASCII `eigenvalues*_noeh.dat` when dipoles are present (same as `[expert] write_noeh_transitions = true`). |
 
-### `--report-file` {: .kw data-type="path" data-default="bse.out" }
-Name of the run report.
+## Expert and numerical controls {: #numerics }
 
-### `--out-prefix` {: .kw data-type="str" data-default="absorption" }
-Prefix of the spectrum files.
+The defaults are designed to serve standard production runs cleanly; place any low-level overrides in the `[expert]` table of `lorrax.toml`.
 
-## Renamed and retired {: #retired }
+??? treatment "All `[expert]` numerical and compatibility keys"
+    | Key | Default | Meaning |
+    |---|---|---|
+    | <span id="highest_occupied_band"></span>`highest_occupied_band` | WFN `ifmax` | Override the occupied band count stored in `WFN.h5`. |
+    | <span id="band_degeneracy"></span>`band_degeneracy` | `"strict"` | Handling when a band-window edge splits a degenerate multiplet (bands within `degeneracy_tol_ry = 7.3499e-5` Ry, or 1 meV). `"strict"` stops and lists valid counts, `"snap"` widens outward, and `"off"` (legacy `degeneracy_check_override = true`) proceeds. |
+    | <span id="bse_screening_diagrams"></span>`bse_screening_diagrams` | `"w_rpa"` | Static direct kernel source: `"w_rpa"` or `"w_bse"` (ladder $W(0)$ from `cohsex` or `gn_ppm`; not supported with `kgrid_fine`). |
+    | `davidson_tol_mev` | `0.01` | Residual convergence threshold $\lVert Hx - \Omega x\rVert$ in meV required for every reported exciton. |
+    | `solver_max_iter` | $\max(30, \min(200, N/2))$ | Maximum Davidson iterations; exceeding the cap stops the run without writing partial outputs. |
+    | `davidson_margin` | `8` | Extra roots converged above `number_eigenvalues` so that a multiplet at the top converges whole; they are not reported. |
+    | `davidson_margin_tol_mev` | `davidson_tol_mev` | Residual tolerance in meV for the extra margin roots. |
+    | `davidson_m_max` | `10 * n_eig` (`20 *` full) | Maximum search-subspace dimension before restarting. |
+    | `davidson_precond` | `"exact"` | Diagonal preconditioner (`"exact"` uses the exact diagonal of $H$, `"bare"` uses transition energies, `"auto"` chooses automatically). |
+    | `davidson_olsen`, `davidson_eps_shift` | `false`, `0.001` Ry | Optional Olsen correction step and denominator regularization shift. |
+    | `full_bse_solver` | `"davidson"` | Full-BSE solver: `"davidson"` for production runs, or `"dense"` to assemble and diagonalize the full matrix as a small-system reference (up to 4096 transitions). |
+    | `full_bse_instability` | `"refuse"` | Behavior under `full_bse` when the stability matrix has a negative eigenvalue. `"refuse"` stops and prints the offending eigenvalue, while `"continue"` reports the unstable modes and returns the positive excitons above them. |
+    | `dipole_position_fix` | `false` | Under `kgrid_fine` with quasiparticle energies or rotations, take dipoles from fine-grid position matrix elements instead of velocity divided by the energy difference. |
+    | `head_minibz_average` | `false` | Under `kgrid_fine`, average the $\bq \to 0$ exchange head over the central cell of the fine grid (must match the GW run). |
+    | `htransform_qr_eps` | `0.001` | Nodal Gram cutoff used during H-transform band interpolation ([htransform](../../utilities/htransform.md#htransform_qr_eps)). |
+    | `wfn_fi_q_chunk` | `0` | Number of fine $\bk$-points processed per batch during band interpolation (`0` matches the coarse $N_k$; affects memory only). |
+    | `no_eps1`, `helicity_table` | `false`, `false` | Skip Kramers–Kronig $\varepsilon_1$ (writes 1); print an in-plane circular-polarization table in `bse.out`. |
+    | <span id="write_noeh_transitions"></span>`write_noeh_transitions` | `false` | Opt-in write of per-transition ASCII `eigenvalues*_noeh.dat` when dipoles are present (also `--write-noeh-transitions` on the CLI, kept in `[expert]` rather than `[bse]`). Default `false` skips the per-transition text dump—which can reach gigabytes on dense fine grids—while still writing the broadened independent-particle spectrum `absorption*_noeh.dat`. |
+    | `vhead`, `whead_0freq` | none | Override the stored $\bq \to 0$ bare and static screened heads (in Ry·bohr³) for comparisons with another code. |
+    | `extended_kernel` | `false` | Also accepted in `[bse]`; ignored with a note by `bse.bse_jax` (use `full_bse = true`) and read by [`bse.bsemat_cli`](../berkeleygw-export.md#bsemat). |
 
-An old name stops the run with a message that gives the new one.
-
-??? treatment "All renamed and retired names"
-    | Old | Now |
-    |---|---|
-    | `python -m bse.absorption_haydock` | retired 2026-12-01: `haydock = true` in the input file of `bse.bse_jax` |
-    | `kpm_dos` and the `kpm_*` keys | retired 2026-12-01: the spectrum from `haydock`, the energies from the eigensolve |
-    | `solver = block_lanczos`, `solver = trlan`, `block_size`, the `lanczos_*` and `trlan_*` keys | retired 2026-11-27: the Davidson is the eigensolver. `solver = davidson` is still accepted and changes nothing. |
-    | `feast`, the `feast_*` and `gmres_*` keys | retired 2026-11-27: `full_bse = true` |
-    | `w_head_densify = c1` or `legacy` | retired: `srlr` is the only model and need not be written |
-    | `bse_k_grid` | `kgrid_fine` |
-    | `--n-val`, `--n-cond`, `--n-occ` | `number_val_bands_fine`, `number_cond_bands_fine`, `highest_occupied_band` |
-    | `--tda`, `--bse`, `--rpa` | Tamm–Dancoff with the screened kernel is the default; `full_bse = true`, `local_fields = true` |
-    | `--eqp`, `--dipole`, `--qp-rotations` | `eqp_corrections` or `eqp_co_corrections`, `dipole_file`, `qp_rotations_file` |
-    | `--n-eig`, `--write-eigs` | `number_eigenvalues`, `write_eigenvectors` |
-    | `--haydock-iter`, `--haydock-eta-ev`, `--haydock-n-omega`, `--haydock-pol` | `haydock` with `number_iterations`, `energy_resolution`, `delta_frequency`, `polarization` |
-    | other `--davidson-*` flags | the input key of the same name |
+Retired solver keys (`feast*`, `gmres_*`, `kpm_*`, `trlan_*`, `lanczos_*`, `block_size`, and `w_head_densify = c1/legacy`) stop the run with a message pointing to their supported `lorrax.toml` replacements.

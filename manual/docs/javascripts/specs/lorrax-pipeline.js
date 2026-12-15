@@ -10,7 +10,7 @@ window.SPECS.lorraxPipeline = {
     { id: 'mf', number: '01', title: 'Mean field', summary: '$\\psi_{n\\bk}(\\br),\\ E_{n\\bk}$',
       optionsLabel: 'QE', options: ['scf', 'nscf', 'kgrid', { id: 'nscf-lorrax', label: 'or LORRAX nscf' }], handoff: 'WFN.h5',
       helperLabel: 'GW inputs', helpers: [
-        { name: 'pw2bgw', note: 'writes `WFN.h5` from QE' },
+        { name: 'qe2wfn', note: 'writes `WFN.h5` from QE' },
         { name: 'centroids', note: 'ISDF interpolation points $\\br_{\\mu}$' },
         { name: 'kin-ion', note: '$\\langle m\\bk|T+V^{\\mathrm{ion}}|n\\bk\\rangle$' },
         { name: 'dipole', note: 'velocity $\\langle m\\bk|\\hat{v}|n\\bk\\rangle$' }] },

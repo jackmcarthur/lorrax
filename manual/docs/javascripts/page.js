@@ -39,7 +39,9 @@
       const box = document.createElement('div'); box.className = 'kw-entry';
       h.before(box); box.appendChild(h);
       let n = box.nextElementSibling;
-      while (n && !/^H[1-3]$/.test(n.tagName)) { const next = n.nextElementSibling; box.appendChild(n); n = next; }
+      while (n && !/^H[1-3]$/.test(n.tagName) && !n.classList.contains('kw-group') && !(n.tagName === 'P' && n.id)) {
+        const next = n.nextElementSibling; box.appendChild(n); n = next;
+      }
     });
   }
   function figures(root) {

@@ -5,12 +5,12 @@ page: deps
 
 # Dependencies
 
-`bse.exciton_bands` What exciton_bands needs and what reads its output.
+`bse.exciton_bands` Upstream producers, downstream files, caching, and runtime behavior.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="deps"></div>
 
-## Position in the workflow {: #chain }
+## Workflow position {: #chain }
 
 <div class="updown" markdown>
 
@@ -18,23 +18,23 @@ page: deps
 
 #### Reads, produced by
 
-`isdf_tensors_<N_mu>.h5`
-:   gw, or [downfold](../../utilities/downfold.md#bundle)
+`tmp/isdf_tensors_<N_mu>.h5`
+:   `gw.gw_jax` or [`gw.downfold_cli`](../../utilities/downfold.md#bundle)
 
 `zeta_q.h5`
-:   gw, or [downfold](../../utilities/downfold.md#zeta)
+:   `gw.gw_jax` or [`gw.downfold_cli`](../../utilities/downfold.md#zeta) (`interp` and `refit`)
 
-`WFN.h5`
-:   DFT + pw2bgw; `WFN_qp.h5` from a QSGW gw run
+`WFN.h5` / `WFN_qp.h5`
+:   `psp.run_nscf`, QE + `pw2bgw`, or QSGW `gw.gw_jax`
 
 `centroids_frac_<N>.txt`
-:   centroids
+:   `centroid.kmeans_cli` or `gw.downfold_cli` (child table)
 
 `eqp1.dat`
-:   gw (optional)
+:   `gw.gw_jax` (optional)
 
 `dipole.h5`
-:   dipole (optional)
+:   `psp.get_dipole_mtxels` (only for `head_minibz_average` under `interp`)
 
 </div>
 
@@ -42,56 +42,32 @@ page: deps
 
 #### Read by
 
-no driver
-:   `<prefix>.dat` and `<prefix>.png` are end products
+Terminal outputs
+:   `<prefix>.dat`, `<prefix>_continuum.dat`, `<prefix>.png`, `<prefix>.out`
 
 </div>
 
 </div>
 
-The H-transform is not a separate run. The driver builds the Galerkin basis and $f(H)$ in process, with the [htransform](../../utilities/htransform.md#how) machinery, from `WFN.h5` and the centroid table ([Theory §2](theory.md#bands)). It reads no htransform output: not `galerkin_dft.h5`, not `bandstructure.dat`, not `qp_wfn_rotations.h5`.
+The H-transform is not a separate preprocessing step: `bse.exciton_bands` builds the Galerkin basis and interpolates shifted states in memory using the [htransform](../../utilities/htransform.md#how) machinery, without reading external `galerkin_dft.h5`, `bandstructure.dat`, or `qp_wfn_rotations.h5` files.
 
-## Inputs by route {: #inputs }
+## Route-dependent inputs and shared behavior {: #inputs }
 
-| Input | Read when | Used for |
-|---|---|---|
-| input file with `K_POINTS` | always | path corners, H-transform window `nval`/`ncond`, `wfn_file`, `centroids_file` |
-| `isdf_tensors_<N_mu>.h5` | always | $\psi_{n\bk}(\br_\mu)$ and $E_{n\bk}$ on the grid, $W_\bq(\mu,\nu;0)$, $V_{\bq=0}$ and the heads. The $\Gamma$ tile on every route, and the full set of stored $V_\bq$ tiles under `ongrid` and `refit` only |
-| `WFN.h5` | always | the H-transform. Under `refit` it is read a second time, with `--refit-guard-bands` more bands, for the ζ′ pair densities |
-| centroid table | always | the points $\br_\mu$ at which $\psi_{c\,\bk+\bQ}$ is evaluated |
-| `zeta_q.h5` | `--vq-mode` `interp` or `refit` | `interp`: every stored ζ tile, full BZ. `refit`: metadata and `fit_provenance` only, so IBZ storage is enough |
-| `eqp1.dat` | `eqp_corrections` | QP energies on both legs ([Theory §2.3](theory.md#bands-qp)) |
-| `dipole.h5` | `head_minibz_average`, on `interp` | the head tensor of [Theory §3.4](theory.md#ex-head); `dipole_file` names it, default beside the input file |
+<span id="shared"></span>`bse.exciton_bands` shares its $\bQ$-independent loader and matrix-free action with [`bse.bse_jax`](../bse/dependencies.md), including restart-bundle discovery, multiplet checks, $\bq \to 0$ head handling, fine-grid `srlr` densification, `eqp1.dat` unfolding, and 2D device sharding. Four inputs behave differently across the two drivers:
 
-`ongrid` reads no ζ. File formats are on the [Files](files.md#inputs) page.
+- **`zeta_q.h5`:** Required by `--vq-mode interp` (supporting both full-BZ and IBZ storage when paired with IBZ `V_qmunu`) and read for metadata by `refit`; skipped completely by `ongrid`.
+- **`WFN.h5`:** Read for H-transform interpolation, and read a second time with `--refit-guard-bands` extra bands under `refit`, unless every path $\bQ$ lies on the BSE grid.
+- **`dipole.h5`:** Used exclusively for the finite-$\bQ$ mini-BZ exchange head tensor (`head_minibz_average = true` under `interp`), rather than for exciton oscillator strengths.
+- **Occupied count:** Taken directly from `WFN.h5` (`highest_occupied_band` is not accepted).
 
-## Shared with `bse.bse_jax` {: #shared }
+File formats are detailed on [Files](files.md#inputs).
 
-The driver loads its $\bQ$-independent data through the optical BSE's own code, so these behave as the [`bse` Dependencies](../bse/dependencies.md) page describes:
+## Caches and runtime {: #caches }
 
-- the search for the ISDF tensor file, which stops the run when it finds more than one;
-- the loader: band window and degeneracy guard, ζ-training check, $\bq\to0$ head injection with the input file's `vhead` and `whead_0freq` overrides, and the rebuild of a missing static $W$ from the ISDF tensor file;
-- `kgrid_fine` densification with `w_head_densify` ([Theory §4.4](theory.md#w-fine));
-- the `eqp1.dat` reader and its re-slice of the window;
-- the `dipole.h5` reader and its basis check;
-- the production stack matvec and the device mesh.
+<span id="runtime"></span>The driver writes no custom caches or restart files; the Galerkin basis, refitted $\zeta'_\bQ$, and shifted conduction states are built in memory on each run.
 
-`bse.bse_jax` needs none of the centroid table, `WFN.h5` for interpolation, or `zeta_q.h5`. `dipole_file` names a different use in each driver: exciton dipoles there, the head tensor here. This driver has no `highest_occupied_band`; the occupied count is the WFN's `ifmax`.
+!!! cache "JAX compile cache"
+    Reused across runs with matching processor mesh, band window, and $\bk$-grid shapes. Because a single compiled solver runs across every $\bQ$ on the path, changing the path length does not trigger recompilation. Set `ISDF_JAX_CACHE_DIR` to move the cache, or set it empty to disable caching ([Environment](../../using/environment.md#isdf_jax_cache_dir)).
 
-## Caches {: #caches }
-
-The driver writes no ISDF tensor file and no cache, and reads none of its own. The Galerkin basis, ζ′ and the conduction states at $\bk+\bQ$ are rebuilt on every run.
-
-!!! cache "$SCRATCH/.cache/lorrax/jax_compile/&lt;namespace&gt;/np&lt;P&gt;"
-    **Reused when** the JAX persistent compile cache is enabled (the default)<br>
-    **and matching** the lowered program. One planned solver is applied at every $\bQ$, so the $\bQ$ count does not change the compiled program.<br>
-    <span class="refuse">Recompiles on a miss. `ISDF_JAX_CACHE_DIR` moves the cache; an empty value turns it off.</span>
-
-## Runtime {: #runtime }
-
-- `runtime.initialize_communicator_stack` runs at module import, before argument parsing, so `--help` also brings up the runtime.
-- The device mesh is the run's square startup mesh; an explicit `--px`/`--py` must equal it.
-- Rank 0 writes every file. Host-side setup (the path, the $\{\bk+\bQ\}$ list, the mini-BZ head cubature) runs identically on every process.
-- The native FFI pair is required, as for every driver; the sharded reads of the ISDF tensor file and of ζ go through it.
-- Launch geometry is owned by the machine pages under [Installation](../../using/installation.md#routes).
-
+- **Startup:** Command-line flags and `--help` are parsed before initializing JAX or MPI, so usage errors return immediately.
+- **Mesh and I/O:** Runs on the square startup 2D processor grid (`--px` and `--py` optionally verify it). Restart tensors and `zeta_q.h5` are read per rank via parallel HDF5, and rank 0 writes all output files. Launch templates are on [Installation](../../using/installation.md#routes).

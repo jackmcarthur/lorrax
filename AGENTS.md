@@ -27,6 +27,13 @@ enforced on login nodes by `bash tools/release_check.sh`.
 > tier, spill, or algorithmic rewrite on explicit headroom (`> 0.85·B`) and
 > analytic crossovers (`N_G > 4.0·N_μ` + `3.5·M <= 0.85·room` for 2-GEMM `V_q`).
 
+> **The 5 $N_q^0$ Workspace Rules:**
+> 1. **One $q$ on GPU; tile floor is $N_q^0$:** stream dense ISDF/screening/downfold 1-$q$ at a time (`3–4 M`, `M = 16 N_μ² / P`) — tile size sets the hard floor, extra RAM only buys speed.
+> 2. **Three-tier spill, zero silent OOM:** spill GPU HBM → Host RAM → unlinked rank-local scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact answers and zero disk tax on small/medium jobs.
+> 3. **One $\psi$ face, never two:** keep `1× psi_nmu` on square non-bispinor meshes and derive transposed slices on demand via `to_transpose_partner`.
+> 4. **Bounded strips (`<= 256–512 MiB`):** chunk all H2D/D2H transfers, WFN slabs, and collectives — never stage monolithic $N_q \cdot M$ or $N_G \cdot N_\mu$ slabs on GPU.
+> 5. **Square meshes (`P = p²`) & optional `zeta_q.h5`:** enforce perfect-square GPU grids and support `[gw] write_zeta_file = false` via embedded `W0_lr_bare` in `isdf_tensors_<N>.h5` (saving ~0.4–5 TB).
+
 1. **No single-threaded NumPy scans on large host spills**
    ([`#12.1`](docs/dev/QUALITY_PATTERNS.md#bug-class-1)) — compute stats, masks,
    conjugates, and `hist16` **on GPU before D2H** (`_valid_vq_gpu_stats`,

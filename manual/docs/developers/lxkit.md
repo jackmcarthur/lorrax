@@ -1,9 +1,9 @@
 # lxkit
 
-`import lxkit` The shared foundation under every LORRAX service: device-platform detection, environment-variable dials, library probes, process-local placement, rank-order reductions, the device-memory model and the persistent-cache root.
+`import lxkit` Shared infrastructure under every LORRAX service: platform detection, environment-variable gates, library probe vocabulary, process-local placement, collective helpers, the device-memory model, native-closure attestation, and persistent cache roots.
 {: .page-summary }
 
-`lxkit` holds the rules that every part of a LORRAX workflow must apply identically, so that no driver or service keeps its own copy. It decides which native library a process belongs to (CPU, CUDA or ROCm) from the device itself, resolves the few environment-variable dials that switch a native kernel on or off, and reports why a native library is unusable in terms that say what to fix. It places replicated host tables onto the mesh without a hidden all-gather, sums floating-point partials over mesh axes in a fixed rank order so that GW and BSE results do not depend on which devices a job was given, and prices, admits and audits the device memory of every stage, from the ζ fit through $W$, Σ and the BSE kernel. [`distrib_la`](distrib_la.md) and the other services stand on it, and so does `src/`. A developer adding a stage uses it for three things in particular: `ordered_psum` in place of `lax.psum` for any floating sum across ranks, `lxkit.memory.admit` to choose between a whole-matrix route and a mesh route by free memory, and `device_put_process_local` to put a host table on the mesh.
+`lxkit` holds the cross-cutting policies shared by all seven services and drivers: identifying CPU/CUDA/ROCm legs from live devices, resolving environment toggles, reporting library probes uniformly, placing replicated host tables without hidden all-gathers, wrapping distributed collectives, and pricing/admitting device memory per stage.
 {: .lead }
 
 <div class="glance" markdown>
@@ -12,249 +12,166 @@ Import
 :   `import lxkit`; `from lxkit import memory, legs, native_provider`
 
 Depends on
-:   the Python standard library only; JAX is imported lazily inside functions
+:   Python standard library only (JAX is imported lazily inside functions)
 
 Devices
-:   CPU, CUDA, ROCm (platform policy is data in `lxkit.LEGS`)
+:   CPU, CUDA, ROCm (platform policy defined as data in `lxkit.LEGS`)
 
 Used by
-:   every service and driver: [`distrib_la`](distrib_la.md), the native-library loaders, GW, BSE, ISDF, I/O
+:   Every service and driver ([below](#consumers))
 
 </div>
 
-## The import contract {: #import }
+## Import contract {: #import }
 
-`import lxkit` loads the standard library and nothing else. Every JAX import sits inside a function body, and the package declares zero runtime dependencies. This is enforced by a subprocess test, for one reason: `Gate.enabled()` is read as a kernel-cache key at factory time, before `jax.distributed.initialize`, and anything that touched the JAX backend at import would initialize it too early. Keep any new code in `lxkit` to the same rule.
-
-`lxkit` carries policy, never tables. Symbol tables, library search paths and backend preference rows belong to the service that owns the library; `lxkit` holds the decision procedure they share.
+`import lxkit` imports only the Python standard library and declares zero runtime dependencies; all JAX imports remain inside function bodies (enforced by a subprocess test). This guarantees `Gate.enabled()` and `platform_from_env()` can run before `jax.distributed.initialize` without prematurely initializing the JAX backend. `lxkit` holds decision procedures, never service-specific symbol tables or search paths.
 
 ## Platform key and legs {: #legs }
 
-A *leg* is one native library that registers LORRAX's FFI targets under one XLA platform. The platform key is `"cpu"`, `"CUDA"` or `"ROCM"`, and every gate, router and preference row in LORRAX is written in it.
+A *leg* is a native FFI library registered under one XLA platform key: `"cpu"`, `"CUDA"`, or `"ROCM"`. Per-platform metadata needed by multiple services is stored as fields on `PlatformLeg` rather than ad-hoc branches.
 
-| name | signature | returns |
+| name | signature / type | meaning |
 |---|---|---|
-| `device_vendor` | `(device) -> str` | `"cpu"`, `"cuda"`, `"rocm"`, or the device's own platform string for an unknown vendor. Read from the device client's platform, version and device kind, never from `device.platform`, which is `"gpu"` for every GPU vendor |
-| `mesh_ffi_platform` | `(mesh, platform_map=FFI_PLATFORM_MAP) -> str` | the platform key of the mesh's first device; an unknown vendor passes through unmapped and has no native target |
-| `platform_from_env` | `(default="CUDA") -> str` | the platform key from the first entry of `JAX_PLATFORMS`, without touching the backend; for code that runs before `jax.distributed.initialize` |
-| `FFI_PLATFORM_MAP` | `Mapping[str, str]` | vendor to platform key, `{"cpu": "cpu", "cuda": "CUDA", "rocm": "ROCM"}` |
-| `LEGS` | `Mapping[str, PlatformLeg]` | every leg, by platform key |
-| `PlatformLeg` | frozen dataclass | one leg's facts: library file and its path variable (`so_name`, `so_env`), build directory, ABI symbol, the `JAX_PLATFORMS` names and device nodes that select it, XLA flag and allocator defaults, the memory model's `outside_allowance`, `memory_reserve`, `node_devices`, `distributed_context` and `second_context`, collective library and measured vendor workspace rows |
-| `leg_for_vendor` | `(vendor) -> PlatformLeg | None` | the leg of a `device_vendor` string |
-| `leg_for_platform` | `(platform) -> PlatformLeg` | the leg of a platform key, else the host leg |
-| `leg_for_jax_platform` | `(name) -> PlatformLeg | None` | the device leg a `JAX_PLATFORMS` entry selects |
-| `accelerator_legs` | `() -> tuple` | the device legs, in `LEGS` order |
-| `leg_device_present` | `(leg, *, environ=None, exists=None) -> bool` | a device of the leg is visible (a device node exists and no visibility variable such as `CUDA_VISIBLE_DEVICES` is set empty); never imports JAX |
-| `process_accelerator_leg` | `(*, environ=None, exists=None) -> PlatformLeg | None` | the device leg this process can host, decided before any JAX backend exists |
-| `accelerator_leg_to_open_first` | `(platform, opened, tried, *, environ=None, exists=None) -> str | None` | the device leg a loader must open before the host leg, because device and host builds can share library sonames and the first one mapped wins |
-
-A per-platform fact that more than one service needs is a field of `PlatformLeg`, not a branch in code. `src/ffi/fft.py` reads its leg as:
-
-```python
-leg = leg_for_vendor(device_vendor(jax.devices()[0]))
-```
+| `device_vendor` | `(device) -> str` | `"cpu"`, `"cuda"`, `"rocm"`, or unknown platform string; reads client vendor/kind rather than `device.platform` (which is `"gpu"` for all GPUs) |
+| `mesh_ffi_platform` | `(mesh, platform_map=FFI_PLATFORM_MAP) -> str` | platform key of the mesh's first device (`FFI_PLATFORM_MAP = {"cpu": "cpu", "cuda": "CUDA", "rocm": "ROCM"}`) |
+| `platform_from_env` | `(default="CUDA") -> str` | platform key from `JAX_PLATFORMS` without touching JAX |
+| `LEGS`, `PlatformLeg` | `Mapping[str, PlatformLeg]` | per-leg config: `so_name`, `so_env`, build dir, ABI symbol, `JAX_PLATFORMS` aliases, device nodes, allocator defaults, memory reserves, vendor workspace rows |
+| `leg_for_vendor`, `leg_for_platform`, `leg_for_jax_platform`, `accelerator_legs` | lookup helpers | resolve `PlatformLeg` by vendor, platform key, or `JAX_PLATFORMS` entry |
+| `leg_device_present`, `process_accelerator_leg`, `accelerator_leg_to_open_first` | pre-init device discovery | check device visibility without importing JAX; ensure device leg opens before host leg when sonames overlap |
+| `detect_node_devices` | `(leg=None, *, environ=None, default=None) -> int` | detect GPUs per node from Slurm / local devices with leg fallback |
+| `installed_plugin_names`, `installed_plugin_leg`, `startup_gpu_leg` | pre-init plugin inspection | inspect `jax_plugins` without importing them and select the GPU leg to configure at startup |
 
 ## Gates: environment-variable dials {: #gate }
 
-A `Gate` is one environment-gated, rank-local native capability: a handler called inside someone else's `shard_map` that holds no communicator. Distributed solvers that hold an MPI or NCCL communicator are chosen by argument instead ([`distrib_la` backends](distrib_la.md#backends)). LORRAX's one gate today is `LORRAX_BANDS_GEMM_FFI` (vendor batched GEMM on CPU), declared in `src/ffi/gemm.py`; `src/ffi/gate.py` subclasses `lxkit.Gate` to bind LORRAX's own library probe.
+A `Gate` governs a rank-local native capability toggle called inside a caller's `shard_map` (with no communicator). Distributed solvers with MPI/NCCL communicators are selected by argument instead ([`distrib_la` backends](distrib_la.md#backends)). LORRAX's current gate is `LORRAX_BANDS_GEMM_FFI` (CPU batched GEMM, `src/ffi/gemm.py`), using a subclass in `src/ffi/gate.py` that binds LORRAX's probe.
 
-```python
-@dataclass(frozen=True)
-class Gate:
-    env: str                    # the variable, e.g. "LORRAX_BANDS_GEMM_FFI"
-    target: str                 # default FFI target to probe
-    platforms: tuple[str, ...]  # platform keys the dial exists on
-    modes: tuple[str, ...]      # vocabulary, a subset of ("off", "on")
-    default: str                # what unset or empty means
-    off_label: str              # what =0 selects, for announcements
-    probe: Callable[[str, str], tuple[bool, str]] | None = None
-    off_policy: str = "fallback"        # or "refuse"
-    silent_platform_demote: str = ""    # non-empty: the reason an out-of-scope platform is silent
-    # plus message fields: label, resolved_msg, off_announce_msg, off_refuse_msg,
-    # platform_demote_msg, refuse_platform_msg, refuse_probe_msg
-```
+A frozen `Gate(env, target, platforms, modes, default, off_label, probe=None, off_policy="fallback", silent_platform_demote="", ...)` accepts `MODE_SPELLINGS` (`off`: `0 off false no`; `on`: `1 on true yes`; no `auto`; help strings in `MODE_HELP`) and exposes:
 
-| method | tier | returns | notes |
-|---|---|---|---|
-| `mode()` | 0, grammar | `"on"` or `"off"` | unset or empty gives `default`; an unrecognized value is announced on the rank that read it and resolves to `default`, never to `off` |
-| `enabled()` | 1, environment only | `bool` | never initializes the backend; safe before `jax.distributed.initialize`; use as a kernel-cache key |
-| `platform_ok(mesh)` | 2 | `bool` | the mesh platform is in `platforms` |
-| `require(mesh, *, target=None, announce=True)` | 2 | platform key | mode-independent; `RuntimeError` when the platform is out of scope or the probe fails, quoting the probe's reason |
-| `resolve(mesh, *, target=None)` | 2 | platform key or `None` | `None` when off or out of scope; an in-scope handler that cannot be served raises |
-| `enforce(mesh, *, announce=True)` | 2, startup | platform key or `None` | called once per gate after the mesh exists: `on` requires the handler; `off` announces the fallback or raises per `off_policy` |
+| method | tier | behavior |
+|---|---|---|
+| `mode()` | 0 | returns `"on"` or `"off"`; unset/empty or unrecognized values resolve to `default` (never silently to `"off"`), announcing grammar errors on the reading rank |
+| `enabled()` | 1 | `bool` from environment only; safe before `jax.distributed.initialize` and as a cache key |
+| `platform_ok(mesh)` | 2 | `True` when mesh platform is in `platforms` |
+| `require(mesh, *, target=None, announce=True)` | 2 | mode-independent; raises `RuntimeError` quoting the probe reason if out of scope or unusable |
+| `resolve(mesh, *, target=None)` | 2 | returns platform key, `None` when off/out-of-scope, or raises if in-scope probe fails |
+| `enforce(mesh, *, announce=True)` | 2 | startup check: `on` calls `require`; `off` announces fallback or raises per `off_policy` |
 
-The spelling table is `MODE_SPELLINGS`: `off` accepts `0 off false no`, `on` accepts `1 on true yes`; `MODE_HELP` holds the help strings. There is no `auto`. Construction raises `ValueError` for a mode or default outside this vocabulary. `dial_key(*gates) -> tuple` is `((env, enabled), ...)`, the cache-key component of every factory-time dial.
-
-Announcements follow one rule: a decision that cannot differ per rank (platform out of scope, handler resolved) prints on rank 0; one that can (a grammar error, a failed probe) prints on the rank where it happened, prefixed `[rank N]`.
-
-| function | purpose |
-|---|---|
-| `rank_id() -> int | None` | the launcher rank from `SLURM_PROCID`, `PMI_RANK` or `OMPI_COMM_WORLD_RANK`, else `jax.process_index()`; `None` for a single process |
-| `rank0() -> bool` | true on the rank that speaks for rank-invariant facts |
-| `announce_once(key, msg, *, scope="rank0", emit=True) -> bool` | print `msg` at most once per process for `key`; `scope="local"` prints on the calling rank; `emit=False` burns the key silently. `ValueError` for an empty message or a bad scope |
-| `reset_gate_state()` | forget every announcement (tests only) |
-
-To add a dial: declare the `Gate` next to the handler's `ffi_call`, never at a consumer; give it the narrowest vocabulary; write refusal messages that name the fix; export `<dial>_enabled()` and add it to every consumer's cache key; call `enforce` at startup if the layer is required.
+`dial_key(*gates) -> tuple` builds `((env, enabled), ...)` for factory cache keys. Announcements use `rank_id()` (`SLURM_PROCID`/`PMI_RANK`/`OMPI_COMM_WORLD_RANK`, else `jax.process_index()`), `rank0()`, `announce_once(key, msg, *, scope="rank0", emit=True)` (`scope="local"` prints per rank with `[rank N]`; `emit=False` suppresses printing while marking `key` seen), and `reset_gate_state()` (tests only).
 
 ## Probe vocabulary {: #probe }
 
-Every library probe in LORRAX answers in one shape so that a harness can act on it without knowing whose library it was. Two exception types separate the question every skip decision turns on:
+All library probes (`distrib_la.probe_target`, `ffi.common.ffi_loader.probe_target`) share one result/exception taxonomy so tests distinguish missing builds from broken ones:
 
 | name | meaning |
 |---|---|
-| `LibraryNotBuilt(FileNotFoundError)` | no library exists for this platform on the search path. An environment fact; a test may skip |
-| `LibraryUnusable(OSError)` | a library was found but cannot be used. A defect; a test must fail |
-| `ProbeResult(ok, reason)` | `NamedTuple`; `reason` is never empty. Unpacks like a plain `(bool, str)` pair |
-| `AVAILABLE` | `ProbeResult(True, "available")` |
-| `unknown_target(target, platform, known=())` | not a target of this platform's library: a typo or a wrong-platform request; nothing to rebuild |
-| `not_loadable(platform, exc, *, target="", hint="")` | loading failed (a missing dependency, a wrong `LD_LIBRARY_PATH`); says nothing about whether the handler is compiled |
-| `missing_symbol(target, symbol, path, *, build_hint="")` | loaded, but the handler is absent: the only reason that means rebuild |
-
-`distrib_la.probe_target` and `ffi.common.ffi_loader.probe_target` both return these.
+| `LibraryNotBuilt(FileNotFoundError)` | no library built/present on search path (test may skip) |
+| `LibraryUnusable(OSError)` | library found but broken/ABI-mismatched (test must fail) |
+| `ProbeResult(ok, reason)`, `AVAILABLE` | `NamedTuple` unpacking as `(bool, str)` with non-empty `reason`; `AVAILABLE = ProbeResult(True, "available")` |
+| `unknown_target(target, platform, known=())` | wrong platform or unknown target name (not a build issue) |
+| `not_loadable(platform, exc, *, target="", hint="")` | `dlopen` failed (e.g., missing dependency or `LD_LIBRARY_PATH`) |
+| `missing_symbol(target, symbol, path, *, build_hint="")` | library loaded without the handler symbol (rebuild needed) |
 
 ## Process-local placement {: #placement }
 
-`jax.device_put(host_array, sharding)` onto a sharding that spans several processes first all-gathers the value to assert it is equal on every process, a transient that grows with $P$. When every process already holds the same host table, these functions place only each process's own shards.
+`jax.device_put(host_array, sharding)` across multiple processes all-gathers the array to check replica equality ($O(P)$ transient). When every process already holds bit-identical host data, place only each process's own shards:
 
 | function | purpose |
 |---|---|
-| `device_put_process_local(host_array, sharding, *, check=None)` | place a process-replicated host array. `host_array` must be bit-identical on every process. A tracer or an already globally sharded array takes a real `jax.device_put`. `check=True` or `LORRAX_CHECK_REPLICA=1` restores JAX's equality assertion |
-| `device_put_process_tiles(shape, sharding, tile)` | the same placement without the whole host array: `tile(index)` returns the host value at one shard's index tuple; it must be a pure function of rank-invariant inputs |
-| `device_put_process_local_cached(host_array, sharding)` | for small control values (at most 64 KiB each, 8 MiB in total per device): returns the array placed the first time the same value was asked for. The result is shared; never donate it |
-| `placement_cache_stats() -> dict` | `{hits, misses, bypass, bytes, peak_bytes}` of the cached placement |
+| `device_put_process_local(host_array, sharding, *, check=None)` | places process-replicated host data without all-gather (`check=True` or `LORRAX_CHECK_REPLICA=1` restores JAX's check) |
+| `device_put_process_tiles(shape, sharding, tile)` | places shards without materializing the full host array; `tile(index)` returns each shard slice deterministically |
+| `device_put_process_local_cached(host_array, sharding)` | caches small control arrays ($\le$ 64 KiB each, 8 MiB/device cap); shared output must not be donated |
+| `placement_cache_stats() -> dict` | returns `{hits, misses, bypass, bytes, peak_bytes}` |
 
-`src/file_io/qp_wfn.py` places a replicated band rotation for each k point this way:
+## Collective helpers {: #collectives }
 
-```python
-U = device_put_process_local(np.asarray(U_kmn[ik], dtype=np.complex128), replicated)
-```
+Floating-point reductions across mesh axes use native hardware collectives (`jax.lax.psum` and `jax.lax.psum_scatter`) with zero extra slab transient memory; physics verification checks against $10^{-11}$–$10^{-12}$ tolerances rather than emulating fixed rank-order summation via `all_to_all`. The `ordered_*` entry points remain as uniform wrappers across services and drivers:
 
-## Rank-order reductions {: #collectives }
-
-A collective library's all-reduce adds the $P$ per-rank terms in an order taken from the physical device topology, so the same job on another device set differs in the last bit, and the ISDF fit can amplify that into visible changes in $\Sigma^c$ and quasiparticle energies. These functions move the terms with `all_to_all` / `all_gather` (bitwise, whatever the route) and add them on each device in rank order, so the result depends only on the rank count. Two ranks, one rank, and integer or boolean operands are exact anyway and go straight to the library collective.
-
-| function | use |
+| function | role |
 |---|---|
-| `ordered_psum(x, axis_name, *, slab_bytes=None)` | `lax.psum` in rank order, any pytree; inside `shard_map` |
-| `ordered_psum_scatter(x, axis_name, *, scatter_dimension=0, tiled=False, slab_bytes=None)` | `lax.psum_scatter` in rank order; same arguments and result. `ValueError` when the scattered dimension does not match the axis size |
-| `ordered_reduce(local_fn, *arrays)` | a global sum over sharded concrete arrays outside `shard_map`: `local_fn(*shards)` returns each rank's partial, which must sum away every sharded dimension; pass a module-level function (it is a cache key). `TypeError` on a tracer |
-| `ordered_sum(x, axis=None, *, keepdims=False, mesh=None, spec=None)` | `jnp.sum` with the cross-rank part in rank order; inside a traced program pass `mesh` and the operand's `spec`, or it raises `TypeError` |
-| `ordered_norm(x, axis=None, *, keepdims=False, mesh=None, spec=None)` | the 2-norm through `ordered_sum` |
-| `ordered_transient_bytes() -> int` | the fixed extra device memory these reductions may hold (two slabs); the memory model reserves it |
-| `install_reduction_guard(mode="log", dump_path=None)` | wrap `lax.psum`, `psum_scatter` and `pmean` so a raw call on a floating operand over more than two ranks is recorded (`"log"`) or refused (`"raise"`) |
-| `install_reduction_guard_from_env()` | install it from `LORRAX_REDUCTION_GUARD`; the runtime does this before the drivers import |
-| `reduction_trace() -> list` | the records the guard collected |
-
-Operands above the fixed slab size of 8 MiB are reduced in slabs inside a `fori_loop`; slabbed and one-shot results are bitwise equal. Every floating sum over a mesh axis in LORRAX must use these; a lint enforces it. A raw `lax.psum` is allowed only where the sum is exact at any rank count, marked on the same line with `# exact-reduce: <reason>`. The BSE ring exchange in `src/bse/bse_ring_comm.py` finishes its contraction this way:
+| `ordered_psum(x, axis_name, *, slab_bytes=None)` | thin wrapper over native `jax.lax.psum` for any pytree inside `shard_map` (`slab_bytes` accepted for compatibility and ignored) |
+| `ordered_psum_scatter(x, axis_name, *, scatter_dimension=0, tiled=False, slab_bytes=None)` | thin wrapper over native `jax.lax.psum_scatter` inside `shard_map` (`slab_bytes` ignored) |
+| `ordered_reduce(local_fn, *arrays)` | global reduction over concrete sharded arrays outside `shard_map` (`local_fn` must be module-level; raises `TypeError` on tracers) |
+| `ordered_sum(x, axis=None, *, keepdims=False, mesh=None, spec=None)`, `ordered_norm(...)` | cross-rank sum and 2-norm; pass `mesh` and `spec` when traced |
+| `permute_rows_local(current, source_map, *, mesh_axis, parts, is_local)` | ring permutation of distributed rows `[q, row_local, ...]` inside `shard_map` holding one local bank |
+| `ordered_transient_bytes() -> int` | returns `0` (native hardware collectives need no extra slab buffer) |
+| `install_reduction_guard(mode="log", dump_path=None)`, `install_reduction_guard_from_env()`, `reduction_trace()` | optional runtime hook (`LORRAX_REDUCTION_GUARD`: `log` or `raise`) logging or flagging raw floating `lax.psum`/`psum_scatter`/`pmean` over $> 2$ ranks |
+| `mark_varying(x, axes)`, `varying_axes(x)` | marks a zero-initialized loop state as device-varying over `axes` inside `shard_map` (`lax.pcast(..., to="varying")`, zero communication), and queries which axes `x` varies over |
 
 ```python
-U = ordered_psum(U_partial, axis_name="y")   # (batch, mu_local_x, nk), sum over y in rank order
-```
-
-`mark_varying(x, axes)` declares a loop carry built from zeros as device-varying over the mesh `axes` inside `shard_map` (`lax.pcast(x, axes, to="varying")`), with no communication. Mark only the axes the loop body introduces; a marked carry that leaves through a replicated `out_specs` is an error. `src/bse/bse_ring_comm.py`:
-
-```python
-R0 = mark_varying(jnp.zeros((X.shape[0], X.shape[1], nk, nspinor, nu_local), dtype=X.dtype),
-                  ("x", "y"))
+acc = lxkit.mark_varying(jnp.zeros(tile_shape, dtype=jnp.complex128), ("x", "y"))
+out = lxkit.ordered_psum(partial, axis_name="y")
 ```
 
 ## The memory model: `lxkit.memory` {: #memory }
 
-One implementation prices, admits and measures the device memory of every stage. A stage states its per-rank cost as a `Price`; `admit` picks the fastest route whose price fits the room; the allocator's high-water mark over the stage's timing section is then compared with the price and printed as a receipt (`memory <stage>: priced P | measured M`). Platform differences are fields of `lxkit.LEGS`.
+Every stage declares its per-rank memory footprint as a `Price`, selects the fastest fitting route via `admit()`, and logs allocator high-water receipts (`memory <stage>: priced P | measured M`):
 
-| name | signature | meaning |
-|---|---|---|
-| `Term` | `Term(fixed=0.0, spread=0.0, source="", grid=None)` | bytes per rank $=$ `fixed` $+$ `spread`$/P$ ($+$ `grid(P)`), with its provenance; `.at(ranks)` evaluates it |
-| `Price` | `Price(operands, xla, vendor, outside, ranks=1, label="", increment=False, whole=0)` | a stage's per-rank price as four `Term`s: the stage's own arrays, XLA temporaries, vendor-library workspace, and memory outside the allocator. `whole` is the largest matrix side a rank holds whole. `.bytes(ranks)`, `.terms(ranks)`, `.describe(ranks)`; prices add |
-| `priced` | `(nbytes, source, *, term="xla", spread=0.0, ranks=1, increment=False) -> Price` | a one-term price |
-| `admit` | `(stage, routes, room_bytes, *, probe=None, runs_in=None, local=False, device=True, detail=False) -> str` | the admission policy. `routes` is `((name, Price or callable[, room]), ...)`, fastest first. Returns the first route that fits; if none fits, the cheapest one runs with a warning, or with a banner and the minimum mesh size when it is over the physical limit |
-| `book` | `(price, stage=None)` | book a price as part of a stage (the innermost open section, or the next to open under that name) |
-| `room` | `(*, bucketed=True) -> int` | free planning memory per device: budget minus bytes in use, the minimum over processes. Every process must call it. Bucketed to whole GiB above 1 GiB |
-| `resolve` | `(deck_bytes=0.0, linalg="local", *, total=None, outside=None, agree=None) -> float` | sets the run budget per device once at startup; every process enters |
-| `run` | `() -> dict` | the run's figures: limit, budget, reserve, `linalg`, devices per node, platform |
-| `vendor` | `(leg, lib, op, n, ranks, itemsize, unit=None) -> Term` | a vendor workspace from the leg's measured row, for a library with no size query |
-| `unpriced` | `(what, then="priced 0")` | declare a figure nothing can price; `GATE memory_unpriced` under `LORRAX_MEMORY_STRICT=1`, else one warning |
-| `record_route`, `routes` | `(site, route, reason, *, warning=None)`; `() -> list` | record and list route decisions for the run log |
-| `sizing` | `(stages=None, *, limit_bytes=None, per_node=None, platform=None) -> dict` | the smallest square $P$ at which every priced stage fits, and the binding stage |
-| `bucket`, `reset` | | GiB bucketing; forget the run's records |
-
-A stage with a whole-matrix route and a mesh route prices both and lets `admit` choose. `src/isdf/core.py` does this for the transverse ζ factor, adding the measured LU workspace from [`distrib_la`](distrib_la.md#workspace) as a vendor term:
+| name | signature / role |
+|---|---|
+| `Term(fixed=0.0, spread=0.0, source="", grid=None)` | bytes/rank $= \text{fixed} + \text{spread}/P$ ($+ \text{grid}(P)$), evaluated by `.at(ranks)` |
+| `Price(operands, xla, vendor, outside, ranks=1, label="", increment=False, whole=0)` | four `Term`s (arrays, XLA scratch, vendor workspace, outside-allocator memory) plus `whole` (largest matrix side held whole on one rank); additive |
+| `priced(nbytes, source, *, term="xla", spread=0.0, ranks=1, increment=False)` | single-term `Price` helper |
+| `admit(stage, routes, room_bytes, *, probe=None, runs_in=None, local=False, device=True, detail=False)` | evaluates `routes` entries `(name, price_or_fn[, room])` (`Price` or callable) fastest-first; selects the first fitting route, catches `ModuleDoesNotFit` / compile-time `RESOURCE_EXHAUSTED` to try remaining routes, or falls back to the cheapest with a warning/minimum-mesh banner. Any route holding a matrix of side $\ge N_\mu/2$ whole must provide a distributed fallback or `admit()` raises `GATE nmu2_no_backup` |
+| `room(*, bucketed=True) -> int` | collective free planning budget per device: `limit - reserve - second_context - in_use` (`second_context` is `0` on CUDA/ROCm), capped by BFC contiguous free space (or CPU availability hook), minimum across ranks, bucketed to whole GiB above 1 GiB |
+| `resolve(deck_bytes=0.0, linalg="local", *, total=None, outside=None, agree=None, available=None)` | collective startup budget setup (`linalg` accepts `"local"`, `"distributed"`, or `"auto"`) |
+| `contexts(layouts=1)`, `pool_reservation(total, leg)`, `vendor(leg, lib, op, n, ranks, itemsize, unit=None)` | unreserved vendor context `Term`, pre-deck pool reservation, and measured vendor workspace lookup |
+| `set_budget(budget, *, limit_bytes=None, per_node=1, platform="test", linalg="local", second_context=0.0)`, `set_nmu(n)`, `set_sink(sink=None)`, `book(price, stage=None)` | test/replay budget setup, $N_\mu$ threshold registration, report sink, and stage booking |
+| `run()`, `receipts()`, `findings()`, `instrument()`, `routes()`, `record_route(site, route, reason, *, warning=None)`, `sizing(stages=None, *, limit_bytes=None, per_node=None, platform=None)`, `unpriced(what, then="priced 0")`, `bucket`, `reset` | run metadata, measured receipts, audit findings, route log, minimum square-$P$ estimator |
+| `resolve_diagnostics(mode=None, *, env=None)`, `diagnostics_env(mode, *, trace_path="lorrax_memory_trace.jsonl")` | maps unified `"off"`, `"trace"`, `"strict"` diagnostic levels to canonical env vars |
 
 ```python
-return memory.admit(f"transverse zeta factor {int(nq)} x {int(n_rmu)}^2", (
-    ("local", local), ("mesh", mesh_price)),
-    int(shared_device_room("transverse zeta factor")))
+route = memory.admit(stage_name, (("local", local_price), ("mesh", mesh_price)),
+                     memory.room(bucketed=False))
 ```
 
-where `mesh_price()` returns `compiled_price(...) + memory.Price(vendor=memory.Term(float(vendor), source=...), ranks=ndev)`. A route whose price holds a matrix of side at least $N_\mu/2$ whole on one rank must come with a distributed alternative, or `admit` raises `GATE nmu2_no_backup`.
+## Native-provider policy and caches {: #native-provider }
 
-## Native-provider policy {: #native-provider }
+`lxkit.native_provider` enforces binary closure attestation for LORRAX's FFI loader and `distrib_la.loader`. Each built leg records its full shared-library dependency closure (path, size, SHA-256). `locate_library(platform, *, specs, candidates, expected_abi, environ=None, not_built_cls=LibraryNotBuilt, unusable_cls=LibraryUnusable)` selects the leg before `dlopen`; `open_and_attest(path, *, platform, expected_abi, abi_symbols, build_hint, strict_unstamped=False, unusable_cls=LibraryUnusable, mismatch_cls=NativeAbiMismatch)` verifies the closure record, opens dependencies by exact path, checks the ABI version symbol, and verifies via `/proc/self/maps` that every recorded library family is mapped once (raising `GATE native-closure` on mismatch or duplicate mapping). `native_closure_identity(platform=None)` feeds persistent cache keys; `python -m lxkit.closure verify|identity <leg.so>` runs offline checks.
 
-`lxkit.native_provider` is the decision procedure that both LORRAX's FFI loader and `distrib_la.loader` use to select, open and attest a native library. Each leg's build records its full dependency closure (every library file by path, size and SHA-256). At startup, `open_and_attest(path, *, platform, expected_abi, abi_symbols, build_hint, strict_unstamped=False, ...)` checks that record against the files, opens the recorded dependencies by exact path, opens the leg, checks its ABI stamp, and then verifies from `/proc/self/maps` that each recorded library family is mapped exactly once. A missing or stale record, a wrong file or a second copy of a family refuses with `GATE native-closure`, naming the file and the remedy. `locate_library(platform, *, specs, candidates, expected_abi, ...)` selects the leg from its path variable or the build tree before any `dlopen`. `native_closure_identity(platform=None)` is the identity of the enforced closure, a component of every persistent cache key that depends on native code. `python -m lxkit.closure verify <leg.so>` checks a recorded closure without loading anything. A new service that ships its own native library should call these rather than `ctypes.CDLL` directly.
+### Persistent-cache root {: #cache }
 
-## Persistent-cache root {: #cache }
-
-| function | purpose |
-|---|---|
-| `user_cache_dir(name) -> Path` | `$SCRATCH/.cache/lorrax/<name>`, or `~/.cache/lorrax/<name>` where `SCRATCH` is unset. `name` must be one path component (`ValueError` otherwise) |
-| `atomic_write_bytes(path, data) -> Path` | publish `data` whole or not at all: write a temporary unique per host, process and call, fsync, rename over the target. Readers see the old file or the new one, never a partial one, on a shared parallel file system |
-
-The XLA compile cache, the k-convolution kernel cache (`src/ffi/fft.py`: `user_cache_dir("kconv_mathdx")`) and the vendor-kernel stores each take one subdirectory and keep their own key and pruning rules.
+- `user_cache_root() -> Path`: checks `LORRAX_CACHE_ROOT` first, then `$SCRATCH/.cache/lorrax` if `SCRATCH` is a writable directory, else `${XDG_CACHE_HOME:-~/.cache}/lorrax`.
+- `user_cache_dir(name) -> Path`: `<user_cache_root()>/<name>` (`name` must be one path component).
+- `atomic_write_bytes(path, data) -> Path`: writes to a host/PID/random temporary with `O_EXCL`, fsyncs, and renames atomically so concurrent parallel-filesystem readers never observe partial files.
 
 ## Other modules {: #other-modules }
 
-These are not re-exported from `lxkit` and are imported by path when needed.
-
-| module | purpose |
-|---|---|
-| `lxkit.testing` | the shared pytest harness, installed as a `pytest11` plugin: an autouse fixture that resets announcement state, `absent_or_broken` (skip on `LibraryNotBuilt`, fail on `LibraryUnusable`), device and machine requirements. The one module that imports pytest |
-| `lxkit.deck_doctor` | a login-node preflight of one GW input file, run by the `lx` launcher in a one-rank step |
-| `lxkit.launcher_policy` | the `lx` launcher's pure policy: allocation pins, per-node GPU geometry, checkout selection |
-| `lxkit.memory_residuals` | `python -m lxkit.memory_residuals trace.json`: the per-section residual table of a `LORRAX_MEMORY_TRACE` |
-| `lxkit.closure` | `python -m lxkit.closure verify|identity <leg.so>` |
+Not re-exported at top level; import by path: `lxkit.testing` (`pytest11` plugin with `absent_or_broken` skip/fail helper and device markers), `lxkit.deck_doctor` (login-node GW deck preflight), `lxkit.launcher_policy` (`lx` allocation and checkout rules), `lxkit.memory_residuals` (`python -m lxkit.memory_residuals trace.json`), and `lxkit.closure`.
 
 ## Environment variables {: #env }
 
 | variable | read by | effect |
 |---|---|---|
-| `JAX_PLATFORMS` | `platform_from_env`, `process_accelerator_leg` | first entry selects the platform before the backend exists |
-| `SLURM_PROCID`, `PMI_RANK`, `OMPI_COMM_WORLD_RANK` | `rank_id` | the launcher rank, read before `jax.process_index()` |
-| `LORRAX_BANDS_GEMM_FFI` | the CPU GEMM `Gate` | `0` runs the XLA dot fallback, announced |
-| `LORRAX_CHECK_REPLICA=1` | `device_put_process_local` | restore JAX's cross-process equality assertion (and its all-gather) |
-| `LORRAX_REDUCTION_GUARD=log|raise` | `install_reduction_guard_from_env` | record or refuse raw floating `psum`s (the records are read with `reduction_trace()`) |
-
-| `LORRAX_MEMORY_RECEIPTS=calibrate` | `lxkit.memory` | wait on priced stages and read the allocator in every section, for exact receipts |
-| `LORRAX_MEMORY_STRICT=1` | `lxkit.memory` | an unpriced figure raises `GATE memory_unpriced`; a price without provenance is a finding |
-| `LORRAX_MEMORY_TRACE=<path>` | `lxkit.memory` | one JSON line per closed section: live arrays, allocator readings, executables |
-| `SCRATCH` | `user_cache_dir` | root of the persistent caches |
+| `JAX_PLATFORMS` | `platform_from_env`, `process_accelerator_leg` | selects platform before JAX init |
+| `SLURM_PROCID`, `PMI_RANK`, `OMPI_COMM_WORLD_RANK` | `rank_id` | pre-init launcher rank |
+| `LORRAX_BANDS_GEMM_FFI` | CPU GEMM `Gate` | `0` selects XLA dot fallback (announced) |
+| `LORRAX_CHECK_REPLICA=1` | `device_put_process_local` | restores JAX's cross-process equality all-gather |
+| `LORRAX_REDUCTION_GUARD=log\|raise` | `install_reduction_guard_from_env` | logs or rejects raw floating `lax.psum` over $> 2$ ranks |
+| `LORRAX_MEMORY_RECEIPTS=calibrate` | `lxkit.memory` | synchronizes priced stages for exact allocator receipts |
+| `LORRAX_MEMORY_STRICT=1` | `lxkit.memory` | raises `GATE memory_unpriced` on unpriced terms; flags missing provenance |
+| `LORRAX_MEMORY_TRACE=<path>` | `lxkit.memory` | writes one JSON line per closed timing section |
+| `LORRAX_NMU2_BACKUP=report` | `lxkit.memory` | reports instead of raising on missing distributed backup for $\ge N_\mu/2$ matrices |
+| `LORRAX_DEBUG_PRINT`, `LORRAX_MEM_DEBUG`, `LORRAX_SANITY` | `memory.resolve_diagnostics` | unified diagnostics switches (`off` / `trace` / `strict`) |
+| `LORRAX_CACHE_ROOT`, `SCRATCH`, `XDG_CACHE_HOME` | `user_cache_root` | persistent cache root (in priority order) |
 
 ## Invariants and gotchas {: #gotchas }
 
-- **Never import JAX at module scope in `lxkit`.** The stdlib-only import is a tested property that `Gate.enabled()` depends on.
-- **Platform from the device, not the string.** `device.platform` is `"gpu"` on both NVIDIA and AMD; use `device_vendor` or `mesh_ffi_platform`.
-- **A grammar error never turns a dial off.** A misspelled value resolves to the gate's default, so a typo cannot disable a required path.
-- **Explicit requests are never downgraded.** `Gate.require` raises; only `resolve` returns `None` for an out-of-scope platform, and it says so unless the gate records why it is silent.
-- **Absent is not broken.** Catch `LibraryNotBuilt` to skip; let `LibraryUnusable` fail.
-- **Replicated means bit-identical.** `device_put_process_local` trusts that every process passes the same bytes; with the check off, a mismatch is not detected.
-- **Use ordered reductions for floating sums.** A raw `lax.psum` over more than two ranks needs an `# exact-reduce:` justification, and `jnp.sum` over a sharded axis hides a topology-ordered all-reduce; use `ordered_sum` or `ordered_reduce`.
-- **`memory.room()` and `memory.resolve()` are collective.** Every process must call them, in the same order.
-- **Price with provenance.** Every nonzero `Term` should carry a `source`; under `LORRAX_MEMORY_STRICT=1` one without is a finding.
-- **Two `dial_key`s.** `lxkit.dial_key(*gates)` keys on the gates passed to it; `distrib_la.dial_key()` takes no arguments and covers `distrib_la`'s own factory-time settings. They are different functions.
+- **Keep `lxkit` stdlib-only at import time.** Module-scope JAX imports break pre-init gate and platform probes.
+- **Read vendor via `device_vendor`, not `device.platform`.** Both NVIDIA and AMD report `device.platform == "gpu"`.
+- **Distinguish `LibraryNotBuilt` from `LibraryUnusable`.** Tests skip on missing builds and fail on broken ones.
+- **`memory.room()` and `memory.resolve()` are collective.** Every rank must enter them in the same order.
+- **`lxkit.dial_key(*gates)` differs from `distrib_la.dial_key()`.** The first keys on explicit gates; the second takes no arguments and keys `distrib_la` factory settings.
 
 ## Where LORRAX uses it {: #consumers }
 
 | file | purpose |
 |---|---|
-| `services/distrib_la/src/distrib_la/loader.py`, `src/ffi/common/ffi_loader.py` | `native_provider.locate_library`, `open_and_attest`, `legs`, probe vocabulary |
-| `services/distrib_la/src/distrib_la/resolve.py`, `subspace.py` | `device_vendor`, `leg_for_vendor`, `FFI_PLATFORM_MAP` for the backend platform key |
-| `src/ffi/gate.py`, `src/ffi/gemm.py` | the LORRAX `Gate` subclass and the `LORRAX_BANDS_GEMM_FFI` dial |
-| `src/ffi/fft.py` | leg lookup and `user_cache_dir` for the k-convolution kernels |
-| `src/common/gpu_utils.py` | `memory.resolve` and `memory.room`: the run budget and the free room |
-| `src/runtime/aot_memory.py` | `memory.admit` of compiled program chunks |
-| `src/isdf/core.py`, `src/isdf/zeta_mubatch.py` | `memory.admit` and `memory.book` for the ζ factor and the ζ fit G tiles; `ordered_psum` in the fit |
-| `src/bandstructure/fh_interp.py` | `memory.admit` for H-transform interpolation stages |
-| `src/bse/bse_ring_comm.py`, `src/bse/bse_stack_matvec.py` | `ordered_psum`, `mark_varying` in the BSE kernel matrix-vector products |
-| `src/gw/qsgw_density.py`, `src/gw/head_correction.py`, `src/gw/cd/sigma.py` | `ordered_psum` in QSGW density, head and contour-deformation Σ sums |
-| `src/file_io/qp_wfn.py`, `src/isdf/galerkin.py`, `src/bse/bse_nontda.py` | `device_put_process_local` for replicated host tables |
-| `src/file_io/parallel_transport.py` | `ordered_sum` in link-quality norms |
-| `src/runtime/vendor_kernels.py` | `user_cache_dir` and `LEGS` for vendor kernel stores |
+| `services/distrib_la/src/distrib_la/loader.py`, `src/ffi/common/ffi_loader.py` | `native_provider`, `legs`, probe vocabulary |
+| `services/distrib_la/src/distrib_la/resolve.py`, `services/distrib_la/src/distrib_la/subspace.py` | `device_vendor`, `leg_for_vendor`, `FFI_PLATFORM_MAP` |
+| `src/ffi/gate.py`, `src/ffi/gemm.py`, `src/ffi/fft.py` | `Gate` subclass (`LORRAX_BANDS_GEMM_FFI`), leg lookup, `user_cache_dir` |
+| `src/common/gpu_utils.py`, `src/runtime/aot_memory.py` | `memory.resolve`, `memory.room`, `memory.admit` |
+| `src/isdf/{core,zeta_mubatch}.py`, `src/bandstructure/fh_interp.py` | `memory.admit`, `memory.book`, `ordered_psum` |
+| `src/bse/bse_stack_matvec.py`, `src/gw/v_q_g_flat.py`, `services/distrib_la/src/distrib_la/{_native2d,local_eigh}.py` | `mark_varying`, `ordered_psum` |
+| `src/gw/{qsgw_density,head_correction}.py`, `src/gw/cd/sigma.py`, `src/file_io/parallel_transport.py` | `ordered_psum`, `ordered_sum` (Berry-curvature overlap link-quality norms) |
+| `src/file_io/qp_wfn.py`, `src/isdf/galerkin.py`, `src/bse/bse_nontda.py`, `src/gw/lr_channels.py` | `device_put_process_local`, `device_put_process_tiles` |
+| `src/runtime/vendor_kernels.py` | `user_cache_dir`, `LEGS` |

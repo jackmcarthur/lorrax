@@ -5,384 +5,100 @@ page: files
 
 # Files
 
-`gw.gw_jax` Formats of the files gw_jax reads and writes.
+`gw.gw_jax` Formats and path rules for every file the GW driver reads and writes.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="gw" data-page="files"></div>
 
 ## Inputs {: #inputs }
 
-| File | Input key | Produced by | Note |
+Here `<run>` denotes the directory containing the `-i` input file, and `tmp/` is always `<run>/tmp`. If `<run>` is on CFS or DVS, symlink `tmp` to a striped directory on `$PSCRATCH`.
+
+| File | `lorrax.toml` key | Produced by | Role |
 |---|---|---|---|
-| input file | `-i` | user | Its directory is the run directory `<run>`. |
-| `WFN.h5` | `wfn_file` | QE + `pw2bgw`, or [nscf](../nscf/index.md) | BerkeleyGW format. Its content fingerprint is stamped into the ISDF tensor file and `qp_wfn_rotations.h5`. |
-| `centroids_frac_<N>.txt` | `centroids_file` | [centroids](../../utilities/centroids.md) | $N_\mu$ rows, on the FFT grid or on the centroid lattice its header names. Its content hash is stamped into the ISDF tensor file. |
-| `centroids_frac_<N>_current.txt` | `centroids_file_current` | [centroids](../../utilities/centroids.md) | Bispinor runs only. |
-| `kin_ion.h5` | `kin_ion_file` | [kin-ion](../../utilities/kin-ion.md) | $\langle m\bk\vert T+V^{\mathrm{ion}}\vert n\bk\rangle$, no Hartree term. |
-| `dipole.h5` | none: fixed name in `<run>` | [dipole](../../utilities/dipole.md) | The $\bq\to0$ head, with `wcoul0_source = s_tensor` (the default); the full head (`head_correction = full`) reads it under either source. |
-| `eps0mat.h5` | none: fixed name in `<run>` | BerkeleyGW `epsilon` | Only with `wcoul0_source = epshead`. |
-| `parallel_transport.h5` | `parallel_transport_file` | [dipole](../../utilities/dipole.md) | QSGW head update `parallel_transport`. |
-| Hall pseudovector file | `static_gauge_hall_file` | [dipole](../../utilities/dipole.md) | Empty means $\sigma_H=0$. |
-| BerkeleyGW `vcoul` and its WFN | `bgw_vcoul_file`, `bgw_vcoul_sym_wfn` | BerkeleyGW | Only with `use_bgw_vcoul = true`. |
-| `qp_wfn_rotations.h5` | `sc_initial_qp_rotations_file` | an earlier GW run | Seeds a QSGW run. An `sc_checkpoint.h5` beside it continues the trajectory. |
-| `tmp/isdf_tensors_<N_mu>.h5` | `restart = true` | an earlier GW run | The [ISDF tensor file](#restart). |
-| `tmp/zeta_q.h5` | none | an earlier GW run | Reused when its fit provenance matches ([Caches](dependencies.md#caches)). |
-| `tmp/v_q_bispinor.h5` | `restart = true`, bispinor | an earlier GW run | Must pair with the ISDF tensor file. |
+| `lorrax.toml` | `-i` (CLI) | user | Unified input deck; legacy `[cohsex]` INI also parses. |
+| `WFN.h5` | `[system] wfn_file` | QE + `pw2bgw`, or [nscf](../nscf/index.md) | BerkeleyGW wavefunction whose SHA-256 fingerprint is recorded in restart and rotation files. |
+| `centroids_frac_<N>.txt` | `[gw] centroids_file` (auto-discovered) | [centroids](../../utilities/centroids.md) | $N_\mu$ ISDF points whose content hash is verified on restart. |
+| `centroids_frac_<N>_current.txt` | `[gw] centroids_file_current` (auto-discovered) | [centroids](../../utilities/centroids.md) | Transverse-current centroids for `relativity = "4c"` only. |
+| `kin_ion.h5` | `[gw] kin_ion_file` | [kin-ion](../../utilities/kin-ion.md) | $\langle m\bk\vert T + V^{\mathrm{ion}}\vert n\bk\rangle$ without the Hartree term. |
+| `dipole.h5` | fixed `<run>/dipole.h5` | [dipole](../../utilities/dipole.md) | Velocity matrix elements for the $\bq \to 0$ head; `gw.gw_jax` always reads `<run>/dipole.h5`. |
+| `<dense_dipole.h5>` | `[gw] head_correction = "<path>.h5"` | [dipole](../../utilities/dipole.md) | Optional dense-$\bk$ velocity file for scalar insulator DFT heads (`head_dense_file`). |
+| `parallel_transport.h5` | `[gw] parallel_transport_file` | [dipole](../../utilities/dipole.md) | Berry curvature data for the QSGW velocity commutator $[\mathbf{A}_\bk, \Sigma_\bk]$. |
+| `static_gauge_hall.h5` | `[expert] static_gauge_hall_file` | [dipole](../../utilities/dipole.md) | Optional Hall pseudovector for four-current runs; empty means $\sigma_H = 0$. |
+| `hubbard_input`, `occup.txt` | `[gw] hubbard_input`, `hubbard_occupations` | QE DFT+U | Required when `WFN.h5` binds a DFT+U QE XML schema. |
+| `qp_wfn_rotations.h5` | `[gw] sc.initial_qp_rotations_file` | earlier GW run | Seeds QSGW; a matching `sc_checkpoint.h5` in the same directory resumes Anderson history. |
+| `tmp/isdf_tensors_<N>.h5` | `[gw] restart = "auto"` or `true` | earlier GW run | Reusable [ISDF tensor bundle](#restart), paired with `tmp/v_q_bispinor.h5` on 4c runs. |
+| `tmp/zeta_q.h5` | fixed | earlier GW run | Reused on fresh fits with matching provenance; optional on GW restarts when `W0_lr_bare` is embedded in `tmp/isdf_tensors_<N>.h5` ([Caches](dependencies.md#caches)). |
+| `eps0mat.h5`, `vcoul`, `cd_chi0_rules.pkl` | `[expert]` keys | BGW / `gw.cd.chi0_rules` | Optional comparison or contour-deformation inputs. |
 
-Relative paths in `wfn_file`, `centroids_file`, `centroids_file_current`, `kin_ion_file`, `bgw_vcoul_file`, `bgw_vcoul_sym_wfn`, `parallel_transport_file`, `static_gauge_hall_file`, `sigma_diag_file`, `eqp0_file`, `eqp1_file`, `report_file`, `sigma_omega_h5_file` and `sc_initial_qp_rotations_file` resolve against `<run>`. `sigma_freq_debug_file` and `sc_dump_dir` are used as given, so a relative value resolves against the launch directory.
+Relative paths in deck keys resolve against `<run>`, except `mc_average_placement_vcoul`, `cd_chi0_rules_file`, `sigma_freq_debug_file`, and `sc_dump_dir`, which resolve against the process working directory.
 
-## Outputs {: #outputs }
+## Outputs at a glance {: #outputs }
 
-`tmp/` is `<run>/tmp`. Every text file is written on the WFN's irreducible wedge, one block per WFN k point.
+Text outputs are written on the WFN irreducible wedge, with one block per WFN $\bk$-point.
 
-<div class="file-list" markdown>
+| File | Written when | Contents |
+|---|---|---|
+| `<run>/gwjax.out` | always (`report_file`) | 92-column production report ([format](#report)), mirrored to rank-0 stdout. |
+| `<run>/eqp0.dat`, `<run>/eqp1.dat` | always | BerkeleyGW-format QP energies ([format](#eqp)); identical in QSGW. |
+| `<run>/sigma_diag.dat` | always (`sigma_diag_file`) | Per-band diagonal $\Sigma$ breakdown ([format](#sigma-diag)). |
+| `<run>/eqp_g0w0.dat` | dynamic one-shot | Diagonal $T + V^{\mathrm{ion}} + V^{\mathrm H} + \Sigma^{xc}(E_{n\bk})$ ([format](#eqp-g0w0)). |
+| `<run>/sigma_mnk.h5` | dynamic modes | Band-matrix $\Sigma$ tensor and assembly receipts ([format](#sigma-mnk)). |
+| `<run>/qp_wfn_rotations.h5` | always | Unitary rotations $U_\bk$ and $E^{\mathrm{QP}}$ ([format](#rotations)). |
+| `<run>/WFN_qp.h5` | `write_wfn_h5 = true` | Rotated BerkeleyGW wavefunction ([format](#wfn-qp)). |
+| `tmp/isdf_tensors_<N>.h5` | `write_restart_tensors = true` | ISDF bundle v3 with $V_\bq$, $W_0$, head scalars, `W0_lr/`, embedded `W0_lr_bare`, and parent faces ([format](#restart)). |
+| `tmp/zeta_q.h5` | `write_restart_tensors` and `[gw] write_zeta_file` | Reciprocal-space $\zeta_{\bq\mu}(\bG)$ vectors; skip with `write_zeta_file = false` to save ~0.4–5 TB on large grids ([format](#zeta)). |
+| `tmp/mpa/<label>_tangential/` | tangential mode | Shared-pole model `model.h5` and JSON receipts ([format](#tangential-stores)). |
+| `tmp/sigma_checkpoint_oneshot*.h5` | slow one-shot tangential | On-shell or debug-grid $\Sigma$ checkpoint reused on `restart = true`. |
+| `<run>/sc_seed/sc_checkpoint.h5`, `eqp0_iter<NNNN>.dat`, `dipole_qsgw.h5` | QSGW | Anderson checkpoint, per-map QP energies, and QP velocity ([QSGW outputs](../../theory/qsgw.md#out-files)). |
+| `sigma_freq_debug.dat` | `sigma_freq_debug_output = true` | Detailed per-band and head decomposition ([format](#freq-debug)). |
+| `sigma_lorentz_{oneshot,iterNNNN}.h5` | 4c + `sigma_lorentz_debug_output` | On-shell CC, CT+TC, and TT matrices ([format](#bispinor)). |
+| `cd_sigma_own_energy.npz`, `cd_sigma_receipt.json`, `cd_leak_ledger.csv` | `frequency_dependence = "cd"` | Contour-deformation diagonal self-energy, receipt, and pole-leak ledger. |
 
-`<run>/eqp0.dat`, `<run>/eqp1.dat`
-:   BerkeleyGW-format QP energies (`eqp0_file`, `eqp1_file`). In a QSGW run both hold the converged spectrum ([Terminal files](../../theory/qsgw.md#out-files)).
+## Text outputs and run report {: #eqp }
 
-`<run>/sigma_diag.dat`
-:   The diagonal of Σ per $\bk$ and band, decomposed (`sigma_diag_file`).
-
-`<run>/eqp_g0w0.dat`
-:   Dynamic one-shot runs: the diagonal of $T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{xc}(E_{n\bk})$.
-
-`sigma_freq_debug.dat`
-:   `sigma_freq_debug_output = true` only: the per-band decomposition table (`sigma_freq_debug_file`). Not written by a dynamic QSGW run on shell.
-
-`<run>/sigma_mnk.h5`
-:   `gn_ppm`, `hl_ppm` and `tangential` only: the Σ band matrices and the eqp assembly receipt (`sigma_omega_h5_file`).
-
-`<run>/qp_wfn_rotations.h5`
-:   $U_\bk$ and $E^{\mathrm{QP}}_{n\bk}$ with the source-WFN fingerprint.
-
-`<run>/WFN_qp.h5`
-:   The orbitals rotated by $U$, with $E^{\mathrm{QP}}$ (`write_wfn_h5 = true`, the default).
-
-`tmp/isdf_tensors_<N_mu>.h5`
-:   The ISDF tensor file: $V_\bq$, $W_0$, the head scalars and the parent wavefunction faces (`write_restart_tensors = true`, the default).
-
-`tmp/zeta_q.h5`
-:   $\zeta_{\bq\mu}(\bG)$ with its fit provenance.
-
-`tmp/mpa/`
-:   Tangential models and exports.
-
-`tmp/sigma_checkpoint_oneshot_on_shell.h5`, `tmp/sigma_checkpoint_oneshot.h5`
-:   One-shot tangential runs whose Σ sweep took at least 5× its predicted write (`write_restart_tensors = true`): the swept on-shell pair and slots, or under `sigma_omega_grid_debug = true` the Σ(ω) cubes. Reused on `restart = true`.
-
-`<run>/gwjax.out`
-:   The run report (`report_file`).
-
-</div>
-
-## eqp0.dat and eqp1.dat format {: #eqp }
-
-`eqp_bgw.write_bgw_eqp`
-{: .in-code }
-
-Plain text in BerkeleyGW's `sigma_main.f90` layout, after one provenance line:
+**`eqp0.dat` and `eqp1.dat`** follow BerkeleyGW's standard `eqp` text layout. Numeric $\bk$-point blocks begin immediately on line 1, while provenance, bispinor carrier, and QSGW `#` comments are placed in the footer after the last block so BerkeleyGW parsers read the file without modification:
 
 ```text
-# Generated by LORRAX <version> at 2026-10-19 08:41:07 UTC
   0.000000000  0.000000000  0.000000000       8
        1       1   -5.812330000   -6.420118000
        1       2    6.204411000    5.719882000
      ...
+# Generated by LORRAX <version> at <UTC timestamp>
 ```
 
-| Field | Content |
-|---|---|
-| line 1 | `# Generated by LORRAX <version> at <UTC time>` |
-| line 2, bispinor runs | `# four_current_carrier = pauli_charge_rkb_current_v1` |
-| block header `(3f13.9, i8)` | $\bk$ in crystal coordinates, then the number of band rows |
-| col 1 `i8` | spin index, always `1` |
-| col 2 `i8` | absolute band index, 1-based |
-| col 3 `f15.9` | $E_{n\bk}$, eV |
-| col 4 `f15.9` | $E^{\mathrm{QP}}_{n\bk}$, eV |
+Each block header lists the crystal $\bk$-point and band count in `(3f13.9, i8)` format. Each subsequent row uses `(2i8, 2f15.9)` format to list the spin channel `1`, the 1-based band index from `1` to $b_3 = n_{\mathrm{occ}} + n_{\mathrm{cond}}$, the starting energy $E_{n\bk}$, and the quasiparticle energy $E^{\mathrm{QP}}_{n\bk}$ in eV. In one-shot runs, `eqp0.dat` records $E_{n\bk} + \Delta_{n\bk}$ and `eqp1.dat` records $E_{n\bk} + Z_{n\bk}\Delta_{n\bk}$ using the exact unclipped $Z_{n\bk}$. Any non-finite $Z$ or energy stops the run unless `LORRAX_ALLOW_NONFINITE_RESULT=1` is set. Static treatments have $Z = 1$ so both files agree, and QSGW writes the converged eigenvalues to both files. When band extrapolation is enabled, compare the `eqp0_raw` and `eqp1_raw` columns of `sigma_diag.dat` against unextrapolated BerkeleyGW runs at the same `number_bands`.
 
-Rows run over the Σ window, bands `1` to $b_3 = n_{\mathrm{elec}}+n_{\mathrm{cond}}$. The writer refuses a non-finite energy, and re-reads the file to confirm that it parses to finite numbers; `LORRAX_ALLOW_NONFINITE_RESULT=1` writes it anyway.
+<span id="sigma-diag"></span>**`sigma_diag.dat`** opens with header comments followed by one `k-point <i>:` and `# kcrys` block per wedge $\bk$-point, with all energies in eV and 0-based band index `n` within the $\Sigma$ window. Dynamic runs print `sigX`, `sigC`, and `sigXC`, while static runs print `sigSX`, `sigCOH`, and `sigTOT`, followed by `VH` (plus `Hdir` when transverse direct fields are present), `Eo`, and unclipped `Z` on linearized one-shot runs. Four-component runs add the sector breakdown `sigCC`, `sigTT`, `sigCT`, and `sigC_odd`, and runs with band extrapolation append the unextrapolated `sigC_raw`, `eqp0_raw`, and `eqp1_raw` columns. Because on-shell dynamic QSGW does not evaluate $\Sigma^c$ at $E_{\mathrm{DFT}}$, `sigC` and `sigXC` are omitted and listed on `# omitted:` unless `sigma_omega_grid_debug = true`.
 
-In a one-shot run `eqp0.dat` holds $E_{n\bk}+\Delta_{n\bk}$ and `eqp1.dat` holds $E_{n\bk}+Z_{n\bk}\Delta_{n\bk}$, with $\Delta_{n\bk}$ the diagonal of $T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{xc}(E_{n\bk})$ minus $E_{n\bk}$. Static treatments have $Z=1$, so the two files are equal. With band extrapolation on, compare the `eqp0_raw` and `eqp1_raw` columns of `sigma_diag.dat` with BerkeleyGW.
+<span id="eqp-g0w0"></span>**`eqp_g0w0.dat`** is written on dynamic one-shot runs (`gn_ppm`, `hl_ppm`, and `tangential`) using the same $\bk$-block layout as `sigma_diag.dat`. Each row prints the band index `n`, $E_{\mathrm{DFT}}$, and the complex diagonal `Re` and `Im` of $T + V^{\mathrm{ion}} + V^{\mathrm H} + \Sigma^{xc}(E_{n\bk})$ in eV. These values are diagonal matrix elements rather than eigenvalues of the quasiparticle Hamiltonian.
 
-$Z$ is not clipped: the log counts states with $Z$ outside $(0,1]$, and a non-finite $Z$ refuses (`GATE z_factor_finite`).
+<span id="freq-debug"></span>**`sigma_freq_debug.dat`** is an optional tab-separated diagnostic table enabled by `sigma_freq_debug_output = true`. For each band it breaks down `E_dft`, `Edft-Ef`, `kin_ion`, `V_H`, `Hdir`, bare exchange, head terms, correlation (or static `sex_0` and `coh_0`), and the assembled `eqp0` and `eqp1`. Dynamic on-shell QSGW skips this file unless `sigma_omega_grid_debug = true`.
 
-In a QSGW run both files hold the same spectrum, the eigenvalues of the accepted map, with two `#` comment lines saying so.
+<span id="report"></span>**`gwjax.out`** is a fixed-width 92-column report using decimal GB throughout, written by rank 0 and mirrored to rank-0 stdout with no JSON sidecar. Its sections appear in order:
 
-## sigma_diag.dat format {: #sigma-diag }
+1. **Banner and `RESOURCES`:** MPI ranks, CPU cores, GPUs, and memory budget, with `--verbose` adding processor-mesh and math-kernel details.
+2. **`INPUT FLAGS`, `METHOD`, `PARAMETERS`:** non-default keys grouped by TOML table, physical route summary, and effective parameters with their deck or default source.
+3. **`INPUT FILES`:** upfront preflight table checking every required file, size, $\bk$-grid and band extent, and WFN provenance before Stage 1.
+4. **`WAVEFUNCTIONS`, `SYMMETRY`, `K POINTS`, `BAND WINDOWS`:** system summary, $\bk$-point list, and 1-based `[lo:hi]` band slices for occupied states, requested valence, protected QP, $\chi^0$ and $\Sigma$ sums, $\zeta$ fit, semicore, and centroid count.
+5. **`MEMORY PLAN`:** estimated per-stage device peak (`Est Peak`), fraction of budget, headroom, `Host Est` (per-rank host RAM peak on GPU runs, plus `host peak est.` summary and upfront host-RAM warnings above 85% of node RAM), dominant allocation, and upfront OOM warnings naming the minimum square GPU grid $P$.
+6. **Numbered stages (`[i/N]`):** timestamped `[HH:MM:SS]` milestones, compact one-line `[minimax]` quadrature and `[head_dft]` $\bq \to 0$ head summaries (showing rule nodes/error, head source, band range, and static `eps0` or metallic `Drude` diagonal), file writes, and `=>` summaries covering four stages on screened one-shot runs, or three stages on `hf` and QSGW runs with per-map `SC map N` cards and a convergence table.
+7. **`RESULTS`, `TIMING`, `WARNINGS`, `OUTPUT FILES AND INPUTS`:** gap table on insulators (DFT, `eqp0`, `eqp1`, `H(QP)` or QSGW) or shift summary on metals, hierarchical wall times with `device GB` and `host GB` memory peaks, warning rollup, file inventory, and a `COMPLETED` or `ERROR` footer.
 
-`sigma_output.write_sigma_to_file`
-{: .in-code }
+## Quasiparticle and self-energy HDF5 files {: #sigma-mnk }
 
-A header, then one block per $\bk$. All values are in eV.
+**`sigma_mnk.h5`** is written by dynamic modes (`gn_ppm`, `hl_ppm`, and `tangential`) in eV on the symmetry-star wedge. Because star-wedge order can permute `WFN.h5`'s $\bk$-list on reduced meshes, match rows to WFN data by comparing `kpoints_stored_crys` modulo a reciprocal lattice vector rather than by row index. By default, the file uses the on-shell layout containing `sigma_total_kij_ev` and `sigma_c_kij_ev` (shape `[2, N_s, N_b, N_b]`, with slots 0 and 1 evaluated at $E_m$ and $E_n$), `sigma_sx_kij_ev`, `hartree_kij_ev`, the exact on-shell derivative `sigma_c_onshell_dsigma_kn`, optional band-extrapolation arrays, and `sigma_xc_qsgw_kij_ev` when `write_qsgw_datasets = true`. Enabling `sigma_omega_grid_debug = true` replaces the on-shell arrays with `omega_ev` and full `[N_omega, N_s, N_b, N_b]` cubes. QSGW writes `sigma_mnk.h5` once after convergence in the converged QP basis.
 
-```text
-# Generated by LORRAX <version> at 2026-10-19 08:41:07 UTC
-# Sigma output (all in eV)
-# sigXC = sigX + sigC
-# Z is 1/(1 - dRe sigC/dw) from the exact on-shell derivative at E_DFT
-# sigC_raw, eqp0_raw, eqp1_raw: raw = band sum truncated at N bands, no spectral_shell tail; compare to BerkeleyGW at the same number_bands
-# k-basis: irreducible wedge, 8 k-points; each block states its crystal coordinate on a '# kcrys' line
+<span id="rotations"></span>**`qp_wfn_rotations.h5`** stores the unitary rotations `U_mnk` ($U_{kmn} = \langle m\,\mathrm{DFT} \mid n\,\mathrm{QP}\rangle$), quasiparticle energies `E_qp_nk_rydberg` and `E_qp_nk_hartree`, the 0-based `band_range` $[b_0, b_3)$, $\bk$-point maps, the source-WFN SHA-256 fingerprint, and QSGW occupation metadata. One-shot runs normally store the full Brillouin zone, while `qp_rotations_k_storage = "ibz"` or `"auto"` reduces storage to the wedge whenever exact unfolding holds. During QSGW, intermediate maps also write `sc_seed/qp_wfn_rotations.h5` for checkpointing.
 
-k-point 0:
-# kcrys     0.000000000    0.000000000    0.000000000
-----------------------------------------------------------------------------------------------------
-n=0   sigX=  -17.412337              sigC=    5.102118+ -0.213440i  sigXC=  -12.310219+ -0.213440i  VH=  ...
-```
+<span id="wfn-qp"></span>**`WFN_qp.h5`** is a BerkeleyGW-format wavefunction on the source WFN's $\bk$-set and G-vectors, with active bands $[b_0, b_3)$ rotated by $U_\bk$ and `mf_header/kpoints/el` updated to $E^{\mathrm{QP}}$ (along with fixed-$N$ smeared occupations in metallic QSGW). Root metadata records the QP-WFN scheme, active band range, and source details so downstream readers block applying a second QP correction on top. One-shot runs on a symmetry-reduced WFN skip writing `WFN_qp.h5` with a message because one-shot $\Sigma$ is assembled on the full zone, whereas QSGW writes it directly on the WFN wedge.
 
-| Item | Content |
-|---|---|
-| `# <total> = <x> + <corr>` | `sigXC = sigX + sigC` in `gn_ppm`, `hl_ppm` and `tangential`; `sigTOT = sigSX + sigCOH` in `cohsex` and `x_only` |
-| optional header lines | the `sigCC`/`sigTT`/`sigCT` sum rule, the `sigC_odd` definition, the `Z` definition, the raw-column note, `star_spread_ev` diagnostics, a `# omitted:` line naming dropped columns |
-| `k-point <i>:` | position in the wedge, 0-based |
-| `# kcrys` `(3f15.9)` | $\bk$ in crystal coordinates |
-| `n=<i>` | band position in the Σ window, 0-based |
-| `sigX` / `sigSX` | bare exchange, or screened exchange |
-| `sigC` / `sigCOH` | $\Sigma^c(E_{n\bk})$, or Coulomb hole |
-| `sigXC` / `sigTOT` | their sum |
-| `sigCC`, `sigTT`, `sigCT` | bispinor runs: the charge, transverse and mixed sectors of the total |
-| `sigC_odd` | bispinor runs with broken time reversal: the odd part of $\Sigma^c$ |
-| `VH` | $V^{\mathrm H}$; `Hdir` when a transverse direct field is added |
-| `Eo` | $E_{n\bk}$ |
-| `Z` | the eqp1 factor, unclipped; only when eqp1 is linearized at $E_{n\bk}$ |
-| `sigC_raw`, `eqp0_raw`, `eqp1_raw` | one-shot runs with band extrapolation: the band sum truncated at `number_bands_sigma`, and the eqp pair built from it |
+## Restart, screening, and bispinor caches {: #restart }
 
-Fields are `{:>12.6f}`; `eqp0_raw` and `eqp1_raw` are `{:>15.9f}`. A column that is complex anywhere in the file carries `+{:>10.6f}i` on every row; a real column is padded with 12 spaces, so columns stay aligned. In a QSGW run `sigma_diag.dat` holds the final Σ on the mean-field states; a dynamic QSGW run on shell has no $\Sigma^c(E_{n\bk})$ there, so `sigC` and `sigXC` are left out and named on the `# omitted:` line (`sigma_omega_grid_debug = true` writes them).
+**`tmp/isdf_tensors_<N_mu>.h5`** is the reusable ISDF tensor bundle (schema v3, with v2 files still readable) shared by GW restarts, downfolding, and BSE. It stores a single orientation of the parent-$\bk$ wavefunctions `psi_parent_y`, transposed on device rather than duplicated on disk, together with `V_qmunu`, static screening `W0_qmunu`, head scalars (`vhead`, `whead`, `S_cart_head`), long-range channels `W0_lr/` for fine-grid BSE densification, embedded bare long-range channels `W0_lr_bare/` (allowing GW restarts, downfolding, and fine-grid BSE to rebuild or use `W0_lr/` without `tmp/zeta_q.h5` on disk), and provenance covering the WFN SHA-256, centroid hashes, band windows, and Coulomb policy. On `restart = true`, $V_\bq$ and `W0_lr_bare/` are reused while `W0_qmunu` and the head scalars refresh in place. Under `hf`, `W0_qmunu` remains an unready placeholder. With `screening = "bse_ladder"`, `W0_qmunu` keeps the RPA $W(0)$ rung while file provenance records that ladder diagrams were used for $\Sigma$ (static COHSEX and GN-PPM also store `W0_ladder_qmunu` and `whead_ladder`).
 
-## eqp_g0w0.dat format {: #eqp-g0w0 }
+<span id="zeta"></span>**`tmp/zeta_q.h5`** stores the reciprocal-space interpolation vectors `zeta_q_G` on $|\bq+\bG|^2 \le$ `zeta_cutoff` together with wavefunction headers, centroid coordinates, and fit provenance. It is written when both `write_restart_tensors` and `[gw] write_zeta_file` are `true`. Setting `[gw] write_zeta_file = false` skips writing `tmp/zeta_q.h5`—saving roughly 0.4–5 TB on large grids—while keeping GW `restart = true`, `downfold`, and default `kgrid_fine` BSE working because `W0_lr_bare` is embedded in `tmp/isdf_tensors_<N_mu>.h5`. Keep `write_zeta_file = true` only when you need BerkeleyGW `epsmat`/`bsemat` export, `exciton_bands --vq-mode interp`, `bgw_metal_q0_treatment = "bgw_q0shift"` restarts, or legacy `w_head_densify = zeta`. Because the filename omits $N_\mu$, two runs with different centroid counts should use separate directories.
 
-`sigma_output.write_eqp_g0w0`
-{: .in-code }
+<span id="tangential-stores"></span>**`tmp/mpa/<label>_tangential/`** (where `<label>` is `oneshot` or `sc_<NNNN>`) holds the tangential screening model `model.h5` and JSON provenance receipts. Inside `model.h5`, `factor` stores $\sqrt{2\Omega_{j\bq}}\,b_{j\bq}(\mu)$, `poles2_ry2` stores $\Omega_{j\bq}^2$, and `K` gives the active pole count per irreducible $\bq$, alongside symmetry unfold tables. Setting `write_poles = true` exports `tmp/mpa/<label>_poles.h5`, and `write_w = true` dumps the debug response bank `tmp/mpa/<label>_w.h5`, which no downstream consumer reads.
 
-Written by one-shot runs whenever $\Sigma^c(E_{n\bk})$ exists, that is in `gn_ppm`, `hl_ppm` and `tangential`. The block layout of `sigma_diag.dat`, with an 80-dash rule:
-
-```text
-# Generated by LORRAX <version> at 2026-10-19 08:41:07 UTC
-# G0W0 diagonal energies (eV)
-# columns: band  E_DFT  Re[H0+Sigma_xc(E_DFT)]  Im[H0+Sigma_xc(E_DFT)]
-
-k-point 0:
-# kcrys     0.000000000    0.000000000    0.000000000
---------------------------------------------------------------------------------
-n=0    E_DFT=   -5.812330  Re=   -6.401233  Im=   -0.213440
-```
-
-`Re` and `Im` are the diagonal of $T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{xc}(E_{n\bk})$, eV: a diagonal element, not an eigenvalue.
-
-## sigma_freq_debug.dat format {: #freq-debug }
-
-`gw_output.write_freq_debug`
-{: .in-code }
-
-A provenance line, a title line, a `#` header naming the columns, then the `k-point <i>:` / `# kcrys` blocks. Each row is tab-separated, `{:>+16.6f}` per value, starting with the `k` and `n` positions; a complex column splits into `<name>.Re` and `<name>.Im`. The columns are `E_dft`, `Edft-Ef`, `kin_ion`, `V_H`, `Hdir`, `x_bare`, the head decomposition, then `sig_c(Edft)`, with `E_eval` and `sig_c(Eeval)` where Σ was read away from $E_{n\bk}$, and `sig_c_head(Edft)` (dynamic), or `sex_0`, `coh_0` (static), and `eqp0`, `eqp1` from the same assembly as `eqp0.dat` and `eqp1.dat`. On shell the Σ columns are reads of the one-shot on-shell values, and a dynamic QSGW run skips the file with a message; under `sigma_omega_grid_debug = true` they are reads of the Σ(ω) grid.
-
-## gwjax.out {: #report }
-
-The rank-0 run report (`report_file`): environment, sampling, band windows and ζ-fit legs, the treatment, per-stage progress and timings, warnings, the QP gaps, and on QSGW runs one row per map. No driver reads it.
-
-## ISDF tensor file {: #restart }
-
-`tagged_arrays.write_restart_state_to_h5`
-{: .in-code }
-
-`tmp/isdf_tensors_<N_mu>.h5`, with $N_\mu$ the row count of `centroids_file`. Generated from `write_restart_state_to_h5` (a `w` pass and an `a` pass), the centroid stamps in `gw_init._write_fresh_restart`, and `gw_output.persist_w0_and_head`. Small root entries go through SlabIO's `write_attr`, which writes datasets, not HDF5 attributes; `@` marks a true HDF5 attribute. Bracketed entries are conditional.
-
-```tree
-tmp/isdf_tensors_<N_mu>.h5
-  @centroids_charge_md5            str              content hash of centroids_file
-  @charge_representation           str              pauli_charge_rkb_current_v1 on a bispinor run; another value refuses restart
-  [@centroids_transverse_md5]      str              bispinor
-  lorrax_io_committed              int32[1]         1 once the last writer has closed
-  restart_format_version           int64            2
-  qp_state_source_provenance       bytes            JSON: source-WFN fingerprint
-  [charge_zeta_identity]           bytes[2]         scheme, digest of the charge ζ fit
-  [bispinor_v_receipt]             bytes[1]         copy of v_q_bispinor.h5's receipt
-  kgrid                            int64[3]
-  band_window_schema               int64            2
-  band_window                      int64[5]         b0 b1 b2 b3 b4
-  band_window_carrier              int64[5]
-  band_window_split                int64[2]         chi top, Sigma top
-  zeta_fit_windows                 int64[4]         L0 L1 R0 R1
-  n_rmu_logical                    int64            N_mu
-  coulomb_policy                   bytes            v1;key=value;...
-  V_qmunu                          complex128[N_q, N_mu, N_mu]      @V_ready
-  [V_qmunu__qirr/]                 q-wedge unfold tables
-  G0_mu_nu                         complex128[N_mu]                 zeta(q=0, G=0)
-  enk_full                         float64[N_k, N_b]                Ry
-  psi_parent_k_rows                int64[N_p]
-  psi_parent_y                     complex[N_p, N_b, n_s, N_mu]     @psi_layout
-  psi_parent_y_mun                 complex[N_p, n_s, N_mu, N_b]     @psi_layout
-  [psi_parent_y_transverse]        complex[N_p, N_b, 4, N_T]
-  [psi_parent_y_transverse_mun]    complex[N_p, 4, N_T, N_b]
-  [n_rmu_transverse_logical]       int64            N_T
-  W0_qmunu                         complex128[N_q, N_mu, N_mu]      @W0_ready [@screening_diagrams]
-  [W0_qmunu__qirr/]                q-wedge unfold tables
-  [vhead]                          complex128       Ry bohr^3
-  [whead]                          complex128[n_w]                  @omega_grid [@head_correction @response_kind @head_source @screening_diagrams]
-  [S_cart_head]                    complex128[3, 3]                 @convention @omega_ry
-  [W0_lr/]                         Ft P gvec v q_frac               @n_z @sys_dim @head_kernel @convention [@screening_diagrams]
-  [W0_ladder_qmunu]                complex128[N_q, N_mu, N_mu]      @W0_ready @screening_diagrams
-  [whead_ladder]                   complex128[1]                    @omega_grid @head_correction @head_source @screening_diagrams
-  [tangential_member]             bytes[4]         path, schema, digest, iteration_id
-```
-
-
-| Symbol | Meaning |
-|---|---|
-| $N_q$ | the q-irreducible wedge when `restart_q_storage` resolves to `ibz` (orbit-closed centroids and a reduced q grid), else every q point |
-| $N_k$ | every k point of the grid |
-| $N_p$ | the raw WFN parent k points |
-| $N_b$ | the loaded band window, $b_4-b_0$ |
-| $n_s$ | spinor components |
-| $N_T$ | rows of `centroids_file_current` |
-| $n_\omega$ | 1 for `cohsex` and `tangential` (the static $W$); 2 for `gn_ppm` and `hl_ppm` ($0$ and the probe) |
-
-`W0_qmunu` is allocated as a zero placeholder with `W0_ready = false` when $V_\bq$ is written, and filled after screening. It stays a placeholder, with no head scalars, under `x_only`; consumers refuse it. A QSGW run writes $W_0$ once, from the accepted map. On `restart = true` the bundle is not rewritten, but $W_0$ and the head scalars are refreshed in place. The head scalars are described in [Stored head scalars](../../theory/q0-head.md#bse-scalars); `W0_lr/` holds the long-range channels of the static Dyson route. `screening_diagrams` on `W0_qmunu`, `whead` and `W0_lr/` names the diagrams of that stored $W$, and the file attribute `gw_screening_diagrams` names those of the $W$ the self-energy used. They differ after a `screening_diagrams = w_bse` run, whose stored $W_0$ is the RPA one ([Ladder vertex corrections](../../theory/ladder-w.md#lorrax)). Under `cohsex` and `gn_ppm` such a run also writes the ladder $W(0)$ and its head as `W0_ladder_qmunu` and `whead_ladder`, on the q storage of `W0_qmunu`. A reader that needs one of them refuses the other (`GATE w0_series`), and a file whose members disagree refuses (`GATE w0_series_torn`).
-
-## zeta_q.h5 {: #zeta }
-
-`isdf_fitting.fit_zeta_to_h5`
-{: .in-code }
-
-```tree
-tmp/zeta_q.h5
-  lorrax_io_committed              int32[1]
-  mf_header/                       copied verbatim from WFN.h5
-  isdf_header/
-    density                        bytes            scalar | current
-    vertex_mu_L                    int32            0 charge, 1-3 current
-    zeta_is_done                   bool             false until the last block lands
-    zeta_layout                    bytes            G_flat
-    centroids/
-      r_mu_fft_idx                 int32[N_mu, 3]
-      r_mu_crystal                 float64[N_mu, 3]
-    gvec_components                int32[N_q, 3, ngkmax]
-    ngk                            int32[N_q]
-    zeta_cutoff_ry                 float64
-    fit_provenance                 bytes            JSON, schema 2
-  zeta_q_G                         complex128[N_q, N_mu, ngkmax]    zero past ngk[q]
-```
-
-$N_q$ is the q-irreducible wedge when the centroid set is orbit-closed, else every q point; the G sphere is $|\bq+\bG|^2\le$ `zeta_cutoff`. The file is written only when `write_restart_tensors = true`. `fit_provenance` is stamped after `zeta_is_done`. The file is not named by $N_\mu$: two runs in one directory share it.
-
-## Tangential stores {: #tangential-stores }
-
-`tangential_store.write_tangential_model`
-{: .in-code }
-
-With `compute_mode = tangential`, each screening build writes `tmp/mpa/<label>_tangential/`, where `<label>` is `oneshot` or `sc_<NNNN>`. Its `model.h5`, schema `lorrax.tangential.v1` (`lorrax.shared-real-pole.v1` before 2026-10-21, still read), holds $W^c_\bq(\mu,\nu;z)=\sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)\big[(z-\Omega_{j\bq})^{-1}-(z+\Omega_{j\bq})^{-1}\big]$, with $b$ normalised as in [Tangential W model §2.1](../../theory/tangential-w.md#model-form):
-
-```tree
-tmp/mpa/<label>_tangential/model.h5
-  lorrax_io_committed              int32[1]
-  header_json                      bytes            canonical JSON: identity, recipe, digest, ...
-  final_commit                     bytes            header digest; present once complete
-  factor                           complex128[N_q, N_mu, c, K_max]   sqrt(2 Omega) b, Ry^(3/2); zero past K[q]
-  poles2_ry2                       float64[N_q, K_max]               Omega^2, Ry^2
-  K                                int64[N_q]       active poles per q
-  written_q                        int8[N_q]
-  q_irr_full_idx                   int64[N_q]
-  qirr/                            irr_idx_q sym_idx_q sym_perm L_table q_irr_frac n_sym_spatial
-  operations/                      rows rotation authorized_rows antiunitary translation spin_real spin_imag
-```
-
-$N_q$ is the q-irreducible wedge; $c$ is 1 on the charge route. `factor` holds $\sqrt{2\Omega_{j\bq}}\,b_{j\bq}(\mu)$, so $b_{j\bq}=\texttt{factor}/\sqrt{2\Omega_{j\bq}}$ with $\Omega_{j\bq}=\sqrt{\texttt{poles2\_ry2}}$. The directory also holds JSON receipts (`bank_receipt.json`, `constructor_receipt.json`, `construction_receipt.json`, and `head_receipt.json` with the head on), and on the four-current routes `sectors.json` with `CC.h5`, `TT.h5`, `CT_C.h5`, `CT_T.h5`, `constant.h5`. A QSGW run keeps only the current map's directory. `write_poles = true` exports `tmp/mpa/<label>_poles.h5` (the same tree plus `mf_header/`, `poles_header/` and `b`, a link to `factor` that therefore also holds $\sqrt{2\Omega}\,b$); `write_w = true` exports the response bank as `tmp/mpa/<label>_w.h5`.
-
-## sigma_mnk.h5 {: #sigma-mnk }
-
-`sigma_output.write_sigma_omega_h5`
-{: .in-code }
-
-Written in `gn_ppm`, `hl_ppm` and `tangential`; `cohsex` and `x_only` write none. Energies are in eV, and the `*_rel_ev` axes are relative to `omega_reference_ev`. The cubes are on the star wedge, one row per symmetry star in star order (not the WFN's, and so not `sigma_diag.dat`'s), with the unfold tables and both k lists beside them; the eqp receipt is on the WFN wedge. Tree of the default on-shell layout:
-
-```tree
-sigma_mnk.h5
-  lorrax_io_committed                  int32[1]
-  [four_current_carrier]               bytes            bispinor runs: pauli_charge_rkb_current_v1
-  eqp_assembly_receipt_expected        int32            5, or 6 with a transverse field
-  sigma_evaluation                     bytes            on_shell
-  irr_idx_k                            int32[N_k]
-  sym_idx_k                            int32[N_k]
-  kpoints_stored_crys                  float64[N_s, 3]                 crystal k of each stored row (its star's WFN k, mod G)
-  kpoints_full_crys                    float64[N_k, 3]                 crystal k of each unfolded row
-  sigma_total_kij_ev                   complex128[2, N_s, N_b, N_b]    @pair_slots @k_storage ...
-  sigma_c_kij_ev                       complex128[2, N_s, N_b, N_b]
-  onshell_<table>_rel_ev               float64[N_s, N_b]               table = pair, eval0, dft0 (+ zero, edge: QSGW, sigma_out_of_grid = static)
-  sigma_c_onshell_<table>_kn_ev        complex128[N_s, N_b]
-  sigma_c_onshell_dsigma_kn            complex128[N_s, N_b]            exact dSigma^c_nn/dw
-  sigma_sx_kij_ev                      complex128[N_s, N_b, N_b]       bare Sigma^x
-  hartree_kij_ev                       complex128[N_s, N_b, N_b]
-  [hartree_scalar_kij_ev]              complex128[N_s, N_b, N_b]       transverse field only
-  [hartree_transverse_kij_ev]          complex128[N_s, N_b, N_b]
-  sigma_eval_rel_ev                    float64[N_s, N_b]               @sigma_eval_provenance @omega_uncovered_count ...
-  [sigma_c_extrap_{inf,last,sigma}_kn_ev]   complex128[N_s, N_b]       band extrapolation
-  [sigma_c_extrap_beta_kn]             complex128[N_s, N_b]
-  [eqp_assembly_conditioned_diagonals_ev]          complex128[3, N_w, N_b]   H, X, C(E_DFT); one-shot
-  [eqp_assembly_conditioned_sigma_c_onshell_ev]    complex128[4, N_w, N_b]   C(E_DFT), C(E_eval), dC/dw, coverage
-  [eqp_assembly_hartree_scalar_transverse_diag_ev] float64[2, N_w, N_b]
-  [sigma_xc_qsgw_kij_ev]               complex128[N_s, N_b, N_b]       write_qsgw_datasets
-  [qp_omega0_ev]                       float64[N_s, N_b]               write_qsgw_datasets, grid layout
-```
-
-Slot 0 of the pair is $\Sigma_{mn}(E_m)$, slot 1 is $\Sigma_{mn}(E_n)$, and `sigma_total_kij_ev` is $\Sigma^c+\Sigma^x+V^{\mathrm H}$. `onshell_pair_rel_ev` carries `omega_reference_ev`, its provenance, and the effective and requested `sigma_regularization_ev`. With `sigma_omega_grid_debug = true` the file instead holds `omega_ev` float64[$N_\omega$], the cubes as complex128[$N_\omega$, $N_s$, $N_b$, $N_b$], no `sigma_evaluation` and no `onshell_*` sets, and the receipt curve `eqp_assembly_conditioned_sigma_c_omega_diag_ev` complex128[$N_\omega$, $N_w$, $N_b$]. A QSGW run writes the file once after convergence, in the accepted map's QP basis, without the eqp receipt; the file does not record that basis beyond `sigma_eval_provenance = self_consistent_qp`.
-
-## qp_wfn_rotations.h5 {: #rotations }
-
-`qp_wfn.write_qp_rotations_h5`
-{: .in-code }
-
-```tree
-qp_wfn_rotations.h5
-  U_mnk                            complex128[N_k, N_b, N_b]   U[k,m,n] = <m DFT | n QP>
-  E_qp_nk_hartree                  float64[N_k, N_b]           Ha
-  E_qp_nk_rydberg                  float64[N_k, N_b]           Ry
-  [E_full_nk_rydberg]              float64[N_k, N_all]         QSGW with smeared occupations
-  [occupations_kn]                 float64[N_k, N_all]         QSGW with smeared occupations
-  [sc_seed_policy/]                protected_mask_kn, in_range_mask_kn      QSGW
-  band_range                       int32[2]                    [b0, b3), 0-based
-  kpoints_crys                     float64[N_kfull, 3]
-  kgrid                            int32[3]
-  kpoints_reduced                  float64[N_w, 3]
-  kirr_to_kfull                    int32[N_w]
-  [irr_idx_k, sym_idx_k]           int32[N_kfull]              wedge storage only
-  @source_wfn_fingerprint_scheme   str
-  @source_wfn_fingerprint          str                         64-hex SHA-256
-  @description @energy_units @band_convention @mapping_description
-  [@qp_solver @qp_energy_definition @sigma_eval_provenance]    one-shot only
-  [@qp_wfn_occ_hash @qp_wfn_occ_mu_ry ...]                     with occupations
-```
-
-$N_k$ is $N_{k\mathrm{full}}$, or the WFN wedge $N_w$ when `qp_rotations_k_storage` reduces it; the reduced datasets then carry `@k_storage = ibz`. `auto` reduces only when the unfold reproduces every full-zone row exactly, which a one-shot run's per-k eigensolve does not, so one-shot files are normally full-zone. The file is plain HDF5 with no commit flag. A QSGW run also writes `sc_seed/qp_wfn_rotations.h5` after each non-converged map.
-
-## WFN_qp.h5 {: #wfn-qp }
-
-`qp_wfn.write_qp_wfn_h5`
-{: .in-code }
-
-A BerkeleyGW `WFN.h5` on the source WFN's k set, symmetry and G lists. On the active bands $[b_0,b_3)$ the coefficients are $c^{\mathrm{QP}}_{n}=\sum_m U_{\bk,mn}c^{\mathrm{DFT}}_m$ and `mf_header/kpoints/el` holds $E^{\mathrm{QP}}$; other bands keep their coefficients and mean-field energies (QSGW: the tail scissor). `mf_header/kpoints/occ` is a step table, or a QSGW run's fixed-$N$ smeared table; `ifmax` is always the step. Root attributes mark it: `@qp_wfn_scheme = lorrax-qp-wfn-v1`, `@qp_wfn_band_start`, `@qp_wfn_band_stop`, `@qp_wfn_source`, and the solver or occupation stamps. Consumers read these stamps to refuse a second QP correction on top.
-
-A one-shot run writes it only when Σ's k set is the WFN's own: on a symmetry-reduced WFN the one-shot Σ is on the full zone, and the file is skipped with a message. QSGW runs write it on the WFN wedge.
-
-## Bispinor files {: #bispinor }
-
-A bispinor run adds `tmp/zeta_q_mu1.h5`, `tmp/zeta_q_mu2.h5`, `tmp/zeta_q_mu3.h5` (the [zeta_q.h5](#zeta) tree, `density = current`, $N_T$ rows), the transverse entries of the [ISDF tensor file](#restart), and `tmp/v_q_bispinor.h5`:
-
-```tree
-tmp/v_q_bispinor.h5
-  lorrax_io_committed              int32[1]
-  kgrid                            int64[3]
-  n_rmu_C  n_rmu_T  n_q_total      int64
-  V_qmunu_CC                       complex128[N_q, N_mu, N_mu]
-  V_qmunu_TT_<ij>                  complex128[N_q, N_T, N_T]    ij = 11 22 33 12 13 23
-  V_qmunu_*__qirr/                 q-wedge unfold tables
-  photon_g0_vectors_<c>            complex128[1, N_mu or N_T]    c = 0..3
-  v_qmunu_generation_receipt       str              JSON policy + generation id
-  v_qmunu_format                   bytes            bispinor_lorentz_v2
-  v_qmunu_unique_tile_inventory    bytes
-  v_qmunu_data_ready               bool             set last
-  @unique_tiles @zero_tiles @hermitian_pairs
-```
-
-The zero tiles $(0,i)$, $(i,0)$ and the Hermitian partners $(j,i)$ are not stored. With `sigma_lorentz_debug_output = true`, a QSGW run also writes `<run>/sigma_lorentz_iter<NNNN>.h5` with the CC, CT+TC and TT matrices of each map.
-
-The QSGW per-map and continuation files, `eqp0_iter<NNNN>.dat`, `sc_seed/`, `sc_checkpoint.h5` and `dipole_qsgw.h5`, are described in [Terminal files](../../theory/qsgw.md#out-files).
-
+<span id="bispinor"></span>**Bispinor and QSGW continuation files** extend this layout on four-component and self-consistent runs. Four-component (`relativity = "4c"`) runs add current-channel fits `tmp/zeta_q_mu{1,2,3}.h5`, transverse wavefunction faces in `tmp/isdf_tensors_<N>.h5`, and the Lorentz-sector bare interaction `tmp/v_q_bispinor.h5`. With `sigma_lorentz_debug_output = true`, one-shot runs write `<run>/sigma_lorentz_oneshot.h5` and QSGW writes `<run>/sigma_lorentz_iter<NNNN>.h5` containing the on-shell CC, CT+TC, and TT matrices. QSGW continuation files (`eqp0_iter<NNNN>.dat`, `sc_seed/`, `sc_checkpoint.h5`, and `dipole_qsgw.h5`) are documented on [Terminal files](../../theory/qsgw.md#out-files).
