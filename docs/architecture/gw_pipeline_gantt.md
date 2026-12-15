@@ -78,6 +78,12 @@ Time ─────────────────────────
                     5/5 L_host hits at validation, streamed (k,blk) FACE_NUFFT (541s -> ~10-103s).
 ```
 
+For the smaller **balanced owner** case, the 7,800-site MoS₂ traces on four
+A100 40 GB GPUs (jobs `63207186` and `63209256`) measured 312 and 235 ms
+per full-$q$ evaluation before and after splitting $\Gamma$ and separating
+the Gram outputs. Explicit host copies took 0.044 ms per GPU with no
+measurable overlap. The large mesh timeline above uses a different route.
+
 ### Stage 1 — `ISDF` Route-G + `factor_c_q` + `V_q` + Restart Write (`Class III + II`) {#stage-1-gantt}
 
 ```text

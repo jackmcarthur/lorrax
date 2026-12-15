@@ -15,6 +15,7 @@ secant consistency, and ``log(J)`` scaling:
   - :func:`refine_points`: pure-NumPy host driver for arbitrary Python objective callables (zero ``scipy`` import).
   - :func:`refine_points_scipy`: the same driver on SciPy's L-BFGS-B and ``J`` itself, kept for the face step of the
     refinement (``refine_stage.FACE_DESCENT``), which was measured with it.
+  - :func:`refine_points_subspace`: host L-BFGS on ``J`` with directional or per-site Gauss–Newton curvature.
   - :func:`refine_points_device`: unified GPU-resident ``jax.lax.while_loop`` inside ``shard_map`` calling
     ``refine_objective._objective_body`` directly (with IBZ, ``U_b``, and Mode 1+7/2 support) and zero per-iteration host syncs.
 """
@@ -78,11 +79,17 @@ def reduced_basis(free_projector, avec) -> np.ndarray:
     cell = np.asarray(avec, dtype=np.float64).T                     # r_cart = cell @ u
     inv = np.linalg.inv(cell)
     out = np.zeros((len(free_projector), 3, 3))
-    for o, p in enumerate(np.asarray(free_projector, dtype=np.float64)):
+    # In P1 every orbit has the same projector. Preserve the eigensolver's
+    # axis convention, even for an oblique cell with repeated eigenvalues.
+    projectors = np.asarray(free_projector, dtype=np.float64)
+    uniform = len(projectors) > 1 and np.all(projectors == projectors[0])
+    for o, p in enumerate(projectors[:1] if uniform else projectors):
         cart = cell @ p @ inv
         val, vec = np.linalg.eigh(0.5 * (cart + cart.T))
         keep = vec[:, val > 0.5]
         out[o, :, :keep.shape[1]] = inv @ keep
+    if uniform:
+        out[1:] = out[0]
     return out
 
 
@@ -108,7 +115,10 @@ def _orbit_setup(rows, lattice, Rinv, tau, avec, fine_lattice, multiplicity_prec
     sizes = np.bincount(orbit_id)
     if multiplicity_precond:
         basis = basis / np.sqrt(sizes.astype(np.float64))[:, None, None]
-    basis_pinv = np.ascontiguousarray(np.stack([np.linalg.pinv(b) for b in basis], axis=0), dtype=np.float64)
+    if len(basis) and np.all(basis == basis[0]):
+        basis_pinv = np.broadcast_to(np.linalg.pinv(basis[0]), basis.shape).copy()
+    else:
+        basis_pinv = np.ascontiguousarray(np.linalg.pinv(basis))
     return (fine, m, Rinv_arr, tau_arr, rows0, orbit_id, rep_index, stabilizer, A, t, u0,
             A_op, t_op, Rinv_op, basis, basis_pinv, active, sizes)
 
@@ -140,28 +150,31 @@ def _finalize_result(out, fine, Rinv_arr, tau_arr, sizes, history: np.ndarray, n
 
 
 # ── Host pure-NumPy two-loop L-BFGS (zero scipy import) ──────────────────────────────────────────────────────────
-def _cubic_step_np(a: float, fa: float, ga: float, b: float, fb: float, gb: float) -> float:
+def _cubic_step_np(a: float, fa: float, ga: float, b: float, fb: float, gb: float, *, hermite: bool = False) -> float:
     lo, hi = (a, b) if a < b else (b, a)
     mid = 0.5 * (lo + hi)
     span = b - a
     if abs(span) <= 1e-30:
         return mid
-    d1 = ga + gb - 3.0 * (fa - fb) / span
+    # For the Hermite interpolant d1 = ga + gb - 3 * (fb - fa)/(b - a). Preserve the measured
+    # log-J driver's historical convention and safeguards, which are also used on the device.
+    d1 = ga + gb - 3.0 * ((fb - fa) if hermite else (fa - fb)) / span
     disc = max(d1 * d1 - ga * gb, 0.0)
     d2 = (1.0 if span > 0.0 else -1.0) * float(np.sqrt(disc))
     denom = (gb - ga) + 2.0 * d2
     if (not np.isfinite(denom)) or abs(denom) <= 1e-30:
         return mid
     step = b - span * (gb + d2 - d1) / denom
-    margin = 0.1 * (hi - lo)
+    margin = (0.01 if hermite else 0.1) * (hi - lo)
     if (not np.isfinite(step)) or step < lo + margin or step > hi - margin:
         return mid
     return float(step)
 
 
-def _lbfgs_dir_np(g: np.ndarray, S: np.ndarray, Y: np.ndarray, RHO: np.ndarray, m_hist: int, head: int) -> np.ndarray:
+def _lbfgs_dir_np(g: np.ndarray, S: np.ndarray, Y: np.ndarray, RHO: np.ndarray, m_hist: int, head: int,
+                  initial: Callable | None = None) -> np.ndarray:
     if m_hist == 0:
-        return -g
+        return -g if initial is None else -initial(g)
     q = g.copy()
     alphas = np.zeros(L_BFGS_MEMORY, dtype=np.float64)
     for k in range(m_hist):
@@ -170,15 +183,143 @@ def _lbfgs_dir_np(g: np.ndarray, S: np.ndarray, Y: np.ndarray, RHO: np.ndarray, 
         alphas[idx] = al
         q -= al * Y[idx]
     last = (head - 1) % L_BFGS_MEMORY
-    yy = float(np.dot(Y[last], Y[last]))
+    yy = float(np.dot(Y[last], Y[last] if initial is None else initial(Y[last])))
     sy = float(np.dot(S[last], Y[last]))
     gamma = sy / yy if (yy > 1e-30 and sy > 0.0) else 1.0
-    r = gamma * q
+    r = gamma * (q if initial is None else initial(q))
     for k in range(m_hist):
         idx = (head - m_hist + k) % L_BFGS_MEMORY
         beta = RHO[idx] * float(np.dot(Y[idx], r))
         r += S[idx] * (alphas[idx] - beta)
     return -r
+
+
+def _block_inverse(metric, orbit_id, Rinv_op, basis, active):
+    """Damped inverse of the initial site metric pulled into the reduced Cartesian coordinates.
+
+    Each image has Jacobian T_i = Rinv_i @ basis[orbit_i]. Sum T_i.T M_i T_i before inversion
+    so that all images contribute to the same allowed displacement. A single-amplitude refit
+    ignores inter-site coupling. Blend the inverse of a shifted metric with the identity,
+    with multipliers in [3/4, 4/3] and unit weight at the median resolved eigenvalue. Treat
+    unresolved axes as uninformative. The normalized first step and secant scaling remove units.
+    """
+    metric = np.asarray(metric)
+    if metric.shape != Rinv_op.shape or not np.isrealobj(metric) or not np.isfinite(metric).all():
+        _refuse("refine_block_metric", f"shape {metric.shape}, dtype {metric.dtype}",
+                f"finite real blocks of shape {Rinv_op.shape}", "the initial metric must define a descent",
+                "check the per-site residual derivatives")
+    T = Rinv_op @ basis[orbit_id]
+    blocks = np.zeros_like(basis)
+    np.add.at(blocks, orbit_id, T.swapaxes(1, 2) @ metric @ T)
+    eig, U = np.linalg.eigh(0.5 * (blocks + blocks.swapaxes(1, 2)))
+    resolved = eig > 1e-12 * np.max(eig)
+    if not np.any(resolved):
+        return None
+    scale = np.median(eig[resolved])
+    weight = np.ones_like(eig)
+    x = eig[resolved] / scale
+    weight[resolved] = (3 * x + 4) / (4 * x + 3)
+    inverse = (U * weight[:, None, :]) @ U.swapaxes(1, 2)
+
+    def apply(v):
+        full = np.zeros(active.shape)
+        full[active] = v
+        return np.einsum("oab,ob->oa", inverse, full)[active]
+
+    return apply
+
+
+def _trial_basis(step, gradient, previous_step):
+    """Three reduced directions known before the trial evaluation. Zero rows keep a static device shape."""
+    Q = np.zeros((3, len(step)))
+    rank = 0
+    for v in (step, gradient, previous_step):
+        if v is None:
+            continue
+        scale = np.linalg.norm(v)
+        if scale == 0:
+            continue
+        w = v / scale
+        for _ in range(2):                    # reorthogonalize nearly parallel secants
+            w -= (Q @ w) @ Q
+        norm = np.linalg.norm(w)
+        if norm > 1e-7:
+            Q[rank] = w / norm
+            rank += 1
+    return Q, rank
+
+
+def _subspace_direction(d, g, model, S, Y, RHO, m_hist, head):
+    """Correct an L-BFGS direction using a damped Gauss–Newton model on at most three directions.
+
+    For inverse Hessian H, W = H Q.T and C = Q W = L L.T, preserve the positive semidefinite
+    complement H - W C^-1 W.T. In the remaining term W L^-T I L^-1 W.T, replace I by a blend
+    of the prior and the damped inverse of the whitened curvature B. Each eigenvalue b >= 0
+    gives 1/2 + (3/2)/(2b + 1) = (b + 2)/(2b + 1), in [1/2, 2] and unchanged when b = 1.
+    This limits both the amplification of weak modes and the loss of momentum when the fitted
+    residual has a large derivative. The line search still checks the true J.
+    """
+    Q, normal = model
+    if not len(Q) or not np.any(normal):
+        return d
+    W = np.stack([-_lbfgs_dir_np(q, S, Y, RHO, m_hist, head) for q in Q], axis=1)
+    C = Q @ W
+    try:
+        L = np.linalg.cholesky(0.5 * (C + C.T))
+        B = L.T @ (normal + normal.T) @ L      # J = ||r||², so the quadratic Hessian is 2 Dr.T Dr
+        I = np.eye(len(Q))
+        np.linalg.cholesky(B + 1e-12 * I)      # allow rank deficiency, reject indefinite input
+        z = np.linalg.solve(L, Q @ d)
+        delta = W @ np.linalg.solve(L.T, 1.5 * np.linalg.solve(2 * B + I, z) - 0.5 * z)
+    except np.linalg.LinAlgError:
+        return d
+    # Trust the model by at most one L-BFGS step. Interpolating the SPD maps preserves descent.
+    radius = np.linalg.norm(d)
+    change = np.linalg.norm(delta)
+    if not np.isfinite(change) or change == 0:
+        return d
+    candidate = d + min(1.0, radius / change) * delta
+    return candidate if np.dot(g, candidate) < 0.1 * np.dot(g, d) else d
+
+
+def refine_points_subspace(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
+                           stop: tuple[int, float], curvature_objective: Callable | None = None,
+                           block_objective: Callable | None = None, fit_metric: Callable | None = None,
+                           multiplicity_precond: bool = True, accept_cap: bool = False, met: Callable | None = None,
+                           phase_a_objective: Callable | None = None, phase_a_curvature_objective: Callable | None = None,
+                           phase_a_max_iters: int | None = None, phase_a_stop: tuple[int, float] | None = None,
+                           on_phase_switch: Callable | None = None, on_iter: Callable | None = None) -> RefineResult:
+    """Host L-BFGS on J with directional curvature or a per-orbit inverse metric.
+
+    Arguments and result follow :func:`refine_points_scipy`. At trials between the first ordinary
+    evaluation and the final allowed iteration (where no next proposal can use the curvature),
+    ``curvature_objective(rows, lattice, directions)`` supplies the same value and crystal gradient plus
+    the real (3, 3) Gram matrix of residual derivatives, with J = ||residual||². Directions on the host
+    have shape (3, N, 3), in fractional coordinates per bohr of reduced motion, zero-padded when
+    dependent. Alternatively, ``block_objective(rows, lattice)`` returns the value, gradient and
+    (N, 3, 3) local residual derivative Grams on the fractional axes. Only the initial phase B
+    call needs these blocks. A third option, fit_metric, uses only accepted secants from
+    the current phase B history. The balanced warm-up uses host L-BFGS on J,
+    retaining continuous trial coordinates between lattice evaluations, as in L-BFGS-B.
+    Other methods keep their original phase A callback or SciPy descent.
+    """
+    if sum(x is not None for x in (curvature_objective, block_objective, fit_metric)) != 1:
+        raise ValueError("Supply exactly one of curvature_objective, block_objective and fit_metric")
+    obj_a = phase_a_objective if phase_a_objective is not None else getattr(objective, "phase_a", None)
+    if obj_a is not None and int(max_iters) >= 8:
+        return refine_points_two_phase(
+            obj_a, objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice, max_iters=max_iters,
+            stop=stop, phase_a_max_iters=phase_a_max_iters, phase_a_stop=phase_a_stop,
+            curvature_objective=curvature_objective, phase_a_curvature_objective=phase_a_curvature_objective,
+            block_objective=block_objective, fit_metric=fit_metric,
+            multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+            on_phase_switch=on_phase_switch or getattr(objective, "on_phase_switch", None), on_iter=on_iter,
+        )
+    return _refine_points_host_single(
+        objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice, max_iters=max_iters, stop=stop,
+        multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met, on_iter=on_iter,
+        curvature_objective=curvature_objective, block_objective=block_objective, fit_metric=fit_metric,
+    )
 
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
@@ -228,7 +369,9 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
 def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                                stop: tuple[int, float], multiplicity_precond: bool = True,
                                accept_cap: bool = False, met: Callable | None = None,
-                               on_iter: Callable | None = None) -> RefineResult:
+                               on_iter: Callable | None = None, curvature_objective: Callable | None = None,
+                               block_objective: Callable | None = None, fit_metric: Callable | None = None,
+                               warmup: bool = False) -> RefineResult:
     from symmetry_maps import snap_representatives_to_lattice
 
     (fine, m, Rinv_arr, tau_arr, rows0, orbit_id, rep_index, stabilizer, _, _, u0,
@@ -258,41 +401,74 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
         np.add.at(g_rep, orbit_id, np.einsum("iba,ib->ia", Rinv_op, np.asarray(grad, dtype=np.float64)))
         return np.einsum("oab,oa->ob", basis, g_rep)[active]
 
+    def displacement(trial, current):
+        du = (trial[rep_index] - current[rep_index]) / m_f64[None, :]
+        return np.einsum("oab,ob->oa", basis_pinv, du - np.rint(du))[active]
+
     trial_cache: dict[bytes, tuple[float, np.ndarray]] = {}
     n_evals = 0
+    previous_step = None
+    model = None
+    initial = None
+    face = warmup or curvature_objective is not None or block_objective is not None or fit_metric is not None
 
-    def eval_raw(x: np.ndarray):
-        nonlocal n_evals
+    def eval_raw(x: np.ndarray, current=None):
+        nonlocal n_evals, initial
         trial = rows_at(x)
         if trial is None:
-            return False, 0.0, np.zeros(nf, dtype=np.float64), None
+            return False, 0.0, np.zeros(nf, dtype=np.float64), None, None
         key = np.ascontiguousarray(trial, dtype=np.int64).tobytes()
         hit = trial_cache.get(key)
         if hit is not None:
-            return True, hit[0], hit[1].copy(), trial
+            return True, hit[0], hit[1].copy(), trial, None
+        trial_model = None
         try:
-            value, grad = objective(trial, fine)
+            if block_objective is not None and n_evals == 0:
+                value, grad, metric = block_objective(trial, fine)
+                initial = _block_inverse(metric, orbit_id, Rinv_op, basis, active)
+            elif current is None:
+                value, grad = objective(trial, fine)
+            else:
+                Q, rank = _trial_basis(displacement(trial, current), g_raw, previous_step)
+                t = np.zeros((len(Q), *active.shape))
+                t[:, active] = Q
+                rep = np.einsum("oab,dob->doa", basis, t)
+                directions = np.einsum("iab,dib->dia", Rinv_op, rep[:, orbit_id], order="C")
+                value, grad, normal = curvature_objective(trial, fine, directions)
+                normal = np.asarray(normal)
+                if normal.shape != (len(Q), len(Q)) or not np.isrealobj(normal) or not np.isfinite(normal).all():
+                    _refuse("refine_curvature", f"normal shape {normal.shape}, dtype {normal.dtype}, values {normal!r}",
+                            "a finite real 3 by 3 Gram", "invalid curvature cannot predict descent",
+                            "check the directional residuals and the solve")
+                trial_model = Q[:rank], normal[:rank, :rank]
         except TrialStepRejected as err:
             if n_evals == 0:
                 raise ValueError(f"GATE refine_face_value: {err}") from err
-            return False, 0.0, np.zeros(nf, dtype=np.float64), None
+            if face:
+                n_evals += 1
+            return False, 0.0, np.zeros(nf, dtype=np.float64), None, None
         n_evals += 1
         val = float(value)
         g_red = pull(grad)
+        if face and (not np.isfinite(val) or not np.isfinite(g_red).all()):
+            _refuse("refine_face_value", f"J {val}, finite gradient {np.isfinite(g_red).all()}",
+                    "finite J and gradient", "the line search cannot be evaluated", "check the face solve")
         if len(trial_cache) >= 8:
             trial_cache.pop(next(iter(trial_cache)))
         trial_cache[key] = (val, g_red)
-        return True, val, g_red.copy(), trial
+        return True, val, g_red.copy(), trial, trial_model
 
     x = np.zeros(nf, dtype=np.float64)
-    ok0, j_cur, g_raw, rows_cur = eval_raw(x)
+    ok0, j_cur, g_raw, rows_cur, _ = eval_raw(x)
     assert ok0
     history_l = [j_cur]
+    if face and on_iter is not None:
+        on_iter(0, history_l.copy(), int(max_iters))
     if nf == 0:
         return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
                                 "no free coordinate", window, rel, max_iters, accept_cap)
 
-    use_log = j_cur > 0.0
+    use_log = j_cur > 0.0 and not face
 
     def scale_fg(j_v: float, g_v: np.ndarray) -> tuple[float, np.ndarray]:
         if not use_log:
@@ -316,7 +492,16 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
 
         accepted_step = False
         for attempt in range(2):
-            d = _lbfgs_dir_np(g_cur, S, Y, RHO, m_hist, head)
+            if fit_metric is not None:
+                initial = fit_metric(S, Y, RHO, m_hist, head, active)
+            d = _lbfgs_dir_np(g_cur, S, Y, RHO, m_hist, head, initial)
+            if model is not None and m_hist and attempt == 0:
+                d = _subspace_direction(d, g_cur, model, S, Y, RHO, m_hist, head)
+            if face and m_hist == 0:
+                # Match SciPy's first unit step even when J is tiny. On a restart keep the scale
+                # of the last accepted displacement rather than jumping a bohr near convergence.
+                length = 1.0 if previous_step is None else min(1.0, np.linalg.norm(previous_step))
+                d *= length / np.linalg.norm(d)
             dg0 = float(np.dot(g_cur, d))
             if not np.isfinite(dg0) or dg0 >= 0.0:
                 m_hist = 0
@@ -325,23 +510,24 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
                 if dg0 >= 0.0:
                     break
             gmax = float(np.max(np.abs(g_cur)))
-            a = min(1.0, 0.15 / max(gmax, 1e-30)) if m_hist == 0 else 1.0
+            a = min(1.0, 0.15 / max(gmax, 1e-30)) if m_hist == 0 and not face else 1.0
             a_prev, f_prev, dg_prev = 0.0, f_cur, dg0
             in_zoom = False
             lo = hi = 0.0
             f_lo = dg_lo = f_hi = dg_hi = 0.0
             hi_valid = True
-            best = None                                     # (f_t, j_t, x_t, g_raw_t, g_t, rows_t)
+            best = None
 
             for ls in range(_MAX_LS_EVALS):
                 x_t = x + a * d
-                ok_t, j_t, gr_t, r_t = eval_raw(x_t)
+                measure = curvature_objective is not None and it + 1 < max_iters
+                ok_t, j_t, gr_t, r_t, trial_model = eval_raw(x_t, rows_cur if measure else None)
                 same_ref = ok_t and np.array_equal(r_t, rows_cur)
                 if ok_t:
                     f_t, g_t = scale_fg(j_t, gr_t)
                     dg_t = float(np.dot(g_t, d))
                     if j_t < j_cur and (best is None or f_t < best[0]):
-                        best = (f_t, j_t, x_t, gr_t, g_t, r_t)
+                        best = (f_t, j_t, gr_t, g_t, r_t, trial_model, x_t)
                 else:
                     f_t = f_cur + 10.0 * abs(f_cur) + 10.0
                     g_t = np.zeros(nf, dtype=np.float64)
@@ -353,18 +539,20 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
                         lo, f_lo, dg_lo = a_prev, f_prev, dg_prev
                         hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
                     elif dg_t >= _C2 * dg0:
-                        best = (f_t, j_t, x_t, gr_t, g_t, r_t)
+                        best = (f_t, j_t, gr_t, g_t, r_t, trial_model, x_t)
                         break
                     else:
+                        # First unbracketed L-BFGS-B trials have lengths 1, 5, 21, ...
+                        a_next = a + 4.0 * (a - a_prev) if warmup else a * 4.0
                         a_prev, f_prev, dg_prev = a, f_t, dg_t
-                        a = min(a * 4.0, 1e6)
+                        a = min(a_next, 1e6)
                         continue
                 else:
                     if (not ok_t) or (f_t > f_cur + _C1 * a * dg0) or (f_t >= f_lo):
                         hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
                     else:
                         if dg_t >= _C2 * dg0:
-                            best = (f_t, j_t, x_t, gr_t, g_t, r_t)
+                            best = (f_t, j_t, gr_t, g_t, r_t, trial_model, x_t)
                             break
                         if dg_t * (hi - lo) >= 0.0:
                             hi, f_hi, dg_hi, hi_valid = lo, f_lo, dg_lo, True
@@ -375,16 +563,17 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
                 if abs(hi - lo) <= 1e-14 * max(1.0, abs(lo) + abs(hi)):
                     break
                 if hi_valid:
-                    a = _cubic_step_np(lo, f_lo, dg_lo, hi, f_hi, dg_hi)
+                    a = _cubic_step_np(lo, f_lo, dg_lo, hi, f_hi, dg_hi, hermite=face)
                 else:
                     a = 0.5 * (lo + hi) if lo > 0.0 else 0.25 * hi
 
             if best is not None and best[1] < j_cur:
-                f_new, j_new, _, gr_new, g_new, r_new = best
-                du = (r_new[rep_index] - rows_cur[rep_index]) / m_f64[None, :]
-                du_w = du - np.rint(du)
-                s_vec = np.einsum("oab,ob->oa", basis_pinv, du_w)[active]
-                x_new = x + s_vec
+                f_new, j_new, gr_new, g_new, r_new, model, x_trial = best
+                # Only the short balanced warm-up uses continuous secants. It
+                # still evaluates and hands off distinct, orbit-closed lattice rows.
+                s_vec = x_trial - x if warmup else displacement(r_new, rows_cur)
+                previous_step = s_vec
+                x_new = x_trial if warmup else x + s_vec
                 y_vec = g_new - g_cur
                 sy = float(np.dot(s_vec, y_vec))
                 ss = float(np.dot(s_vec, s_vec))
@@ -447,6 +636,10 @@ def refine_points_two_phase(
     met: Callable | None = None,
     on_phase_switch: Callable | None = None,
     on_iter: Callable | None = None,
+    curvature_objective: Callable | None = None,
+    phase_a_curvature_objective: Callable | None = None,
+    block_objective: Callable | None = None,
+    fit_metric: Callable | None = None,
 ) -> RefineResult:
     """Deterministic 2-phase continuation: Phase A warm-start -> fresh L-BFGS-B reset -> Phase B exact polish.
 
@@ -455,7 +648,15 @@ def refine_points_two_phase(
     brand-new L-BFGS instance (zero stale curvature) on exact ``objective_b`` (all IBZ ``q``, ``ridge = 1e-9``)
     from Phase A's snapped orbit-closed rows.  Returns the Phase B :class:`RefineResult` with combined ``n_evals``.
     """
-    descend = _refine_points_scipy_single if str(method).lower() == "scipy" else _refine_points_host_single
+    from functools import partial
+
+    def solver(callback, block=None, metric=None):
+        if callback is not None or block is not None or metric is not None:
+            return partial(_refine_points_host_single, curvature_objective=callback,
+                           block_objective=block, fit_metric=metric)
+        return _refine_points_scipy_single if str(method).lower() == "scipy" else _refine_points_host_single
+
+    descend = solver(curvature_objective, block_objective, fit_metric)
     total_iters = int(max_iters)
     window, rel = int(stop[0]), float(stop[1])
     if total_iters < 8:
@@ -474,7 +675,9 @@ def refine_points_two_phase(
     else:
         a_stop = (int(phase_a_stop[0]), float(phase_a_stop[1]))
 
-    res_a = descend(
+    warm = (fit_metric is not None and phase_a_curvature_objective is None)
+    start = partial(_refine_points_host_single, warmup=True) if warm else solver(phase_a_curvature_objective)
+    res_a = start(
         objective_a, rows, lattice, Rinv, tau, avec,
         fine_lattice=fine_lattice, max_iters=a_iters, stop=a_stop,
         multiplicity_precond=multiplicity_precond, accept_cap=True, met=None,

@@ -27,6 +27,8 @@ bands, `n_p` descent probes (`4` default; `8` validation probes).
 | `centroid/refine_stage.py` | host | policy (`refine_policy`, `face_sketch_sizes`, `face_bytes_estimate`), band intake (`keep_face_bands`, `face_bands`), orbital route (`orbital_route`), stage (`prepare_refine_context`, `refine_selection`) |
 | `centroid/refine_sketch.py` | host + mesh | sketch sizing (`default_sketch`, `fitted_sketch`, `block_mix`) and G-sharded mixing (`ChunkMixer`, `ShardedCarriedBands`, `mix_band_chunks`, `spread_mixed`) |
 | `centroid/refine_face.py` | mesh | `value_and_grad_face`, streamed `exchange_sums_face`, `route_verdict`, agreed `card_bytes`, 1-$q$ subtiled Gram + donated Cholesky / FP32-`L_host` FP64-IR/PCG programs |
+| `centroid/refine_descent.py` | host | SciPy L-BFGS-B by default, orbit scaling in `face_metric`, optional curvature in `refine_tangent` and `refine_curvature` |
+| `centroid/face_grid.py`, `face_gram.py`, `face_projection.py`, `face_split.py` | mesh | Bounded owner optimizations for `balanced` descent |
 
 Collaborators: `refine_probes.project_probes` / `project_probes_sharded`
 (`all_to_all` probe projections), `refine_descent.refine_points_scipy` (SciPy
@@ -51,8 +53,7 @@ Call order in `kmeans_cli.select_points`:
    agreed `card_bytes`, resolves `face_sketch_sizes`, acquires sketched/exact
    bands, and selects `orbital_route` (1-slot or multi-slot streamed `u_grid`
    ES-NUFFT vs direct PW below `FACE_GRID_MIN_PW`).
-4. `refine_selection`: projects probes once per $q$ set, descends via
-   `refine_points_scipy` (`2`-phase continuation `FACE_TWO_PHASE` for `n_q >= 4`,
+4. `refine_selection`: projects probes once per $q$ set, runs the selected optimizer (`2`-phase continuation `FACE_TWO_PHASE` for `n_q >= 4`,
    stopping when $J$ drops `< 3%` over 5 accepted iterates or `--refine-stop-at`
    passes), evaluates streamed `exchange_sums_face` (reusing `L_host` at `disp=0`),
    and checks cross-rank SHA-256 agreement (`GATE refine_rank_agreement`).
@@ -75,7 +76,8 @@ Every evaluation solves `a = (G_q + lam)^-1 b` and `z = (G_q + lam)^-1 (b_D - G_
 rank from shapes, agreed `card_bytes`, and available `distrib_la` backends:
 
 - **`owners`:** moves whole `G_q` via `distrib_la.batch_layout` to $q$-owners
-  and runs local Cholesky (`distrib_la`) when `4 * 16 * N'^2 <= 0.5 * card`.
+  and uses local Cholesky with `distrib_la.tri_solve_local`. The half-card
+  check counts the exchange and the per-owner batches, including padding.
 - **`mesh` (1-$q$ distributed Cholesky + recycled-L PCG, default on square meshes):**
   keeps `G_q + lam` distributed on the 2-D face, pads rough local extents so
   `mb_eff >= 128`, uses exact `float64` `dpotrf`/`dpotrs` on real-symmetric TRIM
@@ -89,6 +91,18 @@ rank from shapes, agreed `card_bytes`, and available `distrib_la` backends:
 - **`mesh` LU fallback:** non-square meshes or `FACE_MESH_SOLVER = "lu"` solve
   $q$-groups through `distrib_la.plan("solve_lu", ...)` (`MESH_FACE_COPIES = 3`).
 - **`auto`** picks `owners` when whole matrices fit half a card, else `mesh`.
+
+### Balanced owner optimizations
+
+The optimizer estimates one scale per orbit from accepted L-BFGS steps.
+When memory permits, the forward pass retains local orbital derivatives and
+the Gram tiles reuse projectors across $q$. On supported four-device scalar
+layouts the probe projection distributes bands. The five-$q$ solve assigns
+one nonzero $q$ and one of four $\Gamma$ columns to each GPU. Its real
+factor solves the real and imaginary parts together. If the ratio of the
+largest imaginary and real entries of the physical $\Gamma$ Gram is not
+below $10^{-13}$, all ranks revert to the ordinary complex solve.
+The mesh solver and the default optimizer need no special layout.
 
 ### Cross-rank lockstep & refusal gates
 

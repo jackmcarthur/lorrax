@@ -414,9 +414,9 @@ The route is picked once per run. The orbitals are interpolated when a $\bk$ has
 
 The step is laid out as the ζ fit is ([Parallel algorithms §1](parallel-algorithms.md#par-mesh)), on the $p_x\times p_y$ mesh of $N_\mathrm{dev}$ devices. In this section $C_\bq$, $\Phi_\bq$ and $c_p$ are those of the sketched pairs.
 
-**Orbitals on every device.** The sketched orbitals at the points, the spinors $X_{\bk b}(\mu) = \varphi_{b\bk}(\br_\mu)$, are $N_k\,n_b\,n_s\,N_\mu$ numbers. That is small because $n_b = 4K$, so every device holds them, with their three derivatives.
+**Orbitals at the points.** The sketched spinors $X_{\bk b}(\mu) = \varphi_{b\bk}(\br_\mu)$ need $N_k\,n_b\,n_s\,N_\mu$ entries. The $q$ owners share the values. With `balanced` and enough room, each device keeps the three spatial derivatives for its own grid slots until it contracts the gradient. Otherwise the pullback samples the orbitals again.
 
-**The Gram, tile by tile.** $C_\bq$ is held as a face, rows on `x` and columns on `y`. Each device builds its own tile of every $\bq$ from $X$, and nothing is communicated:
+**The Gram, tile by tile.** $C_\bq$ has rows on `x` and columns on `y`. Each device builds its tile from the two orbital projectors. The triangular schedule exchanges conjugate tiles with their transpose partners. The entries are
 
 $$
 C_\bq(\mu,\nu) = \frac{1}{N_k}\sum_\bk \mathrm{tr}_\sigma\big[P^L_\bk(\mu,\nu)\,P^R_{\bk+\bq}(\nu,\mu)\big], \qquad P^W_\bk(\mu,\nu) = \sum_{b\in W} X_{\bk b}(\mu)\,X_{\bk b}(\nu)^\dagger \tag{6.16}
@@ -424,7 +424,7 @@ $$
 
 This is Eq. (6.4) at the points, on the sketched bands. For each $\bk$ a device forms the two projector tiles and one entrywise product per $\bq$, $N_k\,(K_L+K_R+N_q)\,n_s^2N_\mu^2$ operations over the mesh, with $K_R = K_O+K_V$. A device keeps the right tiles of every $\bk$ while it sums. When they and the stack pass 0.6 of a card it rebuilds the right tile for each pair of $\bq$ and $\bk$ instead, at $N_q$ times the right-tile work (`Gram tiles rebuilt per q` in the log).
 
-**One factorization per $\bq$, on its owner.** The whole matrices then move to the devices that own their $\bq$, $\lceil N_q/N_\mathrm{dev}\rceil$ to each. The owner adds the ridge $\lambda_\bq = 10^{-9}\,\mathrm{tr}\,C_\bq/N_\mu$, factors once by Cholesky and solves twice. With $b_p = \Phi_\bq^\dagger c_p$ and $D$ the projector on the pairs with an occupied right band:
+**The owner solve.** Each owner normally gets up to $\lceil N_q/N_\mathrm{dev}\rceil$ matrices and reuses each Cholesky factor for two solves. The ridge is $\lambda_\bq = 10^{-9}\,\mathrm{tr}\,C_\bq/N_\mu$. With $b_p = \Phi_\bq^\dagger c_p$ and $D$ the projector on pairs with an occupied right band, the solves are
 
 $$
 \begin{aligned}
@@ -509,7 +509,7 @@ The first four descents ran to the stop rule. The last was capped at 8 iterates.
 
 The complete stage takes 1.06 to 1.23 times the fit at the four counts where both ran. The time of one evaluation grows faster than the fit. It grows as $N_\mu^{1.45}$ from 2187 to 13122 points, at equal sizes and with the tiles kept, and as $N_\mu^{1.65}$ to 17496, where the tiles are rebuilt per $\bq$. The fit grows as $N_\mu^{1.15}$ to 13122 points and $N_\mu^{1.20}$ to 15309. The stage kept pace on this series because its fixed parts weigh less as the count grows: the evaluations are about 6.6 s of the 24.5 s at 2187 points and 239 s of the 261 s at 15309. At the largest counts the stage is nine tenths evaluations, so it grows as they do.
 
-Two parts of an evaluation grow faster than $N_\mu$ (§6.10): one dense factorization of every $C_\bq$, $N_q N_\mu^3/3$ operations on the $\bq$ owners, and the Gram tiles, $N_k(K_L+K_R+N_q)\,n_s^2N_\mu^2$. The fit factors each $C_\bq$ once; the descent factors it at each of its 48 to 81 evaluations. Where a matrix does not fit its owner, the two solves run as LU solves across the mesh instead, about four times the work of the factorization (§6.13).
+At fixed $k$ grid and sketch, Gram assembly scales as $N_k(K_L+K_R+N_q)\,n_s^2 N_\mu^2$. A dense Cholesky costs about $4N_\mu^3/3$ real operations for a complex matrix and $N_\mu^3/3$ for a real one. Refinement repeats these costs as the points move. The sketch, solve route and number of iterations can all change with size, so doubling $N_\mu$ need not multiply the wall time by eight.
 
 The series adds points to one cell, at fixed bands, plane waves and $\bk$ grid. It is not the scaling with the size of the system, which has not been measured, and no count above 17496 has been run.
 
@@ -518,11 +518,9 @@ The series adds points to one cell, at fixed bands, plane waves and $\bk$ grid. 
 
 ### <span class="n">6.13</span> Limits {: #cs-face-limits }
 
-**Every $\bq$, the full zone.** The step evaluates every $\bq$ of the grid with unit weight, on every $\bk$. A random combination of bands does not transform under the crystal's operations as a band does, so the sketched pairs have no stars to reduce to. The kernel step uses one $\bq$ per star and the wedge of $\bk$. With $N_q = N_k$ the tile work of §6.10 grows as $N_k^2$ and the factorizations as $N_k$. The points still move in whole orbits (§6.3), and the written set is closed.
+**Symmetry.** The full-grid sums can use one representative per time-reversed pair with its multiplicity when the orbitals and sketch permit. The point set still respects the crystal orbits. A general random band sketch does not preserve every space-group operation.
 
-**One card per matrix, or the whole mesh.** By default each $C_\bq$ is factored whole on its owner: the matrix, its factor and two working copies, $4\cdot16\,N_\mu^2$ bytes, must fit half a card, about 24600 points on a card of 77.7 GB. Beyond that the step leaves the matrices spread over the mesh and solves there with the distributed LU solve that $W$'s Dyson equation uses: once for the $a_p$ and once for the $z_p$, with the right-hand sides, the sums and the gradient still formed on the $\bq$ owners, and the $\bq$ taken in groups when their matrices do not fit together (`--refine-face-route`). Two LU solves cost about four Cholesky factorizations, so `auto` takes the owners whenever a matrix fits one. On CPU, with a stand-in for the library behind the same call, this route reproduces the owners' numbers to round-off; it has not run on GPUs. On a device mesh without a distributed LU solve the owners are the only route. The memory estimate of the stage stops earlier on either route, because every card holds the values of the sketched pairs at the points, $N_k K_L K_R N_\mu$ numbers in three arrays: $72\,N_\mu^2$ bytes at 1.5 pairs per point. For the CrI₃ cell on four such cards, 21870 points do not fit at the smallest $K$ allowed, 48, on either route by the estimate (not run). An earlier factorization by the whole mesh (cuSOLVERMp potrf, the factor sent to the owners) was right at 2187 points and wrong from 4374 points up on a $2\times2$ mesh with cuSOLVERMp 0.9.1, with one, three or nine $\bq$; it was removed. A solve that returns an impossible objective refuses by name (`GATE refine_face_value`).
-
-**Hardware.** The step has run on one and on four NVIDIA A100. It has not yet run on more than four GPUs, or on AMD cards.
+**Device memory.** Leave `--refine-face-route auto` to use whole matrices on their $q$ owners when the tiles, factors and working copies fit. Larger matrices use a distributed mesh solve. The solver checks for invalid objective values (`GATE refine_face_value`).
 
 **The estimate.** It covers the left bands within 10 eV of the gap only, and it reads low on CrI₃ (§6.11).
 
@@ -537,6 +535,28 @@ The series adds points to one cell, at fixed bands, plane waves and $\bk$ grid. 
 
 !!! note "Measured"
     Kernel step, the fifteen cells of §6.8 at their counts, 5 meV asked, one A100 each, exact exchange of the written sets. With $F = 0.8$ the descents take 1015 evaluations instead of 1707, and the near-gap error has median 3.61 meV instead of 2.27, with the same maximum (hBN, 5.95) and no further cell above 5. With $F = 1.0$: 945 evaluations, median 4.13, and a second cell above 5 (Na₂O, 5.44). On the eight cells whose default runs were repeated in the same job, the refinement took 83.0 s with $F = 0.8$ against 97.0 s. The option trades the margin under the tolerance for evaluations; on cells of this size it saves little time.
+
+### <span class="n">6.15</span> Choosing the face optimizer {: #cs-face-curvature }
+
+The default is SciPy L-BFGS-B. To use orbit scaling and require a final near-gap exchange estimate below 1 meV, add
+
+```bash
+--refine coulomb --refine-descent balanced --require-probe-rms 1
+```
+
+**Balanced L-BFGS.** NumPy chooses trial steps and JAX evaluates the same $J$ and gradient on the device mesh. In the full-$q$ phase, the displacement $s_{ti}$ and gradient change $y_{ti}$ of orbit $i$ at accepted step $t$ give a relative inverse scale
+
+$$
+p_i=\sqrt{\frac{\sum_t\rho_t\lVert s_{ti}\rVert^2}
+                 {\sum_t\rho_t\lVert y_{ti}\rVert^2}},
+\qquad \rho_t=(s_t^\mathsf{T}y_t)^{-1}.
+$$
+
+The optimizer checks this estimate on alternating steps, damps it and keeps scalar scaling when the history is uninformative. It needs no extra solve. On a supported four-device layout, each rank solves one nonzero $q$ and one of four independent $\Gamma$ probes. A real $\Gamma$ factor serves both parts of the complex right-hand side. A failed reality check restores the ordinary complex solve.
+
+**Final check.** `--require-probe-rms` tests the unrounded held-out estimate (§6.11) strictly. Automatic starts can retry eligible seeds. Use `--starts 1` for one attempt. Failure preserves any previous table, so check the exit status. The bound does not set the point count or certify the final GW error. Reusing probes to select a seed can bias the estimate.
+
+For experiments, `block` estimates a local $3\times3$ inverse metric once and `subspace` adds a solve for directional residual derivatives. Both need additional memory and either $q$ owners or mesh Cholesky.
 
 ## Notation
 

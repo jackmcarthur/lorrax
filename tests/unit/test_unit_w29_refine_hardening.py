@@ -293,7 +293,8 @@ def test_p1_5_multislot_u_grid_residency_and_hoisted_nufft_weights(monkeypatch):
     rf.release()
     try:
         ref = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=orbitals, route="mesh")
-        rf.release()
+        # The spy counts JIT traces. release() retains programs from earlier same-shape runs.
+        rf.clear_refine_face_caches()
 
         # Force streaming with k_pinned = 2 slots resident out of slots_per_dev (5 TRS k -> 5 slots/dev)
         real_plan = rf._u_grid_stream_plan
