@@ -51,10 +51,15 @@ class NSCFInput:
 
 
 def read_nscf_input(filename: str) -> NSCFInput:
-    """Parse NSCF input file.  Paths are resolved relative to the input file."""
-    parser = configparser.ConfigParser()
-    parser.read(filename)
-    sec = parser["nscf"]
+    """Parse NSCF input file (``[nscf]`` INI or unified ``lorrax.toml``).  Paths resolve relative to file."""
+    from common.deck_toml import DeckSectionView, extract_nscf_toml, is_toml_deck
+
+    if is_toml_deck(filename):
+        sec = DeckSectionView(extract_nscf_toml(filename))
+    else:
+        parser = configparser.ConfigParser()
+        parser.read(filename)
+        sec = parser["nscf"]
     input_dir = os.path.dirname(os.path.abspath(filename))
 
     def resolve(path):
@@ -63,7 +68,7 @@ def read_nscf_input(filename: str) -> NSCFInput:
     missing = [f"{key} is required" for key in REQUIRED_KEYS if key not in sec]
     if missing:
         raise ValueError("\n".join(missing))
-    kgrid = tuple(int(x) for x in sec.get("kgrid").split())
+    kgrid = tuple(int(x) for x in str(sec.get("kgrid")).replace(",", " ").split())
 
     return NSCFInput(
         save_dir=resolve(sec.get("save_dir")),

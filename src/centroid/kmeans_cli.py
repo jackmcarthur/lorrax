@@ -442,6 +442,29 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
     from gw.gw_config import _DECK_NAMED_KEYS, read_lorrax_input, require_deck_keys
     deck = read_lorrax_input(args.input)
     require_deck_keys(deck[_DECK_NAMED_KEYS], "ncond_request")
+    tc = deck.get("_toml_centroids") or {}
+    if tc:
+        explicit = getattr(args, "_explicit_cli_dests", None)
+        def _unset(dest: str, default_val) -> bool:
+            if explicit is not None:
+                return dest not in explicit
+            return getattr(args, dest, default_val) == default_val
+
+        if _unset("n_centroids", None) and "n_centroids" in tc:
+            raw_nc = tc["n_centroids"]
+            args.n_centroids = AUTO_COUNT if str(raw_nc).strip().lower() == "auto" else int(raw_nc)
+        if _unset("refine", "auto") and "refine" in tc:
+            args.refine = str(tc["refine"]).strip().lower()
+        if _unset("refine_step", "face") and "refine_step" in tc:
+            args.refine_step = str(tc["refine_step"]).strip().lower()
+        if _unset("density_mode", "scalar") and "density_mode" in tc:
+            dm = str(tc["density_mode"]).strip().lower()
+            if dm != "auto":
+                args.density_mode = dm
+        if _unset("seed", 0) and "seed" in tc:
+            args.seed = int(tc["seed"])
+        if _unset("fit_window", None) and "fit_window" in tc:
+            args.fit_window = str(tc["fit_window"])
     # Every planner of this run prices against the deck's device budget, as
     # in gwjax; 0 (the default) keeps the card's collective auto-detection.
     deck_gb = float(deck.get("memory_per_device_gb", 0.0) or 0.0)
@@ -1482,7 +1505,10 @@ def _out_suffix(args) -> str:
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    from common.deck_toml import explicit_cli_dests
+    args._explicit_cli_dests = explicit_cli_dests(parser, argv)
     _ensure_runtime()
     validate_mode_policy(args)
     # The report carries the SAME suffix as the table it describes.  A charge

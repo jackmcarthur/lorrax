@@ -57,9 +57,9 @@ TAGS = {"tda": "tda", "extended": "ext", "map": "map", "identity": "nomap",
 def build_parser():
     ap = argparse.ArgumentParser(prog="bse.bsemat_cli", allow_abbrev=False,
                                  description="LORRAX static W -> BerkeleyGW 4.0 bsemat.h5")
-    ap.add_argument("-i", "--input", required=True, help="producer GW deck of the restart")
-    ap.add_argument("--wfn-co", required=True,
-                    help="explicit full-grid coarse WFN (BerkeleyGW WFN_co)")
+    ap.add_argument("-i", "--input", required=True, help="producer GW deck (INI or lorrax.toml)")
+    ap.add_argument("--wfn-co", default=None,
+                    help="explicit full-grid coarse WFN (BerkeleyGW WFN_co; or [bsemat] wfn_co)")
     ap.add_argument("--bgw-eps", default=None,
                     help="BerkeleyGW epsmat.h5 whose q list fixes the head slot of zone-boundary ties")
     ap.add_argument("--gauge", nargs="+", choices=("map", "identity"), default=None,
@@ -76,7 +76,7 @@ def build_parser():
                          "eigenvalue-rank ceiling), or 'off' (default: rows on the parent's centroids; "
                          "docs/theory/bgw-bsemat-export.md#downfold has the measured accuracy)")
     ap.add_argument("--downfold-rcond", type=float, default=None,
-                    help="downfold transfer cut, relative eigenvalue (default: gw.downfold's 1.1e-6)")
+                    help="downfold transfer cut, relative eigenvalue (default: gw.downfold's 1e-8)")
     ap.add_argument("--wfnq-co", default=None,
                     help="exciton_Q_shift Qflag 0 only: the restart grid's explicit WFN, BerkeleyGW's "
                          "WFNq_co (the hole leg's coefficient gauge)")
@@ -88,26 +88,62 @@ def build_parser():
     return ap
 
 
-def kernel_settings(ap, a):
+def apply_bsemat_toml(ap, a, argv=None) -> dict:
+    """Merge optional ``[bsemat]`` defaults from ``lorrax.toml`` onto ``a`` (CLI > ``[bsemat]`` > defaults)."""
+    from common.deck_toml import explicit_cli_dests, extract_bsemat_toml, is_toml_deck
+
+    bm: dict = {}
+    if a.input and is_toml_deck(a.input):
+        try:
+            bm = extract_bsemat_toml(a.input)
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        explicit = explicit_cli_dests(ap, argv)
+        for key in ("wfn_co", "bgw_eps", "q0_body", "q0_vector", "mu_small",
+                    "downfold_rcond", "wfnq_co", "output", "summary"):
+            if key in bm and key not in explicit:
+                setattr(a, key, bm[key])
+        if "gauge" in bm and "gauge" not in explicit and "no_gauge_map" not in explicit:
+            a.gauge = bm["gauge"]
+    if not a.wfn_co:
+        ap.error("--wfn-co is required (or set wfn_co in [bsemat] of -i lorrax.toml)")
+    return bm
+
+
+def kernel_settings(ap, a, argv=None):
     """kernel.x's deck keys onto ``a``: ``n_val``, ``n_cond``, ``extended_kernel``,
     ``exciton_Q`` (the exciton momentum, ``-(Qx, Qy, Qz)`` of ``exciton_Q_shift``)."""
     from .bse_deck import (DeckError, Key, deck_params, read_settings,
                            refuse_retired_keys, refuse_retired_solver)
+    bm = apply_bsemat_toml(ap, a, argv)
     keys = {"number_val_bands": Key("n_val", "int"),
             "number_cond_bands": Key("n_cond", "int"),
             "extended_kernel": Key("extended_kernel", "bool"),
             "exciton_Q_shift": Key("exciton_Q_shift", "floats")}
-    defaults = argparse.Namespace(n_val=None, n_cond=None, extended_kernel=False,
-                                  exciton_Q_shift=[1.0, 0.0, 0.0, 0.0])
+    defaults = argparse.Namespace(n_val=bm.get("n_val"), n_cond=bm.get("n_cond"),
+                                  extended_kernel=bool(bm.get("extended_kernel", False)),
+                                  exciton_Q_shift=bm.get("exciton_q_shift", [1.0, 0.0, 0.0, 0.0]))
+    req = tuple(
+        k for k, bk in (("number_val_bands", "n_val"), ("number_cond_bands", "n_cond"))
+        if bk not in bm
+    )
     try:
         params, named = deck_params(a.input)
         refuse_retired_keys(params, named)        # GATE bse_retired_key, as bse_jax
         refuse_retired_solver(params, named)
         settings, _ = read_settings(a.input, defaults, keys,
-                                    required=("number_val_bands", "number_cond_bands"),
+                                    required=req,
                                     params=params, named=named)
     except DeckError as exc:
         ap.error(str(exc))
+    if "n_val" in bm:
+        settings.n_val = bm["n_val"]
+    if "n_cond" in bm:
+        settings.n_cond = bm["n_cond"]
+    if "extended_kernel" in bm:
+        settings.extended_kernel = bm["extended_kernel"]
+    if "exciton_q_shift" in bm:
+        settings.exciton_Q_shift = bm["exciton_q_shift"]
     shift = settings.exciton_Q_shift
     if len(shift) != 4 or shift[0] not in (0.0, 1.0, 2.0):
         ap.error(f"exciton_Q_shift takes Qflag Qx Qy Qz with Qflag 0, 1 or 2; got {shift}")
@@ -175,7 +211,9 @@ if __name__ == "__main__":
     from runtime.cli_seam import refuse_bad_argv
     refuse_bad_argv(build_parser())
     _ap = build_parser()
-    file_combinations(_ap, _ap.parse_args())
+    _a = _ap.parse_args()
+    apply_bsemat_toml(_ap, _a)
+    file_combinations(_ap, _a)
 
 from runtime import debug_print, initialize_communicator_stack  # noqa: E402
 
@@ -228,7 +266,7 @@ def __getattr__(name: str):
 def main(argv=None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
-    kernel_settings(ap, a)
+    kernel_settings(ap, a, argv)
     files = file_combinations(ap, a)
     _ensure_runtime()
     _t_main = time.perf_counter()

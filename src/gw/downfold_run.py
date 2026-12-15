@@ -1556,15 +1556,20 @@ def stage_bse_deck(
     window: BandWindow | None = None,
     n_occ: int | None = None,
 ) -> str:
-    """Stage ``<output_restart>/bse.in`` copied from ``parent_input_file``.
+    """Stage ``<output_restart>/lorrax.toml`` (for TOML parents) or ``bse.in`` (for INI parents).
 
     Resolves every relative path key against ``os.path.dirname(parent_input_file)``
     to an absolute path and points ``centroids_file`` at ``child_centroids_file``.
     """
     _load_deps()
-    out_deck = os.path.join(os.path.abspath(output_restart), "bse.in")
+    from common.deck_toml import is_toml_deck, stage_downfold_bse_toml
     parent_abs = os.path.abspath(parent_input_file)
     parent_dir = os.path.dirname(parent_abs)
+    parent_is_toml = is_toml_deck(parent_abs)
+    out_deck = os.path.join(
+        os.path.abspath(output_restart),
+        "lorrax.toml" if parent_is_toml else "bse.in",
+    )
 
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
     # rank-0 transaction so agreed_path_exists never runs asymmetrically on rank 0.
@@ -1575,6 +1580,30 @@ def stage_bse_deck(
     }
 
     def _stage_deck_rank0() -> None:
+        if parent_is_toml:
+            deck_text = stage_downfold_bse_toml(
+                parent_abs,
+                child_centroids_file,
+                default_parent_present=default_parent_present,
+                window=window,
+                n_occ=n_occ,
+            )
+            os.makedirs(os.path.dirname(out_deck), exist_ok=True)
+            deck_staging = _reserve_staging_path(out_deck)
+            try:
+                with open(deck_staging, "w", encoding="utf-8") as fh:
+                    fh.write(deck_text)
+                os.replace(deck_staging, out_deck)
+                deck_staging = ""
+            finally:
+                if deck_staging:
+                    try:
+                        os.unlink(deck_staging)
+                    except OSError:
+                        pass
+            log.info(f"  [downfold] staged ready-to-run BSE deck: {out_deck}")
+            return
+
         from gw.gw_config import _locate_input_blocks, _read_input_section
         with open(parent_abs, "r", encoding="utf-8") as fh:
             lines = fh.readlines()

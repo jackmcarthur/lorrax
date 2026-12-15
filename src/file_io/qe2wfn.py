@@ -3183,8 +3183,14 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m file_io.qe2wfn",
         description="Direct parallel Quantum ESPRESSO *.save/ (.hdf5 or .dat) to BerkeleyGW WFN.h5 converter.",
     )
-    p.add_argument("--save-dir", required=True, help="Path to QE prefix.save directory.")
-    p.add_argument("--out", required=True, help="Output BerkeleyGW WFN.h5 path.")
+    p.add_argument(
+        "-i", "--input",
+        default=None,
+        help="Optional unified lorrax.toml deck with a [qe2wfn] table (CLI flags override [qe2wfn]).",
+    )
+    p.add_argument("--save-dir", default=None, help="Path to QE prefix.save directory (or [qe2wfn] save_dir).")
+    p.add_argument("--out", "-o", "--output", dest="out", default=None,
+                   help="Output BerkeleyGW WFN.h5 path (or [qe2wfn] out / [system] wfn_file).")
     p.add_argument(
         "--backend",
         choices=BACKENDS,
@@ -3268,8 +3274,35 @@ def _build_parser() -> argparse.ArgumentParser:
 build_parser = _build_parser
 
 
+def resolve_qe2wfn_args(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI args and merge optional ``-i lorrax.toml`` ``[qe2wfn]`` defaults (CLI > TOML > default)."""
+    args = parser.parse_args(argv)
+    if args.input is not None:
+        from common.deck_toml import explicit_cli_dests, extract_qe2wfn_toml, is_toml_deck
+
+        if not is_toml_deck(args.input):
+            parser.error(f"-i/--input for qe2wfn expects a lorrax.toml file with [qe2wfn], got {args.input!r}")
+        try:
+            tbl = extract_qe2wfn_toml(args.input)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        explicit = explicit_cli_dests(parser, argv)
+        for key in (
+            "save_dir", "out", "backend", "workers", "kgrid", "kshift",
+            "nbnd", "real_or_complex", "symm_type", "chunk_mb",
+            "verify_norm", "copy_schema", "log_file", "quiet",
+        ):
+            if key in tbl and key not in explicit:
+                setattr(args, key, tbl[key])
+    if not args.save_dir:
+        parser.error("--save-dir is required (or set save_dir in [qe2wfn] of -i lorrax.toml)")
+    if not args.out:
+        parser.error("--out is required (or set out in [qe2wfn] / wfn_file in [system] of -i lorrax.toml)")
+    return args
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    args = resolve_qe2wfn_args(_build_parser(), argv)
     qe_save_to_wfn_h5(
         args.save_dir,
         args.out,

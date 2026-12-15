@@ -545,7 +545,7 @@ def main(argv=None):
             log.debug(f"nval={nval} ncond={ncond} nelec(bands)={int(wfn.nelec)}")
 
             # ---- load pseudopotentials (rank-0 scan + broadcast) ----
-            pseudo_dir = args.pseudo_dir or input_dir
+            pseudo_dir = args.pseudo_dir or params.get("_pseudo_dir") or input_dir
             pseudos, pseudo_source = _load_pseudopotentials_agreed(
                 pseudo_dir, input_dir, mesh=mesh_xy,
             )

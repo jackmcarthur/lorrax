@@ -65,9 +65,9 @@ def typed_value(key: str, spec: Key, raw, deck_dir: str):
         if spec.kind == "float":
             return float(text.replace("d", "e").replace("D", "e"))
         if spec.kind in ("ints", "floats"):
-            parts = text.replace(",", " ").split()
+            parts = list(raw) if isinstance(raw, (list, tuple)) else text.replace(",", " ").split()
             cast = int if spec.kind == "ints" else (
-                lambda s: float(s.replace("d", "e").replace("D", "e")))
+                lambda s: float(str(s).replace("d", "e").replace("D", "e")))
             return [cast(p) for p in parts]
         if spec.kind == "path":
             if not text:
