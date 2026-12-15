@@ -1884,8 +1884,8 @@ def write_parallel_transport_artifact(
     mesh,
     nbands: int,
     bispinor: bool,
-    batched_route: str,
-    eigh_backend: str,
+    batched_route: str = "auto",
+    eigh_backend: str = "auto",
     rcond: float = 1.0e-10,
     return_links_state: bool = False,
     preloaded_collapsed_position=None,
@@ -1909,10 +1909,11 @@ def write_parallel_transport_artifact(
     plan_polar, _, _ = _require_service_apis()
     nb = int(nbands)
     nb_padded = band_storage_extent(mesh, nb)
+    from common.gpu_utils import device_budget_bytes, shared_device_room
     polar_plan = plan_polar(
         mesh, n=nb_padded, backend=str(eigh_backend), rcond=float(rcond),
-        batched_route=str(batched_route))
-    from common.gpu_utils import device_budget_bytes
+        batched_route=str(batched_route),
+        budget_bytes=shared_device_room("parallel_transport polar factor"))
     reduced = link_symmetry_reduction_applies(sym, kgrid, wfn=wfn, nbands=nb)
     source_steps = wfn_link_stencil(wfn).steps
     if reduced:
@@ -3206,7 +3207,7 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
 
 
 def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
-                                batched_route, eigh_backend,
+                                batched_route="auto", eigh_backend="auto",
                                 rcond, velocity_only, atol, rtol,
                                 report, head_nbands=None,
                                 preloaded_velocity_kmajor=None,

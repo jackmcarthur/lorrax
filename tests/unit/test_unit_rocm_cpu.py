@@ -482,7 +482,7 @@ def _controls():
     monkeypatch.setattr(local, "mesh_platform", lambda _mesh: "ROCM")
     mesh = Mesh(np.array(jax.devices("cpu")[:4]).reshape(2, 2), ("x", "y"))
     face = NamedSharding(mesh, P(None, "x", "y"))
-    memory.set_budget(128 << 20, linalg="distributed")
+    memory.set_budget(128 << 20)
 
     class Ledger:
         live_stages = ()
@@ -536,13 +536,13 @@ def _controls():
 
     # A bounded policy fixture: enough room for the face-backed fallback plus
     # one whole local LU (mesh_price=5568 B <= 7000 < local_price=8960 B).
-    memory.set_budget(7000, linalg="distributed")
+    memory.set_budget(7000)
     monkeypatch.setattr(memory, "room", lambda **_kwargs: 4320)
     assert w_owner._dyson_route("local", n, 40, mesh) == ("distributed", 1752)
     assert w_owner._dyson_route("local", n, 1, mesh) == ("local", None)
     # Unavailable distributed fallback (n=3 not divisible by 2x2) refuses when
     # whole-parent local Dyson exceeds the budget.
-    memory.set_budget(4000, linalg="distributed")
+    memory.set_budget(4000)
     monkeypatch.setattr(memory, "room", lambda **_kwargs: 320)
     with pytest.raises(RuntimeError, match="GATE w_dyson_capacity"):
         w_owner._dyson_route("local", 3, 40, mesh)

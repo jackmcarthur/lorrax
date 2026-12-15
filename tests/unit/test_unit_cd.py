@@ -16,7 +16,6 @@ CD_DECK = """[cohsex]
 sys_dim = 3
 compute_mode = cd
 head_correction = off
-linalg = local
 use_band_extrapolation = false
 """
 

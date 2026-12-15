@@ -34,7 +34,6 @@ def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordere
     The selection holds the dense fitted samples (W, dW/ds), the moments and
     every line sample's stored panels (``selection_face_count``).
     """
-    from gw.gw_config import linalg_resolution
     from gw.tangential_execution import constructor_execution, line_panel_count, selection_face_count
     from file_io.tangential_store import line_panel_geometry
 
@@ -51,7 +50,7 @@ def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordere
             line_panel_counts = panels["counts"]["charge"]
             line_panel_span = tuple(int(v) for v in panels["sample_span"])
     execution, receipt = constructor_execution(
-        meta, linalg_resolution({"linalg": config.backend.linalg}), recipe,
+        meta, None, recipe,
         mesh=mesh_xy, ledger=ledger, upstream=upstream, ordered=ordered,
         odd_moments=odd_moments, selection_faces=faces,
         sample_batch=len(recipe["fit_ids"]) - line_panel_count(recipe), parent_count=int(nq),
@@ -134,7 +133,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             charge_representation, validate_tangential_bank,
             RoundReader, read_round_samples, write_tangential_model,
         )
-        from gw.gw_config import linalg_resolution
         from common.staged_reshard import face_to_batch_reshard
         from gw.tangential_local import (batch_to_face, canonical_factors, check_round, face_rows,
                                           own_extent_receipts, reduce_round, round_tables,
@@ -169,7 +167,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_recipe import table_hash
         if recipe["gate_hash"] != table_hash(gates):
             raise ValueError("GATE tangential_representation: recipe gate table differs from charge carrier")
-        resolution = linalg_resolution({"linalg": config.backend.linalg})
         identity = bank["identity"]
         ledger = meta.tangential_capacity
         upstream = ledger.live_stages
@@ -216,14 +213,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         line_conj_mask_hdr = header["line_panels"].get("conj_q_mask")
         held_omitted = bool(header.get("held_samples_omitted", False))
         dense_fit = [int(i) for i in recipe["fit_ids"] if not line_lo <= int(i) < line_hi]
-        budget = ConstructorCapacity(meta, resolution, mesh_xy=mesh_xy,
+        budget = ConstructorCapacity(meta, None, mesh_xy=mesh_xy,
                                      ledger=ledger, upstream=upstream,
                                      execution=execution)
         budget.ritz_budget = recipe.get("pole_budget") if ordered and execution == 'local' else None
-        # A face constructor keeps the Coulomb eigensolve on the same complete
-        # mesh even when the deck's default dense policy is local.
-        coulomb_config = ({'linalg': 'distributed'}
-                          if execution == 'face' else config)
+        coulomb_config = config
         bank_line_counts = (header.get("line_panels", {}).get("counts") or {}).get("charge")
         conservative_side = constructor_side_upper_bound(
             recipe, ordered=ordered, odd_moments=odd_moments,
@@ -296,7 +290,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             face_carrier = face_ritz_carrier(mesh_xy, keep_budget)
             retained_bound = execution_receipt['retained_output_upper_bound_bytes_per_rank']
             face_batch, execution_receipt['face_batch'] = staged_face_batch_width(
-                meta, resolution, mesh=mesh_xy, ledger=ledger, upstream=upstream,
+                meta, None, mesh=mesh_xy, ledger=ledger, upstream=upstream,
                 side=conservative_side, nq=nq, ordered=ordered,
                 carrier=face_carrier, infinity_width=infinity_cap,
                 held=retained_bound,
@@ -313,7 +307,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             eig = staged_eigh(
                 mesh_xy, sel_stack, int(selected['resident_bytes_per_rank']),
                 ledger=ledger, live=upstream, label="scalar selection",
-                backend=resolution.eigh_backend)
+                backend="auto")
             # Seed native_queries from the chosen selection plan so budget.plan('selection'|'model')
             # prices without opening whole-mesh providers when route (c) fits.
             budget.native_queries[("eigh", ((face_batch, n, n),))] = int(
@@ -523,7 +517,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             staged_eigh(
                                 mesh_xy, (width_r, m, m), bound + beside_eigh,
                                 ledger=ledger, live=upstream,
-                                label=f'scalar {label}', backend=resolution.eigh_backend)
+                                label=f'scalar {label}', backend="auto")
                             for (m, bound), label in zip(boundaries, eigh_labels))
                     for (m, _), plan in zip(boundaries, eigh_plans):
                         budget.native_queries[("eigh", ((width_r, int(m), int(m)),))] = int(
@@ -736,15 +730,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 resident_bytes_per_rank=live_passivity + batch_op_bytes + batch_eigh_bytes,
                                 workspace_bytes_per_rank=0, concurrent_with=upstream)
                             if batch_row['device_budget_status'] == 'PASS':
-                                req_str = str(resolution.eigh_backend).strip().lower()
                                 dec_p = distrib_la.decide_route(
                                     "eigh", nb=int(real), n=n, dtype=np.complex128, mesh=mesh_xy,
                                     room=max(0, int(batch_row['available_device_bytes_per_rank'])
                                              - (int(batch_row['aggregate_bytes_per_rank']) - batch_eigh_bytes)),
                                     workspace_bytes=batch_eigh_bytes,
-                                    whole_mesh_available=(req_str != "off"),
-                                    requested=req_str,
-                                    backend=req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None,
+                                    whole_mesh_available=True,
+                                    requested="auto",
+                                    backend=None,
                                     record=False,
                                 )
                                 use_batch_check = bool(dec_p.local_batch)
@@ -779,7 +772,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             check_plan = staged_eigh(
                                 mesh_xy, (1, n, n), live_passivity + check_price,
                                 ledger=ledger, live=upstream, label="scalar passivity",
-                                backend=resolution.eigh_backend)
+                                backend="auto")
                             passive, held_errors, reciprocity, moment_defects = check_round(
                                 round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
                                 real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
@@ -876,7 +869,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     children = project_ordered_round(round_model, counts[:real], ids=ids[:real],
                         spec=ordered_spec, mesh=mesh_xy, budget=budget, ledger=ledger,
                         column_extent=column_extent, tolerance=recipe['multiplet_relative_tolerance'],
-                        backend=resolution.eigh_backend)
+                        backend="auto")
                     for slot, (q, (child, info)) in enumerate(zip(ids[:real], children, strict=True)):
                         support_row = support['rows'][str(int(full_q[q]))]
                         upper = support_row['upper_ry']
@@ -1107,7 +1100,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             check_ordered_delivery(delivered, partners, receipts, bank=bank, moments=moments,
                 header=header, moment_header=moment_header, meta=meta, config=coulomb_config,
                 mesh=mesh_xy, budget=budget, ledger=ledger, recipe=recipe, gates=gates,
-                column_extent=column_extent, backend=resolution.eigh_backend)
+                column_extent=column_extent, backend="auto")
             ledger.live_stages = upstream
             del delivered
     with phase("writer_stack"):

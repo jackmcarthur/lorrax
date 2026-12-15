@@ -636,7 +636,6 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              centroid_lattice=None,
                              decouple_galerkin_nodes: bool | str = False,
                              k_storage: str = "full_bz",
-                             batched_route: str = "auto",
                              progress_fn=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
@@ -736,7 +735,6 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
             refit_rcond=qr_eps,
             rank_record_fn=rank_record_fn,
             k_storage="ibz",
-            batched_route=batched_route,
             need_backmap=bool(need_backmap),
             progress_fn=progress_fn,
         )
@@ -766,7 +764,6 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                 refit_rcond=qr_eps,
                 rank_record_fn=rank_record_fn,
                 k_storage="ibz",
-                batched_route=batched_route,
                 need_backmap=bool(need_backmap),
                 progress_fn=progress_fn,
             )
@@ -1311,10 +1308,10 @@ def compile_and_price(cache_key, build_fn, operands):
 
 
 def should_force_face_route(analytic_qbat_new: float, room_bytes: float, *,
-                            use_low_mem_eigh: bool = False,
                             threshold: float = 0.90) -> bool:
     """Single-source-of-truth route gate shared by htransform, bse_setup, and orbital."""
-    if bool(use_low_mem_eigh):
+    from lxkit import memory
+    if memory.force_distributed_la() and jax.device_count() > 1:
         return True
     room_f = float(room_bytes) if isinstance(
         room_bytes, (int, float, np.integer, np.floating)) else 0.0
@@ -4508,10 +4505,6 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
             input_dir, band_range, centroid_subset_idx=centroid_subset_idx)
     else:
         basis_path = _resolve(basis_path) if basis_path else None
-    from gw.gw_config import linalg_resolution
-    _galerkin_route = (
-        "face" if linalg_resolution(params).layout == "distributed" else "auto"
-    )
     _decouple_req: bool | str = decouple_galerkin_nodes
     if (isinstance(decouple_galerkin_nodes, str)
             and decouple_galerkin_nodes.strip().lower() == "auto"):
@@ -4538,7 +4531,6 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         centroid_lattice=centroid_basis.lattice,
         decouple_galerkin_nodes=_decouple_req,
         k_storage=k_storage,
-        batched_route=_galerkin_route,
         progress_fn=progress_fn,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "
@@ -5180,7 +5172,6 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 return_coeffs: bool = False, B_at_mu=None,
                 metal_efermi_ry: float | None = None,
                 on_fH_built=None,
-                use_low_mem_eigh: bool = False,
                 use_active_projector: bool | None = None):
     """Band energies on ``kpath_data`` from the nodal fH (module docstring).
 
@@ -5418,13 +5409,12 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                     use_grid_fft=False,
                     top_block_pad=TOP_BLOCK_PAD,
                 )
-                _force_face = should_force_face_route(
-                    analytic_qbat_new, _room_f, use_low_mem_eigh=use_low_mem_eigh)
-                if _force_face and not use_low_mem_eigh:
+                _force_face = should_force_face_route(analytic_qbat_new, _room_f)
+                if _force_face:
                     log_fn(
                         f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
                         f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
-                        f"> 90% of {_room_f / 1e9:.2f} GB room)")
+                        f"vs {_room_f / 1e9:.2f} GB room)")
                 _ibz_key = None if _ibz_for_start is None else ibz_unfold_cache_key(_ibz_for_start)
                 if stream_eval:
                     _probe_mat_sh = (
@@ -5488,8 +5478,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                        + (" [q-local shard_map fused]" if fused_one_pass else "")
                        if route == "q-batched" else
                        f"one q at a time, ({rank}, {rank}) tiled over the mesh")
-                    + (" [Class-II 1-R streamed]" if stream_eval else "")
-                    + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
+                    + (" [Class-II 1-R streamed]" if stream_eval else ""))
             with timing.section("ht.kpath_loop"):
                 lambda_q_list = []
                 active_selection_list = []

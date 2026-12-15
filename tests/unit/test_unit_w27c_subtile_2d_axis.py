@@ -1333,13 +1333,13 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
     # Wave 28B 1x psi_parent frees -7.30 GB so the faster area-4 (4, 1) grid (1 col gather) fits cleanly (< 84%).
     assert chi_host_gpu["layout"] == "axis" and chi_host_gpu.get("subtile_2d") == (4, 1)
     prices80 = inv.stage_prices(
-        deck80, 16, budget=63.4e9, platform="CUDA", mesh_shape=(4, 4), linalg="distributed",
+        deck80, 16, budget=63.4e9, platform="CUDA", mesh_shape=(4, 4),
     )
     plan80 = mp.build_gw_memory_plan(
         nk=deck80.nk, n_parent=deck80.n_parent, nq_irr=deck80.nq,
         nb_sigma=deck80.nb_qp, nb_chi=deck80.nb, n_mu=deck80.nmu, nspinor=deck80.ns,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=79.5e9, total_bytes=80.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=deck80.ng, ng_zeta=deck80.ng_zeta,
+        backend="CUDA", ngkmax=deck80.ng, ng_zeta=deck80.ng_zeta,
         compute_mode=deck80.compute_mode, sys_dim=deck80.sys_dim,
         fft_grid=deck80.fft, kgrid=deck80.kgrid, trs_allowed=deck80.trs,
         persist_w0=deck80.persist_w0, write_zeta_file=deck80.write_zeta_file,
@@ -1790,8 +1790,7 @@ def test_w27d_4_rocm_kconv_scratch_kin_ion_plan_bse_force_face_and_cleanups(monk
     bse_src = inspect.getsource(bse_setup)
     idx_skip = bse_src.index("if not use_grid_fft:")
     tail = bse_src[idx_skip:idx_skip + 1200]
-    assert "_force_face = bool(use_low_mem_eigh) or (" in tail
-    assert "analytic_qbat_new > 0.90 * _qbat_room_f" in tail
+    assert "_force_face = should_force_face_route(analytic_qbat_new, _qbat_room_f)" in tail
 
     # 6) NICE-1: broadcast_from_process upcasts np.bool_ -> np.uint8 around psum_replicate
     seen_dtypes: list[np.dtype] = []

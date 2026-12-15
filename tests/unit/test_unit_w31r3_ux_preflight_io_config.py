@@ -372,7 +372,6 @@ def test_gw_config_hardening_gates(tmp_path):
         "sys_dim = 3\n"
         "compute_mode = cd\n"
         "head_correction = off\n"
-        "linalg = local\n"
         "use_band_extrapolation = false\n"
         "occ_smearing_width_ry = 0.01\n"
         "cd_chi0_band_windows = auto\n"
@@ -413,7 +412,6 @@ def test_gw_config_hardening_gates(tmp_path):
 
 
 def test_downfold_bgw_aware_parent_parsing_and_epsmat_bool(tmp_path):
-    from gw.downfold_cli import resolve_downfold_linalg
     from gw.downfold_config import (
         _is_cohsex_ini,
         _read_parent_bse_band_counts,
@@ -430,7 +428,6 @@ def test_downfold_bgw_aware_parent_parsing_and_epsmat_bool(tmp_path):
         "[cohsex]\n"
         "wfn_file = WFN.h5\n"
         "sys_dim = 3\n"
-        "linalg = distributed\n"
         "full_bse\n"
         "number_val_bands_fine 4\n"
         "number_cond_bands_fine 6\n"
@@ -443,8 +440,6 @@ def test_downfold_bgw_aware_parent_parsing_and_epsmat_bool(tmp_path):
     assert _is_cohsex_ini(str(parent_deck)) is True
     assert discover_parent_input_file(str(parent_dir / "tmp")) == str(parent_deck.resolve())
     assert _read_parent_bse_band_counts(str(parent_deck)) == (4, 6)
-    cfg_stub = SimpleNamespace(linalg=None, parent_input_file=str(parent_deck))
-    assert resolve_downfold_linalg(cfg_stub) == "distributed"
 
     out_dir = tmp_path / "df_out"
     out_dir.mkdir()

@@ -84,6 +84,9 @@ DECK_KEYS: dict[tuple[str, str], str | Rename] = {
                                           "internally"),
     ("gw", "minimax_energy_reference"): Rename("", "LORRAX always references energies to "
                                                    "midgap internally"),
+    # 2026-12-15: linear algebra routing is always automatic from memory and matrix size.
+    ("gw", "linalg"): Rename(
+        "", "linear algebra routing (local vs distributed) is now automatic from device memory and matrix size; remove the key"),
 }
 
 #: Deck values: {(deck, key, old value): new value or Rename}.  ``key`` is the NEW key.

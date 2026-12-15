@@ -457,7 +457,6 @@ def compute_wfns_fi(
     kgrid_shift=None,
     return_coeffs: bool = False,
     n_mu_out: int | None = None,
-    use_low_mem_eigh: bool = False,
     htransform_quality_record_fn=None,
     log_fn=None,
     sym=None,
@@ -513,14 +512,6 @@ def compute_wfns_fi(
                    consumer reads only ``.psi_rmu_Y`` (e.g. ``bse_densify``),
                    skipping the second all-to-all and returning
                    ``.psi_rmuT_X = None``.
-        use_low_mem_eigh: the deck's ``linalg = distributed``: no rank may
-                   hold a whole (rank, rank) matrix, so only the face route
-                   is admitted.  Otherwise ``lxkit.memory`` admits the
-                   q-batched route (whole matrices of a rank's own q rows,
-                   one batched solve) where its compiled program fits the
-                   room, else the face route (one q at a time, every matrix
-                   tiled over the mesh) — the mesh backup of route
-                   completeness (GATE nmu2_no_backup).
         log_fn:    optional logger.
 
     Returns:
@@ -686,12 +677,11 @@ def compute_wfns_fi(
     )
     _qbat_room = shared_device_room("bse_setup.qbat_route")
     _qbat_room_f = float(_qbat_room) if isinstance(_qbat_room, (int, float, np.integer, np.floating)) else 0.0
-    _force_face = should_force_face_route(
-        analytic_qbat_new, _qbat_room_f, use_low_mem_eigh=use_low_mem_eigh)
-    if _force_face and not use_low_mem_eigh:
+    _force_face = should_force_face_route(analytic_qbat_new, _qbat_room_f)
+    if _force_face:
         log(f"  bse_setup: routing fH_q to 'face' (q-batched workspace "
             f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
-            f"> 90% of {_qbat_room_f / 1e9:.2f} GB room)")
+            f"vs {_qbat_room_f / 1e9:.2f} GB room)")
 
     if use_grid_fft:
         _n_box = int(grid_plan["n_box"])
@@ -738,9 +728,8 @@ def compute_wfns_fi(
                 grid_plan=None,
             )
             _prev_force_face = _force_face
-            _force_face = should_force_face_route(
-                analytic_qbat_new, _qbat_room_f, use_low_mem_eigh=use_low_mem_eigh)
-            if _force_face and not _prev_force_face and not use_low_mem_eigh:
+            _force_face = should_force_face_route(analytic_qbat_new, _qbat_room_f)
+            if _force_face and not _prev_force_face:
                 log(f"  bse_setup: routing fH_q to 'face' after skipping WS-box fold "
                     f"(q-batched workspace {analytic_qbat_new / 1e9:.2f} GB, "
                     f"total {analytic_qbat_bytes / 1e9:.2f} GB > 90% of {_qbat_room_f / 1e9:.2f} GB room)")
@@ -1020,8 +1009,7 @@ def compute_wfns_fi(
         + f": {nq} q in {q_pad.shape[0] // bs} chunk(s) of "
         f"{bs}" + (f" ({bs // _ndev} whole ({rank}, {rank}) matrices per rank)"
                    if route == "q-batched" else
-                   f", one q at a time, ({rank}, {rank}) tiled over {px}x{py}")
-        + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
+                   f", one q at a time, ({rank}, {rank}) tiled over {px}x{py}"))
 
     lam_chunks, e_chunks, psi_chunks, c_chunks = [], [], [], []
     block_stats, inv_res_list = [], []

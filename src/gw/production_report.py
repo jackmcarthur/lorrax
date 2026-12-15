@@ -417,11 +417,6 @@ def parameter_rows(config) -> list[ParameterRow]:
             ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
             rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
             rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
-        linalg = str(getattr(backend, "linalg", "auto"))
-        dyson_s = getattr(backend, "w_dyson_solver", None)
-        eigh_s = getattr(backend, "eigh_backend", None)
-        la_val = linalg + (f" (Dyson {dyson_s}, eigh {eigh_s})" if dyson_s and eigh_s else "")
-        rows.append(ParameterRow("linalg", la_val, src("linalg", "w_dyson_solver", "eigh_backend")))
 
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)
@@ -488,7 +483,6 @@ def memory_budget_table_lines(
     nspinor: int,
     mesh_shape: tuple[int, int],
     budget_bytes: float,
-    linalg: str,
     platform: str = "CUDA",
     ngkmax: int = 0,
     ng_zeta: int | None = None,
@@ -513,7 +507,7 @@ def memory_budget_table_lines(
     plan = build_gw_memory_plan(
         nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
         n_mu=n_mu, nspinor=nspinor, mesh_shape=mesh_shape,
-        budget_bytes=budget_bytes, linalg=linalg, backend=platform,
+        budget_bytes=budget_bytes, backend=platform,
         ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=tile_bytes,
         force_distributed_qp=force_distributed_qp,
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
@@ -557,14 +551,12 @@ def routing_decisions_table_lines(decisions) -> list[str]:
 
 
 def linalg_memory_line(config, *, n_mu: int, n_q_irr: int, processes: int) -> str:
-    """The dense-linalg MEMORY MODEL row: the whole N_mu x N_mu matrices a
-    rank holds under ``local``, or the 2D distribution."""
-    layout = str(config.backend.linalg).strip().lower()
+    """The dense-linalg MEMORY MODEL row: per-rank whole-matrix and 2D-face footprints."""
+    del config
     q_per_rank = (int(n_q_irr) + int(processes) - 1) // int(processes)
-    if layout == "local":
-        return (f"local: {q_per_rank} whole N_mu x N_mu matrices per rank "
-                f"({_fmt_mem_gib(q_per_rank * int(n_mu) ** 2 * 16)})")
-    return f"{layout}: N_mu x N_mu matrices 2D-distributed (N_mu = {int(n_mu)})"
+    return (f"auto: N_mu = {int(n_mu)} (local-batch {q_per_rank} x N_mu^2 = "
+            f"{_fmt_mem_gib(q_per_rank * int(n_mu) ** 2 * 16)}/rank; "
+            f"2D-face 1 x N_mu^2/P = {_fmt_mem_gib(int(n_mu) ** 2 * 16 / max(1, int(processes)))}/rank)")
 
 
 
@@ -1984,7 +1976,7 @@ class GWProductionReport(ProductionReport):
                      "cpu": "FFTW3-ABI host plan route"}.get(
                          platform, "XLA, jnp.fft k-axis transforms")
             kernels = [
-                ("dense linalg", f"{config.backend.linalg} layout"),
+                ("dense linalg", "auto (capacity/speed-routed)"),
                 ("k-convolutions", f"{platform}, {kconv} (zeta fit and Sigma)"),
             ]
             for dial in f.get("ffi_dials", ()):
@@ -2290,7 +2282,7 @@ class GWProductionReport(ProductionReport):
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
             budget_bytes=budget, limit_bytes=limit_b, total_bytes=total_b,
-            linalg=str(config.backend.linalg), backend=platform,
+            backend=platform,
             ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=float(TILE_BYTES),
             force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
             bispinor=bool(getattr(config, "bispinor", False)),

@@ -254,7 +254,7 @@ def run_cases(mesh, *, xla_reference=False):
             memory.reset(run=True)
             if keep:
                 memory.set_budget(keep["budget"], limit_bytes=keep["limit"], per_node=keep["per_node"],
-                                  platform=keep["platform"], linalg=keep["linalg"])
+                                  platform=keep["platform"])
     warned = any(any(marker in str(w.message) for marker in
                      ("memory over budget at bse.w_term", "memory: bse.w_term priced over the limit"))
                  for w in seen)

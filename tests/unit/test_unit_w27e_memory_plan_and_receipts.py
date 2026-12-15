@@ -76,13 +76,13 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
     plan_gn = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=86910, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, ng_zeta=130000,
+        backend="CUDA", ngkmax=200000, ng_zeta=130000,
         compute_mode="gn_ppm", sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1),
         trs_allowed=True, persist_w0=True, include_hartree=True, self_consistent=False,
         write_zeta_file=False,
     )
     by_stage = {s.name: s for s in plan_gn.stages}
-    prices = stage_prices(deck_gn, 16, budget=budget, platform="CUDA", linalg="distributed")
+    prices = stage_prices(deck_gn, 16, budget=budget, platform="CUDA")
 
     # Formula 1: s1_bytes excludes host-staged QM (~17.4 GB instead of 55.2 GB).
     assert by_stage["1. Resident psi & V(q)"].peak_bytes < 20.0e9
@@ -126,7 +126,7 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
     plan_x = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=86910, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, ng_zeta=130000,
+        backend="CUDA", ngkmax=200000, ng_zeta=130000,
         compute_mode="x_only", sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1),
         trs_allowed=True, persist_w0=False, include_hartree=False, self_consistent=False,
         write_zeta_file=False,
@@ -138,7 +138,7 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
     plan_73k = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, ng_zeta=130000,
+        backend="CUDA", ngkmax=200000, ng_zeta=130000,
         compute_mode="gn_ppm", sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1),
         trs_allowed=True, persist_w0=True, include_hartree=True, self_consistent=False,
         write_zeta_file=False,

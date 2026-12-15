@@ -2077,8 +2077,7 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                       qp_states: bool = False, pair_rule: str = "mask",
                       pair_gap_ev: float = 0.05,
                       mixing_receipt: bool = False, probe=None,
-                      state_ctilde=None,
-                      use_low_mem_eigh: bool = False) -> dict:
+                      state_ctilde=None) -> dict:
     r"""r-form dipoles of a ``kgrid_fine`` bundle, in the gauge of its own ψ.
 
     ``state_ctilde``: the compact rows of the coarse states the fH was built
@@ -2413,11 +2412,10 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     out = interpolate_band_operator(
         op_4, basis.ctilde, coeffs, q_frac,
         tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
-        image_record_fn=_record, use_low_mem_eigh=use_low_mem_eigh)
+        image_record_fn=_record)
     out_probe = (interpolate_band_operator(
         op_4, basis.ctilde, coeffs_probe, q_probe,
-        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
-        use_low_mem_eigh=use_low_mem_eigh)
+        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes)
         if probe is not None else None)
     ref_blocks = ref_comp_fn(op_4, co_dev, W_x, W_y)
     op_4.delete()
@@ -2799,7 +2797,6 @@ def _interpolate_bse_data_to_grid(
     mesh_xy: Mesh,
     *,
     head_channel: dict | None = None,
-    distrib_la_batched_route: str | None = None,
     htransform_a_band: int | None = None,
     htransform_rank_record_fn=None,
     htransform_quality_record_fn=None,
@@ -2903,10 +2900,8 @@ def _interpolate_bse_data_to_grid(
     from bandstructure import fh_interp as ht
     from bandstructure.bse_setup import compute_wfns_fi
     from gw.gw_config import (
-        linalg_resolution,
         read_lorrax_input,
         resolve_band_request,
-        resolve_distrib_la_batched_route,
     )
 
     from . import vq_interp
@@ -2929,9 +2924,6 @@ def _interpolate_bse_data_to_grid(
            f"W (per-pair Wigner-Seitz embedding in R)")
 
     params = read_lorrax_input(input_file)
-    _distrib_la_batched_route = resolve_distrib_la_batched_route(
-        params, override=distrib_la_batched_route)
-    _use_low_mem_eigh = (linalg_resolution(params).layout == "distributed")
     # The deck's Sigma window: number_bands_protected resolves as in gw.
     from .bse_window import _parse_wfn_path
     if wfn is not None:
@@ -3120,7 +3112,6 @@ def _interpolate_bse_data_to_grid(
         band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, log_fn=log_fn,
         a_band_index=htransform_a_band,
         batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-        use_low_mem_eigh=_use_low_mem_eigh,
         htransform_quality_record_fn=htransform_quality_record_fn,
         return_coeffs=velocity is not None, n_mu_out=n_rmu_pad,
         need_x=False)
@@ -3138,7 +3129,6 @@ def _interpolate_bse_data_to_grid(
                 band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, log_fn=log_fn,
                 a_band_index=htransform_a_band,
                 batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-                use_low_mem_eigh=_use_low_mem_eigh,
                 return_coeffs=True, n_mu_out=n_rmu_pad,
                 need_x=False)
         dipoles = densified_dipoles(
@@ -3152,8 +3142,7 @@ def _interpolate_bse_data_to_grid(
             pair_rule=velocity_pair_rule, pair_gap_ev=velocity_pair_gap_ev,
             mixing_receipt=eqp_file is not None or qp_rotations_file is not None,
             probe=probe,
-            state_ctilde=None if qp_rotations_file is None else ctilde,
-            use_low_mem_eigh=_use_low_mem_eigh)
+            state_ctilde=None if qp_rotations_file is None else ctilde)
         del probe
         del bundle.coeffs_fi, velocity
 
@@ -3230,7 +3219,6 @@ def _interpolate_bse_data_to_grid(
         # reproduction).  This arm is bit-for-bit the pre-2026-08-09 behaviour.
         vqm = vq_interp.build_vq_evaluator(
             restart_file, mesh_xy, n_rmu_pad, input_file=input_file, head_minibz_average=True,
-            distrib_la_batched_route=_distrib_la_batched_route,
             log_fn=log_fn,
             run_diagnostics=bool(params["sigma_freq_debug_output"]))
         gstar, head_val = vq_interp.minibz_head_vlr(

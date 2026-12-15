@@ -702,8 +702,8 @@ def compute_static_photon_response(
     wfn_fingerprint_binding=None,
     current_contact: str = _WARD_SUBTRACTED_NO_PAIR,
     energy_reference=0.0,
-    dyson_solver: str = "local",
-    distrib_la_batched_route: str = "batch_reshard",
+    dyson_solver: str = "auto",
+    distrib_la_batched_route: str = "auto",
     print_fn=print,
 ) -> StaticPhotonResponse:
     """Produce the static photon response; see docs/architecture/four_current_wiring.md (Stage 3a)."""

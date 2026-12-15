@@ -41,7 +41,7 @@ def held_sector_bytes(n, side, kept):
     return 16 * (5 * n * side + side * retained_span_columns(side, kept))
 
 
-def tangential_byte_terms(meta, *, mesh_xy, resolution, pencil_side,
+def tangential_byte_terms(meta, *, mesh_xy, execution="local", resolution=None, pencil_side,
                            parent_batch, sample_batch, phase="reduction",
                            selection_faces=None, cross_original_sides=None,
                            padding_output_bytes_per_rank=0, ritz_budget=None,
@@ -71,7 +71,11 @@ def tangential_byte_terms(meta, *, mesh_xy, resolution, pencil_side,
     padding_output_bytes_per_rank = int(padding_output_bytes_per_rank)
     if padding_output_bytes_per_rank < 0 or (phase != "reduction" and padding_output_bytes_per_rank):
         raise ValueError("GATE tangential_capacity: round padding outputs require reduction and nonnegative bytes")
-    dense_copies = math.ceil(b / p) if resolution.layout == "local" else b / p
+    eff_exec = (
+        ("local" if getattr(resolution, "layout", "local") == "local" else "face")
+        if resolution is not None else str(execution)
+    )
+    dense_copies = math.ceil(b / p) if eff_exec == "local" else b / p
     if phase == "selection":
         dense = 24 * packed**2
         # Ordered scalar selection keeps its historical two sample faces.
@@ -153,24 +157,23 @@ def tangential_byte_terms(meta, *, mesh_xy, resolution, pencil_side,
     }
     return {"terms_bytes_per_rank": terms,
             "resident_bytes_per_rank": sum(terms.values()),
-            "layout": resolution.layout, "phase": phase, "pencil_side": r,
+            "layout": eff_exec, "phase": phase, "pencil_side": r,
             "parent_batch": b, "sample_batch": a,
             "sample_face_count": sample_faces}
 
 
-def constructor_eigenplan(mesh_xy, side, execution, *, room, backend):
+def constructor_eigenplan(mesh_xy, side, execution, *, room, backend="auto"):
     """The eigh service plan of a constructor layout: whole parents per rank
     ('local', the q-local kernel; ``room`` None) or the complete mesh ('face',
     ``face_eigh``: distrib_la decides each stack against ``room``, required, which
-    is in no cache key, for the deck's eigh request ``backend``,
-    ``LinalgResolution.eigh_backend``). Pricing uses :func:`constructor_price_plan`."""
+    is in no cache key). Pricing uses :func:`constructor_price_plan`."""
     if execution == "face":
         from gw.tangential_execution import face_eigh
         return face_eigh(mesh_xy, int(side), room=room, backend=backend)
     return _local_eigenplan(mesh_xy, int(side))
 
 
-def constructor_price_plan(mesh_xy, side, execution, *, backend):
+def constructor_price_plan(mesh_xy, side, execution, *, backend="auto"):
     """The plan a constructor layout's eigh workspace is priced on: the local
     kernel, or the whole-mesh plan with no room (``face_eigh_price``), which never
     decides or runs a stack."""
@@ -313,10 +316,11 @@ class ConstructorCapacity:
         the parent batch the next price is for.
     """
 
-    def __init__(self, meta, resolution, *, mesh_xy, ledger, upstream, execution="local"):
+    def __init__(self, meta, resolution=None, *, mesh_xy, ledger, upstream, execution="local"):
         self.execution = execution
         self._meta = meta
         self._resolution = resolution
+        self._eigh_backend = str(getattr(resolution, "eigh_backend", "auto") if resolution is not None else "auto")
         self._mesh_xy = mesh_xy
         self._ledger = ledger
         self._upstream = tuple(upstream)
@@ -350,7 +354,7 @@ class ConstructorCapacity:
                              "distrib_la refuses every eigh stack in room 0")
         return constructor_eigenplan(self._mesh_xy, int(side), self.execution,
                                      room=self.face_room if self.execution == "face" else None,
-                                     backend=self._resolution.eigh_backend)
+                                     backend=self._eigh_backend)
 
     def eigh_bytes(self, extent):
         """The eigh stack's compiled figure at ``extent`` (``distrib_la.eigh_stack_bytes``), its
@@ -366,7 +370,7 @@ class ConstructorCapacity:
                 distrib_la.eigh_stack_proposal(self._mesh_xy, shapes[0], np.complex128)
                 if self.execution == "local" else distrib_la.eigh_stack_bytes(
                     constructor_price_plan(self._mesh_xy, int(extent), self.execution,
-                                           backend=self._resolution.eigh_backend),
+                                           backend=self._eigh_backend),
                     shapes[0], np.complex128, phase="first"))
         return self.native_queries[("eigh", shapes)]
 
@@ -436,10 +440,8 @@ class ConstructorCapacity:
         make that route larger.
         """
         side = int(side)
-        from types import SimpleNamespace
-        pricing_resolution = SimpleNamespace(layout="distributed" if self.execution == "face" else "local")
         price = tangential_byte_terms(
-            self._meta, mesh_xy=self._mesh_xy, resolution=pricing_resolution,
+            self._meta, mesh_xy=self._mesh_xy, execution=self.execution,
             pencil_side=side, parent_batch=self.batch_width,
             sample_batch=sample_batch, phase=phase,
             selection_faces=selection_faces,

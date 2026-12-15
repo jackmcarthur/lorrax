@@ -194,7 +194,7 @@ class MuBatchPlan:
             f"    r sub-block   = {self.r_sub} planes per group; owner plane stage "
             f"{self.c_out} rows at a time, {self.n_blk} plane block(s)",
             f"    ζ back-solve  = whole-tile factor on its q owners, applied on each "
-            f"G tile (`linalg` sets the other stages)",
+            f"G tile",
             f"    channels      = {self.n_vertex} (one k-convolution, accumulator and "
             f"Z store each; every other stage shared)",
             f"    Z store       = {self.placement} ({self.store_bytes / 1e9:.1f} GB/rank; "

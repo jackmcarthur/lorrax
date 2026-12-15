@@ -1860,9 +1860,8 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
     n = int(shape[-1])
-    local_linalg = memory.run().get("linalg", "local") == "local"
     prefer_local_batch = (
-        local_linalg
+        not (memory.force_distributed_la() and int(mesh_xy.size) > 1)
         and int(plan_room) > 0
         and n % int(mesh_xy.shape["x"]) == 0
         and n % int(mesh_xy.shape["y"]) == 0

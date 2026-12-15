@@ -29,7 +29,7 @@ def minimum_process_budget_gb(local_gb: float) -> float:
 # The run's device budget (lxkit.memory.resolve on this card's readers)
 # ============================================================================
 
-def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> float:
+def resolve_device_budget_gb(deck_gb: float = 0.0) -> float:
     """THE run budget in decimal GB per device, recorded once in ``lxkit.memory``
     (:func:`lxkit.memory.resolve`): the card total and the bytes outside the allocator now
     from this process's leg readers; CPU: ``MemTotal`` over the processes on the node.
@@ -47,7 +47,7 @@ def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> flo
         from runtime.xla_memory import device_total_bytes, outside_pool_bytes
         ordinal = int(getattr(jax.local_devices()[0], "local_hardware_id", 0) or 0)
         total, outside = device_total_bytes(ordinal), outside_pool_bytes(ordinal)
-    return memory.resolve(float(deck_gb or 0.0) * 1e9, str(linalg), total=total,
+    return memory.resolve(float(deck_gb or 0.0) * 1e9, total=total,
                           outside=outside, available=available,
                           agree=minimum_process_budget_gb) / 1e9
 

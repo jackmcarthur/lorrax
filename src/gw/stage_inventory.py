@@ -57,12 +57,11 @@ def host_share_for_platform(platform: str = "CUDA") -> float:
     return float(HOST_SHARE)
 
 
-def default_budget_for_platform(platform: str = "CUDA", linalg: str = "auto") -> float:
-    """Default per-rank device planning budget for ``platform`` and ``linalg``."""
+def default_budget_for_platform(platform: str = "CUDA") -> float:
+    """Default per-rank device planning budget for ``platform``."""
     if str(platform or "CUDA").strip().upper() == "ROCM":
         return float(ROCM_BUDGET)
-    layout = str(linalg or "auto").strip().lower()
-    return float(BUDGET["distributed"] if layout == "distributed" else BUDGET["local"])
+    return float(BUDGET["local"])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -319,7 +318,7 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 host_budget=host_budget, mesh_shape=mesh_shape,
             )
             lim_z = (
-                default_budget_for_platform(platform, "local")
+                default_budget_for_platform(platform)
                 if budget is None else float(budget)
             )
             if ctx1_pending is None:
@@ -551,7 +550,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
     u = _units(d, P, mesh_shape=mesh_shape)
-    lim = default_budget_for_platform(platform, "local") if budget is None else float(budget)
+    lim = default_budget_for_platform(platform) if budget is None else float(budget)
     plat_u = str(platform or "CUDA").strip().upper()
     is_cpu = plat_u == "CPU"
     meta = SimpleNamespace(nk_tot=d.nk, nspinor=d.ns, n_rmu_padded=u["mu"], n_rmu=u["mu"],
@@ -657,7 +656,7 @@ def _tangential_route(d: Deck, P: int, *, budget: float,
 @lru_cache(maxsize=4096)
 def _stage_model(d: Deck, P: int, eff_budget: float, platform: str,
                  tile: float, mesh_shape: tuple[int, int],
-                 layout: str, restart: bool):
+                 restart: bool):
     """Single-pass cached GW stage model delegated to ``common.memory_plan._evaluate_gw_stage_model``."""
     from common.memory_plan import _evaluate_gw_stage_model
 
@@ -665,7 +664,6 @@ def _stage_model(d: Deck, P: int, eff_budget: float, platform: str,
         deck=d,
         mesh_shape=mesh_shape,
         budget_bytes=eff_budget,
-        linalg=layout,
         backend=platform,
         tile_bytes=tile,
         include_hartree=True,
@@ -678,56 +676,51 @@ def _stage_model(d: Deck, P: int, eff_budget: float, platform: str,
 def _get_stage_model(d: Deck, P: int, *, budget: float | None = None,
                      platform: str = "CUDA", tile_bytes: int | None = None,
                      mesh_shape: tuple[int, int] | None = None,
-                     linalg: str = "auto", restart: bool = False):
+                     restart: bool = False):
     """Normalize arguments into one canonical cache key for :func:`_stage_model`."""
     from runtime.tiles import TILE_BYTES
 
     ranks = int(P)
     px, py = _mesh_shape(ranks, mesh_shape)
-    layout = str(linalg or "auto").strip().lower()
     plat = str(platform or "CUDA").strip().upper()
     if budget is None:
-        eff_budget = default_budget_for_platform(plat, layout)
+        eff_budget = default_budget_for_platform(plat)
     else:
         eff_budget = float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
-    return _stage_model(d, ranks, eff_budget, plat, tile, (px, py), layout, bool(restart))
+    return _stage_model(d, ranks, eff_budget, plat, tile, (px, py), bool(restart))
 
 
 def stage_prices(d: Deck, P: int, *, budget: float | None = None,
                  platform: str = "CUDA", tile_bytes: int | None = None,
                  mesh_shape: tuple[int, int] | None = None,
-                 linalg: str = "auto", restart: bool = False) -> dict:
+                 restart: bool = False) -> dict:
     """``{stage: ((route, Price), ...)}`` per rank at ``P`` ranks; cheapest route first where
     a stage has two.  Stage names are the report's TIMING rows."""
     return dict(_stage_prices(d, int(P), budget=budget, platform=str(platform),
                               tile_bytes=tile_bytes, mesh_shape=mesh_shape,
-                              linalg=str(linalg), restart=bool(restart)))
+                              restart=bool(restart)))
 
 
 def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
                   platform: str = "CUDA", tile_bytes: int | None = None,
                   mesh_shape: tuple[int, int] | None = None,
-                  linalg: str = "auto", restart: bool = False) -> tuple:
+                  restart: bool = False) -> tuple:
     return _get_stage_model(
         d, int(P), budget=budget, platform=str(platform),
         tile_bytes=tile_bytes, mesh_shape=mesh_shape,
-        linalg=str(linalg), restart=bool(restart),
+        restart=bool(restart),
     ).inventory
 
 
 def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
-                platform: str = "CUDA", linalg: str = "auto") -> dict:
+                platform: str = "CUDA") -> dict:
     """``{stage: (route, bytes per rank, budget)}``: each stage's cheapest route that fits its
     budget, else its cheapest route."""
     out = {}
-    for name, routes in _stage_prices(d, int(P), budget=budget, platform=str(platform),
-                                      linalg=str(linalg)):
-        rows = [(r, p.bytes(),
-                 (float(budget) if budget is not None
-                  else default_budget_for_platform(
-                      platform, "distributed" if r == "distributed" else "local")))
-                for r, p in routes]
+    lim = float(budget) if budget is not None else default_budget_for_platform(platform)
+    for name, routes in _stage_prices(d, int(P), budget=budget, platform=str(platform)):
+        rows = [(r, p.bytes(), lim) for r, p in routes]
         fit = [r for r in rows if r[1] <= r[2]]
         out[name] = (fit or sorted(rows, key=lambda r: r[1] - r[2]))[0]
     return out
@@ -736,11 +729,11 @@ def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
 def host_bytes(d: Deck, P: int, *, budget: float | None = None,
                platform: str = "CUDA",
                mesh_shape: tuple[int, int] | None = None,
-               linalg: str = "auto", restart: bool = False) -> float:
+               restart: bool = False) -> float:
     """Host bytes per rank: peak over ISDF / screening / Sigma host staging, plus ``HOST_BASE``."""
     return _get_stage_model(
         d, int(P), budget=budget, platform=str(platform),
-        mesh_shape=mesh_shape, linalg=str(linalg), restart=bool(restart),
+        mesh_shape=mesh_shape, restart=bool(restart),
     ).host_bytes
 
 

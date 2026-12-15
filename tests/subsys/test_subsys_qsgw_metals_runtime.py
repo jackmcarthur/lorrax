@@ -224,7 +224,7 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
     with monkeypatch.context() as mp:
         mp.setattr(resolver, "mesh_platform", lambda _m: "ROCM")
         mp.setattr(od, "mesh_platform", lambda _m: "ROCM")
-        memory.set_budget(128 << 20, linalg="distributed"); pm.reset_routing_decisions()
+        memory.set_budget(128 << 20); pm.reset_routing_decisions()
         led = SimpleNamespace(live_stages=(), cap=64 << 20, at_phase=lambda: None)
         led.room_bytes_per_rank = lambda concurrent_with=(): led.cap
         h = np.broadcast_to(np.diag(1.0 + 0.1 * np.arange(8)), (3, 8, 8)).astype(np.complex128).copy()
@@ -262,8 +262,8 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
     with patch("gw.sc_iteration.qp_eigh", side_effect=AssertionError("must use host LAPACK for nb<=128")):
         Eg, Ug, _ = gw_jax._diagonalize_qp_hamiltonian(band_slices=None, config=cfg_d, input_dir="", kin_ion=wf.put_rep(kin, mesh2x2), mesh_xy=mesh2x2, print0=lambda *a, **k: None, qp_solver=None, sigma_total=wf.put(sig, mesh2x2, P(None, "x", "y")), wfn=SimpleNamespace(kgrid=(2, 2, 2), kpoints=np.zeros((8, 3))), sc_result=None, stages=SimpleNamespace(result=lambda _: None))
     np.testing.assert_allclose(Eg, np.linalg.eigvalsh(0.5 * ((kin + sig) + (kin + sig).conj().transpose(0, 2, 1))), rtol=1e-13, atol=1e-13)
-    l_si, r_si = pr.memory_budget_table_lines(nk=64, nq_irr=10, nb_sigma=16, nb_chi=200, n_mu=1104, nspinor=2, mesh_shape=(2, 2), budget_bytes=31.58 * (1 << 30), linalg="distributed", platform="CUDA", ngkmax=4000)
-    l_10k, r_10k = pr.memory_budget_table_lines(nk=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=12000, nspinor=2, mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), linalg="distributed", platform="ROCM", ngkmax=20000)
+    l_si, r_si = pr.memory_budget_table_lines(nk=64, nq_irr=10, nb_sigma=16, nb_chi=200, n_mu=1104, nspinor=2, mesh_shape=(2, 2), budget_bytes=31.58 * (1 << 30), platform="CUDA", ngkmax=4000)
+    l_10k, r_10k = pr.memory_budget_table_lines(nk=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=12000, nspinor=2, mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), platform="ROCM", ngkmax=20000)
     assert all(len(ln) <= WIDTH for ln in l_si + l_10k) and all(r["route"] in ("local-batch", "replicated") for r in r_si) and all(r["route"] == "distributed-face" for r in r_10k)
     assert not (REPO_ROOT / "src/file_io/host_tile_store.py").exists() and callable(file_io.read_bgw_vcoul) and hasattr(head_correction, "_fold_photon_q0_from_yw") and not hasattr(head_correction, "_fold_photon_q0_response")
     assert hasattr(minimax, "serve") and not hasattr(minimax, "response_bank_rule")

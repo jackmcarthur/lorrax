@@ -200,28 +200,7 @@ def _print_schema() -> None:
     )
 
 
-def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
-    """Resolve ``linalg`` for downfold from ``cfg.linalg`` or ``parent_input_file`` (default ``'auto'``)."""
-    del downfold_input
-    valid = ("local", "distributed", "auto")
-    direct = getattr(cfg, "linalg", "")
-    if direct is not None:
-        val = str(direct).strip().lower()
-        if val in valid:
-            return val
-
-    parent_input = getattr(cfg, "parent_input_file", "") or ""
-    if parent_input and os.path.isfile(parent_input):
-        from gw.downfold_config import read_parent_cohsex_section
-        sec = read_parent_cohsex_section(parent_input)
-        if sec is not None and "linalg" in sec:
-            raw = sec["linalg"].strip().lower()
-            if raw in valid:
-                return raw
-    return "auto"
-
-
-def _emit_preflight(cfg, mesh, report, df_linalg: str) -> None:
+def _emit_preflight(cfg, mesh, report) -> None:
     """Run rank-0 host-only HDF5 header preflight + MEMORY PLAN inside ``rank0_transaction``."""
     from common.memory_plan import build_downfold_memory_plan, device_memory_limits
     from gw.downfold_report import peek_downfold_memory_inputs
@@ -252,7 +231,6 @@ def _emit_preflight(cfg, mesh, report, df_linalg: str) -> None:
             limit_bytes=limit_b,
             total_bytes=total_b,
             backend=backend,
-            linalg=df_linalg,
         )
         report.memory_plan(plan)
         report.input_parameters(cfg, preflight)
@@ -300,15 +278,14 @@ def main(argv=None) -> int:
                 build_parser().error("--px and --py must be given together")
             mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=report.legacy_print)
 
-        df_linalg = resolve_downfold_linalg(cfg)
-        _emit_preflight(cfg, mesh, report, df_linalg)
+        _emit_preflight(cfg, mesh, report)
 
         # Imported HERE, after pre-flight validation & MEMORY PLAN, so bad inputs
         # refuse before paying heavy kernel import cost.
         from gw.downfold_run import run_downfold
 
         result = run_downfold(
-            cfg, mesh, print_fn=report.legacy_print, stages=stages, linalg=df_linalg
+            cfg, mesh, print_fn=report.legacy_print, stages=stages
         )
         stages.end()
 

@@ -1194,8 +1194,11 @@ class PolarPlan:
             return _polar_from_matrix(a, self.eigh_plan.batched, rcond)
         if isinstance(A, jax.core.Tracer):
             return stack(A)
+        sr = (self.eigh_plan.stack_route((int(A.shape[0]), 2 * self.n, 2 * self.n), A.dtype)
+              if self.eigh_plan.budget_bytes is not None else None)
+        sr_key = None if sr is None else (sr.route, sr.rounds)
         key = ('polar_batch', mesh_key(self.mesh), self.n, self.backend,
-               self.rcond, tuple(A.shape), str(A.dtype))
+               self.rcond, sr_key, tuple(A.shape), str(A.dtype))
         fn = _KERNEL_CACHE.get(key)
         if fn is None:
             from distrib_la._result_check import checked_program
@@ -1248,6 +1251,7 @@ def plan_polar_factor(
     backend: str = "distributed",
     rcond: float | None = None,
     batched_route: str = 'auto',
+    budget_bytes: int | None = None,
 ) -> PolarPlan:
     """Eagerly resolve one reusable distributed polar-factor plan.
 
@@ -1268,9 +1272,13 @@ def plan_polar_factor(
     rcond
         Relative rank cutoff.  None uses n * eps(dtype).
     batched_route
-        ``'auto'`` keeps :meth:`PolarPlan.batched` on the distributed solve;
+        ``'auto'`` keeps :meth:`PolarPlan.batched` on the distributed/capacity solve;
         ``'batch_reshard'`` runs it rank-local, ``ceil(B/P)`` whole matrices
         per rank. A single call is always distributed.
+    budget_bytes
+        Optional per-rank room in bytes forwarded to the underlying ``eigh``
+        plan so ``backend='auto'`` uses capacity routing instead of falling
+        into replicated native eigh.
     """
     n = _as_extent(n)
     _mesh_contract(mesh, n)
@@ -1279,7 +1287,7 @@ def plan_polar_factor(
     # Single calls stay on the face route. Independent stacks have a separate
     # method on this same plan, using the existing batch movement owner.
     eig = plan("eigh", mesh, backend=backend, n=2 * n,
-               batched_route=batched_route)
+               batched_route=batched_route, budget_bytes=budget_bytes)
     return PolarPlan(
         mesh=mesh,
         n=n,

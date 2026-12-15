@@ -1902,7 +1902,6 @@ def compute_sigma_c_mpa_omega_grid(
     omega_eta_ry=None,
     omega_group=None,
     group_fixed=None,
-    linalg=None,
     keep_branches=False,
     print_fn=print,
     consume_source=False,
@@ -1913,8 +1912,6 @@ def compute_sigma_c_mpa_omega_grid(
 
     ``omega_eta_ry``/``omega_group``/``group_fixed``: the SC coarse windows'
     per-frequency broadening and window labels (``sigma_box_plan.plan_sigma_windows``).
-    ``linalg``: the deck's resolved dense layout, which places a tangential
-    model's W(τ) synthesis (:func:`_tangential_memory_schedule`).
     ``consume_source=True`` permits the fresh one-pole in-memory source's
     FINAL read to transfer its canonical fields into the packed executor,
     after the census/plan. It requires ``odd_reference=False``; borrowed,
@@ -2002,8 +1999,7 @@ def compute_sigma_c_mpa_omega_grid(
         n_poles = int(ledger["n_q_irr"])
         ordered_residues = False
         with timing.section("sigma.capacity"):
-            schedule = (_tangential_memory_schedule(meta, ledger, mesh_xy=mesh_xy, layout=wfns.layout,
-                                                     linalg=linalg)
+            schedule = (_tangential_memory_schedule(meta, ledger, mesh_xy=mesh_xy, layout=wfns.layout)
                         if sector_context is None else sector_context["schedule"](ledger))
         log.debug(f"  tangential Sigma capacity: {schedule}")
     elif isinstance(fit_src, _POLE_SOURCE_TYPES):

@@ -364,8 +364,10 @@ def _check_face_route_matches_the_q_batched_route():
     ctilde = np.einsum('kmn,kmv,v->knv', inv_half, phi, np.sqrt(w))
     interp = lambda: NodalInterp(jnp.asarray(phi), sites, A, 3, 1,
                                  target=jnp.asarray(at_t), target_frac=targets)
+    from unittest.mock import patch
     e_q, p_q = _fine(ctilde, interp(), E, q, 9)
-    e_f, p_f = _fine(ctilde, interp(), E, q, 9, use_low_mem_eigh=True)
+    with patch.dict(os.environ, {"LORRAX_FORCE_DISTRIBUTED_LA": "1"}):
+        e_f, p_f = _fine(ctilde, interp(), E, q, 9)
     assert np.abs(e_f - e_q).max() <= 1e-12 * np.abs(e_q).max()
     assert np.abs(p_f - p_q).max() <= 1e-12 * np.abs(p_q).max()
 
@@ -713,11 +715,13 @@ def test_fine_wavefunction_chunks_export_only_requested_coefficients(monkeypatch
     monkeypatch.setattr(B,'admit_node_route',observe)
     outputs=[]
     with xla_reference():
+        if side == 3 and ns == 4:
+            monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
         for keep in (True,False):
             outputs.append(B.compute_wfns_fi(ctilde=coeff,B_at_mu=basis,
                 enk_sigma=jnp.arange(-3.,2.)[:,None],kgrid_co=(1,1,1),
                 q_list=np.zeros((1,3)),band_window_fi=(1,4),mesh_xy=mesh,
-                return_coeffs=keep,use_low_mem_eigh=(side==3 and ns==4)))
+                return_coeffs=keep))
     kept,omitted=outputs
     assert len(chunks)==2
     assert chunks[0].out_info[2].shape==(processes,rank,3)

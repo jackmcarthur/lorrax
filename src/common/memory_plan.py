@@ -90,7 +90,6 @@ class MemoryPlan:
     total_bytes: float
     mesh_shape: tuple[int, int]
     backend: str
-    linalg: str
     stages: tuple[StageEstimate, ...]
     routes: tuple[RouteEstimate, ...] = ()
     min_square_p: int | None = None
@@ -132,7 +131,6 @@ class MemoryPlan:
             "total_gb": round(self.total_bytes / GB, 3),
             "mesh": list(self.mesh_shape),
             "backend": self.backend,
-            "linalg": self.linalg,
             "peak_stage": ps.name,
             "peak_gb": round(ps.peak_bytes / GB, 3),
             "pct_budget": round(100.0 * self.peak_fraction, 1),
@@ -297,7 +295,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             )
         pool_prefix = (", ".join(pool_bits) + "; ") if pool_bits else ""
         budget_tail = (
-            f"{pool_prefix}{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"
+            f"{pool_prefix}{px}x{py} {plan.backend}, P={ranks}"
             + (f", tile={fmt_gb(plan.tile_bytes)}" if verbose else "")
         )
         pct = 100.0 * ps.peak_bytes / budget
@@ -320,7 +318,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             ))
     else:
         rows = [
-            ("device mesh", f"{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"),
+            ("device mesh", f"{px}x{py} {plan.backend}, P={ranks}"),
             ("estimated peak", f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name}"),
         ]
     if plan.routes and not verbose:
@@ -579,7 +577,6 @@ def _evaluate_gw_stage_model(
     deck,
     mesh_shape: tuple[int, int],
     budget_bytes: float,
-    linalg: str = "auto",
     backend: str = "CUDA",
     tile_bytes: float = DEFAULT_TILE_BYTES,
     force_distributed_qp: bool = False,
@@ -628,7 +625,6 @@ def _evaluate_gw_stage_model(
     mu_eff = mu_raw + (3 * mu_t_raw if bispinor else 0)
     budget = max(1.0, float(budget_bytes))
     tile = float(tile_bytes)
-    layout = str(linalg or "auto").strip().lower()
     single_dist_thresh = _single_dist_bytes()
     mode = str(deck.compute_mode or "tangential").strip().lower()
     diagrams_s = str(getattr(deck, "screening_diagrams", "w_rpa") or "w_rpa").strip().lower()
@@ -665,7 +661,7 @@ def _evaluate_gw_stage_model(
     # On P=1 (no distributed communicator), distributed/second contexts are 0.
     # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
     # outside bytes_limit, so ctx1 is never pending at stage time.
-    ctx1_pending = 0.0 if (ranks <= 1 or layout == "distributed" or is_rocm) else ctx1
+    ctx1_pending = 0.0 if (ranks <= 1 or is_rocm) else ctx1
     ctx2_eff = 0.0 if ranks <= 1 else ctx2
     tiles_mesh = (mu % px == 0 and mu % py == 0)
     trace = "Wave 24 calibrated inventory"
@@ -778,26 +774,19 @@ def _evaluate_gw_stage_model(
     fac_core_dist = (
         (F + dist_eigh_extra + M) if fac_dist_1q_host else fac_core_dist_res
     )
-    if layout == "distributed":
-        coul_local_ok = False
-        coul_reason = "linalg=distributed"
-    elif layout == "local":
-        coul_local_ok = True
-        coul_reason = "linalg=local"
+    coul_local_ok = (
+        tiles_mesh
+        and fac_core_loc <= budget
+        and not (nq < ranks and single_eigh_ws > single_dist_thresh)
+    )
+    if coul_local_ok:
+        coul_reason = f"fits budget (<= {fmt_gb(budget)})"
+    elif not tiles_mesh:
+        coul_reason = "mu not divisible by mesh"
+    elif nq < ranks and single_eigh_ws > single_dist_thresh:
+        coul_reason = "nq < P, ws > 3 GiB"
     else:
-        coul_local_ok = (
-            tiles_mesh
-            and fac_core_loc <= budget
-            and not (nq < ranks and single_eigh_ws > single_dist_thresh)
-        )
-        if coul_local_ok:
-            coul_reason = f"fits budget (<= {fmt_gb(budget)})"
-        elif not tiles_mesh:
-            coul_reason = "mu not divisible by mesh"
-        elif nq < ranks and single_eigh_ws > single_dist_thresh:
-            coul_reason = "nq < P, ws > 3 GiB"
-        else:
-            coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
+        coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
@@ -1259,10 +1248,9 @@ def _evaluate_gw_stage_model(
         )
         dyson_local_ws = max(0.0, dyson_local_total - res_s1_bytes)
         dyson_local_ok = (
-            layout != "distributed"
-            and (layout == "local" or tiles_mesh)
+            tiles_mesh
             and dyson_local_ws <= room
-            and not (n_q_scr < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
+            and not (n_q_scr < ranks and single_eigh_ws > single_dist_thresh)
         )
         dyson_t2_raw = (float(scr_plan.dyson_t2_bytes) + bisp_extra_v) if scr_plan is not None else 0.0
         dyson_host_live = float(scr_plan.host_bytes) if scr_plan is not None else 0.0
@@ -1325,8 +1313,7 @@ def _evaluate_gw_stage_model(
             w_dyson_scale = "O(1)"
             w_dyson_lbl = f"dist Dyson qc={qc}/{nq} + LU+ctx"
             dyson_route = "distributed-face"
-            dyson_reason = ("linalg=distributed" if layout == "distributed"
-                            else f"ws {fmt_gb(dyson_local_ws)} > room"
+            dyson_reason = (f"ws {fmt_gb(dyson_local_ws)} > room"
                             if dyson_local_ws > room else "nq < P, ws > 3 GiB")
         slab_cap = float(256 << 20)
         persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
@@ -1431,11 +1418,10 @@ def _evaluate_gw_stage_model(
                 s4_base = s1_bytes
                 s4_room = max(0.0, budget - s4_base)
                 ritz_local_ok = (
-                    layout != "distributed"
-                    and (not v_host_staged)
-                    and (layout == "local" or tiles_mesh)
+                    (not v_host_staged)
+                    and tiles_mesh
                     and ritz_local_ws <= s4_room
-                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
+                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh)
                 )
                 if ritz_local_ok:
                     s4_bytes = s4_base + ritz_local_ws
@@ -1474,16 +1460,14 @@ def _evaluate_gw_stage_model(
                         )
                         ritz_reason = (
                             "1-q host-staged" if v_host_staged
-                            else ("linalg=distributed" if layout == "distributed"
-                                  else f"ws {fmt_gb(ritz_local_ws)} > room")
+                            else f"ws {fmt_gb(ritz_local_ws)} > room"
                         )
                     ritz_route = "distributed-face"
             else:
                 ritz_local_ok = (
-                    layout != "distributed"
-                    and (layout == "local" or tiles_mesh)
+                    tiles_mesh
                     and ritz_local_ws <= room
-                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
+                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh)
                 )
                 if ritz_local_ok:
                     s4_bytes = res_s1_bytes + ritz_local_ws
@@ -1494,10 +1478,7 @@ def _evaluate_gw_stage_model(
                     s4_bytes = res_s1_bytes + ritz_face_ws
                     s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
                     ritz_route = "distributed-face"
-                    ritz_reason = (
-                        "linalg=distributed" if layout == "distributed"
-                        else f"ws {fmt_gb(ritz_local_ws)} > room"
-                    )
+                    ritz_reason = f"ws {fmt_gb(ritz_local_ws)} > room"
             stages.append(StageEstimate(
                 "4. Pole fit W(q,omega)", s4_bytes, "O(1)", s4_tensor,
                 host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s4_host_extra)),
@@ -2013,7 +1994,6 @@ def build_gw_memory_plan(
     budget_bytes: float,
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
-    linalg: str = "auto",
     backend: str = "CUDA",
     ngkmax: int = 0,
     ng_zeta: int | None = None,
@@ -2104,7 +2084,7 @@ def build_gw_memory_plan(
         bispinor=bool(bispinor),
     )
     eval_kw = dict(
-        deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,
+        deck=deck, budget_bytes=budget_bytes, backend=backend,
         tile_bytes=tile, force_distributed_qp=force_distributed_qp,
         bispinor=bispinor, n_mu_t=n_mu_t, include_hartree=include_hartree,
         self_consistent=self_consistent, restart=restart,
@@ -2132,7 +2112,6 @@ def build_gw_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))),
         backend=plat_u,
-        linalg=str(linalg),
         stages=model.stages,
         routes=model.routes,
         min_square_p=min_p,
@@ -2197,7 +2176,6 @@ def build_htransform_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
     kgrid_coarse: tuple[int, int, int] | None = None,
     kgrid_fine: tuple[int, int, int] | None = None,
     q_chunk: int = 0,
@@ -2220,7 +2198,6 @@ def build_htransform_memory_plan(
     nk_t = max(1, int(nk_target))
     nr = max(1, int(fft_points))
     tile = _tile_bytes_default()
-    layout = str(linalg or "auto").strip().lower()
     kg_co_t = (tuple(int(v) for v in kgrid_coarse)
                if (kgrid_coarse and len(kgrid_coarse) == 3) else None)
     kg_fi_t = (tuple(int(v) for v in kgrid_fine)
@@ -2279,7 +2256,7 @@ def build_htransform_memory_plan(
         else:
             build_peak = 2.0 * (nk_c * m_r) + l_bytes + ws_code_bytes
             ws_live = ws_code_bytes
-            if kg_fi_t is not None and layout != "distributed" and _ws_grid_uses_fft(kg_fi_t, bs_p):
+            if kg_fi_t is not None and _ws_grid_uses_fft(kg_fi_t, bs_p):
                 box_fh = c128 * n_box_est * r_pad * r_pad / p
                 box_l = (c128 * n_box_est * t_car * r_pad / p) if t_car > 0 else 0.0
                 box_total = box_fh + box_l
@@ -2309,7 +2286,7 @@ def build_htransform_memory_plan(
         )
         room_qbat = (max(0.0, float(budget_bytes) - ws_live - op_live)
                      if budget_bytes > 0.0 else float("inf"))
-        use_face = (layout == "distributed") or (
+        use_face = (
             budget_bytes > 0.0 and qbat_new > 0.90 * room_qbat
         )
         if use_face:
@@ -2348,7 +2325,6 @@ def build_htransform_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,
@@ -2455,7 +2431,6 @@ def build_bse_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
     include_w: bool = True,
     densified: bool = False,
     nk_coarse: int | None = None,
@@ -2479,7 +2454,6 @@ def build_bse_memory_plan(
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
     hoist_m_limit = float(256 << 20)
-    layout = str(linalg or "auto").strip().lower()
     is_densified = bool(densified) or (nk_coarse is not None and int(nk_coarse) < nk)
     nk_co = max(1, int(nk_coarse)) if (nk_coarse is not None and int(nk_coarse) > 0) else (
         int(math.prod(int(v) for v in kgrid_coarse)) if kgrid_coarse is not None else 0
@@ -2599,8 +2573,7 @@ def build_bse_memory_plan(
         room_ws = max(0.0, float(budget_bytes) - base_ht - fH_L_bytes) if budget_bytes > 0.0 else float("inf")
         fft_regime_ok = True if kg_fi_t is None else _ws_grid_uses_fft(kg_fi_t, bs_p)
         use_grid_fft_ht = (
-            layout != "distributed"
-            and fft_regime_ok
+            fft_regime_ok
             and (fold_peak_need <= 0.45 * room_ws)
         )
         op_bytes = ws_box_total if use_grid_fft_ht else fH_L_bytes
@@ -2617,7 +2590,7 @@ def build_bse_memory_plan(
             box_shape=box_shape_est,
         )
         room_qbat = max(0.0, float(budget_bytes) - base_ht - op_bytes) if budget_bytes > 0.0 else float("inf")
-        use_face_ht = (layout == "distributed") or (
+        use_face_ht = (
             budget_bytes > 0.0 and qbat_new > 0.90 * room_qbat
         )
         face_new = (
@@ -2657,7 +2630,6 @@ def build_bse_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,
@@ -2683,7 +2655,6 @@ def build_exciton_bands_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
     ht_nb_fit: int | None = None,
     ht_rank: int | None = None,
     wfn_fi_q_chunk: int = 0,
@@ -2705,7 +2676,6 @@ def build_exciton_bands_memory_plan(
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
     keep_vq_full = str(vq_mode).strip().lower() in ("ongrid", "refit")
-    layout = str(linalg or "auto").strip().lower()
     q_chunk_req = max(0, int(wfn_fi_q_chunk))
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
@@ -2757,7 +2727,7 @@ def build_exciton_bands_memory_plan(
         base_s2 = w_r + psi_v + psi_cq
         room_ht = (max(0.0, float(budget_bytes) - base_s2 - fH_L_bytes - ws_code_bytes)
                    if budget_bytes > 0.0 else float("inf"))
-        use_face_ht = (layout == "distributed") or (
+        use_face_ht = (
             budget_bytes > 0.0 and qbat_new > 0.90 * room_ht
         )
         ht_ws = fH_L_bytes + ws_code_bytes + (face_new if use_face_ht else qbat_new)
@@ -2786,7 +2756,6 @@ def build_exciton_bands_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,
@@ -2815,7 +2784,6 @@ def build_kmeans_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
 ) -> MemoryPlan:
     """Build the universal ``kmeans_cli`` :class:`MemoryPlan` (unified with ``refine_stage``)."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
@@ -2977,7 +2945,6 @@ def build_kmeans_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=backend_u,
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         host_peak_bytes=host_peak_b,
@@ -3000,7 +2967,6 @@ def build_kin_ion_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
 ) -> MemoryPlan:
     """Build the universal ``kin_ion_io`` :class:`MemoryPlan`."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
@@ -3038,7 +3004,6 @@ def build_kin_ion_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,
@@ -3061,7 +3026,6 @@ def build_dipole_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
 ) -> MemoryPlan:
     """Build the universal ``get_dipole_mtxels`` :class:`MemoryPlan`."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
@@ -3130,7 +3094,6 @@ def build_dipole_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,
@@ -3155,7 +3118,6 @@ def build_downfold_memory_plan(
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
     backend: str = "CPU",
-    linalg: str = "auto",
 ) -> MemoryPlan:
     """Build the universal ``downfold`` :class:`MemoryPlan` (1-q ``Q_ibz`` 2D-sharded)."""
     del nk_tot  # 1-q streaming reads raw-parent psi and nq_disk Q_ibz faces only
@@ -3253,7 +3215,6 @@ def build_downfold_memory_plan(
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
         backend=str(backend).upper(),
-        linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
         tile_bytes=tile,

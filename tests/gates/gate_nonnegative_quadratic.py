@@ -18,7 +18,7 @@ def main():
     from distrib_la import solve_nonnegative_quadratic
     from common.gpu_utils import resolve_device_budget_gb
     from common.collectives import all_gather_processes
-    resolve_device_budget_gb(linalg='distributed')
+    resolve_device_budget_gb()
     mesh = stack.mesh
     p = math.lcm(int(mesh.shape['x']), int(mesh.shape['y']))
     face, rows = NamedSharding(mesh, P('x', 'y')), NamedSharding(mesh, P('x'))

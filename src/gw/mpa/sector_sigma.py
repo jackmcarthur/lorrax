@@ -576,15 +576,14 @@ def fused_mixed_tau_factory(families, headers, bases, meta, mesh_xy):
 
 
 def sector_synthesis(readers, headers, bases, syms, layout, frequencies, meta, mesh_xy,
-                     *, weights_fn=None, stage='sigma', linalg=None):
+                     *, weights_fn=None, stage='sigma'):
     """Keep the endpoint factors on the irreducible q and form W(t) there, per tau.
 
     The store is read once at setup: the factors on the store's own parent
     rows (``nq_irr``), never unfolded, placed as the scalar model's schedule
     (:func:`gw.mpa.sigma._tangential_memory_schedule`) places its own, with
     this sector's tile extents: replicated pole columns when they fit, else
-    whole parents per rank on a ``linalg = local`` deck (``linalg``, resolved)
-    when those fit, else both faces.  Each tau builds ``W = B_A d(t) B_B^dagger``
+    whole parents per rank when those fit, else both faces.  Each tau builds ``W = B_A d(t) B_B^dagger``
     and its partner on those rows through the one W(τ) owner
     (:func:`_w_program`), and the Σ kconv unfolds W on its load through the
     class's W tables (:func:`_w_tables`).  No full-q W, full-q W factor,
@@ -628,7 +627,7 @@ def sector_synthesis(readers, headers, bases, syms, layout, frequencies, meta, m
     kcarrier=face_width(mesh_xy,kmax)
     same=readers[0] is readers[1] and headers[0] is headers[1]
     schedule=_tangential_memory_schedule(meta,left,mesh_xy=mesh_xy,stage=f'{stage}.sector.{tag}',
-        linalg=linalg,extents=(m*nc,n*nt),factors=1 if same else 2)
+        extents=(m*nc,n*nt),factors=1 if same else 2)
     route=schedule['factor_layout']
     setup=f'{stage}.sector.resident.{tag}'
     # Resident: the placed factors and the parent poles; workspace: the
@@ -810,13 +809,11 @@ def instantaneous_sector_sigma(handle, families, bases, meta, mesh_xy, *,
 
 
 def compute_sector_sigma(handle, families, bases, meta, mesh_xy, *,
-                         lorentz_shell=None, linalg=None, **options):
+                         lorentz_shell=None, **options):
     """Integrate CC, TT and the mixed pair CT + TC (one fused window) on their own pole sets.
 
     ``options`` is the common MPA/tangential quadrature contract; its live
     occupation state and fixed-rule sessions remain owned by the caller.
-    ``linalg`` (the deck's resolved dense layout) places each sector's W(τ)
-    synthesis as it places the scalar model's (:func:`sector_synthesis`).
     The scalar charge entry is unchanged. No model is kept across SC maps.
 
     Band brackets (``options['band_brackets']``, the band-extrapolation plan)
@@ -878,7 +875,7 @@ def compute_sector_sigma(handle, families, bases, meta, mesh_xy, *,
                     raise ValueError('GATE tangential_sectors: endpoint wavefunction layouts differ')
                 builder=sector_synthesis((reader,other),pair,(bases[a],bases[b]),
                     tuple(f.green_parent.plan.sym for f in (families[a],families[b])),
-                    families[a].layout,freq,meta,mesh_xy,linalg=linalg)
+                    families[a].layout,freq,meta,mesh_xy)
                 bound.append(builder)
                 stack.callback(builder.close)
                 return builder

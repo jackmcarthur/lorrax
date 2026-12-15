@@ -1192,7 +1192,7 @@ def _controls():
     monkeypatch.setattr(owner, "plan", route)
     errors = []
     for budget in (128 << 20, 64 << 20):
-        memory.set_budget(budget, linalg="distributed")
+        memory.set_budget(budget)
         for n in (2, 7):
             # Low-symmetry nodes may have one free variable per centroid.
             # The shared room-only LU policy still admits a fitting matrix;
@@ -1220,7 +1220,7 @@ def _controls():
     # retaining an oversized whole-matrix executable. Compare actual
     # compiled principal programs, then put the room between their prices.
     monkeypatch.setattr(owner, "plan", original)
-    memory.set_budget(64 << 20, linalg="distributed")
+    memory.set_budget(64 << 20)
     n = 512
     h = jax.device_put(np.eye(n), face)
     c = jax.device_put(np.linspace(.5, 1.5, n), rows)

@@ -5733,7 +5733,7 @@ def metal_static_gamma_body(W_gamma, response, *, meta, config, mesh: Mesh):
     from gw.w_isdf import solve_w
     # solve_w donates its chi operand; the response keeps its own block.
     return solve_w(W_gamma, jnp.array(response.static_chi_fs, copy=True), meta, mesh,
-                   dyson_solver=config.backend.w_dyson_solver, pref=1.0)
+                   pref=1.0)
 
 
 def static_fermi_surface_swap(response, wfns, occupation_state, *, meta, mesh: Mesh):

@@ -729,13 +729,12 @@ def screening_host_staging_plan_for_run(
     )
 
     ctx_term = dyson_contexts(platform) if ranks > 1 else _mem.Term()
-    sec_ctx = (
-        float(_mem.run().get("second_context", 0.0))
-        if (ranks > 1 and str(platform).upper() == "CUDA" and ctx_term.fixed == 0.0)
-        else 0.0
-    )
-    ctx_bytes = float(ctx_term.fixed) + sec_ctx
-    dyson_budget = max(0.0, budget - sec_ctx)
+    run_info = _mem.run()
+    is_cuda_multi = ranks > 1 and str(platform).upper() == "CUDA"
+    sec_ctx = float(run_info.get("second_context", 0.0)) if is_cuda_multi else 0.0
+    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if is_cuda_multi else 0.0
+    ctx_bytes = float(ctx_term.fixed) + sec_ctx + opened_ctx
+    dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     qm_bytes = 16.0 * float(n_q) * float(n_mu) * float(n_mu) / float(ranks)
     alloc_room_res = max(0.0, float(dyson_budget) - 2.0 * qm_bytes - float(F_bytes))
     alloc_room_t2 = max(0.0, float(dyson_budget) - float(F_bytes))
@@ -1485,12 +1484,7 @@ def compute_static_w(
             try:
                 with timing.section("W.compile", announce=True,
                                     label=f"{_w} Dyson compile"):
-                    precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy,
-                                       dyson_solver=config.backend.w_dyson_solver,
-                                       distrib_la_batched_route=(
-                                           getattr(config.backend,
-                                                   "distrib_la_batched_route",
-                                                   "batch_reshard")))
+                    precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy)
                 if (head_channel is None
                         or str(getattr(head_channel, "mode", "off")) == "off"):
                     # W0's dressed long-range channels for the SR/LR densifier
@@ -1510,11 +1504,7 @@ def compute_static_w(
                             label=f"{_w} Dyson solve ({nq_solve} q, mu={_mu}, "
                                   f"{'IBZ wedge' if use_ibz_w else 'full BZ'})"):
                         W_q_solve = solve_w(
-                            V_q_solve, chi0_q_solve, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_q_solve, chi0_q_solve, meta, mesh_xy)
                         # χ₀ is donated inside solve_w — the reference is
                         # now invalid.  Do NOT touch ``chi0_q_solve`` after this.
                         del chi0_q_solve
@@ -1562,18 +1552,10 @@ def compute_static_w(
                         # The copy is the price of the second solve; it is one
                         # (nq, μ, μ) transient, live only across the first LU.
                         W_body0 = solve_w(
-                            V_body_solve, chi0_q_solve.copy(), meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_body_solve, chi0_q_solve.copy(), meta, mesh_xy)
                         del V_body_solve
                         W_bare = solve_w(
-                            V_bare_solve, chi0_q_solve, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_bare_solve, chi0_q_solve, meta, mesh_xy)
                         del chi0_q_solve, V_bare_solve
                         W_q_solve = _hc.combine_head_channel(
                             W_body0, W_bare, head_channel, q_index=q_idx)
@@ -1728,11 +1710,8 @@ def compute_screening(
     # nest with lr_channels.begin/finish progress cards on n_q > 1 decks.
     from .production_report import log_stage_row
     _res_nq = int(V_q.shape[0]) if hasattr(V_q, "shape") else int(getattr(meta, "nk_tot", 1))
-    _cfg_backend = getattr(config, "backend", None)
     _res_dyson = _dyson_la_route_label(
-        getattr(_cfg_backend, "w_dyson_solver", "auto"),
-        meta, _res_nq, mesh_xy, host_staged_tier=0,
-        batched_route=getattr(_cfg_backend, "distrib_la_batched_route", None))
+        "auto", meta, _res_nq, mesh_xy, host_staged_tier=0)
     log_stage_row("screening route", f"resident (batched) · Dyson {_res_dyson}")
     n_requests = len(requests)
 
@@ -2472,10 +2451,9 @@ def _dyson_la_route_label(
     except Exception:
         pass
     try:
-        from .gw_config import normalize_w_dyson_solver
-        from .w_dyson import _dyson_route_plan
+        from .w_dyson import _dyson_route_plan, _normalize_dyson_mode
         n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
-        dyson_norm = normalize_w_dyson_solver(dyson_solver)
+        dyson_norm = _normalize_dyson_mode(dyson_solver)
         route, room, _ = _dyson_route_plan(
             dyson_norm, n_rmu, max(1, int(nq)), mesh_xy,
             host_staged_tier=int(host_staged_tier),
@@ -2691,7 +2669,6 @@ def _compute_static_w_host_staged(
                         mesh_xy=mesh_xy, tensors_filename=_lr_restart_path,
                         wfn=wfn)
 
-                batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                 cov_deferred: list = []
                 removed_dev_vals: list = []
                 finite_dev_list: list = []
@@ -3113,8 +3090,6 @@ def _compute_static_w_host_staged(
                             solve_w(
                                 None if (_v_slice_fn is not None) else V_solve_spill,
                                 chi0_host, meta, mesh_xy,
-                                dyson_solver=config.backend.w_dyson_solver,
-                                distrib_la_batched_route=batched_route,
                                 v_slice_fn=_v_slice_fn,
                                 on_q_solved=_on_static_q, out_host=W0_host,
                                 release_chi=True, write_output=True, host_staged_tier=2,
@@ -3487,9 +3462,7 @@ def compute_screening_host_staged(
             _disk_notes.append("disk-chi0")
         _disk_tag = "+".join(_disk_notes) if _disk_notes else "host-staged"
         _hs_dyson = _dyson_la_route_label(
-            getattr(config.backend, "w_dyson_solver", "auto"),
-            meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier),
-            batched_route=getattr(config.backend, "distrib_la_batched_route", None))
+            "auto", meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier))
         log_stage_row(
             "screening route",
             f"1-q {_disk_tag} · Dyson {_hs_dyson}",
@@ -4125,7 +4098,6 @@ def compute_screening_host_staged(
                             raise
                         return None
 
-                    batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                     if collectives.is_host_spill(chi0_probe):
                         chi_probe_in = chi0_probe
                     elif chi0_disk_spill is not None:
@@ -4293,8 +4265,6 @@ def compute_screening_host_staged(
                             ):
                                 solve_w(
                                     V_probe_spill, chi_probe_in, meta, mesh_xy,
-                                    dyson_solver=config.backend.w_dyson_solver,
-                                    distrib_la_batched_route=batched_route,
                                     v_slice_fn=_hl_v_slice_fn,
                                     on_q_solved=_on_probe_q,
                                     pass_v_to_callback=bool(_hl_v_slice_fn is not None),

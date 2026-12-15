@@ -1111,7 +1111,6 @@ def test_bsemat_htransform_window_matches_fh_interp_initialize_wfns_signature(mo
     monkeypatch.setattr(gw_config, "read_lorrax_input", lambda p: {
         "wfn_file": "WFN.h5", "centroids_file": "centroids.txt", "nval": 1,
     })
-    monkeypatch.setattr(gw_config, "linalg_resolution", lambda p: SimpleNamespace(layout="native"))
     monkeypatch.setattr(fh_interp, "setup_wfn_and_sym", _stub_setup)
     monkeypatch.setattr(fh_interp, "initialize_wfns", _stub_init)
     monkeypatch.setattr(bse_setup, "resolve_conduction_window", _stub_cond)

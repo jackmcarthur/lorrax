@@ -638,29 +638,12 @@ def _eigen_rank(ev: np.ndarray, rcond: float, *, label: str
 
 def _resolve_eigh_plan_kwargs(
     *,
-    linalg: str | None,
-    batched_route: str,
     eigh_face_ok: bool,
     room_label: str,
 ) -> tuple[str, str, int | None]:
-    """Map ``linalg`` (``local``/``distributed``/``auto``) and ``batched_route`` to ``distrib_la.plan`` kwargs."""
+    """Automatic ``distrib_la.plan`` kwargs for downfold eigensolves."""
     from common.gpu_utils import shared_device_room
 
-    lin_norm = str(linalg or "").strip().lower()
-    route_norm = str(batched_route or "auto").strip().lower()
-    if lin_norm in ("local", "distributed", "auto"):
-        eff = lin_norm
-    elif route_norm in ("face", "distributed"):
-        eff = "distributed"
-    elif route_norm in ("batch_reshard", "local"):
-        eff = "local"
-    else:
-        eff = "auto"
-
-    if eff == "distributed":
-        return ("distributed" if eigh_face_ok else "off"), "auto", None
-    if eff == "local":
-        return "off", "batch_reshard", None
     return (
         ("auto" if eigh_face_ok else "off"),
         "auto",
@@ -672,9 +655,6 @@ def pool_gram_spectrum(
     S_q0,
     mesh_xy,
     mu_logical: int,
-    *,
-    linalg: str | None = None,
-    batched_route: str = "auto",
 ) -> np.ndarray:
     """Ascending eigenvalues of the logical block of the q = 0 pool Gram.
 
@@ -690,10 +670,9 @@ def pool_gram_spectrum(
     -------
     (μ_L,) float64, the same array on every process.
 
-    The solve is ``distrib_la``'s planned ``eigh`` on the face (honouring
-    ``linalg`` = ``local`` / ``distributed`` / ``auto``), so the μ_L² Gram
-    never reaches a host.  A zero pad row is an exact zero row, which the
-    service deflates to an exact zero eigenvalue; the ``M_pad − μ_L``
+    The solve is ``distrib_la``'s auto-routed ``eigh`` on the face, so the
+    μ_L² Gram never reaches a host.  A zero pad row is an exact zero row,
+    which the service deflates to an exact zero eigenvalue; the ``M_pad − μ_L``
     eigenvalues of smallest magnitude are those and are dropped, so the
     spectrum is the logical block's.
     """
@@ -705,8 +684,6 @@ def pool_gram_spectrum(
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     eigh_face_ok = (px == py and M % px == 0)
     plan_backend, plan_route, room = _resolve_eigh_plan_kwargs(
-        linalg=linalg,
-        batched_route=batched_route,
         eigh_face_ok=eigh_face_ok,
         room_label="downfold pool Gram eigh",
     )
@@ -1036,8 +1013,6 @@ def select_cur_centroids(
     S_q0, mu_small, *, rcond: float, select_tol: float | None,
     mesh_xy, mu_large_logical: int, print_fn=print, sym_perm=None,
     validate_ceiling: bool | None = None,
-    linalg: str | None = None,
-    batched_route: str = "auto",
 ):
     """Pick μ_S of the parent's centroids against the retained window.
 
@@ -1123,8 +1098,7 @@ def select_cur_centroids(
     requested_auto = isinstance(mu_small, str) and str(mu_small).strip().lower() == "auto"
     do_ceiling = True if (requested_auto or validate_ceiling is None) else bool(validate_ceiling)
     if do_ceiling:
-        _pool_ev = pool_gram_spectrum(
-            S_q0, mesh_xy, mu_L, linalg=linalg, batched_route=batched_route)
+        _pool_ev = pool_gram_spectrum(S_q0, mesh_xy, mu_L)
         pool_rep = _eigen_rank(_pool_ev, rcond, label="downfold pool Gram (q=0)")
         ceiling = int(pool_rep.rank_criterion)
         ceiling, _sc_pool = spectral_closure.resolve_spectral_cut(
@@ -1736,13 +1710,11 @@ def _close_keep_mask_host(
 
 
 def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
-                   axes=("x", "y"), print_fn=print, announce: bool = True,
-                   batched_route: str = "auto", linalg: str | None = None):
+                   axes=("x", "y"), print_fn=print, announce: bool = True):
     """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
 
-    Unified onto ``distrib_la.plan("eigh", ...)`` (respecting ``linalg`` =
-    ``local`` / ``distributed`` / ``auto``) and 2-D ``panel_matmul`` wrapped
-    in ``cuda_lhs_jit`` so ``T`` remains strictly 2-D sharded at
+    Unified onto ``distrib_la.plan("eigh", ...)`` and 2-D ``panel_matmul``
+    wrapped in ``cuda_lhs_jit`` so ``T`` remains strictly 2-D sharded at
     ``P(None,'x','y')`` (O(1/P) per rank, zero O(sqrt(P)) 1-D resharding).
     Returns ``(T_xy, T_xy, per_q_reports, ev)`` to preserve the legacy 4-tuple
     caller contract with zero duplicate buffer.
@@ -1764,8 +1736,6 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     gram = ensure_sharding(S_SS, face if eigh_face_ok else rep3)
     plan_backend, plan_route, room = _resolve_eigh_plan_kwargs(
-        linalg=linalg,
-        batched_route=batched_route,
         eigh_face_ok=eigh_face_ok,
         room_label="downfold S_SS eigh",
     )
@@ -2156,8 +2126,6 @@ def transform_head_wings(
     mu_L_logical: int,
     mu_S_logical: int,
     rcond: float = 1e-12,
-    batched_route: str = "auto",
-    linalg: str | None = None,
 ):
     """Covariant ``q = 0`` head-wing transport ``L_S = L_L @ T_0^+``, ``R_S = (T_0^+)^H @ R_L``.
 
@@ -2198,8 +2166,6 @@ def transform_head_wings(
         try:
             M_SS, y_L, y_R = _wing_gram_and_rhs_program(mesh_xy)(T0_sh, L_dev, R_dev)
             plan_backend, plan_route, plan_room = _resolve_eigh_plan_kwargs(
-                linalg=linalg,
-                batched_route=batched_route,
                 eigh_face_ok=True,
                 room_label="downfold head_wings eigh",
             )
@@ -2401,7 +2367,7 @@ def _zeros_of(mesh_xy, shape):
 
 def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
                     g0_L=None, residual_names=("W0_qmunu", "V_qmunu"),
-                    print_fn=print, linalg: str | None = None):
+                    print_fn=print):
     """D3–D5 over q in fixed tiles: the transfer, the congruence, ε_W.
 
     Every stage after the Gram is q-DIAGONAL — ``T[q]`` is built from
@@ -2457,7 +2423,7 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
         S_SS_t = take(S_SS, q0j)
         T_x, T_y, rep_t, ev_t = build_transfer(
             S_SS_t, take(S_cross, q0j), mesh_xy, rcond=rcond,
-            print_fn=print_fn, announce=False, linalg=linalg)
+            print_fn=print_fn, announce=False)
         ops = operands(T_x, T_y)
         S_LL_t = take(S_LL, q0j) if names else None
         for name, A in tensors.items():

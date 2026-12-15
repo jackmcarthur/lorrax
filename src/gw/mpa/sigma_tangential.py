@@ -2110,7 +2110,7 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
 
 
 def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="sigma",
-                                 linalg=None, extents=None, factors=1,
+                                 extents=None, factors=1,
                                  allow_row_window=True):
     """Price the resident factors, size the τ panels from what is left, admit.
 
@@ -2123,9 +2123,8 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     reported separately against the incumbent (<=1.05x).
 
     Placement, in order: the replicated pole columns (``axis``) when the panel
-    search admits them (no exchange per node); else, on a ``linalg = local``
-    deck (the resolved ``linalg``) whose whole parents fit per rank
-    (``tangential_execution.whole_parent_execution``, the bank's rule), whole
+    search admits them (no exchange per node); else, when whole parents fit per
+    rank (``tangential_execution.whole_parent_execution``, the bank's rule), whole
     parents (``factor_layout='local'``, :func:`_tangential_contract_local`:
     only W(τ) moves); else the face SUMMA panels.
 
@@ -2186,7 +2185,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     # face SUMMA's per-node re-gather of every factor panel. Require at least
     # half the ranks to hold a parent so sparse-q supercells (e.g. nq=1) stay
     # on distributed face GEMMs instead of idling P - 1 GPUs.
-    if (layout != "axis" and linalg == "local" and nq >= (px * py) // 2
+    if (layout != "axis" and nq >= (px * py) // 2
             and (sector or int(header.get("factor_components", 1)) == 1)):
         from gw.tangential_execution import whole_parent_execution
         execution, whole_resident, whole_workspace = whole_parent_execution(

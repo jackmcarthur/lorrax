@@ -178,7 +178,7 @@ Wave 29–30's `test_wfn_fft_centralization_lint.py` and
 | **12.4** | [Rank-Divergent RAM/FS Decisions & `MemAvailable` Double-Subtraction](#bug-class-4) | 3 | Lustre negative-dentry hangs; `@lru_cache` `memory.room()`; `HOST_BASE`/`MAP_POPULATE` double-sub | `test_collective_determinism_lint.py` (Rule C), `test_ram_fs_agreement_lint.py` |
 | **12.5** | [GPU Memory Ownership, Hidden Collective Temps, Headroom & Silent Drops](#bug-class-5) | 4 | Aliased `.delete()` UAD; `+11.6–62.7 GB` `%all_gather` temp; `92.5%` headroom bypass; silent HDF5 drops | `test_no_replicated_nb2.py`, `test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`, `test_hdf5_slab_io_hygiene.py`, `test_wfn_fft_centralization_lint.py` |
 | **12.6** | [Scale-Breaking Chunk & Block Sizing (`80 Ry` & `200k`)](#bug-class-6) | 3 | `79.9 TB` NCCL (`row_step=1`), `mb=224` (`2.44×` slow), `700 GB` `vq_interp` OOM, `52.5M` rough subtiles | `test_mesh_divisibility_lint.py`, `test_chunk_scaling_lint.py` |
-| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Substitutions](#bug-class-7) | 2 | Unchecked ROCm `_info`; `NaN`-swallowing `rel > tol`; Haydock `0/0` NaN; silent `sys_dim`/`w_r_static_real` | `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_solver_and_error_hygiene_lint.py` (7A–7C), `test_spill_and_backend_hygiene_lint.py` (9C) |
+| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Substitutions](#bug-class-7) | 2 | Unchecked ROCm `_info`; `NaN`-swallowing `rel > tol`; Haydock `0/0` NaN; silent `sys_dim`/`w_r_static_real` | `test_eigh_owner.py`, `test_solver_and_error_hygiene_lint.py` (7A–7C), `test_spill_and_backend_hygiene_lint.py` (9C) |
 | **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Misattribution](#bug-class-8) | 2 | `220` compiles (`kmeans_cli`), `8×` TDGW Magnus recompiles, raw `id()` cache leaks, `15 s` NVRTC lock mislog | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py`, `test_solver_and_error_hygiene_lint.py` (8A–8B) |
 | **12.9** | [Tier-1/Tier-2 Fast-Path Taxes, Missing Crossovers & Hot-Loop Ping-Pong](#bug-class-9) | 3 | `16.3 GB/rank` wasted resident PCIe; 2-GEMM `V_q` FLOP inversion (`N_G < 2 N_μ`); TDGW ping-pong | `test_host_transfer_chunking_lint.py`, `test_compile_hygiene_lint.py` + Tier-1/TDGW tests |
 | **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Untested Scale Branches](#bug-class-10) | 2 | Bare rank-0 I/O deadlocks; 1-ulp `eigh` `P()` replica corruption; scale-only `nm > 1` VMA crash | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py` |
@@ -437,7 +437,7 @@ while jnp.isfinite(rel) and (rel > tol):
 if device_vendor(dev) == "cuda": ...
 ```
 
-*Enforced by:* `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`,
+*Enforced by:* `test_eigh_owner.py`,
 `test_solver_and_error_hygiene_lint.py` (Rules 7A–7C), and
 `test_spill_and_backend_hygiene_lint.py` (Rule 9C).
 

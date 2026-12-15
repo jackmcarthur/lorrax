@@ -45,7 +45,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     # Large Frontier-scale 8x8 ROCm deck: n_parent << nk, big N_mu & nb_chi.
     lines_par, routes = pr.memory_budget_table_lines(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=400, nb_chi=3200, n_mu=45000, nspinor=2,
-        mesh_shape=(8, 8), budget_bytes=48.99e9, linalg="distributed", platform="ROCM",
+        mesh_shape=(8, 8), budget_bytes=48.99e9, platform="ROCM",
         ngkmax=180000, sys_dim=2, compute_mode="gn_ppm", fft_grid=(128, 128, 192),
         kgrid=(3, 3, 1), persist_w0=True,
     )
@@ -60,7 +60,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     # Verify n_parent < nk lowers resident carriers honestly relative to n_parent == nk.
     lines_full, _ = pr.memory_budget_table_lines(
         nk=9, n_parent=9, nq_irr=5, nb_sigma=400, nb_chi=3200, n_mu=45000, nspinor=2,
-        mesh_shape=(8, 8), budget_bytes=48.99e9, linalg="distributed", platform="ROCM",
+        mesh_shape=(8, 8), budget_bytes=48.99e9, platform="ROCM",
         ngkmax=180000, sys_dim=2, compute_mode="gn_ppm", fft_grid=(128, 128, 192),
         kgrid=(3, 3, 1), persist_w0=True,
     )
@@ -70,7 +70,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     mos2_p16 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -79,7 +79,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     mos2_p4 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -89,7 +89,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     cri3_t2r = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=9, nb_sigma=144, nb_chi=3009, n_mu=11424, nspinor=2,
         mesh_shape=(2, 2), budget_bytes=49.01e9, limit_bytes=60.18e9, total_bytes=68.70e9,
-        linalg="distributed", backend="ROCM", ngkmax=45000, compute_mode="gn_ppm",
+        backend="ROCM", ngkmax=45000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(48, 48, 144), kgrid=(3, 3, 1), trs_allowed=False,
     )
     assert cri3_t2r.min_square_p in (1, 4)
@@ -122,7 +122,7 @@ def test_preflight_memory_banner_never_clamps_overbudget_peak():
 
     lines, _ = pr.memory_budget_table_lines(
         nk=64, n_parent=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=12000, nspinor=2,
-        mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), linalg="distributed",
+        mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30),
         platform="ROCM", ngkmax=20000,
     )
     assert "-" in lines[1] and "free)" in lines[1], f"Expected negative headroom in {lines[1]!r}"
@@ -140,7 +140,7 @@ def test_memory_admit_catches_module_does_not_fit_and_falls_back():
     saved_run = dict(memory._RUN)
     try:
         memory.reset()
-        memory.set_budget(40e9, limit_bytes=50e9, linalg="distributed")
+        memory.set_budget(40e9, limit_bytes=50e9)
         tried: list[int] = []
 
         def price_width(w: int):
@@ -204,13 +204,15 @@ def test_memory_room_accounts_for_second_context_and_bfc_fragmentation(monkeypat
         monkeypatch.setattr(memory, "_leg", lambda: fake_cuda_leg)
         monkeypatch.setattr(jax, "local_devices", lambda *a, **k: [fake_cuda_dev])
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
-        budget = memory.resolve(total=80e9, linalg="distributed", agree=lambda x: x)
+        budget = memory.resolve(total=80e9, agree=lambda x: x)
         assert memory.run()["second_context"] == pytest.approx(1.98e9)
         room_val = memory.room(bucketed=False)
         assert abs(room_val - (budget - 1.98e9 - 10e9)) <= 2
 
-        # Under linalg="local", second_context is 0.
-        budget_loc = memory.resolve(total=80e9, linalg="local", agree=lambda x: x)
+        # When leg.second_context is 0, second_context is 0 and room() deducts only bytes_in_use.
+        fake_cuda_leg_zero = SimpleNamespace(**{**vars(fake_cuda_leg), "second_context": (0.0, "")})
+        monkeypatch.setattr(memory, "_leg", lambda: fake_cuda_leg_zero)
+        budget_loc = memory.resolve(total=80e9, agree=lambda x: x)
         assert memory.run()["second_context"] == 0.0
         assert abs(memory.room(bucketed=False) - (budget_loc - 10e9)) <= 2
 
@@ -238,7 +240,7 @@ def test_memory_room_accounts_for_second_context_and_bfc_fragmentation(monkeypat
         monkeypatch.setattr(memory, "_leg", lambda: fake_rocm_leg)
         monkeypatch.setattr(jax, "local_devices", lambda *a, **k: [fake_rocm_dev])
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "bfc")
-        memory.resolve(total=68.7e9, linalg="distributed", agree=lambda x: x)
+        memory.resolve(total=68.7e9, agree=lambda x: x)
         assert memory.room(bucketed=False) == 12_000_000_000
 
         # When unfragmented (lfb = 40 GB > budget - in_use), room() stays budget - in_use.

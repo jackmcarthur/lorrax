@@ -335,7 +335,7 @@ def test_universal_memory_plan_decimal_gb_and_oom_warnings():
         mp.build_gw_memory_plan(
             nk=16, nq_irr=6, nb_sigma=40, nb_chi=200, n_mu=400, nspinor=2,
             mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9,
-            total_bytes=42.4e9, backend="GPU", linalg="auto",
+            total_bytes=42.4e9, backend="GPU",
         ),
         mp.build_htransform_memory_plan(
             nk_coarse=16, nb_fit=24, nspinor=2, n_nodes=256, nk_target=49,

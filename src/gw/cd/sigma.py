@@ -2160,14 +2160,13 @@ def compute_sigma_c_cd_omega_grid(
     elif getattr(meta, "tangential_capacity", None) is not None:
         cd_layout = rb.dense_layout(meta, config, mesh_xy, n)
         use_face_dyson = (cd_layout != "local")
-        dyson_backend = "distributed" if cd_layout == "distributed" else "auto"
+        dyson_backend = "distributed" if use_face_dyson else "auto"
     else:
-        from gw.gw_config import linalg_resolution
-        _linalg_val = (config.get("linalg", "local") if hasattr(config, "get")
-                       else getattr(getattr(config, "backend", None), "linalg", "local"))
-        cd_layout = linalg_resolution({"linalg": _linalg_val}).layout
-        use_face_dyson = (cd_layout != "local")
-        dyson_backend = "distributed" if cd_layout == "distributed" else "auto"
+        from gw.w_dyson import _dyson_route_plan
+        _routed, _, _ = _dyson_route_plan("auto", n, max(1, int(nq_irr)), mesh_xy)
+        cd_layout = _routed
+        use_face_dyson = (_routed != "local")
+        dyson_backend = "distributed" if use_face_dyson else "auto"
 
     sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
     h_irr, _, negative, support = sqrt_v(v_irr)

@@ -242,6 +242,13 @@ def test_lorrax_toml_refusals_and_migration(tmp_path):
     with pytest.raises(ValueError, match="GATE toml_unknown_key"):
         read_lorrax_input(str(bad_key))
 
+    # Retired linalg key refuses cleanly in TOML ([expert] and [gw])
+    for section in ("expert", "gw"):
+        bad_la = tmp_path / f"retired_linalg_{section}.toml"
+        bad_la.write_text(f'[system]\ncoulomb_truncation = "none"\n[{section}]\nlinalg = "local"\n')
+        with pytest.raises(ValueError, match="linalg"):
+            read_lorrax_input(str(bad_la))
+
     # Ambiguous centroids auto-discovery refuses
     amb_dir = tmp_path / "amb"
     amb_dir.mkdir()
@@ -305,7 +312,6 @@ def test_lorrax_toml_wave31_5_fixes_qe2wfn_bsemat_and_downfold_staging(tmp_path)
         discover_parent_input_file,
         read_parent_cohsex_section,
     )
-    from gw.downfold_cli import resolve_downfold_linalg
     from gw.epsmat_config import EpsmatConfig
     from psp.nscf_input import read_nscf_input
 
@@ -382,9 +388,6 @@ n_centroids    = "auto"
 [epsmat]
 output_dir  = "eps_out"
 epsmat_ecut = 20.0
-
-[expert]
-linalg = "local"
 """
     )
 
@@ -454,12 +457,12 @@ linalg = "local"
     kmeans_cli._resolve_deck(ka)
     assert ka.refine == "auto" and ka.seed == 0 and ka.n_centroids == 600
 
-    # 8. Downfold TOML discovery, parent section, linalg resolution, and TOML staging (Bug #11)
+    # 8. Downfold TOML discovery, parent section, and TOML staging (Bug #11)
     assert discover_parent_input_file(str(tmp_path)) == str(deck)
     psec = read_parent_cohsex_section(str(deck))
-    assert psec is not None and psec["linalg"] == "local"
+    assert psec is not None and psec["compute_mode"] == "tangential"
     df_cfg = DownfoldConfig.from_input_file(str(deck))
-    assert df_cfg.verbose is True and resolve_downfold_linalg(df_cfg) == "local"
+    assert df_cfg.verbose is True
     win = types.SimpleNamespace(symmetric=True, left=(10, 18))
     staged_toml = stage_downfold_bse_toml(
         str(deck),

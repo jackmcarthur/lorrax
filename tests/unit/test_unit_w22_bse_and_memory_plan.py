@@ -354,7 +354,7 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     base_kw = dict(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
         fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -368,9 +368,9 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     by_name = {s.name: s for s in plan_2d.stages}
     # Stage 2 ISDF ~35 GB (honest z_plan.hwm_bytes matching live Wave 23 38.8 GB anchor).
     assert 20e9 <= by_name["2. ISDF zeta & V(q)"].peak_bytes <= 40e9
-    # Stage 3 Screening ~42.2 GB (Wave 27 calibrated resident distributed Dyson jit(_prep):
-    # 3*QM + F + (2*qc + 3.3*qb)*M = 42.19 GB est vs 44.55 GB measured on 16-GPU MoS2 8x8 Run A).
-    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 45e9
+    # Stage 3 Screening ~45.4 GB (Wave 27 calibrated resident distributed Dyson jit(_prep)
+    # 41.76 GB + 3.60 GB lazy cuSOLVERMp ctx1_pending against the 66.36 GB pre-ctx budget).
+    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 47e9
     # Stage 4 Sigma ~33-36 GB (Wave 23 donated GN-PPM fit & clean axis/face tau sweep).
     assert 25e9 <= by_name["4. Self-energy Sigma"].peak_bytes <= 42e9
 
@@ -392,7 +392,7 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     # nk=64, nb_sigma=128 -> stack = 16 MiB <= 32 MiB (old 3x factor = 48 MiB wrongly forced distributed).
     qp_plan = mp.build_gw_memory_plan(
         nk=64, nq_irr=16, nb_sigma=128, nb_chi=256, n_mu=512, nspinor=1,
-        mesh_shape=(2, 2), budget_bytes=32e9, linalg="auto", backend="CUDA",
+        mesh_shape=(2, 2), budget_bytes=32e9, backend="CUDA",
     )
     qp_routes = {r.op: r for r in qp_plan.routes}
     assert qp_routes["qp_bands (eigh)"].route == "replicated"
@@ -420,7 +420,7 @@ def test_production_report_passes_n_pole_for_tangential():
     cfg = SimpleNamespace(
         compute_mode=SimpleNamespace(value="tangential"),
         qp_solver=SimpleNamespace(value="one_shot_dft"),
-        backend=SimpleNamespace(linalg="auto"),
+        backend=SimpleNamespace(),
         sc=SimpleNamespace(eigh="auto", force_distributed_eigh=False),
         sigma=SimpleNamespace(w_accuracy="production"),
         mpa=SimpleNamespace(n_poles=8),
@@ -458,7 +458,7 @@ def test_bse_memory_plan_mos2_8x8_256x256_and_always_min_square_p():
         nk_bse=9, n_val=256, n_cond=256, n_mu=45120, nspinor=1,
         tda=True, n_roots=20, max_subspace=200,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        backend="CUDA", linalg="distributed",
+        backend="CUDA",
     )
     # Peak is ~51.1 GB at W_ifft (5*w_r calibrated on MoS2 8x8 50.92 GB) with factorized TDA exchange.
     assert 49e9 <= plan.peak_bytes <= 53e9

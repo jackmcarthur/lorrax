@@ -600,7 +600,7 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032,
         nspinor=1, mesh_shape=(4, 4), budget_bytes=63.4e9, ngkmax=45000,
         fft_grid=(120, 120, 120), kgrid=(3, 3, 1), compute_mode="gn_ppm",
-        linalg="distributed", host_budget_bytes=None,
+        host_budget_bytes=None,
     )
     p86_restart = build_gw_memory_plan(**common_80, n_mu=86910, restart=True)
     F1_86 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0

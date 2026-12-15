@@ -887,131 +887,7 @@ def qp_solver_semantics(solver) -> QPSolverSemantics:
 
 
 
-#: The two W Dyson plans (``gw/w_isdf.py``), resolved from ``linalg``.
-_W_DYSON_PLANS = ("local", "distributed")
-
-
-def normalize_w_dyson_solver(value) -> str:
-    """Normalise a ``solve_w`` Dyson plan name to ``local`` or ``distributed``."""
-    s = ("auto" if value is None else str(value)).strip().lower()
-    if s == "auto":
-        return "local"
-    if s not in _W_DYSON_PLANS:
-        raise ValueError(
-            f"W Dyson plan {value!r} invalid; expected local "
-            f"(default; auto is an alias) or distributed, as linalg resolves them.")
-    return s
-
-
-#: WHERE the last :func:`eigh_backend_choices` answer came from.
-EIGH_CHOICES_SOURCE = "not called"
-
-
-def _distrib_la_choices(attr: str):
-    from ffi import _services
-    _services.ensure_on_path()
-    import distrib_la
-    return getattr(distrib_la, attr)
-
-
-def eigh_backend_choices() -> tuple:
-    """The eigh backend names distrib_la accepts."""
-    global EIGH_CHOICES_SOURCE
-    try:
-        choices = _distrib_la_choices("BACKEND_CHOICES")
-    except ImportError as exc:
-        EIGH_CHOICES_SOURCE = f"fallback ({type(exc).__name__}: {exc})"
-        return ("auto", "off", "distributed", "cusolvermp", "scalapack")
-    EIGH_CHOICES_SOURCE = "distrib_la.BACKEND_CHOICES"
-    return tuple(choices["eigh"])
-
-
-DISTRIB_LA_BATCHED_ROUTE_DEFAULT = "batch_reshard"
 AUTOMATIC_BAND_CHUNK_SIZE = 16
-LINALG_CHOICES = ("local", "distributed", "auto")
-_LINALG_PROFILES = {
-    # layout -> (w_dyson_solver, batched_route, eigh_backend, sc_eigh)
-    "local":       ("local",       DISTRIB_LA_BATCHED_ROUTE_DEFAULT, "auto",        "auto"),
-    "auto":        ("local",       "auto",                           "auto",        "auto"),
-    "distributed": ("distributed", "auto",                           "distributed", "distributed"),
-}
-
-
-@dataclass(frozen=True)
-class LinalgResolution:
-    """Internal execution profile selected by the one ``linalg`` deck dial."""
-
-    layout: str
-    provenance: str
-    w_dyson_solver: str
-    batched_route: str
-    eigh_backend: str
-    sc_eigh: str
-    charge_zeta_solve: str
-
-
-_LINALG_RESOLUTION = "_linalg_resolution"
-
-
-def resolve_linalg(params) -> LinalgResolution:
-    """Interpret ``linalg = local | distributed | auto`` exactly once.
-
-    Under ``auto``, ``distrib_la`` selects ``local-batch`` vs ``distributed-face``
-    per stage via unified ``decide_route`` and only opens a distributed vendor
-    context when a stage actually routes to distributed LA.
-    """
-    raw = params.get("linalg", "local") if hasattr(params, "get") else "local"
-    layout = str("local" if raw is None else raw).strip().lower()
-    profile = _LINALG_PROFILES.get(layout)
-    if profile is None:
-        raise ValueError(
-            f"linalg={layout!r} invalid; expected local, distributed, or auto.")
-    named = params.get(_DECK_NAMED_KEYS, ()) if hasattr(params, "get") else ()
-    provenance = "deck" if "linalg" in named else "default"
-    w_dyson, route, eigh, sc_eigh = profile
-    return LinalgResolution(
-        layout=layout, provenance=provenance, w_dyson_solver=w_dyson,
-        batched_route=route, eigh_backend=eigh, sc_eigh=sc_eigh,
-        charge_zeta_solve="rank_truncate",
-    )
-
-
-def linalg_resolution(params) -> LinalgResolution:
-    """Return the parser-cached layout profile (resolve hand-built dicts)."""
-    resolution = (params.get(_LINALG_RESOLUTION)
-                  if hasattr(params, "get") else None)
-    return resolution if isinstance(resolution, LinalgResolution) else resolve_linalg(params)
-
-
-def distrib_la_batched_route_choices() -> tuple[str, ...]:
-    """User-facing batch-route vocabulary from the ``distrib_la`` public API."""
-    try:
-        return tuple(_distrib_la_choices("BATCHED_ROUTE_CHOICES"))
-    except ImportError:
-        return ("auto", "batch_reshard")
-
-
-def resolve_distrib_la_batched_route(
-        params, *, override: str | None = None) -> str:
-    """Return the batch schedule from the resolved layout or a CLI override."""
-    raw = override if override is not None else linalg_resolution(params).batched_route
-    route = str(DISTRIB_LA_BATCHED_ROUTE_DEFAULT if raw is None else raw).strip().lower()
-    choices = distrib_la_batched_route_choices()
-    if route not in choices:
-        raise ValueError(
-            f"batched route {route!r} invalid; expected {' / '.join(choices)}.")
-    return route
-
-
-def resolve_eigh_backend(params) -> str:
-    """Return the eigensolver backend the resolved ``linalg`` layout names."""
-    raw = linalg_resolution(params).eigh_backend
-    backend = str("auto" if raw is None else raw).strip().lower()
-    choices = eigh_backend_choices()
-    if backend not in choices:
-        raise ValueError(
-            f"eigh backend {backend!r} invalid; expected {' / '.join(choices)}.")
-    return backend
 
 
 # ---------------------------------------------------------------------------
@@ -1481,8 +1357,6 @@ _DEFAULTS = {
     # 0 (default) = auto (``v_q_g_flat._plan_vq_tiles``: ≤ 4096, capped by
     # LORRAX_COLLECTIVE_CHUNK_MB and the V_q memory budget).
     "vq_g_chunk_size": 0,
-    # The only deck selector for dense-LA placement: local | distributed | auto.
-    "linalg": "local",
     # Charge ζ-fit opt-in Tikhonov ridge ε (rel. to tr/n); default 0.0.
     "zeta_ridge":           0.0,
     # Rank-truncation cutoff (relative to λ_max, per q); canonical constant above.
@@ -1998,6 +1872,7 @@ _LEGACY_DECK_KEYS = frozenset({
     "eigh_backend",
     "sc_eigh",
     "use_low_mem_eigh",
+    "linalg",
     # Boolean low-memory intent now owns automatic band chunking.
     "band_chunk_size",
     # Unknown keys always refuse; this opt-in spelling no longer exists.
@@ -2016,7 +1891,6 @@ _NORMALIZE_STR = {
     "screening_source",
     "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
-    "linalg",
     "ppm_invalid_mode",
     "ppm_model",
     # ``restart_q_storage`` normalises here and is VALIDATED at parse time.
@@ -2353,7 +2227,7 @@ def _resolve_cd_inputs(params):
     Every refusal names ``GATE cd_*``, the key, ``got:``/``want:``/``why:``
     (docs/dev/QUALITY_PATTERNS.md, refusal-gate rubric).  CD sub-keys refuse
     by name outside ``compute_mode = cd``, and pole-model keys refuse inside it.
-    IMPLEMENTATION LIMITS: ``head_correction = off``, ``linalg = local``, one eta,
+    IMPLEMENTATION LIMITS: ``head_correction = off``, one eta,
     ``use_band_extrapolation = false``.  CD is one-shot only: ``qp_solver``
     must not resolve to self_consistent (GATE cd_self_consistent_unimplemented).
     """
@@ -2397,12 +2271,6 @@ def _resolve_cd_inputs(params):
             f"GATE cd_head_unimplemented: head_correction got: {head!r} with compute_mode=cd; "
             "want: off; why: the q->0 head at the CD nodes is not evaluated yet (IMPLEMENTATION LIMIT; "
             "both CD references were built head-off)")
-    linalg = str(params.get("linalg", "local")).strip().lower()
-    if linalg != "local":
-        raise NotImplementedError(
-            f"GATE cd_linalg_local: linalg got: {linalg!r} with compute_mode=cd; want: local; "
-            "why: the CD Dyson pair runs the bank equations as a local batched LU over (z, q); the "
-            "distributed arm is not wired (IMPLEMENTATION LIMIT)")
     eta = float(params["sigma_regularization_ev"])
     h = float(params["cd_knot_step_ev"])
     if not (np.isfinite(h) and 0.0 < h <= eta / 4.0 + 1e-15):
@@ -2681,14 +2549,14 @@ def _parse_input_keys(section):
 def _resolve_input_memory(
         params, print_fn, resolve_hardware):
     """Produce the runtime memory budget: a positive ``memory_per_device_gb``
-    as given (warned above the rule), else the memory rule on the card at the
-    deck's resolved ``linalg`` (collective, the minimum over processes;
+    as given (warned above the rule), else the memory rule on the card
+    (collective, the minimum over processes;
     ``common.gpu_utils.resolve_device_budget_gb``)."""
     deck_gb = float(params.get("memory_per_device_gb", 0.0))
     if not resolve_hardware:
         return deck_gb
     from common.gpu_utils import resolve_device_budget_gb
-    budget_gb = resolve_device_budget_gb(deck_gb, linalg_resolution(params).layout)
+    budget_gb = resolve_device_budget_gb(deck_gb)
     if deck_gb <= 0:
         print_fn(f"  Auto-detected memory budget: {budget_gb:.2f} GB/device")
     return budget_gb
@@ -2871,7 +2739,7 @@ def _input_response(
 
 
 def _input_iteration(
-        _linalg, params, print_fn):
+        params, print_fn):
     """Produce the self-consistency settings."""
     if float(params["sc_mixing"]) != 1.0:
         raise ValueError(
@@ -2889,7 +2757,6 @@ def _input_iteration(
         dump_dir=str(params["sc_dump_dir"] or "") or None,
         frozen_core_bands=int(params["sc_frozen_core_bands"]),
         semicore=str(params["sc_semicore"]).strip().lower(),
-        eigh=_linalg.sc_eigh,
         head_update=str(params["sc_head_update"]).strip().lower(),
         initial_qp_rotations_file=(
             str(params["sc_initial_qp_rotations_file"]).strip() or None),
@@ -2909,7 +2776,7 @@ def _input_memory_group(
 
 
 def _input_backend(
-        _linalg, params, runtime_platform):
+        params, runtime_platform):
     """Produce the resolved factorization and contraction backends."""
     if runtime_platform is not None:
         platform = str(runtime_platform).strip().lower()
@@ -2918,13 +2785,8 @@ def _input_backend(
                 "runtime_platform must be cpu, gpu, cuda, or rocm, got "
                 f"{runtime_platform!r}")
     backend = BackendConfig(
-        linalg=_linalg.layout,
-        linalg_provenance=_linalg.provenance,
-        w_dyson_solver=_linalg.w_dyson_solver,
-        distrib_la_batched_route=_linalg.batched_route,
-        eigh_backend=_linalg.eigh_backend,
         zeta_ridge=float(params["zeta_ridge"]),
-        charge_zeta_solve=_linalg.charge_zeta_solve,
+        charge_zeta_solve="rank_truncate",
         zeta_rcond=float(params["zeta_rcond"]),
         gamma_contract_mode=str(params["gamma_contract_mode"]).strip().lower(),
     )
@@ -3399,8 +3261,8 @@ _EARLY_RETIRED_ERRORS = (
 )
 
 _REMAINING_RETIRED_ERRORS = (
-    (("distributed_zeta_solve", "distributed_cholesky", "distributed_lu", "w_dyson_solver", "distrib_la_batched_route", "charge_zeta_solve", "transverse_zeta_solve", "eigh_backend", "sc_eigh", "use_low_mem_eigh"),
-     "Input key '{key}' is retired; use 'linalg = local | distributed'."),
+    (("distributed_zeta_solve", "distributed_cholesky", "distributed_lu", "w_dyson_solver", "distrib_la_batched_route", "charge_zeta_solve", "transverse_zeta_solve", "eigh_backend", "sc_eigh", "use_low_mem_eigh", "linalg"),
+     "Input key '{key}' is retired: linear algebra routing (local vs distributed) is now automatic from device memory and matrix size. Remove the key."),
     (("band_chunk_size",), "Input key 'band_chunk_size' is retired; band chunks are sized from memory_per_device_gb.  Remove the key."),
     (("sc_exact_degeneracy_tol_ev",), "Input key 'sc_exact_degeneracy_tol_ev' is retired: the SC stop test reads each sorted pair on its own and the state identity matches single projector overlaps, so nothing groups levels into multiplets.  Remove the key."),
     (("sc_tail_fit",), "Input key 'sc_tail_fit' is retired: the sum-band tail is always one rigid shift, the Z-weighted mean QP correction of the conduction states that read their own Sigma(E) (sc_iteration._fit_sum_band_tail).  Remove the key."),
@@ -3608,7 +3470,6 @@ def read_lorrax_input(filename: str) -> dict:
     _require_sys_dim(params, filename)
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
-    params[_LINALG_RESOLUTION] = resolve_linalg(params)
     _counts = resolve_band_counts(params, deck_named=params[_DECK_NAMED_KEYS])
     params[_BAND_COUNTS] = _counts
     params["number_bands_chi"] = _counts.chi
@@ -4711,7 +4572,6 @@ class SCConfig:
     #: "qp" | "dft": the coarse (semicore) class moves with its own Sigma, or
     #: its DFT-basis block stays DFT and it reads Sigma at E_DFT (mixing kept).
     semicore: str = "dft"
-    eigh: str = "auto"    # "auto" | "native" | "distributed"
     #: "off" | "parallel_transport" | "dft_velocity" | "interband_commutator".
     #: Every non-off mode rebuilds the head. Only ``dft_velocity`` with an
     #: ordered tangential direct head is admitted on a metal; see
@@ -4761,11 +4621,6 @@ class SCConfig:
         if self.semicore not in ("qp", "dft"):
             raise ValueError(
                 f"sc_semicore must be 'qp' or 'dft'; got {self.semicore!r}.")
-        if self.eigh not in ("auto", "native", "distributed"):
-            raise ValueError(
-                f"the SC eigh route (from linalg) must be 'auto', 'native' "
-                f"or 'distributed'; "
-                f"got {self.eigh!r}.")
         if self.head_update not in ("off",) + HEAD_UPDATES:
             raise ValueError(
                 "sc_head_update must be 'off', "
@@ -4783,12 +4638,7 @@ class MemoryConfig:
 
 @dataclass(frozen=True)
 class BackendConfig:
-    """FFI/linalg backend selection resolved once at startup."""
-    linalg: str              # one public layout dial: local | distributed | auto
-    linalg_provenance: str   # deck | default
-    w_dyson_solver: str  # "local" | "distributed" (normalized; W Dyson plan)
-    distrib_la_batched_route: str  # "auto" | "batch_reshard"
-    eigh_backend: str          # resolved internal distrib_la backend
+    """Factorization and contraction settings resolved once at startup."""
     zeta_ridge: float          # charge-CCT Tikhonov ridge ε (rel. to tr/n)
     charge_zeta_solve: str     # "rank_truncate" | "cholesky"
     zeta_rcond: float          # rank-truncation cutoff (·λ_max)
@@ -4796,7 +4646,7 @@ class BackendConfig:
 
     def summary(self) -> str:
         """One-line "what's active" for the run banner."""
-        return f"backend: linalg={self.linalg} ({self.linalg_provenance})"
+        return "backend: auto (capacity/speed-routed)"
 
 
 @dataclass(frozen=True)
@@ -5377,7 +5227,6 @@ class LorraxConfig:
         """Produce resolved input settings; see docs/dev/gw_config_contracts.md."""
         from file_io import resolve_input_paths
         params = read_lorrax_input(filename)
-        _linalg = params[_LINALG_RESOLUTION]
         input_dir = os.path.dirname(os.path.abspath(filename))
         resolve_input_paths(params, input_dir)
         memory_per_device_gb = _resolve_input_memory(
@@ -5392,11 +5241,11 @@ class LorraxConfig:
         (screening, ppm, mpa, sigma, _occ_family, _occ_width) = _input_response(
             _named_keys, params)
         (sc) = _input_iteration(
-            _linalg, params, print_fn)
+            params, print_fn)
         (memory) = _input_memory_group(
             memory_per_device_gb, params, print_fn)
         (backend) = _input_backend(
-            _linalg, params, runtime_platform)
+            params, runtime_platform)
         (_restart_q_storage, _qp_rot_k_storage, debug, bse) = _input_storage(
             params)
         (_bands, _zeta_nband) = _input_band_windows(

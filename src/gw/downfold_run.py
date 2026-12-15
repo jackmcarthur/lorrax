@@ -1735,32 +1735,8 @@ def _resolve_parent_centroid_path(
     )
 
 
-def _resolve_downfold_linalg_runtime(
-    explicit_linalg: str | None, cfg, parent_gw_cfg
-) -> str:
-    """Resolve effective downfold ``linalg`` without importing standalone CLI modules."""
-    valid = ("auto", "local", "distributed")
-    for raw in (explicit_linalg, getattr(cfg, "linalg", None)):
-        val = str(raw or "").strip().lower()
-        if val in valid:
-            return val
-    backend = getattr(parent_gw_cfg, "backend", None)
-    b_linalg = str(getattr(backend, "linalg", "") or "").strip().lower()
-    b_prov = str(getattr(backend, "linalg_provenance", "") or "").strip().lower()
-    if b_linalg in valid and (b_linalg == "distributed" or b_prov == "deck"):
-        return b_linalg
-    for raw in (
-        getattr(getattr(parent_gw_cfg, "cohsex", None), "linalg", None),
-        getattr(parent_gw_cfg, "linalg", None),
-    ):
-        val = str(raw or "").strip().lower()
-        if val in valid:
-            return val
-    return "auto"
-
-
 def run_downfold(
-    cfg, mesh_xy, *, print_fn=print, stages=None, linalg: str | None = None
+    cfg, mesh_xy, *, print_fn=print, stages=None
 ) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
@@ -1861,11 +1837,6 @@ def run_downfold(
                 mesh=mesh_xy,
             )
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
-        df_linalg = _resolve_downfold_linalg_runtime(linalg, cfg, parent_gw_cfg)
-        df_batched_route = (
-            "face" if df_linalg == "distributed"
-            else ("batch_reshard" if df_linalg == "local" else "auto")
-        )
 
     # Resolve mode="auto" from parent QP-rotation provenance, and keep explicit
     # mode="overlap" refusing on QP-rotated parents (WFN.h5 carries DFT orbitals).
@@ -2181,8 +2152,6 @@ def run_downfold(
                     sym_perm=(None if parent_tables is None
                               else np.asarray(parent_tables.sym_perm)[:, :mu_L]),
                     validate_ceiling=(str(cfg.mu_small).strip().lower() == "auto"),
-                    linalg=df_linalg,
-                    batched_route=df_batched_route,
                 )
                 S_LL_q0_canon.delete()
                 mu_S = int(sel.mu_small)
@@ -2874,8 +2843,6 @@ def run_downfold(
                                     T_q, _, rep_q, ev_q = build_transfer(
                                         S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
                                         print_fn=print_fn, announce=False,
-                                        batched_route=df_batched_route,
-                                        linalg=df_linalg,
                                     )
                                     if S_SL_q is not S_SL_all:
                                         S_SL_q.delete()
@@ -2893,8 +2860,6 @@ def run_downfold(
                                             head_wing_L_S, head_wing_R_S = transform_head_wings(
                                                 geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
                                                 mu_L_logical=mu_L, mu_S_logical=mu_S,
-                                                batched_route=df_batched_route,
-                                                linalg=df_linalg,
                                             )
 
                                     S_LL_q = None

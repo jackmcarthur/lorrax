@@ -1214,7 +1214,7 @@ def _prepare_coarse_q_chunk_work(
 
 def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                    eigh_backend: str = "auto", q_chunk: int = 48,
-                   distrib_la_batched_route: str = "batch_reshard",
+                   distrib_la_batched_route: str = "auto",
                    keep_host_mirrors: bool = True, degrees=None,
                    fit_ecut=None):
     """STAGE 1.  Returns the coarse-side bundle ``prep``:
@@ -2067,7 +2067,7 @@ def make_eval_vq(zx, prep, des, mesh_xy: Mesh, n_rmu_pad: int | None = None,
 def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None,
                        *, zeta_file=None, input_file=None, alpha=ALPHA, eps_tik=EPS_TIK,
                        eigh_backend="auto", head_minibz_average=False,
-                       distrib_la_batched_route: str = "batch_reshard",
+                       distrib_la_batched_route: str = "auto",
                        run_diagnostics=False, log_fn=log.debug, fit_ecut=None):
     """ONE arbitrary-Q exchange-tile model build (stages 1-3), packaged.
 
@@ -2515,8 +2515,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
                   window_mode: str = "zeta",
                   degeneracy_mode: str = "strict",
                   degeneracy_tol_ry: float | None = None,
-                  n_guard: int | None = None,
-                  distrib_la_batched_route: str | None = None):
+                  n_guard: int | None = None):
     """One-time refit state: htransform handles + compact α-basis factor.
 
     THE TWO-WINDOW CONTRACT.  There are two windows here and they are not the
@@ -2583,11 +2582,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             f"ABOVE the ζ-fit window; 0 is the zero-guard configuration the "
             f"f-shoulder row convicts, and there is nothing below it.")
 
-    from gw.gw_config import (
-        linalg_resolution,
-        read_lorrax_input,
-        resolve_distrib_la_batched_route,
-    )
+    from gw.gw_config import read_lorrax_input
     from bandstructure.fh_interp import initialize_wfns
     from common.psi_G_store import build_psi_G_store
     from common.wfn_layout import band_sphere_spec
@@ -2615,9 +2610,6 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
            f"(read from {os.path.basename(zx['zeta_file'])} "
            f"isdf_header/fit_provenance, not from the deck)")
     params = read_lorrax_input(input_file)
-    _distrib_la_batched_route = resolve_distrib_la_batched_route(
-        params, override=distrib_la_batched_route)
-    _use_low_mem_eigh = linalg_resolution(params).layout == "distributed"
     (wfn, sym, meta, _, basis, enk_sigma) = initialize_wfns(
         input_file, params, log_fn, mesh_xy=mesh_xy,
         n_guard_bands=n_guard, centroid_subset_idx=keep_idx,
@@ -2816,8 +2808,6 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             "r_chunk": int(r_chunk), "galerkin_rel": gal,
             "galerkin_rel_zeta": gal_zeta,
             "rank": rank,
-            "distrib_la_batched_route": _distrib_la_batched_route,
-            "use_low_mem_eigh": _use_low_mem_eigh,
             "v_on_set": v_on_set}
 
 
@@ -3355,7 +3345,6 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
                     enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
                     band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
-                    use_low_mem_eigh=bool(rst.get("use_low_mem_eigh", False)),
                     return_coeffs=True, n_mu_out=n_mu)
                 psi_u = jnp.asarray(bundle.psi_rmu_Y)
                 c_u = jnp.asarray(bundle.coeffs_fi)

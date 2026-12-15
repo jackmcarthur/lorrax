@@ -640,36 +640,68 @@ def unpriced(what: str, then: str = "priced 0") -> None:
 
 
 # --- limit, budget, room ---------------------------------------------------------------------------
-def _outside(leg, linalg: str = "local") -> float:
-    """Bytes outside the allocator: the leg's row, plus its providers' contexts if distributed.
+def force_distributed_la() -> bool:
+    """True when the internal test hook ``LORRAX_FORCE_DISTRIBUTED_LA`` is enabled."""
+    return os.environ.get("LORRAX_FORCE_DISTRIBUTED_LA", "").strip().lower() in ("1", "true", "yes", "on")
 
-    Under ``linalg = auto`` no distributed vendor context is withheld upfront; stages
-    only reserve one (:func:`contexts`) when ``decide_route`` selects distributed LA.
+
+def _outside(leg) -> float:
+    """Bytes outside the allocator at startup (the leg's non-allocator allowance).
+
+    Distributed vendor contexts are accounted for lazily: :func:`contexts` prices them
+    on demand for distributed candidates, and :func:`note_distributed_context_open`
+    deducts the leg's ``distributed_context`` once from :func:`room` when a provider
+    actually opens a live context (unless enforced BFC already withheld it).
     """
-    return float(leg.outside_allowance) + (float(leg.distributed_context[0]) if linalg == "distributed" else 0.0)
+    return float(leg.outside_allowance)
 
 
 def pool_reservation(total: float, leg) -> float:
-    """The pool reserved before the deck: the card less the distributed allowance, >= half."""
-    return max(float(total) - _outside(leg, "distributed"), 0.5 * float(total))
+    """The pool reserved before the deck: the card less outside + distributed context allowance, >= half."""
+    return max(float(total) - _outside(leg) - float(leg.distributed_context[0]), 0.5 * float(total))
+
+
+def note_distributed_context_open(nbytes: Optional[float] = None) -> float:
+    """Record that a distributed LA provider context (e.g. cuSOLVERMp) is now open.
+
+    Deducts the leg's ``distributed_context`` once from subsequent :func:`room` calls
+    unless the enforced BFC pool reservation already withheld it (``first_withheld``),
+    and stops :func:`contexts` from charging the first context again.  Idempotent.
+    Returns the per-device bytes deducted from :func:`room` (0.0 if already open or withheld).
+    """
+    if _RUN.get("distributed_context_open", False):
+        return 0.0
+    _RUN["distributed_context_open"] = True
+    if _RUN.get("first_withheld", False):
+        _RUN["distributed_context_bytes"] = 0.0
+        return 0.0
+    if nbytes is None:
+        leg = _leg()
+        size = (
+            float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
+            if (leg is not None and leg.accelerator) else 0.0
+        )
+    else:
+        size = max(0.0, float(nbytes))
+    _RUN["distributed_context_bytes"] = size
+    return size
 
 
 def contexts(layouts: int = 1) -> Term:
     """The providers' contexts a route opens where the budget did not withhold them: the first
-    (the leg's ``distributed_context``) under ``linalg = local | auto`` unless the enforced
-    BFC pool reservation already withheld it; each of ``layouts - 1`` further contexts
-    (the leg's ``second_context``: cuSOLVERMp's other grid layout) always."""
+    (the leg's ``distributed_context``) unless the enforced BFC pool reservation already
+    withheld it or :func:`note_distributed_context_open` already deducted it from
+    :func:`room`; each of ``layouts - 1`` further contexts (the leg's ``second_context``)
+    always unless already withheld."""
     leg = _leg()
-    size, src = getattr(leg, "distributed_context", (0.0, "")) if leg.accelerator else (0.0, "")
-    more, more_src = getattr(leg, "second_context", (0.0, "")) if leg.accelerator else (0.0, "")
-    first = (
-        0.0 if _RUN.get("first_withheld", False)
-        else (size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0)
-    )
+    size, src = getattr(leg, "distributed_context", (0.0, "")) if (leg is not None and leg.accelerator) else (0.0, "")
+    more, more_src = getattr(leg, "second_context", (0.0, "")) if (leg is not None and leg.accelerator) else (0.0, "")
+    already_first = bool(_RUN.get("first_withheld", False) or _RUN.get("distributed_context_open", False))
+    first = 0.0 if already_first else float(size)
     already_withheld = float(_RUN.get("second_context", 0.0)) > 0.0
     extra = 0.0 if already_withheld else max(0, int(layouts) - 1) * float(more)
     if not extra:
-        return Term(first, source=src)
+        return Term(first, source=src if first else "")
     return Term(first + extra, source=(f"{src} + " if first else "") + f"{int(layouts) - 1} x {more_src}")
 
 
@@ -688,13 +720,14 @@ def enforced(stats) -> bool:
     return allocator in ("default", "bfc") and bool((stats or {}).get("bytes_limit"))
 
 
-def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[float] = None,
+def resolve(deck_bytes: float = 0.0, *, total: Optional[float] = None,
             outside: Optional[float] = None, agree: Optional[Callable] = None,
             available: Optional[Callable[[], float]] = None) -> float:
     """THE run budget per device (every process enters): limit = an enforced ``bytes_limit``,
     else ``total`` less what is ``outside`` (>= the leg's allowance), CPU the host share; budget
-    = (limit - pending contexts) x (1 - reserve) - T_ord, the minimum over processes (``agree``),
-    never above a positive deck value. On CPU, ``available`` reads current host
+    = limit x (1 - reserve) - T_ord, the minimum over processes (``agree``), never above a
+    positive deck value. Distributed vendor contexts are tracked lazily via :func:`contexts`
+    and :func:`note_distributed_context_open`. On CPU, ``available`` reads current host
     bytes per local device, including non-JAX consumers, without a collective."""
     import jax
     from lxkit import ordered_transient_bytes
@@ -703,27 +736,26 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
     stats = device.memory_stats() or {}
     is_enforced_bfc = False
     if leg is None or not leg.accelerator:
-        lim, pending = float(total or 0.0) / max(1, jax.local_device_count()), 0.0
+        lim = float(total or 0.0) / max(1, jax.local_device_count())
     elif enforced(stats) or not total:
-        lim, pending = float(stats.get("bytes_limit", 0)), 0.0
+        lim = float(stats.get("bytes_limit", 0))
         is_enforced_bfc = bool(enforced(stats))
     else:
         lim = float(total) - max(float(outside or 0.0), _outside(leg))
-        pending = _outside(leg, linalg) - _outside(leg)
-    rule = (lim - pending) * (1.0 - float(getattr(leg, "memory_reserve", 0.0)))
+    rule = lim * (1.0 - float(getattr(leg, "memory_reserve", 0.0)))
     lim, rule, deck = _agree(lim), _agree(max(0.0, rule - float(ordered_transient_bytes()))), float(deck_bytes or 0)
     if deck > rule and _rank0():
         import warnings
         warnings.warn(f"memory_per_device_gb = {deck / 1e9:g} exceeds the memory model's {rule / 1e9:.2f} GB on "
-                      f"this card (linalg = {linalg}); running at {rule / 1e9:.2f} GB", RuntimeWarning, stacklevel=2)
+                      f"this card; running at {rule / 1e9:.2f} GB", RuntimeWarning, stacklevel=2)
     from lxkit.legs import PlatformLeg, detect_node_devices
     per_node = detect_node_devices(leg) if isinstance(leg, PlatformLeg) else int(getattr(leg, "node_devices", 1))
     second_ctx = (
         float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
-        if (leg is not None and leg.accelerator and str(linalg) == "distributed") else 0.0
+        if (leg is not None and leg.accelerator) else 0.0
     )
     reset()
-    set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim, linalg=linalg,
+    set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim,
                per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"),
                second_context=second_ctx, first_withheld=is_enforced_bfc)
     # A smaller user deck limits JAX allocations, not physical host capacity.
@@ -735,28 +767,35 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
 
 
 def set_budget(budget: float, *, limit_bytes: Optional[float] = None, per_node: int = 1,
-               platform: str = "test", linalg: str = "local",
+               platform: str = "test",
                second_context: float = 0.0, first_withheld: bool = False) -> None:
     """Record the run's figures (:func:`resolve`, or a replay that fakes the card)."""
     lim = float(budget if limit_bytes is None else limit_bytes)
     _RUN.clear()
     _RUN.update(limit=lim, budget=float(budget), reserve=max(0.0, lim - float(budget)),
-                linalg=str(linalg), per_node=int(per_node), platform=str(platform),
+                per_node=int(per_node), platform=str(platform),
                 second_context=max(0.0, float(second_context)),
-                first_withheld=bool(first_withheld))
+                first_withheld=bool(first_withheld),
+                distributed_context_open=False,
+                distributed_context_bytes=0.0)
     _HOOK["available"] = None
 
 
 def run() -> dict:
     """The run's figures (empty before :func:`resolve`): limit, budget (the planning budget per
-    device), reserve, linalg, per_node, platform, nmu, second_context, first_withheld."""
+    device), reserve, per_node, platform, nmu, second_context, first_withheld,
+    distributed_context_open, distributed_context_bytes."""
     return dict(_RUN)
 
 
 def room(*, bucketed: bool = True) -> int:
-    """limit - reserve - second_context - bytes in use, capped by BFC contiguous free space
-    (and host availability on CPU), the minimum over processes (all enter), :func:`bucket`-ed."""
-    left = float(_RUN["budget"]) - float(_RUN.get("second_context", 0.0)) - _in_use()
+    """limit - reserve - distributed_context_bytes - second_context - bytes in use, capped by
+    BFC contiguous free space (and host availability on CPU), the minimum over processes
+    (all enter), :func:`bucket`-ed."""
+    left = (float(_RUN["budget"])
+            - float(_RUN.get("distributed_context_bytes", 0.0))
+            - float(_RUN.get("second_context", 0.0))
+            - _in_use())
     bfc_cap = _bfc_contiguous_cap()
     if bfc_cap is not None:
         left = min(left, bfc_cap)
@@ -803,6 +842,10 @@ def _is_module_does_not_fit(exc: BaseException) -> bool:
     return False
 
 
+_LOCAL_ADMIT_ROUTES = frozenset({"local", "native", "route (c)", "local-batch", "local batch", "q-batched", "1-q"})
+_DISTRIBUTED_ADMIT_ROUTES = frozenset({"face", "distributed", "whole mesh", "distributed-face", "distributed face"})
+
+
 def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optional[str] = None,
           local: bool = False, device: bool = True, detail: bool = False):
     """THE admission policy.  ``routes``: ``(name, Price | callable[, room])`` fastest first, each
@@ -815,12 +858,36 @@ def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optiona
     (its compiled module exceeds physical device RAM), admission skips it and tries cheaper
     routes, re-raising only if every available route fails with ``ModuleDoesNotFit``.  Returns
     the route, or with ``detail`` an unrecorded dict(route, reason, warning) the caller records."""
-    routes = (("chosen", routes),) if isinstance(routes, Price) else tuple(routes)
+    orig_routes = (("chosen", routes),) if isinstance(routes, Price) else tuple(routes)
+    routes = orig_routes
     key, reserve = str(runs_in or (_OPEN[-1]["name"] if _OPEN and _main() else stage)), _RUN.get("reserve", 0.0)
     known = [p for _, p, *_ in routes if isinstance(p, Price)]
     if device and any(p.whole for p in known):
         require_backup(stage, [p.whole for p in known], any(not p.whole for p in known) or len(known) < len(routes))
     done, refused, warning = [], [], None        # (name, price, room) tried, in order
+    forced_dist_note = None
+    if force_distributed_la() and len(routes) > 1:
+        import jax
+        names_lower = [str(r[0]).strip().lower() for r in routes]
+        if (jax.device_count() > 1
+                and any(n in _LOCAL_ADMIT_ROUTES for n in names_lower)
+                and any(n in _DISTRIBUTED_ADMIT_ROUTES for n in names_lower)):
+            dist_routes = tuple(r for r in routes if str(r[0]).strip().lower() in _DISTRIBUTED_ADMIT_ROUTES)
+            local_routes = tuple(r for r in routes if str(r[0]).strip().lower() not in _DISTRIBUTED_ADMIT_ROUTES)
+            if probe is not None:
+                try:
+                    probe()
+                except Exception as exc:                       # noqa: BLE001
+                    warning = f"the {dist_routes[0][0]} route is unavailable here ({type(exc).__name__}: {exc})"
+                    routes = local_routes
+                    probe = None
+                else:
+                    routes = dist_routes
+                    probe = None
+                    forced_dist_note = "LORRAX_FORCE_DISTRIBUTED_LA=1"
+            else:
+                routes = dist_routes
+                forced_dist_note = "LORRAX_FORCE_DISTRIBUTED_LA=1"
     for i, (name, price, *own) in enumerate(routes):
         if i == 1 and probe is not None:
             try:
@@ -855,7 +922,8 @@ def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optiona
     refused_parts = [f"{n} exceeds device RAM (ModuleDoesNotFit)" for n, _ in refused]
     done_parts = [f"{_gb(p.bytes())}/rank of room {_gb(r)}" if p.bytes() <= r else
                   f"{n} {_gb(p.bytes())}/rank over room {_gb(r)}" for n, p, r in done]
-    reason = "; ".join(refused_parts + done_parts)
+    prefix = [forced_dist_note] if forced_dist_note else []
+    reason = "; ".join(prefix + refused_parts + done_parts)
     if not (fits or warning) and need <= limit:
         warning = "no route fits the planning room"
         _warn(stage, need, f"memory over budget at {stage}: {name} needs {_gb(need)}/rank, room {_gb(have)}/rank"
@@ -872,7 +940,7 @@ def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optiona
               f"{line}", local=local)
     if detail:
         return dict(route=name, reason=reason, warning=warning)
-    if len(routes) > 1:
+    if len(orig_routes) > 1:
         record_route(stage, name, reason, warning=warning)
     return name
 
@@ -890,6 +958,9 @@ def require_backup(stage: str, wholes, distributed: bool) -> None:
     nmu = int(_RUN.get("nmu", 0))
     big = max([int(w) for w in wholes if nmu and int(w) * 2 >= nmu], default=0)
     if not big or distributed or jax.device_count() < 2:
+        return
+    plat = str(jax.default_backend() or "").lower()
+    if jax.process_count() <= 1 and plat not in ("gpu", "cuda", "rocm", "tpu"):
         return
     what = (f"GATE nmu2_no_backup: got: {stage} holds a whole {big} x {big} matrix on a rank (N_mu {nmu}) "
             "with no distributed candidate; want: a mesh route beside it")

@@ -239,7 +239,6 @@ def test_cd_ini_toml_config_and_mpa_retired_key_refusals(tmp_path):
         "sys_dim = 3\n"
         "compute_mode = cd\n"
         "head_correction = off\n"
-        "linalg = local\n"
         "use_band_extrapolation = false\n"
         "nval = 2\n"
         "ncond = 2\n"
@@ -270,8 +269,7 @@ def test_cd_ini_toml_config_and_mpa_retired_key_refusals(tmp_path):
             '[system]\ncoulomb_truncation = "none"\nkgrid = [2, 2, 2]\n'
             f'[gw]\ncalculation = "g0w0"\nfrequency_dependence = "{freq_spelling}"\n'
             'head_correction = "off"\nband_extrapolation = false\n'
-            'number_bands = 8\nnval = 2\nncond = 2\n'
-            '[expert]\nlinalg = "local"\n',
+            'number_bands = 8\nnval = 2\nncond = 2\n',
             encoding="utf-8",
         )
         t_cfg = LorraxConfig.from_input_file(str(toml_p), resolve_hardware=False, print_fn=lambda *_: None)
@@ -302,6 +300,7 @@ def test_cd_ini_toml_config_and_mpa_retired_key_refusals(tmp_path):
         ("bgw_metal_q0_treatment", "bgw_q0shift"),
         ("bgw_metal_q0_vector", "0 0 0.125"),
         ("sigma_frequency_integration", "contour_deformation"),
+        ("linalg", "local"),
     ):
         bad = tmp_path / f"retired_{key}.in"
         bad.write_text(
@@ -338,3 +337,99 @@ def test_deleted_body_mpa_modules_absent_and_shared_dynamic_sigma_kept():
     )
     for mod in kept:
         assert importlib.util.find_spec(mod) is not None, f"required module missing: {mod}"
+
+
+def test_linalg_removal_force_env_lazy_context_and_cd_auto_route(monkeypatch, tmp_path):
+    """Commit 8: linalg key refusal (INI/TOML/downfold), LORRAX_FORCE_DISTRIBUTED_LA=1,
+    lazy distributed_context deduction, and CD routing without GATE cd_linalg_local."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from distrib_la.plan import decide_route
+    from gw.downfold_config import read_downfold_input
+    from gw.gw_config import ComputeMode, LorraxConfig, read_lorrax_input
+    from lxkit import legs, memory
+
+    # 1. Retired linalg refusal across INI, TOML ([expert]/[gw]), and [downfold].
+    ini_la = tmp_path / "ini_la.in"
+    ini_la.write_text("[cohsex]\nsys_dim = 3\nlinalg = distributed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="linalg"):
+        read_lorrax_input(str(ini_la))
+
+    toml_la = tmp_path / "toml_la.toml"
+    toml_la.write_text('[system]\ncoulomb_truncation = "none"\n[expert]\nlinalg = "auto"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="linalg"):
+        read_lorrax_input(str(toml_la))
+
+    df_la = tmp_path / "df_la.in"
+    df_la.write_text("[downfold]\nbse_val_bands = 2\nbse_cond_bands = 2\nlinalg = local\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="linalg"):
+        read_downfold_input(str(df_la))
+
+    # 2. LORRAX_FORCE_DISTRIBUTED_LA=1 forces distributed route on tiny matrices.
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
+    d_default = decide_route(
+        "eigh", nb=1, n=32, ranks=4, room=60 << 30,
+        whole_mesh_available=True, platform="CUDA",
+    )
+    assert d_default.local_batch is True
+
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
+    assert memory.force_distributed_la() is True
+    d_forced = decide_route(
+        "eigh", nb=1, n=32, ranks=4, room=60 << 30,
+        whole_mesh_available=True, platform="CUDA",
+    )
+    assert d_forced.route == "distributed-face"
+    assert d_forced.local_batch is False
+    assert "LORRAX_FORCE_DISTRIBUTED_LA" in d_forced.reason
+
+    # admit() also prefers distributed candidate over local candidate when forced (multi-device).
+    import jax
+    monkeypatch.setattr(jax, "device_count", lambda: 4)
+    memory.set_budget(60e9, limit_bytes=75e9)
+    chosen = memory.admit(
+        "test_force_dist",
+        [("local", memory.priced(1e6, "test local")),
+         ("distributed", memory.priced(2e6, "test distributed"))],
+        60e9,
+    )
+    assert chosen == "distributed"
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
+    assert memory.force_distributed_la() is False
+
+    # 3. Lazy distributed_context deduction via note_distributed_context_open():
+    #    deducts once without double-counting, stops contexts() charging it again,
+    #    and is a no-op when first_withheld=True (enforced BFC arena).
+    cuda_leg = legs.leg_for_platform("CUDA")
+    monkeypatch.setattr(memory, "_leg", lambda: cuda_leg)
+    monkeypatch.setattr(memory, "_in_use", lambda per_device=True: 0.0)
+    monkeypatch.setattr(memory, "_bfc_contiguous_cap", lambda: None)
+
+    memory.set_budget(66.0e9, limit_bytes=78.0e9, first_withheld=False)
+    ctx_size = float(cuda_leg.distributed_context[0])
+    assert ctx_size > 0.0
+    assert memory.contexts().fixed == pytest.approx(ctx_size)
+    room_before = memory.room(bucketed=False)
+    deducted_1 = memory.note_distributed_context_open()
+    deducted_2 = memory.note_distributed_context_open()
+    assert deducted_1 == pytest.approx(ctx_size)
+    assert deducted_2 == 0.0
+    assert memory.contexts().fixed == 0.0
+    assert room_before - memory.room(bucketed=False) == pytest.approx(ctx_size, abs=2.0)
+
+    memory.set_budget(66.0e9, limit_bytes=78.0e9, first_withheld=True)
+    assert memory.contexts().fixed == 0.0
+    room_bfc = memory.room(bucketed=False)
+    assert memory.note_distributed_context_open() == 0.0
+    assert memory.room(bucketed=False) == room_bfc
+
+    # 4. CD mode parses without GATE cd_linalg_local and does not require any linalg key.
+    cd_deck = tmp_path / "cd_auto.in"
+    cd_deck.write_text(
+        "[cohsex]\nsys_dim = 3\ncompute_mode = cd\nhead_correction = off\n"
+        "use_band_extrapolation = false\nnval = 2\nncond = 2\nnumber_bands = 8\n",
+        encoding="utf-8",
+    )
+    cd_cfg = LorraxConfig.from_input_file(str(cd_deck), resolve_hardware=False, print_fn=lambda *_: None)
+    assert cd_cfg.compute_mode is ComputeMode.CD
+    assert not hasattr(cd_cfg, "linalg")

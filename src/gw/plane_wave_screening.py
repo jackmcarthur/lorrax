@@ -264,16 +264,13 @@ class SphereScreening:
     """
 
     def __init__(self, mesh: Mesh, *, sphere: SphereSet, geometry, sys_dim: int, kgrid,
-                 linalg: str = "local", v_head_fn=None):
-        if linalg not in ("local", "distributed", "auto"):
-            raise ValueError(f"SphereScreening: linalg must be 'local' or 'distributed', got {linalg!r}")
+                 v_head_fn=None):
         self.mesh = mesh
         self.P = int(mesh.shape["x"]) * int(mesh.shape["y"])
         self.sphere = sphere
         self.geometry = geometry
         self.sys_dim = int(sys_dim)
         self.kgrid = tuple(int(v) for v in kgrid)
-        self.linalg = linalg
         self.axis: PaddedAxis = padded_axis(sphere.width, self.P, name="response sphere slots")
         self.M = int(self.axis.carrier)
         g0 = np.flatnonzero(np.all(np.abs(sphere.frac - np.rint(sphere.frac)) < 1e-12, axis=1))
@@ -291,8 +288,7 @@ class SphereScreening:
     def solve(self, chi):
         """W_q = (I − v χ_q)⁻¹ v at every wedge q, ``chi (n_q, M, M)`` BerkeleyGW units (donated)."""
         from .w_isdf import solve_w
-        return solve_w(self._V, chi, None, self.mesh, dyson_solver=self.linalg,
-                       pref=1.0, axis=self.axis)
+        return solve_w(self._V, chi, None, self.mesh, pref=1.0, axis=self.axis)
 
     def solve_samples(self, chi_z):
         """``solve`` at each leading z of ``chi_z (n_z, n_q, M, M)``; W stacked the same way
@@ -342,15 +338,17 @@ class SphereScreening:
 
     # ------------------------------------------------------------------ receipt
     def describe(self, n_z: int | None = None, n_p: int | None = None) -> str:
+        from .w_dyson import _dyson_route_plan
         n_q, M, Pn = self.sphere.n, self.M, self.P
+        route, _, _ = _dyson_route_plan("auto", M, n_q, self.mesh)
         gb = lambda b: f"{b / 1e9:.3f} GB"
         per = _C16 * n_q * M * M / Pn
         s = (f"[pw-screening] n_q={n_q} (Γ row {self.gamma}); sphere width {self.sphere.width} "
              f"(ngk {int(self.sphere.ngk.min())}..{int(self.sphere.ngk.max())}), carrier M={M}, "
-             f"P={Pn}; sys_dim={self.sys_dim}; linalg={self.linalg}; one (n_q, M, M) stack "
+             f"P={Pn}; sys_dim={self.sys_dim}; dyson={route}; one (n_q, M, M) stack "
              f"{gb(per)}/rank")
         if n_z is not None and n_p is not None:
-            dy = (_C16 * 5 * -(-n_q // Pn) * M * M if self.linalg == "local"
+            dy = (_C16 * 5 * -(-n_q // Pn) * M * M if route == "local"
                   else _C16 * 4 * n_q * M * M / Pn)
             s += (f"; law per rank: Dyson stage χ + W samples {gb(2 * n_z * per)} + workspace "
                   f"{gb(dy)}")

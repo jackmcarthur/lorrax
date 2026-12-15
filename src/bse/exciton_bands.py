@@ -3017,16 +3017,15 @@ def _estimate_exb_n_mu(params: dict, args) -> int:
 
 
 def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file: str,
-                    fine_plan, qpath_summary: str, n_q_path: int, linalg_layout: str,
+                    fine_plan, qpath_summary: str, n_q_path: int,
                     *, zeta_path: str | None = None) -> None:
     """Emit INPUT FLAGS, METHOD, PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY."""
     from bandstructure import fh_interp as ht
     from common.memory_plan import build_exciton_bands_memory_plan, device_memory_limits
 
     deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-    if deck_mem_gb > 0.0:
-        from common.gpu_utils import resolve_device_budget_gb
-        resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
+    from common.gpu_utils import resolve_device_budget_gb
+    resolve_device_budget_gb(deck_mem_gb)
     from common.input_preflight import InputFileSpec, validate_input_files
     from common.report_blocks import symmetry_inline_text
 
@@ -3089,7 +3088,7 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
         tda=not bool(getattr(args, "full_bse", False)),
         n_roots=int(args.n_eig), max_subspace=m_max_est,
         mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
-        total_bytes=total_b, backend=backend, linalg=str(linalg_layout),
+        total_bytes=total_b, backend=backend,
     )
     report.memory_plan(plan)
     report.environment(wfn=wfn, lines=(
@@ -3311,11 +3310,8 @@ def main(argv=None):
         # A function-local import: gw_config parses decks, and this module is
         # imported by things that do not.
         from gw.gw_config import (
-            linalg_resolution,
             read_lorrax_input,
             resolve_band_request,
-            resolve_distrib_la_batched_route,
-            resolve_eigh_backend,
         )
         report = run.report
         log = _LOGGER.debug          # helper chatter: forensic detail
@@ -3381,11 +3377,6 @@ def main(argv=None):
                                              resolve_conduction_window)
 
         params = read_lorrax_input(args.input)
-        # The deck's linalg dial selects the eigensolver and the batch route.
-        args.eigh_backend = resolve_eigh_backend(params)
-        args.distrib_la_batched_route = resolve_distrib_la_batched_route(params)
-        _linalg_res = linalg_resolution(params)
-        _use_low_mem_eigh = _linalg_res.layout == "distributed"
         if not params.get("kpoints_crystal_b"):
             raise ValueError(f"{args.input} has no K_POINTS crystal_b block — "
                              "the exciton Q path comes from it (same format as "
@@ -3407,9 +3398,7 @@ def main(argv=None):
         # The deck's Sigma window: number_bands_protected resolves as in gw.
         resolve_band_request(params, wfn, log)
         from distrib_la import plan as _linalg_plan
-        _fine_plan = _linalg_plan(
-            "eigh", mesh_xy, backend=args.eigh_backend, n=None,
-            batched_route=args.distrib_la_batched_route)
+        _fine_plan = _linalg_plan("eigh", mesh_xy, backend="auto", n=None, batched_route="auto")
         restart_file = _find_restart_file(args.input)
         zeta_path = require_zeta_for_interp(restart_file, args.vq_mode, wfn.kgrid)
         kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(wfn, params)
@@ -3417,7 +3406,7 @@ def main(argv=None):
         nQ_path = Qpath.shape[0]
         _emit_exb_intro(
             report, args, params, wfn, sym, _wfn_name, restart_file, _fine_plan,
-            qpath_label_string(node_labels, nQ_path), nQ_path, _linalg_res.layout,
+            qpath_label_string(node_labels, nQ_path), nQ_path,
             zeta_path=zeta_path,
         )
 
@@ -3450,7 +3439,6 @@ def main(argv=None):
             sym=sym,
             degeneracy_mode=args.band_degeneracy,
             degeneracy_tol_ry=args.degeneracy_tol_ry,
-            distrib_la_batched_route=args.distrib_la_batched_route,
             htransform_a_band=args.a_band,
             htransform_rank_record_fn=_bse_grid_rank_records.append,
             htransform_quality_record_fn=_bse_grid_quality_records.append)
@@ -3572,7 +3560,7 @@ def main(argv=None):
                 band_window_fi=_htransform_window(args, nval_in, n_val, b_min, b_max),
                 mesh_xy=mesh_xy, q_list=q_list, a_band_index=args.a_band,
                 batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-                use_low_mem_eigh=_use_low_mem_eigh, log_fn=log,
+                log_fn=log,
                 htransform_quality_record_fn=_path_quality_records.append, n_mu_out=n_rmu_pad)
             if len(_path_quality_records) != 1:
                 raise RuntimeError(
@@ -3684,8 +3672,7 @@ def main(argv=None):
             else:
                 vqm = vq_interp.build_vq_evaluator(
                     restart_file, mesh_xy, n_rmu_pad, input_file=args.input, alpha=args.alpha,
-                    eps_tik=args.eps_tik, eigh_backend=args.eigh_backend,
-                    distrib_la_batched_route=args.distrib_la_batched_route,
+                    eps_tik=args.eps_tik,
                     head_minibz_average=head_mbz, log_fn=log)
                 zx, prep = vqm.zx, vqm.prep
                 eval_vq, pinvF, coeffs_packed = (vqm.eval_vq, vqm.pinvF,
@@ -3713,9 +3700,7 @@ def main(argv=None):
                                           window_mode=args.refit_window,
                                           degeneracy_mode=args.band_degeneracy,
                                           degeneracy_tol_ry=args.degeneracy_tol_ry,
-                                          n_guard=args.refit_guard_bands,
-                                          distrib_la_batched_route=(
-                                              args.distrib_la_batched_route))
+                                          n_guard=args.refit_guard_bands)
             zx_fit = rst["zx_fit"]
             if V_ongrid is None:
                 raise SystemExit(

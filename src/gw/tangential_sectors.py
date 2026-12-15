@@ -612,7 +612,6 @@ def construct_diagonal_sector_round(samples, moments, meta, config, geometry, *,
     """
     import copy
     import numpy as np
-    from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import ConstructorCapacity,round_padding_output_bytes
     from gw.tangential_directions import port_extent
     from gw.tangential_local import reduce_round,recipe_panel_widths,recipe_infinity_width,pad_states
@@ -624,7 +623,7 @@ def construct_diagonal_sector_round(samples, moments, meta, config, geometry, *,
     local_meta.n_rmu=n
     local_meta.n_rmu_padded=components*basis.n_packed
     recipe=sector_recipe(meta.tangential_recipe,n)
-    budget=ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
+    budget=ConstructorCapacity(local_meta,None,
                                mesh_xy=mesh_xy,ledger=meta.tangential_capacity,
                                upstream=meta.tangential_capacity.live_stages,
                                execution='local')
@@ -783,7 +782,6 @@ def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
     import distrib_la
     from common import timing
     from contextlib import contextmanager
-    from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import ConstructorCapacity,staged_sector_bytes,_shard_bytes,_local_eigenplan
     from gw.tangential_directions import port_extent
     from gw.tangential_local import recipe_panel_widths,recipe_infinity_width,pad_states
@@ -800,7 +798,7 @@ def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
     recipe=sector_recipe(meta.tangential_recipe,n)
     ledger=meta.tangential_capacity
     ambient=ledger.live_stages
-    budget=ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
+    budget=ConstructorCapacity(local_meta,None,
                                mesh_xy=mesh_xy,ledger=ledger,upstream=ambient,execution='face')
     extent=port_extent(mesh_xy)
     packed=int(local_meta.n_rmu_padded)
@@ -811,7 +809,7 @@ def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
     # so its unit is the layer of the round (decisions.md#fixed-tile), one [R x dense] stack per kind.
     stack=(width*max(1,int(tile['dense'])),packed,packed)
     eig=staged_eigh(mesh_xy,stack,width*int(tile['unit']),ledger=ledger,live=ambient,label=f'{name} selection',
-                    backend=budget._resolution.eigh_backend)
+                    backend="auto")
     with timing.section('decoupled.selection'):
         samples,moments,line=read(ids,width)
         line={} if line is None else line
@@ -843,7 +841,7 @@ def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
     ledger.live_stages=(*ambient,row['stage'])
     labels=('H_vv','Schur','reduced')
     plans=tuple(staged_eigh(mesh_xy,(width,m,m),bound+held,ledger=ledger,live=ambient,label=f'{name} {label}',
-                            backend=budget._resolution.eigh_backend)
+                            backend="auto")
                 for (m,bound),label in zip(boundaries,labels))
 
     @contextmanager
@@ -1055,7 +1053,6 @@ def construct_cross_sector_round(sectors, samples, moments, meta, config, *,
     import jax
     from common.collectives import device_put_process_local
     from jax.sharding import NamedSharding,PartitionSpec as P
-    from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import ConstructorCapacity
     from gw.tangential_recipe import shared_real_pole_gates_ordered_v1 as gates
     charge, transverse = sectors
@@ -1064,7 +1061,7 @@ def construct_cross_sector_round(sectors, samples, moments, meta, config, *,
         s['infinity'],tuple(state[1:] for state in s['states'])) for s in sectors))
     local_meta = copy.copy(meta)
     local_meta.n_rmu_padded = sum(s['model'][0].shape[-2] for s in sectors)
-    budget = ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
+    budget = ConstructorCapacity(local_meta,None,
         mesh_xy=mesh_xy,ledger=meta.tangential_capacity,
         upstream=meta.tangential_capacity.live_stages,execution='local')
     budget.batch_width = charge['model'][0].shape[0]
@@ -1604,7 +1601,6 @@ def staged_round(read_diagonal, read_cross, ids, real, meta, config, geometry, *
     import jax
     from functools import partial
     from common import timing
-    from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import ConstructorCapacity,_shard_bytes
     ledger=meta.tangential_capacity
     upstream=ledger.live_stages
@@ -1632,13 +1628,13 @@ def staged_round(read_diagonal, read_cross, ids, real, meta, config, geometry, *
         with timing.section('spole.sector.CT.all', announce=True):
             cross=staged_cross(sectors,read_cross,ids,real,meta,mesh_xy=mesh_xy,cross_elements=route['CT'],
                 sample_ids=sample_ids,released=(*upstream,*kept),release=lambda:release_selection_panels(sectors),
-                eigh_backend=linalg_resolution({'linalg':config.backend.linalg}).eigh_backend)
+                eigh_backend="auto")
         rows[0]['joint']['staged']=cross['staged']
     finally:
         ledger.live_stages=upstream
     local_meta=copy.copy(meta)
     local_meta.n_rmu_padded=sum(int(s['model'][0].shape[-2]) for s in sectors)
-    cross['budget']=ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
+    cross['budget']=ConstructorCapacity(local_meta,None,
         mesh_xy=mesh_xy,ledger=ledger,upstream=upstream,execution='face')
     return sectors,cross
 
@@ -1676,7 +1672,7 @@ def sector_route(meta, config, mu_bases, nq, *, mesh_xy, upstream, print_fn=prin
         tiles={}
         for row in rows:
             unit=tangential_byte_terms(SimpleNamespace(n_rmu_padded=int(row['packed_extent'])),mesh_xy=mesh_xy,
-                resolution=SimpleNamespace(layout='distributed'),pencil_side=0,parent_batch=1,
+                execution='face',pencil_side=0,parent_batch=1,
                 sample_batch=max(1,dense),phase='selection',selection_faces=int(row['selection_faces']))['resident_bytes_per_rank']
             tiles[row['sector']]=dict(unit=int(unit),dense=dense)
         tiles['CT']=lines*8*(int(rows[1]['packed_extent'])*int(rows[0]['line_width'])
@@ -1700,7 +1696,6 @@ def sector_execution(meta, config, mu_bases, nq, *, mesh_xy, upstream):
     resolve it against the whole-map ledger with ``upstream`` live.
     """
     import copy
-    from gw.gw_config import linalg_resolution
     from gw.tangential_directions import port_extent
     from gw.tangential_execution import constructor_execution, line_panel_count, selection_face_count
     recipe=meta.tangential_recipe
@@ -1724,7 +1719,7 @@ def sector_execution(meta, config, mu_bases, nq, *, mesh_xy, upstream):
         faces=selection_face_count(local_recipe,n=local_meta.n_rmu_padded,logical_n=local_meta.n_rmu,
             states=4,rows=rows[family],dense_fields=2,moment_fields=4,column_extent=extent)
         mode,route=constructor_execution(
-            local_meta,linalg_resolution({'linalg':config.backend.linalg}),local_recipe,
+            local_meta,None,local_recipe,
             mesh=mesh_xy,ledger=ledger,upstream=upstream,ordered=True,
             odd_moments=True,selection_faces=faces,
             sample_batch=len(recipe['fit_ids'])-line_panel_count(recipe),column_extent=extent,
@@ -1756,7 +1751,7 @@ def sector_execution(meta, config, mu_bases, nq, *, mesh_xy, upstream):
     cross=lines*8*(rows[1]*execution_rows[0]['line_width']+rows[0]*execution_rows[1]['line_width'])
     joint_faces=4*(len(recipe['fit_ids'])-lines)+4+-(-cross//joint_meta.n_rmu_padded**2)
     joint_mode,joint_route=constructor_execution(
-        joint_meta,linalg_resolution({'linalg':config.backend.linalg}),
+        joint_meta,None,
         joint_recipe,mesh=mesh_xy,ledger=ledger,
         upstream=upstream,ordered=True,odd_moments=True,
         selection_faces=joint_faces,sample_batch=len(recipe['fit_ids'])-lines,parent_count=nq,

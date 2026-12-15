@@ -76,7 +76,6 @@ DOWNFOLD_DEFAULTS = {
     # ---- how it runs -------------------------------------------------
     "mode": "auto",
     "plan": "auto",
-    "linalg": "",
     "report_residual": False,
     "residual_refuse_above": None,
     "memory_per_device_gb": 0.0,
@@ -85,7 +84,7 @@ DOWNFOLD_DEFAULTS = {
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
-_NORMALIZE_STR = ("mode", "plan", "mu_small", "linalg")
+_NORMALIZE_STR = ("mode", "plan", "mu_small")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
@@ -291,6 +290,14 @@ def read_downfold_input(filename: str) -> dict:
         named = {k.lower(): v for k, v in parser.items(section)}
         sec = None
 
+    if "linalg" in named:
+        raise _gate(
+            "retired_linalg",
+            got=f"linalg = {named['linalg']!r} in {filename}",
+            want="no linalg key (linear algebra routing is automatic from memory and matrix size)",
+            why="the linalg deck key was retired; downfold routes local vs distributed automatically",
+            fix="remove `linalg` from the [downfold] deck",
+        )
     unknown = sorted(set(named) - {k.lower() for k in DOWNFOLD_DEFAULTS})
     if unknown:
         raise _gate(
@@ -374,7 +381,6 @@ class DownfoldConfig:
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
     downfold_tolerance_mev: float = 1.0
-    linalg: str = ""
     verbose: bool = False
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
@@ -546,15 +552,6 @@ class DownfoldConfig:
                 why="there is one downfold plan",
                 fix="delete the key or set plan = auto",
             )
-        linalg = str(params.get("linalg") or "").strip().lower()
-        if linalg not in ("", "auto", "local", "distributed"):
-            raise _gate(
-                "linalg",
-                got=f"linalg = {linalg!r}",
-                want="'' (inherit from parent deck), 'auto', 'local', or 'distributed'",
-                why="only auto, local, and distributed linear-algebra routes are supported",
-                fix="set linalg = auto, local, or distributed (or omit to inherit from parent_input_file)",
-            )
 
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()
@@ -719,7 +716,6 @@ class DownfoldConfig:
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
             downfold_tolerance_mev=tol_mev,
-            linalg=linalg,
             verbose=bool(params["verbose"]),
         )
 
@@ -750,8 +746,6 @@ class DownfoldConfig:
             f"  report_residual   {self.report_residual}",
             f"  write_bse_deck    {self.write_bse_deck}",
         ]
-        if self.linalg:
-            lines.append(f"  linalg            {self.linalg}")
         if self.centroids_file_small:
             lines.append(f"  small centroids   {self.centroids_file_small}")
         if self.parent_centroids_file:

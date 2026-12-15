@@ -767,7 +767,7 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
     consumed; the valence block enters the gauge fit
     (docs/how-to/htransform-and-exciton-bands.md §7).
     """
-    from gw.gw_config import linalg_resolution, read_lorrax_input
+    from gw.gw_config import read_lorrax_input
     from bandstructure import fh_interp as ht
     from bandstructure.bse_setup import compute_wfns_fi, resolve_conduction_window
     from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY
@@ -798,7 +798,7 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
             q_list=np.asarray(kpts, dtype=np.float64),
             n_mu_out=int(n_rmu_pad),
             batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-            use_low_mem_eigh=linalg_resolution(params).layout == "distributed", log_fn=_log,
+            log_fn=_log,
             htransform_quality_record_fn=receipts.append)
         rep = _j(mesh_xy, (), _id_op)
         psi, enk = bundle.psi_rmu_Y, np.asarray(rep(bundle.enk_full))

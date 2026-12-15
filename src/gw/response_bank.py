@@ -67,12 +67,11 @@ def response_algebra(meta, config, *, mesh_xy, n, ordered=False, photon=False):
         would double the largest resident of the photon bank).
         Neither routine Hermitizes its inputs or outputs.
     """
-    from .gw_config import linalg_resolution
     from .w_isdf import _w_solve_pref_scalar
 
-    resolution = linalg_resolution({"linalg": dense_layout(meta, config, mesh_xy, n)})
-    route = resolution.batched_route
-    backend = "off" if resolution.layout == "local" else "distributed"
+    execution = dense_layout(meta, config, mesh_xy, n)
+    route = "batch_reshard" if execution == "local" else "auto"
+    backend = "off" if execution == "local" else "distributed"
     pref = _w_solve_pref_scalar(meta)
     built = _response_programs(mesh_xy, n, backend, route, pref, ordered,
                                float(meta.cell_volume) if photon else None)
@@ -80,7 +79,7 @@ def response_algebra(meta, config, *, mesh_xy, n, ordered=False, photon=False):
     dyson, moments, lu = built.bind(ledger)
     slope = built.bind_slope(ledger)
     algebra = {
-        "linalg": resolution.layout,
+        "execution": execution,
         "solve": (lu.describe() if lu is not None else "solve_lu: 'distributed'")
                  + "; capacity resolved at each actual operand batch",
         "batched_route": route,
@@ -1855,16 +1854,11 @@ _WHOLE_PARENT_MATRICES = 13
 
 
 def dense_layout(meta, config, mesh_xy, n):
-    """The bank's dense algebra layout: the deck's ``linalg``, except that on a
-    local deck a parent whose whole matrices do not fit takes the full mesh,
-    one parent after another (``whole_parent_execution``, the line selection's
-    rule). Every rank decides from the shapes and the shared ledger."""
-    from .gw_config import linalg_resolution
+    """The bank's dense algebra layout: 'local' when whole parents fit the shared
+    ledger beside its live stages, else 'distributed' (``whole_parent_execution``).
+    Every rank decides from the shapes and the shared ledger."""
+    del config
     from .tangential_execution import whole_parent_execution
-    layout = linalg_resolution(
-        config if hasattr(config, "get") else {"linalg": config.backend.linalg}).layout
-    if layout != "local":
-        return layout
     whole = _WHOLE_PARENT_MATRICES * 16 * int(n) * int(n)
     execution, _, _ = whole_parent_execution(
         lambda e: (0, whole if e == "local" else -(-whole // int(mesh_xy.size))),
@@ -1896,16 +1890,16 @@ def response_dense_workspace(mesh_xy, n, batch, layout, *, with_eigh, eigh_plan=
     workspace directly without bootstrapping an unused distributed context.
     """
     from distrib_la import plan, workspace_bytes_per_rank
-    from .gw_config import linalg_resolution
-    resolution = linalg_resolution({"linalg": layout})
+    is_local = (layout == "local")
+    route = "batch_reshard" if is_local else "auto"
     policy = plan("eigh", mesh_xy, n=n,
-        backend="off" if layout == "local" else "distributed",
-        batched_route=resolution.batched_route)
+        backend="off" if is_local else "distributed",
+        batched_route=route)
     gemm = workspace_bytes_per_rank(policy,"gemm",((batch,n,n),(batch,n,n)),np.complex128)
     if with_eigh:
         eig_policy = (eigh_plan if eigh_plan is not None else
                       plan("eigh", mesh_xy, n=n, backend="distributed", batched_route="auto")
-                      if layout == "local" else policy)
+                      if is_local else policy)
         eig = workspace_bytes_per_rank(eig_policy,"eigh",((batch,n,n),),np.complex128,checked=True)
     else:
         eig = 0
@@ -2178,19 +2172,18 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
     )
 
 
-def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout, room=None, nb=None):
+def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout="auto", room=None, nb=None):
     """One cached service plan for H=V^(1/2) and its supported inverse."""
-    from .gw_config import linalg_resolution
     eff_nb = int(mesh_xy.size) if nb is None else max(1, int(nb))
-    resolution = linalg_resolution({"linalg": layout})
-    # Resolve dynamic collective memory room OUTSIDE @lru_cache so:
-    # (1) a stale HBM probe is never frozen under key (..., None, ...), and
-    # (2) an all-rank collective never executes conditionally on LRU hit/miss.
-    if resolution.layout == "local" and room is None:
+    # Always resolve dynamic collective memory room OUTSIDE @lru_cache so:
+    # (1) a stale HBM probe is never frozen under key (..., None, ...),
+    # (2) an all-rank collective never executes conditionally on LRU hit/miss, and
+    # (3) plan("eigh", backend="auto", budget_bytes=room) never gets budget_bytes=None.
+    if room is None:
         from common.gpu_utils import shared_device_room
         room = shared_device_room("tangential bank Coulomb root eigh")
     return _coulomb_algebra_cached(
-        mesh_xy, int(n_packed), int(n_logical), layout, _quantize_room(room), eff_nb)
+        mesh_xy, int(n_packed), int(n_logical), str(layout), _quantize_room(room), eff_nb)
 
 
 @lru_cache(maxsize=8)
@@ -2199,14 +2192,11 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
     import dataclasses
     from distrib_la import (ONE_DEVICE, Plan, checked_program, cuda_lhs_compiler_options,
                             decide_route, eigh_stack_proposal, matmul, mesh_platform, plan)
-    from .gw_config import linalg_resolution
-    resolution = linalg_resolution({"linalg": layout})
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
     lhs_opts = cuda_lhs_compiler_options(mesh_xy)
 
-    def _build_checked(eigh_plan, gemm_backend, gemm_route=None):
-        eff_route = resolution.batched_route if gemm_route is None else gemm_route
+    def _build_checked(eigh_plan, gemm_backend, gemm_route="auto"):
         # The checked eigh returns its status: no host callback.
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, face, rep, rep),
                  in_shardings=(face,), compiler_options=lhs_opts)
@@ -2217,12 +2207,12 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
             supported = lam > tolerance * scale
             root = jnp.sqrt(jnp.where(supported, lam, 0.0))
             h = matmul(vectors * root[:, None, :], vectors, transb="C",
-                       mesh=mesh_xy, backend=gemm_backend, batched_route=eff_route)
+                       mesh=mesh_xy, backend=gemm_backend, batched_route=gemm_route)
             inverse = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
             hi = matmul(vectors * inverse[:, None, :], vectors, transb="C",
-                        mesh=mesh_xy, backend=gemm_backend, batched_route=eff_route)
+                        mesh=mesh_xy, backend=gemm_backend, batched_route=gemm_route)
             return h, hi, jnp.any(lam < -tolerance * scale), jnp.sum(supported, axis=-1)
-        sqrt_v.dense_layout = "distributed" if gemm_backend == "distributed" else layout
+        sqrt_v.dense_layout = "distributed" if gemm_backend == "distributed" else "local"
         return sqrt_v
 
     def _whole_mesh_eigh(req_backend):
@@ -2249,58 +2239,61 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
             route=route, reason=reason, platform=mesh_platform(mesh_xy),
         )
 
-    if resolution.layout == "local":
-        if room is None:
-            raise ValueError(
-                "GATE coulomb_algebra_room_unresolved: _coulomb_algebra_cached requires "
-                "quantized room resolved by caller _coulomb_algebra() outside @lru_cache."
-            )
-        dec = decide_route(
-            "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
-            room=int(room), workspace_bytes=ws_coul,
-            whole_mesh_available=(world > 1), record=False,
+    if room is None:
+        raise ValueError(
+            "GATE coulomb_algebra_room_unresolved: _coulomb_algebra_cached requires "
+            "quantized room resolved by caller _coulomb_algebra() outside @lru_cache."
         )
-        if dec.local_batch:
-            _record("local-batch", dec.reason, room)
-            return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, layout)
-        if ws_coul <= int(room) and world > 1:
-            # 2-D speed crossover prefers whole-mesh eigh (e.g., nq=1 supercell);
-            # use true whole-mesh library when present, else fall back cleanly to local-batch.
-            mesh_eig = _whole_mesh_eigh("auto")
-            if mesh_eig is not None:
-                _record("distributed-face", dec.reason, room)
-                kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
-                kernel.eigh_plan = mesh_eig
-                return kernel
-            _record("local-batch", f"{dec.reason} (no whole-mesh library; local-batch fallback)", room)
-            return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, layout)
-        _record("distributed-face", dec.reason, room)
-        return _build_checked(plan("eigh", mesh_xy, n=n_packed, budget_bytes=room), "off")
 
-    if room is not None and n_packed % px == 0 and n_packed % py == 0:
-        dec = decide_route(
-            "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
-            room=int(room), workspace_bytes=ws_coul,
-            whole_mesh_available=(world > 1), record=False,
-        )
-        if not dec.local_batch and ws_coul <= int(room) and world > 1:
-            mesh_eig = _whole_mesh_eigh("distributed")
-            if mesh_eig is not None:
-                _record("distributed-face", dec.reason, room)
-                kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
-                kernel.eigh_plan = mesh_eig
-                return kernel
-    eig = plan("eigh", mesh_xy, backend=resolution.eigh_backend, n=n_packed,
-               batched_route=resolution.batched_route, budget_bytes=room)
-    if room is not None and eig.backend == ONE_DEVICE and n_packed % px == 0 and n_packed % py == 0:
-        admitted, reason = eig.admits_local_batch(
-            ws_coul, nb=eff_nb, n=n_packed, dtype=np.complex128, room=room)
-        _record("local-batch" if admitted else "distributed-face", reason, room)
-        if admitted:
-            prog = _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
-            prog.eigh_plan = eig
-            return prog
-    kernel = _build_checked(eig, "distributed")
+    if layout == "distributed":
+        if n_packed % px == 0 and n_packed % py == 0:
+            dec = decide_route(
+                "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
+                room=int(room), workspace_bytes=ws_coul,
+                whole_mesh_available=(world > 1), record=False,
+            )
+            if not dec.local_batch and ws_coul <= int(room) and world > 1:
+                mesh_eig = _whole_mesh_eigh("auto")
+                if mesh_eig is not None:
+                    _record("distributed-face", dec.reason, room)
+                    kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
+                    kernel.eigh_plan = mesh_eig
+                    return kernel
+        eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=room)
+        if eig.backend == ONE_DEVICE and n_packed % px == 0 and n_packed % py == 0:
+            admitted, reason = eig.admits_local_batch(
+                ws_coul, nb=eff_nb, n=n_packed, dtype=np.complex128, room=room)
+            _record("local-batch" if admitted else "distributed-face", reason, room)
+            if admitted:
+                prog = _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
+                prog.eigh_plan = eig
+                return prog
+        kernel = _build_checked(eig, "distributed", gemm_route="auto")
+        kernel.eigh_plan = eig
+        return kernel
+
+    dec = decide_route(
+        "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
+        room=int(room), workspace_bytes=ws_coul,
+        whole_mesh_available=(world > 1), record=False,
+    )
+    if dec.local_batch:
+        _record("local-batch", dec.reason, room)
+        return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
+    if ws_coul <= int(room) and world > 1:
+        # 2-D speed crossover (or LORRAX_FORCE_DISTRIBUTED_LA) prefers whole-mesh eigh;
+        # use true whole-mesh library when present, else fall back cleanly to local-batch.
+        mesh_eig = _whole_mesh_eigh("auto")
+        if mesh_eig is not None:
+            _record("distributed-face", dec.reason, room)
+            kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
+            kernel.eigh_plan = mesh_eig
+            return kernel
+        _record("local-batch", f"{dec.reason} (no whole-mesh library; local-batch fallback)", room)
+        return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
+    _record("distributed-face", dec.reason, room)
+    eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=room)
+    kernel = _build_checked(eig, "distributed", gemm_route="auto")
     kernel.eigh_plan = eig
     return kernel
 
@@ -2487,10 +2480,9 @@ def _coulomb_roots_staged_1q(
     whenever ``F + 4M > 0.85 * budget``.
     """
     from common import collectives
-    from common.gpu_utils import host_bytes_per_process
+    from common.gpu_utils import host_bytes_per_process, shared_device_room
     import distrib_la as _dla
     from distrib_la import checked_local_eigh, mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
-    from .gw_config import linalg_resolution
     from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
     from .v_source import VSource
 
@@ -2536,11 +2528,10 @@ def _coulomb_roots_staged_1q(
             (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
         )
 
-    resolution = linalg_resolution({"linalg": layout})
-    eigh_backend = "off" if (resolution.layout == "local" or is_cpu) else resolution.eigh_backend
+    eigh_room = shared_device_room("tangential 1-q Coulomb root eigh")
     eigh_plan = linalg_plan(
-        "eigh", mesh_xy, backend=eigh_backend, n=n_packed,
-        batched_route=resolution.batched_route,
+        "eigh", mesh_xy, backend="auto", n=n_packed,
+        budget_bytes=eigh_room,
     )
     try:
         eigh_ws_est = int(workspace_bytes_per_rank(
@@ -2916,17 +2907,18 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
     never blocks the foreground critical path.
     """
     _prewarm_response_imports()
-    from .gw_config import linalg_resolution
     from common.gpu_utils import shared_device_room
+    from lxkit import memory
     basis = meta.mu_basis
     room = shared_device_room("tangential bank Coulomb root eigh")
-    if linalg_resolution({"linalg": config.backend.linalg}).layout == "local":
-        whole = _WHOLE_PARENT_MATRICES * 16 * int(basis.n_packed) * int(basis.n_packed)
-        if int(mesh_xy.size) > 1 and whole > int(room) // 2:
-            return
-        layout = "local"
-    else:
+    if getattr(meta, "tangential_capacity", None) is not None:
         layout = dense_layout(meta, config, mesh_xy, basis.n_packed)
+    else:
+        whole = _WHOLE_PARENT_MATRICES * 16 * int(basis.n_packed) * int(basis.n_packed)
+        if int(mesh_xy.size) > 1 and (memory.force_distributed_la() or whole > int(room) // 2):
+            layout = "distributed"
+        else:
+            layout = "local"
     _compiled(_coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=n_q),
               (_packed_v(mesh_xy, n_q, basis.n_packed),), ahead=True)
 
@@ -3130,7 +3122,7 @@ def parent_span(n_q, *, layer, parent_bytes, fixed_bytes=0):
 
 def _parent_layer(receipt, mesh_xy):
     """Parents per mesh layer of the bank's dense algebra: P when it runs whole matrices per rank."""
-    return int(mesh_xy.size) if receipt["algebra"]["linalg"] == "local" else 1
+    return int(mesh_xy.size) if receipt["algebra"]["execution"] == "local" else 1
 
 
 @contextmanager
@@ -5605,9 +5597,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         roots = held = bank_io["photon_v"]
     carry_per_sample = 2*len(response_rows)*face_bytes
     selection = None
-    # The deck's eigh request for a face selection plan (resolve_linalg).
-    from .gw_config import linalg_resolution
-    face_eigh_backend = linalg_resolution({"linalg": config.backend.linalg}).eigh_backend
+    face_eigh_backend = "auto"
 
     def line_route(width, carry):
         """The line selection of ``width`` parents beside ``carry`` bytes: (selection,
@@ -5665,7 +5655,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 and not certify_trim and not tr_odd_census)
         _has_dense_samples = bool(p0 > 0 or p1 < len(z))
         _dyson_phase(
-            dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["linalg"], nq=len(qids), n=n,
+            dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["execution"], nq=len(qids), n=n,
             extra=() if vertex is None else (contact,), mirrored=mirror is not None,
             ahead=True, pair_layout=line_layout,
             ordered_pair=_ordered_pair_ok, pref=receipt["algebra"]["prefactor"],
@@ -5730,7 +5720,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         # Collect the already-launched Dyson compilation futures now that rules_pre finished.
         chosen = (0, 0) if selection is None else (selection_resident, selection_workspace)
         chosen = tuple(a + b for a, b in zip(chosen, _dyson_phase(
-            dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["linalg"], nq=len(qids), n=n,
+            dyson, solve_slope, roots, held, mesh_xy, receipt["algebra"]["execution"], nq=len(qids), n=n,
             extra=() if vertex is None else (contact,), mirrored=mirror is not None,
             pair_layout=line_layout, ordered_pair=_ordered_pair_ok,
             pref=receipt["algebra"]["prefactor"], has_dense=_has_dense_samples)))
@@ -5979,7 +5969,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if roots_staged and vertex is None:
             from .w_isdf import dyson_sym_slope_1q, dyson_sym_sweep_1q
             from common import collectives as _coll_d
-            dyson_backend = "off" if receipt["algebra"]["linalg"] == "local" else "distributed"
+            dyson_backend = "off" if receipt["algebra"]["execution"] == "local" else "distributed"
             dyson_route = receipt["algebra"].get("batched_route", "auto")
             dyson_pref = float(receipt["algebra"]["prefactor"])
             nb_span = int(q1 - q0)
@@ -6371,7 +6361,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         _f_dyson = _psi_f_b(wfns, mesh_xy) if _dyson_vac_eligible else 0.0
         _lu_ws_dyson = (
             float(_lu_ws_b(mesh_xy, int(n), np.complex128))
-            if (_dyson_vac_eligible and receipt["algebra"]["linalg"] != "local" and _mp_name.upper() == "CUDA")
+            if (_dyson_vac_eligible and receipt["algebra"]["execution"] != "local" and _mp_name.upper() == "CUDA")
             else 0.0
         )
         _est_dyson_peak = _f_dyson + 3.0 * float(face_bytes) + _lu_ws_dyson + float(_dyson_ctx(_mp_name).fixed)

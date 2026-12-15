@@ -631,7 +631,7 @@ def test_w29f_gflat_memory_model_q_vs_qpad_and_qdiskspill_and_zstore_reserves(mo
     pm = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=60000,
         nspinor=1, mesh_shape=(4, 4), budget_bytes=63.43e9, limit_bytes=75.0e9,
-        total_bytes=85.0e9, linalg="distributed", backend="CUDA",
+        total_bytes=85.0e9, backend="CUDA",
         ngkmax=200000, ng_zeta=200000, fft_grid=(120, 120, 120), kgrid=(3, 3, 1),
         compute_mode="gn_ppm", trs_allowed=True, sys_dim=2, persist_w0=True,
         write_zeta_file=False, restart=False,

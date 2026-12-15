@@ -1240,7 +1240,7 @@ def test_actual_room_routes_and_complete_program_quote(monkeypatch):
     # Substitute only the leg policy, preserving real Plans, moves and algebra.
     monkeypatch.setattr(resolve, "mesh_platform", lambda _: "ROCM")
     monkeypatch.setattr(local, "mesh_platform", lambda _: "ROCM")
-    memory.set_budget(1 << 30, linalg="local")
+    memory.set_budget(1 << 30)
     monkeypatch.setattr(memory, "_leg", lambda: SimpleNamespace(
         accelerator=True, distributed_context=(3.6e9, "test vendor-grid allowance")))
     assert memory.contexts().at(4) == 3.6e9
@@ -1267,7 +1267,7 @@ def test_actual_room_routes_and_complete_program_quote(monkeypatch):
     assert provider_contexts(replace(base, backend="one_device")).at(4) == 0
     for backend in ("cusolvermp", "elpa", "scalapack"):
         assert provider_contexts(replace(base, backend=backend)).at(4) == 3.6e9
-    memory.set_budget(1 << 30, linalg="distributed")
+    memory.note_distributed_context_open()
     assert provider_contexts(replace(base, backend="cusolvermp")).at(4) == 0
     for key, (_, executable, price) in owner._DYSON_CACHE.items():
         if key[0] != (512, 512) or key[3] != face:

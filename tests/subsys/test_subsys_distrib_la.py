@@ -2023,7 +2023,7 @@ def test_unified_predicates_delegate_to_decide_route(mesh2x2):
     fake_leg = SimpleNamespace(accelerator=True, distributed_context=(1.65e9, "cuSOLVERMp ctx"), second_context=(0.0, ""))
     saved_run = dict(memory._RUN)
     try:
-        memory.set_budget(60 * GIB, linalg="auto")
+        memory.set_budget(60 * GIB)
         with patch.object(memory, "_leg", return_value=fake_leg):
             assert ws.provider_contexts(dist_plan, route_decision=dec_local).fixed == 0.0
             assert ws.provider_contexts(dist_plan, route_decision=dec_dist).fixed == pytest.approx(1.65e9)
@@ -2033,7 +2033,7 @@ def test_unified_predicates_delegate_to_decide_route(mesh2x2):
 
 
 # ---------------------------------------------------------------------------
-# 2. linalg = auto parsing, memory budget context policy & backward compat
+# 2. Retired linalg refusal, lazy memory context policy & workspace probing
 # ---------------------------------------------------------------------------
 
 def test_linalg_auto_config_and_memory_context_policy(tmp_path, mesh2x2, monkeypatch):
@@ -2042,57 +2042,39 @@ def test_linalg_auto_config_and_memory_context_policy(tmp_path, mesh2x2, monkeyp
     import distrib_la
     from distrib_la import _cusolvermp, workspace as ws
 
-    # Direct resolve_linalg profiles
-    r_local = gw_config.resolve_linalg({"linalg": "local"})
-    r_dist = gw_config.resolve_linalg({"linalg": "distributed"})
-    r_auto = gw_config.resolve_linalg({"linalg": "auto"})
-    assert (r_local.layout, r_local.batched_route, r_local.eigh_backend, r_local.w_dyson_solver) == (
-        "local", "batch_reshard", "auto", "local")
-    assert (r_dist.layout, r_dist.batched_route, r_dist.eigh_backend, r_dist.w_dyson_solver) == (
-        "distributed", "auto", "distributed", "distributed")
-    assert (r_auto.layout, r_auto.batched_route, r_auto.eigh_backend, r_auto.w_dyson_solver) == (
-        "auto", "auto", "auto", "local")
-    assert r_auto.sc_eigh == "auto"
-
-    with pytest.raises(ValueError, match="expected local, distributed, or auto"):
-        gw_config.resolve_linalg({"linalg": "bogus"})
-
-    # Deck parsing + LorraxConfig.from_input_file round-trip for all 3 linalg values
-    for val, want_route, want_eigh in (
-        ("local", "batch_reshard", "auto"),
-        ("auto", "auto", "auto"),
-        ("distributed", "auto", "distributed"),
-    ):
+    # Retired linalg deck key is refused cleanly for all legacy values
+    for val in ("local", "auto", "distributed"):
         deck = tmp_path / f"deck_{val}.in"
         deck.write_text(
             f"[cohsex]\nsys_dim = 3\nnval = 4\nncond = 4\nnumber_bands = 16\nlinalg = {val}\n"
         )
-        cfg = gw_config.LorraxConfig.from_input_file(str(deck), resolve_hardware=False)
-        assert cfg.backend.linalg == val
-        assert cfg.backend.linalg_provenance == "deck"
-        assert cfg.backend.distrib_la_batched_route == want_route
-        assert cfg.backend.eigh_backend == want_eigh
+        with pytest.raises(ValueError, match="linalg"):
+            gw_config.LorraxConfig.from_input_file(str(deck), resolve_hardware=False)
 
-    # Memory model: linalg=auto withholds NO distributed context upfront, charges only on demand
+    # Memory model: outside_allowance withheld upfront; distributed_context deducted lazily once
     fake_leg = SimpleNamespace(
         accelerator=True,
         outside_allowance=2.0e9,
         distributed_context=(1.65e9, "cuSOLVERMp ctx"),
         second_context=(0.8e9, "second ctx"),
     )
-    assert memory._outside(fake_leg, "auto") == memory._outside(fake_leg, "local") == pytest.approx(2.0e9)
-    assert memory._outside(fake_leg, "distributed") == pytest.approx(3.65e9)
+    assert memory._outside(fake_leg) == pytest.approx(2.0e9)
 
     saved_run = dict(memory._RUN)
     try:
         with patch.object(memory, "_leg", return_value=fake_leg):
-            memory.set_budget(60 * GIB, linalg="auto")
+            memory.set_budget(60 * GIB)
             assert memory.contexts().fixed == pytest.approx(1.65e9)
-            memory.set_budget(60 * GIB, linalg="distributed")
+            room_before = memory.room(bucketed=False)
+            assert memory.note_distributed_context_open() == pytest.approx(1.65e9)
             assert memory.contexts().fixed == 0.0
+            assert memory.room(bucketed=False) == pytest.approx(room_before - 1.65e9)
+            # Second call is a no-op (no double deduction)
+            assert memory.note_distributed_context_open() == 0.0
+            assert memory.room(bucketed=False) == pytest.approx(room_before - 1.65e9)
 
-        # Pricing a cusolvermp plan under linalg=auto does not bootstrap a live cuSOLVERMp context
-        memory.set_budget(60 * GIB, linalg="auto")
+        # Pricing a cusolvermp plan without an open context does not bootstrap cuSOLVERMp
+        memory.set_budget(60 * GIB)
         native = distrib_la.plan("eigh", mesh2x2, n=64, backend="off", batched_route="auto")
         mp_plan = replace(native, requested="auto", backend="cusolvermp")
         pm = importlib.import_module("distrib_la.plan")

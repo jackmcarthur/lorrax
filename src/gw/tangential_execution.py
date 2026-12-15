@@ -159,7 +159,7 @@ def selection_face_count(recipe, *, n, logical_n, states, rows, dense_fields, mo
     return int(dense_fields) * dense + int(moment_fields) + math.ceil(panel / int(n) ** 2)
 
 
-def line_selection_price(rows, *, mesh, nq, execution, eigh_backend):
+def line_selection_price(rows, *, mesh, nq, execution, eigh_backend="auto"):
     """Per-rank bytes of the producer's selection at one line sample: (resident, workspace).
 
     Live beside the caller's reservations: the selection copies of every
@@ -223,7 +223,7 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
     return (execution, *prices[execution])
 
 
-def line_selection_execution(rows, *, mesh, ledger, nq, eigh_backend, carry=0):
+def line_selection_execution(rows, *, mesh, ledger, nq, eigh_backend="auto", carry=0):
     """'local' when the producer's line selection fits with whole parents per rank, else 'face'
     (priced on the face plan of the deck's eigh request ``eigh_backend``)."""
     return whole_parent_execution(
@@ -288,8 +288,6 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
                 line_panel_counts=line_panel_counts, line_panel_span=line_panel_span))
     fit = max(1, int(sample_batch))
     selection_faces = int(selection_faces)
-    if resolution.layout not in ('local', 'distributed', 'auto'):
-        raise ValueError('unsupported resolved constructor linalg layout')
     local = ConstructorCapacity(meta, resolution, mesh_xy=mesh, ledger=ledger,
                                 upstream=upstream, execution='local')
     local.batch_width = int(mesh.size)
@@ -343,7 +341,8 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
             ('face', memory.Price(outside=memory.contexts()))),
             rows[0]['available_device_bytes_per_rank'], detail=True))
         return decision['route'] == 'local'
-    receipt = dict(requested_layout=resolution.layout, conservative_pencil_side=side,
+    receipt = dict(requested_layout=(getattr(resolution, 'layout', 'auto') if resolution is not None else 'auto'),
+                   conservative_pencil_side=side,
                    selection_face_count=selection_faces,
                    retained_output_upper_bound_bytes_per_rank=retained_outputs)
     resident_rows = (resident_preview('selection', **selection_args),
@@ -478,7 +477,7 @@ def _face_eigh(mesh, n, backend):
     return plan('eigh',mesh,n=int(n),backend=backend,budget_bytes=0,price_only=True)
 
 
-def face_eigh(mesh, n, *, room, backend):
+def face_eigh(mesh, n, *, room, backend="auto"):
     """The whole-mesh constructor's n x n eigh plan, deciding each stack in ``room``.
 
     ``backend`` is the deck's eigh request, ``LinalgResolution.eigh_backend``
@@ -508,7 +507,7 @@ def face_eigh(mesh, n, *, room, backend):
                                room_exhausted=exhausted, price_only=False)
 
 
-def face_eigh_price(mesh, n, *, backend):
+def face_eigh_price(mesh, n, *, backend="auto"):
     """The whole-mesh n x n eigh plan for pricing only (``distrib_la.workspace_bytes_per_rank``,
     ``known_route``): no room, and distrib_la refuses to decide or run a stack on it."""
     return _face_eigh(mesh, int(n), str(backend))
@@ -691,7 +690,7 @@ def _face_price(mesh, rows, width, side, phase, **terms):
     from types import SimpleNamespace
     from gw.tangential_capacity import tangential_byte_terms
     price = tangential_byte_terms(SimpleNamespace(n_rmu_padded=int(rows)), mesh_xy=mesh,
-                                   resolution=SimpleNamespace(layout='distributed'), pencil_side=int(side),
+                                   execution='face', pencil_side=int(side),
                                    parent_batch=int(width), sample_batch=1, phase=phase, **terms)
     return FACE_PROGRAM_COPIES * int(price['terms_bytes_per_rank']['phase_dense_temporaries'])
 
@@ -1010,7 +1009,7 @@ def _mesh_eigh(mesh, n, backend):
     return dataclasses.replace(p, budget_bytes=None, price_only=False)
 
 
-def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend):
+def staged_eigh(mesh, stack, beside, *, ledger, live, label, backend="auto"):
     """The plan of one staged eigh stack ``stack`` (nb, n, n): route (c), whole matrices per rank,
     when its shape price (``distrib_la.eigh_stack_bytes``) beside ``beside`` bytes per rank and
     the ``live`` ledger stages fits the budget AND the 2-D utilization/comm speed crossover
@@ -1148,7 +1147,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
                                  upstream=upstream, execution='face')
     local_n = _local_eigenplan(mesh, n)
     n_dense = max(1, int((selection or {}).get('sample_batch', 1)))
-    req_str = str(resolution.eigh_backend).strip().lower()
+    req_str = str(getattr(resolution, 'eigh_backend', 'auto') if resolution is not None else 'auto').strip().lower()
     req_backend = req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None
     whole_ok = ranks > 1 and req_str != "off"
     width = min(nq_i, ranks)

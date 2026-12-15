@@ -1431,11 +1431,7 @@ def _resolve_sc_eigh(nb: int, mesh_xy: Mesh, config, *, print_fn, nk: int = 1) -
     """
     from lxkit import memory
 
-    requested = str(getattr(getattr(config, "sc", None), "eigh", "auto"))
     site = f"SC eigh {int(nk)} x {int(nb)}^2"
-    if requested in ("native", "distributed"):
-        return requested
-
     from common.wfn_layout import band_sphere_spec
     from runtime.padding import padded_axis
 
@@ -1487,11 +1483,9 @@ def _sc_eigh_bands(H: jax.Array, *, kind: str, mesh_xy: Mesh, config):
     from .qsgw_density import distributed_eigh_bands
 
     if kind == "distributed":
-        backend_config = getattr(config, "backend", None)
         return distributed_eigh_bands(
             H, mesh=mesh_xy, distrib_la_backend="distributed",
-            distrib_la_batched_route=getattr(
-                backend_config, "distrib_la_batched_route", "batch_reshard"))
+            distrib_la_batched_route="auto")
     if kind == "native":
         return distributed_eigh_bands(
             H, mesh=mesh_xy, distrib_la_backend="off",
@@ -3362,9 +3356,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             if state.iteration <= 1:
                 log.debug(
                     f"    SC eigh: {eigh_kind} (nb={nb_carry}, one (nb, nb) tile "
-                    f"= {nb_carry * nb_carry * 16 / 2**20:.2f} MiB, "
-                    f"route from linalg: "
-                    f"{getattr(getattr(inputs.config, 'sc', None), 'eigh', 'auto')})")
+                    f"= {nb_carry * nb_carry * 16 / 2**20:.2f} MiB, auto route)")
             E_qp_ry, U_qp = _sc_eigh_bands(
                 state.H_qp_dft, kind=eigh_kind, mesh_xy=inputs.mesh_xy,
                 config=inputs.config)

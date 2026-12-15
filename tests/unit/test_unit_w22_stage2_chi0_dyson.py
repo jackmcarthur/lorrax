@@ -345,7 +345,7 @@ def test_run_minimax_chi_deletes_axis_prepared_and_preserves_borrowed_faces(mesh
 
     saved_run = dict(memory._RUN)
     try:
-        memory.set_budget(4e9, limit_bytes=8e9, linalg="local")
+        memory.set_budget(4e9, limit_bytes=8e9)
         monkeypatch.setattr(subtile_stream, "prepare_green_operands", _spy_prepare)
         with ffi_fft.xla_reference():
             out = w_isdf.compute_chi0(
@@ -481,7 +481,7 @@ def test_compute_static_w_ibz_passes_selected_q_and_skips_slice_q_full_to_ibz(me
     sym = SimpleNamespace(q_irr_full_idx=q_irr, sym_mats_k=np.eye(3)[None])
     meta = SimpleNamespace(nk_tot=6, kgrid=(3, 2, 1), n_rmu=4)
     cfg = SimpleNamespace(
-        backend=SimpleNamespace(w_dyson_solver="local", distrib_la_batched_route="auto"),
+        backend=SimpleNamespace(),
     )
     quad = SimpleNamespace(tau=np.array([0.1]), alpha=np.array([1.0]), n_odd_extra=0)
 
@@ -521,7 +521,8 @@ def test_cuda_leg_second_context_is_zero_and_mechanism_intact(monkeypatch):
     try:
         # On the real CUDA leg, contexts(layouts=2) adds 0.0 for the second context.
         monkeypatch.setattr(memory, "_leg", lambda: cuda_leg)
-        memory.set_budget(60e9, limit_bytes=75e9, linalg="distributed")
+        memory.set_budget(60e9, limit_bytes=75e9)
+        memory.note_distributed_context_open()
         assert memory.contexts(layouts=2).fixed == 0.0
 
         # Synthetic non-zero second_context still works through memory.resolve / room().
@@ -541,7 +542,7 @@ def test_cuda_leg_second_context_is_zero_and_mechanism_intact(monkeypatch):
         monkeypatch.setattr(memory, "_leg", lambda: fake_leg)
         monkeypatch.setattr(jax, "local_devices", lambda *a, **k: [fake_dev])
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
-        budget = memory.resolve(total=80e9, linalg="distributed", agree=lambda x: x)
+        budget = memory.resolve(total=80e9, agree=lambda x: x)
         assert memory.run()["second_context"] == pytest.approx(1.2e9)
         assert abs(memory.room(bucketed=False) - (budget - 1.2e9 - 5e9)) <= 2
     finally:
@@ -610,7 +611,7 @@ def test_dyson_q_chunk_room_prices_and_resolve_consistency_mos2_8x8(mesh2x2, mon
         return lambda V, C, pref: V
 
     try:
-        memory.set_budget(66.23e9, limit_bytes=75e9, linalg="distributed", second_context=1.5e9)
+        memory.set_budget(66.23e9, limit_bytes=75e9, second_context=1.5e9)
         monkeypatch.setattr(memory, "room", _counting_room)
         monkeypatch.setattr("gw.w_dyson._get_w_solve_fn", _spy_get_w)
         meta = SimpleNamespace(nk_tot=5, n_rmu=16, nspin=1, nspinor_wfnfile=1)

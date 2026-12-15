@@ -97,7 +97,6 @@ enforced on login nodes by `bash tools/release_check.sh`.
    (`w_r_static_real`, `sys_dim=0,1`, `truncation_2d`); never write
    `except Exception: pass` on physics/budget/provenance; always check
    `scipy.optimize` `.success`. *Guards:* `tools/lint/test_eigh_owner.py`,
-   `tools/lint/test_linalg_flag_forwarding.py`,
    `tools/lint/test_solver_and_error_hygiene_lint.py`.
 8. **Cold-start `< 20 s` & compile-count hygiene**
    ([`#12.8`](docs/dev/QUALITY_PATTERNS.md#bug-class-8)) — zero module-level
@@ -185,7 +184,7 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: **30 auto-discovered static AST lint suites**
+- Lint, `tools/lint/`: **29 auto-discovered static AST lint suites**
   (`tools/lint/test_*.py`: `test_layering.py`,
   `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`,
   `test_collective_determinism_lint.py`, `test_host_transfer_chunking_lint.py`,
@@ -193,7 +192,7 @@ and a small unit layer:
   `test_no_raw_device_put.py`,
   `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`,
   `test_numpy_mixed_indexing_lint.py`, `test_mesh_divisibility_lint.py`,
-  `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`,
+  `test_eigh_owner.py`,
   `test_fft_shardmap_context.py`, `test_wfn_fft_centralization_lint.py`,
   `test_runtime_first.py`,
   `test_runtime_cli_imports.py`, `test_env_grammar.py`,

@@ -403,7 +403,6 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
         fft_points=fft_g[0] * fft_g[1] * fft_g[2],
         mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
         total_bytes=total_b, backend=backend,
-        linalg=str((params or {}).get("linalg") or "auto"),
     )
     report.memory_plan(plan)
 

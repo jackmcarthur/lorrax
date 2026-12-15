@@ -1136,8 +1136,6 @@ def _run_oneshot_screening(
                     wf_binding_transverse=isdf.wf_binding_transverse,
                     wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
                     energy_reference=e_ref,
-                    dyson_solver=config.backend.w_dyson_solver,
-                    distrib_la_batched_route=config.backend.distrib_la_batched_route,
                     print_fn=print0)
                 _W_charge = None
                 if not _dynamic_packed:
@@ -1800,11 +1798,11 @@ def _diagonalize_qp_hamiltonian(
         qp_eigh,
         qp_hamiltonian_sum,
     )
+    from lxkit import memory as _lx_mem
     _sc_cfg = getattr(config, "sc", None)
-    _requested_eigh = str(getattr(_sc_cfg, "eigh", "auto")).strip().lower()
     _force_dist_qp = bool(
         getattr(_sc_cfg, "force_distributed_eigh", False)
-        or _requested_eigh in ("cusolvermp", "scalapack", "elpa")
+        or (_lx_mem.force_distributed_la() and int(mesh_xy.size) > 1)
     )
     _small_host_qp = (
         not _force_dist_qp
@@ -1839,7 +1837,7 @@ def _diagonalize_qp_hamiltonian(
                 H_qp, mesh_xy=mesh_xy, config=config, print_fn=print0)
             _route = "distributed-face"
             _ws = int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size))
-            _reason = f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)")
+            _reason = "auto (forced)" if _force_dist_qp else "auto (nb > 128 / sharded)"
         Plan.record_routing_decision(
             stage="gw_jax.qp_bands", op="qp_eigh",
             shape=f"{tuple(H_qp.shape)} {H_qp.dtype}", workspace_bytes=_ws,

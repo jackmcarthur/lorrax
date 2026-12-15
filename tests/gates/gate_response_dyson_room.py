@@ -41,7 +41,7 @@ def main():
     assert owner._dyson_room(None,mesh,(H,C))==memory.room(bucketed=False)
 
     receipt=lambda:dict(seconds={},memory=[],compiled=[])
-    config=SimpleNamespace(backend=SimpleNamespace(linalg='distributed'))
+    config=SimpleNamespace(backend=SimpleNamespace())
     records=[]
     # Physical normalization depends on the FULL grid, while storage uses q.
     for fullq in (64,512):
@@ -141,7 +141,7 @@ def main():
         capped=CappedLedger(meta,mesh_xy=mesh,device_budget_bytes=budget)
         capped.live_stages=();meta.tangential_capacity=capped
         capped.cap=max(int(minimum)+1,int(face_route),min(whole-1,2*int(minimum)))
-        capped.at_phase();local=SimpleNamespace(backend=SimpleNamespace(linalg='local'))
+        capped.at_phase();local=SimpleNamespace(backend=SimpleNamespace())
         assert owner.dense_layout(meta,local,mesh,large)=='distributed'
         d,_,_,_=owner.response_algebra(meta,local,mesh_xy=mesh,n=large)
         mat=np.broadcast_to(np.eye(large),(1,large,large)).astype(complex).copy()

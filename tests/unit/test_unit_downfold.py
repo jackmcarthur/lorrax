@@ -52,7 +52,7 @@ def test_build_downfold_memory_plan_scaling_and_formatting(mode, report_residual
         nb_window=24, nb_parent=256, nspinor=2,
         mode=mode, report_residual=report_residual,
         budget_bytes=31.47e9, limit_bytes=35.0e9, total_bytes=42.4e9,
-        backend="CUDA", linalg="auto",
+        backend="CUDA",
     )
     p1 = mp.build_downfold_memory_plan(mesh_shape=(1, 1), **kw)
     p4 = mp.build_downfold_memory_plan(mesh_shape=(2, 2), **kw)
@@ -82,7 +82,7 @@ def test_build_downfold_memory_plan_mos2_8x8_and_mode_ordering():
         mu_large=45120, mu_small=6144, nk_parent=5, nk_tot=9, nq_disk=5,
         nb_window=32, nb_parent=1920, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9,
-        total_bytes=85.0e9, backend="CUDA", linalg="auto",
+        total_bytes=85.0e9, backend="CUDA",
     )
     ov_nores = mp.build_downfold_memory_plan(mode="overlap", report_residual=False, **base)
     ov_res = mp.build_downfold_memory_plan(mode="overlap", report_residual=True, **base)
@@ -336,7 +336,7 @@ def test_build_downfold_memory_plan_calibrated_against_perlmutter_mos2():
             mode="overlap", report_residual=False,
             mesh_shape=mesh_shape, budget_bytes=budget,
             limit_bytes=budget * 1.15, total_bytes=budget * 1.28,
-            backend="CUDA", linalg="auto",
+            backend="CUDA",
         )
         rel_err = abs(plan.peak_bytes - measured) / measured
         assert rel_err < 0.12, (
@@ -454,8 +454,7 @@ def test_p0_1_overlap_band_padding_parity_nonmultiple_of_P(tmp_path, monkeypatch
             "mode = overlap\n"
             f"centroids_file_small = {cent_S_file}\n"
             f"band_range = {b_lo}:{b_hi}\n"
-            "downfold_rcond = 1e-8\n"
-            "linalg = local\n",
+            "downfold_rcond = 1e-8\n",
             encoding="utf-8",
         )
 
@@ -518,12 +517,11 @@ def test_p0_1_overlap_band_padding_parity_nonmultiple_of_P(tmp_path, monkeypatch
 
 
 def test_p0_2_linalg_and_verbose_schema_validation_and_forwarding(tmp_path, monkeypatch):
-    """P0-2: DownfoldConfig validates linalg/verbose/finite gates and forwards linalg='local' intact."""
+    """P0-2: DownfoldConfig refuses retired linalg, validates verbose/finite gates, and auto-routes eigh."""
     import distrib_la
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import device_put_process_local
     from gw.downfold import build_transfer, pool_gram_spectrum
-    from gw.downfold_cli import resolve_downfold_linalg
     from gw.downfold_config import DownfoldConfig
 
     src_dir = tmp_path / "src_parent"
@@ -531,31 +529,30 @@ def test_p0_2_linalg_and_verbose_schema_validation_and_forwarding(tmp_path, monk
     (src_dir / "gw.in").write_text("[gw]\nwfn_file = WFN.h5\n", encoding="utf-8")
     dst_dir = tmp_path / "dst_child"
 
-    # 1. Valid linalg + verbose parsing.
-    for lin in ("", "auto", "local", "distributed"):
-        deck = tmp_path / f"ok_{lin or 'empty'}.in"
-        deck.write_text(
-            "[downfold]\n"
-            f"source_restart = {src_dir}\n"
-            f"output_restart = {dst_dir}\n"
-            "mode = cur\n"
-            "band_range = 1:8\n"
-            "mu_small = 16\n"
-            f"linalg = {lin}\n"
-            "verbose = true\n"
-            "residual_refuse_above = 0.05\n"
-            "memory_per_device_gb = 32.0\n",
-            encoding="utf-8",
-        )
-        cfg = DownfoldConfig.from_input_file(str(deck))
-        assert cfg.linalg == lin
-        assert cfg.verbose is True
-        assert cfg.residual_refuse_above == pytest.approx(0.05)
-        assert cfg.memory_per_device_gb == pytest.approx(32.0)
+    # 1. Valid verbose + numeric gate parsing (without retired linalg key).
+    deck = tmp_path / "ok.in"
+    deck.write_text(
+        "[downfold]\n"
+        f"source_restart = {src_dir}\n"
+        f"output_restart = {dst_dir}\n"
+        "mode = cur\n"
+        "band_range = 1:8\n"
+        "mu_small = 16\n"
+        "verbose = true\n"
+        "residual_refuse_above = 0.05\n"
+        "memory_per_device_gb = 32.0\n",
+        encoding="utf-8",
+    )
+    cfg = DownfoldConfig.from_input_file(str(deck))
+    assert cfg.verbose is True
+    assert cfg.residual_refuse_above == pytest.approx(0.05)
+    assert cfg.memory_per_device_gb == pytest.approx(32.0)
 
-    # 2. Invalid linalg / non-finite / out-of-range numeric gates refused.
+    # 2. Retired linalg / non-finite / out-of-range numeric gates refused.
     for bad_key, bad_val, needle in (
-        ("linalg", "bogus", "downfold_linalg"),
+        ("linalg", "local", "downfold_retired_linalg"),
+        ("linalg", "distributed", "downfold_retired_linalg"),
+        ("linalg", "bogus", "downfold_retired_linalg"),
         ("residual_refuse_above", "nan", "downfold_residual_refuse_above"),
         ("residual_refuse_above", "inf", "downfold_residual_refuse_above"),
         ("residual_refuse_above", "0.0", "downfold_residual_refuse_above"),
@@ -578,37 +575,7 @@ def test_p0_2_linalg_and_verbose_schema_validation_and_forwarding(tmp_path, monk
         with pytest.raises(ValueError, match=needle):
             DownfoldConfig.from_input_file(str(bad_deck))
 
-    # 3. resolve_downfold_linalg: honors cfg.linalg directly, falls back to parent [gw]/[cohsex] when empty.
-    parent_gw = tmp_path / "gw_parent.in"
-    parent_gw.write_text("[gw]\nlinalg = distributed\n", encoding="utf-8")
-    deck_local = tmp_path / "df_local.in"
-    deck_local.write_text(
-        "[downfold]\n"
-        f"source_restart = {src_dir}\n"
-        f"output_restart = {dst_dir}\n"
-        f"parent_input_file = {parent_gw}\n"
-        "mode = cur\n"
-        "band_range = 1:8\n"
-        "mu_small = 16\n"
-        "linalg = local\n",
-        encoding="utf-8",
-    )
-    assert resolve_downfold_linalg(DownfoldConfig.from_input_file(str(deck_local))) == "local"
-
-    deck_inherit = tmp_path / "df_inherit.in"
-    deck_inherit.write_text(
-        "[downfold]\n"
-        f"source_restart = {src_dir}\n"
-        f"output_restart = {dst_dir}\n"
-        f"parent_input_file = {parent_gw}\n"
-        "mode = cur\n"
-        "band_range = 1:8\n"
-        "mu_small = 16\n",
-        encoding="utf-8",
-    )
-    assert resolve_downfold_linalg(DownfoldConfig.from_input_file(str(deck_inherit))) == "distributed"
-
-    # 4. pool_gram_spectrum & build_transfer forward linalg='local' as backend='off', batched_route='batch_reshard'.
+    # 3. pool_gram_spectrum & build_transfer auto-route via backend='auto', batched_route='auto'.
     mesh2x2 = _require_mesh2x2()
     seen_plans: list[tuple[str, str]] = []
     orig_plan = distrib_la.plan
@@ -623,16 +590,16 @@ def test_p0_2_linalg_and_verbose_schema_validation_and_forwarding(tmp_path, monk
     A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))
     H = A @ A.conj().T + np.eye(8)
     S_q0 = device_put_process_local(H, NamedSharding(mesh2x2, P("x", "y")))
-    ev_pool = pool_gram_spectrum(S_q0, mesh2x2, 8, linalg="local")
+    ev_pool = pool_gram_spectrum(S_q0, mesh2x2, 8)
     assert ev_pool.shape == (8,) and np.all(np.isfinite(ev_pool))
-    assert seen_plans[-1] == ("off", "batch_reshard")
+    assert seen_plans[-1] == ("auto", "auto")
 
     S_stack = device_put_process_local(H[None, :, :], NamedSharding(mesh2x2, P(None, "x", "y")))
     T_x, _, _, ev_bt = build_transfer(
-        S_stack, S_stack, mesh2x2, rcond=1e-10, announce=False, linalg="local"
+        S_stack, S_stack, mesh2x2, rcond=1e-10, announce=False,
     )
     assert ev_bt.shape == (1, 8) and np.all(np.isfinite(ev_bt))
-    assert seen_plans[-1] == ("off", "batch_reshard")
+    assert seen_plans[-1] == ("auto", "auto")
     T_x.delete()
 
 
@@ -711,7 +678,6 @@ def test_p0_4_precommit_gates_nan_rejection_and_atomic_staging(tmp_path, monkeyp
             "band_range = 1:8\n"
             "mu_small = 49\n"
             "downfold_rcond = 1e-8\n"
-            "linalg = local\n"
             + extra,
             encoding="utf-8",
         )
@@ -878,8 +844,7 @@ def test_p0_6_parent_gw_header_bse_coarse_clamp_head_attrs_and_magnetic_trs(tmp_
         "mode = cur\n"
         "band_range = 1:8\n"
         "mu_small = 49\n"
-        "downfold_rcond = 1e-8\n"
-        "linalg = local\n",
+        "downfold_rcond = 1e-8\n",
         encoding="utf-8",
     )
     cfg = DownfoldConfig.from_input_file(str(df_in))
@@ -945,8 +910,7 @@ def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path
         f"output_restart = {tmp_path / 'child_dft_auto'}\n"
         f"centroids_file_small = {cent_S_file}\n"
         "band_range = 1:7\n"
-        "downfold_rcond = 1e-8\n"
-        "linalg = local\n",
+        "downfold_rcond = 1e-8\n",
         encoding="utf-8",
     )
     cfg_dft = DownfoldConfig.from_input_file(str(df_dft))
@@ -986,8 +950,7 @@ def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path
         f"output_restart = {tmp_path / 'child_qp_auto'}\n"
         "band_range = 1:7\n"
         "mu_small = 49\n"
-        "downfold_rcond = 1e-8\n"
-        "linalg = local\n",
+        "downfold_rcond = 1e-8\n",
         encoding="utf-8",
     )
     cfg_qp = DownfoldConfig.from_input_file(str(df_qp))
@@ -1007,8 +970,7 @@ def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path
         "mode = overlap\n"
         "band_range = 1:7\n"
         "mu_small = 32\n"
-        "downfold_rcond = 1e-8\n"
-        "linalg = local\n",
+        "downfold_rcond = 1e-8\n",
         encoding="utf-8",
     )
     cfg_qp_ov = DownfoldConfig.from_input_file(str(df_qp_ov))
@@ -1023,8 +985,7 @@ def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path
         f"output_restart = {tmp_path / 'child_qp_mult'}\n"
         "band_range = 1:7\n"
         "mu_small = 16x\n"
-        "downfold_rcond = 1e-8\n"
-        "linalg = local\n",
+        "downfold_rcond = 1e-8\n",
         encoding="utf-8",
     )
     cfg_qp_mult = DownfoldConfig.from_input_file(str(df_qp_mult))

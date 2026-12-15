@@ -807,12 +807,10 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     QM = 5.0 * M
     F1 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0  # Wave 28B: 1x psi_parent (psi_mun removed)
 
-    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 53 GB (linalg="auto"
-    # includes +3.6 GB ctx1_pending -> 52.22 GB; linalg="distributed" -> 49.97 GB <= 50.5 GB), min_square_p=16!
+    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 53 GB
+    # (includes +3.6 GB ctx1_pending -> 52.22 GB), min_square_p=16!
     plan = build_gw_memory_plan(**base80, host_budget_bytes=None)
     assert plan.peak_bytes < 53.0e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 53.0 GB"
-    plan_dist = build_gw_memory_plan(**base80, linalg="distributed", host_budget_bytes=None)
-    assert plan_dist.peak_bytes < 50.5e9, f"80 Ry P=16 dist peak {plan_dist.peak_bytes/1e9:.2f} GB >= 50.5 GB"
     assert plan.min_square_p == 16
     assert "F vacated" in plan.stages[1].bottleneck
     # Wave 28B DiskPoleSource auto-engages (59.01 GB > 42.20 GB host_share), dropping

@@ -851,7 +851,6 @@ def extract_downfold_toml(path: str) -> dict[str, Any]:
     df = dict(raw["downfold"])
     bse = raw.get("bse", {})
     sys_tbl = raw.get("system", {})
-    exp_tbl = raw.get("expert", {})
     if "nval" in df and "bse_val_bands" not in df:
         df["bse_val_bands"] = df.pop("nval")
     if "ncond" in df and "bse_cond_bands" not in df:
@@ -868,8 +867,6 @@ def extract_downfold_toml(path: str) -> dict[str, Any]:
         df["downfold_tolerance_mev"] = float(df.pop("tolerance_ev")) * 1000.0
     if "verbose" not in df and "verbose" in sys_tbl:
         df["verbose"] = bool(sys_tbl["verbose"])
-    if "linalg" not in df and "linalg" in exp_tbl:
-        df["linalg"] = str(exp_tbl["linalg"]).strip()
     if "parent_input_file" not in df and ("gw" in raw or "system" in raw):
         df["parent_input_file"] = os.path.basename(path)
     if "source_restart" not in df:

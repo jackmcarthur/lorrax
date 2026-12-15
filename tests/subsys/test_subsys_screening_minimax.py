@@ -382,9 +382,9 @@ def test_tangential_reduction_reciprocity_act_pair_round_and_bank_residence(mesh
     led = CapacityLedger(meta_r, mesh_xy=mesh2x2, device_budget_bytes=8 << 30); led.live_stages = (); meta_r.tangential_capacity = led
     sym_r2 = SimpleNamespace(trs_allowed=True, q_irr_full_idx=np.arange(4, dtype=np.int64))
     monkeypatch.setattr(tc, "constructor_route", lambda *a, **kw: ("face", {}, None, 0, ()))
-    res_d, rec_d = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(linalg="distributed"), debug=SimpleNamespace(write_w=False)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="d", photon=None)
+    res_d, rec_d = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=False)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="d", photon=None)
     assert res_d is not None and rec_d["residence"] == "device"; res_d.release()
-    res_w, rec_w = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(linalg="distributed"), debug=SimpleNamespace(write_w=True)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="w", photon=None)
+    res_w, rec_w = ts._bank_residence(meta_r, SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=True)), mesh_xy=mesh2x2, sym=sym_r2, root=tmp_path, label="w", photon=None)
     assert res_w is None and rec_w["residence"] == "file"
     ts.release_resident_model()
     m1, r1 = ts._scalar_model_residence(meta_r, 4, 8, mesh_xy=mesh2x2, root=tmp_path, identity={"iteration_id": "0"})
@@ -860,7 +860,7 @@ def test_w12_head_channel_inlined_extract_v_body_and_gw_config_retired_tables(me
         gw_config._report_early_retired_keys(_sec({"occ_smearing_family": "mp"}))
     with pytest.raises(ValueError, match="hartree_source"):
         gw_config._report_early_retired_keys(_sec({"hartree_source": "isdf"}))
-    with pytest.raises(ValueError, match="use 'linalg = local \\| distributed'"):
+    with pytest.raises(ValueError, match="linear algebra routing .* is now automatic"):
         gw_config._report_remaining_retired_keys(1, "t.in", [], [], _sec({"distributed_lu": "true"}), 0)
     with pytest.raises(ValueError, match="kij_stream was REMOVED"):
         gw_config._report_remaining_retired_keys(1, "t.in", [], [], _sec({"sigma_omega_accumulation": "kij_stream"}), 0)

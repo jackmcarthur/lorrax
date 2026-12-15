@@ -960,7 +960,7 @@ def gw_window_source(gw_deck: str, mesh: Mesh, *, workdir: str, screening: bool 
                     "a one-shot tangential run (its W stage runs in this process)",
                     "drop restart from the deck")
         src["poles"] = tangential_window_source(src["model"], src["meta"],
-                                                 efermi_ry=src["efermi_ry"], linalg=src["linalg"])
+                                                 efermi_ry=src["efermi_ry"])
     req = src["request"]
     freqs = None if req is None else np.asarray(req.frequencies_ry) + float(src["efermi_ry"])
     src = dict(src, plan=window_sigma_plan(src["config"], head=src["head"],
@@ -1316,7 +1316,7 @@ def spm_screening(source: dict, *, mesh: Mesh, b_lo: int, n_active: int,
                config=config, f_eq=f_eq, rows=np.arange(enk_w.shape[0]), win=win, mu_ry=mu,
                variant=("production" if override is None else "override"),
                support_sites="" if override is None else override["text"], scratch=scratch,
-               efermi_ry=float(source["efermi_ry"]), linalg=source.get("linalg"), n=0)
+               efermi_ry=float(source["efermi_ry"]), n=0)
     if chi0_active is not None:
         # Read by gw.response_bank (response_support, response_quadrature): the
         # refit's own meta copy only; the block rules are held in "held".
@@ -1414,7 +1414,7 @@ def spm_refit(scr: dict, f_rows, *, label: str, census: bool = True, say=None):
     scr["n"] += 1
     import copy as _copy
     poles = tangential_window_source(handle, _copy.copy(scr["meta"]),
-                                      efermi_ry=scr["efermi_ry"], linalg=scr["linalg"])
+                                      efermi_ry=scr["efermi_ry"])
     return poles, rec
 
 

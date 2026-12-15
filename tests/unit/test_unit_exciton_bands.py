@@ -1030,7 +1030,7 @@ def test_refit_residual_reuses_full_blocks_but_preserves_clips_and_tail(monkeypa
     if jax.device_count() < 4:
         pytest.skip('requires four virtual CPU devices')
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ('x', 'y'))
-    resolve_device_budget_gb(linalg='distributed')
+    resolve_device_budget_gb()
     # Local units use the existing exact JAX eigensolver on the tiny Gram;
     # native P4 refit controls separately exercise the distributed provider.
     original_plan = distrib_la.plan

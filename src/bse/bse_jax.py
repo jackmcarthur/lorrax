@@ -1368,14 +1368,8 @@ def _report_environment(report, args):
         except Exception:  # noqa: BLE001
             params = {}
         deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-        try:
-            from gw.gw_config import linalg_resolution
-            _linalg_layout = linalg_resolution(params).layout
-        except Exception:  # noqa: BLE001
-            _linalg_layout = str(params.get("linalg") or "auto").strip().lower()
-        if deck_mem_gb > 0.0 or _linalg_layout != "local":
-            from common.gpu_utils import resolve_device_budget_gb
-            resolve_device_budget_gb(deck_mem_gb, _linalg_layout)
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb(deck_mem_gb)
         # Best-effort background NVRTC prewarm on BSE k-grid right at WFN open
         # (matches gw_jax.py so BSE overlaps header/kfft precompile with loading).
         try:
@@ -1476,7 +1470,6 @@ def _report_environment(report, args):
             tda=bool(args.tda), n_roots=int(args.n_eig), max_subspace=m_max_est,
             mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
             total_bytes=total_b, backend=backend,
-            linalg=str(params.get("linalg") or "auto"),
             include_w=not (bool(args.rpa) or not bool(args.bse)),
             densified=densified,
             nk_coarse=nk_coarse if densified else None,

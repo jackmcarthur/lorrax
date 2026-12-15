@@ -1077,7 +1077,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             n_windows=2 if args.density_mode == "scalar" else 3,
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
-            backend=backend, linalg=str(deck.get("linalg") or "auto"),
+            backend=backend,
         )
         report.memory_plan(plan)
 

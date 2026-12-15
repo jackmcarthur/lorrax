@@ -119,9 +119,9 @@ def test_downfold_run_resolves_budget_with_agree_hook_intact(
     seen_calls: list[float] = []
     orig_resolve = gpu_utils.resolve_device_budget_gb
 
-    def _spy_resolve(deck_gb: float = 0.0, linalg: str = "local") -> float:
+    def _spy_resolve(deck_gb: float = 0.0) -> float:
         seen_calls.append(float(deck_gb))
-        return orig_resolve(deck_gb, linalg=linalg)
+        return orig_resolve(deck_gb)
 
     monkeypatch.setattr(gpu_utils, "resolve_device_budget_gb", _spy_resolve)
 
@@ -699,7 +699,6 @@ def test_bse_densify_passes_need_x_false_to_compute_wfns_fi(mesh2x2, monkeypatch
         gw_config, "read_lorrax_input",
         lambda *a, **k: {"nval": nv, "ncond": nc + 4, "head_minibz_average": False},
     )
-    monkeypatch.setattr(gw_config, "resolve_distrib_la_batched_route", lambda *a, **k: "auto")
     monkeypatch.setattr(gw_config, "resolve_band_request", lambda *a, **k: None)
     monkeypatch.setattr(bw, "_parse_wfn_path", lambda *a, **k: "WFN.h5")
     monkeypatch.setattr(qp_wfn, "refuse_conflicting_qp_state_sources", lambda **k: None)

@@ -27,15 +27,14 @@ import pytest
 import runtime  # noqa: F401
 
 
-@pytest.mark.parametrize("linalg", ["distributed", "local"])
 @pytest.mark.parametrize("trs", [True, False])
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("backend", ["CUDA", "CPU"])
 def test_w24l_memory_plan_and_stage_inventory_exact_zero_byte_parity(
-    linalg, trs, restart, backend
+    trs, restart, backend
 ):
     """Unified ``_evaluate_gw_stage_model`` yields 0.0 B drift between ``memory_plan``
-    and ``stage_inventory`` across linalg, TRS, restart, and CPU/GPU."""
+    and ``stage_inventory`` across TRS, restart, and CPU/GPU."""
     from common import memory_plan as mp
     from gw import stage_inventory as inv
 
@@ -44,7 +43,7 @@ def test_w24l_memory_plan_and_stage_inventory_exact_zero_byte_parity(
 
     mesh_shape = (4, 4)
     ranks = 16
-    budget = 104.0e9 if backend == "CPU" else (63.4e9 if linalg == "distributed" else 66.35e9)
+    budget = 104.0e9 if backend == "CPU" else 63.4e9
     deck = inv.Deck(
         nk=9, n_parent=5, nq=5, ns=1, nb=5057, nb_qp=1216, ng=151000, ng_zeta=45000,
         fft=(128, 128, 128), nmu=45120, kgrid=(3, 3, 1), trs=trs, sys_dim=2,
@@ -53,17 +52,17 @@ def test_w24l_memory_plan_and_stage_inventory_exact_zero_byte_parity(
 
     prices = inv.stage_prices(
         deck, ranks, budget=budget, platform=backend, mesh_shape=mesh_shape,
-        linalg=linalg, restart=restart,
+        restart=restart,
     )
     hb = inv.host_bytes(
         deck, ranks, budget=budget, platform=backend, mesh_shape=mesh_shape,
-        linalg=linalg, restart=restart,
+        restart=restart,
     )
     plan = mp.build_gw_memory_plan(
         nk=deck.nk, n_parent=deck.n_parent, nq_irr=deck.nq,
         nb_sigma=deck.nb_qp, nb_chi=deck.nb, n_mu=deck.nmu, nspinor=deck.ns,
         mesh_shape=mesh_shape, budget_bytes=budget, limit_bytes=budget, total_bytes=budget,
-        linalg=linalg, backend=backend, ngkmax=deck.ng, ng_zeta=deck.ng_zeta,
+        backend=backend, ngkmax=deck.ng, ng_zeta=deck.ng_zeta,
         compute_mode=deck.compute_mode, sys_dim=deck.sys_dim,
         fft_grid=deck.fft, kgrid=deck.kgrid, trs_allowed=deck.trs,
         persist_w0=deck.persist_w0, write_zeta_file=deck.write_zeta_file,
@@ -76,9 +75,9 @@ def test_w24l_memory_plan_and_stage_inventory_exact_zero_byte_parity(
         assert by_stage["2. ISDF zeta & V(q)"].peak_bytes == prices["ISDF load"][0][1].bytes()
     else:
         fac_routes = dict(prices["zeta factor B"])
-        fac_chosen = fac_routes["local" if linalg == "local" else "distributed"].bytes()
+        fac_chosen = fac_routes["distributed"].bytes()
         st_min_p = mp._evaluate_gw_stage_model(
-            deck=deck, mesh_shape=mesh_shape, budget_bytes=budget, linalg=linalg,
+            deck=deck, mesh_shape=mesh_shape, budget_bytes=budget,
             backend=backend, restart=False, for_min_p=True, build_inventory=False,
         ).stages
         inv_s2 = max(
@@ -128,7 +127,7 @@ def test_w24l_stage_inventory_single_pass_shared_evaluator_cache(monkeypatch):
     orig_eval = mp._evaluate_gw_stage_model
 
     def _spy_eval(*args, **kwargs):
-        calls.append(kwargs.get("linalg"))
+        calls.append(kwargs.get("backend"))
         return orig_eval(*args, **kwargs)
 
     monkeypatch.setattr(mp, "_evaluate_gw_stage_model", _spy_eval)
@@ -137,10 +136,10 @@ def test_w24l_stage_inventory_single_pass_shared_evaluator_cache(monkeypatch):
         fft=(64, 64, 64), nmu=4096, kgrid=(3, 3, 1), trs=True, sys_dim=2,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
-    _ = inv.stage_prices(deck, 4, budget=32.0e9, platform="CUDA", linalg="distributed")
-    _ = inv.host_bytes(deck, 4, budget=32.0e9, platform="CUDA", linalg="distributed")
-    _ = inv.stage_bytes(deck, 4, budget=32.0e9, platform="CUDA", linalg="distributed")
-    assert calls == ["distributed"]
+    _ = inv.stage_prices(deck, 4, budget=32.0e9, platform="CUDA")
+    _ = inv.host_bytes(deck, 4, budget=32.0e9, platform="CUDA")
+    _ = inv.stage_bytes(deck, 4, budget=32.0e9, platform="CUDA")
+    assert calls == ["CUDA"]
 
 
 def test_w24l_processes_on_this_node_caches_by_topology_and_hostname(monkeypatch):

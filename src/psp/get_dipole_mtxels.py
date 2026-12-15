@@ -48,8 +48,7 @@ if TYPE_CHECKING:
 	wfn_fingerprint = band_sphere_spec = ALPHA_FS = _LAZY
 	gamma_apply = gamma_perm_phase = Meta = _LAZY
 	BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
-	read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
-	resolve_eigh_backend = resolve_four_current_representation = _LAZY
+	read_cohsex_input = resolve_four_current_representation = _LAZY
 	load_pseudopotentials = print_atomic_structure = _LAZY
 	padded_gvectors = momentum_matrix_k = _LAZY
 	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
@@ -94,7 +93,6 @@ def _load_deps():
 	from gw.gw_config import (
 		BispinorGWMode, LorraxConfig, coerce_bispinor_gw_mode,
 		read_lorrax_input as read_cohsex_input,
-		resolve_distrib_la_batched_route, resolve_eigh_backend,
 	)
 	from common.four_current_model import resolve_four_current_representation
 	from psp.pseudos import load_pseudopotentials, print_atomic_structure
@@ -1667,7 +1665,6 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
         nb_pt=int(nband_eff),
         mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
         total_bytes=total_b, backend=backend,
-        linalg=str((params or {}).get("linalg") or "auto"),
     )
     report.memory_plan(plan)
 
@@ -1865,8 +1862,8 @@ def _run_analytic_q0_stage(
         pt_path = _complete_parallel_transport(
             args, pt_path, wfn=wfn, sym=sym, mesh=mesh,
             nbands=pt_sweep_bands, bispinor=bispinor,
-            batched_route=resolve_distrib_la_batched_route(params),
-            eigh_backend=resolve_eigh_backend(params),
+            batched_route="auto",
+            eigh_backend="auto",
             rcond=float(args.parallel_transport_rcond),
             velocity_only=bool(args.parallel_transport_velocity_only),
             atol=float(args.parallel_transport_validation_atol),

@@ -253,8 +253,6 @@ class DownfoldProductionReport(ScientificProductionReport):
             ("report_residual", res_desc),
             ("write_bse_deck", "yes (stage bse.in)" if cfg.write_bse_deck else "no"),
         ]
-        if getattr(cfg, "linalg", ""):
-            rows.append(("linalg", str(cfg.linalg)))
         if cfg.centroids_file_small:
             rows.append(("small centroids", blocks.display_path(cfg.centroids_file_small, self.directory)))
         if cfg.parent_centroids_file:

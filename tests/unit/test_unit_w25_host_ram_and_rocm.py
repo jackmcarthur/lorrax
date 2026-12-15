@@ -201,7 +201,7 @@ def test_w25_isdf_pinned_burst_flush_ordering_p4(monkeypatch, tmp_path):
 
     saved_run = dict(memory._RUN)
     saved_hook = dict(memory._HOOK)
-    memory.set_budget(16.0e9, linalg="local")
+    memory.set_budget(16.0e9)
     try:
         mesh = _mesh4((2, 2))
         face = NamedSharding(mesh, P(None, "x", "y"))
@@ -899,12 +899,12 @@ def test_w25_lxkit_memory_bfc_first_withheld_no_double_charge(monkeypatch):
         monkeypatch.setattr(jax, "local_devices", lambda: [fake_rocm_dev])
         monkeypatch.setattr(jax, "local_device_count", lambda: 1)
 
-        for layout in ("local", "auto", "distributed"):
-            memory.resolve(0.0, linalg=layout, total=68.70e9)
-            assert memory.run()["first_withheld"] is True
-            assert memory.contexts(layouts=1).fixed == 0.0
+        memory.resolve(0.0, total=68.70e9)
+        assert memory.run()["first_withheld"] is True
+        assert memory.contexts(layouts=1).fixed == 0.0
 
-        # 4b. Non-enforced cuda_async (Perlmutter): distributed_context NOT withheld under local/auto.
+        # 4b. Non-enforced cuda_async (Perlmutter): distributed_context NOT withheld upfront;
+        #     deducted lazily once via note_distributed_context_open().
         cuda_leg = legs.LEGS["CUDA"]
         fake_cuda_dev = NS(
             device_kind="NVIDIA A100-SXM4-80GB",
@@ -914,16 +914,14 @@ def test_w25_lxkit_memory_bfc_first_withheld_no_double_charge(monkeypatch):
         monkeypatch.setattr(memory, "_leg", lambda: cuda_leg)
         monkeypatch.setattr(jax, "local_devices", lambda: [fake_cuda_dev])
 
-        memory.resolve(0.0, linalg="auto", total=85.0e9)
+        memory.resolve(0.0, total=85.0e9)
         assert memory.run()["first_withheld"] is False
         assert memory.contexts(layouts=1).fixed == pytest.approx(3.6e9)
-
-        memory.resolve(0.0, linalg="distributed", total=85.0e9)
-        assert memory.run()["first_withheld"] is False
+        memory.note_distributed_context_open()
         assert memory.contexts(layouts=1).fixed == 0.0
 
         # 4c. Backwards-compatible default in set_budget: first_withheld=False.
-        memory.set_budget(60.0e9, linalg="auto")
+        memory.set_budget(60.0e9)
         assert memory.run()["first_withheld"] is False
         assert memory.contexts(layouts=1).fixed == pytest.approx(3.6e9)
     finally:
@@ -957,17 +955,15 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
     assert inv.BUDGET == {"local": 66.35 * inv.GB, "distributed": 63.4 * inv.GB}
     assert inv.host_share_for_platform("CUDA") == pytest.approx(51.2e9)
     assert inv.host_share_for_platform("ROCM") == pytest.approx(0.8 * 512.0 * (1024.0 ** 3) / 8.0)
-    assert inv.default_budget_for_platform("ROCM", "auto") == pytest.approx(48.99e9)
-    assert inv.default_budget_for_platform("ROCM", "distributed") == pytest.approx(48.99e9)
-    assert inv.default_budget_for_platform("CUDA", "distributed") == pytest.approx(63.4e9)
-    assert inv.default_budget_for_platform("CUDA", "local") == pytest.approx(66.35e9)
+    assert inv.default_budget_for_platform("ROCM") == pytest.approx(48.99e9)
+    assert inv.default_budget_for_platform("CUDA") == pytest.approx(66.35e9)
 
-    # 5c. On ROCM, ctx1_pending == 0.0 under linalg="auto" (no double-charged 3.6 GB!).
+    # 5c. On ROCM, ctx1_pending == 0.0 (no double-charged 3.6 GB!).
     d_small = inv.Deck(
         nk=4, n_parent=2, nq=2, ns=2, nb=3264, nb_qp=832, ng=229376,
         fft=(128, 128, 250), nmu=16320, kgrid=(2, 2, 1), sys_dim=2,
     )
-    prices_rocm = inv.stage_prices(d_small, 4, budget=48.99e9, platform="ROCM", linalg="auto")
+    prices_rocm = inv.stage_prices(d_small, 4, budget=48.99e9, platform="ROCM")
     assert dict(prices_rocm["W"])["distributed"].outside.fixed == 0.0
 
     # 5d. disk_backed_v propagates into memory_plan host peak at 73k (Q=5, P=16)
@@ -981,12 +977,12 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
     m_73k_restart = mp._evaluate_gw_stage_model(
-        deck=d_73k, mesh_shape=(4, 4), budget_bytes=63.4e9, linalg="distributed",
+        deck=d_73k, mesh_shape=(4, 4), budget_bytes=63.4e9,
         backend="cuda", restart=True, build_inventory=False,
     )
     assert m_73k_restart.host_extra == pytest.approx(1.5625 * qm_73k)
     m_73k_rocm = mp._evaluate_gw_stage_model(
-        deck=d_73k, mesh_shape=(4, 4), budget_bytes=48.99e9, linalg="distributed",
+        deck=d_73k, mesh_shape=(4, 4), budget_bytes=48.99e9,
         backend="ROCM", restart=True, build_inventory=False,
     )
     assert m_73k_rocm.host_extra == pytest.approx(1.5625 * qm_73k)
@@ -1005,13 +1001,13 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
     dip_big = mp.build_dipole_memory_plan(
         nk_full=9, nk_irr=5, nb_head=20032, nspinor=1, ngkmax=200000,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        backend="CUDA", linalg="auto",
+        backend="CUDA",
     )
     assert dip_big.peak_bytes > 10.0e9  # old formula capped at ~3.2 GB!
     dip_p1 = mp.build_dipole_memory_plan(
         nk_full=9, nk_irr=5, nb_head=20032, nspinor=1, ngkmax=200000,
         mesh_shape=(1, 1), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        backend="CUDA", linalg="auto",
+        backend="CUDA",
     )
     assert dip_p1.peak_bytes > 63.4e9
     assert dip_p1.min_square_p is not None and dip_p1.min_square_p >= 4

@@ -333,7 +333,7 @@ def test_factor_c_q_distributed_face_1q_consume_parity_and_precompile(monkeypatc
     saved_cache = dict(isdf_core._charge_face_cache)
     try:
         memory.reset()
-        memory.set_budget(16e9, limit_bytes=20e9, linalg="distributed")
+        memory.set_budget(16e9, limit_bytes=20e9)
         monkeypatch.setattr(distrib_la, "plan", fake_plan)
         monkeypatch.setattr(distrib_la, "workspace_bytes_per_rank", fake_ws)
         isdf_core._charge_face_cache.clear()
@@ -445,7 +445,7 @@ def test_factor_c_q_local_batch_reshard_untouched_with_consume_true(monkeypatch)
     saved_cache = dict(isdf_core._charge_face_cache)
     try:
         memory.reset()
-        memory.set_budget(16e9, limit_bytes=20e9, linalg="local")
+        memory.set_budget(16e9, limit_bytes=20e9)
         isdf_core._charge_face_cache.clear()
         c_dev = device_put_process_local(c_np, face)
         cplus.take_rank()

@@ -54,7 +54,7 @@ from common.units import RYD_TO_EV
 from runtime.padding import PaddedAxis
 from .gw_config import (
     BRACKET_SCHEME_DEFAULT, ComputeMode, SigmaChannel, coerce_compute_mode,
-    band_extrapolation_is_consumable, linalg_resolution,
+    band_extrapolation_is_consumable,
     mpa_sigma_runs_scalar_executor,
     mode_builds_channels, refuse_explicit_gij,
     refuse_unimplemented_compute_mode,
@@ -1805,8 +1805,7 @@ def _compute_mpa_sigma(
                 publish_window_source(
                     member="tangential", wfns=wfns, meta=meta, config=config,
                     model=dict(W_by_role["tangential"]), head=_hd_pub, efermi_ry=sigma_efermi_ry,
-                    request=request, occupation_state=occupation_state,
-                    linalg=linalg_resolution({"linalg": config.backend.linalg}).layout)
+                    request=request, occupation_state=occupation_state)
             return finalize(_checkpoint_values(restored[0], request, mesh_xy), restored[1])
     import time
     sweep_started = time.monotonic()
@@ -1832,7 +1831,6 @@ def _compute_mpa_sigma(
         sector_result = compute_sector_sigma(
             sector_handle, (wfns, wfns_transverse), mu_bases, meta, mesh_xy,
             lorentz_shell=lorentz_shell,
-            linalg=linalg_resolution({"linalg": config.backend.linalg}).layout,
             **body_options)
         if lorentz_output:
             body, (ct_shell, tt_shell) = sector_result
@@ -1858,7 +1856,7 @@ def _compute_mpa_sigma(
         body = compute_sigma_c_mpa_omega_grid(
             wfns, fit_path, meta, mesh_xy, sigma_w_model=sigma_w_model,
             fit_identity=fit_identity, fit_digest=fit_digest,
-            linalg=linalg_resolution({"linalg": config.backend.linalg}).layout, **body_options)
+            **body_options)
     head_diag = None
     if head is not None:
         if iteration_head is None:
@@ -1898,8 +1896,7 @@ def _compute_mpa_sigma(
         publish_window_source(
             member="tangential", wfns=wfns, meta=meta, config=config,
             model=dict(W_by_role["tangential"]), head=head_diag, efermi_ry=sigma_efermi_ry,
-            request=request, occupation_state=occupation_state,
-            linalg=linalg_resolution({"linalg": config.backend.linalg}).layout)
+            request=request, occupation_state=occupation_state)
     body_omega, body_odd = body.sigma_c_kij, body.sigma_c_odd_kij
     body_unextrap = extrap_payload = None
     if plan is not None:

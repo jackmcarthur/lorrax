@@ -354,7 +354,6 @@ def _make_cfg(
     *,
     w_model: str = "tangential",
     diagrams=None,
-    linalg: str = "local",
     bispinor: bool = False,
 ):
     from gw.gw_config import (
@@ -382,7 +381,7 @@ def _make_cfg(
         sigma=NS(w_model=w_model),
         screening=NS(diagrams=diag, source="compute"),
         head=NS(correction=HeadCorrection.OFF),
-        backend=NS(linalg=linalg, w_dyson_solver=linalg, distrib_la_batched_route="batch_reshard"),
+        backend=NS(),
         minimax_config=MinimaxConfig(target_error=1e-5),
         debug=NS(write_w=False, sigma_freq_debug_output=False),
     )
@@ -616,7 +615,7 @@ def test_w29_3_staged_1q_coulomb_roots_donated_dyson_and_f_vacation_p4(monkeypat
     meta.tangential_capacity = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=1 << 36)
     meta.tangential_capacity.live_stages = ()
     sym = NS(q_irr_full_idx=np.arange(nq, dtype=np.int64))
-    cfg = _make_cfg(w_model="tangential", linalg="local")
+    cfg = _make_cfg(w_model="tangential")
 
     rel_ts_cache()
     try:
@@ -775,7 +774,7 @@ def test_w29_4_shared_2d_subtile_tangential_direct_and_streamed_bank_p4(
     )
     wfns, meta, sym = fx["wfns"], fx["meta"], fx["sym"]
     q_ids = tuple(int(v) for v in np.asarray(sym.q_irr_full_idx, dtype=np.int64))
-    cfg = _make_cfg(w_model="tangential", linalg="local")
+    cfg = _make_cfg(w_model="tangential")
 
     # Two representative upper-half-plane frequencies (1 imag, 1 complex off-axis)
     z_pts = np.asarray([0.0 + 0.45j, 0.35 + 0.55j], dtype=np.complex128)
@@ -860,7 +859,7 @@ def test_w29_4b_shared_2d_subtile_gnppm_minimax_parity_p4(monkeypatch):
     fx = _build_ibz_crystal_fixture(mesh, trs_allowed=True, seed=29450, one_x_psi=True)
     wfns, meta, sym = fx["wfns"], fx["meta"], fx["sym"]
     q_ibz = tuple(int(v) for v in np.asarray(sym.q_irr_full_idx, dtype=np.int64))
-    cfg = _make_cfg(w_model="gn_ppm", linalg="local")
+    cfg = _make_cfg(w_model="gn_ppm")
 
     with F.xla_reference():
         quad, e_ref = build_static_quadrature(

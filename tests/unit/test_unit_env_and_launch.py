@@ -172,7 +172,7 @@ def test_gw_report_default_concise_and_verbose_detailed(tmp_path):
     deck.write_text("[cohsex]\nsys_dim = 3\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
                     "head_correction = full\nnumber_bands = 100\nnval = 20\nncond = 10\n"
                     "sigma_omega_min_ev = -10.0\nsigma_omega_max_ev = 10.0\n"
-                    "mpa_sampling_alpha = 2\nlinalg = distributed\n")
+                    "mpa_sampling_alpha = 2\n")
     cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False,
                                        runtime_platform="CUDA", print_fn=lambda *a: None)
     ns = types.SimpleNamespace
@@ -362,8 +362,7 @@ def test_gw_report_redesign_contracts(tmp_path):
     # 5. Full report narrative order, shifted k-grid (2 decimals), clean RESULTS, 5 meV rule.
     deck = tmp_path / "gw.in"
     deck.write_text("[cohsex]\nsys_dim = 2\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
-                    "head_correction = full\nnumber_bands = 100\nnval = 20\nncond = 10\n"
-                    "linalg = auto\n")
+                    "head_correction = full\nnumber_bands = 100\nnval = 20\nncond = 10\n")
     cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False,
                                        runtime_platform="CUDA", print_fn=lambda *a: None)
     ns = types.SimpleNamespace
@@ -416,14 +415,14 @@ def test_gw_report_redesign_contracts(tmp_path):
     rep.finish(wall=10.0)
     txt = out.read_text()
     assert "RESOURCES" in txt and "CPU cores" in txt and "  mesh " not in txt
-    assert "PARAMETERS" in txt and "linalg" in txt
+    assert "PARAMETERS" in txt
     assert "zeta_rcond" in txt and "broadening eta" in txt and "Sigma omega grid" in txt
     assert "degeneracy avg" in txt and "artifact store" in txt
     assert "MPA sampling" not in txt
     assert txt.index("INPUT FILES") < txt.index("WAVEFUNCTIONS")
     assert "AUXILIARY INPUT FILES" not in txt
     param_pos = txt.index("PARAMETERS")
-    assert txt.index("broadening eta", param_pos) < txt.index("linalg", param_pos)
+    assert txt.index("broadening eta", param_pos) < txt.index("artifact store", param_pos)
     assert "shifted (0.50, 0.50, 0.50)" in txt
     assert "  bands            100\n" in txt
     assert "non-collinear two-component" in txt
@@ -453,7 +452,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
 
     deck = tmp_path / "ht.in"
     deck.write_text("[cohsex]\nsys_dim = 2\nwfn_file = WFN.h5\ncentroids_file = c.txt\n"
-                    "nval = 4\nncond = 4\nlinalg = auto\n")
+                    "nval = 4\nncond = 4\n")
     (tmp_path / "c.txt").write_text("0.0 0.0 0.0\n")
     gal = tmp_path / "galerkin_dft.h5"
     gal.write_bytes(b"0" * 4096)
@@ -493,7 +492,6 @@ def test_htransform_report_redesign_contracts(tmp_path):
         rep.intro(
             input_file=str(deck), args=args, params=params, wfn=wfn, sym=sym,
             wfn_path=str(tmp_path / "WFN.h5"), energy_source=esrc,
-            eigh_backend="auto", batched_route="auto", linalg_layout="auto",
             n_return_bands=8, guard_bands=4, kpath_data=kpath_data,
             fine_enabled=False, centroid_path=str(tmp_path / "c.txt"),
             basis_cache_path=str(gal), material_class="insulator",
@@ -564,7 +562,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
     ):
         assert must in ht_txt, f"missing {must!r} in:\n{ht_txt}"
     param_pos = ht_txt.index("PARAMETERS")
-    assert ht_txt.index("guard_bands", param_pos) < ht_txt.index("  linalg ", param_pos)
+    assert ht_txt.index("guard_bands", param_pos) < ht_txt.index("subspace eigh", param_pos)
     assert "INPUT FILES" in ht_txt
     assert ht_txt.index("INPUT FILES") < ht_txt.index("WAVEFUNCTIONS")
     assert "K POINTS (IBZ" not in ht_txt

@@ -311,7 +311,6 @@ def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch)
     )
 
     monkeypatch.setattr(gw_config, "read_lorrax_input", lambda *a, **k: {"nval": nv, "ncond": nc + 4, "head_minibz_average": False})
-    monkeypatch.setattr(gw_config, "resolve_distrib_la_batched_route", lambda *a, **k: "auto")
     monkeypatch.setattr(gw_config, "resolve_band_request", lambda *a, **k: None)
     monkeypatch.setattr(bw, "_parse_wfn_path", lambda *a, **k: "WFN.h5")
     monkeypatch.setattr(qp_wfn, "refuse_conflicting_qp_state_sources", lambda **k: None)
@@ -674,7 +673,7 @@ def test_estimate_bse_n_mu_reads_restart_h5_first_and_memory_plan_calibration(tm
         nk_bse=9, n_val=256, n_cond=256, n_mu=45120, nspinor=1,
         tda=True, n_roots=20, max_subspace=200,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        backend="CUDA", linalg="distributed",
+        backend="CUDA",
     )
     assert 50.5e9 <= p_native.peak_bytes <= 51.8e9
     assert p_native.stages[0].name == "1. Inputs & W_ifft"

@@ -530,7 +530,6 @@ All 30 gates are auto-discovered by `bash tools/release_check.sh` (no GPU requir
 | `test_spill_and_backend_hygiene_lint.py` | Rules 9A–9E: `RankLocalScratchFile` single scratch-spill owner, `<= 256 MiB` stage cap, PHDF5 `has_side_effect=True`, `COMMIT_STATE=1` abort guard, CUDA/ROCm backend hygiene |
 | `test_wfn_fft_centralization_lint.py` | centralizes wavefunction 3-D G-sphere ↔ FFT-box transforms in `common.sphere_fft.SphereBoxPlan` and forbids ad-hoc direct-DFT phase GEMMs |
 | `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
-| `test_linalg_flag_forwarding.py` | forwards `linalg` / dense-LA backend flags through every driver and helper |
 | `test_fft_shardmap_context.py` | `local_{i,}fftn3` called only inside a `shard_map` builder (or ratcheted exception) |
 | `test_runtime_first.py` | `runtime` (and `blas_env.tune_at_import`) imported before `numpy`/`scipy`/`jax`/`h5py` |
 | `test_runtime_cli_imports.py` | runtime library modules never import standalone CLI drivers |

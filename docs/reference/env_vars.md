@@ -42,6 +42,7 @@ with the run.
 | `LORRAX_DIAG_TRANSVERSE_HARTREE` | unset | retired (refuses) | Removed 2026-11-14; a set value refuses at GW start-up (`GATE bispinor_diag_switch_retired`, `common/bispinor_diag.py`): use the input-file key `bispinor_transverse_hartree`. |
 | `LORRAX_DIAG_TT_EXCHANGE_SKIP_BANDS` | unset | retired (refuses) | Removed 2026-11-14; a set value refuses at GW start-up (`GATE bispinor_diag_switch_retired`, `common/bispinor_diag.py`): use the input-file key `bispinor_transverse_exchange_skip_bands`. |
 | `LORRAX_ALLOW_LEGACY_UNSTAMPED` | unset (`0`) | routing-affecting | *bool*. Opts into reading legacy unstamped `kin_ion.h5` or v1 `isdf_tensors_*.h5` bundles lacking provenance stamps (`file_io/tagged_arrays.py::allow_legacy_unstamped`, twin of config `allow_legacy_unstamped_restart`). |
+| `LORRAX_FORCE_DISTRIBUTED_LA` | unset (`0`) | routing-affecting (test hook) | *bool* (`lxkit.memory.force_distributed_la`). Internal test hook forcing distributed/face dense-LA execution on multi-device meshes (`P > 1`) even when small matrices fit locally (used by `tests/hsuite/chain.py` to exercise cuSOLVERMp/ELPA on tiny fixtures without weakening capacity gates). |
 
 ---
 

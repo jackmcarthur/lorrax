@@ -15,7 +15,7 @@ import distrib_la.nonnegative as nn
 import distrib_la.workspace as ws
 from distrib_la import plan
 from distrib_la.resolve import resolve_backend
-resolve_device_budget_gb(linalg='distributed')
+resolve_device_budget_gb()
 mesh=prepare_mesh(stack.mesh);memory.set_nmu(2)
 original=nn._lower;rows=[];executions=[];force=dict(local=False,both=False)
 def lower(fn,operands,mesh,label,**kwargs):
