@@ -14,8 +14,45 @@ from common.collectives import device_put_process_local_cached
 from gw.ppm_accumulators import _run_priced
 from gw.sigma_box_plan import pole_edge_selectors
 
-from .poles import DiskPoleSource
+from .poles import DiskPoleSource, _pole_range
 from .sigma_windows import _stats_all_poles, summarize_sigma_poles
+
+
+@lru_cache(maxsize=1)
+def _pole_field_counts():
+    """``(n_nonfinite, n_bad_causal)`` of a pole field as one fused program."""
+    @jax.jit
+    def counts(Omega, residue, odd_residue):
+        finite = (jnp.isfinite(jnp.real(Omega))
+                  & jnp.isfinite(jnp.imag(Omega))
+                  & jnp.isfinite(jnp.real(residue))
+                  & jnp.isfinite(jnp.imag(residue)))
+        if odd_residue is None:
+            live = jnp.abs(residue) > 0.0
+        else:
+            finite = (finite
+                      & jnp.isfinite(jnp.real(odd_residue))
+                      & jnp.isfinite(jnp.imag(odd_residue)))
+            live = ((jnp.abs(residue + odd_residue) > 0.0)
+                    | (jnp.abs(residue - odd_residue) > 0.0))
+        bad_causal = live & ((jnp.real(Omega) <= 0.0)
+                             | (jnp.imag(Omega) > 0.0))
+        return (jnp.sum(~finite, dtype=jnp.int64),
+                jnp.sum(bad_causal, dtype=jnp.int64))
+    return counts
+
+
+def refuse_bad_pole_fields(Omega, residue, odd_residue=None, *, where):
+    """Refuse non-finite elements and live poles off the causal half-plane."""
+    n_nonfinite, n_bad_causal = map(int, jax.device_get(
+        _pole_field_counts()(Omega, residue, odd_residue)))
+    if n_nonfinite:
+        raise ValueError(
+            f"{where} refuses {n_nonfinite} non-finite pole/residue elements")
+    if n_bad_causal:
+        raise ValueError(
+            f"{where} refuses {n_bad_causal} live poles with Re Omega <= 0 "
+            "or Im Omega > 0")
 
 
 def _geometry_residue(B, B_odd):
@@ -663,7 +700,6 @@ class MemoryPoleSource:
                  already_packed=False, active_mask=None, host_staged=False,
                  owns_disk_spills: bool | None = None):
         from common import collectives as _coll
-        from file_io.mpa_store import refuse_bad_pole_fields
         from runtime.padding import padded_mu_extent
 
         self.host_staged = bool(host_staged)
@@ -1210,7 +1246,6 @@ class MemoryPoleSource:
 
     def read(self, pole_slice=None, *, unfold=False, return_sharded=False,
              to_unit=None, include_odd=False, consume=False):
-        from file_io.mpa_store import _pole_range
         if not return_sharded or to_unit not in (None, "Ry"):
             raise ValueError(
                 "MemoryPoleSource serves sharded Ry batches only; got "

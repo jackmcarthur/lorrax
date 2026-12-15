@@ -1854,7 +1854,7 @@ def compute_sigma_c_cd_omega_grid(
     if band_brackets is not None or band_counts is not None:
         raise NotImplementedError(
             "GATE cd_band_extrapolation_unimplemented: use_band_extrapolation got: true; "
-            "want: false with sigma_frequency_integration = contour_deformation; why: the CD "
+            "want: false with compute_mode = cd; why: the CD "
             "accumulator does not yet partition its l-sum into the bracket counts (IMPLEMENTATION LIMIT)")
     if omega_eta_ry is not None:
         raise ValueError("GATE cd_single_eta: sigma_omega_patches_ev names a per-window eta; want: one eta "

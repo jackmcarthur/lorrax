@@ -409,7 +409,6 @@ def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(
     from gw.tangential_recipe import shared_real_pole_v1_r3b
     from runtime import aot_memory
     from symmetry_maps import build_qgrid_trs_policy, project_little_group_operator, qgrid_trs, trs_project_self_negative_q_rows
-    import file_io.mpa_store as mpa_store
 
     rng = np.random.default_rng(700)
     # 1. project_little_group_operator (local/nonlocal, TRS/non-TRS, c64, fast cache & compact HLO)
@@ -483,7 +482,7 @@ def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(
     LC.finish(LC.begin(cdev, config=cfg_l, meta=meta_l, sym=None, centroid_indices=None, wedge=({"q_irr_frac": q3},), mesh_xy=mesh2x2), wdev)
     assert set(LC._LR_COMPILED) == k_before
 
-    # 4. ladder_tangential checks + ladder_head_fit (2 batched callbacks) + streaming on_z
+    # 4. ladder_tangential checks + ladder_head_fit (2 batched callbacks)
     wc_ = wf.put(wf.cgrand(rng, 2, 8, 8), mesh2x2, P(None, "x", "y"))
     got_ck = np.asarray(jax.device_get(_first_sample_checks(mesh2x2)(wc_, wc_ + 1e-8, wf.put(np.zeros((2, 8, 8), np.complex128), mesh2x2, P(None, "x", "y")), wf.put(np.full((2, 8, 8), 2.0 + 0j), mesh2x2, P(None, "x", "y")), wf.put(np.full((2, 8, 8), 1e-9 + 0j), mesh2x2, P(None, "x", "y")), wf.put(np.full((2, 8, 8), 0.5 + 0j), mesh2x2, P(None, "x", "y")))))
     assert got_ck[0] == pytest.approx(float(jax.device_get(_relative_difference(mesh2x2)(wc_, wc_ + 1e-8))), rel=1e-14) and got_ck[1] == 0.0
@@ -494,20 +493,6 @@ def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(
         return dict(z=z, Wc=np.sum(2 * om * res / (s - om ** 2), 1), dWc_ds=-np.sum(2 * om * res / (s - om ** 2) ** 2, 1), vc0=12.0, M1=np.sum(om * res), M3=np.sum(om ** 3 * res))
     rec_h = dict(eta_ev=0.25, bank_rule_tolerance=1e-8, direction_cutoff=1e-3, accuracy="production", fit_ids=[0, 1, 2], held_ids=[3, 4], z_ry=[0.3 + 0.15j, 0.8 + 0.15j, 1.5 + 0.15j, 0.55 + 0.15j, 0.4j], distinct_id=[0, 1, 2, 3, 4])
     assert fit_ladder_head_actions(ev_h, rec_h, [0j, 0.4 + 0.2j, 1j, 2 + 0.2j], gap=0.12, mesh=mesh2x2)[0]["completion"] is True and len(bsizes) == 2
-    written = []
-    monkeypatch.setattr(sb, "prepare_ladder_restart", lambda *a, **k: None)
-    monkeypatch.setattr(sb, "_assert_wedge_matches_run", lambda *a, **k: None)
-    monkeypatch.setattr(sb, "_finalize_ladder_head", lambda *a, **k: "ok")
-    monkeypatch.setattr(mpa_store, "write_w_slab_collective", lambda p, ds, i, arr, **kw: written.append(i))
-    def fake_lw(tf, z_all, m_, **kw):
-        assert kw.get("on_z") is not None
-        for i, z in enumerate(z_all):
-            kw["on_z"](i, complex(z), wf.put(np.zeros((2, 4, 4), np.complex128), mesh2x2, P(None, "x", "y")))
-        return SimpleNamespace(wc=None)
-    monkeypatch.setattr(sb, "_ladder_wedge", fake_lw)
-    src_lw = sb.make_ladder_wc_source(None, None, quad=None, e_ref=0.0, sym=None, centroid_indices=None, config=SimpleNamespace(input_file="d.in"), meta=None, mesh_xy=mesh2x2, tensors_filename="r.h5", head_resolver=SimpleNamespace(wfn=None))
-    assert src_lw("s.h5", wf.put(np.zeros((2, 4, 4), np.complex128), mesh2x2, P(None, "x", "y")), np.array([0j, 1j, 2j]), np.array([0, 1]), SimpleNamespace(n_rmu=4, mu_basis=None), mesh2x2, wc_ready=np.array([False, True, False])) == "ok"
-    assert written == [0, 2]
 
     # 5. CD-GW cached kernels, donated Dyson, empty knot chunk skip & repeat bit-exact
     assert len(cd.cd_accumulator_code_digest()) == 64

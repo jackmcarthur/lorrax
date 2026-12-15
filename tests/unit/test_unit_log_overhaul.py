@@ -495,7 +495,7 @@ def test_gw_modes_quadrature_and_sanity_warning_classification(tmp_path):
         return {"name": name, "path": path, "inclusive": inc, "self": inc, "peak_self": peak}
 
     lad_cfg = types.SimpleNamespace(
-        compute_mode=types.SimpleNamespace(value="mpa"),
+        compute_mode=types.SimpleNamespace(value="tangential"),
         screening_diagrams=types.SimpleNamespace(value="w_bse"),
     )
     lad_recs = [
@@ -568,31 +568,34 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
     gw_disk_txt = "\n".join(mp.memory_plan_lines(gw_disk, verbose=False))
     assert "scratch disk" in gw_disk_txt and "streamed chi0/W bank" in gw_disk_txt
 
-    # 2. METHOD is terse QE-style, accurately distinguishes MPA/CD/tangential, and drops CC/TT jargon.
-    def _mk_cfg(mode_v, freq_int="pole_model", sys_dim=3, diagrams="w_rpa"):
+    # 2. METHOD is terse QE-style, accurately distinguishes CD/tangential, and drops CC/TT jargon.
+    def _mk_cfg(mode_v, sys_dim=3, diagrams="w_rpa"):
         return types.SimpleNamespace(
-            compute_mode=types.SimpleNamespace(value=mode_v, needs_screening=(mode_v != "x_only"), is_pole_route=True),
+            compute_mode=types.SimpleNamespace(
+                value=mode_v,
+                needs_screening=(mode_v != "x_only"),
+                is_pole_route=(mode_v == "tangential"),
+            ),
             qp_solver=types.SimpleNamespace(value="one_shot_dft"),
             screening=types.SimpleNamespace(diagrams=types.SimpleNamespace(value=diagrams), source="compute"),
             head=types.SimpleNamespace(
-                correction=types.SimpleNamespace(value="full" if freq_int != "contour_deformation" else "off"),
+                correction=types.SimpleNamespace(value="full" if mode_v != "cd" else "off"),
                 wcoul0_source="s_tensor", dense_file="", head_minibz_average=False,
                 mc_average_vcoul_body=True, mc_average_placement="off",
                 vhead=None, whead_0freq=None, whead_imfreq=None,
             ),
-            sigma=types.SimpleNamespace(frequency_integration=freq_int),
+            sigma=types.SimpleNamespace(frequency_integration=("contour_deformation" if mode_v == "cd" else "pole_model")),
             ppm=types.SimpleNamespace(omega_p=1.0),
             sys_dim=sys_dim, bispinor=False, paths=types.SimpleNamespace(hubbard_input=None),
             write_restart_tensors=False,
         )
 
-    mpa_m = dict(method_rows(_mk_cfg("mpa")))
-    assert mpa_m["calculation"] == "G0W0 (MPA)"
-    assert mpa_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
-    assert "double-parallel MPA" in mpa_m["screening"]
-    assert "tangential" not in mpa_m["screening"]
-    assert "3D mini-BZ MC avg" in mpa_m["q!=0 Coulomb"]
-    cd_m = dict(method_rows(_mk_cfg("mpa", freq_int="contour_deformation")))
+    tan_m = dict(method_rows(_mk_cfg("tangential")))
+    assert tan_m["calculation"] == "G0W0 (tangential)"
+    assert tan_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
+    assert "tangential" in tan_m["screening"]
+    assert "3D mini-BZ MC avg" in tan_m["q!=0 Coulomb"]
+    cd_m = dict(method_rows(_mk_cfg("cd")))
     assert cd_m["calculation"] == "G0W0 (contour-deformation)" and "tangential" not in cd_m["screening"]
     lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
     assert lad_m["q->0 head"] == "micro-reducible resolvent (dipole.h5)"

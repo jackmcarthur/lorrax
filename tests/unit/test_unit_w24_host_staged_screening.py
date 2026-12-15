@@ -377,7 +377,6 @@ def _make_gn_ppm_config(*, fallback_omega: float = 2.0, invalid_mode: str = "sta
         varpi_near_ry=0.1,
         varpi_far_ry=1.0,
         metal_origin_shift_ry=None,
-        pole_batch_size=4,
     )
     return NS(
         compute_mode=ComputeMode.GN_PPM,
@@ -573,7 +572,7 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
         ("static_photon", dict(static_photon=True)),
         ("head_channel", dict(has_head_channel=True)),
         ("observing", dict(observing=True)),
-        ("mpa_mode", dict(mode=ComputeMode.MPA)),
+        ("cd_mode", dict(mode=ComputeMode.CD)),
     ]:
         p_dis = screening_host_staging_plan(
             n_mu=73728, n_q=8, ranks=64, F_bytes=10e9,

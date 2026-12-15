@@ -633,7 +633,7 @@ def _evaluate_gw_stage_model(
     mode = str(deck.compute_mode or "tangential").strip().lower()
     diagrams_s = str(getattr(deck, "screening_diagrams", "w_rpa") or "w_rpa").strip().lower()
     n_pole = int(deck.n_pole)
-    is_tangential = mode in ("mpa", "tangential", "full_tangential")
+    is_tangential = mode in ("tangential", "full_tangential")
     is_scalar_tangential = (
         mode in ("tangential", "full_tangential")
         and (not bispinor)
@@ -1409,7 +1409,7 @@ def _evaluate_gw_stage_model(
                      ("1-q streamed unpack + 256 MiB SlabIO staging" if scr_host_staged
                       else "q-chunk unpack (<= max(M, 256 MiB)) + 256 MiB SlabIO staging"))
 
-        # 4. Pole fit (only tangential / MPA)
+        # 4. Pole fit (only tangential)
         if is_tangential:
             r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
             r_est = max(1, r_est)
@@ -1654,7 +1654,7 @@ def _evaluate_gw_stage_model(
         sig_pass_face_mp = max(sig_pass_face, tan_ws)
         sig_pass_axis_mp = max(sig_pass_axis, tan_ws) if row_win is not None else sig_pass_axis
     else:
-        if n_pole > 0 and mode != "mpa":
+        if n_pole > 0 and mode != "cd":
             tan_budget = max(1.0, budget - (2.0 * QM + F))
             tan_info = inv._tangential_route(deck, ranks, budget=tan_budget, mesh_shape=(px, py))
             row_win = tan_info["row_window"]
@@ -1667,17 +1667,6 @@ def _evaluate_gw_stage_model(
             tau_res = 2.0 * QM + F + tan_info["resident"] + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = max(sig_pass_face, tan_ws)
             sig_pass_axis_mp = max(sig_pass_axis, tan_ws)
-        elif mode == "mpa":
-            # Non-tangential MPA holds a pole batch of min(max(1, n_pole), 4) complex
-            # poles on device: Omega + B (2*QM/pole) with TRS, or Omega + B + B_odd +
-            # B_branch (4*QM/pole) when TRS is broken (matching mpa/sigma.py).
-            n_p_tot = max(1, n_pole)
-            n_p_batch = min(n_p_tot, 4)
-            pole_store = (2.0 if trs_allowed else 4.0) * float(n_p_batch) * QM
-            pole_host = (2.0 if trs_allowed else 3.0) * float(n_p_tot) * QM
-            tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
-            sig_pass_face_mp = sig_pass_face
-            sig_pass_axis_mp = sig_pass_axis
         else:
             tau_res = v_kept + 2.0 * QM + F + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = sig_pass_face
@@ -1692,7 +1681,7 @@ def _evaluate_gw_stage_model(
 
     disk_backed_poles = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_poles", False))
     pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
-    is_pole_batch = bool(is_ppm or mode == "mpa")
+    is_pole_batch = bool(is_ppm)
 
     def _select_tau_sweep(res_bytes: float, axis_new: float, face_new: float):
         if is_pole_batch and pole_store > 0.0:

@@ -64,7 +64,21 @@ DECK_KEYS: dict[tuple[str, str], str | Rename] = {
                                  "occupied boundary, not a 0-based band index"),
     # 2026-10-22: the tangential W model is its own compute_mode.
     ("gw", "sigma_w_model"): Rename("compute_mode = tangential",
-                                    "or `compute_mode = mpa` for the elementwise model"),
+                                    "elementwise body MPA was removed; use `compute_mode = tangential` or `compute_mode = cd`"),
+    # 2026-12-15: elementwise body MPA and bgw_q0shift removed; CD is its own compute_mode.
+    ("gw", "sigma_frequency_integration"): Rename(
+        "compute_mode = cd",
+        "contour deformation is now `compute_mode = cd` (pole models use `compute_mode = tangential`)"),
+    ("gw", "mpa_fit_reuse_file"): Rename(
+        "", "elementwise body MPA was removed; use `compute_mode = tangential` or `compute_mode = cd`"),
+    ("gw", "mpa_overwrite_completed_artifacts"): Rename(
+        "", "elementwise body MPA was removed; use `compute_mode = tangential` or `compute_mode = cd`"),
+    ("gw", "mpa_pole_batch_size"): Rename(
+        "", "elementwise body MPA was removed; pole batching is planner-owned"),
+    ("gw", "bgw_metal_q0_treatment"): Rename(
+        "", "bgw_q0shift was removed with elementwise body MPA; LORRAX always uses the exact metallic q->0 head"),
+    ("gw", "bgw_metal_q0_vector"): Rename(
+        "", "bgw_q0shift was removed with elementwise body MPA"),
     # 2026-10-23: one energy reference, no deck key.
     ("gw", "fermi_reference"): Rename("", "LORRAX always references energies to midgap "
                                           "internally"),
@@ -80,6 +94,10 @@ DECK_VALUES: dict[tuple[str, str, str], str | Rename] = {
     # 2026-10-22: srlr is the only coarse -> fine W interpolation.
     ("gw", "w_head_densify", "c1"): Rename("", "srlr is the only model"),
     ("gw", "w_head_densify", "legacy"): Rename("", "srlr is the only model"),
+    # 2026-12-15: elementwise body MPA removed in favor of tangential / cd.
+    ("gw", "compute_mode", "mpa"): Rename(
+        "tangential",
+        "elementwise body MPA was removed; use `compute_mode = tangential` (production) or `compute_mode = cd` (contour deformation)"),
 }
 
 #: Command-line flags: {(program, old flag): new flag, deck key or Rename}.

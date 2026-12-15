@@ -92,7 +92,6 @@ _LEGACY_EAGER_INIT_RATCHET: dict[str, int] = {
     "services/wfn_loader/src/wfn_loader/__init__.py": 1,
     "services/zeta_loader/src/zeta_loader/__init__.py": 1,
     "src/gw/coulomb/__init__.py": 4,
-    "src/gw/mpa/__init__.py": 1,
     "src/isdf/__init__.py": 2,
     "src/psp/radial/__init__.py": 3,
     "src/psp/upf/__init__.py": 2,

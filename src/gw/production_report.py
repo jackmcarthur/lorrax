@@ -52,7 +52,7 @@ _MODE_METHOD = {
     "cohsex": ("COHSEX", "static COHSEX (partial band sum)"),
     "gn_ppm": ("GN-PPM", "Godby-Needs plasmon-pole GW"),
     "hl_ppm": ("HL-PPM", "Hybertsen-Louie plasmon-pole GW"),
-    "mpa": ("MPA", "multipole GW (MPA)"),
+    "cd": ("contour-deformation", "contour-deformation GW"),
     "tangential": ("tangential", "tangential GW"),
 }
 _DIM_EFFECT = {
@@ -147,9 +147,7 @@ def method_rows(config) -> list[tuple[str, str]]:
     """The METHOD block: terse QE-style summary of what calculation is running."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
     short, _what = _MODE_METHOD.get(mode, (mode, mode))
-    sig_cfg = getattr(config, "sigma", None)
-    freq_int = str(getattr(sig_cfg, "frequency_integration", "pole_model") or "pole_model")
-    is_cd = (mode == "mpa" and freq_int == "contour_deformation")
+    is_cd = (mode == "cd")
     if is_cd:
         short = "contour-deformation"
     sc = solver == "self_consistent"
@@ -184,7 +182,6 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
                     "hl_ppm": f"HL-PPM; z = 0, {omega_p:.2f} eV",
                     "cohsex": "static z = 0",
-                    "mpa": "double-parallel MPA",
                     "tangential": "tangential pole model",
                 }.get(mode, mode)
                 screening = f"{diag_tag} ({suffix})"
@@ -277,7 +274,7 @@ def parameter_rows(config) -> list[ParameterRow]:
     mode_obj = getattr(config, "compute_mode", None)
     mode = getattr(mode_obj, "value", str(mode_obj or ""))
     needs_scr = bool(getattr(mode_obj, "needs_screening", mode != "x_only"))
-    is_dyn = bool(getattr(mode_obj, "is_dynamic", mode in ("gn_ppm", "hl_ppm", "mpa", "tangential")))
+    is_dyn = bool(getattr(mode_obj, "is_dynamic", mode in ("gn_ppm", "hl_ppm", "cd", "tangential")))
     solver_obj = getattr(config, "qp_solver", None)
     sc = getattr(solver_obj, "value", str(solver_obj or "")) == "self_consistent"
 
@@ -287,7 +284,6 @@ def parameter_rows(config) -> list[ParameterRow]:
     sig = getattr(config, "sigma", None)
     mpa = getattr(config, "mpa", None)
     ppm = getattr(config, "ppm", None)
-    freq_int = str(getattr(sig, "frequency_integration", "pole_model") or "pole_model") if sig is not None else "pole_model"
 
     # 1. Core physical controls (SC loop, cutoffs, broadening, frequency grid, extrapolation)
     sc_cfg = getattr(config, "sc", None)
@@ -358,18 +354,12 @@ def parameter_rows(config) -> list[ParameterRow]:
                 "head MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
                 src("mpa_n_poles", "mpa_sampling_schedule"),
             ))
-    elif mode == "mpa" and mpa is not None:
-        if freq_int == "contour_deformation" and sig is not None:
-            rows.append(ParameterRow(
-                "contour deformation",
-                f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
-                src("frequency_integration", "cd_imaginary_nodes", "cd_knot_step_ev"),
-            ))
-        elif getattr(mpa, "n_poles", None) is not None:
-            rows.append(ParameterRow(
-                "MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
-                src("mpa_n_poles", "mpa_sampling_schedule", "mpa_pole_solver"),
-            ))
+    elif mode == "cd" and sig is not None:
+        rows.append(ParameterRow(
+            "contour deformation",
+            f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
+            src("compute_mode", "cd_imaginary_nodes", "cd_knot_step_ev"),
+        ))
     elif mode in ("gn_ppm", "hl_ppm") and ppm is not None:
         wp = getattr(ppm, "omega_p", None)
         inv = getattr(ppm, "invalid_mode", "static_cohsex")
@@ -407,7 +397,7 @@ def parameter_rows(config) -> list[ParameterRow]:
             mv = f"{float(mm_err):.0e}" + (f" (max {int(mm_max)} nodes)" if mm_max else "")
             rows.append(ParameterRow("minimax_target", mv, src("minimax_target_error", "minimax_max_nodes")))
 
-    if is_dyn and sig is not None and freq_int == "pole_model" and getattr(sig, "quadrature_eps", None) is not None:
+    if is_dyn and sig is not None and mode != "cd" and getattr(sig, "quadrature_eps", None) is not None:
         rows.append(ParameterRow(
             "Sigma quad eps", f"{float(sig.quadrature_eps):.0e}",
             src("sigma_quadrature_eps", "sigma_window_edge_factor"),
@@ -2122,9 +2112,6 @@ class GWProductionReport(ProductionReport):
                 "static Hall gauge", str(hall_f), kind="generic",
                 required=False, note=("ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"),
             ))
-        mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-        if mpa_reuse:
-            specs.append(InputFileSpec("MPA fit reuse", str(mpa_reuse), kind="generic", required=True))
         init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
         if init_rot:
             specs.append(InputFileSpec("SC warm-start", str(init_rot), kind="qp_rotations",
@@ -2157,9 +2144,15 @@ class GWProductionReport(ProductionReport):
         key overrides it), for the symmetry block's time-reversal row."""
         allowed = bool(sym.trs_allowed)
         mode = config.compute_mode.value
-        if mode in ("mpa", "tangential"):
-            from .mpa.model import chi0_orientation_route
-            return "MPA chi0: " + chi0_orientation_route(material_class, trs_allowed=allowed)
+        if mode == "tangential":
+            if str(material_class) != "insulator":
+                route = "fractional-occupation ordered pairs (independent of global TRS completion)"
+            elif not allowed:
+                route = ("global time reversal MEASURED BROKEN; ordered orientations use "
+                         "one contour sweep plus the q-negated conjugate partner, retaining the TR-odd channel")
+            else:
+                route = "global time reversal MEASURED to hold; incumbent symmetric completion retained bit-for-bit"
+            return "tangential chi0: " + route
         if mode == "gn_ppm":
             return ("GN probe: " + ("ordered orientations with the time-odd channel"
                                     if not allowed else "symmetric completion")

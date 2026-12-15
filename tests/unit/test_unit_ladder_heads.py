@@ -422,10 +422,10 @@ def test_certified_head_wiring_preserves_current_body_identity_without_mpa_refit
     from gw.gw_config import HeadCorrection
     from gw.ladder_head_fit import HEAD_FIT_POLICY
     from gw.tangential_head import build_tangential_head
-    import gw.mpa.model as mpa
+    import gw.head_fit as head_fit
     def forbidden(*args,**kwargs):
         raise AssertionError('a certified shared head must not be residue-refitted')
-    monkeypatch.setattr(mpa,'fit_head_samples',forbidden)
+    monkeypatch.setattr(head_fit,'fit_head_samples',forbidden)
     identity=dict(wavefunctions='WFN',screening_diagrams='w_bse',ladder_static_w_sha256='rungA')
     model=dict(Omega_p=np.array([.2+0j]),B_p=np.array([.1+0j]),completion=True,
         provenance=dict(head_fit_policy=HEAD_FIT_POLICY,head_identity=dict(
@@ -629,7 +629,7 @@ def test_micro_head_restores_macro_v_once_in_bulk_and_slab(monkeypatch):
 def test_scalar_head_fit_preserves_static_moment_and_sigma_slope():
     """A known two-pole head checks held-out frequencies and the actual Sigma consumer."""
     from gw.head_correction import HeadSample, compute_complex_pole_head_sigma_diag
-    from gw.mpa.model import fit_head_samples
+    from gw.head_fit import fit_head_samples
     from gw.qsgw_head import head_moment_m1, head_quadrature_rule
     poles, residues = np.array([.7, 1.8]), np.array([.08, .15])
     exact = lambda z: np.sum(2*poles*residues/(z*z-poles*poles))
@@ -717,7 +717,7 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
         hc = (ns["HeadCorrection"].FULL if head_correction == "full"
               else ns["HeadCorrection"].OFF)
         return NS(compute_mode=mode, screening=NS(diagrams=diagram),
-                  sigma=NS(w_model="tangential" if mode is modes.TANGENTIAL else "mpa"),
+                  sigma=NS(w_model="tangential" if mode is modes.TANGENTIAL else "cd"),
                   qp_solver=ns["QPSolver"].SELF_CONSISTENT if self_consistent
                   else ns["QPSolver"].ONE_SHOT_DFT,
                   head=NS(mc_average_placement="off", correction=hc),
@@ -726,13 +726,13 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
     gate = ns["require_parent_screening_consumer"]
     for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
         gate(config(mode, diagrams.W_BSE))
-    for mode, diagram in ((modes.MPA, diagrams.W_BSE),
+    for mode, diagram in ((modes.CD, diagrams.W_BSE),
                           (modes.TANGENTIAL, diagrams.W_RPA_RESOLVENT)):
         with pytest.raises(ValueError, match="parent_screening_diagrams"):
             gate(config(mode, diagram))
     # Self-consistent W_BSE is admitted on tangential/cohsex/gn_ppm with head off
     # or an active QP velocity update, while head_correction=full with sc_head_update=off
-    # and legacy elementwise MPA refuse explicitly.
+    # and contour deformation refuse explicitly.
     for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
         ns["refuse_unsupported_screening_diagrams"](
             config(mode, diagrams.W_BSE, self_consistent=True, head_correction="off"))
@@ -743,9 +743,9 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
             ns["refuse_unsupported_screening_diagrams"](
                 config(mode, diagrams.W_BSE, self_consistent=True, head_correction="full",
                        sc_head_update="off"))
-    with pytest.raises(ValueError, match="w_bse_mpa_sc_unimplemented"):
+    with pytest.raises(ValueError, match="w_bse_cd_unimplemented"):
         ns["refuse_unsupported_screening_diagrams"](
-            config(modes.MPA, diagrams.W_BSE, self_consistent=True))
+            config(modes.CD, diagrams.W_BSE, self_consistent=True))
 
 
 def test_ladder_diagram_and_rung_digest_reach_restart_validation():
@@ -851,13 +851,11 @@ def test_tangential_solve_budget_and_delivered_residual_gate():
     assert _GMRES_TOL == 1e-6  # The production GN-PPM numerical contract is unchanged.
 
 
-@pytest.mark.parametrize("micro", [True, False])
-def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
+def test_head_reuses_micro_samples_and_refuses_off_policy():
     enums = _enums()
-    samples = tuple(NS(response_kind="micro_reducible" if micro else "direct_irreducible",
-                       token=i) for i in range(3))
+    samples = tuple(NS(response_kind="micro_reducible", token=i) for i in range(3))
     points = (1j, 2j, 3j)
-    response = NS(omegas=points, samples=samples) if micro else NS(omegas=points)
+    response = NS(omegas=points, samples=samples)
     seen = {}
     def forbidden(*_a, **_k):
         raise AssertionError("A micro-reducible head must not read or Schur-fold the body")
@@ -874,15 +872,12 @@ def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
         "file_io.tangential_store": NS(open_tangential_model=forbidden,
                                          read_tangential_matrix=forbidden),
         "gw_config": NS(HeadCorrection=enums["HeadCorrection"]),
-        "mpa.model": NS(fit_head_samples=fit, head_moment_report=forbidden),
-        "mpa.sample_plan": NS(plan_z=lambda _plan: np.array(points[:2])),
+        "head_fit": NS(fit_head_samples=fit, head_moment_report=forbidden),
         "qsgw_head": NS(IterationHeadSamples=lambda **kwargs: NS(**kwargs),
-            finalize_iteration_head_rows=forbidden if micro else lambda *_a, **_k: (),
+            finalize_iteration_head_rows=forbidden,
             head_moment_m1=moment,
-            iteration_head_sample_terms=forbidden if micro else
-                lambda _response, index, _body, **_kwargs: samples[index],
-            metal_response_nodes=lambda p, *_a, **_k: p,
-            metal_static_gamma_body=forbidden, metal_static_rows=forbidden),
+            iteration_head_sample_terms=forbidden,
+            metal_response_nodes=lambda p, *_a, **_k: p),
         "response_bank": NS(_reserve=forbidden),
         "qgrid_symmetry": NS(tangential_operator_realizer=forbidden),
         "distrib_la": NS(),
@@ -891,9 +886,7 @@ def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
         "jax": NS(process_index=lambda: 1),
         "timing": NS(section=lambda *a, **k: nullcontext())}
     _definitions("src/gw/tangential_head.py", {"build_tangential_head"}, ns)
-    config = NS(head=NS(uses_bgw_metal_q0shift=False,
-                        correction=enums["HeadCorrection"].FULL if micro else
-                            enums["HeadCorrection"].OFF),
+    config = NS(head=NS(correction=enums["HeadCorrection"].FULL),
                 mpa=NS(n_poles=2, pole_solver="pade"))
     meta = NS(tangential_capacity=NS(live_stages=()),
               tangential_recipe={"census": {"mu_ry": 0.}})
@@ -901,10 +894,17 @@ def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
     head, iteration = ns["build_tangential_head"]({"identity": {"screening_diagrams": "w_bse"},
         "digest": "ladder-body"}, None, None, wfns, meta, config,
         mesh_xy=None, wfn=None, response=response, head_resolver=None,
-        plan=object(), material_class="insulator", occupation_state=None)
-    assert seen["model"] == ("bse_resolvent_micro_pade" if micro else "dft_direct_pade")
+        plan=np.array(points[:2]), material_class="insulator", occupation_state=None)
+    assert seen["model"] == "bse_resolvent_micro_pade"
     assert seen["moment_m1"] == 0.7 and iteration.samples == samples
     assert head["body_digest"] == "ladder-body"
+    config_off = NS(head=NS(correction=enums["HeadCorrection"].OFF),
+                    mpa=NS(n_poles=2, pole_solver="pade"))
+    with pytest.raises(ValueError, match="GATE tangential_head"):
+        ns["build_tangential_head"]({"identity": {"screening_diagrams": "w_bse"},
+            "digest": "ladder-body"}, None, None, wfns, meta, config_off,
+            mesh_xy=None, wfn=None, response=NS(omegas=points), head_resolver=None,
+            plan=np.array(points[:2]), material_class="insulator", occupation_state=None)
 
 
 def test_temporary_operator_digest_does_not_retain_static_rung():
@@ -1136,8 +1136,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from gw.mpa import fit_driver, model, pade_fit
-from gw.mpa.sampling import double_parallel_grid
+from gw import head_fit
+from gw.head_fit import double_parallel_grid
 
 jax.config.update("jax_enable_x64", True)
 
@@ -1160,12 +1160,12 @@ def test_exact_lower_order_heads_keep_full_witness_and_predict_held_points():
         omega = np.array([.07, .23, .9, 2.7])[:count]
         residue = np.array([.03, .17, .8, .3])[:count]
         values = _measure(z, omega, residue)
-        fitted = fit_driver.fit_scalar_samples(values, z, 8)
+        fitted = head_fit.fit_scalar_samples(values, z, 8)
         assert fitted["condition"] > 1 / fitted["rcond"]
         assert fitted["rank_retained"] == fitted["n_valid"] == count
         assert 1 <= fitted["condition_retained"] <= 1 / fitted["rcond"]
         assert fitted["backward_error"] < np.sqrt(np.finfo(float).eps)
-        head = model.fit_head_samples(_samples(values), z, 8,
+        head = head_fit.fit_head_samples(_samples(values), z, 8,
             model="qsgw_schur_loewner", solve="loewner",
             moment_m1=np.sum(residue / omega ** 2))
         assert head["provenance"]["condition_full"] == fitted["condition"]
@@ -1183,15 +1183,15 @@ def test_incompatible_discarded_space_and_rank_zero_still_refuse():
     z = np.asarray(double_parallel_grid(8, 4., energy_unit="Ry"))
     # f(x)=x gives rank-one L, but sL has a component outside range(L).
     # A strictly proper pole model cannot solve this original equation.
-    fitted = fit_driver.fit_scalar_samples(z ** 2, z, 8)
+    fitted = head_fit.fit_scalar_samples(z ** 2, z, 8)
     assert fitted["rank_retained"] == 1
     assert fitted["condition_retained"] == pytest.approx(1.)
     assert fitted["backward_error"] > .1
     with pytest.raises(ValueError, match="condition/backward-error gate"):
-        model.fit_head_samples(_samples(z ** 2), z, 8,
+        head_fit.fit_head_samples(_samples(z ** 2), z, 8,
             model="qsgw_schur_loewner", solve="loewner")
     with pytest.raises(ValueError, match="rejected every pole"):
-        model.fit_head_samples(_samples(np.ones_like(z)), z, 8,
+        head_fit.fit_head_samples(_samples(np.ones_like(z)), z, 8,
             model="qsgw_schur_loewner", solve="loewner")
 
 
@@ -1201,29 +1201,29 @@ def test_exact_null_singular_values_and_raw_infinity_metadata(monkeypatch, tmp_p
     from file_io.tangential_store import _json
 
     with monkeypatch.context() as patch:
-        patch.setattr(pade_fit, "_loewner_pencil", lambda *args: (
-            jnp.diag(jnp.array([2., 0.], dtype=complex)),
-            jnp.diag(jnp.array([.5, 0.], dtype=complex))))
-        result = pade_fit._loewner_roots(jnp.ones(4), jnp.arange(4), 2, 1e-13)
+        patch.setattr(head_fit, "_host_loewner_pencil", lambda *args: (
+            np.diag(np.array([2., 0.], dtype=complex)),
+            np.diag(np.array([.5, 0.], dtype=complex))))
+        result = head_fit._loewner_roots(np.ones(4, dtype=complex), np.arange(4, dtype=complex), 2, 1e-13)
         _, full_condition, _, _, backward, retained_condition, rank = result
         assert np.isposinf(full_condition)
         assert int(rank) == 1 and float(retained_condition) == 1.
         assert float(backward) == 0.
-        patch.setattr(pade_fit, "_loewner_pencil", lambda *args: (
-            jnp.zeros((2, 2), dtype=complex), jnp.eye(2, dtype=complex)))
-        result = pade_fit._loewner_roots(jnp.ones(4), jnp.arange(4), 2, 1e-13)
+        patch.setattr(head_fit, "_host_loewner_pencil", lambda *args: (
+            np.zeros((2, 2), dtype=complex), np.eye(2, dtype=complex)))
+        result = head_fit._loewner_roots(np.ones(4, dtype=complex), np.arange(4, dtype=complex), 2, 1e-13)
         assert int(result[-1]) == 0 and np.isposinf(result[-2])
         assert float(result[4]) == 1.
 
     # Inject only the diagnostic's exact-null representation into a real
     # lower-rank fit; poles, residues, retained solve and residual stay real.
-    real_fit = fit_driver.fit_scalar_samples
+    real_fit = head_fit.fit_scalar_samples
     def exact_null_diagnostic(*args, **kwargs):
         return dict(real_fit(*args, **kwargs), condition=float(full_condition))
-    monkeypatch.setattr(fit_driver, "fit_scalar_samples", exact_null_diagnostic)
+    monkeypatch.setattr(head_fit, "fit_scalar_samples", exact_null_diagnostic)
     z = np.asarray(double_parallel_grid(8, 4., energy_unit="Ry"))
     values = _measure(z, np.array([.07, .23]), np.array([.03, .17]))
-    head = model.fit_head_samples(_samples(values), z, 8,
+    head = head_fit.fit_head_samples(_samples(values), z, 8,
         model="qsgw_schur_loewner", solve="loewner")
     assert np.isfinite(head["diagnostics"]["fit_condition"])
     assert json.loads(_json(head))["provenance"]["condition_full"] == "inf"
@@ -1239,8 +1239,8 @@ def test_other_scalar_solvers_keep_their_original_condition_certificate():
     z = np.asarray(double_parallel_grid(2, 4., energy_unit="Ry"))
     values = _measure(z, np.array([.23, .9]), np.array([.17, .8]))
     for solve in ("companion", "thiele"):
-        fitted = fit_driver.fit_scalar_samples(values, z, 2, solve=solve)
-        head = model.fit_head_samples(_samples(values), z, 2,
+        fitted = head_fit.fit_scalar_samples(values, z, 2, solve=solve)
+        head = head_fit.fit_head_samples(_samples(values), z, 2,
             model="qsgw_schur_loewner", solve=solve)
         assert "condition_retained" not in fitted
         assert "condition_scope" not in head["provenance"]

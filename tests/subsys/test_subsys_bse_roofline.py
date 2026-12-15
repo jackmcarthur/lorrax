@@ -583,11 +583,7 @@ def test_bse_gmres_w_omega_chain_w_ladder_and_head_resolvent(mesh2x2):
     ms_t, ms_r, ms_i = WL.apply_multishift_screening_resolvent_block(G_m, zs, dl, rpa_l, diag_l, gen_l, snap_l, sh, max_iter=32, tol=1e-12, operands_fn=op_fn)
     assert all(wf.rel_err(wf.gather(g), r) <= 1e-11 for g, r in zip(ms_t, ref_ms)) and s_it >= 2 * int(np.sum(ms_i[0]))
 
-    # 4. head_correction (finite_q0_epsinv_head, photon fold/3-pass, rank-1 donated, HeadSigmaDiag) & head_resolvent
-    chi_h, W_h, g_h = wf.cgrand(rng, 2, 8, 8), wf.cgrand(rng, 2, 8, 8), wf.cgrand(rng, 2, 8)
-    got_e = wf.gather(HC.finite_q0_epsinv_head(wf.put(chi_h, mesh2x2, P(None, "x", "y")), wf.put(W_h, mesh2x2, P(None, "x", "y")), wf.put(g_h, mesh2x2, P(None, "x")), 12.5, -0.37, mesh_xy=mesh2x2))
-    cs_ = chi_h * (-0.37); u_ = g_h.conj(); ref_e = 1.0 + 12.5 * np.einsum("qm,qmn,qn->q", g_h, cs_, u_ + np.einsum("qmn,qn->qm", W_h, np.einsum("qmn,qn->qm", cs_, u_)))
-    np.testing.assert_allclose(got_e, ref_e, rtol=1e-13)
+    # 4. head_correction (photon fold/3-pass, rank-1 donated, HeadSigmaDiag) & head_resolvent
     Sd_p, Y_p, Wg_p, Z_p, vol = wf.cgrand(rng, 2, 2, 4, 4), wf.cgrand(rng, 2, 4, 8), wf.cgrand(rng, 8, 8), wf.cgrand(rng, 2, 8, 4), 312.5
     YWy, _ = HC.small_head_wing_halves_sharded(wf.put(Y_p, mesh2x2, P(None, None, "x")), wf.put(Wg_p, mesh2x2, P("x", "y")), wf.put(Z_p, mesh2x2, P(None, "y", None)), mesh_xy=mesh2x2)
     Sf_ref = Sd_p + np.einsum("aAm,mn,bnB->abAB", Y_p, Wg_p, Z_p) / vol; Sf_ref = 0.5 * (Sf_ref + np.swapaxes(Sf_ref, 0, 1))

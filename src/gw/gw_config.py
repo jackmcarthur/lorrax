@@ -155,27 +155,24 @@ class ComputeMode(str, enum.Enum):
     COHSEX = "cohsex"
     GN_PPM = "gn_ppm"
     HL_PPM = "hl_ppm"
-    MPA = "mpa"
+    CD = "cd"
     TANGENTIAL = "tangential"
 
     @property
     def needs_screening(self) -> bool:
-        """True for COHSEX / GN-PPM / HL-PPM / MPA; False for bare X."""
+        """True for COHSEX / GN-PPM / HL-PPM / CD / tangential; False for bare X."""
         return self is not ComputeMode.X_ONLY
 
     @property
     def is_dynamic(self) -> bool:
-        """True when the mode builds a Σ_c(ω) grid: GN/HL-PPM and MPA; see docs/dev/gw_config_contracts.md."""
+        """True when the mode builds a Σ_c(ω) grid: GN/HL-PPM, CD, and tangential."""
         return self in (ComputeMode.GN_PPM, ComputeMode.HL_PPM,
-                        ComputeMode.MPA, ComputeMode.TANGENTIAL)
+                        ComputeMode.CD, ComputeMode.TANGENTIAL)
 
     @property
     def is_pole_route(self) -> bool:
-        """The full-frequency pole route: ``mpa`` (elementwise MPA fit of W) and
-        ``tangential`` (the tangential W model).  They share the screening,
-        Σ_c pole executor and restart path; where they differ the code reads
-        ``config.sigma.w_model``, which ``compute_mode`` sets."""
-        return self in (ComputeMode.MPA, ComputeMode.TANGENTIAL)
+        """The full-frequency pole route (``tangential``)."""
+        return self is ComputeMode.TANGENTIAL
 
     @property
     def ppm_model(self) -> str | None:
@@ -284,7 +281,7 @@ def uses_four_spinor_finite_q_charge(bispinor: bool, bispinor_gw) -> bool:
 #: (``nband`` -> ``number_bands``, ``sigma_band_extrapolation`` ->
 #: ``use_band_extrapolation``): note first, remove later.
 LEGACY_SIGMA_AXIS_KEYS: dict[str, str] = {
-    "do_screened": "compute_mode = x_only | cohsex | gn_ppm | hl_ppm | mpa",
+    "do_screened": "compute_mode = x_only | cohsex | gn_ppm | hl_ppm | tangential | cd",
     "use_ppm_sigma": "compute_mode = gn_ppm | hl_ppm",
     "ppm_model": "compute_mode = gn_ppm | hl_ppm",
     "self_consistent": "qp_solver = self_consistent",
@@ -359,18 +356,19 @@ MODE_SIGMA_CHANNELS: dict[ComputeMode, frozenset[SigmaChannel]] = {
                                    SigmaChannel.COH}),
     ComputeMode.GN_PPM: frozenset({SigmaChannel.X, SigmaChannel.C_OMEGA}),
     ComputeMode.HL_PPM: frozenset({SigmaChannel.X, SigmaChannel.C_OMEGA}),
-    ComputeMode.MPA: frozenset({SigmaChannel.X, SigmaChannel.C_OMEGA}),
+    ComputeMode.CD: frozenset({SigmaChannel.X, SigmaChannel.C_OMEGA}),
     ComputeMode.TANGENTIAL: frozenset({SigmaChannel.X, SigmaChannel.C_OMEGA}),
 }
 
 
 def sigma_w_model_of(compute_mode) -> str:
-    """The pole route's W model, set by ``compute_mode`` alone (the old
-    ``sigma_w_model`` deck key refuses): ``"tangential"`` under
-    ``compute_mode = tangential``, else ``"mpa"`` (the elementwise fit; read
-    only on the pole route)."""
+    """The dynamic W model, set by ``compute_mode`` alone."""
     raw = str(getattr(compute_mode, "value", compute_mode) or "").strip().lower()
-    return "tangential" if raw == ComputeMode.TANGENTIAL.value else "mpa"
+    if raw == ComputeMode.TANGENTIAL.value:
+        return "tangential"
+    if raw == ComputeMode.CD.value:
+        return "cd"
+    return "none"
 
 
 def coerce_compute_mode(mode) -> ComputeMode:
@@ -378,8 +376,15 @@ def coerce_compute_mode(mode) -> ComputeMode:
     if isinstance(mode, ComputeMode):
         return mode
     raw = getattr(mode, "value", mode)
+    text = str(raw).strip().lower()
+    if text == "mpa":
+        raise ValueError(
+            "GATE compute_mode_mpa_removed: compute_mode = 'mpa' (elementwise body MPA) "
+            "was removed; use compute_mode = 'tangential' (production full-frequency GW) "
+            "or compute_mode = 'cd' (contour deformation)."
+        )
     try:
-        return ComputeMode(str(raw).strip().lower())
+        return ComputeMode(text)
     except ValueError as exc:
         raise ValueError(
             f"compute_mode={raw!r} is not a known mode; expected one of: "
@@ -483,16 +488,14 @@ _W_BSE_REFUSALS: tuple[tuple[str, object, object, str, str, str], ...] = (
         "micro-reducible full-frequency ladder head and its shared-pole fit",
     ),
     (
-        "w_bse_mpa_sc_unimplemented",
-        lambda cfg: (cfg.qp_solver is QPSolver.SELF_CONSISTENT
-                     and cfg.compute_mode is ComputeMode.MPA),
-        lambda cfg: f"compute_mode = {cfg.compute_mode.value}, qp_solver = {cfg.qp_solver.value}",
-        "compute_mode = tangential (or cohsex / gn_ppm) for self-consistent W_BSE",
-        "use compute_mode = tangential (the production full-frequency route) "
-        "with qp_solver = self_consistent and screening_diagrams = w_bse",
-        "legacy elementwise MPA writes per-element disk slabs from a restart "
-        "ladder handoff rather than the live in-memory SC ladder path; use "
-        "compute_mode = tangential for full-frequency self-consistent W_BSE",
+        "w_bse_cd_unimplemented",
+        lambda cfg: cfg.compute_mode is ComputeMode.CD,
+        lambda cfg: f"compute_mode = {cfg.compute_mode.value}",
+        "compute_mode = tangential (or cohsex / gn_ppm) for W_BSE",
+        "use compute_mode = tangential with screening_diagrams = w_bse, "
+        "or keep screening_diagrams = w_rpa under compute_mode = cd",
+        "contour deformation streams the RPA Dyson W(z) directly; full-frequency "
+        "W_BSE uses compute_mode = tangential",
     ),
     (
         "w_bse_sc_head_requires_velocity",
@@ -578,20 +581,14 @@ _W_RPA_RESOLVENT_REFUSALS: tuple[
         "waste either way",
     ),
     (
-        "w_rpa_resolvent_mpa_unimplemented",
-        lambda cfg: cfg.compute_mode.is_pole_route,
+        "w_rpa_resolvent_full_frequency_unimplemented",
+        lambda cfg: cfg.compute_mode in (ComputeMode.TANGENTIAL, ComputeMode.CD),
         lambda cfg: f"compute_mode = {cfg.compute_mode.value}",
-        "cohsex or gn_ppm, or screening_diagrams = w_bse / w_rpa under mpa",
+        "cohsex or gn_ppm, or screening_diagrams = w_bse / w_rpa under tangential",
         "use cohsex or gn_ppm with w_rpa_resolvent, or keep compute_mode = "
-        "mpa with screening_diagrams = w_bse (the ladder, supported) or "
-        "w_rpa (the incumbent Dyson route)",
-        "NOT an audited w_bse row -- mpa is w_bse's own supported case. "
-        "gw.screening_bse.make_ladder_wc_source hard-codes include_w=True "
-        "at its one call site, and its persist-on-first-call timing "
-        "against MPA's own sample plan has not been extended or gated for "
-        "the RPA-resolvent arm this session. Refused by name rather than "
-        "silently falling back to mpa's plain RPA Dyson solve under this "
-        "diagram set's label",
+        "tangential with screening_diagrams = w_bse or w_rpa",
+        "w_rpa_resolvent is a static/PPM cross-check route against Dyson RPA; "
+        "refused by name on full-frequency tangential / cd modes",
     ),
     (
         "w_rpa_resolvent_hl_ppm_broadening_unimplemented",
@@ -1495,16 +1492,6 @@ _DEFAULTS = {
     # Memory / chunking
     "memory_per_device_gb": 0.0,  # 0 = auto-detect
     "mc_average_vcoul_body": True,
-    # One explicit BerkeleyGW-emulation contract for the metallic q=0 cell.
-    # ``exact`` is the shipped LORRAX limit.  ``bgw_q0shift`` bundles the
-    # three BGW conventions that must move together: no finite-q body-slot
-    # averaging, the analytic-sphere q=0 bare-head estimator, and screening
-    # sampled at a finite shifted q0.  It deliberately does not select an
-    # occupation/spectral broadening or an MPA quadrature.
-    "bgw_metal_q0_treatment": "exact",
-    # Reduced reciprocal coordinates of BGW's epsilon q0 sample.  The
-    # shipping comparison grid is 8x8x8, so (0,0,1/8) is one grid step.
-    "bgw_metal_q0_vector": "0 0 0.125",
     # WHERE the q != 0 mini-BZ Coulomb average is APPLIED.  Orthogonal to
     # ``mc_average_vcoul_body``, which decides WHETHER an average is computed.
     #   "off"  (default) -- today's placement: <v> is substituted into the
@@ -1688,7 +1675,7 @@ _DEFAULTS = {
     # ε_head averaging convention as a source of disagreement.
     # None = compute Ω_h normally (analytic for HL, 2-pt fit for GN).
     "ppm_head_omega_h_ry": None,
-    # Multipole W sampling / bounded Sigma consumption.
+    # Scalar q->0 head pole-fit sampling (used by tangential when head_correction=full).
     "mpa_n_poles": 8,
     "mpa_sampling_alpha": None,
     # The incumbent nested extension and the literal Leon/Yambo qPPS
@@ -1701,21 +1688,9 @@ _DEFAULTS = {
     # Height (Ry) of the metal near line's FIRST sample, z_1^1 = i*shift --
     # the published stability dodge around zero-energy intraband
     # transitions, NOT a broadening.  Unset (the default) = the published
-    # 1e-5 Ha = 2e-5 Ry constant in ``gw.mpa.sampling._METAL_ORIGIN_SHIFT``,
-    # which is bit-for-bit every grid built before this key existed.  A
-    # METAL-ONLY key: an insulating deck's first sample is z = 0 exactly, so
-    # setting it there is refused rather than ignored.  Ry like every deck
-    # key, and therefore TWICE the Ha value the papers quote.
+    # 1e-5 Ha = 2e-5 Ry constant in ``gw.head_fit._METAL_ORIGIN_SHIFT``.
     "mpa_metal_origin_shift_ry": None,
-    "mpa_pole_batch_size": 4,
-    # Optional finalized MPA body/head fit consumed read-only by a one-shot
-    # run.  Empty means build screening in this run.
-    "mpa_fit_reuse_file": "",
-    # Destructive recovery escape hatch.  A normal MPA rerun refuses before
-    # replacing a fully-ready sample store or a finalized/certified pole fit.
-    # This key authorizes replacement; it does NOT enable partial-store resume.
-    "mpa_overwrite_completed_artifacts": False,
-    # The MPA Sigma box rule owns one accuracy target.
+    # The dynamic Sigma box rule owns one accuracy target.
     # 1e-4 (owner 2026-09-27): at the requested window every deck's eqp0 is
     # within 0.34 meV of an eps 1e-5 reference (QBUDGET, claim 2881).
     "sigma_quadrature_eps": 1.0e-4,
@@ -1739,13 +1714,7 @@ _DEFAULTS = {
     "sigma_out_of_grid": "cover",
     "sigma_w_accuracy": "production",
     "sigma_w_qp_window_ev": "",
-    # ``sigma_frequency_integration``: how Sigma_c(omega) integrates over W's
-    # frequency.  pole_model = the time-domain/pole executor of
-    # sigma_w_model = mpa | tangential (every existing deck, bit-identical);
-    # contour_deformation = imaginary-axis quadrature + real-axis residues on
-    # the ISDF W(z) from the bank-quadrature chi0, streamed (gw.cd).  The cd_*
-    # sub-keys are its own.
-    "sigma_frequency_integration": "pole_model",
+    # Contour-deformation sub-keys (``compute_mode = cd``, ``gw.cd``).
     "cd_imaginary_nodes": 96,
     "cd_knot_step_ev": 0.0625,
     "cd_residue_reach_ev": "auto",
@@ -2379,72 +2348,59 @@ def _input_key_type(key, default):
 
 
 def _resolve_cd_inputs(params):
-    """Validate the contour-deformation deck surface once (``gw.cd``).
+    """Validate the contour-deformation deck surface once (``compute_mode = cd``, ``gw.cd``).
 
     Every refusal names ``GATE cd_*``, the key, ``got:``/``want:``/``why:``
-    (docs/dev/QUALITY_PATTERNS.md, refusal-gate rubric).  The default
-    ``pole_model`` leaves every existing deck untouched; the CD sub-keys refuse
-    by name outside the CD route, and the pole-model keys refuse inside it.
-    IMPLEMENTATION LIMITS of the first landing (cd_production_design.md
-    section 0): ``head_correction = off``, ``linalg = local``, one eta,
+    (docs/dev/QUALITY_PATTERNS.md, refusal-gate rubric).  CD sub-keys refuse
+    by name outside ``compute_mode = cd``, and pole-model keys refuse inside it.
+    IMPLEMENTATION LIMITS: ``head_correction = off``, ``linalg = local``, one eta,
     ``use_band_extrapolation = false``.  CD is one-shot only: ``qp_solver``
     must not resolve to self_consistent (GATE cd_self_consistent_unimplemented).
     """
     named = params[_DECK_NAMED_KEYS]
-    value = str(params["sigma_frequency_integration"]).strip().lower()
-    if value not in ("pole_model", "contour_deformation"):
-        raise ValueError(
-            f"GATE cd_enum: sigma_frequency_integration got: {value!r}; "
-            "want: pole_model | contour_deformation; why: unknown frequency integration")
-    params["sigma_frequency_integration"] = value
+    mode = str(params["compute_mode"]).strip().lower()
     cd_keys = ("cd_imaginary_nodes", "cd_knot_step_ev", "cd_residue_reach_ev", "cd_knot_chunk", "cd_band_tile",
                "cd_chi0_rule_tolerance", "cd_chi0_rule_capacity", "cd_chi0_rules_file",
                "cd_chi0_band_windows", "cd_chi0_remote_margin_ev", "cd_own_energy_band_min", "cd_checkpoint")
-    if value != "contour_deformation":
+    if mode != "cd":
         for key in cd_keys:
             if key in named:
                 raise ValueError(
                     f"GATE cd_applicability: {key} got: {params[key]!r} with "
-                    f"sigma_frequency_integration={value!r}; want: contour_deformation; "
+                    f"compute_mode={mode!r}; want: compute_mode=cd; "
                     "why: only the CD route consumes it")
         return
-    mode = str(params["compute_mode"]).strip().lower()
-    if mode != "mpa":
-        raise ValueError(
-            "GATE cd_applicability: sigma_frequency_integration got: contour_deformation "
-            f"with compute_mode={mode!r}; want: compute_mode=mpa; why: CD is a frequency "
-            "integration of the dynamic full-frequency Sigma")
     for key in sorted(named):
         if key in ("sigma_w_accuracy", "sigma_w_support_sites_ev", "sigma_w_qp_window_ev",
-                   "write_w", "write_poles", "mpa_fit_reuse_file") or key.startswith("mpa_"):
+                   "write_w", "write_poles") or key.startswith("mpa_"):
             raise ValueError(
                 f"GATE cd_applicability: {key} got: {params[key]!r} with "
-                "sigma_frequency_integration=contour_deformation; want: the key absent; "
-                "why: CD has no pole model, no W sample bank and no fit to reuse")
+                "compute_mode=cd; want: the key absent; "
+                "why: CD has no pole model and no W sample bank")
     # The GWConfig.qp_solver rule: auto is self_consistent iff the deprecated self_consistent key is true.
     solver = str(params.get("qp_solver") or "auto").strip().lower()
     if solver == "self_consistent" or (solver == "auto" and bool(params.get("self_consistent", False))):
         raise NotImplementedError(
             f"GATE cd_self_consistent_unimplemented: qp_solver got: {solver!r}"
             + (" (resolved from self_consistent = true)" if solver == "auto" else "")
-            + " with contour_deformation; want: qp_solver = one_shot_dft, or auto without self_consistent; "
+            + " with compute_mode=cd; want: qp_solver = one_shot_dft, or auto without self_consistent; "
             "why: CD is the one-shot reference route (comparisons with BerkeleyGW) and is not validated "
             "inside the QSGW map (IMPLEMENTATION LIMIT, owner 2026-10-20)")
     diagrams = str(params.get("screening_diagrams", "w_rpa")).strip().lower()
     if diagrams != "w_rpa":
         raise ValueError(
-            f"GATE cd_applicability: screening_diagrams got: {diagrams!r} with contour_deformation; "
+            f"GATE cd_applicability: screening_diagrams got: {diagrams!r} with compute_mode=cd; "
             "want: w_rpa; why: the CD W(z) stream is the RPA Dyson solve of the exact chi0")
     head = str(params.get("head_correction", "full")).strip().lower()
     if head != "off":
         raise NotImplementedError(
-            f"GATE cd_head_unimplemented: head_correction got: {head!r} with contour_deformation; "
+            f"GATE cd_head_unimplemented: head_correction got: {head!r} with compute_mode=cd; "
             "want: off; why: the q->0 head at the CD nodes is not evaluated yet (IMPLEMENTATION LIMIT; "
             "both CD references were built head-off)")
     linalg = str(params.get("linalg", "local")).strip().lower()
     if linalg != "local":
         raise NotImplementedError(
-            f"GATE cd_linalg_local: linalg got: {linalg!r} with contour_deformation; want: local; "
+            f"GATE cd_linalg_local: linalg got: {linalg!r} with compute_mode=cd; want: local; "
             "why: the CD Dyson pair runs the bank equations as a local batched LU over (z, q); the "
             "distributed arm is not wired (IMPLEMENTATION LIMIT)")
     eta = float(params["sigma_regularization_ev"])
@@ -2627,8 +2583,7 @@ def _resolve_tangential_inputs(params):
     if model != "tangential":
         return
     head_enabled = coerce_head_correction(params['head_correction']) is not HeadCorrection.OFF
-    unused_keys = {"mpa_pole_batch_size", "mpa_fit_reuse_file",
-                   "mpa_overwrite_completed_artifacts"}
+    unused_keys: set[str] = set()
     if not head_enabled:
         unused_keys.update({"mpa_n_poles", "mpa_sampling_alpha", "mpa_sampling_schedule",
             "mpa_pole_solver", "mpa_varpi_near_ry", "mpa_varpi_far_ry",
@@ -2637,7 +2592,7 @@ def _resolve_tangential_inputs(params):
     if unused:
         raise ValueError(
             f"GATE tangential_unused_inputs: got: {', '.join(unused)}; "
-            "want: remove elementwise MPA fit keys; why: tangential uses its versioned recipe")
+            "want: remove scalar-head MPA fit keys when head_correction=off; why: tangential body uses its versioned recipe")
     # Refuse a malformed ladder at parse time, not five minutes into the
     # stream, and announce the override the way write_w is announced: the
     # deck no longer gets the resolver's certified support rule.
@@ -2739,50 +2694,6 @@ def _resolve_input_memory(
     return budget_gb
 
 
-def _resolve_input_metal_policy(
-        params, print_fn):
-    """Produce the metallic q0 policy and explicit-key provenance."""
-    _bgw_q0_mode = _normalize_bgw_metal_q0_treatment(
-        params["bgw_metal_q0_treatment"])
-    _bgw_q0_vector = _parse_bgw_metal_q0_vector(
-        params["bgw_metal_q0_vector"])
-    if _bgw_q0_mode == "bgw_q0shift" and int(params["sys_dim"]) != 3:
-        raise ValueError(
-            "bgw_metal_q0_treatment = bgw_q0shift is defined only for "
-            "3-D metals (sys_dim = 3); this deck sets "
-            f"sys_dim = {int(params['sys_dim'])}.")
-    _named_keys = frozenset(params.get(_DECK_NAMED_KEYS, ()))
-    _effective_named_keys = set(_named_keys)
-    if _bgw_q0_mode == "exact":
-        _effective_named_keys.discard("bgw_metal_q0_treatment")
-        if _bgw_q0_vector == _parse_bgw_metal_q0_vector(
-                _DEFAULTS["bgw_metal_q0_vector"]):
-            _effective_named_keys.discard("bgw_metal_q0_vector")
-    _mc_average_vcoul_body = bool(params["mc_average_vcoul_body"])
-    if _bgw_q0_mode == "bgw_q0shift":
-        if ("mc_average_vcoul_body" in _named_keys
-                and _mc_average_vcoul_body):
-            raise ValueError(
-                "contradictory deck settings: "
-                "bgw_metal_q0_treatment = bgw_q0shift requires "
-                "mc_average_vcoul_body = false, but the deck explicitly "
-                "sets mc_average_vcoul_body = true. Remove that key or "
-                "set it to false.")
-        _mc_origin = (
-            "explicit compatible mc_average_vcoul_body=false"
-            if "mc_average_vcoul_body" in _named_keys
-            else "inherited mc_average_vcoul_body=true")
-        print_fn(
-            "  [config provenance] bgw_metal_q0_treatment="
-            "bgw_q0shift: overriding mc_average_vcoul_body -> false "
-            f"({_mc_origin}); q0 reduced vector="
-            f"{_bgw_q0_vector}. Analytic-sphere v-head and finite-q0 "
-            "W head/wings are enabled; eta/broadening and MPA "
-            "quadrature are unchanged.")
-        _mc_average_vcoul_body = False
-    return (_bgw_q0_mode, _bgw_q0_vector, _named_keys, _effective_named_keys, _mc_average_vcoul_body)
-
-
 def _input_paths(
         params):
     """Produce the resolved file-path group."""
@@ -2805,7 +2716,7 @@ def _input_paths(
 
 
 def _input_head(
-        _bgw_q0_mode, _bgw_q0_vector, _mc_average_vcoul_body, _named_keys, params, print_fn):
+        _mc_average_vcoul_body, _named_keys, params, print_fn):
     """Produce the Gamma-head policy and its legacy boolean mirror."""
     _head_correction = coerce_head_correction(params["head_correction"])
     _legacy_do_g0 = bool(params["do_G0"])
@@ -2845,8 +2756,6 @@ def _input_head(
         whead_0freq=params["whead_0freq"],
         whead_imfreq=params["whead_imfreq"],
         mc_average_vcoul_body=_mc_average_vcoul_body,
-        bgw_metal_q0_treatment=_bgw_q0_mode,
-        bgw_metal_q0_vector=_bgw_q0_vector,
         mc_average_placement=_normalize_placement(
             params["mc_average_placement"]),
         mc_average_placement_vcoul=(
@@ -2898,10 +2807,6 @@ def _input_response(
         metal_origin_shift_ry=(
             float(params["mpa_metal_origin_shift_ry"])
             if params["mpa_metal_origin_shift_ry"] is not None else None),
-        pole_batch_size=int(params["mpa_pole_batch_size"]),
-        overwrite_completed_artifacts=bool(
-            params["mpa_overwrite_completed_artifacts"]),
-        fit_reuse_file=(str(params["mpa_fit_reuse_file"]) or None),
     )
     # A patch list sets both edges before the config (and its cover-only
     # refusal for unset edges) is built.
@@ -2910,6 +2815,7 @@ def _input_response(
         params["sigma_omega_patches_ev"], float(params["sigma_omega_step_ev"]))
     if _patches:
         _edges = [_patches[0][0], _patches[-1][1]]
+    _is_cd_mode = str(params["compute_mode"]).strip().lower() == ComputeMode.CD.value
     sigma = DynamicSigmaConfig(
         omega_min_ev=None if _edges[0] is None else float(_edges[0]),
         omega_max_ev=None if _edges[1] is None else float(_edges[1]),
@@ -2919,7 +2825,7 @@ def _input_response(
         w_model=sigma_w_model_of(params["compute_mode"]),
         w_accuracy=str(params["sigma_w_accuracy"]),
         w_qp_window_ev=parse_w_qp_window_ev(params["sigma_w_qp_window_ev"]),
-        frequency_integration=str(params["sigma_frequency_integration"]),
+        frequency_integration=("contour_deformation" if _is_cd_mode else "pole_model"),
         cd_imaginary_nodes=int(params["cd_imaginary_nodes"]),
         cd_knot_step_ev=float(params["cd_knot_step_ev"]),
         cd_residue_reach_ev=str(params["cd_residue_reach_ev"]),
@@ -3358,7 +3264,6 @@ def _apply_input_envelope(
             "never selected from mere presence; set restart = true "
             "explicitly to enter the authenticated restart loader "
             "(docs/input_reference.md, restart)")
-    refuse_unsupported_bgw_metal_q0_treatment(resolved)
     refuse_unsupported_screening_diagrams(resolved)
     refuse_unsupported_screening_source(resolved)
     refuse_unsupported_head_dense(resolved)
@@ -3763,42 +3668,6 @@ def _normalize_placement(value):
     """Canonicalise ``mc_average_placement`` at deck-parse time; see docs/dev/gw_config_contracts.md."""
     from .head_channel import normalize_placement
     return normalize_placement(value)
-
-
-BGW_METAL_Q0_TREATMENTS = ("exact", "bgw_q0shift")
-
-
-def _normalize_bgw_metal_q0_treatment(value) -> str:
-    mode = str(value or "exact").strip().lower()
-    if mode not in BGW_METAL_Q0_TREATMENTS:
-        raise ValueError(
-            f"bgw_metal_q0_treatment = {value!r} is not recognised; expected "
-            "'exact' or 'bgw_q0shift'.")
-    return mode
-
-
-def refuse_unsupported_bgw_metal_q0_treatment(config) -> None:
-    """Refuse a BGW q0 bundle whose finite-q W channel is not consumed."""
-    if not bool(config.head.uses_bgw_metal_q0shift):
-        return
-    mode = config.compute_mode
-    if mode is ComputeMode.MPA:
-        return
-    raise ValueError(
-        "GATE bgw_q0shift_requires_mpa: "
-        "bgw_metal_q0_treatment = bgw_q0shift is refused with "
-        f"compute_mode = {mode.value}.\n"
-        f"  got:  bgw_metal_q0_treatment = bgw_q0shift, "
-        f"compute_mode = {mode.value}\n"
-        "  want: compute_mode = mpa\n"
-        "  fix:  use compute_mode = mpa to consume the matching finite-q0 "
-        "epsilon-inverse W head/wings, or set "
-        "bgw_metal_q0_treatment = exact\n"
-        "  why:  tangential, cohsex, gn_ppm, hl_ppm, and x_only do not consume the "
-        "finite-q0 epsilon-inverse channel; allowing the key would pair "
-        "BerkeleyGW's analytic-sphere v0 with a different W0\n"
-        "  doc:  docs/input_reference.md '## Screening', "
-        "bgw_metal_q0_treatment.")
 
 
 # GW uses typed raw parents on band-distributed faces. Explicit dense Gij
@@ -4330,30 +4199,6 @@ def refuse_explicit_gij(Gij) -> None:
         "  doc:  docs/architecture/memory-model.md, ψ carriers.")
 
 
-def _parse_bgw_metal_q0_vector(value) -> tuple[float, float, float]:
-    """Parse one reduced-coordinate q0 vector without guessing its units."""
-    raw = str(value or "").replace(",", " ").split()
-    if len(raw) != 3:
-        raise ValueError(
-            "bgw_metal_q0_vector must contain exactly three reduced "
-            f"reciprocal coordinates; got {value!r}.")
-    try:
-        q0 = tuple(float(component) for component in raw)
-    except ValueError as exc:
-        raise ValueError(
-            "bgw_metal_q0_vector must contain three finite numbers; "
-            f"got {value!r}.") from exc
-    if not all(np.isfinite(component) for component in q0):
-        raise ValueError(
-            "bgw_metal_q0_vector must contain three finite numbers; "
-            f"got {value!r}.")
-    if max(abs(component) for component in q0) <= 1.0e-14:
-        raise ValueError(
-            "bgw_metal_q0_vector must be nonzero: BerkeleyGW's metallic "
-            "epsilon q0 sample is a shifted grid point.")
-    return q0
-
-
 @dataclass(frozen=True)
 class HeadConfig:
     """q→0 Coulomb-head sources, BGW vcoul override, bare-cutoff knobs; see docs/dev/gw_config_contracts.md."""
@@ -4367,8 +4212,6 @@ class HeadConfig:
     whead_0freq: float | None     # explicit override W_h[ω=0]
     whead_imfreq: float | None    # explicit override W_h[iω_p]
     mc_average_vcoul_body: bool
-    bgw_metal_q0_treatment: str   # "exact" | "bgw_q0shift"
-    bgw_metal_q0_vector: tuple[float, float, float]
     mc_average_placement: str      # "off" (default) | "bgw" | "schur_avg"
     mc_average_placement_vcoul: str | None   # BGW vcoul dump for byte-sourced <v>
     head_minibz_average: bool      # per-Q mini-BZ head cell-average (default off)
@@ -4379,13 +4222,9 @@ class HeadConfig:
     bgw_vcoul_sym_wfn: str | None
 
     @property
-    def uses_bgw_metal_q0shift(self) -> bool:
-        return self.bgw_metal_q0_treatment == "bgw_q0shift"
-
-    @property
     def analytic_q0_sphere(self) -> bool:
         """Whether the q=0 bare head uses the analytic-sphere split."""
-        return self.head_minibz_average or self.uses_bgw_metal_q0shift
+        return self.head_minibz_average
 
 
 @dataclass(frozen=True)
@@ -4511,11 +4350,11 @@ class DynamicSigmaConfig:
     #: ``sigma_out_of_grid``: cover | clamp | static, the QSGW Sigma(E)
     #: rule outside the sampled grid (``qsgw_utils.sigma_eval_omega``).
     out_of_grid: str = "cover"
-    w_model: str = "mpa"
+    w_model: str = "tangential"
     w_accuracy: str = "production"
     w_qp_window_ev: tuple[float, float] = field(default=(-2.5, 2.5), kw_only=True)
-    #: ``sigma_frequency_integration``: pole_model | contour_deformation
-    #: (``gw.cd``; gates in :func:`_resolve_cd_inputs`), and the CD sub-keys.
+    #: ``frequency_integration``: derived from ``compute_mode`` (``contour_deformation``
+    #: for ``ComputeMode.CD``, else ``pole_model``), plus the CD sub-keys.
     frequency_integration: str = "pole_model"
     cd_imaginary_nodes: int = 96
     cd_knot_step_ev: float = 0.0625
@@ -4746,7 +4585,7 @@ class PPMConfig:
 
 @dataclass(frozen=True)
 class MPAConfig:
-    """Multipole sample geometry and bounded pole-consumption policy."""
+    """Scalar q->0 head double-parallel sample geometry and pole-solver policy."""
 
     n_poles: int
     sampling_alpha: int | None
@@ -4755,19 +4594,9 @@ class MPAConfig:
     pole_solver: str
     varpi_near_ry: float
     varpi_far_ry: float
-    #: Metal near-line origin shift in Ry; ``None`` = the published
-    #: ``sampling._METAL_ORIGIN_SHIFT`` default (2e-5 Ry = 1e-5 Ha).
+    #: Metal near-line origin shift in Ry; ``None`` = ``head_fit._METAL_ORIGIN_SHIFT`` (2e-5 Ry).
     metal_origin_shift_ry: float | None
-    pole_batch_size: int
-    #: Deliberately destructive opt-in for replacing an already complete MPA
-    #: sample store or finalized/certified pole fit.  False is write-once.
-    overwrite_completed_artifacts: bool = False
-    #: Explicit finalized pole store for a read-only one-shot reuse.  This is
-    #: not the ISDF ``restart`` flag: that flag does not own screening state.
-    fit_reuse_file: str | None = None
 
-    # pole_batch_size and the two Sigma target errors are validated at their
-    # consumers (gw.mpa.sigma / gw.mpa.sigma_windows) — single owner.
     def __post_init__(self):
         if not 1 <= self.n_poles <= 16:
             raise ValueError("mpa_n_poles must be in [1, 16]")
@@ -4798,16 +4627,14 @@ class MPAConfig:
                     "Hartree value the multipole papers quote (published "
                     "default 1e-5 Ha = 2e-5 Ry).")
 
-    def sample_plan(self, omega_m_ry, *, material_class):
-        """Return the configured double-parallel frequency plan in Ry; see docs/dev/gw_config_contracts.md."""
+    def sample_grid(self, omega_m_ry, *, material_class):
+        """Return the configured double-parallel scalar-head frequency grid in Ry."""
         if self.sampling_alpha is None:
             raise RuntimeError(
                 "mpa_sampling_alpha is unresolved; infer the material class "
-                "from WFN occupations before constructing an MPA sample plan")
-
-        from .mpa.sample_plan import mpa_plan
-
-        return mpa_plan(
+                "from WFN occupations before constructing a scalar head grid")
+        from .head_fit import double_parallel_grid
+        return double_parallel_grid(
             self.n_poles, omega_m_ry,
             material_class=material_class,
             alpha=self.sampling_alpha,
@@ -5120,12 +4947,13 @@ def validate_material_inputs(config, material_class):
                 "(gw.ppm_sigma.assert_gapped_occupations_for_ppm)\n"
                 "  doc:  docs/input_reference.md, compute_mode")
         if not (config.compute_mode.is_pole_route
+                or config.compute_mode is ComputeMode.CD
                 or config.compute_mode is ComputeMode.X_ONLY):
             raise ValueError(
                 "GATE fractional_occupations_require_mpa: WFN occupations "
                 f"identify a metal, but compute_mode={config.compute_mode.value}; "
-                "use compute_mode=tangential for screened GW or "
-                "compute_mode=x_only for bare exchange.")
+                "use compute_mode=tangential or compute_mode=cd for screened GW, "
+                "or compute_mode=x_only for bare exchange.")
         if config.sc.head_update in INSULATOR_HEAD_UPDATES:
             raise ValueError(
                 "GATE sc_head_interband_commutator_insulator_only: WFN "
@@ -5368,16 +5196,6 @@ class LorraxConfig:
             raise ValueError(
                 "sc_initial_qp_rotations_file seeds a new self-consistent "
                 "Hamiltonian run and requires qp_solver=self_consistent.")
-        if self.mpa.fit_reuse_file is not None:
-            if not self.compute_mode.is_pole_route:
-                raise ValueError(
-                    "mpa_fit_reuse_file is only meaningful with "
-                    "compute_mode = tangential or mpa")
-            if self.qp_solver is not QPSolver.ONE_SHOT_DFT:
-                raise ValueError(
-                    "mpa_fit_reuse_file currently supports only "
-                    "qp_solver = one_shot_dft; self-consistent maps must "
-                    "rebuild W from their current occupations")
         if (self.qp_solver is QPSolver.SELF_CONSISTENT
                 and self.head.correction is HeadCorrection.OFF
                 and self.sc.head_update != "off"):
@@ -5455,6 +5273,12 @@ class LorraxConfig:
             # auto is GN-PPM (owner, 2026-10-20); a metal refuses it
             # (validate_material_inputs: metals need full-frequency GW).
             return ComputeMode.GN_PPM if self.do_screened else ComputeMode.X_ONLY
+        if raw == "mpa":
+            raise ValueError(
+                "GATE compute_mode_mpa_removed: compute_mode = 'mpa' (elementwise body MPA) "
+                "was removed; use compute_mode = 'tangential' (production full-frequency GW) "
+                "or compute_mode = 'cd' (contour deformation)."
+            )
         try:
             explicit = ComputeMode(raw)
         except ValueError as exc:
@@ -5558,12 +5382,13 @@ class LorraxConfig:
         resolve_input_paths(params, input_dir)
         memory_per_device_gb = _resolve_input_memory(
             params, print_fn, resolve_hardware)
-        (_bgw_q0_mode, _bgw_q0_vector, _named_keys, _effective_named_keys, _mc_average_vcoul_body) = _resolve_input_metal_policy(
-            params, print_fn)
+        _named_keys = frozenset(params.get(_DECK_NAMED_KEYS, ()))
+        _effective_named_keys = set(_named_keys)
+        _mc_average_vcoul_body = bool(params["mc_average_vcoul_body"])
         (paths) = _input_paths(
             params)
         (head, _resolved_do_g0) = _input_head(
-            _bgw_q0_mode, _bgw_q0_vector, _mc_average_vcoul_body, _named_keys, params, print_fn)
+            _mc_average_vcoul_body, _named_keys, params, print_fn)
         (screening, ppm, mpa, sigma, _occ_family, _occ_width) = _input_response(
             _named_keys, params)
         (sc) = _input_iteration(

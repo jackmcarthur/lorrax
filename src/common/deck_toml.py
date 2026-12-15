@@ -55,9 +55,8 @@ _FREQ_TO_MODE = {
     "tangential": ("tangential", None),
     "gn_ppm": ("gn_ppm", None),
     "hl_ppm": ("hl_ppm", None),
-    "mpa": ("mpa", None),
-    "cd": ("mpa", "contour_deformation"),
-    "contour_deformation": ("mpa", "contour_deformation"),
+    "cd": ("cd", None),
+    "contour_deformation": ("cd", None),
     "cohsex": ("cohsex", None),
     "hf": ("x_only", None),
     "x_only": ("x_only", None),
@@ -456,15 +455,18 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
 
     if "frequency_dependence" in gw_tbl:
         freq = str(gw_tbl["frequency_dependence"]).strip().lower()
+        if freq == "mpa":
+            raise ValueError(
+                "GATE mpa_removed: [gw] frequency_dependence = 'mpa' (elementwise body MPA) "
+                "was removed; use 'tangential' (production full-frequency GW) or 'cd' (contour deformation)."
+            )
         if freq not in _FREQ_TO_MODE:
             raise ValueError(
                 f"GATE toml_invalid_value: [gw] frequency_dependence = {gw_tbl['frequency_dependence']!r}; "
                 f"want one of {sorted(_FREQ_TO_MODE)}."
             )
-        cmode, sfi = _FREQ_TO_MODE[freq]
+        cmode, _ = _FREQ_TO_MODE[freq]
         _set_unique(flat, "compute_mode", cmode, "[gw] frequency_dependence", origins)
-        if sfi is not None:
-            _set_unique(flat, "sigma_frequency_integration", sfi, "[gw] frequency_dependence", origins)
 
     for bk in ("number_bands", "number_bands_chi", "number_bands_sigma", "number_bands_protected"):
         if bk in gw_tbl:
@@ -1195,9 +1197,7 @@ def migrate_ini_to_toml(in_path: str) -> str:
     qp_s = str(params.get("qp_solver") or "one_shot_dft").lower()
     gw_lines.append(f'calculation          = "{solver_map.get(qp_s, "g0w0")}"')
     cm = str(params.get("compute_mode") or "tangential").lower()
-    if params.get("sigma_frequency_integration") == "contour_deformation":
-        cm = "cd"
-    elif cm == "auto":
+    if cm == "auto":
         cm = "gn_ppm"
     gw_lines.append(f'frequency_dependence = "{cm}"')
     if "number_bands" in named or "nband" in named:
@@ -1282,7 +1282,7 @@ def migrate_ini_to_toml(in_path: str) -> str:
 
     # Remaining non-mapped explicit keys -> [expert]
     handled = {
-        "sys_dim", "wfn_file", "qp_solver", "compute_mode", "sigma_frequency_integration",
+        "sys_dim", "wfn_file", "qp_solver", "compute_mode",
         "number_bands", "nband", "number_bands_chi", "number_bands_sigma",
         "nval", "ncond", "number_bands_protected",
         "sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_regularization_ev",

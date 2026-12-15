@@ -399,7 +399,6 @@ class PlaneWaveGW:
             acc = part if acc is None else acc + part
         return acc
 
-    # ------------------------------------------------------------------ MPA samples
     def wavefunctions(self):
         """The Σ executor's bundle: RSK4's parent carrier with full-k energy tables.
 
@@ -413,64 +412,6 @@ class PlaneWaveGW:
         return Wavefunctions(enk=jnp.asarray(self.enk[irr]),
                              occ=jnp.asarray(np.broadcast_to(occ, (irr.size, self.nb_c))),
                              slices=sl, green_parent=self.carrier, layout="face")
-
-    def mpa_samples(self, config, wfns, *, print_fn=print):
-        """χ at the MPA plan's samples through the MPA owner's route dispatch.
-
-        ``mpa.model``'s plan (``make_mpa_plan`` on ``build_static_quadrature``: the ISDF
-        run's rules and z) and ``_evaluate_samples`` with this basis as its χ producer:
-        static and imaginary points on their minimax rules, line points on the damped-line
-        contour (``w_isdf._chi0_contour_alpha_rows`` weights about E_gap = 0).
-        Returns ``(z (n_z,), χ (n_z, n_par, M_χ, M_χ))``."""
-        import jax
-        import jax.numpy as jnp
-        from jax.sharding import NamedSharding, PartitionSpec as P
-        from .minimax_screening import build_static_quadrature
-        from .mpa import sample_plan
-        from .mpa.model import _evaluate_samples, make_mpa_plan
-        from .w_isdf import _chi0_contour_alpha_rows
-        quad, _ = build_static_quadrature(wfns, config.minimax_config, print_fn=print_fn)
-        plan = make_mpa_plan(config, quad, material_class="insulator")
-        z = sample_plan.plan_z(plan)
-        Mc = int(self.screen.M)
-        out = jnp.zeros((z.size, self.w_par.n, Mc, Mc), jnp.complex128,
-                        device=NamedSharding(self.mesh, P(None, None, "x", "y")))
-        put = _put_chi_sample_kernel(self.mesh)
-        box = [out]
-
-        def write_full(point, value):
-            box[0] = put(box[0], value, int(point["index"]))
-
-        def contour(tau, weights, signs, zz):
-            # the ISDF weights carry −1 (their static prefold does too); this basis's real-τ
-            # rules carry none and a negative scale, so the contour rows are negated here
-            rows = -_chi0_contour_alpha_rows(tau, weights, signs, zz, 0.0)
-            acc = self.chi_nodes(tau, rows, both=False)
-            return acc[0] if len(zz) == 1 else tuple(acc[j] for j in range(len(zz)))
-
-        producer = SimpleNamespace(
-            static=lambda q: self.chi_nodes(q.tau, np.asarray(q.alpha)[None], both=True)[0],
-            imag=lambda q: self.chi_nodes(q.tau, np.asarray(q.alpha)[None], both=True)[0],
-            contour=contour)
-        _evaluate_samples(None, sample_plan.plan_routes(plan), quad, config, None, self.mesh,
-                          material_class="insulator", sym=self.s.sym, energy_reference=None,
-                          occupation_state=None, write_full=write_full, write_wedge=None,
-                          kminq_rows=None,
-                          chi=producer, print_fn=print_fn)
-        self.mpa_plan = dict(z_ry=z, n_tau_lines=[len(p) for _, p in sample_plan.plan_routes(plan)["lines"]])
-        return z, box[0]
-
-    def mpa_poles(self, config, z, chi_z):
-        """W → W^c → the MPA fit: ``(Omega, B, cond)`` on the q wedge (= the k-parents).
-
-        The Γ W^c head slot is 0 (head off: v(0) = 0 makes the Γ row and column of W zero)."""
-        W = self._timed("dyson", self.screen.solve_samples, chi_z)
-        Wc, _ = self.screen.correlation(W, wcoul0=np.zeros(z.size), vc0=0.0)
-        del W
-        Omega, B, _, cond = self._timed(
-            "mpa_fit", lambda: self.screen.fit_poles(Wc, z, int(config.mpa.n_poles),
-                                                     solve=str(config.mpa.pole_solver)))
-        return Omega, B, float(cond)
 
     # ------------------------------------------------------------------ Σ_c(ω)
     def sigma_c(self, config, wfns, Omega, B, *, request, print_fn=print):
@@ -566,67 +507,6 @@ def _host(x, mesh):
     return np.asarray(y.addressable_shards[0].data)
 
 
-def _one_shot(args, mesh, system, gw, say, t_read):
-    """Σ_x and Σ_c(E_DFT) at the k-parents; per-stage walls and the running per-rank peak."""
-    import jax
-    from .gw_config import LorraxConfig, resolve_mpa_sampling_alpha
-    # the cut is insulating (a gapped minimax interval), so the MPA sampling exponent resolves
-    # as gw_jax resolves it for an insulator
-    config = resolve_mpa_sampling_alpha(
-        LorraxConfig.from_input_file(args.deck, print_fn=lambda *a, **k: None), "insulator",
-        print_fn=say)
-    stages, t = {}, time.perf_counter()
-
-    def stage(name):
-        nonlocal t
-        now = time.perf_counter()
-        stages[name] = dict(wall_s=now - t, peak_gb=_peak_gb())
-        say(f"stage {name}: {now - t:.2f} s, running peak {stages[name]['peak_gb']:.2f} GB/rank")
-        t = time.perf_counter()
-
-    sigx = gw.exchange()
-    stage("sigma_x")
-    wfns = gw.wavefunctions()
-    z, chi_z = gw.mpa_samples(config, wfns, print_fn=say)
-    stage("chi_mpa_samples")
-    Omega, B, cond = gw.mpa_poles(config, z, chi_z)
-    del chi_z
-    stage("w_dyson_and_mpa_fit")
-    # Σ_c is evaluated on shell: its dft0 table is Σ_c,nn(E_n − μ) inside the sampled
-    # range and Σ_c,nn(0) outside it (gw.ppm_sigma.on_shell_request), on the full BZ.
-    from .ppm_sigma import on_shell_request
-    plan = system.plan
-    e_rel_ev = (np.asarray(system.enk, np.float64)[np.asarray(plan.irr_idx)] - gw.mu) * _RY_EV
-    request = on_shell_request(
-        e_eval_rel_ev=e_rel_ev, e_dft_rel_ev=e_rel_ev,
-        omega_range_ev=np.asarray(config.omega_grid_ev, np.float64),
-        out_of_grid=config.sigma.out_of_grid, irr_idx=plan.irr_idx, n_parent=plan.n_parent)
-    body = gw.sigma_c(config, wfns, Omega, B, request=request, print_fn=say)
-    stage("sigma_c_tau_sweep")
-    # the diagonal at the raw parents (the full-k rows that ARE the parents)
-    diag = body.sigma_c_kij.diagonal("dft0", body.band_axis)             # (nk, nb) Ry
-    at = np.asarray(diag)[np.asarray(plan.parent_full_rows), :gw.nb]
-    walls = {k: dict(n=len(v), total_s=float(np.sum(v)), warm_s=float(np.min(v[1:] if len(v) > 1 else v)))
-             for k, v in gw.walls.items()}
-    res = dict(kgrid=system.kgrid, fft_grid=system.fft_grid, n_r=gw.n_r, P=gw.P, nb=gw.nb, nval=gw.nval,
-               psi_width=int(system.width), psi_carrier=gw.M, chi_width=int(gw.w_par.width),
-               chi_carrier=int(gw.screen.M), kpar_frac=system.psi_par.frac.tolist(),
-               enk_ev=(system.enk * _RY_EV).tolist(), mu_ev=gw.mu * _RY_EV,
-               sigx_ev=(sigx * _RY_EV).tolist(),
-               sigc_at_e_ev_re=(at.real * _RY_EV).tolist(), sigc_at_e_ev_im=(at.imag * _RY_EV).tolist(),
-               mpa_z_ry_re=np.real(z).tolist(), mpa_z_ry_im=np.imag(z).tolist(), mpa_fit_cond=cond,
-               stages=stages, walls=walls, t_read_s=t_read, t_plans_s=gw.t_plans,
-               chi_law=gw.chi_conv.describe(), sigma_law=gw.sig_conv.describe(),
-               screen_law=gw.screen.describe(len(z), int(config.mpa.n_poles)))
-    for k in range(gw.n_par):
-        say(f"k{k} Σ_c(E) re (eV): " + " ".join(f"{v:.4f}" for v in at[k].real * _RY_EV))
-    say("walls:", json.dumps(walls))
-    if jax.process_index() == 0:
-        with open(args.out, "w") as f:
-            json.dump(res, f, indent=1)
-    return 0
-
-
 def _peak_gb():
     import jax
     st = jax.local_devices()[0].memory_stats() or {}
@@ -665,7 +545,10 @@ def main(argv=None):
     say(gw.chi_conv.describe())
     say(gw.sig_conv.describe())
     if args.deck is not None:
-        return _one_shot(args, mesh, system, gw, say, t_read)
+        raise NotImplementedError(
+            "plane_wave_pipeline --deck elementwise MPA route was removed with body MPA; "
+            "run without --deck for the plane-wave χ/W diagnostic or use gw.gw_jax with tangential/cd."
+        )
     sigx = gw.exchange()
     peak_x = _peak_gb()
     omegas = [float(v) for v in args.omega_ry.split(",")]

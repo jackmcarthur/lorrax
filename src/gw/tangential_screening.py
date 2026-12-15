@@ -592,19 +592,15 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
     """Submit the scalar tangential W model's shape-fixed compiles before the zeta fit.
 
     H = V^(1/2) of the bare V's parents takes its shape from the centroid
-    basis and the q wedge, and the scalar head's pole fit from the deck's
-    ``n_poles``; both compile on helper threads
+    basis and the q wedge and compiles on a helper thread
     (``common.jax_compile_cache.compile_ahead``) while the zeta fit and V run,
-    instead of when the bank and the head first need them.
+    instead of when the bank first needs it.
     """
-    from .gw_config import HeadCorrection, uses_full_bispinor_tangential
+    from .gw_config import uses_full_bispinor_tangential
     if config.sigma.w_model != "tangential" or uses_full_bispinor_tangential(config):
         return
     from .response_bank import compile_coulomb_roots_ahead
     compile_coulomb_roots_ahead(meta, config, mesh_xy, len(sym.q_irr_full_idx))
-    if config.head.correction is not HeadCorrection.OFF:
-        from .mpa.fit_driver import compile_scalar_fit_ahead
-        compile_scalar_fit_ahead(config.mpa.n_poles, config.mpa.pole_solver)
 
 
 def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy) -> float:

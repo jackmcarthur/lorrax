@@ -505,7 +505,7 @@ linalg = "local"
         '[gw]\ncalculation="qsgw"\nfrequency_dependence="mpa"\n'
         'screening="bse_ladder"\nnumber_bands=40\nnval=4\nncond=4\n'
     )
-    with pytest.raises(ValueError, match="w_bse_mpa_sc_unimplemented"):
+    with pytest.raises(ValueError, match="GATE mpa_removed"):
         LorraxConfig.from_input_file(str(qsgw_hat_mpa), resolve_hardware=False, print_fn=lambda *a: None)
 
     # 10. migrate_ini_to_toml preserves broadening_type, use_velocity, dipole_file, write_zeta_file (Bug #6)

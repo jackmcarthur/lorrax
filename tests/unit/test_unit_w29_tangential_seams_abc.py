@@ -370,7 +370,7 @@ def _make_cfg(
         "hl_ppm": ComputeMode.HL_PPM,
         "cohsex": ComputeMode.COHSEX,
         "tangential": ComputeMode.TANGENTIAL,
-        "mpa": ComputeMode.MPA,
+        "cd": ComputeMode.CD,
     }
     return NS(
         compute_mode=mode_map[w_model],
@@ -412,13 +412,13 @@ def test_w29_2_shared_capability_table_wbse_exclusion_and_gw_init_routing(tmp_pa
         ok, _ = _supports_host_staged_screening(mode=m, screening_diagrams="w_rpa")
         assert ok, f"expected {m} eligible for host staging"
 
-    # Strictly excluded: WBSE, bispinor, MPA, contour_deformation, observing, static_photon, head_channel, bgw_epsmat
+    # Strictly excluded: WBSE, bispinor, CD, contour_deformation, observing, static_photon, head_channel, bgw_epsmat
     excluded_cases = [
         dict(mode="tangential", screening_diagrams="w_bse"),
         dict(mode="gn_ppm", screening_diagrams="w_bse"),
         dict(mode="tangential", screening_diagrams=ScreeningDiagrams.W_BSE),
         dict(mode="tangential", bispinor=True),
-        dict(mode="mpa"),
+        dict(mode="cd"),
         dict(mode="tangential", frequency_integration="contour_deformation"),
         dict(mode="tangential", observing=True),
         dict(mode="tangential", static_photon=True),
@@ -512,8 +512,8 @@ def test_w29_2_shared_capability_table_wbse_exclusion_and_gw_init_routing(tmp_pa
     cfg_wbse.write_restart_tensors = True
     cfg_cohsex = _make_cfg(w_model="cohsex", diagrams=ScreeningDiagrams.W_RPA)
     cfg_cohsex.write_restart_tensors = True
-    cfg_mpa = _make_cfg(w_model="mpa", diagrams=ScreeningDiagrams.W_RPA)
-    cfg_mpa.write_restart_tensors = True
+    cfg_cd = _make_cfg(w_model="cd", diagrams=ScreeningDiagrams.W_RPA)
+    cfg_cd.write_restart_tensors = True
 
     from unittest.mock import patch
     with patch("distrib_la.mesh_platform", return_value="CUDA"), \
@@ -534,9 +534,9 @@ def test_w29_2_shared_capability_table_wbse_exclusion_and_gw_init_routing(tmp_pa
         assert not _should_return_v_host_spill_restart(
             cfg_wbse, meta_big, fake_gpu_mesh, sym_big,
         )
-        # MPA strictly False
+        # CD strictly False
         assert not _should_return_v_host_spill(
-            cfg_mpa, meta_big, fake_gpu_mesh, fake_wfns, sym_big, zeta_big,
+            cfg_cd, meta_big, fake_gpu_mesh, fake_wfns, sym_big, zeta_big,
         )
         # COHSEX keeps host spill
         assert _should_return_v_host_spill(

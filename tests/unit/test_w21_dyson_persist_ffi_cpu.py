@@ -1159,32 +1159,6 @@ def test_persist_w0_and_head_coalesces_rank0_h5_reopens(tmp_path: Path, monkeypa
         assert np.allclose(f["head_wing_R"][...], wings["R"])
 
 
-def test_mpa_model_subtract_bare_and_to_store_order_consume():
-    """mpa.model._subtract_bare donates W (keeps V) and _to_store_order(consume=True) retires input."""
-    from gw.mpa import model as mpa_model
-
-    mesh = _mesh2x2()
-    sh = NamedSharding(mesh, P(None, "x", "y"))
-    n_log = 6
-    basis = _non_identity_basis(mesh, n_log=n_log)
-    meta = SimpleNamespace(mu_basis=basis)
-    rng = np.random.default_rng(19)
-    V_np = rng.normal(size=(2, basis.n_packed, basis.n_packed)) + 1j * rng.normal(size=(2, basis.n_packed, basis.n_packed))
-    W_np = rng.normal(size=(2, basis.n_packed, basis.n_packed)) + 1j * rng.normal(size=(2, basis.n_packed, basis.n_packed))
-    V = jax.device_put(jnp.asarray(V_np), sh)
-    W = jax.device_put(jnp.asarray(W_np), sh)
-
-    diff = mpa_model._subtract_bare(W, V)
-    assert W.is_deleted()
-    assert not V.is_deleted()
-    np.testing.assert_allclose(np.asarray(diff), W_np - V_np, atol=1e-14)
-
-    ref_unpacked = basis.unpack_operator(jax.device_put(jnp.asarray(W_np - V_np), sh))
-    got = mpa_model._to_store_order(diff, meta, consume=True)
-    assert diff.is_deleted()
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(ref_unpacked))
-
-
 # ===========================================================================
 # D2: ROCm kdft 4-symbol registration, old-.so safety, and FFI wiring checks
 # ===========================================================================

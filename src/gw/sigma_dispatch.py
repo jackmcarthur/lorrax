@@ -1035,33 +1035,30 @@ def _on_shell_eqp_operand(sigma_c, band_axis):
 # ---------------------------------------------------------------------------
 
 def _mpa_sigma_model_resources(W_by_role, sigma_w_model, head_correction=None):
-    """Select the current body and independent scalar-head resources."""
-    fit_identity = fit_digest = None
-    if sigma_w_model == "tangential":
-        handle = W_by_role["tangential"]
-        fit_path = handle["path"]
-        fit_identity, fit_digest = handle["identity"], handle["digest"]
-        if handle.get("representation") == "sector-ordered-ph":
-            # head_correction = full is the bank's direct sector head (no
-            # local-field fold exists for the four-current bank).
-            policy = getattr(head_correction, "value", head_correction)
-            if (policy != "off"
-                    and handle.get("direct_photon_head") != "first_order_cc_ct_tc_tt"):
-                raise ValueError("GATE tangential_sector_head: direct four-current Γ is absent from the sector bank")
-            return fit_path, None, fit_identity, fit_digest
-        if getattr(head_correction, "value", head_correction) != "off":
-            head_fit_path = W_by_role.get("mpa_head")
-            if (head_fit_path is None or head_fit_path.get("identity") != fit_identity
-                    or head_fit_path.get("body_digest") != fit_digest):
-                raise ValueError("GATE tangential_head: current body-bound MPA scalar head is missing or stale")
-        else:
-            head_fit_path = None
+    """Select the current tangential body and independent scalar-head resources."""
+    if sigma_w_model != "tangential":
+        raise ValueError(
+            f"GATE tangential_required: sigma_w_model={sigma_w_model!r} is unsupported "
+            "(elementwise body MPA was removed; use compute_mode = tangential or cd)."
+        )
+    handle = W_by_role["tangential"]
+    fit_path = handle["path"]
+    fit_identity, fit_digest = handle["identity"], handle["digest"]
+    if handle.get("representation") == "sector-ordered-ph":
+        # head_correction = full is the bank's direct sector head (no
+        # local-field fold exists for the four-current bank).
+        policy = getattr(head_correction, "value", head_correction)
+        if (policy != "off"
+                and handle.get("direct_photon_head") != "first_order_cc_ct_tc_tt"):
+            raise ValueError("GATE tangential_sector_head: direct four-current Γ is absent from the sector bank")
+        return fit_path, None, fit_identity, fit_digest
+    if getattr(head_correction, "value", head_correction) != "off":
+        head_fit_path = W_by_role.get("mpa_head")
+        if (head_fit_path is None or head_fit_path.get("identity") != fit_identity
+                or head_fit_path.get("body_digest") != fit_digest):
+            raise ValueError("GATE tangential_head: current body-bound scalar head is missing or stale")
     else:
-        try:
-            fit_path = W_by_role["mpa_fit"]
-        except KeyError as exc:
-            raise KeyError("MPA Sigma requires W_by_role['mpa_fit']") from exc
-        head_fit_path = fit_path
+        head_fit_path = None
     return fit_path, head_fit_path, fit_identity, fit_digest
 
 
@@ -1184,7 +1181,7 @@ def _validate_band_checkpoints(config, mode):
         why = "it keeps on-shell band diagonals; unset sigma_omega_grid_debug"
     elif not coerce_compute_mode(mode).is_pole_route or not (
             mpa_sigma_runs_scalar_executor(config)):
-        why = ("it is wired into the scalar MPA executor only (compute_mode = mpa, "
+        why = ("it is wired into the scalar tangential pole executor only (compute_mode = tangential, "
                f"scalar or bare_transverse); this stage is {getattr(mode, 'value', mode)}")
     elif getattr(getattr(config, "qp_solver", None), "value", "one_shot_dft") != "one_shot_dft":
         why = "it reports one-shot band diagonals; qp_solver must be one_shot_dft"
@@ -1401,7 +1398,8 @@ def compute_bare_exchange_channel(
     _bispinor_sigma = (
         wfns_transverse is not None and bispinor_v_q_path is not None)
     retain_lorentz = _bispinor_sigma and (
-        not mode.is_pole_route or config.debug.sigma_lorentz_debug_output)
+        not (mode.is_pole_route or mode is ComputeMode.CD)
+        or config.debug.sigma_lorentz_debug_output)
     # Charge pending input work to its boundary, not to exchange.
     with timing.section("sigma.input_wait"):
         timing.stage_wait(wfns, wfns_transverse, V_q, Gij)
@@ -1622,15 +1620,14 @@ def _compute_mpa_sigma(
         input_dir, iteration_head, material_class, mesh_xy, meta, occupation_state,
         omit_v_h, print_fn, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns,
         write_sigma_omega_h5, wfns_transverse, mu_bases):
-    """Produce the MPA Sigma result with authenticated head and body inputs."""
-    from file_io import restart_bundle as _bundle_reader
+    """Produce the tangential or contour-deformation Sigma result."""
     from .head_correction import HeadSigmaDiag
     from .mpa.sigma import compute_sigma_c_mpa_omega_grid
     from .efermi import resolve_sigma_efermi_ry
     from .ppm_pipeline import (
         band_count_point, extrapolate_sigma_body, plan_sigma_band_brackets)
     from .ppm_windows import sigma_regularization_for_config
-    sigma_w_model = getattr(config.sigma, "w_model", "mpa")
+    sigma_w_model = getattr(config.sigma, "w_model", "tangential")
     cd_handle = W_by_role.get("cd_stream")
     if cd_handle is not None:
         # Contour deformation (gw.cd.sigma is the body kernel below): no fitted
@@ -1647,7 +1644,7 @@ def _compute_mpa_sigma(
     if material_class == "metal":
         if occupation_state is None:
             raise ValueError(
-                "MPA Sigma on a metallic WFN (material class inferred from "
+                "Full-frequency Sigma on a metallic WFN (material class inferred from "
                 "its occupations) requires the iteration's occupation_state "
                 "(the fixed-N occupation solve); "
                 "got None. The QSGW driver passes it; a direct caller "
@@ -1662,9 +1659,11 @@ def _compute_mpa_sigma(
         else:
             log.debug("  tangential scalar head: OFF by explicit head_correction policy")
     else:
-        head = (head_fit_path if isinstance(head_fit_path, dict) else
-                _bundle_reader.read_head_fit_collective(
-                    head_fit_path, mesh_xy=mesh_xy, to_unit="Ry"))
+        if not isinstance(head_fit_path, dict):
+            raise TypeError(
+                f"tangential scalar head must be an in-memory dict; got {type(head_fit_path).__name__}"
+            )
+        head = head_fit_path
         compatible_occ_hashes = ()
         if occupation_state is not None:
             from .efermi import legacy_square_mesh_occupation_digests
@@ -1698,7 +1697,7 @@ def _compute_mpa_sigma(
         quadrature_eps=float(config.sigma.quadrature_eps),
         omega_grid_step_ry=(
             float(config.sigma.omega_step_ev) / RYD_TO_EV),
-        pole_batch_size=int(config.mpa.pole_batch_size),
+        pole_batch_size=4,
         expected_screening_diagrams=config.screening.diagrams,
         fixed_quadrature_session=(
             None if fixed_quadrature_session is None else
@@ -1743,8 +1742,9 @@ def _compute_mpa_sigma(
     # Every MPA pole sum brackets its Green band sum exactly as the PPM route
     # does (one executor, one plan owner, one pooled fit): the scalar body,
     # and the four-current body's CC class (mpa.sector_sigma).
-    if bool(config.sigma.band_extrapolation) and band_extrapolation_is_consumable(
-            (ComputeMode.MPA,), scalar_mpa=mpa_sigma_runs_scalar_executor(config)):
+    if (cd_handle is None and bool(config.sigma.band_extrapolation)
+            and band_extrapolation_is_consumable(
+                (ComputeMode.TANGENTIAL,), scalar_mpa=mpa_sigma_runs_scalar_executor(config))):
         plan = plan_sigma_band_brackets(
             config, wfns, meta, print_fn=print_fn,
             where="sigma_dispatch MPA plan seam",
@@ -2268,7 +2268,7 @@ def compute_sigma_xc(
         raise ValueError(
             f"compute_sigma_xc: dynamic mode {mode!r} requires e_qp_ev "
             "(QP energies for the QSGW Σ_c evaluation).")
-    if mode.is_pole_route:
+    if mode.is_pole_route or mode is ComputeMode.CD:
         return _compute_mpa_sigma(
             W_by_role, band_slices, config, e_qp_ev, fixed_quadrature_session, h_transverse,
             input_dir, iteration_head, material_class, mesh_xy, meta, occupation_state, omit_v_h,

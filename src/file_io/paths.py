@@ -26,7 +26,6 @@ def resolve_input_paths(params: dict, input_dir: str) -> dict:
 		"wfn_file", "centroids_file", "centroids_file_current",
 		"kin_ion_file", "bgw_vcoul_file", "bgw_vcoul_sym_wfn",
 		"parallel_transport_file", "static_gauge_hall_file",
-		"mpa_fit_reuse_file",
 		"sigma_diag_file", "eqp0_file", "eqp1_file", "report_file",
 	]
 	for key in path_keys:

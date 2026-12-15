@@ -551,7 +551,7 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
         # even in tangential mode.
         minimax = (
             cm in (ComputeMode.COHSEX, ComputeMode.GN_PPM,
-                   ComputeMode.HL_PPM, ComputeMode.MPA)
+                   ComputeMode.HL_PPM, ComputeMode.CD)
             or (tangential and write_restart)
         )
         plane_spec, fourier_pair = None, None
@@ -851,7 +851,8 @@ def _prepare_isdf_carriers(
             solve_oneshot_occupations(
                 config, wfn, wfns, material_class, mesh_xy=mesh_xy, print_fn=print0)
             if (qp_solver is not QPSolver.SELF_CONSISTENT
-                and (mode.is_pole_route or mode is ComputeMode.X_ONLY)) else None)
+                and (mode.is_pole_route or mode is ComputeMode.CD
+                     or mode is ComputeMode.X_ONLY)) else None)
         if oneshot_occupation_state is not None:
             from common.production_report import emit_milestone
             log.debug(
@@ -976,12 +977,9 @@ def _prepare_oneshot_response(
                 config, quad, material_class=material_class,
                 tangential_recipe=getattr(meta, "tangential_recipe", None),
                 include_static_g0=False)
-            oneshot_head_requests = None if mode.is_pole_route else _reqs
+            oneshot_head_requests = None if (mode.is_pole_route or mode is ComputeMode.CD) else _reqs
             oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
-            reused_mpa_fit_owns_head = (
-                mode.is_pole_route
-                and config.mpa.fit_reuse_file is not None)
-            if oneshot_omegas.size and not reused_mpa_fit_owns_head:
+            if oneshot_omegas.size:
                 with timing.section("gw.head_dft") as _sec_head:
                     oneshot_head_response = build_dft_head_response(
                         wfns_sigma, oneshot_omegas,
@@ -1003,14 +1001,6 @@ def _prepare_oneshot_response(
                     "  head_correction=full: built direct DFT response and "
                     "head/body wings on the chi0 transition manifold; finalizing "
                     "once against the resident W(Gamma).")
-            elif oneshot_omegas.size:
-                emit_head_dft_summary(
-                    None, config=config, meta=meta,
-                    skipped_source=str(config.mpa.fit_reuse_file))
-                log.debug(
-                    "  MPA fit reuse: deferring to the stored finalized full head; "
-                    "skipped the redundant direct DFT head/body-wing allocation. "
-                    "The live fit and sampling plan will still be authenticated.")
         # Drain any still-open Stage-1 async restart write session strictly before
         # Stage-2 screening, disk_backed_v/w0 readers, or SlabIO(mode='a') appends.
         _close_isdf_restart_sessions(_isdf_ref)
@@ -1206,11 +1196,8 @@ def _screening_result(W_by_role, V_q, config, mode):
 	if mode is ComputeMode.TANGENTIAL or "tangential" in W_by_role:
 		head = " + q->0 head" if config.head.correction is HeadCorrection.FULL else ""
 		return f"W(q, omega) tangential model{head} ready"
-	if "cd_stream" in W_by_role:
+	if mode is ComputeMode.CD or "cd_stream" in W_by_role:
 		return f"CD streaming W(q, z) configured on {_n_q_of(V_q)} q (evaluated in Stage 3)"
-	if mode is ComputeMode.MPA or "mpa_fit" in W_by_role:
-		n_p = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
-		return f"MPA fit ({n_p} poles) ready on {_n_q_of(V_q)} q"
 	roles = _screening_roles(W_by_role, config, mode)
 	if not roles:
 		return "screened response built"
@@ -1336,6 +1323,7 @@ def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
                 static_head_terms = _compute_static_head(
                     head_resolver, meta, do_screened,
                     require_screened=(do_screened and not mode.is_pole_route
+                                      and mode is not ComputeMode.CD
                                       and qp_solver is not QPSolver.SELF_CONSISTENT),
                     occupation_state=occupation_state)
     return (static_head_terms)
@@ -2350,9 +2338,6 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
         _hall_f = getattr(config.paths, "static_gauge_hall_file", None)
         if _hall_f and os.path.exists(_hall_f):
             _file_rows.insert(5, ("static gauge Hall", "read", str(_hall_f)))
-    _mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-    if _mpa_reuse and os.path.exists(_mpa_reuse):
-        _file_rows.insert(5, ("reused MPA fit", "read", str(_mpa_reuse)))
     _init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
     if _init_rot and os.path.exists(_init_rot):
         _file_rows.insert(5, ("SC initial QP rotations", "read", str(_init_rot)))

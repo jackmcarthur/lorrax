@@ -108,7 +108,6 @@ def _make_cfg(
             varpi_near_ry=0.1,
             varpi_far_ry=1.0,
             metal_origin_shift_ry=None,
-            pole_batch_size=4,
         ),
         minimax_config=MinimaxConfig(target_error=1e-5),
         screening=NS(
@@ -131,8 +130,6 @@ def _make_cfg(
             whead_0freq=None,
             whead_imfreq=None,
             mc_average_vcoul_body=False,
-            bgw_metal_q0_treatment="exact",
-            bgw_metal_q0_vector=(0.0, 0.0, 0.0),
             mc_average_placement="off",
             mc_average_placement_vcoul=None,
             head_minibz_average=False,
@@ -755,12 +752,12 @@ def test_w27g_5_qsgw_v_host_spill_x_only_restart_and_sc_cleanup(monkeypatch):
             cfg_sc, meta_big, fake_mesh, sym_big
         ) is True
 
-    cfg_mpa = _make_cfg(ComputeMode.MPA, qp_solver=QPSolver.SELF_CONSISTENT)
+    cfg_cd = _make_cfg(ComputeMode.CD, qp_solver=QPSolver.SELF_CONSISTENT)
     assert gw_init._should_return_v_host_spill(
-        cfg_mpa, meta_big, fake_mesh, None, sym_big, zeta_stub
+        cfg_cd, meta_big, fake_mesh, None, sym_big, zeta_stub
     ) is False
     assert gw_init._should_return_v_host_spill_restart(
-        cfg_mpa, meta_big, fake_mesh, sym_big
+        cfg_cd, meta_big, fake_mesh, sym_big
     ) is False
 
     # x_only restart=True P1-6: qm_bytes + face_bytes > budget triggers host spill

@@ -410,12 +410,6 @@ def test_w29h_p0_8_zeta_wfn_fingerprint_kgrid_and_metal_q0shift(tmp_path):
     d1_kg_bad = dict(d1_fp, kgrid=[4, 4, 1])
     assert not _zeta_reuse_ok(zpath, json.dumps(d1_kg_bad, sort_keys=True), cent, centroid_lattice=None, n_rmu_expected=4)
 
-    # Verify _restart_charge_carrier gates uses_bgw_metal_q0shift through _zeta_reuse_ok
-    from gw import gw_init
-    src_rc = inspect.getsource(gw_init._restart_charge_carrier)
-    assert "GATE restart_metal_q0shift_zeta_provenance" in src_rc
-    assert "_zeta_reuse_ok(" in src_rc
-
 
 def test_w29h_p0_7_kin_ion_dead_stamps_and_preflight_honesty(tmp_path):
     """P0-7: kin_ion.h5 enforces wfn_fingerprint/soc/truncation_2d/fft_grid/ngkmax; preflight is honest."""
@@ -619,7 +613,6 @@ def test_w29h_p0_3_4_5_6_11_13_tangential_mpa_sigma_lr_vq_exciton(tmp_path):
     from bse.exciton_bands import resolve_isdf_basis
     from bse.vq_interp import make_v_on_set
     from gw.lr_channels import _bare_lr_matches
-    from gw.mpa.model import _check_mpa_head_correction_compat
     from gw.sigma_dispatch import _sweep_checkpoint
     from gw.tangential_screening import _authenticated_constructor_resume
 
@@ -665,25 +658,16 @@ def test_w29h_p0_3_4_5_6_11_13_tangential_mpa_sigma_lr_vq_exciton(tmp_path):
     assert not _bare_lr_matches(bare, q_frac=q_f, sys_dim=2, mesh_xy=mesh, zeta_cutoff_expected=15.0)
     assert not _bare_lr_matches(bare, q_frac=q_f, sys_dim=2, mesh_xy=mesh, wfn_id_expected="w_bbb")
 
-    # P0-5: MPA head_correction mismatch gate catches head_off_zero under head_correction=full!
-    mpa_h5 = tmp_path / "mpa_fit.h5"
-    with h5py.File(mpa_h5, "w") as f:
-        g = f.create_group("head")
-        g.attrs["model"] = "head_off_zero"
-    _check_mpa_head_correction_compat(str(mpa_h5), _fake_cfg(head_correction="off"))
-    with pytest.raises(ValueError, match="GATE mpa_head_correction_mismatch"):
-        _check_mpa_head_correction_compat(str(mpa_h5), _fake_cfg(head_correction="full"))
-
     # P0-6: _sweep_checkpoint changes identity when head parameters / Omega_p / head_digest change!
     cfg_h1 = _fake_cfg(sys_dim=2, head_correction="full")
     cfg_h1.write_restart_tensors = True
-    cfg_h2 = _fake_cfg(sys_dim=3, head_correction="dft_direct")
+    cfg_h2 = _fake_cfg(sys_dim=3, head_correction="off")
     cfg_h2.write_restart_tensors = True
     bs = NS(b0=0, b3=4, sigma_range=(0, 4))
     fit_id = {"iteration_id": "oneshot"}
-    head1 = {"identity": fit_id, "body_digest": "body_same", "model": "qsgw_schur_pade",
+    head1 = {"identity": fit_id, "body_digest": "body_same", "model": "qsgw_schur_loewner",
              "Omega_p": np.array([1.0 + 0j]), "B_p": np.array([0.5 + 0j]), "head_digest": "hd_1"}
-    head2 = {"identity": fit_id, "body_digest": "body_same", "model": "dft_direct_pade",
+    head2 = {"identity": fit_id, "body_digest": "body_same", "model": "qsgw_schur_loewner",
              "Omega_p": np.array([2.0 + 0j]), "B_p": np.array([0.5 + 0j]), "head_digest": "hd_2"}
     _, sw1 = _sweep_checkpoint(
         cfg_h1, str(tmp_path), fit_id, "body_same", head1, False,

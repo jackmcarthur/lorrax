@@ -24,11 +24,7 @@ from common.units import RYD_TO_EV
 
 def _analytic_q0_sphere(params) -> bool:
     """One compatibility-preserving resolver for the q=0 v estimator."""
-    return (
-        bool(params.get("head_minibz_average", False))
-        or str(params.get("bgw_metal_q0_treatment", "exact")).strip().lower()
-        == "bgw_q0shift"
-    )
+    return bool(params.get("head_minibz_average", False))
 
 
 class HeadResponseKind(str, enum.Enum):
@@ -164,154 +160,6 @@ def static_gauge_tensor_residuals(S_direct) -> tuple[float, float]:
     ), axis=0)
     ward_error = float(max(np.max(np.abs(left)), np.max(np.abs(right))))
     return ward_error / scale, max(coordinate_error, lorentz_error) / scale
-
-
-@dataclass(frozen=True)
-class BGWQ0Channel:
-    """One finite grid-q head channel used as BGW's epsilon q0 sample."""
-
-    requested_full_index: int
-    representative_full_index: int
-    wedge_row: int
-    q0_reduced: tuple[float, float, float]
-    g_head: object                 # (1, n_mu), sharded on the centroid axis
-    v_bare: float
-
-
-def resolve_bgw_q0_channel(
-    config, sym, q_wedge_full_indices, head_channel, *, kgrid,
-):
-    """Bind the deck's reduced q0 vector to one stored W-wedge row; see docs/theory/bispinor-gw.md#head."""
-    if not bool(config.head.uses_bgw_metal_q0shift):
-        return None
-    if head_channel is None:
-        raise ValueError(
-            "bgw_metal_q0_treatment=bgw_q0shift requires the finite-q "
-            "Coulomb head channel, but GW initialization did not build it.")
-    kgrid = np.asarray(kgrid, dtype=np.int64)
-    if kgrid.shape != (3,) or np.any(kgrid <= 0):
-        raise ValueError(
-            "BGW q0 resolution requires a positive 3-D kgrid; "
-            f"got {kgrid}.")
-    q0 = np.asarray(config.head.bgw_metal_q0_vector, dtype=np.float64)
-    steps_float = q0 * kgrid
-    steps = np.rint(steps_float).astype(np.int64)
-    if not np.allclose(steps_float, steps, rtol=0.0, atol=1.0e-10):
-        raise ValueError(
-            "bgw_metal_q0_vector must lie on the deck's reciprocal grid: "
-            f"q0={tuple(q0)}, kgrid={tuple(int(n) for n in kgrid)}, "
-            f"q0*kgrid={tuple(float(x) for x in steps_float)}.")
-    full_steps = np.asarray(sym.kvecs_asints, dtype=np.int64)
-    target_mod = np.mod(steps, kgrid)
-    matches = np.flatnonzero(np.all(
-        np.mod(full_steps, kgrid[None, :]) == target_mod[None, :], axis=1))
-    if matches.size != 1:
-        raise ValueError(
-            "bgw_metal_q0_vector did not identify exactly one full-grid q: "
-            f"q0={tuple(q0)}, matches={matches.tolist()}.")
-    requested = int(matches[0])
-    wedge_row = int(np.asarray(sym.irr_idx_q, dtype=np.int64)[requested])
-    q_idx = np.asarray(q_wedge_full_indices, dtype=np.int64)
-    if not 0 <= wedge_row < q_idx.size:
-        raise ValueError(
-            "BGW q0 irreducible row is outside the stored W wedge: "
-            f"row={wedge_row}, wedge size={q_idx.size}.")
-    representative = int(q_idx[wedge_row])
-    multiplicity = int(np.asarray(head_channel.mult)[representative])
-    if multiplicity != 1:
-        raise ValueError(
-            "bgw_metal_q0_vector must select a unique G=0-like head slot; "
-            f"its irreducible representative has multiplicity {multiplicity}.")
-    v_bare = float(np.asarray(head_channel.v_bare)[representative])
-    if not np.isfinite(v_bare) or v_bare <= 0.0:
-        raise ValueError(
-            "bgw_metal_q0_vector selected no finite bare Coulomb head "
-            f"(representative full-q row {representative}, v={v_bare}).")
-    return BGWQ0Channel(
-        requested_full_index=requested,
-        representative_full_index=representative,
-        wedge_row=wedge_row,
-        q0_reduced=tuple(float(x) for x in q0),
-        g_head=head_channel.g_head[representative, 0:1, :],
-        v_bare=v_bare,
-    )
-
-
-@functools.partial(jax.jit, static_argnames=("mesh_xy",))
-def finite_q0_epsinv_head(
-    chi_q0,
-    W_q0,
-    g_head_q0,
-    v_bare,
-    chi_prefactor,
-    *,
-    mesh_xy: Mesh,
-):
-    """Return the full finite-q ``epsilon^{-1}_{00}``, including wings; see docs/theory/bispinor-gw.md#head."""
-    sh_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
-    sh_x = NamedSharding(mesh_xy, P(None, "x"))
-    sh_y = NamedSharding(mesh_xy, P(None, "y"))
-    sh_q = NamedSharding(mesh_xy, P(None))
-    # Keep chi_q0 unscaled: scale the O(N_mu) matvec output instead of copying
-    # the entire (q, N_mu, N_mu) susceptibility matrix.
-    chi = jax.lax.with_sharding_constraint(jnp.asarray(chi_q0), sh_xy)
-    W = jax.lax.with_sharding_constraint(jnp.asarray(W_q0), sh_xy)
-    pref = jnp.asarray(chi_prefactor, dtype=chi.dtype)
-    g = jnp.asarray(g_head_q0)
-    u_x = jax.lax.with_sharding_constraint(jnp.conj(g), sh_x)
-    u_y = jax.lax.with_sharding_constraint(jnp.conj(g), sh_y)
-    r_x = jax.lax.with_sharding_constraint(g, sh_x)
-
-    @functools.partial(
-        shard_map, mesh=mesh_xy,
-        in_specs=(P(None, "x", "y"), P(None, "y")),
-        out_specs=P(None, "x"), check_vma=False)
-    def _matvec(M_loc, v_loc):
-        return ordered_psum(jnp.einsum("qmn,qn->qm", M_loc, v_loc, optimize=True), "y")
-
-    @functools.partial(
-        shard_map, mesh=mesh_xy,
-        in_specs=(P(None, "x"), P(None, "x")),
-        out_specs=P(None), check_vma=False)
-    def _dot(a_loc, b_loc):
-        return ordered_psum(jnp.einsum("qm,qm->q", a_loc, b_loc, optimize=True), "x")
-
-    chi_u_x = pref * _matvec(chi, u_y)
-    chi_u_y = jax.lax.with_sharding_constraint(chi_u_x, sh_y)
-    W_chi_u_x = _matvec(W, chi_u_y)
-    l_y = jax.lax.with_sharding_constraint(u_x + W_chi_u_x, sh_y)
-    chi_l_x = pref * _matvec(chi, l_y)
-    response = _dot(r_x, chi_l_x)
-    epsinv = 1.0 + jnp.asarray(v_bare, dtype=response.dtype) * response
-    return jax.lax.with_sharding_constraint(epsinv, sh_q)
-
-
-def bgw_q0shift_vhead(wfn, meta):
-    """BGW analytic-sphere mini-BZ bare head, in LORRAX's raw units."""
-    from gw.vcoul import compute_q0_averages
-
-    vc0, _ = compute_q0_averages(
-        wfn,
-        jnp.asarray(1.0, dtype=jnp.float64),
-        meta,
-        S_cart=None,
-        analytic_sphere=True,
-    )
-    return complex(vc0)
-
-
-def bgw_q0shift_head_sample(vc0, epsinv, omega) -> HeadSample:
-    """Compose BGW's finite-q epsilon head with its q=0 v-cell average."""
-    eps = complex(epsinv)
-    v = complex(vc0)
-    return HeadSample(
-        vc0=v,
-        wcoul0=eps * v,
-        source="bgw_q0shift(analytic-sphere v; finite-q0 epsinv head+wings)",
-        omega=complex(omega),
-        S_cart=None,
-        response_kind=HeadResponseKind.FULL_LOCAL_FIELDS,
-    )
 
 
 def _representative_entry(diag: jnp.ndarray) -> complex:
@@ -1490,7 +1338,6 @@ class HeadResolver:
             "whead_0freq": head.whead_0freq,
             "whead_imfreq": head.whead_imfreq,
             "head_minibz_average": head.head_minibz_average,
-            "bgw_metal_q0_treatment": head.bgw_metal_q0_treatment,
             "_q0_certificate_fn": q0_certificate_fn,
             "_mesh": mesh,
         }
@@ -1962,47 +1809,6 @@ def format_static_head_diagnostics(head: StaticHeadTerms) -> str:
         f"X={x_occ.real:.2e} SX={sx_occ.real:.2e} COH={coh_all.real:.2e} Ry"
     )
     return line[:92]
-
-
-@functools.partial(jax.jit, static_argnames=('nk_tot', 'nb'))
-def _expand_band_diagonal_to_kij_jit(diag, *, nk_tot: int, nb: int):
-    """JIT'd body of :func:`expand_band_diagonal_to_kij`."""
-    eye = jnp.eye(nb, dtype=jnp.complex128)
-    if diag.ndim == 2:
-        return eye[None, :, :] * diag[:, :, None]
-    one_k = eye[None, :, :] * diag[None, :, None]
-    return jnp.broadcast_to(one_k, (nk_tot, nb, nb))
-
-
-def expand_band_diagonal_to_kij(diag: jnp.ndarray, nk_tot: int) -> jnp.ndarray:
-    """Broadcast a band-diagonal shift to a dense ``(nk, nb, nb)`` matrix; see docs/theory/four-current-head-corrections.md#static-head."""
-    diag_arr = jnp.asarray(diag, dtype=jnp.complex128)
-    if diag_arr.ndim == 1:
-        nb = int(diag_arr.shape[0])
-    elif diag_arr.ndim == 2:
-        if int(diag_arr.shape[0]) != int(nk_tot):
-            raise ValueError(
-                f"k-dependent diagonal has {diag_arr.shape[0]} rows, "
-                f"expected nk_tot={nk_tot}")
-        nb = int(diag_arr.shape[1])
-    else:
-        raise ValueError("band diagonal must be (nb,) or (nk,nb)")
-    return _expand_band_diagonal_to_kij_jit(diag_arr, nk_tot=int(nk_tot), nb=nb)
-
-
-def static_head_terms_to_kij(
-    head: StaticHeadTerms,
-    *,
-    nk_tot: int,
-    do_screened: bool,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Expand exact static head shifts to dense ``(k, i, j)`` matrices; see docs/theory/four-current-head-corrections.md#static-head."""
-
-    sx_diag = head.sigma_sx_diag if do_screened else head.sigma_x_diag
-    return (
-        expand_band_diagonal_to_kij(sx_diag, nk_tot),
-        expand_band_diagonal_to_kij(head.sigma_coh_diag, nk_tot),
-    )
 
 
 def compute_ppm_head_sigma_diag(

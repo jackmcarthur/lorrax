@@ -286,7 +286,6 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     from vcoul import CoulombGeometry,get_kernel,scalar_resolvent_head
     from .head_correction import HeadSample,HeadResponseKind
     from .qsgw_head import IterationHeadSamples
-    from .mpa.sample_plan import plan_z
     from .tangential_head import tangential_head_plan
     from .screening_bse import _GMRES_TOL_TIGHT,_GMRES_MAX_ITER
 
@@ -399,7 +398,7 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     with _timing.section("gw_jax.ladder_head_fit"):
         plan=tangential_head_plan(config,meta.tangential_recipe,material_class='insulator')
         try:
-            model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan_z(plan),gap=gap,mesh=mesh)
+            model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan,gap=gap,mesh=mesh)
         finally:
             if head_pred is not None:
                 head_pred.clear()

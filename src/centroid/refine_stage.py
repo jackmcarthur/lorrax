@@ -273,9 +273,8 @@ def coulomb_table(deck, wfn, qpts, miller, *, kgrid: tuple[int, int, int] | None
     ``head_correction = off`` (no Gamma contribution in the run) it stays zero, as in the run.
 
     Refuses ``GATE refine_coulomb_settings`` for a deck setting this kernel does not reproduce: no deck,
-    ``sys_dim`` other than 2 or 3, ``use_bgw_vcoul``, ``mc_average_placement`` other than ``off``,
-    ``bgw_metal_q0_treatment`` other than ``exact``.  A global factor of the kernel cancels in J; its shape
-    does not.
+    ``sys_dim`` other than 2 or 3, ``use_bgw_vcoul``, ``mc_average_placement`` other than ``off``.
+    A global factor of the kernel cancels in J; its shape does not.
     """
     if deck is None:
         _refuse("refine_coulomb_settings", "no GW deck (-i)", "the deck the GW run will read",
@@ -283,13 +282,13 @@ def coulomb_table(deck, wfn, qpts, miller, *, kgrid: tuple[int, int, int] | None
                 "mc_average_vcoul_body, vhead), which only the deck names", "pass -i <deck>, or use --refine none")
     sys_dim = deck.get("sys_dim")
     unsupported = [f"{key} = {deck.get(key)}" for key, want in (
-        ("use_bgw_vcoul", False), ("mc_average_placement", "off"), ("bgw_metal_q0_treatment", "exact"))
+        ("use_bgw_vcoul", False), ("mc_average_placement", "off"))
         if str(deck.get(key, want)).strip().lower() != str(want).lower()]
     if sys_dim is None or int(sys_dim) not in (2, 3) or unsupported:
         got = (f"sys_dim = {sys_dim}" if sys_dim is None or int(sys_dim) not in (2, 3)
                else ", ".join(unsupported))
-        _refuse("refine_coulomb_settings", got, "sys_dim 2 or 3, use_bgw_vcoul = false, mc_average_placement = off, "
-                "bgw_metal_q0_treatment = exact", "the refinement weighs by the kernel GW builds itself; a kernel "
+        _refuse("refine_coulomb_settings", got, "sys_dim 2 or 3, use_bgw_vcoul = false, mc_average_placement = off",
+                "the refinement weighs by the kernel GW builds itself; a kernel "
                 "read from a BerkeleyGW file or moved onto the W head channel is not that kernel",
                 "use --refine none for this deck")
     sys_dim = int(sys_dim)

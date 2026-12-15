@@ -6960,23 +6960,6 @@ def _omega_metadata_from_open_h5(h5):
 	return omega, ref, str(prov)
 
 
-from . import mpa_store as _mpa_store
-
-PoleReader = _mpa_store.PoleReader
-WColumnReader = _mpa_store.WColumnReader
-open_pole_reader = _mpa_store.open_pole_reader
-open_w_column_reader = _mpa_store.open_w_column_reader
-read_fit_unfold_tables = _mpa_store.read_fit_unfold_tables
-read_head_fit_collective = _mpa_store.read_head_fit_collective
-read_occupation_stamps = _mpa_store.read_occupation_stamps
-read_w_columns_collective = _mpa_store.read_w_columns_collective
-read_w_header = _mpa_store.read_w_header
-read_w_slab_collective = _mpa_store.read_w_slab_collective
-read_w_tables = _mpa_store.read_w_tables
-validate_fit_store = _mpa_store.validate_fit_store
-validate_fit_store_for_resume = _mpa_store.validate_fit_store_for_resume
-
-
 def _fix_sphere_wrap(zx):
     """(reference ``_fix_sphere_wrap``) Half-boundary wrap disambiguation:
     per q, among the ±1/2 sign candidates keep the one whose sphere fits
@@ -8218,7 +8201,7 @@ def require_parent_screening_consumer(config):
     if (diagrams == "w_bse" and mode == "tangential"
             and getattr(getattr(config, "sigma", None), "w_model", None) == "tangential"):
         return
-    if diagrams in ("w_bse", "w_rpa_resolvent") and mode not in ("mpa", "tangential"):
+    if diagrams in ("w_bse", "w_rpa_resolvent") and mode not in ("cd", "tangential"):
         return
     raise ValueError(
         "GATE parent_screening_diagrams: screening_diagrams = "

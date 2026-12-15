@@ -40,8 +40,8 @@ def _build_head_channel(zeta_io, *, cfg, meta, wfn, bvec, mesh_xy, sym,
 	"""Build a q != 0 Coulomb head channel only when a consumer needs it.
 
 	The exact/default combination returns ``None`` before anything is read,
-	so the shipped path costs two string comparisons.  A non-default
-	``mc_average_placement`` or ``bgw_metal_q0_treatment=bgw_q0shift`` reads
+	so the shipped path costs one string comparison.  A non-default
+	``mc_average_placement`` reads
 	the ζ head-slot columns (``v_q_g_flat.compute_head_channel_zeta``), pairs
 	them with the head-slot ``v`` table, expands the per-IBZ-q scalars onto
 	the full BZ, and optionally re-sources the mini-BZ enhancement from a
@@ -55,8 +55,7 @@ def _build_head_channel(zeta_io, *, cfg, meta, wfn, bvec, mesh_xy, sym,
 	                           refuse_if_unimplemented)
 
 	mode = str(getattr(cfg.head, 'mc_average_placement', PLACEMENT_OFF))
-	needs_bgw_q0 = bool(getattr(cfg.head, 'uses_bgw_metal_q0shift', False))
-	if mode == PLACEMENT_OFF and not needs_bgw_q0:
+	if mode == PLACEMENT_OFF:
 		return None
 	refuse_if_unimplemented(mode)
 	if int(meta.sys_dim) != 3:
@@ -347,18 +346,8 @@ def _compute_photon_vq(
     head_channel = None
     if str(getattr(cfg.head, 'mc_average_placement', 'off')) != 'off':
         raise NotImplementedError(
-            "mc_average_placement is not wired on the bispinor route: its "
-            "head channel is built only for the BGW metal q0 shift.  Run "
+            "mc_average_placement is not wired on the bispinor route.  Run "
             "with bispinor = false, or leave mc_average_placement = off.")
-    if bool(getattr(cfg.head, 'uses_bgw_metal_q0shift', False)):
-        with ZetaLoader(zeta_C_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
-                meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
-            head_channel = _build_head_channel(
-                zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
-                mesh_xy=mesh_xy, sym=sym,
-                centroid_indices=_cent_C_idx_for_orchestrator,
-                vcoul_cutoff_ry=vcoul_cutoff_ry,
-                print_fn=print_fn)
     return V_q_raw, G0_all, head_channel, photon_g0_vectors
 
 

@@ -49,7 +49,6 @@ __all__ = [
     "head_wings_sharded",
     "raw_hall_pseudovector_sharded",
     "static_gauge_hall_transaction",
-    "static_head_wings_sharded",
     "head_samples_from_s",
     "head_moment_m1",
     "head_quadrature_omegas",
@@ -1818,41 +1817,6 @@ def _active_occupation_windows(f_kn, nb_logical: int, surface_kn=None) -> tuple[
     return n_occ_hi, n_unocc_lo
 
 
-@lru_cache(maxsize=64)
-def _band_window_slicer(mesh: Mesh, spec: P, axis: int, start: int, length: int, pad_len: int):
-    """Cached sharded band-window slice + trailing zero-pad onto ``spec``."""
-    out_sh = NamedSharding(mesh, spec)
-    ax, st, ln, pd = int(axis), int(start), int(length), int(pad_len)
-
-    @partial(jax.jit, out_shardings=out_sh)
-    def _slice(arr):
-        sl = jax.lax.slice_in_dim(arr, st, st + ln, axis=ax)
-        if pd > ln:
-            pads = [(0, 0)] * sl.ndim
-            pads[ax] = (0, pd - ln)
-            sl = jnp.pad(sl, pads)
-        return sl
-
-    return _slice
-
-
-@lru_cache(maxsize=64)
-def _v_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
-                     y0: int, y_len: int, y_pad: int):
-    """Cached 2-D band-window slice + zero-pad for ``v`` at ``P(None, None, 'x', 'y')``."""
-    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=out_sh)
-    def _slice(v):
-        sl = jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3)
-        if x_pad > x_len or y_pad > y_len:
-            sl = jnp.pad(sl, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-        return sl
-
-    return _slice
-
-
 @lru_cache(maxsize=128)
 def _make_v_pair_slicer(
     mesh: Mesh, x0: int, x_len: int, x_pad: int,
@@ -3234,102 +3198,6 @@ def _parent_face(carrier, slices):
         enk=carrier.enk, occ=carrier.occ, slices=slices)
 
 
-def static_head_wings_sharded(
-    wfns,
-    surface_weight_kn,
-    *,
-    mesh: Mesh,
-    nb_logical: int,
-    nk_tot: int,
-    nspin: int,
-    nspinor: int,
-):
-    """Sum the static density vertex with minus the supplied negative occupation derivative."""
-    if getattr(wfns, "layout", None) not in ("face", "axis"):
-        raise ValueError("static_head_wings_sharded requires a canonical face or axis layout")
-    return _static_head_wings_sharded_face(
-        wfns, surface_weight_kn, mesh=mesh, nb_logical=nb_logical,
-        nk_tot=nk_tot, nspin=nspin, nspinor=nspinor)
-
-
-def _static_head_wings_kernel_face(mesh: Mesh, layout="face", classes: bool = False,
-                                   mun_is_nmu: bool = False) -> Callable:
-    """Cached shard_map kernel: a LOCAL density-weighted band sum per
-    face orientation, one ``psum`` over the mesh axis holding the
-    summed band index, optional fused class transport, and prefactor scaling."""
-    mun_is_nmu = bool(mun_is_nmu)
-    key = ("static_head_wings_face", id(mesh), layout, bool(classes), mun_is_nmu)
-    hit = _KERNEL_CACHE.get(key)
-    if hit is not None:
-        return hit
-    ax_x, ax_y = _mesh_xy(mesh)
-    p_x, p_y = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
-    if mun_is_nmu and p_x != p_y:
-        raise ValueError(
-            f"_static_head_wings_kernel_face: mun_is_nmu=True requires square mesh, got {p_x}x{p_y}"
-        )
-    swap_xy = [(x * p_x + y, y * p_x + x) for x in range(p_x) for y in range(p_x)] if mun_is_nmu else []
-    from common.wfn_layout import psi_specs
-    nmu_spec, mun_spec = psi_specs(layout)
-    distributed_bands = int(layout == "face")
-    sum_x = lambda value: value
-    sum_y = lambda value: value
-    if distributed_bands:
-        sum_x = lambda value: ordered_psum(value, ax_x)
-        sum_y = lambda value: ordered_psum(value, ax_y)
-
-    def _band_slice(weight_full, coord, width):
-        zero = jnp.zeros((), dtype=coord.dtype)
-        start = coord * width * distributed_bands
-        lead = weight_full.shape[:-1]
-        return jax.lax.dynamic_slice(
-            weight_full, (zero,) * len(lead) + (start,), lead + (width,))
-
-    def _local(psi_mun_local, psi_nmu_local, weight_full, prefactor, *extra):
-        n_x_local = psi_nmu_local.shape[1]
-        weight_x = _band_slice(weight_full, jax.lax.axis_index(ax_x), n_x_local)
-        density_y = jnp.sum(jnp.square(jnp.abs(psi_nmu_local)), axis=2)
-        right = sum_x(jnp.einsum("ckn,knm->cm" if classes else "kn,knm->m",
-                                 weight_x, density_y))
-        if mun_is_nmu:
-            if classes:
-                from gw.centroid_k_unfold import CentroidKUnfoldPlan
-                move = CentroidKUnfoldPlan.transport_classes
-                perm = extra[0]
-                right = move(right, perm, class_axis=0, mu_axis=1, mesh_axis="y")
-            left = right if p_x == 1 else jax.lax.ppermute(right, (ax_x, ax_y), swap_xy)
-            return prefactor * left, prefactor * right
-
-        n_y_local = psi_mun_local.shape[-1]
-        weight_y = _band_slice(weight_full, jax.lax.axis_index(ax_y), n_y_local)
-        density_x = jnp.sum(jnp.square(jnp.abs(psi_mun_local)), axis=1)
-        left = sum_y(jnp.einsum("ckn,kmn->cm" if classes else "kn,kmn->m",
-                                weight_y, density_x))
-        if classes:
-            from gw.centroid_k_unfold import CentroidKUnfoldPlan
-            move = CentroidKUnfoldPlan.transport_classes
-            perm = extra[0]
-            left = move(left, perm, class_axis=0, mu_axis=1, mesh_axis="x")
-            right = move(right, perm, class_axis=0, mu_axis=1, mesh_axis="y")
-        return prefactor * left, prefactor * right
-
-    sm = shard_map(
-        _local,
-        mesh=mesh,
-        in_specs=(
-            nmu_spec if mun_is_nmu else mun_spec,
-            nmu_spec,
-            P() if classes else P(None, None),
-            P(),
-        ) + ((P(None, None),) if classes else ()),
-        out_specs=(P("x"), P("y")),
-        check_vma=False,
-    )
-    kernel = jax.jit(sm)
-    _KERNEL_CACHE[key] = kernel
-    return kernel
-
-
 def _static_surface_operands(wfns, surface_weight_kn, *, nb_logical: int):
     """``(face, weight, plan, classes)`` of the static row (pure host NumPy, 0 compiles)."""
     surface = np.asarray(
@@ -3379,40 +3247,6 @@ def _static_surface_operands(wfns, surface_weight_kn, *, nb_logical: int):
             "cr,pr,rn->cpn", member(classes.class_of_row, classes.ops.size),
             member(plan.irr_idx, plan.n_parent), weight)
     return wfns, np.ascontiguousarray(weight, dtype=np.float64), plan, classes
-
-
-def _static_head_wings_sharded_face(
-    wfns,
-    surface_weight_kn,
-    *,
-    mesh: Mesh,
-    nb_logical: int,
-    nk_tot: int,
-    nspin: int,
-    nspinor: int,
-):
-    """``layout='face'`` body of :func:`static_head_wings_sharded` (fused 1-compile path)."""
-    wfns, weight, plan, classes = _static_surface_operands(
-        wfns, surface_weight_kn, nb_logical=nb_logical)
-    rep = NamedSharding(mesh, P())
-    weight_dev = device_put_process_local(
-        weight, rep if plan is not None else NamedSharding(mesh, P(None, None)))
-    prefactor = -2.0 / (
-        float(nk_tot)
-        * float(max(int(nspin), 1))
-        * float(max(int(nspinor), 1))
-    )
-    pref_dev = device_put_process_local_cached(np.float64(prefactor), rep)
-    extra = (
-        (device_put_process_local_cached(
-            np.asarray(classes.local_perm, dtype=np.int32),
-            NamedSharding(mesh, P(None, None))),)
-        if plan is not None else ())
-    mun_is_nmu = wfns.psi_mun is None
-    psi_mun_arg = wfns.psi_nmu if mun_is_nmu else wfns.psi_mun
-    return _static_head_wings_kernel_face(
-        mesh, layout=wfns.layout, classes=plan is not None, mun_is_nmu=mun_is_nmu)(
-            psi_mun_arg, wfns.psi_nmu, weight_dev, pref_dev, *extra)
 
 
 def static_intraband_body_sharded(
@@ -5699,7 +5533,7 @@ def metal_static_rows(omegas, config) -> np.ndarray:
     interband ``S(0)`` and wings, no ``D/z^2``, no dynamic intraband wing; the
     sample owners read it as Thomas-Fermi with the static fold.
     """
-    from gw.mpa.sampling import metal_origin_shift
+    from gw.head_fit import metal_origin_shift
     z = np.asarray(omegas, dtype=np.complex128).reshape(-1)
     origin = 1j * metal_origin_shift(config.mpa.metal_origin_shift_ry, "Ry")
     return (np.abs(z) <= 1.0e-14) | (np.abs(z - origin) <= 1.0e-14)
@@ -5767,7 +5601,7 @@ def head_quadrature_omegas(config) -> tuple[complex, ...]:
                               uses_direct_bispinor_tangential_head)
     head = config.head
     if (coerce_head_correction(getattr(head, "correction", HeadCorrection.FULL))
-            is HeadCorrection.OFF or bool(getattr(head, "uses_bgw_metal_q0shift", False))
+            is HeadCorrection.OFF
             or uses_direct_bispinor_tangential_head(config)):
         return ()
     xi, _ = head_quadrature_rule()

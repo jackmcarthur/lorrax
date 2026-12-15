@@ -300,7 +300,6 @@ def _make_gn_ppm_config():
         varpi_near_ry=0.1,
         varpi_far_ry=1.0,
         metal_origin_shift_ry=None,
-        pole_batch_size=4,
     )
     return NS(
         compute_mode=ComputeMode.GN_PPM,

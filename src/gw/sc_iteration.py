@@ -1215,82 +1215,6 @@ def _assert_empty_scissor_tail(energies, occupation_state, start, stop):
             "in a new calculation. Protected identities are not promoted.")
 
 
-def _certified_seed_occupation_state(
-        inputs: SCInputs, energies_kn_ry, certified_fit,
-        solved_state: OccupationState) -> OccupationState:
-    """Replay a certified fit's exact occupation provenance on its ladder.
-
-    GPU reductions can choose adjacent float64 roots for the same fixed-N
-    problem.  That changes the byte hash even when ``mu`` differs by one ulp.
-    A reused fit already stores the authoritative root and occupation hash.
-    Re-evaluate MP1 at that stored root on the current entry spectrum, then
-    require the reconstructed table to reproduce the stored hash exactly.
-    A different spectrum therefore still refuses; only root-reduction noise
-    is removed from the cross-run provenance gate.
-    """
-    if solved_state is None:
-        raise ValueError(
-            "certified metallic MPA reuse requires an entry occupation state")
-
-    from file_io.mpa_store import (
-        assert_occupation_stamps,
-    )
-    from file_io.restart_bundle import (
-        read_occupation_stamps,
-    )
-    from .efermi import assert_fixed_n, fd_occupations, mp1_occupations
-
-    stamps = read_occupation_stamps(certified_fit)
-    if stamps is None:
-        raise ValueError(
-            "certified MPA fit reuse has no occupation provenance stamps")
-    family = str(solved_state.smearing_family)
-    if str(stamps["smearing_family"]) != family:
-        raise ValueError(
-            f"certified metallic MPA fit must carry {family} occupations "
-            f"(the entry state's family); got {stamps['smearing_family']!r}")
-
-    energies = jnp.asarray(energies_kn_ry, dtype=jnp.float64)
-    nb_logical = int(solved_state.f_kn.shape[1])
-    if energies.ndim != 2 or int(energies.shape[1]) < nb_logical:
-        raise ValueError(
-            "certified MPA occupation replay needs the complete logical "
-            f"energy ladder ({nb_logical} bands); got {tuple(energies.shape)}")
-    if family == "fd":
-        nb_thermal = min(nb_logical, int(inputs.band_slices.sigma.stop))
-        occ_kn = jnp.pad(fd_occupations(
-            energies[:, :nb_thermal], float(stamps["mu_ry"]),
-            float(stamps["smearing_width_ry"])),
-            ((0, 0), (0, nb_logical - nb_thermal)))
-    else:
-        occ_kn = mp1_occupations(
-            energies[:, :nb_logical], float(stamps["mu_ry"]),
-            float(stamps["smearing_width_ry"]),
-            clamp_tol=float(inputs.config.occupation_clamp_tol))
-    replayed = OccupationState(
-        f_kn=occ_kn,
-        mu_ry=float(stamps["mu_ry"]),
-        smearing_family=family,
-        smearing_width_ry=float(stamps["smearing_width_ry"]),
-        n_electrons=float(stamps["occ_nelec"]),
-    )
-    assert_occupation_stamps(
-        certified_fit, replayed, where="certified MPA fit replay")
-    kweights = np.full(
-        int(energies.shape[0]), 1.0 / float(energies.shape[0]),
-        dtype=np.float64)
-    assert_fixed_n(
-        replayed, kweights,
-        state_capacity=float(inputs.wfn.occupation_state_capacity))
-    if replayed.occ_hash != solved_state.occ_hash:
-        log.debug(
-            "    SC occupations: replayed certified root "
-            f"mu={replayed.mu_ry:.17g} Ry; exact stored occ_hash "
-            f"{replayed.occ_hash} (live root hash was "
-            f"{solved_state.occ_hash})")
-    return replayed
-
-
 def _fixed_dft_head_occupation_state(inputs: SCInputs) -> OccupationState | None:
     """The DFT fixed-N state of a metal's frozen head (``sc_head_update=off``).
 
@@ -2686,14 +2610,11 @@ def finalize_screening_head(
     on_reuse_msg: str | None = None,
 ):
     """Finalize or unpack head samples after screening (shared by one-shot and SC)."""
+    del on_reuse_msg
     if mode.is_pole_route:
-        if W_by_role.get("mpa_fit_reused", False):
-            if on_reuse_msg:
-                log.info(on_reuse_msg)
-            return None
         final_head = W_by_role.get("iteration_head")
         if final_head is None:
-            raise RuntimeError("MPA screening returned no finalized head samples")
+            raise RuntimeError("tangential screening returned no finalized head samples")
         return final_head
     from .qsgw_head import finalize_iteration_head_samples
     from common import collectives as _coll
@@ -2838,22 +2759,22 @@ def write_qp_rotations_artifact(
 
 
 def _sc_head_frequency_plan(
-        config, quad, *, material_class, certified_fit=None, mesh_xy=None,
+        config, quad, *, material_class, mesh_xy=None,
         tangential_recipe=None, include_static_g0: bool = True):
     """Single frequency plan for one-shot/SC body W and every head provenance arm."""
+    del quad, mesh_xy
     from .screening import screening_requests_for
 
     requests = screening_requests_for(config.compute_mode, config)
-    if config.compute_mode.is_pole_route and config.sigma.w_model == "tangential":
+    if config.compute_mode.is_pole_route:
         if tangential_recipe is None:
             raise ValueError("GATE tangential_sc_plan: current-map recipe is missing")
         if getattr(config, "head", None) is not None and config.head.correction is not HeadCorrection.OFF:
             from .tangential_head import tangential_head_plan
-            from .mpa.sample_plan import plan_z
             from .qsgw_head import head_quadrature_omegas
             plan = tangential_head_plan(config, tangential_recipe,
-                                          material_class=material_class)
-            points = list(map(complex, plan_z(plan))) + list(head_quadrature_omegas(config))
+                                        material_class=material_class)
+            points = list(map(complex, plan)) + list(head_quadrature_omegas(config))
             if include_static_g0 and bool(config.do_G0) and 0j not in points:
                 points.append(0j)
             return requests, plan, points
@@ -2865,33 +2786,6 @@ def _sc_head_frequency_plan(
         if include_static_g0 and bool(config.do_G0) and 0j not in head_omegas:
             head_omegas.append(0j)
         return requests, None, head_omegas
-    if config.compute_mode.is_pole_route:
-        from .mpa import sample_plan
-        if quad is None:
-            if certified_fit is None:
-                raise ValueError(
-                    "MPA SC frequency planning has no screening quadrature "
-                    "and no certified fit supplied by the screening reuse "
-                    "provider. Build screening normally or return the "
-                    "already-resolved certified fit path from that provider.")
-            if mesh_xy is None:
-                raise ValueError(
-                    "MPA certified-fit frequency planning requires mesh_xy "
-                    "for the collective head-fit provenance read")
-            from .mpa.model import make_mpa_plan_from_fit
-            mpa_plan = make_mpa_plan_from_fit(
-                config, certified_fit, mesh_xy=mesh_xy,
-                material_class=material_class)
-        else:
-            from .mpa.model import make_mpa_plan
-            mpa_plan = make_mpa_plan(
-                config, quad, material_class=material_class)
-        from .qsgw_head import head_quadrature_omegas
-        mpa_z = np.asarray(sample_plan.plan_z(mpa_plan), dtype=np.complex128)
-        head_omegas = [complex(value) for value in mpa_z] + list(head_quadrature_omegas(config))
-        if include_static_g0 and bool(config.do_G0) and not np.any(mpa_z == 0.0 + 0.0j):
-            head_omegas.append(0.0 + 0.0j)
-        return requests, mpa_plan, head_omegas
     head_omegas = ([complex(req.omega_ry) for req in requests]
                    if requests else ([0.0 + 0.0j] if include_static_g0 else []))
     return requests, None, head_omegas
@@ -3587,57 +3481,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         previous_partition=state.partition, iteration=int(state.iteration),
         inputs=inputs)
 
-    # Resolve an external MPA seed before any occupation consumer runs.  The
-    # provider remains the sole owner of path resolution; production then
-    # replays and asserts the stored occupation provenance on this exact
-    # entry ladder.  Later maps retain only the fit's sample geometry and
-    # rebuild screening from their live occupations.
     mpa_mode = inputs.config.compute_mode.is_pole_route
-    elementwise_mpa = mpa_mode and inputs.config.sigma.w_model == "mpa"
-    screening_reuse = None
-    certified_fit = None
-    if elementwise_mpa and inputs.quad is None:
-        if inputs.config.head.correction is HeadCorrection.FULL:
-            raise ValueError(
-                "MPA certified-fit reuse with no screening quadrature cannot "
-                "serve head_correction=full, whose current-iteration head "
-                "must be folded through newly sampled W")
-        cache = inputs.screening_seed_cache
-        certified_fit = (cache.get("mpa_fit") if cache is not None else None)
-        if state.iteration == 0:
-            screening_reuse = (
-                cache.get("mapping") if cache is not None else None)
-            if screening_reuse is None:
-                screening_reuse = invoke_screening_model(
-                    inputs.screening_model_fn, inputs.config.compute_mode,
-                    inputs.wfns_dft, inputs.V_q,
-                    quad=inputs.quad, e_ref=inputs.e_ref, sym=inputs.sym,
-                    centroid_indices=inputs.centroid_indices,
-                    config=inputs.config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
-                    run_dir=os.path.join(inputs.input_dir, "tmp", "mpa"),
-                    label=f"sc_{state.iteration:04d}",
-                    head_resolver=inputs.head_resolver,
-                    head_channel=getattr(inputs, 'head_channel', None),
-                    wfn=inputs.wfn, mpa_plan=None, iteration_head_response=None,
-                    occupation_state=entry_occ_state,
-                    material_class=inputs.material_class,
-                    print_fn=inputs.print_fn)
-                if isinstance(screening_reuse, dict):
-                    certified_fit = screening_reuse.get("mpa_fit")
-                if cache is not None and certified_fit is not None:
-                    cache.update(
-                        mapping=screening_reuse, mpa_fit=certified_fit)
-            if certified_fit is None:
-                raise ValueError(
-                    "MPA screening reuse provider returned no certified "
-                    "mpa_fit path")
-            entry_occ_state = _certified_seed_occupation_state(
-                inputs, enk_entry, certified_fit, entry_occ_state)
-            if inputs.parallel_transport is not None:
-                raise ValueError(
-                    "certified MPA occupation replay with a live head "
-                    "surface table is not implemented")
-            entry_surface_weight_kn = None
     # THE THREE-WAY SCISSOR CLASSIFICATION, once per map call.  Valence is
     # everything below the lowest Fermi-crossing band, conduction everything
     # above the highest, and the crossing bands enter NEITHER fit (owner
@@ -3933,7 +3777,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # Per-mode screening plan.  The q->0 head uses this exact frequency/role
     # table so a Schur-folded probe can never drift from the body W it folds.
     requests, mpa_plan, head_omegas = _sc_head_frequency_plan(
-        inputs.config, inputs.quad, certified_fit=certified_fit,
+        inputs.config, inputs.quad,
         mesh_xy=inputs.mesh_xy, material_class=inputs.material_class,
         tangential_recipe=getattr(inputs.meta, 'tangential_recipe', None))
 
@@ -4151,25 +3995,11 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             else "QSGW interband-commutator velocity"
             if isinstance(pt, InterbandCommutatorHeadData)
             else "QP-rotated DFT p-matrix velocity")
-        if elementwise_mpa:
-            # The fit-sample count comes from the RETURNED plan --
-            # ``mpa_z`` is a local inside ``_sc_head_frequency_plan`` and
-            # is not visible here.
-            # ``plan_z`` excludes the separately appended exact-static
-            # G=0 head sample, which is exactly the count meant here.
-            from .mpa import sample_plan as _sample_plan
-            _record_sc(
-                inputs,
-                "    SC head: occupation-aware QSGW response plus sharded "
-                f"ISDF wings on the exact MPA z grid ({velocity_kind}, "
-                f"nb={pt.nb_logical}, "
-                f"fit samples={len(_sample_plan.plan_z(mpa_plan))})")
-        else:
-            _record_sc(
-                inputs,
-                f"    SC head: {velocity_kind} + current-basis wings "
-                "from saved parallel transport/current centroid bundle "
-                f"(nb={pt.nb_logical}, samples={len(head_omegas)})")
+        _record_sc(
+            inputs,
+            f"    SC head: {velocity_kind} + current-basis wings "
+            "from saved parallel transport/current centroid bundle "
+            f"(nb={pt.nb_logical}, samples={len(head_omegas)})")
         if (entry_occ_state is not None
                 and iteration_head_response.drude_tensor is not None):
             from .qsgw_head import metal_head_summary
@@ -4266,7 +4096,6 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     )
     import contextlib as _contextlib
 
-    _fresh_screening = (screening_reuse is None)
     _keep_ladder_static_w = (
         is_w_bse
         and not inputs.config.compute_mode.is_pole_route
@@ -4290,11 +4119,10 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         if (inputs.wfns_dft is not None and inputs.wfns_dft is not wfns_qp)
         else 0.0
     )
-    if _fresh_screening:
-        # Clear any leftover pre-unfold W0 / W0_lr from a prior map BEFORE running
-        # this iteration's chi0 + W0 Dyson solve (prevents +1*QM pinning across maps).
-        take_pre_unfold("W0_qmunu")
-        take_lr_channels()
+    # Clear any leftover pre-unfold W0 / W0_lr from a prior map BEFORE running
+    # this iteration's chi0 + W0 Dyson solve (prevents +1*QM pinning across maps).
+    take_pre_unfold("W0_qmunu")
+    take_lr_channels()
 
     W_by_role = None
     _handed_off = False
@@ -4302,89 +4130,71 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     _sc_screen_extra = {}
     _v_for_screen = _live_v
     try:
-        if screening_reuse is not None:
-            W_by_role = screening_reuse
-        elif elementwise_mpa and inputs.quad is None:
-            # The external fit is valid only for the occupation state stamped in
-            # it.  Once the SC spectrum changes, keep its exactly reconstructed
-            # sample geometry but run the canonical producer on this map's live
-            # occupations.  ``build_mpa_fit`` needs only the original frequency
-            # ceiling from the quadrature object when an explicit plan is given.
-            from types import SimpleNamespace
-            from .mpa import sample_plan as _sample_plan
-            from .screening import compute_screening_model as _live_screening
-            plan_z = np.asarray(
-                _sample_plan.plan_z(mpa_plan), dtype=np.complex128)
-            stored_ceiling = SimpleNamespace(x_max=float(np.max(plan_z.real)))
-            W_by_role = _screening(
-                mpa_plan, iteration_head_response,
-                producer=_live_screening, quad_override=stored_ceiling)
-        else:
-            if is_w_bse:
-                _sc_screen_extra["ladder_live_state"] = ladder_live_state
-                # Refresh the static minimax quadrature when this map's spectrum
-                # moved off the DFT seed so the static RPA rung W0_rpa[G_n] stays
-                # certified for map n's actual gap and conduction-tail span.
-                if int(state.iteration) > 0 or inputs.initial_state_role != "dft_seed":
-                    from .minimax_screening import build_static_quadrature
-                    _q_map, _eref_map = build_static_quadrature(
-                        wfns_qp, inputs.config.minimax_config,
-                        print_fn=lambda *_a, **_k: None)
-                    _sc_screen_extra["quad_override"] = _q_map
-                    _sc_screen_extra["e_ref_override"] = _eref_map
-            if (not is_w_bse
-                    and inputs.config.compute_mode in (
-                        ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX)):
-                from file_io.restart_bundle import is_disk_v_source as _is_disk_v_src
-                _live_v_raw = getattr(_live_v, "values", _live_v)
-                _v_is_disk_v = _is_disk_v_src(_live_v_raw)
-                _v_is_already_spill = _coll.is_host_spill(_live_v_raw) or _v_is_disk_v
-                _sc_host_plan = screening_host_staging_plan_for_run(
-                    inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
-                    wfns=wfns_qp,
-                    V_q=_live_v,
-                    sym=inputs.sym,
-                    head_channel=getattr(inputs, "head_channel", None),
-                    iteration_head_response=iteration_head_response,
-                    tensors_filename=None,
+        if is_w_bse:
+            _sc_screen_extra["ladder_live_state"] = ladder_live_state
+            # Refresh the static minimax quadrature when this map's spectrum
+            # moved off the DFT seed so the static RPA rung W0_rpa[G_n] stays
+            # certified for map n's actual gap and conduction-tail span.
+            if int(state.iteration) > 0 or inputs.initial_state_role != "dft_seed":
+                from .minimax_screening import build_static_quadrature
+                _q_map, _eref_map = build_static_quadrature(
+                    wfns_qp, inputs.config.minimax_config,
+                    print_fn=lambda *_a, **_k: None)
+                _sc_screen_extra["quad_override"] = _q_map
+                _sc_screen_extra["e_ref_override"] = _eref_map
+        if (not is_w_bse
+                and inputs.config.compute_mode in (
+                    ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX)):
+            from file_io.restart_bundle import is_disk_v_source as _is_disk_v_src
+            _live_v_raw = getattr(_live_v, "values", _live_v)
+            _v_is_disk_v = _is_disk_v_src(_live_v_raw)
+            _v_is_already_spill = _coll.is_host_spill(_live_v_raw) or _v_is_disk_v
+            _sc_host_plan = screening_host_staging_plan_for_run(
+                inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
+                wfns=wfns_qp,
+                V_q=_live_v,
+                sym=inputs.sym,
+                head_channel=getattr(inputs, "head_channel", None),
+                iteration_head_response=iteration_head_response,
+                tensors_filename=None,
+                release_v=False,
+                release_w0=(not _keep_static_w),
+                allow_disk_backed_w0=False,
+                extra_resident_f_bytes=_dft_f_bytes,
+                _force_host_staged=(True if _v_is_already_spill else None),
+            )
+            if _sc_host_plan.mode == "host_staged":
+                if _cached_v_host is None:
+                    from symmetry_maps import QirrOperator
+                    _v_op_in = QirrOperator.of(_live_v)
+                    _v_op_is_disk = _is_disk_v_src(_v_op_in.values)
+                    _already_spill = _coll.is_host_spill(_v_op_in.values)
+                    if _v_op_is_disk:
+                        _v_q_host = _v_op_in.values.materialize_q_host_spill()
+                    else:
+                        _v_q_host = _coll.ensure_q_host_spill(
+                            _v_op_in.values,
+                            consume=(_cache is not None and not _already_spill),
+                        )
+                    if _cache is None and _v_q_host is not _v_op_in.values:
+                        _owned_temp_v_host = _v_q_host
+                    _cached_v_host = (
+                        _v_op_in if _v_q_host is _v_op_in.values
+                        else replace(_v_op_in, values=_v_q_host)
+                    )
+                    if _cache is not None:
+                        _cache["_v_q_host"] = _cached_v_host
+                    if _cache is not None and not _already_spill and not _v_op_is_disk:
+                        # Replace the now-deleted GPU buffer on inputs so no later site
+                        # can dereference a freed V_q array.
+                        object.__setattr__(inputs, "V_q", _cached_v_host)
+                _v_for_screen = _cached_v_host
+                _v_for_sigma = _cached_v_host
+                _sc_screen_extra = dict(
+                    host_staging_plan=_sc_host_plan,
                     release_v=False,
                     release_w0=(not _keep_static_w),
-                    allow_disk_backed_w0=False,
-                    extra_resident_f_bytes=_dft_f_bytes,
-                    _force_host_staged=(True if _v_is_already_spill else None),
                 )
-                if _sc_host_plan.mode == "host_staged":
-                    if _cached_v_host is None:
-                        from symmetry_maps import QirrOperator
-                        _v_op_in = QirrOperator.of(_live_v)
-                        _v_op_is_disk = _is_disk_v_src(_v_op_in.values)
-                        _already_spill = _coll.is_host_spill(_v_op_in.values)
-                        if _v_op_is_disk:
-                            _v_q_host = _v_op_in.values.materialize_q_host_spill()
-                        else:
-                            _v_q_host = _coll.ensure_q_host_spill(
-                                _v_op_in.values,
-                                consume=(_cache is not None and not _already_spill),
-                            )
-                        if _cache is None and _v_q_host is not _v_op_in.values:
-                            _owned_temp_v_host = _v_q_host
-                        _cached_v_host = (
-                            _v_op_in if _v_q_host is _v_op_in.values
-                            else replace(_v_op_in, values=_v_q_host)
-                        )
-                        if _cache is not None:
-                            _cache["_v_q_host"] = _cached_v_host
-                        if _cache is not None and not _already_spill and not _v_op_is_disk:
-                            # Replace the now-deleted GPU buffer on inputs so no later site
-                            # can dereference a freed V_q array.
-                            object.__setattr__(inputs, "V_q", _cached_v_host)
-                    _v_for_screen = _cached_v_host
-                    _v_for_sigma = _cached_v_host
-                    _sc_screen_extra = dict(
-                        host_staging_plan=_sc_host_plan,
-                        release_v=False,
-                        release_w0=(not _keep_static_w),
-                    )
 
         _sc_vacate_est_peak = (
             float(_sc_host_plan.dyson_t2_bytes if _sc_host_plan.mode == "host_staged"
@@ -4531,13 +4341,10 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             # static ladder role is kept.  Do not wipe its pre-unfold wedge capture or
             # LR channels before run_sc_driver's single final persist_w0_and_head call.
             _keep_rpa_static_w = (rpa_static_w_map is not None)
-            if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):
+            if not (_keep_static_w or _keep_rpa_static_w):
                 take_pre_unfold("W0_qmunu")
                 take_lr_channels()
-            _consume_screening = (
-                False if not _fresh_screening else
-                ("keep_static" if _keep_static_w else True)
-            )
+            _consume_screening = "keep_static" if _keep_static_w else True
             try:
                 sigma_result = compute_sigma_xc(
                     inputs.config.compute_mode,
@@ -4700,26 +4507,11 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         # map's pair (or tangential scratch generation) safe to unlink.  The
         # newest survives convergence for restart/debugging; ordinary screening
         # modes never enter these branches.
-        if mpa_mode and inputs.config.sigma.w_model == "tangential":
+        if mpa_mode:
             from .tangential_screening import retain_iteration_scratch
             retain_iteration_scratch(
                 os.path.join(inputs.input_dir, "tmp", "mpa"),
                 f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
-        if elementwise_mpa:
-            from .mpa.model import retain_iteration_artifacts
-            retain_iteration_artifacts(
-                os.path.join(inputs.input_dir, "tmp", "mpa"),
-                f"sc_{state.iteration:04d}",
-                print_fn=inputs.print_fn,
-            )
-            # AFTER this iteration's complete store cycle (allocate → fit →
-            # finalize → head → Σ → retain), which is the point at which the
-            # per-iteration churn audit A1 measures has actually happened.
-            # Cheap: one /proc/self/maps read and a dict walk.  It stays quiet
-            # while safe; an A1-unsafe condition reports the mapped-libhdf5
-            # count and the written paths touched through both libraries.
-            from file_io.hdf5_owner import probe as _hdf5_probe
-            _hdf5_probe(f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
 
         timing.record("sc.map_assemble", time.perf_counter() - _assemble_t0)
         state_out = SCState(
@@ -4767,13 +4559,13 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                                    sc_support.semicore)
         if isinstance(W_by_role, dict):
             _release_gamma_rows_from_w(W_by_role)
-            if _fresh_screening and not _keep_static_w and "static" in W_by_role:
+            if not _keep_static_w and "static" in W_by_role:
                 _sw_drop = getattr(W_by_role["static"], "values", W_by_role["static"])
                 if _coll.is_host_spill(_sw_drop):
                     _coll.release_host_spill(_sw_drop)
                 W_by_role.pop("static", None)
     except BaseException:
-        if (not _handed_off) and _fresh_screening:
+        if not _handed_off:
             release_screening_spills(W_by_role, keep_static=False)
             take_pre_unfold("W0_qmunu")
             take_lr_channels()

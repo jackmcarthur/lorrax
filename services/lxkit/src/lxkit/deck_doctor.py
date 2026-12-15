@@ -123,11 +123,6 @@ def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, 
             rows.append(InputPath("BerkeleyGW Coulomb symmetry WFN",
                                   _resolve_beside(deck, sym_wfn)))
 
-    fit_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-    if fit_reuse:
-        rows.append(InputPath("authenticated MPA fit reuse",
-                              _resolve_beside(deck, fit_reuse)))
-
     if bool(getattr(config, "restart", False)):
         rows.append(InputPath(
             "ISDF restart tensors",

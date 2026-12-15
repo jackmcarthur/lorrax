@@ -1536,7 +1536,6 @@ _DECK_PATH_KEYS = frozenset({
     "sc_initial_qp_rotations_file",
     "head_dense_file",
     "bgw_vcoul_file",
-    "mpa_fit_reuse_file",
     "cd_chi0_rules_file",
     "eqp0_file",
     "eqp1_file",

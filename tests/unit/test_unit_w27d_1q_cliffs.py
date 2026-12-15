@@ -685,7 +685,7 @@ def test_w27d_should_return_v_host_spill_policy_and_disk_backed_v_drop(monkeypat
     cfg_ppm = SimpleNamespace(
         bispinor=False, compute_mode=ComputeMode.GN_PPM,
         qp_solver=QPSolver.ONE_SHOT_DFT,
-        head=SimpleNamespace(mc_average_placement="off", uses_bgw_metal_q0shift=False),
+        head=SimpleNamespace(mc_average_placement="off"),
     )
     # CPU mesh -> False; GPU mesh -> True; explicit override always honored.
     assert gw_init._should_return_v_host_spill(cfg_ppm, meta, mesh, None, None, zeta_gpu) is False
@@ -698,18 +698,18 @@ def test_w27d_should_return_v_host_spill_policy_and_disk_backed_v_drop(monkeypat
     ) is False
 
     # QSGW SELF_CONSISTENT (GN_PPM/HL_PPM/COHSEX) -> True (Wave 27G P0-3);
-    # Q=1, head_channel active, and MPA -> False; X_ONLY with L_q spill -> True.
+    # Q=1, head_channel active, and CD -> False; X_ONLY with L_q spill -> True.
     cfg_sc = SimpleNamespace(**{**vars(cfg_ppm), "qp_solver": QPSolver.SELF_CONSISTENT})
     assert gw_init._should_return_v_host_spill(cfg_sc, meta, fake_gpu_mesh, None, None, zeta_gpu) is True
     zeta_q1 = SimpleNamespace(contract_v=zeta_gpu.contract_v, store=SimpleNamespace(Q=1), L_q=l_q_spill)
     assert gw_init._should_return_v_host_spill(cfg_ppm, meta, fake_gpu_mesh, None, None, zeta_q1) is False
     cfg_hc = SimpleNamespace(**{
         **vars(cfg_ppm),
-        "head": SimpleNamespace(mc_average_placement="full", uses_bgw_metal_q0shift=False),
+        "head": SimpleNamespace(mc_average_placement="full"),
     })
     assert gw_init._should_return_v_host_spill(cfg_hc, meta, fake_gpu_mesh, None, None, zeta_gpu) is False
-    cfg_mpa = SimpleNamespace(**{**vars(cfg_ppm), "compute_mode": ComputeMode.MPA})
-    assert gw_init._should_return_v_host_spill(cfg_mpa, meta, fake_gpu_mesh, None, None, zeta_gpu) is False
+    cfg_cd = SimpleNamespace(**{**vars(cfg_ppm), "compute_mode": ComputeMode.CD})
+    assert gw_init._should_return_v_host_spill(cfg_cd, meta, fake_gpu_mesh, None, None, zeta_gpu) is False
     cfg_x = SimpleNamespace(**{**vars(cfg_ppm), "compute_mode": ComputeMode.X_ONLY})
     assert gw_init._should_return_v_host_spill(cfg_x, meta, fake_gpu_mesh, None, None, zeta_gpu) is True
 

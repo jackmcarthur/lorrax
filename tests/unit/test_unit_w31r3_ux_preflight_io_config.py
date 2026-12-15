@@ -350,7 +350,7 @@ def test_gw_config_hardening_gates(tmp_path):
     )
     assert cfg_bt_vel.sc.head_update == "dft_velocity"
 
-    # (c) tangential + bgw_metal_q0_treatment = bgw_q0shift refuses at parse time.
+    # (c) retired bgw_metal_q0_treatment refuses at parse time.
     deck_q0 = tmp_path / "q0.in"
     deck_q0.write_text(
         "[cohsex]\n"
@@ -362,16 +362,15 @@ def test_gw_config_hardening_gates(tmp_path):
         "number_bands = 6\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="GATE bgw_q0shift_requires_mpa"):
+    with pytest.raises(ValueError, match="bgw_metal_q0_treatment"):
         LorraxConfig.from_input_file(str(deck_q0), print_fn=lambda *_: None, resolve_hardware=False)
 
-    # (d) contour_deformation + cd_chi0_band_windows = auto + occ_smearing_width_ry refuses at parse time.
+    # (d) compute_mode = cd + cd_chi0_band_windows = auto + occ_smearing_width_ry refuses at parse time.
     deck_cd = tmp_path / "cd.in"
     deck_cd.write_text(
         "[cohsex]\n"
         "sys_dim = 3\n"
-        "compute_mode = mpa\n"
-        "sigma_frequency_integration = contour_deformation\n"
+        "compute_mode = cd\n"
         "head_correction = off\n"
         "linalg = local\n"
         "use_band_extrapolation = false\n"
