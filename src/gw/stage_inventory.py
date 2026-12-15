@@ -208,7 +208,8 @@ def effective_linalg_resident_peak(
         return dist_peak
     single_ws = 5.5 * n2
     try:
-        from distrib_la.plan import SINGLE_MATRIX_DISTRIBUTE_BYTES as _single_dist_bytes
+        import distrib_la as _dla
+        _single_dist_bytes = float(getattr(_dla, "SINGLE_MATRIX_DISTRIBUTE_BYTES", float(3 << 29)))
     except ImportError:
         _single_dist_bytes = float(3 << 29)
     if nq < p and single_ws > float(_single_dist_bytes):
