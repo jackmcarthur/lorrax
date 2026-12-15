@@ -2964,7 +2964,8 @@ def _prepare_fresh_parent_faces(
     			left_is_nmu=_use_1x_pre)
     		precompile_charge_factor_ahead(
     			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
-    			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond)
+    			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond,
+    			return_q_host_spill=_ret_q_host_pre)
     	_reuse_T_pre = tuple(bool(v) for v in zeta_contract.reuse_transverse)
     	_need_current_fit = bool(cfg.bispinor and not all(_reuse_T_pre))
     	_planned_transverse = None

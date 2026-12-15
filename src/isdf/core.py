@@ -1857,24 +1857,43 @@ _charge_face_cache: dict = {}
 
 
 def _charge_factor_room_plan(mesh_xy, shape, dtype):
-    """Shared room/reserve/prefer_local_batch setup for ``_factor_c_q_face`` and ahead compiles."""
+    """Shared room/reserve/prefer_local_batch setup for ``_factor_c_q_face`` and ahead compiles.
+
+    Route (c) local-batch never opens a distributed vendor context (0 B
+    cuSOLVERMp overhead), so evaluate ``distrib_la.decide_route`` against the
+    full ``room`` FIRST before deducting ``memory.contexts()`` for the
+    distributed-face fallback.  Pre-subtracting the ~3.6 GB cuSOLVERMp context
+    from ``room`` on tight budgets (e.g. 4.5 GB) falsely rejects local-batch
+    and triggers an unnecessary context bootstrap that wipes out ``room`` for
+    every subsequent ISDF/Sigma stage.
+    """
     from lxkit import memory
     from common.gpu_utils import shared_device_room
-    from distrib_la import room_or_exhausted
-    del shape, dtype
+    from distrib_la import decide_route, room_or_exhausted
     room = shared_device_room("isdf zeta charge factor")
-    reserve = memory.contexts().at(int(mesh_xy.size)) if int(mesh_xy.size) > 1 else 0
+    nq = int(shape[0]) if len(shape) == 3 else 1
+    n = int(shape[-1])
+    dt = np.dtype(dtype)
+    ranks = int(mesh_xy.size)
+    prefer_local_batch = False
+    if ranks > 1 and int(room) > 0:
+        try:
+            dec = decide_route(
+                "eigh", mesh_xy, nb=nq, n=n, dtype=dt,
+                room=int(room), whole_mesh_available=True,
+                record=False,
+            )
+            prefer_local_batch = bool(dec.use_local_batch)
+        except (ValueError, RuntimeError, TypeError):
+            prefer_local_batch = False
+    if prefer_local_batch:
+        return room, int(room), True
+    reserve = memory.contexts().at(ranks) if ranks > 1 else 0
     plan_room = room_or_exhausted(
         max(0, int(room) - int(reserve)),
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
-    # Always route through ``distrib_la.plan(..., budget_bytes=plan_room)``:
-    # ``decide_route`` picks ``ROUTE_BATCH_RESHARD`` when local-batch fits and is
-    # faster (respecting ``memory.force_distributed_la()``, with zero cuSOLVERMp
-    # bootstrap via ``workspace_bytes_per_rank``) and switches to distributed-face
-    # when ``Q << P`` (e.g. Q=1 at P=576) or local exceeds room.
-    prefer_local_batch = False
-    return room, plan_room, prefer_local_batch
+    return room, plan_room, False
 
 
 def _face_q_slice_kernels(mesh_xy: Mesh):
@@ -2511,17 +2530,31 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
 def precompile_charge_factor_ahead(
     *, mesh_xy, nq: int, n_pad: int, n_log: int,
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
+    return_q_host_spill: bool = False,
 ):
     """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT."""
     from distrib_la import plan
     nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
-    shape = (nq, n_pad, n_pad)
     dtype = jnp.dtype(jnp.complex128)
-    _, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, shape, dtype)
+    eff_nq = nq
+    if return_q_host_spill and nq > 1:
+        from common.gpu_utils import shared_device_room
+        agreed_room = int(shared_device_room("isdf zeta charge factor"))
+        eff_nq = _choose_host_spill_eigh_batch(nq, n_pad, dtype, mesh_xy, agreed_room)
+    shape = (eff_nq, n_pad, n_pad)
+    room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, shape, dtype)
     stream_1q = False
-    if nq > 1 and not prefer_local_batch:
+    if eff_nq > 1 and not prefer_local_batch:
         eig0 = plan("eigh", mesh_xy, n=n_pad, budget_bytes=plan_room)
         stream_1q = _charge_factor_is_dist_face(eig0, shape, dtype, whole_plan=False)
+    # Never speculatively open a ~3.6 GB distributed cuSOLVERMp context before WFN
+    # load when the context reserve alone would wipe out the planning budget.
+    if stream_1q and not prefer_local_batch and int(mesh_xy.size) > 1:
+        from lxkit import memory
+        if (not memory.run().get("distributed_context_open", False)
+                and int(room) > 0
+                and int(room) <= int(memory.contexts().at(int(mesh_xy.size)))):
+            return None
     prog_shape = (1, n_pad, n_pad) if stream_1q else shape
     abstract_c = jax.ShapeDtypeStruct(
         prog_shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
