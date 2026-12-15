@@ -6,6 +6,7 @@
 
 - **Unified input deck (`lorrax.toml`):** Tables `[system]`, `[gw]`, `[bse]`, `[exciton_bands]`, `[bands]`, `[centroids]`, `[nscf]`, `[downfold]`, `[epsmat]`, `[qe2wfn]`, `[bsemat]`, and `[expert]` (legacy `[cohsex]` INI decks remain supported; convert via `python -m common.deck_toml gw.in -o lorrax.toml`).
 - **New `[qe2wfn]` & `[bsemat]` tables:** `lorrax-qe2wfn -i lorrax.toml` converts QE `*.save` to `WFN.h5` with zero JAX/GPU dependencies; `lorrax-bsemat -i lorrax.toml` inherits `[bse]` bands/kernel to export BerkeleyGW `bsemat.h5`.
+- **Automatic solver routing & defaults (Wave 32):** `linalg` is retired (dense linear algebra selects local vs distributed cuSOLVERMp/ELPA/ScaLAPACK automatically with lazy cuSOLVERMp context accounting), elementwise body MPA is removed (`frequency_dependence = "tangential"` or `"cd"`), `[gw] write_wfn_h5` defaults to `false`, and `[downfold] mode` defaults to `"auto"` (`overlap` on DFT parents, `cur` on QP-rotated QSGW parents).
 - **Optional `zeta_q.h5` (`[gw] write_zeta_file`):** Default `true`; set `write_zeta_file = false` to save ~0.4–5 TB of disk on large supercells while staying inside LORRAX (GW restart, `downfold`, and default fine-grid `srlr` BSE read `W0_lr_bare` directly from `isdf_tensors_<N>.h5`).
 - **QSGW-hat (`w_bse` self-consistent ladder):** `[gw] calculation = "qsgw"` supports `screening = "bse_ladder"` (`screening_diagrams = "w_bse"`) on TRS-preserving scalar/two-component insulators under `cohsex`, `gn_ppm`, and `tangential` (requiring a non-`off` `sc.head_update` when `head_correction = "full"`).
 
@@ -29,8 +30,8 @@
 
 1. **One q on GPU; tile floor is N_q^0:** Dense ISDF, screening, and downfold stream one q at a time (`3–4 M` where `M = 16 N_mu^2 / P`), so GPU workspace scales as N_q^0 — tile size sets the hard floor, and extra RAM only buys speed.
 2. **Three-tier spill, zero silent OOM:** Large intermediates automatically spill GPU HBM -> Host RAM -> unlinked rank-local disk scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact answers (`LORRAX_TIER_PIN=auto|gpu|host`, `LORRAX_DISK_Q_SPILL`, `LORRAX_DISK_POLES`); smaller jobs stay GPU/Host-resident at zero disk cost.
-3. **One psi face, never two:** On square non-bispinor meshes, GW and downfold keep `1x psi_nmu` resident and derive transposes on demand (halving wavefunction HBM).
-4. **Bounded strips (`<= 256–512 MiB`):** All H2D/D2H transfers, WFN slabs, and collective payloads chunk into `<= 256–512 MiB` strips — never staging monolithic `N_q * M` or `N_G * N_mu` slabs on GPU.
+3. **One `psi_face`, never two:** On square non-bispinor meshes, GW and downfold keep `1× psi_face` resident and derive transposes on demand (halving wavefunction HBM).
+4. **Canonical tile sizes (`1 GiB` / `256–512 MiB`):** Dense inner tiles cap at `1 GiB` and H2D/D2H transfers, WFN slabs, and collective payloads chunk into `256–512 MiB` strips — never staging monolithic `N_q * M` or `N_G * N_mu` slabs on GPU.
 5. **Square meshes (`P = p^2`), skip `zeta_q.h5` when you don't export:** Use square GPU grids (`P = 1, 4, 9, 16, 25, ...`) and set `[gw] write_zeta_file = false` to save ~0.4–5 TB when staying inside LORRAX (GW restart, `downfold`, and default fine-grid BSE read `W0_lr_bare` from `isdf_tensors_<N>.h5`).
 
 ## Pages in the sidebar

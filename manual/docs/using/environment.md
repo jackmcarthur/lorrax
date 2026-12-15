@@ -77,7 +77,7 @@ Controls rank-local async POSIX disk spill (`QDiskSpill`) for large $Q \times M$
 {: .kw-values }
 
 ### `LORRAX_DISK_POLES` {: #lorrax_disk_poles .kw data-type="env · enum" data-default="auto" }
-Controls whether host-staged GN/HL-PPM and MPA screening poles spill to an unlinked rank-local scratch file (`DiskPoleSource`) instead of host RAM (`MemoryPoleSource`).
+Controls whether host-staged GN/HL-PPM screening poles spill to an unlinked rank-local scratch file (`DiskPoleSource`) instead of host RAM (`MemoryPoleSource`).
 
 `auto` activates `DiskPoleSource` whenever keeping fitted poles in host RAM would exceed the per-rank host budget; `1` (`true`/`yes`/`on`) forces disk-backed poles (handy for small-grid parity checks); `0` (`false`/`no`/`off`) forces in-RAM poles. Bit-exact (`0.0 eV`) versus in-RAM poles.
 {: .kw-details }
@@ -156,6 +156,7 @@ These switches are intended for profiling, diagnostics, and porting—leave them
     | <span id="lorrax_rank_policy"></span>`LORRAX_RANK_POLICY` | `refuse` | Setting `warn` or `off` lets an out-of-regime $\zeta$ rank truncation continue for inspection. |
     | `LORRAX_MKLBLAS_THREADS` / `LORRAX_FFT_FFI_THREADS` | `auto` | Thread counts for MKL GEMM and host FFT loops (`auto`, `off` for 1, or a positive integer). |
     | `LORRAX_PHDF5_STRIPE_COUNT` / `STRIPE_SIZE_FS` | `clamp(P,4,128)` / `1–4M` | Lustre stripe count (MPI-IO aggregators) and stripe size in `lfs setstripe -S` syntax, such as `4M`. |
+    | `LORRAX_FORCE_DISTRIBUTED_LA` | `0` | Forces 2D distributed linear algebra (`cuSOLVERMp`/ELPA/ScaLAPACK) even on small matrices that would normally take the automatic local route (used by small-fixture multi-rank tests). |
     | `LORRAX_BANDS_GEMM_FFI` | `1` | On CPU meshes, setting `0` falls back from vendor-BLAS batched GEMM to XLA dots (1.6–1.9× slower); ignored on GPU. |
     | `LORRAX_BSE_FACTORIZED_EXCHANGE` | auto (`> 2` GiB/rank) | `1` or `0` forces factorized versus hoisted TDA BSE exchange pair amplitudes. |
     | `LORRAX_KDFT_OUTER` / `LORRAX_KDFT_KBOX_ARM` | `measured` / auto | ROCm BSE outer-kernel (`measured`/`all`) and k-box arm (`single`/`split`/`split2`/`split3`) benchmark overrides. |

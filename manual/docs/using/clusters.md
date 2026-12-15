@@ -15,7 +15,7 @@ Third, multi-node jobs must write to a shared filesystem mounted on every node, 
 
 Stage planners share a single per-device memory budget, reported in decimal GB throughout this page. Leave `[expert]` [`memory_per_device_gb`](../drivers/gw/keywords.md#memory_per_device_gb) at `0` so LORRAX auto-detects the live hardware budget; setting a positive value can only lower it.
 
-| Device | Automatic budget (`linalg = "local"`) | Automatic budget (`linalg = "distributed"`) |
+| Device | Automatic planning budget | After lazy cuSOLVERMp context opens |
 |---|---:|---:|
 | A100-40GB | 31.6 GB | 28.7 GB |
 | A100-80GB | 66.4 GB | 63.4 GB |
@@ -42,9 +42,23 @@ Keep these **five $N_q^0$ workspace rules** in mind when sizing a run:
 
 1. **One $\bq$ on GPU; tile floor is $N_q^0$.** Dense ISDF, screening, and downfold stream one $\bq$ at a time (`3–4 M` where $M = 16\,N_\mu^2 / P$), so GPU workspace scales as $N_q^0$—one 2D face sets the hard floor, and extra memory only buys speed.
 2. **Three-tier spill, zero silent OOM.** Large intermediates automatically spill GPU HBM → host RAM → rank-local disk scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact results; smaller jobs stay GPU- or host-resident at zero disk cost.
-3. **One $\psi$ face, never two.** On square non-bispinor meshes, GW and downfold keep strictly `1× psi_nmu` resident and derive transposed slices on demand, halving wavefunction memory.
-4. **Bounded strips ($\le 256\text{–}512\ \text{MiB}$).** All H2D/D2H transfers, `WFN.h5` slabs, and collective payloads chunk into $\le 256\text{–}512\ \text{MiB}$ strips—never staging monolithic $N_q \cdot M$ or $N_\bG \cdot N_\mu$ slabs on GPU or pinning multi-GB host buffers.
+3. **One `psi_face`, never two.** On square non-bispinor meshes, GW and downfold keep strictly `1× psi_face` resident and derive transposed slices on demand, halving wavefunction memory.
+4. **Canonical tile sizes (`1 GiB` inner tiles, `256–512 MiB` strips).** Dense analytic inner tiles cap at `1 GiB`, and all H2D/D2H transfers, `WFN.h5` slabs, and collective payloads chunk into `256–512 MiB` strips—never staging monolithic $N_q \cdot M$ or $N_\bG \cdot N_\mu$ slabs on GPU or pinning multi-GB host buffers.
 5. **Square meshes ($P = p^2$), and skip `zeta_q.h5` unless you export.** Use square GPU grids ($P = 1, 4, 9, 16, 25, \dots$), and set `[gw] write_zeta_file = false` when staying inside LORRAX to save roughly **0.4–5 TB** of disk on large supercells—GW restarts, `downfold`, and default fine-grid `srlr` BSE all read `W0_lr_bare` directly from `isdf_tensors_<N>.h5` (keep `write_zeta_file = true` only when exporting `epsmat.h5`/`bsemat.h5` or running consumers that read `zeta_q.h5`).
+
+### Measured single-node tier overhead (Perlmutter, 4 × A100-80GB) {: #tier-overhead }
+
+The table below compares warm-cache (`0.00 s` compile) compute wall times—excluding fixed MPI/Python startup—across forced residency tiers on a single Perlmutter GPU node (4 × A100-80GB, GN-PPM `G0W0`). Every spilled run agrees with Tier 1 to **`0.0 eV`** (`max |ΔE_QP| = 0.0` in `eqp1.dat`):
+
+| System | Tier | Compute wall | Relative to Tier 1 | Screening / $\Sigma$ wall | Screening / $\Sigma$ GPU peak | Max $\|\Delta E_{\mathrm{QP}}\|$ |
+|---|---|---:|---:|---:|---:|---:|
+| Si SOC, 4×4×4 (52 bands, $N_\mu = 528$) | Tier 1 (GPU) | 16.24 s | 1.00× | 1.98 s / 4.92 s | 0.18 / 0.12 GB | — |
+| Si SOC, 4×4×4 (52 bands, $N_\mu = 528$) | Tier 2 (Host) | 21.59 s | 1.33× | 2.09 s / 10.18 s | 0.16 / 0.12 GB | 0.0 eV |
+| Si SOC, 4×4×4 (52 bands, $N_\mu = 528$) | Tier 3 (Disk) | 15.66 s | 0.96× | 2.27 s / 5.03 s | 0.16 / 0.12 GB | 0.0 eV |
+| 4×4 MoS₂ supercell, 48 atoms, 3×3×1 (1,113 bands, $N_\mu = 9{,}920$) | Tier 1 (GPU) | 58.07 s | 1.00× | 5.94 s / 19.04 s | 13.14 / 5.06 GB | — |
+| 4×4 MoS₂ supercell, 48 atoms, 3×3×1 (1,113 bands, $N_\mu = 9{,}920$) | Tier 2 (Host) | 67.29 s | 1.16× | 12.05 s / 22.33 s | 10.39 / 3.64 GB | 0.0 eV |
+
+On the 48-atom MoS₂ supercell ($N_\mu = 9{,}920$), streaming $N_q$-indexed screening and self-energy tensors through host RAM (Tier 2) adds only **16%** to total compute time while cutting Screening and $\Sigma$ GPU memory peaks by 21–28% and producing bit-identical quasiparticle energies. Note that Tier-3 spills above `256 MiB` require striped disk scratch (`$SCRATCH` on Perlmutter); pointing a large Tier-3 spill at RAM-backed `/tmp` stops cleanly (`GATE rank_local_scratch_on_tmpfs`) rather than risking a node OOM.
 
 ## How many processors? {: #how-many }
 
@@ -69,11 +83,11 @@ Resident arrays (`1× psi_nmu`, active faces of $V$, $W$, or $G$) do not equal t
 
 The reported device peak measures active allocations inside the JAX device pool, whereas vendor tools such as `nvidia-smi` and NVML include reserved pool slabs and outside-pool contexts such as MPI, NCCL, or RCCL communicators, cuFFT plans, and HSA scratch. Because NVML answers a different question than the JAX pool peak, track both the device peak and per-node host high-water (`VmHWM` or `ru_maxrss`), and never assume a smaller $P$ will fit simply by dividing a measured peak by card capacity.
 
-## Local or distributed linear algebra {: #linalg }
+## Automatic local and distributed linear algebra {: #linalg }
 
-Set `[expert]` [`linalg`](../drivers/gw/keywords.md#linalg) to `"local"` (the default) or `"distributed"`. Local solves assign whole $N_\mu \times N_\mu$ matrices to individual devices, whereas distributed solves shard each matrix one $\bq$ at a time across the $P$-device mesh via cuSOLVERMp on CUDA (with donated in-place workspaces and relabeled LU blocks capped at `mb <= 1020`, below cuSOLVERMp 0.9.1's `1024` workspace cliff), ELPA on ROCm, or ScaLAPACK on CPU.
+LORRAX selects between local and distributed dense linear algebra automatically from live device headroom—there is no manual `linalg` deck switch. Local solves assign whole $N_\mu \times N_\mu$ matrices to individual devices, whereas distributed solves shard each matrix one $\bq$ at a time across the $P$-device mesh via cuSOLVERMp on CUDA (with lazy context accounting, donated in-place workspaces, and relabeled LU blocks capped at `mb <= 1020`, below cuSOLVERMp 0.9.1's `1024` workspace cliff), ELPA on ROCm, or ScaLAPACK on CPU.
 
-Setting `"local"` is a preference rather than a hard override. For a $W$ Dyson batch of $Q$ stored $\bq$-rows, local routing stages in rounds of at most $P$ parents and accounts for the face-tiled $V$, $\chi^0$, and $W$ stacks together with one whole parent ($V$, $\chi^0$, $W$) and one LU pair per rank:
+For a $W$ Dyson batch of $Q$ stored $\bq$-rows, local routing stages in rounds of at most $P$ parents and accounts for the face-tiled $V$, $\chi^0$, and $W$ stacks together with one whole parent ($V$, $\chi^0$, $W$) and one LU pair per rank:
 
 $$
 \frac{48\,Q N_\mu^2}{P} + 80\,N_\mu^2\ \text{bytes per GPU},

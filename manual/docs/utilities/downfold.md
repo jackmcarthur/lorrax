@@ -20,7 +20,7 @@ Writes
 :   `<output>/tmp/isdf_tensors_<N_σ>.h5`, `tmp/centroids_frac_<N_σ>_downfold.txt`, `<output>/lorrax.toml` (or `bse.in` for INI parents), `<output>/downfold.out`, optional `tmp/zeta_q.h5`
 
 Modes
-:   `overlap` (default: fresh orbit-closed BSE-window centroids for DFT parents) · `cur` (orbit-closed parent subset; required for QP-rotated QSGW parents)
+:   `auto` (default: chooses `overlap` on DFT parents and `cur` on QP-rotated QSGW parents) · `overlap` (fresh orbit-closed BSE-window centroids for DFT parents) · `cur` (orbit-closed parent subset; required for QP-rotated QSGW parents)
 
 Sizing
 :   `n_centroids = "auto"` (count rule at `tolerance_mev = 1.0` in `overlap`; rank ceiling in `cur`) · `<int>` · `"<N>x"` · or omitted with `centroids_file_small`
@@ -39,7 +39,7 @@ Sizing
 1. **Inspect parent and load BSE window**
    Reads the parent bundle header on rank 0, prints a preflight memory plan, verifies crystal symmetry against `WFN.h5`, and performs an exact retained-window band read (`single_face=True`, keeping a single `1x` `psi_parent` copy on non-bispinor square meshes) without unfolding to the full Brillouin zone.
 2. **Build the compact orbit-closed basis**
-   In the default `mode = "overlap"`, LORRAX either reads `centroids_file_small` or generates fresh orbit-closed centroids tailored to the BSE window and evaluates the wavefunctions directly on them from `WFN.h5`, avoiding the large $N_{\mu_L} \times N_{\mu_L}$ Gram matrix $S_{LL}$. Under `mode = "cur"`, it selects an orbit-closed subset of the parent centroids by pivoted Cholesky on $S_{LL}(\bq = 0)$.
+   Under the default `mode = "auto"`, LORRAX inspects the parent bundle's `qp_state_source` header and picks `overlap` for DFT parents or `cur` for QP-rotated QSGW parents. In `overlap` mode, LORRAX either reads `centroids_file_small` or generates fresh orbit-closed centroids tailored to the BSE window and evaluates the wavefunctions directly on them from `WFN.h5`, avoiding the large $N_{\mu_L} \times N_{\mu_L}$ Gram matrix $S_{LL}$. Under `cur` mode, it selects an orbit-closed subset of the parent centroids by pivoted Cholesky on $S_{LL}(\bq = 0)$.
 3. **Stream 1-$\bq$ ($N_q^0$) $Q_{\mathrm{ibz}}$ transfer and projection**
    Streams one stored irreducible momentum $\bq \in Q_{\mathrm{ibz}}$ at a time with bounded $\le 256\text{ MiB/rank}$ strips (and gated disk `QDiskSpill` when hoisted Grams exceed host RAM headroom), forms the rectangular pair-density Grams $S_{SS}(\bq)$ and $S_{SL}(\bq)$ on the retained window, and solves $T_\bq = S_{SS}(\bq)^+ S_{SL}(\bq)$ with relative eigenvalue cutoff `downfold_rcond` (`1e-8`). It then projects every static interaction onto the small basis: $V_S = T_\bq V_L T_\bq^\dagger$, $W_S = T_\bq W_L T_\bq^\dagger$ (plus `_nohead` twins), dressed long-range channels $\tilde{F}_S = \tilde{F}_L T_\bq^\dagger$ for fine-grid `srlr`, the head vector $g_{0,S} = \bar{T}_0 g_{0,L}$, optional `zeta_q.h5`, and covariant head wings $L_S = L_L T_0^+$ and $R_S = (T_0^+)^\dagger R_L$, where the right pseudo-inverse $T_0^+ = T_0^\dagger(T_0 T_0^\dagger)^+$ preserves the Schur fold $L_S W_S R_S = L_L W_L R_L$.
 4. **Verify, commit, and stage child deck**
@@ -62,7 +62,7 @@ Add a `[downfold]` table to the same `lorrax.toml` used for GW and BSE. It autom
 ```toml
 [downfold]
 output_restart = "bse_small"    # required
-mode           = "overlap"      # use "cur" for QP-rotated QSGW parents
+mode           = "auto"         # default: "overlap" on DFT parents, "cur" on QSGW parents
 n_centroids    = "auto"         # count rule at tolerance_mev (default 1.0 meV)
 tolerance_mev  = 1.0
 ```
@@ -91,7 +91,7 @@ Standalone legacy `[downfold]` INI files remain supported (in that format both `
 - **Automatic sizing (`mode = "overlap"`, `n_centroids = "auto"`, `tolerance_mev = 1.0`).** This is the recommended starting point for DFT parents. LORRAX estimates the BSE-window centroid count from the same local phase-space count rule described on [Centroid selection](../theory/centroid-selection.md#cs-count), omitting deep semicore states. Because downfolding streams one $\bq$ face at a time, large supercells compress comfortably: for example, an 8 × 8 MoS₂ supercell shrinks from $\mu_L = 45{,}120$ to $\mu_S = 6{,}144$ within 4–8 GB per GPU on 16 GPUs.
 - **QP-rotated QSGW parents (`mode = "cur"`).** Pass `mode = "cur"` together with an explicit integer `n_centroids`. Overlap mode cannot be used on QP-rotated bundles because `WFN.h5` contains DFT orbitals rather than the rotated quasiparticle orbitals.
 - **Manual sizing.** You can fix the basis size directly with an integer such as `n_centroids = 2048`, a window-size multiplier like `"16x"` in `overlap` mode, or a precomputed orbit-closed `centroids_file_small`.
-- **Works with `[gw] write_zeta_file = false` (and legacy `W0_lr` backfill).** Current GW runs embed `W0_lr_bare` inside `isdf_tensors_<N>.h5` even when `[gw] write_zeta_file = false`, so `W0_lr` is built and downfolded automatically without needing `tmp/zeta_q.h5`, and fine-grid `srlr` works right out of the box. Only older GW bundles that predate `W0_lr` need a one-time backfill via `gw.downfold_run.reconstruct_w0_lr_sidecar` passed through `w0_lr_file`; without `W0_lr`, fine-grid `srlr` stops with an error.
+- **Works with `[gw] write_zeta_file = false`.** Current GW runs embed `W0_lr_bare` inside `isdf_tensors_<N>.h5` even when `[gw] write_zeta_file = false`, so `W0_lr` is built and downfolded automatically without needing `tmp/zeta_q.h5`, and fine-grid `srlr` works right out of the box. Older parent bundles that predate `W0_lr` require an explicit `w0_lr_file` sidecar or a fresh GW bundle before running fine-grid `srlr`.
 
 Compressed child bundles are intended strictly for retained-window BSE and exciton-band calculations, since frequency-dependent pole models for $\Sigma$ do not downfold linearly.
 
@@ -110,7 +110,7 @@ Unknown keys in `[downfold]` stop with an error (for example, use `output_restar
 | `band_range` / `band_range_left`, `band_range_right` | empty | Alternative 0-based half-open absolute band slice `lo:hi` (do not combine with `nval`/`ncond`). |
 | `n_centroids` (`mu_small`) | `"auto"` (`overlap`) / required (`cur`) | Target $N_{\mu_S}$: `"auto"`, positive integer, `"<N>x"` (`overlap` only), or omitted with `centroids_file_small`. |
 | `tolerance_mev` (`downfold_tolerance_mev`), `tolerance_ev` | `1.0` meV | Target accuracy in $[1.0, 10.0]$ meV for `overlap` auto-sizing (`tolerance_ev` multiplies by 1000). |
-| `mode`, `plan`, `linalg` | `"overlap"`, `"auto"`, inherited (`"auto"`) | `overlap` or `cur`; `plan` accepts `"auto"` or `"distributed"` (`"local"` is retired); `linalg` (`"local"`, `"distributed"`, `"auto"`, inherited from `[expert] linalg` or parent deck) routes `eigh` across all stages. |
+| `mode`, `plan` | `"auto"`, `"auto"` | `mode`: `"auto"` (picks `"overlap"` on DFT parents and `"cur"` on QP-rotated QSGW parents), `"overlap"`, or `"cur"`; `plan`: `"auto"` or `"distributed"` (`"local"` and `linalg` are retired; dense linear algebra routes automatically). |
 | `downfold_rcond`, `downfold_select_tol` | `1e-8`, $\sqrt{\varepsilon}$ | Relative eigenvalue cutoff on $S_{SS}(\bq)$ and pivoted-Cholesky stopping tolerance (`cur`), both in $(0, 1)$. |
 | `report_residual`, `residual_refuse_above` | `false`, empty | Evaluate $\epsilon_W(\bq)$ for $W(0)$ and $V$; abort before publishing if the worst $\epsilon_W$ exceeds the threshold. |
 | `memory_per_device_gb`, `write_bse_deck`, `verbose` | `0.0` (auto), `true`, inherited (`false`) | Optional per-device memory limit (GB), whether to stage `<output_restart>/lorrax.toml` (or `bse.in`), and verbose diagnostics (inherits `[system] verbose`). |

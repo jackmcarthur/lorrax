@@ -72,10 +72,10 @@ One-shot `"g0w0"` builds and diagonalizes the static Hermitian QP Hamiltonian on
 ### `frequency_dependence` {: .kw data-type="str" data-default="required" }
 <span id="compute_mode"></span>Frequency model for $W^c(z)$ (legacy `compute_mode`). See [Frequency treatments](../../theory/frequency-treatments.md).
 
-`"tangential"` is the production full-frequency route for insulators, metals, and systems with broken time-reversal symmetry, while `"mpa"` selects the older elementwise multipole fit. `"gn_ppm"` and `"hl_ppm"` are plasmon-pole models for insulators only, with `"hl_ppm"` also requiring time-reversal symmetry. `"cd"` runs exact one-shot contour deformation and requires `head_correction = "off"`, `band_extrapolation = false`, and `linalg = "local"`. `"cohsex"` evaluates static screening on insulators, and `"hf"` (alias `"x_only"`) evaluates bare exchange alone.
+`"tangential"` is the production full-frequency route for insulators, metals, and systems with broken time-reversal symmetry. `"gn_ppm"` and `"hl_ppm"` are plasmon-pole models for insulators only, with `"hl_ppm"` also requiring time-reversal symmetry. `"cd"` runs exact one-shot contour deformation (`ComputeMode.CD`) and requires `head_correction = "off"` and `band_extrapolation = false`. `"cohsex"` evaluates static screening on insulators, and `"hf"` (alias `"x_only"`) evaluates bare exchange alone.
 {: .kw-details }
 
-`"tangential"` `"gn_ppm"` `"hl_ppm"` `"mpa"` `"cd"` `"cohsex"` `"hf"`
+`"tangential"` `"gn_ppm"` `"hl_ppm"` `"cd"` `"cohsex"` `"hf"`
 {: .kw-values }
 
 ### `number_bands` {: .kw data-type="int" data-default="required" }
@@ -144,7 +144,7 @@ Treatment of the singular $\bq \to 0$ Coulomb head ([the q → 0 head](../../the
 ### `screening` {: .kw data-type="str" data-default="rpa" }
 <span id="screening_diagrams"></span>Diagrammatic channel for $W$: `"rpa"` (default) for standard RPA screening, or `"bse_ladder"` for electron–hole BSE ladder vertex corrections on time-reversal-symmetric insulating scalar or two-component decks.
 
-Ladder screening supports both one-shot `"g0w0"` (`"tangential"`, `"cohsex"`, `"gn_ppm"`, `"mpa"`) and quasiparticle self-consistent `"qsgw"` ($\mathrm{QSG\hat{W}}$) under `"tangential"`, `"cohsex"`, and `"gn_ppm"`. Self-consistent `"bse_ladder"` refuses `"mpa"` (`GATE w_bse_mpa_sc_unimplemented`) and, when `head_correction = "full"`, requires `sc.head_update != "off"` (`GATE w_bse_sc_head_requires_velocity`). Both routes require an insulator, orbit-closed centroids, verified time-reversal symmetry, and `relativity != "4c"`, and keep the RPA $W(0)$ rung in `tmp/isdf_tensors_<N>.h5`. `"w_rpa_resolvent"` is also accepted for one-shot COHSEX and GN-PPM resolvent cross-checks ([Ladder vertex corrections](../../theory/ladder-w.md)).
+Ladder screening supports both one-shot `"g0w0"` and quasiparticle self-consistent `"qsgw"` ($\mathrm{QSG\hat{W}}$) under `"tangential"`, `"cohsex"`, and `"gn_ppm"`. Self-consistent `"bse_ladder"` with `head_correction = "full"` requires `sc.head_update != "off"` (`GATE w_bse_sc_head_requires_velocity`). Both routes require an insulator, orbit-closed centroids, verified time-reversal symmetry, and `relativity != "4c"`, and keep the RPA $W(0)$ rung in `tmp/isdf_tensors_<N>.h5`. `"w_rpa_resolvent"` is also accepted for one-shot COHSEX and GN-PPM resolvent cross-checks ([Ladder vertex corrections](../../theory/ladder-w.md)).
 {: .kw-details }
 
 `"rpa"` `"bse_ladder"`
@@ -175,10 +175,10 @@ QSGW self-consistency inline table, such as `sc = { max_iter = 6, tol_ev = 0.005
 ### `kin_ion_file`, `parallel_transport_file` {: .kw data-type="path" data-default="kin_ion.h5, parallel_transport.h5" }
 <span id="kin_ion_file"></span><span id="parallel_transport_file"></span>Paths relative to the deck directory for the kinetic plus ionic operator from [kin-ion](../../utilities/kin-ion.md) and the QSGW Berry curvature file from [dipole](../../utilities/dipole.md). `dipole.h5` is always read from the run directory. Optional DFT+U inputs `hubbard_input` and `hubbard_occupations`, along with `report_file` (default `"gwjax.out"`), are also placed under `[gw]`.
 
-### `write_wfn_h5`, `write_restart_tensors`, `write_zeta_file` {: .kw data-type="bool" data-default="true, true, true" }
-<span id="write_wfn_h5"></span><span id="write_restart_tensors"></span><span id="write_zeta_file"></span>Control whether to write `WFN_qp.h5` (skipped on symmetry-reduced one-shot runs), `tmp/isdf_tensors_<N_mu>.h5` (required by downstream BSE and downfolding runs), and `tmp/zeta_q.h5`.
+### `write_wfn_h5`, `write_restart_tensors`, `write_zeta_file` {: .kw data-type="bool" data-default="false, true, true" }
+<span id="write_wfn_h5"></span><span id="write_restart_tensors"></span><span id="write_zeta_file"></span>Control whether to write rotated `WFN_qp.h5` (opt-in; both full-BZ and symmetry-reduced IBZ runs are supported via streaming 2D-sharded rotation), `tmp/isdf_tensors_<N_mu>.h5` (required by downstream BSE and downfolding runs), and `tmp/zeta_q.h5`.
 
-Setting `write_zeta_file = false` skips writing `tmp/zeta_q.h5`—saving roughly 0.4–5 TB of scratch space on large grids—while keeping GW `restart = true`, `downfold`, and default `kgrid_fine` BSE working, because Stage 1 embeds the compact bare long-range channels `W0_lr_bare` directly in `tmp/isdf_tensors_<N_mu>.h5`. Keep `write_zeta_file = true` only when you need BerkeleyGW `epsmat`/`bsemat` export, `exciton_bands --vq-mode interp`, `bgw_metal_q0_treatment = "bgw_q0shift"` restarts, or legacy `w_head_densify = zeta` / in-memory static $W(0)$ rebuilds.
+Setting `write_zeta_file = false` skips writing `tmp/zeta_q.h5`—saving roughly 0.4–5 TB of scratch space on large grids—while keeping GW `restart = true`, `downfold`, and default `kgrid_fine` BSE working, because Stage 1 embeds the compact bare long-range channels `W0_lr_bare` directly in `tmp/isdf_tensors_<N_mu>.h5`. Keep `write_zeta_file = true` only when you need BerkeleyGW `epsmat`/`bsemat` export, `exciton_bands --vq-mode interp`, or legacy `w_head_densify = zeta` / in-memory static $W(0)$ rebuilds.
 {: .kw-details }
 
 ## Expert overrides {: #expert }
@@ -218,7 +218,7 @@ Place any low-level GW override inside `[expert]` in `lorrax.toml`, or directly 
 
 ### Contour deformation {: #cd }
 
-Active only when `frequency_dependence = "cd"`, which sets <span id="sigma_frequency_integration"></span>`sigma_frequency_integration = "contour_deformation"` and `compute_mode = "mpa"` ([Contour deformation](../../theory/contour-deformation.md)).
+Active only when `frequency_dependence = "cd"` (`compute_mode = "cd"`, [Contour deformation](../../theory/contour-deformation.md)).
 
 | Key | Default | Role |
 |---|---|---|
@@ -238,7 +238,7 @@ Active only when `frequency_dependence = "cd"`, which sets <span id="sigma_frequ
 |---|---|---|
 | <span id="wcoul0_source"></span>`wcoul0_source` | `"s_tensor"` | Direct head source: `"s_tensor"` from `dipole.h5`, or `"epshead"` from static `eps0mat.h5`. |
 | <span id="vhead"></span>`vhead`, <span id="whead_0freq"></span>`whead_0freq`, <span id="whead_imfreq"></span>`whead_imfreq` | computed | Manual overrides for the bare head, static screened head $W_h(0)$, and GN probe head $W_h(i\omega_p)$. |
-| `head_dense_file`, `head_minibz_average`, `wcoul0_eta` | `""`, `false`, `0.0` | Dense-$\bk$ scalar DFT head file, mini-BZ cell-average head (which must match fine-grid BSE), and head broadening in Ry. Metallic head runs also accept `head_drude_gamma0_ev`, `head_drude_gamma_width_ev`, `bgw_metal_q0_treatment` (default `"exact"`; `"bgw_q0shift"` requires `frequency_dependence = "mpa"`, `GATE bgw_q0shift_requires_mpa`), and `bgw_metal_q0_vector`. |
+| `head_dense_file`, `head_minibz_average`, `wcoul0_eta` | `""`, `false`, `0.0` | Dense-$\bk$ scalar DFT head file, mini-BZ cell-average head (which must match fine-grid BSE), and head broadening in Ry. Metallic head runs also accept `head_drude_gamma0_ev` and `head_drude_gamma_width_ev`. |
 | <span id="bare_coulomb_cutoff"></span>`bare_coulomb_cutoff`, `zeta_cutoff` | WFN `ecutwfc` | G-sphere cutoffs in Ry for $V_\bq$ and $\zeta_{\bq\mu}(\bG)$, ordered as `bare_coulomb_cutoff <= zeta_cutoff <= density cutoff`. |
 | <span id="screened_coulomb_cutoff"></span>`screened_coulomb_cutoff` | unset (refused) | Refused in GWJAX (`GATE screened_coulomb_cutoff_unwired`); use `zeta_cutoff` / `bare_coulomb_cutoff` for GW or `[epsmat] epsmat_ecut` for BerkeleyGW export. |
 | `zeta_rcond`, `zeta_nband` | `1e-8`, top band | Charge $\zeta$ Gram pseudo-inverse cutoff and optional narrowed $\zeta$-fit band ceiling. |
@@ -253,8 +253,7 @@ Active only when `frequency_dependence = "cd"`, which sets <span id="sigma_frequ
 
 | Key | Default | Role |
 |---|---|---|
-| <span id="linalg"></span>`linalg` | `"local"` | Dense linear algebra routing: `local`, `distributed`, or `auto` ([clusters](../../using/clusters.md#linalg)). Changes no result and does not invalidate a restart. |
-| <span id="memory_per_device_gb"></span>`memory_per_device_gb` | `0.0` | Per-device planning budget in decimal GB (`0` auto-detects). Positive values can lower the automatic budget, but they do not act as a hard allocator limit or guarantee that the smallest batch fits. |
+| <span id="memory_per_device_gb"></span>`memory_per_device_gb` | `0.0` | Per-device planning budget in decimal GB (`0` auto-detects). Dense linear algebra routing (local vs distributed cuSOLVERMp/ELPA/ScaLAPACK) is always chosen automatically from live headroom ([clusters](../../using/clusters.md#linalg)). Positive values can lower the automatic budget, but they do not act as a hard allocator limit or guarantee that the smallest batch fits. |
 | <span id="restart_q_storage"></span>`restart_q_storage`, <span id="qp_rotations_k_storage"></span>`qp_rotations_k_storage` | `"auto"`, `"auto"` | Wedge versus full-BZ storage: `auto` or `ibz` for `tmp/isdf_tensors_<N>.h5`, and `auto`, `ibz`, or `full` for `qp_wfn_rotations.h5`. |
 | `write_qsgw_datasets` | `false` | Add `sigma_xc_qsgw_kij_ev` to `sigma_mnk.h5`. |
 | `sigma_diag_file`, `eqp0_file`, `eqp1_file`, `sigma_omega_h5_file`, `sigma_freq_debug_output`, `sigma_freq_debug_file` | standard names | Override default output filenames or enable `sigma_freq_debug.dat`. |
@@ -270,8 +269,6 @@ Incompatible combinations stop before Stage 1 with a named gate rather than sile
 | `sys_dim_unsupported` | `coulomb_truncation = "box"` (`sys_dim = 0`) or 1D in GWJAX | Use `"none"` (3D) or `"slab"` (2D). |
 | `hl_head_3d_only` | `hl_ppm` with `head_correction = "full"` on 2D slab | Use `gn_ppm` or `tangential`, set `ppm_head_omega_h_ry`, or set `head_correction = "off"`. |
 | `slab_2d_scalar_metal_unsupported` | 2D slab metal with scalar local-field `head_correction = "full"` | Use `bispinor_route = "full_tangential"`, `head_correction = "off"`, or `"hf"`. |
-| `bgw_q0shift_requires_mpa` | `bgw_metal_q0_treatment = "bgw_q0shift"` outside `mpa` | Use `frequency_dependence = "mpa"` or set `bgw_metal_q0_treatment = "exact"`. |
-| `w_bse_mpa_sc_unimplemented` | `calculation = "qsgw"` + `screening = "bse_ladder"` + `mpa` | Switch to `"tangential"` (or `"cohsex"` / `"gn_ppm"`). |
 | `w_bse_sc_head_requires_velocity` | QSGW `bse_ladder` with `head_correction = "full"` and `sc.head_update = "off"` | Enable a velocity head update (`"berry"`, `"interband_commutator"`, or `"dft_velocity"`) or set `head_correction = "off"`. |
 
 ## Retired and deprecated keys {: #retired }
@@ -291,6 +288,6 @@ The legacy keys `zeta_ridge = 0.0` and <span id="sc_mixing"></span>`sc_mixing = 
 
 The following removed keys and enum values stop immediately at startup and should be deleted from old decks:
 
-- **Removed solver and chunking keys:** `distributed_zeta_solve`, `distributed_cholesky`, `distributed_lu`, `w_dyson_solver`, `distrib_la_batched_route`, `charge_zeta_solve`, `transverse_zeta_solve`, `eigh_backend`, `sc_eigh`, and `use_low_mem_eigh` are replaced by `linalg`. `band_chunk_size`, `low_mem_bands`, `r_chunk_size`, and `gflat_chunk_size` are replaced by `memory_per_device_gb`.
-- **Removed quadrature, eqp2, and legacy I/O keys:** `ppm_sigma_*`, `mpa_sigma_*`, `sigma_quadrature_reduction_*`, `sigma_regularization_floor_ev`, `occ_smearing_family`, `use_shipped_minimax_tables`, `regenerate_minimax_tables`, `sigma_quadrature_cache_dir`, `write_eqp2`, `eqp2_*`, `htransform_rank_multiplier`, `htransform_qrcp_seed`, `slab_io`, `use_ffi_io`, `gspace_mode`, `hartree_source`, `bispinor_tt_head_correction`, `transverse_zeta_rcond`, `strict_keys`, `sc_exact_degeneracy_tol_ev`, `sc_tail_fit`, `sc_buffer_*`, `sigma_at_dft_extrapolate`, and `occupation_window_threshold`.
+- **Removed solver and chunking keys:** `linalg`, `distributed_zeta_solve`, `distributed_cholesky`, `distributed_lu`, `w_dyson_solver`, `distrib_la_batched_route`, `charge_zeta_solve`, `transverse_zeta_solve`, `eigh_backend`, `sc_eigh`, and `use_low_mem_eigh` are retired because dense linear algebra routing is now automatic. `band_chunk_size`, `low_mem_bands`, `r_chunk_size`, and `gflat_chunk_size` are replaced by `memory_per_device_gb`.
+- **Removed body MPA and legacy I/O keys:** `compute_mode = mpa` / `frequency_dependence = "mpa"`, `mpa_fit_reuse_file`, `mpa_overwrite_completed_artifacts`, `mpa_pole_batch_size`, `bgw_metal_q0_treatment`, `bgw_metal_q0_vector`, `sigma_frequency_integration`, `ppm_sigma_*`, `mpa_sigma_*`, `sigma_quadrature_reduction_*`, `sigma_regularization_floor_ev`, `occ_smearing_family`, `use_shipped_minimax_tables`, `regenerate_minimax_tables`, `sigma_quadrature_cache_dir`, `write_eqp2`, `eqp2_*`, `htransform_rank_multiplier`, `htransform_qrcp_seed`, `slab_io`, `use_ffi_io`, `gspace_mode`, `hartree_source`, `bispinor_tt_head_correction`, `transverse_zeta_rcond`, `strict_keys`, `sc_exact_degeneracy_tol_ev`, `sc_tail_fit`, `sc_buffer_*`, `sigma_at_dft_extrapolate`, and `occupation_window_threshold`.
 - **Removed enum values:** `qp_solver = fixed_point`, `sc_accelerator = rcrop | linear`, `band_extrapolation_estimator = band_index_only`, `screening_method = ctsp`, `ppm_invalid_mode = imaginary`, `head_correction = no_local_fields`, and `bispinor_gw = charge_hall_cubature | pauli_reference_bare_transverse | isometric_kinetic_balance_bare_transverse`.

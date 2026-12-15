@@ -102,7 +102,7 @@ Distributed vendor eigensolvers and factorizations can return inaccurate results
 | `backend_batched` | `ROUTE_BACKEND_BATCHED` | vendor library's native batched entry point |
 | `batch_reshard` | `ROUTE_BATCH_RESHARD` | two single-axis `all_to_all`s inside `shard_map` to place $\lceil B/P\rceil$ whole matrices per rank, local solve, exchange back |
 
-`"auto"` chooses `backend_batched` when available, else `scan`. The GW input keyword [`linalg`](../drivers/gw/keywords.md#linalg) accepts `local` (`batch_reshard`), `distributed` (`auto`), or `auto` (analytic budget- and speed-driven routing below).
+`"auto"` chooses `backend_batched` when available, else `scan`. Drivers always route dense linear algebra automatically from live device headroom ([automatic routing](../using/clusters.md#linalg)); the retired `linalg` input key is no longer accepted.
 
 ### Analytic byte-driven routing {: #eigh-room }
 

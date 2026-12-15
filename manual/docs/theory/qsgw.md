@@ -116,7 +116,7 @@ A converged QSGW run writes its terminal outputs from the accepted map (along wi
 :   Accepted-map rotations $U_\bk$, eigenvalues $E^{\mathrm{QP}}$, occupations, and $E_F$.
 
 `WFN_qp.h5`
-:   Rotated quasiparticle orbitals with updated energies (written when `write_wfn_h5 = true`, the default).
+:   Rotated quasiparticle orbitals with updated energies (written when `write_wfn_h5 = true`; opt-in, default `false`).
 
 `dipole_qsgw.h5`
 :   Quasiparticle velocity matrix elements $U^\dagger \hat{\mathbf{v}}^{\mathrm{QSGW}} U$ when a velocity head update is active.

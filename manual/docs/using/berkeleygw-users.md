@@ -64,7 +64,7 @@ With this shared-pole representation, LORRAX evaluates $\Sigma^c(\omega)$ direct
 | `broadening` | `[gw]` [`broadening`](../drivers/gw/keywords.md#broadening) | Enters $\Sigma$ only (default `0.25` eV); $\chi^0$ runs at complex $z$. |
 | `cell_slab_truncation` | `[system]` [`coulomb_truncation`](../drivers/gw/keywords.md#coulomb_truncation) `= "slab"` | `"none"` for 3D bulk, `"slab"` for 2D, and `"box"` for 0D preprocessors. |
 | `occ_broadening` | `[gw]` [`smearing`](../drivers/gw/keywords.md#smearing) (eV) | Fermi–Dirac $k_B T$ for metals. Note that `[expert]` [`occ_broadening`](../drivers/gw/keywords.md#occ_broadening) is a separate key for the MP1 width of QSGW insulator heads. |
-| `number_valence_pools`, `nfreq_group`, `accel_*` | `[expert]` [`linalg`](../drivers/gw/keywords.md#linalg), [`memory_per_device_gb`](../drivers/gw/keywords.md#memory_per_device_gb) | Layout and memory controls only; physics is unchanged. |
+| `number_valence_pools`, `nfreq_group`, `accel_*` | `[expert]` [`memory_per_device_gb`](../drivers/gw/keywords.md#memory_per_device_gb) | Layout and memory controls only (linear algebra routing is automatic); physics is unchanged. |
 
 Frequency-grid controls such as `init_frequency`, `delta_frequency`, and `plasma_freq`, along with explicit `qpoints` or `qgrid` blocks, Fermi-level overrides, subspace keys, and `use_wfn_hdf5`, are handled automatically in LORRAX. Wire and spherical truncations, `degeneracy_check_override`, `number_core_excluded`, and one-shot `eqp_corrections` inside $\chi^0$ (use QSGW instead) have no counterpart.
 
