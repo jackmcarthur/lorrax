@@ -651,9 +651,10 @@ def test_w29f_gflat_memory_model_q_vs_qpad_and_qdiskspill_and_zstore_reserves(mo
         write_zeta_file=False, restart=False,
         ranks_per_node=4, host_node_total_bytes=ram_251,
     )
+    from gw.stage_inventory import HOST_BASE as _HB
     assert "disk-ZStore" in pm.host_policies
     s2 = {s.name: s for s in pm.stages}["2. ISDF zeta & V(q)"]
-    assert s2.host_peak_bytes >= 9.0e9 + 0.80e9 - 1e6
+    assert s2.host_peak_bytes >= _HB + 0.80e9 - 1e6
 
 
 # ===========================================================================

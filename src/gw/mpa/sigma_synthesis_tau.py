@@ -201,10 +201,8 @@ class SynthesisTau:
         (``runtime.aot_memory.agreed_chunk``), so every rank decides alike.
         """
         from runtime.aot_memory import aot_kernel_peak_bytes, agreed_chunk
-        counted = sum(int(x.addressable_shards[0].data.nbytes)
-                      for x in jax.tree.leaves(self._synthesis.resident_operands()))
         peak = aot_kernel_peak_bytes(compiled)
-        workspace = -agreed_chunk(-(max(0, int(peak.total) - counted) + int(self._native)))
+        workspace = -agreed_chunk(-(int(peak.resident_increment) + int(self._native)))
         ledger = self._meta.tangential_capacity
         row = ledger.preview(resident_bytes_per_rank=0, workspace_bytes_per_rank=workspace,
                              concurrent_with=ledger.live_stages)
@@ -491,6 +489,14 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
     backend = kconv_backend(mesh_xy, kgrid)
     use_fused_w_plan = (backend == "mathdx")
     b_max = max(p["count"] for p in rs["panels"])
+    from distrib_la import active_weights_on_load, mesh_platform
+    _all_id_rs = all(bool(p.get("identity", False)) for p in rs["panels"])
+    _weights_on_load_rs = bool(active_weights_on_load(mesh_platform(mesh_xy)))
+    _w_col_rs = 0.0 if _all_id_rs else max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(b_max)
+    _w_const_rs = (
+        16.0 * float(b_max) * float(rs["width"])
+        if (rs["layout"] == "axis" and not _weights_on_load_rs) else 0.0
+    )
     if is_2d:
         R = int(slab_plan.R)
         S_rows = int(slab_plan.S_rows)
@@ -503,9 +509,7 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
         row_sigma = _sigma_row_bytes(
             nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
             ns=ns, nu=nu, partner=partner, static=False, fused_w=use_fused_w_plan)
-        row_w_extra = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * nu))
-        if rs["layout"] == "axis":
-            row_w_extra += 16 * b_max * int(rs["width"])
+        row_w_extra = int(math.ceil(_w_col_rs * float(nu) + _w_const_rs))
 
         def _combined_cuts():
             g_c = set(orbit_cuts(g_tables.lsrc, px, ns))
@@ -513,16 +517,21 @@ def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, pr
             lg_c = set(_tangential_lg_cuts(meta, rs["header"], (0, n_w), mesh_xy=mesh_xy))
             return sorted(g_c & w_c & lg_c)
 
+        _row_tile_cap = rs.get("tile_bytes")
+        if _row_tile_cap is None:
+            from lxkit import memory as _lx_mem_st
+            from runtime.tiles import TILE_BYTES as _ST_TILE_BYTES
+            _row_tile_cap = _lx_mem_st.room_cap_bytes(
+                0.35, floor=_ST_TILE_BYTES, ceil=1 << 50,
+            )
         R, windows = plan_windows(local_rows, row_sigma + row_w_extra, _combined_cuts,
-                                  tile_bytes=rs.get("tile_bytes"))
+                                  tile_bytes=_row_tile_cap)
         if len(windows) <= 1 or int(R) >= local_rows:
             return None
         R = int(R)
         n_passes = len(windows)
 
-    row_w_extra_eff = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * S_cols))
-    if rs["layout"] == "axis":
-        row_w_extra_eff += 16 * b_max * int(rs["width"])
+    row_w_extra_eff = int(math.ceil(_w_col_rs * float(S_cols) + _w_const_rs))
     has_col_subtile = bool(is_2d and S_cols < nu)
     n_right_global = py * S_cols
     w_synthesis.tile_bytes = 16 * n_w * R * S_cols

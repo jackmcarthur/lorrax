@@ -479,8 +479,7 @@ def _read_eigenvectors_sharded_slabio(
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from file_io._slab_io_ffi import prechecked_ro_open
-    from file_io.slab_io import SlabIO, adaptive_chunk_bytes
+    from file_io.slab_io import SlabIO, adaptive_chunk_bytes, prechecked_ro_open
 
     ps_raw = tuple(partition_spec)
     if len(ps_raw) > 4:
@@ -983,13 +982,13 @@ def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
     return d_alpha, de_cv
 
 
-def _deck_wfn_fingerprint(wfn_path, *, wfn=None):
+def _deck_wfn_fingerprint(wfn_path, *, wfn=None, mesh=None):
     """``wfn_fingerprint`` of the deck WFN (header and bounded samples)."""
     from common.parallel_transport import wfn_fingerprint
     if wfn is not None:
         return wfn_fingerprint(wfn)
     from wfn_loader import WfnLoader
-    with WfnLoader(str(wfn_path)) as _wfn:
+    with WfnLoader(str(wfn_path), mesh=mesh) as _wfn:
         return wfn_fingerprint(_wfn)
 
 
@@ -1052,10 +1051,10 @@ def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):
     require_dipole_k_grid(
         attrs, int(data["nkx"]) * int(data["nky"]) * int(data["nkz"]),
         dipole_path=dipole_file)
-    require_dipole_wfn_fingerprint(attrs, dipole_path=dipole_file,
-                                   wfn_path=wfn_path,
-                                   want=_deck_wfn_fingerprint(wfn_path, wfn=wfn))
     mesh = data["psi_c_X"].sharding.mesh
+    require_dipole_wfn_fingerprint(
+        attrs, dipole_path=dipole_file, wfn_path=wfn_path,
+        want=_deck_wfn_fingerprint(wfn_path, wfn=wfn, mesh=mesh))
     nc, nv = int(data["n_cond"]), int(data["n_val"])
     output_shape = int(data["n_cond_pad"]), int(data["n_val_pad"])
     qp = data.get("qp_rotation")

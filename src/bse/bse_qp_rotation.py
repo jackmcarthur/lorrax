@@ -1034,7 +1034,7 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
         state_artifact_path=restart_file, where="bse qp_rotations_file")
     owned_wfn = wfn is None
     if owned_wfn:
-        wfn = WfnLoader(wfn_path)
+        wfn = WfnLoader(wfn_path, mesh=mesh_xy)
     try:
         if sym is None:
             sym = wfn.symmetry()

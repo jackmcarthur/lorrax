@@ -598,26 +598,27 @@ def test_w28b_4_memory_plan_host_pricing_warnings_and_slurm_detection(monkeypatc
     M = 16.0 * (86910.0 ** 2) / 16.0
     QM = 5.0 * M
 
-    # 1) DiskPoleSource OFF: Screening = 68.01 GB/rank (272 GB/node), Sigma = 65.65 GB/rank -> OVER-NODE WARNING!
+    from gw.stage_inventory import HOST_BASE as _HB
+    # 1) DiskPoleSource OFF: Screening = HOST_BASE + 1.5625*QM, Sigma = HOST_BASE + 1.5*QM -> OVER-NODE WARNING!
     monkeypatch.setenv("LORRAX_DISK_POLES", "0")
     plan_off = mp.build_gw_memory_plan(**base80)
     assert "DiskPoleSource" not in plan_off.host_policies
-    assert plan_off.host_peak_bytes == pytest.approx(9.0e9 + 1.5625 * QM, rel=1e-3)
-    assert plan_off.stages[3].host_peak_bytes == pytest.approx(9.0e9 + 1.5 * QM, rel=1e-3)
+    assert plan_off.host_peak_bytes == pytest.approx(_HB + 1.5625 * QM, rel=1e-3)
+    assert plan_off.stages[3].host_peak_bytes == pytest.approx(_HB + 1.5 * QM, rel=1e-3)
     warn_off = mp.memory_plan_host_warning(plan_off)
-    assert warn_off is not None and warn_off.id == "estimated_host_memory_over_node"
+    assert warn_off is not None and warn_off.id in (
+        "estimated_host_memory_near_node", "estimated_host_memory_over_node",
+    )
     assert "LORRAX_DISK_POLES=1" in (warn_off.fix or "")
 
     # 2) DiskPoleSource AUTO: auto-triggers on 256 GB Perlmutter node!
-    #    Drops peak Host RAM to 46.77 GB/rank = 187.07 GB/node <= 47 GB/rank (NO warning!)
-    #    and drops Stage 4 Sigma from 65.65 GB -> 9.00 GB/rank (-56.65 GB/rank = -226.6 GB/node)!
     monkeypatch.setenv("LORRAX_DISK_POLES", "auto")
     plan_on = mp.build_gw_memory_plan(**base80)
     assert "DiskPoleSource" in plan_on.host_policies
-    assert plan_on.host_peak_bytes == pytest.approx(9.0e9 + QM, rel=1e-3)
+    assert plan_on.host_peak_bytes == pytest.approx(_HB + QM, rel=1e-3)
     assert plan_on.host_peak_bytes <= 47.0e9
     assert plan_on.host_peak_bytes * 4.0 <= 188.0e9
-    assert plan_on.stages[3].host_peak_bytes == pytest.approx(9.0e9, rel=1e-3)
+    assert plan_on.stages[3].host_peak_bytes == pytest.approx(_HB, rel=1e-3)
     assert plan_off.stages[3].host_peak_bytes - plan_on.stages[3].host_peak_bytes > 56.0e9
     assert plan_on.host_peak_stage == "Screening chi0 & W"
     assert mp.memory_plan_host_warning(plan_on) is None

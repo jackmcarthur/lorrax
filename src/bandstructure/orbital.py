@@ -543,7 +543,9 @@ def _component_batch_size(n_op: int, nk: int, rank: int, mesh,
             + max(int(mesh.size), 1) - 1) // max(int(mesh.size), 1))
     room = shared_device_room(stage)
     if isinstance(room, (int, np.integer)) and int(room) > 0:
-        return max(1, min(int(n_op), int(room) // (4 * per_comp_dev)))
+        from lxkit import memory
+        cap = memory.room_cap_bytes(0.25, floor=1, ceil=1 << 60, room_bytes=int(room))
+        return max(1, min(int(n_op), cap // per_comp_dev))
     return max(1, min(int(n_op), int(tile_units(per_comp_dev, int(n_op)))))
 
 

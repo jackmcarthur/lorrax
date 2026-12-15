@@ -51,7 +51,7 @@ _DEFERRED_EXPORTS = frozenset({
     "build_transfer", "congruence", "negate_q_index", "observable_norm2",
     "pair_density_gram_parent", "record_kept_rank", "select_cur_centroids",
     "slice_psi_chunk_y", "transform_head_vector", "transform_head_wings",
-    "transform_lr_q_slice",
+    "transform_lr_q_slice", "writer_d2h_done_on_submit",
 })
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
     build_transfer = congruence = negate_q_index = observable_norm2 = _LAZY
     pair_density_gram_parent = record_kept_rank = select_cur_centroids = _LAZY
     slice_psi_chunk_y = transform_head_vector = transform_head_wings = _LAZY
-    transform_lr_q_slice = _LAZY
+    transform_lr_q_slice = writer_d2h_done_on_submit = _LAZY
 
 
 def _load_deps() -> None:
@@ -95,6 +95,7 @@ def _load_deps() -> None:
         put_local_device_shards,
         rank0_transaction,
     )
+    from common.q_sweep import writer_d2h_done_on_submit
     from file_io.commit_state import (
         open_h5_settled,
         prestripe_new_file,
@@ -266,7 +267,7 @@ def _safe_delete_written(arr) -> None:
     arr.delete()
 
 
-def resolve_restart_file(path: str, *, mesh=None) -> str:
+def resolve_restart_file(path: str, *, mesh=None, local_only: bool = False) -> str:
     """A run directory or an ``.h5`` -> THE parent restart file (rank-0 stat/glob + broadcast)."""
     def _resolve_local() -> str:
         if os.path.isfile(path):
@@ -296,7 +297,7 @@ def resolve_restart_file(path: str, *, mesh=None) -> str:
             )
         return os.path.abspath(cands[0])
 
-    if mesh is None and "jax" not in sys.modules:
+    if local_only or (mesh is None and "jax" not in sys.modules):
         return _resolve_local()
     _load_deps()
     return str(rank0_read_payload(
@@ -393,23 +394,26 @@ def _load_centroid_basis_rank0(centroids_file: str, fft_grid, *, sym, mesh=None)
     )
 
 
-def _accepts_kwarg(fn, name: str) -> bool:
-    """Return True iff callable ``fn`` accepts keyword argument ``name`` (lazy inspect)."""
-    import inspect
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    if name in sig.parameters:
-        return True
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-
-
 def _can_use_single_face(mesh_xy, ns: int) -> bool:
     """True when 1x ``psi_nmu`` (``psi_mun=None`` / ``left_is_nmu=True``) is legal."""
     return (int(ns) != 4) and (int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
+
+
+def _downfold_host_budget_per_rank(
+    mesh_xy, *, host_fraction: float = 0.50,
+) -> tuple[bool, float | None]:
+    """Return ``(is_cpu, host_cap_per_rank)`` via a single agreed ``host_bytes_per_process`` query."""
+    _load_deps()
+    from common.gpu_utils import host_bytes_per_process
+    from distrib_la import mesh_platform
+
+    is_cpu = str(mesh_platform(mesh_xy)).upper() == "CPU"
+    if is_cpu:
+        return True, None
+    n_loc = max(1, len(mesh_xy.local_devices))
+    raw_cap = float(host_bytes_per_process(fraction=float(host_fraction))) / float(n_loc)
+    host_cap = raw_cap if (math.isfinite(raw_cap) and raw_cap < 1e18) else None
+    return False, host_cap
 
 
 def _should_use_disk_q_spill_for_downfold(
@@ -419,28 +423,37 @@ def _should_use_disk_q_spill_for_downfold(
     live_host_bytes: float = 0.0,
     host_fraction: float = 0.50,
     force: bool | None = None,
+    host_budget_bytes: float | None = None,
+    is_cpu: bool | None = None,
 ) -> bool:
     """Decide ``QDiskSpill`` vs ``QHostSpill`` matching ``gw_init`` / ``response_bank`` policy."""
     _load_deps()
     from common.collectives import should_use_disk_q_spill
-    from common.gpu_utils import host_bytes_per_process
-    from distrib_la import mesh_platform
 
-    is_cpu = str(mesh_platform(mesh_xy)).upper() == "CPU"
-    n_loc = max(1, len(mesh_xy.local_devices))
-    raw_cap = (
-        None if (is_cpu or force is not None)
-        else float(host_bytes_per_process(fraction=float(host_fraction))) / float(n_loc)
-    )
-    host_cap = (
-        raw_cap if (raw_cap is not None and math.isfinite(raw_cap) and raw_cap < 1e18)
-        else None
-    )
+    if is_cpu is None:
+        if force is not None or host_budget_bytes is not None:
+            from distrib_la import mesh_platform
+            is_cpu = str(mesh_platform(mesh_xy)).upper() == "CPU"
+            host_cap = (
+                float(host_budget_bytes)
+                if (host_budget_bytes is not None and math.isfinite(float(host_budget_bytes)) and float(host_budget_bytes) < 1e18)
+                else None
+            )
+        else:
+            is_cpu, host_cap = _downfold_host_budget_per_rank(
+                mesh_xy, host_fraction=host_fraction,
+            )
+    else:
+        host_cap = (
+            float(host_budget_bytes)
+            if (host_budget_bytes is not None and math.isfinite(float(host_budget_bytes)) and float(host_budget_bytes) < 1e18)
+            else None
+        )
     return bool(should_use_disk_q_spill(
         qm_bytes=float(qm_bytes_per_rank),
         host_budget_bytes=host_cap,
         live_host_bytes=float(live_host_bytes),
-        is_cpu=is_cpu,
+        is_cpu=bool(is_cpu),
         force=force,
     ))
 
@@ -853,7 +866,7 @@ def _stream_transport_zeta_1q(
                 else:
                     z_S_write = z_S_chunk
                     z_S_chunk = None
-                use_contig_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                use_contig_del = writer_d2h_done_on_submit(dst_io)
                 dst_io.write_slab(
                     dst_dset,
                     z_S_write,
@@ -864,7 +877,7 @@ def _stream_transport_zeta_1q(
                     overlap=True,
                     delete=use_contig_del,
                 )
-                if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                if not use_contig_del:
                     dst_io.sync_writes()
                     _safe_delete_written(z_S_write)
                 z_S_write = None
@@ -2065,21 +2078,9 @@ def run_downfold(
             ))
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
         df_linalg = _resolve_downfold_linalg_runtime(linalg, cfg, parent_gw_cfg)
-        _bt_linalg_kw = (
-            {"linalg": df_linalg}
-            if _accepts_kwarg(build_transfer, "linalg")
-            else {"batched_route": ("face" if df_linalg == "distributed" else "auto")}
-        )
-        _hw_linalg_kw = (
-            {"linalg": df_linalg}
-            if _accepts_kwarg(transform_head_wings, "linalg")
-            else {"batched_route": ("face" if df_linalg == "distributed" else "auto")}
-        )
-        _sel_linalg_kw = (
-            {"linalg": df_linalg}
-            if _accepts_kwarg(select_cur_centroids, "linalg")
-            else {}
-        )
+        _bt_linalg_kw = {"linalg": df_linalg}
+        _hw_linalg_kw = {"linalg": df_linalg}
+        _sel_linalg_kw = {"linalg": df_linalg}
 
     # Refuse mode="overlap" on QP-rotated parent bundles (WFN.h5 carries DFT orbitals, not QP-rotated)
     qp_src = geom.get("qp_state_source")
@@ -2852,7 +2853,7 @@ def run_downfold(
                                 overlap=True,
                                 delete=False,
                             )
-                            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                            if not writer_d2h_done_on_submit(dst_io):
                                 dst_io.sync_writes()
                         else:
                             rep_sh_ov = NamedSharding(mesh_xy, P())
@@ -2866,7 +2867,7 @@ def run_downfold(
                                     psi_S_nmu_win_canon,
                                     device_put_process_local(np.int32(bc0), rep_sh_ov),
                                 )
-                                use_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                use_del = writer_d2h_done_on_submit(dst_io)
                                 dst_io.write_slab(
                                     "psi_parent_y", psi_c_ov,
                                     offset=(0, b_lo - b0_parent + bc0, 0, 0),
@@ -2876,7 +2877,7 @@ def run_downfold(
                                     overlap=True,
                                     delete=use_del,
                                 )
-                                if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                if not use_del:
                                     dst_io.sync_writes()
                                     psi_c_ov.delete()
                         if psi_S_nmu_win is not psi_S_nmu_win_canon:
@@ -2905,7 +2906,7 @@ def run_downfold(
                             )
                             psi_c_S = slice_psi_chunk_y(psi_c_L, keep_idx, mu_S_pad, mesh_xy)
                             psi_c_L.delete()
-                            use_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                            use_del = writer_d2h_done_on_submit(dst_io)
                             dst_io.write_slab(
                                 "psi_parent_y", psi_c_S,
                                 offset=(0, bc0, 0, 0),
@@ -2915,7 +2916,7 @@ def run_downfold(
                                 overlap=True,
                                 delete=use_del,
                             )
-                            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                            if not use_del:
                                 dst_io.sync_writes()
                                 psi_c_S.delete()
 
@@ -2973,12 +2974,22 @@ def run_downfold(
                             float(n_q_disk * int(basis_L.n_packed) * int(basis_L.n_packed) * 16) / float(world_m)
                             if cfg.report_residual else 0.0
                         )
-                        _disk_ss = _should_use_disk_q_spill_for_downfold(_ss_qm, mesh_xy, live_host_bytes=0.0)
+                        _df_is_cpu, _df_host_cap = _downfold_host_budget_per_rank(mesh_xy, host_fraction=0.50)
+                        _disk_ss = _should_use_disk_q_spill_for_downfold(
+                            _ss_qm, mesh_xy, live_host_bytes=0.0,
+                            is_cpu=_df_is_cpu, host_budget_bytes=_df_host_cap,
+                        )
                         _live_h = 0.0 if _disk_ss else _ss_qm
-                        _disk_sl = _should_use_disk_q_spill_for_downfold(_sl_qm, mesh_xy, live_host_bytes=_live_h)
+                        _disk_sl = _should_use_disk_q_spill_for_downfold(
+                            _sl_qm, mesh_xy, live_host_bytes=_live_h,
+                            is_cpu=_df_is_cpu, host_budget_bytes=_df_host_cap,
+                        )
                         _live_h += 0.0 if _disk_sl else _sl_qm
                         _disk_ll = (
-                            _should_use_disk_q_spill_for_downfold(_ll_qm, mesh_xy, live_host_bytes=_live_h)
+                            _should_use_disk_q_spill_for_downfold(
+                                _ll_qm, mesh_xy, live_host_bytes=_live_h,
+                                is_cpu=_df_is_cpu, host_budget_bytes=_df_host_cap,
+                            )
                             if cfg.report_residual else False
                         )
                     else:
@@ -3064,6 +3075,10 @@ def run_downfold(
                                     _effective_zeta_g_chunk_bytes()
                                     if dst_zeta_io is not None else None
                                 )
+                                if n_q_disk > 0:
+                                    for _g_sp in (S_SS_all, S_SL_all, S_LL_all):
+                                        if _g_sp is not None and _is_q_spill(_g_sp):
+                                            _g_sp.prefetch(0)
                                 for q_slot in range(n_q_disk):
                                     q_full = int(q_slots_full[q_slot])
 
@@ -3071,6 +3086,8 @@ def run_downfold(
                                         S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
                                         if _is_q_spill(S_SS_all):
                                             _release_q_slice(S_SS_all, q_slot, q_slot + 1)
+                                            if q_slot + 1 < n_q_disk:
+                                                S_SS_all.prefetch(q_slot + 1)
                                         owns_ss_p = True
                                     else:
                                         S_SS_p = S_SS_all if n_q_disk == 1 else S_SS_all[q_slot:q_slot + 1]
@@ -3083,6 +3100,8 @@ def run_downfold(
                                         S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
                                         if _is_q_spill(S_SL_all):
                                             _release_q_slice(S_SL_all, q_slot, q_slot + 1)
+                                            if q_slot + 1 < n_q_disk:
+                                                S_SL_all.prefetch(q_slot + 1)
                                         owns_sl_p = True
                                     else:
                                         S_SL_p = S_SL_all if n_q_disk == 1 else S_SL_all[q_slot:q_slot + 1]
@@ -3161,6 +3180,8 @@ def run_downfold(
                                             S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
                                             if _is_q_spill(S_LL_all):
                                                 _release_q_slice(S_LL_all, q_slot, q_slot + 1)
+                                                if q_slot + 1 < n_q_disk:
+                                                    S_LL_all.prefetch(q_slot + 1)
                                             owns_ll_p = True
                                         else:
                                             S_LL_p = S_LL_all if n_q_disk == 1 else S_LL_all[q_slot:q_slot + 1]
@@ -3298,7 +3319,7 @@ def run_downfold(
                                                     f"(alg={rel_alg:.2e}, raw={rel_raw:.2e}, wing_proj={wing_proj_err:.2e})"
                                                 )
 
-                                            if (bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                            if (writer_d2h_done_on_submit(dst_io)
                                                     and int(A_S_q.shape[1]) % world_m == 0):
                                                 dst_io.write_slab(
                                                     name,
@@ -3341,7 +3362,7 @@ def run_downfold(
                                                 "want: all finite; why: NaN/Inf in Ft_S corrupts fine-grid srlr; "
                                                 "fix: inspect parent W0_lr/Ft and transfer solve."
                                             )
-                                        use_del_ft = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                        use_del_ft = writer_d2h_done_on_submit(dst_io)
                                         dst_io.write_slab(
                                             f"{LR_CHANNELS_GROUP}/Ft", Ft_S_q,
                                             offset=(lr_slot, 0, 0),
@@ -3351,7 +3372,7 @@ def run_downfold(
                                             overlap=True,
                                             delete=use_del_ft,
                                         )
-                                        if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                        if not use_del_ft:
                                             dst_io.sync_writes()
                                             _safe_delete_written(Ft_S_q)
 
@@ -4476,12 +4497,15 @@ def reconstruct_w0_lr_sidecar(
         world_lr = max(1, int(mesh_xy.size))
         mu_packed_lr = int(basis_L.n_packed)
         face_qm_bytes = float(n_q * mu_packed_lr * mu_packed_lr * 16) / float(world_lr)
+        _lr_is_cpu, _lr_host_cap = _downfold_host_budget_per_rank(mesh_xy, host_fraction=0.50)
         use_disk_chi0 = _should_use_disk_q_spill_for_downfold(
             face_qm_bytes, mesh_xy, live_host_bytes=0.0,
+            is_cpu=_lr_is_cpu, host_budget_bytes=_lr_host_cap,
         )
         live_after_chi0 = 0.0 if use_disk_chi0 else face_qm_bytes
         use_disk_cq = _should_use_disk_q_spill_for_downfold(
             face_qm_bytes, mesh_xy, live_host_bytes=live_after_chi0,
+            is_cpu=_lr_is_cpu, host_budget_bytes=_lr_host_cap,
         )
         chi0_disk_spill = (
             _allocate_q_disk_spill(
@@ -4631,7 +4655,7 @@ def reconstruct_w0_lr_sidecar(
                             "why: NaN/Inf in Ft would corrupt fine-grid srlr; "
                             "fix: verify parent_input_file matches parent_restart."
                         )
-                    use_del_ft = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                    use_del_ft = writer_d2h_done_on_submit(dst_io)
                     dst_io.write_slab(
                         ft_dset, Ft_q,
                         offset=(q_slot, 0, 0),
@@ -4641,7 +4665,7 @@ def reconstruct_w0_lr_sidecar(
                         overlap=True,
                         delete=use_del_ft,
                     )
-                    if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                    if not use_del_ft:
                         dst_io.sync_writes()
                         _safe_delete_written(Ft_q)
                     P_list[q_slot] = P_q[0]

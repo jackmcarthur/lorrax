@@ -712,12 +712,12 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
 
 @lru_cache(maxsize=None)
 def _pack_offset_zero(mesh_xy):
-    """A batch pack's first panel offset, placed once (no compile)."""
+    """A batch pack's first panel offset, fetched via process-local scalar cache (no live DeviceArray in closure)."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local
-    val = device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P()))
-    return lambda: val
+    from common.collectives import device_put_process_local_cached
+    sh = NamedSharding(mesh_xy, P())
+    return lambda: device_put_process_local_cached(np.int32(0), sh)
 
 
 @lru_cache(maxsize=None)
@@ -777,9 +777,6 @@ def own_extent_receipts(reduction, own):
     return rows
 
 
-_BATCH_CONSTANTS = {}
-
-
 def _batch_put(mesh_xy, a):
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -822,6 +819,11 @@ def host_tree(tree):
 
 
 _LOCAL_PRECOMPILED_AHEAD: set = set()
+
+
+def clear_local_precompile_cache() -> None:
+    """Clear cached local precompile-ahead signatures."""
+    _LOCAL_PRECOMPILED_AHEAD.clear()
 
 
 def _local_compile_ahead_once(fn, *args):

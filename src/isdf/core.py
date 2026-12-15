@@ -877,17 +877,27 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     q_tile_bytes = output_bytes // max(1, int(nq))
     tile_work_cap = max(4 * int(TILE_BYTES), 2 * q_tile_bytes)
     column_plan = r_plan.dirac_halves()[0] if ns == 4 else r_plan
-    room_for_tile = max(0, int(room) - int(res_output_bytes))
-    cap_bytes = min(room_for_tile, int(tile_work_cap))
+    room_for_tile = int(room) - int(res_output_bytes)
+    if room_for_tile <= 0:
+        # Fixed output floor already exceeds live room; never starve width to 1
+        # (shrinking column width cannot remove res_output_bytes). Keep a modest
+        # bounded working-set cap instead.
+        cap_bytes = min(int(tile_work_cap), max(int(TILE_BYTES), int(per_column_min)))
+        check_room = False
+    else:
+        cap_bytes = min(room_for_tile, int(tile_work_cap))
+        check_room = True
     max_fit_cols = max(1, int(cap_bytes // max(1, int(per_column_min))))
     width = min(columns, max_fit_cols)
     previous_shape = None
     while True:
         shape = column_plan.cct_column_shape(width)
         lower = res_output_bytes + per_column_min * shape[1]
-        if ((per_column_min * shape[1] > tile_work_cap
-                or not room_test(lambda r, minimum=lower: minimum <= r, room))
-                and shape != previous_shape and width > 1):
+        over_cap = (per_column_min * shape[1] > cap_bytes) if not check_room else (
+            per_column_min * shape[1] > tile_work_cap
+            or not room_test(lambda r, minimum=lower: minimum <= r, room)
+        )
+        if over_cap and shape != previous_shape and width > 1:
             previous_shape = shape
             # Orbit packing can bump shape[1] slightly above width; step down by the
             # overshoot rather than halving away ~50% of available room.
@@ -1393,17 +1403,8 @@ def c_q_from_psi_sm(
     )
 
     def decide():
-        width = width0
-        previous_shape = None
-        while True:
-            shape = column_plan.cct_column_shape(width)
-            lower = res_output_bytes + per_column_min * shape[1]
-            if (not room_test(lambda r, minimum=lower: minimum <= r, room)
-                    and shape != previous_shape and width > 1):
-                previous_shape = shape
-                width = max(1, width // 2)
-                continue
-            variant_key = (key, width)
+        def _probe(w: int):
+            variant_key = (key, int(w))
             if variant_key not in _isdf_pipeline_cache:
                 ahead = _isdf_ahead_futures.pop(variant_key, None)
                 if ahead is not None:
@@ -1416,14 +1417,14 @@ def c_q_from_psi_sm(
                 else:
                     run, zero, meta = _c_q_parent_program(
                         plan, tuple(kgrid), gemm, mun_shape_canonical,
-                        pm_l.dtype, len(rows), partners is not None, width,
+                        pm_l.dtype, len(rows), partners is not None, int(w),
                         init_zero=not stream_tile, fuse_pad_diag=eff_fuse_pad,
                         fft_close=fft_close,
                         equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups,
                         traced_tables=True, right_plan=r_plan,
                         right_shape=tuple(pn_l.shape), separate_lr=separate_lr,
                         r_nb=nb_r, stream_tile=stream_tile, left_is_nmu=left_is_nmu)
-                    tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy, right_plan=r_plan)
+                    tables_abs = _cct_plan_tables_abstract(plan, int(w), ns, mesh_xy, right_plan=r_plan)
                     compile_args = (*args, beta_abs, tables_abs) if stream_tile else (*args, tables_abs)
                     try:
                         executable = run.lower(*compile_args).compile()
@@ -1431,15 +1432,69 @@ def c_q_from_psi_sm(
                     except ModuleDoesNotFit:
                         executable, need = None, 1 << 62
                 _isdf_pipeline_cache[variant_key] = (executable, zero, meta, need)
-            executable, zero, meta, need = _isdf_pipeline_cache[variant_key]
+            return _isdf_pipeline_cache[variant_key]
+
+        width = width0
+        previous_shape = None
+        if room_test(lambda r, minimum=res_output_bytes + per_column_min: minimum <= r, room):
+            while True:
+                shape = column_plan.cct_column_shape(width)
+                lower = res_output_bytes + per_column_min * shape[1]
+                if (not room_test(lambda r, minimum=lower: minimum <= r, room)
+                        and shape != previous_shape and width > 1):
+                    previous_shape = shape
+                    width = max(1, width // 2)
+                    continue
+                break
+
+        best_valid = None  # (w_arg, eff_w, exe, zero, meta, need) of prior compiled probe
+        previous_shape = None
+        while True:
+            executable, zero, meta, need = _probe(width)
             fit = room_test(lambda r, price=need: price <= r, room)
             shape = (meta['tiles'], meta['width'])
-            if fit or shape == previous_shape or width == 1:
+            if fit:
                 if executable is None:
                     raise ValueError("CCT's smallest symmetry-closed column program exceeds device memory")
                 return executable, zero, meta, need
+            if shape == previous_shape or width == 1:
+                if executable is not None:
+                    if best_valid is not None and need > 0.95 * best_valid[5]:
+                        return best_valid[2], best_valid[3], best_valid[4], best_valid[5]
+                    return executable, zero, meta, need
+                if best_valid is not None:
+                    return best_valid[2], best_valid[3], best_valid[4], best_valid[5]
+                raise ValueError("CCT's smallest symmetry-closed column program exceeds device memory")
             previous_shape = shape
-            width = max(1, width // 2)
+            if executable is None:
+                # ModuleDoesNotFit: cannot interpolate from sentinel 1<<62; halve until compilable.
+                width = max(1, width // 2)
+                continue
+            eff_w = int(meta['width'])
+            if best_valid is None:
+                # Probe 1 failed fit: record (w0, need0) and probe w1 = max(1, w0 // 2).
+                best_valid = (width, eff_w, executable, zero, meta, need)
+                next_w = max(1, width // 2)
+                if column_plan.cct_column_shape(next_w) == shape:
+                    return executable, zero, meta, need
+                width = next_w
+                continue
+            # Probe >= 2 failed fit: if fixed floor dominates (< 5% savings), stop
+            # immediately and return the wider executable; else jump via linear fit.
+            _, prev_eff_w, prev_exe, prev_zero, prev_meta, prev_need = best_valid
+            if need > 0.95 * prev_need or eff_w >= prev_eff_w:
+                return prev_exe, prev_zero, prev_meta, prev_need
+            c_col = float(prev_need - need) / float(prev_eff_w - eff_w)
+            c_fixed = float(need) - c_col * float(eff_w)
+            best_valid = (width, eff_w, executable, zero, meta, need)
+            if c_col > 0.0:
+                w_star = max(1, int(0.95 * (float(room) - c_fixed) / c_col))
+                next_w = min(max(1, width - 1), w_star) if w_star < width else max(1, width // 2)
+            else:
+                next_w = max(1, width // 2)
+            if column_plan.cct_column_shape(next_w) == shape:
+                return executable, zero, meta, need
+            width = next_w
 
     executable, zero, meta, need = room_class(
         _isdf_pipeline_cache, ('cct_room', key), room, decide)
@@ -1832,7 +1887,7 @@ def _choose_host_spill_eigh_batch(
     return choose_q_batch_width(
         nq, n, mesh_xy, agreed_room,
         op="eigh", dtype=dtype, matrices_per_q=2.0,
-        force_1q=force_1q, max_mult=64, room_fraction=1.0, max_stage_bytes=(4 << 30),
+        force_1q=force_1q, max_mult=64, room_fraction=0.65, max_stage_bytes=(4 << 30),
     )
 
 
@@ -2346,7 +2401,10 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                       if (force_distributed and not eig.is_native
                           and eig.batched_route != ROUTE_BATCH_RESHARD)
                       else None)
-        use_donate_first = bool(donate and eig.backend == "cusolvermp" and dist_route is not None)
+        use_donate_first = bool(
+            donate and eig.backend == "cusolvermp" and dist_route is not None
+            and hasattr(eig, "make_donated_first_jit")
+        )
 
         def _mask_and_pad_arr(C):
             if pad_mask_t is not None:

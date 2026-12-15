@@ -1602,32 +1602,56 @@ def sector_route(meta, config, mu_bases, nq, *, mesh_xy, upstream, print_fn=prin
     """
     import jax
     from types import SimpleNamespace
+    from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import tangential_byte_terms
-    from gw.tangential_execution import line_panel_count
+    from gw.tangential_execution import face_ritz_carrier, line_panel_count, staged_face_batch_width
     execution,rows=sector_execution(meta,config,mu_bases,nq,mesh_xy=mesh_xy,upstream=upstream)
     nq,ranks=int(nq),int(mesh_xy.size)
-    rounds=-(-nq//min(nq,ranks))
-    width=ranks if execution=='local' else -(-nq//rounds)
     joint=rows[0]['joint']
     need=lambda row:max(row[k]['aggregate_bytes_per_rank'] for k in ('local_selection','local_reduction') if row.get(k))
     budget=rows[0]['local_selection']['device_budget_bytes_per_rank']
     local=", ".join(f"{name} {need(row)/1e9:.1f}" for name,row in (('CC',rows[0]),('TT',rows[1]),('CT',joint)))
     if execution=='face':
         recipe=meta.tangential_recipe
+        ledger=meta.tangential_capacity
+        resolution=linalg_resolution({'linalg':config.backend.linalg})
         lines=line_panel_count(recipe)
         dense=len(recipe['fit_ids'])-lines
         tiles={}
+        width=min(nq,ranks)
         for row in rows:
-            unit=tangential_byte_terms(SimpleNamespace(n_rmu_padded=int(row['packed_extent'])),mesh_xy=mesh_xy,
+            s_meta=SimpleNamespace(n_rmu_padded=int(row['packed_extent']))
+            unit=tangential_byte_terms(s_meta,mesh_xy=mesh_xy,
                 resolution=SimpleNamespace(layout='distributed'),pencil_side=0,parent_batch=1,
                 sample_batch=max(1,dense),phase='selection',selection_faces=int(row['selection_faces']))['resident_bytes_per_rank']
             tiles[row['sector']]=dict(unit=int(unit),dense=dense)
+            w_sec,_=staged_face_batch_width(
+                s_meta,resolution,mesh=mesh_xy,ledger=ledger,upstream=upstream,
+                side=int(row['conservative_pencil_side']),nq=nq,ordered=True,
+                carrier=face_ritz_carrier(mesh_xy,row.get('pole_budget')),
+                infinity_width=int(row['infinity_width']),
+                held=int(row.get('retained_output_upper_bound_bytes_per_rank',0)),
+                selection=dict(sample_batch=max(1,dense),selection_faces=int(row['selection_faces'])),
+                max_width=width)
+            width=min(width,int(w_sec))
+        j_meta=SimpleNamespace(n_rmu_padded=sum(int(r['packed_extent']) for r in rows))
+        w_ct,_=staged_face_batch_width(
+            j_meta,resolution,mesh=mesh_xy,ledger=ledger,upstream=upstream,
+            side=int(joint['conservative_pencil_side']),nq=nq,ordered=True,
+            carrier=face_ritz_carrier(mesh_xy,joint.get('pole_budget')),
+            infinity_width=max(int(r['infinity_width']) for r in rows),
+            held=int(joint.get('retained_output_upper_bound_bytes_per_rank',0)),
+            max_width=width)
+        width=max(1,min(width,int(w_ct)))
+        rounds=-(-nq//width)
+        width=-(-nq//rounds)
         tiles['CT']=lines*8*(int(rows[1]['packed_extent'])*int(rows[0]['line_width'])
                              +int(rows[0]['packed_extent'])*int(rows[1]['line_width']))
         rows[0]['staged_route']=tiles
         text=(f"rounds of {width} of {nq} parents ({-(-nq//width)} round(s)) on the face, staged; "
               f"q-local needs GB/rank {local} of {budget/1e9:.1f}")
     else:
+        width=ranks
         text=f"q-local, {-(-nq//width)} round(s) of {width} parents (local GB/rank {local} of {budget/1e9:.1f})"
     from lxkit import memory
     memory.record_route("tangential sector constructor", execution, text,
@@ -1703,7 +1727,8 @@ def sector_execution(meta, config, mu_bases, nq, *, mesh_xy, upstream):
         cross_retained_side=sum(min(row['signed_side_bound'],row['span_columns'])
                                 for row in execution_rows),carry=held)
     if (joint_mode=='face' and int(nq)>=int(mesh_xy.size)
-            and joint_route['local_selection']['device_budget_status']=='PASS'):
+            and joint_route['local_selection']['device_budget_status']=='PASS'
+            and (joint_route.get('local_reduction') or {}).get('device_budget_status')=='PASS'):
         # Whole q-local models per rank (owner 2026-10-03); the round admits the
         # joint pencil at its actual spans, not both at twice their pole budgets.
         joint_mode,joint_route='local',dict(joint_route,reason='parents >= ranks; actual-side joint pencil')

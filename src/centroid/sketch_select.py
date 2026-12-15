@@ -1066,10 +1066,31 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
                     h_in = r_cur.shape[0]
                     r_stack = lax.all_gather(r_cur, ax_name, axis=0, tiled=True)
                     q_up, r_cur = jnp.linalg.qr(r_stack, mode="reduced")
+                    is_ax0 = lax.axis_index(ax_name) == 0
+                    q_up = ordered_psum(
+                        jnp.where(is_ax0, q_up, jnp.zeros_like(q_up)),
+                        ax_name,
+                    )
+                    r_cur = ordered_psum(
+                        jnp.where(is_ax0, r_cur, jnp.zeros_like(r_cur)),
+                        ax_name,
+                    )
                     start = lax.axis_index(ax_name) * h_in
                     q_sl = lax.dynamic_slice_in_dim(q_up, start, h_in, axis=0)
                     q_cur = q_cur @ q_sl
             u_r, s_vals, _ = jnp.linalg.svd(r_cur, full_matrices=False)
+            if int(mesh.size) > 1:
+                is_r0 = jnp.bool_(True)
+                for ax_name in CAND:
+                    is_r0 = is_r0 & (lax.axis_index(ax_name) == 0)
+                u_r = ordered_psum(
+                    jnp.where(is_r0, u_r, jnp.zeros_like(u_r)),
+                    CAND,
+                )
+                s_vals = ordered_psum(
+                    jnp.where(is_r0, s_vals, jnp.zeros_like(s_vals)),
+                    CAND,
+                )
             s_max = jnp.max(s_vals)
             keep = (s_max > 0.0) & (s_vals > 1.0e-12 * s_max)
             u_masked = jnp.where(keep[None, :], u_r, jnp.zeros((), u_r.dtype))

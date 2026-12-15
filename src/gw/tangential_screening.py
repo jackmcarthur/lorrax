@@ -637,7 +637,7 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
         compile_scalar_fit_ahead(config.mpa.n_poles, config.mpa.pole_solver)
 
 
-def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy) -> float:
+def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy, *, wfns_extra=None, mu_bases=None) -> float:
     """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``.
 
     Shares :func:`gw.screening.tangential_stage4_ritz_1q_ws` with
@@ -647,8 +647,13 @@ def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy) -> float:
     from .screening import psi_face_bytes_per_rank, tangential_stage4_ritz_1q_ws
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
-    mu = int(meta.mu_basis.n_packed)
+    if mu_bases is not None and len(mu_bases) >= 2:
+        mu = max(int(mu_bases[0].n_packed), 3 * int(mu_bases[1].n_packed))
+    else:
+        mu = int(meta.mu_basis.n_packed)
     f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy)
+    if wfns_extra is not None and wfns_extra is not wfns:
+        f_bytes += psi_face_bytes_per_rank(wfns_extra, mesh_xy)
     m_bytes = 16.0 * float(mu) * float(mu) / float(ranks)
     _, ritz_1q_ws = tangential_stage4_ritz_1q_ws(mu, px, py)
     return float(f_bytes) + m_bytes + ritz_1q_ws
@@ -991,9 +996,26 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                           capacity=ledger),
                       model_residence=dict(residence="file", reason="committed model reused"))
     elif photon:
+        from contextlib import ExitStack
+        from .screening import vacate_psi_faces_for_class2
         from .tangential_sectors import construct_sector_poles
-        result = construct_sector_poles(bank, meta, config,
-            mesh_xy=mesh_xy, output=str(root / "model.h5"), print_fn=print_fn)
+        est_s4_with_f = _tangential_stage4_peak_with_f(
+            wfns, meta, mesh_xy, wfns_extra=wfns_transverse, mu_bases=mu_bases,
+        )
+        with ExitStack() as _vac_stack:
+            _vac_stack.enter_context(vacate_psi_faces_for_class2(
+                wfns, mesh_xy,
+                estimated_peak_with_f=est_s4_with_f,
+                stage_label="tangential Stage 4 bispinor pole fit (charge)",
+            ))
+            if wfns_transverse is not None and wfns_transverse is not wfns:
+                _vac_stack.enter_context(vacate_psi_faces_for_class2(
+                    wfns_transverse, mesh_xy,
+                    estimated_peak_with_f=est_s4_with_f,
+                    stage_label="tangential Stage 4 bispinor pole fit (transverse)",
+                ))
+            result = construct_sector_poles(bank, meta, config,
+                mesh_xy=mesh_xy, output=str(root / "model.h5"), print_fn=print_fn)
         from lxkit import memory
         from .tangential_execution import route_summary
         rows = result.get("execution") or ()

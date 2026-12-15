@@ -622,7 +622,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
 
         def _choose_static_subtile_plan(interaction, eff_nb: int, sum_layout, *,
                                         _force_subtile_2d: tuple[int, int] | None = None,
-                                        has_psi_mun: bool = True):
+                                        has_psi_mun: bool = True,
+                                        resident: bool = False):
             """Select a 2D ``(μ_b, ν_c)`` ``"axis"`` or 1D ``"face"`` static sub-tile plan.
 
             Delegates directly to :func:`gw.ppm_tau_kernel.choose_sigma_subtile_plan`
@@ -656,6 +657,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
                 / float(px * py)
             )
+            if resident:
+                from lxkit import memory as _lx_mem_coh
+                q_face_b = 16.0 * float(interaction.n_wedge) * float(n_mu_g) * float(n_mu_g) / float(px * py)
+                live_room = float(_lx_mem_coh.room(bucketed=False)) if _lx_mem_coh.run() else None
+                return choose_sigma_subtile_plan(
+                    mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
+                    q_wedge=interaction, face_shape=eff_fshape, face_band_extent=eff_band_ext,
+                    n_q_pole=int(interaction.n_wedge), F_bytes=f_bytes + q_face_b,
+                    live_room_bytes=live_room, poles_on_host=False, poles_can_spill=False,
+                    pole_bytes_override=0.0, static=True, _force_subtile_2d=_force_subtile_2d,
+                )
             return choose_sigma_subtile_plan(
                 mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
                 q_wedge=interaction, face_shape=eff_fshape, face_band_extent=eff_band_ext,
@@ -753,7 +765,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         def _parent_sigma_host_batch(wfns, entries, interaction, g_load, *,
                                      sum_layout=None, nb_sum=None,
                                      _force_subtile_2d: tuple[int, int] | None = None,
-                                     receipt_label: str | None = "COHSEX"):
+                                     receipt_label: str | None = "COHSEX",
+                                     plan_2d_override=None,
+                                     resident_source: bool = False):
             """Evaluate one or more static weight sets against a host-staged interaction.
 
             Streams ``(μ_b, ν_c)`` 2D sub-tiles (``"axis"`` or 1D row-slab ``"face"``) or
@@ -777,6 +791,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 else getattr(wfns, "psi_mun", None) is not None
             )
             plan_2d = (
+                plan_2d_override if plan_2d_override is not None else
                 None
                 if (getattr(src, "prefer_1q_stream", False) and _force_subtile_2d is None)
                 else _choose_static_subtile_plan(
@@ -812,10 +827,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         left_is_nmu=bool(plan_2d.sum_layout == "face" and is_psi_nmu_sharding(g_mun)),
                     )
                     if plan_2d.is_2d_axis:
+                        _src_tag = "resident" if resident_source else "host-spill"
                         _emit_static_layout_receipt(
                             receipt_label,
                             f"axis ({plan_2d.n_row_slabs}x{plan_2d.n_col_slabs} sub-tiles, "
-                            f"S={plan_2d.S_rows}x{plan_2d.S_cols}, host-spill)",
+                            f"S={plan_2d.S_rows}x{plan_2d.S_cols}, {_src_tag})",
                         )
                         _ns = int(_face_shape[3])
                         _proj_nb = int(nb_full if window is None else window.carrier)
@@ -880,7 +896,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                             jax.block_until_ready(totals)
                                         finally:
                                             for _arr in (w_bc, psi_left_b, proj_left_b, slab_win_dev):
-                                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                                if (isinstance(_arr, jax.Array)
+                                                        and not _arr.is_deleted()
+                                                        and _arr is not interaction.values):
                                                     _arr.delete()
                                             del w_bc, psi_left_b, proj_left_b, slab_win_dev
                                 finally:
@@ -1136,6 +1154,31 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 compiled, _, _ = build(green_cache["layout"], green_cache["prepared"])
                 prepared = green_cache["prepared"]
                 return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
+
+            if sum_layout != "face":
+                _has_mun_r = (
+                    getattr(wfns.green_parent, "psi_mun", None) is not None
+                    if getattr(wfns, "green_parent", None) is not None
+                    else getattr(wfns, "psi_mun", None) is not None
+                )
+                _plan_res_2d = _choose_static_subtile_plan(
+                    interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+                    has_psi_mun=_has_mun_r, resident=True,
+                )
+                if _plan_res_2d is not None and _plan_res_2d.is_2d_axis:
+                    _lbl = receipt_label if receipt_label is not None else "COHSEX"
+                    return _parent_sigma_host_batch(
+                        wfns,
+                        [(weights, float(prefactor), nb_fin, diag_dev)],
+                        interaction,
+                        g_load,
+                        sum_layout=sum_layout,
+                        nb_sum=eff_nb,
+                        _force_subtile_2d=_force_subtile_2d,
+                        receipt_label=_lbl,
+                        plan_2d_override=_plan_res_2d,
+                        resident_source=True,
+                    )[0]
 
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
             _in_layout_slice = getattr(wfns, "layout", "face")

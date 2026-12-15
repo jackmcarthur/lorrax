@@ -28,6 +28,7 @@ cost about 53 ms per agreement at P64.
 """
 from __future__ import annotations
 
+import sys
 import time
 import numpy as np
 import jax
@@ -42,6 +43,23 @@ def _is_wait_timeout(exc: BaseException) -> bool:
     text = str(exc).upper()
     return (isinstance(exc, TimeoutError) or "DEADLINE" in text
             or "TIMED OUT" in text or "TIMEOUT" in text)
+
+
+def _safe_pending_detail(pending) -> str:
+    if pending is None:
+        return ""
+    try:
+        info = pending()
+    except Exception as pexc:                            # noqa: BLE001
+        return f"; (pending probe failed: {type(pexc).__name__}: {pexc})"
+    return f"; {info}" if info else ""
+
+
+def _safe_process_rank() -> int | str:
+    try:
+        return int(jax.process_index())
+    except Exception:                                    # noqa: BLE001
+        return "?"
 
 
 def wait_for_key(client, key: str, timeout_ms: int, *, what: str,
@@ -59,7 +77,7 @@ def wait_for_key(client, key: str, timeout_ms: int, *, what: str,
         if timeout_ms > 0:
             chunk_ms = min(chunk_ms, timeout_ms - elapsed_ms)
             if chunk_ms <= 0:
-                detail = f"; {pending()}" if pending is not None else ""
+                detail = _safe_pending_detail(pending)
                 raise TimeoutError(
                     f"{what}: not within {timeout_ms / 1000:g} seconds"
                     f"{detail}")
@@ -71,9 +89,11 @@ def wait_for_key(client, key: str, timeout_ms: int, *, what: str,
                 raise
             if timeout_ms > 0 and elapsed_ms >= timeout_ms:
                 continue                     # the deadline branch above raises
-            detail = f"; {pending()}" if pending is not None else ""
-            print(f"  [host control] still waiting for {what} "
-                  f"({elapsed_ms / 1000:.0f} s elapsed{detail})", flush=True)
+            detail = _safe_pending_detail(pending)
+            rank = _safe_process_rank()
+            print(f"  [host control] [rank={rank} key={key}] still waiting for {what} "
+                  f"({elapsed_ms / 1000:.0f} s elapsed{detail})",
+                  file=sys.stderr, flush=True)
 
 
 def _arrive(client, directory: str, n_arrivals: int) -> None:

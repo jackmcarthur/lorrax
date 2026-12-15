@@ -1100,18 +1100,28 @@ def build_dyson_kernels_face(
         lu_plan = dla_plan("solve_lu", mesh_xy, backend=backend_s, n=n_i, batched_route=route_s)
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
 
+    @partial(jax.jit, out_shardings=face3)
     def _eye_face():
         return jnp.eye(n_i, dtype=jnp.complex128)[None, :, :]
 
-    eye_face = jax.jit(_eye_face, out_shardings=face3)()
     mm_backend = "distributed"
     mm = partial(dla_matmul, mesh=mesh_xy, backend=mm_backend, batched_route=route_s)
 
     def face_value(hs, chis):
-        return dyson_sym_wc(hs, chis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
+        eye_d = _eye_face()
+        try:
+            return dyson_sym_wc(hs, chis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_d)
+        finally:
+            if isinstance(eye_d, jax.Array) and not isinstance(eye_d, jax.core.Tracer) and not eye_d.is_deleted():
+                eye_d.delete()
 
     def face_pair(hs, chis, dchis):
-        return dyson_sym_pair(hs, chis, dchis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
+        eye_d = _eye_face()
+        try:
+            return dyson_sym_pair(hs, chis, dchis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_d)
+        finally:
+            if isinstance(eye_d, jax.Array) and not isinstance(eye_d, jax.core.Tracer) and not eye_d.is_deleted():
+                eye_d.delete()
 
     face_pair.lu_plan = lu_plan
     face_value.lu_plan = lu_plan
@@ -1241,7 +1251,7 @@ def pair_psi_slabs(block, mesh_xy, *, rows_q, rows_nq, l0, L, L_neg, block_bands
 
 
 # ------------------------------------------------------------------------------- chi0 provider
-def cd_chunk_plan(n, nq_irr, nq_pad, ndev, n_imag, J, override=0):
+def cd_chunk_plan(n, nq_irr, nq_pad, ndev, n_imag, J, override=0, *, room_bytes=None):
     """``(chunk_imag, chunk_real, n_imag_pad, J_pad)`` of the CD streams (TASTE 96).
 
     The tile is ``runtime.tiles.tile_units`` of the chunk's own per-unit bytes (or the
@@ -1250,11 +1260,21 @@ def cd_chunk_plan(n, nq_irr, nq_pad, ndev, n_imag, J, override=0):
     so the flat axis divides by P.  The counts are padded to whole chunks.  The precompute CLI
     (``gw.cd.chi0_rules``) plans the same windows.
     """
-    from runtime.tiles import tile_units
+    from runtime.tiles import TILE_BYTES, tile_units
+
+    if room_bytes is not None and float(room_bytes) > 0.0:
+        cap_bytes = max(1, min(int(TILE_BYTES), int(0.35 * float(room_bytes))))
+    else:
+        cap_bytes = int(TILE_BYTES)
 
     def tile(axis, count):
-        return knot_chunk(override or tile_units(chunk_bytes_per_unit(n, nq_irr, nq_pad, ndev, axis=axis), count),
-                          count, ndev=ndev, nq_irr=nq_irr)
+        return knot_chunk(
+            override or tile_units(
+                chunk_bytes_per_unit(n, nq_irr, nq_pad, ndev, axis=axis),
+                count, cap_bytes=cap_bytes,
+            ),
+            count, ndev=ndev, nq_irr=nq_irr,
+        )
     chunk_i, chunk_r = tile("imag", n_imag), tile("real", J)
     return chunk_i, chunk_r, -(-n_imag // chunk_i) * chunk_i, -(-J // chunk_r) * chunk_r
 
@@ -1317,8 +1337,13 @@ def bank_chi0(wfns, meta, mesh_xy, z_ry, *, q_ids, mu_ry, rule_tolerance, slots,
                                           route=route, band_windows=band_windows, margin_ry=margin,
                                           print_fn=print_fn)
         source = "built in job"
-        if save_path and jax.process_index() == 0:
-            sha = cr.save_rules(save_path, payload)
+        if save_path:
+            from common.collectives import rank0_transaction
+            sha = rank0_transaction(
+                save_path, stage="cd.save_chi0_rules",
+                write=lambda: cr.save_rules(save_path, payload),
+                return_value=True,
+            )
             source += f", saved {save_path}"
     rules = cr.stream_rules(payload, support, slots)
     band = payload["identity"].get("band_windows")
@@ -1844,7 +1869,11 @@ def compute_sigma_c_cd_omega_grid(
 
     # ---- tiles (TASTE 96): from the chunk's shapes; any chunk (the (q, z) flat axis takes zero rows) -----
     override = int(cd_handle.get("knot_chunk") or 0)
-    chunk_i, chunk_r, n_imag_pad, J_pad = cd_chunk_plan(n, nq_irr, nq_pad, ndev, n_imag, J, override)
+    from lxkit import memory as _lx_mem_cd
+    _cd_room = _lx_mem_cd.room_or_none(bucketed=True)
+    chunk_i, chunk_r, n_imag_pad, J_pad = cd_chunk_plan(
+        n, nq_irr, nq_pad, ndev, n_imag, J, override, room_bytes=_cd_room,
+    )
     u_ry = np.concatenate([u_ry_all, np.full(n_imag_pad - n_imag, u_ry_all[-1])])
     w_ry = np.concatenate([w_ry_all, np.zeros(n_imag_pad - n_imag)])         # padded nodes weigh zero
     real_ry = h_ry * np.arange(J_pad)                                         # knots >= J are never referenced
@@ -2102,9 +2131,15 @@ def compute_sigma_c_cd_omega_grid(
 
     def partial_dump(name, **arrays):
         out = {k: host(v)[:nk_red] for k, v in arrays.items()}       # collective on every rank; wedge rows
-        if rank0 and run_dir is not None:
-            np.savez(os.path.join(run_dir, f"cd_partial_{name}.npz"), kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
-                     elapsed_s=time.monotonic() - started, **out)
+        if run_dir is not None:
+            from common.collectives import rank0_transaction
+            dump_path = os.path.join(run_dir, f"cd_partial_{name}.npz")
+            rank0_transaction(
+                dump_path, stage=f"cd.partial_dump.{name}",
+                write=lambda: np.savez(
+                    dump_path, kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
+                    elapsed_s=time.monotonic() - started, **out),
+            )
 
     # LORRAX_CD_STOP_AFTER (instrument): parsed before the rules, which it may load partially.
     stop_after = parse_stop_after(os.environ.get("LORRAX_CD_STOP_AFTER", ""))
@@ -2376,11 +2411,18 @@ def compute_sigma_c_cd_omega_grid(
                     qz_flat_rows=[QZ.flat_rows(chunk_i), QZ.flat_rows(chunk_r)],
                     memory_plan_gb=dict({k: v / 1e9 for k, v in mem_plan["phases"].items()},
                                         peak=mem_plan["peak_bytes"] / 1e9, peak_phase=mem_plan["peak_phase"]))
-        if rank0 and run_dir is not None:
-            with open(os.path.join(run_dir, "cd_stop_receipt.json"), "w") as fh:
-                json.dump(stop, fh, indent=1, default=str)
-            _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
-        barrier("cd_stop_after")
+        if run_dir is not None:
+            from common.collectives import rank0_transaction
+            stop_path = os.path.join(run_dir, "cd_stop_receipt.json")
+
+            def _write_stop():
+                with open(stop_path, "w") as fh:
+                    json.dump(stop, fh, indent=1, default=str)
+                _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
+
+            rank0_transaction(stop_path, stage="cd_stop_after", write=_write_stop)
+        else:
+            barrier("cd_stop_after")
         _say(print_fn, started, "stop-after reached " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
         raise CdStopAfter(f"LORRAX_CD_STOP_AFTER {json.dumps(stop_after)} reached after {json.dumps(loop_info)}; "
                           "cd_stop_receipt.json written; no Sigma is finalized (instrument run)")
@@ -2453,18 +2495,24 @@ def compute_sigma_c_cd_omega_grid(
                                        peak=mem_plan["peak_bytes"] / 1e9, peak_phase=mem_plan["peak_phase"]),
                    own_energy_band_min=m0 + o0 + 1, own_window=[m0 + o0, m1], need_window_ev=need_window * EV,
                    checkpoint=ckpt_note)
-    if rank0 and run_dir is not None:
-        np.savez(os.path.join(run_dir, "cd_sigma_own_energy.npz"), kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
-                 window_bands0=np.arange(m0, m1),
-                 eps_own_ry=eps_own[:nk_red], sigma_c_own_ry=own, sigma_c_anchor_own_ry=parts["anchor"],
-                 sigma_c_imag_own_ry=parts["imag"], sigma_c_real_own_ry=parts["real"],
-                 sigma_x_diag_ry=np.real(np.diagonal(sx_cd_h, axis1=1, axis2=2)),
-                 sigma_x_kmn_ry=sx_cd_h, mu_ry=mu, omega_ry=omega, u_ry=u_ry_all, w_ry=w_ry_all, real_ry=real_ry[:J],
-                 **({} if d_diag is None else dict(
-                     omega_pair_ry=omega[d_idx[:nk_red]], dsigma_c_domega_pair=d_diag[kw_rows, :nb_s])))
-        with open(os.path.join(run_dir, "cd_sigma_receipt.json"), "w") as fh:
-            json.dump(receipt, fh, indent=1, default=str)
-        _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
+    if run_dir is not None:
+        from common.collectives import rank0_transaction
+        own_path = os.path.join(run_dir, "cd_sigma_own_energy.npz")
+
+        def _write_cd_outputs():
+            np.savez(own_path, kw_rows=kw_rows, bands0=np.arange(m0 + o0, m1),
+                     window_bands0=np.arange(m0, m1),
+                     eps_own_ry=eps_own[:nk_red], sigma_c_own_ry=own, sigma_c_anchor_own_ry=parts["anchor"],
+                     sigma_c_imag_own_ry=parts["imag"], sigma_c_real_own_ry=parts["real"],
+                     sigma_x_diag_ry=np.real(np.diagonal(sx_cd_h, axis1=1, axis2=2)),
+                     sigma_x_kmn_ry=sx_cd_h, mu_ry=mu, omega_ry=omega, u_ry=u_ry_all, w_ry=w_ry_all, real_ry=real_ry[:J],
+                     **({} if d_diag is None else dict(
+                         omega_pair_ry=omega[d_idx[:nk_red]], dsigma_c_domega_pair=d_diag[kw_rows, :nb_s])))
+            with open(os.path.join(run_dir, "cd_sigma_receipt.json"), "w") as fh:
+                json.dump(receipt, fh, indent=1, default=str)
+            _write_ledger_csv(os.path.join(run_dir, "cd_leak_ledger.csv"), ledger)
+
+        rank0_transaction(own_path, stage="cd.write_receipts", write=_write_cd_outputs)
     if not finite:
         raise ValueError("GATE cd_finite: non-finite Sigma_c")
     _say(print_fn, started, "done " + json.dumps({k: round(v, 1) for k, v in timings.items()}))

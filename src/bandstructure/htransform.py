@@ -611,20 +611,27 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
     stem, _ext = os.path.splitext(output_path)
     path = f"{stem}_fine.h5"
     _t_wr = _time.perf_counter()
-    from common.collectives import rank0_transaction
+    from common.collectives import _reserve_staging_path, _unlink_if_present, rank0_transaction
     k_frac_host = np.asarray(fine.q_frac, dtype=np.float64)
     band_start = int(wfn.nelec) - nval
     kgrid = [int(n) for n in str(params["kgrid_fine"]).replace(",", " ").split()]
 
     def _write_fine_h5():
-        with h5py.File(path, "w") as f:
-            f.create_dataset("kpoints", data=k_frac_host)
-            f.create_dataset("energies_ev", data=energies)
-            f.create_dataset("bands", data=np.arange(band_start + b_min + 1,
-                                                     band_start + b_max + 1))
-            f.attrs["kgrid"] = kgrid
-            f.attrs["kgrid_shift"] = list(shift)
-            f.attrs["units"] = "eV; kpoints in crystal coordinates of the reciprocal lattice"
+        tmp_path = _reserve_staging_path(path)
+        try:
+            with h5py.File(tmp_path, "w") as f:
+                f.create_dataset("kpoints", data=k_frac_host)
+                f.create_dataset("energies_ev", data=energies)
+                f.create_dataset("bands", data=np.arange(band_start + b_min + 1,
+                                                         band_start + b_max + 1))
+                f.attrs["kgrid"] = kgrid
+                f.attrs["kgrid_shift"] = list(shift)
+                f.attrs["units"] = "eV; kpoints in crystal coordinates of the reciprocal lattice"
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                _unlink_if_present(tmp_path)
 
     rank0_transaction(path, stage="htransform.write_fine_grid_bands", write=_write_fine_h5)
     emit_file_written(

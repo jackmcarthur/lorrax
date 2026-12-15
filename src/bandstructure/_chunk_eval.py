@@ -43,13 +43,17 @@ def should_force_face_route(
 
 
 def size_qbatched_batch(nq: int, ndev: int, per_q_bytes: int, room_bytes: float) -> int:
-    """Size ``q-batched`` chunk width: multiple of ``ndev``, bounded to <= 35% of room."""
+    """Size ``q-batched`` chunk width: multiple of ``ndev``, bounded to bucketed <= 35% of room."""
     p, nq_i = max(1, int(ndev)), max(1, int(nq))
     max_q_local = max(1, int(math.ceil(nq_i / p)))
-    q_local = (
-        max(1, min(max_q_local, max(1, int(0.35 * float(room_bytes) // max(int(per_q_bytes), 1)))))
-        if float(room_bytes) > 0.0 else max_q_local
-    )
+    if float(room_bytes) > 0.0:
+        from lxkit import memory
+        cap = memory.room_cap_bytes(
+            0.35, floor=1, ceil=1 << 60, room_bytes=float(room_bytes), sub_octave=2,
+        )
+        q_local = max(1, min(max_q_local, cap // max(int(per_q_bytes), 1)))
+    else:
+        q_local = max_q_local
     return p * q_local
 
 
@@ -57,10 +61,14 @@ def size_face_batch(
     nq: int, face_q_bytes: int, room_bytes: float, *,
     max_batch: int | None = None, cap_fraction: float = 0.35,
 ) -> int:
-    """Size unpadded ``face`` chunk width (never padded to ``P``), capped by ``cap_fraction * room``."""
+    """Size unpadded ``face`` chunk width (never padded to ``P``), capped by bucketed ``cap_fraction * room``."""
     base = max(1, min(int(nq), int(max_batch))) if (max_batch is not None and int(nq) > 0) else int(nq)
     if float(room_bytes) > 0.0 and base > 0:
-        return max(1, min(base, int(float(cap_fraction) * float(room_bytes) // max(int(face_q_bytes), 1))))
+        from lxkit import memory
+        cap = memory.room_cap_bytes(
+            float(cap_fraction), floor=1, ceil=1 << 60, room_bytes=float(room_bytes), sub_octave=2,
+        )
+        return max(1, min(base, cap // max(int(face_q_bytes), 1)))
     return base
 
 

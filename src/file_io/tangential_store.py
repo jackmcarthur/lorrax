@@ -1878,20 +1878,32 @@ class ResidentBankPayload:
         self._depth += 1
         return self
 
-    def __exit__(self, *_exc):
-        # Tier reads inside a ``with`` are checked and agreed once, here, before the
-        # caller uses them (one control-store round per constructor round, not per read).
+    def __exit__(self, exc_type, exc, tb):
+        # Tier reads inside a ``with`` are checked and agreed unconditionally on
+        # non-device banks once per outermost context exit (never gated on
+        # rank-local ``self._read`` so an exception on one rank before its first
+        # read cannot leave peer ranks blocked in ``agree_io_error``).
         self._depth -= 1
         if not self._depth:
-            self._agree_reads()
+            self._agree_reads(context_error=exc)
         return False
 
-    def _agree_reads(self):
-        if self._read:
-            self._read, error = False, None
-            for store in self._fields.values():
-                error = store.check_reads() or error
+    def _agree_reads(self, *, context_error: BaseException | None = None):
+        self._read = False
+        if self.memory_kind == "device":
+            return
+        error: BaseException | None = context_error
+        for store in self._fields.values():
+            if hasattr(store, "check_reads"):
+                store_err = store.check_reads()
+                if error is None and store_err is not None:
+                    error = store_err
+        try:
             agree_io_error(error, path=str(self.root), stage="resident_bank.read")
+        except RuntimeError:
+            if context_error is not None:
+                return
+            raise
 
     def payload_bytes_per_rank(self):
         return sum(_local_bytes(shape, np.complex128, self.mesh, self._spec(len(shape)))
@@ -1920,13 +1932,20 @@ class ResidentBankPayload:
 
     def release(self):
         """Drop every payload (the streamed stores on every rank); the handle cannot be read afterwards."""
+        first_err: BaseException | None = None
         if self.memory_kind != "device":
             for store in self._fields.values():
-                store.release()
+                try:
+                    store.release()
+                except BaseException as exc:  # noqa: BLE001
+                    if first_err is None:
+                        first_err = exc
         self._fields.clear()
         self._packed_fields.clear()
         self._finite.clear()
         self.header_json = None
+        if first_err is not None:
+            raise first_err
 
     def _spec(self, ndim):
         return P(*((None,) * (ndim - 2)), "x", "y")

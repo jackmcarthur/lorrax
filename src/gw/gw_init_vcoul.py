@@ -985,19 +985,21 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
     dev_loc = 0.0
     scale_loc = 0.0
     pool: ThreadPoolExecutor | None = None
+    read_err: OSError | None = None
     try:
         if pair_qs and v_view.slot_valid(pair_qs[0]):
             v_view.prefetch(pair_qs[0])
         for idx, q in enumerate(pair_qs):
             if not v_view.slot_valid(q):
                 continue
-            slot_q = v_view.get_slot_host(q, agree=True)
+            slot_q = v_view.get_slot_host(q, agree=False)
             qn = int(neg[q])
             is_self = (q == qn)
-            slot_n = (
-                None if (is_self or not v_view.slot_valid(qn))
-                else v_view.get_slot_host(qn, agree=True)
-            )
+            if not is_self and v_view.slot_valid(qn):
+                v_view.prefetch(qn)
+                slot_n = v_view.get_slot_host(qn, agree=False)
+            else:
+                slot_n = None
             if idx + 1 < len(pair_qs) and v_view.slot_valid(pair_qs[idx + 1]):
                 v_view.prefetch(pair_qs[idx + 1])
             q_tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
@@ -1038,9 +1040,15 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
                     dev_loc = d_val
                 if s_val > scale_loc:
                     scale_loc = s_val
+    except OSError as exc:
+        read_err = exc
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
+
+    v_view.check_errors(agree=True, stage="gw_init_vcoul.reciprocity")
+    if read_err is not None:
+        raise read_err
 
     gathered = np.asarray(
         all_gather_processes(np.asarray([dev_loc, scale_loc], dtype=np.float64)),

@@ -459,7 +459,8 @@ class CapacityLedger:
         from lxkit import memory
         if row['device_budget_status'] != 'PASS':
             memory.admit(f"tangential ledger {stage}", self.price(row),
-                         row['available_device_bytes_per_rank'], runs_in=runs_in)
+                         row['available_device_bytes_per_rank'] + self.baseline_bytes_per_rank,
+                         runs_in=runs_in)
         self._accepted[stage] = row
         if book:
             memory.book(self.price(row), stage=runs_in)
@@ -495,7 +496,8 @@ class CapacityLedger:
         if row['device_budget_status'] != 'PASS':
             from lxkit import memory
             memory.admit(f"tangential ledger {stage}", self.price(row),
-                         row['available_device_bytes_per_rank'], runs_in=runs_in)
+                         row['available_device_bytes_per_rank'] + self.baseline_bytes_per_rank,
+                         runs_in=runs_in)
         self._accepted[stage] = row
         return copy.deepcopy(row)
 
@@ -1470,6 +1472,8 @@ def tangential_room_pencil_cap(
     # Staged face reduction peak across stacked members + Gram/Ritz eigh ~ 12 * 16 * r^2 / P.
     r_max = int(math.sqrt((0.40 * b * float(p)) / 192.0))
     min_floor = 512 if ordered else 256
+    if r_max > 0:
+        min_floor = min(min_floor, r_max)
     cap = max(min_floor, r_max)
     if conservative_side is not None:
         return cap if int(conservative_side) > cap else None

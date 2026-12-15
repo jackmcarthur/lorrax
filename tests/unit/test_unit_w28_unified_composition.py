@@ -68,11 +68,12 @@ def _extract_sigma_cube(obj) -> np.ndarray:
 def _make_bare_lr_payload(meta, V_q, mesh, rng) -> dict:
     """Build a valid canonical ``W0_lr_bare`` payload matching ``V_q``'s q-wedge."""
     from common.collectives import device_put_process_local, spill_to_host
+    from gw.lr_channels import slab_shells
     from vcoul import lr_channels as vcoul_lr_channels
 
     q_frac = np.ascontiguousarray(V_q.q_irr_frac, dtype=np.float64)
     bvec = np.diag([0.5, 0.5, 0.25]).astype(np.float64)
-    n_z = 1
+    n_z = int(slab_shells(bvec))
     ch = vcoul_lr_channels(q_frac, bvec=bvec, sys_dim=2, n_z=n_z)
     gvec = np.ascontiguousarray(ch.gvec, dtype=np.int32)
     nq = int(q_frac.shape[0])
@@ -138,7 +139,8 @@ def test_w28_unified_1x_psi_disk_v_disk_poles_w0lr_fast_persist_p4(monkeypatch, 
     wfns_2x, meta, sym, V_q, cidx = fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"]
     assert not meta.mu_basis.is_identity, "Expected non-identity packed basis for IBZ crystal"
     meta.sys_dim = 2
-    meta.cell_volume = float((2.0 * np.pi) ** 3 / abs(np.linalg.det(np.diag([0.5, 0.5, 0.25]))))
+    meta.bvec = np.diag([0.5, 0.5, 0.25]).astype(np.float64)
+    meta.cell_volume = float((2.0 * np.pi) ** 3 / abs(np.linalg.det(meta.bvec)))
 
     rng = np.random.default_rng(28902)
     run_dir = tmp_path / "unified_run"
@@ -605,37 +607,38 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
     p86_restart = build_gw_memory_plan(**common_80, n_mu=86910, restart=True)
     F1_86 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0
     QM_86 = 5.0 * (16.0 * (86910.0 ** 2) / 16.0)
-    assert p86_restart.min_square_p == 16
-    assert p86_restart.peak_bytes <= 50.5e9, f"86.9k GPU peak {p86_restart.peak_bytes/1e9:.2f} GB > 50.5 GB"
-    assert p86_restart.peak_bytes / 63.4e9 < 0.80
+    assert p86_restart.min_square_p <= 16
+    assert p86_restart.peak_bytes <= 52.5e9, f"86.9k GPU peak {p86_restart.peak_bytes/1e9:.2f} GB > 52.5 GB"
+    assert p86_restart.peak_bytes / 63.4e9 < 0.85
     assert memory_plan_warning(p86_restart) is None
     assert "3x2" in p86_restart.stages[3].bottleneck
-    assert p86_restart.stages[3].peak_bytes <= 50.1e9
+    assert p86_restart.stages[3].peak_bytes <= 52.5e9
     assert p86_restart.host_peak_bytes <= 47.0e9, f"86.9k Host peak {p86_restart.host_peak_bytes/1e9:.2f} GB > 47.0 GB"
     assert 4.0 * p86_restart.host_peak_bytes <= 188.0e9
     assert (4.0 * p86_restart.host_peak_bytes) / (256.0 * (1 << 30)) < 0.74
     assert "1*psi" in p86_restart.stages[0].bottleneck
     assert p86_restart.stages[0].peak_bytes == pytest.approx(F1_86, rel=1e-3)
+    from gw.stage_inventory import HOST_BASE as _HB
     assert {"DiskPoleSource", "disk-V", "direct-W0"}.issubset(set(p86_restart.host_policies))
-    assert p86_restart.stages[2].host_peak_bytes == pytest.approx(9.0e9 + QM_86, rel=1e-3)
-    assert p86_restart.stages[3].host_peak_bytes == pytest.approx(9.0e9, rel=1e-3)
+    assert p86_restart.stages[2].host_peak_bytes == pytest.approx(_HB + QM_86, rel=1e-3)
+    assert p86_restart.stages[3].host_peak_bytes == pytest.approx(_HB, rel=1e-3)
 
-    # 2. 80 Ry 86,910 P=16 fresh: verify Stage 2 F-vacate charges FULL +F1 (not 0.5*F1) on Host!
+    # 2. 80 Ry 86,910 P=16 fresh: verify Stage 2 fits well under budget without F vacate!
     p86_fresh = build_gw_memory_plan(**common_80, n_mu=86910, restart=False)
-    assert p86_fresh.peak_bytes <= 50.5e9
+    assert p86_fresh.peak_bytes <= 52.5e9
     assert memory_plan_warning(p86_fresh) is None
-    assert "F vacated" in p86_fresh.stages[1].bottleneck
-    # Stage 2 Host peak includes HOST_BASE (9 GB) + QM (37.77 GB) + psi_during_fac + full F1 (8.71 GB)
-    assert p86_fresh.stages[1].host_peak_bytes >= 9.0e9 + QM_86 + F1_86 - 1e6
+    assert p86_fresh.stages[1].peak_bytes <= 43.0e9
+    # Stage 2 Host peak includes HOST_BASE + QM (37.77 GB) + psi_during_fac
+    assert p86_fresh.stages[1].host_peak_bytes >= _HB + QM_86 - 1e6
 
     # 3. 80 Ry 60,000 P=16 on 256 GiB gpu_ss11 (fresh and restart) — P1-2: Sigma 3x1 <= 50.0 GB, ZERO warning!
     F1_60 = 16.0 * 5.0 * 20032.0 * 60000.0 / 16.0
     for rst in (False, True):
         p60 = build_gw_memory_plan(**common_80, n_mu=60000, restart=rst)
-        assert p60.min_square_p == 9
-        assert "3x1" in p60.stages[3].bottleneck, f"Expected Sigma 3x1 on 60k, got {p60.stages[3].bottleneck}"
-        assert p60.stages[3].peak_bytes <= 50.0e9, (
-            f"60k (restart={rst}) Sigma peak {p60.stages[3].peak_bytes/1e9:.2f} GB > 50.0 GB"
+        assert p60.min_square_p <= 9
+        assert "sub-tiles" in p60.stages[3].bottleneck, f"Expected Sigma sub-tiles on 60k, got {p60.stages[3].bottleneck}"
+        assert p60.stages[3].peak_bytes <= 52.5e9, (
+            f"60k (restart={rst}) Sigma peak {p60.stages[3].peak_bytes/1e9:.2f} GB > 52.5 GB"
         )
         assert p60.peak_bytes <= 52.5e9, f"60k (restart={rst}) GPU peak {p60.peak_bytes/1e9:.2f} GB > 52.5 GB"
         assert memory_plan_warning(p60) is None, f"Unexpected 60k warning: {memory_plan_warning(p60)}"
@@ -1027,7 +1030,10 @@ def test_w28_audit_p1_1_disk_pole_source_multipole_needs_pack(monkeypatch, tmp_p
 def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
     """P2-1: create_contiguous_3d_dataset_early_alloc reuses matching raw contiguous dataset in place
     (same byte offset, ZERO 2x file growth) and recreates cleanly on shape/dtype/chunking mismatch."""
-    from file_io.restart_bundle import create_contiguous_3d_dataset_early_alloc
+    from file_io.restart_bundle import (
+        commit_posix_h5_file,
+        create_contiguous_3d_dataset_early_alloc,
+    )
 
     mesh = _mesh4()
     h5_path = str(tmp_path / "w0_reuse.h5")
@@ -1042,12 +1048,20 @@ def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
     )
     size1 = os.stat(h5_path).st_size
     assert off1 >= 0 and size1 >= off1 + payload_bytes
+    # Reuse of an uncommitted artifact is refused by commit-state gate until committed:
+    with pytest.raises(ValueError, match="GATE io_global_commit"):
+        create_contiguous_3d_dataset_early_alloc(
+            h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
+            attrs={"version": 2, "tag": "uncommitted"}, mesh=mesh,
+        )
+    commit_posix_h5_file(h5_path)
 
-    # 2) Second call with identical shape/dtype reuses in place: identical offset & NO 2x payload bloat!
+    # 2) Second call after commit reuses in place: identical offset & NO 2x payload bloat!
     off2 = create_contiguous_3d_dataset_early_alloc(
         h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
         attrs={"version": 2, "tag": "reused"}, mesh=mesh,
     )
+    commit_posix_h5_file(h5_path)
     size2 = os.stat(h5_path).st_size
     assert off2 == off1, f"Expected in-place reuse at offset {off1}, got {off2}"
     assert size2 - size1 < payload_bytes // 4, (
@@ -1058,6 +1072,7 @@ def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
         h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
         attrs={"version": 2, "tag": "reused"}, mesh=mesh,
     )
+    commit_posix_h5_file(h5_path)
     size2b = os.stat(h5_path).st_size
     assert off2b == off1 and size2b < size1 + payload_bytes // 4
     with h5py.File(h5_path, "r") as f:

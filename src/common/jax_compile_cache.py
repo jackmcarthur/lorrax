@@ -997,7 +997,8 @@ def _check_compile_record(module_name: str, key: str, occurrence: int) -> None:
         if s.proc_idx == 0:
             payloads = collect_rank_records(
                 s._compile_client, prefix, s.n_proc, _timeout_ms(timeout_s),
-                what=f"every rank's record of the {module_name} compile request")
+                what=f"every rank's record of the {module_name} compile request "
+                     f"(occurrence={occurrence} rank={s.proc_idx})")
             records = [_decode_compile_record(payload, rank)
                        for rank, payload in enumerate(payloads)]
         else:
@@ -1006,7 +1007,8 @@ def _check_compile_record(module_name: str, key: str, occurrence: int) -> None:
             peer_wait_s = 2.0 * timeout_s + min(2.0, max(0.1, timeout_s * 0.1)) if timeout_s > 0 else 0.0
             payload = wait_for_key(
                 s._compile_client, f"{prefix}/rank/0", _timeout_ms(peer_wait_s),
-                what=f"rank 0's record of the {module_name} compile request")
+                what=f"rank 0's record of the {module_name} compile request "
+                     f"(occurrence={occurrence} rank={s.proc_idx})")
             records = [_decode_compile_record(payload, 0)]
     except CompileAgreementError:
         raise
@@ -1454,7 +1456,12 @@ def compile_ahead(program, *args) -> Future:
         except (TypeError, ValueError):
             module = compiler_ir()
     if module is None:
-        return _pool().submit(lowered.compile)
+        fut: Future = Future()
+        try:
+            fut.set_result(lowered.compile())
+        except Exception as exc:                           # noqa: BLE001
+            fut.set_exception(exc)
+        return fut
     with s._compile_event_lock:
         # A number is reserved on every call, so the count does not depend on
         # whether an earlier ahead compile of this module has finished.

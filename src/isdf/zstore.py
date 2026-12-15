@@ -1957,11 +1957,18 @@ class ZStore:
                 self._writer_exec = None
                 try:
                     if zspill is not None:
+                        already_agreed = bool(
+                            getattr(zspill, "_agreed_err_surfaced", False)
+                            or getattr(zspill, "_err_surfaced", False)
+                        )
+                        if write_err is not None and not already_agreed:
+                            zspill._scratch.record_err(write_err)
+                        use_agree = bool(collective and not suppress_error and not already_agreed)
                         zspill.close(
                             suppress_error=bool(
-                                suppress_error or write_err is not None or zspill._err_surfaced
+                                suppress_error or already_agreed or (write_err is not None and not use_agree)
                             ),
-                            agree=False,
+                            agree=use_agree,
                         )
                 except BaseException as exc:
                     if write_err is None:
@@ -1992,8 +1999,19 @@ class ZStore:
                             if write_err is None:
                                 write_err = exc
                     elif collective:
-                        from common.collectives import barrier
-                        barrier("zstore_posix_close_unlink")
+                        from common.collectives import agree_io_error, barrier
+
+                        try:
+                            agree_io_error(
+                                write_err,
+                                path=str(self.path or "zstore"),
+                                stage="zstore.close",
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            if write_err is None:
+                                write_err = exc
+                        else:
+                            barrier("zstore_posix_close_unlink")
                     if jax.process_index() == 0:
                         try:
                             os.unlink(self.path)

@@ -1,10 +1,10 @@
-"""AST lint gate (Wave 32): permanent canonical-owner & invariant ratchets (Rules 10A–10E).
+"""AST lint gate (Wave 32–33): permanent canonical-owner & deadlock-guard ratchets (Rules 10A–10K).
 
 Pure-stdlib login-node gate (zero JAX, NumPy, h5py, or ``src`` imports) runnable
 with plain ``python3 tools/lint/test_wave32_canonical_guards_lint.py``, under
 ``pytest tools/lint/``, and automatically discovered by ``tools/release_check.sh``.
 
-Enforces eight structural invariants across ``src/`` and ``services/*/src/``
+Enforces thirteen structural invariants across ``src/`` and ``services/*/src/``
 (all held at a strict 0 ratchet):
 
 1. **Rule 10A — Zero blocking cross-rank memory/collective calls inside traced JAX bodies**:
@@ -52,6 +52,33 @@ Enforces eight structural invariants across ``src/`` and ``services/*/src/``
    ``seed_cubin_cache`` calling ``key_value_set*`` must call
    ``_cubin_cache_locality(...)``, include ``host_tag`` in the KV scope/key, and
    use ``eff_rank`` (``my_rank=eff_rank`` for prewarm coordination).
+9. **Rule 10F / 10H — No direct JAX subscript slicing on single-device shard buffers**:
+   tracks arbitrary loop variable names in ``for <var> in <expr>.addressable_shards:``
+   (plus ``addressable_shards[i].data`` and aliases) and forbids direct subscript on
+   ``.addressable_data(...)[...]`` (detach first via ``np.asarray(...)`` /
+   ``detach_host_array(...)`` / ``iter_device_shard_strips(...)``).
+10. **Rule 10G — Stderr routing for control-plane & diagnostic prints**:
+    forbids bare ``print(...)`` without explicit non-stdout ``file=`` (e.g.
+    ``file=sys.stderr``) in ``broadcast.py``, ``jax_compile_cache.py``,
+    ``collectives.py`` (``barrier`` / ``agree_io_error``), ``aot_memory.py``,
+    ``jax_support.py``, and any ``print(...)`` containing ``[host control]``,
+    ``LORRAX SANITY``, ``DEMOTED``, or ``WARNING [``; also bans ``print_fn=print``
+    default on ``collectives.barrier``.
+11. **Rule 10I — Symmetric eager Jacobi fallback & slotted ``compile_ahead``**:
+    forbids rank-conditional eager ``if not bool(...)`` -> ``eigh_local_jacobi`` /
+    ``_jacobi_repair_batch`` inside ``local_eigh.py`` and unslotted
+    ``_pool().submit(lowered.compile)`` in ``jax_compile_cache.py``.
+12. **Rule 10J — Collective I/O error agreement & agreed contiguous open**:
+    forbids gating ``self.check_errors(agree=...)`` / ``agree_io_error(...)``
+    on rank-local ``self._err_surfaced`` or ``self._read`` in
+    ``_rank_local_scratch.py`` / ``tangential_store.py``, and forbids raw
+    ``os.open(...)`` inside ``SlabContigHandle.__init__``.
+13. **Rule 10K — Tangential budget baseline & ``peak.resident_increment`` accounting**:
+    forbids passing ``self.price(row)`` against bare
+    ``row['available_device_bytes_per_rank']`` (without ``+ self.baseline_bytes_per_rank``)
+    into ``memory.admit(...)`` in ``tangential_recipe.py``, and forbids
+    ``int(peak.total) - counted`` in ``sigma_synthesis_tau.py`` /
+    ``sigma_tangential.py``.
 """
 from __future__ import annotations
 
@@ -1407,64 +1434,183 @@ def test_rule_10e3_ffi_fft_kv_locality() -> None:
 def scan_shard_data_subscript(
     source: str, relpath: str, *, _tree: ast.Module | None = None,
 ) -> list[tuple[int, str, str]]:
-    """Rule 10F: ban direct subscript slicing on single-device ``shard.data`` buffers.
+    """Rules 10F & 10H: ban direct subscript slicing on ``shard.data`` or ``.addressable_data(...)``.
 
-    Slicing ``shard.data[a:b]`` (or an alias ``sdata = shard.data; sdata[...]``)
-    triggers single-device ``jax.lax.slice`` XLA compilations whose bounds often
-    depend on rank-local valid extents (``vcnt``/``rows_n``), deadlocking
-    cross-rank compile agreement on non-divisible dimensions (Fe 20^3 63217209).
-    Callers must use ``file_io.slab_io.iter_device_shard_strips(...)`` or detach
-    to host NumPy via ``np.asarray(shard.data)[...]`` / ``detach_host_array``.
+    Tracks arbitrary loop variable names in ``for <var> in <expr>.addressable_shards:``
+    (including ``enumerate(...)``, comprehensions, and local shard-list aliases),
+    direct ``.addressable_shards[i].data[...]``, ``shard.data`` aliases, and direct
+    ``.addressable_data(...)[...]`` subscripts.
+
+    Slicing single-device shard buffers in JAX triggers rank-local ``jax.lax.slice``
+    compilations that deadlock cross-rank compile agreement (Fe 20^3 63217209).
+    Callers must detach first via ``np.asarray(x.addressable_data(0))[...]``,
+    ``detach_host_array(...)[...]``, or ``file_io.slab_io.iter_device_shard_strips(...)``.
     """
+    if "addressable_shards" not in source and "addressable_data" not in source:
+        return []
     tree = _parse_or_use(source, relpath, _tree)
     hits: list[tuple[int, str, str]] = []
 
-    def _is_shard_data_attr(node: ast.AST) -> bool:
+    def _expr_has_addr_shards(expr: ast.AST) -> bool:
+        for n in ast.walk(expr):
+            if isinstance(n, ast.Attribute) and n.attr == "addressable_shards":
+                return True
+            if (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "getattr"
+                and len(n.args) >= 2
+                and isinstance(n.args[1], ast.Constant)
+                and n.args[1].value == "addressable_shards"
+            ):
+                return True
+        return False
+
+    def _is_addr_shards_elem(expr: ast.AST, shard_list_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Subscript):
+            v = expr.value
+            if isinstance(v, ast.Attribute) and v.attr == "addressable_shards":
+                return True
+            if isinstance(v, ast.Name) and v.id in shard_list_vars:
+                return True
+        return False
+
+    def _is_addr_data_call(expr: ast.AST) -> bool:
         return (
-            isinstance(node, ast.Attribute)
-            and node.attr == "data"
-            and isinstance(node.value, ast.Name)
-            and node.value.id in ("shard", "sh", "s")
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "addressable_data"
         )
 
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if "addressable_shards" not in source:
-            continue
-        # Only inspect functions that actually touch addressable_shards.
-        has_addr = any(
-            isinstance(n, ast.Attribute) and n.attr == "addressable_shards"
-            for n in ast.walk(fn)
+    def _is_shard_data_expr(
+        expr: ast.AST, shard_vars: set[str], shard_list_vars: set[str],
+    ) -> str | None:
+        if isinstance(expr, ast.Attribute) and expr.attr == "data":
+            if isinstance(expr.value, ast.Name) and expr.value.id in shard_vars:
+                return f"{expr.value.id}.data"
+            if _is_addr_shards_elem(expr.value, shard_list_vars):
+                return ast.unparse(expr)[:50]
+        return None
+
+    def _scan_scope(
+        stmts: list[ast.stmt],
+        scope_name: str,
+        outer_shard_lists: set[str],
+        outer_shard_vars: set[str],
+        outer_aliases: set[str],
+    ) -> None:
+        shard_list_vars = set(outer_shard_lists)
+        shard_vars = set(outer_shard_vars)
+        aliases = set(outer_aliases)
+
+        scope_stmts = list(_iter_scope_stmts(stmts))
+        has_addr_shards = any(
+            _expr_has_addr_shards(sub)
+            for s in scope_stmts
+            if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            for sub in _stmt_header_nodes(s)
         )
-        if not has_addr:
-            continue
-        aliases: set[str] = set()
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Assign):
-                if _is_shard_data_attr(node.value):
-                    for tgt in node.targets:
+        if has_addr_shards:
+            shard_vars.update(("shard", "sh", "s"))
+
+        # Pass 1: collect shard-list vars, arbitrary shard loop vars, and shard.data aliases in this scope.
+        for s in scope_stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.Assign):
+                if _expr_has_addr_shards(s.value):
+                    for tgt in s.targets:
+                        if isinstance(tgt, ast.Name):
+                            shard_list_vars.add(tgt.id)
+                elif _is_addr_shards_elem(s.value, shard_list_vars):
+                    for tgt in s.targets:
+                        if isinstance(tgt, ast.Name):
+                            shard_vars.add(tgt.id)
+            elif isinstance(s, ast.AnnAssign) and s.value is not None and isinstance(s.target, ast.Name):
+                if _expr_has_addr_shards(s.value):
+                    shard_list_vars.add(s.target.id)
+                elif _is_addr_shards_elem(s.value, shard_list_vars):
+                    shard_vars.add(s.target.id)
+
+        def _iter_matches_shards(it: ast.expr) -> bool:
+            if _expr_has_addr_shards(it):
+                return True
+            if isinstance(it, ast.Name) and it.id in shard_list_vars:
+                return True
+            if isinstance(it, ast.Call):
+                for a in it.args:
+                    if _expr_has_addr_shards(a) or (isinstance(a, ast.Name) and a.id in shard_list_vars):
+                        return True
+            return False
+
+        def _extract_loop_shard_targets(it: ast.expr, target: ast.expr) -> None:
+            if (
+                isinstance(it, ast.Call)
+                and _call_name(it) == "enumerate"
+                and isinstance(target, (ast.Tuple, ast.List))
+                and len(target.elts) >= 2
+            ):
+                tgt = target.elts[1]
+            else:
+                tgt = target
+            for nm in _target_names(tgt):
+                if nm != "_":
+                    shard_vars.add(nm)
+
+        for s in scope_stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.For) and _iter_matches_shards(s.iter):
+                _extract_loop_shard_targets(s.iter, s.target)
+            for sub in _stmt_header_nodes(s):
+                if isinstance(sub, ast.comprehension) and _iter_matches_shards(sub.iter):
+                    _extract_loop_shard_targets(sub.iter, sub.target)
+
+        for s in scope_stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.Assign):
+                if _is_shard_data_expr(s.value, shard_vars, shard_list_vars) is not None:
+                    for tgt in s.targets:
                         if isinstance(tgt, ast.Name):
                             aliases.add(tgt.id)
-            elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                if _is_shard_data_attr(node.value) and isinstance(node.target, ast.Name):
-                    aliases.add(node.target.id)
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.Subscript):
+            elif isinstance(s, ast.AnnAssign) and s.value is not None and isinstance(s.target, ast.Name):
+                if _is_shard_data_expr(s.value, shard_vars, shard_list_vars) is not None:
+                    aliases.add(s.target.id)
+
+        # Pass 2: flag direct subscripts on shard.data, shard.data aliases, or .addressable_data(...).
+        for s in scope_stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_scope(s.body, s.name, shard_list_vars, shard_vars, aliases)
                 continue
-            val = node.value
-            if _is_shard_data_attr(val):
-                hits.append((
-                    node.lineno,
-                    fn.name,
-                    f"direct subscript on {val.value.id}.data[...]; use iter_device_shard_strips or np.asarray(...)[...]",
-                ))
-            elif isinstance(val, ast.Name) and val.id in aliases:
-                hits.append((
-                    node.lineno,
-                    fn.name,
-                    f"direct subscript on shard.data alias {val.id}[...]; use iter_device_shard_strips or np.asarray(...)[...]",
-                ))
+            if isinstance(s, ast.ClassDef):
+                _scan_scope(s.body, s.name, set(), set(), set())
+                continue
+            for sub in _stmt_header_nodes(s):
+                if not isinstance(sub, ast.Subscript):
+                    continue
+                val = sub.value
+                sd_lbl = _is_shard_data_expr(val, shard_vars, shard_list_vars)
+                if sd_lbl is not None:
+                    hits.append((
+                        int(sub.lineno),
+                        scope_name,
+                        f"direct subscript on {sd_lbl}[...]; use iter_device_shard_strips or np.asarray(...)[...]",
+                    ))
+                elif isinstance(val, ast.Name) and val.id in aliases:
+                    hits.append((
+                        int(sub.lineno),
+                        scope_name,
+                        f"direct subscript on shard.data alias {val.id}[...]; use iter_device_shard_strips or np.asarray(...)[...]",
+                    ))
+                elif _is_addr_data_call(val):
+                    hits.append((
+                        int(sub.lineno),
+                        scope_name,
+                        f"direct subscript on {ast.unparse(val)[:50]}[...]; wrap in np.asarray(...)[...] or detach_host_array(...)[...]",
+                    ))
+
+    _scan_scope(tree.body, "<module>", set(), set(), set())
     return sorted(set(hits))
 
 
@@ -1475,20 +1621,641 @@ def test_rule_10f_no_shard_data_direct_subscript() -> None:
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         text, tree = _load_source_and_tree(path, rel)
-        if "addressable_shards" not in text:
+        if "addressable_shards" not in text and "addressable_data" not in text:
             continue
         for ln, fn, detail in scan_shard_data_subscript(text, rel, _tree=tree):
             violations.append(f"{rel}:{ln} ({fn}): {detail}")
     assert not violations, (
-        "GATE wave32-10f-no-shard-data-subscript: direct JAX slicing on single-device shard.data ["
+        "GATE wave33-10f-10h-no-shard-data-subscript: direct JAX slicing on single-device shard.data or .addressable_data(...) ["
         + " | ".join(violations) + "]; "
-        "want file_io.slab_io.iter_device_shard_strips(...) or np.asarray(shard.data)[...]; "
-        "why rank-local slicing of shard.data compiles divergent jit_slice keys and deadlocks compile agreement."
+        "want file_io.slab_io.iter_device_shard_strips(...), np.asarray(x.addressable_data(0))[...], or detach_host_array(...)[...]; "
+        "why rank-local slicing of device shard buffers compiles divergent jit_slice keys and deadlocks compile agreement."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 10G: Stderr routing for control-plane & diagnostic prints
+# ---------------------------------------------------------------------------
+
+_STDERR_PRINT_OWNED_FILES = frozenset({
+    "src/ffi/common/broadcast.py",
+    "src/common/jax_compile_cache.py",
+    "src/runtime/aot_memory.py",
+    "src/runtime/jax_support.py",
+})
+
+_STDERR_PRINT_COLLECTIVES_FUNCS = frozenset({"barrier", "agree_io_error"})
+
+_STDERR_BANNER_TOKENS = (
+    "[host control]",
+    "LORRAX SANITY",
+    "DEMOTED",
+    "WARNING [",
+)
+
+
+def _is_bare_print_ref(expr: ast.expr | None) -> bool:
+    if isinstance(expr, ast.Name) and expr.id == "print":
+        return True
+    if (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == "print"
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "builtins"
+    ):
+        return True
+    return False
+
+
+def _print_has_non_stdout_file(call: ast.Call) -> bool:
+    file_kw = next((kw.value for kw in call.keywords if kw.arg == "file"), None)
+    if file_kw is None:
+        return False
+    if isinstance(file_kw, ast.Constant) and file_kw.value is None:
+        return False
+    u = ast.unparse(file_kw).strip()
+    if u in ("None", "sys.stdout", "stdout", "sys.__stdout__", "__stdout__"):
+        return False
+    return True
+
+
+def _print_banner_token(call: ast.Call) -> str | None:
+    parts: list[str] = []
+    for arg in call.args:
+        arg_parts: list[str] = []
+        for sub in ast.walk(arg):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                arg_parts.append(sub.value)
+        joined = "".join(arg_parts)
+        parts.extend(arg_parts)
+        if joined:
+            parts.append(joined)
+    for tok in _STDERR_BANNER_TOKENS:
+        if any(tok in p for p in parts):
+            return tok
+    return None
+
+
+def scan_stderr_diagnostic_prints(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10G: enforce non-stdout ``file=`` on control-plane & diagnostic prints and ``barrier`` default."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _scan_scope(stmts: list[ast.stmt], scope_name: str, in_collectives_target: bool) -> None:
+        for st in _iter_scope_stmts(stmts):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if relpath == "src/common/collectives.py" and st.name == "barrier":
+                    pos_args = list(st.args.posonlyargs) + list(st.args.args)
+                    pad = len(pos_args) - len(st.args.defaults)
+                    for idx, arg in enumerate(pos_args):
+                        if arg.arg == "print_fn" and idx >= pad:
+                            if _is_bare_print_ref(st.args.defaults[idx - pad]):
+                                hits.append((
+                                    int(st.lineno),
+                                    "barrier",
+                                    "barrier() default print_fn=print writes to stdout (silenced by ProductionStdout); route default to sys.stderr",
+                                ))
+                    for arg, dflt in zip(st.args.kwonlyargs, st.args.kw_defaults):
+                        if arg.arg == "print_fn" and _is_bare_print_ref(dflt):
+                            hits.append((
+                                int(st.lineno),
+                                "barrier",
+                                "barrier() default print_fn=print writes to stdout (silenced by ProductionStdout); route default to sys.stderr",
+                            ))
+                child_coll = in_collectives_target or (
+                    relpath == "src/common/collectives.py"
+                    and st.name in _STDERR_PRINT_COLLECTIVES_FUNCS
+                )
+                _scan_scope(st.body, st.name, child_coll)
+                continue
+            if isinstance(st, ast.ClassDef):
+                _scan_scope(st.body, st.name, False)
+                continue
+            for sub in _stmt_header_nodes(st):
+                if not isinstance(sub, ast.Call) or not _is_bare_print_ref(sub.func):
+                    continue
+                if _print_has_non_stdout_file(sub):
+                    continue
+                if relpath in _STDERR_PRINT_OWNED_FILES or in_collectives_target:
+                    hits.append((
+                        int(sub.lineno),
+                        scope_name,
+                        "bare print(...) without explicit non-stdout file= (e.g. file=sys.stderr)",
+                    ))
+                else:
+                    tok = _print_banner_token(sub)
+                    if tok is not None:
+                        hits.append((
+                            int(sub.lineno),
+                            scope_name,
+                            f"diagnostic print containing {tok!r} without explicit non-stdout file= (e.g. file=sys.stderr)",
+                        ))
+
+    _scan_scope(tree.body, "<module>", False)
+    return sorted(set(hits))
+
+
+def test_rule_10g_stderr_diagnostic_prints() -> None:
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+    violations: list[str] = []
+    saw_barrier = False
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        text, tree = _load_source_and_tree(path, rel)
+        if rel == "src/common/collectives.py" and "def barrier(" in text:
+            saw_barrier = True
+        if (
+            rel not in _STDERR_PRINT_OWNED_FILES
+            and rel != "src/common/collectives.py"
+            and "print(" not in text
+        ):
+            continue
+        for ln, fn, detail in scan_stderr_diagnostic_prints(text, rel, _tree=tree):
+            violations.append(f"{rel}:{ln} ({fn}): {detail}")
+    assert saw_barrier, "GATE wave33-10g: could not locate def barrier in src/common/collectives.py"
+    assert not violations, (
+        "GATE wave33-10g-stderr-diagnostic-prints: control-plane or diagnostic print routes to stdout ["
+        + " | ".join(violations) + "]; "
+        "want file=sys.stderr (or explicit non-stdout file=) and non-stdout default print_fn on barrier(); "
+        "why ProductionStdout redirects sys.stdout to /dev/null on ranks, hiding deadlock heartbeats and demotions."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 10I: Symmetric eager Jacobi fallback & slotted compile_ahead
+# ---------------------------------------------------------------------------
+
+def scan_local_eigh_rank_conditional_jacobi(
+    source: str,
+    relpath: str = "services/distrib_la/src/distrib_la/local_eigh.py",
+    *,
+    _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Ia: ban rank-conditional eager ``if not bool(...)`` -> Jacobi fallback in ``local_eigh.py``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+    _JACOBI_CALLS = ("eigh_local_jacobi", "_jacobi_repair_batch")
+
+    def _has_jacobi_call(node: ast.AST) -> bool:
+        return any(
+            isinstance(n, ast.Call) and _call_name(n) in _JACOBI_CALLS
+            for n in ast.walk(node)
+        )
+
+    def _test_calls_bool(test: ast.AST) -> bool:
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "bool"
+            for n in ast.walk(test)
+        )
+
+    def _test_checks_tracer(test: ast.AST) -> bool:
+        for n in ast.walk(test):
+            if isinstance(n, ast.Call) and _call_name(n) == "isinstance":
+                if any("Tracer" in ast.unparse(a) for a in n.args[1:]):
+                    return True
+        return False
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _has_jacobi_call(fn):
+            continue
+        for st in _iter_scope_stmts(fn.body):
+            if not isinstance(st, ast.If):
+                continue
+            if _test_calls_bool(st.test):
+                hits.append((
+                    int(st.lineno),
+                    fn.name,
+                    f"rank-conditional `if {ast.unparse(st.test)[:50]}:` inside Jacobi fallback function; route eager calls symmetrically through a cached lax.cond JIT",
+                ))
+            elif _test_checks_tracer(st.test):
+                direct_in_body = any(
+                    isinstance(c, ast.Call) and _call_name(c) in _JACOBI_CALLS
+                    for b in st.body
+                    for c in ast.walk(b)
+                )
+                has_cond_in_body = any(
+                    isinstance(c, ast.Call) and _call_name(c) == "cond"
+                    for b in st.body
+                    for c in ast.walk(b)
+                )
+                if direct_in_body and not has_cond_in_body:
+                    hits.append((
+                        int(st.lineno),
+                        fn.name,
+                        "eager non-Tracer branch directly invokes eigh_local_jacobi/_jacobi_repair_batch without symmetric lax.cond JIT",
+                    ))
+    return sorted(set(hits))
+
+
+def scan_compile_ahead_unslotted_submit(
+    source: str,
+    relpath: str = "src/common/jax_compile_cache.py",
+    *,
+    _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Ib: ban unslotted ``_pool().submit(lowered.compile)`` in ``jax_compile_cache.py``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _scan_scope(stmts: list[ast.stmt], scope_name: str) -> None:
+        for st in _iter_scope_stmts(stmts):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_scope(st.body, st.name)
+                continue
+            if isinstance(st, ast.ClassDef):
+                _scan_scope(st.body, st.name)
+                continue
+            for sub in _stmt_header_nodes(st):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "submit"
+                    and sub.args
+                ):
+                    arg0 = sub.args[0]
+                    is_raw_compile = isinstance(arg0, ast.Attribute) and arg0.attr == "compile"
+                    is_unslotted_in_ahead = (
+                        scope_name == "compile_ahead"
+                        and not (isinstance(arg0, ast.Name) and arg0.id == "_compile_in_slot")
+                    )
+                    if is_raw_compile or is_unslotted_in_ahead:
+                        hits.append((
+                            int(sub.lineno),
+                            scope_name,
+                            f"unslotted background submit({ast.unparse(arg0)[:60]}) races on _compile_sequence; compile synchronously when module is None or submit _compile_in_slot",
+                        ))
+
+    _scan_scope(tree.body, "<module>")
+    return sorted(set(hits))
+
+
+def test_rule_10i_eager_jacobi_and_compile_ahead_safety() -> None:
+    le_path = ROOT / "services/distrib_la/src/distrib_la/local_eigh.py"
+    jcc_path = ROOT / "src/common/jax_compile_cache.py"
+    assert le_path.is_file(), f"missing {le_path}"
+    assert jcc_path.is_file(), f"missing {jcc_path}"
+    le_text, le_tree = _load_source_and_tree(le_path, "services/distrib_la/src/distrib_la/local_eigh.py")
+    jcc_text, jcc_tree = _load_source_and_tree(jcc_path, "src/common/jax_compile_cache.py")
+    violations: list[str] = []
+    for ln, fn, msg in scan_local_eigh_rank_conditional_jacobi(le_text, _tree=le_tree):
+        violations.append(f"services/distrib_la/src/distrib_la/local_eigh.py:{ln} ({fn}): {msg}")
+    for ln, fn, msg in scan_compile_ahead_unslotted_submit(jcc_text, _tree=jcc_tree):
+        violations.append(f"src/common/jax_compile_cache.py:{ln} ({fn}): {msg}")
+    assert not violations, (
+        "GATE wave33-10i-jacobi-and-compile-ahead: compile-sequence divergence hazard ["
+        + " | ".join(violations) + "]; "
+        "want symmetric lax.cond JIT for eager Jacobi retry and synchronous compile when module is None."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 10J: Collective I/O error gating & SlabContigHandle agreed open
+# ---------------------------------------------------------------------------
+
+def _is_self_attr_in(node: ast.AST, attrs: tuple[str, ...]) -> str | None:
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+        and node.attr in attrs
+    ):
+        return f"self.{node.attr}"
+    return None
+
+
+def _is_agree_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name) and node.id == "agree":
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "bool"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "agree"
+    ):
+        return True
+    return False
+
+
+def _test_rank_local_gate_flag(node: ast.AST) -> str | None:
+    """Return ``'self._err_surfaced'`` / ``'self._read'`` if ``node`` can skip body when ``agree=True``."""
+    direct = _is_self_attr_in(node, ("_err_surfaced", "_read"))
+    if direct is not None:
+        return direct
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _test_rank_local_gate_flag(node.operand)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        for v in node.values:
+            flag = _test_rank_local_gate_flag(v)
+            if flag is not None:
+                return flag
+        return None
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        if any(_is_agree_expr(v) for v in node.values):
+            return None
+        for v in node.values:
+            flag = _test_rank_local_gate_flag(v)
+            if flag is not None:
+                return flag
+        return None
+    for sub in ast.walk(node):
+        found = _is_self_attr_in(sub, ("_err_surfaced", "_read"))
+        if found is not None:
+            return found
+    return None
+
+
+def _collective_io_error_call_label(call: ast.Call) -> str | None:
+    cn = _call_name(call)
+    if cn == "agree_io_error":
+        return "agree_io_error(...)"
+    if (
+        isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "self"
+        and call.func.attr == "check_errors"
+    ):
+        agree_kw = next((kw.value for kw in call.keywords if kw.arg == "agree"), None)
+        if isinstance(agree_kw, ast.Constant) and agree_kw.value is False:
+            return None
+        return ast.unparse(call)[:60]
+    return None
+
+
+def scan_rank_local_io_error_gating(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Ja: ban gating ``self.check_errors(agree=...)`` / ``agree_io_error(...)`` on ``self._err_surfaced`` or ``self._read``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _walk_block(stmts: list[ast.stmt], scope_name: str, gated_by: str | None) -> None:
+        early_gate = gated_by
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _walk_block(st.body, st.name, None)
+                continue
+            if isinstance(st, ast.ClassDef):
+                _walk_block(st.body, st.name, None)
+                continue
+            if early_gate is not None:
+                for sub in _stmt_header_nodes(st):
+                    if isinstance(sub, ast.Call):
+                        lbl = _collective_io_error_call_label(sub)
+                        if lbl is not None:
+                            hits.append((
+                                int(sub.lineno),
+                                scope_name,
+                                f"{lbl} gated on rank-local {early_gate}; collective error agreement must run on every rank",
+                            ))
+            if isinstance(st, ast.If):
+                flag = _test_rank_local_gate_flag(st.test)
+                branch_gate = flag or early_gate
+                _walk_block(st.body, scope_name, branch_gate)
+                _walk_block(st.orelse, scope_name, branch_gate if flag is not None else early_gate)
+                if flag is not None and any(isinstance(b, (ast.Return, ast.Raise)) for b in st.body):
+                    early_gate = flag
+            else:
+                for attr in ("body", "orelse", "finalbody"):
+                    sub_b = getattr(st, attr, None)
+                    if isinstance(sub_b, list):
+                        _walk_block(sub_b, scope_name, early_gate)
+                for h in getattr(st, "handlers", None) or ():
+                    _walk_block(h.body, scope_name, early_gate)
+
+    _walk_block(tree.body, "<module>", None)
+    return sorted(set(hits))
+
+
+def scan_slab_contig_handle_raw_open(
+    source: str,
+    relpath: str = "src/file_io/_slab_io_contig.py",
+    *,
+    _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Jb: ban raw ``os.open(...)`` inside ``SlabContigHandle.__init__`` (use ``_open_fd_agreed``)."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name != "SlabContigHandle":
+            continue
+        for m in node.body:
+            if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) or m.name != "__init__":
+                continue
+            for sub in ast.walk(m):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "os"
+                    and sub.func.attr == "open"
+                ):
+                    hits.append((
+                        int(sub.lineno),
+                        "SlabContigHandle.__init__",
+                        "raw os.open(...) in SlabContigHandle.__init__ can diverge on 1-rank ENOENT/EIO; use _open_fd_agreed(...)",
+                    ))
+    return sorted(set(hits))
+
+
+def test_rule_10j_collective_io_error_gating_and_contig_open() -> None:
+    scratch_path = ROOT / "src/file_io/_rank_local_scratch.py"
+    tstore_path = ROOT / "src/file_io/tangential_store.py"
+    contig_path = ROOT / "src/file_io/_slab_io_contig.py"
+    for p in (scratch_path, tstore_path, contig_path):
+        assert p.is_file(), f"missing {p}"
+    violations: list[str] = []
+    for p in (scratch_path, tstore_path):
+        rel = p.relative_to(ROOT).as_posix()
+        txt, tr = _load_source_and_tree(p, rel)
+        for ln, fn, msg in scan_rank_local_io_error_gating(txt, rel, _tree=tr):
+            violations.append(f"{rel}:{ln} ({fn}): {msg}")
+    c_rel = "src/file_io/_slab_io_contig.py"
+    c_txt, c_tr = _load_source_and_tree(contig_path, c_rel)
+    assert any(isinstance(n, ast.ClassDef) and n.name == "SlabContigHandle" for n in ast.walk(c_tr)), (
+        f"GATE wave33-10j: could not locate class SlabContigHandle in {c_rel}"
+    )
+    for ln, fn, msg in scan_slab_contig_handle_raw_open(c_txt, c_rel, _tree=c_tr):
+        violations.append(f"{c_rel}:{ln} ({fn}): {msg}")
+    assert not violations, (
+        "GATE wave33-10j-collective-io-error-gating: rank-local collective I/O divergence hazard ["
+        + " | ".join(violations) + "]; "
+        "want unconditional collective agree_io_error / check_errors(agree=True) and _open_fd_agreed in SlabContigHandle.__init__."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 10K: Tangential budget baseline & peak.resident_increment accounting
+# ---------------------------------------------------------------------------
+
+def _unwrap_num_cast(expr: ast.AST) -> ast.AST:
+    while (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in ("int", "float")
+        and len(expr.args) == 1
+    ):
+        expr = expr.args[0]
+    return expr
+
+
+def _expr_references_key_sub(expr: ast.AST, key: str) -> bool:
+    return any(
+        isinstance(n, ast.Subscript)
+        and isinstance(n.slice, ast.Constant)
+        and n.slice.value == key
+        for n in ast.walk(expr)
+    )
+
+
+def _expr_adds_baseline(expr: ast.AST) -> bool:
+    for n in ast.walk(expr):
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            sides = (ast.unparse(n.left), ast.unparse(n.right))
+            has_avail = any("available_device_bytes_per_rank" in s for s in sides)
+            has_base = any("baseline_bytes_per_rank" in s for s in sides)
+            if has_avail and has_base:
+                return True
+    return False
+
+
+def scan_tangential_recipe_admit_limit(
+    source: str,
+    relpath: str = "src/gw/tangential_recipe.py",
+    *,
+    _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Ka: ban passing ``self.price(row)`` against bare ``row['available_device_bytes_per_rank']`` into ``memory.admit(...)``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _is_self_price_call(expr: ast.AST) -> bool:
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and isinstance(expr.func.value, ast.Name)
+            and expr.func.value.id == "self"
+            and expr.func.attr == "price"
+        )
+
+    def _scan_scope(stmts: list[ast.stmt], scope_name: str, outer_assigns: dict[str, ast.expr]) -> None:
+        local_assigns = dict(outer_assigns)
+        for st in _iter_scope_stmts(stmts):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_scope(st.body, st.name, local_assigns)
+                continue
+            if isinstance(st, ast.ClassDef):
+                _scan_scope(st.body, st.name, {})
+                continue
+            if isinstance(st, ast.Assign):
+                for t in st.targets:
+                    if isinstance(t, ast.Name):
+                        local_assigns[t.id] = st.value
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                local_assigns[st.target.id] = st.value
+            for sub in _stmt_header_nodes(st):
+                if not isinstance(sub, ast.Call) or _call_name(sub) != "admit":
+                    continue
+                if len(sub.args) < 2:
+                    continue
+                price_expr = sub.args[1]
+                if isinstance(price_expr, ast.Name) and price_expr.id in local_assigns:
+                    price_expr = local_assigns[price_expr.id]
+                if not _is_self_price_call(price_expr):
+                    continue
+                limit_expr = sub.args[2] if len(sub.args) >= 3 else next(
+                    (kw.value for kw in sub.keywords if kw.arg in ("limit", "room", "budget")),
+                    None,
+                )
+                if limit_expr is None:
+                    continue
+                if isinstance(limit_expr, ast.Name) and limit_expr.id in local_assigns:
+                    limit_expr = local_assigns[limit_expr.id]
+                if _expr_references_key_sub(limit_expr, "available_device_bytes_per_rank") and not _expr_adds_baseline(limit_expr):
+                    hits.append((
+                        int(sub.lineno),
+                        scope_name,
+                        "memory.admit(..., self.price(row), row['available_device_bytes_per_rank']) omits + self.baseline_bytes_per_rank (double-counts baseline)",
+                    ))
+
+    _scan_scope(tree.body, "<module>", {})
+    return sorted(set(hits))
+
+
+def scan_sigma_peak_total_minus_counted(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10Kb: ban ``int(peak.total) - counted`` in ``sigma_synthesis_tau.py`` / ``sigma_tangential.py``."""
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _is_peak_total(expr: ast.AST) -> bool:
+        inner = _unwrap_num_cast(expr)
+        return (
+            isinstance(inner, ast.Attribute)
+            and inner.attr == "total"
+            and "peak" in ast.unparse(inner.value).lower()
+        )
+
+    def _is_counted(expr: ast.AST) -> bool:
+        inner = _unwrap_num_cast(expr)
+        return (
+            (isinstance(inner, ast.Name) and inner.id == "counted")
+            or (isinstance(inner, ast.Attribute) and inner.attr == "counted")
+        )
+
+    def _scan_scope(stmts: list[ast.stmt], scope_name: str) -> None:
+        for st in _iter_scope_stmts(stmts):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_scope(st.body, st.name)
+                continue
+            if isinstance(st, ast.ClassDef):
+                _scan_scope(st.body, st.name)
+                continue
+            for sub in _stmt_header_nodes(st):
+                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Sub):
+                    if _is_peak_total(sub.left) and _is_counted(sub.right):
+                        hits.append((
+                            int(sub.lineno),
+                            scope_name,
+                            f"banned `{ast.unparse(sub)}`; use peak.resident_increment instead of peak.total - counted",
+                        ))
+
+    _scan_scope(tree.body, "<module>")
+    return sorted(set(hits))
+
+
+def test_rule_10k_tangential_budget_and_peak_accounting() -> None:
+    recipe_path = ROOT / "src/gw/tangential_recipe.py"
+    synth_path = ROOT / "src/gw/mpa/sigma_synthesis_tau.py"
+    stang_path = ROOT / "src/gw/mpa/sigma_tangential.py"
+    for p in (recipe_path, synth_path, stang_path):
+        assert p.is_file(), f"missing {p}"
+    violations: list[str] = []
+    r_txt, r_tr = _load_source_and_tree(recipe_path, "src/gw/tangential_recipe.py")
+    for ln, fn, msg in scan_tangential_recipe_admit_limit(r_txt, _tree=r_tr):
+        violations.append(f"src/gw/tangential_recipe.py:{ln} ({fn}): {msg}")
+    for p in (synth_path, stang_path):
+        rel = p.relative_to(ROOT).as_posix()
+        txt, tr = _load_source_and_tree(p, rel)
+        for ln, fn, msg in scan_sigma_peak_total_minus_counted(txt, rel, _tree=tr):
+            violations.append(f"{rel}:{ln} ({fn}): {msg}")
+    assert not violations, (
+        "GATE wave33-10k-tangential-budget-and-peak: memory admission accounting drift ["
+        + " | ".join(violations) + "]; "
+        "want row['available_device_bytes_per_rank'] + self.baseline_bytes_per_rank with self.price(row) "
+        "and peak.resident_increment instead of int(peak.total) - counted."
     )
 
 
 # ===========================================================================
-# Synthetic positive & negative controls for EVERY rule (10A–10F)
+# Synthetic positive & negative controls for EVERY rule (10A–10K)
 # ===========================================================================
 
 def test_control_rule_10a_traced_blocking_calls() -> None:
@@ -1754,6 +2521,229 @@ def test_control_rule_10f_no_shard_data_direct_subscript() -> None:
         "    return a, b\n"
     )
     assert scan_shard_data_subscript(good, "src/file_io/example.py") == []
+
+
+def test_control_rule_10g_stderr_diagnostic_prints() -> None:
+    bad_owned = (
+        "import sys\n"
+        "def wait_for_key():\n"
+        "    print('[host control] still waiting', flush=True)\n"
+        "    print('plain stdout', file=sys.stdout)\n"
+    )
+    hits_owned = scan_stderr_diagnostic_prints(bad_owned, "src/ffi/common/broadcast.py")
+    assert [ln for ln, _, _ in hits_owned] == [3, 4], hits_owned
+
+    bad_barrier = (
+        "def barrier(name: str, *, print_fn=print):\n"
+        "    print('raw in barrier')\n"
+        "def agree_io_error(err):\n"
+        "    print('raw in agree')\n"
+    )
+    hits_bar = scan_stderr_diagnostic_prints(bad_barrier, "src/common/collectives.py")
+    assert [ln for ln, _, _ in hits_bar] == [1, 2, 4], hits_bar
+
+    bad_banner = (
+        "def demote(msg):\n"
+        "    print(f'*** [kconv] DEMOTED: {msg} ***', flush=True)\n"
+        "    print('  *** LORRAX SANITY FAILURE: bad ***')\n"
+        "    print(f'WARNING [private_arity] {msg}')\n"
+    )
+    hits_ban = scan_stderr_diagnostic_prints(bad_banner, "src/ffi/fft.py")
+    assert [ln for ln, _, _ in hits_ban] == [2, 3, 4], hits_ban
+
+    good = (
+        "import sys\n"
+        "def _err_print(*a, **k):\n"
+        "    print(*a, file=sys.stderr, **k)\n"
+        "def barrier(name: str, *, print_fn=_err_print):\n"
+        "    print('ok', file=sys.stderr, flush=True)\n"
+        "def demote(msg):\n"
+        "    print(f'*** [kconv] DEMOTED: {msg} ***', file=sys.stderr, flush=True)\n"
+        "    print('normal user report')\n"
+    )
+    assert scan_stderr_diagnostic_prints(good, "src/common/collectives.py") == []
+    assert scan_stderr_diagnostic_prints(
+        "import sys\ndef f():\n    print('[host control] ok', file=sys.stderr, flush=True)\n",
+        "src/ffi/common/broadcast.py",
+    ) == []
+
+
+def test_control_rule_10h_arbitrary_shard_var_and_addressable_data() -> None:
+    bad = (
+        "def bad_arbitrary(arr, dn, n):\n"
+        "    for tile_item in arr.addressable_shards:\n"
+        "        buf = tile_item.data\n"
+        "        a = buf[:n]\n"
+        "        b = tile_item.data[0:n]\n"
+        "    c = np.asarray(dn.addressable_data(0)[0], dtype=np.float64)\n"
+        "    d = arr.addressable_shards[0].data[:n]\n"
+        "    return a, b, c, d\n"
+    )
+    hits = scan_shard_data_subscript(bad, "src/centroid/refine_face.py")
+    assert [ln for ln, _, _ in hits] == [4, 5, 6, 7], hits
+
+    good = (
+        "def good_detach(arr, dn, n):\n"
+        "    for tile_item in arr.addressable_shards:\n"
+        "        a = np.asarray(tile_item.data)[:n]\n"
+        "        b = detach_host_array(tile_item.data)[:n]\n"
+        "        for _, _, _, _, chunk in iter_device_shard_strips(tile_item.data, strip_cap_bytes=1024):\n"
+        "            _ = chunk[:n]\n"
+        "    c = np.asarray(dn.addressable_data(0))[0]\n"
+        "    d = detach_host_array(dn.addressable_data(0))[2]\n"
+        "    e = dn.addressable_data(0).shape[0]\n"
+        "    return a, b, c, d, e\n"
+    )
+    assert scan_shard_data_subscript(good, "src/centroid/refine_face.py") == []
+
+
+def test_control_rule_10i_eager_jacobi_and_compile_ahead_safety() -> None:
+    bad_eigh = (
+        "def _retry_nonfinite_with_jacobi(b, w, v, *, leg):\n"
+        "    if not isinstance(any_retry, jax.core.Tracer):\n"
+        "        if not bool(any_retry):\n"
+        "            return w, v\n"
+        "        if b.ndim == 2:\n"
+        "            return tuple(eigh_local_jacobi(b))\n"
+        "        return _jacobi_repair_batch(b, w, v, need_retry)\n"
+    )
+    hits_eigh = scan_local_eigh_rank_conditional_jacobi(bad_eigh)
+    assert [ln for ln, _, _ in hits_eigh] == [2, 3], hits_eigh
+
+    good_eigh = (
+        "def _retry_body(b, w, v, *, leg, jacobi_fn):\n"
+        "    return jax.lax.cond(any_retry, lambda _: jacobi_fn(b), lambda _: (w, v), operand=None)\n"
+        "def _retry_nonfinite_with_jacobi(b, w, v, *, leg):\n"
+        "    if not isinstance(b, jax.core.Tracer):\n"
+        "        return _eager_jacobi_retry_program(leg, b.ndim, eigh_local_jacobi)(b, w, v)\n"
+        "    return _retry_body(b, w, v, leg=leg, jacobi_fn=eigh_local_jacobi)\n"
+    )
+    assert scan_local_eigh_rank_conditional_jacobi(good_eigh) == []
+
+    bad_ahead = (
+        "def compile_ahead(program, *args):\n"
+        "    lowered = program.lower(*args)\n"
+        "    if module is None:\n"
+        "        return _pool().submit(lowered.compile)\n"
+        "    return _pool().submit(_compile_in_slot, lowered, entry)\n"
+    )
+    hits_ahead = scan_compile_ahead_unslotted_submit(bad_ahead)
+    assert [ln for ln, _, _ in hits_ahead] == [4], hits_ahead
+
+    good_ahead = (
+        "def compile_ahead(program, *args):\n"
+        "    lowered = program.lower(*args)\n"
+        "    if module is None:\n"
+        "        fut = Future()\n"
+        "        fut.set_result(lowered.compile())\n"
+        "        return fut\n"
+        "    return _pool().submit(_compile_in_slot, lowered, entry)\n"
+    )
+    assert scan_compile_ahead_unslotted_submit(good_ahead) == []
+
+
+def test_control_rule_10j_collective_io_error_gating_and_contig_open() -> None:
+    bad_scratch = (
+        "class RankLocalScratchFile:\n"
+        "    def close(self, *, suppress_error=False, agree=False, stage='close'):\n"
+        "        if not suppress_error and not self._err_surfaced:\n"
+        "            self.check_errors(agree=agree, stage=stage)\n"
+    )
+    hits_sc = scan_rank_local_io_error_gating(bad_scratch, "src/file_io/_rank_local_scratch.py")
+    assert [ln for ln, _, _ in hits_sc] == [4], hits_sc
+
+    good_scratch = (
+        "class RankLocalScratchFile:\n"
+        "    def close(self, *, suppress_error=False, agree=False, stage='close'):\n"
+        "        if not suppress_error and (agree or not self._err_surfaced):\n"
+        "            self.check_errors(agree=agree, stage=stage)\n"
+        "    def close_alt(self, *, suppress_error=False, agree=False, stage='close'):\n"
+        "        if not suppress_error:\n"
+        "            if agree:\n"
+        "                self.check_errors(agree=True, stage=stage)\n"
+        "            elif not self._err_surfaced:\n"
+        "                self.check_errors(agree=False, stage=stage)\n"
+    )
+    assert scan_rank_local_io_error_gating(good_scratch, "src/file_io/_rank_local_scratch.py") == []
+
+    bad_tstore = (
+        "class ResidentBank:\n"
+        "    def _agree_reads(self):\n"
+        "        if self._read:\n"
+        "            self._read, error = False, None\n"
+        "            agree_io_error(error, path=str(self.root), stage='resident_bank.read')\n"
+        "    def _agree_reads_early(self):\n"
+        "        if not self._read:\n"
+        "            return\n"
+        "        agree_io_error(None, path=str(self.root), stage='resident_bank.read')\n"
+    )
+    hits_ts = scan_rank_local_io_error_gating(bad_tstore, "src/file_io/tangential_store.py")
+    assert [ln for ln, _, _ in hits_ts] == [5, 9], hits_ts
+
+    good_tstore = (
+        "class ResidentBank:\n"
+        "    def _agree_reads(self):\n"
+        "        error = None\n"
+        "        if self._read:\n"
+        "            self._read = False\n"
+        "            error = self._collect()\n"
+        "        agree_io_error(error, path=str(self.root), stage='resident_bank.read')\n"
+    )
+    assert scan_rank_local_io_error_gating(good_tstore, "src/file_io/tangential_store.py") == []
+
+    bad_contig = (
+        "class SlabContigHandle:\n"
+        "    def __init__(self, path, flags):\n"
+        "        self._fd = os.open(path, flags)\n"
+    )
+    hits_cg = scan_slab_contig_handle_raw_open(bad_contig)
+    assert [ln for ln, _, _ in hits_cg] == [3], hits_cg
+
+    good_contig = (
+        "class SlabContigHandle:\n"
+        "    def __init__(self, path, flags):\n"
+        "        self._fd = _open_fd_agreed(path, flags, stage='slab_contig_handle.open')\n"
+    )
+    assert scan_slab_contig_handle_raw_open(good_contig) == []
+
+
+def test_control_rule_10k_tangential_budget_and_peak_accounting() -> None:
+    bad_recipe = (
+        "class CapacityLedger:\n"
+        "    def reserve(self, stage, row, runs_in=None):\n"
+        "        memory.admit(f'tangential ledger {stage}', self.price(row),\n"
+        "                     row['available_device_bytes_per_rank'], runs_in=runs_in)\n"
+    )
+    hits_rec = scan_tangential_recipe_admit_limit(bad_recipe)
+    assert [ln for ln, _, _ in hits_rec] == [3], hits_rec
+
+    good_recipe = (
+        "class CapacityLedger:\n"
+        "    def reserve(self, stage, row, runs_in=None):\n"
+        "        memory.admit(f'tangential ledger {stage}', self.price(row),\n"
+        "                     row['available_device_bytes_per_rank'] + self.baseline_bytes_per_rank,\n"
+        "                     runs_in=runs_in)\n"
+        "        limit = int(row['available_device_bytes_per_rank']) + int(self.baseline_bytes_per_rank)\n"
+        "        memory.admit(f'tangential ledger {stage}', self.price(row), limit, runs_in=runs_in)\n"
+    )
+    assert scan_tangential_recipe_admit_limit(good_recipe) == []
+
+    bad_sigma = (
+        "def fits(self, compiled, counted):\n"
+        "    peak = aot_kernel_peak_bytes(compiled)\n"
+        "    ws = -agreed_chunk(-(max(0, int(peak.total) - counted) + int(self._native)))\n"
+        "    return ws\n"
+    )
+    hits_sig = scan_sigma_peak_total_minus_counted(bad_sigma, "src/gw/mpa/sigma_synthesis_tau.py")
+    assert [ln for ln, _, _ in hits_sig] == [3], hits_sig
+
+    good_sigma = (
+        "def fits(self, compiled, counted):\n"
+        "    peak = aot_kernel_peak_bytes(compiled)\n"
+        "    ws = -agreed_chunk(-(int(peak.resident_increment) + int(self._native)))\n"
+        "    return ws\n"
+    )
+    assert scan_sigma_peak_total_minus_counted(good_sigma, "src/gw/mpa/sigma_synthesis_tau.py") == []
 
 
 # ===========================================================================

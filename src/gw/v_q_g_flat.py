@@ -553,7 +553,11 @@ def _plan_vq_group(tiles, *, rows, n_q: int, ngkmax: int, mesh_xy: Mesh,
                 - max(x['fixed_work'] for x in b))
         panel_col_max = max(x['panel_col'] for x in b)
         if budget_bytes is None and room_bytes is not None and math.isfinite(float(room_bytes)) and float(room_bytes) > 0.0:
-            panel_free = max(float(TILE_BYTES), min(4.0 * float(TILE_BYTES), 0.10 * float(room_bytes)))
+            from lxkit import memory as _lx_mem
+            panel_free = float(_lx_mem.room_cap_bytes(
+                0.10, floor=int(TILE_BYTES), ceil=4 * int(TILE_BYTES),
+                room_bytes=room_bytes,
+            ))
         else:
             panel_free = float(free)
         g_room = max(1, int(0.5 * panel_free // max(panel_col_max, 1.0))) if panel_free > 0.0 else 1

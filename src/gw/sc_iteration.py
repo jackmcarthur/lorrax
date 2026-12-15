@@ -72,6 +72,7 @@ log = get_logger(__name__)
 from . import sc_report
 from lxkit import ordered_sum
 from common.collectives import device_put_process_local
+from distrib_la import mesh_key
 from common.units import RYD_TO_EV
 from .band_partition import (
     BandPartition)
@@ -797,7 +798,7 @@ def _diag_hamiltonian_on_device(enk_ry: np.ndarray, mesh: Mesh) -> jax.Array:
     nb = int(enk_np.shape[1])
     out_sh = _carry_sharding(nb, mesh)
     rep2 = NamedSharding(mesh, P(None, None))
-    key = (id(mesh), nb, out_sh.spec)
+    key = (mesh_key(mesh), nb, out_sh.spec)
     fn = _DIAG_HAMILTONIAN_CACHE.get(key)
     if fn is None:
         if len(_DIAG_HAMILTONIAN_CACHE) >= 32:
@@ -1014,9 +1015,26 @@ def make_initial_state_from_qp_rotations(
     # A seed written by another run (or another code version) need not respect
     # this run's symmetry; its H is averaged over each kept k's little group, so
     # the run never starts from a symmetry-broken state.
+    from common.collectives import broadcast_from_process
     H_loop, moved = _project_on_little_groups(inputs, np.asarray(H_loop, dtype=np.complex128), ks)
+    moved = float(broadcast_from_process(np.float64(moved), src_rank=0, mesh=inputs.mesh_xy))
     if moved > 0:
+        H_loop = np.asarray(
+            broadcast_from_process(
+                np.asarray(H_loop, dtype=np.complex128),
+                src_rank=0, mesh=inputs.mesh_xy),
+            dtype=np.complex128)
         E_loop, U_loop = np.linalg.eigh(H_loop)
+        E_loop = np.asarray(
+            broadcast_from_process(
+                np.asarray(E_loop, dtype=np.float64),
+                src_rank=0, mesh=inputs.mesh_xy),
+            dtype=np.float64)
+        U_loop = np.asarray(
+            broadcast_from_process(
+                np.asarray(U_loop, dtype=np.complex128),
+                src_rank=0, mesh=inputs.mesh_xy),
+            dtype=np.complex128)
     carry_sh = _carry_sharding(int(H_loop.shape[1]), inputs.mesh_xy)
 
     # Seed the SAME occupation owner the first map calls, on the new run's
@@ -1411,12 +1429,13 @@ _KSHARD_EIGH_CACHE: dict[tuple, object] = {}
 
 
 def _kshard_eigh_kernels(mesh_xy: Mesh, u_spec: P | None = None) -> tuple:
-    key = (id(mesh_xy), u_spec)
+    mk = mesh_key(mesh_xy)
+    key = (mk, u_spec)
     eigh = _KSHARD_EIGH_CACHE.get(key)
     if eigh is None:
         eigh = _make_kshard_eigh(mesh_xy, eigvalsh_only=False, u_spec=u_spec)
         _KSHARD_EIGH_CACHE[key] = eigh
-    ev_key = (id(mesh_xy), "eigvalsh")
+    ev_key = (mk, "eigvalsh")
     eigvalsh = _KSHARD_EIGH_CACHE.get(ev_key)
     if eigvalsh is None:
         eigvalsh = _make_kshard_eigh(mesh_xy, eigvalsh_only=True)
@@ -1740,7 +1759,7 @@ def _rotate_sigma_omega_cube(
 
     shape = tuple(int(v) for v in sigma_c_omega_ry.shape)
     sharded = is_band_sharded_sigma_omega(sigma_c_omega_ry)
-    key = (id(mesh), shape, bool(to_qp), bool(sharded), bool(donate))
+    key = (mesh_key(mesh), shape, bool(to_qp), bool(sharded), bool(donate))
     fn = _SIGMA_OMEGA_ROTATE_CACHE.get(key)
     if fn is None:
         from .qsgw_density import rotate_band_matrix
@@ -1896,7 +1915,7 @@ def _band_sharded_add(a: jax.Array, b: jax.Array, mesh: Mesh) -> jax.Array:
     """``a + b`` pinned to :func:`_carry_sharding` (zero all-gather on 2-D carry)."""
     nb = int(a.shape[-1])
     out_sh = _carry_sharding(nb, mesh)
-    return _cached_band_op(("add", id(mesh), nb, out_sh.spec), lambda: (lambda x, y: x + y), out_sh)(a, b)
+    return _cached_band_op(("add", mesh_key(mesh), nb, out_sh.spec), lambda: (lambda x, y: x + y), out_sh)(a, b)
 
 
 def _band_sharded_sub_to_entry(
@@ -1905,7 +1924,7 @@ def _band_sharded_sub_to_entry(
     """``pad(H_out - H_in)`` directly at ``entry_sh`` (zero gather, zero raw device_put)."""
     pad = int(nb_pad) - int(nb)
     fn = _cached_band_op(
-        ("sub_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
+        ("sub_entry", mesh_key(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
         lambda: ((lambda a, b: a - b) if pad == 0
                  else (lambda a, b: jnp.pad(a - b, ((0, 0), (0, pad), (0, pad))))),
         entry_sh)
@@ -1918,7 +1937,7 @@ def _to_entry_sharded(A: jax.Array, nb: int, nb_pad: int, entry_sh: NamedShardin
     if pad == 0 and isinstance(A, jax.Array) and getattr(A, "sharding", None) == entry_sh:
         return A
     fn = _cached_band_op(
-        ("to_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
+        ("to_entry", mesh_key(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
         lambda: ((lambda x: x) if pad == 0
                  else (lambda x: jnp.pad(x, ((0, 0), (0, pad), (0, pad))))),
         entry_sh)
@@ -1944,7 +1963,7 @@ def _exact_real_diag_check(H: jax.Array) -> tuple[bool, np.ndarray]:
               and bool(np.all(np.isfinite(diag.real))))
         return bool(ok), np.ascontiguousarray(diag.real, dtype=np.float64)
     sh = getattr(H, "sharding", None)
-    sh_key = (id(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
+    sh_key = (mesh_key(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
     key = (tuple(int(s) for s in H.shape), str(H.dtype), sh_key)
     fn = _EXACT_DIAG_CHECK_CACHE.get(key)
     if fn is None:
@@ -2386,7 +2405,7 @@ def _sigma_stage_stats_program(sx, vh, sxc):
     """
     def _arr_key(a):
         sh = getattr(a, "sharding", None)
-        sh_k = (id(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
+        sh_k = (mesh_key(sh.mesh), sh.spec) if isinstance(sh, NamedSharding) else sh
         return (tuple(int(s) for s in a.shape), str(a.dtype), sh_k)
 
     key = (_arr_key(sx), _arr_key(vh), _arr_key(sxc))

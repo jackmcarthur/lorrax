@@ -100,6 +100,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+import functools
 import logging
 import math
 
@@ -340,8 +341,9 @@ def _warn_jacobi_fallback_once(leg: str, shape: tuple[int, ...], dtype) -> None:
     )
 
 
-def _jacobi_repair_batch(b, w, v, need_retry):
+def _jacobi_repair_batch(b, w, v, need_retry, *, jacobi_fn=None):
     """Repair ONLY the failed matrices in a batched stack via :func:`eigh_local_jacobi`."""
+    fn = eigh_local_jacobi if jacobi_fn is None else jacobi_fn
     n = int(b.shape[-1])
     batch_shape = b.shape[:-2]
     b_flat = b.reshape((-1, n, n))
@@ -353,7 +355,7 @@ def _jacobi_repair_batch(b, w, v, need_retry):
         mat, val, vec, do_retry = args
         return jax.lax.cond(
             do_retry,
-            lambda _: tuple(eigh_local_jacobi(mat)),
+            lambda _: tuple(fn(mat)),
             lambda _: (val, vec),
             operand=None,
         )
@@ -362,36 +364,12 @@ def _jacobi_repair_batch(b, w, v, need_retry):
     return w_rep.reshape(batch_shape + (n,)), v_rep.reshape(batch_shape + (n, n))
 
 
-def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
-    """Retry finite Hermitian matrices whose GPU eigensolve returned non-finite pairs.
-
-    Both CUDA and ROCm retry any 2D or batched inexact Hermitian stack
-    (re-solving only the failed slice(s) in a batch). CUDA logs a one-shot
-    structured warning inside traced graphs; ROCm omits the host callback
-    inside traced graphs (preserving JAX 0.9.1 persistent compile cache).
-    Non-finite inputs never trigger a retry and remain non-finite.
-    """
-    if leg not in ("ROCM", "CUDA"):
-        return w, v
-    if b.ndim < 2 or b.shape[-1] == 0 or not jnp.issubdtype(b.dtype, jnp.inexact):
-        return w, v
-    if b.ndim > 2 and math.prod(b.shape[:-2]) == 0:
-        return w, v
-
+def _retry_nonfinite_with_jacobi_body(b, w, v, *, leg: str, jacobi_fn):
     a_fin = jnp.all(jnp.isfinite(b), axis=(-2, -1))
     out_fin = (jnp.all(jnp.isfinite(w), axis=-1)
                & jnp.all(jnp.isfinite(v), axis=(-2, -1)))
     need_retry = a_fin & ~out_fin
     any_retry = jnp.any(need_retry)
-
-    if not isinstance(any_retry, jax.core.Tracer):
-        if not bool(any_retry):
-            return w, v
-        _warn_jacobi_fallback_once(leg, b.shape, b.dtype)
-        if b.ndim == 2:
-            return tuple(eigh_local_jacobi(b))
-        return _jacobi_repair_batch(b, w, v, need_retry)
-
     shape_t = tuple(int(s) for s in b.shape)
     dtype_b = b.dtype
 
@@ -405,10 +383,68 @@ def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
                 any_retry,
             )
         if b.ndim == 2:
-            return tuple(eigh_local_jacobi(b))
-        return _jacobi_repair_batch(b, w, v, need_retry)
+            return tuple(jacobi_fn(b))
+        return _jacobi_repair_batch(b, w, v, need_retry, jacobi_fn=jacobi_fn)
 
     return jax.lax.cond(any_retry, _retry, lambda _: (w, v), operand=None)
+
+
+@functools.lru_cache(maxsize=64)
+def _eager_jacobi_retry_program(leg: str, ndim: int, jacobi_fn):
+    """Cached symmetric ``lax.cond`` JIT wrapper for eager GPU Jacobi retries.
+
+    Every rank compiles and runs the exact same ``lax.cond`` program
+    regardless of whether its local matrix triggered ``any_retry``,
+    preventing single-rank ``_compile_sequence`` drift on eager calls.
+    """
+    @jax.jit
+    def _run(b, w, v):
+        return _retry_nonfinite_with_jacobi_body(
+            b, w, v, leg=leg, jacobi_fn=jacobi_fn,
+        )
+
+    return _run
+
+
+def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
+    """Retry finite Hermitian matrices whose GPU eigensolve returned non-finite pairs.
+
+    Both CUDA and ROCm retry any 2D or batched inexact Hermitian stack
+    (re-solving only the failed slice(s) in a batch; ROCm leaves complex64
+    untouched per its measured route). CUDA logs a one-shot structured warning
+    inside traced graphs; ROCm omits the host callback inside traced graphs
+    (preserving JAX 0.9.1 persistent compile cache). Eager calls route
+    symmetrically through :func:`_eager_jacobi_retry_program` so every rank
+    advances compile order identically even when only one rank fails.
+    Non-finite inputs never trigger a retry and remain non-finite.
+    """
+    if leg not in ("ROCM", "CUDA"):
+        return w, v
+    if leg == "ROCM" and b.dtype == jnp.complex64:
+        return w, v
+    if b.ndim < 2 or b.shape[-1] == 0 or not jnp.issubdtype(b.dtype, jnp.inexact):
+        return w, v
+    if b.ndim > 2 and math.prod(b.shape[:-2]) == 0:
+        return w, v
+
+    is_traced = (
+        isinstance(b, jax.core.Tracer)
+        or isinstance(w, jax.core.Tracer)
+        or isinstance(v, jax.core.Tracer)
+    )
+    if not is_traced:
+        if (
+            eigh_local_jacobi is _DEFAULT_EIGH_LOCAL_JACOBI
+            and (_operand_leg_key(b) or "").lower() == "cpu"
+        ):
+            # jaxlib's EighImplementation.JACOBI is GPU-only (NotImplementedError
+            # on CPU); this static device check is identical on all ranks and only
+            # fires when a CPU test fakes _process_leg_key without mocking Jacobi.
+            return w, v
+        return _eager_jacobi_retry_program(leg, b.ndim, eigh_local_jacobi)(b, w, v)
+    return _retry_nonfinite_with_jacobi_body(
+        b, w, v, leg=leg, jacobi_fn=eigh_local_jacobi,
+    )
 
 
 def _solve(b, *, leg=None):
@@ -492,6 +528,9 @@ def eigh_local_jacobi(a):
     v, w = jax.lax.linalg.eigh(jnp.asarray(a), symmetrize_input=True, sort_eigenvalues=True,
                                implementation=EighImplementation.JACOBI)
     return EighResult(w, v)
+
+
+_DEFAULT_EIGH_LOCAL_JACOBI = eigh_local_jacobi
 
 
 def eigh_local(a, UPLO=None, symmetrize_input=True):

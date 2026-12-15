@@ -575,7 +575,7 @@ def write_eigenvectors_stream(
         if dip_host.shape != (n_write, 3):
             raise ValueError(f"dipoles must have shape ({n_write}, 3), got {dip_host.shape}")
 
-    from common.collectives import collective_atomic_file_transaction
+    from common.collectives import collective_atomic_file_transaction, rank0_transaction
     from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.slab_io import SlabIO
     from runtime import tiles
@@ -591,16 +591,17 @@ def write_eigenvectors_stream(
     from common.progress import LoopProgress
 
     def _write_staged(staging_path):
-        if process_rank() == 0:
-            _write_eigenvectors_skeleton(
+        rank0_transaction(
+            staging_path,
+            stage="bse.eigenvectors_stream.skeleton",
+            write=lambda: _write_eigenvectors_skeleton(
                 staging_path, evals_ev,
                 n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
                 use_tda=use_tda, dipoles=dip_host, qp_rotations_file=qp_rotations_file,
                 dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
                 wfn_path=wfn_path, wfn_grid=wfn_grid, atomic=False,
-            )
-        if process_count() > 1:
-            all_gather_processes(np.int32(1))
+            ),
+        )
         with SlabIO(staging_path, mode="a", mesh=mesh) as io:
             io.create_dataset("exciton_data/eigenvectors", shape=shape, dtype=np.float64)
             if Y_all is not None:
@@ -640,6 +641,76 @@ def write_eigenvectors_stream(
                   + ("" if use_tda else " (+ coupling Y)")
                   + ("" if dipoles is None else " (+ per-state dipoles)"))
 
+
+def estimate_restart_n_mu(
+    params: dict,
+    args,
+    *,
+    restart_file: str | None = None,
+    mesh=None,
+) -> int:
+    """Rank-0-read, broadcast centroid count ``n_mu`` for BSE / exciton-bands MEMORY PLAN.
+
+    Reads ``n_rmu_logical`` (or ``downfold_provenance.attrs["mu_small"]``) from
+    the resolved restart HDF5 header on rank 0 once via ``rank0_read_payload``
+    so downfolded bundles report their true ``mu_S`` without ``P``-rank Lustre
+    MDS open storms.  Falls back to ``centroids_file`` and then the window heuristic.
+    """
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+
+    input_path = str(getattr(args, "input", "") or "")
+    probe_target = str(restart_file or input_path or ".")
+
+    def _probe() -> int:
+        rst = restart_file
+        if rst is None and input_path:
+            try:
+                from file_io.restart_bundle import _find_restart_file as _find_rst
+                rst = _find_rst(input_path)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                rst = None
+        if rst and os.path.isfile(str(rst)):
+            try:
+                with open_h5_settled(str(rst), "r") as fh:
+                    if "n_rmu_logical" in fh:
+                        n_log = int(np.asarray(fh["n_rmu_logical"])[()])
+                        if n_log > 0:
+                            return n_log
+                    if "n_rmu_logical" in fh.attrs:
+                        n_log = int(fh.attrs["n_rmu_logical"])
+                        if n_log > 0:
+                            return n_log
+                    if "downfold_provenance" in fh and "mu_small" in fh["downfold_provenance"].attrs:
+                        n_log = int(fh["downfold_provenance"].attrs["mu_small"])
+                        if n_log > 0:
+                            return n_log
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                log.debug("restart n_mu probe skipped: %s", exc)
+        cf = params.get("centroids_file")
+        if cf:
+            path = (str(cf) if os.path.isabs(str(cf))
+                    else os.path.join(os.path.dirname(os.path.abspath(input_path)), str(cf)))
+            if os.path.exists(path):
+                try:
+                    if path.endswith((".h5", ".hdf5")):
+                        with open_h5_settled(path, "r") as fh:
+                            for key in ("centroids_frac", "centroids", "r_mu"):
+                                if key in fh:
+                                    return max(1, int(fh[key].shape[0]))
+                    else:
+                        with open(path, encoding="utf-8", errors="replace") as fh:
+                            count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
+                        if count > 0:
+                            return count
+                except (OSError, KeyError, ValueError, TypeError) as exc:
+                    log.debug("centroids_file line-count probe skipped: %s", exc)
+        return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
+
+    return int(rank0_read_payload(
+        probe_target, stage="bse.estimate_restart_n_mu", read=_probe, mesh=mesh,
+    ))
+
+
 __all__ = [
     "DEFAULT_MODE",
     "DEGENERACY_TOL_RY",
@@ -649,6 +720,7 @@ __all__ = [
     "build_w_head_channel",
     "check_band_window",
     "decimate_W_q_to_subgrid",
+    "estimate_restart_n_mu",
     "load_bse_data_from_restart_sharded",
     "make_w_densifier",
     "n_pad_transitions",

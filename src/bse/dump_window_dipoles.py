@@ -31,7 +31,6 @@ for the dipole set the run used).
 import argparse
 import json
 import os
-import subprocess
 
 from runtime import debug_print, initialize_communicator_stack, read_verbose_switches
 from common.log import get_logger
@@ -86,13 +85,13 @@ def __getattr__(name: str):
 
 
 def _head():
+    from common.provenance import read_git_head_short
     root = os.environ.get("LORRAX_CHECKOUT") or os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.abspath(__file__))))
     try:
-        return subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True,
-                              text=True, timeout=30).stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
+        return read_git_head_short(root, short_len=None)
+    except Exception as exc:                                  # noqa: BLE001
+        return f"unknown:{type(exc).__name__}"
 
 
 def check_eigenvectors(eigenvectors_h5, d_alpha):

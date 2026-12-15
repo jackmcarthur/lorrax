@@ -104,8 +104,8 @@ def _round_kernels(mesh, layout="batch"):
     _take = program(lambda w, idx: jnp.take(w, idx, axis=1), (batch, rep), batch)
 
     def take(indices):
-        idx = device_put_process_local_cached(np.asarray(indices, np.int32), rep_sh)
-        return lambda w: _take(w, idx)
+        idx_np = np.asarray(indices, np.int32)
+        return lambda w: _take(w, device_put_process_local_cached(idx_np, rep_sh))
 
     def _act_body(w, dw, j, x, zs, jz, do_conj, use_z, scale_conj, factor):
         # Output and action of state x at sample j: W x, dW x (adjoints when do_conj);
@@ -131,11 +131,17 @@ def _round_kernels(mesh, layout="batch"):
     _act = program(_act_body, (batch, batch, rep, batch, rep, rep, rep, rep, rep, rep), (batch, batch))
 
     def act(conjugate, scale=None):
-        do_conj = device_put_process_local_cached(np.bool_(bool(conjugate)), rep_sh)
-        use_z = device_put_process_local_cached(np.bool_(scale is not None), rep_sh)
-        factor = device_put_process_local_cached(np.float64(0.0 if scale is None else scale[0]), rep_sh)
-        scale_conj = device_put_process_local_cached(np.bool_(False if scale is None else bool(scale[1])), rep_sh)
-        return lambda w, dw, j, x, zs, jz: _act(w, dw, j, x, zs, jz, do_conj, use_z, scale_conj, factor)
+        do_conj_np = np.bool_(bool(conjugate))
+        use_z_np = np.bool_(scale is not None)
+        factor_np = np.float64(0.0 if scale is None else scale[0])
+        scale_conj_np = np.bool_(False if scale is None else bool(scale[1]))
+        return lambda w, dw, j, x, zs, jz: _act(
+            w, dw, j, x, zs, jz,
+            device_put_process_local_cached(do_conj_np, rep_sh),
+            device_put_process_local_cached(use_z_np, rep_sh),
+            device_put_process_local_cached(scale_conj_np, rep_sh),
+            device_put_process_local_cached(factor_np, rep_sh),
+        )
 
     @lru_cache(maxsize=None)
     def act_pair(ordered):
@@ -210,16 +216,16 @@ def _round_kernels(mesh, layout="batch"):
         return mm(m, q)
 
     _signed_herm = program(lambda a, sign: sign * (a + adjoint(a)) / 2, (batch, rep), batch)
-    _pos1 = device_put_process_local_cached(np.float64(1.0), rep_sh)
-    _neg1 = device_put_process_local_cached(np.float64(-1.0), rep_sh)
+    _pos1_np = np.float64(1.0)
+    _neg1_np = np.float64(-1.0)
 
     def _stack_axis1(*a):
         return jnp.stack(a, axis=1)
 
     return SimpleNamespace(
         take=take, column=column, columns=columns,
-        negative_hermitian=lambda a: _signed_herm(a, _neg1),
-        hermitian=lambda a: _signed_herm(a, _pos1),
+        negative_hermitian=lambda a: _signed_herm(a, device_put_process_local_cached(_neg1_np, rep_sh)),
+        hermitian=lambda a: _signed_herm(a, device_put_process_local_cached(_pos1_np, rep_sh)),
         interleave=interleave, deinterleave=deinterleave,
         minus_q_partner=minus_q_partner, act=act, act_pair=act_pair,
         apply=program(_apply, (batch, batch), batch),
@@ -337,6 +343,11 @@ def _leading_subspace_batch_kernel(
 
 _SUBSPACE_EIGH_MIN_N = 512
 _PRECOMPILED_AHEAD: dict = {}
+
+
+def clear_precompile_cache() -> None:
+    """Clear cached direction-selection precompile-ahead futures."""
+    _PRECOMPILED_AHEAD.clear()
 
 
 def _compile_ahead_once(fn, *args):

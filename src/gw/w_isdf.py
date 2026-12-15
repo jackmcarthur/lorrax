@@ -248,12 +248,17 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     if (pre_key is not None and plan_ref is not None and plan_ref() is k_unfold_plan)
                     else None
                 )
+                _pre_plan = pre_hit[2] if pre_hit is not None else None
+                _pre_peak = getattr(_pre_plan, "peak_bytes", None)
                 if (
                     pre_hit is not None
                     and abs(pre_hit[0] - b_cur) <= 1.0
-                    and (pre_hit[1] <= 0.0 or room_cur >= 0.85 * pre_hit[1])
+                    and (
+                        (_pre_peak is not None and room_cur > 0.0 and float(_pre_peak) <= 0.90 * room_cur)
+                        or (_pre_peak is None and (pre_hit[1] <= 0.0 or room_cur >= 0.85 * pre_hit[1]))
+                    )
                 ):
-                    chi_plan = pre_hit[2]
+                    chi_plan = _pre_plan
                 else:
                     chi_plan = choose_chi_subtile_2d(
                         mesh_xy=mesh_xy, kgrid=kgrid, k_unfold_plan=k_unfold_plan,

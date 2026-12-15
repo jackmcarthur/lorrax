@@ -594,8 +594,7 @@ def build_realspace_random_transition_generator(
 
     def _map(r, psi_c_X, psi_v_X, V_q0):
         # r: (batch, nu_local, nk), column-sharded on y.
-        from .bse_stack_matvec import _factorized_v_tile_bytes
-        from lxkit import mark_varying
+        from .bse_stack_matvec import _factorized_v_decode_local
 
         U_partial = jnp.einsum("MN,bNk->bMk", V_q0, r)
         U = ordered_psum(U_partial, axis_name="y")  # (batch, mu_local_x, nk), mu on x
@@ -606,38 +605,11 @@ def build_realspace_random_transition_generator(
         # v is a free output index (tiled on y) -> pre-slice its y-block.  c is
         # NOT pre-sliced: the centroid (mu) contraction below is over the LOCAL
         # x-slice of mu, so it must be completed across x by a psum.  Factorize
-        # U onto psi_v_slice first and tile mu_local to <= 128 MiB/rank so we
+        # U onto psi_v_slice first via shared _factorized_v_decode_local so we
         # NEVER materialize the 4-D M_X(k, c_full, v_chunk, mu_x) tensor.
-        nk_local, nc_full, nspinor, mu_local = (int(s) for s in psi_c_X.shape)
-        b = int(U.shape[0])
         psi_v_slice = lax.dynamic_slice_in_dim(psi_v_X, v_start, v_chunk, axis=1)
         out_dtype = jnp.result_type(U.dtype, psi_c_X.dtype, psi_v_slice.dtype)
-        elem_bytes = int(jnp.dtype(out_dtype).itemsize)
-        per_mu = max(1, elem_bytes * b * nk_local * v_chunk * nspinor)
-        bm = max(1, min(mu_local, _factorized_v_tile_bytes() // per_mu))
-        if bm < mu_local and bm >= 8:
-            bm = (bm // 8) * 8
-
-        if bm >= mu_local:
-            W_v = jnp.einsum("bMk,kvsM->bkvsM", U, psi_v_slice)
-            VX_partial = jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(psi_c_X), W_v)
-        else:
-            n_mu_blk = (mu_local + bm - 1) // bm
-            exact_mu = (mu_local % bm == 0)
-
-            def _dec_step(out_acc, blk_idx):
-                m0 = jnp.minimum(blk_idx * jnp.int32(bm), jnp.int32(mu_local - bm))
-                u_blk = lax.dynamic_slice_in_dim(U, m0, bm, axis=1)
-                if not exact_mu:
-                    keep = jnp.arange(bm, dtype=jnp.int32) >= (blk_idx * jnp.int32(bm) - m0)
-                    u_blk = jnp.where(keep[None, :, None], u_blk, jnp.zeros((), dtype=u_blk.dtype))
-                pc_blk = lax.dynamic_slice_in_dim(psi_c_X, m0, bm, axis=3)
-                pv_blk = lax.dynamic_slice_in_dim(psi_v_slice, m0, bm, axis=3)
-                W_v = jnp.einsum("bMk,kvsM->bkvsM", u_blk, pv_blk)
-                return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(pc_blk), W_v), None
-
-            out_init = mark_varying(jnp.zeros((b, nc_full, v_chunk, nk_local), dtype=out_dtype), ("x", "y"))
-            VX_partial, _ = lax.scan(_dec_step, out_init, jnp.arange(n_mu_blk, dtype=jnp.int32), unroll=1)
+        VX_partial = _factorized_v_decode_local(U, psi_c_X, psi_v_slice, out_dtype)
 
         # psum over x completes the mu sum across x-slices AND scatters the
         # conduction index onto x -> (b, c_chunk_x, v_chunk_y, k).

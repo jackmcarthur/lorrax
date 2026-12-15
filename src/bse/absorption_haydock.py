@@ -311,39 +311,47 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
     dat_paths = [str(out_prefix_p.with_name(
         f"{out_prefix_p.name}_eh.dat" if label == "e"
         else f"{out_prefix_p.name}_{label}_eh.dat")) for label in labels]
-    if jax.process_index() != 0:
-        return dat_paths
-    for col, label in enumerate(labels):
-        out_dat = dat_paths[col]
-        # BerkeleyGW's four header lines only; the run's facts go to the log
-        # and to the .h5 below.
-        e = np.asarray(directions[col], dtype=np.float64)
-        write_absorption_dat(out_dat, omegas_eV, eps2[:, col], eps1[:, col],
-                             jdos[:, col], col4=HAYDOCK_COLUMN4)
-        log.info(f"[haydock] wrote {out_dat}: polarization {label} = Cartesian "
-                 f"({e[0]:.6f}, {e[1]:.6f}, {e[2]:.6f}), V_cell = {V_cell:.6f} bohr^3, "
-                 f"N_k = {nk}, eta = {eta_eV:.4f} eV, n_spin = {n_spin}, "
-                 f"n_spinor = {n_spinor}, n_iter = {n_iter}, |d| = {norms[col]:.6e}")
+    from common.collectives import rank0_transaction
+
     out_h5 = out_prefix_p.with_name(f"{out_prefix_p.name}.h5")
-    write_absorption_h5(
+
+    def _write_haydock_outputs():
+        for col, label in enumerate(labels):
+            out_dat = dat_paths[col]
+            # BerkeleyGW's four header lines only; the run's facts go to the log
+            # and to the .h5 below.
+            e = np.asarray(directions[col], dtype=np.float64)
+            write_absorption_dat(out_dat, omegas_eV, eps2[:, col], eps1[:, col],
+                                 jdos[:, col], col4=HAYDOCK_COLUMN4)
+            log.info(f"[haydock] wrote {out_dat}: polarization {label} = Cartesian "
+                     f"({e[0]:.6f}, {e[1]:.6f}, {e[2]:.6f}), V_cell = {V_cell:.6f} bohr^3, "
+                     f"N_k = {nk}, eta = {eta_eV:.4f} eV, n_spin = {n_spin}, "
+                     f"n_spinor = {n_spinor}, n_iter = {n_iter}, |d| = {norms[col]:.6e}")
+        write_absorption_h5(
+            out_h5,
+            omegas_eV=omegas_eV,
+            eps2_3pol=eps2, eps1_3pol=eps1, jdos_3pol=jdos,
+            haydock_alphas=alphas, haydock_betas=betas, haydock_norms=norms,
+            metadata={
+                "route": "haydock",
+                "V_cell_bohr3": V_cell,
+                "N_k": nk,
+                "eta_eV": eta_eV,
+                "n_spin": n_spin,
+                "n_spinor": n_spinor,
+                "n_iter": n_iter,
+                "polarizations": " ".join(labels),
+                "polarization_vectors": np.asarray(directions, dtype=np.float64).tolist(),
+                **(metadata or {}),
+            },
+        )
+        log.info(f"[haydock] wrote {out_h5}")
+
+    rank0_transaction(
         out_h5,
-        omegas_eV=omegas_eV,
-        eps2_3pol=eps2, eps1_3pol=eps1, jdos_3pol=jdos,
-        haydock_alphas=alphas, haydock_betas=betas, haydock_norms=norms,
-        metadata={
-            "route": "haydock",
-            "V_cell_bohr3": V_cell,
-            "N_k": nk,
-            "eta_eV": eta_eV,
-            "n_spin": n_spin,
-            "n_spinor": n_spinor,
-            "n_iter": n_iter,
-            "polarizations": " ".join(labels),
-            "polarization_vectors": np.asarray(directions, dtype=np.float64).tolist(),
-            **(metadata or {}),
-        },
+        stage="bse.haydock.write_outputs",
+        write=_write_haydock_outputs,
     )
-    log.info(f"[haydock] wrote {out_h5}")
     return dat_paths
 
 

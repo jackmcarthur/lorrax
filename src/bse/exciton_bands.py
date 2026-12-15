@@ -2983,30 +2983,6 @@ def _exb_timing_rows(timers: dict[str, float]) -> tuple:
     return tuple(rows)
 
 
-def _estimate_exb_n_mu(params: dict, args) -> int:
-    """Fast host-only estimate of centroid count for top-of-log MEMORY PLAN."""
-    cf = params.get("centroids_file")
-    if cf:
-        path = (str(cf) if os.path.isabs(str(cf))
-                else os.path.join(os.path.dirname(os.path.abspath(args.input)), str(cf)))
-        if os.path.exists(path):
-            try:
-                if path.endswith((".h5", ".hdf5")):
-                    from file_io.commit_state import open_h5_settled
-                    with open_h5_settled(path, "r") as fh:
-                        for key in ("centroids_frac", "centroids", "r_mu"):
-                            if key in fh:
-                                return max(1, int(fh[key].shape[0]))
-                else:
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
-                    if count > 0:
-                        return count
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug("centroids_file line-count probe skipped: %s", exc)
-    return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
-
-
 def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file: str,
                     fine_plan, qpath_summary: str, n_q_path: int, linalg_layout: str,
                     *, zeta_path: str | None = None) -> None:
@@ -3071,7 +3047,11 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
                 nk_bse = parts[0] * parts[1] * parts[2]
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("kgrid_fine estimate parse skipped: %s", exc)
-    n_mu_est = _estimate_exb_n_mu(params, args)
+    from .bse_io import estimate_restart_n_mu
+    n_mu_est = estimate_restart_n_mu(
+        params, args, restart_file=restart_file,
+        mesh=getattr(report.runtime, "mesh", None),
+    )
     m_max_est = int(getattr(args, "davidson_m_max", None) or max(10 * int(args.n_eig), 60))
     plan = build_exciton_bands_memory_plan(
         nk_bse=nk_bse, nk_coarse=nk_co, n_val=int(args.n_val), n_cond=int(args.n_cond),

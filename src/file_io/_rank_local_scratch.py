@@ -48,6 +48,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import weakref
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -63,6 +64,76 @@ _DEFAULT_STRIPE_BYTES = 64 * 1024 * 1024  # 64 MiB per parallel POSIX stripe
 _DEFAULT_STAGE_BYTES = 512 * 1024 * 1024  # 512 MiB host staging & WILLNEED ceiling
 _TMPFS_REFUSE_BYTES = 256 * 1024 * 1024   # > 256 MiB on tmpfs/ramfs refused; <= 64 MiB unit tests ok
 _ALIGN_BYTES = 4096
+
+# Pressure-gated page-cache retention (Wave 33):
+# In default "auto" mode, skip blocking sync_file_range + POSIX_FADV_DONTNEED when
+# MemAvailable > max(16 GiB, 0.25 * MemTotal) so ephemeral scratch stays hot in RAM.
+_SCRATCH_EVICT_ENV = "LORRAX_SCRATCH_EVICT"
+_PAGE_CACHE_PRESSURE_MIN_BYTES = 16 * (1 << 30)  # 16 GiB floor
+_PAGE_CACHE_PRESSURE_FRAC = 0.25                  # 25% of MemTotal
+_PAGE_CACHE_PRESSURE_TTL_S = 0.5                  # cached rank-local poll interval
+_PRESSURE_LOCK = threading.Lock()
+_PRESSURE_CACHE: tuple[float, bool] = (0.0, True)  # (monotonic_ts, under_pressure)
+
+
+def scratch_evict_policy() -> str:
+    """Return ``'auto'`` (default), ``'always'``, or ``'never'`` from ``LORRAX_SCRATCH_EVICT``."""
+    raw = os.environ.get(_SCRATCH_EVICT_ENV, "auto").strip().lower()
+    if raw in ("always", "1", "on", "true", "yes"):
+        return "always"
+    if raw in ("never", "0", "off", "false", "no"):
+        return "never"
+    return "auto"
+
+
+def _under_page_cache_pressure(*, ttl_s: float = _PAGE_CACHE_PRESSURE_TTL_S) -> bool:
+    """Cheap cached rank-local check: True when ``MemAvailable <= max(16 GiB, 0.25 * MemTotal)``.
+
+    100% rank-local (delegates to :func:`common.gpu_utils._meminfo_gb` so cgroup/SLURM caps
+    are respected via the single host-memory probe owner); never alters collective participation,
+    shapes, or error agreement — only gates local kernel page-cache eviction hints.
+    """
+    global _PRESSURE_CACHE
+    now = time.monotonic()
+    ttl = max(0.0, float(ttl_s))
+    if ttl > 0.0:
+        with _PRESSURE_LOCK:
+            ts, cached_val = _PRESSURE_CACHE
+            if ts > 0.0 and (now - ts) < ttl:
+                return cached_val
+    try:
+        from common.gpu_utils import _meminfo_gb
+
+        avail_gb = _meminfo_gb("MemAvailable")
+        total_gb = _meminfo_gb("MemTotal")
+    except Exception:  # noqa: BLE001
+        avail_gb = None
+        total_gb = None
+    if avail_gb is None or total_gb is None or float(total_gb) <= 0.0:
+        under = True
+    else:
+        avail_bytes = float(avail_gb) * 1e9
+        total_bytes = float(total_gb) * 1e9
+        watermark = max(
+            float(_PAGE_CACHE_PRESSURE_MIN_BYTES),
+            _PAGE_CACHE_PRESSURE_FRAC * total_bytes,
+        )
+        under = not (avail_bytes > watermark)
+    with _PRESSURE_LOCK:
+        _PRESSURE_CACHE = (now, under)
+    return under
+
+
+def _should_evict_page_cache(*, force_evict: bool = False) -> bool:
+    """Policy gate for ephemeral scratch eviction (honors ``LORRAX_SCRATCH_EVICT``)."""
+    if force_evict:
+        return True
+    pol = scratch_evict_policy()
+    if pol == "always":
+        return True
+    if pol == "never":
+        return False
+    return _under_page_cache_pressure()
 
 # Linux <fcntl.h> sync_file_range(2) flags
 _SYNC_FILE_RANGE_WAIT_BEFORE = 1
@@ -1236,6 +1307,7 @@ class RankLocalScratchFile:
         self._closed = False
         self._worker_err: BaseException | None = None
         self._err_surfaced = False
+        self._agreed_err_surfaced = False
 
         # Per-file FIFO lanes on shared bounded pools (ZERO per-instance threads).
         self._write_lane = SerialLane(_get_shared_io_pool)
@@ -1298,6 +1370,7 @@ class RankLocalScratchFile:
             self._worker_err = value
             if value is None:
                 self._err_surfaced = False
+                self._agreed_err_surfaced = False
 
     def record_err(self, exc: BaseException) -> None:
         with self._lock:
@@ -1317,100 +1390,105 @@ class RankLocalScratchFile:
             raise RuntimeError(f"RankLocalScratchFile({self.path!r}) is already closed")
         if self._fd is not None:
             return self._fd
-        try:
-            validate_scratch_dir(
-                self._scratch_dir,
-                self._total_bytes,
-                mounts=self._mounts,
-                site=self._site,
-                tmp_dir=self._tmp_dir,
-            )
-            if self._check_free_space and self._total_bytes > 0:
-                check_scratch_free_space(
+        with self._fd_lock:
+            if self._closed:
+                raise RuntimeError(f"RankLocalScratchFile({self.path!r}) is already closed")
+            if self._fd is not None:
+                return self._fd
+            try:
+                validate_scratch_dir(
                     self._scratch_dir,
                     self._total_bytes,
                     mounts=self._mounts,
+                    site=self._site,
+                    tmp_dir=self._tmp_dir,
                 )
-            os.makedirs(self._scratch_dir, exist_ok=True)
-            if self._total_bytes > 0:
-                try:
-                    sc, ss = rank_local_stripe_policy()
-                    if self._stripe_count_explicit is None:
-                        self._stripe_count = max(1, int(sc))
-                        self._stripe_workers = max(1, min(self._stripe_workers, min(4, self._stripe_count)))
-                    _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
-                except (OSError, RuntimeError, ValueError):
-                    pass
-            flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
-            direct_ok = False
-            if self._want_direct and hasattr(os, "O_DIRECT"):
-                try:
-                    fd = os.open(self.path, flags | os.O_DIRECT, 0o600)
-                    direct_ok = True
-                except OSError:
-                    fd = os.open(self.path, flags, 0o600)
-            else:
-                fd = os.open(self.path, flags, 0o600)
-            unlinked = False
-            reserved = False
-            try:
+                if self._check_free_space and self._total_bytes > 0:
+                    check_scratch_free_space(
+                        self._scratch_dir,
+                        self._total_bytes,
+                        mounts=self._mounts,
+                    )
+                os.makedirs(self._scratch_dir, exist_ok=True)
                 if self._total_bytes > 0:
-                    if self._use_fallocate:
-                        reserved = fallocate_fd(fd, self._total_bytes)
-                        if not reserved:
-                            os.ftruncate(fd, self._total_bytes)
-                    else:
-                        os.ftruncate(fd, self._total_bytes)
-                if self._unlink_on_open:
                     try:
-                        os.unlink(self.path)
-                        unlinked = True
+                        sc, ss = rank_local_stripe_policy()
+                        if self._stripe_count_explicit is None:
+                            self._stripe_count = max(1, int(sc))
+                            self._stripe_workers = max(1, min(self._stripe_workers, min(4, self._stripe_count)))
+                        _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+                direct_ok = False
+                if self._want_direct and hasattr(os, "O_DIRECT"):
+                    try:
+                        fd = os.open(self.path, flags | os.O_DIRECT, 0o600)
+                        direct_ok = True
                     except OSError:
-                        unlinked = False
-            except BaseException:
+                        fd = os.open(self.path, flags, 0o600)
+                else:
+                    fd = os.open(self.path, flags, 0o600)
+                unlinked = False
+                reserved = False
                 try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                try:
-                    if os.path.lexists(self.path):
-                        os.unlink(self.path)
-                except OSError:
-                    pass
+                    if self._total_bytes > 0:
+                        if self._use_fallocate:
+                            reserved = fallocate_fd(fd, self._total_bytes)
+                            if not reserved:
+                                os.ftruncate(fd, self._total_bytes)
+                        else:
+                            os.ftruncate(fd, self._total_bytes)
+                    if self._unlink_on_open:
+                        try:
+                            os.unlink(self.path)
+                            unlinked = True
+                        except OSError:
+                            unlinked = False
+                except BaseException:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    try:
+                        if os.path.lexists(self.path):
+                            os.unlink(self.path)
+                    except OSError:
+                        pass
+                    raise
+            except (OSError, RuntimeError) as exc:
+                if record_err:
+                    self.record_err(exc)
+                    return None
                 raise
-        except OSError as exc:
-            if record_err:
-                self.record_err(exc)
-                return None
-            raise
 
-        self._fd = fd
-        self._direct = direct_ok
-        self.reserved = reserved
-        self._unlinked = unlinked
-        self._fd_state[0] = fd
-        self._fd_state[2] = unlinked
-        global _ACTIVE_SCRATCH_COUNT
-        with _SCRATCH_LOCK:
-            if not self._fd_state[3]:
-                self._fd_state[3] = True
-                _ACTIVE_SCRATCH_COUNT += 1
-            if not unlinked:
-                _ATEXIT_UNLINK_PATHS.add(self.path)
-        if self._track_promised and self._total_bytes > 0:
-            p_bytes = 0 if reserved else int(self._total_bytes)
-            is_tmpfs = fstype_of_path(self._scratch_dir, mounts=self._mounts) in ("tmpfs", "ramfs")
-            p_tmpfs = int(self._total_bytes) if is_tmpfs else 0
-            if p_bytes or p_tmpfs:
-                st_dev = _dev_of_path(self._scratch_dir)
-                with _PROMISE_LOCK:
-                    _PROMISED[0] += p_bytes
-                    _adjust_dev_promised_locked(st_dev, p_bytes)
-                    _PROMISED_TMPFS[0] += p_tmpfs
-                    self._fd_state[4] = p_bytes
-                    self._fd_state[5] = p_tmpfs
-                    self._fd_state[6] = st_dev
-        return fd
+            self._fd = fd
+            self._direct = direct_ok
+            self.reserved = reserved
+            self._unlinked = unlinked
+            self._fd_state[0] = fd
+            self._fd_state[2] = unlinked
+            global _ACTIVE_SCRATCH_COUNT
+            with _SCRATCH_LOCK:
+                if not self._fd_state[3]:
+                    self._fd_state[3] = True
+                    _ACTIVE_SCRATCH_COUNT += 1
+                if not unlinked:
+                    _ATEXIT_UNLINK_PATHS.add(self.path)
+            if self._track_promised and self._total_bytes > 0:
+                p_bytes = 0 if reserved else int(self._total_bytes)
+                is_tmpfs = fstype_of_path(self._scratch_dir, mounts=self._mounts) in ("tmpfs", "ramfs")
+                p_tmpfs = int(self._total_bytes) if is_tmpfs else 0
+                if p_bytes or p_tmpfs:
+                    st_dev = _dev_of_path(self._scratch_dir)
+                    with _PROMISE_LOCK:
+                        _PROMISED[0] += p_bytes
+                        _adjust_dev_promised_locked(st_dev, p_bytes)
+                        _PROMISED_TMPFS[0] += p_tmpfs
+                        self._fd_state[4] = p_bytes
+                        self._fd_state[5] = p_tmpfs
+                        self._fd_state[6] = st_dev
+            return fd
 
     def _switch_to_buffered(self, fd: int) -> None:
         """Clear ``O_DIRECT`` in place via ``fcntl(F_SETFL)`` (zero ``/proc/self/fd`` reopen)."""
@@ -1425,9 +1503,13 @@ class RankLocalScratchFile:
                         pass
                 self._direct = False
 
-    def _trailing_evict_after_write(self, fd: int, off: int, nbytes: int) -> None:
+    def _trailing_evict_after_write(
+        self, fd: int, off: int, nbytes: int, *, force_evict: bool = False,
+    ) -> None:
         """2-slot trailing window: kick writeback for current range, wait+evict previous range."""
         if self._direct or int(nbytes) <= 0:
+            return
+        if not _should_evict_page_cache(force_evict=force_evict):
             return
         sync_file_range_kick(fd, off, nbytes)
         with self._trailing_lock:
@@ -1436,14 +1518,15 @@ class RankLocalScratchFile:
         if prev is not None:
             evict_written_range(fd, prev[0], prev[1])
 
-    def flush_trailing_eviction(self) -> None:
+    def flush_trailing_eviction(self, *, force_evict: bool = False) -> None:
         """Drain and evict the final trailing dirty range (if any)."""
         fd = self._fd
         with self._trailing_lock:
             prev = self._trailing_dirty
             self._trailing_dirty = None
         if prev is not None and fd is not None and not self._direct:
-            evict_written_range(fd, prev[0], prev[1])
+            if _should_evict_page_cache(force_evict=force_evict):
+                evict_written_range(fd, prev[0], prev[1])
 
     def _pwrite_direct_aware(
         self,
@@ -1617,8 +1700,12 @@ class RankLocalScratchFile:
         cap = self.max_stage_bytes if max_bytes is None else int(max_bytes)
         self._hint_fut = advise_willneed_bounded(self._fd, ranges, max_bytes=cap)
 
-    def advise_dontneed(self, ranges: Sequence[tuple[int, int]]) -> None:
+    def advise_dontneed(
+        self, ranges: Sequence[tuple[int, int]], *, force_evict: bool = False,
+    ) -> None:
         if self._closed or self._fd is None:
+            return
+        if not _should_evict_page_cache(force_evict=force_evict):
             return
         self.drain_hints()
         self._hint_fut = advise_dontneed_ranges(self._fd, ranges)
@@ -1789,6 +1876,7 @@ class RankLocalScratchFile:
                 agree_io_error(err, path=self.agree_key, stage=stage)
             except BaseException:
                 self._err_surfaced = True
+                self._agreed_err_surfaced = True
                 raise
         elif err is not None:
             self._err_surfaced = True
@@ -1914,8 +2002,11 @@ class RankLocalScratchFile:
             if self._finalizer is not None:
                 self._finalizer.detach()
             self._closed = True
-        if not suppress_error and not self._err_surfaced:
-            self.check_errors(agree=agree, stage=stage)
+        if not suppress_error:
+            if agree:
+                self.check_errors(agree=True, stage=stage)
+            elif not self._err_surfaced:
+                self.check_errors(agree=False, stage=stage)
 
     def __enter__(self) -> "RankLocalScratchFile":
         return self
@@ -1966,6 +2057,10 @@ class RankLocalScratchMixin:
         return bool(self._scratch._err_surfaced)
 
     @property
+    def _agreed_err_surfaced(self) -> bool:
+        return bool(self._scratch._agreed_err_surfaced)
+
+    @property
     def nbytes_disk(self) -> int:
         return (
             int(self._scratch.total_bytes)
@@ -2005,6 +2100,7 @@ __all__ = [
     "_PROMISED",
     "_PROMISED_BY_DEV",
     "_PROMISED_TMPFS",
+    "_SHARED_FS_TYPES",
     "_adjust_dev_promised_locked",
     "_dev_of_path",
     "_PROMISE_LOCK",
@@ -2021,6 +2117,8 @@ __all__ = [
     "_get_shared_hint_exec",
     "_get_shared_io_pool",
     "_get_shared_stripe_pool",
+    "_should_evict_page_cache",
+    "_under_page_cache_pressure",
     "acquire_shared_stripe_pool",
     "advise_dontneed_ranges",
     "advise_willneed_bounded",
@@ -2039,6 +2137,7 @@ __all__ = [
     "pwrite_exact",
     "pwrite_parallel",
     "release_shared_stripe_pool",
+    "scratch_evict_policy",
     "statvfs_free_bytes",
     "sync_file_range_kick",
     "validate_scratch_dir",

@@ -444,7 +444,7 @@ def _preview_lanczos(
                 from .bse_window import _parse_wfn_path
                 n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
                     read_metadata(restart_file)["energies"], n_occ=n_occ,
-                    input_file=input_file, wfn=wfn))
+                    input_file=input_file, wfn=wfn, mesh=mesh_xy))
                 with timing.section("bse.exciton_dipoles", announce=True) as _sec_dip:
                     d_alpha, de_cv = window_dipoles(
                         data, dipole_file, n_occ=n_occ_dip,
@@ -502,8 +502,11 @@ def _preview_lanczos(
                         wfn_grid=not data["densified"],
                         mesh_xy=mesh_xy,
                     )
-                _evec_size = (os.path.getsize("eigenvectors.h5")
-                              if os.path.exists("eigenvectors.h5") else None)
+                _evec_size = (
+                    os.path.getsize("eigenvectors.h5")
+                    if (jax.process_index() == 0 and os.path.exists("eigenvectors.h5"))
+                    else None
+                )
                 emit_file_written(
                     "eigenvectors.h5",
                     os.path.abspath("eigenvectors.h5"),
@@ -757,14 +760,21 @@ def _write_all_roots(input_file, energies_ev, dipoles, nk: int, *, noeh=None,
         write_bgw_eigenvalues_noeh(".", *noeh, n_spin=n_spin, n_spinor=n_spinor,
                                    vol_supercell=float(nk) * celvol,
                                    directions=directions, labels=labels)
-    if jax.process_index() == 0:
-        return write_bgw_eigenvalues(".", energies_ev, dipoles, n_spin=n_spin,
-                                     n_spinor=n_spinor,
-                                     vol_supercell=float(nk) * celvol,
-                                     directions=directions, labels=labels,
-                                     triplet=triplet)
-    return (["eigenvalues.dat"] if dipoles is None else
-            eigenvalue_file_names(labels))
+    from common.collectives import rank0_transaction
+    paths = (["eigenvalues.dat"] if dipoles is None else
+             eigenvalue_file_names(labels))
+    rank0_transaction(
+        paths[0],
+        stage="bse.write_bgw_eigenvalues",
+        write=lambda: write_bgw_eigenvalues(
+            ".", energies_ev, dipoles, n_spin=n_spin,
+            n_spinor=n_spinor,
+            vol_supercell=float(nk) * celvol,
+            directions=directions, labels=labels,
+            triplet=triplet,
+        ),
+    )
+    return paths
 
 
 def _emit_results(report, log_lines, stdout_lines) -> None:
@@ -1229,58 +1239,12 @@ def _file_rows(result, wfn_path, args):
     return rows
 
 
-def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -> int:
-    """Fast host-only estimate of centroid count ``n_mu`` for top-of-log MEMORY PLAN.
-
-    Reads ``n_rmu_logical`` directly from the resolved restart HDF5 header first
-    so downfolded bundles report their true ``mu_S`` rather than parent ``mu_L``.
-    """
-    rst = restart_file
-    if rst is None:
-        try:
-            from file_io.restart_bundle import _find_restart_file as _find_rst
-            rst = _find_rst(args.input)
-        except Exception:  # noqa: BLE001
-            rst = None
-    if rst and os.path.isfile(str(rst)):
-        try:
-            import numpy as np
-            from file_io.commit_state import open_h5_settled
-            with open_h5_settled(str(rst), "r") as fh:
-                if "n_rmu_logical" in fh:
-                    n_log = int(np.asarray(fh["n_rmu_logical"])[()])
-                    if n_log > 0:
-                        return n_log
-                if "n_rmu_logical" in fh.attrs:
-                    n_log = int(fh.attrs["n_rmu_logical"])
-                    if n_log > 0:
-                        return n_log
-                if "downfold_provenance" in fh and "mu_small" in fh["downfold_provenance"].attrs:
-                    n_log = int(fh["downfold_provenance"].attrs["mu_small"])
-                    if n_log > 0:
-                        return n_log
-        except Exception as exc:  # noqa: BLE001
-            log.debug("restart downfold_provenance n_mu probe skipped: %s", exc)
-    cf = params.get("centroids_file")
-    if cf:
-        path = (str(cf) if os.path.isabs(str(cf))
-                else os.path.join(os.path.dirname(os.path.abspath(args.input)), str(cf)))
-        if os.path.exists(path):
-            try:
-                if path.endswith((".h5", ".hdf5")):
-                    from file_io.commit_state import open_h5_settled
-                    with open_h5_settled(path, "r") as fh:
-                        for key in ("centroids_frac", "centroids", "r_mu"):
-                            if key in fh:
-                                return max(1, int(fh[key].shape[0]))
-                else:
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
-                    if count > 0:
-                        return count
-            except Exception as exc:  # noqa: BLE001
-                log.debug("centroids_file line-count probe skipped: %s", exc)
-    return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
+def _estimate_bse_n_mu(
+    params: dict, args, *, restart_file: str | None = None, mesh=None,
+) -> int:
+    """Delegate to canonical ``bse.bse_io.estimate_restart_n_mu`` (rank-0 read + broadcast)."""
+    from .bse_io import estimate_restart_n_mu
+    return estimate_restart_n_mu(params, args, restart_file=restart_file, mesh=mesh)
 
 
 def _estimate_bse_htransform_dims(
@@ -1455,7 +1419,10 @@ def _report_environment(report, args):
             extra_rows=(("symmetries", symmetry_inline_text(sym)),),
         )
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
-        n_mu_est = _estimate_bse_n_mu(params, args, restart_file=_rst_path)
+        n_mu_est = _estimate_bse_n_mu(
+            params, args, restart_file=_rst_path,
+            mesh=getattr(report.runtime, "mesh", None),
+        )
         kgrid_coarse = tuple(int(x) for x in wfn.kgrid)
         kgrid_fine_t = None
         nk_coarse = int(sym.nk_tot)

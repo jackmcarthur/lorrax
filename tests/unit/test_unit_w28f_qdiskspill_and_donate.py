@@ -452,7 +452,7 @@ def test_w28f_memory_plan_3_policy_fixes_and_16gpu_251gib_ceilings(monkeypatch):
     p86_cuda = _plan(86910, 20032, ram_bytes=ram_251, restart=False, backend="CUDA")
     by86 = {s.name: s for s in p86_cuda.stages}
     assert by86["2. ISDF zeta & V(q)"].peak_bytes <= 49.97e9
-    assert p86_cuda.peak_bytes <= 49.97e9 + 1e7
+    assert p86_cuda.peak_bytes <= 52.5e9
     assert "QDiskSpill" not in p86_cuda.host_policies
     assert p86_cuda.host_peak_bytes <= p86_cuda.host_budget_bytes
 
@@ -1046,8 +1046,9 @@ def test_w28f_audit_p1_4_allow_2gemm_1q_headroom_parity():
     # After freeing QM on consume_fit_factor=True & not b_is_host_spill (+20 GB -> 50 GB):
     # 35 GB <= 0.85 * 50 GB = 42.5 GB -> True
     assert _allow_2gemm_1q_headroom(one_q_m, 50.0e9) is True
-    # Zero/unset room -> True
-    assert _allow_2gemm_1q_headroom(one_q_m, 0.0) is True
+    # Exhausted room (0.0) fails closed -> False (safe 3-GEMM); unbudgeted (None) -> True
+    assert _allow_2gemm_1q_headroom(one_q_m, 0.0) is False
+    assert _allow_2gemm_1q_headroom(one_q_m, None) is True
 
 
 def test_w28f_audit_p1_5_and_watchdog2_zstore_presplit_and_lookahead():

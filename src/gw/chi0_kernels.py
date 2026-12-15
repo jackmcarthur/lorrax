@@ -1127,6 +1127,7 @@ class ChiSubTile2DPlan(SubTile2DGrid):
     """
 
     out_host_spill: bool = False
+    peak_bytes: float | None = None
 
 
 def _chi_row_bytes_for(*, nk: int, nk_in: int, nb_full: int, ns: int,
@@ -1374,43 +1375,9 @@ def choose_chi_subtile_2d(
         build_fn=_build_grid,
         verify_need_fn=lambda c: _pass_need(c.S_rows, c.S_cols, c.R),
     )
-    if cand is not None and int(cand.n_row_slabs) > int(cand.n_col_slabs):
-        # Prefer balanced same-area grids meeting min(S_rows, S_cols) * ns >= 128
-        # (e.g. 2x2 over 4x1) before preferring N_nu = 1 so S_rows isn't squeezed
-        # and kconv nu stays narrower (larger R).
-        area = int(cand.n_row_slabs) * int(cand.n_col_slabs)
-        cand_need = _pass_need(cand.S_rows, cand.S_cols, cand.R)
-        use_ht = (
-            headroom_target is not None
-            and 0.0 < float(headroom_target) < 0.90 * room
-            and cand_need <= min(room, float(headroom_target))
-        )
-        est_cap = float(headroom_target) if use_ht else 0.90 * room
-        ver_cap = min(room, float(headroom_target)) if use_ht else room
-        min_w = 128
-        enforce_r = local_rows * ns >= min_w
-        enforce_c = local_cols * ns >= min_w
-        bal_pairs = sorted(
-            ((b_r - b_c, b_c, b_r)
-             for b_c in range(int(cand.n_col_slabs) + 1, max_col_slabs + 1)
-             if area % b_c == 0
-             for b_r in (area // b_c,)
-             if b_c <= b_r <= max_row_slabs and (b_r - b_c) < (int(cand.n_row_slabs) - int(cand.n_col_slabs))),
-        )
-        for _, b_c, b_r in bal_pairs:
-            est_sm = max(1, -(-local_rows // b_r))
-            est_sn = max(1, -(-local_cols // b_c))
-            if (enforce_r and est_sm * ns < min_w) or (enforce_c and est_sn * ns < min_w):
-                continue
-            if _need_est(est_sm, est_sn) > est_cap:
-                continue
-            alt = _build_grid(b_r, b_c)
-            if alt is None:
-                continue
-            if (enforce_r and int(alt.S_rows) * ns < min_w) or (enforce_c and int(alt.S_cols) * ns < min_w):
-                continue
-            if _pass_need(alt.S_rows, alt.S_cols, alt.R) <= ver_cap:
-                return alt
+    if cand is not None:
+        from dataclasses import replace as _dc_replace
+        cand = _dc_replace(cand, peak_bytes=float(_pass_need(cand.S_rows, cand.S_cols, cand.R)))
     return cand
 
 

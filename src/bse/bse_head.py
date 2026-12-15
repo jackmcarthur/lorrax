@@ -115,6 +115,7 @@ def _resolve_head_params(
     cell_volume: Optional[float] = None,
     *,
     wfn=None,
+    mesh=None,
 ):
     """Resolve ``(vhead, whead, cell_volume, source)`` for q=0 head injection.
 
@@ -147,19 +148,22 @@ def _resolve_head_params(
     if cell_volume is None and wfn is not None:
         cell_volume = float(wfn.cell_volume)
     if cell_volume is None and input_file is not None:
-        try:
-            from ffi import _services
-            _services.ensure_on_path()
-            from wfn_loader import WfnLoader
-            with WfnLoader(_parse_wfn_path(input_file)) as _wfn:
+        from ffi import _services
+        _services.ensure_on_path()
+        from file_io.commit_state import agreed_path_exists
+        from wfn_loader import WfnLoader
+        wfn_path = _parse_wfn_path(input_file)
+        if agreed_path_exists(wfn_path, mesh=mesh):
+            with WfnLoader(wfn_path, mesh=mesh) as _wfn:
                 cell_volume = float(_wfn.cell_volume)
-        except Exception as exc:
-            log.warning(f"BSE head: cell_volume unresolved ({exc}); skipping head",
-                        extra=message(
-                            id="bse_head_cell_volume_unresolved",
-                            found=("cell volume", f"unresolved ({exc})"),
-                            needs="the WFN.h5 cell volume to build the q=0 head",
-                            fix="point wfn_file in the deck at a readable WFN.h5"))
+        else:
+            log.warning(
+                f"BSE head: cell_volume unresolved (WFN.h5 not found at {wfn_path}); skipping head",
+                extra=message(
+                    id="bse_head_cell_volume_unresolved",
+                    found=("cell volume", f"WFN.h5 missing at {wfn_path}"),
+                    needs="the WFN.h5 cell volume to build the q=0 head",
+                    fix="point wfn_file in the deck at a readable WFN.h5"))
             cell_volume = None
     return vhead, whead, cell_volume, source
 

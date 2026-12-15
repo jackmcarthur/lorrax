@@ -261,16 +261,23 @@ def shell_positions(shell_slots, sel):
     return pos
 
 
-def _allow_2gemm_1q_headroom(one_q_m: int | float, eff_room_1q: int | float) -> bool:
+def _allow_2gemm_1q_headroom(
+    one_q_m: int | float, eff_room_1q: int | float | None,
+) -> bool:
     """True when 1-q 2-GEMM finalize (``~3.5*M`` live HBM) fits within ``0.85 * eff_room_1q``.
 
     Shared between :meth:`ZetaG.precompile_contract_v_ahead` and
     :meth:`ZetaG._contract_v_face` so ahead compilation and runtime execution
     agree 100% on 2-GEMM vs 3-GEMM selection (zero wasted XLA compiles).
+    ``None`` means unbudgeted (allow); ``<= 0.0`` means HBM exhausted and fails
+    closed (``False``, forcing safe 3-GEMM).
     """
-    if float(eff_room_1q) <= 0.0:
+    if eff_room_1q is None:
         return True
-    return 3.5 * float(one_q_m) <= 0.85 * float(eff_room_1q)
+    eff = float(eff_room_1q)
+    if eff <= 0.0:
+        return False
+    return 3.5 * float(one_q_m) <= 0.85 * eff
 
 
 def _allow_2gemm_for_branch(
@@ -278,14 +285,16 @@ def _allow_2gemm_for_branch(
     Q: int,
     one_q_m: int | float,
     qm_bytes: int | float,
-    agreed_room: int | float,
+    agreed_room: int | float | None,
     use_1q_host_v: bool,
     b_is_host_spill: bool,
     consume_fit_factor: bool,
 ) -> bool:
     """Enforce ``_allow_2gemm_1q_headroom`` across ALL branches (1-q host, Q==1, resident Q>1)."""
-    if float(agreed_room) <= 0.0:
+    if agreed_room is None:
         return True
+    if float(agreed_room) <= 0.0:
+        return False
     if use_1q_host_v:
         eff_room = float(agreed_room) + (
             float(qm_bytes) if (not b_is_host_spill and bool(consume_fit_factor)) else 0.0
@@ -1003,9 +1012,10 @@ class ZetaG:
         if b_is_host_spill:
             B_host = self.L_q
             owns_b_host = bool(consume_fit_factor)
+            _b_spill_kind = "QDiskSpill" if is_disk_spill(self.L_q) else "QHostSpill"
             log.info(
                 f"  [ISDF 1-q V_q] reusing pre-staged B_host ({qm_bytes / 1e9:.2f} GB/rank) "
-                f"from QHostSpill across Q={Q} 1-q passes (zero re-spill, with_v={bool(with_v)}, "
+                f"from {_b_spill_kind} across Q={Q} 1-q passes (zero re-spill, with_v={bool(with_v)}, "
                 f"2gemm={bool(use_2gemm)})"
             )
             if consume_fit_factor:
@@ -1373,7 +1383,9 @@ def _face_room(room_hint: int | None = None) -> int:
     raw = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
     if raw < (256 << 20):
         return raw
-    return memory.snap_pow2_bucket(raw, floor=256 << 20, ceil=1 << 50, sub_octave=8)
+    return memory.room_cap_bytes(
+        1.0, floor=256 << 20, ceil=1 << 50, room_bytes=raw, sub_octave=8,
+    )
 
 
 def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,

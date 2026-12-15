@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 	BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
 	read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
 	resolve_eigh_backend = resolve_four_current_representation = _LAZY
-	load_pseudopotentials = print_atomic_structure = _LAZY
+	load_pseudopotentials = load_pseudopotentials_agreed = print_atomic_structure = _LAZY
 	padded_gvectors = momentum_matrix_k = _LAZY
 	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
 	band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = _LAZY
@@ -98,7 +98,9 @@ def _load_deps():
 		resolve_distrib_la_batched_route, resolve_eigh_backend,
 	)
 	from common.four_current_model import resolve_four_current_representation
-	from psp.pseudos import load_pseudopotentials, print_atomic_structure
+	from psp.pseudos import (
+		load_pseudopotentials, load_pseudopotentials_agreed, print_atomic_structure,
+	)
 	from psp.dft_operators import padded_gvectors, momentum_matrix_k
 	import psp.vnl_ops as vnl_ops
 	from file_io.dipole import (
@@ -1152,8 +1154,12 @@ def _publish_dft_velocity(args, H_v, psi_G, *, return_collapsed_position: bool =
             pt_path, H_v, psi_G,
             return_collapsed_position=return_collapsed_position, **kwargs)
     except ValueError as exc:
-        if jax.process_index() == 0 and pt_path.exists():
-            os.remove(pt_path)
+        from common.collectives import rank0_transaction
+        rank0_transaction(
+            pt_path,
+            stage="pt_drop_velocity_cleanup",
+            write=lambda: os.remove(pt_path) if pt_path.exists() else None,
+        )
         _note_parallel_transport_dropped(args, exc)
         log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return (None, None) if return_collapsed_position else None
@@ -1171,6 +1177,7 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
     says why, and the dipole step continues.
     """
     import os
+    from common.collectives import rank0_transaction
     if not getattr(args, "parallel_transport_defaulted", False):
         complete_parallel_transport(pt_path, **kwargs)
         return pt_path
@@ -1178,13 +1185,19 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
     try:
         complete_parallel_transport(pt_path, **kwargs)
     except ValueError as exc:
-        if jax.process_index() == 0 and Path(pt_path).exists():
-            os.remove(pt_path)
+        rank0_transaction(
+            pt_path,
+            stage="pt_drop_link_cleanup",
+            write=lambda: os.remove(pt_path) if Path(pt_path).exists() else None,
+        )
         _note_parallel_transport_dropped(args, exc)
         log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return None
-    if jax.process_index() == 0:
-        os.replace(pt_path, final)
+    rank0_transaction(
+        final,
+        stage="pt_publish_final",
+        write=lambda: os.replace(pt_path, final),
+    )
     return final
 
 
@@ -2021,20 +2034,6 @@ def _run_static_gauge_hall_only(
     return 0
 
 
-def _load_pseudopotentials_agreed(pseudo_dir: str, *, mesh):
-	"""Discover and parse ``*.upf`` in ``pseudo_dir`` on rank 0 once and broadcast to all ranks."""
-	import pickle
-	from file_io.commit_state import rank0_read_payload
-
-	raw_ps = rank0_read_payload(
-		pseudo_dir,
-		stage="dipole.load_pseudopotentials",
-		read=lambda: pickle.dumps(load_pseudopotentials(pseudo_dir)),
-		mesh=mesh,
-	)
-	return pickle.loads(raw_ps)
-
-
 def main(argv=None):
 	parser, args = parse_args(argv)
 	input_path = Path(args.input).resolve()
@@ -2139,13 +2138,15 @@ def main(argv=None):
 
 		log.debug("\nScanning for pseudopotential files...")
 		searched = [str(args.pseudo_dir)] if args.pseudo_dir else [str(input_path.parent)]
-		pseudos = _load_pseudopotentials_agreed(searched[0], mesh=RUNTIME.mesh)
+		pseudos = load_pseudopotentials_agreed(
+			searched[0], mesh=RUNTIME.mesh, stage="dipole.load_pseudopotentials")
 		if not pseudos and not args.pseudo_dir:
 			# Also try the QE subdirectory (common sandbox layout)
 			for fallback in [str(input_path.parent / '..' / 'qe' / 'scf'),
 							 str(input_path.parent / '..' / 'qe' / 'nscf')]:
 				searched.append(fallback)
-				pseudos = _load_pseudopotentials_agreed(fallback, mesh=RUNTIME.mesh)
+				pseudos = load_pseudopotentials_agreed(
+					fallback, mesh=RUNTIME.mesh, stage="dipole.load_pseudopotentials")
 				if pseudos:
 					log.debug(f"Found pseudopotentials in {fallback}")
 					break

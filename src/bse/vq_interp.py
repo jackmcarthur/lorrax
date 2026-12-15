@@ -3209,7 +3209,9 @@ def _refit_q_batch_size(n_u: int, nk: int, nb: int, n_mu: int, rank: int,
         + int(nk) * int(nb) * int(rank) * 16)
     room = shared_device_room("vq_interp.refit_vq_batch")
     if isinstance(room, (int, np.integer)) and int(room) > 0:
-        return max(1, min(int(n_u), int(room) // (4 * bytes_per_q_dev)))
+        from lxkit import memory
+        cap = memory.room_cap_bytes(0.25, floor=1, ceil=1 << 60, room_bytes=int(room))
+        return max(1, min(int(n_u), cap // bytes_per_q_dev))
     return max(1, min(int(n_u), int(tile_units(bytes_per_q_dev, int(n_u)))))
 
 

@@ -2002,6 +2002,7 @@ def select_subtile_2d_grid(
     ns: int = 1,
     min_subtile_width: int = 128,
     n_tau_eff: int | None = None,
+    on_pass_target=None,
 ):
     """Select the smallest-area 2D ``(n_row, n_col)`` sub-tile grid fitting ``room_bytes``.
 
@@ -2056,16 +2057,62 @@ def select_subtile_2d_grid(
         for n_col in range(1, max_c + 1)
         if not (n_row == 1 and n_col == 1)
     )
-    passes: list[tuple[float, float]] = []
+    passes: list[tuple[float, float, int | None]] = []
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
         if 0.0 < ht < base_target:
-            passes.append((ht, min(room, ht)))
-    passes.append((base_target, room))
+            ht_max_area = (
+                (16 if (nt_eff is not None and nt_eff >= 32) else 8)
+                if ht >= 0.70 * base_target else None
+            )
+            passes.append((ht, min(room, ht), ht_max_area))
+    passes.append((base_target, room, None))
 
-    for target, verify_cap in passes:
-        for _area, _diff, n_col, n_row in candidates:
-            if max_area is not None and (n_row * n_col > max_area or (1 + n_col) > max_c_summa):
+    def _refine_balanced(cand, target: float, verify_cap: float, pass_max_area: int | None):
+        c_nr = getattr(cand, "n_row_slabs", None)
+        c_nc = getattr(cand, "n_col_slabs", None)
+        if c_nr is None or c_nc is None or int(c_nr) <= int(c_nc):
+            return cand
+        area = int(c_nr) * int(c_nc)
+        if pass_max_area is not None and area > pass_max_area:
+            return cand
+        bal_pairs = sorted(
+            ((b_r - b_c, b_c, b_r)
+             for b_c in range(int(c_nc) + 1, max_c + 1)
+             if area % b_c == 0
+             for b_r in (area // b_c,)
+             if b_c <= b_r <= max_r and (b_r - b_c) < (int(c_nr) - int(c_nc))),
+        )
+        for _, b_c, b_r in bal_pairs:
+            if max_area is not None and (b_r * b_c > max_area or (1 + b_c) > max_c_summa):
+                continue
+            est_sm = max(1, int(math.ceil(L_r / b_r)))
+            est_sn = max(1, int(math.ceil(L_c / b_c)))
+            if (enforce_min_r and est_sm * ns_i < min_w) or (enforce_min_c and est_sn * ns_i < min_w):
+                continue
+            if float(need_bytes_fn(est_sm, est_sn)) > target:
+                continue
+            alt = build_fn(b_r, b_c)
+            if alt is None:
+                continue
+            a_sr = getattr(alt, "S_rows", None)
+            a_sc = getattr(alt, "S_cols", None)
+            if a_sr is not None and enforce_min_r and int(a_sr) * ns_i < min_w:
+                continue
+            if a_sc is not None and enforce_min_c and int(a_sc) * ns_i < min_w:
+                continue
+            if verify_need_fn is not None and float(verify_need_fn(alt)) > verify_cap:
+                continue
+            return alt
+        return cand
+
+    for target, verify_cap, pass_max_area in passes:
+        if on_pass_target is not None:
+            on_pass_target(target)
+        for area, _diff, n_col, n_row in candidates:
+            if pass_max_area is not None and area > pass_max_area:
+                continue
+            if max_area is not None and (area > max_area or (1 + n_col) > max_c_summa):
                 continue
             s_mu = max(1, int(math.ceil(L_r / n_row)))
             s_nu = max(1, int(math.ceil(L_c / n_col)))
@@ -2086,7 +2133,7 @@ def select_subtile_2d_grid(
                 continue
             if verify_need_fn is not None and float(verify_need_fn(cand)) > verify_cap:
                 continue
-            return cand
+            return _refine_balanced(cand, target, verify_cap, pass_max_area)
     return None
 
 

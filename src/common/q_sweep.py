@@ -112,7 +112,9 @@ def choose_q_batch_width(
         k = min(int(max_mult), k_fit, k_q)
         if max_stage_bytes is not None:
             k = min(k, max(1, int(max_stage_bytes) // max(1, int(mat_bytes))))
-        return p * k if k >= 1 else 1
+        if k < 1:
+            return 1
+        return (1 << (k.bit_length() - 1)) * p
 
     whole_ws = 2.0 * mat_bytes
     min_b = p if p > 1 else 2

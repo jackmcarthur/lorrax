@@ -777,6 +777,19 @@ def _band_slice_update_dev(dev=None):
     return _PROGRAMS[key]
 
 
+def _balanced_ch_step(ch_loc: int, per_ch: int) -> int:
+    """Balanced channel chunk <= _GRID_BUILD_BYTES // per_ch without exact-divisor collapse."""
+    if ch_loc <= 0:
+        return 1
+    if ch_loc * per_ch <= _GRID_BUILD_BYTES:
+        return ch_loc
+    raw_step = max(1, int(_GRID_BUILD_BYTES // max(1, per_ch)))
+    if raw_step >= ch_loc:
+        return ch_loc
+    n_chunks = -(-ch_loc // raw_step)
+    return max(1, -(-ch_loc // n_chunks))
+
+
 def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds, mesh, w: int, sigma: float,
                       card: float | None = None, *, band_slice: tuple[int, int] | None = None,
                       allow_over_card: bool = False):
@@ -821,12 +834,7 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
     n_g = int(miller.shape[1])
     shape_u = (n_slots,) + grid + (ch_loc,)
     per_ch = int(np.prod(grid)) * 16
-    raw_ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
-    ch_step = raw_ch_step
-    if ch_step < ch_loc:
-        cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
-        if cdiv > 1 and cdiv >= max(1, ch_step // 2):
-            ch_step = cdiv
+    ch_step = _balanced_ch_step(ch_loc, per_ch)
     read_ch_slice = getattr(read_psi_G, "read_channel_slice", None)
     read_row_slice = getattr(read_psi_G, "read_row_slice", None)
     cache_all_k = (nk_stored * n_ch * n_g * 16 <= _HOST_STAGE_BYTES)
@@ -1162,12 +1170,7 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
         beta = _en.default_beta(w, sigma)
         n_g = int(miller.shape[1])
         per_ch = int(np.prod(grid)) * 16
-        raw_ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
-        ch_step = raw_ch_step
-        if ch_step < ch_loc:
-            cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
-            if cdiv > 1 and cdiv >= max(1, ch_step // 2):
-                ch_step = cdiv
+        ch_step = _balanced_ch_step(ch_loc, per_ch)
         by_slot = NamedSharding(mesh, P(axes))
         dev_s0 = []
         for dev, idx in by_slot.addressable_devices_indices_map((n_slots,) + grid + (ch_loc,)).items():
@@ -1248,12 +1251,7 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
     beta = _en.default_beta(w, sigma)
     n_g = int(miller.shape[1])
     per_ch = int(np.prod(grid)) * 16
-    raw_ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
-    ch_step = raw_ch_step
-    if ch_step < ch_loc:
-        cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
-        if cdiv > 1 and cdiv >= max(1, ch_step // 2):
-            ch_step = cdiv
+    ch_step = _balanced_ch_step(ch_loc, per_ch)
     read_ch_slice = getattr(read_psi_G, "read_channel_slice", None)
     by_slot = NamedSharding(mesh, P(axes))
     dev_s0 = []
@@ -3487,7 +3485,7 @@ def _batched_pcg_solve(matvec_fn, precond_fn, b_loc, x0_loc, mesh, *,
     own_consts = (ones_h.nbytes > 65536)
 
     dn_b = ops["dot_norms"](b_loc, b_loc)
-    b_norm2 = np.maximum(np.asarray(dn_b.addressable_data(0)[0], dtype=np.float64), 0.0)
+    b_norm2 = np.maximum(np.asarray(dn_b.addressable_data(0), dtype=np.float64)[0], 0.0)
     dn_b.delete()
     b_norm = np.sqrt(b_norm2)
     b_frob = float(np.sqrt(max(float(np.sum(b_norm2)), 1e-30)))
@@ -3510,7 +3508,7 @@ def _batched_pcg_solve(matvec_fn, precond_fn, b_loc, x0_loc, mesh, *,
 
     def _dot_re_host(a_arr, b_arr):
         dn = ops["dot_norms"](a_arr, b_arr)
-        out_h = np.asarray(dn.addressable_data(0)[2], dtype=np.float64)
+        out_h = np.asarray(dn.addressable_data(0), dtype=np.float64)[2]
         dn.delete()
         return out_h
 
@@ -4749,7 +4747,8 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
             pcg.get("L_host", {}).clear()
             pcg.get("coup_refs", {}).clear()
         host_ram_proc_init = _refresh_host_ram_proc() if (pcg_on or FACE_GRAM_ALL_Q) else 0.0
-        host_cap_init = max(0.0, _UNIFIED_HOST_FRACTION * host_ram_proc_init - u_grid_proc) if pcg_on else 0.0
+        # host_bytes_per_process(1.0) reads live MemAvailable, which already reflects allocated u_grid_spill.
+        host_cap_init = max(0.0, _UNIFIED_HOST_FRACTION * host_ram_proc_init) if pcg_on else 0.0
         if pcg_on:
             l_bytes_list = sorted(
                 ((4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0))

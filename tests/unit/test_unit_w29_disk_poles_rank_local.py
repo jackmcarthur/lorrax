@@ -680,7 +680,7 @@ def test_w29_7_agree_io_error_before_collectives_across_all_disk_pole_paths(tmp_
         events.clear()
         monkeypatch.setattr(rls, "pread_exact", _fail_on_call(1, "ci_eio"))
         with pytest.raises(RuntimeError, match="GATE io_global_commit.*ci_eio"):
-            st1.count_invalid()
+            st1.count_invalid(force_scan=True)
         assert events == [("agree", "disk_poles.count_invalid:OSError")]
     finally:
         monkeypatch.setattr(rls, "pread_exact", orig_pread)

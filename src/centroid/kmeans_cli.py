@@ -1621,7 +1621,9 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
     # No collective below this point, so gating cannot deadlock.  Rows on
     # the FFT box are the box spelling (no lattice line, ``%.6f``
     # coordinates); refined rows carry ``centroid lattice: M1 M2 M3``.
-    if process_rank() == 0:
+    from common.collectives import rank0_transaction
+
+    def _write_centroids():
         from file_io.centroids import write_centroid_file
         write_centroid_file(out_file, indices, sel.lattice, fft_grid,
                             header=header)
@@ -1636,6 +1638,12 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
         # The table's own header is the selection's full record.
         log.debug("centroid table header", extra=record(
             "centroids.header", file=out_file, lines=header.splitlines()))
+
+    rank0_transaction(
+        out_file,
+        stage="kmeans.write_centroids",
+        write=_write_centroids,
+    )
     stages.end()
 
     selection_wall = time.perf_counter() - selection_start

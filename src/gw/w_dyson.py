@@ -594,12 +594,13 @@ def dyson_sym_sweep_1q(
         if (b_q == 1 and p.backend == "cusolvermp") else 0
     )
     ctx_b = int(dyson_contexts(str(mesh_platform(mesh_xy))).fixed)
+    ctx_eff = 0.0 if b_q > 1 else float(ctx_b)
     if b_q > 1:
         est_peak_with_f = (
-            float(f_bytes) + float(6 * b_q + 2 * ranks) * float(tile_bytes) + float(ctx_b)
+            float(f_bytes) + float(6 * b_q + 2 * ranks) * float(tile_bytes) + ctx_eff
         )
     else:
-        est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + float(ctx_b)
+        est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + ctx_eff
 
     use_direct_batch_out = bool(
         output_layout == "batch" and on_q_solved is None and b_q > 1
@@ -897,10 +898,11 @@ def _run_1q_host_staged_dyson(
     progress_title: str | None = None,
     donate_v: bool = False,
     sync_last_when_no_output: bool = False,
+    batch_q: int = 1,
 ):
-    """Unified 1-q host-staged Dyson executor routed through :func:`common.q_sweep.staged_q_sweep`."""
+    """Unified 1-q / batched ``k * P`` host-staged Dyson executor routed through :func:`common.q_sweep.staged_q_sweep`."""
     from common import collectives
-    from common.q_sweep import staged_q_sweep
+    from common.q_sweep import concat_face_q, slice_face_q, staged_q_sweep
 
     del n_ext, donate_v
     if not collectives.is_host_spill(chi_flat):
@@ -914,6 +916,7 @@ def _run_1q_host_staged_dyson(
         )
     out_shape = tuple(int(s) for s in chi_flat.shape)
     nb = out_shape[0]
+    eff_bq = 1 if v_slice_fn is not None else max(1, int(batch_q))
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
     out_spill = (
         out_host if out_host is not None else
@@ -927,11 +930,23 @@ def _run_1q_host_staged_dyson(
     if release_chi_on_consume:
         consume_idx.add(1)
 
+    def _sync_if_last(arr, q_idx: int) -> None:
+        if (sync_last_when_no_output and q_idx == nb - 1
+                and not getattr(async_writer, "has_pending", bool(getattr(async_writer, "_pending", None)))):
+            if (isinstance(arr, jax.Array)
+                    and not isinstance(arr, jax.core.Tracer)
+                    and not arr.is_deleted()):
+                jax.block_until_ready(arr)
+            else:
+                jax.effects_barrier()
+
     def _step(chunk_in, q_chunk, _pos_chunk, _reload):
+        qn = len(q_chunk)
         q0 = q_chunk[0]
         V_c = None
         chi_c = chunk_in[1]
         W_c = None
+        out_parts: list = []
         try:
             if v_slice_fn is not None:
                 with timing.section("dyson.1q_h2d"):
@@ -948,31 +963,64 @@ def _run_1q_host_staged_dyson(
                     collectives.release_host_spill(V_c)
                 V_c = None
             if on_q_solved is not None:
-                res = (
-                    on_q_solved(q0, W_c, V_c) if pass_v_to_callback
-                    else on_q_solved(q0, W_c)
-                )
-                if res is not None:
-                    if res is not W_c:
-                        collectives.release_host_spill(W_c)
-                    W_c = res
+                if qn == 1 and int(W_c.shape[0]) == 1:
+                    res = (
+                        on_q_solved(q0, W_c, V_c) if pass_v_to_callback
+                        else on_q_solved(q0, W_c)
+                    )
+                    if res is not None:
+                        if res is not W_c:
+                            collectives.release_host_spill(W_c)
+                        W_c = res
+                else:
+                    for i_c, q_i in enumerate(q_chunk):
+                        w_i = slice_face_q(W_c, i_c, 1, mesh_xy)
+                        v_i = slice_face_q(V_c, i_c, 1, mesh_xy) if (pass_v_to_callback and V_c is not None) else None
+                        try:
+                            res_i = (
+                                on_q_solved(q_i, w_i, v_i) if pass_v_to_callback
+                                else on_q_solved(q_i, w_i)
+                            )
+                            if res_i is not None:
+                                if res_i is not w_i:
+                                    collectives.release_host_spill(w_i)
+                                w_i = res_i
+                            if v_i is not None and v_i is not w_i:
+                                collectives.release_host_spill(v_i)
+                            v_i = None
+                            if has_out:
+                                out_parts.append(w_i)
+                                w_i = None
+                            else:
+                                _sync_if_last(w_i, q_i)
+                                collectives.release_host_spill(w_i)
+                                w_i = None
+                        except BaseException:
+                            collectives.release_host_spill(w_i)
+                            collectives.release_host_spill(v_i)
+                            raise
+                    collectives.release_host_spill(W_c)
+                    W_c = None
+                    if pass_v_to_callback:
+                        collectives.release_host_spill(V_c)
+                        V_c = None
+                    if has_out:
+                        W_c = concat_face_q(out_parts, mesh_xy, release_parts=True)
+                        out_parts.clear()
+                    return W_c
             if pass_v_to_callback:
                 if W_c is not V_c:
                     collectives.release_host_spill(V_c)
                 V_c = None
             if not has_out:
-                if (sync_last_when_no_output and q0 == nb - 1
-                        and not getattr(async_writer, "has_pending", bool(getattr(async_writer, "_pending", None)))):
-                    if (isinstance(W_c, jax.Array)
-                            and not isinstance(W_c, jax.core.Tracer)
-                            and not W_c.is_deleted()):
-                        jax.block_until_ready(W_c)
-                    else:
-                        jax.effects_barrier()
+                _sync_if_last(W_c, q_chunk[-1])
                 collectives.release_host_spill(W_c)
                 W_c = None
             return W_c
         except BaseException:
+            for part in out_parts:
+                collectives.release_host_spill(part)
+            out_parts.clear()
             collectives.release_host_spill(W_c)
             if v_slice_fn is not None:
                 collectives.release_host_spill(V_c)
@@ -981,7 +1029,8 @@ def _run_1q_host_staged_dyson(
     staged_q_sweep(
         range(nb),
         mesh_xy=mesh_xy,
-        batch_q=1,
+        batch_q=eff_bq,
+        pad_mode="zero",
         inputs=(None if v_slice_fn is not None else V_flat, chi_flat),
         consume_inputs=frozenset(consume_idx),
         outputs=((out_spill,) if has_out else ()),
@@ -1711,8 +1760,25 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             return solve_fn(V_q, chi0_q, pref)
         # Local solve_fn is a @jax.jit (has .lower); distributed solve_fn is _solve_dist.
         if hasattr(solve_fn, "lower"):
+            from common.gpu_utils import device_budget_bytes
+            from common.q_sweep import choose_q_batch_width
+            from lxkit import memory as _lx_mem
+
             solve_1q = _get_w_solve_fn(
                 mesh_xy, 1, int(chi0_q.shape[1]), int(n_logical), mode="local")
+            b_q_loc = 1
+            ranks_loc = int(mesh_xy.size)
+            if v_slice_fn is None and ranks_loc > 1 and nq_arg >= ranks_loc:
+                _r_loc = _lx_mem.room_or_none(bucketed=True)
+                if _r_loc is None:
+                    try:
+                        _r_loc = float(device_budget_bytes())
+                    except Exception:
+                        _r_loc = 0.0
+                b_q_loc = choose_q_batch_width(
+                    nq_arg, int(chi0_q.shape[1]), mesh_xy, float(_r_loc),
+                    matrices_per_q=5.0, max_mult=16, allow_batch_reshard=True,
+                )
             res = _run_1q_host_staged_dyson(
                 V_q, chi0_q, pref,
                 solve_1q_fn=solve_1q,
@@ -1725,7 +1791,8 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 release_chi_on_consume=release_chi,
                 write_output=write_output,
                 async_writer=async_writer, progress_title=progress_title,
-                donate_v=False, sync_last_when_no_output=False)
+                donate_v=False, sync_last_when_no_output=False,
+                batch_q=b_q_loc)
         else:
             res = solve_fn(
                 V_q, chi0_q, pref,

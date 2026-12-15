@@ -42,11 +42,11 @@ CONTEXT = 3.6 * GB
 SECOND_CONTEXT = 0.0
 #: A100 opt-in shared memory per block: the mathdx mode-7 single arm (no run-time scratch).
 OPTIN_SMEM = 166912
-#: Host bytes per rank beside the Z store: MoS2/hBN N_mu 3264-16320 at P = 4 measured
-#: 5.7-8.8 GB/rank above it (the process, the psi(G) read staging); the CUDA planner's
+#: Host process/runtime overhead per rank (Python/JAX/cuBLAS/MPI baseline; ``psi(G)``
+#: staging is accounted explicitly in ``z_plan.psi_host_bytes``).  The CUDA planner's
 #: host share is 0.8 of a Perlmutter GPU node's 256 GB over its 4 ranks, while ROCm/Frontier
 #: uses 0.8 of a 512 GiB node over its 8 GCDs (~54.98 GB/rank).
-HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
+HOST_BASE, HOST_SHARE = 2.0e9, 0.8 * 256e9 / 4
 ROCM_HOST_SHARE = 0.8 * 512.0 * (1024.0 ** 3) / 8.0
 
 
@@ -166,6 +166,55 @@ def _platform_contexts(
         )
         ctx1 += max(0.0, peer_prov)
     return ctx1, ctx2
+
+
+def effective_linalg_resident_peak(
+    *,
+    psi_dev_bytes: float = 0.0,
+    faces_bytes: float = 0.0,
+    m_bytes: float,
+    n_q: int,
+    ranks: int,
+    is_cuda: bool = True,
+    ctx_bytes: float = 0.0,
+    linalg: str | None = None,
+    tiles_mesh: bool = True,
+    budget_bytes: float | None = None,
+) -> float:
+    """Effective per-rank resident ``eigh`` peak (bytes), avoiding unconditional cuSOLVERMp ctx tax.
+
+    Under ``linalg != "distributed"``, local-batch ``eigh`` runs with zero
+    distributed provider context (``ctx_bytes = 0``).  When mesh-tiled and
+    eligible (not ``n_q < ranks`` with ``5.5 * n^2 > 3 GiB``), returns
+    ``min(local_peak_with_0_ctx, dist_peak_with_ctx)`` matching
+    :mod:`gw.isdf_fitting` so small/medium runs are never pushed into host-staged
+    CCT or Tier-3 ``host_passes`` by an unpaid 3.6 GB cuSOLVERMp context.
+    """
+    nq = max(1, int(n_q))
+    p = max(1, int(ranks))
+    m = max(0.0, float(m_bytes))
+    n2 = float(p) * m
+    qm = float(nq) * m
+    psi_dev = max(0.0, float(psi_dev_bytes))
+    faces = max(0.0, float(faces_bytes))
+    ctx = max(0.0, float(ctx_bytes))
+    dist_mult = (3.0 if nq > 1 else 4.0) if is_cuda else (5.0 if nq > 1 else 6.0)
+    dist_peak = psi_dev + faces + qm + dist_mult * m + ctx
+    if linalg is None:
+        linalg_mode = str(memory.run().get("linalg", "auto") or "auto").strip().lower()
+    else:
+        linalg_mode = str(linalg).strip().lower()
+    if linalg_mode == "distributed" or not bool(tiles_mesh):
+        return dist_peak
+    single_ws = 5.5 * n2
+    if nq < p and single_ws > float(3 << 30):
+        return dist_peak
+    q_per_rank = (nq + p - 1) // p
+    local_ws = float(max(1, q_per_rank)) * single_ws
+    local_peak = psi_dev + faces + 2.0 * qm + local_ws
+    if budget_bytes is not None and float(budget_bytes) > 0.0 and local_peak > float(budget_bytes):
+        return dist_peak
+    return min(local_peak, dist_peak)
 
 
 def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dict:
@@ -314,7 +363,8 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 return_host_spill: bool | None = None,
                 host_budget: float | None = None,
                 ctx1_pending: float | None = None,
-                z_plan_override=None) -> tuple[float, bool]:
+                z_plan_override=None,
+                linalg: str = "auto") -> tuple[float, bool]:
     """Post-W22/W24/W27D 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
 
     Resident: ``2*QM + F + M + 16*(Q+6)*mu*g_tile/P``.
@@ -354,6 +404,8 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 )
             else:
                 ctx1_eff = float(ctx1_pending)
+            px_v, py_v = _mesh_shape(P, mesh_shape)
+            tiles_mesh_v = (u["mu"] % px_v == 0 and u["mu"] % py_v == 0)
             if should_promote_host_to_host_passes(
                 z,
                 n_q_selected=d.nq,
@@ -364,6 +416,9 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 budget_bytes=lim_z,
                 tier_pin=tier_pin,
                 ctx1_pending=ctx1_eff,
+                ranks=int(P),
+                linalg=linalg,
+                tiles_mesh=tiles_mesh_v,
             ):
                 z = zeta_plan(
                     d, P, budget=budget, platform=platform,

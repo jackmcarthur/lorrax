@@ -181,15 +181,16 @@ def _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mes
 def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static, fused_w=False):
     """One local row's live set: the parent Green and its partner, mode 7's
     output, W_prep (zero when fused Mode 9->7 runs), the pass's slices of W and
-    its partner, the pass's ψ rows (Green and projection) and the projector's
-    ν-contracted rows."""
+    its partner, and the projector's ν-contracted rows (ψ rows for Green and
+    projection are already accounted for once in :func:`sigma_pass_bytes`)."""
+    del nb
     return 16 * ((2 + partner) * n_parent * ns * ns * nu
                  + (0 if fused_w else nk * nu)
-                 + (1 + int(not static)) * n_w * nu + n_parent * ns * (nb + 2 * nb_sig))
+                 + (1 + int(not static)) * n_w * nu + n_parent * ns * nb_sig)
 
 
 def sigma_row_plan(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner, static, cuts,
-                   fused_w=False, nu_override: int | None = None):
+                   fused_w=False, nu_override: int | None = None, tile_bytes: float | None = None):
     """``(R, windows)``: the Σ node's row passes (:func:`subtile_stream.plan_windows`).
 
     Pure in the sizes, so the run (:func:`_sigma_subtile_kernel`) and the memory
@@ -202,7 +203,7 @@ def sigma_row_plan(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner,
     nu = (n_rmu // py) if nu_override is None else int(nu_override)
     row = _sigma_row_bytes(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, ns=ns,
                            nu=nu, partner=partner, static=static, fused_w=fused_w)
-    return plan_windows(n_rmu // px, row, cuts)
+    return plan_windows(n_rmu // px, row, cuts, tile_bytes=tile_bytes)
 
 
 def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partner, static,
@@ -334,6 +335,7 @@ def plan_sigma_subtile_2d(
     sum_layout: str = "axis", subtile_psi: bool = True, static: bool = False,
     row_cuts: tuple[int, ...] | list[int] | None = None,
     col_cuts: tuple[int, ...] | list[int] | None = None,
+    tile_bytes: float | None = None,
 ) -> SigmaSubTile2DPlan | None:
     """Partition Sigma's orbit-closed rows and columns into ``(N_mu, N_nu)`` uniform sub-tiles."""
     _, sizes, g_tables, w_tables, backend, local_rows, local_cols = _sigma_table_setup(
@@ -347,7 +349,8 @@ def plan_sigma_subtile_2d(
         col_cuts=(lambda: None if (g_rsrc is None or w_rsrc is None) else _shared_orbit_cuts(g_rsrc, w_rsrc, py, ns))
         if col_cuts is None else col_cuts,
         row_plan_fn=lambda s_cols, cuts_fn: sigma_row_plan(
-            **sizes, fused_w=(backend == "mathdx"), cuts=cuts_fn, nu_override=s_cols),
+            **sizes, fused_w=(backend == "mathdx"), cuts=cuts_fn,
+            nu_override=s_cols, tile_bytes=tile_bytes),
     )
     return _wrap_subtile_plan(grid, sum_layout=sum_layout, subtile_psi=subtile_psi)
 
@@ -380,9 +383,11 @@ def choose_sigma_subtile_plan(
     sizes: dict | None = None, platform: str | None = None, base_no_poles: float = 0.0,
     pole_store: float = 0.0, fused_w: bool | None = None,
     stores_rows_in_kernel: bool | None = None, scratch_for=None, cuts_fn=None,
+    n_tau_eff: int | None = None,
 ):
     """Canonical 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` / 1D ``"face"`` planner for Sigma."""
     from gw.subtile_stream import face_pole_k_slabs, plan_windows, select_subtile_2d_grid
+    from runtime.tiles import TILE_BYTES as _TILE_BYTES
 
     if analytical:
         plat_u = str(platform or "CUDA").strip().upper()
@@ -435,28 +440,47 @@ def choose_sigma_subtile_plan(
         if has_w_extra else 0
     )
 
-    def _row_plan_for(s_cols: int, c_fn):
-        if not has_w_extra:
-            return sigma_row_plan(**sizes_d, fused_w=use_fused_w, cuts=c_fn, nu_override=int(s_cols))
-        row_b = _sigma_row_bytes(
+    def _row_bytes_for(s_cols: int) -> float:
+        rb_base = _sigma_row_bytes(
             **{k: sizes_d[k] for k in ("nk", "n_parent", "n_w", "nb", "nb_sig", "ns", "partner", "static")},
             nu=int(s_cols), fused_w=use_fused_w,
-        ) + _w_extra_for(int(s_cols))
-        return plan_windows(local_rows, row_b, c_fn)
+        )
+        return float(rb_base + (_w_extra_for(int(s_cols)) if has_w_extra else 0))
+
+    def _row_plan_for(s_cols: int, c_fn, *, tile_bytes: float | None = None):
+        if not has_w_extra:
+            return sigma_row_plan(
+                **sizes_d, fused_w=use_fused_w, cuts=c_fn,
+                nu_override=int(s_cols), tile_bytes=tile_bytes,
+            )
+        row_b = int(math.ceil(_row_bytes_for(int(s_cols))))
+        return plan_windows(local_rows, row_b, c_fn, tile_bytes=tile_bytes)
+
+    def _tile_cap_for(s_m: int, s_n: int, target_b: float, room_b: float, *,
+                      poles_s: float = 0.0) -> float:
+        rb_n = max(1.0, _row_bytes_for(int(s_n)))
+        sum_b = float(sizes_d["nb"]) * (float(s_m) + (float(s_n) if conj_on_load else 2.0 * float(s_n)))
+        psi_sub = 16.0 * float(sizes_d["n_parent"]) * float(sizes_d["ns"]) * (
+            sum_b + float(sizes_d["nb_sig"]) * (float(s_m) + float(s_n))
+        )
+        raw = 0.70 * max(0.0, float(target_b) - psi_sub - float(poles_s))
+        hi = max(float(_TILE_BYTES), 0.50 * max(0.0, float(room_b)))
+        return max(rb_n, min(hi, raw))
 
     if not analytical:
-        def _build_subtile_2d(req_r: int, req_c: int):
+        def _build_subtile_2d(req_r: int, req_c: int, *, tile_bytes: float | None = None):
             if not is_tangential_synth and extra_row_cuts_fn is None and extra_col_cuts_fn is None:
                 return plan_sigma_subtile_2d(
                     k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, face_shape=face_shape,
                     face_band_extent=face_band_extent, mesh_xy=mesh_xy, kgrid=kgrid_t,
                     target_row_slabs=int(req_r), target_col_slabs=int(req_c),
                     sum_layout="axis", subtile_psi=True, static=bool(static),
-                    row_cuts=_get_row_cuts(), col_cuts=_get_col_cuts() if has_2d_tables else None)
+                    row_cuts=_get_row_cuts(), col_cuts=_get_col_cuts() if has_2d_tables else None,
+                    tile_bytes=tile_bytes)
             return _wrap_subtile_plan(build_subtile_2d_grid(
                 local_rows, local_cols, target_row_slabs=int(req_r), target_col_slabs=int(req_c),
                 row_cuts=_get_row_cuts, col_cuts=(_get_col_cuts if has_2d_tables else None),
-                row_plan_fn=_row_plan_for))
+                row_plan_fn=lambda sc, cf: _row_plan_for(sc, cf, tile_bytes=tile_bytes)))
 
         if _force_subtile_2d is not None:
             req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
@@ -500,13 +524,48 @@ def choose_sigma_subtile_plan(
             need_axis_1x1 = w_1x1_extra + float(axis_1x1["new"])
             if need_axis_1x1 <= gate_1x1:
                 return None
+            # Before entering 2D sub-tiling when full-face tangential W exceeded gate_1x1,
+            # attempt 1D row-windowed 1x1 with budget-adaptive tile_bytes.
+            if is_tangential_synth and not tangential_has_row_window and room_before_poles > 0.0:
+                tc_1d = _tile_cap_for(local_rows, local_cols, gate_1x1, room_before_poles, poles_s=0.0)
+                R_1d, win_1d = _row_plan_for(local_cols, _get_row_cuts, tile_bytes=tc_1d)
+                if len(win_1d) > 1 and int(R_1d) < local_rows:
+                    axis_1d = sigma_pass_bytes(
+                        **sizes_d, R=int(R_1d), passes=len(win_1d), sum_layout="axis",
+                        stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
+                        conj_on_load=conj_on_load, scratch=_scratch_for(local_cols))
+                    need_1d = float(R_1d) * float(_w_extra_for(local_cols)) + float(axis_1d["new"])
+                    if need_1d <= gate_1x1:
+                        tbl_1d = np.zeros((len(win_1d), 4), dtype=np.int32)
+                        for _wi, (_s_w, _lo_w, _hi_w) in enumerate(win_1d):
+                            tbl_1d[_wi] = (int(_s_w), int(_s_w), int(_lo_w), int(_hi_w))
+                        return SigmaSubTile2DPlan(
+                            n_row_slabs=1, n_col_slabs=1,
+                            R=int(R_1d), S_rows=local_rows, S_cols=local_cols,
+                            W_max=len(win_1d),
+                            row_starts=(0,), row_spans=((0, local_rows),),
+                            row_windows=(tbl_1d,),
+                            col_starts=(0,), col_spans=((0, local_cols),),
+                            sum_layout="axis", subtile_psi=True,
+                        )
 
     if has_2d_tables and room_before_poles > 0.0:
         row_cuts = None if analytical else _get_row_cuts()
         col_cuts = None if analytical else _get_col_cuts()
         cuts_est = _get_row_cuts if analytical else (lambda: row_cuts)
-        row_plan_cache: dict[int, tuple[int, int]] = {}
+        row_plan_cache: dict[tuple[int, int], tuple[int, int]] = {}
         est_cache: dict[tuple[int, int], tuple[int, float, float]] = {}
+        cur_target = [0.90 * room_before_poles]
+
+        def _on_pass_target(t_val: float) -> None:
+            cur_target[0] = float(t_val)
+            row_plan_cache.clear()
+
+        def _poles_sub_for(s_m: int, s_n: int) -> float:
+            return (
+                0.0 if (is_tangential_synth and not analytical)
+                else pinned_poles + pole_bytes * (float(s_m) / float(local_rows)) * (float(s_n) / float(local_cols))
+            )
 
         def _subtile_cost(r_val: int, p_val: int, s_m: int, s_n: int) -> tuple[float, float]:
             pass_e = sigma_pass_bytes(
@@ -514,21 +573,34 @@ def choose_sigma_subtile_plan(
                 stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
                 conj_on_load=conj_on_load, local_rows_override=int(s_m), nu_override=int(s_n),
                 scratch=_scratch_for(int(s_n)))
-            poles_sub = (0.0 if (is_tangential_synth and not analytical)
-                         else pinned_poles + pole_bytes * (float(s_m) / float(local_rows)) * (float(s_n) / float(local_cols)))
+            poles_sub = _poles_sub_for(s_m, s_n)
             pass_new = float(pass_e["new"]) + (float(r_val) * float(_w_extra_for(int(s_n))) if has_w_extra else 0.0)
             return poles_sub, pass_new
 
         def _need_est(est_sm: int, est_sn: int) -> float:
-            if est_sn not in row_plan_cache:
-                r_e, w_e = _row_plan_for(est_sn, cuts_est)
-                row_plan_cache[est_sn] = (int(r_e), len(w_e))
-            r_est, p_est = row_plan_cache[est_sn]
+            tc = _tile_cap_for(
+                est_sm, est_sn, cur_target[0], room_before_poles,
+                poles_s=_poles_sub_for(est_sm, est_sn),
+            )
+            ckey = (int(est_sn), int(tc))
+            if ckey not in row_plan_cache:
+                r_e, w_e = _row_plan_for(est_sn, cuts_est, tile_bytes=tc)
+                row_plan_cache[ckey] = (int(r_e), len(w_e))
+            r_est, p_est = row_plan_cache[ckey]
             r_est = min(int(r_est), int(est_sm))
             p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
             poles_sub, pass_new = _subtile_cost(r_est, p_est, est_sm, est_sn)
             est_cache[(est_sm, est_sn)] = (r_est, poles_sub, pass_new)
             return poles_sub + pass_new
+
+        def _build_adaptive(req_r: int, req_c: int):
+            est_sm = max(1, int(math.ceil(local_rows / int(req_r))))
+            est_sn = max(1, int(math.ceil(local_cols / int(req_c))))
+            tc = _tile_cap_for(
+                est_sm, est_sn, cur_target[0], room_before_poles,
+                poles_s=_poles_sub_for(est_sm, est_sn),
+            )
+            return _build_subtile_2d(req_r, req_c, tile_bytes=tc)
 
         _verify_act = None if analytical else (lambda c: sum(_subtile_cost(c.R, c.W_max, c.S_rows, c.S_cols)))
         sel = select_subtile_2d_grid(
@@ -536,9 +608,10 @@ def choose_sigma_subtile_plan(
             safety=0.90, max_slabs=32,
             max_row_slabs=(None if analytical else len(row_cuts) + 1),
             max_col_slabs=(None if analytical else len(col_cuts) + 1),
-            ns=int(sizes_d["ns"]), n_tau_eff=(1 if static else None),
-            build_fn=(None if analytical else _build_subtile_2d),
-            verify_need_fn=_verify_act, headroom_target_bytes=headroom_target)
+            ns=int(sizes_d["ns"]), n_tau_eff=(1 if static else n_tau_eff),
+            build_fn=(None if analytical else _build_adaptive),
+            verify_need_fn=_verify_act, headroom_target_bytes=headroom_target,
+            on_pass_target=_on_pass_target)
         if analytical:
             if sel is None:
                 return None

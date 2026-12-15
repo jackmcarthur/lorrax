@@ -82,7 +82,8 @@ _DEFERRED_EXPORTS = frozenset({
     "band_range", "pseudopotential_file_rows", "WfnLoader",
     "star_wedge_kpoints", "write_kin_ion", "dft_sys_dim",
     "BispinorGWMode", "LorraxConfig", "coerce_bispinor_gw_mode",
-    "read_cohsex_input", "load_pseudopotentials", "build_atom_pp_assignments",
+    "read_cohsex_input", "load_pseudopotentials", "load_pseudopotentials_agreed",
+    "build_atom_pp_assignments",
     "padded_gvectors", "build_local_ionic_potential_on_G_total",
     "validate_operator_inputs", "vnl_ops",
     "star_wedge_rows", "star_tables", "broadcast_ibz_to_full_bz",
@@ -103,7 +104,7 @@ if TYPE_CHECKING:
     band_range = pseudopotential_file_rows = WfnLoader = _LAZY
     star_wedge_kpoints = write_kin_ion = dft_sys_dim = _LAZY
     BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
-    read_cohsex_input = load_pseudopotentials = build_atom_pp_assignments = _LAZY
+    read_cohsex_input = load_pseudopotentials = load_pseudopotentials_agreed = build_atom_pp_assignments = _LAZY
     padded_gvectors = build_local_ionic_potential_on_G_total = _LAZY
     validate_operator_inputs = vnl_ops = _LAZY
     star_wedge_rows = star_tables = broadcast_ibz_to_full_bz = _LAZY
@@ -157,7 +158,11 @@ def _load_deps():
         star_wedge_kspec as _wedge_sweep_kspec,
         wedge_density_occupations as _wedge_density_occupations,
     )
-    from psp.pseudos import load_pseudopotentials, build_atom_pp_assignments
+    from psp.pseudos import (
+        build_atom_pp_assignments,
+        load_pseudopotentials,
+        load_pseudopotentials_agreed,
+    )
     from psp.dft_operators import padded_gvectors
     from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
     from psp.operator_checks import validate_operator_inputs
@@ -200,79 +205,7 @@ def _resolve_against(path: str, base_dir: str) -> str:
 # by ``common.parallel_transport.wfn_fingerprint``; this module owns only its
 # generator-commit stamp.
 
-def _read_git_head_short(start_dir: str, *, short_len: int = 9) -> str:
-    """Resolve the short HEAD commit hash directly from ``.git`` files (no fork).
-
-    Handles standard clones, git worktrees (``.git`` file with ``gitdir:`` and
-    optional ``commondir``), detached HEADs, loose refs, and ``packed-refs``.
-    """
-    cur = os.path.abspath(start_dir)
-    dot_git = None
-    while True:
-        candidate = os.path.join(cur, ".git")
-        if os.path.exists(candidate):
-            dot_git = candidate
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return "unknown:not-a-git-checkout"
-        cur = parent
-
-    if os.path.isdir(dot_git):
-        git_dir = dot_git
-        common_dir = dot_git
-    else:
-        with open(dot_git, "r", encoding="utf-8") as fh:
-            first = fh.readline().strip()
-        if not first.startswith("gitdir:"):
-            return "unknown:not-a-git-checkout"
-        raw_gd = first[len("gitdir:"):].strip()
-        git_dir = os.path.normpath(os.path.join(os.path.dirname(dot_git), raw_gd))
-        common_file = os.path.join(git_dir, "commondir")
-        if os.path.isfile(common_file):
-            with open(common_file, "r", encoding="utf-8") as fh:
-                raw_cd = fh.readline().strip()
-            common_dir = os.path.normpath(os.path.join(git_dir, raw_cd))
-        else:
-            common_dir = git_dir
-
-    head_path = os.path.join(git_dir, "HEAD")
-    if not os.path.isfile(head_path):
-        return "unknown:missing-head"
-    with open(head_path, "r", encoding="utf-8") as fh:
-        head = fh.readline().strip()
-
-    sha = None
-    if head.startswith("ref:"):
-        ref_name = head[len("ref:"):].strip()
-        for base in (git_dir, common_dir):
-            ref_path = os.path.join(base, *ref_name.split("/"))
-            if os.path.isfile(ref_path):
-                with open(ref_path, "r", encoding="utf-8") as fh:
-                    sha = fh.readline().strip()
-                break
-        if sha is None:
-            packed = os.path.join(common_dir, "packed-refs")
-            if os.path.isfile(packed):
-                with open(packed, "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        s = line.strip()
-                        if not s or s.startswith("#") or s.startswith("^"):
-                            continue
-                        parts = s.split(None, 1)
-                        if len(parts) == 2 and parts[1] == ref_name:
-                            sha = parts[0]
-                            break
-    else:
-        sha = head
-
-    if not sha or len(sha) < 7:
-        return "unknown:unresolved-head"
-    try:
-        int(sha, 16)
-    except ValueError:
-        return "unknown:invalid-head"
-    return sha[:short_len]
+from common.provenance import read_git_head_short as _read_git_head_short
 
 
 def _generator_commit() -> str:
@@ -300,8 +233,8 @@ def _kin_ion_provenance(*, args, wfn, wfn_path, sym, meta, nb, nk_irr,
     record which V_NL projectors were built (``nspinor`` alone does not
     say).  ``wfn_fingerprint``, ``ngkmax`` and ``generator_commit`` say what
     the file was made from: ``wfn_file`` is a basename and identifies
-    nothing.  ``generator_commit`` forks git (~1 s), so only rank 0, whose
-    copy is the one SlabIO lands, computes it.
+    nothing.  ``generator_commit`` reads ``.git`` directly on rank 0, whose
+    copy is the one SlabIO lands.
     """
     _load_deps()
     from common.parallel_transport import (
@@ -422,30 +355,6 @@ def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
             label="kin_ion (T+V_loc+V_NL)")
 
 
-def _load_pseudopotentials_agreed(pseudo_dir: str, input_dir: str, *, mesh):
-    """Discover and parse ``*.upf`` on rank 0 once and broadcast to all ranks."""
-    import pickle
-    from file_io.commit_state import rank0_read_payload
-
-    def _read():
-        src = os.path.abspath(pseudo_dir)
-        ps = load_pseudopotentials(pseudo_dir)
-        if not ps:
-            for fallback in (os.path.join(input_dir, "..", "qe", "scf"),
-                             os.path.join(input_dir, "..", "qe", "nscf")):
-                ps = load_pseudopotentials(fallback)
-                if ps:
-                    src = os.path.abspath(fallback)
-                    log.debug(f"Found pseudopotentials in {fallback}")
-                    break
-        return pickle.dumps(ps), src
-
-    raw_ps, pseudo_source = rank0_read_payload(
-        pseudo_dir, stage="kin_ion.load_pseudopotentials", read=_read, mesh=mesh,
-    )
-    return pickle.loads(raw_ps), pseudo_source
-
-
 def _post_write_check_agreed(out_path: str, wfn, sym, nb_eff: int, *, mesh):
     """Stat written ``kin_ion.h5`` and run degeneracy check on rank 0 with agreed errors."""
     from file_io.commit_state import rank0_read_payload
@@ -546,8 +455,15 @@ def main(argv=None):
 
             # ---- load pseudopotentials (rank-0 scan + broadcast) ----
             pseudo_dir = args.pseudo_dir or input_dir
-            pseudos, pseudo_source = _load_pseudopotentials_agreed(
-                pseudo_dir, input_dir, mesh=mesh_xy,
+            pseudos, pseudo_source = load_pseudopotentials_agreed(
+                pseudo_dir,
+                mesh=mesh_xy,
+                fallback_dirs=(
+                    os.path.join(input_dir, "..", "qe", "scf"),
+                    os.path.join(input_dir, "..", "qe", "nscf"),
+                ),
+                stage="kin_ion.load_pseudopotentials",
+                return_source=True,
             )
 
             # ---- validate (will raise if pseudos missing or sys_dim invalid) ----

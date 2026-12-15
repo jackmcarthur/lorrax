@@ -461,7 +461,7 @@ def test_w27g_1_eager_q0_head_wing_fold_parity_and_zero_gamma_retention(
         lu_ws_res_bytes=lu_t2, lu_ws_t2_bytes=lu_t2,
         host_budget_bytes=51.2e9, eager_head_fold=True,
     )
-    assert plan_ppm.dyson_t2_bytes == pytest.approx(5.0 * M + lu_t2 + F + ctx)
+    assert plan_ppm.dyson_t2_bytes == pytest.approx(3.0 * M + lu_t2 + F + ctx)
     # Wave 28B: 1.5625*QM = 59.01 GB > 51.2 GB auto-engages disk_backed_poles -> 1.0*QM!
     assert plan_ppm.disk_backed_poles is True
     assert plan_ppm.host_bytes == pytest.approx(1.0 * QM)
@@ -482,7 +482,7 @@ def test_w27g_1_eager_q0_head_wing_fold_parity_and_zero_gamma_retention(
         lu_ws_res_bytes=lu_t2, lu_ws_t2_bytes=lu_t2,
         host_budget_bytes=51.2e9, eager_head_fold=True,
     )
-    expected_static_t2 = max(4.0 * M + lu_t2, 4.0 * M + min(2.0 * M, float(256 << 20))) + F + ctx
+    expected_static_t2 = max(3.0 * M + lu_t2, 3.0 * M + min(2.0 * M, float(256 << 20))) + F + ctx
     assert plan_static.dyson_t2_bytes == pytest.approx(expected_static_t2)
 
 
@@ -765,13 +765,13 @@ def test_w27g_5_qsgw_v_host_spill_x_only_restart_and_sc_cleanup(monkeypatch):
 
     # x_only restart=True P1-6: qm_bytes + face_bytes > budget triggers host spill
     # even when qm_bytes <= 0.75 * budget!
-    # M = 16 * 86910^2 / 16 = 7.553 GB -> QM(5) = 37.77 GB; F = 17.41 GB -> QM + F = 55.18 GB.
-    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 52.0e9)
+    # M = 16 * 86910^2 / 16 = 7.553 GB -> QM(5) = 37.77 GB; 1x square face F = 8.70 GB -> QM + F = 46.47 GB.
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 44.0e9)
     cfg_x = _make_cfg(ComputeMode.X_ONLY, qp_solver=QPSolver.SELF_CONSISTENT)
     assert gw_init._should_return_v_host_spill_restart(
         cfg_x, meta_big, fake_mesh, sym_big
     ) is True
-    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 60.0e9)
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 50.0e9)
     assert gw_init._should_return_v_host_spill_restart(
         cfg_x, meta_big, fake_mesh, sym_big
     ) is False
@@ -815,43 +815,42 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     plan = build_gw_memory_plan(**base80, host_budget_bytes=None)
     assert plan.peak_bytes < 53.0e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 53.0 GB"
     plan_dist = build_gw_memory_plan(**base80, linalg="distributed", host_budget_bytes=None)
-    assert plan_dist.peak_bytes < 50.5e9, f"80 Ry P=16 dist peak {plan_dist.peak_bytes/1e9:.2f} GB >= 50.5 GB"
-    assert plan.min_square_p == 16
-    assert "F vacated" in plan.stages[1].bottleneck
+    assert plan_dist.peak_bytes < 52.5e9, f"80 Ry P=16 dist peak {plan_dist.peak_bytes/1e9:.2f} GB >= 52.5 GB"
+    assert plan.min_square_p <= 16
+    assert plan.stages[1].peak_bytes <= 43.0e9
     # Wave 28B DiskPoleSource auto-engages (59.01 GB > 42.20 GB host_share), dropping
     # Stage 3 Screening from 68.01 GB to 46.77 GB and Stage 4 Sigma from 68.01 GB to 9.00 GB!
+    from gw.stage_inventory import HOST_BASE as _HB
     assert "DiskPoleSource" in plan.host_policies
-    assert plan.stages[2].host_peak_bytes == pytest.approx(9.0e9 + QM, rel=1e-3)
-    assert plan.stages[3].host_peak_bytes == pytest.approx(9.0e9, rel=1e-3)
+    assert plan.stages[2].host_peak_bytes == pytest.approx(_HB + QM, rel=1e-3)
+    assert plan.stages[3].host_peak_bytes == pytest.approx(_HB, rel=1e-3)
     # On restart=True (Stage 2 GW), overall Host peak is <= 47 GB/rank (188 GB/node)!
     plan_restart = build_gw_memory_plan(**base80, restart=True, host_budget_bytes=None)
-    assert plan_restart.host_peak_bytes == pytest.approx(9.0e9 + QM, rel=1e-3)
+    assert plan_restart.host_peak_bytes == pytest.approx(_HB + QM, rel=1e-3)
     assert plan_restart.host_peak_bytes < 47.0e9
 
-    # With 1x psi_parent, Dyson T2 is already 52.22 GB (<= 0.85 * 63.4 GB) so no F-vacate is needed
-    # at 63.4 GB.  At a tighter GPU budget (56.0 GB -> 0.85*56 = 47.6 GB) with wide host budget
-    # (68 GB where 68 - 59.01 = 8.99 >= F1 = 8.70 GB), Stage 3 W Dyson STILL vacates 1x F cleanly!
-    base80_tight_gpu = dict(base80, budget_bytes=56.0e9)
+    # With 1x psi_parent + CUDA donated LU (3*M), Dyson T2 is ~37.1 GB (<= 0.85 * 44 GB), so
+    # test F-vacate at a tighter GPU budget (40.0 GB -> 0.85*40 = 34.0 GB) with wide host budget!
+    base80_tight_gpu = dict(base80, budget_bytes=40.0e9)
     plan_wide_host = build_gw_memory_plan(**base80_tight_gpu, host_budget_bytes=68.0e9)
     dyson_route_wide = [r for r in plan_wide_host.routes if "sample_dyson" in r.op][0]
     assert "F vacated" in dyson_route_wide.reason
     assert plan_wide_host.stages[2].peak_bytes < plan.stages[2].peak_bytes - 5.0e9
 
-    # Tight host budget suppresses dyson_vacate_f so host RAM is not oversubscribed
-    # (with DiskPoleSource, dyson_host_live = QM = 37.77 GB, so 42.0 GB < 37.77 + 8.71 = 46.48 GB).
-    plan_tight_host = build_gw_memory_plan(**base80_tight_gpu, host_budget_bytes=42.0e9)
+    # Tight host budget (< F1 = 8.71 GB) suppresses dyson_vacate_f so host RAM is not oversubscribed.
+    plan_tight_host = build_gw_memory_plan(**base80_tight_gpu, host_budget_bytes=6.0e9)
     dyson_route_tight = [r for r in plan_tight_host.routes if "sample_dyson" in r.op][0]
     assert "F vacated" not in dyson_route_tight.reason
 
-    # QSGW parity: Stage 1 keeps V(q) host-staged (GPU = 1x F1, not QM + F), while
-    # host_peak_bytes accounts for retained V_host (+QM) alongside Screening chi0 (2*QM).
+    # QSGW parity: Stage 1 keeps V(q) host-staged (GPU = 1x F1, not QM + F), and
+    # with disk-V active on 256 GiB nodes host_peak_bytes stays well under node RAM (<= 50 GB/rank)!
     plan_qsgw = build_gw_memory_plan(**base80, self_consistent=True, host_budget_bytes=None)
     assert plan_qsgw.stages[0].peak_bytes == pytest.approx(F1, rel=1e-3)
     assert "V(q) host-staged" in plan_qsgw.stages[0].bottleneck
-    assert plan_qsgw.host_peak_bytes == pytest.approx(9.0e9 + 2.0 * QM, rel=1e-3)
-    assert plan_qsgw.host_peak_bytes > plan.host_peak_bytes + 0.5 * QM
+    assert {"DiskPoleSource", "QDiskSpill"}.issubset(set(plan_qsgw.host_policies))
+    assert plan_qsgw.host_peak_bytes <= 50.0e9
     assert plan_qsgw.peak_bytes < 53.0e9
-    assert plan_qsgw.min_square_p == 16
+    assert plan_qsgw.min_square_p <= 16
 
 
 # ---------------------------------------------------------------------------

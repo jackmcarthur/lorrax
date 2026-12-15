@@ -273,6 +273,23 @@ def _insert_3d_row_strip_program(mesh_xy: Mesh):
     return jax.jit(sm, donate_argnums=(0,), out_shardings=NamedSharding(mesh_xy, spec))
 
 
+@lru_cache(maxsize=8)
+def _count_invalid_1q_shard_program(has_valid: bool):
+    def _count(om_sh, val_sh):
+        om_r = jnp.real(om_sh) if jnp.iscomplexobj(om_sh) else om_sh
+        om_f64 = om_r.astype(jnp.float64)
+        raw = om_f64 > 1.0e-14
+        nt = jnp.sum(raw, dtype=jnp.int64)
+        if has_valid:
+            val_b = val_sh.astype(jnp.bool_)
+            ni = jnp.sum(raw & (~val_b), dtype=jnp.int64)
+        else:
+            ni = jnp.int64(0)
+        return jnp.stack([nt, ni])
+
+    return jax.jit(_count)
+
+
 @dataclass(frozen=True)
 class _DiskFieldDescriptor:
     """Zero-byte metadata shim exposing ``.shape``, ``.dtype``, ``.ndim`` for ``DiskPoleSource``."""
@@ -420,6 +437,19 @@ class DiskPoleStore(RankLocalScratchMixin):
         self.path = self._scratch.path
         self._open_for_write = False
         self._released = False
+        # Bounded row-slab cache eliminating N_nu x read amplification across inner S_nu loops.
+        self._row_slab_cache: dict[str, tuple[tuple, list[np.ndarray], int]] = {}
+        self._row_slab_cache_bytes: int = 0
+        # Write-pass accumulated count_invalid metadata (avoids redundant cold disk scan).
+        self._inv_total_q = np.zeros(self.n_q, dtype=np.int64)
+        self._inv_bad_q = np.zeros(self.n_q, dtype=np.int64)
+        self._inv_populated_qs: set[int] = set()
+        self._in_write_1q: bool = False
+
+    def _clear_row_slab_cache(self) -> None:
+        if self._row_slab_cache:
+            self._row_slab_cache.clear()
+        self._row_slab_cache_bytes = 0
 
     def _slot_offset(self, name: str, *, p_idx: int = 0, q_idx: int = 0, dev_idx: int = 0, r0: int = 0) -> int:
         base = self._field_base[name] + int(q_idx) * self._q_stride[name] + int(dev_idx) * self._dev_stride[name] + int(r0) * self._row_bytes[name]
@@ -491,6 +521,7 @@ class DiskPoleStore(RankLocalScratchMixin):
         return self.open_posix_io(mode=mode)
 
     def close_io(self) -> None:
+        self._clear_row_slab_cache()
         if not self._released and not self._scratch.closed:
             self._scratch.drain_hints()
 
@@ -507,6 +538,7 @@ class DiskPoleStore(RankLocalScratchMixin):
             # P1-1: Honor unlink=False so borrowed stores are never closed/destroyed.
             self.close_io()
             return
+        self._clear_row_slab_cache()
         self._open_for_write = False
         self._released = True
         self._scratch.close(suppress_error=True, agree=False)
@@ -531,11 +563,18 @@ class DiskPoleStore(RankLocalScratchMixin):
                 _delete_array(arr_1q)
             raise RuntimeError(f"DiskPoleStore.write_1q_field({name!r}): store not open for write")
         p_i, q_i = int(p_idx), int(q_idx)
+        self._clear_row_slab_cache()
         strip_cap = max(4096, min(self._write_strip_cap, int(_coll._double_buf_strip_cap(_coll._pinned_burst_cap()))))
         is_valid = name in ("valid_mask", "valid_mask_bits")
         target = "valid_mask_bits" if is_valid else name
         dt = self._field_dtypes[target]
         row_b = max(1, self.nl if is_valid else self._row_bytes[target])
+        track_om_only = (target == "Omega" and p_i == 0 and not self.has_valid)
+        if not self._in_write_1q and (
+            (target == "Omega" and p_i == 0 and self.has_valid) or is_valid
+        ):
+            self._inv_populated_qs.discard(q_i)
+        nt_om_acc = 0
         try:
             for sh in arr_1q.addressable_shards:
                 dev_idx = self._dev_to_idx[sh.device]
@@ -546,6 +585,9 @@ class DiskPoleStore(RankLocalScratchMixin):
                         if is_valid
                         else detach_host_array(data, dtype=dt, is_cpu=self._is_cpu).reshape(self.ml, self.nl)
                     )
+                    if track_om_only:
+                        om_r = buf.real if np.iscomplexobj(buf) else buf
+                        nt_om_acc += int(np.count_nonzero(np.asarray(om_r, dtype=np.float64) > 1.0e-14))
                     self._submit_field_buf(target, buf, p_idx=p_i, q_idx=q_i, dev_idx=dev_idx, r0=0)
                 else:
                     sr = max(1, min(self.ml, strip_cap // row_b))
@@ -561,8 +603,15 @@ class DiskPoleStore(RankLocalScratchMixin):
                             _delete_array(sub)
                         if keep_from > 0:
                             raw = np.ascontiguousarray(raw[keep_from:])
+                        if track_om_only:
+                            om_r = raw.real if np.iscomplexobj(raw) else raw
+                            nt_om_acc += int(np.count_nonzero(np.asarray(om_r, dtype=np.float64) > 1.0e-14))
                         buf = pack_bool_mask_bits_np(raw) if is_valid else raw
                         self._submit_field_buf(target, buf, p_idx=p_i, q_idx=q_i, dev_idx=dev_idx, r0=dst_start)
+            if track_om_only:
+                self._inv_total_q[q_i] = int(nt_om_acc)
+                self._inv_bad_q[q_i] = 0
+                self._inv_populated_qs.add(q_i)
         finally:
             if delete:
                 _delete_array(arr_1q)
@@ -582,16 +631,45 @@ class DiskPoleStore(RankLocalScratchMixin):
         overlap: bool = True,
     ) -> None:
         """Stream one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` asynchronously at ``O(1)`` RAM."""
+        p_i, q_i = int(p_idx), int(q_idx)
+        counted_pair: tuple[int, int] | None = None
+        if p_i == 0 and self.has_valid and g_q is not None and not self._released and self._open_for_write:
+            nt_q = 0
+            ni_q = 0
+            if self._is_cpu:
+                from gw.ppm_sigma import _count_invalid_qhost_chunk
+
+                for sh_o, sh_g in zip(o_q.addressable_shards, g_q.addressable_shards):
+                    nt_c, ni_c = _count_invalid_qhost_chunk(np.asarray(sh_o.data), np.asarray(sh_g.data))
+                    nt_q += nt_c
+                    ni_q += ni_c
+            else:
+                cnt_fn = _count_invalid_1q_shard_program(True)
+                for sh_o, sh_g in zip(o_q.addressable_shards, g_q.addressable_shards):
+                    pair_vals = np.asarray(cnt_fn(sh_o.data, sh_g.data), dtype=np.int64)
+                    nt_q += int(pair_vals[0])
+                    ni_q += int(pair_vals[1])
+            counted_pair = (nt_q, ni_q)
+
+        prev_in = self._in_write_1q
+        self._in_write_1q = True
         try:
-            self.write_1q_field("Omega", o_q, p_idx=p_idx, q_idx=q_idx, delete=delete, overlap=True)
-            self.write_1q_field("B", b_q, p_idx=p_idx, q_idx=q_idx, delete=delete, overlap=True)
+            self.write_1q_field("Omega", o_q, p_idx=p_i, q_idx=q_i, delete=delete, overlap=True)
+            self.write_1q_field("B", b_q, p_idx=p_i, q_idx=q_i, delete=delete, overlap=True)
             if self.has_valid and g_q is not None:
-                self.write_1q_field("valid_mask_bits", g_q, p_idx=0, q_idx=q_idx, delete=delete, overlap=True)
+                self.write_1q_field("valid_mask_bits", g_q, p_idx=0, q_idx=q_i, delete=delete, overlap=True)
             if self.ordered and anti_q is not None:
-                self.write_1q_field("B_odd", anti_q, p_idx=p_idx, q_idx=q_idx, delete=delete, overlap=True)
+                self.write_1q_field("B_odd", anti_q, p_idx=p_i, q_idx=q_i, delete=delete, overlap=True)
+            if counted_pair is not None:
+                self._inv_total_q[q_i] = int(counted_pair[0])
+                self._inv_bad_q[q_i] = int(counted_pair[1])
+                self._inv_populated_qs.add(q_i)
+            elif p_i == 0 and self.has_valid:
+                self._inv_populated_qs.discard(q_i)
             if not overlap:
                 self._scratch.drain_all_writes()
         finally:
+            self._in_write_1q = prev_in
             if delete:
                 for arr in (o_q, b_q, g_q, anti_q):
                     _delete_array(arr)
@@ -605,6 +683,10 @@ class DiskPoleStore(RankLocalScratchMixin):
                 for arr in (Omega_p, B_p, B_odd_p):
                     _delete_array(arr)
             raise RuntimeError("DiskPoleStore.write_4d_arrays: store not open for write")
+        self._clear_row_slab_cache()
+        self._inv_populated_qs.clear()
+        track_om_only = not self.has_valid
+        om_totals = np.zeros(self.n_q, dtype=np.int64) if track_om_only else None
         strip_cap = max(4096, min(self._write_strip_cap, int(_coll._double_buf_strip_cap(_coll._pinned_burst_cap()))))
         pairs: list[tuple[str, jax.Array]] = [("Omega", Omega_p), ("B", B_p)]
         if self.ordered and B_odd_p is not None:
@@ -623,8 +705,12 @@ class DiskPoleStore(RankLocalScratchMixin):
                         )
                         for p_i in range(self.n_p):
                             for q_i in range(self.n_q):
+                                blk = np.ascontiguousarray(host_4d[p_i, q_i])
+                                if om_totals is not None and name == "Omega" and p_i == 0:
+                                    om_r = blk.real if np.iscomplexobj(blk) else blk
+                                    om_totals[q_i] += int(np.count_nonzero(np.asarray(om_r, dtype=np.float64) > 1.0e-14))
                                 self._submit_field_buf(
-                                    name, np.ascontiguousarray(host_4d[p_i, q_i]),
+                                    name, blk,
                                     p_idx=p_i, q_idx=q_i, dev_idx=dev_idx, r0=0,
                                 )
                     else:
@@ -638,9 +724,16 @@ class DiskPoleStore(RankLocalScratchMixin):
                                         _delete_array(sub)
                                     if keep_from > 0:
                                         raw = np.ascontiguousarray(raw[keep_from:])
+                                    if om_totals is not None and name == "Omega" and p_i == 0:
+                                        om_r = raw.real if np.iscomplexobj(raw) else raw
+                                        om_totals[q_i] += int(np.count_nonzero(np.asarray(om_r, dtype=np.float64) > 1.0e-14))
                                     self._submit_field_buf(name, raw, p_idx=p_i, q_idx=q_i, dev_idx=dev_idx, r0=dst_start)
                 if delete:
                     _delete_array(arr)
+            if om_totals is not None:
+                self._inv_total_q[:] = om_totals
+                self._inv_bad_q[:] = 0
+                self._inv_populated_qs = set(range(self.n_q))
         finally:
             if delete:
                 for arr in (Omega_p, B_p, B_odd_p):
@@ -667,13 +760,14 @@ class DiskPoleStore(RankLocalScratchMixin):
             off = self._slot_offset(name, p_idx=p_idx, q_idx=q_idx, dev_idx=dev_idx, r0=r0)
             self._scratch.read_sync(dst, off, h * rb, dontneed=dontneed, agree=False, raise_err=True)
             return
+        # Never evict full row strips when extracting a partial column slice [c0:c0+w).
         sr = h if row_scratch is None else min(h, int(row_scratch.shape[0]))
         scratch = np.empty((sr, self.nl), dtype=self._field_dtypes[name], order="C") if row_scratch is None else row_scratch
         for rel in range(0, h, sr):
             bh = min(sr, h - rel)
             tmp = scratch[:bh]
             off = self._slot_offset(name, p_idx=p_idx, q_idx=q_idx, dev_idx=dev_idx, r0=r0 + rel)
-            self._scratch.read_sync(tmp, off, bh * rb, dontneed=dontneed, agree=False, raise_err=True)
+            self._scratch.read_sync(tmp, off, bh * rb, dontneed=False, agree=False, raise_err=True)
             _coll._parallel_copy_2d(dst[rel : rel + bh, :], tmp[:, c0 : c0 + w])
 
     def read_q_row_strip_posix(
@@ -766,7 +860,16 @@ class DiskPoleStore(RankLocalScratchMixin):
             yield r0, r1, self.read_q_row_strip_posix(None, q_i, r0, r1, fields=field_tuple, p_idx=p_i, dontneed=True)
 
     def write_q_row_strip_np(
-        self, io, q_idx: int, r0: int, r1: int, *, p_idx: int = 0, field_maps: dict[str, dict], overlap: bool = False,
+        self,
+        io,
+        q_idx: int,
+        r0: int,
+        r1: int,
+        *,
+        p_idx: int = 0,
+        field_maps: dict[str, dict],
+        overlap: bool = False,
+        preserve_invalid_counts: bool = False,
     ) -> None:
         """Write local NumPy ``{dev: (h, nl)}`` strips directly to ``RankLocalScratchFile``."""
         del io
@@ -776,6 +879,10 @@ class DiskPoleStore(RankLocalScratchMixin):
         if h <= 0:
             return
         p_i, q_i, r0_i = int(p_idx), int(q_idx), int(r0)
+        self._clear_row_slab_cache()
+        if not preserve_invalid_counts:
+            if (p_i == 0 and field_maps.get("Omega")) or field_maps.get("valid_mask_bits"):
+                self._inv_populated_qs.discard(q_i)
         segs = [
             (
                 self._slot_offset(name, p_idx=p_i, q_idx=q_i, dev_idx=self._dev_to_idx[dev], r0=r0_i),
@@ -829,6 +936,64 @@ class DiskPoleStore(RankLocalScratchMixin):
             min(int(self.read_strip_cap_bytes), int(self._max_stage_bytes), int(_coll._pinned_burst_cap())),
         )
         full_cols = (cs_i == 0 and sn == self.nl)
+        use_dontneed = bool(full_cols)
+        if not full_cols:
+            # Row-slab cache: read [rs:rs+S_mu, 0:nl] once per field and slice across inner S_nu tiles.
+            slab_bytes = n_loc * np_out * nq_out * sm * self.nl * int(dt.itemsize)
+            slab_cache_cap = strip_cap
+            if slab_bytes > 0 and slab_bytes <= slab_cache_cap:
+                cache_key = (p0, p1, tuple(qs), rs_i, sm)
+                cached = self._row_slab_cache.get(name)
+                if cached is not None and cached[0] == cache_key:
+                    dev_slabs = cached[1]
+                    self._agree_error(None, stage=f"disk_poles.read_subtile.{name}")
+                    pairs = [
+                        (dev, np.ascontiguousarray(dev_slabs[dev_idx][:, :, :, cs_i : cs_i + sn]))
+                        for dev_idx, dev in enumerate(self._local_devs)
+                    ]
+                    if cs_i + sn >= self.nl:
+                        popped = self._row_slab_cache.pop(name, None)
+                        if popped is not None:
+                            self._row_slab_cache_bytes = max(0, self._row_slab_cache_bytes - popped[2])
+                    return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
+
+                # Evict old entry for this field and any stale entries to stay strictly <= _max_stage_bytes.
+                old = self._row_slab_cache.pop(name, None)
+                if old is not None:
+                    self._row_slab_cache_bytes = max(0, self._row_slab_cache_bytes - old[2])
+                while self._row_slab_cache and (self._row_slab_cache_bytes + slab_bytes > self._max_stage_bytes):
+                    oldest_k = next(iter(self._row_slab_cache))
+                    evicted = self._row_slab_cache.pop(oldest_k)
+                    self._row_slab_cache_bytes = max(0, self._row_slab_cache_bytes - evicted[2])
+
+                read_err: BaseException | None = None
+                dev_slabs: list[np.ndarray] = []
+                try:
+                    for dev_idx in range(len(self._local_devs)):
+                        slab = np.empty((np_out, nq_out, sm, self.nl), dtype=dt, order="C")
+                        for p_rel, p_src in enumerate(range(p0, p1)):
+                            for q_rel, q_src in enumerate(qs):
+                                self._read_dev_box(
+                                    name, p_idx=p_src, q_idx=q_src, dev_idx=dev_idx,
+                                    r0=rs_i, h=sm, c0=0, w=self.nl, dst=slab[p_rel, q_rel],
+                                    row_scratch=None, dontneed=True,
+                                )
+                        dev_slabs.append(slab)
+                except Exception as exc:  # noqa: BLE001
+                    if self._is_io_err(exc):
+                        read_err = exc
+                    else:
+                        raise
+                self._agree_error(read_err, stage=f"disk_poles.read_subtile.{name}")
+                pairs = [
+                    (dev, np.ascontiguousarray(dev_slabs[dev_idx][:, :, :, cs_i : cs_i + sn]))
+                    for dev_idx, dev in enumerate(self._local_devs)
+                ]
+                if cs_i + sn < self.nl:
+                    self._row_slab_cache[name] = (cache_key, dev_slabs, slab_bytes)
+                    self._row_slab_cache_bytes += slab_bytes
+                return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
+
         if full_cols:
             row_scratch = None
             scratch_bytes = 0
@@ -841,7 +1006,7 @@ class DiskPoleStore(RankLocalScratchMixin):
         buf_cap = max(4096, strip_cap - scratch_bytes)
 
         if n_loc * np_out * nq_out * sm * sn * int(dt.itemsize) <= buf_cap:
-            read_err: BaseException | None = None
+            read_err = None
             pairs: list[tuple[object, np.ndarray]] = []
             try:
                 for dev_idx, dev in enumerate(self._local_devs):
@@ -851,7 +1016,7 @@ class DiskPoleStore(RankLocalScratchMixin):
                             self._read_dev_box(
                                 name, p_idx=p_src, q_idx=q_src, dev_idx=dev_idx,
                                 r0=rs_i, h=sm, c0=cs_i, w=sn, dst=buf[p_rel, q_rel],
-                                row_scratch=row_scratch, dontneed=True,
+                                row_scratch=row_scratch, dontneed=use_dontneed,
                             )
                     pairs.append((dev, buf))
             except Exception as exc:  # noqa: BLE001
@@ -885,7 +1050,7 @@ class DiskPoleStore(RankLocalScratchMixin):
                                 self._read_dev_box(
                                     name, p_idx=p_src, q_idx=q_src, dev_idx=dev_idx,
                                     r0=rs_i + r_rel, h=h, c0=cs_i, w=sn, dst=s_buf[0, 0],
-                                    row_scratch=row_scratch, dontneed=True,
+                                    row_scratch=row_scratch, dontneed=use_dontneed,
                                 )
                                 pairs.append((dev, s_buf))
                         except Exception as exc:  # noqa: BLE001
@@ -946,11 +1111,11 @@ class DiskPoleStore(RankLocalScratchMixin):
                 b_buf = np.empty((1, bh, w_i), dtype=self.b_dtype, order="C")
                 self._read_dev_box(
                     "Omega", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r_start, h=bh, c0=c0_i, w=w_i,
-                    dst=om_buf[0], row_scratch=om_tmp, dontneed=True,
+                    dst=om_buf[0], row_scratch=om_tmp, dontneed=full_cols,
                 )
                 self._read_dev_box(
                     "B", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r_start, h=bh, c0=c0_i, w=w_i,
-                    dst=b_buf[0], row_scratch=b_tmp, dontneed=True,
+                    dst=b_buf[0], row_scratch=b_tmp, dontneed=full_cols,
                 )
                 om_pairs_c.append((dev, om_buf))
                 b_pairs_c.append((dev, b_buf))
@@ -961,7 +1126,7 @@ class DiskPoleStore(RankLocalScratchMixin):
                         v_off = self._slot_offset("valid_mask_bits", q_idx=q_i, dev_idx=dev_idx, r0=r_start + vr)
                         self._scratch.read_sync(
                             v_tmp[:vh], v_off, vh * self._row_bytes["valid_mask_bits"],
-                            dontneed=True, agree=False, raise_err=True,
+                            dontneed=full_cols, agree=False, raise_err=True,
                         )
                         v_buf[0, vr : vr + vh, :] = unpack_bool_mask_bits_np(
                             v_tmp[:vh], col_start=c0_i, n_cols=w_i,
@@ -1038,8 +1203,22 @@ class DiskPoleStore(RankLocalScratchMixin):
                 _delete_array(arr)
             raise
 
-    def count_invalid(self) -> tuple[np.ndarray, np.ndarray]:
-        """Stream-count ``(n_total_q, n_invalid_q)`` globally across all ranks (0 B retained RAM)."""
+    def count_invalid(self, *, force_scan: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(n_total_q, n_invalid_q)`` globally across all ranks (0 B retained RAM).
+
+        Uses write-pass accumulated metadata when all ``n_q`` slots were populated
+        without invalidation (eliminating a redundant cold disk scan), falling back
+        to a bounded streaming POSIX scan otherwise or when ``force_scan=True``.
+        """
+        if (not force_scan) and len(self._inv_populated_qs) == self.n_q:
+            self._agree_error(None, stage="disk_poles.count_invalid")
+            counts_sum = np.sum(
+                _coll.all_gather_processes(np.stack([self._inv_total_q, self._inv_bad_q], axis=0)),
+                axis=0,
+                dtype=np.int64,
+            )
+            return counts_sum[0], counts_sum[1]
+
         from gw.ppm_sigma import _count_invalid_qhost_chunk
 
         n_total_q = np.zeros(self.n_q, dtype=np.int64)
@@ -1248,11 +1427,7 @@ class DiskPoleSource:
             if not consume:
                 store.close_io()
         except Exception as exc:  # noqa: BLE001
-            if store._is_io_err(exc) or dst_store._is_io_err(exc):
-                io_err = exc
-            else:
-                _cleanup_on_err()
-                raise
+            io_err = exc
         except BaseException:
             _cleanup_on_err()
             raise
@@ -2068,7 +2243,10 @@ def finalize_disk_gn_ppm_fit(
                                 b_f[hit] *= anchor_f64 / om_f[hit]
                                 om_f[hit] = anchor_f64
                                 out_om[dev], out_b[dev] = om_arr, b_arr
-                            store.write_q_row_strip_np(None, q, r0, r1, p_idx=0, field_maps={"Omega": out_om, "B": out_b}, overlap=False)
+                            store.write_q_row_strip_np(
+                                None, q, r0, r1, p_idx=0, field_maps={"Omega": out_om, "B": out_b},
+                                overlap=False, preserve_invalid_counts=(float(anchor_f64) > 1.0e-14),
+                            )
                     else:
                         for r0, r1, strip in store.iter_q_row_strips(q, fields=fields_upd, p_idx=0):
                             lo_f, hi_f = int(r0) * int(store.nl), int(r1) * int(store.nl)
@@ -2090,7 +2268,10 @@ def finalize_disk_gn_ppm_fit(
                             w_maps: dict[str, dict] = {"B_odd": out_d}
                             if out_om:
                                 w_maps["Omega"], w_maps["B"] = out_om, out_b
-                            store.write_q_row_strip_np(None, q, r0, r1, p_idx=0, field_maps=w_maps, overlap=True)
+                            store.write_q_row_strip_np(
+                                None, q, r0, r1, p_idx=0, field_maps=w_maps,
+                                overlap=True, preserve_invalid_counts=(float(anchor_f64) > 1.0e-14),
+                            )
                 store._scratch.flush(agree=False, stage="disk_poles.finalize.update")
         except Exception as exc:  # noqa: BLE001
             if store._is_io_err(exc):

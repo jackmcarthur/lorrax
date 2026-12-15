@@ -155,6 +155,130 @@ from .sigma_windows import (
     tangential_frequencies,
 )
 
+def _tangential_row_w_extra(tan_sub: dict, mesh_xy) -> tuple[float, float]:
+    """Per-row tangential W(tau) extra bytes ``(col_slope, const)`` beyond the 2 tiles in ``_sigma_row_bytes``."""
+    from distrib_la import active_weights_on_load, mesh_platform
+    b_max = max(int(p["count"]) for p in tan_sub["panels"])
+    all_id = all(bool(p.get("identity", False)) for p in tan_sub["panels"])
+    w_col = 0.0 if all_id else max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(b_max)
+    weights_on_load = bool(active_weights_on_load(mesh_platform(mesh_xy)))
+    w_const = (
+        16.0 * float(b_max) * float(tan_sub["width"])
+        if (tan_sub["layout"] == "axis" and not weights_on_load) else 0.0
+    )
+    return w_col, w_const
+
+
+def _should_demote_axis_factors(wfns, meta, ledger: dict, *, mesh_xy) -> bool:
+    """Return True when ``factor_layout='axis'`` forces Sigma into ``> 2x2`` sub-tiles while ``'face'`` fits better."""
+    from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
+    from common.gpu_utils import device_budget_bytes
+    from distrib_la import active_weights_on_load, mesh_platform
+    from ffi.fft import rocm_kbox_target
+    from gw.greens_function_kernel import has_antiunitary_rows, sigma_kconv_scratch
+    from gw.ppm_tau_kernel import _sigma_row_bytes, sigma_pass_bytes
+    from gw.subtile_stream import plan_windows
+    from gw.wavefunction_bundle import parent_sigma_operands
+    from lxkit import memory as _lx_mem
+
+    res_axis = float(_tangential_resident_bytes(meta, ledger, mesh_xy=mesh_xy, layout="axis"))
+    res_face = float(_tangential_resident_bytes(meta, ledger, mesh_xy=mesh_xy, layout="face"))
+    if res_axis <= res_face:
+        return False
+    gp = getattr(wfns, "green_parent", None)
+    if gp is None or getattr(gp, "plan", None) is None:
+        return False
+    budget = float(device_budget_bytes())
+    if budget <= 0.0:
+        return False
+    live_room = float(_lx_mem.room(bucketed=False)) if _lx_mem.run() else None
+    psi_coh_xn, psi_coh_yr, _, _, _, _ = parent_sigma_operands(wfns)
+    ranks = max(1, int(mesh_xy.size))
+    _seen: set[int] = set()
+    f_psi = 0.0
+    for arr in (psi_coh_xn, psi_coh_yr):
+        if arr is not None and id(arr) not in _seen:
+            _seen.add(id(arr))
+            sh = getattr(arr, "sharding", None)
+            if sh is not None and hasattr(sh, "shard_shape"):
+                f_psi += float(int(np.prod(sh.shard_shape(arr.shape))) * int(arr.dtype.itemsize))
+            else:
+                f_psi += float(int(arr.size) * int(arr.dtype.itemsize)) / float(ranks)
+
+    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    nk = int(np.prod(kgrid))
+    n_par = int(gp.plan.n_parent)
+    nb_full = int(wfns.slices.nb_full)
+    nb_sig = int(wfns.slices.nb_sigma)
+    n_rmu = int(meta.mu_basis.n_packed)
+    ns = int(meta.nspinor)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_w = int(ledger["n_q_irr"])
+    partner = int(has_antiunitary_rows(gp.plan))
+    plat = str(mesh_platform(mesh_xy)).upper()
+    backend = kconv_backend(mesh_xy, kgrid)
+    use_fused_w = (backend == "mathdx")
+    stores_in_k = use_fused_w or (rocm_kbox_target(mesh_xy, kgrid, "kconv_klead_unfold", ns) is not None)
+    sizes = dict(
+        nk=nk, n_parent=n_par, n_w=n_w, nb=nb_full, nb_sig=nb_sig,
+        n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
+    )
+    scratch_for = lambda nu_v: (
+        (lambda rows: klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(nu_v), fused_w=True))
+        if use_fused_w else
+        (lambda rows: sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=int(nu_v), mesh=mesh_xy))
+    )
+    local_rows, local_cols = max(1, n_rmu // px), max(1, n_rmu // py)
+    cuts_fn = lambda: list(range(1, local_rows))
+    w_col = max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(n_w)
+    weights_on_load = bool(active_weights_on_load(plat))
+    kmax = int(ledger.get("Kmax", 0))
+
+    def _grid_score(res_fac: float, fac_layout: str) -> float:
+        base_f = f_psi + res_fac
+        eff_live = max(base_f, budget - max(0.0, live_room - res_fac)) if live_room is not None else base_f
+        room_avail = min(budget - base_f, max(0.0, live_room - res_fac)) if live_room is not None else (budget - base_f)
+        if room_avail <= 0.0:
+            return float("inf")
+        w_const = 16.0 * float(n_w) * float(kmax) if (fac_layout == "axis" and not weights_on_load) else 0.0
+        rb_1x1 = _sigma_row_bytes(
+            nk=nk, n_parent=n_par, n_w=n_w, nb=nb_full, nb_sig=nb_sig,
+            ns=ns, nu=local_cols, partner=partner, static=False, fused_w=use_fused_w,
+        ) + int(math.ceil(w_col * float(local_cols) + w_const))
+        r1, w1 = plan_windows(local_rows, rb_1x1, cuts_fn)
+        p1 = sigma_pass_bytes(
+            **sizes, R=r1, passes=len(w1), sum_layout="axis",
+            stores_rows_in_kernel=stores_in_k, fused_w=use_fused_w,
+            conj_on_load=True, scratch=scratch_for(local_cols),
+        )
+        gate = min(0.90 * room_avail, max(0.0, 0.84 * budget - eff_live))
+        if float(p1["new"]) + float(r1) * (w_col * float(local_cols) + w_const) <= gate:
+            return 1.0
+        res_2d = choose_sigma_pole_slabs(
+            analytical=True, sizes=sizes, platform=plat,
+            budget_bytes=budget, base_no_poles=eff_live, pole_store=0.0,
+            fused_w=use_fused_w, stores_rows_in_kernel=stores_in_k,
+            scratch_for=scratch_for, cuts_fn=cuts_fn,
+            tangential_row_w_extra_col=w_col, tangential_row_w_extra_const=w_const,
+        )
+        if res_2d is None:
+            return float("inf")
+        nr, nc = res_2d["subtile_2d"]
+        return float(int(nr) * int(nc))
+
+    score_axis = _grid_score(res_axis, "axis")
+    if score_axis <= 4.0:
+        return False
+    score_face = _grid_score(res_face, "face")
+    if score_face < score_axis:
+        log.info(
+            f"  [tangential Sigma] demoting factor_layout 'axis' -> 'face' "
+            f"(axis sub-tile area={score_axis:g} > 4 vs face={score_face:g})"
+        )
+        return True
+    return False
+
+
 log = get_logger("gw")
 
 
@@ -252,7 +376,20 @@ def _integrate_sigma_batches(
         spatial_shape, output_sharding = spec.spatial_shape, spec.output_sharding
         defer_finish = spec.defer_finish
         tau_capacity = spec.tau_capacity
-        psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = _padded_sigma_faces(wfns, sigma_axis)
+        _carrier_sp = getattr(wfns, "green_parent", None)
+        _will_share_proj = bool(
+            scalar_subtile
+            and _carrier_sp is not None
+            and getattr(_carrier_sp, "green_left", None) is None
+            and getattr(_carrier_sp, "green_right", None) is None
+        )
+        if scalar_subtile:
+            from gw.wavefunction_bundle import parent_sigma_operands
+            psi_coh_xn, psi_coh_yr, _raw_proj_xr, _raw_proj_yn, _, _ = parent_sigma_operands(wfns)
+            psi_proj_xr = psi_proj_yn = None
+        else:
+            psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = _padded_sigma_faces(wfns, sigma_axis)
+            _raw_proj_xr = _raw_proj_yn = None
         if scalar_subtile and not synthesis and q_wedge is None:
             # Full-zone scalar residues use the same bounded row owner as an irreducible wedge.
             from symmetry_maps import QirrOperator
@@ -260,8 +397,7 @@ def _integrate_sigma_batches(
             n_q = int(np.prod((meta.nkx, meta.nky, meta.nkz)))
             q_wedge = dataclasses.replace(QirrOperator.whole_zone(
                 jax.ShapeDtypeStruct((n_q, n_mu, n_mu), jnp.complex128)), values=None)
-        subtile_faces = ((psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
-                         if scalar_subtile else None)
+        subtile_faces = None
         if synthesis and not scalar_subtile:
             # Photon sectors retain their own existing axis-layout contract.
             from gw.subtile_stream import green_operand_program
@@ -284,6 +420,7 @@ def _integrate_sigma_batches(
                        else accumulators[BRANCH_SPACES[0]])
 
         kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+        _n_tau_dyn = max(1, sum(len(np.asarray(r.window.nodes.t)) for r in plan)) if plan else None
         slab_plan = None
         if scalar_subtile:
             _ranks = max(1, int(mesh_xy.size))
@@ -291,7 +428,11 @@ def _integrate_sigma_batches(
             _wf_lay = str(getattr(wfns, "layout", "face") or "face")
             _seen_f: set[int] = set()
             _F_bytes = 0.0
-            for _a in (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn):
+            _f_operands = (
+                (psi_coh_xn, psi_coh_yr) if _will_share_proj
+                else (psi_coh_xn, psi_coh_yr, _raw_proj_xr, _raw_proj_yn)
+            )
+            for _a in _f_operands:
                 if _a is not None and id(_a) not in _seen_f:
                     _seen_f.add(id(_a))
                     _sh_a = getattr(_a, "sharding", None)
@@ -335,6 +476,7 @@ def _integrate_sigma_batches(
                         poles_can_spill=bool(host_pole_source is not None or consume_poles or owns_batches),
                         _force_pole_slabs=_force_pole_slabs,
                         _force_subtile_2d=_force_subtile_2d,
+                        n_tau_eff=_n_tau_dyn,
                     )
             else:
                 _tan_sub = getattr(w_synthesis, "_subtile_synth", None)
@@ -344,12 +486,7 @@ def _integrate_sigma_batches(
                         int(a.addressable_shards[0].data.nbytes)
                         for a in jax.tree.leaves(w_synthesis.resident_operands())
                     ))
-                    _b_max = max(int(p["count"]) for p in _tan_sub["panels"])
-                    _w_extra_col = max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(_b_max)
-                    _w_extra_const = (
-                        16.0 * float(_b_max) * float(_tan_sub["width"])
-                        if _tan_sub["layout"] == "axis" else 0.0
-                    )
+                    _w_extra_col, _w_extra_const = _tangential_row_w_extra(_tan_sub, mesh_xy)
                     _tan_nq = int(_tan_sub["nq"])
                     _tan_hdr = _tan_sub["header"]
                     slab_plan = choose_sigma_pole_slabs(
@@ -373,6 +510,7 @@ def _integrate_sigma_batches(
                         extra_col_cuts_fn=lambda: _tangential_lg_cuts(
                             meta, _tan_hdr, (0, _tan_nq), mesh_xy=mesh_xy, axis="y"),
                         _force_subtile_2d=_force_subtile_2d,
+                        n_tau_eff=_n_tau_dyn,
                     )
             if slab_plan is not None:
                 from gw.production_report import log_stage_row
@@ -397,6 +535,20 @@ def _integrate_sigma_batches(
                         f"(S_rows={slab_plan.S_rows}, R={slab_plan.R}, W_max={slab_plan.W_max})"
                     )
         is_subtile_2d_axis = (slab_plan is not None and slab_plan.is_2d_axis)
+        if scalar_subtile:
+            if is_subtile_2d_axis and _will_share_proj:
+                from gw.sigma_dispatch import _shares_buffer
+                for _rp in (_raw_proj_xr, _raw_proj_yn):
+                    if (isinstance(_rp, jax.Array) and not _rp.is_deleted()
+                            and not _shares_buffer(_rp, psi_coh_xn, psi_coh_yr)):
+                        _rp.delete()
+                _raw_proj_xr = _raw_proj_yn = None
+                subtile_faces = None
+            else:
+                psi_proj_xr = pad_to_axis(_raw_proj_xr, sigma_axis, axis=1)
+                psi_proj_yn = pad_to_axis(_raw_proj_yn, sigma_axis, axis=3)
+                _raw_proj_xr = _raw_proj_yn = None
+                subtile_faces = (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
         if subtile_faces is not None and not is_subtile_2d_axis:
             # Overlap Green operand placement XLA compile with sweep/window setup.
             # Even with K-slab host poles, prepare_green_operands may still admit
@@ -1646,9 +1798,23 @@ def compute_sigma_c_mpa_omega_grid(
         n_poles = int(ledger["n_q_irr"])
         ordered_residues = False
         with timing.section("sigma.capacity"):
-            schedule = (_tangential_memory_schedule(meta, ledger, mesh_xy=mesh_xy, layout=wfns.layout,
-                                                     linalg=linalg)
-                        if sector_context is None else sector_context["schedule"](ledger))
+            if sector_context is None:
+                _sched_layout = wfns.layout
+                _prefer_axis = True
+                if (tau_kernel_factory is None and _force_subtile_2d is None
+                        and int(mesh_xy.size) > 1
+                        and getattr(wfns, "green_parent", None) is not None):
+                    from distrib_la import mesh_platform as _mp_sig
+                    if str(_mp_sig(mesh_xy)).upper() != "CPU":
+                        if _should_demote_axis_factors(wfns, meta, ledger, mesh_xy=mesh_xy):
+                            _sched_layout = "face"
+                            _prefer_axis = False
+                schedule = _tangential_memory_schedule(
+                    meta, ledger, mesh_xy=mesh_xy, layout=_sched_layout,
+                    linalg=linalg, prefer_axis=_prefer_axis,
+                )
+            else:
+                schedule = sector_context["schedule"](ledger)
         log.debug(f"  tangential Sigma capacity: {schedule}")
     elif isinstance(fit_src, _POLE_SOURCE_TYPES):
         # In-memory / scratch-disk GN/HL/MPA poles: no store identity to check.
@@ -1917,18 +2083,26 @@ def compute_sigma_c_mpa_omega_grid(
                             # skip speculative 1D "face" compile-ahead.
                             return
                         if is_gpu:
-                            # Gate speculative 1x1 "axis" compile-ahead on the real Stage-1
-                            # 0.84*B - F headroom + w_1x1_extra check so tight GPU decks that
-                            # will enter 2D sub-tiles do not wastefully compile unused 1x1 programs.
-                            from common.gpu_utils import device_budget_bytes as _dev_budget_a
-                            _budget_a = float(_dev_budget_a())
-                            if _budget_a > 0.0:
+                            # Delegate speculative 1x1 "axis" compile-ahead gate to
+                            # choose_sigma_pole_slabs so tight GPU decks that will enter
+                            # 1D row-windowed 1x1 or 2D sub-tiles do not wastefully compile
+                            # unused full-face 1x1 programs.
+                            _tan_sub_a = getattr(abs_syn, "_subtile_synth", None)
+                            _tan_qw_a = getattr(abs_syn, "q_wedge", None)
+                            if _tan_sub_a is not None and _tan_qw_a is not None:
                                 _ranks_a = max(1, int(mesh_xy.size))
                                 _py_a = max(1, int(mesh_xy.shape["y"]))
                                 _wf_lay_a = str(getattr(wfns, "layout", "face") or "face")
+                                _carrier_a = getattr(wfns, "green_parent", None)
+                                _share_a = bool(
+                                    _carrier_a is not None
+                                    and getattr(_carrier_a, "green_left", None) is None
+                                    and getattr(_carrier_a, "green_right", None) is None
+                                )
+                                _f_faces_a = _pre_subtile_faces[:2] if _share_a else _pre_subtile_faces
                                 _seen_fa: set[int] = set()
                                 _f_a = 0.0
-                                for _fa in _pre_subtile_faces:
+                                for _fa in _f_faces_a:
                                     if _fa is not None and id(_fa) not in _seen_fa:
                                         _seen_fa.add(id(_fa))
                                         _sh_fa = getattr(_fa, "sharding", None)
@@ -1943,38 +2117,37 @@ def compute_sigma_c_mpa_omega_grid(
                                         _res_syn_a += float(int(np.prod(_sh_ra.shard_shape(_ra.shape))) * int(_ra.dtype.itemsize))
                                     elif hasattr(_ra, "size") and hasattr(_ra, "dtype"):
                                         _res_syn_a += float(int(_ra.size) * int(_ra.dtype.itemsize)) / float(_ranks_a)
-                                _f_tot_a = _f_a + _res_syn_a
-                                _room_a = (
-                                    min(_budget_a - _f_tot_a, live_room_a)
-                                    if live_room_a is not None else (_budget_a - _f_tot_a)
+                                _w_col_a, _w_const_a = _tangential_row_w_extra(_tan_sub_a, mesh_xy)
+                                _tan_nq_a = int(_tan_sub_a["nq"])
+                                _tan_hdr_a = _tan_sub_a["header"]
+                                _n_tau_a = max(1, sum(len(np.asarray(r.window.nodes.t)) for r in plan))
+                                _plan_a = choose_sigma_pole_slabs(
+                                    mesh_xy=mesh_xy,
+                                    kgrid=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                                    k_unfold_plan=spec.k_unfold_plan,
+                                    q_wedge=_tan_qw_a,
+                                    face_shape=spec.face_kwargs["face_shape"],
+                                    face_band_extent=spec.face_kwargs.get("face_band_extent"),
+                                    n_q_pole=_tan_nq_a,
+                                    n_p_batch=1,
+                                    has_odd=False,
+                                    omega_is_complex=False,
+                                    F_bytes=_f_a + _res_syn_a,
+                                    live_room_bytes=(
+                                        max(0.0, live_room_a - _res_syn_a)
+                                        if live_room_a is not None else None
+                                    ),
+                                    is_tangential_synth=True,
+                                    tangential_has_row_window=(getattr(abs_syn, "_row_synth", None) is not None),
+                                    tangential_row_w_extra_col=_w_col_a,
+                                    tangential_row_w_extra_const=_w_const_a,
+                                    extra_row_cuts_fn=lambda: _tangential_lg_cuts(
+                                        meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="x"),
+                                    extra_col_cuts_fn=lambda: _tangential_lg_cuts(
+                                        meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="y"),
+                                    n_tau_eff=_n_tau_a,
                                 )
-                                _eff_live_a = (
-                                    max(_f_tot_a, _budget_a - live_room_a)
-                                    if live_room_a is not None else _f_tot_a
-                                )
-                                _gate_1x1_a = min(
-                                    0.90 * max(0.0, _room_a),
-                                    max(0.0, 0.84 * _budget_a - _eff_live_a),
-                                )
-                                _tan_sub_a = getattr(abs_syn, "_subtile_synth", None)
-                                _tan_row_a = getattr(abs_syn, "_row_synth", None)
-                                _n_rmu_a = int(spec.face_kwargs["face_shape"][2])
-                                _nq_a = int(
-                                    (_tan_sub_a or _tan_row_a or {}).get("nq", int(ledger["n_q_irr"]))
-                                )
-                                if _tan_row_a is not None:
-                                    _b_max_a = max(int(p["count"]) for p in _tan_row_a["panels"])
-                                    _col_a = max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(_b_max_a)
-                                    _const_a = (
-                                        16.0 * float(_b_max_a) * float(_tan_row_a["width"])
-                                        if _tan_row_a["layout"] == "axis" else 0.0
-                                    )
-                                    _px_a = max(1, int(mesh_xy.shape["x"]))
-                                    _w_1x1_a = float(_n_rmu_a // _px_a) * (_col_a * float(_n_rmu_a // _py_a) + _const_a)
-                                    _w_1x1_a = min(_w_1x1_a, float(_W_PAIR_TILES) * 16.0 * float(_nq_a) * float(_n_rmu_a) * float(_n_rmu_a) / float(_ranks_a))
-                                else:
-                                    _w_1x1_a = float(_W_PAIR_TILES) * 16.0 * float(_nq_a) * float(_n_rmu_a) * float(_n_rmu_a) / float(_ranks_a)
-                                if (_w_1x1_a + float(placement_new)) > _gate_1x1_a:
+                                if _plan_a is not None:
                                     return
                         _mat_left = False
                         if sum_layout != "axis":

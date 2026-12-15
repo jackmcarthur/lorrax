@@ -614,11 +614,13 @@ def _refine_points_scipy_single(objective: Callable, rows, lattice, Rinv, tau, a
             res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,
                            options=dict(maxcor=L_BFGS_MEMORY, maxiter=max_iters + 1, maxfun=21 * (max_iters + 1),
                                         ftol=0.0, gtol=0.0))
-            # status 0 (zero projected gradient) and 2 (the line search finds no decrease along the L-BFGS
-            # direction): descent has stopped before the cap, which is what the rule certifies.  Status 1
-            # (SciPy's own limits, above the line search's 20 per iterate) cannot come first: the cap raises.
-            reason = {0: "zero projected gradient", 2: "line search: no decrease"}.get(int(res.status),
-                                                                                       str(res.message))
+            if bool(res.success) and int(res.status) == 0:
+                reason = "zero projected gradient"
+            elif int(res.status) == 2:
+                msg = str(res.message) or "ABNORMAL_TERMINATION_IN_LNSRCH"
+                reason = f"abnormal line-search termination (status=2): {msg}"
+            else:
+                reason = f"L-BFGS-B failed (status={int(res.status)}): {res.message}"
         except _Stop as done:
             reason = str(done)
     else:

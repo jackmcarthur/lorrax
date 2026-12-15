@@ -68,6 +68,7 @@ import weakref
 import functools
 import os
 import re
+import sys
 from dataclasses import dataclass
 
 from runtime import _resolve_proc_id
@@ -89,7 +90,7 @@ def announce_once(key: str, message: str) -> None:
         return
     _announced.add(key)
     print(f"*** [memory-model][proc {_resolve_proc_id()}] {message} ***",
-          flush=True)
+          file=sys.stderr, flush=True)
 
 
 @dataclass(frozen=True)

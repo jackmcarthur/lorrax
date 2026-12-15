@@ -324,6 +324,7 @@ def resolve_n_occ(
     input_file: Optional[str] = None,
     fermi_energy: Optional[float] = None,
     wfn=None,
+    mesh=None,
 ) -> int:
     """Determine n_occ (count of occupied bands) for BSE band slicing.
 
@@ -356,30 +357,21 @@ def resolve_n_occ(
         return int(wfn.nelec)
 
     if input_file is not None:
-        try:
-            from ffi import _services
-            _services.ensure_on_path()
-            from wfn_loader import WfnLoader
-            wfn_path = _parse_wfn_path(input_file)
-            if os.path.exists(wfn_path):
-                w = WfnLoader(wfn_path)
+        from ffi import _services
+        _services.ensure_on_path()
+        from file_io.commit_state import agreed_path_exists
+        from wfn_loader import WfnLoader
+        wfn_path = _parse_wfn_path(input_file)
+        if agreed_path_exists(wfn_path, mesh=mesh):
+            with WfnLoader(wfn_path, mesh=mesh) as w:
                 return int(w.nelec)
-            else:
-                log.warning(f"  [resolve_n_occ] WFN.h5 not found at {wfn_path}; "
-                            "trying fermi_energy hint next.",
-                            extra=message(
-                                id="resolve_n_occ_wfn_missing",
-                                found=("WFN.h5", f"not found at {wfn_path}"),
-                                needs="the occupied-band count from WFN.h5",
-                                fix="set n_occ, or point wfn_file at an existing WFN.h5"))
-        except Exception as e:
-            log.warning(f"  [resolve_n_occ] WFN.h5 lookup failed "
-                        f"({type(e).__name__}: {e}); trying fermi_energy hint next.",
-                        extra=message(
-                            id="resolve_n_occ_wfn_lookup_failed",
-                            found=("WFN.h5 lookup", f"{type(e).__name__}: {e}"),
-                            needs="the occupied-band count from WFN.h5",
-                            fix="set n_occ, or repair the wfn_file entry of the deck"))
+        log.warning(f"  [resolve_n_occ] WFN.h5 not found at {wfn_path}; "
+                    "trying fermi_energy hint next.",
+                    extra=message(
+                        id="resolve_n_occ_wfn_missing",
+                        found=("WFN.h5", f"not found at {wfn_path}"),
+                        needs="the occupied-band count from WFN.h5",
+                        fix="set n_occ, or point wfn_file at an existing WFN.h5"))
 
     if fermi_energy is not None:
         mean_enk = np.asarray(np.mean(enk_full, axis=0))

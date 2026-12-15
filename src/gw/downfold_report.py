@@ -11,7 +11,6 @@ This module is pure L1 presentation + host header inspection (ZERO JAX imports).
 """
 from __future__ import annotations
 
-import glob
 import os
 import re
 from typing import Any
@@ -45,36 +44,6 @@ def run_dir_of(h5_path: str) -> str:
     return os.path.dirname(d) if os.path.basename(d) == "tmp" else d
 
 
-def _resolve_restart_file_host(path: str) -> str:
-    """Host-only locator matching :func:`gw.downfold_run.resolve_restart_file`."""
-    if os.path.isfile(path):
-        return os.path.abspath(path)
-    if not os.path.isdir(path):
-        raise FileNotFoundError(
-            f"GATE downfold_source_missing: got: source_restart={path!r}; "
-            "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
-            "why: source_restart is neither a file nor a directory; "
-            "fix: point source_restart at the parent GW run directory or .h5 file."
-        )
-    cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
-    cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
-    if not cands:
-        raise FileNotFoundError(
-            f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
-            "want: a finished GW restart bundle; "
-            "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
-            "fix: run parent GW with write_restart_tensors = true."
-        )
-    if len(cands) > 1:
-        raise ValueError(
-            f"GATE downfold_bundle_ambiguous: got: {len(cands)} bundles under {path} "
-            f"({[os.path.basename(c) for c in cands]}); want: a single restart file; "
-            "why: multiple centroid counts exist in one directory; "
-            "fix: set source_restart directly to the intended .h5 file."
-        )
-    return os.path.abspath(cands[0])
-
-
 def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
     """Fast host-only HDF5 header read of ``source_restart`` for pre-flight MEMORY PLAN.
 
@@ -83,8 +52,9 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
     import numpy as np
     from file_io.centroids import count_centroid_rows
     from file_io.commit_state import assert_committed, open_h5_settled
+    from gw.downfold_run import resolve_restart_file
 
-    src = _resolve_restart_file_host(cfg.source_restart)
+    src = resolve_restart_file(cfg.source_restart, local_only=True)
     with open_h5_settled(src, "r") as fh:
         assert_committed(fh, path=src)
         mu_large = (

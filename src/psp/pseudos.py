@@ -78,6 +78,43 @@ def load_pseudopotentials(work_dir: str = ".") -> dict:
     return pseudos
 
 
+def load_pseudopotentials_agreed(
+    pseudo_dir: str,
+    *,
+    mesh=None,
+    fallback_dirs: tuple[str, ...] | list[str] = (),
+    stage: str = "psp.load_pseudopotentials",
+    return_source: bool = False,
+):
+    """Discover and parse ``*.upf`` on rank 0 once and broadcast to all ranks.
+
+    Avoids ``P``-rank Lustre MDS directory storms by running
+    :func:`load_pseudopotentials` strictly on rank 0 via
+    :func:`file_io.commit_state.rank0_read_payload` and broadcasting the
+    parsed objects to peer ranks.
+    """
+    import pickle
+    from file_io.commit_state import rank0_read_payload
+
+    def _read():
+        src = os.path.abspath(pseudo_dir)
+        ps = load_pseudopotentials(pseudo_dir)
+        if not ps and fallback_dirs:
+            for fallback in fallback_dirs:
+                ps = load_pseudopotentials(fallback)
+                if ps:
+                    src = os.path.abspath(fallback)
+                    log.debug(f"Found pseudopotentials in {fallback}")
+                    break
+        return pickle.dumps(ps), src
+
+    raw_ps, pseudo_source = rank0_read_payload(
+        pseudo_dir, stage=stage, read=_read, mesh=mesh,
+    )
+    loaded = pickle.loads(raw_ps)
+    return (loaded, pseudo_source) if return_source else loaded
+
+
 # gaunt_pp (breit_salvage/gaunt_pp/build_correction.py) writes this line into
 # PP_INFO of every UPF whose PP_DIJ it changed.
 _GAUNT_STAMP = re.compile(r"Modified by gaunt_pp on (\S+): variant '([^']+)'")

@@ -1486,8 +1486,14 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_byt
 
 
 def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_bytes: int | None = None):
-    """Rank-local factorized exchange decode ``V_part[b, nc, v_loc, nk]`` contracting ``u_blk`` onto ``pv_blk``."""
+    """Rank-local factorized exchange decode ``V_part[b, nc, v_loc, nk]`` contracting ``u_blk`` onto ``pv_blk``.
+
+    Accepts ``U_x`` of shape ``(b, mu_loc)`` (k-independent exchange) or
+    ``(b, mu_loc, nk)`` (k-dependent seed/project decode).
+    """
     b = int(U_x.shape[0])
+    u_has_k = (U_x.ndim == 3)
+    u_eq = "bMk,kvsM->bkvsM" if u_has_k else "bM,kvsM->bkvsM"
     nk = int(psi_c_X.shape[0])
     nc = int(psi_c_X.shape[1])
     ns = int(psi_c_X.shape[2])
@@ -1504,7 +1510,7 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_byte
         bm = (bm // 8) * 8
 
     if bm >= mu_loc:
-        W_v = jnp.einsum("bM,kvsM->bkvsM", U_x, psi_v_X_vY)
+        W_v = jnp.einsum(u_eq, U_x, psi_v_X_vY)
         return jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(psi_c_X), W_v)
 
     n_mu_blk = (mu_loc + bm - 1) // bm
@@ -1515,10 +1521,11 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_byte
         u_blk = lax.dynamic_slice_in_dim(U_x, m0, bm, axis=1)
         if not exact_mu:
             keep = jnp.arange(bm, dtype=jnp.int32) >= (blk_idx * jnp.int32(bm) - m0)
-            u_blk = jnp.where(keep[None, :], u_blk, jnp.zeros((), dtype=u_blk.dtype))
+            mask = keep[None, :, None] if u_has_k else keep[None, :]
+            u_blk = jnp.where(mask, u_blk, jnp.zeros((), dtype=u_blk.dtype))
         pc_blk = lax.dynamic_slice_in_dim(psi_c_X, m0, bm, axis=3)
         pv_blk = lax.dynamic_slice_in_dim(psi_v_X_vY, m0, bm, axis=3)
-        W_v = jnp.einsum("bM,kvsM->bkvsM", u_blk, pv_blk)
+        W_v = jnp.einsum(u_eq, u_blk, pv_blk)
         return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(pc_blk), W_v), None
 
     out_init = mark_varying(jnp.zeros((b, nc, v_loc, nk), dtype=out_dtype), ("x", "y"))

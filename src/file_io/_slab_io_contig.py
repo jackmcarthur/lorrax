@@ -48,8 +48,12 @@ from ._rank_local_scratch import (
     _DEFAULT_STAGE_BYTES as _DEFAULT_QSPILL_STAGE_BYTES,
     _DEFAULT_STRIPE_BYTES,
     _POSIX_IO_CHUNK_BYTES,
-    _base_pread_exact as _dispatch_pread_exact,
-    _base_pwrite_exact as _dispatch_pwrite_exact,
+    _ORIG_BASE_PREAD_EXACT as _dispatch_pread_exact,
+    _ORIG_BASE_PWRITE_EXACT as _dispatch_pwrite_exact,
+    _ORIG_PREAD_EXACT as _pread_exact,
+    _ORIG_PREAD_PARALLEL as _pread_parallel,
+    _ORIG_PWRITE_EXACT as _pwrite_exact,
+    _ORIG_PWRITE_PARALLEL as _pwrite_parallel,
     _dispatch_fadvise_dontneed,
     _dispatch_pread_parallel,
     _dispatch_pwrite_parallel,
@@ -61,10 +65,6 @@ from ._rank_local_scratch import (
     evict_written_range,
     fadvise_dontneed as _qspill_fadvise_dontneed,
     fadvise_willneed as _qspill_fadvise_willneed,
-    pread_exact as _pread_exact,
-    pread_parallel as _pread_parallel,
-    pwrite_exact as _pwrite_exact,
-    pwrite_parallel as _pwrite_parallel,
     release_shared_stripe_pool,
     sync_file_range_kick,
 )
@@ -1192,7 +1192,7 @@ class AsyncContiguousH5RowPrefetcher:
             raise
         return dst
 
-    def close(self, *, suppress_error: bool = False) -> None:
+    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
         first_err = self._drain_pending(suppress_error=suppress_error)
         self._lane = None
         self._stripe_pool = None
@@ -1208,11 +1208,20 @@ class AsyncContiguousH5RowPrefetcher:
                 pass
         self._bufs = None
         self._scratch = None
-        if first_err is not None and not suppress_error:
-            raise first_err
+        if not suppress_error:
+            if agree:
+                from common.collectives import agree_io_error
+
+                agree_io_error(
+                    first_err,
+                    path=self._path,
+                    stage=f"slab_io.contig_prefetch_close.{self._dataset_name}",
+                )
+            elif first_err is not None:
+                raise first_err
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        self.close(suppress_error=(exc_type is not None))
+        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
         return False
 
 
@@ -1449,17 +1458,62 @@ def _read_nd_local_box(
         if dontneed:
             _dispatch_fadvise_dontneed(fd, base_off, run_bytes)
     else:
-        for idx in itertools.product(*(range(valid_cnt[d]) for d in range(contig_from))):
-            off = base_off + sum(int(idx[d]) * int(byte_strides[d]) for d in range(contig_from))
-            sub = buf[idx]
-            if valid_cnt[contig_from] < buf_shape[contig_from]:
-                sub = sub[: valid_cnt[contig_from]]
-            _dispatch_pread_parallel(
-                fd, sub, off, run_bytes,
-                stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
+        _coalesce_cap = 16 * 1024 * 1024
+        if (
+            contig_from == ndim - 1
+            and ndim >= 2
+            and valid_cnt[-2] > 1
+            and run_bytes < (1 << 20)
+            and int(byte_strides[-2]) <= _coalesce_cap
+            and int(valid_cnt[-1]) * 8 >= int(ds_shape[-1])
+        ):
+            row_stride_b = int(byte_strides[-2])
+            ds_cols = int(ds_shape[-1])
+            c0_i = int(box_offset[-1])
+            c1_i = c0_i + int(valid_cnt[-1])
+            r_cnt = int(valid_cnt[-2])
+            s_rows = max(1, min(r_cnt, _coalesce_cap // max(1, row_stride_b)))
+            strip_buf = np.empty((s_rows, ds_cols), dtype=buf.dtype, order="C")
+            outer_dims = ndim - 2
+            row_base_off = (
+                int(file_offset)
+                + sum(int(box_offset[d]) * int(byte_strides[d]) for d in range(outer_dims))
+                + int(box_offset[-2]) * row_stride_b
             )
-            if dontneed:
-                _dispatch_fadvise_dontneed(fd, off, run_bytes)
+            outer_iter = (
+                itertools.product(*(range(valid_cnt[d]) for d in range(outer_dims)))
+                if outer_dims > 0
+                else ((),)
+            )
+            for outer_idx in outer_iter:
+                o_off = row_base_off + sum(
+                    int(outer_idx[d]) * int(byte_strides[d]) for d in range(outer_dims)
+                )
+                sub_2d = buf[outer_idx] if outer_dims > 0 else buf
+                for i0 in range(0, r_cnt, s_rows):
+                    bh = min(s_rows, r_cnt - i0)
+                    st = strip_buf[:bh]
+                    st_off = o_off + i0 * row_stride_b
+                    st_nb = bh * row_stride_b
+                    _dispatch_pread_parallel(
+                        fd, st, st_off, st_nb,
+                        stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
+                    )
+                    sub_2d[i0 : i0 + bh, : valid_cnt[-1]] = st[:, c0_i:c1_i]
+                    if dontneed and c0_i == 0 and c1_i == ds_cols:
+                        _dispatch_fadvise_dontneed(fd, st_off, st_nb)
+        else:
+            for idx in itertools.product(*(range(valid_cnt[d]) for d in range(contig_from))):
+                off = base_off + sum(int(idx[d]) * int(byte_strides[d]) for d in range(contig_from))
+                sub = buf[idx]
+                if valid_cnt[contig_from] < buf_shape[contig_from]:
+                    sub = sub[: valid_cnt[contig_from]]
+                _dispatch_pread_parallel(
+                    fd, sub, off, run_bytes,
+                    stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
+                )
+                if dontneed:
+                    _dispatch_fadvise_dontneed(fd, off, run_bytes)
 
     # Zero any padded elements outside valid_cnt.
     if any(valid_cnt[d] < buf_shape[d] for d in range(ndim)):
@@ -2318,7 +2372,7 @@ class SlabPrefetcher:
             as_numpy=self._as_numpy,
         )
 
-    def close(self, *, suppress_error: bool = False) -> None:
+    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
@@ -2330,7 +2384,7 @@ class SlabPrefetcher:
             pf3 = self._row3d_pf
             self._row3d_pf = None
             try:
-                pf3.close(suppress_error=suppress_error)
+                pf3.close(suppress_error=suppress_error, agree=False)
             except BaseException as exc:
                 if first_err is None:
                     first_err = exc
@@ -2363,11 +2417,20 @@ class SlabPrefetcher:
         self._buf_slots = None
         self._face4d_bufs = None
         self._face4d_scratch = None
-        if first_err is not None and not suppress_error:
-            raise first_err
+        if not suppress_error:
+            if agree:
+                from common.collectives import agree_io_error
+
+                agree_io_error(
+                    first_err,
+                    path=self._path,
+                    stage=f"slab_io.prefetch_close.{self._name}",
+                )
+            elif first_err is not None:
+                raise first_err
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        self.close(suppress_error=(exc_type is not None))
+        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
         return False
 
 
@@ -2400,13 +2463,22 @@ class SlabContigHandle:
                 _nd_byte_strides(sh, int(dt.itemsize)),
             )
         flags = os.O_RDONLY if self.mode == "r" else os.O_RDWR
-        self._fd: int | None = os.open(self.path, flags)
+        self._fd: int | None = _open_fd_agreed(
+            self.path, flags, stage="slab_io.contig_handle_open",
+        )
 
     @property
     def offsets(self) -> dict[str, int]:
         return {k: v[0] for k, v in self._infos.items()}
 
-    def read_block(self, name: str, offset: Sequence[int], shape: Sequence[int]) -> np.ndarray:
+    def read_block(
+        self,
+        name: str,
+        offset: Sequence[int],
+        shape: Sequence[int],
+        *,
+        stripe_pool: ThreadPoolExecutor | None = None,
+    ) -> np.ndarray:
         """Read a contiguous/strided N-D block at ``offset`` of ``shape`` as a C-contiguous ndarray."""
         if self._fd is None:
             raise RuntimeError("SlabContigHandle is closed")
@@ -2428,6 +2500,7 @@ class SlabContigHandle:
             itemsize=int(dt.itemsize),
             box_offset=off_t,
             valid_cnt=full_sh,
+            stripe_pool=stripe_pool,
         )
         return out if len(req_sh) == ndim else out.reshape(req_sh)
 
@@ -3649,6 +3722,7 @@ class QDiskSpill(RankLocalScratchMixin):
         # At most ONE prefetched slot (full or strip-0):
         # None | ("full", q_idx, future, {dev: arr}) | ("strip", q_idx, byte_off, shape, future, {dev: arr})
         self._prefetch_state: tuple | None = None
+        self._deferred_evict_slots: set[int] = set()
 
     def _configure_layout(self, shape_t: tuple[int, ...], dt: np.dtype, sharding) -> None:
         self.shape = shape_t
@@ -3723,6 +3797,17 @@ class QDiskSpill(RankLocalScratchMixin):
     def flush(self, *, agree: bool = False) -> None:
         """Wait for all pending background POSIX writes and prefetches, then check errors."""
         self._drop_prefetch()
+        deferred = self._deferred_evict_slots
+        if deferred:
+            slots = sorted(deferred)
+            deferred.clear()
+            self._scratch.drain_all_writes()
+            fd = self._scratch.fd
+            if fd is not None and not self._scratch.direct:
+                for q_i in slots:
+                    lo, hi = self._slot_byte_range(q_i)
+                    if hi > lo:
+                        self._scratch._trailing_evict_after_write(fd, lo, hi - lo)
         super().flush(agree=agree)
 
     def reset_for_reuse(self, shape: tuple[int, ...], dtype, sharding) -> None:
@@ -3872,11 +3957,92 @@ class QDiskSpill(RankLocalScratchMixin):
                 fd, base_off, arr_c, nr_tot, nc_tot, r0_i, c0_i, itemsize, sp,
                 scratch=scratch,
             )
-            if hi > lo and (c0_i + w >= nc_tot or (w * itemsize) >= 262_144):
+            if hi > lo and c0_i + w >= nc_tot:
                 scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
         self._slot_valid[q_i] = True
+
+    def put_subtile_batch_async(
+        self,
+        items: Sequence[tuple[int, object, int, int, np.ndarray]],
+    ) -> None:
+        """Asynchronously write a batch of 2D ``(q_idx, dev, r0, c0, host_2d)`` sub-blocks in ONE lane task."""
+        if not items:
+            return
+        if len(self.local_shape) != 3:
+            raise ValueError(
+                f"QDiskSpill.put_subtile_batch_async requires 3D spill, got {self.local_shape}"
+            )
+        nr_tot, nc_tot = int(self.local_shape[1]), int(self.local_shape[2])
+        itemsize = int(self.dtype.itemsize)
+        nq_max = int(self.shape[0])
+        n_devs = len(self.local_devices)
+        prepared: list[tuple[int, int, int, int, int, int, np.ndarray]] = []
+        lo_all: int | None = None
+        hi_all = 0
+        total_nb = 0
+        max_item_nb = 0
+        seen_qs: set[int] = set()
+        for q_idx, dev, r0, c0, host_2d in items:
+            q_i = int(q_idx)
+            if q_i < 0 or q_i >= nq_max:
+                raise IndexError(
+                    f"QDiskSpill.put_subtile_batch_async q={q_i} out of bounds for nq={nq_max}"
+                )
+            dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+            if dev_idx < 0 or dev_idx >= n_devs:
+                raise IndexError(
+                    f"QDiskSpill.put_subtile_batch_async dev_idx={dev_idx} out of bounds for "
+                    f"n_local_devices={n_devs}"
+                )
+            arr = np.asarray(host_2d, dtype=self.dtype)
+            if arr.ndim != 2:
+                raise ValueError(
+                    f"QDiskSpill.put_subtile_batch_async requires 2D host_2d, got ndim={arr.ndim} shape={arr.shape}"
+                )
+            r0_i, c0_i = int(r0), int(c0)
+            h, w = int(arr.shape[0]), int(arr.shape[1])
+            if r0_i < 0 or r0_i + h > nr_tot:
+                raise IndexError(
+                    f"QDiskSpill.put_subtile_batch_async rows [{r0_i}:{r0_i + h}) out of bounds for nr_tot={nr_tot}"
+                )
+            if c0_i < 0 or c0_i + w > nc_tot:
+                raise IndexError(
+                    f"QDiskSpill.put_subtile_batch_async cols [{c0_i}:{c0_i + w}) out of bounds for nc_tot={nc_tot}"
+                )
+            arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+            nb = int(arr_c.nbytes)
+            base_off = self._slot_dev_offset(q_i, dev_idx)
+            lo = base_off + r0_i * nc_tot * itemsize
+            hi = lo + max(0, h) * nc_tot * itemsize
+            if lo_all is None or lo < lo_all:
+                lo_all = lo
+            if hi > hi_all:
+                hi_all = hi
+            total_nb += nb
+            if nb > max_item_nb:
+                max_item_nb = nb
+            seen_qs.add(q_i)
+            prepared.append((base_off, r0_i, c0_i, w, lo, hi, arr_c))
+        for q_i in seen_qs:
+            self._drop_prefetch(only_q=q_i)
+        sp = self._scratch.stripe_pool(max_item_nb)
+        scratch = self._scratch
+
+        def _worker(fd: int) -> None:
+            for base_off, r0_i, c0_i, w, lo, hi, arr_c in prepared:
+                _qspill_write_box_worker(
+                    fd, base_off, arr_c, nr_tot, nc_tot, r0_i, c0_i, itemsize, sp,
+                    scratch=scratch,
+                )
+                if hi > lo and c0_i + w >= nc_tot:
+                    scratch._trailing_evict_after_write(fd, lo, hi - lo)
+
+        assert lo_all is not None
+        self._scratch.submit_write_fn(lo_all, hi_all, total_nb, _worker, budget_cap=self.max_stage_bytes)
+        for q_i in seen_qs:
+            self._slot_valid[q_i] = True
 
     def put_cols_async(
         self,
@@ -3944,16 +4110,15 @@ class QDiskSpill(RankLocalScratchMixin):
         sp = self._scratch.stripe_pool(nb)
         scratch = self._scratch
 
-        max_dst_col = int(dc_arr.max())
         def _worker(fd: int) -> None:
+            # Never trigger mid-CCT eviction on orbit-scattered column tiles (defer to flush()).
             _qspill_write_cols_worker(
                 fd, base_off, arr_c, nc_tot, r0_i, runs, itemsize, sp,
                 scratch=scratch,
             )
-            if hi > lo and (max_dst_col + 1 >= nc_tot or (int(sc_arr.size) * itemsize) >= 262_144):
-                scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
+        self._deferred_evict_slots.add(q_i)
         self._slot_valid[q_i] = True
 
     def prefetch(self, q_idx: int) -> None:
@@ -4058,6 +4223,8 @@ class QDiskSpill(RankLocalScratchMixin):
         q_idx: int,
         byte_offset_in_dev: int,
         strip_shape: tuple[int, ...],
+        *,
+        dontneed: bool = True,
     ) -> tuple:
         """Submit a range-tracked async POSIX strip read for all local devices at ``byte_offset_in_dev``."""
         q_i = int(q_idx)
@@ -4074,9 +4241,13 @@ class QDiskSpill(RankLocalScratchMixin):
         pf = self._prefetch_state
         if pf is not None and pf[0] == "strip" and int(pf[1]) == q_i and int(pf[2]) == off_i and pf[3] == sh_t:
             self._prefetch_state = None
-            dn = tuple(
-                (self._slot_dev_offset(q_i, dev_idx) + off_i, st_bytes)
-                for dev_idx in range(len(self.local_devices))
+            dn = (
+                tuple(
+                    (self._slot_dev_offset(q_i, dev_idx) + off_i, st_bytes)
+                    for dev_idx in range(len(self.local_devices))
+                )
+                if dontneed
+                else None
             )
             return (pf[4], pf[5], dn)
         if pf is not None and pf[0] == "full" and int(pf[1]) == q_i:
@@ -4089,9 +4260,10 @@ class QDiskSpill(RankLocalScratchMixin):
             buf_map[dev] = buf
             off = self._slot_dev_offset(q_i, dev_idx) + off_i
             reads.append((off, buf, st_bytes))
-            dn_ranges.append((off, st_bytes))
+            if dontneed:
+                dn_ranges.append((off, st_bytes))
         fut = self._scratch.submit_read_segments(reads)
-        return (fut, buf_map, tuple(dn_ranges))
+        return (fut, buf_map, tuple(dn_ranges) if dn_ranges else None)
 
     def finish_read_strip(
         self,
@@ -4099,6 +4271,7 @@ class QDiskSpill(RankLocalScratchMixin):
         *,
         agree: bool = False,
         raise_err: bool = True,
+        dontneed: bool = True,
     ) -> dict:
         """Complete a :meth:`submit_read_strip` token and return ``{dev: np.ndarray}``."""
         if token and token[0] == "from_full":
@@ -4110,7 +4283,7 @@ class QDiskSpill(RankLocalScratchMixin):
                     (self._slot_dev_offset(int(q_i), dev_idx), self.dev_slot_bytes)
                     for dev_idx in range(len(self.local_devices))
                 )
-                if is_last
+                if (dontneed and is_last)
                 else None
             )
             self._scratch.finish_read_future(
@@ -4136,7 +4309,7 @@ class QDiskSpill(RankLocalScratchMixin):
             dn_ranges = None
         self._scratch.finish_read_future(
             fut,
-            dontneed_ranges=dn_ranges,
+            dontneed_ranges=(dn_ranges if dontneed else None),
             agree=agree,
             raise_err=raise_err,
             stage="q_disk_spill.read_strip",
@@ -4156,42 +4329,40 @@ class QDiskSpill(RankLocalScratchMixin):
         q_i = int(q_idx)
         dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
         self._wait_slot_writes(q_i)
-        self.check_errors(agree=agree, stage="q_disk_spill.read_diag")
         fd = self._scratch.fd
-        if fd is None or not self._slot_valid[q_i]:
-            return 0.0
         rows = np.asarray(r_idx, dtype=np.int64).reshape(-1)
         cols = np.asarray(c_idx, dtype=np.int64).reshape(-1)
         n_el = int(rows.size)
-        if n_el == 0:
-            return 0.0
-        nc_tot = int(self.local_shape[2])
-        itemsize = int(self.dtype.itemsize)
-        base_off = self._slot_dev_offset(q_i, dev_idx)
-        offs = (rows * nc_tot + cols) * itemsize
-        if n_el > 1 and not bool(np.all(offs[:-1] <= offs[1:])):
-            offs = np.sort(offs, kind="mergesort")
-        clusters = _diag_byte_clusters(offs, itemsize)
         total = 0.0
-        try:
-            buf1 = np.empty((1,), dtype=self.dtype)
-            for i0, i1, c_start, c_end in clusters:
-                c_bytes = c_end - c_start
-                if c_bytes == itemsize:
-                    _dispatch_pread_exact(fd, buf1, base_off + c_start, itemsize)
-                    total += float(np.real(buf1[0])) * float(i1 - i0)
-                else:
-                    c_elems = c_bytes // itemsize
-                    buf = np.empty((c_elems,), dtype=self.dtype, order="C")
-                    _dispatch_pread_parallel(
-                        fd, buf, base_off + c_start, c_bytes,
-                        stripe_pool=self._scratch.stripe_pool(c_bytes),
-                    )
-                    rel = (offs[i0:i1] - c_start) // itemsize
-                    total += float(np.sum(np.real(buf[rel])))
-        except BaseException as exc:  # noqa: BLE001
-            self._scratch.record_err(exc)
-            self.check_errors(agree=agree, stage="q_disk_spill.read_diag")
+        if self._scratch.worker_err is None and fd is not None and self._slot_valid[q_i] and n_el > 0:
+            nc_tot = int(self.local_shape[2])
+            itemsize = int(self.dtype.itemsize)
+            base_off = self._slot_dev_offset(q_i, dev_idx)
+            offs = (rows * nc_tot + cols) * itemsize
+            if n_el > 1 and not bool(np.all(offs[:-1] <= offs[1:])):
+                offs = np.sort(offs, kind="mergesort")
+            clusters = _diag_byte_clusters(offs, itemsize)
+            try:
+                buf1 = np.empty((1,), dtype=self.dtype)
+                for i0, i1, c_start, c_end in clusters:
+                    c_bytes = c_end - c_start
+                    if c_bytes == itemsize:
+                        self._scratch._pread_direct_aware(
+                            fd, buf1, base_off + c_start, itemsize, stripe_pool=None,
+                        )
+                        total += float(np.real(buf1[0])) * float(i1 - i0)
+                    else:
+                        c_elems = c_bytes // itemsize
+                        buf = np.empty((c_elems,), dtype=self.dtype, order="C")
+                        self._scratch._pread_direct_aware(
+                            fd, buf, base_off + c_start, c_bytes,
+                            stripe_pool=self._scratch.stripe_pool(c_bytes),
+                        )
+                        rel = (offs[i0:i1] - c_start) // itemsize
+                        total += float(np.sum(np.real(buf[rel])))
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
+        self.check_errors(agree=agree, stage="q_disk_spill.read_diag")
         return total
 
     def add_diag_elements(
@@ -4211,49 +4382,51 @@ class QDiskSpill(RankLocalScratchMixin):
         lo_slot, hi_slot = self._slot_byte_range(q_i)
         self._scratch.wait_reads_overlapping(lo_slot, hi_slot)
         self._wait_slot_writes(q_i)
-        self.check_errors(agree=agree, stage="q_disk_spill.add_diag")
-        fd = self._ensure_open(record_err=True)
-        if fd is None:
-            self.check_errors(agree=agree, stage="q_disk_spill.add_diag")
-            return
+        fd = self._ensure_open(record_err=True) if self._scratch.worker_err is None else None
         rows = np.asarray(r_idx, dtype=np.int64).reshape(-1)
         cols = np.asarray(c_idx, dtype=np.int64).reshape(-1)
         n_el = int(rows.size)
-        if n_el == 0:
+        if self._scratch.worker_err is None and fd is not None and n_el > 0:
+            nc_tot = int(self.local_shape[2])
+            itemsize = int(self.dtype.itemsize)
+            base_off = self._slot_dev_offset(q_i, dev_idx)
+            d_val = self.dtype.type(delta)
+            offs = (rows * nc_tot + cols) * itemsize
+            if n_el > 1 and not bool(np.all(offs[:-1] <= offs[1:])):
+                offs = np.sort(offs, kind="mergesort")
+            clusters = _diag_byte_clusters(offs, itemsize)
+            try:
+                buf1 = np.empty((1,), dtype=self.dtype)
+                for i0, i1, c_start, c_end in clusters:
+                    c_bytes = c_end - c_start
+                    abs_off = base_off + c_start
+                    if c_bytes == itemsize:
+                        self._scratch._pread_direct_aware(
+                            fd, buf1, abs_off, itemsize, stripe_pool=None,
+                        )
+                        buf1[0] = buf1[0] + d_val * (i1 - i0)
+                        self._scratch._pwrite_direct_aware(
+                            fd, buf1, abs_off, itemsize, stripe_pool=None, evict=False,
+                        )
+                    else:
+                        c_elems = c_bytes // itemsize
+                        buf = np.empty((c_elems,), dtype=self.dtype, order="C")
+                        sp = self._scratch.stripe_pool(c_bytes)
+                        self._scratch._pread_direct_aware(
+                            fd, buf, abs_off, c_bytes, stripe_pool=sp,
+                        )
+                        rel = (offs[i0:i1] - c_start) // itemsize
+                        np.add.at(buf, rel, d_val)
+                        self._scratch._pwrite_direct_aware(
+                            fd, buf, abs_off, c_bytes, stripe_pool=sp, evict=False,
+                        )
+                        if c_bytes >= _QSPILL_ALIGN_BYTES:
+                            self._scratch._trailing_evict_after_write(fd, abs_off, c_bytes)
+            except BaseException as exc:  # noqa: BLE001
+                self._scratch.record_err(exc)
+        if self._scratch.worker_err is None and fd is not None:
             self._slot_valid[q_i] = True
-            return
-        nc_tot = int(self.local_shape[2])
-        itemsize = int(self.dtype.itemsize)
-        base_off = self._slot_dev_offset(q_i, dev_idx)
-        d_val = self.dtype.type(delta)
-        offs = (rows * nc_tot + cols) * itemsize
-        if n_el > 1 and not bool(np.all(offs[:-1] <= offs[1:])):
-            offs = np.sort(offs, kind="mergesort")
-        clusters = _diag_byte_clusters(offs, itemsize)
-        try:
-            buf1 = np.empty((1,), dtype=self.dtype)
-            for i0, i1, c_start, c_end in clusters:
-                c_bytes = c_end - c_start
-                abs_off = base_off + c_start
-                if c_bytes == itemsize:
-                    _dispatch_pread_exact(fd, buf1, abs_off, itemsize)
-                    buf1[0] = buf1[0] + d_val * (i1 - i0)
-                    _dispatch_pwrite_exact(fd, buf1, abs_off, itemsize)
-                else:
-                    c_elems = c_bytes // itemsize
-                    buf = np.empty((c_elems,), dtype=self.dtype, order="C")
-                    sp = self._scratch.stripe_pool(c_bytes)
-                    _dispatch_pread_parallel(fd, buf, abs_off, c_bytes, stripe_pool=sp)
-                    rel = (offs[i0:i1] - c_start) // itemsize
-                    np.add.at(buf, rel, d_val)
-                    _dispatch_pwrite_parallel(fd, buf, abs_off, c_bytes, stripe_pool=sp)
-                    if c_bytes >= _QSPILL_ALIGN_BYTES:
-                        self._scratch._trailing_evict_after_write(fd, abs_off, c_bytes)
-        except BaseException as exc:  # noqa: BLE001
-            self._scratch.record_err(exc)
-            self.check_errors(agree=agree, stage="q_disk_spill.add_diag")
-            return
-        self._slot_valid[q_i] = True
+        self.check_errors(agree=agree, stage="q_disk_spill.add_diag")
 
     def release_slot(self, q_idx: int) -> None:
         """Invalidate slot ``q_idx`` while keeping the single scratch file open for in-place reuse."""
@@ -4269,6 +4442,7 @@ class QDiskSpill(RankLocalScratchMixin):
     def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
         """Drain all pending work, close fd, and immediately unlink the scratch file."""
         self._drop_prefetch()
+        self._deferred_evict_slots.clear()
         for i in range(len(self._slot_valid)):
             self._slot_valid[i] = False
         self._scratch.close(
@@ -4438,14 +4612,14 @@ class _ZDiskSpillTilePrefetcher:
     def get_tile(self, token: tuple, *, agree: bool = True) -> dict:
         return self._spill.get_tile(token, agree=agree)
 
-    def close(self, *, suppress_error: bool = False) -> None:
-        self._spill.close_tile_prefetcher(suppress_error=suppress_error)
+    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
+        self._spill.close_tile_prefetcher(suppress_error=suppress_error, agree=agree)
 
     def __enter__(self) -> "_ZDiskSpillTilePrefetcher":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None))
+        self.close(suppress_error=(exc_type is not None), agree=(exc_type is None))
 
 
 class ZDiskSpill(RankLocalScratchMixin):
@@ -5161,7 +5335,7 @@ class ZDiskSpill(RankLocalScratchMixin):
             t_i, q_idx=q_i, io_threads=self._tile_pf_io_threads, agree=agree,
         )
 
-    def close_tile_prefetcher(self, *, suppress_error: bool = False) -> None:
+    def close_tile_prefetcher(self, *, suppress_error: bool = False, agree: bool = True) -> None:
         """Drain all pending tile prefetcher futures (shared pool stays live)."""
         self._tile_pf_open = False
         pending = list(self._tile_pf_pending.values())
@@ -5179,7 +5353,7 @@ class ZDiskSpill(RankLocalScratchMixin):
             all_futs.extend(entry[0])
         self._drain_tile_futures(all_futs, skip_cancelled=True)
         if not suppress_error:
-            self.check_errors(agree=False, stage="z_disk_spill.close_tile_pf")
+            self.check_errors(agree=agree, stage="z_disk_spill.close_tile_pf")
 
     def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
         """Drain all pending work, close fd, and unlink the rank-local scratch file."""

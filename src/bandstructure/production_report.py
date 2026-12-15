@@ -574,9 +574,11 @@ class HTransformProductionReport(ProductionReport):
         if centroid_path:
             _specs.append(InputFileSpec("ISDF centroids", str(centroid_path), kind="centroids", required=strict_inputs))
         if basis_cache_path:
+            is_rank0 = (getattr(self, "rank", 0) == 0)
             _specs.append(InputFileSpec(
                 "Galerkin basis cache", str(basis_cache_path), kind="galerkin_cache",
-                required=False, note=("cached" if os.path.exists(basis_cache_path) else "not cached (will fit)"),
+                required=False,
+                note=("cached" if (is_rank0 and os.path.exists(basis_cache_path)) else "not cached (will fit)"),
             ))
         if qp_rotations_path:
             _specs.append(InputFileSpec("QP rotations", str(qp_rotations_path), kind="qp_rotations",
@@ -693,15 +695,23 @@ class HTransformProductionReport(ProductionReport):
             rank_record=rank_record, verbose=self._verbose(),
         )
         base_name = os.path.basename(str(basis_path)) if basis_path else "galerkin_dft.h5"
-        if basis_state == "written" and basis_path and os.path.exists(basis_path):
-            emit_file_written(
-                base_name,
-                os.path.abspath(basis_path),
-                verb="Wrote",
-                note="Galerkin basis",
-                elapsed_s=elapsed_s,
-                details=details,
-            )
+        is_rank0 = (getattr(self, "rank", 0) == 0)
+        if basis_state == "written" and basis_path:
+            if is_rank0 and os.path.exists(basis_path):
+                emit_file_written(
+                    base_name,
+                    os.path.abspath(basis_path),
+                    verb="Wrote",
+                    note="Galerkin basis",
+                    elapsed_s=elapsed_s,
+                    details=details,
+                )
+            elif is_rank0:
+                emit_milestone(
+                    "Built Galerkin basis (in memory)",
+                    elapsed_s=elapsed_s,
+                    details=details,
+                )
         elif basis_state == "read" and basis_path:
             details_r = [("loaded from", os.path.abspath(basis_path))] + details
             emit_milestone(

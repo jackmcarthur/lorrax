@@ -174,6 +174,7 @@ class MuBatchPlan:
     r_pass_bands: int = 0           # logical bands per right-window slab in Tier 3 (0 for Tiers 1-2)
     b_host_staged: bool = False     # charge B held in QHostSpill across mu-batch -> 1-q V_q handoff
     b_host_bytes: float = 0.0       # live host B_host bytes per rank during mu-batch (0 in Tier 3)
+    n_ranks: int = 1                # mesh size P used when constructing the plan
 
     def format(self) -> str:
         gt = max(self.green_tile_bytes, 1.0)
@@ -243,6 +244,9 @@ def should_promote_host_to_host_passes(
     budget_bytes: float,
     tier_pin: str = "auto",
     ctx1_pending: float = 0.0,
+    ranks: int | None = None,
+    linalg: str | None = None,
+    tiles_mesh: bool = True,
 ) -> bool:
     """Single-source-of-truth Tier-3 ``host -> host_passes`` promotion predicate.
 
@@ -258,9 +262,21 @@ def should_promote_host_to_host_passes(
         return False
     if float(plan.hwm_bytes) > float(budget_bytes):
         return True
-    qm = float(int(n_q_selected)) * float(m_bytes)
-    dist_eigh_extra = (3.0 if is_cuda else 5.0) * float(m_bytes) + float(ctx1_pending)
-    return (float(psi_face_bytes) + qm + dist_eigh_extra) > float(budget_bytes)
+    from gw.stage_inventory import effective_linalg_resident_peak
+    eff_ranks = int(ranks) if ranks is not None else int(getattr(plan, "n_ranks", 1) or 1)
+    res_peak = effective_linalg_resident_peak(
+        psi_dev_bytes=0.0,
+        faces_bytes=float(psi_face_bytes),
+        m_bytes=float(m_bytes),
+        n_q=int(n_q_selected),
+        ranks=eff_ranks,
+        is_cuda=bool(is_cuda),
+        ctx_bytes=float(ctx1_pending),
+        linalg=linalg,
+        tiles_mesh=bool(tiles_mesh),
+        budget_bytes=float(budget_bytes),
+    )
+    return res_peak > float(budget_bytes)
 
 
 def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
@@ -743,7 +759,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     g_tile = math.ceil(math.ceil(N_G / n_Gt) / g_align) * g_align
     n_Gt = math.ceil(N_G / g_tile)
 
-    def _resolve_tier_and_store(g_tile_cur: int, n_Gt_cur: int):
+    def _resolve_tier_and_store(g_tile_cur: int, n_Gt_cur: int, *, force_disk: bool = False):
         n_r_passes_l = 1
         r_pass_bands_l = 0
         psi_host_bytes_l = 0.0
@@ -759,7 +775,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                 Q, prelim['n_batch'] * prelim['b'], n_Gt_cur * g_tile_cur,
                 n_vertex=n_v, n_ranks=P_,
                 host_budget_bytes=max(0.0, raw_host_budget - b_t3_reserve))
-            if (prelim_place == 'host'
+            if ((not force_disk)
+                    and prelim_place == 'host'
                     and prelim_store <= 0.50 * raw_host_budget
                     and (raw_host_budget - b_host_bytes - prelim_store - psi_l_bytes - staging_reserve)
                     > 0.10 * raw_host_budget):
@@ -872,6 +889,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         store_l, placement_l = zstore_layout(
             Q, sel_l['n_batch'] * sel_l['b'], n_Gt_cur * g_tile_cur, n_vertex=n_v, n_ranks=P_,
             host_budget_bytes=eff_hb_l)
+        if force_disk:
+            placement_l = 'disk'
         return (sel_l, br_l, hwm_l, eff_hb_l, store_l, placement_l,
                 n_r_passes_l, r_pass_bands_l, psi_host_bytes_l)
 
@@ -895,9 +914,11 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                 max(P_, math.ceil(math.ceil(N_G / n_Gt) / P_) * P_),
             )
             n_Gt = math.ceil(N_G / g_tile)
-            # Recompute hwm / n_r_passes / zstore_reserve / store consistently with shrunk g_tile.
+            # Recompute hwm / n_r_passes / zstore_reserve / store consistently with shrunk g_tile,
+            # keeping placement='disk' monotonically (never flip back to 'host' due to less padding).
             (sel, br, hwm, eff_host_budget, store, placement,
-             n_r_passes, r_pass_bands, psi_host_bytes) = _resolve_tier_and_store(g_tile, n_Gt)
+             n_r_passes, r_pass_bands, psi_host_bytes) = _resolve_tier_and_store(
+                g_tile, n_Gt, force_disk=True)
 
     b = sel['b']
     n_batch = sel['n_batch']
@@ -955,7 +976,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         n_r_passes=int(n_r_passes),
         r_pass_bands=int(r_pass_bands),
         b_host_staged=bool(b_host_staged),
-        b_host_bytes=float(b_host_bytes))
+        b_host_bytes=float(b_host_bytes),
+        n_ranks=int(P_))
 
 
 def _balanced(n: int, fit: int) -> int:

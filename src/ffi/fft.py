@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import math
+import sys
 import threading
 from functools import lru_cache, partial
 from pathlib import Path
@@ -1159,7 +1160,8 @@ def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
     from common.jax_compile_cache import record_demotion
     record_demotion("kconv", f"{label} -> XLA: {down_slot[0]}")
     if jax.process_index() == 0:
-        print(f"*** [kconv] DEMOTED: {banner} Cause: {down_slot[0]} ***", flush=True)
+        print(f"*** [kconv] DEMOTED: {banner} Cause: {down_slot[0]} ***",
+              file=sys.stderr, flush=True)
     return True
 
 

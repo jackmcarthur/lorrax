@@ -541,7 +541,7 @@ def density_band_chunk(*, n_loc: int, k_tile: int, ns: int,
     agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     cap_bytes = (
         int(TILE_BYTES) if agreed_room is None
-        else memory.room_cap_bytes(0.25, floor=1, ceil=TILE_BYTES, room_bytes=agreed_room, snap=False)
+        else memory.room_cap_bytes(0.25, floor=1, ceil=TILE_BYTES, room_bytes=agreed_room)
     )
     box = DENSITY_BOX_COPIES * float(k_tile) * float(ns) * float(n_grid) * 16.0
     return tile_units(box, max(int(n_loc), 1), cap_bytes=cap_bytes, balanced=True)
@@ -609,7 +609,10 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
             + float(nb_carrier) ** 2 * c128)
     k_budget = sphere
     if agreed_room is not None:
-        k_budget = min(k_budget, 0.25 * float(agreed_room))
+        k_budget = min(
+            k_budget,
+            float(memory.room_cap_bytes(0.25, floor=1, ceil=1 << 60, room_bytes=agreed_room)),
+        )
     k_cap = max(1, int(k_budget // max(step, 1.0)))
     k_tile = min(n_k, max(1, -(-n_k // -(-n_k // k_cap))))
     return DensityScanPlan("g_split", n_rot, k_tile, g_carrier,

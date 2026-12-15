@@ -1723,12 +1723,13 @@ def tangential_row_window(meta, header, *, mesh_xy, budget=None, cuts=None):
     if nq < 1 or L <= 1:
         return None
     full_pair = _W_PAIR_TILES * nq * (16 * L * nu)
-    limit = float(TILE_BYTES) if budget is None else max(float(TILE_BYTES), 0.35 * max(0.0, float(budget)))
+    limit = float(TILE_BYTES) if budget is None else max(0.0, 0.35 * float(budget))
     if full_pair <= limit:
         return None
     row_w_bytes = int(math.ceil(_W_PAIR_TILES * 16 * nq * nu))
     cut_fn = cuts if callable(cuts) else (lambda: () if cuts is None else cuts)
-    R, windows = plan_windows(L, row_w_bytes, cut_fn)
+    tile_cap = min(float(TILE_BYTES), limit) if (budget is not None and limit > 0.0) else float(TILE_BYTES)
+    R, windows = plan_windows(L, row_w_bytes, cut_fn, tile_bytes=max(float(row_w_bytes), tile_cap))
     return int(R) if len(windows) > 1 and int(R) < L else None
 
 
@@ -1897,7 +1898,7 @@ def tangential_panel_route(meta, header, *, mesh_xy, layout, budget, unit, exten
 
 def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="sigma",
                                  linalg=None, extents=None, factors=1,
-                                 allow_row_window=True):
+                                 allow_row_window=True, prefer_axis=True):
     """Price the resident factors, size the τ panels from what is left, admit.
 
     The factors are read once per Σ call and stay resident
@@ -1966,7 +1967,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
 
     layout, best = tangential_panel_route(meta, header, mesh_xy=mesh_xy, layout=layout,
                                           budget=budget, unit=U, extents=extents,
-                                          row_window=row_win)
+                                          prefer_axis=prefer_axis, row_window=row_win)
     # Where the replicated columns do not fit, whole parents per rank keep
     # the contraction local and move only W (one tile per node), against the
     # face SUMMA's per-node re-gather of every factor panel. Require at least
@@ -1987,7 +1988,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
             out["row_window"] = row_win_val
         return out
 
-    if (layout != "axis" and linalg == "local" and nq >= (px * py) // 2
+    if (prefer_axis and layout != "axis" and linalg == "local" and nq >= (px * py) // 2
             and (sector or int(header.get("factor_components", 1)) == 1)):
         from gw.tangential_execution import whole_parent_execution
         execution, whole_resident, whole_workspace = whole_parent_execution(
@@ -2025,11 +2026,12 @@ def _admit(compiled, meta, stage, *, native=0, resident=0, counted=0, peak=None)
     term is the announced conservative figure when the query was unavailable). The
     reservation is the largest figure any rank read, so the ledger stays alike on every rank."""
     from runtime.aot_memory import aot_kernel_peak_bytes, agreed_chunk
+    del counted
     if peak is None:
         peak = aot_kernel_peak_bytes(compiled)
     meta.tangential_capacity.reserve(
         stage, resident_bytes_per_rank=resident,
-        workspace_bytes_per_rank=-agreed_chunk(-(max(0, int(peak.total) - counted) + int(native))),
+        workspace_bytes_per_rank=-agreed_chunk(-(int(peak.resident_increment) + int(native))),
         concurrent_with=meta.tangential_capacity.live_stages)
     return compiled
 

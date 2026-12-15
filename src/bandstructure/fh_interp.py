@@ -160,15 +160,14 @@ _WS_DISK_CACHE_VERSION = 1
 
 
 def _summa_panel_bytes(room_bytes) -> int:
-    """Scale 2D SUMMA ``panel_bytes`` to ``max(64 MiB, min(1 GiB, room // 8))``."""
+    """Scale 2D SUMMA ``panel_bytes`` to bucketed ``room_cap_bytes(0.125)`` in ``[64 MiB, 1 GiB]``."""
     floor_b = 64 << 20
     ceil_b = 1 << 30
-    if isinstance(room_bytes, (int, float, np.integer, np.floating)):
-        room_f = float(room_bytes)
-        if not np.isfinite(room_f):
-            return ceil_b if room_f > 0.0 else floor_b
-        if room_f > 0.0:
-            return max(floor_b, min(ceil_b, int(room_f) // 8))
+    if isinstance(room_bytes, (int, float, np.integer, np.floating)) and not isinstance(room_bytes, bool):
+        from lxkit import memory
+        return memory.room_cap_bytes(
+            0.125, floor=floor_b, ceil=ceil_b, room_bytes=float(room_bytes),
+        )
     return floor_b
 
 

@@ -1476,9 +1476,11 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
         S_q0 = index0_face(S_q0_1q)
         del S_q0_1q
         tables = read_interaction_orbits(restart, n_rmu, _log)
+        _explicit_mu = not (isinstance(mu_small, str) and mu_small.strip().lower() == "auto")
         keep_idx, sel = select_cur_centroids(
             S_q0, mu_small, rcond=rcond, select_tol=None, mesh_xy=mesh_xy, mu_large_logical=n_rmu,
-            print_fn=_log, sym_perm=None if tables is None else np.asarray(tables.sym_perm)[:, :n_rmu])
+            print_fn=_log, sym_perm=None if tables is None else np.asarray(tables.sym_perm)[:, :n_rmu],
+            validate_ceiling=(False if _explicit_mu else None))
         del S_q0
         _log(sel.describe())
         mu_S = int(sel.mu_small)
@@ -1612,9 +1614,11 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
     S_LL = pair_density_gram(psiX, psiY, window, kgrid=kg, mesh_xy=mesh_xy)
     S_q0 = index0_face(S_LL)
     tables = read_interaction_orbits(restart, n_rmu, _log)
+    _explicit_mu = not (isinstance(mu_small, str) and mu_small.strip().lower() == "auto")
     keep_idx, sel = select_cur_centroids(
         S_q0, mu_small, rcond=rcond, select_tol=None, mesh_xy=mesh_xy, mu_large_logical=n_rmu,
-        print_fn=_log, sym_perm=None if tables is None else np.asarray(tables.sym_perm)[:, :n_rmu])
+        print_fn=_log, sym_perm=None if tables is None else np.asarray(tables.sym_perm)[:, :n_rmu],
+        validate_ceiling=(False if _explicit_mu else None))
     _log(sel.describe())
     mu_S = int(sel.mu_small)
     mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
@@ -2581,7 +2585,7 @@ def _export_context_body(
     b0 = int(np.asarray(bw).reshape(-1)[0]) if bw is not None else 0
     psi_win = _j(mesh_xy, (None, None, None, ("x", "y")), _concat1_op)(psi_v, psi_c)
     enk = np.asarray(header["energies"])
-    n_occ_w = int(resolve_n_occ(enk, input_file=input_file))
+    n_occ_w = int(resolve_n_occ(enk, input_file=input_file, mesh=mesh_xy))
     bands_abs = b0 + np.arange(n_occ_w - n_val, n_occ_w + n_cond)
     enk_win = enk[:, n_occ_w - n_val:n_occ_w + n_cond]
     nb = n_val + n_cond

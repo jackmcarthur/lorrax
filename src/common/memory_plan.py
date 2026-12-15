@@ -898,6 +898,9 @@ def _evaluate_gw_stage_model(
                 budget_bytes=budget,
                 tier_pin=tier_pin,
                 ctx1_pending=ctx1_pending,
+                ranks=ranks,
+                linalg=layout,
+                tiles_mesh=tiles_mesh,
             ):
                 z_plan = inv.zeta_plan(
                     deck, ranks, budget=budget, platform=backend,
@@ -926,7 +929,7 @@ def _evaluate_gw_stage_model(
             mb_base = mb_min_base if for_min_p else float(z_plan.hwm_bytes)
             mubatch_b = mb_base + cpu_zstore
             b_host_staged = bool((not is_cpu) and getattr(z_plan, "b_host_staged", False))
-            if tier_pin == "gpu" and not fac_dist_1q_host:
+            if tier_pin == "gpu" and not (fac_dist_1q_host and not coul_local_ok):
                 b_host_staged = False
             b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0)) if b_host_staged else 0.0
             z_stage_host = (
@@ -974,10 +977,11 @@ def _evaluate_gw_stage_model(
         )
         _fac_f_reserve = F1 if (fac_core_dist > 0.85 * budget) else 0.0
         _t3_promoted = bool(z_plan is not None and z_plan.source == "host_passes")
+        _fac_needs_1q = bool(fac_dist_1q_host and not coul_local_ok)
         c_q_disk_spill = bool(
             (not is_cpu)
             and (nq > 1)
-            and (b_host_staged or fac_dist_1q_host or _t3_promoted or scr_host_staged)
+            and (b_host_staged or _fac_needs_1q or _t3_promoted or scr_host_staged)
             and should_use_disk_q_spill(
                 qm_bytes=QM,
                 host_budget_bytes=host_share,
@@ -992,7 +996,7 @@ def _evaluate_gw_stage_model(
         c_host_stream = bool(
             (not is_cpu)
             and (nq > 1)
-            and (b_host_staged or fac_dist_1q_host or c_q_disk_spill or _t3_promoted)
+            and (b_host_staged or _fac_needs_1q or c_q_disk_spill or _t3_promoted)
         )
 
         load_tmp = min(3.0 * PsiG, 2.0 * tile)
@@ -1025,7 +1029,7 @@ def _evaluate_gw_stage_model(
             if (z_plan is not None and z_plan.source == "host_passes")
             else 0.0
         )
-        b_will_host = bool(fac_dist_1q_host or b_host_staged or c_host_stream)
+        b_will_host = bool(_fac_needs_1q or b_host_staged or c_host_stream)
         eigh_host_live = (
             (psi_during_fac + c_q_host_live + t3_z_live) if b_will_host
             else (psi_dev if psi_cct_spill else 0.0)
@@ -1071,6 +1075,7 @@ def _evaluate_gw_stage_model(
             host_budget=host_share_explicit,
             ctx1_pending=ctx1_pending,
             z_plan_override=z_plan,
+            linalg=layout,
         )
         vq_b = vq_base + bisp_extra_f + bisp_extra_v
         vq_op_host = c_q_host_live if c_q_disk_spill else QM
@@ -1753,16 +1758,16 @@ def _evaluate_gw_stage_model(
     tau_sweep_b = tau_res_eff + tau_xla_eff
     sigma_pole_host = 0.0 if disk_backed_poles else pole_host
     if poles_on_host:
-        s5_host_extra = sigma_pole_host + (QM if (is_sc and v_host_staged) else 0.0)
+        s5_host_extra = sigma_pole_host + (_s1_v_host if (is_sc and v_host_staged) else 0.0)
         host_extra = max(host_extra, s5_host_extra)
     elif mode == "cohsex" and v_host_staged and not is_cpu:
         s5_host_extra = QM * (1.0 if (scr_plan is not None and scr_plan.disk_backed_v) else 2.0)
         host_extra = max(host_extra, s5_host_extra)
     elif mode == "x_only" and v_host_staged and not is_cpu:
-        s5_host_extra = QM
+        s5_host_extra = _s1_v_host
         host_extra = max(host_extra, s5_host_extra)
     else:
-        s5_host_extra = QM if (is_sc and v_host_staged and not is_cpu) else 0.0
+        s5_host_extra = _s1_v_host if (is_sc and v_host_staged and not is_cpu) else 0.0
         if not is_cpu:
             host_extra = max(host_extra, s5_host_extra)
 

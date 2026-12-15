@@ -88,6 +88,7 @@ import math
 import os
 import sys
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -233,7 +234,61 @@ def device_count() -> int:
 #: (the coordination service's deadline; a rank that never arrives -- a mismatched
 #: name, a dead peer -- surfaces as this error instead of a hang).
 BARRIER_TIMEOUT_S = 1800
+_BARRIER_HEARTBEAT_S = 60.0
 _BARRIER_SERIAL: dict = {}
+
+
+def _stderr_print(*args, **kwargs) -> None:
+    kwargs.setdefault("file", sys.stderr)
+    kwargs.setdefault("flush", True)
+    print(*args, **kwargs)
+
+
+def _run_with_barrier_heartbeat(name: str, n: int, fn: Callable[[], Any]) -> None:
+    """Run barrier wait ``fn()`` with a lightweight repeating 60s stderr heartbeat (zero JAX calls off-thread)."""
+    rank = process_rank()
+    t0 = time.monotonic()
+    interval = float(_BARRIER_HEARTBEAT_S)
+    done = threading.Event()
+    timer_lock = threading.Lock()
+    active_timer: list[threading.Timer | None] = [None]
+
+    def _arm() -> None:
+        if done.is_set() or interval <= 0.0:
+            return
+        timer = threading.Timer(interval, _on_tick)
+        timer.daemon = True
+        with timer_lock:
+            if done.is_set():
+                return
+            active_timer[0] = timer
+        timer.start()
+
+    def _on_tick() -> None:
+        if done.is_set():
+            return
+        elapsed = time.monotonic() - t0
+        try:
+            print(
+                f"[host control] rank {rank} still waiting at barrier {name!r} "
+                f"(#{n}, {elapsed:.0f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        _arm()
+
+    _arm()
+    try:
+        fn()
+    finally:
+        done.set()
+        with timer_lock:
+            timer_cur = active_timer[0]
+            active_timer[0] = None
+        if timer_cur is not None:
+            timer_cur.cancel()
 
 
 def _coordination_barrier(name, _mh):
@@ -256,13 +311,21 @@ def _coordination_barrier(name, _mh):
             logging.getLogger("lorrax.collectives").debug(
                 "  GATE barrier_coordination: no distributed runtime client; "
                 "collectives.barrier uses the device barrier (sync_global_devices)")
-        _mh.sync_global_devices(name)
+        _run_with_barrier_heartbeat(
+            str(name), 0, lambda: _mh.sync_global_devices(name)
+        )
         return
     n = _BARRIER_SERIAL[name] = _BARRIER_SERIAL.get(name, 0) + 1
-    client.wait_at_barrier(f"lorrax.barrier:{name}:{n}", int(BARRIER_TIMEOUT_S * 1000))
+    _run_with_barrier_heartbeat(
+        str(name),
+        n,
+        lambda: client.wait_at_barrier(
+            f"lorrax.barrier:{name}:{n}", int(BARRIER_TIMEOUT_S * 1000)
+        ),
+    )
 
 
-def barrier(name: str, *, print_fn: Callable[..., Any] = print) -> bool:
+def barrier(name: str, *, print_fn: Callable[..., Any] = _stderr_print) -> bool:
     """Synchronize all processes at ``name``; fatal if the collective fails.
 
     Returns True when a real barrier was executed, False when it was
@@ -1803,6 +1866,9 @@ class QSpillBase(abc.ABC):
     def flush(self, *, agree: bool = False) -> None:
         del agree
 
+    def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None:
+        del agree, stage
+
     @abc.abstractmethod
     def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict[Any, Any]:
         """Return ``{dev: np.ndarray}`` for leading index ``q_idx``."""
@@ -2015,6 +2081,46 @@ def as_q_spill_view(spill) -> QSpillBase:
     )
 
 
+def _verified_local_nvme_dir() -> str | None:
+    """Return a verified non-``tmpfs``/``ramfs`` local NVMe dir from ``BBPATH`` or ``SLURM_TMPDIR``."""
+    from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
+
+    for env_key in ("BBPATH", "SLURM_TMPDIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        if not os.path.isdir(raw) or not os.access(raw, os.W_OK | os.X_OK):
+            continue
+        fs = fstype_of_path(raw)
+        if not fs:
+            continue
+        fs_l = str(fs).strip().lower()
+        if fs_l in ("tmpfs", "ramfs") or fs_l in _SHARED_FS_TYPES:
+            continue
+        return os.path.abspath(raw)
+    return None
+
+
+def _prefer_verified_local_nvme(chosen: str) -> str:
+    """Prefer verified local NVMe over Lustre ``$PSCRATCH`` or other shared network filesystems."""
+    nvme = _verified_local_nvme_dir()
+    if not nvme:
+        return chosen
+    from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
+
+    chosen_abs = os.path.abspath(chosen)
+    pscratch = os.environ.get("PSCRATCH", "").strip()
+    under_pscratch = False
+    if pscratch:
+        ps_abs = os.path.abspath(pscratch).rstrip("/") or "/"
+        under_pscratch = (chosen_abs == ps_abs or chosen_abs.startswith(ps_abs + "/"))
+    fs_chosen = fstype_of_path(chosen_abs)
+    is_shared = bool(fs_chosen and str(fs_chosen).strip().lower() in _SHARED_FS_TYPES)
+    if is_shared or under_pscratch:
+        return nvme
+    return chosen
+
+
 def resolve_scratch_dir(
     *objs,
     fallback=None,
@@ -2026,7 +2132,10 @@ def resolve_scratch_dir(
     ``.scratch_dir`` / ``._scratch_dir`` / ``._scratch.{scratch_dir,_scratch_dir}``,
     and finally ``os.path.dirname(os.path.abspath(obj.path))``.  When
     ``prefer_non_dvs=True`` and multiple candidates exist, picks the first
-    non-DVS candidate (via :func:`file_io.paths.dvs_reason`).
+    non-DVS candidate (via :func:`file_io.paths.dvs_reason`).  When a resolved
+    directory resides on a shared filesystem (e.g. Lustre ``$PSCRATCH``) and a
+    verified non-``tmpfs`` local NVMe directory (``BBPATH`` or ``SLURM_TMPDIR``)
+    is available, auto-prefers local NVMe for rank-local scratch.
     """
     candidates: list[str] = []
     for obj in objs:
@@ -2050,17 +2159,19 @@ def resolve_scratch_dir(
         if p:
             candidates.append(os.path.dirname(os.path.abspath(os.fspath(p))))
     if candidates:
+        chosen = candidates[0]
         if prefer_non_dvs and len(candidates) > 1:
             from file_io.paths import dvs_reason
 
             for cand in candidates:
                 if dvs_reason(cand) is None:
-                    return cand
-        return candidates[0]
+                    chosen = cand
+                    break
+        return _prefer_verified_local_nvme(chosen)
     if fallback is not None:
         if isinstance(fallback, (str, os.PathLike)):
             fb = os.fspath(fallback)
-            return str(fb) if fb else None
+            return _prefer_verified_local_nvme(str(fb)) if fb else None
         return resolve_scratch_dir(fallback, prefer_non_dvs=prefer_non_dvs)
     return None
 
@@ -2272,6 +2383,9 @@ class QDiskSpillRowView(QSpillBase):
     def put_subtile_async(self, *args, **kwargs) -> None:
         self._refuse_write("put_subtile_async")
 
+    def put_subtile_batch_async(self, *args, **kwargs) -> None:
+        self._refuse_write("put_subtile_batch_async")
+
     def put_cols_async(self, *args, **kwargs) -> None:
         self._refuse_write("put_cols_async")
 
@@ -2287,11 +2401,19 @@ class QDiskSpillRowView(QSpillBase):
     def prefetch(self, q_idx: int) -> None:
         self._backing.prefetch(self._map_q(q_idx))
 
-    def submit_read_strip(self, q_idx: int, byte_off: int, shape: tuple[int, ...]):
-        return self._backing.submit_read_strip(self._map_q(q_idx), byte_off, shape)
+    def submit_read_strip(
+        self, q_idx: int, byte_off: int, shape: tuple[int, ...], *, dontneed: bool = True,
+    ):
+        return self._backing.submit_read_strip(
+            self._map_q(q_idx), byte_off, shape, dontneed=dontneed,
+        )
 
-    def finish_read_strip(self, tok, *, agree: bool = False, raise_err: bool = True):
-        return self._backing.finish_read_strip(tok, agree=agree, raise_err=raise_err)
+    def finish_read_strip(
+        self, tok, *, agree: bool = False, raise_err: bool = True, dontneed: bool = True,
+    ):
+        return self._backing.finish_read_strip(
+            tok, agree=agree, raise_err=raise_err, dontneed=dontneed,
+        )
 
     def read_diag_sum(
         self,
@@ -3547,22 +3669,26 @@ class _DoubleBufferedH2DPipeline:
             self._retire_prev(sync=True)
 
 
-def _iter_disk_read_strips(spill, tasks, *, stage: str):
+def _iter_disk_read_strips(spill, tasks, *, stage: str, dontneed: bool = True):
     """Double-buffered async POSIX strip iterator over ``(meta, q, byte_off, shape)`` tasks."""
     if not tasks:
         return
     cur_tok = None
     nxt_tok = None
+    submit_kw = {} if dontneed else {"dontneed": False}
+    finish_kw = {} if dontneed else {"dontneed": False}
     try:
         _, q0, off0, sh0 = tasks[0]
-        cur_tok = spill.submit_read_strip(q0, off0, sh0)
+        cur_tok = spill.submit_read_strip(q0, off0, sh0, **submit_kw)
         for idx, (meta, _q, _off, _sh) in enumerate(tasks):
             if idx + 1 < len(tasks):
                 _, qn, offn, shn = tasks[idx + 1]
-                nxt_tok = spill.submit_read_strip(qn, offn, shn)
+                nxt_tok = spill.submit_read_strip(qn, offn, shn, **submit_kw)
             else:
                 nxt_tok = None
-            buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
+            buf_map = spill.finish_read_strip(
+                cur_tok, agree=False, raise_err=False, **finish_kw,
+            )
             cur_tok = nxt_tok
             nxt_tok = None
             yield meta, buf_map
@@ -3571,7 +3697,9 @@ def _iter_disk_read_strips(spill, tasks, *, stage: str):
         for tok in (cur_tok, nxt_tok):
             if tok is not None:
                 try:
-                    spill.finish_read_strip(tok, agree=False, raise_err=False)
+                    spill.finish_read_strip(
+                        tok, agree=False, raise_err=False, **finish_kw,
+                    )
                 except Exception:  # noqa: BLE001
                     pass
     spill.check_errors(agree=True, stage=stage)
@@ -3666,7 +3794,7 @@ def _stream_q_slice_to_device(
                     break
 
     if split_axis is None and nq_out == 1:
-        slot = spill.get_slot_host(q0_i, agree=True)
+        slot = spill.get_slot_host(q0_i, agree=False)
         arrays = [jax.device_put(np.ascontiguousarray(slot[dev]), dev) for dev in local_devices]
         out = jax.make_array_from_single_device_arrays(shape_t, sh, arrays)
         if consume:
@@ -3797,7 +3925,7 @@ def _stream_q_slice_to_device(
     whole_pipe = (not disk) and (shard_1q_bytes <= strip_cap)
     with _DoubleBufferedH2DPipeline(out, pipeline=whole_pipe, on_done=on_done) as pipe:
         for dst_q, (src_q, (slot,)) in enumerate(
-            iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False)
+            iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False, agree=False)
         ):
             q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
             sl = put_local_device_shards(
@@ -3861,7 +3989,7 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
                 spill, q0_i, q1_i, local_devices=local_devices, consume=False,
             )
         if q1_i - q0_i == 1:
-            slot = spill.get_slot_host(q0_i, agree=True)
+            slot = spill.get_slot_host(q0_i, agree=False)
             arrays = [jax.device_put(slot[dev], dev) for dev in local_devices]
         else:
             cats = {
@@ -3869,7 +3997,7 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
                 for dev in local_devices
             }
             for idx_q, (_q, (slot,)) in enumerate(
-                iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False)
+                iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False, agree=False)
             ):
                 for dev in local_devices:
                     _parallel_copy_2d(cats[dev][idx_q:idx_q + 1], slot[dev])
@@ -3974,6 +4102,8 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
             jax.block_until_ready(out)
         if consume:
             spill.close(suppress_error=False, agree=True)
+        else:
+            spill.check_errors(agree=True, stage="q_disk_spill.restore")
         return out
     return _restore_q_host_spill_direct(spill, consume=consume)
 
@@ -4069,6 +4199,8 @@ def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
             out = _stream_q_slice_to_device(spill, 0, nq, local_devices=local_devices, consume=consume)
         if consume:
             spill.close(suppress_error=False, agree=True)
+        else:
+            spill.check_errors(agree=True, stage="q_disk_spill.restore")
         return out
     for q in range(nq):
         if not spill.slot_valid(q):
@@ -4324,6 +4456,7 @@ def stream_q_host_subtile_4d(
         full_row_bytes = max(1, local_cols_tot * itemsize)
         dev_strip_cap = max(itemsize, _double_buf_strip_cap(eff_cap) // n_loc_devs)
         read_strip_rows = max(1, min(max(1, sm), dev_strip_cap // full_row_bytes))
+        strip_dontneed = bool(c0 == 0 and c1 == local_cols_tot)
         disk_tasks = [
             ((q, r_rel, min(read_strip_rows, sm - r_rel)), q, (r0 + r_rel) * full_row_bytes,
              (1, min(read_strip_rows, sm - r_rel), local_cols_tot))
@@ -4340,7 +4473,7 @@ def stream_q_host_subtile_4d(
         cats = {dev: np.empty((1, nq, sm, sn), dtype=dt, order="C") for dev in local_devices}
         if disk:
             for (q, r_rel, h), buf_map in _iter_disk_read_strips(
-                spill, disk_tasks, stage="q_disk_spill.subtile_4d",
+                spill, disk_tasks, stage="q_disk_spill.subtile_4d", dontneed=strip_dontneed,
             ):
                 for dev in local_devices:
                     _parallel_copy_2d(cats[dev][0, q, r_rel : r_rel + h, :], buf_map[dev][0, :, c0:c1])
@@ -4382,7 +4515,7 @@ def stream_q_host_subtile_4d(
         col_chunk = max(1, min(sn, dev_strip_cap // max(1, itemsize)))
         def _row_strips():
             for (q, r_rel, h), buf_map in _iter_disk_read_strips(
-                spill, disk_tasks, stage="q_disk_spill.subtile_4d",
+                spill, disk_tasks, stage="q_disk_spill.subtile_4d", dontneed=strip_dontneed,
             ):
                 sc = sn if (h * sn * itemsize <= dev_strip_cap) else col_chunk
                 yield q, r_rel, h, buf_map, slice(None), sc
@@ -4549,16 +4682,39 @@ def write_q_host_subtile(
     chunk_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes)) if disk_mode else _pinned_burst_cap()
     total_live_bytes = nq_sub * nr * nc * itemsize
 
+    def _submit_disk_batch(batch: list[tuple[int, Any, int, int, Any]]) -> None:
+        if not batch:
+            return
+        batch_fn = getattr(spill, "put_subtile_batch_async", None)
+        if callable(batch_fn):
+            batch_fn(batch)
+        else:
+            for q_i, dev_i, r_i, c_i, blk_i in batch:
+                spill.put_subtile_async(q_i, dev_i, r_i, c_i, blk_i)
+
     if is_cpu and total_live_bytes <= chunk_cap:
         from file_io.slab_io import detach_host_array
-        for shard in shards:
-            dev = shard.device
-            raw = np.asarray(shard.data)
-            for iq in range(nq_sub):
-                if disk_mode:
+        if disk_mode:
+            disk_batch: list[tuple[int, Any, int, int, Any]] = []
+            disk_batch_bytes = 0
+            for shard in shards:
+                dev = shard.device
+                raw = np.asarray(shard.data)
+                for iq in range(nq_sub):
                     blk_c = detach_host_array(raw[iq, rlo_i:rhi_i, clo_i:chi_i], dt, is_cpu=True)
-                    spill.put_subtile_async(q0_i + iq, dev, dst_r0, dst_c0, blk_c)
-                else:
+                    blk_b = int(blk_c.nbytes)
+                    if disk_batch and disk_batch_bytes + blk_b > chunk_cap:
+                        _submit_disk_batch(disk_batch)
+                        disk_batch = []
+                        disk_batch_bytes = 0
+                    disk_batch.append((q0_i + iq, dev, dst_r0, dst_c0, blk_c))
+                    disk_batch_bytes += blk_b
+            _submit_disk_batch(disk_batch)
+        else:
+            for shard in shards:
+                dev = shard.device
+                raw = np.asarray(shard.data)
+                for iq in range(nq_sub):
                     _parallel_copy_2d(
                         spill.q_shards[q0_i + iq][dev][0, dst_r0:dst_r1, dst_c0:dst_c1],
                         raw[iq, rlo_i:rhi_i, clo_i:chi_i],
@@ -4605,6 +4761,8 @@ def write_q_host_subtile(
 
         cur_pkg = None
         nxt_pkg = None
+        disk_batch_gpu: list[tuple[int, Any, int, int, Any]] = []
+        disk_batch_gpu_bytes = 0
         try:
             cur_pkg = _launch_strip(tasks[0])
             for idx in range(len(tasks)):
@@ -4617,7 +4775,13 @@ def write_q_host_subtile(
                     from file_io.slab_io import detach_host_array
                     for dev, sub in subs_c:
                         blk_c = detach_host_array(np.asarray(sub)[0], dt, is_cpu=is_cpu)
-                        spill.put_subtile_async(q0_i + iq_c, dev, tr0, tc0, blk_c)
+                        blk_b = int(blk_c.nbytes)
+                        if disk_batch_gpu and disk_batch_gpu_bytes + blk_b > chunk_cap:
+                            _submit_disk_batch(disk_batch_gpu)
+                            disk_batch_gpu = []
+                            disk_batch_gpu_bytes = 0
+                        disk_batch_gpu.append((q0_i + iq_c, dev, tr0, tc0, blk_c))
+                        disk_batch_gpu_bytes += blk_b
                 else:
                     slot = spill.q_shards[q0_i + iq_c]
                     for dev, sub in subs_c:
@@ -4630,6 +4794,9 @@ def write_q_host_subtile(
                         sub.delete()
                 cur_pkg = nxt_pkg
                 nxt_pkg = None
+            if disk_mode and disk_batch_gpu:
+                _submit_disk_batch(disk_batch_gpu)
+                disk_batch_gpu = []
         finally:
             for pkg in (cur_pkg, nxt_pkg):
                 if pkg is not None:

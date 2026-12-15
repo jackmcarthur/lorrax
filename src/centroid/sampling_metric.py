@@ -32,13 +32,10 @@ def _psi_stash_cap_bytes(*, host_bytes: float | None = None, fraction: float = 0
     if int(_PSI_STASH_MAX_BYTES_PER_RANK) != _DEFAULT_PSI_STASH_MAX_BYTES_PER_RANK:
         return float(_PSI_STASH_MAX_BYTES_PER_RANK)
     if host_bytes is None:
-        try:
-            from common.gpu_utils import host_bytes_per_process
-            avail = float(host_bytes_per_process(1.0))
-            if np.isfinite(avail) and 0.0 < avail < 1e20:
-                host_bytes = avail
-        except Exception:
-            host_bytes = None
+        from common.gpu_utils import host_bytes_per_process
+        avail = float(host_bytes_per_process(1.0))
+        if np.isfinite(avail) and 0.0 < avail < 1e20:
+            host_bytes = avail
     if host_bytes is not None and float(host_bytes) > 0.0:
         return float(fraction) * float(host_bytes)
     return float(_PSI_STASH_MAX_BYTES_PER_RANK)

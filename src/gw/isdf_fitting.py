@@ -520,6 +520,8 @@ def _fit_mubatch(
     # The lookahead batch keeps one more output live.
     from runtime.aot_memory import check_chunk, compiled_new_bytes, step_up
 
+    pipe_room = None
+
     def _extra_bytes(c_val, compiled):
         rows_bytes = int(compiled.memory_analysis().output_size_in_bytes)
         if not use_host_psi:
@@ -530,7 +532,8 @@ def _fit_mubatch(
         n_pc_c = int(plan.p_chunk(int(mb_c.b)))
         nb_c_1_c, nb_c_2_c = zmb.route_g_band_chunk_widths(
             n_pc=n_pc_c, ns=ns, b=int(mb_c.b), ngk_l=ngk_l, nb_tot=nb_p,
-            nb_l_split=nb_l_split, equal_windows=equal_windows, psi_source='host')
+            nb_l_split=nb_l_split, equal_windows=equal_windows, psi_source='host',
+            room_bytes=pipe_room)
         d_bytes_c = 16 * n_par * ns * (n_lr_fit * int(mb_c.c)) * ns * (P_ * ngk_l + 1)
         s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
             n_src=n_par, n_pc=n_pc_c, ns=ns, b=int(mb_c.b), c=int(mb_c.c),
@@ -557,6 +560,7 @@ def _fit_mubatch(
         # compiled_new_bytes adds only new work and the lookahead output;
         # do not subtract the analytic resident floor or arguments again.
         room = int(memory.room(bucketed=False))
+        pipe_room = memory.bucket(room)
         check = check_chunk(
             c_plan, build=build, stage="zeta route-G mu batch", minimum=c_min,
             fixed=at(c_plan) - c_plan * slope - ws0, per_unit=slope,
@@ -677,6 +681,7 @@ def _fit_mubatch(
                 on_grid=_on_grid,
                 zero_small_spinors=_zero_small_face,
                 band_offset=_band_offset,
+                room_bytes=pipe_room,
             )
 
         def launch(beta):
@@ -957,6 +962,7 @@ def should_stage_charge_cct_host(
     mubatch_plan=None,
     psi_g_dev_bytes: float = 0.0,
     ctx1_pending_bytes: float | None = None,
+    linalg: str | None = None,
 ) -> bool:
     """Single source of truth for charge-channel ``C_q`` / ``B_q`` host staging.
 
@@ -964,10 +970,12 @@ def should_stage_charge_cct_host(
     so ahead-of-time CCT compilation always matches the runtime ``return_q_host_spill``
     flag without a cold main-thread recompile.  Aligned with ``common/memory_plan.py``
     and the ``zeta_fit.cholesky`` peak estimator (includes ``ctx1_pending`` and
-    resident ``psi_G_dev``).
+    resident ``psi_G_dev``, avoiding the 3.6 GB cuSOLVERMp context tax when
+    local-batch fits under ``linalg != "distributed"``).
     """
     from common.collectives import tier_pin_policy as _tier_pin_pol
     from distrib_la import mesh_platform as _mesh_platform
+    from gw.stage_inventory import effective_linalg_resident_peak as _eff_linalg_peak
 
     tier_pin = _tier_pin_pol()
     if hasattr(mesh_xy, "devices"):
@@ -987,7 +995,6 @@ def should_stage_charge_cct_host(
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
     m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(ranks)
-    qm_bytes = float(n_q_disk) * m_bytes
     is_cuda = (_plat == "CUDA")
     budget_est = (
         float(mubatch_plan.budget_bytes)
@@ -1002,15 +1009,24 @@ def should_stage_charge_cct_host(
     else:
         ctx_extra = 0.0
     psi_dev = max(0.0, float(psi_g_dev_bytes))
-    eigh_extra = (
-        (3.0 if int(n_q_disk) > 1 else 4.0) if is_cuda
-        else (5.0 if int(n_q_disk) > 1 else 6.0)
-    ) * m_bytes + ctx_extra
+    tiles_mesh = (int(n_rmu_padded) % px == 0 and int(n_rmu_padded) % py == 0)
+    res_peak = _eff_linalg_peak(
+        psi_dev_bytes=psi_dev,
+        faces_bytes=float(faces_bytes),
+        m_bytes=m_bytes,
+        n_q=int(n_q_disk),
+        ranks=ranks,
+        is_cuda=is_cuda,
+        ctx_bytes=ctx_extra,
+        linalg=linalg,
+        tiles_mesh=tiles_mesh,
+        budget_bytes=(budget_est if budget_est > 0.0 else None),
+    )
     fac_needs_1q_host = bool(
         (not is_cpu)
         and (int(n_q_disk) > 1)
         and (budget_est > 0.0)
-        and (psi_dev + float(faces_bytes) + qm_bytes + eigh_extra > budget_est)
+        and (res_peak > budget_est)
     )
     b_plan_staged = bool(getattr(mubatch_plan, "b_host_staged", False))
     if tier_pin == "gpu" and not fac_needs_1q_host:
@@ -1547,6 +1563,19 @@ def fit_zeta_to_h5(
         (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
         + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
     ) / _P_sp
+    # Compute charge-channel CCT host-staging ONCE before deciding parent_psi.psi_G
+    # spill so _cct_factor_peak_bytes, fit_zeta_to_h5, precompile_cct_ahead, and
+    # memory_plan.py all use the exact same b_host_staged decision.
+    _c_host_staged_charge = bool(
+        0 in vertices
+        and should_stage_charge_cct_host(
+            mesh_xy,
+            n_q_disk=n_q_disk,
+            n_rmu_padded=n_rmu_padded,
+            faces_bytes=_faces_bytes,
+            mubatch_plan=mubatch_plan,
+        )
+    )
     if (not _is_cpu_mesh
             and precomputed_zstores is None
             and parent_psi is not None
@@ -1559,7 +1588,7 @@ def fit_zeta_to_h5(
             _px_sp,
             _py_sp,
             vertices,
-            b_host_staged=bool(getattr(mubatch_plan, "b_host_staged", False)),
+            b_host_staged=_c_host_staged_charge,
         )
         if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
             _sp_budget = float(mubatch_plan.budget_bytes)
@@ -1614,22 +1643,7 @@ def fit_zeta_to_h5(
                 from distrib_la import mesh_platform as _mesh_platform_c
                 _c_is_cuda = (_mesh_platform_c(mesh_xy) == "CUDA")
                 _c_n_loc = max(1, len(mesh_xy.local_devices))
-                _c_psi_g_dev = (
-                    float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / float(_c_ranks)
-                    if (parent_psi is not None and getattr(parent_psi, "psi_G", None) is not None)
-                    else 0.0
-                )
-                _c_host_staged = bool(
-                    v == 0
-                    and should_stage_charge_cct_host(
-                        mesh_xy,
-                        n_q_disk=n_q_disk,
-                        n_rmu_padded=n_rmu_padded,
-                        faces_bytes=_faces_bytes,
-                        mubatch_plan=mubatch_plan,
-                        psi_g_dev_bytes=_c_psi_g_dev,
-                    )
-                )
+                _c_host_staged = bool(v == 0 and _c_host_staged_charge)
                 _c_disk_spill = False
                 _c_disk_dir = None
                 if _c_host_staged:
@@ -1756,48 +1770,47 @@ def fit_zeta_to_h5(
                         from common.gpu_utils import device_budget_bytes as _dev_budget_b
                         _eigh_budget = float(_dev_budget_b())
                     from lxkit import memory as _lx_mem
+                    from gw.stage_inventory import (
+                        effective_linalg_resident_peak as _eff_linalg_peak,
+                    )
                     _eigh_ctx = float(_lx_mem.contexts().at(_eigh_ranks)) if _eigh_ranks > 1 else 0.0
                     _linalg_mode = str(_lx_mem.run().get("linalg", "auto") or "auto").strip().lower()
-                    _q_per_rank = (int(n_q_disk) + _eigh_ranks - 1) // _eigh_ranks
-                    _local_ws = float(max(1, _q_per_rank)) * 5.5 * _eigh_n2
-                    _single_ws = 5.5 * _eigh_n2
                     _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
                     _c_is_host = _is_q_spill(C_q_flat)
-                    _local_ok = (
-                        _linalg_mode != "distributed"
-                        and (not _c_is_host)
-                        and _tiles_mesh
-                        and (_eigh_budget > 0.0)
-                        and (_eigh_f + 2.0 * _eigh_qm + _local_ws <= _eigh_budget)
-                        and not (n_q_disk < _eigh_ranks and _single_ws > float(3 << 30))
+                    _dist_mult = (
+                        (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
+                        else (5.0 if n_q_disk > 1 else 6.0)
                     )
-                    if _local_ok:
-                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + 2.0 * _eigh_qm + _local_ws
+                    _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
+                    if _c_is_host:
+                        # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
+                        # in-place for B_host (0 B net new host allocation).
+                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
                         _eigh_host_growth = 0.0
                     else:
-                        _dist_mult = (
-                            (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
-                            else (5.0 if n_q_disk > 1 else 6.0)
+                        _res_est = _eff_linalg_peak(
+                            psi_dev_bytes=_eigh_psi_dev,
+                            faces_bytes=_eigh_f,
+                            m_bytes=_eigh_m,
+                            n_q=int(n_q_disk),
+                            ranks=_eigh_ranks,
+                            is_cuda=_c_is_cuda,
+                            ctx_bytes=_eigh_ctx,
+                            linalg=_linalg_mode,
+                            tiles_mesh=_tiles_mesh,
+                            budget_bytes=_eigh_budget,
                         )
-                        _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
-                        if _c_is_host:
-                            # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
-                            # in-place for B_host (0 B net new host allocation).
-                            _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
-                            _eigh_host_growth = 0.0
-                        else:
-                            _res_est = _eigh_psi_dev + _eigh_f + _eigh_qm + _dist_extra
-                            _will_1q_spill = (
-                                n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
-                            )
-                            _eigh_peak_est = (
-                                (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
-                                if _will_1q_spill else _res_est
-                            )
-                            _eigh_host_growth = (
-                                0.0 if (_will_1q_spill and _c_disk_spill)
-                                else (_eigh_qm if _will_1q_spill else 0.0)
-                            )
+                        _will_1q_spill = (
+                            n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
+                        )
+                        _eigh_peak_est = (
+                            (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
+                            if _will_1q_spill else _res_est
+                        )
+                        _eigh_host_growth = (
+                            0.0 if (_will_1q_spill and _c_disk_spill)
+                            else (_eigh_qm if _will_1q_spill else 0.0)
+                        )
                     if not _is_cpu_mesh:
                         from common.gpu_utils import shared_device_room as _shared_dev_room
                         _raw_room = _shared_dev_room("zeta_fit.cholesky")
@@ -2196,6 +2209,8 @@ class _Tier3ChannelRunner:
             builds[int(c_max)] = (mb_loc, c_out_loc, n_blk_loc, ka, kern, comp)
             return comp
 
+        pipe_room_t3 = None
+
         def _extra_t3(c_val, compiled):
             rows_bytes = int(compiled.memory_analysis().output_size_in_bytes)
             if not self.is_host_passes:
@@ -2207,7 +2222,8 @@ class _Tier3ChannelRunner:
             nb_c_1_c, nb_c_2_c = zmb.route_g_band_chunk_widths(
                 n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), ngk_l=ngk_l,
                 nb_tot=self.nb_l_car, nb_r_tot=self.nb_r_car,
-                split_lr_psi=True, psi_source='host')
+                split_lr_psi=True, psi_source='host',
+                room_bytes=pipe_room_t3)
             d_bytes_c = 16 * n_par * self.ns_out * (2 * int(mb_c.c)) * self.ns_out * (int(ngk_c) + 1)
             s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
                 n_src=n_par, n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), c=int(mb_c.c),
@@ -2226,6 +2242,7 @@ class _Tier3ChannelRunner:
             planned = build(c_plan)
             device_budget_bytes()
             room = int(memory.room(bucketed=False))
+            pipe_room_t3 = memory.bucket(room)
             chk = check_chunk(
                 c_plan, build=build, stage="zeta route-G Tier-3 mu batch",
                 minimum=c_min, fixed=at(c_plan) - c_plan * slope - ws0,
@@ -2266,6 +2283,7 @@ class _Tier3ChannelRunner:
                 nb_l_tot=self.nb_l_car, planes_ex=batch_ex,
                 equal_windows=False, split_lr_psi=True, nb_r_tot=self.nb_r_car,
                 on_grid=self.on_grid,
+                room_bytes=pipe_room_t3,
             )
         if self.symmetric_mode:
             self.diag_kern_args = _make_kern_args(mb, self.c_out, self.n_blk, diag=True)
@@ -2282,6 +2300,7 @@ class _Tier3ChannelRunner:
                     nb_l_tot=self.nb_l_car, planes_ex=self.diag_executable,
                     equal_windows=True, split_lr_psi=False,
                     on_grid=self.on_grid,
+                    room_bytes=pipe_room_t3,
                 )
 
         b = int(mb.b)

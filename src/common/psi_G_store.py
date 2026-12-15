@@ -1712,6 +1712,8 @@ def load_parent_psi_G(
     t_read = t_xform = t_keep = 0.0
     import time as _time
 
+    _ahead_futures: list = []
+
     def _start_ahead(kern, args):
         abs_args = jax.tree.map(
             lambda a: (
@@ -1724,7 +1726,18 @@ def load_parent_psi_G(
                            for a in jax.tree.leaves(abs_args)))
         if key in _EXECUTABLES:
             return key, None
-        return key, compile_ahead(kern, *abs_args)
+        fut = compile_ahead(kern, *abs_args)
+        if fut is not None:
+            _ahead_futures.append(fut)
+        return key, fut
+
+    def _drain_ahead_futures() -> None:
+        from concurrent.futures import wait as _wait_futures
+        pending_futs = [
+            f for f in _ahead_futures if f is not None and not f.done()
+        ]
+        if pending_futs:
+            _wait_futures(pending_futs)
 
     def _finish_priced(key, fut, stage, extra=0):
         if key not in _EXECUTABLES:
@@ -1743,25 +1756,29 @@ def load_parent_psi_G(
     consumers, inserts = {}, {}
     finish_pending = []
     if with_faces:
-        from common.wfn_transforms import _cached_jit
-        _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
-        for i, fin in enumerate(finishes):
-            if single_face:
-                def _make_finish_1x(_f=fin):
-                    def _finish_centroid_family_1x(y):
-                        return _f(_convert(y), None, nk)[0]
-                    return jax.jit(_finish_centroid_family_1x, donate_argnums=(0,))
-                _fin_kern = _cached_jit(
-                    'centroid_finish_1x', (fin, int(nk), _convert, True), _make_finish_1x)
-                finish_pending.append(_start_ahead(_fin_kern, (accs[i],)))
-            else:
-                def _make_finish(_f=fin):
-                    def _finish_centroid_family(y, x):
-                        return _f(*_convert(y, x), nk)
-                    return jax.jit(_finish_centroid_family, donate_argnums=(0, 1))
-                _fin_kern = _cached_jit(
-                    'centroid_finish', (fin, int(nk), _convert, (0, 1)), _make_finish)
-                finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
+        try:
+            from common.wfn_transforms import _cached_jit
+            _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
+            for i, fin in enumerate(finishes):
+                if single_face:
+                    def _make_finish_1x(_f=fin):
+                        def _finish_centroid_family_1x(y):
+                            return _f(_convert(y), None, nk)[0]
+                        return jax.jit(_finish_centroid_family_1x, donate_argnums=(0,))
+                    _fin_kern = _cached_jit(
+                        'centroid_finish_1x', (fin, int(nk), _convert, True), _make_finish_1x)
+                    finish_pending.append(_start_ahead(_fin_kern, (accs[i],)))
+                else:
+                    def _make_finish(_f=fin):
+                        def _finish_centroid_family(y, x):
+                            return _f(*_convert(y, x), nk)
+                        return jax.jit(_finish_centroid_family, donate_argnums=(0, 1))
+                    _fin_kern = _cached_jit(
+                        'centroid_finish', (fin, int(nk), _convert, (0, 1)), _make_finish)
+                    finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
+        except BaseException:
+            _drain_ahead_futures()
+            raise
     zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
     pending_host = None
@@ -1897,19 +1914,20 @@ def load_parent_psi_G(
         and getattr(load_psi_gflat_padded, "__name__", "") == "load_psi_gflat_padded"
     )
     _open_pf = getattr(loader, "open_contig_band_prefetch", None) if _is_unpatched_loader_fn else None
-    if callable(_open_pf) and _n_chunks > 1:
-        _n_loc_pf = max(1, len(mesh_xy.local_devices))
-        _chunk_host_bytes = _n_loc_pf * nk * (w // P_) * int(loader.nspinor) * ngk_in * 16
-        if _chunk_host_bytes <= (512 << 20):
-            _read_pf = _open_pf(
-                k=k_spec,
-                sharding=band_sphere_spec(),
-                bispinor=bispinor,
-                bispinor_lift=bispinor_lift,
-            )
-
     _chunk_idx = 0
+    consumer_pending = None
+    insert_pending = None
     try:
+        if callable(_open_pf) and _n_chunks > 1:
+            _n_loc_pf = max(1, len(mesh_xy.local_devices))
+            _chunk_host_bytes = _n_loc_pf * nk * (w // P_) * int(loader.nspinor) * ngk_in * 16
+            if _chunk_host_bytes <= (512 << 20):
+                _read_pf = _open_pf(
+                    k=k_spec,
+                    sharding=band_sphere_spec(),
+                    bispinor=bispinor,
+                    bispinor_lift=bispinor_lift,
+                )
         if _read_pf is not None and _n_chunks > 0:
             _lo0, _wc0 = _chunk_schedule[0]
             _pf_tok = _read_pf.submit(_lo0, min(_lo0 + _wc0, b1), pad_to=_wc0)
@@ -1966,9 +1984,11 @@ def load_parent_psi_G(
             if consumer_pending is not None:
                 consumers[wc] = _finish_priced(
                     *consumer_pending, "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
+                consumer_pending = None
             if insert_pending is not None:
                 inserts[(wc, n_copy)] = _finish_priced(
                     *insert_pending, "psi_G_store.gslot.keep", extra=chunk_bytes)
+                insert_pending = None
             if on_chunk is not None:
                 on_chunk(lo, wc, chunk)
             if pending is not None:
@@ -2064,13 +2084,17 @@ def load_parent_psi_G(
     finally:
         if _read_pf is not None:
             _read_pf.close()
+        _drain_ahead_futures()
     if _read_prog is not None:
         _read_prog.finish()
     finished_faces = []
     if with_faces:
-        for _fin_key, _fin_fut in finish_pending:
-            if _fin_fut is not None and _fin_key not in _EXECUTABLES:
-                _EXECUTABLES[_fin_key] = _fin_fut.result()
+        try:
+            for _fin_key, _fin_fut in finish_pending:
+                if _fin_fut is not None and _fin_key not in _EXECUTABLES:
+                    _EXECUTABLES[_fin_key] = _fin_fut.result()
+        finally:
+            _drain_ahead_futures()
         _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
         accs_mut = list(accs)
         accs = ()

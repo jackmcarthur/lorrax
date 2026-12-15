@@ -1040,11 +1040,15 @@ def _stream_write_w0_slab(
                 quiet_single=True,
             )
             prog.start()
+            if nq > 0 and hasattr(W_src.values, "prefetch"):
+                W_src.values.prefetch(int(W_src.irr_idx[0]))
             for q_full in range(nq):
                 with timing.section("persist_w0.write_slab_q"):
                     p_i = int(W_src.irr_idx[q_full])
                     sym_i = int(W_src.sym_idx[q_full])
                     v_p = _coll.slice_host_spill(W_src.values, p_i, p_i + 1)
+                    if q_full + 1 < nq and hasattr(W_src.values, "prefetch"):
+                        W_src.values.prefetch(int(W_src.irr_idx[q_full + 1]))
                     row_q = v_p
                     try:
                         if not (sym_i == 0 and id_sym0):
@@ -1081,6 +1085,8 @@ def _stream_write_w0_slab(
                             v_p.delete()
                         del row_q, v_p
                 prog.step()
+            if hasattr(W_src.values, "check_errors"):
+                W_src.values.check_errors(agree=True, stage=f"gw_output.{name}")
             prog.finish()
         elif (not is_spill and basis is None and q_chunk >= nq
               and q_bytes_per_rank <= int(chunk_bytes)):
@@ -1100,11 +1106,15 @@ def _stream_write_w0_slab(
                     quiet_single=True,
                 )
                 prog.start()
-            for q0 in q_starts:
+            if is_spill and n_slabs > 0 and hasattr(W_src, "prefetch"):
+                W_src.prefetch(int(q_starts[0]))
+            for idx_q, q0 in enumerate(q_starts):
                 q1 = min(nq, q0 + q_chunk)
                 with timing.section("persist_w0.write_slab_q"):
                     if is_spill:
                         slab = _coll.slice_host_spill(W_src, q0, q1)
+                        if idx_q + 1 < n_slabs and hasattr(W_src, "prefetch"):
+                            W_src.prefetch(int(q_starts[idx_q + 1]))
                         owns_slab = True
                     else:
                         slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
@@ -1134,6 +1144,8 @@ def _stream_write_w0_slab(
                         del slab
                 if prog is not None:
                     prog.step()
+            if is_spill and hasattr(W_src, "check_errors"):
+                W_src.check_errors(agree=True, stage=f"gw_output.{name}")
             if prog is not None:
                 prog.finish()
         _log_restart_write(name, shape, w_dtype, time.time() - _t0)

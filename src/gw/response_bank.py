@@ -2024,7 +2024,7 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
                         raise
             try:
                 if not stream:
-                    _, row = _reserve(meta, stage, memory.argument_size_in_bytes, new,
+                    _, row = _reserve(meta, stage, 0, new,
                                       runs_in="bank.dispatch." + stage, book=False)
                 receipt["memory"].append(row)
                 allocator.book(allocator.priced(new, f"bank {stage} program (temporaries + outputs - aliases, "
@@ -3381,7 +3381,7 @@ def parent_span(n_q, *, layer, parent_bytes, fixed_bytes=0, room_bytes=None):
     parent_b = max(1, int(parent_bytes))
     if room_bytes is not None and float(room_bytes) > 0.0:
         span_cap = min(
-            int(room_bytes),
+            int(0.80 * float(room_bytes)),
             memory.room_cap_bytes(0.50, floor=TILE_BYTES, ceil=1 << 50, room_bytes=room_bytes, snap=False),
         )
     else:
@@ -5832,7 +5832,9 @@ def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, grou
     host_cap = int(host_bytes_per_process() + 0.9 * hr) // 2
     if jax.default_backend() == "cpu":
         from lxkit import memory as _lx_memory
-        host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False) + hr) // 2))
+        from runtime.aot_memory import agreed_chunk
+        _cpu_room = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
+        host_cap = min(host_cap, max(0, int(_cpu_room + hr) // 2))
     receipt["half_host_budget_bytes_per_rank"] = host_cap - hr
     if total <= receipt["half_host_budget_bytes_per_rank"]:
         return "host", dict(receipt, reason="streamed; fits half the host budget")
@@ -6532,7 +6534,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     mesh_xy=mesh_xy,
                     backend=dyson_backend,
                     batched_route=dyson_route,
-                    wfns=wfns,
+                    wfns=None,
                     donate_chi=_donate_chi_eff,
                     donate_dchi=_donate_dchi_eff,
                 )
@@ -6753,10 +6755,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     # local linalg a span is at least P parents, one whole matrix per rank.
     q_width = None
     if stream_bank is not None:
+        _sample_nq = len(response_rows) if (partnered and mirror is None) else len(qids)
         q_width = sample_q_width(
-            face_bytes, len(qids), _parent_layer(receipt, mesh_xy),
+            face_bytes, _sample_nq, _parent_layer(receipt, mesh_xy),
             room_bytes=int(ledger.room_bytes_per_rank(ambient)),
         )
+        if q_width is not None:
+            q_width = min(int(q_width), len(qids))
         receipt["bank_residence"]["q_width"] = q_width or len(qids)
     # A line sample selects span by span too (including partnered non-centrosymmetric
     # magnets where mirror is None: +q is solved/selected, freed, and -q runs are read
@@ -6898,6 +6903,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             continue
         order, fresh = _sample_members(members, (p0, p1), committed)
         ledger.live_stages = ambient
+        ledger.at_phase()
         name, _ = _reserve(meta, "bank_outputs", rules["slots"]*carry_per_sample if stream_bank is None
                            else receipt["bank_residence"]["device_bytes_per_rank"])
         ledger.live_stages = ambient+(name,)
@@ -6969,12 +6975,23 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         _mp_name = str(_mp_dyson(mesh_xy))
         _dyson_vac_eligible = (vertex is None and (roots_staged or stream_bank is not None))
         _f_dyson = _psi_f_b(wfns, mesh_xy) if _dyson_vac_eligible else 0.0
+        _is_dist_dyson = (receipt["algebra"]["linalg"] != "local")
         _lu_ws_dyson = (
             float(_lu_ws_b(mesh_xy, int(n), np.complex128))
-            if (_dyson_vac_eligible and receipt["algebra"]["linalg"] != "local" and _mp_name.upper() == "CUDA")
+            if (_dyson_vac_eligible and _is_dist_dyson and _mp_name.upper() == "CUDA")
             else 0.0
         )
-        _est_dyson_peak = _f_dyson + 3.0 * float(face_bytes) + _lu_ws_dyson + float(_dyson_ctx(_mp_name).fixed)
+        _ctx_dyson = float(_dyson_ctx(_mp_name).fixed) if (_dyson_vac_eligible and _is_dist_dyson) else 0.0
+        _dyson_peak_body = 3.0 * float(face_bytes) + _lu_ws_dyson + _ctx_dyson
+        _group_has_line = any(p0 <= int(s) < p1 for _, s in fresh)
+        _line_peak_body = (
+            float(selection_resident) + float(selection_workspace)
+            + float(_line_carry(line_width or len(qids)))
+            + (float(_dyson_ctx(_mp_name).fixed) if (selection is not None and selection.execution == "face") else 0.0)
+            if (_dyson_vac_eligible and _group_has_line and selection is not None)
+            else 0.0
+        )
+        _est_dyson_peak = _f_dyson + max(_dyson_peak_body, _line_peak_body)
         with _vacate_f(
             wfns if _dyson_vac_eligible else None,
             mesh_xy,
@@ -7304,7 +7321,7 @@ def photon_bare_operator(wfns, wfns_transverse, meta, *, path, mu_bases, layout,
         _PHOTON_V_HOST.clear()
         record_host_hold("packed photon V (photon_bare_operator)",
                          sum(s.data.nbytes for s in value.addressable_shards))
-        held = _PHOTON_V_HOST[key] = spill_to_host(value)
+        held = _PHOTON_V_HOST[key] = spill_to_host(value, delete=True)
     return restore_from_host(held)
 
 

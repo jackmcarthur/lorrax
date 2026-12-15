@@ -33,10 +33,12 @@ import errno
 import mmap
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
 import traceback
+import zlib
 from collections import deque
 from concurrent.futures import wait as _futures_wait
 from functools import lru_cache
@@ -53,12 +55,15 @@ from ._rank_local_scratch import (
     _PROMISED,
     _PROMISED_BY_DEV,
     _PROMISE_LOCK,
+    _SHARED_FS_TYPES,
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
     _dev_of_path,
     _get_shared_stripe_pool,
+    _should_evict_page_cache,
     detach_host_array,
     fadvise_dontneed,
+    fstype_of_path,
 )
 
 log = get_logger(__name__)
@@ -121,7 +126,16 @@ def _record_run(mesh, shape, rows, padded16):
 
 
 _COMPILED: dict = {}
-_SCRATCH = threading.local()
+_LFS_QUOTA_LOCK = threading.Lock()
+_LFS_QUOTA_CACHE: dict[tuple[int, int], tuple[float, int | None]] = {}
+_LFS_QUOTA_TTL_S = 30.0
+
+
+@lru_cache(maxsize=8)
+def _empty_read_fallback(mesh, out_shape):
+    """Cached zero fallback array on read-start OOM (avoids secondary host OOM before agree_io_error)."""
+    sh = NamedSharding(mesh, P(None, None, "x", "y"))
+    return jax.jit(lambda: jnp.zeros(out_shape, dtype=jnp.complex128), out_shardings=sh)
 
 
 def remove_stale_streamed_banks(paths):
@@ -188,28 +202,53 @@ def _existing(directory):
     return path
 
 
+def _cached_lfs_quota_room(directory, fs_id: int) -> int | None:
+    """Return cached Lustre user quota room in bytes per ``(fs_id, uid)`` (TTL 30 s)."""
+    uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+    key = (int(fs_id), uid)
+    now = time.monotonic()
+    with _LFS_QUOTA_LOCK:
+        cached = _LFS_QUOTA_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _LFS_QUOTA_TTL_S:
+            return cached[1]
+    room: int | None = None
+    try:
+        fields = subprocess.run(
+            ["lfs", "quota", "-q", "-u", str(uid), str(directory)],
+            capture_output=True, text=True, timeout=60,
+        ).stdout.split()
+        used, soft, hard = (1024 * int(v.rstrip("*")) for v in fields[1:4])
+        if soft or hard:
+            room = int((hard or soft) - used)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        room = None
+    with _LFS_QUOTA_LOCK:
+        _LFS_QUOTA_CACHE[key] = (now, room)
+    return room
+
+
 def _free_bytes(directory):
     """Bytes the user may still write under ``directory``: the filesystem's free space
-    and, where ``lfs`` exists, the room under the Lustre user quota (hard limit, else
-    soft: Lustre writes past the soft limit in its grace period); ``-1`` when neither
-    is known. Lustre here has no fallocate, so this is the
+    and, where ``lfs`` exists on Lustre, the cached room under the Lustre user quota
+    (hard limit, else soft: Lustre writes past the soft limit in its grace period);
+    ``-1`` when neither is known. Lustre here has no fallocate, so this is the
     capacity probe."""
     free, directory = None, _existing(directory)
+    fs_id = 0
     try:
         stat = os.statvfs(directory)
         free = int(stat.f_bavail) * int(stat.f_frsize)
+        fs_id = int(getattr(stat, "f_fsid", 0) or 0)
     except OSError:
         pass
+    if fs_id == 0:
+        fs_id = int(_dev_of_path(directory) or 0)
     if shutil.which("lfs"):
-        try:
-            fields = subprocess.run(["lfs", "quota", "-q", "-u", str(os.getuid()), str(directory)],
-                                    capture_output=True, text=True, timeout=60).stdout.split()
-            used, soft, hard = (1024 * int(v.rstrip("*")) for v in fields[1:4])
-            if soft or hard:
-                room = (hard or soft) - used
+        fs_t = fstype_of_path(directory)
+        if fs_t is None or fs_t == "lustre":
+            room = _cached_lfs_quota_room(directory, fs_id)
+            if room is not None:
                 free = room if free is None else min(free, room)
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            pass
     return -1 if free is None else int(free)
 
 
@@ -236,7 +275,7 @@ class _Store:
             total_bytes=int(nbytes),
             stripe_workers=1,
             unlink_on_open=True,
-            direct=True,
+            direct=bool(_should_evict_page_cache()),
             use_fallocate=True,
             track_promised=False,
             check_free_space=False,
@@ -283,7 +322,7 @@ class _Store:
         if sc is None or sc.fd is None:
             raise OSError(errno.EBADF, f"GATE streamed_bank: store {self.path} is closed")
         sc._pread_direct_aware(sc.fd, target, int(offset), len(target), stripe_pool=None)
-        if not sc.direct:
+        if not sc.direct and _should_evict_page_cache():
             fadvise_dontneed(sc.fd, int(offset), len(target))
 
     def flush_eviction(self) -> None:
@@ -347,45 +386,85 @@ class StreamedBank:
         # Records are page-aligned, the direct-I/O alignment; never the filesystem
         # block (16 MiB on GPFS would pad every record to it), and a filesystem that
         # wants more takes the buffered fallback (_Store._call).  One all-gather
-        # agrees the alignment (the largest page on any rank), rank 0's free bytes
-        # and every process's promised bytes, so the record offsets and the
-        # capacity verdict below are the same on every rank.
+        # agrees the alignment (the largest page on any rank), free bytes (rank 0
+        # on shared FS to avoid MDS storms, per-node on node-local FS), and every
+        # process's promised bytes, so record offsets and capacity verdicts match
+        # identically on every rank without multi-node local-disk overcounting.
+        cells = NamedSharding(mesh, P("x", "y")).addressable_devices_indices_map(
+            (int(mesh.shape["x"]), int(mesh.shape["y"])))
+        self.devices = tuple(cells)
+        self._cell = {(i[0].start or 0, i[1].start or 0): d for d, i in cells.items()}
         self._promised_dev = _dev_of_path(root) if kind == "file" else None
         with _PROMISE_LOCK:
             promised_local = (
                 int(_PROMISED_BY_DEV.get(self._promised_dev, 0))
                 if self._promised_dev is not None else int(_PROMISED[0])
             )
-        probe = (mmap.PAGESIZE,
-                 _free_bytes(root) if kind == "file" and jax.process_index() == 0 else 0,
-                 promised_local)
-        agreed = np.asarray(all_gather_processes(np.asarray(probe, np.int64))).reshape(-1, 3)
+        is_shared_local = (
+            bool(fstype_of_path(root) in _SHARED_FS_TYPES)
+            if kind == "file" else False
+        )
+        host_id = zlib.crc32(socket.gethostname().encode())
+        local_free = (
+            _free_bytes(root)
+            if (kind == "file" and ((not is_shared_local) or jax.process_index() == 0))
+            else 0
+        )
+        probe = (
+            mmap.PAGESIZE,
+            local_free,
+            promised_local,
+            1 if is_shared_local else 0,
+            host_id,
+            len(self.devices),
+        )
+        agreed = np.asarray(all_gather_processes(np.asarray(probe, np.int64))).reshape(-1, 6)
         self.align = int(agreed[:, 0].max())
-        free, promised = int(agreed[0, 1]), int(agreed[:, 2].sum())
+        shared_fs = bool(agreed[:, 3].any())
         self.piece = padded(PIECE, self.align)
         self.records = tuple(padded(16 * self.q * r * c, self.align) for r, c in self.shapes)
         self.starts = tuple(int(s) for s in np.cumsum((0,) + self.records[:-1]))
         self.S = int(sum(self.records))
         self.nbytes = self.n_out * self.S
-        cells = NamedSharding(mesh, P("x", "y")).addressable_devices_indices_map(
-            (int(mesh.shape["x"]), int(mesh.shape["y"])))
-        self.devices = tuple(cells)
-        self._cell = {(i[0].start or 0, i[1].start or 0): d for d, i in cells.items()}
         self.seconds, self.bounced, self.rereads = dict(write=0., read=0., wait=0.), 0, 0
         self._ahead, self._free, self._checks, self._read_error = {}, [], [], None
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
         self.stores, self._inflight, self._error = {}, deque(), None
         self._write_bufs = []
+        self._row_scratch_lock = threading.Lock()
+        self._row_scratch_pool: list[mmap.mmap] = []
         self._released = False
         self._pool = None
         error = None
         try:
-            need = self.nbytes * int(mesh.devices.size)
-            if kind == "file" and free >= 0 and need + promised > free:
-                raise OSError(errno.ENOSPC, f"GATE streamed_bank_capacity: {need} bytes over every "
-                                            f"rank, {free} free less {promised} promised")
             if kind == "file":
+                if shared_fs:
+                    free, promised = int(agreed[0, 1]), int(agreed[:, 2].sum())
+                    need = self.nbytes * int(mesh.devices.size)
+                    if free >= 0 and need + promised > free:
+                        raise OSError(
+                            errno.ENOSPC,
+                            f"GATE streamed_bank_capacity: {need} bytes over every "
+                            f"rank, {free} free less {promised} promised",
+                        )
+                else:
+                    by_host: dict[int, list] = {}
+                    for row in agreed:
+                        by_host.setdefault(int(row[4]), []).append(row)
+                    for host_rows in by_host.values():
+                        node_frees = [int(r[1]) for r in host_rows if int(r[1]) >= 0]
+                        node_free = min(node_frees) if node_frees else -1
+                        node_promised = sum(int(r[2]) for r in host_rows)
+                        node_devs = sum(int(r[5]) for r in host_rows)
+                        node_need = self.nbytes * node_devs
+                        if node_free >= 0 and node_need + node_promised > node_free:
+                            raise OSError(
+                                errno.ENOSPC,
+                                f"GATE streamed_bank_capacity: {node_need} bytes on node "
+                                f"({node_devs} local device(s)), {node_free} free less "
+                                f"{node_promised} promised",
+                            )
                 os.makedirs(self.dir, exist_ok=True)
             for d in self.devices:
                 self.stores[d] = _Store(self.dir / f"{label}.{d.id:05d}", self.nbytes, kind)
@@ -567,8 +646,6 @@ class StreamedBank:
         try:
             for store in self.stores.values():
                 store.flush_eviction()
-                if store.fd is not None:
-                    os.fsync(store.fd)
         except BaseException as exc:
             error = error or exc
         agree_io_error(error, path=self.dir, stage="streamed_bank.commit")
@@ -628,6 +705,15 @@ class StreamedBank:
         records16 = tuple((qb - qa) * r * c for r, c in self.shapes)
         n_out = sum(b - a for a, b in runs)
         count = n_out * sum(records16) if q_span is not None else n_out * self.S // 16
+        if any(d not in local for d in self.devices):
+            self._settle((local, ()))
+            out_shape = (
+                n_out,
+                qb - qa,
+                int(self.mesh.shape["x"]) * self.tile[0],
+                int(self.mesh.shape["y"]) * self.tile[1],
+            )
+            return _empty_read_fallback(self.mesh, out_shape)()
         flat = jax.make_array_from_callback(
             (int(self.mesh.shape["x"]), int(self.mesh.shape["y"]), count),
             NamedSharding(self.mesh, P("x", "y", None)),
@@ -699,21 +785,43 @@ class StreamedBank:
             if futures:
                 _futures_wait(futures)
                 futures = []
-            local = {d: local[d] if d in local else _aligned(n) for d in self.devices}
+            self._free.extend(buf for buf in local.values() if isinstance(buf, mmap.mmap))
+            local = {}
         return local, futures
 
+    def _borrow_row_scratch(self, nbytes: int) -> mmap.mmap:
+        """Borrow a tracked aligned mmap of at least ``nbytes`` bytes (closed on ``release()``)."""
+        with self._row_scratch_lock:
+            for i, buf in enumerate(self._row_scratch_pool):
+                if not buf.closed and len(buf) >= nbytes:
+                    return self._row_scratch_pool.pop(i)
+            if self._row_scratch_pool:
+                old = self._row_scratch_pool.pop()
+                if not old.closed:
+                    old.close()
+        return _aligned(nbytes)
+
+    def _return_row_scratch(self, buf: mmap.mmap) -> None:
+        with self._row_scratch_lock:
+            if self._released:
+                if not buf.closed:
+                    buf.close()
+            else:
+                self._row_scratch_pool.append(buf)
+
     def _read_rows(self, store, target, first):
-        """Bytes ``[first, first + len(target))`` of ``store``, read through the aligned
-        superset (O_DIRECT reads whole aligned blocks)."""
+        """Bytes ``[first, first + len(target))`` of ``store``, read directly when buffered
+        or through a tracked per-bank aligned superset mmap when ``O_DIRECT`` is active."""
+        if not store.direct:
+            store.read(target, first)
+            return
         lo, hi = first // self.align * self.align, padded(first + len(target), self.align)
-        run = getattr(_SCRATCH, "run", None)
-        if run is None or len(run) < hi - lo:
-            # One aligned scratch per I/O thread, grown, never mapped per read.
-            if isinstance(run, mmap.mmap):
-                run.close()
-            run = _SCRATCH.run = _aligned(hi - lo)
-        store.read(memoryview(run)[:hi - lo], lo)
-        target[:] = memoryview(run)[first - lo:first - lo + len(target)]
+        run = self._borrow_row_scratch(hi - lo)
+        try:
+            store.read(memoryview(run)[:hi - lo], lo)
+            target[:] = memoryview(run)[first - lo:first - lo + len(target)]
+        finally:
+            self._return_row_scratch(run)
 
     def _own(self, rows):
         # A CPU device may alias host memory; the staging buffer is reused.
@@ -785,6 +893,11 @@ class StreamedBank:
                     buf.close()
             free, self._free = self._free, []
             for buf in free:
+                if isinstance(buf, mmap.mmap) and not buf.closed:
+                    buf.close()
+            with self._row_scratch_lock:
+                row_bufs, self._row_scratch_pool = self._row_scratch_pool, []
+            for buf in row_bufs:
                 if isinstance(buf, mmap.mmap) and not buf.closed:
                     buf.close()
             self._close_stores()

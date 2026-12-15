@@ -655,19 +655,21 @@ class ParkedVTiles:
     """
 
     def __init__(self, results, *, capture=None, what="V tiles", print_fn=print):
-        from common.collectives import HostSpill
+        from common import collectives
         from common.gpu_utils import host_bytes_per_process
         from .restart_q_storage import take_pre_unfold
+
+        seen_spills: dict[int, object] = {}
 
         def park(arr):
             if arr is None:
                 return None
-            is_cpu = all(getattr(sh.device, "platform", "") == "cpu"
-                         for sh in arr.addressable_shards)
-            return HostSpill(
-                shape=tuple(arr.shape), sharding=arr.sharding,
-                shards=[(sh.device, sh.data if is_cpu else np.asarray(sh.data))
-                        for sh in arr.addressable_shards])
+            aid = id(arr)
+            if aid in seen_spills:
+                return seen_spills[aid]
+            sp = collectives.spill_to_host(arr, delete=True)
+            seen_spills[aid] = sp
+            return sp
 
         def local_bytes(arr):
             return 0 if arr is None else sum(
@@ -1184,7 +1186,9 @@ def compute_V_q_bispinor_g_flat_to_h5(
     # Format, qirr stamps, canonical inventory and readiness receipt — ONE
     # rank-0 post-close open so all 7 tile stamps + receipt + inventory reuse
     # a single open h5py handle.  data_ready=True is deliberately the final mutation.
-    if jax.process_index() == 0:
+    from common.collectives import rank0_transaction
+
+    def _stamp_and_publish_meta():
         from symmetry_maps import QirrTables, stamp_qirr_tensor
         with open_h5_settled(output_h5_path, "a") as f:
             for name, is_charge_cc, n_rmu_logical in pending_stamps:
@@ -1206,7 +1210,12 @@ def compute_V_q_bispinor_g_flat_to_h5(
             _publish_unique_tile_inventory(
                 f, filename=output_h5_path, n_q_total=nq_total,
                 n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T)
-    barrier("v_q_bispinor_g_flat_tile_layout_meta")
+
+    rank0_transaction(
+        output_h5_path,
+        stage="v_q_bispinor_g_flat_tile_layout_meta",
+        write=_stamp_and_publish_meta,
+    )
     from common.production_report import emit_file_written
     emit_file_written(
         os.path.basename(str(output_h5_path)),

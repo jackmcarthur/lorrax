@@ -251,14 +251,21 @@ def tangential_resident_peak_bytes(
     qwidth: int | None = None,
     lu_ws_bytes: float = 0.0,
     contexts_bytes: float = 0.0,
+    linalg: str | None = None,
+    budget_bytes: float | None = None,
 ) -> tuple[float, float, float]:
     """Single source of truth for per-rank ``(M, QM, resident_peak)`` in tangential screening.
 
     Decoupled from GN-PPM's all-q Dyson formula (which holds ``2*QM + W0 + Wci``):
     tangential screening holds ``H`` (``QM``) + ``F`` + one sample's ``qwidth``
     ``(chi, dchi)`` pair (``2 * qwidth * M``) + solve workspace
-    ``max(lu_ws(1), 2 * M)`` + native contexts ``ctx``.
+    ``max(lu_ws(1), 2 * M)`` + native contexts ``ctx``.  When
+    ``linalg != "distributed"``, compares against the zero-context local route
+    (``5 * ranks * M`` workspace, 0 ``ctx``) matching
+    :func:`gw.stage_inventory.effective_linalg_resident_peak`.
     """
+    from lxkit import memory as _mem
+
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     n_q_i = max(1, int(n_q))
@@ -268,8 +275,17 @@ def tangential_resident_peak_bytes(
     lu = max(0.0, float(lu_ws_bytes))
     ctx = max(0.0, float(contexts_bytes))
     qw = n_q_i if qwidth is None else max(1, min(n_q_i, int(qwidth)))
-    peak = QM + F + float(2 * qw) * M + max(lu, 2.0 * M) + ctx
-    return M, QM, peak
+    dist_peak = QM + F + float(2 * qw) * M + max(lu, 2.0 * M) + ctx
+    linalg_mode = (
+        str(_mem.run().get("linalg", "auto") or "auto").strip().lower()
+        if linalg is None
+        else str(linalg).strip().lower()
+    )
+    if linalg_mode != "distributed":
+        local_peak = QM + F + float(2 * qw) * M + 5.0 * float(ranks_i) * M
+        if budget_bytes is None or float(budget_bytes) <= 0.0 or local_peak <= float(budget_bytes):
+            return M, QM, min(local_peak, dist_peak)
+    return M, QM, dist_peak
 
 
 def tangential_coulomb_roots_resident_peak(
@@ -337,6 +353,8 @@ def _estimate_resident_peak(
     persist_w0: bool,
     lu_ws_1q_bytes: float | None = None,
     qwidth: int | None = None,
+    linalg: str | None = None,
+    budget_bytes: float | None = None,
 ) -> tuple[float, float, float]:
     """Single source of truth for per-rank ``(M, QM, resident_peak)`` bytes (Iceberg #3)."""
     if mode_s == "tangential":
@@ -344,7 +362,10 @@ def _estimate_resident_peak(
         return tangential_resident_peak_bytes(
             n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F_bytes,
             qwidth=qwidth, lu_ws_bytes=lu_1q, contexts_bytes=contexts_bytes,
+            linalg=linalg, budget_bytes=budget_bytes,
         )
+    from lxkit import memory as _mem
+
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     n_q_i = max(1, int(n_q))
@@ -362,7 +383,22 @@ def _estimate_resident_peak(
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
     n_w_persist = 2 if is_ppm else 1
 
-    resident_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx + build_over_res
+    dist_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx + build_over_res
+    linalg_mode = (
+        str(_mem.run().get("linalg", "auto") or "auto").strip().lower()
+        if linalg is None
+        else str(linalg).strip().lower()
+    )
+    if linalg_mode != "distributed":
+        # Match gw.w_dyson.dyson_route_prices local route (3*QM + 5*n^2 + F, zero cuSOLVERMp ctx)
+        # and gw.stage_inventory.effective_linalg_resident_peak.
+        local_dyson = 3.0 * QM + 5.0 * float(ranks_i) * M + F
+        if budget_bytes is not None and float(budget_bytes) > 0.0 and local_dyson > float(budget_bytes):
+            resident_dyson = dist_dyson
+        else:
+            resident_dyson = min(local_dyson, dist_dyson)
+    else:
+        resident_dyson = dist_dyson
     resident_persist = (
         (float(1 + n_w_persist) * QM + F + persist_stage) if persist_w0 else 0.0
     )
@@ -435,6 +471,8 @@ def screening_host_staging_plan(
     nk_full: int | None = None,
     eager_head_fold: bool = False,
     allow_disk_backed_w0: bool = True,
+    linalg: str | None = None,
+    host_budget_provider=None,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
     _force_disk_chi0: bool | None = None,
@@ -473,7 +511,7 @@ def screening_host_staging_plan(
         n_mu=n_mu_i, n_q=n_q_i, ranks=ranks_i, F_bytes=F, qc_res=qc,
         lu_ws_res_bytes=lu_res, contexts_bytes=ctx,
         mode_s=mode_s, trs_allowed=trs_allowed, persist_w0=persist_w0,
-        lu_ws_1q_bytes=lu_t2,
+        lu_ws_1q_bytes=lu_t2, linalg=linalg, budget_bytes=budget,
     )
     slab_cap = float(256 << 20)
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
@@ -550,6 +588,9 @@ def screening_host_staging_plan(
     if not should_stage:
         return _resident(stage_reason)
 
+    if host_budget_bytes is None and host_budget_provider is not None:
+        host_budget_bytes = host_budget_provider()
+
     dyson_tier = 2
     release_v_eff = bool(release_v)
     release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
@@ -566,6 +607,7 @@ def screening_host_staging_plan(
         release_v=release_v_eff,
         release_w0=release_w0_eff,
         eager_head_fold=eager_hf,
+        disk_backed_chi0=_force_dq_on,
     )
     disk_backed_w0 = bool(
         allow_disk_backed_w0
@@ -575,8 +617,11 @@ def screening_host_staging_plan(
         and host_budget_bytes is not None
         and ppm_host_need > float(host_budget_bytes)
     )
+    chi0_pre_v = min(QM, M + 0.5e9) if _force_dq_on else QM
     pre_v_start_peak = (
-        (2.0 + (1.0 if (is_ppm and not disk_backed_w0) else 0.0)) * QM + gamma_bytes
+        (1.0 + (1.0 if (is_ppm and not disk_backed_w0) else 0.0)) * QM
+        + chi0_pre_v
+        + gamma_bytes
     )
     disk_backed_v = bool(
         allow_auto_disk
@@ -851,60 +896,30 @@ def screening_host_staging_plan_for_run(
     _obs = observing_window_source()
     _lu_ws_res = _safe_lu_ws(0)
     _lu_ws_t2 = _safe_lu_ws(2)
-
-    # Short-circuit cheap local resident/ineligibility checks BEFORE invoking
-    # collective host_bytes_per_process() (saves an MPI/JAX all-gather on small
-    # Tier-1 GPU-resident and CPU runs).
-    from .mpa.poles import disk_poles_policy
-    _dp_pol_run = disk_poles_policy()
-    _force_dp_run = (_force_disk_poles is True) or (_force_disk_poles is None and _dp_pol_run == "on")
-    _dq_pol_run = collectives.disk_q_spill_policy()
-    _force_dq_run = (_force_disk_chi0 is True) or (_force_disk_chi0 is None and _dq_pol_run == "on")
-    _tier_pin_run = collectives.tier_pin_policy()
-    _is_accel_run = str(platform or "").strip().upper() != "CPU"
-    _is_ppm_run = mode_s in ("gn_ppm", "hl_ppm")
     _bispinor_run = bool(getattr(config, "bispinor", False))
     _freq_int_run = str(
         getattr(getattr(config, "sigma", None), "frequency_integration", "pole_model")
     ).strip().lower()
-    _eligible_run, _ = _supports_host_staged_screening(
-        mode_s,
-        screening_diagrams=diagrams,
-        source=source,
-        observing=_obs,
-        static_photon=static_photon,
-        has_head_channel=has_hc,
-        bispinor=_bispinor_run,
-        frequency_integration=_freq_int_run,
-    )
-    _, _, _res_peak_run = _estimate_resident_peak(
-        n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F_bytes, qc_res=qc_res,
-        lu_ws_res_bytes=_lu_ws_res, contexts_bytes=ctx_bytes,
-        mode_s=mode_s, trs_allowed=trs_allowed, persist_w0=persist_w0,
-        lu_ws_1q_bytes=_lu_ws_t2,
-    )
-    _will_stage_run, _ = _should_host_stage(
-        eligible=_eligible_run,
-        is_accelerator=_is_accel_run,
-        is_ppm=_is_ppm_run,
-        resident_peak=_res_peak_run,
-        budget=budget,
-        tier_pin=_tier_pin_run,
-        force_host_staged=_force_host_staged,
-        force_dp_on=_force_dp_run,
-        force_dq_on=_force_dq_run,
-    )
-    host_budget = None
-    if _will_stage_run:
+    _raw_linalg = getattr(config, "linalg", None)
+    _raw_linalg = getattr(_raw_linalg, "value", _raw_linalg)
+    _linalg_run = str(_raw_linalg or _mem.run().get("linalg", "auto") or "auto").strip().lower()
+
+    def _resolve_host_budget() -> float:
+        # Invoked inside screening_host_staging_plan ONLY after cheap local
+        # resident/ineligibility checks confirm host staging is needed (saves an
+        # MPI/JAX all-gather on Tier-1 GPU-resident and CPU runs without duplicating
+        # admission evaluation).
         from runtime.aot_memory import agreed_chunk as _agreed_chunk
-        host_budget = float(host_bytes_per_process())
+
+        hb = float(host_bytes_per_process())
         _v_live_host = _resident_host_spill_bytes_per_rank(V_q, ranks)
         _v_live_agreed = float(-_agreed_chunk(-int(round(_v_live_host))))
         if _v_live_agreed > 0.0:
             # host_bytes_per_process(0.9) samples live MemAvailable which ALREADY
             # has V_q's resident host spill deducted; add 0.9 * V_q back (agreed
             # across ranks) so total-demand thresholds do not double-count V_q.
-            host_budget = float(host_budget) + 0.9 * _v_live_agreed
+            hb = float(hb) + 0.9 * _v_live_agreed
+        return hb
 
     _qp_s = str(
         getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))
@@ -945,7 +960,8 @@ def screening_host_staging_plan_for_run(
         lu_ws_res_bytes=_lu_ws_res,
         lu_ws_t2_bytes=_lu_ws_t2,
         qc_res=qc_res,
-        host_budget_bytes=host_budget,
+        host_budget_bytes=None,
+        host_budget_provider=_resolve_host_budget,
         observing=_obs,
         diagrams=diagrams,
         source=source,
@@ -956,6 +972,7 @@ def screening_host_staging_plan_for_run(
         nk_full=nk_full,
         eager_head_fold=eager_hf_eff,
         allow_disk_backed_w0=bool(allow_disk_backed_w0),
+        linalg=_linalg_run,
         _force_host_staged=_force_host_staged,
         _force_disk_poles=_force_disk_poles,
         _force_disk_chi0=_force_disk_chi0,
@@ -2320,8 +2337,8 @@ def _unfold_1q_packed_row(op_meta, row_1q, q_full: int, parent_idx: int, *, mesh
     return out
 
 
-_POSIX_DIRECT_W0_MIN_FACE_BYTES = 256 * 1024 * 1024
-_POSIX_PREFETCH_MIN_FACE_BYTES = 64 * 1024 * 1024
+_POSIX_DIRECT_W0_MIN_FACE_BYTES = 4 * 1024 * 1024
+_POSIX_PREFETCH_MIN_FACE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)

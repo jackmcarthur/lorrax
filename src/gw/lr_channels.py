@@ -743,6 +743,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
     fchi_slices = []
     chif_slices = []
     try:
+        if chi_is_spill and n_q > 0 and hasattr(chi0_q, "prefetch"):
+            chi0_q.prefetch(0)
         for q in range(n_q):
             F_q = None
             chi_q = None
@@ -752,6 +754,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                     F_q = slice_row(F_run, q_dev) if owns_f_q else F_run
                     if chi_is_spill:
                         chi_q = slice_host_spill(chi0_q, q, q + 1)
+                        if q + 1 < n_q and hasattr(chi0_q, "prefetch"):
+                            chi0_q.prefetch(q + 1)
                     elif n_q > 1:
                         chi_q = slice_face(chi0_q, q_dev)
                     else:
@@ -769,6 +773,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                     F_q.delete()
             if prog is not None:
                 prog.step()
+        if chi_is_spill and hasattr(chi0_q, "check_errors"):
+            chi0_q.check_errors(agree=True, stage="lr_channels.fchi")
         if prog is not None:
             prog.finish()
         if n_q == 1:
@@ -917,12 +923,16 @@ def finish(state, W_q):
         prog.start()
     fchiw_slices = []
     try:
+        if w_is_spill and n_q > 0 and hasattr(W_q, "prefetch"):
+            W_q.prefetch(0)
         for q in range(n_q):
             W_q_1 = None
             try:
                 with timing.section("lr_channels.1q_h2d"):
                     if w_is_spill:
                         W_q_1 = slice_host_spill(W_q, q, q + 1)
+                        if q + 1 < n_q and hasattr(W_q, "prefetch"):
+                            W_q.prefetch(q + 1)
                     elif n_q > 1:
                         q_dev = device_put_process_local_cached(np.int32(q), rep0)
                         W_q_1 = slice_face(W_q, q_dev)
@@ -937,6 +947,8 @@ def finish(state, W_q):
                     W_q_1.delete()
             if prog is not None:
                 prog.step()
+        if w_is_spill and hasattr(W_q, "check_errors"):
+            W_q.check_errors(agree=True, stage="lr_channels.fchiw")
         if prog is not None:
             prog.finish()
         return finish_from_fchiw(state, fchiw_slices)

@@ -31,6 +31,11 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 
+def _mesh_key(mesh_xy: Mesh) -> tuple:
+    from distrib_la import mesh_key
+    return mesh_key(mesh_xy)
+
+
 
 # ---------------------------------------------------------------------------
 # Vectorised per-(k, n) ω-axis linear interpolation — shared helper
@@ -333,7 +338,7 @@ def _extract_diag_sharded_kernel(mesh_xy: Mesh):
     mesh axis (m/p_x, n/p_y integral) — guaranteed by the sharded layout's
     resolve-time divisibility refusal (no mesh pad reaches this path).
     """
-    key = id(mesh_xy)
+    key = _mesh_key(mesh_xy)
     fn = _EXTRACT_DIAG_SHARDED_KERNEL_CACHE.get(key)
     if fn is None:
         from functools import partial
@@ -392,7 +397,7 @@ def sigma_diag_at_omega_slots(sigma_w_kij, mesh_xy: Mesh, slots_s_kn, *,
         return diagonal[slots, k_idx, n_idx]
 
     from common.collectives import device_put_process_local
-    key = id(mesh_xy)
+    key = _mesh_key(mesh_xy)
     fn = _EXTRACT_DIAG_SLOTS_KERNEL_CACHE.get(key)
     if fn is None:
         from functools import partial
@@ -459,7 +464,7 @@ def add_band_diag_sharded(sigma_w_kij: jax.Array, diag_w_kn, *,
     from common.collectives import device_put_process_local
 
     mesh_xy = sigma_w_kij.sharding.mesh
-    key = (id(mesh_xy), bool(donate))
+    key = (_mesh_key(mesh_xy), bool(donate))
     fn = _ADD_BAND_DIAG_KERNEL_CACHE.get(key)
     if fn is None:
         from functools import partial
@@ -508,7 +513,7 @@ def add_band_diag_rows_sharded(sigma_w_kij: jax.Array, band_rows, *,
     IEEE ``x + d`` on the same slots.
     """
     mesh_xy = sigma_w_kij.sharding.mesh
-    key = (id(mesh_xy), bool(donate))
+    key = (_mesh_key(mesh_xy), bool(donate))
     fn = _ADD_BAND_DIAG_ROWS_KERNEL_CACHE.get(key)
     if fn is None:
         from functools import partial
@@ -547,7 +552,7 @@ def add_band_diag_rows_sharded(sigma_w_kij: jax.Array, band_rows, *,
 
 
 def _extract_diag_kernel(mesh_xy: Mesh):
-    key = id(mesh_xy)
+    key = _mesh_key(mesh_xy)
     fn = _EXTRACT_DIAG_KERNEL_CACHE.get(key)
     if fn is None:
         rep_3d = NamedSharding(mesh_xy, P(None, None, None))
@@ -664,7 +669,7 @@ _QSGW_BUILD_KERNEL_CACHE: dict[tuple[int, bool], object] = {}
 
 
 def _qsgw_build_kernel(mesh_xy: Mesh, *, replicated_output: bool):
-    key = (id(mesh_xy), bool(replicated_output))
+    key = (_mesh_key(mesh_xy), bool(replicated_output))
     fn = _QSGW_BUILD_KERNEL_CACHE.get(key)
     if fn is None:
         out_3d = NamedSharding(
@@ -989,7 +994,7 @@ def write_qsgw_sigma_cube(
         return False
     if not sigma_omega_h5_path or sigma_xc_qsgw_kij_ry is None:
         return False
-    from common.collectives import barrier
+    from common.collectives import barrier, rank0_transaction
     from file_io import append_qsgw_datasets_h5
     from file_io.sigma_output import append_qsgw_cube_slab_h5
 
@@ -1003,14 +1008,16 @@ def write_qsgw_sigma_cube(
         barrier("qsgw_sigma_cube_append_sharded")
         return True
 
-    if jax.process_index() == 0:
-        append_qsgw_datasets_h5(
+    rank0_transaction(
+        sigma_omega_h5_path,
+        stage="qsgw_sigma_cube_append",
+        write=lambda: append_qsgw_datasets_h5(
             sigma_omega_h5_path,
             {"sigma_xc_qsgw_kij_ev":
                 RYD_TO_EV * np.asarray(sigma_xc_qsgw_kij_ry)},
             star_already_selected=star_already_selected,
-            print_fn=print_fn)
-    barrier("qsgw_sigma_cube_append")
+            print_fn=print_fn),
+    )
     return True
 
 

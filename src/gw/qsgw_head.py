@@ -7,9 +7,11 @@ import dataclasses
 from dataclasses import dataclass
 from functools import lru_cache, partial
 import hashlib
+import itertools
 import math
 import threading
 from typing import Callable
+import weakref
 
 import jax
 from lxkit import ordered_psum
@@ -21,6 +23,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from common import timing
 from common.collectives import (device_put_process_local,
                                 device_put_process_local_cached)
+from distrib_la import mesh_key
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -148,6 +151,41 @@ def _cached_minibz_coulomb_moment(
     return moment.copy()
 
 
+_SWAP_OBJ_TOKEN_SEQ = itertools.count(1)
+
+
+class _WeakIdentity:
+    """Identity-only weakref comparator (no recycled ``id()``, no array ``__eq__``, no pin)."""
+
+    __slots__ = ("_ref",)
+
+    def __init__(self, obj) -> None:
+        self._ref = weakref.ref(obj)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _WeakIdentity):
+            return False
+        a = self._ref()
+        b = other._ref()
+        if a is None or a is not b:
+            return False
+        if isinstance(a, jax.Array) and a.is_deleted():
+            return False
+        return True
+
+
+def _live_identity_token(obj):
+    """Return an ABA-safe identity token for ``obj`` without pinning GPU memory."""
+    if obj is None:
+        return None
+    if isinstance(obj, jax.Array) and obj.is_deleted():
+        return ("deleted", next(_SWAP_OBJ_TOKEN_SEQ))
+    try:
+        return _WeakIdentity(obj)
+    except TypeError:
+        return ("untracked", next(_SWAP_OBJ_TOKEN_SEQ))
+
+
 def _static_swap_cache_key(
     wfns, fd_weight_kn, nb_logical: int, nspin: int, nspinor: int,
 ) -> tuple:
@@ -155,15 +193,15 @@ def _static_swap_cache_key(
     if (wfns.psi_mun is None and wfns.psi_nmu is None
             and getattr(wfns, "green_parent", None) is not None):
         face = wfns.green_parent
-        plan_id = id(getattr(face, "plan", None))
+        plan_tok = _live_identity_token(getattr(face, "plan", None))
     else:
         face = wfns
-        plan_id = 0
+        plan_tok = None
     fd_c = np.ascontiguousarray(np.asarray(fd_weight_kn, dtype=np.float64))
     return (
-        id(face.psi_mun),
-        id(face.psi_nmu),
-        plan_id,
+        _live_identity_token(face.psi_mun),
+        _live_identity_token(face.psi_nmu),
+        plan_tok,
         hashlib.sha256(fd_c.tobytes()).digest(),
         fd_c.shape,
         int(nb_logical),
@@ -209,24 +247,17 @@ def head_wing_mu_block(*, mu_local, nk, ns, nb_full, n_ends, room_bytes=None):
     using process-agreed ``lxkit.memory.room(bucketed=False)`` so ``gw.head_dft``
     never blows past ``memory_per_device_gb``.
     """
+    from lxkit import memory as _lx_mem
     from runtime.tiles import TILE_BYTES, tile_units
 
     n_units = int(mu_local)
     per_mu = 16.0 * int(nk) * int(ns) * int(nb_full) * int(n_ends)
     block = tile_units(per_mu, n_units, floor=_HEAD_WING_MU_MIN)
-    agreed_room = None
-    if room_bytes is not None:
-        val = float(room_bytes)
-        if val >= 0.0:
-            agreed_room = int(val)
-    else:
-        try:
-            from lxkit import memory as _lx_mem
-            agreed_room = max(0, int(_lx_mem.room(bucketed=False)))
-        except (KeyError, RuntimeError):
-            agreed_room = None
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     if agreed_room is not None:
-        cap = min(int(TILE_BYTES), max(1, int(0.20 * agreed_room)))
+        cap = _lx_mem.room_cap_bytes(
+            0.20, floor=1, ceil=int(TILE_BYTES), room_bytes=agreed_room,
+        )
         if cap < int(TILE_BYTES):
             fit = int(cap // max(per_mu, 1.0))
             block = min(block, max(min(_HEAD_WING_MU_MIN, n_units), min(n_units, fit)))
@@ -537,7 +568,7 @@ def head_band_block(operator, nb_head: int, *, mesh: Mesh, nb_outer: int):
     if int(nb_outer) == int(nb_head) and int(operator.shape[-1]) == storage:
         return operator
     lead = (None,) * (operator.ndim - 2)
-    key = ("head_band_block", id(mesh), int(nb_head), tuple(operator.shape))
+    key = ("head_band_block", mesh_key(mesh), int(nb_head), tuple(operator.shape))
     kernel = _KERNEL_CACHE.get(key)
     if kernel is None:
         nb_h = int(nb_head)
@@ -1206,7 +1237,7 @@ def covariant_link_derivative(
 
 
 def _active_rotation_kernel(mesh: Mesh, nb_active: int) -> Callable:
-    key = ("active_velocity_rotation", id(mesh), int(nb_active))
+    key = ("active_velocity_rotation", mesh_key(mesh), int(nb_active))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1240,7 +1271,7 @@ def _active_rotation_kernel(mesh: Mesh, nb_active: int) -> Callable:
 
 
 def _rotation_kernel(mesh: Mesh) -> Callable:
-    key = ("velocity_rotation", id(mesh))
+    key = ("velocity_rotation", mesh_key(mesh))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1303,7 +1334,7 @@ def _rotation_kernel(mesh: Mesh) -> Callable:
 
 
 def _moveaxis_01_kernel(mesh: Mesh) -> Callable:
-    key = ("moveaxis_01", id(mesh))
+    key = ("moveaxis_01", mesh_key(mesh))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1317,7 +1348,7 @@ def _moveaxis_01_kernel(mesh: Mesh) -> Callable:
 
 
 def _slice_head_row_kernel(mesh: Mesh) -> Callable:
-    key = ("slice_head_row", id(mesh))
+    key = ("slice_head_row", mesh_key(mesh))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1459,7 +1490,7 @@ def _interband_commutator_kernel(
     from common.parallel_transport import make_distributed_band_matmul
     from gw.degen_average import TOL_DEGENERACY_RY
 
-    key = ("interband_commutator", id(mesh), int(nb_logical),
+    key = ("interband_commutator", mesh_key(mesh), int(nb_logical),
            int(nb_active), int(n_occ))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
@@ -1695,7 +1726,7 @@ def stamp_qsgw_dipole_provenance(path, *, wfn_qp_path, config, wfn, meta,
 
 
 def _assemble_delta_kernel(mesh: Mesh, nb_storage: int) -> Callable:
-    key = ("assemble_delta_head", id(mesh), int(nb_storage))
+    key = ("assemble_delta_head", mesh_key(mesh), int(nb_storage))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2064,7 +2095,7 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     dual = bool(dual_rect)
     pad_om = bool(padded_omega)
     keep_k = bool(per_k)
-    key = ("head_s", id(mesh), bool(metal_split), x_win, y_win, ex_box, dual, pad_om, keep_k)
+    key = ("head_s", mesh_key(mesh), bool(metal_split), x_win, y_win, ex_box, dual, pad_om, keep_k)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2269,7 +2300,7 @@ def _head_wing_kernel_face(
     if dual and not share_yz:
         raise ValueError("_head_wing_kernel_face: dual_rect requires share_yz_ring=True")
     # Keep ``dual`` as the final key element (contract checked by test_w17_xla_compile_head_sigma).
-    key = ("head_wings_face", id(mesh), bool(include_surface), int(mu_block),
+    key = ("head_wings_face", mesh_key(mesh), bool(include_surface), int(mu_block),
            layout, int(classes), bool(anti), x_win, y_win, ex_box, share_yz,
            same_end, pad_om, do_transport, mun_is_nmu, slice_psi_local, dual)
     hit = _KERNEL_CACHE.get(key)
@@ -3589,7 +3620,7 @@ def _static_density_panel_kernel(
     mun_is_nmu = bool(mun_is_nmu)
     want_wings = bool(want_wings)
     with_swap = bool(with_swap)
-    key = ("static_density_panel", id(mesh), layout, bool(classes),
+    key = ("static_density_panel", mesh_key(mesh), layout, bool(classes),
            tuple(int(v) for v in window), want_wings, with_swap, mun_is_nmu)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
@@ -3913,7 +3944,7 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     ``per_k=True``), eliminating the second pass.
     """
     keep_k = bool(per_k)
-    key = ("head_drude", id(mesh), int(nb_logical),
+    key = ("head_drude", mesh_key(mesh), int(nb_logical),
            bool(metal_split), bool(include_physical), keep_k)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
@@ -4270,7 +4301,7 @@ def _degenerate_multiplet_groups(
 
 
 def _velocity_diagonal_kernel(mesh: Mesh) -> Callable:
-    key = ("head_velocity_diag", id(mesh))
+    key = ("head_velocity_diag", mesh_key(mesh))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -4293,7 +4324,7 @@ def _velocity_diagonal_kernel(mesh: Mesh) -> Callable:
 
 def _velocity_split_stats_kernel(mesh: Mesh) -> Callable:
     """Single pass over ``v_local`` returning ``(diag_raw, q_mm_row, q_v_raw)``."""
-    key = ("head_velocity_split_stats", id(mesh))
+    key = ("head_velocity_split_stats", mesh_key(mesh))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -4332,7 +4363,7 @@ def _multiplet_average_qv_kernel(mesh: Mesh, halo_x: int, halo_y: int) -> Callab
     (zero O(nb^2) replication); ``halo_x == -1`` falls back to 1-D ``all_gather``
     for unusually wide or unsorted multiplets.
     """
-    key = ("head_qv_multiplet_avg", id(mesh), int(halo_x), int(halo_y))
+    key = ("head_qv_multiplet_avg", mesh_key(mesh), int(halo_x), int(halo_y))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -4783,7 +4814,7 @@ def _raw_hall_kernel(mesh: Mesh, *, nb_logical: int) -> Callable:
     the axial cross product before physical prefactors; no band matrix is
     gathered and only the three-component reduction is replicated.
     """
-    key = ("static_gauge_raw_hall", id(mesh), int(nb_logical))
+    key = ("static_gauge_raw_hall", mesh_key(mesh), int(nb_logical))
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
