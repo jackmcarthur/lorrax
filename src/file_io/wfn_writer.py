@@ -37,13 +37,16 @@ from .commit_state import prestripe_new_file
 def _build_gspace_components(crystal):
     """Charge-density G-vectors in QE convention.
 
-    Range [-N//2+1, N//2] per axis, filtered by |G|² ≤ ecutrho,
-    sorted by (round(|G|²×1e8), g1, g2, g3). Matches QE ggen.f90.
+    Range [-(N-1)//2, (N-1)//2] per axis (symmetric QE ``recvec_subs.f90::ggen``
+    bounds — excludes the asymmetric even-grid Nyquist plane), filtered by
+    |G|² ≤ ecutrho, sorted by (round(|G|²×1e8), g1, g2, g3).
     """
-    nx, ny, nz = int(crystal.fft_grid[0]), int(crystal.fft_grid[1]), int(crystal.fft_grid[2])
-    gx = np.arange(-nx // 2 + 1, nx // 2 + 1)
-    gy = np.arange(-ny // 2 + 1, ny // 2 + 1)
-    gz = np.arange(-nz // 2 + 1, nz // 2 + 1)
+    ni = (int(crystal.fft_grid[0]) - 1) // 2
+    nj = (int(crystal.fft_grid[1]) - 1) // 2
+    nk = (int(crystal.fft_grid[2]) - 1) // 2
+    gx = np.arange(-ni, ni + 1, dtype=np.int32)
+    gy = np.arange(-nj, nj + 1, dtype=np.int32)
+    gz = np.arange(-nk, nk + 1, dtype=np.int32)
     Gx, Gy, Gz = np.meshgrid(gx, gy, gz, indexing="ij")
     G_all = np.stack([Gx.ravel(), Gy.ravel(), Gz.ravel()], axis=-1).astype(np.int32)
     bdot = np.asarray(crystal.bdot, dtype=float)
@@ -53,6 +56,28 @@ def _build_gspace_components(crystal):
     G2_int = np.round(G2_f * 1e8).astype(np.int64)
     order = np.lexsort((G_f[:, 2], G_f[:, 1], G_f[:, 0], G2_int))
     return G_f[order]
+
+
+def compute_ifmin_ifmax_from_occ(occ: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute BGW 1-based ``(ifmin, ifmax)`` ``(nspin, nk)`` int32 from ``occ > 0`` support."""
+    occ_arr = np.asarray(occ, dtype=np.float64)
+    if occ_arr.ndim != 3:
+        raise ValueError(
+            f"compute_ifmin_ifmax_from_occ: expected 3D (nspin, nk, nbands), got {occ_arr.shape}."
+        )
+    nspin, nk, _nb = occ_arr.shape
+    ifmin = np.ones((nspin, nk), dtype=np.int32)
+    ifmax = np.zeros((nspin, nk), dtype=np.int32)
+    for ispin in range(nspin):
+        for ik in range(nk):
+            nz = np.flatnonzero(occ_arr[ispin, ik] > 0.0)
+            if nz.size > 0:
+                ifmin[ispin, ik] = int(nz[0]) + 1
+                ifmax[ispin, ik] = int(nz[-1]) + 1
+            else:
+                ifmin[ispin, ik] = 1
+                ifmax[ispin, ik] = 0
+    return ifmin, ifmax
 
 
 # ---------------------------------------------------------------------------
@@ -79,23 +104,38 @@ def wfn_header_tables(
     ``el[0]`` (only spin channel 0 is emitted).
 
     ``occupations``: optional ``(nk, nbands)`` or ``(nspin, nk, nbands)``
-    table, stored verbatim.  Absent, the index-step table from the nominal
-    electron count.  ``n_occ`` is an occupied-BAND count, a band holding
-    ``2/(nspin·nspinor)`` electrons: ``num_electrons`` (WfnLoader) is the
-    physical electron count, and a QE ``CrystalData`` has no such attr and its
-    ``nelec`` IS that count.  A WfnLoader's ``nelec`` is already a band count
-    (``max(ifmax)``), so halving it again at nspinor=1 would double-halve.
+    table, stored verbatim with ``ifmin``/``ifmax`` recomputed from ``occ > 0``.
+    When ``occupations`` is ``None`` and ``crystal`` carries matching source
+    ``occs`` (and ``ifmin``/``ifmax``), they are preserved verbatim so metallic
+    or partially occupied states are never clobbered.  Only when ``crystal``
+    has no matching ``occs`` (e.g. a fresh QE ``CrystalData`` NSCF build) does
+    this fall back to the index-step table from the nominal electron count.
     """
     nk = int(kpoints.shape[0])
-    nspin, nspinor = crystal.nspin, crystal.nspinor
+    nspin, nspinor = int(crystal.nspin), int(crystal.nspinor)
+    if nspin != 1:
+        raise ValueError(
+            f"GATE qp_wfn_nspin: wfn_header_tables supports only nspin=1 "
+            f"(spin-unpolarized or two-component SOC), got nspin={nspin}."
+        )
     ngk = np.asarray(ngk, dtype=np.int32)
     el = np.zeros((nspin, nk, nbands), dtype=np.float64)
     occ = np.zeros((nspin, nk, nbands), dtype=np.float64)
     n_occ = int(round(float(
         getattr(crystal, "num_electrons", crystal.nelec))
         * nspin * nspinor / 2.0))
+    preserved_source_occ = False
     if occupations is None:
-        occ[0, :, :n_occ] = 1.0
+        src_occs = getattr(crystal, "occs", None)
+        if src_occs is not None:
+            src_arr = np.asarray(src_occs, dtype=np.float64)
+            if src_arr.shape == (nk, nbands) and nspin == 1:
+                src_arr = src_arr[None, ...]
+            if src_arr.shape == (nspin, nk, nbands) and np.all(np.isfinite(src_arr)):
+                occ[...] = src_arr
+                preserved_source_occ = True
+        if not preserved_source_occ:
+            occ[0, :, :n_occ] = 1.0
     else:
         given = np.asarray(occupations, dtype=np.float64)
         if given.shape == (nk, nbands) and nspin == 1:
@@ -109,16 +149,28 @@ def wfn_header_tables(
             raise ValueError("WFN header occupations must be finite.")
         occ[...] = given
 
+    ifmin = ifmax = None
+    if preserved_source_occ:
+        src_ifmin = getattr(crystal, "ifmin", None)
+        src_ifmax = getattr(crystal, "ifmax", None)
+        if src_ifmin is not None and src_ifmax is not None:
+            imn = np.asarray(src_ifmin, dtype=np.int32)
+            imx = np.asarray(src_ifmax, dtype=np.int32)
+            if imn.shape == (nspin, nk) and imx.shape == (nspin, nk):
+                ifmin, ifmax = imn.copy(), imx.copy()
+    if ifmin is None or ifmax is None:
+        ifmin, ifmax = compute_ifmin_ifmax_from_occ(occ)
+
     t: dict[str, object] = {}
-    t["mf_header/versionnumber"] = 1
-    t["mf_header/flavor"] = 2
+    t["mf_header/versionnumber"] = np.int32(1)
+    t["mf_header/flavor"] = np.int32(2)
 
     kp = "mf_header/kpoints/"
-    t[kp + "nspin"] = nspin
-    t[kp + "nspinor"] = nspinor
-    t[kp + "nrk"] = nk
-    t[kp + "mnband"] = nbands
-    t[kp + "ngkmax"] = int(ngk.max())
+    t[kp + "nspin"] = np.int32(nspin)
+    t[kp + "nspinor"] = np.int32(nspinor)
+    t[kp + "nrk"] = np.int32(nk)
+    t[kp + "mnband"] = np.int32(nbands)
+    t[kp + "ngkmax"] = np.int32(int(ngk.max()) if ngk.size else 0)
     t[kp + "ecutwfc"] = float(crystal.ecutwfc)
     t[kp + "kgrid"] = np.array(kgrid, dtype=np.int32)
     t[kp + "shift"] = np.array(shift, dtype=np.float64)
@@ -127,12 +179,12 @@ def wfn_header_tables(
     t[kp + "rk"] = kpoints.astype(np.float64)
     t[kp + "el"] = el
     t[kp + "occ"] = occ
-    t[kp + "ifmin"] = np.ones((nspin, nk), dtype=np.int32)
-    t[kp + "ifmax"] = np.full((nspin, nk), n_occ, dtype=np.int32)
+    t[kp + "ifmin"] = ifmin.astype(np.int32)
+    t[kp + "ifmax"] = ifmax.astype(np.int32)
 
     gspace_components = _build_gspace_components(crystal)
     gs = "mf_header/gspace/"
-    t[gs + "ng"] = gspace_components.shape[0]
+    t[gs + "ng"] = np.int32(gspace_components.shape[0])
     t[gs + "ecutrho"] = float(crystal.ecutrho)
     t[gs + "FFTgrid"] = np.array(crystal.fft_grid, dtype=np.int32)
     t[gs + "components"] = gspace_components
@@ -141,15 +193,15 @@ def wfn_header_tables(
     if nosym:
         mtrx = np.zeros((48, 3, 3), dtype=np.int32)
         mtrx[0] = np.eye(3, dtype=np.int32)
-        t[sy + "ntran"] = 1
-        t[sy + "cell_symmetry"] = 0
+        t[sy + "ntran"] = np.int32(1)
+        t[sy + "cell_symmetry"] = np.int32(0)
         t[sy + "mtrx"] = mtrx
         t[sy + "tnp"] = np.zeros((48, 3), dtype=np.float64)
     else:
-        t[sy + "ntran"] = crystal.ntran
-        t[sy + "cell_symmetry"] = 0
-        t[sy + "mtrx"] = crystal.sym_matrices
-        t[sy + "tnp"] = crystal.translations
+        t[sy + "ntran"] = np.int32(crystal.ntran)
+        t[sy + "cell_symmetry"] = np.int32(getattr(crystal, "cell_symmetry", 0))
+        t[sy + "mtrx"] = np.asarray(crystal.sym_matrices, dtype=np.int32)
+        t[sy + "tnp"] = np.asarray(crystal.translations, dtype=np.float64)
 
     apos = crystal.atom_crys @ crystal.avec
     adot = crystal.avec @ crystal.avec.T * crystal.alat ** 2
@@ -159,7 +211,7 @@ def wfn_header_tables(
     t[cr + "recvol"] = float(recvol)
     t[cr + "alat"] = float(crystal.alat)
     t[cr + "blat"] = float(crystal.blat)
-    t[cr + "nat"] = crystal.nat
+    t[cr + "nat"] = np.int32(crystal.nat)
     t[cr + "avec"] = crystal.avec.astype(np.float64)
     t[cr + "bvec"] = crystal.bvec.astype(np.float64)
     t[cr + "adot"] = adot.astype(np.float64)

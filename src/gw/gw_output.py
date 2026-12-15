@@ -2053,37 +2053,83 @@ def write_qp_wfn_oneshot(
     input_dir: str,
     qp_solver,
     mesh,
+    sym=None,
+    sigma_kset=None,
     print_fn=print,
 ):
-    """One-shot WFN_qp.h5 dump (drop-in BSE / restart input).  COLLECTIVE.
+    """One-shot ``WFN_qp.h5`` dump (drop-in BSE / restart input).  COLLECTIVE.
 
-    The one-shot dump is an IBZ-only writer: it rotates the DFT bands the
-    WFN carries coefficients for, so it needs Σ (hence U_full/E_full) on the
-    same k-set as the WFN.  When Σ is unfolded to the full BZ the eigh runs
-    on nk_full > wfn.nkpts and this path cannot build the artifact — skip
-    with a warning rather than crash the whole run (the writer would raise
-    ValueError on the k-count mismatch).
+    Maps full-BZ (or star-wedge) ``(U_full, E_full)`` onto the source WFN's
+    file wedge via ``symmetry_maps.reduce_full_bz_to_file_wedge(wfn.symmetry(), ...)``
+    with explicit k-coordinate verification, so both symmetry-reduced IBZ WFNs
+    and permuted nosym WFNs are written accurately.
     """
-    if int(U_full.shape[0]) != int(wfn.nkpts):
-        log.debug(
-            f"  QP WFN (one-shot): skipped — Σ on {int(U_full.shape[0])} "
-            f"k-points but WFN carries {int(wfn.nkpts)} (IBZ); the one-shot "
-            f"dump only supports IBZ-Σ. Set debug.write_wfn_h5=false to silence.")
-        return
     import time as _time
-    _t_wfn_qp = _time.perf_counter()
+    from ffi import _services as _svc
+    _svc.ensure_on_path()
+    import symmetry_maps as _sm
     from file_io.qp_wfn import write_qp_wfn_h5
     from .gw_config import qp_solver_semantics
+
+    _t_wfn_qp = _time.perf_counter()
+    file_sym = wfn.symmetry()
+    full_sym = sym if sym is not None else file_sym
+
+    u_in = U_full
+    e_in = np.asarray(E_full, dtype=np.float64)
+    if sigma_kset == SIGMA_KSET_STAR_WEDGE:
+        u_in = _sm.unfold_star_wedge_to_full_bz(full_sym, u_in)
+        e_in = np.asarray(_sm.unfold_star_wedge_to_full_bz(full_sym, e_in), dtype=np.float64)
+
+    nk_in = int(u_in.shape[0])
+    nk_full_file = int(file_sym.unfolded_kpts.shape[0])
+    nk_wfn = int(wfn.nkpts)
+    if nk_in == nk_full_file:
+        if sym is not None:
+            sym_kpts = np.asarray(full_sym.unfolded_kpts, dtype=np.float64)
+            file_kpts = np.asarray(file_sym.unfolded_kpts, dtype=np.float64)
+            if sym_kpts.shape != file_kpts.shape:
+                raise ValueError(
+                    f"GATE qp_wfn_oneshot_kset: run symmetry unfolded_kpts shape "
+                    f"{sym_kpts.shape} disagrees with WFN symmetry {file_kpts.shape}."
+                )
+            dk = sym_kpts - file_kpts
+            dk -= np.rint(dk)
+            worst_k = float(np.max(np.abs(dk))) if dk.size else 0.0
+            if worst_k > 1.0e-6:
+                raise ValueError(
+                    f"GATE qp_wfn_oneshot_kset: run symmetry full-BZ k-list disagrees "
+                    f"with WFN symmetry full-BZ k-list (max|Delta k| = {worst_k:.3e})."
+                )
+        kirr = np.asarray(file_sym.kirr_fullids, dtype=np.int64)
+        dk_wfn = (
+            np.asarray(file_sym.unfolded_kpts, dtype=np.float64)[kirr]
+            - np.asarray(wfn.kpoints, dtype=np.float64)
+        )
+        dk_wfn -= np.rint(dk_wfn)
+        worst_wfn = float(np.max(np.abs(dk_wfn))) if dk_wfn.size else 0.0
+        if worst_wfn > 1.0e-6:
+            raise ValueError(
+                f"GATE qp_wfn_oneshot_kset: WFN symmetry kirr_fullids does not "
+                f"reproduce wfn.kpoints (max|Delta k| = {worst_wfn:.3e})."
+            )
+        u_wedge = _sm.reduce_full_bz_to_file_wedge(file_sym, u_in)
+        e_wedge = np.asarray(
+            _sm.reduce_full_bz_to_file_wedge(file_sym, e_in), dtype=np.float64,
+        )
+    else:
+        raise ValueError(
+            f"GATE qp_wfn_oneshot_kset: one-shot QP eigensystem has {nk_in} k-points "
+            f"(sigma_kset={sigma_kset!r}), expected full-BZ count {nk_full_file} "
+            f"for WFN file wedge ({nk_wfn} k-points)."
+        )
+
     semantics = qp_solver_semantics(qp_solver)
     _qp_wfn_path = os.path.join(input_dir, "WFN_qp.h5")
-    u_is_sharded = (
-        getattr(getattr(U_full, "sharding", None), "spec", None) is not None
-        and any(p is not None for p in U_full.sharding.spec)
-    )
     write_qp_wfn_h5(
         _qp_wfn_path, wfn=wfn,
-        U_kmn=U_full if u_is_sharded else np.asarray(U_full, dtype=np.complex128),
-        enk_active_qp_ry=np.asarray(E_full, dtype=np.float64),
+        U_kmn=u_wedge,
+        enk_active_qp_ry=e_wedge,
         band_start=band_slices.b0, band_stop=band_slices.b3,
         mesh=mesh,
         qp_solver=getattr(qp_solver, "value", qp_solver),
@@ -2095,7 +2141,7 @@ def write_qp_wfn_oneshot(
         "WFN_qp.h5",
         os.path.abspath(_qp_wfn_path),
         elapsed_s=_time.perf_counter() - _t_wfn_qp,
-        dims=f"{int(wfn.nkpts)} IBZ k, bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}]",
+        dims=f"{nk_wfn} IBZ k, bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}]",
     )
     log.debug(f"  QP WFN (one-shot): {_qp_wfn_path}")
 

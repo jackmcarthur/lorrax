@@ -3045,6 +3045,7 @@ class _ContigMultiDatasetWriter:
         offset=None,
         global_shape=None,
         valid_shape=None,
+        require_finite: bool = False,
         async_contig: bool = True,
         overlap: bool = True,
         delete: bool = False,
@@ -3052,6 +3053,15 @@ class _ContigMultiDatasetWriter:
         del global_shape, async_contig
         if str(name) not in self._infos:
             raise KeyError(f"SlabContigWriter: unknown dataset {name!r}")
+        if require_finite and isinstance(value, jax.Array) and np.issubdtype(np.dtype(value.dtype), np.inexact):
+            if not bool(jax.device_get(jnp.all(jnp.isfinite(value)))):
+                if delete and not value.is_deleted():
+                    value.delete()
+                raise ValueError(
+                    f"GATE slab_io_write_finite: got: a non-finite value in {name!r}; "
+                    "want: every value finite (write_slab require_finite=True); "
+                    "nothing written"
+                )
         if self.can_write_3d_face(name, value):
             q_row = 0 if offset is None else int(offset[0])
             self.write_3d_face_1q(name, value, q_row=q_row, delete=delete, overlap=overlap)

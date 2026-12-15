@@ -1737,11 +1737,11 @@ _DEFAULTS = {
     # +/-0.5 eV central-difference Z, the C(omega) eqp receipt, the grid
     # sweep checkpoint and the DFT-basis Sigma_c(E_DFT) of an SC run.
     "sigma_omega_grid_debug": False,
-    # QP wavefunction file dump.  Default True: end-of-run write of
-    # ``WFN_qp.h5`` (BGW format, ψ rotated by the final U, energies
-    # replaced by E_QP).  Fires for both one-shot and SC; set False to
-    # skip the ~10s of MB write when only eqp.dat is wanted.
-    "write_wfn_h5": True,
+    # QP wavefunction file dump.  Default False: compact ``qp_wfn_rotations.h5``
+    # is always written (consumed directly by BSE, htransform, and SC restart);
+    # set True to also emit a full rotated ``WFN_qp.h5`` at end-of-run, or run
+    # ``lorrax-rotate-wfn`` on demand.
+    "write_wfn_h5": False,
     # BSE interpolation setup (htransform-driven fine-k wfn recovery; see
     # ``bandstructure.bse_setup.compute_wfns_fi``).
     # The htransform basis is nodal: Loewdin-orthonormalised interpolation on

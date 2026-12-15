@@ -4732,6 +4732,7 @@ def read_qp_wfn_stamp(path) -> dict | None:
         SIGMA_EVAL_PROVENANCE_ATTR,
     )
     with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
+        assert_committed(h5, path=str(path))
         raw = h5.attrs.get(QP_WFN_ATTR)
         if raw is None:
             return None
@@ -4759,6 +4760,7 @@ def read_qp_state_source_provenance(path) -> dict | None:
     """Read a restart source-state record; ``None`` means legacy/unproven."""
     from .qp_wfn import (QP_STATE_SOURCE_DATASET, _validate_qp_state_source)
     with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
+        assert_committed(h5, path=str(path))
         if QP_STATE_SOURCE_DATASET not in h5:
             return None
         raw = h5[QP_STATE_SOURCE_DATASET][()]
@@ -4772,32 +4774,270 @@ def read_qp_state_source_provenance(path) -> dict | None:
     return _validate_qp_state_source(record, path=str(path))
 
 
-def read_qp_rotations_metadata(h5_path: str) -> dict:
+def read_qp_rotations_metadata(h5_path: str, *, mesh=None) -> dict:
     """Read ONLY the small metadata datasets of ``qp_wfn_rotations.h5``.
 
-    Validates that the file carries ``U_mnk``, ``E_qp_nk_rydberg`` and the
-    metadata tables without loading or unfolding the ``O(nk * nb^2)``
-    ``U_mnk`` tensor (307 GB at 10k bands).
+    Validates that the file is committed and carries ``U_mnk``,
+    ``E_qp_nk_rydberg`` and the metadata tables without loading or unfolding
+    the ``O(nk * nb^2)`` ``U_mnk`` tensor (307 GB at 10k bands).
+    When ``mesh`` is supplied, reads on rank 0 alone via
+    :func:`rank0_read_payload`.
     """
     from .qp_wfn import QP_ROT_METADATA_DATASETS
 
     path = os.fspath(h5_path)
-    with open_h5_settled(path, "r") as h5:
-        required = ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
-        missing = [name for name in required if name not in h5]
-        if missing:
+
+    def _read() -> dict:
+        with open_h5_settled(path, "r") as h5:
+            assert_committed(h5, path=path)
+            required = ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
+            missing = [name for name in required if name not in h5]
+            if missing:
+                raise ValueError(
+                    f"{os.path.basename(path)} is not a complete QP rotation "
+                    f"artifact; missing {sorted(set(missing))}.")
+            if "kirr_to_kfull" not in h5:
+                raise ValueError(_REGENERATE)
+            return {
+                "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
+                "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
+                "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
+                "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+                "U_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+            }
+
+    if mesh is not None:
+        return rank0_read_payload(
+            path, stage="qp_rotations.read_metadata", read=_read, mesh=mesh,
+        )
+    return _read()
+
+
+def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
+    """Parse all non-``U_mnk`` metadata, small tables, and provenance in ONE open."""
+    from .qp_wfn import (
+        K_STORAGE_FULL,
+        K_STORAGE_IBZ,
+        QP_ENERGY_DEFINITION_ATTR,
+        QP_ROT_FULL_ENERGIES_DATASET,
+        QP_ROT_METADATA_DATASETS,
+        QP_ROT_OCCUPATIONS_DATASET,
+        QP_ROT_SC_IN_RANGE_DATASET,
+        QP_ROT_SC_POLICY_GROUP,
+        QP_ROT_SC_POLICY_SCHEMA,
+        QP_ROT_SC_PROTECTED_DATASET,
+        QP_ROT_SCISSOR_FIELDS,
+        QP_ROT_WFN_FINGERPRINT_ATTR,
+        QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
+        QP_SOLVER_ATTR,
+        QP_WFN_OCC_FAMILY_ATTR,
+        QP_WFN_OCC_HASH_ATTR,
+        QP_WFN_OCC_MU_RY_ATTR,
+        QP_WFN_OCC_NELEC_ATTR,
+        QP_WFN_OCC_WIDTH_RY_ATTR,
+        SIGMA_EVAL_PROVENANCE_ATTR,
+        _qp_provenance_attrs,
+        _require_wfn_fingerprint,
+        broadcast_ibz_to_full_bz,
+        normalize_qp_sc_seed_policy,
+    )
+
+    assert_committed(h5, path=path)
+    missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
+               if name not in h5]
+    if missing:
+        raise ValueError(
+            f"{os.path.basename(path)} is not a complete QP rotation "
+            f"artifact; missing {sorted(set(missing))}.")
+    if "kirr_to_kfull" not in h5:
+        raise ValueError(_REGENERATE)
+
+    star = _read_star_map_from_handle(h5, "U_mnk", path=path)
+    u_shape = tuple(int(s) for s in h5["U_mnk"].shape)
+    nk_full = int(star[0].size) if star is not None else int(u_shape[0])
+
+    def _read_small_full_bz(ds_name: str, dtype):
+        ds_star = _read_star_map_from_handle(h5, ds_name, path=path)
+        arr = np.asarray(h5[ds_name][()], dtype=dtype)
+        return (arr if ds_star is None
+                else np.asarray(broadcast_ibz_to_full_bz(arr, *ds_star), dtype=dtype))
+
+    header: dict = {
+        "U_shape": u_shape,
+        "U_k_storage": K_STORAGE_IBZ if star is not None else K_STORAGE_FULL,
+        "star_tables": star,
+        "nk_full": nk_full,
+        "E_qp_nk_rydberg": _read_small_full_bz("E_qp_nk_rydberg", np.float64),
+        "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
+        "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
+        "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
+        "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+    }
+
+    has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in h5
+    has_occupations = QP_ROT_OCCUPATIONS_DATASET in h5
+    if has_full_energies:
+        full_energies = _read_small_full_bz(QP_ROT_FULL_ENERGIES_DATASET, np.float64)
+        band_start, band_stop = (int(x) for x in header["band_range"].tolist())
+        if (full_energies.ndim != 2
+                or full_energies.shape[0] != nk_full
+                or full_energies.shape[1] < band_stop
+                or not np.all(np.isfinite(full_energies))):
             raise ValueError(
-                f"{os.path.basename(path)} is not a complete QP rotation "
-                f"artifact; missing {sorted(set(missing))}.")
-        if "kirr_to_kfull" not in h5:
-            raise ValueError(_REGENERATE)
-        return {
-            "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-            "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-            "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-            "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
-            "U_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+                f"{os.path.basename(path)} has invalid complete final "
+                f"energy ladder shape {full_energies.shape} for nk_full="
+                f"{nk_full} and band_stop={band_stop}.")
+        if not np.array_equal(
+                full_energies[:, band_start:band_stop],
+                np.asarray(header["E_qp_nk_rydberg"], dtype=np.float64)):
+            raise ValueError(
+                f"{os.path.basename(path)} has a complete final energy "
+                "ladder whose active slice differs from E_qp_nk_rydberg.")
+        header[QP_ROT_FULL_ENERGIES_DATASET] = full_energies
+
+    def _text(value):
+        return value.decode("ascii") if isinstance(value, bytes) else str(value)
+
+    occupation_attrs = {
+        "occ_hash": QP_WFN_OCC_HASH_ATTR,
+        "mu_ry": QP_WFN_OCC_MU_RY_ATTR,
+        "smearing_family": QP_WFN_OCC_FAMILY_ATTR,
+        "smearing_width_ry": QP_WFN_OCC_WIDTH_RY_ATTR,
+        "n_electrons": QP_WFN_OCC_NELEC_ATTR,
+    }
+    occupation_present = {
+        key: name in h5.attrs for key, name in occupation_attrs.items()}
+    if has_occupations != all(occupation_present.values()) \
+            or (any(occupation_present.values())
+                and not all(occupation_present.values())):
+        present = sorted(k for k, yes in occupation_present.items() if yes)
+        missing_occ = sorted(k for k, yes in occupation_present.items() if not yes)
+        raise ValueError(
+            f"{os.path.basename(path)} has incomplete final occupation "
+            f"provenance: table={has_occupations}, attrs={present}, "
+            f"missing attrs={missing_occ}.")
+    if has_occupations:
+        occupations = _read_small_full_bz(QP_ROT_OCCUPATIONS_DATASET, np.float64)
+        band_stop = int(header["band_range"][1])
+        if (occupations.ndim != 2
+                or occupations.shape[0] != nk_full
+                or occupations.shape[1] < band_stop
+                or not np.all(np.isfinite(occupations))):
+            raise ValueError(
+                f"{os.path.basename(path)} has invalid final occupation "
+                f"table shape {occupations.shape} for nk_full={nk_full} "
+                f"and band_stop={band_stop}.")
+        provenance = {
+            "occ_hash": _text(h5.attrs[QP_WFN_OCC_HASH_ATTR]),
+            "mu_ry": float(h5.attrs[QP_WFN_OCC_MU_RY_ATTR]),
+            "smearing_family": _text(h5.attrs[QP_WFN_OCC_FAMILY_ATTR]),
+            "smearing_width_ry": float(h5.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
+            "n_electrons": float(h5.attrs[QP_WFN_OCC_NELEC_ATTR]),
         }
+        if (not provenance["occ_hash"]
+                or provenance["smearing_family"] not in ("mp1", "fd", "fixed")
+                or not all(np.isfinite(provenance[key]) for key in
+                           ("mu_ry", "smearing_width_ry", "n_electrons"))):
+            raise ValueError(
+                f"{os.path.basename(path)} has invalid final occupation "
+                "provenance values.")
+        header[QP_ROT_OCCUPATIONS_DATASET] = occupations
+        header["occupation_provenance"] = provenance
+    else:
+        header["occupation_provenance"] = None
+
+    if QP_ROT_SC_POLICY_GROUP in h5:
+        group = h5[QP_ROT_SC_POLICY_GROUP]
+        schema = group.attrs.get("schema", None)
+        if isinstance(schema, bytes):
+            schema = schema.decode("ascii")
+        required_policy = {
+            QP_ROT_SC_PROTECTED_DATASET, QP_ROT_SC_IN_RANGE_DATASET}
+        missing_policy = sorted(required_policy.difference(group.keys()))
+        if str(schema) != QP_ROT_SC_POLICY_SCHEMA or missing_policy:
+            raise ValueError(
+                f"{os.path.basename(path)} has an invalid SC seed policy: "
+                f"schema={schema!r}, missing={missing_policy}.")
+        if "has_active_scissor" not in group.attrs:
+            raise ValueError(
+                f"{os.path.basename(path)} SC seed policy does not say "
+                "whether an active scissor is present.")
+        raw_has_fit = group.attrs["has_active_scissor"]
+        if raw_has_fit not in (False, True, 0, 1):
+            raise ValueError(
+                f"{os.path.basename(path)} SC seed policy has invalid "
+                f"has_active_scissor={raw_has_fit!r}.")
+        has_fit = bool(raw_has_fit)
+        present_fit = {name for name in QP_ROT_SCISSOR_FIELDS
+                       if name in group.attrs}
+        if present_fit != (set(QP_ROT_SCISSOR_FIELDS) if has_fit else set()):
+            raise ValueError(
+                f"{os.path.basename(path)} has incomplete SC active "
+                f"scissor fields: has_active_scissor={has_fit}, "
+                f"present={sorted(present_fit)}.")
+        fit = ({name: group.attrs[name]
+                for name in QP_ROT_SCISSOR_FIELDS} if has_fit else None)
+        band_start, band_stop = (int(x) for x in header["band_range"].tolist())
+        header["sc_seed_policy"] = normalize_qp_sc_seed_policy(
+            {
+                "protected_mask": np.asarray(group[QP_ROT_SC_PROTECTED_DATASET][()]),
+                "in_range_mask": np.asarray(group[QP_ROT_SC_IN_RANGE_DATASET][()]),
+                "active_scissor": fit,
+            },
+            nk=nk_full,
+            nb=band_stop - band_start,
+        )
+    else:
+        header["sc_seed_policy"] = None
+
+    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
+    has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
+    if has_scheme != has_fingerprint:
+        raise ValueError(
+            f"{os.path.basename(path)} has an incomplete source-WFN "
+            "identity: fingerprint and scheme attributes must appear "
+            "together.")
+    if has_fingerprint:
+        scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+        fingerprint = _require_wfn_fingerprint(
+            _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
+            where=f"{os.path.basename(path)} source-WFN fingerprint")
+    else:
+        scheme = fingerprint = None
+    header["source_wfn_fingerprint_scheme"] = scheme
+    header["source_wfn_fingerprint"] = fingerprint
+
+    raw_method = {
+        "qp_solver": (_text(h5.attrs[QP_SOLVER_ATTR])
+                      if QP_SOLVER_ATTR in h5.attrs else None),
+        "qp_energy_definition": (_text(h5.attrs[QP_ENERGY_DEFINITION_ATTR])
+                                 if QP_ENERGY_DEFINITION_ATTR in h5.attrs else None),
+        "sigma_eval_provenance": (_text(h5.attrs[SIGMA_EVAL_PROVENANCE_ATTR])
+                                  if SIGMA_EVAL_PROVENANCE_ATTR in h5.attrs else None),
+    }
+    _qp_provenance_attrs(**raw_method)
+    header.update(raw_method)
+    return header
+
+
+def read_qp_rotations_header(h5_path: str, *, mesh=None) -> dict:
+    """Read ALL ``qp_wfn_rotations.h5`` metadata, small tables, and provenance without reading ``U_mnk``.
+
+    Performs ONE rank-0 ``open_h5_settled`` + ``assert_committed`` read and
+    broadcasts via :func:`rank0_read_payload` so collective consumers such as
+    ``postprocess.rotate_wfn_to_qp`` never OOM or storm Lustre MDS.
+    """
+    path = os.fspath(h5_path)
+
+    def _read() -> dict:
+        with open_h5_settled(path, "r") as h5:
+            return _read_qp_rotations_header_from_handle(h5, path)
+
+    if mesh is not None:
+        return rank0_read_payload(
+            path, stage="qp_rotations.read_header", read=_read, mesh=mesh,
+        )
+    return _read()
 
 
 def read_qp_rotations_artifact(h5_path: str) -> dict:
@@ -4805,207 +5045,26 @@ def read_qp_rotations_artifact(h5_path: str) -> dict:
 
     The physics arrays are unfolded through
     :func:`read_qp_rotations_full_bz`, so wedge and full-BZ storage retain
-    one meaning.  The small identity datasets are read here as part of the
-    same public format contract rather than independently in every physics
-    driver.
-
-    Returns ``U_mnk`` and ``E_qp_nk_rydberg`` on the full BZ together with
-    ``band_range``, ``kpoints_crys``, ``kgrid`` and the optional legacy/source
-    WFN fingerprint pair. SC artifacts may also carry the complete final
-    energy ladder and fixed-N occupation state on that same full-BZ axis. A
-    partial artifact is refused: a rotation without its matched eigenvalues,
-    band labels or k-set cannot define ``H_QP = U diag(E_QP) U^H``; one
-    fingerprint attribute without the other cannot define which identity
-    scheme was used.
+    one meaning.  Reads all metadata, provenance, and small tables in a single
+    committed open and streams ``U_mnk`` in bounded ``<= 256 MiB`` k-chunks.
     """
-    from .qp_wfn import (
-        QP_ROT_FULL_ENERGIES_DATASET,
-        QP_ROT_OCCUPATIONS_DATASET,
-        QP_ROT_SC_POLICY_GROUP,
-        QP_ROT_SC_POLICY_SCHEMA,
-        QP_ROT_SC_PROTECTED_DATASET,
-        QP_ROT_SC_IN_RANGE_DATASET,
-        QP_ROT_SCISSOR_FIELDS,
-        QP_ROT_METADATA_DATASETS,
-        QP_ROT_WFN_FINGERPRINT_ATTR,
-        QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
-        QP_WFN_OCC_FAMILY_ATTR,
-        QP_WFN_OCC_HASH_ATTR,
-        QP_WFN_OCC_MU_RY_ATTR,
-        QP_WFN_OCC_NELEC_ATTR,
-        QP_WFN_OCC_WIDTH_RY_ATTR,
-        _require_wfn_fingerprint,
-        normalize_qp_sc_seed_policy,
-    )
     path = os.fspath(h5_path)
     with open_h5_settled(path, "r") as h5:
-        has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in h5
-        has_occupations = QP_ROT_OCCUPATIONS_DATASET in h5
-    arrays = read_qp_rotations_full_bz(
-        path, datasets=("U_mnk", "E_qp_nk_rydberg"))
-    if has_occupations:
-        arrays.update(read_qp_rotations_full_bz(
-            path, datasets=(QP_ROT_OCCUPATIONS_DATASET,)))
-    if has_full_energies:
-        arrays.update(read_qp_rotations_full_bz(
-            path, datasets=(QP_ROT_FULL_ENERGIES_DATASET,)))
-    missing = [name for name in ("U_mnk", "E_qp_nk_rydberg")
-               if name not in arrays]
-    with open_h5_settled(path, "r") as h5:
-        missing.extend(name for name in QP_ROT_METADATA_DATASETS
-                       if name not in h5)
-        if missing:
-            raise ValueError(
-                f"{os.path.basename(path)} is not a complete QP rotation "
-                f"artifact; missing {sorted(set(missing))}.")
-        arrays.update({
-            "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-            "kpoints_crys": np.asarray(
-                h5["kpoints_crys"][()], dtype=np.float64),
-            "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-        })
-        if has_full_energies:
-            full_energies = np.asarray(
-                arrays[QP_ROT_FULL_ENERGIES_DATASET], dtype=np.float64)
-            band_start, band_stop = (
-                int(x) for x in arrays["band_range"].tolist())
-            if (full_energies.ndim != 2
-                    or full_energies.shape[0] != arrays["U_mnk"].shape[0]
-                    or full_energies.shape[1] < band_stop
-                    or not np.all(np.isfinite(full_energies))):
-                raise ValueError(
-                    f"{os.path.basename(path)} has invalid complete final "
-                    f"energy ladder shape {full_energies.shape} for U shape "
-                    f"{arrays['U_mnk'].shape} and band_stop={band_stop}.")
-            if not np.array_equal(
-                    full_energies[:, band_start:band_stop],
-                    np.asarray(arrays["E_qp_nk_rydberg"], dtype=np.float64)):
-                raise ValueError(
-                    f"{os.path.basename(path)} has a complete final energy "
-                    "ladder whose active slice differs from E_qp_nk_rydberg.")
-        if "kirr_to_kfull" not in h5:
-            raise ValueError(_REGENERATE)
-        arrays["kirr_to_kfull"] = np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64)
-        def _text(value):
-            return value.decode("ascii") if isinstance(value, bytes) \
-                else str(value)
-
-        occupation_attrs = {
-            "occ_hash": QP_WFN_OCC_HASH_ATTR,
-            "mu_ry": QP_WFN_OCC_MU_RY_ATTR,
-            "smearing_family": QP_WFN_OCC_FAMILY_ATTR,
-            "smearing_width_ry": QP_WFN_OCC_WIDTH_RY_ATTR,
-            "n_electrons": QP_WFN_OCC_NELEC_ATTR,
-        }
-        occupation_present = {
-            key: name in h5.attrs for key, name in occupation_attrs.items()}
-        if has_occupations != all(occupation_present.values()) \
-                or (any(occupation_present.values())
-                    and not all(occupation_present.values())):
-            present = sorted(k for k, yes in occupation_present.items() if yes)
-            missing_occ = sorted(k for k, yes in occupation_present.items()
-                                 if not yes)
-            raise ValueError(
-                f"{os.path.basename(path)} has incomplete final occupation "
-                f"provenance: table={has_occupations}, attrs={present}, "
-                f"missing attrs={missing_occ}.")
-        if has_occupations:
-            occupations = np.asarray(
-                arrays[QP_ROT_OCCUPATIONS_DATASET], dtype=np.float64)
-            band_stop = int(np.asarray(h5["band_range"])[1])
-            if (occupations.ndim != 2
-                    or occupations.shape[0] != arrays["U_mnk"].shape[0]
-                    or occupations.shape[1] < band_stop
-                    or not np.all(np.isfinite(occupations))):
-                raise ValueError(
-                    f"{os.path.basename(path)} has invalid final occupation "
-                    f"table shape {occupations.shape} for U shape "
-                    f"{arrays['U_mnk'].shape} and band_stop={band_stop}.")
-            provenance = {
-                "occ_hash": _text(h5.attrs[QP_WFN_OCC_HASH_ATTR]),
-                "mu_ry": float(h5.attrs[QP_WFN_OCC_MU_RY_ATTR]),
-                "smearing_family": _text(
-                    h5.attrs[QP_WFN_OCC_FAMILY_ATTR]),
-                "smearing_width_ry": float(
-                    h5.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
-                "n_electrons": float(h5.attrs[QP_WFN_OCC_NELEC_ATTR]),
-            }
-            if (not provenance["occ_hash"]
-                    or provenance["smearing_family"] not in
-                    ("mp1", "fd", "fixed")
-                    or not all(np.isfinite(provenance[key]) for key in
-                               ("mu_ry", "smearing_width_ry", "n_electrons"))):
-                raise ValueError(
-                    f"{os.path.basename(path)} has invalid final occupation "
-                    "provenance values.")
-            arrays["occupation_provenance"] = provenance
-        else:
-            arrays["occupation_provenance"] = None
-
-        if QP_ROT_SC_POLICY_GROUP in h5:
-            group = h5[QP_ROT_SC_POLICY_GROUP]
-            schema = group.attrs.get("schema", None)
-            if isinstance(schema, bytes):
-                schema = schema.decode("ascii")
-            required_policy = {
-                QP_ROT_SC_PROTECTED_DATASET, QP_ROT_SC_IN_RANGE_DATASET}
-            missing_policy = sorted(required_policy.difference(group.keys()))
-            if str(schema) != QP_ROT_SC_POLICY_SCHEMA or missing_policy:
-                raise ValueError(
-                    f"{os.path.basename(path)} has an invalid SC seed policy: "
-                    f"schema={schema!r}, missing={missing_policy}.")
-            if "has_active_scissor" not in group.attrs:
-                raise ValueError(
-                    f"{os.path.basename(path)} SC seed policy does not say "
-                    "whether an active scissor is present.")
-            raw_has_fit = group.attrs["has_active_scissor"]
-            if raw_has_fit not in (False, True, 0, 1):
-                raise ValueError(
-                    f"{os.path.basename(path)} SC seed policy has invalid "
-                    f"has_active_scissor={raw_has_fit!r}.")
-            has_fit = bool(raw_has_fit)
-            present_fit = {name for name in QP_ROT_SCISSOR_FIELDS
-                           if name in group.attrs}
-            if present_fit != (set(QP_ROT_SCISSOR_FIELDS) if has_fit else set()):
-                raise ValueError(
-                    f"{os.path.basename(path)} has incomplete SC active "
-                    f"scissor fields: has_active_scissor={has_fit}, "
-                    f"present={sorted(present_fit)}.")
-            fit = ({name: group.attrs[name]
-                    for name in QP_ROT_SCISSOR_FIELDS} if has_fit else None)
-            band_start, band_stop = (
-                int(x) for x in arrays["band_range"].tolist())
-            arrays["sc_seed_policy"] = normalize_qp_sc_seed_policy(
-                {
-                    "protected_mask": np.asarray(
-                        group[QP_ROT_SC_PROTECTED_DATASET][()]),
-                    "in_range_mask": np.asarray(
-                        group[QP_ROT_SC_IN_RANGE_DATASET][()]),
-                    "active_scissor": fit,
-                },
-                nk=int(arrays["U_mnk"].shape[0]),
-                nb=band_stop - band_start,
-            )
-        else:
-            arrays["sc_seed_policy"] = None
-
-        has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
-        has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
-        if has_scheme != has_fingerprint:
-            raise ValueError(
-                f"{os.path.basename(path)} has an incomplete source-WFN "
-                "identity: fingerprint and scheme attributes must appear "
-                "together.")
-        if has_fingerprint:
-            scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
-            fingerprint = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR])
-            fingerprint = _require_wfn_fingerprint(
-                fingerprint,
-                where=(f"{os.path.basename(path)} source-WFN fingerprint"))
-        else:
-            scheme = fingerprint = None
-        arrays["source_wfn_fingerprint_scheme"] = scheme
-        arrays["source_wfn_fingerprint"] = fingerprint
+        arrays = _read_qp_rotations_header_from_handle(h5, path)
+        star = arrays["star_tables"]
+        u_ds = h5["U_mnk"]
+        nk_stored = int(u_ds.shape[0])
+        row_bytes = max(1, int(np.prod(u_ds.shape[1:])) * int(np.dtype(u_ds.dtype).itemsize))
+        k_chunk = max(1, (256 << 20) // row_bytes)
+        u_stored = np.empty(u_ds.shape, dtype=u_ds.dtype)
+        for k0 in range(0, nk_stored, k_chunk):
+            k1 = min(nk_stored, k0 + k_chunk)
+            u_stored[k0:k1] = u_ds[k0:k1]
+    if star is not None:
+        from .qp_wfn import broadcast_ibz_to_full_bz
+        arrays["U_mnk"] = np.asarray(broadcast_ibz_to_full_bz(u_stored, *star))
+    else:
+        arrays["U_mnk"] = u_stored
     return arrays
 
 
@@ -5175,13 +5234,24 @@ def read_qp_rotations_full_bz(h5_path: str, datasets=None) -> dict:
     """
     from .qp_wfn import (QP_ROT_K_DATASETS, broadcast_ibz_to_full_bz)
     names = tuple(datasets) if datasets is not None else QP_ROT_K_DATASETS
-    star = read_star_map(h5_path, names[0])
     out = {}
     with open_h5_settled(h5_path, "r") as f:
+        assert_committed(f, path=h5_path)
+        star = _read_star_map_from_handle(f, names[0], path=h5_path)
         for name in names:
             if name not in f:
                 continue
-            arr = np.asarray(f[name][()])
+            ds = f[name]
+            if ds.ndim >= 3 and int(ds.size) * int(np.dtype(ds.dtype).itemsize) > (16 << 20):
+                nk_stored = int(ds.shape[0])
+                row_bytes = max(1, int(np.prod(ds.shape[1:])) * int(np.dtype(ds.dtype).itemsize))
+                k_chunk = max(1, (256 << 20) // row_bytes)
+                arr = np.empty(ds.shape, dtype=ds.dtype)
+                for k0 in range(0, nk_stored, k_chunk):
+                    k1 = min(nk_stored, k0 + k_chunk)
+                    arr[k0:k1] = ds[k0:k1]
+            else:
+                arr = np.asarray(ds[()])
             out[name] = (arr if star is None
                          else np.asarray(broadcast_ibz_to_full_bz(arr, *star)))
     return out
@@ -5266,6 +5336,7 @@ def _read_eval_energies_ev(
 	    in k.
 	"""
 	with open_h5_settled(path, "r") as f:
+		assert_committed(f, path=path)
 		has_rot = "E_qp_nk_rydberg" in f
 	if has_rot:
 		e = np.asarray(read_qp_rotations_full_bz(
@@ -6850,6 +6921,7 @@ def read_star_map(h5_path: str, dataset: str = "kin_ion", *, k_axis: int = 0):
 	Otherwise returns ``(irr_idx_k, sym_idx_k, n_sym_spatial)``.
 	"""
 	with open_h5_settled(h5_path, "r") as h5:
+		assert_committed(h5, path=h5_path)
 		return _read_star_map_from_handle(
 			h5, dataset, k_axis=k_axis, path=h5_path)
 

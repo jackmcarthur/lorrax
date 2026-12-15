@@ -786,6 +786,14 @@ def _carry_sharding(nb: int, mesh: Mesh) -> NamedSharding:
 _DIAG_HAMILTONIAN_CACHE: dict = {}
 
 
+def _sc_mesh_key(mesh: Mesh) -> tuple:
+    """Stable hashable cache key for ``mesh`` (never ``id(mesh)``)."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from distrib_la import mesh_key
+    return mesh_key(mesh)
+
+
 def _diag_hamiltonian_on_device(enk_ry: np.ndarray, mesh: Mesh) -> jax.Array:
     """Build ``diag(enk_ry)`` directly on device at :func:`_carry_sharding`.
 
@@ -797,7 +805,7 @@ def _diag_hamiltonian_on_device(enk_ry: np.ndarray, mesh: Mesh) -> jax.Array:
     nb = int(enk_np.shape[1])
     out_sh = _carry_sharding(nb, mesh)
     rep2 = NamedSharding(mesh, P(None, None))
-    key = (id(mesh), nb, out_sh.spec)
+    key = (_sc_mesh_key(mesh), nb, out_sh.spec)
     fn = _DIAG_HAMILTONIAN_CACHE.get(key)
     if fn is None:
         if len(_DIAG_HAMILTONIAN_CACHE) >= 32:
@@ -1335,12 +1343,13 @@ _KSHARD_EIGH_CACHE: dict[tuple, object] = {}
 
 
 def _kshard_eigh_kernels(mesh_xy: Mesh, u_spec: P | None = None) -> tuple:
-    key = (id(mesh_xy), u_spec)
+    mkey = _sc_mesh_key(mesh_xy)
+    key = (mkey, u_spec)
     eigh = _KSHARD_EIGH_CACHE.get(key)
     if eigh is None:
         eigh = _make_kshard_eigh(mesh_xy, eigvalsh_only=False, u_spec=u_spec)
         _KSHARD_EIGH_CACHE[key] = eigh
-    ev_key = (id(mesh_xy), "eigvalsh")
+    ev_key = (mkey, "eigvalsh")
     eigvalsh = _KSHARD_EIGH_CACHE.get(ev_key)
     if eigvalsh is None:
         eigvalsh = _make_kshard_eigh(mesh_xy, eigvalsh_only=True)
@@ -1658,7 +1667,7 @@ def _rotate_sigma_omega_cube(
 
     shape = tuple(int(v) for v in sigma_c_omega_ry.shape)
     sharded = is_band_sharded_sigma_omega(sigma_c_omega_ry)
-    key = (id(mesh), shape, bool(to_qp), bool(sharded), bool(donate))
+    key = (_sc_mesh_key(mesh), shape, bool(to_qp), bool(sharded), bool(donate))
     fn = _SIGMA_OMEGA_ROTATE_CACHE.get(key)
     if fn is None:
         from .qsgw_density import rotate_band_matrix
@@ -1814,7 +1823,7 @@ def _band_sharded_add(a: jax.Array, b: jax.Array, mesh: Mesh) -> jax.Array:
     """``a + b`` pinned to :func:`_carry_sharding` (zero all-gather on 2-D carry)."""
     nb = int(a.shape[-1])
     out_sh = _carry_sharding(nb, mesh)
-    return _cached_band_op(("add", id(mesh), nb, out_sh.spec), lambda: (lambda x, y: x + y), out_sh)(a, b)
+    return _cached_band_op(("add", _sc_mesh_key(mesh), nb, out_sh.spec), lambda: (lambda x, y: x + y), out_sh)(a, b)
 
 
 def _band_sharded_sub_to_entry(
@@ -1823,7 +1832,7 @@ def _band_sharded_sub_to_entry(
     """``pad(H_out - H_in)`` directly at ``entry_sh`` (zero gather, zero raw device_put)."""
     pad = int(nb_pad) - int(nb)
     fn = _cached_band_op(
-        ("sub_entry", id(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
+        ("sub_entry", _sc_mesh_key(entry_sh.mesh), int(nb), int(nb_pad), entry_sh.spec),
         lambda: ((lambda a, b: a - b) if pad == 0
                  else (lambda a, b: jnp.pad(a - b, ((0, 0), (0, pad), (0, pad))))),
         entry_sh)
@@ -5515,7 +5524,8 @@ def _write_sc_seed(inputs, state, *, eigensystem=None):
         output_dir=path, qp_rotations_k_storage=inputs.config.qp_rotations_k_storage,
         write_wfn_h5=False, print_fn=inputs.print_fn,
         clamp_tol=float(inputs.config.occupation_clamp_tol),
-        eigensystem=eigensystem)
+        eigensystem=eigensystem,
+        config=inputs.config)
     _record_sc(inputs, f"  SC warm seed: {path}/qp_wfn_rotations.h5; "
                "map output, not a convergence receipt or accelerator checkpoint")
 
@@ -7341,21 +7351,23 @@ def run_sc_driver(
             write_wfn_h5=bool(config.debug.write_wfn_h5),
             print_fn=print_fn,
             clamp_tol=float(config.occupation_clamp_tol),
+            config=config,
         )
-        from common.production_report import emit_file_written as _emit_fw
-        _rot_p = os.path.join(input_dir, "qp_wfn_rotations.h5")
-        if os.path.isfile(_rot_p):
-            _emit_fw(
-                "qp_wfn_rotations.h5", os.path.abspath(_rot_p),
-                elapsed_s=time.perf_counter() - _t_dump,
-                dims=f"bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}] (SC accepted map)",
-            )
-        _wfn_qp_p = os.path.join(input_dir, "WFN_qp.h5")
-        if bool(config.debug.write_wfn_h5) and os.path.isfile(_wfn_qp_p):
-            _emit_fw(
-                "WFN_qp.h5", os.path.abspath(_wfn_qp_p),
-                dims=f"bands [1:{int(meta.b_id_4_user)}] (SC quasiparticle wavefunctions)",
-            )
+        if int(meta.rank) == 0:
+            from common.production_report import emit_file_written as _emit_fw
+            _rot_p = os.path.join(input_dir, "qp_wfn_rotations.h5")
+            if os.path.isfile(_rot_p):
+                _emit_fw(
+                    "qp_wfn_rotations.h5", os.path.abspath(_rot_p),
+                    elapsed_s=time.perf_counter() - _t_dump,
+                    dims=f"bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}] (SC accepted map)",
+                )
+            _wfn_qp_p = os.path.join(input_dir, "WFN_qp.h5")
+            if bool(config.debug.write_wfn_h5) and os.path.isfile(_wfn_qp_p):
+                _emit_fw(
+                    "WFN_qp.h5", os.path.abspath(_wfn_qp_p),
+                    dims=f"bands [1:{int(meta.b_id_4_user)}] (SC quasiparticle wavefunctions)",
+                )
     rotations_written = True
     if qsgw_dipole_path is not None and bool(config.debug.write_wfn_h5):
         # dipole_qsgw.h5 is WFN_qp's velocity: stamp it so a GW run on
@@ -7737,15 +7749,17 @@ def dump_qp_wfn_artifacts(
     kgrid,                               # (nkx, nky, nkz)
     output_dir: str,
     qp_rotations_k_storage: str = "auto",
-    write_wfn_h5: bool = True,
+    write_wfn_h5: bool = False,
     print_fn: Callable = print,
     clamp_tol: float = _OCCUPATION_CLAMP_TOL_DEFAULT,
     eigensystem=None,
+    config=None,
 ) -> tuple[str | None, str, float, np.ndarray]:
     """Write canonical SC U/E and optionally the full ``WFN_qp.h5``.
 
     Diagonalises ``state.H_qp_dft`` once (unless ``eigensystem`` is supplied),
-    then atomically writes and validates:
+    forwarding ``config`` so distributed eigh is used on large ``nb``.
+    Then atomically writes and validates:
     * ``WFN_qp.h5`` (when ``write_wfn_h5``) on the **file wedge** via
       ``reduce_full_bz_to_file_wedge`` (never ``KStarMap.select``, which is the
       star wedge);
@@ -7759,7 +7773,7 @@ def dump_qp_wfn_artifacts(
     from symmetry_maps import (
         reduce_full_bz_to_file_wedge, unfold_file_wedge_to_full_bz)
 
-    from file_io.qp_wfn import validate_qp_wfn_h5, write_qp_wfn_h5
+    from file_io.qp_wfn import write_qp_wfn_h5
     from file_io.restart_bundle import validate_qp_rotations_artifact
 
     from psp.dft_scalars import spin_degeneracy_factor
@@ -7767,7 +7781,8 @@ def dump_qp_wfn_artifacts(
         eigensystem if eigensystem is not None else final_qp_eigenstates(
             state, n_occ=n_occ, mesh_xy=mesh_xy,
             state_capacity=float(spin_degeneracy_factor(wfn)),
-            clamp_tol=float(clamp_tol), keep_sharded=True))
+            clamp_tol=float(clamp_tol), keep_sharded=True,
+            config=config))
     enk_full_ry, U_full = _loop_arrays_on_full_bz(
         (enk_loop_ry, U_loop), kstar=kstar, state_on_ibz=state_on_ibz)
     u_is_sharded = isinstance(U_full, jax.Array) and _is_sharded_array(U_full)
@@ -7865,11 +7880,6 @@ def dump_qp_wfn_artifacts(
             f"{final_occ_state.smearing_family}, "
             f"mu={efermi_ry * RYD_TO_EV:.6f} eV, "
             f"hash={final_occ_state.occ_hash}")
-    expected_wfn_energies_ry = np.array(
-        dft_file_ry if enk_full_base_ry is None else enk_full_base_ry,
-        dtype=np.float64, copy=True)
-    expected_wfn_energies_ry[:, int(band_slices.b0):int(band_slices.b3)] = (
-        np.asarray(enk_wfn_ry, dtype=np.float64))
 
     sc_seed_policy = None
     if getattr(state, "partition", None) is not None:
@@ -7886,31 +7896,29 @@ def dump_qp_wfn_artifacts(
             "active_scissor": None,
         }
 
-    def _write_qp_wfn(staging_path):
+    provenance_kwargs = {}
+    if config is not None and getattr(config, "qp_solver", None) is not None:
+        from .gw_config import qp_solver_semantics
+        _sem = qp_solver_semantics(config.qp_solver)
+        provenance_kwargs = {
+            "qp_solver": getattr(config.qp_solver, "value", config.qp_solver),
+            "qp_energy_definition": _sem.energy_definition,
+            "sigma_eval_provenance": _sem.sigma_evaluation_provenance,
+        }
+
+    from common.collectives import (
+        collective_atomic_file_transaction, rank0_atomic_file_transaction)
+    if write_wfn_h5:
         write_qp_wfn_h5(
-            staging_path, wfn=wfn,
+            qp_wfn_path, wfn=wfn,
             U_kmn=U_wfn, enk_active_qp_ry=enk_wfn_ry,
             band_start=band_slices.b0, band_stop=band_slices.b3,
             mesh=mesh_xy,
             enk_full_base_ry=enk_full_base_ry,
             occupations_kn=occupations_wfn,
             occupation_state=final_occ_state,
+            **provenance_kwargs,
         )
-
-    def _validate_qp_wfn(staging_path):
-        validate_qp_wfn_h5(
-            staging_path, wfn=wfn,
-            expected_energies_ry=expected_wfn_energies_ry,
-            band_start=band_slices.b0, band_stop=band_slices.b3,
-            occupations_kn=occupations_wfn,
-            occupation_state=final_occ_state)
-
-    from common.collectives import (
-        collective_atomic_file_transaction, rank0_atomic_file_transaction)
-    if write_wfn_h5:
-        collective_atomic_file_transaction(
-            qp_wfn_path, stage="qp_wfn_h5_write",
-            write=_write_qp_wfn, validate_file=_validate_qp_wfn)
 
     def _write_qp_rotations(staging_path):
         write_qp_rotations_artifact(
@@ -7923,6 +7931,8 @@ def dump_qp_wfn_artifacts(
             occupation_state=final_occ_state,
             enk_full_nk_ry=final_energies_full_ry,
             sc_seed_policy=sc_seed_policy,
+            atomic=False,
+            **provenance_kwargs,
         )
 
     def _validate_qp_rotations(staging_path):

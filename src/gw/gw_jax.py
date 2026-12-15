@@ -1778,9 +1778,47 @@ def _sigma_output_fields(
     return (e_eval_ev, efermi_dft_ev, final_static_head_terms, grid_debug, h_transverse, head_at_dft_ry, omega_dft_rel_ev, photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, sig_coh, sig_h, sig_h_scalar, sig_sx, sig_x, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev, sigma_lorentz_skij_ry, sigma_omega_h5_path, sigma_total, sigma_xc_at_dft_ev)
 
 
+def _host_eigh_broadcast_rank0(H_qp: np.ndarray, mesh_xy) -> tuple[np.ndarray, np.ndarray]:
+    """Run small host ``np.linalg.eigh(H_qp)`` on rank 0 only and broadcast ``(E, U)``.
+
+    Prevents degenerate/sign-flip eigenvector gauge divergence across ranks when
+    multiple processes rotate disjoint slices of ``WFN_qp.h5``.
+    """
+    import numpy as np
+    from common.collectives import (
+        agree_io_error,
+        broadcast_from_process,
+        process_count,
+        process_rank,
+    )
+
+    nk_h, nb_h = int(H_qp.shape[0]), int(H_qp.shape[1])
+    world = process_count()
+    if world <= 1:
+        e_loc, u_loc = np.linalg.eigh(H_qp)
+        return (
+            np.ascontiguousarray(e_loc, dtype=np.float64),
+            np.ascontiguousarray(u_loc, dtype=np.complex128),
+        )
+    err = None
+    e_loc = np.zeros((nk_h, nb_h), dtype=np.float64)
+    u_loc = np.zeros((nk_h, nb_h, nb_h), dtype=np.complex128)
+    if process_rank() == 0:
+        try:
+            e_r0, u_r0 = np.linalg.eigh(H_qp)
+            e_loc = np.ascontiguousarray(e_r0, dtype=np.float64)
+            u_loc = np.ascontiguousarray(u_r0, dtype=np.complex128)
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+    agree_io_error(err, path="H_qp", stage="gw_jax.host_eigh_rank0")
+    e_out = broadcast_from_process(e_loc, src_rank=0, mesh=mesh_xy)
+    u_out = broadcast_from_process(u_loc, src_rank=0, mesh=mesh_xy)
+    return e_out, u_out
+
+
 def _diagonalize_qp_hamiltonian(
         band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
-        sc_result=None, *, stages):
+        sc_result=None, *, stages, sym=None, sigma_kset=None):
     """Produce the QP eigensystem and initialize output timing.
 
     SC: the accepted map's spectrum, as the SC driver wrote it to eqp0/eqp1
@@ -1828,9 +1866,9 @@ def _diagonalize_qp_hamiltonian(
         if _small_host_qp:
             H_raw = np.asarray(_kin_check) + np.asarray(_sig_check)
             H_qp = 0.5 * (H_raw + np.conj(np.swapaxes(H_raw, -1, -2)))
-            E_full, U_full = np.linalg.eigh(H_qp)
+            E_full, U_full = _host_eigh_broadcast_rank0(H_qp, mesh_xy)
             _route, _ws = "replicated", int(H_qp.nbytes) * 3
-            _reason = f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (0 AllReduce)"
+            _reason = f"nb={int(H_qp.shape[-1])} <= 128 rank-0 host LAPACK + broadcast"
         else:
             H_qp = qp_hamiltonian_sum(kin_ion, sigma_total, mesh_xy)
             E_full, U_full = qp_eigh(
@@ -1871,6 +1909,7 @@ def _diagonalize_qp_hamiltonian(
         write_qp_wfn_oneshot(
             U_full, E_full, wfn=wfn, band_slices=band_slices,
             input_dir=input_dir, qp_solver=qp_solver, mesh=mesh_xy,
+            sym=sym, sigma_kset=sigma_kset,
             print_fn=print0)
     return (E_full, U_full, _t_out)
 
@@ -2130,7 +2169,9 @@ def _write_gw_results(
             dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",
         )
         rotations_written = True
-    if meta.rank == 0:
+    from common.collectives import rank0_transaction
+
+    def _write_rank0_outputs():
         write_freq_debug(
             results, config=config,
             static_head_terms=final_static_head_terms,
@@ -2168,6 +2209,10 @@ def _write_gw_results(
             print_fn=print0,
         )
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
+
+    rank0_transaction(
+        input_dir, stage="gw_jax.write_results", write=_write_rank0_outputs,
+    )
     if one_shot:
         write_oneshot_sigma_lorentz(
             config, input_dir, sigma_result, sym, band_slices, print0)
@@ -2285,7 +2330,10 @@ def _published_artifacts(rows):
 
 def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
                       sigma_result=None):
-    """Produce the report rows for consumed and generated files."""
+    """Produce the report rows for consumed and generated files (rank 0 only)."""
+    from common.collectives import process_rank
+    if process_rank() != 0:
+        return []
     raw_columns = getattr(
         sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
     _file_rows = [
@@ -2346,8 +2394,7 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
     if _hub_occ and os.path.exists(_hub_occ):
         _file_rows.insert(5, ("DFT+U occupations", "read", str(_hub_occ)))
     _wfn_qp = os.path.join(input_dir, "WFN_qp.h5")
-    # The row is shown when the file was written, or when the deck asked for
-    # it (write_wfn_h5 is on by default, and the one-shot writer may skip it).
+    # Shown when the file was written or explicitly requested via write_wfn_h5.
     _wfn_qp_asked = "write_wfn_h5" in (getattr(config, "raw_input_keys", ()) or ())
     if bool(config.debug.write_wfn_h5) and (os.path.exists(_wfn_qp) or _wfn_qp_asked):
         _file_rows.append((QP_WFN_FILE_ROLE,
@@ -2794,7 +2841,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		(
 		    E_full, U_full, _t_out) = _diagonalize_qp_hamiltonian(
 		    band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
-		    sc_result, stages=stages)
+		    sc_result, stages=stages, sym=sym,
+		    sigma_kset=getattr(sigma_result, "kset", None))
 		(
 		    h_transverse_diag_ry, head_sigma_split_skn_ry, sig_coh_diag_ry,
 		    sig_h_diag_ry, sig_h_scalar_diag_ry, sig_sx_diag_ry, sigma_c_diag_at_dft_ry,
@@ -2846,9 +2894,10 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    _completion_artifacts.append((
 	        "SC QP rotations",
 	        os.path.join(input_dir, "qp_wfn_rotations.h5"), True))
-	    if bool(config.debug.write_wfn_h5):
-	        _completion_artifacts.append((
-	            "SC QP WFN", os.path.join(input_dir, "WFN_qp.h5"), True))
+	if bool(config.debug.write_wfn_h5):
+	    _completion_artifacts.append((
+	        "SC QP WFN" if sc_result is not None else "QP WFN (one-shot)",
+	        os.path.join(input_dir, "WFN_qp.h5"), True))
 	if not _published_artifacts(tuple(_completion_artifacts)):
 	    raise RuntimeError(
 	        "GATE gw_artifacts_unpublished: got: a required artifact is "

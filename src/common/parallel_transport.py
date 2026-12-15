@@ -572,6 +572,27 @@ def wfn_fingerprint(wfn) -> str:
     return hex_digest
 
 
+def wfn_fingerprint_collective(wfn, *, mesh=None) -> str:
+    """Compute :func:`wfn_fingerprint` on rank 0 alone and broadcast to all ranks.
+
+    Prevents P-rank Lustre MDS storms when every rank authenticates or stamps a
+    ``WFN.h5`` inside a collective driver path.  Must be called collectively by
+    every rank in the communicator; single-process / emulated-mesh runs invoke
+    :func:`wfn_fingerprint` directly with zero overhead.
+    """
+    from file_io.commit_state import rank0_read_payload
+
+    path = getattr(wfn, "path", None)
+    if path is None:
+        return wfn_fingerprint(wfn)
+    return str(rank0_read_payload(
+        path,
+        stage="wfn.fingerprint",
+        read=lambda: wfn_fingerprint(wfn),
+        mesh=mesh,
+    ))
+
+
 class _BoundWfnFingerprint:
     """Host-only proof that one digest was computed from one loaded WFN."""
 

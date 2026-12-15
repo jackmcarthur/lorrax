@@ -150,6 +150,26 @@ def set_commit_state(h5, committed):
     h5.flush()
 
 
+def create_aligned_h5(path, *, align_bytes: int = 0):
+    """Create a fresh serial HDF5 file with optional file-offset alignment.
+
+    Sets ``H5Pset_alignment(align_bytes, align_bytes)`` so datasets at or above
+    ``align_bytes`` (e.g. 4 MiB ``wfns/coeffs``) align cleanly to Lustre stripe
+    and O_DIRECT boundaries while small metadata objects stay compactly packed.
+    """
+    import os
+    import h5py
+
+    fapl = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
+    ab = int(align_bytes)
+    if ab > 0:
+        fapl.set_alignment(ab, ab)
+    fid = h5py.h5f.create(
+        os.fsencode(os.fspath(path)), h5py.h5f.ACC_TRUNC, fapl=fapl,
+    )
+    return h5py.File(fid, "w")
+
+
 _COMPRESS_THRESHOLD = 4096
 
 
