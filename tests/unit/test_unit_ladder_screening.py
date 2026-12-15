@@ -862,7 +862,7 @@ def backend_namespace():
               LADDER_DEFLATION_ARNOLDI=6)
     selected = {
         "bse_gmres.py": {"_apply_shifted_matvec", "_gmres_solve_core",
-                         "apply_spectral_deflation", "_get_deflation_arnoldi",
+                         "_get_deflation_arnoldi",
                          "harvest_spectral_deflation"},
         "bse_w_exact.py": {"_resolvent_response_actions", "_get_block_gmres_solver",
             "_bind_tol", "_get_probe_rhs_program", "_moment_response_actions",

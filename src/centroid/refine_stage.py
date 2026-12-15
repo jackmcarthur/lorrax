@@ -41,7 +41,7 @@ Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objecti
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -56,7 +56,6 @@ OCC_TOL = 1e-6                  # an occupation within this of 0 or 1 is filled 
 TAU_DENOMINATOR = 48            # largest denominator a fractional translation is snapped to (exact fractions)
 TAU_SNAP_TOL = 1e-6             # ... when it is this close: the space-group finder's own tolerance
 DEVICE_FRACTION = 0.85          # share of a card the memory estimate may fill
-DESCENT_OVERHEAD = 1.3          # NiO, 4224 points: 36.4 GB measured over 29 GB of the arrays below (one case)
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -448,43 +447,6 @@ def q_stars(sym, rows, fft_grid):
     return reps, weights, True
 
 
-def q_stars_for_context(sym, rows, lattice, ctx: RefineContext):
-    """``q_stars`` on the context's refinement grid (exact passthrough to :func:`q_stars` when un-downsampled)."""
-    if ctx.coarse_k_idx is None or ctx.kgrid_refine == ctx.kgrid_full:
-        return q_stars(sym, rows, lattice)
-    from gw.qgrid_symmetry import resolve_qgrid_symmetry_tables
-    res = resolve_qgrid_symmetry_tables(sym=sym, centroid_indices=np.asarray(rows, dtype=np.int32),
-                                        lattice=lattice, context="Coulomb refinement q stars")
-    n_qc = len(ctx.q_all)
-    if not res.use_ibz:
-        return np.arange(n_qc, dtype=np.int64), np.ones(n_qc, dtype=np.float64), False
-    kg_f = np.asarray(ctx.kgrid_full, dtype=np.int64)
-    kg_c = np.asarray(ctx.kgrid_refine, dtype=np.int64)
-    stride = kg_f // kg_c
-    node_c = np.rint(np.asarray(ctx.q_all, dtype=np.float64) * kg_c).astype(np.int64) % kg_c
-    node_f = (node_c * stride) % kg_f
-    parent_full = np.asarray(sym.irr_idx_q, dtype=np.int64)
-    sym_nodes = getattr(sym, "kvecs_asints", None)
-    if sym_nodes is not None:
-        sn = np.asarray(sym_nodes, dtype=np.int64) % kg_f
-        s_flat = np.ravel_multi_index(tuple(sn.T), tuple(kg_f))
-        where_sym = np.full(int(kg_f.prod()), -1, dtype=np.int64)
-        where_sym[s_flat] = np.arange(len(s_flat), dtype=np.int64)
-        q_full_idx = where_sym[np.ravel_multi_index(tuple(node_f.T), tuple(kg_f))]
-    else:
-        q_full_idx = np.ravel_multi_index(tuple(node_f.T), tuple(kg_f))
-    if np.any(q_full_idx < 0) or np.any(q_full_idx >= len(parent_full)):
-        return np.arange(n_qc, dtype=np.int64), np.ones(n_qc, dtype=np.float64), False
-    parent_c = parent_full[q_full_idx]
-    _, first_idx, counts = np.unique(parent_c, return_index=True, return_counts=True)
-    order = np.argsort(first_idx)
-    reps = first_idx[order].astype(np.int64)
-    weights = counts[order].astype(np.float64)
-    if int(weights.sum()) != n_qc:
-        return np.arange(n_qc, dtype=np.int64), np.ones(n_qc, dtype=np.float64), False
-    return reps, weights, True
-
-
 def _pair_q_table(kpts, kgrid, shift):
     """``kq (n_k, n_k) int32``: row ``j`` of the full q grid (``q_j = node_j - shift``), column k: index of
     ``k + q_j``; and ``qpts (n_k, 3)`` crystal.  Integer arithmetic on the grid nodes."""
@@ -502,45 +464,6 @@ def _probe_sphere(fft_grid):
     """Signed Miller indices of every FFT-box cell, ``(n_rtot, 3) int32`` (fftfreq convention)."""
     axes = [np.fft.fftfreq(int(m), 1.0 / int(m)).astype(np.int32) for m in fft_grid]
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
-
-
-def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points: int, n_q: int,
-                          n_probes: int, n_left: int, n_right: int, n_dev: int,
-                          limit_bytes: float | None = None) -> float:
-    """Estimated peak bytes per card of the refinement (complex128 arrays; an estimate, not a bound).
-
-    Descent: three Gram stacks ``3 n_k (n_s N)^2``, psi(G) of the window hull ``n_k n_band n_s n_G``,
-    the wavefunctions at the points and their adjoint ``2 n_k n_band n_s N``, the couplings ``n_q P n_k L B``
-    times ``DESCENT_OVERHEAD``.  Projection: psi(G), the couplings and the block budgets of ``refine_probes``.
-    When ``limit_bytes`` is given (live ``refine_policy``), accounts for the kernels' actual multi-GPU
-    k/q sharding (``shard_mode='k'`` when replicated ``psi`` exceeds 15% of HBM), ``stream_k='auto'``
-    (streaming Grams instead of holding ``3 n_k (n_s N)^2`` when over 25% of HBM), and adaptive probe
-    block budgets.  The larger of the two.
-    """
-    from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
-    c16 = 16.0
-    nd = max(int(n_dev), 1)
-    psi_full = n_k * n_band * n_s * n_g * c16
-    if limit_bytes is None:
-        couplings = n_q * n_probes * n_k * n_left * n_right * c16 / (nd if n_q % nd == 0 else 1)
-        descent = (3 * n_k * (n_s * n_points) ** 2 * c16 + psi_full
-                   + 2 * n_k * n_band * n_s * n_points * c16 + couplings)
-        projection = psi_full + couplings + 1.5 * (_BLOCK_BYTES + _BATCH_BYTES)
-        return max(DESCENT_OVERHEAD * descent, projection)
-
-    lim = float(limit_bytes)
-    nk_loc = -(-int(n_k) // nd)
-    nq_loc = -(-int(n_q) // nd)
-    psi_dev = (nk_loc * n_band * n_s * n_g * c16) if (nd > 1 and psi_full > 0.15 * lim) else psi_full
-    couplings = nq_loc * n_probes * n_k * n_left * n_right * c16
-    grams_full = 3 * n_k * (n_s * n_points) ** 2 * c16
-    # stream_k='auto' activates above 25% HBM, leaving only per-q Cholesky + adjoint (4 nq_loc N^2).
-    grams_dev = (4 * nq_loc * (n_points ** 2) * c16) if grams_full > 0.25 * lim else grams_full
-    descent = grams_dev + psi_dev + 2 * n_k * n_band * n_s * n_points * c16 + couplings
-    blk_b = min(float(_BLOCK_BYTES), 0.15 * lim)
-    bat_b = min(float(_BATCH_BYTES), 0.14 * lim)
-    projection = psi_dev + couplings + 1.25 * (blk_b + bat_b)
-    return max(DESCENT_OVERHEAD * descent, projection)
 
 
 def _device_limit(deck):
@@ -1371,7 +1294,7 @@ def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes:
     """Where the face step takes the orbitals at the points from: ``(orbitals, text)``."""
     from . import es_nufft as en
     from .refine_face import grid_bytes_per_device
-    from .refine_objective import _g_bounds_from_miller
+    from .refine_probes import _g_bounds_from_miller
 
     w, sigma = FACE_NUFFT
     live = np.asarray(live, dtype=bool)
@@ -1405,7 +1328,7 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
     from .refine_face import (
         _EXACT_PHASE_BYTES, _U_GRID_RESIDENT_FRACTION, _kb_grid_layout, grid_bytes_per_device,
     )
-    from .refine_objective import _g_bounds_from_miller
+    from .refine_probes import _g_bounds_from_miller
 
     live = np.asarray(live, dtype=bool)
     n_k, n_g = live.shape
@@ -1534,7 +1457,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     """The band sketch of this run and what the face step needs with it: ``(sizes, by_rule, lowered_from, bytes)``."""
     from common.gvec_fft_box import box_cells_to_miller
 
-    from .refine_objective import _g_bounds_from_miller
+    from .refine_probes import _g_bounds_from_miller
     from .refine_sketch import default_sketch, fitted_sketch, parse_sketch, sketch_plan_counts
 
     (l0, l1), (r0, r1) = windows
@@ -1748,14 +1671,12 @@ class RefineContext:
     fine: tuple[int, int, int]
     by_q_key: dict = field(default_factory=dict)
     trs_allowed: bool = False
-    ibz_table: object = None
     kgrid_full: tuple[int, int, int] = (1, 1, 1)
     kgrid_refine: tuple[int, int, int] = (1, 1, 1)
     coarse_k_idx: np.ndarray | None = None
     k_class: np.ndarray | None = None
-    # the face step (None: --refine-step kernel).  ``left_rel``, ``right_rel``, ``n_occ_rel`` and
-    # ``energies`` above stay those of the ORIGINAL band axis (the estimate speaks of its left bands); the windows
-    # of the sketched axis are in ``face``.
+    # ``left_rel``, ``right_rel``, ``n_occ_rel`` and ``energies`` above stay those of the ORIGINAL band axis
+    # (the estimate speaks of its left bands); the windows of the sketched axis are in ``face``.
     face: FaceBands | None = None
     orbitals: object = "direct"             # refine_face's ``orbitals``: "direct" or (w, sigma)
     card_bytes: float | None = None         # the bytes of one card every process agreed on (refine_face.card_bytes)
@@ -1768,66 +1689,12 @@ class RefineContext:
         self.validation_by_q_key.clear()
         self.psi = None
         self.read_psi_G = None
-        self.ibz_table = None
         if self.face is not None:
             from . import refine_face
             self.face = None
             refine_face.release()           # the orbital sources and q tables on the devices
-        from .refine_objective import release_refine_caches
+        from .refine_probes import release_refine_caches
         release_refine_caches()
-
-
-def _unfold_child_psi_G(psi_ibz: np.ndarray, tbl, ki: int, miller: np.ndarray,
-                        live: np.ndarray, kpts: np.ndarray) -> np.ndarray:
-    """Unfold one child ``k = ki`` on host from IBZ parent ``psi_ibz`` matching ``WfnLoader`` to ``< 1e-15``."""
-    from .refine_objective import _G_PACK_OFF, _pack_g_int64
-
-    p_slot = int(tbl.k_to_ibz[ki])
-    p_ik = int(tbl.parent_k[p_slot])
-    c_p = psi_ibz[p_slot]
-    if ki == p_ik:
-        return c_p
-    lv0 = live[p_ik]
-    lvc = live[ki]
-    g0 = miller[p_ik, lv0].astype(np.int64)
-    gc = miller[ki, lvc].astype(np.int64)
-    ng0, ngc = len(g0), len(gc)
-    Rs = np.rint(tbl.R_k[ki]).astype(np.int64)
-    taus = tbl.tau_k[ki]
-    tr = bool(tbl.is_trs[ki])
-    sign = -1 if tr else 1
-    gs = np.rint(kpts[ki] - sign * (kpts[p_ik] @ tbl.R_k[ki])).astype(np.int64)
-    gp = sign * (g0 @ Rs) - gs[None, :]
-    if ng0 > 0 and ngc > 0 and max(int(np.max(np.abs(gc))), int(np.max(np.abs(gp)))) < int(_G_PACK_OFF):
-        c_keys = _pack_g_int64(gc)
-        c_ord = np.argsort(c_keys)
-        c_sorted = c_keys[c_ord]
-        gp_keys = _pack_g_int64(gp)
-        pos = np.searchsorted(c_sorted, gp_keys, side="right") - 1
-        in_b = pos >= 0
-        safe_pos = np.where(in_b, pos, 0)
-        hit = in_b & (c_sorted[safe_pos] == gp_keys)
-        dst = np.where(hit, c_ord[safe_pos], -1)
-    else:
-        gmap = {(int(r[0]), int(r[1]), int(r[2])): j for j, r in enumerate(gc)}
-        dst = np.array([gmap.get((int(r[0]), int(r[1]), int(r[2])), -1) for r in gp], dtype=np.int64)
-    c_src = np.conj(c_p[:, :, lv0]) if tr else c_p[:, :, lv0]
-    if np.any(np.abs(taus) > 1e-14):
-        ph_tau = np.exp((-2j * np.pi) * ((kpts[ki][None, :] + gp.astype(np.float64)) @ taus))
-        c_src = c_src * ph_tau[None, None, :]
-    blks = tbl.u_blocks[ki]
-    if blks is not None:
-        c_src = c_src * complex(blks[0][2][0, 0])
-    if c_p.shape[1] > 1:
-        c_src = tbl.D_spin[ki] @ c_src
-    out = np.zeros_like(c_p)
-    valid = dst >= 0
-    lvc_pos = np.flatnonzero(lvc)
-    out[:, :, lvc_pos[dst[valid]]] = c_src[:, :, valid]
-    return out
-
-
-_SHARD_HOST_WFN_BYTES = 1 << 30  # > 1 GiB WFN at P > 1 uses rank-local k/ng host slices (O(WFN / P))
 
 
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
@@ -1840,298 +1707,6 @@ def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
         except Exception:
             pass
     return out
-
-
-def _sketch_psi_bands(arr: np.ndarray, l_top: int, s_vir: np.ndarray | None) -> np.ndarray:
-    """Apply real virtual-band sketch ``s_vir (r_v, n_vir)`` to ``arr (..., nb_hull, ns, ng)``."""
-    if s_vir is None:
-        return arr
-    r_v, n_vir = s_vir.shape
-    lead = arr.shape[:-3]
-    ns, ng = arr.shape[-2], arr.shape[-1]
-    out = np.empty(lead + (l_top + r_v, ns, ng), dtype=np.complex128)
-    out[..., :l_top, :, :] = arr[..., :l_top, :, :]
-    vir = arr[..., l_top:, :, :]
-    if not lead:
-        out[l_top:] = (s_vir @ vir.reshape(n_vir, -1)).reshape(r_v, ns, ng)
-    else:
-        for idx in np.ndindex(lead):
-            out[idx][l_top:] = (s_vir @ vir[idx].reshape(n_vir, -1)).reshape(r_v, ns, ng)
-    return out
-
-
-def _load_one_k_sketched(wfn, h0: int, h1: int, k_spec, l_top: int, s_vir: np.ndarray | None,
-                         g_lo: int | None = None, g_hi: int | None = None) -> np.ndarray:
-    """Load one k-point ``k_spec`` as ``(nb_eff, ns, ng_slice)`` with chunked virtual-band sketching."""
-    nb_hull = int(h1) - int(h0)
-    ns = int(wfn.nspinor)
-    ng = int(wfn.ngkmax)
-    sl = slice(g_lo, g_hi) if g_lo is not None else slice(None)
-    ng_out = max(0, int(g_hi) - int(g_lo)) if g_lo is not None else ng
-    if s_vir is None:
-        if g_lo is None:
-            return _load_host_free_dev(wfn, bands=(h0, h1), k=k_spec)[0]
-        out = np.zeros((nb_hull, ns, ng_out), dtype=np.complex128)
-        b_chunk = min(nb_hull, max(1, (256 << 20) // max(1, ns * ng * 16)))
-        for b0 in range(h0, h1, b_chunk):
-            b1 = min(b0 + b_chunk, h1)
-            slab = _load_host_free_dev(wfn, bands=(b0, b1), k=k_spec)
-            if ng_out > 0:
-                out[b0 - h0:b1 - h0] = slab[0, :, :, sl]
-            del slab
-        return out
-    r_v = int(s_vir.shape[0])
-    out = np.zeros((l_top + r_v, ns, ng_out), dtype=np.complex128)
-    b_chunk = min(nb_hull, max(1, (256 << 20) // max(1, ns * ng * 16)))
-    h_mid = int(h0) + int(l_top)
-    for b0 in range(h0, h_mid, b_chunk):
-        b1 = min(b0 + b_chunk, h_mid)
-        slab = _load_host_free_dev(wfn, bands=(b0, b1), k=k_spec)
-        if ng_out > 0:
-            out[b0 - h0:b1 - h0] = slab[0, :, :, sl]
-        del slab
-    for b0 in range(h_mid, h1, b_chunk):
-        b1 = min(b0 + b_chunk, h1)
-        slab = _load_host_free_dev(wfn, bands=(b0, b1), k=k_spec)
-        if ng_out > 0:
-            sub = slab[0, :, :, sl].reshape(b1 - b0, -1)
-            out[l_top:] += (s_vir[:, b0 - h_mid:b1 - h_mid] @ sub).reshape(r_v, ns, ng_out)
-        del slab
-    return out
-
-
-def _restrict_ibz_table_to_coarse(tbl, used_irr_full: np.ndarray, keep_k: np.ndarray):
-    """Restrict a full-BZ ``IBZKTable`` to coarse k-indices ``keep_k``; returns ``(tbl_c, used_irr_c)`` or ``(None, None)``."""
-    if tbl is None:
-        return None, None
-    keep = np.asarray(keep_k, dtype=np.int64)
-    full_to_c = {int(kf): ic for ic, kf in enumerate(keep)}
-    p_full_for_keep = tbl.k_to_ibz[keep]
-    if not all(int(tbl.parent_k[int(p)]) in full_to_c for p in p_full_for_keep):
-        return None, None
-    used_p, k_to_ibz_c = np.unique(p_full_for_keep, return_inverse=True)
-    nk_c, nk_ibz_c = int(keep.size), int(used_p.size)
-    if nk_ibz_c >= nk_c:
-        return None, None
-    parent_k_c = np.array([full_to_c[int(tbl.parent_k[int(p)])] for p in used_p], dtype=np.int32)
-    used_irr_c = np.asarray(used_irr_full, dtype=np.int64)[used_p]
-    r_grp, tau_grp, trs_grp, kp_grp, g2u, d_grp = (
-        tbl.R_grp, tbl.tau_grp, tbl.trs_grp, tbl.k_perm_grp, tbl.grp_to_uniq, tbl.D_spin_grp,
-    )
-    if kp_grp is not None:
-        if all(int(kp_grp[g, int(kf)]) in full_to_c for g in range(len(kp_grp)) for kf in keep):
-            kp_grp = np.array(
-                [[full_to_c[int(kp_grp[g, int(kf)])] for kf in keep] for g in range(len(kp_grp))],
-                dtype=np.int32,
-            )
-        else:
-            r_grp = tau_grp = trs_grp = kp_grp = g2u = d_grp = None
-    tbl_c = replace(
-        tbl,
-        nk=nk_c, nk_ibz=nk_ibz_c, parent_k=parent_k_c, k_to_ibz=k_to_ibz_c.astype(np.int32),
-        R_k=np.ascontiguousarray(tbl.R_k[keep]), tau_k=np.ascontiguousarray(tbl.tau_k[keep]),
-        is_trs=np.ascontiguousarray(tbl.is_trs[keep]), D_spin=np.ascontiguousarray(tbl.D_spin[keep]),
-        u_blocks=[tbl.u_blocks[int(kf)] for kf in keep],
-        k_to_uniq=np.ascontiguousarray(tbl.k_to_uniq[keep]),
-        k_parent_vec=np.ascontiguousarray(tbl.k_parent_vec[keep]),
-        R_grp=r_grp, tau_grp=tau_grp, trs_grp=trs_grp, k_perm_grp=kp_grp,
-        grp_to_uniq=g2u, D_spin_grp=d_grp,
-        ibz_kg0_phase=(None if tbl.ibz_kg0_phase is None else np.ascontiguousarray(tbl.ibz_kg0_phase[keep])),
-    )
-    return tbl_c, used_irr_c
-
-
-def _sketch_ibz_table(tbl, nb_eff: int, l_top: int):
-    """Adapt ``IBZKTable`` to real virtual-band sketching (exact parent->child unfold; clears G_q Reynolds)."""
-    if tbl is None:
-        return None
-    if not getattr(tbl, "is_sym_exact", False):
-        if any(blks is not None and any(b1 > l_top for _, b1, _ in blks) for blks in tbl.u_blocks):
-            return None
-        new_u = list(tbl.u_blocks)
-    else:
-        new_u = []
-        for blks in tbl.u_blocks:
-            if blks is None:
-                new_u.append(None)
-                continue
-            if (len(blks) > 0
-                    and all(b1 - b0 == 1 and b0 == idx for idx, (b0, b1, _) in enumerate(blks))
-                    and all(abs(complex(u[0, 0]) - complex(blks[0][2][0, 0])) <= 1e-13 for _, _, u in blks)):
-                blk1 = np.array([[complex(blks[0][2][0, 0])]], dtype=np.complex128)
-                new_u.append([(b, b + 1, blk1) for b in range(int(nb_eff))])
-            else:
-                return None
-    return replace(
-        tbl, nb=int(nb_eff), u_blocks=new_u,
-        R_grp=None, tau_grp=None, trs_grp=None, k_perm_grp=None,
-        grp_to_uniq=None, D_spin_grp=None,
-    )
-
-
-def _match_stash_parents(preloaded_psi: dict | None, wanted_parents: np.ndarray,
-                         h0: int, h1: int) -> np.ndarray | None:
-    """Return stash slot indices for ``wanted_parents`` if ``preloaded_psi`` covers ``[h0, h1)`` and all parents."""
-    if preloaded_psi is None or not preloaded_psi.get("shards"):
-        return None
-    if not (int(preloaded_psi["union_lo"]) <= int(h0) and int(h1) <= int(preloaded_psi["union_hi"])):
-        return None
-    stash_parents = np.asarray(preloaded_psi["parents"], dtype=np.int64)
-    pos = {int(p): i for i, p in enumerate(stash_parents)}
-    wanted = np.asarray(wanted_parents, dtype=np.int64)
-    if not all(int(p) in pos for p in wanted):
-        return None
-    return np.array([pos[int(p)] for p in wanted], dtype=np.int64)
-
-
-def _make_sharded_ibz_reader(wfn, used_irr: np.ndarray, ibz_table, h0: int, h1: int,
-                             miller: np.ndarray, live: np.ndarray, kpts: np.ndarray,
-                             mesh, preloaded_psi: dict | None = None, *,
-                             k_indices: np.ndarray | None = None,
-                             l_top: int = 0, s_vir: np.ndarray | None = None):
-    """Build an ``O(WFN_ibz / P)`` ng-sharded host IBZ reader (plus 1-slot lazy fallback for full-k reads)."""
-    import jax
-    from wfn_loader import IBZRows
-    from .refine_objective import _load_sketched_sharded_gpu, _reshard_stash_to_local_host
-
-    nk_ibz = int(ibz_table.nk_ibz)
-    nb_hull = int(h1) - int(h0)
-    nb_eff = l_top + int(s_vir.shape[0]) if s_vir is not None else nb_hull
-    ns = int(wfn.nspinor)
-    ng = int(wfn.ngkmax)
-    n_dev = int(mesh.devices.size)
-    ng_pad = -(-ng // n_dev) * n_dev
-    ng_loc = ng_pad // n_dev
-    from .refine_sketch import process_local_device_ordinals
-    local_ords = process_local_device_ordinals(mesh)
-    g_lo = local_ords[0] * ng_loc
-    g_hi = min(ng, (local_ords[-1] + 1) * ng_loc)
-
-    stash_slots = _match_stash_parents(preloaded_psi, used_irr, h0, h1)
-    if stash_slots is not None:
-        if jax.process_count() == 1:
-            psi_full = _reshard_stash_to_local_host(
-                preloaded_psi, h0, h1, mesh, "full", parent_slots=stash_slots)
-            preloaded_psi.clear()
-            psi_ng = np.ascontiguousarray(psi_full[:, :, :, g_lo:g_hi])
-            del psi_full
-        else:
-            psi_ng, g_lo, g_hi = _reshard_stash_to_local_host(
-                preloaded_psi, h0, h1, mesh, "ng", parent_slots=stash_slots)
-            preloaded_psi.clear()
-        if s_vir is not None:
-            psi_ng = _sketch_psi_bands(psi_ng, l_top, s_vir)
-    elif hasattr(wfn, "load") and getattr(wfn, "_mesh", None) is not None and int(wfn._mesh.devices.size) == n_dev:
-        psi_ng, g_lo, g_hi = _load_sketched_sharded_gpu(
-            wfn, h0, h1, IBZRows(tuple(int(x) for x in used_irr)), nk_ibz, l_top, s_vir, mesh, "ng")
-    else:
-        psi_ng = np.zeros((nk_ibz, nb_eff, ns, max(0, g_hi - g_lo)), dtype=np.complex128)
-        for p_slot, raw_k in enumerate(used_irr):
-            psi_ng[p_slot] = _load_one_k_sketched(
-                wfn, h0, h1, IBZRows((int(raw_k),)), l_top, s_vir, g_lo=g_lo, g_hi=g_hi)
-
-    parent_map = {int(ibz_table.parent_k[p]): p for p in range(nk_ibz)}
-    raw_by_slot = [int(x) for x in used_irr]
-    lazy_slot: dict[int, np.ndarray] = {}
-
-    def _read_full_k(ki: int) -> np.ndarray:
-        if g_lo == 0 and g_hi == ng:
-            p_slot = parent_map.get(ki)
-            if p_slot is not None:
-                return psi_ng[p_slot]
-            return _unfold_child_psi_G(psi_ng, ibz_table, ki, miller, live, kpts)
-        hit = lazy_slot.get(ki)
-        if hit is not None:
-            return hit
-        p_slot = parent_map.get(ki)
-        if p_slot is not None:
-            arr = _load_one_k_sketched(wfn, h0, h1, IBZRows((raw_by_slot[p_slot],)), l_top, s_vir)
-        else:
-            wfn_k = ki if k_indices is None else int(k_indices[ki])
-            arr = _load_one_k_sketched(wfn, h0, h1, [wfn_k], l_top, s_vir)
-        lazy_slot.clear()
-        lazy_slot[ki] = arr
-        return arr
-
-    def _read_psi_ibz_sharded(k):
-        return _read_full_k(int(k))
-
-    def _read_slice(k, s0: int, s1: int):
-        ki = int(k)
-        p_slot = parent_map.get(ki)
-        if p_slot is not None and g_lo <= s0 and s1 <= g_hi:
-            return psi_ng[p_slot, :, :, s0 - g_lo:s1 - g_lo]
-        return _read_full_k(ki)[:, :, s0:s1]
-
-    _read_psi_ibz_sharded.psi_shape = (nb_eff, ns, ng)
-    _read_psi_ibz_sharded.read_slice = _read_slice
-    return psi_ng, _read_psi_ibz_sharded
-
-
-def _make_sharded_full_reader(wfn, nk: int, h0: int, h1: int, mesh, *,
-                              preloaded_psi: dict | None = None,
-                              can_use_stash: bool = False,
-                              stash_slots: np.ndarray | None = None,
-                              k_indices: np.ndarray | None = None,
-                              l_top: int = 0, s_vir: np.ndarray | None = None):
-    """Build an ``O(WFN / P)`` k-sharded host full-BZ reader (plus 1-slot lazy fallback)."""
-    import jax
-    from .refine_objective import _load_sketched_sharded_gpu, _reshard_stash_to_local_host
-
-    nb_hull = int(h1) - int(h0)
-    nb_eff = l_top + int(s_vir.shape[0]) if s_vir is not None else nb_hull
-    ns = int(wfn.nspinor)
-    ng = int(wfn.ngkmax)
-    n_dev = int(mesh.devices.size)
-    from .refine_sketch import process_local_device_ordinals
-    local_ords = process_local_device_ordinals(mesh)
-    if stash_slots is None and can_use_stash:
-        wanted = np.arange(nk, dtype=np.int64) if k_indices is None else np.asarray(k_indices, dtype=np.int64)
-        stash_slots = _match_stash_parents(preloaded_psi, wanted, h0, h1)
-
-    nk_pad = -(-nk // n_dev) * n_dev
-    nk_loc = nk_pad // n_dev
-    local_ks = sorted({k for oi in local_ords for k in range(oi * nk_loc, min(nk, (oi + 1) * nk_loc))})
-    if stash_slots is not None:
-        if jax.process_count() == 1:
-            psi_full = _reshard_stash_to_local_host(
-                preloaded_psi, h0, h1, mesh, "full", parent_slots=stash_slots)
-            preloaded_psi.clear()
-            k_cache = {ki: _sketch_psi_bands(np.ascontiguousarray(psi_full[ki]), l_top, s_vir) for ki in local_ks}
-            del psi_full
-        else:
-            raw_cache = _reshard_stash_to_local_host(
-                preloaded_psi, h0, h1, mesh, "k", parent_slots=stash_slots)
-            preloaded_psi.clear()
-            k_cache = ({ki: _sketch_psi_bands(v, l_top, s_vir) for ki, v in raw_cache.items()}
-                       if s_vir is not None else raw_cache)
-    elif hasattr(wfn, "load") and getattr(wfn, "_mesh", None) is not None and int(wfn._mesh.devices.size) == n_dev:
-        k_spec = "full_bz" if k_indices is None else [int(x) for x in k_indices]
-        k_cache = _load_sketched_sharded_gpu(wfn, h0, h1, k_spec, nk, l_top, s_vir, mesh, "k")
-    else:
-        k_cache = {}
-        for ki in local_ks:
-            wfn_k = ki if k_indices is None else int(k_indices[ki])
-            k_cache[ki] = _load_one_k_sketched(wfn, h0, h1, [wfn_k], l_top, s_vir)
-
-    lazy_other: dict[int, np.ndarray] = {}
-
-    def _read_psi_k_sharded(k):
-        ki = int(k)
-        hit = k_cache.get(ki)
-        if hit is not None:
-            return hit
-        hit = lazy_other.get(ki)
-        if hit is not None:
-            return hit
-        wfn_k = ki if k_indices is None else int(k_indices[ki])
-        arr = _load_one_k_sketched(wfn, h0, h1, [wfn_k], l_top, s_vir)
-        lazy_other.clear()
-        lazy_other[ki] = arr
-        return arr
-
-    _read_psi_k_sharded.psi_shape = (nb_eff, ns, ng)
-    return k_cache, _read_psi_k_sharded
 
 
 def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_full, kpts, k_node_dev, windows,
@@ -2150,7 +1725,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from symmetry_maps import fine_lattice
 
     from .refine_face import card_bytes, route_text, route_verdict
-    from .refine_objective import _g_bounds_from_miller
+    from .refine_probes import _g_bounds_from_miller
 
     if n_points is None:
         _refuse("refine_options", "--refine-step face without the point count", "n_points of the selection",
@@ -2283,8 +1858,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
     from . import refine_face as _face
-    from .refine_objective import RefineProblem, release_refine_caches
-    from .refine_probes import draw_probes, project_probes, split_probe_couplings
+    from .refine_probes import RefineProblem, draw_probes, project_probes, release_refine_caches, split_probe_couplings
 
     face = ctx.face
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine

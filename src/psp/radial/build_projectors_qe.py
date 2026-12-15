@@ -29,16 +29,12 @@ import jax.numpy as jnp
 from common.fft_helpers import local_fftn3, local_ifftn3  # 3-D fields: all three axes
 
 from .radial_jax import (
-    RadialTable,
     make_local_sr_table,
-    make_projector_table,
     make_uniform_q_grid,
-    radial_weights,
 )
 # The QE radial quadrature schemes have ONE owner: psp.radial_tables.
 # (No cycle: radial_tables imports psp.species + psp.radial.radial_jax only.)
 from psp.radial_tables import (
-    qe_beta_radial_scheme as _qe_beta_radial_scheme,
     qe_vloc_radial_scheme as _qe_vloc_radial_scheme,
 )
 
@@ -108,177 +104,6 @@ def U_complex_from_real(l: int) -> np.ndarray:
     return U
 
 
-def _ylmr2_qe(lmax: int, vectors: np.ndarray) -> np.ndarray:
-    """Replicate QE's ylmr2 real-spherical-harmonic generator."""
-    eps = 1e-9
-    fpi = 4.0 * np.pi
-    g = np.asarray(vectors, dtype=np.float64)
-    ng = g.shape[0]
-    lmax2 = (lmax + 1) ** 2
-    ylm = np.zeros((ng, lmax2), dtype=np.float64)
-
-    for ig in range(ng):
-        gx, gy, gz = g[ig]
-        gmod = np.linalg.norm(g[ig])
-        cost = gz / gmod if gmod >= eps else 0.0
-        sent = np.sqrt(max(0.0, 1.0 - cost * cost))
-        arr = ylm[ig]
-        arr[0] = 1.0
-        if lmax >= 1:
-            arr[1] = cost
-            arr[3] = -sent / np.sqrt(2.0)
-        for l in range(2, lmax + 1):
-            for m in range(0, l - 1):
-                lm = l * l + 2 * m
-                lm1 = (l - 1) * (l - 1) + 2 * m
-                lm2 = (l - 2) * (l - 2) + 2 * m
-                denom = np.sqrt(l * l - m * m)
-                term1 = cost * (2 * l - 1) * arr[lm1] / denom
-                term2 = np.sqrt((l - 1) * (l - 1) - m * m) * arr[lm2] / denom
-                arr[lm] = term1 - term2
-            lm1 = l * l + 2 * (l - 1)
-            lm = l * l + 2 * l
-            lm2 = (l - 1) * (l - 1) + 2 * (l - 1)
-            arr[lm1] = cost * np.sqrt(2 * l - 1.0) * arr[lm2]
-            arr[lm] = -(np.sqrt(2 * l - 1.0) / np.sqrt(2 * l)) * sent * arr[lm2]
-
-        if gmod < eps:
-            phi = 0.0
-        elif abs(gx) > eps:
-            phi = np.arctan2(gy, gx)
-        else:
-            phi = np.sign(gy) * (np.pi / 2.0)
-
-        lm = 0
-        arr[0] /= np.sqrt(fpi)
-        for l in range(1, lmax + 1):
-            c = np.sqrt((2 * l + 1) / fpi)
-            lm = l * l
-            arr[lm] *= c
-            for m in range(1, l + 1):
-                cos_idx = l * l + 2 * m - 1
-                sin_idx = l * l + 2 * m
-                val = c * np.sqrt(2.0) * arr[sin_idx]
-                arr[cos_idx] = val * np.cos(m * phi)
-                arr[sin_idx] = val * np.sin(m * phi)
-
-    return ylm
-
-
-def qe_real_sph_harmonics(l: int, vectors: np.ndarray) -> np.ndarray:
-    """Return QE-normalised real spherical harmonics for degree ℓ."""
-    ylm_all = _ylmr2_qe(l, vectors)
-    start = l * l
-    end = (l + 1) * (l + 1)
-    return ylm_all[:, start:end].T
-
-
-# Removed: qe_complex_sph_harmonics (unused in production)
-
-
-# --------------------------
-# Real-harmonics with angular gradients (Cartesian)
-# --------------------------
-
-def _angles_from_cart_vectors(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    g = np.asarray(vectors, dtype=float)
-    q = np.linalg.norm(g, axis=1)
-    q_safe = np.where(q > 0, q, 1.0)
-    x = g[:, 0] / q_safe
-    y = g[:, 1] / q_safe
-    z = g[:, 2] / q_safe
-    theta = np.arccos(np.clip(z, -1.0, 1.0))
-    phi = np.arctan2(y, x)
-    return q, theta, phi
-
-
-def _spherical_frame(theta: np.ndarray, phi: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    st = np.sin(theta); ct = np.cos(theta)
-    cp = np.cos(phi); sp = np.sin(phi)
-    e_r = np.stack([st * cp, st * sp, ct], axis=1)
-    e_t = np.stack([ct * cp, ct * sp, -st], axis=1)
-    e_p = np.stack([-sp, cp, np.zeros_like(st)], axis=1)
-    return e_r, e_t, e_p
-
-
-def qe_real_sph_harmonics_with_grad(l: int, vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return (Y_real, gradY_cart) with shapes (2l+1, nG) and (3, 2l+1, nG).
-
-    Analytic QE-style: build Y′ via ylmr2-like recurrences (same as qe_real_sph_harmonics)
-    and propagate ∂θ; take ∂φ analytically; map to Cartesian via eθ ∂θ + eφ (∂φ/sinθ).
-    """
-    g = np.asarray(vectors, dtype=float)
-    nG = g.shape[0]
-    if nG == 0:
-        return np.zeros((2 * l + 1, 0), dtype=float), np.zeros((3, 2 * l + 1, 0), dtype=float)
-    q, theta, phi = _angles_from_cart_vectors(g)
-    st = np.sin(theta); ct = np.cos(theta)
-    st_safe = np.maximum(st, 1e-12)
-    e_r, e_t, e_p = _spherical_frame(theta, phi)
-
-    lmax2 = (l + 1) * (l + 1)
-    ylm = np.zeros((nG, lmax2), dtype=np.float64)
-    dth = np.zeros_like(ylm)
-    ylm[:, 0] = 1.0; dth[:, 0] = 0.0
-    if l >= 1:
-        ylm[:, 1] = ct; dth[:, 1] = -st
-        ylm[:, 3] = -st/np.sqrt(2.0); dth[:, 3] = -ct/np.sqrt(2.0)
-    for L in range(2, l + 1):
-        for m in range(0, L - 1):
-            lm = L*L + 2*m
-            lm1 = (L-1)*(L-1) + 2*m
-            lm2 = (L-2)*(L-2) + 2*m
-            denom = np.sqrt(L*L - m*m)
-            a = (2*L - 1)/denom
-            b = np.sqrt((L-1)*(L-1) - m*m)/denom
-            ylm[:, lm] = a*(ct*ylm[:, lm1]) - b*ylm[:, lm2]
-            dth[:, lm] = a*((-st)*ylm[:, lm1] + ct*dth[:, lm1]) - b*dth[:, lm2]
-        lm1 = L*L + 2*(L-1)
-        lm = L*L + 2*L
-        lm2 = (L-1)*(L-1) + 2*(L-1)
-        r1 = np.sqrt(2*L - 1.0)
-        r2 = r1/np.sqrt(2.0*L)
-        ylm[:, lm1] = ct*r1*ylm[:, lm2]
-        dth[:, lm1] = (-st)*r1*ylm[:, lm2] + ct*r1*dth[:, lm2]
-        ylm[:, lm] = -(r2)*st*ylm[:, lm2]
-        dth[:, lm] = -(r2)*(ct*ylm[:, lm2] + st*dth[:, lm2])
-
-    fpi = 4.0*np.pi
-    ylm[:, 0] /= np.sqrt(fpi); dth[:, 0] /= np.sqrt(fpi)
-    for L in range(1, l + 1):
-        c = np.sqrt((2*L + 1)/fpi)
-        lm0 = L*L
-        ylm[:, lm0] *= c; dth[:, lm0] *= c
-        for m in range(1, L + 1):
-            cos_idx = L*L + 2*m - 1
-            sin_idx = L*L + 2*m
-            val = c*np.sqrt(2.0)*ylm[:, sin_idx]
-            dval = c*np.sqrt(2.0)*dth[:, sin_idx]
-            cm = np.cos(m*phi); sm = np.sin(m*phi)
-            ylm[:, cos_idx] = val*cm
-            ylm[:, sin_idx] = val*sm
-            dth[:, cos_idx] = dval*cm
-            dth[:, sin_idx] = dval*sm
-
-    dph = np.zeros_like(ylm)
-    for L in range(1, l + 1):
-        for m in range(1, L + 1):
-            cos_idx = L*L + 2*m - 1
-            sin_idx = L*L + 2*m
-            dph[:, cos_idx] = -m*ylm[:, sin_idx]
-            dph[:, sin_idx] = m*ylm[:, cos_idx]
-
-    start = l*l; end = (l+1)*(l+1)
-    Y_block = ylm[:, start:end].T
-    dth_block = dth[:, start:end].T
-    dph_block = dph[:, start:end].T
-    gt_x = e_t[:, 0][None, :]*dth_block + e_p[:, 0][None, :]*(dph_block/st_safe[None, :])
-    gt_y = e_t[:, 1][None, :]*dth_block + e_p[:, 1][None, :]*(dph_block/st_safe[None, :])
-    gt_z = e_t[:, 2][None, :]*dth_block + e_p[:, 2][None, :]*(dph_block/st_safe[None, :])
-    grad_cart = np.stack([gt_x, gt_y, gt_z], axis=0)
-    return Y_block, grad_cart
-
-
 def _fourier_transform_vloc_qe(
     r: np.ndarray,
     rab: np.ndarray | None,
@@ -334,50 +159,6 @@ def _cubic_eval_uniform_q(values: np.ndarray, dq: float, q: np.ndarray) -> np.nd
             + values[i0 + 1] * px * vx * wx / 2.0
             - values[i0 + 2] * px * ux * wx / 2.0
             + values[i0 + 3] * px * ux * vx / 6.0)
-
-
-def _form_factors_qe(pseudo, K_norm: np.ndarray, cell_volume: float) -> Dict[Tuple[int, int], np.ndarray]:
-    ppmesh = getattr(pseudo, 'pp_mesh', None)
-    ppnl = getattr(pseudo, 'pp_nonlocal', None)
-    if ppmesh is None or ppnl is None:
-        return {}
-    r = np.asarray(ppmesh.pp_r.value, dtype=float)
-    try:
-        rab = np.asarray(ppmesh.pp_rab.value, dtype=float)
-    except Exception:
-        rab = None
-    betas = list(getattr(ppnl, 'pp_beta', []))
-    if not betas:
-        return {}
-    K_norm = np.asarray(K_norm, dtype=float)
-    qmax = float(np.max(K_norm)) if K_norm.size > 0 else 0.0
-    q_points = max(1024, 2 * len(r))
-    q_grid = make_uniform_q_grid(qmax, q_points)
-    kkb, weights = _qe_beta_radial_scheme(r, rab, _kkbeta_of(betas, len(r)))
-    result: Dict[Tuple[int, int], np.ndarray] = {}
-    for idx, beta in enumerate(betas, start=1):
-        l = int(getattr(beta, 'lll', getattr(beta, 'angular_momentum', 0)))
-        raw_beta = np.asarray(beta.value, dtype=float)
-        beta_r = np.zeros_like(r)
-        if r[0] == 0.0 and len(r) > 1:
-            beta_r[1:] = raw_beta[1:] / r[1:]
-            beta_r[0] = beta_r[1]
-        else:
-            beta_r = raw_beta / r
-        tab = make_projector_table(l, r[:kkb], beta_r[:kkb], q_grid, weights)
-        result[(l, idx)] = tab(K_norm)
-    return result
-
-
-def _kkbeta_of(betas, n_r: int) -> int:
-    """QE's ``upf%kkbeta`` from raw UPF beta objects: max cutoff_radius_index
-    over the betas, full mesh when the UPF carries none.  Twin of the
-    ``SpeciesData.kkbeta`` extraction in ``psp.species.extract_species``."""
-    kkb = 0
-    for beta in betas:
-        kb = getattr(beta, 'cutoff_radius_index', None)
-        kkb = max(kkb, int(kb) if kb else n_r)
-    return min(kkb, n_r) if betas else n_r
 
 
 # Removed: build_species_rows_qe (not used by production pipeline)
@@ -652,55 +433,6 @@ def f_blocks_lj(l: int, j: float, U_l: np.ndarray) -> np.ndarray:
 
     f = np.stack([[f_uu, f_ud], [f_du, f_dd]], axis=0)
     return f  # (2,2,2ℓ+1,2ℓ+1)
-
-
-# --------------------------
-# Assemble E^{I,σσ'}_{ℓ m m'} from channel strengths per (ℓ,j)
-# --------------------------
-
-def E_spin_blocks_for_atom_l(l: int, channel_strengths: Dict[float, complex]) -> np.ndarray:
-    """Return E^{σσ'}_{ℓ m m'} for a single atom and fixed ℓ.
-
-    channel_strengths: dict keyed by j (float) with scalar complex weight per (ℓ,j).
-    For USPP with multiple projectors per (ℓ,j), pass the sum over (τ,τ') already
-    combined for the desired contraction; or extend this function to broadcast.
-
-    Output shape: (2,2,2ℓ+1,2ℓ+1)
-    """
-    U_l = U_complex_from_real(l)
-    E = np.zeros((2, 2, 2 * l + 1, 2 * l + 1), dtype=np.complex128)
-    for j, w in channel_strengths.items():
-        f = f_blocks_lj(l, float(j), U_l)
-        E += complex(w) * f
-    return E
-
-
-def E_all_l_for_atom(l_to_channels: Dict[int, Dict[float, complex]]) -> Dict[int, np.ndarray]:
-    """Return dict l -> E^{σσ'}_{ℓ m m'} for all ℓ present in l_to_channels."""
-    out: Dict[int, np.ndarray] = {}
-    for l, chans in l_to_channels.items():
-        out[int(l)] = E_spin_blocks_for_atom_l(int(l), chans)
-    return out
-
-
-def _real_m_index_pairs(l: int):
-    """Yield (m_label, row_index) matching QE's real-harmonic ordering."""
-    yield 0, 0
-    for m in range(1, l + 1):
-        yield m, 2 * m - 1  # cosine component
-        yield -m, 2 * m     # sine component
-
-
-def real_harmonic_slot(l: int, m_label: int) -> int:
-    """Return QE slot index (0..2ℓ) for real harmonic with magnetic number m."""
-    if m_label == 0:
-        return 0
-    if m_label > 0:
-        return 2 * m_label - 1
-    return -2 * m_label
-
-
-# Removed: per_type_beta_m_slots (unused)
 
 
 # ---------------------------------------------------------------------------
@@ -1009,139 +741,6 @@ def build_E_blocks_full(pseudo, *, soc: bool = True) -> Dict[int, np.ndarray]:
     return result
 
 
-def compute_type_projectors_real(
-    pseudo,
-    atom_indices: List[int],
-    atom_tau: List[np.ndarray],
-    K_crys_total: np.ndarray,
-    K_cart_total: np.ndarray,
-    cell_volume: float,
-    Y_real_by_l_pre: Dict[int, np.ndarray] | None = None,
-    F_splines: Dict[Tuple[int, int], RadialTable] | None = None,
-    K_norm_in: np.ndarray | None = None,
-):
-    """Compute QE real-harmonic projector rows with structure factors.
-
-    Returns (rows, meta) where rows has shape (nrows, nG) and meta is a list of
-    dictionaries describing each row with keys: atom, beta_index, l, j, m,
-    row_index.
-    """
-
-    K_cart = np.asarray(K_cart_total, dtype=float)
-    K_crys = np.asarray(K_crys_total, dtype=float)
-    nG = K_cart.shape[0]
-    K_norm = np.sqrt(np.sum(K_cart ** 2, axis=1))
-
-    betas = list(getattr(getattr(pseudo, 'pp_nonlocal', None), 'pp_beta', []))
-    if not betas:
-        return np.zeros((0, nG), dtype=np.complex128), []
-
-    lmax = max(int(getattr(beta, 'lll', getattr(beta, 'angular_momentum', 0))) for beta in betas)
-    if Y_real_by_l_pre is not None:
-        Y_real_by_l = Y_real_by_l_pre
-    else:
-        Y_real_by_l = {l: qe_real_sph_harmonics(l, K_cart) for l in range(lmax + 1)}
-    if F_splines is not None and K_norm_in is not None:
-        Fdict: Dict[Tuple[int, int], np.ndarray] = {}
-        for idx, beta in enumerate(betas, start=1):
-            l = int(getattr(beta, 'lll', getattr(beta, 'angular_momentum', 0)))
-            spl = F_splines.get((l, idx))
-            if spl is None:
-                continue
-            Fdict[(l, idx)] = spl(K_norm_in)
-    else:
-        # Local computation of radial form factors if no precomputed splines provided
-        Fdict = _form_factors_qe(pseudo, K_norm, float(cell_volume))
-    prefactor = (4.0 * np.pi) / np.sqrt(float(cell_volume))
-
-    rows: List[np.ndarray] = []
-    meta: List[dict] = []
-
-    for beta_idx, beta in enumerate(betas, start=1):
-        l = int(getattr(beta, 'lll', getattr(beta, 'angular_momentum', 0)))
-        j_val = float(getattr(beta, 'jjj', l + 0.5))
-        F_on_K = Fdict.get((l, beta_idx))
-        if F_on_K is None:
-            continue
-        radial = prefactor * (1j) ** l * F_on_K
-        Y_real = Y_real_by_l[l]
-
-        for m_label, row_idx in _real_m_index_pairs(l):
-            angular = Y_real[row_idx, :]
-            base_row = radial * angular
-            for atom_id, tau in zip(atom_indices, atom_tau):
-                phase = np.exp(-2j * np.pi * (K_crys @ np.asarray(tau)))
-                row = base_row * phase
-                rows.append(row)
-                meta.append({
-                    'atom': atom_id,
-                    'beta_index': beta_idx,
-                    'l': l,
-                    'j': j_val,
-                    'm': m_label,
-                    'row_index': len(rows) - 1,
-                })
-
-    if rows:
-        projector_array = np.vstack(rows).astype(np.complex128, copy=False)
-    else:
-        projector_array = np.zeros((0, nG), dtype=np.complex128)
-
-    return projector_array, meta
-
-
-def precompute_projector_tables(
-    pseudo,
-    cell_volume: float,
-    q_max: float,
-    q_points: int | None = None,
-) -> Dict[Tuple[int, int], RadialTable]:
-    """Precompute uniformly tabulated projector form factors F_l(q).
-
-    Returns dict keyed by ``(l, beta_index)`` mapping to ``RadialTable``.
-    The function name is kept for compatibility with older callers.
-    """
-    ppmesh = getattr(pseudo, 'pp_mesh', None)
-    ppnl = getattr(pseudo, 'pp_nonlocal', None)
-    if ppmesh is None or ppnl is None:
-        return {}
-    r = np.asarray(ppmesh.pp_r.value, dtype=float)
-    try:
-        rab = np.asarray(ppmesh.pp_rab.value, dtype=float)
-    except Exception:
-        rab = None
-    betas = list(getattr(ppnl, 'pp_beta', []))
-    if not betas:
-        return {}
-    if q_points is None:
-        q_points = max(2048, 2 * len(r))
-    q_grid = make_uniform_q_grid(float(q_max), q_points)
-    kkb, weights = _qe_beta_radial_scheme(r, rab, _kkbeta_of(betas, len(r)))
-    tables: Dict[Tuple[int, int], RadialTable] = {}
-    for idx, beta in enumerate(betas, start=1):
-        l = int(getattr(beta, 'lll', getattr(beta, 'angular_momentum', 0)))
-        raw_beta = np.asarray(beta.value, dtype=float)
-        if r[0] == 0.0 and len(r) > 1:
-            beta_r = np.empty_like(r)
-            beta_r[1:] = raw_beta[1:] / r[1:]
-            beta_r[0] = beta_r[1]
-        else:
-            beta_r = raw_beta / r
-        tables[(l, idx)] = make_projector_table(l, r[:kkb], beta_r[:kkb],
-                                                q_grid, weights)
-    return tables
-
-
-def precompute_projector_splines(
-    pseudo,
-    cell_volume: float,
-    q_max: float,
-    q_points: int | None = None,
-) -> Dict[Tuple[int, int], RadialTable]:
-    """Compatibility wrapper returning radial tables, not SciPy splines."""
-    return precompute_projector_tables(pseudo, cell_volume, q_max, q_points)
-
-
 __all__ = [
     "m_to_idx",
     "mj_grid",
@@ -1149,16 +748,8 @@ __all__ = [
     "alpha_sigma_lj",
     "U_sigma_lj",
     "f_blocks_lj",
-    "E_spin_blocks_for_atom_l",
-    "E_all_l_for_atom",
-    "qe_real_sph_harmonics",
-    "qe_real_sph_harmonics_with_grad",
-    "real_harmonic_slot",
     "build_E_blocks_full",
     "pseudo_has_j_channels",
     "pseudo_soc_strength_ry",
-    "compute_type_projectors_real",
-    "precompute_projector_tables",
-    "precompute_projector_splines",
     "build_local_ionic_potential_on_G_total",
 ]

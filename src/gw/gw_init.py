@@ -3670,7 +3670,7 @@ def _write_fresh_restart(
         get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
         tensors_filename, transverse_wfn_data, wfn, wfns_transverse,
-        write_restart_state_to_h5=None, *, async_close: bool = False):
+        *, async_close: bool = False):
     """Write the authenticated schema-v3 Coulomb + parent-face restart bundle in ONE SlabIO open.
 
     Schema v3 writes ONLY ``psi_parent_y`` (and ``psi_parent_y_transverse``),
@@ -3680,7 +3680,6 @@ def _write_fresh_restart(
     ``async_close=True``, returns the open session so the caller can overlap
     background Lustre writes with post-V_q setup before calling ``.close()``.
     """
-    del write_restart_state_to_h5  # superseded by single-open schema v3 writer
     enk_full, _ = get_enk_bandrange(
         wfn, sym, band_slices.full_range,
         (band_slices.b1, band_slices.b3), nspinor=meta.nspinor)
@@ -3814,7 +3813,7 @@ def _prepare_fresh_isdf(
         bgw_v_grid_fn, centroid_indices, cfg, load_centroids_band_chunked, mesh_xy, meta,
         print0, representation, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
-        write_restart_state_to_h5, *, restart_session_out=None,
+        *, restart_session_out=None,
         return_v_host_spill: bool | None = None):
     """Produce the fitted Coulomb and wavefunction state with restart provenance."""
     from common.parallel_transport import bind_wfn_fingerprint
@@ -3912,7 +3911,7 @@ def _prepare_fresh_isdf(
             basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
             get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
             restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
-            tensors_filename, transverse_wfn_data, wfn, wfns_transverse, write_restart_state_to_h5,
+            tensors_filename, transverse_wfn_data, wfn, wfns_transverse,
             async_close=(restart_session_out is not None))
         if restart_session_out is not None and restart_session is not None:
             restart_session_out.append(restart_session)
@@ -4748,7 +4747,6 @@ def prepare_isdf_and_wavefunctions(
 	return_v_host_spill: bool | None = None,
 ):
 	"""Produce authenticated ISDF state; see docs/architecture/zeta_fit_face_psi_cct.md."""
-	from file_io import write_restart_state_to_h5
 	from common.wfn_transforms import load_centroids_band_chunked
 	from .gw_output import restart_tensor_writes_enabled
 	from .restart_q_storage import (resolve_restart_q_storage_for_run,
@@ -4806,7 +4804,7 @@ def prepare_isdf_and_wavefunctions(
 		        bgw_v_grid_fn, centroid_indices, cfg, load_centroids_band_chunked, mesh_xy, meta,
 		        print0, representation, resolve_restart_q_storage_for_run,
 		        restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
-		        write_restart_state_to_h5, restart_session_out=_restart_sessions,
+		        restart_session_out=_restart_sessions,
 		        return_v_host_spill=return_v_host_spill)
 		else:
 		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_restart_isdf(

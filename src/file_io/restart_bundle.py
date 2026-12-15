@@ -3366,29 +3366,6 @@ def write_1q_face_sharded(
     return True
 
 
-# ---------------------------------------------------------------------------
-# Wave 28E: Contiguous async POSIX I/O consolidated strictly inside SlabIO
-# (thin backward-compatible aliases to file_io._slab_io_contig for unit tests;
-# ZERO raw os.pread/os.pwrite/H5Dget_offset/ALLOC_TIME_EARLY live here).
-# ---------------------------------------------------------------------------
-
-from ._slab_io_contig import (  # noqa: E402, F401
-    AsyncContiguousH5RowPrefetcher,
-    ContiguousH5RowAsyncWriter,
-    _POSIX_IO_CHUNK_BYTES,
-    _contig_strip_gather_y_program,
-    _contig_strip_scatter_y_program,
-    _device_row_blocks,
-    _is_native_byteorder,
-    _pread_exact,
-    _pwrite_exact,
-    commit_posix_h5_file,
-    create_contiguous_3d_dataset_early_alloc,
-    create_contiguous_datasets_early_alloc,
-    probe_contiguous_3d_dataset,
-    probe_contiguous_nd_offsets as probe_contiguous_nd_datasets,
-)
-
 class DiskVStaticSource:
     """Zero-RAM lazy disk-backed ``V_q`` source implementing ``cohsex_sigma``'s static protocol.
 
@@ -4489,25 +4466,6 @@ def read_interaction_orbits(src: str, mu_L: int, print_fn, *, mesh=None):
         f"{int(perm.shape[1])} centroids, {int(np.asarray(tables.q_irr_frac).shape[0])} "
         f"of {int(np.asarray(tables.irr_idx_q).shape[0])} q on the wedge.")
     return tables
-
-
-def read_downfold_inputs(filename, input_file, mesh_xy):
-    """Return authenticated geometry, full-k faces and linear interactions."""
-    if not input_file:
-        raise ValueError("parent_input_file is required")
-    geom = read_downfold_geometry(filename, mesh=mesh_xy)
-    state = load_restart_state_from_h5(filename, mesh_xy)
-    psi, = unfold_parent_faces((state.psi_nmu_parent,), filename, input_file, mesh_xy)
-    state.psi_rmu_Y = jax.lax.with_sharding_constraint(
-        psi, NamedSharding(mesh_xy, P(None, None, None, "y")))
-    state.psi_rmuT_X = jax.lax.with_sharding_constraint(
-        jnp.conj(psi).transpose(0, 3, 1, 2),
-        NamedSharding(mesh_xy, P(None, "x", None, None)))
-    state.psi_nmu_parent = state.psi_mun_parent = None
-    tensors = {name: state.V_qmunu if name == "V_qmunu" else
-               read_munu_tensor_from_h5(filename, name, mesh_xy)
-               for name in geom["present"]}
-    return geom, state, tensors
 
 
 @functools.lru_cache(maxsize=16)

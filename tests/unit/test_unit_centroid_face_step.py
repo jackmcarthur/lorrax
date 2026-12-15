@@ -37,7 +37,7 @@ def _reference():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
     from centroid.refine_face import value_and_grad_face
-    from centroid.refine_objective import RefineValue, band_caps
+    from centroid.refine_probes import RefineValue
     probe_miller, xi = t.complete_probes()
     problem = t._problem(t.brute_couplings(xi, probe_miller))
     rows = t._general_rows()
@@ -46,7 +46,7 @@ def _reference():
     val_f = value_and_grad_face(problem, rows, t.FINE, mesh=one, orbitals="direct", route="owners")
     j_ref, jv_ref, jx_ref = t.referee(rows / lat)
     np.testing.assert_allclose([val_f.value, val_f.j_v, val_f.j_x], [j_ref, jv_ref, jx_ref], rtol=1e-9)
-    caps = band_caps(problem, rows, t.FINE, mesh=one, ibz=False)
+    caps = t.band_referee(rows / lat)
     refine_face.release()
     ref = RefineValue(val_f.value, val_f.j_v, val_f.j_x, val_f.grad, caps)
     return t, problem, rows, ref
@@ -347,7 +347,6 @@ def _occupied_pairs(problem, t):
 def test_exchange_sums_of_the_face_step_are_the_kernels():
     from centroid import refine_face
     from centroid.refine_face import exchange_sums_face
-    from centroid.refine_objective import band_caps
     t, problem, rows, ref = _reference()
     s = t._system()
     tiny = 1e-12 * ref.band_caps[..., 0].max()
@@ -365,7 +364,8 @@ def test_exchange_sums_of_the_face_step_are_the_kernels():
                            for rep in t.REPS_BOX], t.FINE)
     star_j, _, _ = t.referee(closed / np.asarray(t.FINE, dtype=np.float64), qs=reps, weights=mult,
                              couplings=star.couplings)
-    star_caps = band_caps(star, closed, t.FINE, mesh=t._mesh((1, 1)), ibz=False)
+    star_caps = t.band_referee(closed / np.asarray(t.FINE, dtype=np.float64), qs=reps, weights=mult,
+                               couplings=star.couplings)
     for shape in ((1, 1), (2, 2), (3, 1)):
         mesh = t._mesh(shape)
         for orbitals in ("direct", (8, 2.0)):
@@ -402,7 +402,7 @@ def test_estimate_with_validation_probes_against_the_dense_referee():
     summed over the occupied right bands), whose column 1 minus column 0 is the exchange error of the fit."""
     from centroid import refine_face
     from centroid.refine_face import exchange_sums_face, value_and_grad_face
-    from centroid.refine_objective import RefineProblem, band_caps
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_stage import exchange_score
     t, problem, rows, _ = _reference()                                      # problem: the descent's couplings
     s = t._system()
@@ -421,9 +421,7 @@ def test_estimate_with_validation_probes_against_the_dense_referee():
                           q_weight=problem.q_weight, left=(0, 3), right=(3, 3 + t.N_OCC - t.RIGHT[0]),
                           n_occ=3 + t.N_OCC - t.RIGHT[0], ridge_rel=t.RIDGE)
     dense = t.band_referee(rows / lat, couplings=c_val)[:, near]           # (n_k, 3 bands, 3 columns)
-    val_caps = band_caps(validation, rows, t.FINE, mesh=t._mesh((1, 1)), ibz=False)
     val_j, val_jv, val_jx = t.referee(rows / lat, couplings=c_val)
-    np.testing.assert_allclose(val_caps[:, near], dense, rtol=1e-9, atol=1e-12 * dense[..., 0].max())
     in_sample = value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh((1, 1)))
     for shape in ((1, 1), (2, 2), (3, 1)):
         for orbitals in ("direct", (8, 2.0)):
@@ -483,7 +481,7 @@ def test_bounded_transients_change_nothing(monkeypatch):
     """The exchange sums in tiles of left bands, the exact bands summed in chunks of points, and the grids of a k
     built in channel chunks (the routes taken when one piece would not fit) give the numbers of the single piece."""
     from centroid import es_nufft, refine_face as rf
-    from centroid.refine_objective import _g_bounds_from_miller
+    from centroid.refine_probes import _g_bounds_from_miller
     t, problem, rows, _ = _reference()
     s = t._system()
     exact = _occupied_pairs(problem, t)
@@ -526,7 +524,7 @@ def test_two_spinor_components_and_arbitrary_couplings():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
     from centroid.refine_face import exchange_sums_face, value_and_grad_face
-    from centroid.refine_objective import RefineProblem, band_caps
+    from centroid.refine_probes import RefineProblem
     s = t._system()
     rng = np.random.default_rng(17)
     n_k, n_g = s.live.shape
@@ -543,7 +541,7 @@ def test_two_spinor_components_and_arbitrary_couplings():
     rows = t._general_rows(n_points=14, seed=8)
     one = t._mesh((1, 1))
     ref = value_and_grad_face(problem, rows, t.FINE, mesh=one, orbitals="direct", route="owners")
-    ref_caps = band_caps(problem, rows, t.FINE, mesh=one, ibz=False)
+    ref_caps = exchange_sums_face(problem, exact, rows, t.FINE, mesh=one, orbitals="direct", route="owners").band_caps
     refine_face.release()
     assert 0.0 < ref.j_v < 1.0 and ref_caps.shape == (n_k, 4, 3)
     tiny = 1e-12 * ref_caps[..., 0].max()

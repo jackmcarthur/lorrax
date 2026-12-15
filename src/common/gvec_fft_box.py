@@ -72,7 +72,6 @@ __all__ = [
     "fft_box_pad_sentinel",
     "pad_mask",
     "pad_gvecs_to_sentinel",
-    "refuse_padded_gvecs_without_mask",
     "build_sphere_box_index",
 ]
 
@@ -293,114 +292,6 @@ def pad_gvecs_to_sentinel(
     _refuse_sentinel_collision(out, ngk, fft_grid,
                                where="pad_gvecs_to_sentinel")
     return out, ngk.astype(np.int32, copy=False)
-
-
-def refuse_padded_gvecs_without_mask(
-    gvecs, fft_grid=None, *, where: str = "G-list",
-) -> None:
-    """Refuse a single-k ``(nG, 3)`` padded G-list that lost its mask.
-
-    The consumer-side counterpart of :func:`pad_gvecs_to_sentinel`, and
-    it lives here so the two share one invariant instead of two copies of
-    it.  A pad slot is a VALID FFT-box index (it has to be — a gather
-    there must not run off the box), so an unmasked padded list does not
-    crash: it returns a plausible matrix wrong by ``ngkmax − ngk`` extra
-    copies of one component.  Its first caller is
-    ``gw.kin_ion_io.get_kin_ion_k``, where that sits inside H₀'s ~500 eV
-    cancellation.
-
-    Two independent arms, both cheap host reductions over ``(nG, 3)``:
-
-    **(a) The pad marker.**  Pad rows are
-    :func:`fft_box_pad_sentinel`, so on any table this codebase produces,
-    "a row wraps to the sentinel cell" ⇒ "that row is pad", and ONE such
-    row fires.  Needs ``fft_grid``; skipped when the caller cannot supply
-    one.  Tested on the box CELL, not on Miller equality, because the
-    cell is what the ψ gather actually reads.
-
-    *Where (a) is FALSE on a genuinely padded list:* nowhere — every pad
-    row IS the sentinel by construction.
-
-    *Where (a) fires on a genuinely ragged list — a REAL false positive,
-    stated plainly:* if that k's own G-sphere contains the box's Nyquist
-    corner.  :func:`pad_gvecs_to_sentinel` does NOT rule this out for
-    such a k, because its refusal is scoped to rows that HAVE pad, and a
-    ragged single-k list arriving here has none.  What rules it out is
-    measurement, not construction: across every WFN available — the five
-    fixtures under ``tests/`` and the production MoS₂ decks on Perlmutter
-    (36×36×135 grid, 80 Ry, 144 k; 24×24×80, 144 k) — ZERO physical G
-    lands on the corner cell in any k, with max ``|G|`` per axis
-    ``(9, 9, 32)`` against a corner at ``(18, 18, 67)``.  That is a
-    consequence of BGW sizing the FFT box for the DENSITY sphere while
-    this list is the ψ sphere; a deck that violated it would be one whose
-    ψ cutoff reached the density grid's Nyquist corner.  If one ever
-    appears, the fix is to pass ``g_mask`` (the caller always can) or to
-    enlarge the FFT grid — not to weaken the check, whose other direction
-    guards a ~500 eV cancellation.
-
-    **(b) The list is not a set.**  A physical G-sphere holds each Miller
-    index at most once, and the full-BZ unfold ``G ↦ S·G − G_umklapp`` is
-    injective, so it stays a set.  Any duplicate row therefore means
-    padding — whatever the pad value happens to be.  Deliberately
-    pad-value-agnostic: it is the backstop that survives a future change
-    to the marker, and the only arm available without ``fft_grid``.
-
-    *Where (b) is FALSE on a genuinely padded list:* exactly one pad row,
-    with (a) unavailable.  That is the same blind spot the pre-2026-08
-    guard had (it tested for ``> 1`` all-zero row); arm (a) closes it
-    whenever the grid is known.  MEASURED premise for (b): across all
-    five WFN fixtures under ``tests/``, for both ``k='ibz'`` and
-    ``k='full_bz'``, the maximum duplicate count within one k's physical
-    G-list is 0.
-    """
-    g = np.asarray(gvecs)
-    if g.ndim != 2 or g.shape[1] != 3:
-        raise ValueError(
-            f"refuse_padded_gvecs_without_mask: expected (nG, 3), got "
-            f"{g.shape}")
-    n_g = int(g.shape[0])
-    if n_g < 2:
-        return
-    g = g.astype(np.int64, copy=False)
-
-    if fft_grid is not None:
-        grid = np.asarray([int(v) for v in fft_grid], dtype=np.int64)
-        if grid.shape == (3,) and bool((grid > 0).all()):
-            _, sentinel_flat = fft_box_pad_sentinel(tuple(grid))
-            w = g % grid[None, :]
-            flat = w[:, 0] * grid[1] * grid[2] + w[:, 1] * grid[2] + w[:, 2]
-            n_sent = int(np.count_nonzero(flat == sentinel_flat))
-            if n_sent:
-                raise ValueError(
-                    f"{where} has {n_sent} row(s) on the FFT-box pad "
-                    f"sentinel cell {tuple(int(v) // 2 for v in grid)} "
-                    f"(grid {tuple(int(v) for v in grid)}), so it is "
-                    f"ngkmax-padded, but no g_mask was passed.  Pass the "
-                    f"mask from psp.dft_operators.padded_gvectors(...)"
-                    f".at(ik).  Unmasked, those rows add {n_sent} spurious "
-                    f"copies of the Nyquist-corner component to every "
-                    f"matrix element — silently.")
-
-    # (b) Duplicate-row backstop.  Exact integer packing, not hashing:
-    # |G| never approaches 2**20 on any FFT grid, so three components fit
-    # losslessly in one int64 key and ``unique`` is exact.
-    if int(np.abs(g).max(initial=0)) < (1 << 20):
-        key = (((g[:, 0] + (1 << 20)) << 42)
-               | ((g[:, 1] + (1 << 20)) << 21)
-               | (g[:, 2] + (1 << 20)))
-    else:                                # pathological grid: exact, slower
-        key = np.ascontiguousarray(g).view(np.dtype(
-            [('a', g.dtype), ('b', g.dtype), ('c', g.dtype)])).ravel()
-    n_dup = n_g - int(np.unique(key).size)
-    if n_dup:
-        raise ValueError(
-            f"{where} has {n_dup} duplicate row(s), so it is ngkmax-padded "
-            f"(a physical G-sphere is a SET — the full-BZ unfold "
-            f"G ↦ S·G − G_umklapp is injective, so it stays one), but no "
-            f"g_mask was passed.  Pass the mask from "
-            f"psp.dft_operators.padded_gvectors(...).at(ik).  Unmasked, "
-            f"each duplicate re-adds a physical component to every matrix "
-            f"element — silently.")
 
 
 # ===========================================================================

@@ -232,7 +232,7 @@ def apply_trs_G(psi_k: np.ndarray, miller_src: np.ndarray, live_src: np.ndarray,
     applies ``i sigma_y`` for ``n_s == 2`` spinors: ``(T psi)_0 = conj(psi_1), (T psi)_1 = -conj(psi_0)``.
     Works for both non-TRIM pairs ``(k, -k)`` and TRIM points ``(k, k)`` where ``2 k in Z^3``.
     """
-    from .refine_objective import _G_PACK_OFF, _pack_g_int64
+    from .refine_probes import _G_PACK_OFF, _pack_g_int64
 
     psi_k = np.asarray(psi_k, dtype=np.complex128)
     nb, ns, ng = psi_k.shape

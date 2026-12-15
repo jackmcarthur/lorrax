@@ -622,7 +622,6 @@ _DRIVER_PLUMBING_BUDGET = {
     "psp.run_nscf": 0,
     "psp.get_dipole_mtxels": 0,
     "psp.run_sternheimer": 0,
-    "psp.kpm_dos": 0,
     "psp.orbital_magnetization": 0,
     "gw.eqp_bgw": 0,
     "postprocess.rotate_wfn_to_qp": 0,
@@ -645,7 +644,6 @@ _DRIVER_PLUMBING_BUDGET = {
     # they ran a 1x1 mesh with no warning — is fixed (2026-08-27) and is now
     # gated in section 5b, not described here.
     "bse.bse_gmres": 1,
-    "bse.bse_w_exact": 1,
 }
 
 
@@ -1484,17 +1482,17 @@ def test_no_bse_driver_defaults_its_mesh_shape(sources):
             seen.append((mod, flag))
             if default not in ("None", "<absent>"):
                 bad.append((mod, line, flag, default))
-    # Exact, not a floor.  At ``>= 8`` two declarations could vanish with the
+    # Exact, not a floor.  At ``>= 4`` two declarations could vanish with the
     # gate still green — a driver losing its --px/--py silently reverts to
     # whatever its main() does with the missing attribute, which is the class
-    # of defect this section exists for.  Four drivers x two flags = 8 (the FEAST
-    # driver, ``bse_feast``'s ``__main__``, was retired 2026-11-27, and the KPM
-    # driver, ``bse_kpm``, 2026-12-01); if another
+    # of defect this section exists for.  Two drivers x two flags = 4
+    # (``bse_feast`` retired 2026-11-27, ``bse_kpm`` 2026-12-01, and
+    # ``bse_w_exact`` unregistered CLI tail removed 2026-12-15); if another
     # driver is added, edit this literal deliberately (rule: prefer
     # the sufficient check over the merely necessary one).
-    assert len(seen) == 6, (
-        f"{len(seen)} --px/--py declarations found in src/bse/, expected 6 "
-        f"(three drivers x two flags): {seen}.  Either a driver stopped "
+    assert len(seen) == 4, (
+        f"{len(seen)} --px/--py declarations found in src/bse/, expected 4 "
+        f"(two drivers x two flags): {seen}.  Either a driver stopped "
         f"declaring its mesh flags, or one was added and this literal is "
         f"stale — both need a human, neither is a pass")
     assert not bad, (
@@ -2028,7 +2026,6 @@ def scan_refit_host_replication(source, mod):
         "gw.v_q_g_flat": {"coulomb_gram_gflat", "_gflat_gram_program"},
         "gw.lr_channels": {"read_channel_rows", "begin", "finish", "_lr_programs"},
         "bse.bse_densify": {"_srlr_terms", "_unfold_lr_channels", "_add_rank_lr"},
-        "file_io.tagged_arrays": {"write_lr_channels_to_h5"},
         "bse.bsemat_export": {
             "_canonical_psi", "_psi_views", "_band_face", "_rotate_psi",
             "_gauge_unitaries", "htransform_window", "_parent_columns",
@@ -2060,7 +2057,6 @@ def scan_refit_host_replication(source, mod):
     fields = {
         "gw.lr_channels": {"F", "F_run", "Fchi", "chiFh", "FchiW", "Ft", "chi0_q", "W_q"},
         "bse.bse_densify": {"Ft", "A", "A_c", "A_f", "W_q", "rows_full"},
-        "file_io.tagged_arrays": {"Ft"},
         "bse.bsemat_export": {
             "psi", "psi_win", "psi_1", "psi_2", "psi_v", "psi_c", "psi_v_b", "psi_c_b",
             "psi_v_X", "psi_v_Y", "psi_c_X", "psi_c_Y", "psi_rmu_Y", "src_v", "src_c",
@@ -2203,8 +2199,6 @@ def test_the_lr_and_export_host_field_ratchet_rejects_historical_production():
          '    Ft = np.stack(rows_full, axis=1)\n'),
         ('file_io.restart_bundle', 'def read_lr_channels():\n'
          '    out = {k: g[k][()] for k in ("Ft", "P", "gvec", "v", "q_frac")}\n'),
-        ('file_io.tagged_arrays', 'def write_lr_channels_to_h5():\n'
-         '    arrays = dict(Ft=np.asarray(Ft), P=np.asarray(P))\n'),
         ('bse.bsemat_export', 'def htransform_window():\n'
          '    psi, enk = np.asarray(rep(bundle.psi_rmu_Y)), np.asarray(rep(bundle.enk_full))\n'),
         ('bse.bsemat_export', 'def _parent_columns():\n'
@@ -2245,9 +2239,6 @@ def test_the_host_field_ratchet_allows_owned_staging_and_small_metadata():
         'file_io.restart_bundle': ('def read_lr_channels():\n'
             '    out = {k: g[k][()] for k in ("P", "gvec", "v", "q_frac")}\n'
             '    shape = tuple(g["Ft"].shape)\n'),
-        'file_io.tagged_arrays': ('def write_lr_channels_to_h5():\n'
-            '    arrays = dict(P=np.asarray(P), gvec=np.asarray(gvec))\n'
-            '    io.write_slab("W0_lr/Ft", Ft)\n'),
         'bse.bsemat_export': ('def gauge_map(psi):\n'
             '    r_mu = np.asarray(centroid_frac)\n'
             '    el = np.asarray(header["energies"])\n'

@@ -154,7 +154,6 @@ def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False, deck=N
 def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
-    from centroid.refine_objective import band_caps
     from centroid.refine_stage import exchange_score, near_gap_bands
     args = _args(refine_sketch="0,0,0")
     out, ctx, wfn, lines = _run(args, energy_scale=40.0)                    # 4 of the 6 left bands are near the gap
@@ -221,7 +220,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     near = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
     assert near.tolist() == [False, False, True, True, True, True]
     assert ctx.left_rel == t.LEFT and ctx.n_occ_rel == t.N_OCC              # the context keeps the original axis
-    end_val_caps = band_caps(validation._replace(couplings=c_val), out.rows, out.lattice, mesh=one, ibz=False)
+    end_val_caps = t.band_referee(out.rows / lattice, couplings=c_val)
     _, end_val_jv, end_val_jx = t.referee(out.rows / lattice, couplings=c_val)
     want = exchange_score(end_val_caps, near, q_weight_sum=8.0)
     for mine, theirs in (("x_near", "near_rms"), ("x_near_max", "near_max"), ("x_near_kmean", "near_kmean"),
@@ -237,7 +236,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     np.testing.assert_allclose(r["x_signed"], 1e3 * 13.605693122994 / 8.0 * (dense[..., 1] - dense[..., 0]),
                                rtol=1e-7, atol=1e-7 * np.abs(brute["signed"]).max())
     # ... and not the in-sample figure of the probes the points were moved on
-    end_caps = band_caps(host, out.rows, out.lattice, mesh=one, ibz=False)
+    end_caps = t.band_referee(out.rows / lattice, couplings=c_descent)
     in_sample = exchange_score(end_caps, near, q_weight_sum=8.0)
     assert abs(r["x_near"] - in_sample["near_rms"]) > 1e-3 * in_sample["near_rms"]
 
@@ -512,10 +511,7 @@ def test_face_options_and_its_memory_gate(monkeypatch):
         refine_stage.prepare_refine_context(_args(), wfn, wfn.symmetry(), t.BOX, group=(None, None), windows=windows,
                                             deck=_deck(), mesh=mesh, log=SimpleNamespace(info=lambda s: None))
 
-    # the gate: the face step is judged by its own estimate, the kernel's is not consulted
-    def never(**kw):
-        raise AssertionError("the kernel's estimate judged the face step")
-    monkeypatch.setattr(refine_stage, "device_bytes_estimate", never)
+    # the gate: the face step is judged by its own estimate
     monkeypatch.setattr(refine_stage, "_device_limit", lambda deck: 80e9)
     call = lambda n, strict=False, **kw: refine_stage.refine_policy(_args(**kw), wfn, _deck(), windows, t.BOX,
                                                                     (None, None), n, mesh, strict=strict)
@@ -891,7 +887,7 @@ def test_face_stage_behind_the_real_loader(tmp_path):
     kw = dict(group=group, windows=windows, deck=deck, mesh=mesh, log=log)
     refine_face.release()
     ctx = prepare_refine_context(args, wfn, sym, fft, n_points=len(rows), **kw)
-    assert ctx.face is not None and ctx.ibz_table is None and ctx.coarse_k_idx is None and ctx.sym_group is None
+    assert ctx.face is not None and ctx.coarse_k_idx is None and ctx.sym_group is None
     assert ctx.kgrid_refine == ctx.kgrid_full == (5, 5, 1) and len(ctx.kpts) == len(ctx.q_all) == 25
     assert ctx.face.sizes == (32, 32, 64) and all(b[2] for b in ctx.face.blocks)       # 5, 3 and 4 bands: exact
     res = refine_selection(args, wfn, sym, rows, fft, accept_cap=True, context=ctx, **kw)

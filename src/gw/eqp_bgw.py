@@ -446,65 +446,8 @@ def on_shell_z_factor(operand, *, print_fn=None, what="eqp1") -> np.ndarray:
 	return z
 
 
-def _implied_vxc_window_ev() -> tuple[float, float]:
-	"""The physical window for ``V_xc = E_DFT − (kin_ion + V_H)``, in eV.
-
-	Single-sources the bounds from ``gw.gw_output`` when that module
-	exposes them, so the writer-side gate and the driver-side
-	``_warn_on_unphysical_h0`` can never drift apart.  The literals below
-	are the same numbers, kept as a fallback so this module stays
-	importable on its own (the post-hoc ``python -m gw.eqp_bgw`` CLI does
-	not otherwise need the driver).
-	"""
-	try:
-		from . import gw_output as _gwo
-		return (float(getattr(_gwo, "_VXC_IMPLIED_MIN_EV", -50.0)),
-		        float(getattr(_gwo, "_VXC_IMPLIED_MAX_EV", 2.0)))
-	except ImportError:
-		return (-50.0, 2.0)
-
-
-def _warn_on_unphysical_implied_vxc(
-	*, e_dft_ev, kin_ion_diag_ev, hartree_diag_ev,
-) -> None:
-	"""Gate the mean-field side of eqp{0,1} on the DFT eigenvalue identity.
-
-	``E_DFT = ⟨T+V_ion+V_NL⟩ + ⟨V_H⟩ + ⟨V_xc⟩`` is exact, so a correct run
-	must reproduce a physical ``V_xc = E_DFT − (kin_ion + V_H)``
-	band-by-band.  That is the invariant this checks.
-
-	Why not check the QP shift itself.  The first version of this gate
-	bracketed ``Δ = eqp0 − E_DFT`` at ±50 eV, reasoning that GW moves
-	states by a few eV.  That is **wrong for deep states**: Δ = Σ_xc −
-	V_xc, and semicore bands carry bare-exchange Σ_x of order −100 eV
-	against an equally large V_xc, so a perfectly healthy run legitimately
-	shows |Δ| ≫ 50 eV.  It fired on 72 of 120 states of the cohsex_debug
-	fixture — a run that simultaneously reproduced its reference eqp to
-	1e-6 eV.  The implied-V_xc form has no such sensitivity: the large,
-	legitimate Σ_xc cancels out of it entirely, because Σ never enters.
-
-	This is deliberately the same invariant, and the same window, as
-	``gw_output._warn_on_unphysical_h0``.
-
-	**Status:** since AD, :func:`assemble_eqp` runs the live-field
-	``_warn_on_unphysical_h0`` for BOTH entry points, so this function is
-	no longer on the live path.  It is retained as (a) the fallback the
-	assembly uses when ``gw.gw_output`` is not importable (no jax on the
-	host — the post-hoc CLI's own environment) and (b) the ``common.sanity``
-	spelling of the same bracket, which the pure-python gate suite calls
-	directly.  Warn-only; prints nothing on a healthy run.
-	"""
-	from common import sanity
-
-	if not sanity.sanity_enabled():
-		return
-	implied_vxc = (np.asarray(e_dft_ev, dtype=np.float64)
-	               - (np.asarray(kin_ion_diag_ev, dtype=np.float64)
-	                  + np.real(np.asarray(hartree_diag_ev))))
-	lo, hi = _implied_vxc_window_ev()
-	sanity.check_in_range(
-		"implied Vxc = E_DFT − (kin_ion + V_H)", implied_vxc, lo, hi,
-		unit="eV")
+_VXC_IMPLIED_MIN_EV = -50.0
+_VXC_IMPLIED_MAX_EV = 2.0
 
 
 def compute_eqp_diag(
@@ -872,26 +815,58 @@ def assemble_eqp(
 	)
 
 
-def _warn_on_unphysical_h0(**kwargs):
-	"""The live-field mean-field gate, single-sourced from the driver.
+def _warn_on_unphysical_h0(
+	*,
+	e_dft_ev: np.ndarray,
+	kin_ion_diag_ev: np.ndarray,
+	hartree_diag_ev: np.ndarray,
+	print_fn=print,
+) -> np.ndarray:
+	"""Flag a corrupted mean-field H₀ before it reaches eqp{0,1}.dat.
 
-	Lives in ``gw.gw_output`` (with its window constants) because that is
-	where the diagnosis text belongs; imported lazily here so this module
-	stays importable on its own for the post-hoc CLI, exactly as
-	:func:`_implied_vxc_window_ev` does.  If the driver is not importable
-	(no jax on the host) the assembly falls back to the local
-	warn-only bracket rather than skipping the check.
+	Checks the DFT eigenvalue identity ``V_xc = E_DFT − (kin_ion + V_H)``
+	band-by-band against ``[_VXC_IMPLIED_MIN_EV, _VXC_IMPLIED_MAX_EV]`` eV.
+	Called from :func:`assemble_eqp` for both the live driver and the
+	post-hoc CLI.
 	"""
-	try:
-		from . import gw_output as _gwo
-	except ImportError:
-		_warn_on_unphysical_implied_vxc(
-			e_dft_ev=kwargs["e_dft_ev"],
-			kin_ion_diag_ev=kwargs["kin_ion_diag_ev"],
-			hartree_diag_ev=kwargs["hartree_diag_ev"],
+	implied_vxc_ev = np.asarray(e_dft_ev, dtype=np.float64) - (
+		np.asarray(kin_ion_diag_ev, dtype=np.float64)
+		+ np.asarray(hartree_diag_ev, dtype=np.float64)
+	)
+	if implied_vxc_ev.size == 0:
+		return implied_vxc_ev
+	lo, hi = float(implied_vxc_ev.min()), float(implied_vxc_ev.max())
+	n_bad = int(
+		np.count_nonzero(
+			(implied_vxc_ev < _VXC_IMPLIED_MIN_EV)
+			| (implied_vxc_ev > _VXC_IMPLIED_MAX_EV)
 		)
-		return None
-	return _gwo._warn_on_unphysical_h0(**kwargs)
+	)
+	log.debug(
+		"  H0 check: implied Vxc = E_DFT - "
+		"(kin_ion + V_H[exact, live G-space]) in "
+		f"[{lo:.3f}, {hi:.3f}] eV over {implied_vxc_ev.size} (k,n)"
+	)
+	if n_bad == 0:
+		return implied_vxc_ev
+	k_bad, n_band_bad = np.unravel_index(
+		int(np.argmax(np.abs(implied_vxc_ev))), implied_vxc_ev.shape)
+	from common import sanity
+	sanity.warn(
+		"H0 = kin_ion + V_H[exact, live G-space] is UNPHYSICAL — "
+		f"{n_bad} of {implied_vxc_ev.size} (k,n) have an implied Vxc outside "
+		f"[{_VXC_IMPLIED_MIN_EV:.0f}, {_VXC_IMPLIED_MAX_EV:.0f}] eV "
+		f"(worst: k={int(k_bad)} n={int(n_band_bad)}, "
+		f"Vxc={float(implied_vxc_ev[k_bad, n_band_bad]):.3f} eV).  "
+		"eqp0/eqp1/eqp_g0w0 are NOT trustworthy.  Sigma may still be fine — "
+		"the mean-field side is what failed.  "
+		"H0 is fully exact here, so raising the centroid count will not help. "
+		"Check that kin_ion.h5 and WFN.h5 came from this deck, including "
+		"sys_dim and the occupied-band count.  "
+		"Cross-check H0 against pw2bgw's kih.dat.",
+		print_fn=print_fn,
+	)
+	return implied_vxc_ev
 
 
 def write_eqp_bgw_pair(

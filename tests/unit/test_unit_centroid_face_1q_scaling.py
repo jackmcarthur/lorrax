@@ -29,7 +29,7 @@ def test_finite_difference_gradient_exact_on_fft_grid_points_scalar_and_spinor()
     """Central finite-difference gradient check on exact FFT-grid points (closes T10 FACE_NUFFT cusp trap)."""
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face as rf
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_stage import FACE_NUFFT
 
     assert FACE_NUFFT == (6, 1.5)
@@ -82,7 +82,6 @@ def test_1q_cholesky_mesh_and_recycled_pcg_hits_and_parity(monkeypatch):
     """Point-sharded 1-q Cholesky + Subtiled Gram + Recycled-L PCG matches kernel/owners to < 1e-10 and gets PCG hits."""
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face as rf
-    from centroid.refine_objective import band_caps
 
     probe_miller, xi = t.complete_probes()
     problem = t._problem(t.brute_couplings(xi, probe_miller))
@@ -95,7 +94,7 @@ def test_1q_cholesky_mesh_and_recycled_pcg_hits_and_parity(monkeypatch):
 
     one = t._mesh((1, 1))
     ref0 = rf.value_and_grad_face(problem, rows0, fine_big, mesh=one, orbitals="direct", route="owners")
-    ref0_caps = band_caps(problem, rows0, fine_big, mesh=one, ibz=False)
+    ref0_caps = rf.exchange_sums_face(problem, problem, rows0, fine_big, mesh=one, orbitals="direct", route="owners").band_caps
     rf.release()
 
     monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
@@ -150,7 +149,7 @@ def test_trs_3x3x1_exact_k_and_q_reduction_scalar_and_spinor():
     """Real orthonormal sketch + TRIM pairing satisfies G_{-q}=conj(G_q) to 1e-15 and exact 9->5 q parity."""
     from types import SimpleNamespace
     from centroid import refine_face as rf
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import apply_sketch, apply_trs_G, sketch_plan, trs_pair_trim_blocks
     from centroid.refine_stage import _pair_q_table, _trs_k_map, _trs_q_selection
     from tests.unit import test_unit_centroid_refine as t

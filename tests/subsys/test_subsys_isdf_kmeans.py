@@ -554,7 +554,7 @@ def _mesh(shape):
 
 def _make_sym_problem(couplings, *, qs=None, weights=None, left=None, right=None, n_occ=None,
                       with_sym=True, with_energies=True, read_counter=None):
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     s = _ref._system()
     qs = list(range(len(s.kpts))) if qs is None else list(qs)
     left = _ref.LEFT if left is None else left
@@ -685,19 +685,15 @@ def test_es_nufft_value_grad_and_bloch_pullback_parity():
     assert float(np.max(np.abs(bgrad_ep - bgrad_ep_ref))) < 1e-10 * float(np.max(np.abs(bgrad_ep_ref)))
 
 
-# ── 2. Full-BZ parity: face objective vs referee, band_caps q/k/stream_k, dispatch policy, 1-dev vs 4-dev ───────
+# ── 2. Full-BZ parity: face objective vs referee & FD gradient ─────────────────────────────────────────────────
 def test_objective_full_bz_nufft_and_sharding_modes_parity():
     from centroid import refine_face as rf
-    from centroid import refine_objective as ro
-    one, four = _mesh((1, 1)), _mesh((2, 2))
+    one = _mesh((1, 1))
     probe_miller, xi = _ref.complete_probes()
     c_exact = _ref.brute_couplings(xi, probe_miller)
     prob = _make_sym_problem(c_exact, with_sym=False)
     rows = _ref._general_rows(n_points=18, seed=7)
     lat = np.asarray(_ref.FINE, dtype=np.float64)
-
-    assert ro._UB_W_DEFAULT == 9
-    assert not hasattr(ro, "_should_use_nufft_psi")
 
     ref_f = rf.value_and_grad_face(prob, rows, _ref.FINE, mesh=one, orbitals="direct", route="owners")
     rf.release()
@@ -706,70 +702,11 @@ def test_objective_full_bz_nufft_and_sharding_modes_parity():
     grad_fd = _ref.referee_grad(rows / lat)
     assert np.linalg.norm(ref_f.grad - grad_fd) < 1e-7 * np.linalg.norm(grad_fd)
 
-    # Test band_caps across full-BZ sharding/streaming modes vs 1-dev reference
-    caps_q1 = ro.band_caps(prob, rows, _ref.FINE, mesh=one, shard_mode="q", stream_k=False, ibz=False)
-    for mesh, sm, sk in (
-        (one, "q", True),
-        (four, "q", False),
-        (four, "k", False),
-        (four, "k", True),
-    ):
-        got = ro.band_caps(prob, rows, _ref.FINE, mesh=mesh, shard_mode=sm, stream_k=sk, ibz=False)
-        np.testing.assert_allclose(got, caps_q1, rtol=1e-12, atol=1e-12 * float(np.abs(caps_q1).max()))
-
-    # Wave 20 dispatch policies: _should_use_kconv + _choose_shard_mode (CrI3 3x3, Si 4^3, CrI3 4x4/8x8)
-    bud_40, bud_80 = int(35.2e9), int(70.4e9)
-    dummy_kg = ((3, 3, 1), None, None, None)
-    # CrI3 3x3 80 Ry (nk=9, nq=9, P=4, ns=2, n_u=3, m_pad=2240, full-BZ): NEVER fires auto, and HBM gate rejects True!
-    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, True, False, False, False, bud_80,
-                                    use_kconv="auto", n_dev=4)
-    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, False, False, False, False, bud_80,
-                                    use_kconv="auto", n_dev=4)
-    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, True, False, False, False, bud_80,
-                                    use_kconv=True, n_dev=4)
-    # Small full-BZ with shard_k=True: auto is ALWAYS False, explicit True works when it fits HBM
-    assert not ro._should_use_kconv(dummy_kg, 64, 64, 64, 2, 1, 64, False, True, False, False, False, bud_40,
-                                    use_kconv="auto", n_dev=4)
-    assert ro._should_use_kconv(dummy_kg, 64, 64, 64, 2, 1, 64, False, True, False, False, False, bud_40,
-                                use_kconv=True, n_dev=4)
-    # Full-BZ not shard_k: fires auto iff nq_loc >= 12 * ns (e.g. nq=48, P=4 -> nq_loc=12 >= 12*1, < 12*2)
-    assert ro._should_use_kconv(dummy_kg, 48, 64, 64, 2, 1, 128, False, False, False, False, False, bud_40,
-                                use_kconv="auto", n_dev=4)
-    assert not ro._should_use_kconv(dummy_kg, 48, 64, 64, 2, 2, 128, False, False, False, False, False, bud_40,
-                                    use_kconv="auto", n_dev=4)
-    # IBZ auto: fires iff nk >= 16 and n_q >= 4 (Si 4^3, CrI3 4x4, CrI3 8x8 -> True; nk=9 -> False)
-    assert ro._should_use_kconv(dummy_kg, 8, 64, 64, 3, 1, 640, False, False, True, True, True, bud_40,
-                                use_kconv="auto", n_dev=4, nk_par=8)
-    assert ro._should_use_kconv(dummy_kg, 16, 16, 16, 2, 2, 1024, False, False, True, True, True, bud_40,
-                                use_kconv="auto", n_dev=4, nk_par=6)
-    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 2, 2, 256, False, False, True, True, True, bud_40,
-                                    use_kconv="auto", n_dev=4, nk_par=5)
-    # _choose_shard_mode: full-BZ always uses 'k' when psi_bytes exceeds threshold (including nk=9 CrI3 3x3)
-    assert ro._choose_shard_mode("auto", 4, 9, 9, 22 << 30, bud_80, ng=76533) == "k"
-    assert ro._choose_shard_mode("auto", 4, 8, 8, 22 << 30, bud_80, ng=76533) == "k"
-    assert ro._choose_shard_mode("k", 1, 9, 9, 1 << 20, bud_80, ng=76533) == "q"
-
-    # Mode-1 prewarm q_sel match: non-ROCm passes q_sel != None so MathDx prewarms bit-16 variant
-    import ffi.fft as _ff
-    seen_qsel: list = []
-    orig_mk = _ff.make_fused_conv_kparent
-
-    def _spy_mk(*a, **kw):
-        seen_qsel.append(kw.get("q_sel"))
-        return orig_mk(*a, **kw)
-
-    ro._KCONV_CACHE.clear()
-    with patch.object(_ff, "make_fused_conv_kparent", side_effect=_spy_mk):
-        ro._kconv_plan_cached(prob, None, four, ro._window_plan(prob.left, prob.right, prob.n_occ), 1, 32, 4, False, False)
-    assert seen_qsel and all(qs is not None for qs in seen_qsel), f"expected q_sel prewarm, got {seen_qsel}"
-    ro._KCONV_CACHE.clear()
-
 
 def test_sampling_metric_disjoint_segments_zero_redundant_ifft_and_stash(monkeypatch):
     """Multi-segment build_feature_metric_diagonal IFFTs each band ONCE and preserves retain_psi_out stash."""
     import gw.qsgw_density as qd
-    from wfn_loader import IBZRows, WfnLoader
-    from centroid import refine_objective as ro
+    from wfn_loader import WfnLoader
     from centroid.sampling_metric import build_feature_metric_diagonal
 
     four = _mesh((2, 2))
@@ -811,61 +748,18 @@ def test_sampling_metric_disjoint_segments_zero_redundant_ifft_and_stash(monkeyp
     np.testing.assert_allclose(rho_l, rho_l_ref, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(rho_r, rho_r_ref, rtol=1e-13, atol=1e-13)
 
-    # Verify retain_psi_out stash resharding ('full', 'ng', 'k') across non-uniform segment widths (3, 2, 2)
-    ref_psi = np.asarray(wfn.load(bands=(0, 7), k=IBZRows(tuple(int(p) for p in stash["parents"]))))[:, :7]
-    for kind in ("full", "ng", "k"):
-        stash_copy = dict(stash, shards={k: [a.copy() for a in v] for k, v in stash["shards"].items()})
-        res = ro._reshard_stash_to_local_host(stash_copy, 0, 7, four, kind)
-        if kind == "full":
-            np.testing.assert_array_equal(res, ref_psi)
-        elif kind == "ng":
-            arr_ng, g_lo, g_hi = res
-            np.testing.assert_array_equal(arr_ng, ref_psi[:, :, :, g_lo:g_hi])
-        else:
-            for ki, arr_k in res.items():
-                np.testing.assert_array_equal(arr_k, ref_psi[ki])
 
-
-# ── 3. Wave 12 Closure #1: nl == nocc (L == O) merged bl + bo exact parity vs general 3-slot & referee ────────────
+# ── 3. nl == nocc (L == O) finite-difference verification via value_and_grad_face ──────────────────────────────
 def test_w12_nl_eq_nocc_merged_bl_bo_exact_parity():
-    from centroid import refine_objective as ro
-    one, four = _mesh((1, 1)), _mesh((2, 2))
+    from centroid import refine_face as rf
+    one = _mesh((1, 1))
     s = _ref._system()
-    # Window with L == O == (0, 4), R == (0, 7), n_occ == 4
     left_lo, right_lo, n_occ = (0, 4), (0, 7), 4
-    plan_merged = ro._window_plan(left_lo, right_lo, n_occ)
-    assert plan_merged.n_u == 2
-    assert plan_merged.idx_l == 0 and plan_merged.idx_o == 0 and plan_merged.idx_r == 1
-
-    # Verify L == R and L == R == O deduplication too
-    plan_lr = ro._window_plan((0, 7), (0, 7), 4)
-    assert plan_lr.n_u == 2 and plan_lr.idx_l == 0 and plan_lr.idx_r == 0 and plan_lr.idx_o == 1
-    plan_all = ro._window_plan((0, 4), (0, 4), 4)
-    assert plan_all.n_u == 1 and plan_all.idx_l == 0 and plan_all.idx_r == 0 and plan_all.idx_o == 0
-
-    # Build physical probe couplings for L=(0,4), R=(0,7) (slice of exact grid pair densities)
     n_k = len(s.kpts)
     probe_miller, xi = _ref.complete_probes()
     c_lo = _ref.brute_couplings(xi, probe_miller)[:, :, :, :4, :]
     n_p, n_l, n_r = c_lo.shape[1], c_lo.shape[3], c_lo.shape[4]
-
-    rows, _ = _closed_fine_rows()
     prob_full = _make_sym_problem(c_lo, left=left_lo, right=right_lo, n_occ=n_occ, with_sym=False)
-    prob_ibz = _make_sym_problem(c_lo, left=left_lo, right=right_lo, n_occ=n_occ, with_sym=True)
-
-    # Merged 2-slot band_caps execution (full-BZ 1-dev, full-BZ 4-dev, IBZ 1-dev, IBZ 4-dev)
-    from centroid import refine_face as rf
-    caps_m1 = ro.band_caps(prob_full, rows, _ref.FINE, mesh=one, ibz=False)
-    caps_m4 = ro.band_caps(prob_full, rows, _ref.FINE, mesh=four, ibz=False)
-    caps_ibz1 = ro.band_caps(prob_ibz, rows, _ref.FINE, mesh=one, ibz=True)
-    caps_ibz4 = ro.band_caps(prob_ibz, rows, _ref.FINE, mesh=four, ibz=True)
-    scale_c = float(np.abs(caps_m1).max())
-    np.testing.assert_allclose(caps_m4, caps_m1, rtol=1e-12, atol=1e-12 * scale_c)
-    np.testing.assert_allclose(caps_ibz4, caps_ibz1, rtol=1e-12, atol=1e-12 * scale_c)
-    # Well-conditioned check (ridge=1e-4) confirms merged 2-slot IBZ matches full-BZ to < 1e-12!
-    r_wc_full = ro.band_caps(prob_full._replace(ridge_rel=1e-4), rows, _ref.FINE, mesh=one, ibz=False)
-    r_wc_ibz = ro.band_caps(prob_ibz._replace(ridge_rel=1e-4), rows, _ref.FINE, mesh=one, ibz=True)
-    np.testing.assert_allclose(r_wc_ibz, r_wc_full, rtol=1e-11, atol=1e-11 * float(np.abs(r_wc_full).max()))
 
     # Fourth-order finite difference verification for nl == nocc via value_and_grad_face
     rows_fd = _ref._general_rows(n_points=12, seed=19)
@@ -873,6 +767,7 @@ def test_w12_nl_eq_nocc_merged_bl_bo_exact_parity():
     rf.release()
     lat = np.asarray(_ref.FINE, dtype=np.float64)
     h = 1e-4
+
     def _eval_u(u):
         x = np.stack([_ref._fourier(s.psi[i, :, 0], s.miller[i], s.kpts[i], u) for i in range(n_k)])
         nv = dv = nx = dx = 0.0
@@ -903,151 +798,8 @@ def test_w12_nl_eq_nocc_merged_bl_bo_exact_parity():
             assert abs(res_fd.grad[pt_i, d] - g_fd) < 1e-7 * max(1.0, abs(g_fd))
 
 
-# ── 4. IBZ k-table + Fix #5 pre-screen + Closure #2 hoist/stacked fold + star=True + orbit_grad ──────────────────
-def test_ibz_k_table_prescreen_hoist_orbit_grad_and_stars():
-    from centroid import refine_objective as ro
-
-    one, four = _mesh((1, 1)), _mesh((2, 2))
-    s = _ref._system()
-    probe_miller, xi = _ref.complete_probes()
-    c_exact = _ref.brute_couplings(xi, probe_miller)
-    prob = _make_sym_problem(c_exact, with_sym=True, with_energies=True)
-
-    # 4a. IBZ reduction finds nk_ibz < nk on C4v crystal
-    tbl = ro.build_ibz_k_table(prob, time_reversal=False, tol=1e-10)
-    assert tbl is not None and tbl.nk_ibz < tbl.nk
-
-    # 4b. Wave 11 Fix #5 pre-screen fast reject: break symmetry on the lowest band and spy on full copy
-    class _SpyArray:
-        def __init__(self, arr):
-            self._arr = np.asarray(arr, dtype=np.complex128)
-            self.shape = self._arr.shape
-            self.full_copied = False
-
-        def __getitem__(self, key):
-            return self._arr[key]
-
-        def __array__(self, dtype=None, copy=None):
-            self.full_copied = True
-            return np.asarray(self._arr, dtype=dtype)
-
-    # Break symmetry on an actual non-parent child k (k_to_ibz maps child -> parent != child)
-    child_ks = [ik for ik in range(len(s.kpts)) if int(tbl.parent_k[tbl.k_to_ibz[ik]]) != ik]
-    assert child_ks, "expected at least one IBZ child k-point"
-    k_child = child_ks[0]
-    psi_broken = s.psi.copy()
-    psi_broken[k_child, 1, :, :] *= -1.0  # break spatial symmetry at child k while preserving energies
-    psi_broken[k_child, 1, 0, 0] += 0.35
-    psi_broken[k_child, 1] /= np.linalg.norm(psi_broken[k_child, 1])
-    spy = _SpyArray(psi_broken)
-    prob_broken = _make_sym_problem(c_exact, with_sym=True, with_energies=True)
-    # Build table using spy psi_array -> must reject k_child -> parent on pre-screen
-    tbl_broken = ro.build_ibz_k_table(prob_broken, time_reversal=False, tol=1e-10, psi_array=spy)
-    assert tbl_broken is None or tbl_broken.nk_ibz > tbl.nk_ibz
-    # Verify breaking EVERY non-Gamma k on the pre-screen band (band 0) rejects cleanly without full __array__ copy
-    psi_all_broken = s.psi.copy()
-    rng_b = np.random.default_rng(999)
-    for ik in range(1, len(s.kpts)):
-        psi_all_broken[ik, 0] += 0.5 * rng_b.standard_normal(psi_all_broken[ik, 0].shape)
-        psi_all_broken[ik, 0] /= np.linalg.norm(psi_all_broken[ik, 0])
-    spy_all = _SpyArray(psi_all_broken)
-    assert ro.build_ibz_k_table(prob_broken, time_reversal=False, tol=1e-10, psi_array=spy_all) is None
-    assert not spy_all.full_copied, "Fix #5 pre-screen must reject broken symmetry without copying all bands!"
-
-    # 4c. IBZ vs full-BZ exact band_caps parity (1-dev & 4-dev, stream_k, star-reduced q, non-closed fallback)
-    rows_closed, _ = _closed_fine_rows()
-    full_ref = ro.band_caps(prob, rows_closed, _ref.FINE, mesh=one, ibz=False)
-    want_m = _ref._multiplet_sums(full_ref)
-    tiny = 1e-10 * float(np.abs(want_m).max())
-    for mesh, sk in ((one, False), (four, False), (one, True)):
-        got = ro.band_caps(prob, rows_closed, _ref.FINE, mesh=mesh, ibz=True, stream_k=sk)
-        np.testing.assert_allclose(_ref._multiplet_sums(got), want_m, rtol=1e-8, atol=tiny)
-
-    # 4d. Star-reduced q with IBZ matches full-BZ after k-orbit mean (< 1e-8)
-    from centroid.refine_stage import orbit_mean
-    reps, mult = _ref._stars()
-    prob_star = _make_sym_problem(_ref.brute_couplings(xi[reps], probe_miller, reps),
-                                  qs=reps, weights=mult, with_sym=True, with_energies=True)
-    star_ibz = ro.band_caps(prob_star, rows_closed, _ref.FINE, mesh=four, ibz=True)
-    orbits = _ref._k_orbits()
-    np.testing.assert_allclose(_ref._multiplet_sums(orbit_mean(star_ibz, orbits)), want_m, rtol=1e-8, atol=tiny)
-
-    # 4e. Non-closed points automatically fall back to full-BZ cleanly
-    rows_open = _ref._general_rows(n_points=16, seed=13)
-    fb_ibz = ro.band_caps(prob, rows_open, _ref.FINE, mesh=one, ibz=True)
-    fb_full = ro.band_caps(prob, rows_open, _ref.FINE, mesh=one, ibz=False)
-    np.testing.assert_allclose(fb_ibz, fb_full, rtol=1e-14, atol=1e-14)
-
-
-# ── 5. Wave 12 Closure #3: batched _solve_adjoint + transpose-free Grams & _apply_gram_bars ──────────────────────
-def test_w12_solve_adjoint_batched_and_transpose_free_grams():
-    from centroid import refine_objective as ro
-    rng = np.random.default_rng(505)
-    m, p = 14, 5
-    a_r = rng.standard_normal((m, 30)) + 1j * rng.standard_normal((m, 30))
-    a_o = rng.standard_normal((m, 12)) + 1j * rng.standard_normal((m, 12))
-    g = a_r @ a_r.conj().T
-    gd = a_o @ a_o.conj().T
-    bm = rng.standard_normal((m, p)) + 1j * rng.standard_normal((m, p))
-    bdm = rng.standard_normal((m, p)) + 1j * rng.standard_normal((m, p))
-    wv, wx, ridge = -0.37, -0.61, 1e-9
-
-    cap_v, cap_x, q, qd, bb, bdb = ro._solve_adjoint(
-        jnp.asarray(g), jnp.asarray(gd), jnp.asarray(bm), jnp.asarray(bdm), wv, wx, ridge)
-
-    # Naive textbook reference
-    lam = ridge * np.trace(g).real / m
-    gi = np.linalg.inv(g + lam * np.eye(m))
-    a_ref = gi @ bm
-    cv_ref = float(np.real(np.trace(bm.conj().T @ a_ref)))
-    ga_ref = gd @ a_ref
-    cx_ref = float(2 * np.real(np.trace(a_ref.conj().T @ bdm)) - np.real(np.trace(a_ref.conj().T @ ga_ref)))
-    z_ref = gi @ (bdm - ga_ref)
-    aa_ref = a_ref @ a_ref.conj().T
-    za_ref = z_ref @ a_ref.conj().T
-    q0_ref = -wv * aa_ref - wx * (za_ref + za_ref.conj().T)
-    q_ref = q0_ref + (ridge / m) * np.trace(q0_ref).real * np.eye(m)
-    qd_ref = -wx * aa_ref
-    bb_ref = 2.0 * (wv * a_ref + wx * z_ref)
-    bdb_ref = 2.0 * wx * a_ref
-
-    np.testing.assert_allclose(float(cap_v), cv_ref, rtol=1e-13)
-    np.testing.assert_allclose(float(cap_x), cx_ref, rtol=1e-13)
-    np.testing.assert_allclose(np.asarray(q), q_ref, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.asarray(qd), qd_ref, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.asarray(bb), bb_ref, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.asarray(bdb), bdb_ref, rtol=1e-12, atol=1e-12)
-
-    # Transpose-free _gram_windows_stack and _apply_gram_bars across all window shapes (including uncovered band 0)
-    nb, ns = 9, 2
-    x_k = rng.standard_normal((nb, ns, m)) + 1j * rng.standard_normal((nb, ns, m))
-    f_ref = np.transpose(x_k, (1, 2, 0)).reshape(ns * m, nb)
-    for left, right, n_occ in (((0, 4), (0, 9), 4), ((0, 9), (0, 9), 4), ((0, 4), (0, 4), 4), ((1, 5), (2, 8), 4)):
-        plan = ro._window_plan(left, right, n_occ)
-        g_stack = np.asarray(ro._gram_windows_stack(jnp.asarray(x_k), plan))
-        assert g_stack.shape == (plan.n_u, ns * m, ns * m)
-        fl, fr = f_ref[:, left[0]:left[1]], f_ref[:, right[0]:right[1]]
-        fo = f_ref[:, right[0]:min(max(n_occ, right[0]), right[1])]
-        np.testing.assert_allclose(g_stack[plan.idx_l], fl @ fl.conj().T, rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(g_stack[plan.idx_r], fr @ fr.conj().T, rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(g_stack[plan.idx_o], fo @ fo.conj().T, rtol=1e-13, atol=1e-13)
-
-        # Random Hermitian bars
-        raw = rng.standard_normal((plan.n_u, ns * m, ns * m)) + 1j * rng.standard_normal((plan.n_u, ns * m, ns * m))
-        bars = (0.5 * (raw + np.conj(np.transpose(raw, (0, 2, 1))))).reshape(plan.n_u, ns, m, ns, m)
-        got_bx = np.asarray(ro._apply_gram_bars(jnp.asarray(bars), jnp.asarray(x_k), plan))
-        # Reference via explicit _flat
-        ref_bx = np.zeros_like(x_k)
-        for lo, hi, slots in plan.segs:
-            tot = sum(bars[s_i] for s_i in slots).reshape(ns * m, ns * m)
-            bf = 2.0 * (tot @ f_ref[:, lo:hi])
-            ref_bx[lo:hi] += np.transpose(bf.reshape(ns, m, hi - lo), (2, 0, 1))
-        np.testing.assert_allclose(got_bx, ref_bx, rtol=1e-13, atol=1e-13)
-
-
-# ── 6. Wave 11 Fix #4: 1-slot cached device c_psi in value_and_grad & project_probes (< 1e-12 parity) ───────────
+# ── 6. Wave 11 Fix #4: 1-slot cached device c_psi in project_probes (< 1e-12 parity) ──────────────────────────
 def test_w11_fix4_cached_c_psi_and_probe_draw():
-    from centroid import refine_objective as ro
     from centroid import refine_probes as rp
 
     one, four = _mesh((1, 1)), _mesh((2, 2))
@@ -1074,39 +826,8 @@ def test_w11_fix4_cached_c_psi_and_probe_draw():
     np.testing.assert_allclose(np.asarray(c1_four), want1, atol=1e-11 * np.abs(want1).max())
     assert not reads, f"warm project_probes re-read psi from host: {reads}"
 
-    # Full-BZ band_caps on 4 devices reuses warm _RESIDENT_K into _RESIDENT -> ZERO host reads!
-    prob_c = prob._replace(couplings=c0_four)
-    rows, _ = _closed_fine_rows()
-    reads.clear()
-    c4 = ro.band_caps(prob_c, rows, _ref.FINE, mesh=four, shard_mode="q", ibz=False)
-    assert not reads, f"full-BZ band_caps failed to reuse warm _RESIDENT_K: {reads}"
-    assert len(ro._RESIDENT) == 1
-
-    # Warm band_caps (even with stream_k=True!) -> ZERO additional read_psi_G calls & exact parity!
-    reads.clear()
-    c4_stream = ro.band_caps(prob_c, rows, _ref.FINE, mesh=four, shard_mode="q", stream_k=True, ibz=False)
-    assert not reads, f"warm band_caps re-read psi from host: {reads}"
-    np.testing.assert_allclose(c4_stream, c4, rtol=1e-11, atol=1e-11 * np.abs(c4).max())
-
-    # IBZ band_caps populates 1-slot _IBZ_PSI_CACHE, then warm call does ZERO reads and matches full-BZ!
-    c4_ibz = ro.band_caps(prob_c, rows, _ref.FINE, mesh=four, ibz=True)
-    assert len(ro._IBZ_PSI_CACHE) == 1
-    np.testing.assert_allclose(_ref._multiplet_sums(c4_ibz), _ref._multiplet_sums(c4),
-                               rtol=1e-8, atol=1e-10 * np.abs(c4).max())
-    reads.clear()
-    c4_ibz2 = ro.band_caps(prob_c, rows, _ref.FINE, mesh=four, ibz=True)
-    assert not reads, f"warm IBZ band_caps re-read psi from host: {reads}"
-    np.testing.assert_allclose(c4_ibz2, c4_ibz, rtol=1e-14, atol=1e-14 * np.abs(c4).max())
-
-    # Switching mesh (4-dev -> 1-dev) preserves 1-slot bound AND < 1e-13 multi-device parity!
-    c1 = ro.band_caps(prob_c, rows, _ref.FINE, mesh=one, shard_mode="q", ibz=False)
-    assert len(ro._RESIDENT) == 1
-    np.testing.assert_allclose(c1, c4, rtol=1e-13, atol=1e-13 * np.abs(c4).max())
-
-    # Calling project_probes on `one` now reuses `_RESIDENT` directly -> ZERO read_psi_G calls!
-    reads.clear()
+    # Calling project_probes on `one` preserves 1-slot bound & < 1e-11 parity!
     c0_one = rp.project_probes(prob, s.kpts, probe_miller, xi0, fft_grid=_ref.BOX, mesh=one)
-    assert not reads, f"project_probes failed to reuse warm _RESIDENT psi: {reads}"
     assert len(rp._PROBE_C_CACHE) == 1
     np.testing.assert_allclose(np.asarray(c0_one), want0, atol=1e-11 * np.abs(want0).max())
 
@@ -1270,22 +991,13 @@ def test_w12_task3_off_box_lattice_bse_and_galerkin(tmp_path, monkeypatch):
     assert "refuse_lattice_rows" not in (root / "src/file_io/restart_bundle.py").read_text()
 
 
-# ── 8. Wave 13 Roofline Strike: HLO zero-shuffle invariants, dense gauge path, & exact GN Hessian referee ───────
-def test_w13_roofline_hlo_invariants(monkeypatch):
+# ── 8. Wave 13 Roofline Strike: HLO zero-shuffle invariant for es_nufft pullback ────────────────────────────────
+def test_w13_roofline_hlo_invariants():
     import re
     from centroid import es_nufft as en
-    from centroid import refine_objective as ro
 
-    four = _mesh((2, 2))
-    rep = NamedSharding(four, jax.sharding.PartitionSpec())
-    probe_miller, xi = _ref.complete_probes()
-    c_lo = _ref.brute_couplings(xi, probe_miller)[:, :, :, :4, :]
     rows, _ = _closed_fine_rows()
-    prob = _make_sym_problem(c_lo, left=(0, 4), right=(0, 7), n_occ=4, with_sym=True, with_energies=True)
-    plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
-    g_bounds = ro._g_bounds_from_miller(prob.miller, prob.live)
-
-    # 8a. HLO invariant: es_nufft.pull_bloch_nufft emits ZERO 4D stencil transposes (contract-C-first float64 pullback)
+    # HLO invariant: es_nufft.pull_bloch_nufft emits ZERO 4D stencil transposes (contract-C-first float64 pullback)
     u_grid = jnp.ones((24, 24, 24, 14), dtype=jnp.complex128)
     pts = jnp.asarray(rows / np.asarray(_ref.FINE, np.float64))
     bar = jnp.ones((14, len(rows)), dtype=jnp.complex128)
@@ -1294,18 +1006,6 @@ def test_w13_roofline_hlo_invariants(monkeypatch):
         u_grid, kvec, pts, bar).compile().as_text()
     assert not re.search(r"c128\[\d+,\d+,\d+,\d+\]\{[^}]*\}\s+transpose\(", hlo_pull), (
         "es_nufft.pull_bloch_nufft must have ZERO 4D stencil HLO transposes!")
-
-    # 8b. Prepare IBZ gauge-rotated couplings and verify _rotate_c_to_ibz_gauge dense fallback
-    tbl = ro._get_ibz_table(prob, 1e-10)
-    kq_d, _, _, _, c_kf_d, _, _ = ro._q_side(prob, four)
-    c_rot_d = ro._ibz_c_rotated(prob, tbl, c_kf_d, kq_d, four)
-    del plan, g_bounds, rep
-
-    # 8c. _rotate_c_to_ibz_gauge dense fallback matches sparse fast-path (w==1 & w>1) to < 1e-14
-    monkeypatch.setattr(ro, "_pack_u_blocks_sparse", lambda *a, **kw: None)
-    c_rot_dense = ro._rotate_c_to_ibz_gauge(c_kf_d, kq_d, tbl, prob.left, prob.right, four)
-    np.testing.assert_allclose(np.asarray(c_rot_dense), np.asarray(c_rot_d), rtol=1e-14, atol=1e-14)
-    monkeypatch.undo()
 
 
 # ==========================================================================

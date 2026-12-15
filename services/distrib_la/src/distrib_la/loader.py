@@ -662,3 +662,26 @@ def dial_key() -> tuple:
     """
     return tuple((spec["env"], os.environ.get(spec["env"]))
                  for _, spec in sorted(_PLATFORMS.items()))
+
+
+def _rocsolver_workspace_query(
+    query_name: str, gate_name: str, argtypes: list, args: tuple, context: str,
+) -> int:
+    """Shared ctypes query wrapper for rocSOLVER workspace-bytes exports."""
+    import ctypes
+    lib = get_lib("ROCM")
+    if not hasattr(lib, query_name):
+        raise RuntimeError(
+            f"GATE {gate_name}: native provider must export {query_name}; "
+            "rebuild the whole native pair")
+    query = getattr(lib, query_name)
+    query.argtypes = [*argtypes, ctypes.POINTER(ctypes.c_uint64),
+                      ctypes.c_void_p, ctypes.c_size_t]
+    query.restype = ctypes.c_int
+    out, error = ctypes.c_uint64(), ctypes.create_string_buffer(512)
+    status = query(*args, ctypes.byref(out), error, ctypes.sizeof(error))
+    if status:
+        raise RuntimeError(
+            f"GATE {gate_name}: {context}: "
+            + error.value.decode("utf-8", errors="replace"))
+    return int(out.value)

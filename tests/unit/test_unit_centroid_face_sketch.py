@@ -392,7 +392,7 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
     from centroid.refine_face import value_and_grad_face
-    from centroid.refine_objective import RefineProblem, band_caps
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import apply_sketch, carried_rows, exact_bands, sketch_plan
     s = t._system()
     probe_miller, xi = t.complete_probes()
@@ -401,7 +401,7 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     rows = t._general_rows()
     one = t._mesh((1, 1))
     ref = value_and_grad_face(original, rows, t.FINE, mesh=one, orbitals="direct", route="owners")
-    ref_caps = band_caps(original, rows, t.FINE, mesh=one, ibz=False)
+    ref_caps = refine_face.exchange_sums_face(original, original, rows, t.FINE, mesh=one, orbitals="direct", route="owners").band_caps
     refine_face.release()
     blocks, left, right, n_occ = sketch_plan(t.LEFT, t.RIGHT, t.N_OCC, (32, 32, 64), seed=0)   # the rule's sizes
     assert all(m is None for _, _, m in blocks) and (left, right, n_occ) == ((0, 6), (6, 13), 10)

@@ -273,34 +273,6 @@ def assert_slab_scope(bvec, qfr=None, policy=None, *, source="") -> None:
 
 
 # ===========================================================================
-# coarse-data loading (reference load_fixture, with paths as arguments)
-# ===========================================================================
-
-
-def close_zeta_coarse(zx: dict) -> None:
-    """Release every handle :func:`read_vq_payload` opened.
-
-    EXPLICIT ownership, because the three lazy q-stacks are read-only HANDLES
-    and have to outlive the loader call — so ending them cannot be left to
-    CPython refcounting on ``zx``.  ``zx`` remains usable for everything
-    already materialised (ψ, ε, the q labels, the kernels); only the lazy
-    reads (``ZG``, ``Vqmunu``, ``W0``) stop.
-
-    Idempotent, and safe on a partially-built bundle.
-    """
-    tiles = zx.pop("ZG", None)
-    if tiles is not None and hasattr(tiles, "close"):
-        tiles.close()
-    loader = zx.pop("_zeta_loader", None)
-    if loader is not None:
-        loader.close()
-    zx.pop("Vqmunu", None)
-    zx.pop("W0", None)
-
-
-
-
-# ===========================================================================
 # grid / sphere / kernel primitives (reference arithmetic verbatim)
 # ===========================================================================
 def flat_idx(zx, gv):
@@ -2140,38 +2112,6 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
         zx=zx, prep=prep, des=des, coeffs=coeffs, eval_vq=eval_vq,
         pinvF=pinvF, coeffs_packed=coeffs_packed,
         head_minibz_average=head_minibz_average)
-
-
-def eval_vq_host(zx, prep, des, coeffs, qfrac, train=None):
-    """Host-side reference evaluation (LOO ladders, nulls, tests) — the
-    same arithmetic as the jitted evaluator, numpy throughout."""
-    qfr_fit = prep.get("qfr", zx["qfr"])
-    nq_fit = int(qfr_fit.shape[0])
-    _diagnostic_host_bound('eval_vq_host',
-        32*nq_fit*int(zx['n_mu'])**2
-        + 48*int(zx['n_mu'])*int(prep['GS'].shape[1]))
-    # This explicit, bounded reference is the only global coefficient host copy.
-    coefficients = dict(zip(des['specs'], map(_to_host, pack_coeffs(des, coeffs))))
-    if train is None:
-        train = list(range(nq_fit))
-    R7 = stencil_r7(zx)
-    pinvF = stencil_pinv(qfr_fit[train], R7)
-    f0 = np.exp(-2j * np.pi * (np.asarray(qfrac) @ R7.T))
-    w = f0 @ pinvF
-    V_SR = np.tensordot(w, prep["V_SRc_np"][train], axes=(0, 0))
-    GS = prep["GS"]
-    qf = np.asarray(qfrac, dtype=np.float64)
-    M = np.zeros((zx["n_mu"], GS.shape[1]), dtype=np.complex128)
-    Kall = zx["bvec"].T @ (qf[:, None] + GS.astype(np.float64))
-    for g, spec in des["specs"].items():
-        cols = prep["gz_cols"][g]
-        Phi = _eval_basis_np(Kall[:2][:, cols], spec, prep["alpha"])
-        M[:, cols] = (Phi @ coefficients[g]).T
-    v = v_slab_on_set(zx, qf, GS, kind="slab_lr", alpha=prep["alpha"])
-    qG = qf[None, :] + GS.T.astype(np.float64)
-    zt = np.exp(-2j * np.pi * (zx["rmu_frac"] @ qG.T)) * M
-    A = zt * np.sqrt(v)[None, :]
-    return V_SR + np.conj(A) @ A.T
 
 
 # ===========================================================================

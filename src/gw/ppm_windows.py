@@ -229,28 +229,3 @@ def branches_for_omega_grid(
         cond_weight=cond_weight,
         val_weight=val_weight,
     )
-
-
-def window_mask_B_bounds(window: _SigmaWindow) -> tuple[float, float]:
-    """Return one shared window's pole selector as ``(lo, hi]`` bounds."""
-    b_lo = getattr(window, "B_lo", None)
-    b_hi = getattr(window, "B_hi", None)
-    if b_lo is not None or b_hi is not None:
-        if b_lo is None or b_hi is None:
-            raise ValueError("A scalar B pane requires both B_lo and B_hi")
-        lo, hi = float(b_lo), float(b_hi)
-        if not lo < hi:
-            raise ValueError(f"Invalid B pane ({lo!r}, {hi!r}]")
-        return lo, hi
-
-    mode = str(window.mask_B_mode)
-    if mode == "all":
-        return (-np.inf, np.inf)
-    if window.mask_B_threshold is None:
-        raise ValueError(f"mask_B_mode={mode!r} requires a mask_B_threshold")
-    threshold = float(window.mask_B_threshold)
-    if mode == "le_t":
-        return (-np.inf, threshold)
-    if mode == "gt_t":
-        return (threshold, np.inf)
-    raise ValueError(f"Unknown mask_B_mode={mode!r}")

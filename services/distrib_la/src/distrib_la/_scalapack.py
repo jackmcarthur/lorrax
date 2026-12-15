@@ -268,33 +268,6 @@ cusolvermp`` instead.
 _SOLVE_LU_TARGET = "lorrax_scalapack_batched_solve_lu_factors"
 
 
-def _validate_lu_geometry(A, mesh: Mesh, *, what: str):
-    """Shared guard ladder for the LU family:
-    host platform, registered square/1-D mesh, divisibility.  Returns
-    ``(Px, Py, nq, n, g)``."""
-    if A.ndim != 3 or A.shape[1] != A.shape[2]:
-        raise ValueError(
-            f"scalapack {what}: expected A of shape (Nq, N, N); got {A.shape}")
-    plat = mesh.devices.flat[0].platform
-    if plat != "cpu":
-        raise ValueError(
-            f"scalapack {what} is host-only but the mesh devices are "
-            f"{plat!r}; on a CUDA mesh linalg = distributed resolves to "
-            f"cuSOLVERMp.")
-    Px, Py = validate_mesh(mesh)
-    if Px > 1 and Py > 1 and Px != Py:
-        raise ValueError(
-            f"scalapack {what}: mesh {Px}x{Py} unsupported — pXgetrf "
-            f"needs square blocks (MB == NB), which the one-tile-per-rank "
-            f"layout only gives on square or 1-D meshes.")
-    nq = int(A.shape[0])
-    n = int(A.shape[1])
-    gmax = max(Px, Py)
-    if n % gmax != 0:
-        raise ValueError(f"N={n} must be divisible by max(Px,Py)={gmax}.")
-    return Px, Py, nq, n, n // gmax
-
-
 def batched_distributed_solve_lu(
     A: jax.Array,
     B: jax.Array,

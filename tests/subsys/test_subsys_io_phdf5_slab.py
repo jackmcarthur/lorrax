@@ -417,7 +417,6 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
     import bse.bse_window as bw
     import file_io.restart_bundle as rb
     from file_io.slab_io import SlabIO
-    from file_io.tagged_arrays import write_restart_state_to_h5
     from file_io.wfn_basis import centroid_table_md5
     from gw.gw_init import _cc_tile_from_in_memory_capture, _restart_charge_basis
     from gw.restart_q_storage import PreUnfoldCapture
@@ -445,10 +444,10 @@ def test_restart_bundle_v3_v2_cc_tile_and_non_square_transpose(mesh2x2, tmp_path
             band_slices=bs, coulomb_policy=pol, file_attrs=fattrs)
         sess.close()
     assert opens == [(str(v3), "w")]
-    write_restart_state_to_h5(
+    rb.write_restart_bundle_v3(
         str(v_shim), n_rmu_logical=6, V_qmunu=wf.put(V_np, mesh2x2, P(None, "x", "y")), G0_mu_nu=wf.put(G0_np, mesh2x2, P("y")),
-        enk_full=enk_np, psi_parent_y=wf.put(psi_C, mesh2x2, P(None, "x", None, "y")), psi_parent_y_mun=wf.put(psi_C.transpose(0, 2, 3, 1), mesh2x2, P(None, None, "x", "y")),
-        psi_parent_y_transverse=wf.put(psi_T, mesh2x2, P(None, "x", None, "y")), psi_parent_y_transverse_mun=wf.put(psi_T.transpose(0, 2, 3, 1), mesh2x2, P(None, None, "x", "y")),
+        enk_full=enk_np, psi_parent_y=wf.put(psi_C, mesh2x2, P(None, "x", None, "y")),
+        psi_parent_y_transverse=wf.put(psi_T, mesh2x2, P(None, "x", None, "y")),
         n_rmu_transverse_logical=9, parent_k_rows=np.arange(2, dtype=np.int64), psi_layout="face", init_W0=True, mesh=mesh2x2, kgrid=(2, 2, 1), band_slices=bs, coulomb_policy=pol)
     # Synthesize a legacy schema-v2 bundle with duplicate *_mun datasets on disk
     v2.write_bytes(v_shim.read_bytes())

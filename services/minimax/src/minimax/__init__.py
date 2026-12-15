@@ -84,11 +84,6 @@ _LEVELLED_NAMES = ("noncrossing_levelled", "certify_noncrossing")
 # Fixed-height crossing-line constructors remain lazy: a bare import stays NumPy-only.
 _ANALYTIC_NAMES = ("damped_line_reciprocal", "analytic_line_box_rule")
 _ODD_LAPLACE_NAMES = ("augment_odd_laplace",)
-_DAMPED_RULE_NAMES = (
-    "DEFAULT_DAMPED_REL_TOL", "DEFAULT_WAVELENGTHS_PER_PANEL",
-    "damped_line_rule", "damped_rectangle_rule",
-    "damped_rectangle_gauss_rule", "damped_rectangle_positive_rule",
-)
 
 
 _RESPONSE_RULE_NAMES = ("response_laplace_rule", "response_group_rules",
@@ -129,11 +124,6 @@ def __getattr__(name: str):
     if name in _ODD_LAPLACE_NAMES:
         from minimax import odd_laplace as _odd_laplace
         return getattr(_odd_laplace, name)
-    if name in _DAMPED_RULE_NAMES:
-        from minimax import damped_rules as _damped_rules
-        if name == "DEFAULT_DAMPED_REL_TOL":
-            return _damped_rules.DEFAULT_REL_TOL
-        return getattr(_damped_rules, name)
     raise AttributeError(f"module 'minimax' has no attribute {name!r}")
 
 
@@ -142,7 +132,7 @@ def __dir__():
                   | set(_UNIFORM_RULE_NAMES) | set(_ANALYTIC_BOX_NAMES)
                   | set(_LEVELLED_NAMES) | set(_RESPONSE_RULE_NAMES)
                   | set(_MATSUBARA_RULE_NAMES) | set(_ANALYTIC_NAMES)
-                  | set(_ODD_LAPLACE_NAMES) | set(_DAMPED_RULE_NAMES))
+                  | set(_ODD_LAPLACE_NAMES))
 
 
 __all__ = [
@@ -166,7 +156,6 @@ __all__ = [
     # --- fixed-height crossing-line constructors (lazy) --------------------
     *_ANALYTIC_NAMES,
     *_ODD_LAPLACE_NAMES,
-    *_DAMPED_RULE_NAMES,
     # --- the offline solvers (lazy; scipy) ---------------------------------
     *_SOLVER_NAMES,
     *_RESPONSE_RULE_NAMES,

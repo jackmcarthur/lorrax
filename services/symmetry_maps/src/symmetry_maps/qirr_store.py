@@ -874,34 +874,6 @@ def stamp_qirr_tensor(
         return _header_from(ds, tgrp, can)
 
 
-def allocate_qirr_placeholder(dest, name, shape, *, tables, dtype=None,
-                              mode="a", **kw):
-    """Create a q_irr dataset with NO DATA and ``qirr_data_ready=False``.
-
-    ``gw_init`` allocates a full-size zero ``W0`` before the screening that
-    fills it exists, so a restart file of exactly the right shape and full
-    of zeros is a state the pipeline genuinely reaches.  This is that state
-    in the q_irr format, and it exists here so the reader's refusal has
-    something real to refuse rather than a hand-forged file: the April BSE
-    incident produced a plausible excitonic spectrum out of exactly this.
-
-    Takes the same closure arguments as :func:`write_qirr_tensor` and
-    refuses the same way — a placeholder for a tensor that could never be
-    unfolded is still unrecoverable.
-    """
-    dtype = np.complex128 if dtype is None else dtype
-    shape = tuple(int(s) for s in shape)
-    if len(shape) != 3:
-        raise ValueError(
-            f"allocate_qirr_placeholder: expected (n_q_ibz, n_mu, n_mu); "
-            f"got {shape}")
-    # h5py allocates lazily, so this costs metadata rather than the tensor;
-    # the value read back is zeros, which is precisely the hazard.
-    return write_qirr_tensor(dest, name, np.zeros(shape, dtype=dtype),
-                             tables=tables, data_ready=False, mode=mode,
-                             **kw)
-
-
 # ---------------------------------------------------------------------------
 # Read
 # ---------------------------------------------------------------------------

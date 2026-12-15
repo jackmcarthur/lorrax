@@ -162,7 +162,6 @@ __all__ = [
     "sum_operators",
     "sweep_matrix_elements",
     "sweep_uniform_current_matrix_elements",
-    "UniformGaugeMatrixElements",
     "UniformGaugeCurrentMatrixElements",
     "blocks_to_host",
 ]
@@ -874,24 +873,6 @@ class UniformGaugeCurrentMatrixElements(NamedTuple):
     """
 
     gamma_raw: jax.Array
-    hamiltonian_config_operator_fingerprint: str
-
-
-class UniformGaugeMatrixElements(NamedTuple):
-    r"""Band-sharded uniform gauge current and contact.
-
-    ``gamma_raw`` is the dimensionless no-pair vertex
-    ``(alpha_FS/2) dH_Pauli_Ry/dk``. ``lambda_raw`` is its exact uniform
-    derivative ``(alpha_FS/2) d2H_Pauli_Ry/dkdk``.  Their shapes are
-    ``(nk,3,nb,nb)`` and ``(nk,3,3,nb,nb)`` and both retain the sweep's
-    two-dimensional band sharding.  They are deliberately one
-    transaction: contact consumers must not reopen the WFN
-    or rebuild projectors.  Hall's current-only component selection is the
-    smaller sibling above and calls the same operator/sweep owners.
-    """
-
-    gamma_raw: jax.Array
-    lambda_raw: jax.Array
     hamiltonian_config_operator_fingerprint: str
 
 

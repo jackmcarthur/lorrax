@@ -2674,92 +2674,12 @@ def _eigen_ladder_ev(h_kij_ry) -> np.ndarray:
     return (np.linalg.eigvalsh(h) * RYD_TO_EV).astype(np.float64)
 
 
-# ---------------------------------------------------------------------------
-# H₀ sanity gate  (mean-field side of eqp0/eqp1/eqp_g0w0)
-# ---------------------------------------------------------------------------
-
-# ⟨nk|V_xc|nk⟩ for LDA/PBE pseudo-systems lives in a narrow, strictly
-# negative band (measured: −25 … −5 eV for MoS₂ across the semicore,
-# valence and low-conduction manifolds; QE ``vxc.dat``).  Anything outside
-# this generous window means H₀ = ⟨T+V_ion+V_NL⟩ + ⟨V_H⟩ has lost its
-# cancellation, NOT that the exchange-correlation physics changed.
-_VXC_IMPLIED_MIN_EV = -50.0
-_VXC_IMPLIED_MAX_EV = 2.0
-
-
-def _warn_on_unphysical_h0(
-    *,
-    e_dft_ev: np.ndarray,
-    kin_ion_diag_ev: np.ndarray,
-    hartree_diag_ev: np.ndarray,
-    print_fn=print,
-) -> np.ndarray:
-    """Flag a corrupted mean-field H₀ before it reaches eqp{0,1}.dat.
-
-    ``H₀ = kin_ion + V_H`` is a *catastrophic cancellation*: for a
-    pseudopotential system with semicore states both terms run to several
-    hundred eV of opposite sign and their sum is only tens of eV (MoS₂:
-    ⟨T+V_ion+V_NL⟩ = −502 eV, ⟨V_H⟩ = +461 eV, H₀ = −42 eV).  ``kin_ion``
-    and ``V_H`` both come from exact plane-wave/FFT-grid evaluations.
-
-    The cheap, assumption-free detector is the implied exchange-correlation
-    potential ``V_xc = E_DFT − H₀``: the DFT eigenvalue identity
-    ``E_DFT = ⟨T+V_ion+V_NL⟩ + ⟨V_H⟩ + ⟨V_xc⟩`` is exact, so a converged
-    run must reproduce a physical ``V_xc`` band-by-band.  Returns the
-    implied ``V_xc`` (nk, nb) in eV so callers can log it.
-
-    **Called from exactly one place:** ``eqp_bgw.assemble_eqp``, on the
-    arrays the V_H seam just resolved.  Both eqp entry points (this
-    module's ``write_results`` and the post-hoc ``make_eqp_bgw`` CLI) go
-    through that assembly, so this gate now covers both and fires once.
-    """
-    implied_vxc_ev = np.asarray(e_dft_ev, dtype=np.float64) - (
-        np.asarray(kin_ion_diag_ev, dtype=np.float64)
-        + np.asarray(hartree_diag_ev, dtype=np.float64)
-    )
-    if implied_vxc_ev.size == 0:
-        return implied_vxc_ev
-    lo, hi = float(implied_vxc_ev.min()), float(implied_vxc_ev.max())
-    n_bad = int(
-        np.count_nonzero(
-            (implied_vxc_ev < _VXC_IMPLIED_MIN_EV)
-            | (implied_vxc_ev > _VXC_IMPLIED_MAX_EV)
-        )
-    )
-    log.debug(
-        "  H0 check: implied Vxc = E_DFT - "
-        "(kin_ion + V_H[exact, live G-space]) in "
-        f"[{lo:.3f}, {hi:.3f}] eV over {implied_vxc_ev.size} (k,n)"
-    )
-    if n_bad == 0:
-        return implied_vxc_ev
-    k_bad, n_band_bad = np.unravel_index(
-        int(np.argmax(np.abs(implied_vxc_ev))), implied_vxc_ev.shape)
-    _diagnosis = (
-        "H0 is fully exact here, so raising the centroid count will not help. "
-        "Check that kin_ion.h5 and WFN.h5 came from this deck, including "
-        "sys_dim and the occupied-band count."
-    )
-    # Emitted through ``common.sanity.warn`` so this failure carries the
-    # ``*** LORRAX SANITY FAILURE`` grep token every other gate in the
-    # tree uses, and so ``LORRAX_SANITY=strict`` stops the run here
-    # rather than writing an untrustworthy eqp.  Before AD the token was
-    # attached to the post-hoc CLI's own copy of this check; folding the
-    # two gates into one (``eqp_bgw.assemble_eqp``) would otherwise have
-    # dropped it from the CLI and never given it to the live driver.
-    from common import sanity
-    sanity.warn(
-        "H0 = kin_ion + V_H[exact, live G-space] is UNPHYSICAL — "
-        f"{n_bad} of {implied_vxc_ev.size} (k,n) have an implied Vxc outside "
-        f"[{_VXC_IMPLIED_MIN_EV:.0f}, {_VXC_IMPLIED_MAX_EV:.0f}] eV "
-        f"(worst: k={int(k_bad)} n={int(n_band_bad)}, "
-        f"Vxc={float(implied_vxc_ev[k_bad, n_band_bad]):.3f} eV).  "
-        "eqp0/eqp1/eqp_g0w0 are NOT trustworthy.  Sigma may still be fine — "
-        f"the mean-field side is what failed.  {_diagnosis}  "
-        "Cross-check H0 against pw2bgw's kih.dat.",
-        print_fn=print_fn,
-    )
-    return implied_vxc_ev
+# H₀ sanity gate (owned by ``gw.eqp_bgw``; re-exported here for callers/tests).
+from .eqp_bgw import (
+    _VXC_IMPLIED_MAX_EV,
+    _VXC_IMPLIED_MIN_EV,
+    _warn_on_unphysical_h0,
+)
 
 
 # ---------------------------------------------------------------------------

@@ -284,37 +284,6 @@ def _as_loader(wfn):
     return _WFNLoader(wfn._filename)
 
 
-def generate_gvectors_k(kpoint_idx, sym, wfn, meta):
-    """G-vectors for one k-point via SymMaps (GW path) — **ragged**.
-
-    LEGACY / REFERENCE.  Every operator in ``psp`` and ``gw.kin_ion_io``
-    now takes :func:`padded_gvectors`; this is kept because owner
-    decision D10 gates the padded route *against* it, so the comparison
-    needs both routes to stay callable from one process.
-
-    Returns (Gk_crys, kpoint_crys): (ngk[ik], 3) int and (3,) float.
-
-    Post-P5 migration: ``sym.get_gvecs_kfull`` moved into ``WfnLoader``;
-    re-fetch the full-BZ G-table from the loader and slice the single
-    requested k.  ``WfnLoader`` caches the table so this is cheap on
-    repeated calls.
-
-    The slice back to ``ngk[ik]`` is what makes every consumer's per-k
-    kernel recompile once per DISTINCT ``ngk`` and blocks ``lax.scan``
-    over k.  Consumers that can carry a mask should use
-    :func:`padded_gvectors` instead — the loader's table is *already*
-    the padded one, so the fixed-shape route is strictly less work.
-    """
-    loader = _as_loader(wfn)
-    gvecs_full = loader.gvecs(k="full_bz")           # (n_full, ngkmax, 3) int32
-    ngk_full = loader.ngk_valid(k="full_bz")         # (n_full,) int32
-    kvecs_full = loader.kvecs(k="full_bz")           # paired reciprocal representative
-    nk = int(kpoint_idx)
-    kpoint_crys = jnp.asarray(kvecs_full[nk], dtype=jnp.float64)
-    Gk_crys = jnp.asarray(gvecs_full[nk, : int(ngk_full[nk])], dtype=jnp.int32)
-    return Gk_crys, kpoint_crys
-
-
 @dataclass(frozen=True)
 class PaddedGVectors:
     """Every k's paired representative/G-list at one fixed G shape.
@@ -657,47 +626,6 @@ def build_V_scf(
         jnp.stack([V_scf + Bz, Bx - 1j * By]),
         jnp.stack([Bx + 1j * By, V_scf - Bz]),
     ]).astype(jnp.complex128)
-
-
-@jax.jit
-def gather_psi_G(psi_box, Gx, Gy, Gz, mask=None):
-    """Gather sparse plane-wave coefficients from the FFT box.
-
-    Parameters
-    ----------
-    psi_box : (nb, nspinor, nx, ny, nz) complex128
-    Gx, Gy, Gz : (nG,) int32 FFT-box indices
-    mask : (nG,) bool or float, optional
-
-    Returns
-    -------
-    psi_G : (nb, nspinor, nG) complex128
-    """
-    psi_G = psi_box[:, :, Gx, Gy, Gz]
-    if mask is None:
-        return psi_G
-    mask_f = jnp.asarray(mask, dtype=psi_G.dtype)[None, None, :]
-    return psi_G * mask_f
-
-
-def gather_psi_G_from_crys(psi_box, Gk_crys, mask=None):
-    """Convenience wrapper around ``gather_psi_G`` for an integer G-list."""
-    G_int = jnp.asarray(Gk_crys, dtype=jnp.int32)
-    return gather_psi_G(psi_box, G_int[:, 0], G_int[:, 1], G_int[:, 2], mask)
-
-
-def vnl_matrix_from_kdata(psi_box, Gk_crys, kdata, mask=None):
-    """Convenience: <m|V_NL|n> from FFT-box states and prebuilt VNL k-data."""
-    import psp.vnl_ops as vnl_ops
-
-    psi_G = gather_psi_G_from_crys(psi_box, Gk_crys, mask)
-    # Slice to physical spinor components if bispinor wavefunctions have
-    # more spinor components than the VNL coupling (e.g. 4 vs 2).
-    coupling = vnl_ops.preferred_coupling(kdata)
-    nspinor_E = vnl_ops.coupling_nspinor(kdata)
-    if psi_G.shape[1] > nspinor_E:
-        psi_G = psi_G[:, :nspinor_E, :]
-    return vnl_ops.vnl_matrix(psi_G, kdata.Z, coupling)
 
 
 def build_h_diag(

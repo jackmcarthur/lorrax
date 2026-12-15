@@ -79,36 +79,6 @@ def sigma_kconv_tables(mesh_xy: Mesh, k_unfold_plan):
 _NO_BRACKETS = None
 
 
-def bracket_selectors(selector, selectors):
-    """Each band bracket's Green selector, band range and liveness: ``(masks, ranges, live)``.
-
-    ``selectors``: ``(None,)`` (one bracket over every band: the selector
-    itself, no range, no predicate) or ``(lo, hi)`` rows, ``hi`` None for the
-    last band.  ``selector`` is a window's band mask or signed weight with the
-    bands on its last axis; each bracket keeps it on ``[lo, hi)``.  A bracket
-    with no live band builds an identically zero Green, so ``live`` (a
-    replicated predicate) lets the caller skip it.  One owner for the scalar
-    Σ τ kernel and the four-current sector node (``gw.mpa.sector_sigma``).
-    """
-    n_mask = int(selector.shape[-1])
-    idx = jnp.arange(n_mask)
-    masks, ranges, live = [], [], []
-    for bounds in selectors:
-        if bounds is None:
-            masks.append(selector)
-            ranges.append(None)
-            live.append(None)
-            continue
-        lo, hi = bounds[0], n_mask if bounds[1] is None else bounds[1]
-        in_range = (idx >= lo) & (idx < hi)
-        masked = (selector & in_range if selector.dtype == jnp.bool_
-                  else selector * in_range.astype(selector.dtype))
-        masks.append(masked)
-        ranges.append((lo, hi))
-        live.append(jnp.any(masked != 0))
-    return masks, ranges, live
-
-
 
 def _support_band_interval(enk, sel, *, energy_windows=False,
                            E_min=None, E_max=None, band_range=None):

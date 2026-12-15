@@ -670,7 +670,6 @@ def test_minimax_zero_scipy_constants_and_algorithmic_accuracy():
     import minimax
     from minimax.analytic_box import analytic_box_rule
     from minimax.complex_response import response_group_rules
-    from minimax.damped_rules import damped_rectangle_gauss_rule
     from minimax.levelled import certify_noncrossing, noncrossing_levelled
     from minimax.matsubara_rules import matsubara_response_rule
     from minimax.odd_laplace import augment_odd_laplace
@@ -700,7 +699,6 @@ def test_minimax_zero_scipy_constants_and_algorithmic_accuracy():
     assert eo <= 1e-7 and to.size == tb.size + nex
     cert = matsubara_response_rule(10.0, 20.0, list(range(8)), rel_tol=1e-7)["certificate"]
     assert cert["status"] == "PASS" and max(cert["even_error"] + cert["odd_error"]) <= 1e-7
-    assert float(damped_rectangle_gauss_rule(0.5, 20.0, 2.0, rel_tol=1e-8)["sampled_max_error"]) <= 1e-8
     assert hasattr(minimax, "serve") and hasattr(minimax, "Quadrature")
 
 

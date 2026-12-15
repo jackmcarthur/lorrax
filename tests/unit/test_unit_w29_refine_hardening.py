@@ -33,7 +33,7 @@ def _make_trs_3x3x1_problem(nspinor: int = 1, n_points: int = 16):
     """Build a compact 3x3x1 (9 full-BZ k, 5 TRS k/q) RefineProblem with exact TRS closure."""
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face as rf
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_stage import _pair_q_table, _trs_k_map, _trs_q_selection
 
     rng = np.random.default_rng(2901 + int(nspinor))

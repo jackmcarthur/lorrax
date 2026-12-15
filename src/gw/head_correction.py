@@ -367,7 +367,6 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
                 f"wcoul0_source=epshead is static-only; using epshead(0) for omega={omega_val} Ry"
             )
         from file_io.epsreader import EPSReader
-        from gw.vcoul import compute_q0_averages
 
         # ``with``: EPSReader's matrix attributes are h5py dataset HANDLES
         # since 2026-08-22 (it used to slurp the whole ``mats/matrix`` into
@@ -398,8 +397,6 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
             raise FileNotFoundError(
                 f"wcoul0_source=s_tensor requested {dipole_path}, but it "
                 "does not exist; refusing to substitute epshead.")
-        from gw.vcoul import compute_q0_averages
-
         from common import timing as _tmg
         S_cart_omega = build_S_cart_omega(
             wfn, sym, meta, params, dipole_path, omega_val, eta=eta,
@@ -424,6 +421,102 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
         )
 
     return from_epshead() if want_source == "epshead" else from_s_tensor()
+
+
+def compute_q0_averages(
+    wfn,
+    epshead,
+    meta,
+    S_cart=None,
+    static_kappa2=None,
+    nsamples: int = 2**18,
+    method: str = "auto",
+    qmc_reps: int = 10,
+    analytic_sphere: bool = False,
+    certificate_fn=None,
+    extra_chi=None,
+):
+    """Compute q=0 Coulomb averages ``(vc0_mean, wcoul0)`` via :mod:`vcoul`."""
+    from vcoul import CoulombGeometry, get_kernel
+
+    sys_dim = int(getattr(meta, "sys_dim", 3) if getattr(meta, "sys_dim", None) is not None else 3)
+    kwargs = {}
+    if sys_dim == 2:
+        kwargs["certificate_fn"] = certificate_fn
+    if extra_chi is not None:
+        if sys_dim != 3:
+            raise NotImplementedError(
+                "extra_chi (the metallic finite-q intraband response) is "
+                "defined for the 3D bulk head only"
+            )
+        kwargs["extra_chi"] = extra_chi
+    return get_kernel(sys_dim).q0_average(
+        CoulombGeometry.from_wfn(wfn),
+        (meta.nkx, meta.nky, meta.nkz),
+        S_cart=S_cart,
+        epshead=epshead,
+        static_kappa2=static_kappa2,
+        nsamples=nsamples,
+        method=method,
+        qmc_reps=qmc_reps,
+        analytic_sphere=analytic_sphere,
+        **kwargs,
+    )
+
+
+def compute_q0_averages_screened(
+    wfn,
+    meta,
+    S_carts,
+    *,
+    extra_chi_rows=None,
+    nsamples: int = 2**18,
+    method: str = "auto",
+    qmc_reps: int = 10,
+    analytic_sphere: bool = False,
+):
+    """Evaluate ``compute_q0_averages(S_cart=S_i, extra_chi=chi_i)`` on one draw."""
+    from vcoul import CoulombGeometry, get_kernel
+
+    S_carts = list(S_carts)
+    sys_dim = int(getattr(meta, "sys_dim", 3) if getattr(meta, "sys_dim", None) is not None else 3)
+    if sys_dim == 3:
+        return get_kernel(3).q0_average_screened(
+            CoulombGeometry.from_wfn(wfn),
+            (meta.nkx, meta.nky, meta.nkz),
+            S_carts=S_carts,
+            extra_chi_rows=extra_chi_rows,
+            nsamples=nsamples,
+            method=method,
+            qmc_reps=qmc_reps,
+            analytic_sphere=analytic_sphere,
+        )
+    if extra_chi_rows is not None:
+        raise NotImplementedError(
+            "extra_chi (the metallic finite-q intraband response) is "
+            "defined for the 3D bulk head only"
+        )
+    if sys_dim == 2:
+        if not S_carts:
+            return None, []
+        return get_kernel(2).q0_average_screened(
+            CoulombGeometry.from_wfn(wfn),
+            (meta.nkx, meta.nky, meta.nkz),
+            S_carts=S_carts,
+            nsamples=nsamples,
+            method=method,
+            qmc_reps=qmc_reps,
+            analytic_sphere=analytic_sphere,
+        )
+    rows = [
+        compute_q0_averages(
+            wfn, jnp.asarray(0.0, dtype=jnp.float64), meta, S_cart=S,
+            nsamples=nsamples, method=method, qmc_reps=qmc_reps,
+            analytic_sphere=analytic_sphere,
+        )
+        for S in S_carts
+    ]
+    return (rows[0][0] if rows else None), [w for _, w in rows]
 
 
 def build_S_cart_omega(wfn, sym, meta, params, dipole_path, omega,
@@ -1387,7 +1480,6 @@ class HeadResolver:
                 if sample.response_kind not in (HeadResponseKind.OFF, HeadResponseKind.OVERRIDE):
                     vc0 = complex(sample.vc0)
                     return HeadSample(vc0=vc0, wcoul0=vc0, source=f"bare_vc0({sample.source})", omega=0.0j)
-        from gw.vcoul import compute_q0_averages
         vc0 = complex(compute_q0_averages(
             self._wfn, jnp.asarray(1.0, dtype=jnp.complex128), self._meta,
             S_cart=None, analytic_sphere=_analytic_q0_sphere(self._params),
@@ -1441,7 +1533,6 @@ class HeadResolver:
         ``head_correction = off`` nothing is installed.
         """
         from gw.gw_config import HeadCorrection
-        from gw.vcoul import compute_q0_averages
         if self._policy is HeadCorrection.OFF:
             return []
         samples = []
@@ -2164,29 +2255,6 @@ def _get_add_rank1_both(donate: bool):
     if donate:
         return jax.jit(_add_rank1_both_impl, donate_argnums=(0, 1))
     return jax.jit(_add_rank1_both_impl)
-
-
-def apply_q0_head_rank1(
-    V_qmunu: jnp.ndarray,
-    W_qmunu: jnp.ndarray | None,
-    G0_mu_nu: jnp.ndarray,
-    vhead: complex | float | None,
-    whead: jnp.ndarray | complex | float | None,
-    cell_volume: float,
-    *,
-    omega_index: int = 0,
-):
-    """Inject the q=0 Coulomb head as a rank-1 update in the centroid basis; see docs/theory/bispinor-gw.md#head."""
-    v_scalar, w_scalar = _head_rank1_scalars(
-        vhead, whead, cell_volume, omega_index,
-        dtype=(W_qmunu.dtype if W_qmunu is not None else V_qmunu.dtype))
-
-    if v_scalar is not None:
-        # V layout: (..., nkx, nky, nkz, n_μ, n_ν); q=0 is index 0 on each k axis.
-        V_qmunu = _add_rank1_kgrid_tail(V_qmunu, G0_mu_nu, v_scalar)
-    if W_qmunu is not None and w_scalar is not None:
-        W_qmunu = _add_rank1_kgrid_tail(W_qmunu, G0_mu_nu, w_scalar)
-    return V_qmunu, W_qmunu
 
 
 def apply_q0_head_rank1_sharded(

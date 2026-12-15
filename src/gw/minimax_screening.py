@@ -362,27 +362,6 @@ def _laplace_to_minimax_nodes(
     return MinimaxNodes(t=t, alpha=alpha_j.astype(jnp.complex128))
 
 
-def _crossing_to_minimax_nodes(
-    tau: np.ndarray, alpha: np.ndarray, *, time_axis: str,
-) -> MinimaxNodes:
-    """Convert a crossing quadrature into complex ``MinimaxNodes``.
-
-    ``time_axis='crossing_hgl'`` keeps τ real (cast to complex) — the
-    crossing window integrates ``Im[...]`` on the real-τ axis directly.
-    Callers that need to rescale by 1/ξ apply that externally.
-    """
-    if time_axis != 'crossing_hgl':
-        raise ValueError(
-            f"Unknown time_axis={time_axis!r} for crossing quadrature; "
-            f"expected 'crossing_hgl'.")
-    tau_j = jnp.asarray(np.asarray(tau, dtype=np.float64), dtype=jnp.float64)
-    alpha_j = jnp.asarray(np.asarray(alpha, dtype=np.float64), dtype=jnp.float64)
-    return MinimaxNodes(
-        t=tau_j.astype(jnp.complex128),
-        alpha=alpha_j.astype(jnp.complex128),
-    )
-
-
 @dataclass(frozen=True)
 class LaplaceMinimaxQuadrature:
     """Quadrature summary for ``1/x`` on ``[x_min, x_max]``."""
@@ -423,28 +402,6 @@ class LaplaceMinimaxQuadrature:
         in a jit or pass as an argument.
         """
         return _laplace_to_minimax_nodes(
-            self.tau, self.alpha, time_axis=time_axis)
-
-
-@dataclass(frozen=True)
-class CrossingMinimaxQuadrature:
-    """Quadrature summary for crossing regularization target on ``[0, A_dim]``."""
-
-    A_dim: float
-    tau: np.ndarray
-    alpha: np.ndarray
-    max_error: float
-    target_kind: str
-    #: See :class:`LaplaceMinimaxQuadrature.provenance`.
-    provenance: str | None = None
-
-    @property
-    def node_count(self) -> int:
-        return int(self.tau.shape[0])
-
-    def to_minimax_nodes(self, *, time_axis: str = 'crossing_hgl') -> MinimaxNodes:
-        """Return ``MinimaxNodes`` for the crossing-window τ axis."""
-        return _crossing_to_minimax_nodes(
             self.tau, self.alpha, time_axis=time_axis)
 
 
@@ -3137,57 +3094,6 @@ def build_static_quadrature(wfns, minimax_config, *,
             f"  [{quad.provenance or 'provenance unrecorded'}]"
         )
     return quad, e_ref
-
-
-def build_imag_quadrature(quad, omega_p, minimax_config, *, print_fn=None,
-                          with_odd_kernel: bool = False):
-    """Build imaginary-frequency minimax quadrature for x/(x²+ωp²).
-
-    Uses the same energy interval as the static quadrature.
-    ``with_odd_kernel`` adds the odd kernel ``ωp/(x²+ωp²)`` for the
-    ordered-orientation χ₀ route (magnets) — see
-    :func:`solve_laplace_minimax_imag_interval`.
-    """
-    t0 = time.perf_counter()
-    quad_imag = solve_laplace_minimax_imag_interval(
-        quad.x_min, quad.x_max, float(omega_p),
-        target_error=float(minimax_config.target_error),
-        max_nodes=int(minimax_config.max_nodes),
-        print_fn=print_fn,
-        with_odd_kernel=bool(with_odd_kernel),
-    )
-    elapsed_s = time.perf_counter() - t0
-    if print_fn is not None:
-        from .production_report import emit_minimax_summary
-        R = quad_imag.x_max / quad_imag.x_min
-        n_even = quad_imag.node_count - int(quad_imag.n_odd_extra)
-        log.debug(
-            f"  PPM imag-freq quadrature (ωp={float(omega_p):.4f} Ry): "
-            f"R={R:.1f}, nodes={n_even}, err~{quad_imag.max_error:.1e}"
-            f"  [{quad_imag.provenance or 'provenance unrecorded'}]")
-        if quad_imag.alpha_odd is not None:
-            log.debug(
-                "  PPM imag-freq ODD kernel ωp/(x²+ωp²) (ordered "
-                f"orientations, TR-odd channel): +{quad_imag.n_odd_extra} "
-                f"nodes -> {quad_imag.node_count} total, "
-                f"err~{quad_imag.max_error_odd:.1e} (gate "
-                f"{max(float(minimax_config.target_error), float(quad_imag.max_error)):.1e})")
-        emit_minimax_summary(
-            {
-                "kind": "imag",
-                "omega_ry": float(omega_p),
-                "x_min": float(quad_imag.x_min),
-                "x_max": float(quad_imag.x_max),
-                "nodes": int(quad_imag.node_count),
-                "error": float(quad_imag.max_error),
-                "target": float(minimax_config.target_error),
-                "source": "minimax",
-                "kappa0": quad_imag.kappa0,
-                "odd_error": (None if quad_imag.alpha_odd is None else float(quad_imag.max_error_odd)),
-            },
-            elapsed_s=elapsed_s,
-        )
-    return quad_imag
 
 
 def build_imag_probe_response_rule(quad, omega_p, minimax_config, *,

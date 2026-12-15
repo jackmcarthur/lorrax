@@ -579,7 +579,7 @@ def _dense_macro_w(h, d, z, pref, q, v):
 
 def test_micro_head_restores_macro_v_once_in_bulk_and_slab(monkeypatch):
     """An anisotropic cell average equals dense restoration; a second fold differs."""
-    from gw import vcoul as adapter
+    from gw import head_correction as adapter
     from gw.qsgw_head import head_samples_from_s
     from vcoul import CoulombGeometry, get_kernel
     from vcoul.minibz import _sample_q0_minibz_qpoints, slab_minibz_photon_cubature

@@ -92,10 +92,9 @@ __all__ = [
     "OCCUPATION_WEIGHT_FLOOR",
     "MP1_LOBE_EXTREMUM",
     "OccupationState", "assert_fixed_n", "assert_wfn_occupation_consistency",
-    "band_in_occupation_window", "clamp_occupation_tail",
+    "band_in_occupation_window",
     "clear_smearing_cache", "fermi_level_step",
     "legacy_square_mesh_occupation_digests",
-    "mp1_negative_derivative", "mp1_occupations",
     "occupation_clamp_tol", "occupation_digest", "occupation_floor_reach_ry",
     "occupied_band_count", "resolve_sigma_efermi_ry",
     "smearing_cache_info",
@@ -296,56 +295,6 @@ def occupation_clamp_tol(value) -> float:
     return t
 
 
-def clamp_occupation_tail(f, clamp_tol):
-    """Snap the FAR TAIL of an occupation table to exact 0 / 1.
-
-    ``abs(f) < tol -> 0.0`` and ``abs(1 - f) < tol -> 1.0``.  Nothing else
-    moves, and nothing moves by more than ``tol``.
-
-    WHY THE TABLE AND NOT EACH CONSUMER.  Left unclamped, an MP1 table's
-    support is set by where ``exp(-x^2)`` underflows — ``x = 27.2971``,
-    which is ``sqrt(-ln(5e-324))`` to four figures.  That is a float64
-    property, not a physical one: it puts nonzero weight on states 54.59
-    smearing widths from mu (7.43 eV at ``W = 0.01 Ry``) and it moves if a
-    backend flushes subnormals.  Fixing the table once makes every
-    downstream support backend-independent, instead of leaving each
-    consumer to defend against underflow separately.  At the default
-    ``tol = 1e-8`` the support becomes ``|x| < 4.30834``, i.e.
-    ``|E - mu| < 8.6167 * W``.
-
-    IT CANNOT REACH THE OVERSHOOT, BY CONSTRUCTION.  ``f_kn`` is never
-    clipped: MP1 overshoots [0, 1] near the Fermi surface and that
-    overshoot is part of the configured quadrature (measured -0.0316 to
-    1.0022 on the Na bcc SOC deck; closed-form extremum
-    :data:`MP1_LOBE_EXTREMUM` = 0.03546 at ``x = sqrt(3/2)``).  This is a
-    clamp on the VALUE's distance from 0 or 1, and
-    :func:`occupation_clamp_tol` caps that distance at 1e-3 — 35x below the
-    extremum — so no admissible tolerance can move a value by enough to
-    reach it.  The largest change this function can make to any element is
-    ``tol``; the smallest change that would damage the overshoot is
-    ``MP1_LOBE_EXTREMUM``.  The one place the clamp does fire inside the
-    lobe is the isolated zero crossing at ``x = 0.841882``, where ``f``
-    passes through 0 and is already within ``tol`` of it over a window
-    ``4.5e-8`` wide in ``x``; setting a value of 1e-9 to 0 there is the
-    intent, not a violation of it.
-
-    NOT APPLIED TO ``-df/dE``.  :func:`mp1_negative_derivative` is a
-    different quantity with different consumers (the Fermi-surface weight),
-    and this key says nothing about it.  Deliberate, not an oversight.
-
-    ON AN INSULATING TABLE THIS IS A NO-OP BY CONSTRUCTION: every entry is
-    already exactly 0.0 or 1.0, so both ``where`` predicates select the
-    identity branch at every element.
-
-    Traced-safe: pure ``jnp`` on float64, no host readback, so it composes
-    inside the fixed-N root as well as after it.
-    """
-    f = jnp.asarray(f, dtype=jnp.float64)
-    tol = jnp.asarray(clamp_tol, dtype=jnp.float64)
-    f = jnp.where(jnp.abs(f) < tol, 0.0, f)
-    return jnp.where(jnp.abs(1.0 - f) < tol, 1.0, f)
-
-
 # Tolerance for "the cumulative occupancy lands exactly on the target",
 # i.e. the gapped case.  Scaled by the target so it is relative.
 _EXACT_FILL_RTOL = 1e-9
@@ -355,26 +304,6 @@ _EXACT_FILL_RTOL = 1e-9
 # MP1 tail is below 1e-27 in float64.
 _MP1_BRACKET_WIDTHS = 16.0
 _MP1_BISECTION_STEPS = 64
-
-
-def _mp1_values(E, chemical_potential, broadening, clamp_tol):
-    """BerkeleyGW v4 MP1 formula on float64 JAX operands, tail-clamped.
-
-    THE CLAMP IS APPLIED HERE, AT THE POINT OF EVALUATION, and therefore
-    inside the fixed-N root as well: ``_solve_smearing_host_newton_bisect``
-    evaluates the same clamped formula, so the mu it finds is the one that makes the
-    CLAMPED table hit the electron target.  Clamping the table after the
-    root instead would round the tail and then fail
-    :func:`assert_fixed_n` — the invariant would be asserted against a
-    table nobody solved for.  See :func:`clamp_occupation_tail`.
-    """
-    x = (E - chemical_potential) / (2.0 * broadening)
-    gaussian = jnp.exp(-jnp.square(x))
-    # For an absurdly small width, avoid leaking the limiting inf*0 as NaN.
-    correction = jnp.where(jnp.isfinite(x), x * gaussian, 0.0)
-    return clamp_occupation_tail(
-        0.5 * jax.lax.erfc(x) - correction / (2.0 * jnp.sqrt(jnp.pi)),
-        clamp_tol)
 
 
 def fd_occupations(E_kn, chemical_potential, broadening_ry):
@@ -387,55 +316,6 @@ def fd_occupations(E_kn, chemical_potential, broadening_ry):
         (jnp.asarray(chemical_potential, dtype=jnp.float64)
          - jnp.asarray(E_kn, dtype=jnp.float64))
         / jnp.asarray(broadening_ry, dtype=jnp.float64))
-
-
-def _mp1_negative_derivative_values(E, chemical_potential, broadening):
-    """``-df/dE`` for BerkeleyGW's first-order MP occupation."""
-    x = (E - chemical_potential) / (2.0 * broadening)
-    gaussian = jnp.exp(-jnp.square(x))
-    return ((1.5 - jnp.square(x)) * gaussian
-            / (2.0 * broadening * jnp.sqrt(jnp.pi)))
-
-
-@jax.jit
-def _mp1_occupations_kernel(E_kn, chemical_potential, broadening_ry,
-                            clamp_tol) -> jax.Array:
-    return _mp1_values(
-        jnp.asarray(E_kn, dtype=jnp.float64),
-        jnp.asarray(chemical_potential, dtype=jnp.float64),
-        jnp.asarray(broadening_ry, dtype=jnp.float64),
-        jnp.asarray(clamp_tol, dtype=jnp.float64))
-
-
-def mp1_occupations(E_kn, chemical_potential, broadening_ry,
-                    clamp_tol=OCCUPATION_CLAMP_TOL_DEFAULT) -> jax.Array:
-    """First-order MP occupations with BerkeleyGW width semantics.
-
-    ``broadening_ry`` is ``occ_broadening`` converted to Ry; the
-    argument is ``(E-mu)/(2*broadening_ry)``.  MP1's small overshoot beyond
-    [0, 1] is deliberately retained; only the FAR TAIL is snapped to exact
-    0/1, at ``clamp_tol`` (:func:`clamp_occupation_tail`).  Pass
-    ``clamp_tol=0.0`` for the unclamped table.
-    """
-    return _mp1_occupations_kernel(
-        E_kn, chemical_potential, broadening_ry,
-        occupation_clamp_tol(clamp_tol))
-
-
-@jax.jit
-def mp1_negative_derivative(
-    E_kn, chemical_potential, broadening_ry,
-) -> jax.Array:
-    """Return the exact MP1 Fermi-surface weight ``-df/dE`` in Ry^-1.
-
-    First-order Methfessel-Paxton is not a positive distribution: its small
-    negative side lobes are part of the configured quadrature and are kept.
-    The width convention is identical to :func:`mp1_occupations`.
-    """
-    return _mp1_negative_derivative_values(
-        jnp.asarray(E_kn, dtype=jnp.float64),
-        jnp.asarray(chemical_potential, dtype=jnp.float64),
-        jnp.asarray(broadening_ry, dtype=jnp.float64))
 
 
 #: Bounded content-keyed LRU cache for deterministic rank-0 smearing solves.

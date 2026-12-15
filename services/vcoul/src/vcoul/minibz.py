@@ -83,7 +83,6 @@ import functools
 import hashlib
 import math
 from typing import NamedTuple
-import warnings
 
 import jax
 import jax.numpy as jnp
@@ -235,30 +234,6 @@ def minibz_cell_affine(bvec, kgrid):
 #: and was applied SILENTLY, which is exactly what the announcement below
 #: exists to end.
 _UNIFORM_FALLBACK_NSAMPLES = 2_500_000
-
-#: Announce ONCE per process, not once per call: ``q0_average`` is called
-#: per q-point per SCF iteration, and a per-call warning is a demotion
-#: nobody reads.
-_SOBOL_DEMOTION_ANNOUNCED = False
-
-
-def _announce_sobol_demotion(exc: BaseException, nsamples_before: int) -> None:
-    """The `auto` demotion, said out loud exactly once."""
-    global _SOBOL_DEMOTION_ANNOUNCED
-    if _SOBOL_DEMOTION_ANNOUNCED:
-        return
-    _SOBOL_DEMOTION_ANNOUNCED = True
-    warnings.warn(
-        f"vcoul.minibz: method='auto' asked for a scrambled-Sobol mini-BZ "
-        f"draw and could not have one — scipy.stats.qmc is unavailable or "
-        f"failed ({type(exc).__name__}: {exc}).  DEMOTED to the uniform "
-        f"jax.random draw, and nsamples was raised from {nsamples_before} to "
-        f"{_UNIFORM_FALLBACK_NSAMPLES} to buy back the accuracy the "
-        f"low-discrepancy sequence was providing.  The numbers this run "
-        f"produces are NOT bit-comparable with a Sobol run.  Install scipy, "
-        f"or pass method='sobol' to make this a refusal instead of a "
-        f"demotion, or method='uniform' to ask for this path on purpose.",
-        RuntimeWarning, stacklevel=3)
 
 
 @functools.lru_cache(maxsize=16)

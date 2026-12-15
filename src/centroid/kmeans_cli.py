@@ -1412,7 +1412,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             refine_ctx.release()
             refine_ctx = None
         if refine:
-            from .refine_objective import release_refine_caches
+            from .refine_probes import release_refine_caches
             release_refine_caches()
         if prepared_grid is not None:
             prepared_grid.release()

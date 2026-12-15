@@ -570,32 +570,6 @@ def _build_occ(enk_full, slices, efermi):
     return jnp.asarray(occ)
 
 
-def build_wavefunctions_face(
-    psi_rmu_Y, psi_rmuT_X, *, enk_full, slices, mesh_xy, efermi=None,
-    basis_receipt=None, layout="face",
-) -> Wavefunctions:
-    """Assemble canonical faces from direct Y samples and conjugated X samples."""
-    nmu_spec, mun_spec = psi_specs(layout)
-    psi_nmu = jax.lax.with_sharding_constraint(
-        psi_rmu_Y, NamedSharding(mesh_xy, nmu_spec))
-    psi_mun = jax.lax.with_sharding_constraint(
-        jnp.conj(psi_rmuT_X).transpose(0, 3, 1, 2),  # (nk, s, μ_X, n)
-        NamedSharding(mesh_xy, mun_spec))
-
-    occ_full = _build_occ(enk_full, slices, efermi)
-    rep2 = NamedSharding(mesh_xy, P(None, None))
-    enk_full = jax.lax.with_sharding_constraint(enk_full, rep2)
-    occ_full = jax.lax.with_sharding_constraint(occ_full, rep2)
-
-    wfns = Wavefunctions(
-        psi_nmu=psi_nmu, psi_mun=psi_mun,
-        enk=enk_full, occ=occ_full, slices=slices, layout=layout)
-    if basis_receipt is not None:
-        basis_receipt.assert_matches_carrier(
-            wfns, where="build_wavefunctions_face")
-    return wfns
-
-
 def wavefunctions_face_from_restart(
     psi_nmu, psi_mun, *, enk_full, slices, mesh_xy, efermi=None,
     basis_receipt=None, layout="face",

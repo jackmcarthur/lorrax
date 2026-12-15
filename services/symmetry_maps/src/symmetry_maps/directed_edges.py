@@ -18,7 +18,6 @@ import numpy as np
 
 
 _EDGE_DOC = "docs/services/symmetry_maps.md#directed-band-matrix-edges"
-_Q_STENCIL_DOC = "docs/services/symmetry_maps.md#q-stencil-orbits"
 
 
 def _refuse(rule, got, want, fix):
@@ -31,13 +30,6 @@ def _action_refuse(rule, got, want, fix):
     raise ValueError(
         f"apply_band_matrix_symmetry [{rule}]: got {got}; want {want}; "
         f"fix: {fix}; see {_EDGE_DOC}.")
-
-
-def _q_refuse(rule, got, want, fix):
-    raise ValueError(
-        f"q_stencil_orbit_table [{rule}]: got {got}; want {want}; "
-        f"fix: {fix}; see {_Q_STENCIL_DOC}."
-    )
 
 
 def _integer_array(name, value, shape_tail=None):
@@ -153,173 +145,6 @@ def _mapped_step(step, sym, kgrid, *, isym):
             "store the full commensurate step orbit or disable this symmetry reduction",
         )
     return rounded.astype(np.int64)
-
-
-def q_stencil_orbit_table(
-    *,
-    kgrid,
-    sym_mats_k,
-    irr_idx_q,
-    sym_idx_q,
-    seed_steps,
-    n_sym_spatial,
-    active_symmetry_rows,
-):
-    """Close and symmetry-reduce a compact finite-q stencil.
-
-    This is q-only metadata. It deliberately does not act on a transition
-    matrix at fixed k: a finite-q polarizability is first summed over the full
-    k grid at each returned ``source_step``. The resulting scalar, vector or
-    tensor response may then be unfolded to ``target_steps`` with
-    :func:`apply_band_matrix_symmetry`; Cartesian wings obtain
-    ``component_mix`` from ``SymMaps.cartesian_action``.
-
-    ``seed_steps`` need not already be closed under the crystal point group.
-    The service adds their exact integer images and records which seeds
-    generated each target. Points that alias modulo the mesh are refused:
-    first/second-neighbour data cannot be distinguished on such a grid.
-    """
-    kg = _integer_array("kgrid", kgrid, (3,)).reshape(-1)
-    if kg.shape != (3,) or np.any(kg <= 0):
-        _q_refuse("WAV-Q-SHAPE", f"kgrid={kg.tolist()}",
-                  "three positive grid extents", "pass the WFN kgrid")
-    syms = _integer_array("sym_mats_k", sym_mats_k, (3, 3))
-    nss = int(n_sym_spatial)
-    if syms.ndim != 3 or nss <= 0 or syms.shape[0] not in (nss, 2 * nss):
-        _q_refuse(
-            "WAV-Q-SYM",
-            f"sym_mats_k.shape={syms.shape}, n_sym_spatial={nss}",
-            "the SymMaps spatial table, optionally followed by its TRS half",
-            "pass SymMaps.sym_mats_k and wfn.ntran")
-    if syms.shape[0] == 2 * nss and not np.array_equal(
-            syms[nss:], -syms[:nss]):
-        _q_refuse("WAV-Q-TRS", "antiunitary rows are not -spatial rows",
-                  "the SymMaps [S, -S] layout",
-                  "do not reorder SymMaps.sym_mats_k")
-    search_ids = _integer_array(
-        "active_symmetry_rows", active_symmetry_rows).reshape(-1)
-    if (search_ids.size == 0
-            or np.unique(search_ids).size != search_ids.size
-            or np.any(search_ids < 0)
-            or np.any(search_ids >= syms.shape[0])):
-        _q_refuse(
-            "WAV-Q-ACTIVE-SYM", search_ids.tolist(),
-            f"a nonempty unique subset of [0,{syms.shape[0]})",
-            "pass SymMaps.active_symmetry_rows")
-    search = syms[search_ids]
-    seeds = _integer_array("seed_steps", seed_steps, (3,))
-    if seeds.ndim != 2 or seeds.shape[0] == 0:
-        _q_refuse("WAV-Q-SHAPE", f"seed_steps.shape={seeds.shape}",
-                  "seed_steps.shape=(n_seed,3), n_seed>0",
-                  "pass the enabled first/second-neighbour directions")
-    if np.any(np.all(seeds == 0, axis=1)):
-        _q_refuse("WAV-Q-ZERO", "seed_steps contains q=0",
-                  "nonzero neighbours only",
-                  "handle Gamma through the analytic head")
-    seed_keys = [tuple(int(x) for x in row) for row in seeds]
-    if len(set(seed_keys)) != len(seed_keys):
-        _q_refuse("WAV-Q-DUPLICATE", f"duplicate seed_steps={seed_keys}",
-                  "one row per seed direction",
-                  "deduplicate the caller's stencil")
-
-    target_for_key = {}
-    seed_membership = {}
-    for iseed, seed in enumerate(seeds):
-        for local_sym, sym in enumerate(search):
-            isym = int(search_ids[local_sym])
-            mapped = _mapped_step(seed, sym, kg, isym=isym)
-            key = tuple(int(x) for x in mapped)
-            target_for_key.setdefault(key, mapped)
-            seed_membership.setdefault(key, set()).add(int(iseed))
-    target_keys = sorted(target_for_key)
-    targets = np.asarray(
-        [target_for_key[key] for key in target_keys], dtype=np.int64)
-    target_ids = _flat_ids(targets, kg)
-    if np.unique(target_ids).size != target_ids.size:
-        collisions = {}
-        for row, iq in zip(targets, target_ids):
-            collisions.setdefault(int(iq), []).append(row.tolist())
-        collisions = {
-            key: rows for key, rows in collisions.items() if len(rows) > 1}
-        _q_refuse(
-            "WAV-Q-ALIAS", collisions,
-            "distinct stencil points modulo the k mesh",
-            "use a denser kgrid (second neighbours require at least five "
-            "points per active axis)")
-
-    nk = int(np.prod(kg))
-    irr = _integer_array("irr_idx_q", irr_idx_q).reshape(-1)
-    sidx = _integer_array("sym_idx_q", sym_idx_q).reshape(-1)
-    if irr.shape != (nk,) or sidx.shape != (nk,):
-        _q_refuse("WAV-Q-TABLE",
-                  f"irr_idx_q={irr.shape}, sym_idx_q={sidx.shape}",
-                  f"both q tables to have shape ({nk},)",
-                  "pass the q tables from the same SymMaps instance")
-    allowed_sidx = np.isin(sidx, search_ids)
-    if not np.all(allowed_sidx):
-        bad = int(np.where(~allowed_sidx)[0][0])
-        _q_refuse("WAV-Q-TRS", f"sym_idx_q[{bad}]={int(sidx[bad])}",
-                  f"an allowed symmetry row in {search_ids.tolist()}",
-                  "pass active rows from the same SymMaps instance")
-
-    groups = irr[target_ids]
-    unique_groups = []
-    for group in groups:
-        if int(group) not in unique_groups:
-            unique_groups.append(int(group))
-
-    # Use the exact global q-IBZ representatives already chosen by SymMaps.
-    # Because target_steps is a complete orbit closure, every canonical row
-    # must be in this stencil; a missing one means the tables disagree.
-    source_ids = np.asarray(
-        [int(np.where(irr == group)[0][0]) for group in unique_groups],
-        dtype=np.int32)
-    target_row_for_id = {
-        int(full_id): row for row, full_id in enumerate(target_ids)}
-    missing = [int(full_id) for full_id in source_ids
-               if int(full_id) not in target_row_for_id]
-    if missing:
-        _q_refuse(
-            "WAV-Q-INCOMPLETE", f"canonical q ids {missing} are outside closure",
-            "every selected SymMaps q-IBZ representative in target_steps",
-            "pass the full symmetry closure generated from this SymMaps table")
-    source_target_row = np.asarray(
-        [target_row_for_id[int(full_id)] for full_id in source_ids],
-        dtype=np.int32)
-    source_steps = targets[source_target_row]
-    group_to_source = {group: row for row, group in enumerate(unique_groups)}
-    target_source_row = np.asarray(
-        [group_to_source[int(group)] for group in groups], dtype=np.int32)
-    target_sym = sidx[target_ids].astype(np.int32)
-
-    for itarget, target in enumerate(targets):
-        source = source_steps[target_source_row[itarget]]
-        isym = int(target_sym[itarget])
-        mapped = _mapped_step(source, syms[isym], kg, isym=isym)
-        if not np.array_equal(np.mod(mapped, kg), np.mod(target, kg)):
-            _q_refuse(
-                "WAV-Q-INCOMPLETE",
-                f"source={source.tolist()}, target={target.tolist()}, "
-                f"sym_idx_q={isym}",
-                "the canonical SymMaps q action to map source onto target",
-                "rebuild the q tables and stencil from the same WFN symmetry")
-
-    membership = np.zeros((targets.shape[0], seeds.shape[0]), dtype=np.bool_)
-    for itarget, key in enumerate(target_keys):
-        membership[itarget, list(seed_membership[key])] = True
-    return {
-        "source_steps": source_steps.astype(np.int32),
-        "source_full_ids": source_ids.astype(np.int32),
-        "source_target_row": source_target_row,
-        "target_steps": targets.astype(np.int32),
-        "target_full_ids": target_ids.astype(np.int32),
-        "source_irr_idx": np.asarray(unique_groups, dtype=np.int32),
-        "target_source_row": target_source_row,
-        "target_sym_idx": target_sym,
-        "target_antiunitary": (target_sym >= nss),
-        "target_seed_mask": membership,
-        "kgrid": kg.astype(np.int32),
-    }
 
 
 def _build_minimal_edge_orbits(

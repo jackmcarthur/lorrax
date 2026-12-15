@@ -132,7 +132,6 @@ __all__ = [
     "device_put_process_tiles",
     "placement_cache_stats",
     "replicate_to_mesh",
-    "shard_over_k",
     # host staging without a collective
     "HostSpill",
     "is_host_spill",
@@ -183,7 +182,6 @@ __all__ = [
     "gather_to_host",
     "gather_indexed_blocks",
     "gather_indexed_blocks_to_owner",
-    "psum_scatter_checked",
     "COLLECTIVE_RTOL",
     # the k-partitioned sweep
     "local_share",
@@ -572,27 +570,6 @@ def prepare_mesh(mesh=None, *, axis_names=("x", "y"), print_fn=print):
             from runtime import nccl_warmup
             nccl_warmup(mesh)
     return mesh
-
-
-def shard_over_k(arr, mesh, *, axes=None):
-    """Constrain ``arr`` to be split along its LEADING axis over the mesh.
-
-    The k-major sharding constraint every ψ consumer applies:  ``arr`` is
-    ``(nk, …)``, the k axis rides the flattened mesh axes and every other axis
-    is replicated.  ``P(('x','y'), …)`` flattens row-major, so the mesh's
-    factorisation changes only how a 2-D spec would split — not which device
-    holds which k.
-
-    Exists so a physics driver never has to name ``NamedSharding`` or
-    ``PartitionSpec`` to say "one k per device" (request R2 from
-    ``psp/_dist.py``).
-    """
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    ax = tuple(mesh.axis_names) if axes is None else tuple(axes)
-    spec = P(ax, *((None,) * (int(arr.ndim) - 1)))
-    return jax.lax.with_sharding_constraint(arr, NamedSharding(mesh, spec))
 
 
 # ---------------------------------------------------------------------------
@@ -5654,122 +5631,6 @@ def gather_k_blocks(n_k: int, per_k, *, item_shape, label: str,
 # measured cost, and it should land as ONE change across all fifteen.
 
 COLLECTIVE_RTOL = 1e-10
-
-# Six mutually-incommensurate multipliers, one per tensor axis, so the
-# per-axis weight sequences are independent.  Values are irrelevant beyond
-# being irrational-ish and distinct; determinism is what matters.
-_W_MULT = (1.6180339887498949, 1.3247179572447460, 1.2207440846057595,
-           1.1673039782614187, 1.1347241384015194, 1.1127756842787055)
-
-
-def _weight_vec(length: int, axis_pos: int):
-    """Deterministic unit-modulus weights for one axis of the checksum.
-
-    A pure function of ``(length, axis_pos)``, so every rank in the replica
-    group produces identical weights with **no communication**, and a failure
-    reproduces exactly.  Unit modulus keeps the checksum's dynamic range equal
-    to the data's — no amplification, and no way for a large-magnitude weight
-    to hide a small-magnitude corrupted segment.
-    """
-    import jax.numpy as jnp
-    import numpy as np
-
-    i = jnp.arange(int(length), dtype=jnp.float64)
-    m = _W_MULT[axis_pos % len(_W_MULT)]
-    return jnp.exp(2j * np.pi * jnp.mod(i * m, 1.0))
-
-
-def _weighted_sum(t, glob_len, offsets):
-    """``sum_idx (prod_d v_d[idx_d + offsets_d]) * t[idx]`` in ONE pass.
-
-    ``glob_len[d]`` is the GLOBAL extent of axis ``d`` and must be a Python
-    int; the weight vector is generated at global length (so every rank agrees
-    on the weights) and then ``dynamic_slice``d at this rank's offset, which
-    MAY be a tracer.  Generating it at ``t.shape[d] + offset`` instead puts a
-    tracer inside ``jnp.arange`` and raises ``ConcretizationTypeError``.
-
-    Axes are contracted one at a time, so the working set shrinks
-    monotonically and the total flop count is ~ ``t.size``.
-    """
-    import jax.numpy as jnp
-    from jax import lax
-
-    shp = tuple(int(v) for v in t.shape)
-    out = t
-    for d in range(len(shp)):
-        v = _weight_vec(int(glob_len[d]), d).astype(t.dtype)
-        v = lax.dynamic_slice(v, (offsets[d],), (shp[d],))
-        out = jnp.tensordot(out, v, axes=([0], [0]))
-    return out
-
-
-def psum_scatter_checked(x, axis, scatter_dimension, tiled=True, *, name):
-    """``lax.psum_scatter`` carrying a Freivalds checksum of its own output.
-
-    Drop-in for ``jax.lax.psum_scatter`` except that it returns a PAIR.
-
-    Parameters
-    ----------
-    x
-        Local partial, FULL extent along ``scatter_dimension``.
-    axis
-        Mesh axis name to reduce over (the replica group).
-    scatter_dimension
-        Tensor axis to tile the result over, as in ``lax.psum_scatter``.
-    tiled
-        As in ``lax.psum_scatter``.  ``tiled=False`` is not supported: the
-        segment→global index map below assumes the contiguous tiled layout.
-    name
-        Label used in the failure message.  Must identify the call site.
-
-    Returns
-    -------
-    (out, residual)
-        ``out`` is exactly what ``lax.psum_scatter`` would have returned.
-        ``residual`` is a REPLICATED real scalar,
-        ``|Σ w·in − Σ w·out| / Σ |w·in|``, at round-off when the collective is
-        correct.  You cannot raise inside ``shard_map``, so the caller must
-        accumulate ``residual`` (``jnp.maximum``) into a small device buffer
-        and read it on the host at a coarse boundary — per τ node, per
-        Lanczos iteration — where a host value is affordable.
-    """
-    import jax.numpy as jnp
-    from jax import lax
-
-    if not tiled:
-        raise ValueError(
-            f"psum_scatter_checked({name!r}): tiled=False is not supported — "
-            f"the checksum's segment→global index map assumes the contiguous "
-            f"tiled layout.  Use lax.psum_scatter directly, unchecked, and say "
-            f"so at the call site.")
-
-    out = ordered_psum_scatter(x, axis, scatter_dimension=scatter_dimension,
-                           tiled=tiled)
-
-    glob = [int(v) for v in x.shape]           # x carries the FULL extent
-    seg = int(out.shape[scatter_dimension])
-    off_in = [0] * x.ndim
-    off_out = [0] * out.ndim
-    off_out[scatter_dimension] = lax.axis_index(axis) * seg
-
-    s_in = _weighted_sum(x, glob, off_in)
-    s_out = _weighted_sum(out, glob, off_out)
-
-    # ONE scalar all-reduce, 2 complex doubles.  psum, never psum_scatter —
-    # the checker must not be built on the primitive it is checking.
-    packed = ordered_psum(jnp.stack([s_in - s_out, s_in]), axis)
-    # SCALE = |checksum of the correct reduction|, NOT the operand's L1 mass.
-    # Measured (wk_REL job 7880840): a separate L1-mass pass costs +65 % on the
-    # 0.41 MB BSE collective and +157 % at 41 MB, because `abs(x)` materialises
-    # a second full-size array — it was the ENTIRE overhead at the BSE payload
-    # (+65 % with it, +0.7 % without).  Using |s_in| is free, and it is also
-    # the better-conditioned choice: numerator and denominator are then the
-    # SAME kind of quantity (a length-N random-walk sum of unit-modulus-weighted
-    # terms), so the ratio is a pure relative error with no sqrt(N) offset
-    # between them.  Measured floor at the 253 MB payload: 4.7e-13 this way vs
-    # 2.3e-11 with the extra pass.
-    denom = jnp.maximum(jnp.abs(packed[1]), jnp.finfo(jnp.float64).tiny)
-    return out, (jnp.abs(packed[0]) / denom).astype(jnp.float64)
 
 
 # ---------------------------------------------------------------------------

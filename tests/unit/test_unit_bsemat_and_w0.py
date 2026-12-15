@@ -670,7 +670,6 @@ READERS = (
     ("bse/w_ladder.py", "require_rpa_rung", "the ladder's direct rung"),
     ("bse/w_ladder.py", "prepare_ladder_head", "the ladder head's rung reload"),
     ("bse/w_ladder.py", "compute_wc_qwedge", "the ladder resolvent's rung reload"),
-    ("bse/bse_w_exact.py", "main", "the resolvent cross-check"),
     ("bse/bsemat_export.py", "export_w0_provenance", "the bsemat export's announcer"),
     ("bse/bsemat_export.py", "_export_context", "the bsemat export"),
     ("gw/epsmat_export.py", "open_export_source", "the epsmat export"),

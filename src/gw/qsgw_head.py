@@ -39,7 +39,6 @@ __all__ = [
     "QPVelocity",
     "StaticGaugeHallTransaction",
     "assemble_delta_head_manifold",
-    "assemble_head_manifold",
     "build_iteration_head_response",
     "build_dft_head_response",
     "head_source",
@@ -56,7 +55,6 @@ __all__ = [
     "drude_memory_damping",
     "metal_head_summary",
     "interband_commutator_velocity",
-    "finalize_iteration_head_sample",
     "finalize_iteration_head_rows",
     "finalize_iteration_head_samples",
     "iteration_head_sample_terms",
@@ -1622,61 +1620,6 @@ def stamp_qsgw_dipole_provenance(path, *, wfn_qp_path, config, wfn, meta,
     log.info(f"  QSGW dipoles: {os.path.basename(str(path))} bound to "
              f"{os.path.basename(str(wfn_qp_path))} (dipole.h5 provenance "
              "stamps; a GW run on WFN_qp reads it as its dipole.h5)")
-
-
-def _assemble_kernel(mesh: Mesh, nb_storage: int) -> Callable:
-    key = ("assemble_head_manifold", id(mesh), int(nb_storage))
-    hit = _KERNEL_CACHE.get(key)
-    if hit is not None:
-        return hit
-    _mesh_xy(mesh)
-    out_sharding = NamedSharding(mesh, P(None, "x", "y"))
-
-    @jax.jit
-    def _kernel(delta_active, U_active):
-        nk, nb_active, _ = delta_active.shape
-        delta = jnp.zeros((nk, nb_storage, nb_storage), dtype=jnp.complex128)
-        delta = delta.at[:, :nb_active, :nb_active].set(delta_active)
-        U = jnp.broadcast_to(
-            jnp.eye(nb_storage, dtype=jnp.complex128)[None, :, :],
-            (nk, nb_storage, nb_storage),
-        )
-        U = U.at[:, :nb_active, :nb_active].set(U_active)
-        return (
-            jax.lax.with_sharding_constraint(delta, out_sharding),
-            jax.lax.with_sharding_constraint(U, out_sharding),
-        )
-
-    _KERNEL_CACHE[key] = _kernel
-    return _kernel
-
-
-def assemble_head_manifold(
-    delta_h_active,
-    U_active,
-    *,
-    nb_storage: int,
-    mesh: Mesh,
-):
-    """Embed the active QSGW block in the full velocity/head manifold.
-
-    The inactive correction is zero and its basis rotation is identity.
-    Keeping the full matrix is load-bearing: A-active/inactive commutators
-    and high-conduction transitions would both be lost by slicing A down to
-    the active Sigma window.
-    """
-    if delta_h_active.shape != U_active.shape or delta_h_active.ndim != 3:
-        raise ValueError(
-            "active delta-H and U must be equal-shaped (nk,nb,nb) arrays; "
-            f"got {delta_h_active.shape}/{U_active.shape}."
-        )
-    if delta_h_active.shape[1] != delta_h_active.shape[2]:
-        raise ValueError("active delta-H/U matrices must be square.")
-    if int(delta_h_active.shape[1]) > int(nb_storage):
-        raise ValueError(
-            f"active nb={delta_h_active.shape[1]} exceeds head storage nb={nb_storage}."
-        )
-    return _assemble_kernel(mesh, int(nb_storage))(delta_h_active, U_active)
 
 
 def _assemble_delta_kernel(mesh: Mesh, nb_storage: int) -> Callable:
@@ -4618,17 +4561,14 @@ def static_gauge_hall_transaction(
     driver-local star reconstruction, wavefunction reopen, band-matrix gather,
     FFT, current operator, or second Hall contraction is introduced here.
     """
-    from common.mtxel_sweep import (
-        UniformGaugeCurrentMatrixElements, UniformGaugeMatrixElements)
+    from common.mtxel_sweep import UniformGaugeCurrentMatrixElements
     from common.parallel_transport import wfn_fingerprint
     from symmetry_maps import unfold_file_wedge_to_full_bz
 
-    if not isinstance(uniform_gauge, (
-            UniformGaugeCurrentMatrixElements, UniformGaugeMatrixElements)):
+    if not isinstance(uniform_gauge, UniformGaugeCurrentMatrixElements):
         raise TypeError(
             "static gauge Hall production requires the canonical "
             "uniform-gauge current transaction")
-    complete = isinstance(uniform_gauge, UniformGaugeMatrixElements)
 
     start, stop = int(band_start), int(band_stop)
     logical = stop - start
@@ -4652,12 +4592,6 @@ def static_gauge_hall_transaction(
             "Gamma_raw[nk,3,nb,nb] with both band carriers covering the "
             f"logical interval: got {gamma.shape}, nk_tot={nk_tot}, "
             f"logical bands={logical}")
-    storage = int(gamma.shape[2])
-    if (complete and tuple(uniform_gauge.lambda_raw.shape) != (
-            nk_tot, 3, 3, storage, storage)):
-        raise ValueError(
-            "uniform-gauge Hall transaction has an invalid exact-contact "
-            f"shape {uniform_gauge.lambda_raw.shape}")
 
     fingerprint = str(
         uniform_gauge.hamiltonian_config_operator_fingerprint).strip()
@@ -4942,31 +4876,6 @@ def _fold_static_kappa2(response, W_body_gamma, cell_volume, mesh):
             "static Schur fold produced nonphysical screening: "
             f"kappa_eff^2={kappa2!r}")
     return float(kappa2)
-
-
-def finalize_iteration_head_sample(
-    response: IterationHeadResponse,
-    omega_index: int,
-    W_body_gamma=None,
-    *,
-    wfn,
-    meta,
-    config,
-    mesh: Mesh,
-):
-    r"""Finalize one response frequency while its total body W is resident.
-
-    This is the disk-bounded MPA seam: the caller passes total screened
-    W_body_gamma, never Wc, and only the replicated 3x3 Schur result
-    survives the call. Left and right wings remain independent at complex
-    frequency.
-    """
-    terms = iteration_head_sample_terms(
-        response, omega_index, W_body_gamma, meta=meta, config=config, mesh=mesh)
-    if not isinstance(terms, dict):
-        return terms
-    return finalize_iteration_head_rows(
-        response, [terms], wfn=wfn, meta=meta, config=config)[0]
 
 
 def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
@@ -5422,8 +5331,8 @@ def head_samples_from_s(
     no ``D / z^2``.
     """
     from gw.head_correction import (
-        HeadResponseKind, HeadSample, resolve_head_override)
-    from gw.vcoul import compute_q0_averages, compute_q0_averages_screened
+        HeadResponseKind, HeadSample, compute_q0_averages,
+        compute_q0_averages_screened, resolve_head_override)
 
     # This is the first host readback of ``S_cart_omega`` for callers that
     # do not already sync it (``finalize_iteration_head_samples`` now does,

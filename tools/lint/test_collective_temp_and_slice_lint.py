@@ -28,8 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 #: Exact empirical monotonic ratchet for audited direct-slice sites.
 _RULE_52A_RATCHET: dict[str, int] = {
-    "src/centroid/refine_objective.py": 4,  # audited small/IBZ slices
-    "src/centroid/refine_probes.py": 4,     # audited probe slices
+    "src/centroid/refine_probes.py": 2,     # audited probe slices
     "src/centroid/sketch_select.py": 1,     # audited sketch slice
     "src/gw/qsgw_density.py": 1,
     "src/gw/response_bank.py": 2,
@@ -44,8 +43,6 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "src/bse/bse_stack_matvec.py": 4,
     "src/bse/w_ladder.py": 1,
     "src/centroid/refine_face.py": 4,
-    "src/centroid/refine_objective.py": 1,
-    "src/centroid/refine_probes.py": 1,
     "src/common/contract_bands.py": 1,
     "src/common/wfn_transforms.py": 2,
     "src/file_io/parallel_transport.py": 1,

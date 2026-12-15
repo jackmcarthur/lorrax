@@ -943,7 +943,7 @@ def test_w28_audit_p1_1_disk_pole_source_multipole_needs_pack(monkeypatch, tmp_p
 def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
     """P2-1: create_contiguous_3d_dataset_early_alloc reuses matching raw contiguous dataset in place
     (same byte offset, ZERO 2x file growth) and recreates cleanly on shape/dtype/chunking mismatch."""
-    from file_io.restart_bundle import create_contiguous_3d_dataset_early_alloc
+    from file_io._slab_io_contig import create_contiguous_3d_dataset_early_alloc
 
     mesh = _mesh4()
     h5_path = str(tmp_path / "w0_reuse.h5")

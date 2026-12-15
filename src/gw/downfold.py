@@ -161,8 +161,6 @@ __all__ = [
     "select_cur_centroids",
     "centroid_orbit_id",
     "star_stability",
-    "orbit_complete_keep",
-    "child_unfold_tables",
     "slice_psi_to_centroids",
     "slice_psi_chunk_y",
     "pool_gram_spectrum",
@@ -170,9 +168,7 @@ __all__ = [
     "record_kept_rank",
     "congruence",
     "transfer_q_tile",
-    "q_slab_programs",
     "announce_ranks",
-    "stream_transfer",
     "resident_bytes_per_rank",
     "describe_price",
     "transform_head_vector",
@@ -1493,80 +1489,6 @@ def star_stability(keep_idx, sym_perm) -> StarStability:
         n_keep_closed=int(keep.size + miss.size))
 
 
-def orbit_complete_keep(keep_idx, sym_perm) -> np.ndarray:
-    """The smallest orbit-CLOSED superset of ``keep_idx``.
-
-    Repeated image-taking to a fixed point — the orbit closure of the kept
-    set under the group the rows of ``sym_perm`` generate.  Adding centroids
-    is the only admissible repair: DROPPING the offenders instead would
-    shrink the retained subspace below what the selection certified, which
-    is the one thing the rank refusal exists to prevent.
-
-    THIS CHANGES μ_S, and the caller must treat the returned length as the
-    authority rather than the number the user typed — the same
-    window-authority pattern as ``build_conduction_stacks``.  THE INCREASE IS
-    NOT IN PRACTICE SMALL: this docstring used to say it was "the tail of a
-    single orbit, because the pivot order fills orbits greedily", and that
-    was measured false on ``si_bse_debug`` — completion there takes μ_S from
-    185 to 480, the whole parent basis (see the block above).  The only bound
-    that survives is the trivial one, μ_L, so a caller that wires this in
-    must re-take the rank certificate and the ``auto`` ceiling on the
-    completed set rather than assuming the selection it started from is
-    still the operative one.
-
-    **NOT ON THE SELECTION PATH ANY MORE.**  :func:`select_cur_centroids`
-    picks whole orbits and FLOORS to the user's point budget (owner ruling,
-    2026-08-10), so the set it delivers is closed and there is nothing to
-    complete.  This stays for the offline case — a keep set that arrived from
-    somewhere else, an archaeology question about an existing child — and for
-    the cells that measure what completion would have cost.
-    """
-    perm = np.asarray(sym_perm, dtype=np.int64)
-    if np.any(perm < 0):
-        raise ValueError("downfold requires every centroid action; unavailable rows are unsupported")
-    cur = set(int(v) for v in np.asarray(keep_idx, dtype=np.int64))
-    while True:
-        idx = np.fromiter(cur, dtype=np.int64, count=len(cur))
-        nxt = set(cur)
-        for s in range(int(perm.shape[0])):
-            nxt |= set(int(v) for v in perm[s, idx])
-        if nxt == cur:
-            return np.array(sorted(cur), dtype=np.int64)
-        cur = nxt
-
-
-def child_unfold_tables(keep_idx, sym_perm, L_table):
-    """The CHILD's ``(sym_perm, L_table)`` — ``U^S`` from ``U^L``.
-
-    ``child_perm[s, j] = position in keep of α_s(keep[j])`` and
-    ``child_L[s, j] = L_table[s, keep[j]]``, which is the statement
-    ``keep[α^S_s(j)] = α_s(keep[j])`` — the child's monomial is the parent's
-    restricted to the kept rows, with the SAME lattice wraps, so the phase
-    the child's unfold applies is the phase the parent's would have applied
-    to those centroids.  Deriving the wraps any other way would be a second
-    answer to a question the parent already answered.
-
-    REFUSES on a set that is not orbit-closed, by name, because that is the
-    condition under which ``position in keep`` has no value to return.
-    """
-    keep = np.unique(np.asarray(keep_idx, dtype=np.int64))
-    perm = np.asarray(sym_perm, dtype=np.int64)
-    L = np.asarray(L_table)
-    stab = star_stability(keep, perm)
-    if not stab.closed:
-        raise ValueError(
-            "downfold.child_unfold_tables: REFUSING — " + stab.describe(
-                indent="").replace("\n", "\n  "))
-    pos = np.full(int(perm.shape[1]), -1, dtype=np.int64)
-    pos[keep] = np.arange(keep.size, dtype=np.int64)
-    child_perm = pos[perm[:, keep]]
-    if int(child_perm.min()) < 0:                       # pragma: no cover
-        raise AssertionError(
-            "downfold.child_unfold_tables: an image escaped the kept set "
-            "after star_stability certified closure.")
-    return child_perm, L[:, keep]
-
-
 @lru_cache(maxsize=None)
 def _slice_centroids_program(mesh_xy, axis: int, spec: P, pad_to: int):
     """Cached sharded-axis gather for :func:`slice_psi_to_centroids`."""
@@ -2334,130 +2256,6 @@ def transfer_q_tile(n_q, mu_L_pad, mu_S_pad, mesh_xy, *, residual: bool):
     from runtime.tiles import tile_plan
     return tile_plan(_transfer_per_q_bytes(mu_L_pad, mu_S_pad, mesh_xy, residual=residual),
                      int(n_q))
-
-
-@lru_cache(maxsize=None)
-def q_slab_programs(mesh_xy, width):
-    """``(take, put)`` of ``width`` q rows of a ``P(None,'x','y')`` stack.
-
-    q is the flat leading axis and is not sharded, so both are rank-local;
-    ``put`` donates the stack it writes into.
-    """
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=face)
-    def _take(a, q0):
-        return jax.lax.dynamic_slice_in_dim(a, q0, width, axis=0)
-
-    @partial(jax.jit, out_shardings=face, donate_argnums=0)
-    def _put(a, t, q0):
-        return jax.lax.dynamic_update_slice_in_dim(a, t, q0, axis=0)
-
-    return _take, _put
-
-
-@lru_cache(maxsize=None)
-def _zeros_of(mesh_xy, shape):
-    @partial(jax.jit, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
-    def _zeros():
-        return jnp.zeros(shape, jnp.complex128)
-
-    return _zeros
-
-
-def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
-                    g0_L=None, residual_names=("W0_qmunu", "V_qmunu"),
-                    print_fn=print):
-    """D3–D5 over q in fixed tiles: the transfer, the congruence, ε_W.
-
-    Every stage after the Gram is q-DIAGONAL — ``T[q]`` is built from
-    ``S_SS[q]`` and ``S_cross[q]`` alone and the congruence is per q — so q
-    runs in tiles of :func:`transfer_q_tile`, and each tile is the whole chain
-    on ``(width, ·, ·)`` slices of the resident stacks:
-
-        T[q]   = S_SS[q]⁺ S_cross[q]                      (rank-truncated)
-        A_S[q] = T[q] A_L[q] T[q]†        for every linear object A
-        ε_W(q) = sqrt(1 − tr(W_S S_SS W_S† S_SS) / tr(W_L S_LL W_L† S_LL))
-
-    A tile holding every q is the unstreamed chain; the stream changes which
-    q are in flight, never the arithmetic on any one of them.
-
-    Parameters
-    ----------
-    S_LL : (n_q, μ_L, μ_L) complex128 at ``P(None,'x','y')``, or ``None``
-        The parent Gram; ``None`` skips the residual.
-    S_SS : (n_q, μ_S, μ_S) at ``P(None,'x','y')``
-    S_cross : (n_q, μ_S, μ_L) at ``P(None,'x','y')``
-    tensors : dict of name -> (n_q, μ_L, μ_L) at ``P(None,'x','y')``
-        The parent's linear objects (V, W0 and any ``_nohead`` twins).
-    g0_L : (μ_L,) complex128 or None
-        The q = 0 head vector, transported with ``conj(T[q=0])``.
-
-    Returns
-    -------
-    dict with ``small`` (name -> (n_q, μ_S, μ_S) at ``P(None,'x','y')``),
-    ``T`` ((n_q, μ_S, μ_L) at ``P(None,'x','y')``, for ζ), ``reports``
-    (one ``RankReport`` per q), ``ev`` ((n_q, μ_S) host), ``eps`` and
-    ``norms`` (per name in ``residual_names``, (n_q,) host), ``g0_S``,
-    ``width`` and ``n_tiles``.
-    """
-    n_q, mu_S = int(S_SS.shape[0]), int(S_SS.shape[-1])
-    mu_L = int(S_cross.shape[-1])
-    width, starts = transfer_q_tile(n_q, mu_L, mu_S, mesh_xy,
-                                    residual=S_LL is not None)
-    take, put = q_slab_programs(mesh_xy, width)
-    operands, project = congruence(mesh_xy)
-
-    small = {name: _zeros_of(mesh_xy, (n_q, mu_S, mu_S))() for name in tensors}
-    T = _zeros_of(mesh_xy, (n_q, mu_S, mu_L))()
-    reports = [None] * n_q
-    ev = np.zeros((n_q, mu_S), dtype=np.float64)
-    names = [n for n in residual_names if n in tensors and S_LL is not None]
-    eps = {n: np.full(n_q, np.nan) for n in names}
-    n2 = {n: (np.full(n_q, np.nan), np.full(n_q, np.nan)) for n in names}
-    g0_S = None
-
-    pending_norms = []
-    for q0 in starts:
-        q0j = jnp.int32(q0)
-        S_SS_t = take(S_SS, q0j)
-        T_x, T_y, rep_t, ev_t = build_transfer(
-            S_SS_t, take(S_cross, q0j), mesh_xy, rcond=rcond,
-            print_fn=print_fn, announce=False)
-        ops = operands(T_x, T_y)
-        S_LL_t = take(S_LL, q0j) if names else None
-        for name, A in tensors.items():
-            A_t = take(A, q0j)
-            A_S = project(A_t, *ops)
-            if name in names:
-                pending_norms.append((
-                    name, q0,
-                    observable_norm2(A_t, S_LL_t, mesh_xy),
-                    observable_norm2(A_S, S_SS_t, mesh_xy),
-                ))
-            del A_t
-            small[name] = put(small[name], A_S, q0j)
-        T = put(T, T_x, q0j)
-        if q0 == 0 and g0_L is not None:
-            g0_S = transform_head_vector(g0_L, T_x, 0, mesh_xy)
-        reports[q0:q0 + width] = rep_t
-        ev[q0:q0 + width] = ev_t
-        del T_x, T_y, ops, S_SS_t, S_LL_t
-    # One batched end-of-loop device_get for all per-tile residual norms.
-    if pending_norms:
-        pulled = jax.device_get([(nL_d, nS_d) for _, _, nL_d, nS_d in pending_norms])
-        for (name, q0, _, _), (nL_h, nS_h) in zip(pending_norms, pulled):
-            nL = np.asarray(nL_h)
-            nS = np.asarray(nS_h)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                ratio = np.where(nL > 0.0, nS / np.where(nL > 0.0, nL, 1.0), np.nan)
-            e = np.sqrt(np.maximum(0.0, 1.0 - ratio))
-            eps[name][q0:q0 + width] = e
-            n2[name][0][q0:q0 + width] = nL
-            n2[name][1][q0:q0 + width] = nS
-    return {"small": small, "T": T, "reports": reports, "ev": ev,
-            "eps": eps, "norms": n2, "g0_S": g0_S,
-            "width": width, "n_tiles": len(starts)}
 
 
 def resident_bytes_per_rank(*, nk, nb, ns, n_q, mu_L_pad, mu_S_pad,

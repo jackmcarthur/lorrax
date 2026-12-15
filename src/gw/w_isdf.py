@@ -30,7 +30,6 @@ from common.collectives import (
     device_put_process_tiles,
 )
 from common.jax_compile_cache import ensure_jax_compile_cache
-from .efermi import band_in_occupation_window
 from .minimax_screening import MinimaxNodes
 from . import chi0_kernels as _chi0_kernels
 from . import w_dyson as _w_dyson
@@ -39,7 +38,6 @@ from .chi0_kernels import (
     _FRACTIONAL_PAIR_TILE,
     _cached_sharded_c128_zeros_program,
     _chi_face_panel_count,
-    _get_chi_fractional_contour_kernel,
     _get_chi_fractional_q_kernel_face,
     _get_chi_minimax_kernel,
     _get_chi_minimax_kernel_subtile_2d,
@@ -694,128 +692,6 @@ def _complete_ordered_pair(F_q_z, F_q_reflected, qs, ps):
     return jax.lax.fori_loop(0, qs.shape[0], _step, (F_q_z, F_q_reflected))
 
 
-def _chi0_contour_alpha_rows(tau, weight_rows, frequency_sign, z_values,
-                             E_gap):
-    """Complete contour weights for both independent-particle resolvents; see docs/theory/bispinor-gw.md#dyson."""
-    tau = np.asarray(tau, dtype=np.complex128)
-    weight_rows = np.asarray(weight_rows, dtype=np.complex128)
-    frequency_sign = np.asarray(frequency_sign)
-    z_values = np.asarray(z_values, dtype=np.complex128)
-    if (tau.ndim != 1 or z_values.ndim != 1 or z_values.size == 0 or
-            frequency_sign.shape != tau.shape or
-            weight_rows.shape != (z_values.size, tau.size)):
-        raise ValueError(
-            "chi0 contour requires tau/sign (L,), z (n_out,), and "
-            "weight_rows (n_out,L)")
-    if not np.all(np.isin(frequency_sign, (-1, 1))):
-        raise ValueError("chi0 contour frequency_sign must contain only +/-1")
-    exponent = -tau[None, :] * (
-        float(E_gap) - frequency_sign[None, :] * z_values[:, None])
-    return -weight_rows * np.exp(exponent)
-
-
-def _chi0_contour_kernel_args(wfns, tau, weight_rows, frequency_sign,
-                              z_values, energy_reference):
-    """Prepare complex-frequency rows and the existing sharded operands."""
-    eref, vmax, cmin = _gap_edges(wfns, energy_reference)
-    tau = np.asarray(tau, dtype=np.complex128)
-    alpha_rows = _chi0_contour_alpha_rows(
-        tau, weight_rows, frequency_sign, z_values, cmin - vmax)
-    return _minimax_chi_operands(
-        wfns, eref, vmax, cmin, tau,
-        alpha_rows[0] if alpha_rows.shape[0] == 1 else alpha_rows,
-    ), alpha_rows.shape[0]
-
-
-def compute_chi0_contour(wfns, tau, weight_rows, frequency_sign, z_values,
-                         meta, mesh_xy, *, energy_reference=0.0):
-    """Evaluate several complex-frequency chi0 values in one node sweep; see docs/theory/bispinor-gw.md#dyson."""
-    args, n_out = _chi0_contour_kernel_args(
-        wfns, tau, weight_rows, frequency_sign, z_values, energy_reference)
-    return _run_minimax_chi(wfns, meta, mesh_xy, args, n_out=n_out,
-                            complex_contour=True)
-
-
-def compute_chi0_contour_ordered(
-    wfns,
-    time,
-    weights,
-    z_values,
-    meta,
-    mesh_xy,
-    *,
-    q_neg_index,
-    energy_reference=0.0,
-    return_reflected=False,
-):
-    """Evaluate magnetic contour samples with both ordered orientations; see docs/theory/bispinor-gw.md#dyson."""
-    time = np.asarray(time, dtype=np.float64)
-    weights = np.asarray(weights, dtype=np.float64)
-    z = np.asarray(z_values, dtype=np.complex128)
-    if (time.ndim != 1 or time.size == 0 or weights.shape != time.shape
-            or z.ndim != 1 or z.size == 0):
-        raise ValueError(
-            "compute_chi0_contour_ordered: time/weights must be nonempty "
-            f"(L,) arrays and z_values a nonempty (n_z,) array; got "
-            f"{time.shape}, {weights.shape}, {z.shape}.")
-    if (not np.all(np.isfinite(time)) or not np.all(np.isfinite(weights))
-            or not np.all(np.isfinite(z)) or np.any(time <= 0.0)
-            or np.any(np.imag(z) <= 0.0)):
-        raise ValueError(
-            "GATE chi0_contour_ordered_domain: nodes and weights must be "
-            "finite, every time node must be positive, and every z value "
-            "must be finite with Im(z) > 0. FALSE case: the damped-line "
-            "quadrature and upper-half-plane MPA samples satisfy all three "
-            "conditions.")
-
-    # The reflected point remains in the upper half plane.  Both rows use
-    # the kernel's native ``-1/(z+Delta)`` orientation: negative imaginary
-    # time, frequency sign -1, and weights -i*h.  This is the orientation
-    # whose imaginary-axis limit is exactly compute_chi0_imag_ordered's
-    # ``-(alpha-i*beta)`` carrier.  Their partner relation is applied only
-    # after this single response-kernel invocation.
-    z_sweep = np.concatenate((z, -np.conj(z)))
-    tau = -1j * time
-    signs = -np.ones(time.size, dtype=np.int8)
-    weight_rows = np.broadcast_to(
-        -1j * weights, (z_sweep.size, time.size))
-
-    args, n_out = _chi0_contour_kernel_args(
-        wfns, tau, weight_rows, signs, z_sweep, energy_reference)
-    orientations = _run_minimax_chi(wfns, meta, mesh_xy, args, n_out=n_out,
-                                    complex_contour=True)
-    if not isinstance(orientations, tuple):  # n_out == 2*n_z >= 2
-        orientations = (orientations,)
-
-    ori = list(orientations)
-    del orientations
-    if not return_reflected:
-        q_neg_jax = _q_negation_operand(
-            q_neg_index, ori[0].shape[0],
-            caller="compute_chi0_contour_ordered", carrier_ref=ori[0])
-        completed = []
-        for i in range(z.size):
-            a, b = ori[i], ori[z.size + i]
-            ori[i] = ori[z.size + i] = None
-            completed.append(_complete_ordered(a, b, q_neg_jax))
-            del a, b
-        return completed[0] if z.size == 1 else tuple(completed)
-    qs, ps = _q_negation_pairs(
-        q_neg_index, ori[0].shape[0],
-        caller="compute_chi0_contour_ordered", carrier_ref=ori[0])
-    completed, reflected = [], []
-    for i in range(z.size):
-        a, b = ori[i], ori[z.size + i]
-        ori[i] = ori[z.size + i] = None
-        p_i, r_i = _complete_ordered_pair(a, b, qs, ps)
-        completed.append(p_i)
-        reflected.append(r_i)
-        del a, b
-    primary = completed[0] if z.size == 1 else tuple(completed)
-    reflected_out = reflected[0] if z.size == 1 else tuple(reflected)
-    return primary, reflected_out
-
-
 # ----------------------------------------------------------------------------
 # Finite-temperature Matsubara response (Fermi-Dirac occupations).
 # The gapped producer above is its beta -> infinity instance on the same kernel.
@@ -963,169 +839,6 @@ def chi_band_stop(meta, wfns):
     """
     top = getattr(meta, "b_id_4_chi_user", None)
     return None if top is None else int(top) - int(wfns.slices.b0)
-
-
-def _occupation_support_slices(occupations, band_stop=None):
-    """Smallest contiguous f and (1-f) band supports inside the chi band window; see docs/architecture/fractional_chi0_response_face.md.
-
-    ``band_stop`` (:func:`chi_band_stop`) ends both supports at the chi band
-    sum's top; None reads every band of the table.
-    """
-    occ = np.asarray(jax.device_get(occupations), dtype=np.float64)
-    if occ.ndim != 2:
-        raise ValueError(
-            "fractional contour occupations must have shape (nk, nb), got "
-            + str(occ.shape))
-    if band_stop is not None:
-        occ = occ[:, :int(band_stop)]
-    f_support = np.any(band_in_occupation_window(occ), axis=0)
-    u_support = np.any(band_in_occupation_window(1.0 - occ), axis=0)
-    if not np.any(f_support) or not np.any(u_support):
-        raise ValueError(
-            "fractional contour chi0 needs at least one band with a nonzero "
-            "float64 weight on each side (gw.efermi.band_in_occupation_window); "
-            "check the occupation table")
-    f_idx = np.flatnonzero(f_support)
-    u_idx = np.flatnonzero(u_support)
-    return (
-        slice(int(f_idx[0]), int(f_idx[-1]) + 1),
-        slice(int(u_idx[0]), int(u_idx[-1]) + 1),
-    )
-
-
-def _chi0_fractional_contour_args(
-    wfns,
-    time_nodes,
-    weight_rows,
-    z_values,
-    occupations,
-    energy_reference,
-    band_stop=None,
-):
-    """Prepare final band weights on the occupied and unoccupied support windows."""
-    time_nodes = np.asarray(time_nodes, dtype=np.float64)
-    z_values = np.asarray(z_values, dtype=np.complex128)
-    if time_nodes.ndim != 1 or time_nodes.size == 0:
-        raise ValueError(
-            "fractional contour time_nodes must be a nonempty 1-D array")
-    if not np.all(np.isfinite(time_nodes)) or np.any(time_nodes < 0.0):
-        raise ValueError(
-            "fractional contour time_nodes must be finite and nonnegative")
-    if z_values.ndim != 1 or z_values.size == 0:
-        raise ValueError(
-            "fractional contour z_values must be a nonempty 1-D array")
-    if np.any(z_values.imag <= 0.0):
-        raise ValueError(
-            "fractional retarded contour requires Im(z) > 0; static chi0 is "
-            "compute_chi0_matsubara at nu_indices=(0,)")
-
-    weights = np.asarray(weight_rows, dtype=np.complex128)
-    if weights.ndim == 1:
-        if weights.shape != time_nodes.shape:
-            raise ValueError(
-                "fractional contour 1-D weights must match time_nodes")
-        weights = np.broadcast_to(
-            weights[None, :], (z_values.size, time_nodes.size))
-    if weights.shape != (z_values.size, time_nodes.size):
-        raise ValueError(
-            "fractional contour weights must have shape (n_z, n_time)")
-    projection_rows = weights * np.exp(
-        1j * z_values[:, None] * time_nodes[None, :])
-
-    occ_full = wfns.occ if occupations is None else occupations
-    if tuple(occ_full.shape) != tuple(wfns.enk.shape):
-        raise ValueError(
-            "fractional contour occupation shape {} does not match energies "
-            "{}".format(occ_full.shape, wfns.enk.shape))
-    f_slice, u_slice = _occupation_support_slices(occ_full, band_stop)
-    eref = 0.0 if energy_reference is None else float(energy_reference)
-    # Invert occupations before masking so excluded bands retain zero weight.
-    nb_full = int(wfns.slices.nb_full)
-    idx = np.arange(nb_full)
-    occ_h = np.asarray(jax.device_get(occ_full), dtype=np.float64)
-    f_ind = ((idx >= f_slice.start) & (idx < f_slice.stop)).astype(np.float64)
-    u_ind = ((idx >= u_slice.start) & (idx < u_slice.stop)).astype(np.float64)
-    occ_f_h = np.ascontiguousarray(occ_h * f_ind[None, :], dtype=np.float64)
-    occ_u_h = np.ascontiguousarray((1.0 - occ_h) * u_ind[None, :], dtype=np.float64)
-    ref = wfns.enk
-    t_d = _place_on_carrier(np.asarray(time_nodes, dtype=np.float64), ref)
-    proj_d = _place_on_carrier(np.asarray(projection_rows, dtype=np.complex128), ref, cached=False)
-    eref_d = _place_on_carrier(np.asarray(eref, dtype=np.float64), ref)
-    carrier = wfns.green_parent
-    if carrier is not None:
-        # Raw parents: the packed parent faces and the parents' rows of
-        # the (star-invariant) energy and weight tables; the kernel built
-        # with the matching ``k_unfold_plan`` transports G to full k.
-        plan = carrier.plan
-        occ_f_face = _place_on_carrier(occ_f_h, ref, cached=False)
-        occ_u_face = _place_on_carrier(occ_u_h, ref, cached=False)
-        args = (
-            t_d,
-            proj_d,
-            carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun,
-            carrier.psi_nmu,
-            carrier.enk,
-            plan.parent_rows(occ_f_face),
-            plan.parent_rows(occ_u_face),
-            eref_d,
-        )
-        return args, z_values.size
-    args = (
-        t_d,
-        proj_d,
-        wfns.psi_nmu if wfns.psi_mun is None else wfns.psi_mun,
-        wfns.psi_nmu,
-        wfns.enk,
-        _place_on_carrier(occ_f_h, ref, cached=False),
-        _place_on_carrier(occ_u_h, ref, cached=False),
-        eref_d,
-    )
-    return args, z_values.size
-
-
-def compute_chi0_contour_fractional(
-    wfns,
-    time_nodes,
-    weight_rows,
-    z_values,
-    meta,
-    mesh_xy,
-    *,
-    occupations=None,
-    energy_reference=0.0,
-    ordered=False,
-):
-    """Evaluate retarded finite-occupation chi0 at complex frequencies; see docs/architecture/fractional_chi0_response_face.md.
-
-    ``ordered=True`` (time reversal measured broken) returns the physical
-    orientation ``FT_q[chi]`` on every full-grid row; the incumbent trace,
-    ``FT_q[chi^T]``, is kept bit for bit otherwise (equal under time reversal).
-    """
-    ensure_jax_compile_cache()
-    from .subtile_stream import is_psi_nmu_sharding
-    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    args, n_out = _chi0_fractional_contour_args(
-        wfns,
-        time_nodes,
-        weight_rows,
-        z_values,
-        occupations,
-        energy_reference,
-        chi_band_stop(meta, wfns),
-    )
-    left_is_nmu = (args[2] is args[3]) or is_psi_nmu_sharding(args[2])
-    kernel = _get_chi_fractional_contour_kernel(
-        mesh_xy, kgrid, n_out, ordered=ordered, left_is_nmu=left_is_nmu,
-        **_chi_parent_face_kwargs(wfns))
-    values = kernel(*args)
-    return values[0] if n_out == 1 else values
-
-
-def occupation_support_bandwidth(energies_kn_ry, occupations_kn, band_stop=None):
-    """Largest transition energy over the occupation supports inside the chi band window, Ry; see docs/architecture/fractional_chi0_response_face.md."""
-    e = np.asarray(jax.device_get(energies_kn_ry), dtype=np.float64)
-    f_slice, u_slice = _occupation_support_slices(occupations_kn, band_stop)
-    return float(np.max(e[:, u_slice]) - np.min(e[:, f_slice]))
 
 
 def compute_chi0_direct_fractional(
@@ -1280,16 +993,15 @@ for _sym_name, _sym_owner in _FACADE_OWNERS.items():
 del _sym_name, _sym_owner
 
 __all__ = [
-    "_CHI_PRECOMPILED_SUBTILE_ROOM", "_chi0_contour_alpha_rows", "_chi0_contour_kernel_args",
-    "_chi0_fractional_contour_args", "_chi0_imag_ordered_kernel_args", "_chi_layout_operands",
+    "_CHI_PRECOMPILED_SUBTILE_ROOM",
+    "_chi0_imag_ordered_kernel_args", "_chi_layout_operands",
     "_chi_parent_face_kwargs", "_complete_ordered", "_complete_ordered_pair",
     "_complete_ordered_self", "_gap_edges", "_laplace_chi_args", "_minimax_chi_operands",
-    "_occupation_support_slices", "_q_negation_operand", "_q_negation_pairs", "_run_minimax_chi",
+    "_q_negation_operand", "_q_negation_pairs", "_run_minimax_chi",
     "MATSUBARA_HOLD_PAD_EV", "MATSUBARA_OCCUPATION_TOLERANCE", "MATSUBARA_VERTICES",
-    "chi_band_stop", "clear_chi_precompile_cache", "compute_chi0", "compute_chi0_contour",
-    "compute_chi0_contour_fractional", "compute_chi0_contour_ordered",
+    "chi_band_stop", "clear_chi_precompile_cache", "compute_chi0",
     "compute_chi0_direct_fractional", "compute_chi0_imag_ordered", "compute_chi0_matsubara",
-    "matsubara_rule", "occupation_support_bandwidth", "precompile_chi0",
+    "matsubara_rule", "precompile_chi0",
     "precompile_chi0_imag_ordered",
     *_CHI0_REEXPORTS,
     *_DYSON_REEXPORTS,

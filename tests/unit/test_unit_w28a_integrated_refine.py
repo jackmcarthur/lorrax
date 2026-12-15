@@ -558,7 +558,7 @@ def test_w28a_exact_dedup_sharded_and_replicated_both_routes(monkeypatch, judged
         qpts = ctx.q_all[qs]
         v = rs.coulomb_table(deck, wfn, qpts, ctx.probe_miller_all, kgrid=ctx.kgrid_refine)
         keep = np.any(v > 0.0, axis=0)
-        from centroid.refine_objective import RefineProblem
+        from centroid.refine_probes import RefineProblem
         from centroid.refine_probes import draw_probes, project_probes
         xi_val = draw_probes(np.sqrt(v[:, keep]), n_random=3, n_det=1, seed=17)
         kq_sel = ctx.kq_all[qs]
@@ -821,7 +821,7 @@ def test_w28a_p1_2_sharded_carrier_1slot_ugrid_spill(monkeypatch, nk_stored: int
     AND donated expand0 (nk=5, n_blk == n_dev, slots/dev=5), without crashing GATE refine_face_grids
     when per_dev > card and matching resident u_grid < 1e-14."""
     from centroid import refine_face as rf
-    from centroid.refine_objective import RefineProblem, _g_bounds_from_miller
+    from centroid.refine_probes import RefineProblem, _g_bounds_from_miller
     from centroid.refine_sketch import ShardedCarriedBands
     from common.collectives import QHostSpill
 
@@ -936,7 +936,7 @@ def test_w28a_p2_hardening_guards(monkeypatch):
     """
     import inspect
     from centroid import kmeans_cli as kcli, refine_face as rf, refine_probes as rp
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import ShardedCarriedBands
     from tests.unit.test_unit_w28a_refine_face_gen2 import _build_trs_3x3x1_fixture
 

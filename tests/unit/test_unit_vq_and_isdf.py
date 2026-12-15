@@ -716,7 +716,8 @@ def mesh_for(side):
 @pytest.mark.parametrize('side,packed',[(2,False),(3,False),(2,True),(3,True)])
 def test_device_producer_matches_literal_schur_and_sharded_writer(tmp_path,monkeypatch,side,packed):
     from gw import lr_channels as LC,w_isdf,restart_q_storage
-    from file_io.tagged_arrays import write_lr_channels_to_h5
+    from file_io.slab_io import SlabIO
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
     from runtime import aot_memory
     mesh=mesh_for(side)
     nq,nl,logical=3,2,13
@@ -793,7 +794,11 @@ def test_device_producer_matches_literal_schur_and_sharded_writer(tmp_path,monke
     np.testing.assert_allclose(captured['P'],expectedP,rtol=3e-14,atol=3e-14)
     assert captured['n_rmu_logical']==logical
     path=tmp_path/'restart.h5'
-    write_lr_channels_to_h5(path,**captured)
+    with SlabIO(path, mode='a', mesh=captured['mesh']) as io:
+        io.create_dataset(f"{LR_CHANNELS_GROUP}/Ft", shape=tuple(captured['Ft'].shape[:-1]) + (int(captured['n_rmu_logical']),), dtype=captured['Ft'].dtype)
+        io.write_slab(f"{LR_CHANNELS_GROUP}/Ft", captured['Ft'])
+        for k in ('P', 'gvec', 'v', 'q_frac'):
+            io.write_attr(f"{LR_CHANNELS_GROUP}/{k}", captured[k])
     with h5py.File(path) as f:
         np.testing.assert_allclose(f['W0_lr/Ft'][()],expected,rtol=3e-14,atol=3e-14)
         np.testing.assert_allclose(f['W0_lr/P'][()],expectedP,rtol=3e-14,atol=3e-14)

@@ -1050,7 +1050,6 @@ def _non_identity_basis(mesh: Mesh, n_log: int = 6):
 def test_stream_write_w0_slab_1q_unpack_matches_monolithic(tmp_path: Path):
     """_stream_write_w0_slab with chunk_bytes=1 unpacks 1 q at a time and matches monolithic output."""
     from file_io.commit_state import set_commit_state
-    from file_io.tagged_arrays import write_w0_qmunu_to_h5
     from gw.gw_output import _stream_write_w0_slab
 
     mesh = _mesh2x2()
@@ -1073,7 +1072,7 @@ def test_stream_write_w0_slab_1q_unpack_matches_monolithic(tmp_path: Path):
         with h5py.File(p, "w") as f:
             set_commit_state(f, True)
 
-    write_w0_qmunu_to_h5(ref_h5, w_can, n_rmu_logical=n_log, mesh=mesh)
+    _stream_write_w0_slab(ref_h5, w_can, n_rmu_logical=n_log, mesh=mesh, name="W0_qmunu")
     _stream_write_w0_slab(
         stream_h5, w_packed, n_rmu_logical=n_log, mesh=mesh,
         mu_basis=basis, name="W0_qmunu", chunk_bytes=1,  # forces q_chunk = 1!

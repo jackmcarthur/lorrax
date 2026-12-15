@@ -16,8 +16,8 @@ Two tiers are enforced across all runtime library packages
 1. **Hard ban (top-level AND function-scoped)**: no runtime module may import
    any standalone CLI entrypoint (``*_cli``, ``gw.gw_jax``, ``bse.bse_jax``,
    ``bandstructure.htransform``, ``gw.plane_wave_pipeline``,
-   ``bse.dump_window_dipoles``, ``postprocess.*``, ``tdagw.*``,
-   ``psp.run_*``, ``psp.kpm_dos``, ``psp.orbital_magnetization``).
+   ``postprocess.*``, ``tdagw.*``,
+   ``psp.run_*``, ``psp.orbital_magnetization``).
 2. **Shrinking ratchet on dual-role CLI/utility modules**
    (``bse.exciton_bands``, ``gw.kin_ion_io``, ``psp.get_DFT_mtxels``,
    ``psp.get_dipole_mtxels``): zero top-level imports are allowed anywhere, and
@@ -54,10 +54,8 @@ _BANNED_CLI_MODULES = frozenset({
     "gw.plane_wave_pipeline",
     "bse.bse_jax",
     "bse.bsemat_cli",
-    "bse.dump_window_dipoles",
     "centroid.kmeans_cli",
     "postprocess.rotate_wfn_to_qp",
-    "psp.kpm_dos",
     "psp.orbital_magnetization",
     "psp.run_dense_h",
     "psp.run_nscf",

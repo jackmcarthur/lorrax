@@ -2169,41 +2169,6 @@ def output_spec(out_path, *, extended=False, use_gauge_map=True, q0_body="head_l
                 mu_small=mu_small, downfold_rcond=downfold_rcond)
 
 
-def run_bsemat_export(*, input_file, wfn_co, out_path, n_val, n_cond, extended=False,
-                      use_gauge_map=True, rcond=A.RCOND, bgw_eps=None, q0_body="head_less",
-                      q0_vector=None, q0_body_update=None, mu_small=None,
-                      downfold_rcond=None, exciton_Q=(0.0, 0.0, 0.0), wfnq_co=None, mesh_xy):
-    """Write ``out_path`` (BerkeleyGW bsemat.h5) from the deck's restart. Returns a summary dict.
-
-    ``bgw_eps`` (an ``epsmat.h5``) supplies BerkeleyGW's own q wedge, so the
-    head slot of every zone-boundary tie is BerkeleyGW's; without it the
-    restart's full q grid stands in (same physics, possibly another tied slot).
-    ``q0_body_update`` ``(A (n, μ), D (n, n))`` is the q → 0 hook
-    (``bsemat_algebra.add_q0_body_update``): the wing-mediated body term of
-    BerkeleyGW's eps0mat, from the eps export's dipole wing vector. ``None``
-    keeps the head-less Γ body. ``q0_body = "dipole"`` builds it from the
-    restart's stored wings (``head_wing_L``/``head_wing_R``, ``S_cart_head``,
-    ``S_cart_head_direct``; ``bsemat_algebra.q0_dipole_body_rows``) along
-    BerkeleyGW's q0 (``q0_vector`` crystal, else the ``eps0mat.h5`` beside
-    ``bgw_eps``); 3-D only, the term is O(q0) in a slab.
-    ``mu_small`` (int or ``"auto"``) runs the downfold on the file's band window
-    before the rows (``_downfold_stage``), at ``downfold_rcond`` (default the
-    downfold driver's); ``None`` builds the rows on the parent's μ.
-    ``exciton_Q`` (crystal) writes the finite-momentum kernel of the pairs
-    |v k−Q, c k⟩ on WFN_co's k list (``finite_q_legs``); off the restart grid,
-    WFN_co is the grid shifted by Q and ``wfnq_co`` the restart grid's own WFN
-    (BerkeleyGW's WFNq_co).
-    One file of ``run_bsemat_exports``, which shares the load across files.
-    """
-    return run_bsemat_exports(
-        input_file=input_file, wfn_co=wfn_co, n_val=n_val, n_cond=n_cond, rcond=rcond,
-        bgw_eps=bgw_eps, exciton_Q=exciton_Q, wfnq_co=wfnq_co, mesh_xy=mesh_xy,
-        outputs=[output_spec(out_path, extended=extended, use_gauge_map=use_gauge_map,
-                             q0_body=q0_body, q0_vector=q0_vector,
-                             q0_body_update=q0_body_update, mu_small=mu_small,
-                             downfold_rcond=downfold_rcond)])[0]
-
-
 def run_bsemat_exports(*, input_file, wfn_co, n_val, n_cond, outputs, rcond=A.RCOND,
                        bgw_eps=None, exciton_Q=(0.0, 0.0, 0.0), wfnq_co=None, mesh_xy):
     """Write several bsemat files from one load of the deck's restart; one summary per file.
