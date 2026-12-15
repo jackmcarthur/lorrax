@@ -736,7 +736,12 @@ def test_refine_face_traced_ridge_unified_pcg_and_zero_id_dev():
     # (f) Dynamic couplings slice: 1 compile across all q, exact parity
     c_dev = device_put_process_local(c_np, rep)
     for q in range(2):
-        np.testing.assert_array_equal(rf._q_slice_host(c_dev, q, mesh), c_np[q])
+        cq = rf._q_slice_on_device(c_dev, q, mesh)
+        try:
+            np.testing.assert_array_equal(cq.addressable_data(0), c_np[q])
+        finally:
+            cq.delete()
+    assert not c_dev.is_deleted()
     assert rf._PROGRAMS[("slice_one_q", mesh)]._cache_size() == 1
 
     # (g) Unused cache-key params dropped & zero id(dev) keys
@@ -857,8 +862,9 @@ def test_sketched_unoccupied_iffts_and_refine_fast_seed_gating(monkeypatch):
     from centroid.refine_sketch import ChunkMixer, carried_rows, sketch_plan
     from gw import qsgw_density
 
-    # (a) Verify --refine coulomb fast seed gating vs --refine none untouched in kmeans_cli.select_points
-    src_select = inspect.getsource(cli.select_points)
+    # (a) Check fast seed gating in the selection helper called after opening the WFN.
+    assert "_select_points_with_wfn(" in inspect.getsource(cli.select_points)
+    src_select = inspect.getsource(cli._select_points_with_wfn)
     assert 'init_method = "random"' in src_select
     assert "max_steps=20, tolerance=5e-2, fp32_dist=True" in src_select
 

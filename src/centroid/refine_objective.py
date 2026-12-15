@@ -1060,34 +1060,79 @@ def build_ibz_k_table_from_sym(sym, kpts, left: tuple[int, int], right: tuple[in
     )
 
 
+def _periodic_nearest(pts, image, tol, shape, keys, order):
+    """Nearest point strictly within tol on the unit torus, or -1 for a miss."""
+    # At most two cells per axis meet the search box. Allow roundoff
+    # at a cell boundary, then use the actual Euclidean radius below.
+    radius = min(0.5, tol + np.finfo(float).eps)
+    wrapped = image % 1.0
+    lower = np.floor((wrapped - radius) * shape[0]).astype(np.int64)
+    upper = np.floor((wrapped + radius) * shape[0]).astype(np.int64)
+    best = np.full(len(pts), tol, dtype=np.float64)
+    idx = np.full(len(pts), -1, dtype=np.int32)
+    for offset in np.ndindex((2, 2, 2)):
+        cells = lower + offset
+        rows = np.flatnonzero(np.all(cells <= upper, axis=1))
+        query = np.ravel_multi_index(cells[rows].T, shape, mode="wrap")
+        pos = np.searchsorted(keys, query)
+        end = np.searchsorted(keys, query, side="right")
+        # Distinct points may share a cell. Walk equal-key runs without
+        # forming an all-pairs array, including on a crowded cell.
+        while (live := pos < end).any():
+            rows, pos, end = rows[live], pos[live], end[live]
+            candidate = order[pos]
+            delta = image[rows] - pts[candidate]
+            dist = np.linalg.norm(delta - np.rint(delta), axis=1)
+            closer = dist < best[rows]
+            idx[rows[closer]] = candidate[closer]
+            best[rows[closer]] = dist[closer]
+            pos += 1
+    return idx
+
+
 def match_point_permutations(pts, R_uniq, tau_uniq, tol: float = 1e-7, cached_perm=None):
-    """Find permutation ``pi_s(mu)`` with ``R_s (u_mu - tau_s) == u_{pi_s(mu)} mod 1`` for every unique op."""
-    pts = np.asarray(pts, dtype=np.float64)
-    m = pts.shape[0]
-    n_op = len(R_uniq)
-    if cached_perm is not None and cached_perm.shape == (n_op, m):
-        ok = True
-        for s in range(n_op):
-            v = (pts - tau_uniq[s][None, :]) @ R_uniq[s].T
-            d = v - pts[cached_perm[s]]
-            if float(np.abs(d - np.rint(d)).max()) > tol:
-                ok = False
+    """Match (N, 3) fractional points under each R_s (u - tau_s) modulo one.
+
+    Return an integer permutation per operation or (None, False) for the
+    full-zone fallback. Cached permutations obey the same strict radius.
+    """
+    if not np.isscalar(tol) or any(np.iscomplexobj(a) for a in (pts, R_uniq, tau_uniq, tol)):
+        return None, False
+    pts, rotations, shifts = (np.asarray(a, dtype=np.float64) for a in (pts, R_uniq, tau_uniq))
+    if (pts.ndim != 2 or pts.shape[1] != 3 or rotations.ndim != 3 or rotations.shape[1:] != (3, 3)
+            or shifts.shape != (len(rotations), 3) or not np.isfinite(tol) or tol <= 0
+            or not all(np.isfinite(a).all() for a in (pts, rotations, shifts))):
+        return None, False
+    m, n_op = len(pts), len(rotations)
+    pts = pts % 1.0
+    pts[pts >= 1.0] = 0.0
+    # A sparse 3-D grid with at most 60 bits per key, regardless of tol.
+    bins = max(1, min(1 << 20, int(0.25 / max(tol, np.finfo(float).eps))))
+    shape = (bins,) * 3
+    cell = np.ravel_multi_index((pts * bins).astype(np.int64).T, shape, mode="wrap")
+    order = np.argsort(cell, kind="stable")
+    keys = cell[order]
+    # Reject periodic duplicates even if a stale cache maps them one-to-one.
+    if np.any(keys[1:] == keys[:-1]) and np.unique(pts, axis=0).shape[0] != m:
+        return None, False
+    if (isinstance(cached_perm, np.ndarray) and cached_perm.shape == (n_op, m)
+            and cached_perm.dtype.kind in "iu" and np.all((cached_perm >= 0) & (cached_perm < m))):
+        for rot, shift, idx in zip(rotations, shifts, cached_perm):
+            d = (pts - shift) @ rot.T - pts[idx]
+            if not np.all(np.linalg.norm(d - np.rint(d), axis=1) < tol) or np.unique(idx).size != m:
                 break
-        if ok:
+        else:
             return cached_perm, True
 
-    from scipy.spatial import cKDTree
-    p_mod = np.mod(pts, 1.0)
-    p_mod[p_mod >= 1.0] = 0.0
-    tree = cKDTree(p_mod, boxsize=1.0)
     perm = np.empty((n_op, m), dtype=np.int32)
-    for s in range(n_op):
-        v = np.mod((pts - tau_uniq[s][None, :]) @ R_uniq[s].T, 1.0)
-        v[v >= 1.0] = 0.0
-        dist, idx = tree.query(v, distance_upper_bound=tol)
-        if not np.all(np.isfinite(dist)) or len(np.unique(idx)) != m:
+    for s, (rot, shift) in enumerate(zip(rotations, shifts)):
+        image = (pts - shift) @ rot.T
+        if not np.isfinite(image).all():
             return None, False
-        perm[s] = idx.astype(np.int32)
+        idx = _periodic_nearest(pts, image, tol, shape, keys, order)
+        if np.any(idx < 0) or np.unique(idx).size != m:
+            return None, False
+        perm[s] = idx
     return perm, True
 
 

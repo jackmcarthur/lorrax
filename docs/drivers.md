@@ -103,13 +103,15 @@ refused before loading if they do not fit.
 | `--out-suffix` | `''` / `_current` | table and report suffix |
 | `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`1..10`) for `n_centroids auto` and `grow_to_tolerance` |
 | `--start` | `auto` | initial point generator: `auto` (`density` on 3-D bulk with Coulomb refinement; unpruned full-window `pool` on `sys_dim < 3` vacuum cells when fit window has unoccupied bands; else `pool`), `density`, or `pool` |
-| `--starts` | `0` (`auto`) | number of seeds to try (`0` = auto: stop once `--tolerance` is met, capped at 10 when `< 12` orbits else 3) |
+| `--starts` | `0` (auto) | On eligible automatic starts, retry until `--tolerance` and any required RMS bound are met, up to 10 seeds below 12 orbits or 3 otherwise. Use `1` for one attempt. |
 | `--refine` | `auto` | `auto`: refine when `refine_policy` allows, else fall back to `none`; `coulomb`: require Coulomb refinement (refuse if ineligible); `none`: skip refinement |
 | `--refine-step` | `face` | `face`: Gen-2 2-D sharded 1-$q$ face step ([`refine_face.md`](architecture/refine_face.md)); `kernel`: compact single-program step |
-| `--refine-iterations N` | `200` | cap on L-BFGS-B iterates of Coulomb refinement |
+| `--refine-iterations N` | `200` | cap on accepted L-BFGS iterates across both phases of Coulomb refinement |
 | `--refine-probes P` | `auto` | Coulomb probes per $q$: `auto` uses 4 descent + 8 validation probes on `face`, and `max(8, min(16, ceil(64 / n_q)))` on `kernel` (1 deterministic on largest $v_q(G)$ + random) |
 | `--refine-sketch` | unset (`auto`) | expert `L,O,V` band-sketch override for `face` (`auto`: `K,K,2K` with `K >= 32` multiple of 16, floor `1.5` pairs/point) |
 | `--refine-face-route` | `auto` | `auto` \| `owners` \| `mesh` execution route for `--refine-step face` |
+| `--refine-descent` | `balanced` | Face refinement scales L-BFGS by symmetry orbit. Experimental `block` and `subspace` use additional derivative storage. |
+| `--require-probe-rms MEV` | unset | Publish only if the held-out near-gap face exchange RMS is strictly below this positive value. A failed check leaves any existing table in place. |
 | `--refine-stop-at` | `0.0` | experimental early-stop factor × `--tolerance` on `face` (checked every 5th accepted iterate; `0.0` disables) |
 | `--semicore-bands` | unset | display-only semicore band count for the by-hand count-rule table in `kmeans.out` |
 

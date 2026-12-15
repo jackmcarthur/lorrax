@@ -2696,6 +2696,7 @@ def build_kmeans_memory_plan(
     oversample: float = 1.0,
     refine: bool = False,
     refine_step: str = "face",
+    refine_directions: int = 0,
     nk_ibz: int | None = None,
     n_occ: int = 0,
     n_judged: int = 0,
@@ -2776,7 +2777,7 @@ def build_kmeans_memory_plan(
         else:
             gb = (4, 4, 4)
 
-        def _est_for_k(k_val: int) -> tuple[float, float]:
+        def _est_for_k(k_val: int, *, n_directions: int = 0) -> tuple[float, float]:
             n_sk = min(nb, 4 * k_val)
             w_n, sig_n = FACE_NUFFT
             u_grid_host_b = 0.0
@@ -2796,6 +2797,7 @@ def build_kmeans_memory_plan(
                 n_sketch=n_sk, n_judged=n_j_eff, n_occ=n_occ_eff, mesh_shape=(m_px, m_py),
                 orbit_bytes=orb_b, limit_bytes=lim_ref, route=route, q_group=1,
                 solver_bytes=ws_b, cholesky_mesh=use_chol, provider_context_bytes=ctx_b,
+                n_directions=n_directions,
             )
             # Host-RAM spill peak per rank: u_grid_spill + cached FP32 L_host + overflow all-q Gram spills
             host_est = u_grid_host_b
@@ -2817,6 +2819,10 @@ def build_kmeans_memory_plan(
             est, host_est = _est_for_k(k_use)
         note = (f"1-q face Cholesky (K={k_use}, {nk_stored} q)" if use_chol else
                 f"face {route} (K={k_use}, {nk_stored} q)")
+        if refine_directions:
+            # As in refine_stage.face_sketch_sizes, retain the same sketch across optimizers.
+            est, host_est = _est_for_k(k_use, n_directions=refine_directions)
+            note += f", {refine_directions} orbital tangents"
         return est, host_est, "O(1)" if on_mesh else "O(P)", note
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:

@@ -240,6 +240,34 @@ def test_w31_8_c5_moment_parent_span_and_device_reuse_parity():
 # ===========================================================================
 
 
+def test_hash_padded_shards_share_slice_schedule(monkeypatch):
+    """A partial or empty owner must issue the same device slices as a full one."""
+    from file_io import tangential_store as ts
+
+    class TracedShard(np.ndarray):
+        def __getitem__(self, key):
+            self.calls.append(key)
+            return np.asarray(self)[key]
+
+    # Three physical rows per owner, with 3, 3, 2, 0 live rows respectively.
+    factor = np.arange(2 * 12 * 4, dtype="<c16").reshape(2, 12, 1, 4)
+    shards = []
+    for start in range(0, 12, 3):
+        index = np.s_[:, start:start + 3, :, :]
+        data = factor[index].view(TracedShard)
+        data.calls = []
+        shards.append(NS(index=index, data=data, replica_id=0))
+    monkeypatch.setattr(ts, "_gather_k_rows_for_hash", lambda mesh: lambda a: NS(addressable_shards=shards))
+    monkeypatch.setattr(ts, "_HASH_STRIP_BYTES", 2 * 3 * 16)  # two live-width rows at most
+    hashes, _ = ts._hash_factor_batch(
+        factor, np.ones((2, 3)), nmu=8, components=1, kmax=3, mesh=NS(shape={"x": 2, "y": 2}))
+    calls = shards[0].data.calls
+    assert len(calls) > 1 and all(shard.data.calls == calls for shard in shards)
+    for q in range(2):
+        for row in range(8):
+            assert hashes[q, row].tobytes() == hashlib.sha256(factor[q, row, 0, :3].tobytes()).digest()
+
+
 @pytest.mark.parametrize("components", [1, 3])
 def test_w31_8_c6_tangential_store_hash_and_direct_extent_p4(tmp_path, monkeypatch, components):
     from common.collectives import device_put_process_local
@@ -316,10 +344,14 @@ def test_w31_8_c6_tangential_store_hash_and_direct_extent_p4(tmp_path, monkeypat
     assert ts._direct_extent(meta_oneshot, {"column_bound": 64}, live=48, whole=False) == 64
     # Bloat guard: refuses 10000-column direct extent when batch 0 only has 10 live poles!
     assert ts._direct_extent(meta_oneshot, {"recipe": {"pole_budget": 10000}}, live=10, whole=False) is None
-    # SC map 0 records held capacity with +10% headroom!
+    # SC adds headroom to a known partial-batch bound and to a complete live census.
     meta_sc = NS(tangential_k_capacity={})
     ext_sc = ts._direct_extent(meta_sc, {"sector": None, "recipe": {"pole_budget": 100}}, live=80, whole=False)
     want_sc = int(np.ceil(100 * (1.0 + ts._K_HEADROOM)))
+    assert ext_sc == meta_sc.tangential_k_capacity["None"] == want_sc
+    # A complete census sets the capacity from the live count with headroom.
+    meta_sc = NS(tangential_k_capacity={})
+    ext_sc = ts._direct_extent(meta_sc, {"sector": None}, live=100, whole=True)
     assert ext_sc == want_sc and meta_sc.tangential_k_capacity["None"] == want_sc
 
     # (c) Check early_alloc=True & async_contig=True are enabled in tangential_store write paths

@@ -5,6 +5,14 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-14 — Balanced L-BFGS for centroid refinement
+
+The face step now uses orbit-scaled L-BFGS by default. Remove
+`--refine-descent scipy` from existing commands. Coordinates, iteration
+counts and held-out estimates can change. The kernel step, the count
+rule and previously written tables are unchanged. To require an exchange
+RMS below 1 meV before publishing, use `--refine coulomb --require-probe-rms 1`.
+
 ## 2026-12-08 — `kmeans_cli`: the Coulomb refinement runs on the face step by default; its whole-mesh route rebuilt
 
 `--refine-step` defaults to `face`, the step of the entry of 2026-12-07; `--refine-step kernel`

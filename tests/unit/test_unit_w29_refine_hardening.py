@@ -293,7 +293,8 @@ def test_p1_5_multislot_u_grid_residency_and_hoisted_nufft_weights(monkeypatch):
     rf.release()
     try:
         ref = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=orbitals, route="mesh")
-        rf.release()
+        # The spy counts JIT traces. release() retains programs from earlier same-shape runs.
+        rf.clear_refine_face_caches()
 
         # Force streaming with k_pinned = 2 slots resident out of slots_per_dev (5 TRS k -> 5 slots/dev)
         real_plan = rf._u_grid_stream_plan
@@ -446,7 +447,7 @@ def test_p0_4_and_p0_5_recoverable_trial_backoff_and_lu_room_guard(monkeypatch):
     avec = np.eye(3, dtype=np.float64) * 5.0
     fine_lat = (1 << 16, 1 << 16, 1 << 16)
     start = np.array([[20, 20, 20], [90, 80, 70]], dtype=np.int64)
-    res = rd.refine_points_scipy(
+    res = rd.refine_points_face(
         _flaky_obj, start, (128, 128, 128), Rinv, tau, avec,
         fine_lattice=fine_lat, max_iters=6, stop=(3, 1e-6), accept_cap=True,
     )
@@ -457,7 +458,7 @@ def test_p0_4_and_p0_5_recoverable_trial_backoff_and_lu_room_guard(monkeypatch):
         raise rd.TrialStepRejected("GATE refine_face_value: broken initial x0")
 
     with pytest.raises(ValueError, match="GATE refine_face_value:"):
-        rd.refine_points_scipy(
+        rd.refine_points_face(
             _broken_x0, start, (128, 128, 128), Rinv, tau, avec,
             fine_lattice=(128, 128, 128), max_iters=4, stop=(3, 1e-6),
         )

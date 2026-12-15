@@ -25,14 +25,15 @@ full k grid in the file they are formed while the sampling stage sweeps the file
 lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe sets: the descent's
 (``FACE_PROBES`` per q unless ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES``
 independent ones, never descended on, on the sketched pairs and on the exact pairs of the estimate (left bands
-within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is SciPy's L-BFGS-B on the host
-(``refine_descent.refine_points_scipy``: ``J`` itself, not ``log J``; ``FACE_DESCENT``) on
-``refine_face.value_and_grad_face``, which reads the sketched bands only.  The exchange-error estimate is
+within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 uses host L-BFGS
+with orbit scaling (``balanced``, the default),
+an initial per-point metric (``block``), or directional Gauss-Newton curvature (``subspace``).
+All minimize the same ``J`` on the sketched bands. The exchange-error estimate is
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
 the exact bands summed over their plane waves, once per start at the result (and at every
 ``STOP_CHECK_EVERY``-th accepted iterate under ``--refine-stop-at``); it speaks for the near-gap bands only.
-The two solves per q run on the q owners whenever a pair Gram with its working copies fits one, and on the whole
-mesh (distrib_la's distributed LU solve) only when it does not (``refine_face.route_verdict``, decided before
+The solves per q run on the q owners whenever a pair Gram with its working copies fits one, and on the whole
+mesh otherwise. ``block`` and ``subspace`` require mesh Cholesky (``refine_face.route_verdict``, decided before
 any band is read; ``--refine-face-route`` forces one).  The memory gate is :func:`face_bytes_estimate`, for
 the route taken.  Receipt and log lines are those of the kernel path, with the near-gap figure alone.
 
@@ -603,9 +604,8 @@ VALIDATION_PROBES = 8           # probes per q of the face step's estimate, inde
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
-FACE_DESCENT = "scipy"          # the face step's host descent: "scipy" (L-BFGS-B on J itself,
-#                                 refine_descent.refine_points_scipy) or "host" (the log-J L-BFGS of
-#                                 refine_descent.refine_points, the kernel step's under --refine-stop-at)
+FACE_DESCENT = "balanced"
+_TANGENT_METHODS = ("block", "subspace")
 
 
 def refine_step(args) -> str:
@@ -619,6 +619,38 @@ def refine_step(args) -> str:
     return step
 
 
+def _face_descent(args) -> str:
+    """Resolve the optional CLI override without importing the driver during startup."""
+    method = getattr(args, "refine_descent", None)
+    if method is None:
+        return FACE_DESCENT
+    if (method not in ("balanced", *_TANGENT_METHODS) or refine_step(args) != "face"
+            or getattr(args, "refine", None) == "none"):
+        _refuse("refine_options", f"--refine-descent {method} with --refine-step {refine_step(args)} "
+                f"and --refine {getattr(args, 'refine', 'auto')}",
+                "balanced, block or subspace with --refine-step face and --refine auto or coulomb",
+                "only the face step supports choosing its optimizer",
+                "use the face step with refinement enabled or drop --refine-descent")
+    return method
+
+
+def face_descent_directions(args) -> int:
+    """Number of concurrent orbital tangents for the selected face optimizer."""
+    return 3 if _face_descent(args) in _TANGENT_METHODS else 0
+
+
+def _check_descent_route(method, how, n_points, mesh):
+    """The two tangent implementations use the owners or mesh Cholesky programs."""
+    if method in _TANGENT_METHODS and how == "mesh":
+        from . import refine_face as face
+        provider, _ = face.mesh_provider(mesh, face._padded_extent(int(n_points), mesh, for_mesh=True))
+        if not face._use_mesh_cholesky(mesh, provider):
+            _refuse("refine_face_route", f"--refine-descent {method} on a mesh using LU",
+                    "q owners or whole-mesh Cholesky",
+                    "the distributed LU path does not evaluate orbital tangents",
+                    "choose --refine-descent balanced or --refine-face-route owners when it fits")
+
+
 def probe_count(args) -> int:
     """Probes per q of the descent ON THE FACE STEP: ``--refine-probes`` when it was given (the parser's default
     is ``None``), otherwise ``FACE_PROBES`` (4, the setting of the measured runs); the estimate has
@@ -629,10 +661,12 @@ def probe_count(args) -> int:
 
 def step_options(args) -> None:
     """Refuse (``GATE refine_options``) an option of the face step that cannot be honoured: ``--refine-sketch``
-    or ``--refine-face-route`` without ``--refine-step face``, a malformed sketch, an unknown step or route.
+    or ``--refine-face-route`` or ``--refine-descent`` without ``--refine-step face``, a malformed sketch,
+    an unknown step or route.
     :func:`refine_policy` calls this outside its ``auto`` handling, so ``--refine auto`` refuses too instead of
     writing the unrefined selection with the option ignored."""
     step = refine_step(args)
+    _face_descent(args)
     sketch_text = getattr(args, "refine_sketch", None)
     route = str(getattr(args, "refine_face_route", None) or "auto")
     if step != "face" and (sketch_text not in (None, "") or route != "auto"):
@@ -1456,8 +1490,8 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
                         sketch, n_sketch: int, n_judged: int, n_occ: int, mesh_shape, orbit_bytes: float,
                         limit_bytes: float, route: str = "owners", q_group: int = 0,
                         solver_bytes: float = 0.0, cholesky_mesh: bool = True,
-                        provider_context_bytes: float = 0.0) -> float:
-    """Estimated peak bytes per card of the face step (zero ``N x pairs``, zero ``dX/du``, subtiled 1-q Gram).
+                        provider_context_bytes: float = 0.0, n_directions: int = 0) -> float:
+    """Estimated peak bytes per card of the face step (no ``N x pairs`` array, subtiled 1-q Gram).
 
     * **Zero ``N x pairs``**: factored k-streamed GEMMs bound contraction scratch to ``<= _CONTRACTION_TILE_BYTES``
       (128 MiB) plus the ``(P, n_k, K_L, K_R)`` coupling slice instead of ``3 * 16 * n_k K_L K_R N``.
@@ -1535,7 +1569,16 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
         exact = (nk_loc * n_exact * n_s * n_g * c16 + n_k * n_exact * n_s * int(n_points) * c16
                  + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
 
-    descent = float(orbit_bytes) + at_points + max(gram, solve, exact)
+    # Validation can keep all Gram tiles even when curvature forces streaming during descent.
+    base_peak = max(gram, solve, exact)
+    extra = 0.0
+    if n_directions:
+        from .refine_face import curvature_bytes
+        extra = curvature_bytes(n_directions, n_k, n_sketch, n_s, n_points, n_pad, nd, use_chol,
+                                n_probes, int(sketch[0]), int(sketch[1]))
+        if not on_mesh and kept > 0.6 * (lim - extra):
+            gram = (3 * n_s ** 2 + 2 * stack) * tile
+    descent = float(orbit_bytes) + at_points + max(max(gram, solve) + extra, base_peak)
     budgets = 1.25 * (min(float(_BLOCK_BYTES), 0.15 * lim) + min(float(_BATCH_BYTES), 0.14 * lim))
 
     def projection(n_band, n_l, n_r, probes):
@@ -1593,7 +1636,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
                                             cholesky=use_chol)
         ctx_bytes = _face._provider_contexts(mesh)
 
-    def estimate(sizes) -> float:
+    def estimate(sizes, *, n_directions=0) -> float:
         _, left, right, _ = sketch_plan_counts(left_rel, right_rel, n_occ_rel, sizes)
         n_sketch = max(int(left[1]), int(right[1]))
         orbitals, _ = orbital_route(live_b, miller, n_sketch, n_s, n_dev, limit,
@@ -1605,12 +1648,15 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
             orbit_bytes=face_orbit_bytes(orbitals, live_b, miller, n_sketch, n_s, int(n_points), n_dev,
                                          n_k_stored=n_k_stored, limit_bytes=limit, g_bounds=g_bounds),
             limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver,
-            cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes)
+            cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes, n_directions=n_directions)
 
+    # Choose precisely the same band sketch for both optimizers. Price extra space *after*
+    # selection so enabling curvature can never lower the number of fitted bands.
+    directions = face_descent_directions(args)
     if asked is not None:
-        return asked, False, None, estimate(asked)
+        return asked, False, None, estimate(asked, n_directions=directions)
     sizes, lowered_from = fitted_sketch(int(n_points), n_k, lambda s: estimate(s) <= DEVICE_FRACTION * limit)
-    return sizes, True, lowered_from, estimate(sizes)
+    return sizes, True, lowered_from, estimate(sizes, n_directions=directions)
 
 
 def _hull_energies(wfn, sym, h0: int, h1: int):
@@ -1685,6 +1731,12 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                     "build with ScaLAPACK)", "on the whole-mesh route the pair Grams stay spread over the devices "
                     "and the library solves there; the q owners are the only route on this mesh",
                     "drop the option (auto takes the q owners), or --refine-face-route owners")
+    if not limit and refine_step(args) == "face" and face_descent_directions(args):
+        # Even without device statistics, resolve auto using the same fallback budget as the evaluator.
+        from . import refine_face as _face
+        n_q_eff = trs_irreducible_k_count(np.asarray(wfn.kvecs(k="full_bz")), sym)
+        how = _face.factor_route(int(n_points), n_q_eff, mesh, face_route)
+        _check_descent_route(_face_descent(args), how, n_points, mesh)
     if limit and refine_step(args) == "face":
         # the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
         # q owners or the solver's copies on the mesh) on the file's full k grid; the rule's band sketch is
@@ -1702,11 +1754,17 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                         "the step needs two solves with every pair Gram: whole matrices on a q owner, or the "
                         "matrices spread over the devices under distrib_la's distributed LU solve",
                         "fewer points, more devices, or --refine none")
+        _check_descent_route(_face_descent(args), how, n_points, mesh)
         sizes, by_rule, _, est = face_sketch_sizes(
             args, wfn, windows, fft_grid, int(n_points), mesh, limit, sym=sym,
             miller=miller, live=live, g_bounds=g_bounds)
         if est > DEVICE_FRACTION * limit:
             sketch = ",".join(str(int(v)) for v in sizes)
+            if face_descent_directions(args):
+                return skip("refine_memory", f"{_face_descent(args)} descent with band sketch {sketch} needs about "
+                            f"{est / 1e9:.1f} GB per card", f"at most {DEVICE_FRACTION:.0%} of a card",
+                            "the three orbital tangents require additional memory",
+                            "use --refine-descent balanced, more devices or a smaller --refine-sketch")
             smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
                         f"the smallest with {SKETCH_FLOOR_PAIRS:g} pairs per point")
             holds = ("a q owner whole N x N matrices" if how == "owners" else
@@ -2242,6 +2300,8 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
                 f"{face_route}): {refusal}", "the pair Grams of every q solved on their q owners or on the whole "
                 "mesh", "the step needs two solves with every pair Gram",
                 "fewer points, more memory per card, more devices, or --refine none")
+    method = _face_descent(args)
+    _check_descent_route(method, how, n_points, mesh)
     n_judged = int(np.count_nonzero(near)) if near is not None and np.any(near) else l1 - l0
     sizes, _, lowered_from, est_bytes = face_sketch_sizes(
         args, wfn, windows, fft_grid, int(n_points), mesh, limit, n_judged=n_judged, sym=sym,
@@ -2266,8 +2326,14 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         n_pad_l = _padded_extent(int(n_points), mesh, for_mesh=(how == "mesh"))
         est_txt = f"{est_bytes / 1e9:.1f} GB/card" if est_bytes else "unbounded"
         trs_txt = f", TRS k {nk_stored}/{len(kpts)} q {len(qs_trs)}/{len(q_all)}" if trs_q_reduced else ""
+        storage = {
+            "balanced": "local derivatives when resident" if how == "owners" else "zero-dX",
+            "block": "3 initial orbital tangents, approximate per-point preconditioner, no extra solve",
+            "subspace": "3 orbital tangents, one additional batched solve per q at curvature evaluations",
+        }.get(method, "zero-dX")
         log.info(f"  [refine] layout: route={how}, N={int(n_points)} (N_pad={n_pad_l}), "
-                 f"K={face.sizes[0]} ({face.pairs_per_point:.1f} pairs/pt), zero-pairs/zero-dX{trs_txt}, est {est_txt}")
+                 f"K={face.sizes[0]} ({face.pairs_per_point:.1f} pairs/pt), zero-pairs/{storage}{trs_txt}, "
+                 f"est {est_txt}, descent={method}")
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")
     return RefineContext(
@@ -2608,11 +2674,11 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                            t0: float):
     """:func:`refine_selection` on the face step, the default (``ctx.face`` set; same arguments and return).
 
-    Every k and q of the file's grid with unit weight and no symmetry reduction (the sketched pair set is not
-    symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
+    Sum over the full k and q grids, pairing time-reversed terms where allowed.
+    Two sets of probes: the descent's on the sketched pairs, what J and its
     gradient see; and ``VALIDATION_PROBES`` of another seed stream, which the points are never moved on, on the
-    sketched pairs and on the exact pairs (judged left bands x occupied right bands).  The descent is the host
-    L-BFGS-B of ``refine_descent.refine_points_scipy`` on ``refine_face.value_and_grad_face``; the estimate is
+    sketched pairs and on the exact pairs (judged left bands x occupied right bands). The selected host
+    optimizer minimizes the face residual. The estimate is
     ``refine_face.exchange_sums_face`` with the validation probes, once at the result, and with
     ``--refine-stop-at`` at every ``STOP_CHECK_EVERY``-th accepted iterate.
     """
@@ -2628,6 +2694,12 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from .refine_probes import draw_probes, project_probes, split_probe_couplings
 
     face = ctx.face
+    if getattr(args, "require_probe_rms", None) is not None and (
+            face.n_judged <= 0 or face.n_exact <= face.n_judged):
+        _refuse("refine_probe_rms", "empty validation window",
+                "near-gap left bands and occupied right bands",
+                "an empty exchange sample cannot certify the RMS bound",
+                "expand the fit windows or drop --require-probe-rms")
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
     n_probe = probe_count(args)
     qs, weights, q_is_trim, use_trs_q = _trs_q_selection(
@@ -2638,6 +2710,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     validation, exact = ctx.validation_by_q_key.get(q_key, (None, None))
     face_route = str(getattr(args, "refine_face_route", None) or "auto")
     how_est = _face.factor_route(len(rows), len(qs), mesh, face_route, ctx.card_bytes)
+    method = _face_descent(args)
+    _check_descent_route(method, how_est, len(rows), mesh)
     keep_pad_c = (how_est == "mesh") and (int(mesh.devices.size) > 1)
     if cached is not None:
         qs, weights, use_ibz, n_g, problem, _ = cached
@@ -2660,20 +2734,38 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
         t_p0 = time.perf_counter()
         # Fuse Call 1 (validation probes) + Call 2 (descent probes) into ONE sweep over the sketched rows!
         xi_both = np.concatenate([xi_val, xi], axis=1)
-        c_both = project_probes(problem, qpts, probe_miller, xi_both, fft_grid=fft_grid, mesh=mesh,
-                                keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
-        c_val, c_des = split_probe_couplings(c_both, int(xi_val.shape[1]), mesh, keep_padded=keep_pad_c)
-        validation = problem._replace(couplings=c_val)
-        problem = problem._replace(couplings=c_des)
         exact = None
         if face.n_exact > face.n_judged:
             exact = RefineProblem(
                 read_psi_G=face.read_exact, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
                 couplings=None, q_weight=weights, left=face.left_e, right=face.right_e, n_occ=face.n_occ_e,
                 ridge_rel=RIDGE_REL)
-            c_ex = project_probes(exact, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh,
-                                  keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
-            exact = exact._replace(couplings=c_ex if keep_pad_c else _face._on_this_process(c_ex, mesh))
+        pair = None
+        if method == "balanced" and how_est == "owners" and exact is not None:
+            from .face_projection import project_pair
+            pair = project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val,
+                                fft_grid=fft_grid, mesh=mesh, card_bytes=ctx.card_bytes)
+        if pair is None:
+            c_both = project_probes(problem, qpts, probe_miller, xi_both, fft_grid=fft_grid, mesh=mesh,
+                                    keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
+            c_ex = None
+        else:
+            c_both, c_ex = pair
+            del pair
+        c_val, c_des = split_probe_couplings(c_both, int(xi_val.shape[1]), mesh, keep_padded=keep_pad_c)
+        validation = problem._replace(couplings=c_val)
+        problem = problem._replace(couplings=c_des)
+        if exact is not None:
+            if c_ex is None:
+                c_ex = project_probes(exact, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh,
+                                      keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
+            # Keep modest validation tables beside the other q-owner inputs. The
+            # exact contraction takes a device batch directly, including on restarts.
+            # Bound the additional live storage during descent by 1% of the card.
+            keep_exact = keep_pad_c or (
+                method == "balanced" and c_ex.nbytes <= 0.01 * _face.card_bytes(mesh, ctx.card_bytes))
+            exact = exact._replace(couplings=c_ex if keep_exact else _face._on_this_process(c_ex, mesh))
+            del c_ex
         ctx.validation_by_q_key[q_key] = (validation, exact)
         release_refine_caches()
         t_probe = time.perf_counter() - t_p0
@@ -2732,13 +2824,11 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-9 -> all-q@1e-9) when enabled
-    # (auto on dense grids n_q >= 8 & max_iters >= 8, or explicit args.refine_two_phase=True for n_q >= 3),
-    # descending with SciPy's L-BFGS-B on J (FACE_DESCENT) and keeping L_host warm for final validation.
+    # All optimizers use the same continuation schedule and independent validation probes.
     res = _face.refine_face_two_phase(
         problem, rows, fft_grid, Rinv, tau, ctx.avec,
         mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
-        orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=FACE_DESCENT,
+        orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=method,
         accept_cap=accept_cap, met=met, two_phase=getattr(args, "refine_two_phase", None),
         on_eval=on_eval,
     )
@@ -2821,7 +2911,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                    x_near=score["near_rms"], x_near_max=score["near_max"], x_near_kmean=score["near_kmean"],
                    x_all=score["all_rms"], x_near_resid=score["near_resid"], x_near_sx=score["near_sx"],
                    x_near_bands=score["near_bands"], x_signed=score["signed"],
-                   step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
+                   step="face", descent=method, sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
                    exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64),
                    validation_probes=(VALIDATION_PROBES - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
                    j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]),
@@ -2998,7 +3088,8 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
 def receipt_line(receipt) -> str:
     """The provenance line the refined centroid file carries (one line, after the selection's header)."""
+    method = f", descent {receipt['descent']}" if "descent" in receipt else ""
     return (f"refine: coulomb J {receipt['j_start']:.6e} -> {receipt['j_end']:.6e}, {receipt['evals']} evaluations, "
             f"{receipt['iterates']} iterates, stopped by: {receipt['stop']}, last {STOP_RULE[0]}-iterate decrease "
             f"{receipt['last_decrease']:.3g} (rule < {STOP_RULE[1]:g}), probes {receipt['probes'][0]}+{receipt['probes'][1]}, "
-            f"q stars {receipt['q_eval']}/{receipt['n_q']}, sys_dim {receipt['sys_dim']}, seed {receipt['seed']}")
+            f"q stars {receipt['q_eval']}/{receipt['n_q']}, sys_dim {receipt['sys_dim']}, seed {receipt['seed']}{method}")

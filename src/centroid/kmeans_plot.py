@@ -1,7 +1,7 @@
 """Matplotlib helpers for k-means / ISDF centroid visualization.
 
 Kept out of ``kmeans_isdf`` so the algorithm module stays free of
-matplotlib + scipy dependencies. The CLI imports from here when
+the matplotlib dependency. The CLI imports from here when
 ``--plot`` is requested.
 """
 from __future__ import annotations
@@ -18,15 +18,6 @@ import numpy as np
 from common.log import get_logger
 
 log = get_logger(__name__)
-
-
-def interpolate_density(rho_np: np.ndarray, zoom_factors=(1, 1, 1)) -> np.ndarray:
-    """Bicubic upsample of ρ for smoother plots. Identity if zoom=1."""
-    zoom_factors = np.asarray(zoom_factors)
-    if np.all(zoom_factors == 1):
-        return rho_np
-    from scipy.ndimage import zoom
-    return zoom(rho_np, zoom_factors, order=3)
 
 
 def plot_density_and_centroids(
