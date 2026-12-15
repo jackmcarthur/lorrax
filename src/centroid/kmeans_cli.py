@@ -137,8 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "'face' (default): on a band sketch (random "
                         "combinations of the left, occupied and empty bands, "
                         "sized by the point count), with the pair Gram built "
-                        "tile by tile on the 2-D device mesh; every k and q "
-                        "of the file's grid, no symmetry reduction; the "
+                        "tile by tile on the 2-D device mesh. It sums the full "
+                        "grid, using time reversal when available. The "
                         "exchange-error estimate is made on the exact bands "
                         "near the gap with probes of its own. 'kernel': on "
                         "every band of the windows (a sketch of the empty "
@@ -147,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refine-descent", choices=("scipy", "balanced", "block", "subspace"), default=None,
                    help="Optimizer for --refine-step face. 'scipy' (default) runs L-BFGS-B. "
                         "'balanced' scales L-BFGS from past steps per orbit and reuses "
-                        "Gram tiles on supported q owners. Experimental. "
+                        "Gram tiles on supported q owners. Experimental "
                         "'block' uses three initial orbital derivatives to approximate "
                         "a preconditioner for each point without an extra solve. "
                         "'subspace' adjusts L-BFGS steps using Gauss-Newton curvature "
@@ -166,19 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "point (K x 3K x n_k >= 1.5 x the point count).")
     p.add_argument("--refine-face-route", default="auto",
                    choices=("auto", "owners", "mesh"),
-                   help="On the face step: where the "
-                        "two solves with the pair Gram of each q run. "
-                        "'owners': whole matrices on their q owners, one "
-                        "Cholesky each. 'mesh': the matrices stay spread "
-                        "over the device mesh and the distributed LU solve "
-                        "of the linear-algebra service runs twice per q "
-                        "(about four Cholesky factorizations' work; the q in "
-                        "groups when all of them do not fit). 'auto' "
-                        "(default): the owners whenever a matrix with its "
-                        "working copies fits one, the mesh only when it does "
-                        "not. A device mesh without a distributed LU solve "
-                        "(a CPU build without ScaLAPACK) has the owners "
-                        "only, and 'mesh' refuses there by name.")
+                   help="Where to solve each pair Gram. 'auto' (default) uses "
+                        "'owners' when whole matrices and workspace fit on "
+                        "their assigned devices. Otherwise it uses 'mesh', "
+                        "which distributes each matrix across devices and "
+                        "uses Cholesky when available or LU as a fallback. "
+                        "'mesh' requires a distributed solver.")
     p.add_argument("--refine-probes", type=int, default=None, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G). Default on the "
