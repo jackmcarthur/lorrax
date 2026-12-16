@@ -5,12 +5,12 @@ page: overview
 
 # Exciton bands
 
-`bse.exciton_bands` Finite-momentum exciton dispersion $\Omega_S(\bQ)$ along a Brillouin-zone path.
+`lorrax exciton-bands` (`bse.exciton_bands`) Finite-momentum exciton dispersion $\Omega_S(\bQ)$ along a Brillouin-zone path.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="overview"></div>
 
-The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point along a chosen Brillouin-zone path. It runs in a finished GW directory (or a downfolded bundle directory) on the same stored interactions as the optical [BSE](../bse/index.md), reading the path from `[bse] qpath` in `lorrax.toml`. Shifted conduction states at $\bk + \bQ$ are interpolated in memory by H-transform, or taken directly by periodic grid permutation whenever every path point lies on the BSE grid, so no shifted DFT calculation is needed.
+The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point along a chosen Brillouin-zone path. It runs in a finished GW directory (or a downfolded bundle directory) directly from `tmp/interactions.h5`—requiring no `tmp/zeta.h5` in any mode—and reads the path from `[bse] qpath` in `lorrax.toml`. Shifted conduction states at $\bk + \bQ$ are interpolated in memory by H-transform, or taken directly by periodic grid permutation whenever every path point lies on the BSE grid, so no shifted DFT calculation is needed.
 {: .lead }
 
 ## A first run {: #run }
@@ -32,23 +32,23 @@ qpath = { coords = [[0.0, 0.0, 0.0], [0.003, 0.003, 0.0], [0.333333333333, 0.333
 ```
 
 ```bash
-python -m bse.exciton_bands -i lorrax.toml --vq-mode refit --refit-window bse \
+lorrax exciton-bands --vq-mode refit --refit-window bse \
     --cert-grade visualization --q-per-segment 1
 ```
 
-In the `coords`/`counts` form, each count gives the number of steps from that corner to the next (the last count is unused). Notice that the first segment takes a short step away from $\Gamma$; this resolves the non-analytic longitudinal branch near $\bQ \to 0$ ([below](#notes)).
+`lorrax exciton-bands` defaults to `-i lorrax.toml` in the working directory (`lorrax-exciton-bands` and `python -m bse.exciton_bands -i lorrax.toml` remain supported). In the `coords`/`counts` form, each count gives the number of steps from that corner to the next (the last count is unused). Notice that the first segment takes a short step away from $\Gamma$; this resolves the non-analytic longitudinal branch near $\bQ \to 0$ ([below](#notes)).
 
 - **Coarse GW grid only.** Omit `kgrid_fine` and `number_cond_bands_coarse` to stay on the coarse GW grid.
-- **Full BSE beyond TDA.** Set `full_bse = true` in `[bse]` to couple excitations at $+\bQ$ to de-excitations at $-\bQ$ along the whole path.
+- **Full BSE beyond TDA.** Set `full_bse = true` in `[bse]` to couple excitations at $+\bQ$ to de-excitations at $-\bQ$ along the whole path. Both TDA and full BSE apply the finite-$\bQ$ exchange kernel in fused factorized form directly from $V_\bQ$, without hoisting pair-amplitude tensors.
 
 ## The exchange at finite Q {: #route }
 
-In the direct term, every momentum transfer $(\bk + \bQ) - (\bk' + \bQ) = \bk - \bk'$ lies on the BSE grid, so static $W$ needs nothing new at finite $\bQ$. By contrast, the bare exchange requires $V_\bQ$ at momenta that generally lie off the grid, and `--vq-mode` chooses how it is obtained:
+In the direct term, every momentum transfer $(\bk + \bQ) - (\bk' + \bQ) = \bk - \bk'$ lies on the BSE grid, so static $W$ needs nothing new at finite $\bQ$. By contrast, the bare exchange requires $V_\bQ$ at momenta that generally lie off the grid, and `--vq-mode` chooses how it is obtained (all three routes run directly from `tmp/interactions.h5` with no `tmp/zeta.h5` required):
 
 | `--vq-mode` | Best for | What it does |
 |---|---|---|
-| `interp` (default) | 2D slabs | Interpolates the stored $V_\bq$ in $\bQ$ using a real-space short-range stencil and a long-range form-factor model built from `zeta_q.h5` (full-BZ or IBZ). Not supported for 3D bulk crystals. |
-| `refit` | Any system (3D or 2D) | Runs a fresh ISDF fit for $\zeta_\bQ$ and $V_\bQ$ from the interpolated states using the GW Coulomb kernel. Automatically checks the result at on-grid path points before writing any output. |
+| `interp` (default) | 2D slabs | Interpolates the stored $V_\bq$ in $\bQ$ using a real-space short-range stencil and a long-range form-factor model built from the embedded low-$\bG$ slab shells `zeta_vq_lr` in `tmp/interactions.h5` (full-BZ or IBZ). Not supported for 3D bulk crystals. |
+| `refit` | Any system (3D or 2D) | Runs a fresh ISDF fit for $\zeta_\bQ$ and $V_\bQ$ from the interpolated states using the GW Coulomb kernel and embedded fit metadata in `tmp/interactions.h5`. Automatically checks the result at on-grid path points before writing any output. |
 | `ongrid` | Grid momenta only | Uses the stored $V_\bQ$ directly with no model or refit. Every path $\bQ$ must lie on the coarse exchange grid (pass `--q-per-segment 1`). |
 
 By default, `refit` fits on the full GW $\zeta$-fit window (`--refit-window zeta`). When the GW run summed many more empty bands than the quasiparticle window, pass `--refit-window bse` to fit on the active input window instead. In that mode, LORRAX certifies the refit by re-solving every finite on-grid path point with the stored $V_\bQ$ and checking that the exciton energies agree within `--cert-grade`: `0.01` meV for `reference` (the default) or `1.0` meV for `visualization`.
@@ -71,7 +71,7 @@ Every key and command-line option is documented on [Input keywords](keywords.md)
 
 ## What it writes {: #files }
 
-Rank 0 writes all outputs once every $\bQ$ on the path has converged; no eigenvectors or cache files are written.
+Rank 0 writes all outputs once every $\bQ$ on the path has converged; no eigenvectors are written (under H-transform interpolation, the shared IBZ nodal basis may be cached in `interp_basis_<N>.h5` with embedded `/nodes`).
 
 | File | Contents |
 |---|---|
@@ -85,7 +85,7 @@ Full column layouts are given on [Files](files.md).
 ## Two things to know {: #notes }
 
 - **Non-analytic $\bQ \to 0$ limit.** At finite $\bQ$, the $\bG = 0$ long-range exchange term is retained (BerkeleyGW's `energy_loss` convention), whereas at $\Gamma$ LORRAX solves the optical problem. As a result, longitudinal branches approaching $\Gamma$ do not generally join $\Omega_S(\Gamma)$, and the limit depends on the approach direction.
-- **Unsupported BSE keys.** Four `[bse]` keys are not accepted here because they conflict with the shifted-$\bk$ Hamiltonian: `qp_wfn_rotations.h5`, `highest_occupied_band`, nonzero `kshift_fine`, and `spin_channel = "rpa"`.
+- **Unsupported BSE keys.** Four `[bse]` options are not accepted here because they conflict with the shifted-$\bk$ Hamiltonian: rotated QSGW states (`sigma_mnk.h5` `/qp_rotations`), `highest_occupied_band`, nonzero `kshift_fine`, and `spin_channel = "rpa"`.
 
 <figure class="flowchart" markdown>
 [![Exciton bands at finite momentum](../../assets/figures/x1.png)](../../assets/figures/x1.png)

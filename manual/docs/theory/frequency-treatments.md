@@ -3,7 +3,7 @@
 `[gw] frequency_dependence` How each GW frequency treatment samples $W$, models $W^c(\omega)$, and evaluates the correlation self-energy $\Sigma^c$.
 {: .page-summary }
 
-Two treatments serve production runs in LORRAX: the tangential model, which is the preferred full-frequency treatment for insulators, metals, and systems with broken time-reversal symmetry, and the Godby–Needs plasmon-pole model for fast insulating calculations. The other options—exchange only, static COHSEX, Hybertsen–Louie generalized plasmon pole, contour deformation, and legacy multipole fitting—are references for debugging and cross-code validation. Every treatment shares Fock exchange $\Sigma^x$, the analytic $\bq\to 0$ head, and the quasiparticle solver. A treatment fixes three things only: where $W$ is sampled, the model of $W^c(\omega)$ built from those samples, and how $\Sigma^c$ is evaluated from the model.
+Two treatments serve production runs in LORRAX: the tangential model, which is the preferred full-frequency treatment for insulators, metals, and systems with broken time-reversal symmetry, and the Godby–Needs plasmon-pole model for fast insulating calculations. The other options—exchange only, static COHSEX, Hybertsen–Louie generalized plasmon pole, and contour deformation—are references for debugging and cross-code validation (elementwise body MPA was retired in LORRAX 1.0 in favor of the tangential model and contour deformation). Every treatment shares Fock exchange $\Sigma^x$, the analytic $\bq\to 0$ head, and the quasiparticle solver. A treatment fixes three things only: where $W$ is sampled, the model of $W^c(\omega)$ built from those samples, and how $\Sigma^c$ is evaluated from the model.
 
 ## The common time and pole framework {: #frame-time }
 
@@ -28,7 +28,7 @@ Choose a treatment with `[gw] frequency_dependence` in `lorrax.toml` ([GW keywor
 ```toml
 [gw]
 calculation          = "g0w0"        # or "qsgw"
-frequency_dependence = "tangential"  # "gn_ppm" | "hl_ppm" | "cd" | "mpa" | "cohsex" | "hf"
+frequency_dependence = "tangential"  # "gn_ppm" | "hl_ppm" | "cd" | "cohsex" | "hf"
 nval                 = 4
 ncond                = 4
 sigma_omega_range    = [-10.0, 10.0]
@@ -51,7 +51,7 @@ Keep `sigma_omega_range` tight around the states you actually need. The ratio $(
 | Contour deformation | `"cd"` | imaginary rule + knots $x_j + i\eta$ | none (exact ISDF $W^c(z)$) | hundreds | supported | <span class="status in-progress">In progress</span> |
 | Analytic continuation | — | imaginary axis | Padé fit of $\Sigma^c(i\omega)$ | grid | — | <span class="status not-in-lorrax">Not in LORRAX</span> |
 
-Use `"tangential"` for production one-shot and QSGW runs on insulators, metals, and broken-TRS systems, and `"gn_ppm"` for fast plasmon-pole runs on insulators (including magnetic systems with broken TRS). Static `"cohsex"` provides a quick single-solve estimate, `"cd"` serves as a pole-free benchmark, and `"mpa"` remains available for [legacy multipole](multipole-w.md) comparisons.
+Use `"tangential"` for production one-shot and QSGW runs on insulators, metals, and broken-TRS systems, and `"gn_ppm"` for fast plasmon-pole runs on insulators (including magnetic systems with broken TRS). Static `"cohsex"` provides a quick single-solve estimate and `"cd"` serves as a pole-free benchmark; elementwise body MPA was retired in LORRAX 1.0 ([historical note](multipole-w.md)).
 
 === "Exchange only"
     `frequency_dependence = "hf"` evaluates bare Fock exchange with $\Sigma^c = 0$ on both insulators and metals:

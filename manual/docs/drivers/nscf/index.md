@@ -10,7 +10,7 @@ page: overview
 
 <div class="workflow-map" data-driver="nscf" data-page="overview"></div>
 
-Rebuilds the plane-wave Kohn–Sham Hamiltonian $H_\bk = T_\bk + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk + V^{\mathrm H} + V^{xc}$ from a converged Quantum ESPRESSO SCF valence density and solves for $N_b$ bands at every irreducible $\bk$-point, writing `WFN.h5` directly without QE `nscf` or `pw2bgw.x`.
+Rebuilds the plane-wave Kohn–Sham Hamiltonian $H_\bk = T_\bk + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk + V^{\mathrm H} + V^{xc}$ from a converged Quantum ESPRESSO SCF valence density and solves for $N_b$ bands at every irreducible $\bk$-point, writing `WFN.h5` directly without QE `nscf`, [`lorrax qe2wfn`](../../utilities/qe2wfn.md), or `pw2bgw.x`.
 {: .lead }
 
 <div class="glance" markdown>
@@ -22,7 +22,7 @@ Reads
 :   `lorrax.toml` (or INI), `<prefix>.save/{data-file-schema.xml,charge-density.hdf5}`, `*.upf`
 
 Writes
-:   `WFN.h5` (and `<stem>_pseudobands.h5` if `pseudobands = true`)
+:   `WFN.h5`, `nscf.out` (and `<stem>_pseudobands.h5` if `pseudobands = true`)
 
 High bands
 :   Davidson only · `pseudobands` (v2)
@@ -50,7 +50,7 @@ High bands
 </figure>
 
 !!! note "Scope"
-    `psp.run_nscf` validates the QE `.save` directory before starting and supports **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic spin–orbit coupling, in 3D or with `assume_isolated = '2D'`). For metallic or noncollinear magnetic PBE systems, use [`psp.run_dense_h`](#dense-h) or QE `nscf` + `pw2bgw.x`; for collinear `nspin = 2`, hybrids, vdW, DFT+U, or USPP/PAW pseudopotentials, use QE `nscf` + `pw2bgw.x` ([Required DFT inputs](../../using/inputs-from-dft.md)).
+    `psp.run_nscf` validates the QE `.save` directory before starting and supports **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic spin–orbit coupling, in 3D or with `assume_isolated = '2D'`). For metallic or noncollinear magnetic PBE systems, use [`psp.run_dense_h`](#dense-h) or QE `nscf` + [`lorrax qe2wfn`](../../utilities/qe2wfn.md); for collinear `nspin = 2`, hybrids, vdW, DFT+U, or USPP/PAW pseudopotentials, use QE `nscf` + `lorrax qe2wfn` (or `pw2bgw.x`; [Required DFT inputs](../../using/inputs-from-dft.md)).
 
 ## Running {: #run }
 
@@ -90,7 +90,7 @@ Your QE SCF build must have HDF5 enabled so that the `.save` directory contains 
 ??? treatment in-progress "Pseudobands v2 · stochastic high bands"
     Setting `pseudobands = true` runs an optional post-Davidson stage that applies Chebyshev–Jackson filters on DOS-weighted windows above `pb_n_prot` exact bands and writes `<stem>_pseudobands.h5` without modifying `WFN.h5`. See [Theory](theory.md#pseudobands) for the filter details. Always set `pb_n_prot` explicitly because the automatic crossover assumes $E_F = 0\text{ Ry}$, and note that no downstream LORRAX driver reads `<stem>_pseudobands.h5` yet.
 
-??? treatment not-in-lorrax "QE nscf + pw2bgw.x · external"
+??? treatment not-in-lorrax "QE nscf + lorrax qe2wfn · external"
     Required for non-PBE functionals, hybrids, vdW, DFT+U, USPP/PAW pseudopotentials, collinear `nspin = 2`, or metals. It is also needed for spin–orbit runs with fully relativistic UPFs whenever the SCF ran on a different $\bk$-grid, because `run_nscf` writes no XML schema ([Dependencies](dependencies.md#chain)).
 
 ## Complete-basis WFN: `psp.run_dense_h` {: #dense-h }
@@ -110,11 +110,11 @@ uv run python -u -m psp.run_dense_h --save Si.save --wfn WFN.h5 -o WFN_complete.
 | `--nc-gga-branch` | unset | `general` or `fixed_axis`; `general` is required for noncollinear magnetic GGA runs |
 | `--eigh-backend`, `--memory-per-device-gb` | `auto`, device budget | Eigensolver backend (`auto`, `off`, `distributed`, `cusolvermp`, `elpa`, `scalapack`, `one_device`) and device memory budget override |
 
-Under `--eigh-backend auto`, ranks solve whole $\bk$-points in parallel and switch to distributed diagonalization across the device mesh when $N_k = 1$ or a single $\bk$-point exceeds device memory (over-budget estimates log a warning without stopping). When running [`centroid.kmeans_cli`](../../utilities/centroids.md) with `--refine none` on a band window exceeding half the plane-wave basis, pass `--oversample 1.0` to skip pool pruning; this is unnecessary with the default `--refine auto` Coulomb refinement.
+Under `--eigh-backend auto`, ranks solve whole $\bk$-points in parallel and switch to distributed diagonalization across the device mesh when $N_k = 1$ or a single $\bk$-point exceeds device memory (over-budget estimates log a warning without stopping). When running [`lorrax interp-points`](../../utilities/centroids.md) with `--refine none` on a band window exceeding half the plane-wave basis, pass `--oversample 1.0` to skip pool pruning; this is unnecessary with the default `--refine auto` Coulomb refinement.
 
 ## Input checks and errors {: #refusals }
 
 !!! warning "When the driver stops"
-    - **Missing inputs:** The driver stops if neither `-i` nor `--save` is given, if `save_dir`, `number_bands`/`nbnd`, or `kgrid` is omitted, if `lorrax.toml` lacks an `[nscf]` section, or if `data-file-schema.xml` or `charge-density.hdf5` is missing.
+    - **Missing or invalid inputs:** The driver stops if neither `-i` nor `--save` is given, if `save_dir`, `number_bands`/`nbnd`, or `kgrid` is omitted, if `lorrax.toml` lacks an `[nscf]` section or sets `[nscf] kshift`, or if `data-file-schema.xml` or `charge-density.hdf5` is missing.
     - **Unsupported QE runs:** Validated upfront before any heavy work begins, stopping on missing UPFs, non-PBE or mismatched UPF functionals, hybrid, vdW, or DFT+U terms, USPP/PAW pseudopotentials, collinear `nspin = 2`, magnetic `do_magnetization` runs, metals with fractional occupations, or `assume_isolated` values other than `none` or `2D`.
     - **Solver and pseudobands:** The run stops if Davidson reaches 100 iterations, stalls for 20 iterations, or produces non-finite values. It also stops if `pb_version != 2` (v1 is retired), or if `--no-davidson` is passed without `pseudobands` or with a mismatched deterministic `WFN.h5`. If one folder holds two UPF files for the same element, the last file in sorted order silently wins.

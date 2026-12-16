@@ -10,7 +10,7 @@ page: keywords
 
 <div class="workflow-map" data-driver="nscf" data-page="keywords"></div>
 
-`psp.run_nscf` reads `[nscf]` from `lorrax.toml` (inheriting `kgrid` from `[system]`) or from a legacy `[nscf]` INI deck, resolving relative paths from the input file's directory. Command-line flags override deck values, and you can omit `-i` by passing `--save`, `--nbnd`, and `--nk`. `run_nscf` ignores `kshift` and `[system] pseudo_dir`, because its grids are always unshifted $\Gamma$-centered and UPF overrides use `--pseudo_dir`.
+`psp.run_nscf` reads `[nscf]` from `lorrax.toml` (inheriting `kgrid` from `[system]`) or from a legacy `[nscf]` INI deck, resolving relative paths from the input file's directory. Command-line flags override deck values, and you can omit `-i` by passing `--save`, `--nbnd`, and `--nk`. Because NSCF always generates an unshifted $\Gamma$-centered grid, setting `kshift` inside `[nscf]` stops at parse time (`GATE toml_unsupported_key`), while `[system] kshift` and `[system] pseudo_dir` are not used here (pass `--pseudo_dir` to override UPF lookup).
 
 Every Hamiltonian parameter outside `[nscf]` comes from the QE `.save` directory and cannot be changed here: the cutoffs `ecutwfc` and `ecutrho`, the FFT grid, the crystal structure and symmetry, `nelec`, the spinor mode (`noncolin`, `lspinorb`), and `assume_isolated`.
 

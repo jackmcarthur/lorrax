@@ -1,38 +1,28 @@
 # LORRAX manual
 
-> The LORRAX GW-BSE code's user manual (LORRAX 1.0 / Wave 31.5). Every page is listed, including pages kept out of the sidebar; each line gives the page title, its URL and its markdown source in github.com/jackmcarthur/lorrax.
+> The LORRAX GW-BSE code's user manual (LORRAX 1.0). Every page is listed, including pages kept out of the sidebar; each line gives the page title, its URL and its markdown source in github.com/jackmcarthur/lorrax.
 
 ## Quick facts (LORRAX 1.0)
 
-- **Unified input deck (`lorrax.toml`):** Tables `[system]`, `[gw]`, `[bse]`, `[exciton_bands]`, `[bands]`, `[centroids]`, `[nscf]`, `[downfold]`, `[epsmat]`, `[qe2wfn]`, `[bsemat]`, and `[expert]` (legacy `[cohsex]` INI decks remain supported; convert via `python -m common.deck_toml gw.in -o lorrax.toml`).
-- **New `[qe2wfn]` & `[bsemat]` tables:** `lorrax-qe2wfn -i lorrax.toml` converts QE `*.save` to `WFN.h5` with zero JAX/GPU dependencies; `lorrax-bsemat -i lorrax.toml` inherits `[bse]` bands/kernel to export BerkeleyGW `bsemat.h5`.
-- **Automatic solver routing & defaults (Wave 32):** `linalg` is retired (dense linear algebra selects local vs distributed cuSOLVERMp/ELPA/ScaLAPACK automatically with lazy cuSOLVERMp context accounting), elementwise body MPA is removed (`frequency_dependence = "tangential"` or `"cd"`), `[gw] write_wfn_h5` defaults to `false`, and `[downfold] mode` defaults to `"auto"` (`overlap` on DFT parents, `cur` on QP-rotated QSGW parents).
-- **Optional `zeta_q.h5` (`[gw] write_zeta_file`):** Default `true`; set `write_zeta_file = false` to save ~0.4–5 TB of disk on large supercells while staying inside LORRAX (GW restart, `downfold`, and default fine-grid `srlr` BSE read `W0_lr_bare` directly from `isdf_tensors_<N>.h5`).
+- **Unified CLI (`lorrax <subcommand>`):** Single entry point (`qe2wfn`, `interp-points`, `onebody`, `gw`, `downfold`, `bse`, `bands`, `exciton-bands`, `kin-ion`, `dipole`, `epsmat`, `bsemat`, `rotate-wfn`, `tdgw`, `chain`, `doctor`, `migrate`) defaulting to `-i lorrax.toml` in the current directory. Legacy `lorrax-*` scripts and `python -m <module>` commands remain supported.
+- **Unified input deck (`lorrax.toml`):** Tables `[system]`, `[gw]`, `[bse]`, `[bands]`, `[interp_points]` (alias `[centroids]`), `[nscf]`, `[downfold]`, `[epsmat]`, `[qe2wfn]`, `[bsemat]`, and `[expert]`. Legacy `[cohsex]` INI decks remain supported; convert via `lorrax migrate gw.in -o lorrax.toml`. `[system] sys_dim` and `[bse] number_val_bands`/`number_cond_bands` are retired in TOML (use `coulomb_truncation`, `nval`, `ncond`).
+- **Flat CWD + single `tmp/` file family:** Preprocessing writes `interp_points.dat` (`interp_points_current.dat` for 4c) and single-pass `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, optional `/hall`); setting `[gw] restart = "do_preprocessing"` builds missing preprocessing files inline and prints `PREPROCESSING CHECKLIST` + `RESTART CHECKLIST` in `gw.out`. GW writes `gw.out`, `eqp0.dat`, `eqp1.dat`, `sigma_diag.dat`, `sigma_mnk.h5` (embedding `/qp_rotations` — no standalone `qp_wfn_rotations.h5`), and `tmp/interactions.h5` (plus 4c `tmp/v_bispinor.h5`). H-transform caches `interp_basis_<N>.h5` (with embedded `/nodes`). Legacy filenames remain readable transparently.
+- **Zeta-free by default (`[gw] write_zeta = false`):** `tmp/zeta.h5` is skipped by default, saving ~0.4–5 TB on large supercells. GW restarts, `lorrax bse` (including `kgrid_fine`), `lorrax exciton-bands` (`ongrid`, `refit`, `interp`), `lorrax downfold`, and TD-aGW all read `tmp/interactions.h5` directly (via embedded `W0_lr_bare`, 2D-slab `zeta_vq_lr`, and fit metadata). Only plane-wave BerkeleyGW exports (`lorrax epsmat`, `lorrax bsemat`) require `tmp/zeta.h5`; backfill cheaply afterward with `restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`.
+- **Pruned defaults & automatic routing:** Dense LA routing is automatic (`linalg` retired), elementwise body MPA and all `mpa_*` keys are removed (`frequency_dependence = "tangential"` or `"cd"`), single-value dead keys and 8 legacy INI aliases refuse with replacement hints, chunk/storage overrides moved to `LORRAX_*` env vars, `[gw] screened_coulomb_cutoff` splits `V_qmunu_scr` from bare `V_qmunu` for BGW comparisons, `[gw] write_wfn` defaults to `false`, full BSE and folded RPA use fused factorized exchange from `V_qmunu`, and `[downfold] mode` defaults to `"auto"`.
 - **QSGW-hat (`w_bse` self-consistent ladder):** `[gw] calculation = "qsgw"` supports `screening = "bse_ladder"` (`screening_diagrams = "w_bse"`) on TRS-preserving scalar/two-component insulators under `cohsex`, `gn_ppm`, and `tangential` (requiring a non-`off` `sc.head_update` when `head_correction = "full"`).
 
-## Console scripts (all 14 `pyproject.toml` entry points)
+## CLI entry points (`pyproject.toml`)
 
-- `lorrax-gw` (`gw.gw_jax:cli_main`) and alias `gw_jax` (`gw.gw_jax:cli_main`)
-- `lorrax-centroids` (`centroid.kmeans_cli:cli_main`)
-- `lorrax-downfold` (`gw.downfold_cli:cli_main`)
-- `lorrax-bse` (`bse.bse_jax:cli_main`)
-- `lorrax-exciton-bands` (`bse.exciton_bands:cli_main`)
-- `lorrax-htransform` (`bandstructure.htransform:cli_main`)
-- `lorrax-qe2wfn` (`file_io.qe2wfn:cli_main`)
-- `lorrax-dipole` (`psp.get_dipole_mtxels:cli_main`)
-- `lorrax-kin-ion` (`gw.kin_ion_io:cli_main`)
-- `lorrax-rotate-wfn` (`postprocess.rotate_wfn_to_qp:cli_main`)
-- `lorrax-tdgw` (`tdagw.tdgw_jax:cli_main`)
-- `lorrax-epsmat` (`gw.epsmat_cli:cli_main`)
-- `lorrax-bsemat` (`bse.bsemat_cli:cli_main`)
+- Unified dispatcher: `lorrax <subcommand>` (`cli:main`) — aliases `centroids -> interp-points`, `htransform -> bands`, `prep -> onebody`
+- Standalone scripts: `lorrax-gw` (`gw_jax`), `lorrax-interp-points` (`lorrax-centroids`), `lorrax-onebody`, `lorrax-downfold`, `lorrax-bse`, `lorrax-exciton-bands`, `lorrax-htransform`, `lorrax-qe2wfn`, `lorrax-dipole`, `lorrax-kin-ion`, `lorrax-rotate-wfn`, `lorrax-tdgw`, `lorrax-epsmat`, `lorrax-bsemat`
 
 ## The 5 N_q^0 workspace heuristics
 
 1. **One q on GPU; tile floor is N_q^0:** Dense ISDF, screening, and downfold stream one q at a time (`3–4 M` where `M = 16 N_mu^2 / P`), so GPU workspace scales as N_q^0 — tile size sets the hard floor, and extra RAM only buys speed.
 2. **Three-tier spill, zero silent OOM:** Large intermediates automatically spill GPU HBM -> Host RAM -> unlinked rank-local disk scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact answers (`LORRAX_TIER_PIN=auto|gpu|host`, `LORRAX_DISK_Q_SPILL`, `LORRAX_DISK_POLES`); smaller jobs stay GPU/Host-resident at zero disk cost.
 3. **One `psi_face`, never two:** On square non-bispinor meshes, GW and downfold keep `1× psi_face` resident and derive transposes on demand (halving wavefunction HBM).
-4. **Canonical tile sizes (`1 GiB` / `256–512 MiB`):** Dense inner tiles cap at `1 GiB` and H2D/D2H transfers, WFN slabs, and collective payloads chunk into `256–512 MiB` strips — never staging monolithic `N_q * M` or `N_G * N_mu` slabs on GPU.
-5. **Square meshes (`P = p^2`), skip `zeta_q.h5` when you don't export:** Use square GPU grids (`P = 1, 4, 9, 16, 25, ...`) and set `[gw] write_zeta_file = false` to save ~0.4–5 TB when staying inside LORRAX (GW restart, `downfold`, and default fine-grid BSE read `W0_lr_bare` from `isdf_tensors_<N>.h5`).
+4. **Canonical tile sizes (`~1 GiB` inner tiles, `256 MiB` strips per rank):** Dense inner tiles cap around `1 GiB` and H2D/D2H transfers, WFN slabs, and collective payloads chunk into `256 MiB` strips — never staging monolithic `N_q * M` or `N_G * N_mu` slabs on GPU.
+5. **Square meshes (`P = p^2`), `tmp/zeta.h5` off by default:** Use square GPU grids (`P = 1, 4, 9, 16, 25, ...`). `[gw] write_zeta = false` skips `tmp/zeta.h5` by default (saving ~0.4–5 TB); all native LORRAX drivers read `tmp/interactions.h5` directly, and only `lorrax epsmat`/`lorrax bsemat` need `tmp/zeta.h5`.
 
 ## Pages in the sidebar
 
@@ -89,13 +79,13 @@
 - [Required DFT inputs](https://jackmcarthur.github.io/lorrax/using/inputs-from-dft/): manual/docs/using/inputs-from-dft.md
 - [Installation](https://jackmcarthur.github.io/lorrax/using/installation/): manual/docs/using/installation.md
 - [Quickstart](https://jackmcarthur.github.io/lorrax/using/quickstart/): manual/docs/using/quickstart.md
-- [Centroids utility](https://jackmcarthur.github.io/lorrax/utilities/centroids/): manual/docs/utilities/centroids.md
+- [Interpolation points](https://jackmcarthur.github.io/lorrax/utilities/centroids/): manual/docs/utilities/centroids.md
 - [Dipole utility](https://jackmcarthur.github.io/lorrax/utilities/dipole/): manual/docs/utilities/dipole.md
 - [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
 - [Band-structure interpolation](https://jackmcarthur.github.io/lorrax/utilities/htransform-bands/): manual/docs/utilities/htransform-bands.md
 - [Fine-grid interpolation](https://jackmcarthur.github.io/lorrax/utilities/htransform-fine-grid/): manual/docs/utilities/htransform-fine-grid.md
 - [H-transform utility](https://jackmcarthur.github.io/lorrax/utilities/htransform/): manual/docs/utilities/htransform.md
-- [Kin-ion utility](https://jackmcarthur.github.io/lorrax/utilities/kin-ion/): manual/docs/utilities/kin-ion.md
+- [One-body / kin-ion utility](https://jackmcarthur.github.io/lorrax/utilities/kin-ion/): manual/docs/utilities/kin-ion.md
 - [qe2wfn utility](https://jackmcarthur.github.io/lorrax/utilities/qe2wfn/): manual/docs/utilities/qe2wfn.md
 
 ## Unlisted pages (not in the sidebar)
@@ -104,6 +94,6 @@
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/dependencies/): manual/docs/drivers/exciton-bands/dependencies.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/gw/dependencies/): manual/docs/drivers/gw/dependencies.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/nscf/dependencies/): manual/docs/drivers/nscf/dependencies.md
-- [The multipole W model](https://jackmcarthur.github.io/lorrax/theory/multipole-w/): manual/docs/theory/multipole-w.md
+- [The multipole W model (retired)](https://jackmcarthur.github.io/lorrax/theory/multipole-w/): manual/docs/theory/multipole-w.md
 - [Orbital magnetization](https://jackmcarthur.github.io/lorrax/theory/orbital-magnetization/): manual/docs/theory/orbital-magnetization.md
 - [Parallel algorithms](https://jackmcarthur.github.io/lorrax/theory/parallel-algorithms/): manual/docs/theory/parallel-algorithms.md
