@@ -227,6 +227,20 @@ and a small unit layer:
   that must fire, two routes that must agree, an output format). Several
   related checks share one test; do not add one that re-checks an hsuite stage
   or pins incidental implementation behaviour.
+- **Periodic stress & performance/memory-creep monitor (`tests/stress/`, opt-in):**
+  excluded from default `pytest` (`norecursedirs`) — do **not** run on every
+  commit. Run after substantial changes to `distrib_la`, `lxkit.memory`,
+  `SlabIO`/spill, chunking/tiling, compile/cache plumbing, or before a release
+  cut (details, baselines, and `PASS`/`WARN`/`FAIL` thresholds live in
+  [`tests/stress/README.md`](tests/stress/README.md)):
+  - CPU (`~20 s`, login/CI): `python -m pytest -q tests/stress -m stress_cpu`
+    (adversarial LA/IO/spill + 7-regime GWJAX planner & AOT HBM ceilings).
+  - GPU (`~41 s` warm on `1N-40G` `4×A100-40GB`): `LORRAX_STRESS_REQUIRE_GPU=1`
+    `srun ... python -u -m pytest -p no:cacheprovider -s -v tests/stress -m stress_gpu`
+    (flags `WARN` at `+8%` HBM / `+15%` warm latency and hard-`FAIL`s at
+    `+15%` HBM / `+25%` latency / `>0` extra compiles / leaks against
+    `tests/stress/baselines/perlmutter_1n40g.json`). Never run
+    `LORRAX_STRESS_UPDATE_BASELINE=1` to silence a regression without diagnosing it first.
 
 `tools/release_check.sh` runs the login-node pre-push set. Service benchmarks
 live in `services/<svc>/bench/` and are not collected by pytest.

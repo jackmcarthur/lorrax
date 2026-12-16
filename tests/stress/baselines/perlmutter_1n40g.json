@@ -4,7 +4,7 @@
       "compiles": 0,
       "description": "Tight-budget 4.5 GB _factor_c_q_face (nq=16, n=1024) resident/host/disk with 0 cuSOLVERMp init",
       "hbm_peak_mib": 128.003,
-      "warm_ms": 386.739
+      "warm_ms": 310.77
     },
     "gpu_1_distrib_la_local_batch_and_cusolvermp": {
       "compiles": 0,
@@ -42,5 +42,11 @@
     "rss_leak_mib_max": 64.0,
     "wall_ms_ratio_max": 1.25
   },
-  "updated_utc": "2026-12-16T05:39:29Z"
+  "updated_utc": "2026-12-16T05:39:29Z",
+  "warn_tolerances": {
+    "hbm_leak_mib_warn": 4.0,
+    "hbm_peak_ratio_warn": 1.08,
+    "rss_leak_mib_warn": 32.0,
+    "wall_ms_ratio_warn": 1.15
+  }
 }

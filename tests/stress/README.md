@@ -45,10 +45,21 @@ srun --kill-on-bad-exit=1 -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=
 | `LORRAX_STRESS_UPDATE_BASELINE=1` | Update `tests/stress/baselines/perlmutter_1n40g.json` on rank 0 and mark `calibrated: true`. |
 | `LORRAX_STRESS_REPORT_DIR=<dir>` | Write structured JSON telemetry to `<dir>/stress_report.json` on rank 0. |
 
-## Default Regression Tolerances
+## When to Run (and How to Monitor Creep)
 
-- Peak HBM ratio: `<= 1.15×` calibrated baseline
-- Warm latency ratio: `<= 1.25×` calibrated baseline
-- Steady-state HBM leak: `<= 16.0 MiB`
-- Steady-state host RSS leak: `<= 64.0 MiB`
-- Extra steady-state compiles: `0`
+Do **not** run this on every commit. Run it periodically:
+- **CPU (`stress_cpu`, `~20 s`):** after edits to `distrib_la`, `lxkit.memory`, `SlabIO`/spill, GWJAX chunking/sub-tiling, or `MemoryPlan`.
+- **GPU (`stress_gpu`, `~41 s` warm / `~150 s` cold on `1N-40G`):** after major allocator, kernel, `SlabIO`/PHDF5, or compile-cache waves, or before a release cut.
+
+If a benchmark shows `WARN`, note the creep in your report and investigate before it compounds into a `FAIL`. **Never** run `LORRAX_STRESS_UPDATE_BASELINE=1` to silence a `WARN` or `FAIL` — recalibrate only after an intentional, reviewed algorithmic/hardware change (and record the Perlmutter job ID + git SHA in the commit message).
+
+## Default Regression & Creep-Watch Tolerances
+
+| Metric | Soft `WARN` (creep watch, non-fatal) | Hard `FAIL` (breaks pytest) |
+| --- | --- | --- |
+| Peak HBM ratio vs baseline | `> 1.08×` | `> 1.15×` |
+| Warm latency vs baseline (`+2.0 ms` floor) | `> max(1.15×, +2.0 ms)` | `> max(1.25×, +2.0 ms)` |
+| Steady-state HBM leak | `> 4.0 MiB` | `> 16.0 MiB` |
+| Steady-state host RSS leak | `> 32.0 MiB` | `> 64.0 MiB` |
+| Extra steady-state compiles | — | `> 0` |
+| Open FDs / pending PHDF5 controls | — | `> 0` |

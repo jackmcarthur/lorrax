@@ -638,6 +638,39 @@ def test_stress_w36_slabio_sorted_deferred_flush_snapshot_and_contig_guards(
         assert cw.can_write_3d_face("face3d", slab1, offset=(0, 0, 0), valid_shape=(1, 4, 8)) is False
         assert cw.can_write_3d_face("face3d", slab1, offset=(0, 0, 0), valid_shape=(1, 8, 4)) is False
 
+    # 5. BaselineLedger PASS / WARN / FAIL tiers (soft creep watch never breaks assert_within_baseline).
+    import json as _json
+    from tests.stress._telemetry import BaselineLedger
+
+    base_file = tmp_path / "ledger_warn_fail.json"
+    base_file.write_text(
+        _json.dumps(
+            {
+                "schema_version": 1,
+                "platform": "test",
+                "calibrated": True,
+                "benchmarks": {
+                    "b_pass": {"hbm_peak_mib": 100.0, "warm_ms": 100.0, "compiles": 0},
+                    "b_warn": {"hbm_peak_mib": 100.0, "warm_ms": 100.0, "compiles": 0},
+                    "b_fail": {"hbm_peak_mib": 100.0, "warm_ms": 100.0, "compiles": 0},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    led = BaselineLedger(base_file)
+    led.record("b_pass", hbm_peak_mib=102.0, warm_ms=105.0, compiles=0, hbm_leak_mib=1.0, rss_leak_mib=5.0)
+    led.record("b_warn", hbm_peak_mib=110.0, warm_ms=118.0, compiles=0, hbm_leak_mib=6.0, rss_leak_mib=40.0)
+    assert led.compare("b_pass") == [] and led.warnings("b_pass") == []
+    assert led.compare("b_warn") == [] and len(led.warnings("b_warn")) == 4
+    led.assert_within_baseline("b_warn")  # WARN is non-fatal
+    card_w = led.format_scorecard()
+    assert "| PASS" in card_w and "| WARN" in card_w and "Warnings (non-fatal creep watch):" in card_w
+    led.record("b_fail", hbm_peak_mib=120.0, warm_ms=130.0, compiles=1)
+    assert len(led.compare("b_fail")) == 3 and led.warnings("b_fail") == []
+    with pytest.raises(AssertionError, match="LORRAX stress telemetry regression"):
+        led.assert_within_baseline("b_fail")
+
     wall_s = time.perf_counter() - t0
     stress_ledger.record("cpu_w36_slabio_consolidations", warm_ms=wall_s * 1000.0, compiles=0)
     assert wall_s < 5.0

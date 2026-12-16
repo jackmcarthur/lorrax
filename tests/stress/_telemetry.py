@@ -21,6 +21,13 @@ DEFAULT_TOLERANCES: dict[str, float | int] = {
     "extra_compiles_max": 0,
 }
 
+DEFAULT_WARN_TOLERANCES: dict[str, float] = {
+    "hbm_peak_ratio_warn": 1.08,
+    "wall_ms_ratio_warn": 1.15,
+    "hbm_leak_mib_warn": 4.0,
+    "rss_leak_mib_warn": 32.0,
+}
+
 _MIB = float(1 << 20)
 
 
@@ -285,6 +292,14 @@ class BaselineLedger:
                 raw_tol["extra_compiles_max"] if extra_compiles_max is None else extra_compiles_max
             ),
         }
+        raw_warn = dict(DEFAULT_WARN_TOLERANCES)
+        raw_warn.update(self._baseline.get("warn_tolerances") or {})
+        self.warn_tolerances: dict[str, float] = {
+            "hbm_peak_ratio_warn": float(raw_warn["hbm_peak_ratio_warn"]),
+            "wall_ms_ratio_warn": float(raw_warn["wall_ms_ratio_warn"]),
+            "hbm_leak_mib_warn": float(raw_warn["hbm_leak_mib_warn"]),
+            "rss_leak_mib_warn": float(raw_warn["rss_leak_mib_warn"]),
+        }
 
     def _load_baseline(self) -> dict[str, Any]:
         if not self.baseline_path.is_file():
@@ -384,6 +399,53 @@ class BaselineLedger:
                     )
         return violations
 
+    def warnings(self, name: str | None = None) -> list[str]:
+        """Return non-fatal creep warnings between soft ``WARN`` and hard ``FAIL`` ceilings."""
+        names = [str(name)] if name is not None else list(self.records.keys())
+        benchmarks = self._baseline.get("benchmarks") or {}
+        warns: list[str] = []
+        hbm_ratio_warn = float(self.warn_tolerances["hbm_peak_ratio_warn"])
+        hbm_ratio_max = float(self.tolerances["hbm_peak_ratio_max"])
+        wall_ratio_warn = float(self.warn_tolerances["wall_ms_ratio_warn"])
+        wall_ratio_max = float(self.tolerances["wall_ms_ratio_max"])
+        hbm_leak_warn = float(self.warn_tolerances["hbm_leak_mib_warn"])
+        hbm_leak_max = float(self.tolerances["hbm_leak_mib_max"])
+        rss_leak_warn = float(self.warn_tolerances["rss_leak_mib_warn"])
+        rss_leak_max = float(self.tolerances["rss_leak_mib_max"])
+
+        for bname in names:
+            rec = self.records.get(bname)
+            if rec is None:
+                continue
+            if hbm_leak_warn < rec.hbm_leak_mib <= hbm_leak_max:
+                warns.append(
+                    f"{bname}: hbm_leak_mib={rec.hbm_leak_mib:.2f} > warn {hbm_leak_warn:.2f} (fail {hbm_leak_max:.2f})"
+                )
+            if rss_leak_warn < rec.rss_leak_mib <= rss_leak_max:
+                warns.append(
+                    f"{bname}: rss_leak_mib={rec.rss_leak_mib:.2f} > warn {rss_leak_warn:.2f} (fail {rss_leak_max:.2f})"
+                )
+            if not self.calibrated:
+                continue
+            base = benchmarks.get(bname)
+            if not isinstance(base, dict):
+                continue
+            base_hbm = float(base.get("hbm_peak_mib", 0.0) or 0.0)
+            if base_hbm > 0.0 and base_hbm * hbm_ratio_warn < rec.hbm_peak_mib <= base_hbm * hbm_ratio_max:
+                warns.append(
+                    f"{bname}: hbm_peak_mib={rec.hbm_peak_mib:.2f} > "
+                    f"{hbm_ratio_warn:.2f}x baseline ({base_hbm:.2f}; fail {hbm_ratio_max:.2f}x)"
+                )
+            base_ms = float(base.get("warm_ms", 0.0) or 0.0)
+            warn_ms = max(base_ms * wall_ratio_warn, base_ms + 2.0)
+            fail_ms = max(base_ms * wall_ratio_max, base_ms + 2.0)
+            if base_ms > 0.0 and warn_ms < rec.warm_ms <= fail_ms:
+                warns.append(
+                    f"{bname}: warm_ms={rec.warm_ms:.2f} > "
+                    f"max({wall_ratio_warn:.2f}x, +2.0ms) baseline ({base_ms:.2f}; fail {wall_ratio_max:.2f}x)"
+                )
+        return warns
+
     def assert_within_baseline(self, name: str | None = None) -> None:
         """Raise ``AssertionError`` if any recorded metric exceeds configured tolerances."""
         violations = self.compare(name)
@@ -410,12 +472,18 @@ class BaselineLedger:
         ]
         for bname, rec in self.records.items():
             v = self.compare(bname)
-            status = "PASS" if not v else "FAIL"
+            w = self.warnings(bname)
+            status = "FAIL" if v else ("WARN" if w else "PASS")
             lines.append(
                 f"{bname:<{name_w}} | {rec.hbm_peak_mib:>8.1f} M | {rec.warm_ms:>9.2f} | "
                 f"{rec.compiles:>4d} | {rec.hbm_leak_mib:>7.2f} M | {rec.rss_leak_mib:>7.2f} M | {status}"
             )
         lines.append(sep)
+        all_w = self.warnings()
+        if all_w:
+            lines.append("Warnings (non-fatal creep watch):")
+            for item in all_w:
+                lines.append(f"  ! {item}")
         all_v = self.compare()
         if all_v:
             lines.append("Violations:")
@@ -440,6 +508,7 @@ class BaselineLedger:
         merged["schema_version"] = int(merged.get("schema_version", 1))
         merged["platform"] = str(merged.get("platform", "perlmutter_1n40g"))
         merged["tolerances"] = dict(self.tolerances)
+        merged["warn_tolerances"] = dict(self.warn_tolerances)
         merged["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         merged["git_sha"] = self._git_sha()
         benches = dict(merged.get("benchmarks") or {})
@@ -478,7 +547,9 @@ class BaselineLedger:
             "calibrated": self.calibrated,
             "elapsed_s": round(self.elapsed_s, 3),
             "tolerances": dict(self.tolerances),
+            "warn_tolerances": dict(self.warn_tolerances),
             "benchmarks": {k: v.to_dict() for k, v in self.records.items()},
+            "warnings": self.warnings(),
             "violations": self.compare(),
         }
         tmp = out_path.with_suffix(".json.tmp")

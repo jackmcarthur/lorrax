@@ -94,12 +94,15 @@ There are three kinds of checks, and only the first decides a driver or physics
 change:
 
 - **`tests/hsuite`** (above): the production drivers end to end.
-- **Lint**, `tools/lint/`: the five static AST suites (`test_layering.py`,
-  `test_crossfile_requests.py`, `test_env_registry.py`, `test_env_grammar.py`,
-  `test_fft_shardmap_context.py`). They read source, run no physics, and run as
-  scripts on a login node (`tools/release_check.sh`). They are not in the
-  pytest set (`testpaths = ["tests"]`), though each also collects under pytest
-  if named.
+- **Lint**, `tools/lint/`: all auto-discovered static AST suites (currently 31
+  suites). They read source, run no physics, and run as scripts on a login node
+  (`tools/release_check.sh`). They are not in the pytest set
+  (`testpaths = ["tests"]`), though each also collects under pytest if named.
+- **Periodic stress & creep monitor (`tests/stress/`, opt-in)**: excluded from
+  default `pytest` (`norecursedirs`). Run periodically after LA, `SlabIO`/spill,
+  tiling, planner, or memory changes — not on every commit — to catch numerical
+  edge cases and HBM/latency/compile creep (`WARN` / `FAIL` against locked
+  baselines). Owner page: [`tests/stress/README.md`](../tests/stress/README.md).
 - **A small unit layer**, `tests/{unit,subsys,gates}/`: only checks the hsuite cannot
   reach, each one protecting a physical or contractual invariant: an exact
   identity against an independent reference, a refusal that must fire, two
