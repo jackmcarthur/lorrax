@@ -38,6 +38,7 @@ from distrib_la import tri_solve_local
 from .face_grid import (
     _PROGRAMS,
     _agreed_sum_small,
+    _apply_vertex_right,
     _face_room_bytes,
     _padded_extent,
     _safe_delete_arr,
@@ -61,8 +62,9 @@ def _m_tile_size(nl: int, n_p: int, ns: int, n_loc: int, *, card_bytes: float | 
     return max(1, min(int(nl), int(_contraction_tile_bytes(card_bytes) // per_m)))
 
 
-def _forms(xl, xr, v, *, card_bytes: float | None = None):
+def _forms(xl, xr, v, *, card_bytes: float | None = None, vertex=0):
     """``T^v (P, n_k, L, R)`` for ``v (N_loc, P)`` using k-streamed factored GEMMs (ZERO ``N x pairs`` array!)."""
+    xr = _apply_vertex_right(xr, vertex, axis=2)
     nk, nl, ns, n_loc = xl.shape
     nr = xr.shape[1]
     n_p = v.shape[1]
@@ -90,8 +92,9 @@ def _forms(xl, xr, v, *, card_bytes: float | None = None):
     return jnp.transpose(t_all, (1, 0, 2, 3))
 
 
-def _rhs(xl, xr, coef, *, card_bytes: float | None = None):
+def _rhs(xl, xr, coef, *, card_bytes: float | None = None, vertex=0):
     """``sum_kmn C_mu;kmn coef[p, k, m, n]``: ``(N_loc, P)`` via k-streamed factored GEMMs (ZERO ``N x pairs``!)."""
+    xr = _apply_vertex_right(xr, vertex, axis=2)
     nk, nl, ns, n_loc = xl.shape
     nr = xr.shape[1]
     n_p = coef.shape[0]
@@ -126,10 +129,11 @@ def _rhs(xl, xr, coef, *, card_bytes: float | None = None):
 
 
 def _analytic_grad_one_q(x_loc, kq_row, c_q, ta, tz, a_loc, z_loc, wv, wx, aa_sum, za_re, *,
-                         left, right, occ_j, n_log: int, ridge_rel: float, card_bytes: float | None = None):
+                         left, right, occ_j, n_log: int, ridge_rel: float, card_bytes: float | None = None,
+                         vertex=0):
     """Exact closed-form Wirtinger cotangent ``dS_q / dX`` (zero ``jax.grad`` AD tape, zero ``N x pairs``!).
 
-    Satisfies ``delta S_q = Re sum gX * delta X`` to machine precision for both ``n_s = 1`` and ``n_s = 2``.
+    Satisfies ``delta S_q = Re sum gX * delta X`` to machine precision for ``n_s in (1, 2, 4)`` and any vertex.
     Works identically on replicated ``x_loc`` (owners route) and point-sharded ``x_loc`` (mesh route).
     """
     (l0, l1), (r0, r1) = left, right
@@ -142,8 +146,9 @@ def _analytic_grad_one_q(x_loc, kq_row, c_q, ta, tz, a_loc, z_loc, wv, wx, aa_su
     ez = -wx * r_v                                                           # (P, nk, L, R)
     alpha = (ridge_rel / float(n_log)) * (wv * aa_sum + 2.0 * wx * za_re)
 
+    xr_all = _apply_vertex_right(x_loc[:, r0:r1], vertex, axis=2)
     dl_all = jnp.einsum("kmsu,kmtu->kstu", jnp.conj(x_loc[:, l0:l1]), x_loc[:, l0:l1])
-    dr_all = jnp.einsum("knsu,kntu->kstu", jnp.conj(x_loc[:, r0:r1]), x_loc[:, r0:r1])
+    dr_all = jnp.einsum("knsu,kntu->kstu", jnp.conj(xr_all), xr_all)
 
     lb = _m_tile_size(nl, n_p, ns, n_loc, card_bytes=card_bytes)
     nt_l = -(-nl // lb)
@@ -158,7 +163,7 @@ def _analytic_grad_one_q(x_loc, kq_row, c_q, ta, tz, a_loc, z_loc, wv, wx, aa_su
     def one_k(gx_acc, args):
         k_i, kp_i, ea_i, ez_i = args
         xl_k = x_loc[k_i, l0:l1]                                             # (L, ns, n_loc)
-        xr_k = x_loc[kp_i, r0:r1]                                            # (R, ns, n_loc)
+        xr_k = xr_all[kp_i]                                                  # (R, ns, n_loc)
         xr2 = xr_k.reshape(nr, ns * n_loc)
         xlc2 = jnp.conj(xl_k).reshape(nl, ns * n_loc)
 
@@ -212,6 +217,7 @@ def _analytic_grad_one_q(x_loc, kq_row, c_q, ta, tz, a_loc, z_loc, wv, wx, aa_su
 
         g_xl = g_xl + (2.0 * alpha) * jnp.einsum("msu,stu->mtu", jnp.conj(xl_k), jnp.conj(dr_all[kp_i]))
         g_xr = g_xr + (2.0 * alpha) * jnp.einsum("nsu,stu->ntu", jnp.conj(xr_k), jnp.conj(dl_all[k_i]))
+        g_xr = _apply_vertex_right(g_xr, vertex, axis=1, conjugate=True)
 
         gx_acc = gx_acc.at[k_i, l0:l1].add(g_xl)
         gx_acc = gx_acc.at[kp_i, r0:r1].add(g_xr)
@@ -246,7 +252,8 @@ def _trim_q_mask(kq_h: np.ndarray, kpts_h: np.ndarray) -> np.ndarray:
     return out
 
 
-def _solve_owner_q(g, x, q_data, occ_j, *, left, right, n_log: int, ridge_rel_d, grad: bool = True, mask_p=None):
+def _solve_owner_q(g, x, q_data, occ_j, *, left, right, n_log: int, ridge_rel_d, grad: bool = True, mask_p=None,
+                   vertex=0):
     """One q owner's ridge fit and occupied adjoint (Eq. 7) via local Cholesky + ``tri_solve_local``.
 
     Accepts either a real symmetric ``float64`` Gram (solving real and imaginary probe
@@ -276,8 +283,8 @@ def _solve_owner_q(g, x, q_data, occ_j, *, left, right, n_log: int, ridge_rel_d,
             out = jnp.where(mask_p[None, :], out, 0.0)
         return out
 
-    a = cs(_rhs(xl, xr, c_q))
-    ta = _forms(xl, xr, a)
+    a = cs(_rhs(xl, xr, c_q, vertex=vertex))
+    ta = _forms(xl, xr, a, vertex=vertex)
     lam_q = (ridge_rel_d / float(n_log)) * tr_q
     r_v = c_q - jnp.conj(ta)
     aa_sum = jnp.sum(jnp.abs(a) ** 2)
@@ -285,9 +292,9 @@ def _solve_owner_q(g, x, q_data, occ_j, *, left, right, n_log: int, ridge_rel_d,
     res_x = jnp.sum(jnp.abs(r_v) ** 2 * occ_j)
     if not grad:
         return a, res_v, res_x
-    r2 = _rhs(xl, xr, r_v * occ_j)
+    r2 = _rhs(xl, xr, r_v * occ_j, vertex=vertex)
     z = cs(r2)
-    tz = _forms(xl, xr, z)
+    tz = _forms(xl, xr, z, vertex=vertex)
     za_re = jnp.real(jnp.sum(jnp.conj(z) * a))
     return a, z, ta, tz, res_v, res_x, aa_sum, za_re
 
@@ -360,7 +367,7 @@ def _schedule_b_fits(face, x, c_b, n_ranks: int, room: float) -> bool:
     return math.isfinite(room) and room > 0.0 and peak <= 0.70 * room
 
 
-def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes: int):
+def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes: int, *, has_vertex: bool = False):
     """Schedule A: remainder-1 real-TRIM split for arbitrary ``(nk, nb, ns, n_probes, px, py)``."""
     axes = tuple(mesh.axis_names)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -371,7 +378,7 @@ def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes:
     p_hi_h = np.array([((r + 1) * int(n_probes)) // n_ranks for r in range(n_ranks)], dtype=np.int32)
     p_cap = max(1, int(np.max(p_hi_h - p_lo_h)))
 
-    def local(x, face, kp, cp, wvp, wxp, ridge):
+    def _body(x, face, kp, cp, wvp, wxp, qvp, ridge):
         rx, ry = lax.axis_index("x"), lax.axis_index("y")
         rank = rx * py + ry
         occ_j = jnp.asarray(occ)
@@ -401,16 +408,19 @@ def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes:
         cv = lax.all_gather(cp, axes, axis=0, tiled=True)
         wv = lax.all_gather(wvp, axes, axis=0, tiled=True)
         wx = lax.all_gather(wxp, axes, axis=0, tiled=True)
-        traces = _trace_g(x, kq[:n_q], left, right)
+        qv = lax.all_gather(qvp, axes, axis=0, tiled=True) if qvp is not None else None
+        traces = _trace_g(x, kq[:n_q], left, right, q_vertex=None if qv is None else qv[:n_q])
 
         def one(g, q, c, mask_p):
+            v_q = qv[q] if qv is not None else 0
             data = kq[q], c, traces[q], wv[q], wx[q]
             a, z, ta, tz, fit, ex, aa, za = _solve_owner_q(
-                g, x, data, occ_j, left=left, right=right, n_log=n_log, ridge_rel_d=ridge, mask_p=mask_p)
+                g, x, data, occ_j, left=left, right=right, n_log=n_log, ridge_rel_d=ridge, mask_p=mask_p,
+                vertex=v_q)
             c_masked = jnp.where(mask_p[:, None, None, None], c, 0.0) if mask_p is not None else c
             gx = _analytic_grad_one_q(
                 x, kq[q], c_masked, ta, tz, a, z, wv[q], wx[q], aa, za,
-                left=left, right=right, occ_j=occ_j, n_log=n_log, ridge_rel=ridge)
+                left=left, right=right, occ_j=occ_j, n_log=n_log, ridge_rel=ridge, vertex=v_q)
             return 2.0 * jnp.stack((wv[q] * fit, wx[q] * ex)), gx
 
         if q_per_rank == 1:
@@ -450,14 +460,25 @@ def _program_rem1(mesh, left, right, n_occ: int, n_log: int, n_q: int, n_probes:
         return j, gx, real_ok & jnp.all(jnp.isfinite(j))
 
     by = P(axes)
+    if has_vertex:
+        def local(x, face, kp, cp, wvp, wxp, qvp, ridge):
+            return _body(x, face, kp, cp, wvp, wxp, qvp, ridge)
+
+        in_sp = (P(), P(None, "x", "y"), by, by, by, by, by, P())
+    else:
+        def local(x, face, kp, cp, wvp, wxp, ridge):
+            return _body(x, face, kp, cp, wvp, wxp, None, ridge)
+
+        in_sp = (P(), P(None, "x", "y"), by, by, by, by, P())
     return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(P(), P(None, "x", "y"), by, by, by, by, P()),
+        local, mesh=mesh, in_specs=in_sp,
         out_specs=(P(), P(), P()), check_vma=False))
 
 
 def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
                             q_of_rank_h: np.ndarray, p_lo_h: np.ndarray, p_hi_h: np.ndarray,
-                            max_local_probes: int, trim_mask_h: np.ndarray, real_trim_q: bool):
+                            max_local_probes: int, trim_mask_h: np.ndarray, real_trim_q: bool,
+                            *, has_vertex: bool = False):
     """Schedule B: ``P > n_q`` probe-parallel owner split eliminating idle GPUs."""
     axes = tuple(mesh.axis_names)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -465,7 +486,7 @@ def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
     occ = _occupied_mask(right, n_occ)
     has_any_trim = bool(real_trim_q and np.any(trim_mask_h))
 
-    def local(x, face, kp, cp, wvp, wxp, ridge):
+    def _body(x, face, kp, cp, wvp, wxp, qvp, ridge):
         rx, ry = lax.axis_index("x"), lax.axis_index("y")
         rank = rx * py + ry
         occ_j = jnp.asarray(occ)
@@ -486,7 +507,8 @@ def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
         cv = lax.all_gather(cp, axes, axis=0, tiled=True)
         wv = lax.all_gather(wvp, axes, axis=0, tiled=True)
         wx = lax.all_gather(wxp, axes, axis=0, tiled=True)
-        traces = _trace_g(x, kq[:n_q], left, right)
+        qv = lax.all_gather(qvp, axes, axis=0, tiled=True) if qvp is not None else None
+        traces = _trace_g(x, kq[:n_q], left, right, q_vertex=None if qv is None else qv[:n_q])
 
         q_mine = q_of_rank_j[rank]
         lo_mine = p_lo_j[rank]
@@ -496,14 +518,16 @@ def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
         c_sl = lax.dynamic_slice_in_dim(c_pad, lo_mine, max_local_probes, axis=0)
         mask_p = jnp.arange(max_local_probes, dtype=jnp.int32) < (hi_mine - lo_mine)
         c_masked = jnp.where(mask_p[:, None, None, None], c_sl, 0.0)
+        v_mine = qv[q_mine] if qv is not None else 0
 
         def one(g):
             data = kq[q_mine], c_masked, traces[q_mine], wv[q_mine], wx[q_mine]
             a, z, ta, tz, fit, ex, aa, za = _solve_owner_q(
-                g, x, data, occ_j, left=left, right=right, n_log=n_log, ridge_rel_d=ridge, mask_p=mask_p)
+                g, x, data, occ_j, left=left, right=right, n_log=n_log, ridge_rel_d=ridge, mask_p=mask_p,
+                vertex=v_mine)
             gx = _analytic_grad_one_q(
                 x, kq[q_mine], c_masked, ta, tz, a, z, wv[q_mine], wx[q_mine], aa, za,
-                left=left, right=right, occ_j=occ_j, n_log=n_log, ridge_rel=ridge)
+                left=left, right=right, occ_j=occ_j, n_log=n_log, ridge_rel=ridge, vertex=v_mine)
             return 2.0 * jnp.stack((wv[q_mine] * fit, wx[q_mine] * ex)), gx
 
         def _solve_active(gm):
@@ -529,8 +553,18 @@ def _program_probe_parallel(mesh, left, right, n_occ: int, n_log: int, n_q: int,
         return j, gx, jnp.all(jnp.isfinite(j))
 
     by = P(axes)
+    if has_vertex:
+        def local(x, face, kp, cp, wvp, wxp, qvp, ridge):
+            return _body(x, face, kp, cp, wvp, wxp, qvp, ridge)
+
+        in_sp = (P(), P(None, "x", "y"), by, by, by, by, by, P())
+    else:
+        def local(x, face, kp, cp, wvp, wxp, ridge):
+            return _body(x, face, kp, cp, wvp, wxp, None, ridge)
+
+        in_sp = (P(), P(None, "x", "y"), by, by, by, by, P())
     return jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(P(), P(None, "x", "y"), by, by, by, by, P()),
+        local, mesh=mesh, in_specs=in_sp,
         out_specs=(P(), P(), P()), check_vma=False))
 
 
@@ -552,7 +586,7 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
     if x.dtype != np.complex128 or face.dtype != np.complex128:
         return None
     nk, _, ns, n_x = map(int, x.shape)
-    if ns not in (1, 2) or n_x != int(n):
+    if ns not in (1, 2, 4) or n_x != int(n):
         return None
     kq_h = np.asarray(t["kq_h"], dtype=np.int32)
     n_q = int(kq_h.shape[0])
@@ -568,6 +602,7 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
     left = tuple(int(v) for v in problem.left)
     right = tuple(int(v) for v in problem.right)
     n_occ = int(problem.n_occ)
+    has_v = bool(t.get("has_vertex", False)) and ns == 4
     room = _face_room_bytes(mesh, card)
 
     # Schedule A: remainder-1 real-TRIM split (n_q % P == 1, q = 0 is Gamma).
@@ -576,9 +611,9 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
         q_per_rank = (n_q - 1) // n_ranks
         if not _schedule_a_fits(face, x, c_b, n_ranks, q_per_rank, room):
             return None
-        key = ("split_rem1_grad", mesh, left, right, n_occ, int(n), n_q, n_probes)
+        key = ("split_rem1_grad", mesh, left, right, n_occ, int(n), n_q, n_probes, has_v)
         if key not in _PROGRAMS:
-            _PROGRAMS[key] = _program_rem1(mesh, left, right, n_occ, int(n), n_q, n_probes)
+            _PROGRAMS[key] = _program_rem1(mesh, left, right, n_occ, int(n), n_q, n_probes, has_vertex=has_v)
         prog = _PROGRAMS[key]
     # Schedule B: P > n_q probe-parallel owner split (eliminates idle GPUs).
     elif n_q < n_ranks and n_probes >= 2:
@@ -597,17 +632,22 @@ def try_split(problem, mesh, x, face, t: dict, ridge, card: float, n: int, *, re
             tuple(int(v) for v in p_hi_h),
             tuple(bool(v) for v in trim_mask_h),
             bool(real_trim_q),
+            has_v,
         )
         if key not in _PROGRAMS:
             _PROGRAMS[key] = _program_probe_parallel(
                 mesh, left, right, n_occ, int(n), n_q,
                 q_of_rank_h, p_lo_h, p_hi_h, max_lp, trim_mask_h, bool(real_trim_q),
+                has_vertex=has_v,
             )
         prog = _PROGRAMS[key]
     else:
         return None
 
-    j, gx, ok = prog(x, face, t["kq_b"], c_b, t["wv_b"], t["wx_b"], ridge)
+    if has_v:
+        j, gx, ok = prog(x, face, t["kq_b"], c_b, t["wv_b"], t["wx_b"], t["qv_b"], ridge)
+    else:
+        j, gx, ok = prog(x, face, t["kq_b"], c_b, t["wv_b"], t["wx_b"], ridge)
     accepted = False
     try:
         accepted = bool(np.asarray(ok.addressable_data(0)))

@@ -27,6 +27,7 @@ from common.sphere_fft import SphereBoxPlan
 from .face_grid import (
     _PROGRAMS,
     _allocator_room,
+    _apply_vertex_right,
     _extract_trs_k_meta,
     _face_room_bytes,
     _safe_delete_arr,
@@ -176,13 +177,13 @@ def _trs_g_gather_map(miller_src: np.ndarray, live_src: np.ndarray, k_src: np.nd
 
 
 def _metadata(problem, nk: int):
-    """Extract validated ``(parents, pos, flip, ns)`` for arbitrary ``nk`` and ``ns in (1, 2)``."""
+    """Extract validated ``(parents, pos, flip, ns)`` for arbitrary ``nk`` and ``ns in (1, 2, 4)``."""
     reader = problem.read_psi_G
     shape = getattr(reader, "psi_shape", None)
     if (getattr(reader, "sharded_carrier", None) is not None
             or getattr(problem, "ibz_table", None) is not None
             or shape is None or len(shape) != 3
-            or int(shape[1]) not in (1, 2)
+            or int(shape[1]) not in (1, 2, 4)
             or int(shape[2]) != int(problem.live.shape[1])
             or any(not 0 <= int(start) < int(end) <= int(shape[0])
                    for start, end in (problem.left, problem.right))):
@@ -259,11 +260,14 @@ def _output_spec(nq: int, npb: int, nk: int, nl: int, nr: int, nd: int, axes: tu
     return P(), int(nq), False
 
 
-def _program(mesh, grid, supports, plan, out_spec, *, cache: dict):
-    """Compile Eq. 6 per FFT support and band/probe blocking for scalar ``ns=1`` or spinor ``ns=2``."""
+def _program(mesh, grid, supports, plan, out_spec, *, cache: dict, vertices: tuple[int, ...] = (0,)):
+    """Compile Eq. 6 per FFT support and band/probe blocking for ``ns in (1, 2, 4)`` and ``vertices``."""
     nq_in, nq_out, nl_out, nr_out, _, _, ns, n_parents, pb = plan
+    verts = tuple(int(v) for v in vertices)
+    n_v = len(verts)
+    multi_v = (verts != (0,))
     sup_key = tuple(tuple(a.tobytes() for a in group) for group in supports)
-    key = ("face_band_projection", mesh, grid, sup_key, plan, out_spec)
+    key = ("face_band_projection", mesh, grid, sup_key, plan, out_spec, verts)
     if key in cache:
         return cache[key]
     axes = tuple(mesh.axis_names)
@@ -289,6 +293,8 @@ def _program(mesh, grid, supports, plan, out_spec, *, cache: dict):
                 if ns == 2:
                     # Exact Kramers T: (T psi)_0 = +conj(psi_1), (T psi)_1 = -conj(psi_0).
                     return jnp.stack((c[:, 1, :], -c[:, 0, :]), axis=1)
+                if ns == 4:
+                    return jnp.stack((c[:, 1, :], -c[:, 0, :], c[:, 3, :], -c[:, 2, :]), axis=1)
                 return c
 
             block = lax.cond(conj, do_trs, lambda a: a, source)
@@ -305,19 +311,37 @@ def _program(mesh, grid, supports, plan, out_spec, *, cache: dict):
 
             def one_q(data):
                 w, gr, partner = data
-                right_k = crc[partner].reshape(nr, ns * ng)
+                if not multi_v:
+                    right_k = crc[partner].reshape(nr, ns * ng)
 
-                def one_batch(wb):
+                    def one_batch(wb):
+                        f = pr(wb[:, None, None] * u[None]).reshape(pb * nl, ns, -1)
+                        tg = jnp.take(f, gr, axis=2, mode="clip").reshape(pb * nl, ns * ng)
+                        return (mr * (tg @ right_k.T)).reshape(pb, nl, nr)
+
+                    return lax.map(one_batch, w).reshape(npb, nl, nr)
+
+                # Share ONE 3D FFT pass across all Lorentz vertices via batched GEMM on crc[partner]!
+                right_k = jnp.concatenate(
+                    [_apply_vertex_right(crc[partner], v, axis=1, conjugate=True).reshape(nr, ns * ng)
+                     for v in verts],
+                    axis=0,
+                )                                                            # (n_v * nr, ns * ng)
+
+                def one_batch_v(wb):
                     f = pr(wb[:, None, None] * u[None]).reshape(pb * nl, ns, -1)
                     tg = jnp.take(f, gr, axis=2, mode="clip").reshape(pb * nl, ns * ng)
-                    return (mr * (tg @ right_k.T)).reshape(pb, nl, nr)
+                    return (mr * (tg @ right_k.T)).reshape(pb, nl, n_v, nr)
 
-                return lax.map(one_batch, w).reshape(npb, nl, nr)
+                return lax.map(one_batch_v, w).reshape(npb, nl, n_v, nr)
 
             return lax.map(one_q, (w_all, map_r, pairs))
 
         c = lax.map(one_k, ((pos, flip, idx, valid), il, ir, kp))
-        return c.transpose(1, 2, 0, 3, 4)
+        if not multi_v:
+            return c.transpose(1, 2, 0, 3, 4)
+        # c: (nk, nq, npb, nl, n_v, nr) -> (n_v * nq, npb, nk, nl, nr) [vertex-major]
+        return c.transpose(4, 1, 2, 0, 3, 5).reshape(n_v * nq, npb, c.shape[0], nl, nr)
 
     kernel = jax.jit(shard_map(
         local, mesh=mesh, in_specs=(P(axes), P(axes)) + (P(),) * 9,
@@ -337,7 +361,7 @@ def _program(mesh, grid, supports, plan, out_spec, *, cache: dict):
 
 
 def _plan(problem, xi, nd: int, ns: int, n_parents: int, grid, axes: tuple[str, ...],
-          budget: float, table_bytes: int, resident: int, *, keep_padded: bool):
+          budget: float, table_bytes: int, resident: int, *, keep_padded: bool, n_vertices: int = 1):
     """Choose probe batch ``pb`` and output sharding with bounded staging and FFT workspace."""
     if not (math.isfinite(budget) and budget > 0.0):
         return None
@@ -345,7 +369,8 @@ def _plan(problem, xi, nd: int, ns: int, n_parents: int, grid, axes: tuple[str, 
     nl, nr = int(l1) - int(l0), int(r1) - int(r0)
     ll, rr = -(-nl // nd), -(-nr // nd)
     nk, ng = map(int, problem.live.shape)
-    nq, npb, _ = map(int, xi.shape)
+    nq_base, npb, _ = map(int, xi.shape)
+    nq = int(n_vertices) * nq_base
     mr = int(np.prod(grid))
     if min(ll, rr) < 1 or max(ll, rr) * ns * ng * 16 > _SHARDED_STAGE_BYTES:
         return None
@@ -354,7 +379,7 @@ def _plan(problem, xi, nd: int, ns: int, n_parents: int, grid, axes: tuple[str, 
     out_pad_dev = 16 * nq * npb * nk * ll * rr * nd
     out_tot = 16 * nq_out * npb * nk * nl * nr
     out_dev = (out_tot // nd) if sharded_out else out_tot
-    fixed = 16 * (base + nq * npb * mr) + 2 * out_pad_dev + out_dev + int(xi.nbytes) + int(table_bytes) + int(resident)
+    fixed = 16 * (base + nq_base * npb * mr) + 2 * out_pad_dev + out_dev + int(xi.nbytes) + int(table_bytes) + int(resident)
     fft = 16 * ll * ns * mr
     for pb in range(min(4, npb), 0, -1):
         if npb % pb == 0 and pb * fft <= 0.08 * budget and fixed + (2 + 5 * pb) * fft <= 0.70 * budget:
@@ -363,11 +388,12 @@ def _plan(problem, xi, nd: int, ns: int, n_parents: int, grid, axes: tuple[str, 
     return None
 
 
-def _project(problem, xi, parents, mesh, grid, supports, tables, plan, out_spec, *, cache: dict):
+def _project(problem, xi, parents, mesh, grid, supports, tables, plan, out_spec, *, cache: dict,
+             vertices: tuple[int, ...] = (0,)):
     _, _, _, _, pad_l, pad_r, _, _, _ = plan
     axes = tuple(mesh.axis_names)
     by_band = NamedSharding(mesh, P(axes))
-    kernel, trim = _program(mesh, grid, supports, plan, out_spec, cache=cache)
+    kernel, trim = _program(mesh, grid, supports, plan, out_spec, cache=cache, vertices=vertices)
 
     def stage(a, rows):
         def tile(index):
@@ -403,11 +429,12 @@ def _project(problem, xi, parents, mesh, grid, supports, tables, plan, out_spec,
 
 
 def _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid, nd: int,
-             axes: tuple[str, ...], budget: float, *, keep_padded: bool):
+             axes: tuple[str, ...], budget: float, *, keep_padded: bool, vertices: tuple[int, ...] = (0,)):
     """Admit projection(s) before staging anything."""
     nk, ng = map(int, problem.live.shape)
     nq = int(len(qpts))
-    if nq < 1 or nk < 1 or nq * nk * ng * 3 * 8 > _SHARDED_STAGE_BYTES:
+    n_v = len(vertices)
+    if nq < 1 or nk < 1 or n_v < 1 or nq * nk * ng * 3 * 8 > _SHARDED_STAGE_BYTES:
         return None
     xis = (xi_both,) if exact is None else (xi_both, xi_val)
     if any(x is None or x.ndim != 3 or x.shape[0] != nq or x.shape[2] != len(probe_miller)
@@ -421,6 +448,8 @@ def _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid, nd: 
     if sk is None:
         return None
     parents_sk, pos_sk, flip_sk, ns = sk
+    if vertices != (0,) and ns != 4:
+        return None
     # Smart activation: trigger whenever band-sharding eliminates k-padding waste or saves TRS parent FFTs.
     if (nk % nd == 0) and (len(parents_sk) >= nk):
         return None
@@ -440,7 +469,7 @@ def _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid, nd: 
         return None
 
     first = _plan(problem, xi_both, nd, ns, len(parents_sk), grid, axes, budget, table_bytes, 0,
-                  keep_padded=keep_padded)
+                  keep_padded=keep_padded, n_vertices=n_v)
     if first is None:
         return None
 
@@ -468,7 +497,7 @@ def _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid, nd: 
             return None
 
     second = _plan(exact, xi_val, nd, ns, len(parents_ex), grid, axes, budget, table_bytes, first[2],
-                   keep_padded=keep_padded)
+                   keep_padded=keep_padded, n_vertices=n_v)
     if second is None:
         return None
     return parents_sk, parents_ex, grid, supports, maps_sk, maps_ex, first[:2], second[:2]
@@ -476,7 +505,8 @@ def _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid, nd: 
 
 def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
                  fft_grid, mesh, card_bytes: float | None = None,
-                 keep_padded: bool = False, cache: dict | None = None):
+                 keep_padded: bool = False, cache: dict | None = None,
+                 vertices: tuple[int, ...] = (0,)):
     """Band-parallel Eq. 6 couplings ``(both, validation)`` for arbitrary ``(nk, nq, ns, P >= 2)``, or ``None``.
 
     Activates whenever ``P >= 2`` and ``(nk % P != 0 or n_trs_parents < nk)`` and memory fits
@@ -486,6 +516,7 @@ def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
     nd = int(mesh.devices.size)
     if nd < 2:
         return None
+    verts = tuple(int(v) for v in vertices)
     axes = tuple(mesh.axis_names)
     if card_bytes is not None:
         budget = _face_room_bytes(mesh, float(card_bytes))
@@ -497,7 +528,7 @@ def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
     prepared = error = None
     try:
         prepared = _prepare(problem, exact, qpts, probe_miller, xi_both, xi_val, fft_grid,
-                            nd, axes, budget, keep_padded=bool(keep_padded))
+                            nd, axes, budget, keep_padded=bool(keep_padded), vertices=verts)
     except Exception as exc:
         error = exc
     agree_io_error(error, path="FACE", stage="plan probe bands")
@@ -508,7 +539,7 @@ def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
         sig_payload = (
             tuple(parents_sk),
             None if parents_ex is None else tuple(parents_ex),
-            grid, first, second,
+            grid, first, second, verts,
             xi_both.shape,
             None if xi_val is None else xi_val.shape,
             tuple(a.shape for a in maps_sk),
@@ -544,12 +575,12 @@ def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
             error = exc
         agree_io_error(error, path="FACE", stage="stage projection indices")
         both = _project(problem, xi_both, parents_sk, mesh, grid, supports, tables_sk,
-                        first[0], first[1], cache=prog_cache)
+                        first[0], first[1], cache=prog_cache, vertices=verts)
         if exact is None:
             return both, None
         tables_ex = tables_sk if maps_ex is None else (tables_sk[:4] + tables_ex_extra)
         validation = _project(exact, xi_val, parents_ex, mesh, grid, supports, tables_ex,
-                              second[0], second[1], cache=prog_cache)
+                              second[0], second[1], cache=prog_cache, vertices=verts)
         return both, validation
     finally:
         for a in (*tables_sk, *tables_ex_extra):

@@ -100,16 +100,19 @@ def _accumulate_grid_pullback(accumulator, field, pullback, member_weight):
 
 @jax.jit
 def _spin_trace(density):
-    """Return ``Re tr_sigma(density)`` for ``(..., K, ns, ns, nx, ny, nz)``."""
-    return jnp.real(jnp.trace(density, axis1=-5, axis2=-4))
+    """Return ``Re tr_sigma(density)`` for ``(..., K, ns, ns, nx, ny, nz)`` (large block for ``ns=4``)."""
+    d_use = density[..., :2, :2, :, :, :] if int(density.shape[-4]) == 4 else density
+    return jnp.real(jnp.trace(d_use, axis1=-5, axis2=-4))
 
 
 @partial(jax.jit, donate_argnums=(0,))
 def _accumulate_density_rows(row_fields, density, row_weights):
     """``A_g += sum_k W[k, g] tr_sigma D_k`` for one k chunk: the density of
-    one band window.  ``density`` is ``(K, ns, ns, nx, ny, nz)``,
-    ``row_weights`` ``(K, n_rows)``, ``row_fields`` ``(n_rows, nx*ny*nz)``."""
-    rho = jnp.real(jnp.trace(density, axis1=1, axis2=2))
+    one band window (large-component trace for ``ns=4`` bispinor matrices).
+    ``density`` is ``(K, ns, ns, nx, ny, nz)``, ``row_weights`` ``(K, n_rows)``,
+    ``row_fields`` ``(n_rows, nx*ny*nz)``."""
+    d_use = density[:, :2, :2] if int(density.shape[1]) == 4 else density
+    rho = jnp.real(jnp.trace(d_use, axis1=1, axis2=2))
     return row_fields + jnp.einsum(
         "kg,kr->gr", row_weights, rho.reshape(rho.shape[0], -1), optimize=True)
 
@@ -448,12 +451,8 @@ def build_feature_metric_diagonal(
             f"got nspinor={int(wfn.nspinor)}")
     if density_windows is not None and not return_densities:
         raise ValueError("density_windows requires return_densities=True")
-    if band_sink is not None and mode != "charge":
-        raise ValueError("band_sink is defined for gamma_mode='charge'")
     if band_sink is not None and retain_psi_out is not None:
         raise ValueError("band_sink and retain_psi_out exclude each other")
-    if return_densities and mode != "charge":
-        raise ValueError("return_densities is defined for gamma_mode='charge'")
     if valence_window is not None:
         if valence_density_out is None:
             raise ValueError("valence_window requires valence_density_out")
@@ -532,7 +531,7 @@ def build_feature_metric_diagonal(
     sk_unocc_cfg: tuple[int, int, int, int] | None = None
     sketched_m_slots: frozenset[int] = frozenset()
     sketched_s_slots: frozenset[int] = frozenset()
-    if sketch_unoccupied is not None and band_sink is not None and mode == "charge":
+    if sketch_unoccupied is not None and band_sink is not None:
         u_lo, u_hi, r_lo, r_hi = (int(v) for v in sketch_unoccupied)
         if (0 <= u_lo < u_hi <= int(wfn.nbands)
                 and 0 <= r_lo < r_hi <= int(getattr(band_sink, "n_rows", 0))
@@ -597,7 +596,7 @@ def build_feature_metric_diagonal(
     )
     per_proc_bytes = (int(parents_used.size) * (union_hi - union_lo) * int(ns)
                       * int(wfn.ngkmax) * 16) // max(1, int(world))
-    want_stash = retain_psi_out is not None and mode == "charge" and contiguous_segs
+    want_stash = retain_psi_out is not None and contiguous_segs
     stash_cap = _psi_stash_cap_bytes() if want_stash else 0.0
     do_stash = want_stash and (per_proc_bytes <= stash_cap)
     if want_stash and not do_stash:
@@ -715,8 +714,9 @@ def build_feature_metric_diagonal(
                     nb_cur = int(psi_g.shape[1])
                     occ_cur = np.zeros((len(chunk), nb_cur), dtype=np.float64)
                     occ_cur[:, :hi - lo] = 1.0
+                    psi_metric = psi_g[:, :, :2, :] if (not m_slots_use and ns == 4) else psi_g
                     part = rho_from_wfns_local(
-                        psi_g, occ_cur, w_j,
+                        psi_metric, occ_cur, w_j,
                         mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
                         sphere_tx=sphere_tx, fft_grid=fft_grid,
                         cell_volume=cell_volume, spin_degeneracy=1.0,
@@ -760,8 +760,9 @@ def build_feature_metric_diagonal(
                 nb_sk = int(psi_sk.shape[1])
                 occ_sk = np.zeros((len(chunk), nb_sk), dtype=np.float64)
                 occ_sk[:, :r_e - r_s] = 1.0
+                psi_sk_use = psi_sk[:, :, :2, :] if (not m_sk and ns == 4) else psi_sk
                 part_sk = rho_from_wfns_local(
-                    psi_sk, occ_sk, w_j,
+                    psi_sk_use, occ_sk, w_j,
                     mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
                     sphere_tx=sphere_tx, fft_grid=fft_grid,
                     cell_volume=cell_volume, spin_degeneracy=1.0,

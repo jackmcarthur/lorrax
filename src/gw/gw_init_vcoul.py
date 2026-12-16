@@ -133,6 +133,7 @@ def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
                 centroid_C_idx=(np.asarray(jax.device_get(centroid_indices),
                                            dtype=np.int32)
                                 if centroid_indices is not None else None),
+                centroid_lattice_C=meta.mu_basis.lattice,
                 mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
                 print_fn=print_fn)
     finally:
@@ -175,6 +176,7 @@ def _bispinor_current_tiles(zetas_T, *, cfg, meta_T, wfn, sym, centroid_T_idx,
             sym=sym,
             centroid_T_idx=np.asarray(jax.device_get(centroid_T_idx),
                                       dtype=np.int32),
+            centroid_lattice_T=meta_T.mu_basis.lattice,
             tt_head_correction=_bispinor_tt_head(cfg),
             current_basis_rows=meta_T.current_basis_rows,
             mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
@@ -267,9 +269,9 @@ def _compute_photon_vq(
     from .v_q_bispinor import (
         tile_dataset_name,
     )
-    from file_io.centroids import load_centroids as _load_centroids
+    from file_io.centroids import read_centroid_table as _read_centroid_table
     _cents_curr_path = cfg.paths.centroids_file_current
-    _, _cent_T_idx_np, _ = _load_centroids(
+    _, _cent_T_idx_np, _lattice_T, _ = _read_centroid_table(
         _cents_curr_path, meta.fft_grid)
     _cent_T_idx_for_orchestrator = np.asarray(
         _cent_T_idx_np, dtype=np.int32)
@@ -287,21 +289,24 @@ def _compute_photon_vq(
     cc_tile = None if fit_v is None else fit_v.cc
     tt_tiles = None if fit_v is None else fit_v.tt
     zeta_C_path = getattr(zeta_h5_path, 'path', zeta_h5_path)
+    _lat_C_off = off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)
+    _lat_T_off = off_box_lattice(_lattice_T, meta.fft_grid)
     if tt_tiles is not None:
         n_rmu_T = int(fit_v.n_rmu_T)
     else:
-        with ZetaLoader(zeta_T_paths[0]) as _z_T0:
+        with ZetaLoader(zeta_T_paths[0], centroid_lattice=_lat_T_off) as _z_T0:
             n_rmu_T = int(_z_T0.n_rmu_disk)
     n_rmu_C = int(meta.n_rmu)
-    opened = lambda path, skip: (nullcontext() if skip
-                                 else ZetaLoader(path, mesh=mesh_xy))
+    opened = lambda path, skip, lat_off: (
+        nullcontext() if skip
+        else ZetaLoader(path, mesh=mesh_xy, centroid_lattice=lat_off))
     with timing.section("gw_jax.V_q_compute"), \
          jax_profile.trace_section("V_q_compute_bispinor"):
         from .v_q_bispinor import compute_V_q_bispinor_g_flat_to_h5
-        with opened(zeta_C_path, cc_tile is not None) as zc, \
-             opened(zeta_T_paths[0], tt_tiles is not None) as zt1, \
-             opened(zeta_T_paths[1], tt_tiles is not None) as zt2, \
-             opened(zeta_T_paths[2], tt_tiles is not None) as zt3:
+        with opened(zeta_C_path, cc_tile is not None, _lat_C_off) as zc, \
+             opened(zeta_T_paths[0], tt_tiles is not None, _lat_T_off) as zt1, \
+             opened(zeta_T_paths[1], tt_tiles is not None, _lat_T_off) as zt2, \
+             opened(zeta_T_paths[2], tt_tiles is not None, _lat_T_off) as zt3:
             bispinor_v, photon_g0_vectors = compute_V_q_bispinor_g_flat_to_h5(
                 zeta_C_loader=zc,
                 zeta_T_loaders=(zt1, zt2, zt3),
@@ -320,6 +325,8 @@ def _compute_photon_vq(
                 sym=sym,
                 centroid_C_idx=_cent_C_idx_for_orchestrator,
                 centroid_T_idx=_cent_T_idx_for_orchestrator,
+                centroid_lattice_C=meta.mu_basis.lattice,
+                centroid_lattice_T=_lattice_T,
                 use_ibz=True,
                 tt_head_correction=_bispinor_tt_head(cfg),
                 policy=_bispinor_v_policy(cfg, meta),

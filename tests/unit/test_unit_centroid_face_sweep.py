@@ -160,9 +160,19 @@ def test_the_weight_sweep_feeds_the_mixer_and_is_unchanged(monkeypatch):
                 np.testing.assert_array_equal(s_only, plain[0])
                 assert partial.result() is None
                 assert partial.declined.startswith("bands [3, 8) of the window were never shown for k rows [0, 1")
-            with pytest.raises(ValueError, match="band_sink is defined for gamma_mode='charge'"):
-                build_feature_metric_diagonal(wfn, sym, (0, 3), (0, 3), gamma_mode="transverse", dist_mesh=mesh,
-                                              verbose=False, band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh))
+            # Unified transverse sweep: band_sink receives 4-spinor RKB chunks and return_densities matches charge!
+            mixer_t = ChunkMixer(rows, h0, nk, 4, ng, mesh)
+            s_t, (rho_lt, rho_rt) = build_feature_metric_diagonal(
+                wfn, sym, (0, 3), (0, 3), gamma_mode="transverse", dist_mesh=mesh,
+                verbose=False, return_densities=True, density_windows=((0, 5), (0, 9)),
+                band_sink=mixer_t)
+            assert np.asarray(s_t).shape == plain[0].shape and float(np.asarray(s_t).max()) > 0.0
+            np.testing.assert_allclose(np.asarray(rho_lt), plain[1], rtol=1e-12, atol=1e-14)
+            np.testing.assert_allclose(np.asarray(rho_rt), plain[2], rtol=1e-12, atol=1e-14)
+            got_t = mixer_t.result()
+            assert mixer_t.declined is None and got_t.shape == (nk, 2 + 1 + 3 + 4, 4, ng)
+            # Large-component slice [:2] of transverse mixer matches charge mixer exactly!
+            np.testing.assert_allclose(got_t[:, :, :2, :], intake, rtol=1e-12, atol=1e-14)
             # (d) the kernel's stash of the whole window and the sink exclude each other; the stash alone is
             # made as before, with the same weight
             with pytest.raises(ValueError, match="exclude each other"):

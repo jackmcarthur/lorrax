@@ -21,6 +21,102 @@ from . import es_nufft as es
 # Single shared compiled-executable cache for FACE L2/L1 kernels (cleared by refine_face.clear_refine_face_caches).
 _PROGRAMS: dict = {}
 
+# Pure numerical 4x4 monomial vertex tables matching gamma_tilde^0 = I_4 and gamma_tilde^{1,2,3} = alpha^{1,2,3}
+# (verified against common.gamma_matrices in unit tests; kept host-static here for L2 layering & zero import compile).
+_VERTEX_PERM = np.array(
+    [
+        [0, 1, 2, 3],
+        [3, 2, 1, 0],
+        [3, 2, 1, 0],
+        [2, 3, 0, 1],
+    ],
+    dtype=np.int32,
+)
+_VERTEX_PHASE = np.array(
+    [
+        [1.0 + 0.0j, 1.0 + 0.0j, 1.0 + 0.0j, 1.0 + 0.0j],
+        [1.0 + 0.0j, 1.0 + 0.0j, 1.0 + 0.0j, 1.0 + 0.0j],
+        [0.0 - 1.0j, 0.0 + 1.0j, 0.0 - 1.0j, 0.0 + 1.0j],
+        [1.0 + 0.0j, -1.0 + 0.0j, 1.0 + 0.0j, -1.0 + 0.0j],
+    ],
+    dtype=np.complex128,
+)
+_VERTEX_PHASE_CONJ = np.conj(_VERTEX_PHASE)
+# Flattened (s, t) -> s*4 + t index map & purely real (+/-1) sign for conj(A^{R,(v)}[s,t]):
+#   conj(A^{R,(v)}[s, t]) = phase[v, s] * conj(phase[v, t]) * conj(A^R[perm[v, s], perm[v, t]]).
+_VERTEX_ST_PERM = np.array(
+    [[int(_VERTEX_PERM[v, s]) * 4 + int(_VERTEX_PERM[v, t]) for s in range(4) for t in range(4)]
+     for v in range(4)],
+    dtype=np.int32,
+)
+_VERTEX_ST_SIGN = np.array(
+    [[float(np.real(_VERTEX_PHASE[v, s] * np.conj(_VERTEX_PHASE[v, t]))) for s in range(4) for t in range(4)]
+     for v in range(4)],
+    dtype=np.float64,
+)
+# Block-diagonal Kramers TRS E_4 = diag(i sigma_y, i sigma_y) on flattened 4x4 pair-projector indices.
+_TRS_P4 = (1, 0, 3, 2)
+_TRS_S4 = (1.0, -1.0, 1.0, -1.0)
+_TRS_ST_PERM_4 = np.array([_TRS_P4[s] * 4 + _TRS_P4[t] for s in range(4) for t in range(4)], dtype=np.int32)
+_TRS_ST_SIGN_4 = np.array([_TRS_S4[s] * _TRS_S4[t] for s in range(4) for t in range(4)], dtype=np.float64)
+
+
+def _q_vertex_host(problem) -> np.ndarray:
+    """Host ``int32[n_q]`` Lorentz vertex index per q-slot (all zeros when ``problem.q_vertex`` is ``None``)."""
+    n_q = int(np.shape(problem.kq)[0])
+    qv = getattr(problem, "q_vertex", None)
+    if qv is None:
+        return np.zeros(n_q, dtype=np.int32)
+    arr = np.asarray(qv, dtype=np.int32).reshape(-1)
+    if arr.shape != (n_q,) or np.any((arr < 0) | (arr > 3)):
+        raise ValueError(f"q_vertex must have shape ({n_q},) with entries in 0..3; got {arr.shape}, {arr.tolist()[:8]}")
+    return np.ascontiguousarray(arr, dtype=np.int32)
+
+
+def _apply_vertex_right(xr, v, *, axis: int = -2, conjugate: bool = False):
+    """Apply monomial vertex ``Gamma^v`` (or ``conj(Gamma^v) = (Gamma^v)^T`` if ``conjugate``) along ``axis``.
+
+    Exact no-op whenever ``xr.shape[axis] != 4`` or Python int ``v == 0``.
+    """
+    if int(xr.shape[axis]) != 4:
+        return xr
+    if isinstance(v, (int, np.integer)) and int(v) == 0:
+        return xr
+    perm = jnp.asarray(_VERTEX_PERM, dtype=jnp.int32)[v]
+    phase = jnp.asarray(_VERTEX_PHASE_CONJ if conjugate else _VERTEX_PHASE, dtype=xr.dtype)[v]
+    sh = [1] * xr.ndim
+    sh[axis] = 4
+    return jnp.take(xr, perm, axis=axis) * phase.reshape(sh)
+
+
+def _apply_vertex_pair_flat(ar_c, v, *, axis: int = 1):
+    """Apply vertex ``v`` to flattened 16-channel ``conj(A^R)`` (or ``conj(D^R)``) along ``axis``."""
+    if int(ar_c.shape[axis]) != 16:
+        return ar_c
+    if isinstance(v, (int, np.integer)) and int(v) == 0:
+        return ar_c
+    perm = jnp.asarray(_VERTEX_ST_PERM, dtype=jnp.int32)[v]
+    sign = jnp.asarray(_VERTEX_ST_SIGN, dtype=jnp.float64)[v]
+    sh = [1] * ar_c.ndim
+    sh[axis] = 16
+    return jnp.take(ar_c, perm, axis=axis) * sign.reshape(sh)
+
+
+def _apply_vertex_st_mat(ar_c, v, *, s_axis: int = 0, t_axis: int = 2):
+    """Apply vertex ``v`` to ``conj(A^R)`` on explicit 4x4 spinor axes ``(s_axis, t_axis)``."""
+    if int(ar_c.shape[s_axis]) != 4 or int(ar_c.shape[t_axis]) != 4:
+        return ar_c
+    if isinstance(v, (int, np.integer)) and int(v) == 0:
+        return ar_c
+    perm = jnp.asarray(_VERTEX_PERM, dtype=jnp.int32)[v]
+    ph = jnp.asarray(_VERTEX_PHASE, dtype=ar_c.dtype)[v]
+    out = jnp.take(jnp.take(ar_c, perm, axis=s_axis), perm, axis=t_axis)
+    sh_s = [1] * ar_c.ndim
+    sh_s[s_axis] = 4
+    sh_t = [1] * ar_c.ndim
+    sh_t[t_axis] = 4
+    return out * ph.reshape(sh_s) * jnp.conj(ph).reshape(sh_t)
+
 
 def _safe_delete_arr(arr) -> None:
     """Idempotently delete a device array, Cholesky handle, host/disk spill, or ``lu_fallback`` tuple."""
@@ -167,8 +263,18 @@ def _trs_expand_x(x_ibz, trs_parent, trs_is_conj):
         x_t = jnp.conj(x_raw)
     elif ns == 2:
         x_t = jnp.stack([jnp.conj(x_raw[:, :, 1, :]), -jnp.conj(x_raw[:, :, 0, :])], axis=2)
+    elif ns == 4:
+        x_t = jnp.stack(
+            [
+                jnp.conj(x_raw[:, :, 1, :]),
+                -jnp.conj(x_raw[:, :, 0, :]),
+                jnp.conj(x_raw[:, :, 3, :]),
+                -jnp.conj(x_raw[:, :, 2, :]),
+            ],
+            axis=2,
+        )
     else:
-        raise ValueError(f"_trs_expand_x supports nspinor 1 or 2; got {ns}")
+        raise ValueError(f"_trs_expand_x supports nspinor 1, 2, or 4; got {ns}")
     return jnp.where(trs_is_conj[:, None, None, None], x_t, x_raw)
 
 
@@ -179,8 +285,18 @@ def _trs_fold_gx(gx_full, trs_parent, trs_is_conj, nk_ibz: int):
         g_t = jnp.conj(gx_full)
     elif ns == 2:
         g_t = jnp.stack([-jnp.conj(gx_full[:, :, 1, :]), jnp.conj(gx_full[:, :, 0, :])], axis=2)
+    elif ns == 4:
+        g_t = jnp.stack(
+            [
+                -jnp.conj(gx_full[:, :, 1, :]),
+                jnp.conj(gx_full[:, :, 0, :]),
+                -jnp.conj(gx_full[:, :, 3, :]),
+                jnp.conj(gx_full[:, :, 2, :]),
+            ],
+            axis=2,
+        )
     else:
-        raise ValueError(f"_trs_fold_gx supports nspinor 1 or 2; got {ns}")
+        raise ValueError(f"_trs_fold_gx supports nspinor 1, 2, or 4; got {ns}")
     g_mapped = jnp.where(trs_is_conj[:, None, None, None], g_t, gx_full)
     out = jnp.zeros((int(nk_ibz),) + gx_full.shape[1:], dtype=gx_full.dtype)
     return out.at[trs_parent].add(g_mapped)

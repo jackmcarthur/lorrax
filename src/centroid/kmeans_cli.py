@@ -16,7 +16,7 @@ import argparse
 
 # The parser is built before the runtime starts (see ``__main__`` below), so
 # what it needs is imported here, from a module without the runtime's imports.
-from .count_rule import AUTO_COUNT, count_argument, tolerance_argument
+from .count_rule import AUTO_COUNT, CURRENT_COUNT_SCALE, count_argument, tolerance_argument
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -580,7 +580,7 @@ def _resolve_start_and_oversample(args, *, deck=None, windows=None, n_occ: int |
     if start == "pool":
         return "pool", float(args.oversample)
     refined = getattr(args, "refine", "none") == "coulomb"
-    if not (refined and args.density_mode == "scalar"):
+    if not refined:
         return "pool", float(args.oversample)
     deck_use = getattr(args, "sigma_deck", None) if deck is None else deck
     raw_dim = (deck_use or {}).get("sys_dim")
@@ -601,12 +601,10 @@ def _start_mode(args, *, deck=None, windows=None, n_occ: int | None = None) -> s
 
 def _count_rule(args, wfn, densities=None):
     """``(rule, species)`` of :mod:`centroid.count_rule` for this run's
-    windows and ``--tolerance``, or ``None`` in current mode (the rule is the
-    charge channel's).  ``densities`` (``{'left': rho_L, 'right': rho_R}`` on
+    windows and ``--tolerance`` (scaled by :data:`CURRENT_COUNT_SCALE` in
+    current mode).  ``densities`` (``{'left': rho_L, 'right': rho_R}`` on
     the FFT grid, from the weight sweep) makes the floor the count from the
     two window densities; without them it is the band-count form."""
-    if args.density_mode == "current":
-        return None
     _load_deps()
     from .count_rule import count_rule_for_windows
     resolve_sigma_ncond(args, wfn, log.debug)
@@ -615,6 +613,7 @@ def _count_rule(args, wfn, densities=None):
             else (densities["left"], densities["right"]))
     rho_occ = densities.get("occupied") if densities else None
     support = densities.get("support") if densities else None
+    scale = CURRENT_COUNT_SCALE if args.density_mode == "current" else 1.0
     return count_rule_for_windows(
         left=left, right=right, nspinor=int(wfn.nspinor),
         n_occ_bands=int(wfn.nelec),
@@ -623,7 +622,8 @@ def _count_rule(args, wfn, densities=None):
         tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
         densities=pair, cell_volume=float(wfn.cell_volume),
-        rho_occ=rho_occ, support=support)
+        rho_occ=rho_occ, support=support,
+        count_scale=scale)
 
 
 def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
@@ -700,7 +700,7 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
         f"k-means weight: sqrt(Σ_k w_k Σ_{{m∈{left_range},n∈{right_range}}} "
         f"{channel}); [{range_label}], unit band weights")
     from .sampling_metric import build_feature_metric_diagonal
-    keep = densities is not None and mode == "charge"
+    keep = densities is not None
     deck = getattr(args, "sigma_deck", None) or {}
     raw_dim = deck.get("sys_dim")
     sys_dim = None if raw_dim is None else int(raw_dim)
@@ -713,12 +713,12 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     metric_kw = {}
     if density_windows is not None and keep:
         metric_kw["density_windows"] = density_windows
-    if psi_stash is not None and mode == "charge":
+    if psi_stash is not None:
         metric_kw["retain_psi_out"] = psi_stash
     if want_val:
         metric_kw["valence_window"] = (0, int(n_val))
         metric_kw["valence_density_out"] = val_out
-    if band_sink is not None and mode == "charge":
+    if band_sink is not None:
         metric_kw["band_sink"] = band_sink
         if sketch_unoccupied is not None:
             metric_kw["sketch_unoccupied"] = sketch_unoccupied
@@ -1122,7 +1122,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         plan = build_kmeans_memory_plan(
             nk_tot=int(sym.nk_tot),
             nb_window=int(prune_right_init[1]) - int(prune_right_init[0]),
-            nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+            nspinor=(4 if args.density_mode == "current" else int(getattr(wfn, "nspinor", 1) or 1)),
             ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
             fft_points=n_rtot, n_centroids=int(n_est),
             oversample=oversample, refine=refine,
@@ -1145,8 +1145,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         row("refine", "coulomb (auto)" if refine else f"none (auto): {reason}")
 
     # The weight, and from the same sweep the densities of the two
-    # pair-density windows, which the count rule reads.
-    densities = {} if args.density_mode == "scalar" else None
+    # pair-density windows, which the count rule reads (charge and current).
+    densities = {}
     psi_stash = None
     # The face step: the sweep mixes the bands that step needs as it loads them
     # (the band sink), and no whole-window stash is made.
@@ -1187,9 +1187,11 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         # here on the run is the same as one given that count.
         rule = counted[0]
         args.n_centroids = rule.predicted(refine)
+        scale_note = (f" ({rule.scale:g}x charge rule)"
+                      if abs(float(getattr(rule, "scale", 1.0)) - 1.0) > 1e-12 else "")
         row("count", f"auto: {args.n_centroids} = the count rule at "
                      f"{rule.tolerance_mev:g} meV for "
-                     f"{'refined' if refine else 'unrefined'} points")
+                     f"{'refined' if refine else 'unrefined'} points{scale_note}")
     N_c = int(args.n_centroids)
     M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
     vacuum_masked = bool(vacuum_meta.get("masked", False))
@@ -1458,7 +1460,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                     row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
                                           f"points: J {tried[-1][2]:.4e} -> "
                                           f"{tried[-1][3]:.4e}; exchange error "
-                                          f"near the gap {tried[-1][4]:.2f} meV "
+                                          f"near the gap {_fmt_mev(tried[-1][4])} meV "
                                           f"({_estimate_source(refined.receipt)})")
                 if best is None or x_near_cur < best_x_near:
                     best = refined
@@ -1547,14 +1549,25 @@ def _estimate_source(receipt) -> str:
     return "probe estimate"
 
 
+def _fmt_mev(value: float) -> str:
+    """Format an exchange error in meV: ``0.42`` for charge scale, ``0.0042`` / ``3.1e-05`` for current scale."""
+    v = float(value)
+    av = abs(v)
+    if not np.isfinite(v) or av == 0.0 or av >= 0.05:
+        return f"{v:.2f}"
+    if av >= 1.0e-4:
+        return f"{v:.4f}"
+    return f"{v:.2e}"
+
+
 def _exchange_text(receipt, asked, n_tried, n_max, met, fixed, *, rms_limit=None) -> str:
     """The ``exchange error`` row of the refinement stage: the estimate of the set written, against the
     tolerance, and how many starts it took."""
     del n_max
     source = ("estimated with " + _estimate_source(receipt) if receipt.get("step") == "face"
               else "estimated from the probes")
-    rms = f"{receipt['x_near']:.2f}" if rms_limit is None else repr(float(receipt["x_near"]))
-    text = (f"{rms} meV rms (max {receipt['x_near_max']:.2f}) over k and the "
+    rms = _fmt_mev(receipt["x_near"]) if rms_limit is None else repr(float(receipt["x_near"]))
+    text = (f"{rms} meV rms (max {_fmt_mev(receipt['x_near_max'])}) over k and the "
             f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source}; "
             f"{asked:g} meV asked")
     if fixed:
@@ -1573,7 +1586,7 @@ def _refinement_text(args, receipt) -> str:
     if receipt is not None:
         return (f"coulomb ({how}): J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e}, "
                 f"J_v {receipt.get('j_v_end', float('nan')):.3e}, estimated exchange error near the gap "
-                f"{receipt.get('x_near', float('nan')):.2f} meV, stopped by: {receipt['stop']}")
+                f"{_fmt_mev(receipt.get('x_near', float('nan')))} meV, stopped by: {receipt['stop']}")
     if getattr(args, "refine_mode", "none") == "auto":
         return f"none (auto): {getattr(args, 'refine_reason', None) or 'not run'}"
     return "none (--refine none)"

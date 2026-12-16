@@ -28,9 +28,8 @@ KMEANS_STAGES = (
 
 
 def validate_mode_policy(args) -> None:
-    """Refuse selector switches outside their domain, and current-mode
-    switches that change its physical metric.  A left-out ``n_centroids``
-    becomes ``auto`` here (``args.n_centroids_default`` records it)."""
+    """Refuse selector switches outside their domain (unified across charge and current modes).
+    A left-out ``n_centroids`` becomes ``auto`` here (``args.n_centroids_default`` records it)."""
     if getattr(args, "n_centroids", None) is None:
         args.n_centroids, args.n_centroids_default = AUTO_COUNT, True
     if float(getattr(args, "weight_power", 5.0 / 6.0)) <= 0.0:
@@ -41,10 +40,6 @@ def validate_mode_policy(args) -> None:
     start = getattr(args, "start", "auto")
     starts = int(getattr(args, "starts", 0))
     refined = getattr(args, "refine", "none") in ("coulomb", "auto")
-    if start == "density" and args.density_mode == "current":
-        raise ValueError(
-            "--start density places points on the occupied charge density; "
-            "--density-mode current keeps --start pool")
     if starts < 0:
         raise ValueError("--starts must be >= 0")
     if starts > 1 and not (refined and start != "pool"):
@@ -52,10 +47,6 @@ def validate_mode_policy(args) -> None:
             "--starts compares starts by their refinement's estimate of the exchange error; it needs "
             "--refine coulomb or auto with the density start")
     if args.n_centroids == AUTO_COUNT:
-        if args.density_mode == "current":
-            raise ValueError(
-                "n_centroids = auto is the charge count rule; "
-                "--density-mode current needs an explicit count")
         if int(args.sketch_rows) > 0:
             raise ValueError(
                 "n_centroids = auto resolves the count after the WFN is "
@@ -67,16 +58,6 @@ def validate_mode_policy(args) -> None:
     if (args.n_centroids != AUTO_COUNT
             and 0 < int(args.sketch_rows) < int(args.n_centroids)):
         raise ValueError("--sketch-rows must be at least n_centroids")
-    if args.density_mode == "current":
-        if args.no_symmetries:
-            raise ValueError(
-                "current centroid selection requires the crystal's "
-                "symmetries; --no-symmetries is not a physical current-mode "
-                "policy")
-        if float(args.oversample) <= 1.0:
-            raise ValueError(
-                "current centroid selection requires transverse-Gram pruning; "
-                "--oversample must be greater than 1")
 
 
 def prune_band_ranges(args, n_val: int, n_cond: int):
@@ -202,11 +183,13 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
     residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:.3g} = "
                             f"{_sci(rule.residual)} at {tol:g} meV RMS on Sigma_x")
     if rule.edge is None:           # the band-count form, step by step
+        from dataclasses import replace as _dc_replace
         others = "; ".join(
             f"{t:g} meV: {r.refined} refined, {r.unrefined} unrefined"
-            for t, r in ((t, count_rule(L=rule.L, B=rule.B, n_occ=rule.n_occ,
-                                        n_atoms=rule.n_atoms, n_semicore=n_sc,
-                                        tolerance_mev=t))
+            for t, r in ((t, _dc_replace(count_rule(L=rule.L, B=rule.B, n_occ=rule.n_occ,
+                                                    n_atoms=rule.n_atoms, n_semicore=n_sc,
+                                                    tolerance_mev=t),
+                                         scale=float(getattr(rule, "scale", 1.0))))
                          for t in sorted(TOLERANCES, reverse=True)
                          if not same_tolerance(t, tol)))
         rows += [
@@ -235,9 +218,11 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
             ("by hand", f"1/2 [s' + b ln({_sci(J_STAR)}/J_v)]^3 = {rule.by_hand:.0f} "
                         f"with B -> {b_mat:.0f}, N_sc = {n_sc:g}, b = {hand.skin:.3f}"),
         ]
+    scale = float(getattr(rule, "scale", 1.0))
+    scale_note = "" if abs(scale - 1.0) < 1e-12 else f", {scale:g}x charge rule"
     rows += [
         ("predicted N", f"{rule.refined} refined ({BUFFER:.2f} x {GAMMA:.2f} x "
-                        f"floor); {rule.unrefined} unrefined (x {UNREFINED:.2f})"),
+                        f"floor{scale_note}); {rule.unrefined} unrefined (x {UNREFINED:.2f})"),
         ("other tolerances", others),
         ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
                      + (" (n_centroids = auto)" if auto else "") + short),
@@ -409,14 +394,17 @@ def kmeans_settings_rows(args, *, source) -> list:
     refine = getattr(args, "refine", "none")
     refined = refine == "coulomb"
     resolved = (start if start != "auto" else
-                "auto" if refine == "auto" and not current else
-                "density" if refined and not current else "pool")
+                "auto" if refine == "auto" else
+                "density" if refined else "pool")
+    rule_desc = (f"0.5x the charge count rule at {tolerance:g} meV, set once the windows are read"
+                 if (auto and current) else
+                 f"the count rule's N at {tolerance:g} meV, set once the windows are read"
+                 if auto else
+                 "point budget: the centroids requested")
     rows = [
         Setting("n_centroids", AUTO_COUNT if auto else str(n_c),
                 "default" if getattr(args, "n_centroids_default", False) else "cli",
-                f"the count rule's N at {tolerance:g} meV, set once the "
-                "windows are read" if auto else
-                "point budget: the centroids requested"),
+                rule_desc),
         Setting("oversample", f"{oversample:g}", source("--oversample"),
                 "not used: the density start places N points"
                 if resolved == "density" else
@@ -468,13 +456,12 @@ def kmeans_settings_rows(args, *, source) -> list:
     if int(getattr(args, "starts", 0)):
         rows.append(Setting("starts", str(int(args.starts)), "cli",
                             "k-means seeds refined; the lowest estimated exchange error is kept"))
-    if not current:
-        rows.append(Setting("tolerance", f"{tolerance:g} meV", source("--tolerance"),
-                            "count rule: RMS Sigma_x error of the predicted N"))
-        semicore = getattr(args, "semicore_bands", None)
-        if semicore is not None:
-            rows.append(Setting("semicore_bands", str(int(semicore)), "cli",
-                                "count rule: N_sc given, not read from the atoms"))
+    rows.append(Setting("tolerance", f"{tolerance:g} meV", source("--tolerance"),
+                        "count rule: RMS Sigma_x error of the predicted N"))
+    semicore = getattr(args, "semicore_bands", None)
+    if semicore is not None:
+        rows.append(Setting("semicore_bands", str(int(semicore)), "cli",
+                            "count rule: N_sc given, not read from the atoms"))
     return rows
 
 
@@ -514,10 +501,12 @@ def compact_count_rule_rows(rule, *, written: int, refined: bool,
     kind = "refined" if refined else "unrefined"
     short = " (below rule)" if ratio * BUFFER < 1.0 else ""
     auto_txt = ", auto" if auto else ""
+    scale = float(getattr(rule, "scale", 1.0))
+    scale_txt = "" if abs(scale - 1.0) < 1e-12 else f", {scale:g}x charge"
     rows = [
         ("count rule",
          f"{int(written)} written vs {predicted} predicted ({ratio:.2f}x at "
-         f"{tol:g} meV RMS Sigma_x, {kind}{auto_txt}){short}"),
+         f"{tol:g} meV RMS Sigma_x, {kind}{scale_txt}{auto_txt}){short}"),
     ]
     if occupied_boundary is not None:
         rows.append(("occupied edge", f"band {int(occupied_boundary)} (nelec boundary)"))
@@ -575,9 +564,8 @@ def kmeans_parameter_rows(
         source("--no-symmetries"),
     ))
     rows.append(ParameterRow("seed", str(int(args.seed)), source("--seed")))
-    if not current:
-        rows.append(ParameterRow("tolerance", f"{float(getattr(args, 'tolerance', 5)):g} meV",
-                                 source("--tolerance")))
+    rows.append(ParameterRow("tolerance", f"{float(getattr(args, 'tolerance', 5)):g} meV",
+                             source("--tolerance")))
     # Internal sketch/weight knobs only when explicitly overridden on CLI.
     if source("--weight-power") == "cli":
         rows.append(ParameterRow("weight_power", f"{float(args.weight_power):.4g}", "cli"))

@@ -261,6 +261,13 @@ def apply_trs_G(psi_k: np.ndarray, miller_src: np.ndarray, live_src: np.ndarray,
         c_flip[:, 0, :] = c_src[:, 1, :]
         c_flip[:, 1, :] = -c_src[:, 0, :]
         c_src = c_flip
+    elif ns == 4:
+        c_flip = np.empty_like(c_src)
+        c_flip[:, 0, :] = c_src[:, 1, :]
+        c_flip[:, 1, :] = -c_src[:, 0, :]
+        c_flip[:, 2, :] = c_src[:, 3, :]
+        c_flip[:, 3, :] = -c_src[:, 2, :]
+        c_src = c_flip
     out = np.zeros_like(psi_k)
     valid = dst >= 0
     lvc_pos = np.flatnonzero(lvc)

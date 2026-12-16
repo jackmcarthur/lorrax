@@ -117,6 +117,8 @@ from dataclasses import dataclass, replace
 
 #: The positional count of ``kmeans_cli`` that asks for the rule's number.
 AUTO_COUNT = "auto"
+#: Default current-centroid count factor relative to the charge count rule (~1/2 as many current centroids).
+CURRENT_COUNT_SCALE = 0.5
 
 
 def tolerance_argument(text: str) -> float:
@@ -317,16 +319,17 @@ class CountRule:
     material_fraction: float | None = None  # Omega_mat / Omega
     right_material: float | None = None     # right-window bands inside the material
     others: tuple = ()                      # ((tolerance, refined, unrefined), ...) at the other tolerances
+    scale: float = 1.0                      # channel multiplier (1.0 charge, CURRENT_COUNT_SCALE current)
 
     @property
     def refined(self) -> int:
         """Predicted count of refined, orbit-closed points."""
-        return int(round(BUFFER * GAMMA * self.floor))
+        return max(1, int(round(float(self.scale) * BUFFER * GAMMA * self.floor)))
 
     @property
     def unrefined(self) -> int:
         """Predicted count of the unrefined selection."""
-        return int(round(UNREFINED * BUFFER * GAMMA * self.floor))
+        return max(1, int(round(float(self.scale) * UNREFINED * BUFFER * GAMMA * self.floor)))
 
     def predicted(self, refined: bool) -> int:
         return self.refined if refined else self.unrefined
@@ -498,7 +501,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
                            tolerance_mev: float = DEFAULT_TOLERANCE,
                            n_semicore: float | None = None,
                            densities=None, cell_volume: float | None = None,
-                           rho_occ=None, support=None):
+                           rho_occ=None, support=None,
+                           count_scale: float = 1.0):
     """``(rule, species)`` for the selector's windows.
 
     ``left`` and ``right`` are 0-based half-open band windows of the file and
@@ -536,8 +540,14 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
             # the pair densities of the BSE/downfold window.
             n_semicore = max(0.0, float(n_semicore) - per * min(l0, r0))
     n_atoms = len(list(atomic_numbers))
-    rule = count_rule(L=L, B=B, n_occ=n_occ, n_atoms=n_atoms,
-                      n_semicore=n_semicore, tolerance_mev=tolerance_mev)
+    scale = float(count_scale)
+    if not (math.isfinite(scale) and scale > 0.0):
+        raise ValueError(f"count_rule_for_windows: count_scale must be finite and positive; got {count_scale!r}")
+    rule = replace(
+        count_rule(L=L, B=B, n_occ=n_occ, n_atoms=n_atoms,
+                   n_semicore=n_semicore, tolerance_mev=tolerance_mev),
+        scale=scale,
+    )
     if densities is None:
         return rule, species
     if cell_volume is None:
@@ -561,16 +571,17 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
     hand_floor = 0.5 * max(0.0, hand.volume ** (1.0 / 3.0)
                            + hand.skin * math.log(J_STAR / rule.residual)) ** 3
     others = tuple(
-        (t, int(round(BUFFER * GAMMA * f)), int(round(UNREFINED * BUFFER * GAMMA * f)))
+        (t, max(1, int(round(scale * BUFFER * GAMMA * f))),
+         max(1, int(round(scale * UNREFINED * BUFFER * GAMMA * f))))
         for t, f in zip(tolerances[1:], floor[1:]))
     rule = replace(rule, floor=floor[0], by_hand=hand_floor,
                    edge=space.edge, material_fraction=space.material_fraction,
-                   right_material=space.right_material, others=others)
+                   right_material=space.right_material, others=others, scale=scale)
     return rule, species
 
 
 __all__ = [
-    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule", "J_V_MAX",
+    "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CURRENT_COUNT_SCALE", "CountRule", "J_V_MAX",
     "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "VACUUM_SUPPORT_DENSITY",
     "material_support_weight", "PhaseSpace",
     "count_argument", "phase_space_floor",

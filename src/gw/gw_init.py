@@ -832,6 +832,17 @@ def _transverse_wfn_data(wfn, sym, meta_T, cent_T_idx, cfg, mesh_xy,
 			centroid_indices=cent_T_idx, mesh_xy=mesh_xy)
 	if faces is not None:
 		psi_y, psi_x = faces
+	elif tuple(meta_T.mu_basis.lattice) != tuple(int(v) for v in meta_T.fft_grid):
+		from common.psi_G_store import load_parent_psi_G
+		with timing.section("gw_jax.load_centroid_wfns_current"):
+			psi_y, psi_x = load_parent_psi_G(
+				wfn=wfn, mesh_xy=mesh_xy, meta=meta_T,
+				band_range=band_slices.full_range,
+				band_chunk=int(band_chunk_size),
+				centroid_indices=cent_T_idx, placement="none",
+				bispinor=True, bispinor_lift=representation.current_lift,
+				k_domain=sym.parent_k_domain).faces
+		wfn.release_read_staging()
 	else:
 		with timing.section("gw_jax.load_centroid_wfns_current"):
 			psi_y, psi_x = load_centroids_band_chunked(
@@ -1550,9 +1561,8 @@ def _resolve_zeta_fit_contract(
 			raise ValueError(
 				"Bispinor calculation requires centroids_file_current in "
 				"cohsex.in (set it to a current-density kmeans output).")
-		from file_io.centroids import load_centroids as _load_cent_pf
-		from runtime.padding import padded_mu_extent
-		_, cent_T_np, n_rmu_T = _load_cent_pf(
+		from file_io.centroids import read_centroid_table as _read_cent_pf
+		_, cent_T_np, lattice_T, n_rmu_T = _read_cent_pf(
 			cfg.paths.centroids_file_current, meta.fft_grid)
 		# Keep the pre-fit contract on the host.  The centroid table becomes a
 		# device array only after the canonical all-channel reuse verdict says
@@ -1568,7 +1578,7 @@ def _resolve_zeta_fit_contract(
 		         f"action is monomial in it; symmetry_maps.select_current_basis)")
 		from common.centroid_basis import PackedCentroidBasis
 		basis_T = PackedCentroidBasis.build(
-			centroids_transverse, sym, meta.fft_grid, mesh_xy)
+			centroids_transverse, sym, lattice_T, mesh_xy)
 		meta_transverse = replace(
 			meta, n_rmu=int(n_rmu_T), nspinor=4, npol=4, mu_basis=basis_T,
 			n_rmu_padded=basis_T.n_packed)
@@ -3965,16 +3975,16 @@ def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
     if not getattr(cfg.paths, "centroids_file_current", None):
         raise ValueError(
             "bispinor restart requires centroids_file_current in the input deck.")
-    from file_io.centroids import load_centroids as _load_cent_r
-    _, cent_T_np, n_rmu_T = _load_cent_r(
+    from file_io.centroids import read_centroid_table as _read_cent_r
+    _, cent_T_np, lattice_T_file, n_rmu_T = _read_cent_r(
         cfg.paths.centroids_file_current, meta.fft_grid)
     if sym is not None and mesh_xy is not None:
         from common.centroid_basis import PackedCentroidBasis
         basis_T_chk = PackedCentroidBasis.build(
-            np.asarray(cent_T_np, dtype=np.int32), sym, meta.fft_grid, mesh_xy)
+            np.asarray(cent_T_np, dtype=np.int32), sym, lattice_T_file, mesh_xy)
         lattice_T = basis_T_chk.lattice
     else:
-        lattice_T = meta.fft_grid
+        lattice_T = lattice_T_file
     return {
         "n_rmu": int(n_rmu_T),
         "centroids_md5": _centroid_table_md5(
@@ -4405,8 +4415,8 @@ def _restart_current_carrier(
     			"bispinor restart requires centroids_file_current "
     			"in the input file (same requirement as the "
     			"non-restart bispinor path).")
-    	from file_io.centroids import load_centroids as _load_cent
-    	_, _cent_T_idx_now, _n_rmu_curr_now = _load_cent(
+    	from file_io.centroids import read_centroid_table as _read_cent
+    	_, _cent_T_idx_now, _lattice_T_now, _n_rmu_curr_now = _read_cent(
     		cfg.paths.centroids_file_current, meta.fft_grid)
     	if int(_n_rmu_curr_now) != int(rs.n_rmu_transverse_disk):
     		raise ValueError(
@@ -4422,7 +4432,7 @@ def _restart_current_carrier(
     	transverse_basis_receipt = None
     	from common.centroid_basis import PackedCentroidBasis
     	basis_T = PackedCentroidBasis.build(
-    		_cent_T_idx_now, sym, meta.fft_grid, mesh_xy)
+    		_cent_T_idx_now, sym, _lattice_T_now, mesh_xy)
     	_n_rmu_T_padded = basis_T.n_packed
     	meta_restart_transverse = replace(
     		meta, n_rmu=int(_n_rmu_curr_now), mu_basis=basis_T,

@@ -539,10 +539,14 @@ def test_refusals_fire_by_name():
     occ[1, 2] = 1.0
     with pytest.raises(ValueError, match="GATE refine_occupations"):
         refine_stage.occupied_count(occ)
-    # 3: the transverse (current) channel has no Coulomb objective here
-    refine_stage.require_charge_channel("scalar")
+    # 3: charge (scalar) and spinor current channels are accepted; scalar-wfn current or unknown modes refuse
+    refine_stage.require_refine_channel("scalar", nspinor=1)
+    refine_stage.require_refine_channel("scalar", nspinor=2)
+    refine_stage.require_refine_channel("current", nspinor=2)
     with pytest.raises(ValueError, match="GATE refine_density_mode"):
-        refine_stage.require_charge_channel("current")
+        refine_stage.require_refine_channel("current", nspinor=1)
+    with pytest.raises(ValueError, match="GATE refine_density_mode"):
+        refine_stage.require_refine_channel("bogus", nspinor=2)
 
 
 def test_tensor_file_of_another_point_set_is_refused():  # needs landing/a2
@@ -672,18 +676,22 @@ def test_auto_decides_and_coulomb_refuses(monkeypatch):
     windows, box, group = ((0, 8), (0, 12)), (24, 24, 24), (None, None)
     call = lambda args, deck, n=100, strict=False: refine_policy(args, _wfn(), deck, windows, box, group, n, mesh,
                                                                   strict=strict)
-    ok, why = call(_args(density_mode="current"), {"sys_dim": 3})
-    assert not ok and "current" in why
     ok, why = call(_args(), None)
     assert not ok and "-i" in why
-    ok, why = call(_args(), {"sys_dim": 3, "bispinor": True})
-    assert not ok and "bispinor" in why
-    with pytest.raises(ValueError, match="GATE refine_bispinor"):
-        call(_args(), {"sys_dim": 3, "bispinor": "true"}, strict=True)
-    # the static conditions pass (stubbed: they need the Coulomb service); memory decides
+    # current channel requires nspinor == 2; nspinor == 1 declines under auto and refuses under coulomb
+    wfn_spinless = SimpleNamespace(**{**_wfn().__dict__, "nspinor": 1})
+    ok, why = refine_policy(_args(density_mode="current"), wfn_spinless, {"sys_dim": 3}, windows, box, group, 100, mesh,
+                            strict=False)
+    assert not ok and "refine_density_mode" in why
+    with pytest.raises(ValueError, match="GATE refine_density_mode"):
+        refine_policy(_args(density_mode="current"), wfn_spinless, {"sys_dim": 3}, windows, box, group, 100, mesh,
+                      strict=True)
+    # the static conditions pass (stubbed: they need the Coulomb service); memory decides — including bispinor & current
     monkeypatch.setattr(refine_stage, "preflight", lambda *a, **k: None)
     monkeypatch.setattr(refine_stage, "_device_limit", lambda deck: 80e9)
     assert call(_args(), {"sys_dim": 3}) == (True, None)
+    assert call(_args(), {"sys_dim": 3, "bispinor": True}) == (True, None)
+    assert call(_args(density_mode="current"), {"sys_dim": 3, "bispinor": True}) == (True, None)
     ok, why = call(_args(), {"sys_dim": 3}, n=200000)
     assert not ok and "GB per card" in why
     with pytest.raises(ValueError, match="GATE refine_memory"):

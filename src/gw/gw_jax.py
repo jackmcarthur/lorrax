@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 	from typing import Any
 	_LAZY: Any = None
 	np = jax = jnp = _LAZY
-	load_kin_ion_submatrix = load_centroid_basis = refuse_lattice_rows = _LAZY
+	load_kin_ion_submatrix = load_centroid_basis = _LAZY
 	WfnLoader = get_enk_bandrange = _LAZY
 	ComputeMode = HeadCorrection = LorraxConfig = QPSolver = _LAZY
 	ScreeningDiagrams = coerce_screening_diagrams = _LAZY
@@ -126,7 +126,7 @@ def _load_deps():
 	import jax
 	import jax.numpy as jnp
 	from file_io import (
-	    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
+	    load_kin_ion_submatrix, load_centroid_basis,
 	)
 	from wfn_loader import WfnLoader
 	from common.wfn_transforms import get_enk_bandrange
@@ -623,13 +623,6 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     if config.bispinor and config.paths.centroids_file_current:
         centroid_sets.append(load_centroid_basis(
             config.paths.centroids_file_current, wfn.fft_grid, sym=sym))
-    # Rows on a lattice other than the FFT box run on the charge set of a
-    # scalar or spinor deck; the bispinor path (the current set and the
-    # four-current charge carrier) reads FFT-box cells only.
-    if config.bispinor:
-        for basis in centroid_sets:
-            refuse_lattice_rows(basis.lattice, wfn.fft_grid,
-                                f"lorrax-gw bispinor ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
         log.warning(
