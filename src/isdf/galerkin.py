@@ -87,6 +87,7 @@ __all__ = [
     "galerkin_rank_record",
     "htransform_node_budget",
     "iter_galerkin_rchunks",
+    "read_embedded_nodes",
     "read_galerkin_basis",
     "spinor_band_count",
     "unfold_galerkin_array",
@@ -909,7 +910,11 @@ def _basis_check(basis: GalerkinBasis, provenance: dict) -> None:
         raise ValueError("Galerkin basis node count disagrees with provenance")
 
 
-def _basis_write_meta(io, basis: GalerkinBasis, provenance: dict) -> None:
+def _basis_write_meta(io, basis: GalerkinBasis, provenance: dict, *,
+                      node_lattice=None,
+                      nodes_payload: dict | None = None) -> None:
+    import json
+
     nk_stored = int(basis.ctilde.shape[0])
     integer = {
         "format": [_BASIS_FORMAT], "rank": [basis.rank_physical],
@@ -941,15 +946,118 @@ def _basis_write_meta(io, basis: GalerkinBasis, provenance: dict) -> None:
             ("transform_scheme", provenance["transform_scheme"]),
             ("selection", provenance["selection"])):
         io.write_attr(_BASIS_META + name, _basis_text(value))
+    # Embed /nodes directly inside interp_basis_<N>.h5 (eliminates external
+    # galerkin_nodes_*.txt sidecar files; stays 100% SlabIO.write_attr clean).
+    node_rows = np.asarray(
+        basis.requested_nodes or basis.node_indices, dtype=np.int64
+    ).reshape(-1, 3)
+    lat_src = (
+        nodes_payload.get("lattice")
+        if (isinstance(nodes_payload, dict) and nodes_payload.get("lattice") is not None)
+        else (node_lattice if node_lattice is not None else provenance["fft_grid"])
+    )
+    node_lat_arr = np.asarray(lat_src, dtype=np.int32).reshape(3)
+    default_spinor_bands = (2 // max(1, int(provenance["nspinor"]))) * int(provenance["nb"])
+    if isinstance(nodes_payload, dict):
+        params_meta = {
+            "selector": str(nodes_payload.get("selector", "")),
+            "version": str(nodes_payload.get("version", provenance["selection"])),
+            "kmeans_version": nodes_payload.get("kmeans_version"),
+            "n_points": int(nodes_payload.get("n_points", node_rows.shape[0])),
+            "spinor_bands": int(nodes_payload.get("spinor_bands", default_spinor_bands)),
+            "params_hash": str(nodes_payload.get("params_hash", "")),
+            "wfn_hash": str(nodes_payload.get("wfn_hash", provenance["wfn_hash"])),
+        }
+    else:
+        params_meta = {
+            "selector": "centroids",
+            "version": str(provenance["selection"]),
+            "kmeans_version": None,
+            "n_points": int(node_rows.shape[0]),
+            "spinor_bands": int(default_spinor_bands),
+            "params_hash": "",
+            "wfn_hash": str(provenance["wfn_hash"]),
+        }
+    if int(getattr(basis, "expanded_from", 0) or 0) > 0:
+        params_meta["expanded_from"] = int(basis.expanded_from)
+    io.write_attr("nodes/indices", node_rows)
+    io.write_attr("nodes/lattice", node_lat_arr)
+    io.write_attr(
+        "nodes/params_json",
+        np.bytes_(json.dumps(params_meta, sort_keys=True).encode("utf-8")),
+    )
     # SlabIO's write_attr queues a small dataset for the rank-0 reopen after
     # collective close; read_small is its matching collective reader.
     io.write_attr(_BASIS_META + "complete", np.asarray([1], dtype=np.int32))
 
 
+def read_embedded_nodes(path, *, expected_params_hash: str | None = None,
+                        expected_wfn_hash: str | None = None) -> dict | None:
+    """Read embedded ``/nodes`` metadata from ``interp_basis_<N>.h5`` (rank-local).
+
+    Returns ``{"indices": (n_nodes, 3) int64, "lattice": (3,) tuple[int, ...],
+    "params": dict}`` when ``path`` is a committed, complete basis file carrying
+    ``/nodes/{indices,lattice,params_json}`` that satisfies the optional
+    ``expected_params_hash`` / ``expected_wfn_hash`` filters, or ``None`` when
+    absent (e.g. legacy ``galerkin_dft.h5``) or mismatched.
+    """
+    import json
+    import os
+    from file_io.commit_state import COMMIT_STATE, GUARD_SETTLE_S, open_h5_settled
+
+    fpath = os.fspath(path)
+    if not os.path.isfile(fpath):
+        return None
+    with open_h5_settled(fpath, "r", settle_s=GUARD_SETTLE_S) as h5:
+        if COMMIT_STATE in h5 and int(np.asarray(h5[COMMIT_STATE][()]).reshape(-1)[0]) != 1:
+            return None
+        comp_key = _BASIS_META + "complete"
+        if comp_key in h5 and int(np.asarray(h5[comp_key][()]).reshape(-1)[0]) != 1:
+            return None
+        if ("nodes" not in h5
+                or "indices" not in h5["nodes"]
+                or "lattice" not in h5["nodes"]
+                or "params_json" not in h5["nodes"]):
+            return None
+        raw_json = h5["nodes/params_json"][()]
+        if isinstance(raw_json, (bytes, bytearray, np.bytes_)):
+            text_json = bytes(raw_json).decode("utf-8")
+        elif isinstance(raw_json, str):
+            text_json = raw_json
+        else:
+            arr_j = np.asarray(raw_json)
+            if arr_j.ndim == 0:
+                item = arr_j.item()
+                text_json = (item.decode("utf-8")
+                             if isinstance(item, (bytes, bytearray))
+                             else str(item))
+            else:
+                text_json = _basis_decode(arr_j)
+        try:
+            params = json.loads(text_json)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(params, dict):
+            return None
+        if expected_params_hash is not None:
+            if str(params.get("params_hash", "")) != str(expected_params_hash):
+                return None
+        if expected_wfn_hash is not None:
+            if str(params.get("wfn_hash", "")) != str(expected_wfn_hash):
+                return None
+        indices = np.asarray(h5["nodes/indices"][()], dtype=np.int64).reshape(-1, 3)
+        lattice_arr = np.asarray(h5["nodes/lattice"][()], dtype=np.int32).reshape(-1)
+        if lattice_arr.size != 3:
+            return None
+        lattice = tuple(int(v) for v in lattice_arr)
+    return {"indices": indices, "lattice": lattice, "params": params}
+
+
 def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
                          centroid_indices, bispinor, refit_rcond,
                          mesh_xy: Mesh, centroid_lattice=None,
-                         node_lattice=None) -> None:
+                         node_lattice=None,
+                         nodes_payload: dict | None = None) -> None:
     """Collectively publish one immutable mesh-neutral basis artifact.
 
     ``centroid_lattice`` / ``node_lattice`` are the lattices of the centroid
@@ -1000,7 +1108,11 @@ def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
         io.prepare_contig_write(ds_names)
         for name, value in zip(ds_names, values):
             io.write_slab(name, value, async_contig=True)
-        _basis_write_meta(io, basis, provenance)
+        _basis_write_meta(
+            io, basis, provenance,
+            node_lattice=node_lattice,
+            nodes_payload=nodes_payload,
+        )
     if process_rank() == 0:
         try:
             os.link(staging, destination)  # no-clobber atomic visibility
@@ -1014,6 +1126,7 @@ def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
 
 
 def _basis_read_meta(io) -> dict:
+    # Tolerates legacy galerkin_dft.h5 files that do not embed /nodes/* datasets.
     small = lambda name, dtype: np.asarray(io.read_small(
         _BASIS_META + name, dtype=dtype)).reshape(-1)
     if int(small("complete", np.int32)[0]) != 1:
@@ -1072,7 +1185,8 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
     """Collectively validate and read a basis on the caller's target mesh.
 
     Reads both IBZ (``nk_stored == nk_irr``) and legacy full-BZ
-    (``nk_stored == nk_tot``) ``galerkin_dft.h5`` files seamlessly. When ``sym``
+    (``nk_stored == nk_tot``) ``interp_basis_<N>.h5`` / legacy
+    ``galerkin_dft.h5`` files seamlessly. When ``sym``
     is provided, attaches ``ibz_unfold``; when ``k_storage`` is ``"full_bz"``
     or ``"ibz"``, converts on device as needed.
     """

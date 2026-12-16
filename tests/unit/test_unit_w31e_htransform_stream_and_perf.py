@@ -1035,3 +1035,355 @@ def test_ws_cache_no_bytesio_report_budget_memory_plan_and_hsuite_h2_parity(
         ref_ev = np.asarray(ref_data["htransform.dat"], dtype=np.float64).reshape(got_ev.shape)
         assert float(np.max(np.abs(got_ev - ref_ev))) < 1.0e-4
         fh_interp.clear_node_tables()
+
+
+# ===========================================================================
+# 7. W31.5: interp_basis_<N>.h5 + embedded /nodes (zero sidecars) + /qp_rotations dual-read
+# ===========================================================================
+
+
+def test_w315_interp_basis_naming_embedded_nodes_zero_sidecar_and_legacy_reuse(
+    mesh2x2, tmp_path, monkeypatch
+):
+    """interp_basis_<N>.h5 embeds /nodes with zero galerkin_nodes_*.txt sidecars, and reuses legacy galerkin_dft.h5."""
+    import hashlib
+    import json
+    import shutil
+    import h5py
+    from bandstructure import fh_interp
+    from file_io.commit_state import open_h5_settled
+    from isdf import galerkin
+    from runtime import renames
+
+    _pin_in_process_solves(monkeypatch)
+
+    # 1. Canonical naming + collision fallback + downfolded + legacy fallback with renames._note.
+    d_name = tmp_path / "naming"
+    d_name.mkdir()
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_name), (0, 20), n_nodes=1584)
+        == str(d_name / "interp_basis_1584.h5")
+    )
+    sub_idx = np.array([0, 2, 4, 6], dtype=np.int64)
+    sel_tag = hashlib.sha256(sub_idx.tobytes()).hexdigest()[:10]
+    assert (
+        fh_interp.galerkin_basis_cache_path(
+            str(d_name), (0, 20), centroid_subset_idx=sub_idx, n_nodes=400
+        )
+        == str(d_name / f"interp_basis_400_b0-20_df{sel_tag}.h5")
+    )
+    # Band-range collision on interp_basis_1584.h5 falls back to interp_basis_1584_b0-32.h5.
+    with h5py.File(d_name / "interp_basis_1584.h5", "w") as hf:
+        hf.create_dataset("galerkin_band_range", data=np.array([0, 20], dtype=np.int32))
+        hf.create_dataset("galerkin_node_shape", data=np.array([1584, 3], dtype=np.int32))
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_name), (0, 20), n_nodes=1584)
+        == str(d_name / "interp_basis_1584.h5")
+    )
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_name), (0, 20))
+        == str(d_name / "interp_basis_1584.h5")
+    )
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_name), (0, 32), n_nodes=1584)
+        == str(d_name / "interp_basis_1584_b0-32.h5")
+    )
+
+    # Legacy galerkin_dft.h5 fallback (matches band_range + n_nodes -> emits renames._note).
+    d_leg = tmp_path / "legacy_probe"
+    d_leg.mkdir()
+    with h5py.File(d_leg / "galerkin_dft.h5", "w") as hf:
+        hf.create_dataset("galerkin_band_range", data=np.array([0, 20], dtype=np.int32))
+        hf.create_dataset("galerkin_node_shape", data=np.array([1584, 3], dtype=np.int32))
+    renames._noted.discard("galerkin_dft.h5")
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_leg), (0, 20), n_nodes=1584)
+        == str(d_leg / "galerkin_dft.h5")
+    )
+    assert "galerkin_dft.h5" in renames._noted
+    # Different node count does NOT collide with legacy 1584-node file.
+    assert (
+        fh_interp.galerkin_basis_cache_path(str(d_leg), (0, 20), n_nodes=2048)
+        == str(d_leg / "interp_basis_2048.h5")
+    )
+
+    # 2. End-to-end streaming_galerkin_solve(basis_path="auto"):
+    #    writes interp_basis_<N>.h5 with embedded /nodes and ZERO galerkin_nodes_*.txt sidecar!
+    loader, sym, meta, centroids, _ = _make_synthetic_system(
+        mesh2x2, nb=8, ns=1, kgrid=(2, 2, 1), seed=37
+    )
+    extra_cent = np.stack(
+        np.meshgrid(*[np.arange(n) for n in meta.fft_grid], indexing="ij"), axis=-1
+    ).reshape(-1, 3).astype(np.int64)
+    assert centroids.shape[0] == 20 and extra_cent.shape[0] == 64
+
+    kmeans_calls = []
+    monkeypatch.setattr(
+        fh_interp,
+        "htransform_node_budget",
+        lambda **_kw: SimpleNamespace(
+            n_nodes=20, floor=16.0, weyl_floor=16.0, material_fraction=0.5,
+        ),
+    )
+    monkeypatch.setattr(
+        fh_interp,
+        "_window_density_on_grid",
+        lambda *_a, **_kw: np.ones(meta.fft_grid, dtype=np.float64),
+    )
+    monkeypatch.setattr(
+        fh_interp,
+        "_orbit_kmeans_from_density",
+        lambda *_a, **_kw: (kmeans_calls.append(1), centroids.copy())[1],
+    )
+    # Trigger _expand_orbit_closed_nodes fallback deterministically -> returns our 20 orbit-closed nodes.
+    # Count only initial selection calls (empty seed centroids[:0], distinct from Layer-2 expansion).
+    orig_expand = galerkin._expand_orbit_closed_nodes
+
+    def _spy_expand(seed, *a, **kw):
+        if len(seed) == 0:
+            kmeans_calls.append(1)
+            return centroids.copy()
+        return orig_expand(seed, *a, **kw)
+
+    monkeypatch.setattr(galerkin, "_expand_orbit_closed_nodes", _spy_expand)
+
+    run_dir = tmp_path / "run_new"
+    run_dir.mkdir()
+    logs_1: list[str] = []
+    basis_1 = fh_interp.streaming_galerkin_solve(
+        loader, sym, meta, extra_cent, mesh2x2, (0, 8),
+        log_fn=logs_1.append,
+        basis_path="auto",
+        cache_dir=str(run_dir),
+        wfn_path=str(run_dir / "WFN.h5"),
+        need_backmap=True,
+        k_storage="ibz",
+    )
+    assert len(kmeans_calls) == 1
+    expected_n = len(basis_1.requested_nodes or basis_1.node_indices)
+    expected_h5 = run_dir / f"interp_basis_{expected_n}.h5"
+    assert expected_h5.is_file()
+    assert not list(run_dir.glob("galerkin_nodes_*.txt"))
+    assert any("FITTED and published" in ln and f"interp_basis_{expected_n}.h5" in ln for ln in logs_1)
+
+    # Verify /nodes/{indices,lattice,params_json} datasets directly inside interp_basis_<N>.h5.
+    stored_nodes = np.asarray(
+        basis_1.requested_nodes or basis_1.node_indices, dtype=np.int64
+    ).reshape(-1, 3)
+    with open_h5_settled(expected_h5, "r") as hf:
+        assert "nodes/indices" in hf and "nodes/lattice" in hf and "nodes/params_json" in hf
+        assert hf["nodes/indices"].dtype == np.int64
+        assert hf["nodes/lattice"].dtype == np.int32
+        np.testing.assert_array_equal(hf["nodes/indices"][()], stored_nodes)
+        np.testing.assert_array_equal(hf["nodes/lattice"][()], np.asarray(meta.fft_grid, dtype=np.int32))
+        p_meta = json.loads(bytes(hf["nodes/params_json"][()]).decode("utf-8"))
+        for k in ("selector", "version", "kmeans_version", "n_points", "spinor_bands", "params_hash", "wfn_hash"):
+            assert k in p_meta, k
+        assert p_meta["n_points"] == 20
+        assert p_meta["params_hash"] and p_meta["wfn_hash"]
+
+    emb = galerkin.read_embedded_nodes(
+        expected_h5,
+        expected_params_hash=p_meta["params_hash"],
+        expected_wfn_hash=p_meta["wfn_hash"],
+    )
+    assert emb is not None
+    np.testing.assert_array_equal(emb["indices"], stored_nodes)
+    assert emb["lattice"] == tuple(meta.fft_grid)
+    assert galerkin.read_embedded_nodes(expected_h5, expected_params_hash="wronghash") is None
+
+    # Run 2: reuses BOTH embedded /nodes (0 extra selector calls!) AND interp_basis_<N>.h5!
+    logs_2: list[str] = []
+    basis_2 = fh_interp.streaming_galerkin_solve(
+        loader, sym, meta, extra_cent, mesh2x2, (0, 8),
+        log_fn=logs_2.append,
+        basis_path="auto",
+        cache_dir=str(run_dir),
+        wfn_path=str(run_dir / "WFN.h5"),
+        need_backmap=True,
+        k_storage="ibz",
+    )
+    assert len(kmeans_calls) == 1
+    assert not list(run_dir.glob("galerkin_nodes_*.txt"))
+    assert any("[nodes] REUSED" in ln and f"interp_basis_{expected_n}.h5" in ln for ln in logs_2)
+    assert any("[galerkin-basis] REUSED" in ln and f"interp_basis_{expected_n}.h5" in ln for ln in logs_2)
+    np.testing.assert_allclose(np.asarray(basis_2.ctilde), np.asarray(basis_1.ctilde), atol=1e-15)
+
+    # 3. Legacy galerkin_dft.h5 (WITHOUT /nodes) + legacy galerkin_nodes_*.txt sidecar reuse!
+    legacy_dir = tmp_path / "run_legacy"
+    legacy_dir.mkdir()
+    legacy_h5 = legacy_dir / "galerkin_dft.h5"
+    shutil.copy2(expected_h5, legacy_h5)
+    with h5py.File(legacy_h5, "a") as hf:
+        del hf["nodes"]
+    assert galerkin.read_embedded_nodes(legacy_h5) is None
+    legacy_txt_name = f"galerkin_nodes_20_b0-8_{p_meta['wfn_hash'][:12]}_{p_meta['params_hash']}.txt"
+    np.savetxt(legacy_dir / legacy_txt_name, stored_nodes, fmt="%d")
+    renames._noted.discard("galerkin_dft.h5")
+    renames._noted.discard(legacy_txt_name)
+
+    logs_3: list[str] = []
+    basis_3 = fh_interp.streaming_galerkin_solve(
+        loader, sym, meta, extra_cent, mesh2x2, (0, 8),
+        log_fn=logs_3.append,
+        basis_path="auto",
+        cache_dir=str(legacy_dir),
+        wfn_path=str(legacy_dir / "WFN.h5"),
+        need_backmap=True,
+        k_storage="ibz",
+    )
+    assert len(kmeans_calls) == 1
+    assert legacy_txt_name in renames._noted
+    assert "galerkin_dft.h5" in renames._noted
+    assert any("[galerkin-basis] REUSED" in ln and "galerkin_dft.h5" in ln for ln in logs_3)
+    np.testing.assert_allclose(np.asarray(basis_3.ctilde), np.asarray(basis_1.ctilde), atol=1e-15)
+
+
+def test_w315_qp_rotations_dual_read_sigma_mnk_and_legacy_plus_cli_defaults(
+    mesh2x2, tmp_path, monkeypatch
+):
+    """fh_interp reads /qp_rotations from sigma_mnk.h5 AND legacy root qp_wfn_rotations.h5 on 2x2 and 1x1."""
+    import h5py
+    from bandstructure import fh_interp
+    from file_io import qp_wfn
+    from tests._wave_fixtures import _lazy_import_driver
+
+    rng = np.random.default_rng(315)
+    kgrid = (2, 2, 1)
+    nk, nb_fit, nb_qp, rank = 4, 6, 4, 8
+    kp_c = np.stack(
+        np.meshgrid(np.arange(2) / 2.0, np.arange(2) / 2.0, np.zeros(1), indexing="ij"),
+        axis=-1,
+    ).reshape(-1, 3)
+    C_np = rng.standard_normal((nk, nb_fit, rank)) + 1j * rng.standard_normal((nk, nb_fit, rank))
+    E_np = np.sort(rng.uniform(-1.0, 1.0, size=(nk, nb_fit)), axis=1).T  # (nb_fit, nk)
+    # Build 2 IBZ stars (0->(0,1), 1->(2,3)) where sym_idx=0 copies and sym_idx=1 conjugates.
+    U_ibz = np.stack([
+        np.linalg.qr(rng.standard_normal((nb_qp, nb_qp)) + 1j * rng.standard_normal((nb_qp, nb_qp)))[0]
+        for _ in range(2)
+    ])
+    E_ibz = np.sort(rng.uniform(-0.8, 0.8, size=(2, nb_qp)), axis=1)
+    irr_idx = np.array([0, 0, 1, 1], dtype=np.int32)
+    sym_idx = np.array([0, 1, 0, 1], dtype=np.int32)
+    n_sym_spatial = 1  # sym_idx=1 >= n_sym_spatial -> time-reversal conjugation!
+    U_full = np.stack([U_ibz[0], U_ibz[0].conj(), U_ibz[1], U_ibz[1].conj()], axis=0)
+    E_full = np.stack([E_ibz[0], E_ibz[0], E_ibz[1], E_ibz[1]], axis=0)
+    kirr_to_kfull = np.array([0, 2], dtype=np.int64)
+    wfn_stub = SimpleNamespace(
+        nelec=2, nbands=nb_fit, nspinor=1,
+        energies=E_np.T[None, :, :], kpoints=kp_c, path=None,
+    )
+    from common.parallel_transport import WFN_FINGERPRINT_SCHEME, wfn_fingerprint
+    fp = wfn_fingerprint(wfn_stub)
+
+    def _populate(target, *, ibz: bool):
+        target.create_dataset("U_mnk", data=U_ibz if ibz else U_full)
+        target.create_dataset("E_qp_nk_rydberg", data=E_ibz if ibz else E_full)
+        target.create_dataset("band_range", data=np.array([0, nb_qp], dtype=np.int64))
+        target.create_dataset("kpoints_crys", data=kp_c)
+        target.create_dataset("kgrid", data=np.array(kgrid, dtype=np.int64))
+        target.create_dataset(
+            "kirr_to_kfull",
+            data=kirr_to_kfull if ibz else np.arange(nk, dtype=np.int64),
+        )
+        if ibz:
+            target.create_dataset("irr_idx_k", data=irr_idx)
+            target.create_dataset("sym_idx_k", data=sym_idx)
+            for ds_n in ("U_mnk", "E_qp_nk_rydberg"):
+                target[ds_n].attrs["k_storage"] = "ibz"
+                target[ds_n].attrs["k_storage_version"] = 1
+                target[ds_n].attrs["n_sym_spatial"] = n_sym_spatial
+        target.attrs[qp_wfn.QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR] = WFN_FINGERPRINT_SCHEME
+        target.attrs[qp_wfn.QP_ROT_WFN_FINGERPRINT_ATTR] = fp
+
+    legacy_full = tmp_path / "qp_wfn_rotations.h5"
+    with h5py.File(legacy_full, "w") as hf:
+        _populate(hf, ibz=False)
+
+    sigma_full = tmp_path / "sigma_mnk_full.h5"
+    with h5py.File(sigma_full, "w") as hf:
+        hf.create_dataset("sigma_placeholder", data=np.zeros((2,), dtype=np.float64))
+        _populate(hf.create_group("qp_rotations"), ibz=False)
+
+    sigma_ibz = tmp_path / "sigma_mnk.h5"
+    with h5py.File(sigma_ibz, "w") as hf:
+        hf.create_dataset("sigma_placeholder", data=np.zeros((2,), dtype=np.float64))
+        _populate(hf.create_group("qp_rotations"), ibz=True)
+
+    monkeypatch.setattr(qp_wfn, "refuse_conflicting_qp_state_sources", lambda **k: None)
+
+    c_sh_2 = NamedSharding(mesh2x2, P(None, None, ("x", "y")))
+    c_dev_2 = jax.make_array_from_callback(C_np.shape, c_sh_2, lambda ix: C_np[ix])
+    e_dev_2 = jax.make_array_from_callback(E_np.shape, NamedSharding(mesh2x2, P()), lambda ix: E_np[ix])
+
+    mesh1 = Mesh(np.array(jax.devices()[:1]), ("x",))
+    c_dev_1 = jax.make_array_from_callback(C_np.shape, NamedSharding(mesh1, P()), lambda ix: C_np[ix])
+    e_dev_1 = jax.make_array_from_callback(E_np.shape, NamedSharding(mesh1, P()), lambda ix: E_np[ix])
+
+    def _run(path, c_dev, e_dev):
+        return fh_interp.resolve_qp_hamiltonian_state(
+            basis=SimpleNamespace(ctilde=c_dev, band_range=(0, nb_fit)),
+            enk_sigma=e_dev,
+            sym=SimpleNamespace(unfolded_kpts=kp_c),
+            meta=SimpleNamespace(kgrid=kgrid),
+            wfn=wfn_stub,
+            wfn_path="WFN.h5",
+            qp_rotations_file=str(path),
+        )
+
+    c_leg2, e_leg2, r_leg2 = _run(legacy_full, c_dev_2, e_dev_2)
+    c_sigf2, e_sigf2, r_sigf2 = _run(sigma_full, c_dev_2, e_dev_2)
+    c_sigi2, e_sigi2, r_sigi2 = _run(sigma_ibz, c_dev_2, e_dev_2)
+    c_leg1, e_leg1, r_leg1 = _run(legacy_full, c_dev_1, e_dev_1)
+    c_sigf1, e_sigf1, r_sigf1 = _run(sigma_full, c_dev_1, e_dev_1)
+    c_sigi1, e_sigi1, r_sigi1 = _run(sigma_ibz, c_dev_1, e_dev_1)
+
+    assert r_leg2 == r_sigf2 == r_sigi2 == r_leg1 == r_sigf1 == r_sigi1 == (0, nb_fit)
+    for c_got, e_got in (
+        (c_sigf2, e_sigf2),
+        (c_sigi2, e_sigi2),
+        (c_leg1, e_leg1),
+        (c_sigf1, e_sigf1),
+        (c_sigi1, e_sigi1),
+    ):
+        np.testing.assert_allclose(np.asarray(c_got), np.asarray(c_leg2), atol=1e-13, rtol=1e-13)
+        np.testing.assert_allclose(np.asarray(e_got), np.asarray(e_leg2), atol=1e-13, rtol=1e-13)
+
+    # Wrong WFN fingerprint stamped on /qp_rotations group must be refused!
+    sigma_bad_fp = tmp_path / "sigma_mnk_bad_fp.h5"
+    with h5py.File(sigma_bad_fp, "w") as hf:
+        g = hf.create_group("qp_rotations")
+        _populate(g, ibz=False)
+        g.attrs[qp_wfn.QP_ROT_WFN_FINGERPRINT_ATTR] = "0" * len(fp)
+    with pytest.raises(ValueError, match="fingerprint"):
+        _run(sigma_bad_fp, c_dev_2, e_dev_2)
+
+    # CLI help text, default velocity candidate order, and _BasisStateLog path capture.
+    ht_mod = _lazy_import_driver("bandstructure.htransform")
+    help_txt = ht_mod.build_parser().format_help()
+    assert "sigma_mnk.h5" in help_txt and "qp_wfn_rotations.h5" in help_txt
+
+    vel_dir = tmp_path / "vel_probe"
+    vel_dir.mkdir()
+    deck_v = vel_dir / "lorrax.toml"
+    deck_v.write_text(
+        "[system]\nsys_dim = 3\nwfn_file = 'WFN.h5'\n[bands]\ncolor = ['orbital']\n",
+        encoding="utf-8",
+    )
+    (vel_dir / "dipole.h5").write_bytes(b"")
+    (vel_dir / "onebody.h5").write_bytes(b"")
+    args_v1 = SimpleNamespace(input=str(deck_v), eqp_file=None, qp_rotations=None, color=[], velocity=None)
+    ht_mod._load_htransform_deck(args_v1, str(vel_dir))
+    assert args_v1.velocity == "onebody.h5"
+
+    (vel_dir / "dipole_qsgw.h5").write_bytes(b"")
+    args_v2 = SimpleNamespace(input=str(deck_v), eqp_file=None, qp_rotations=None, color=[], velocity=None)
+    ht_mod._load_htransform_deck(args_v2, str(vel_dir))
+    assert args_v2.velocity == "dipole_qsgw.h5"
+
+    sink = ht_mod._BasisStateLog(lambda *_a, **_kw: None)
+    sink("  [galerkin-basis] FITTED and published physical rank 40 to /tmp/run/interp_basis_20.h5")
+    assert sink.state == "written" and sink.path == "/tmp/run/interp_basis_20.h5"
+    sink("  [galerkin-basis] REUSED /tmp/run/interp_basis_20.h5: physical rank 40 in carried extent 40")
+    assert sink.state == "read" and sink.path == "/tmp/run/interp_basis_20.h5"
+
