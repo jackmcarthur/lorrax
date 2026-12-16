@@ -2005,26 +2005,34 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
             p_mat = ordered_psum(p_mat, reduce_axis)
         return blk - q_prev @ p_mat
 
-    panels = []
-    for start in range(0, b, panel_size):
-        stop = min(b, start + panel_size)
-        blk = a[..., :, start:stop]
-        if panels:
-            q_prev = jnp.concatenate(panels, axis=-1)
-            blk = _proj(q_prev, blk)
-            blk = _proj(q_prev, blk)
+    n_panels = (b + panel_size - 1) // panel_size
+    b_pad = n_panels * panel_size
+    pad_w = b_pad - b
+    a_pad = jnp.pad(a, [(0, 0)] * (a.ndim - 1) + [(0, pad_w)]) if pad_w else a
+    q_init = jnp.zeros_like(a_pad)
+    col_axis = a_pad.ndim - 1
+
+    # Fold panels via lax.fori_loop instead of Python-unrolling 4x (cuts 11
+    # unrolled eigh_local calls inside top_block_eigh's while_loop down to 3).
+    # Columns >= start of q_acc are identically zero, so _proj(q_acc, blk) is
+    # mathematically identical to projecting onto panels[:p] (and a no-op at p=0).
+    def _panel_body(p_idx, q_acc):
+        start = p_idx * panel_size
+        blk = jax.lax.dynamic_slice_in_dim(a_pad, start, panel_size, axis=col_axis)
+        blk = _proj(q_acc, blk)
+        blk = _proj(q_acc, blk)
         q1 = _svqb_polar_pass(
             blk, normalize_cols=True, ref_scale=ref_scale,
             col_eps=1.0e-14, eig_eps=1.0e-13, reduce_axis=reduce_axis)
         q_blk = _svqb_polar_pass(
             q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
-        if panels:
-            q_blk = _proj(q_prev, q_blk)
-            q_blk = _svqb_polar_pass(
-                q_blk, normalize_cols=False, eig_eps=1.0e-12,
-                reduce_axis=reduce_axis)
-        panels.append(q_blk)
-    return jnp.concatenate(panels, axis=-1)
+        q_blk = _proj(q_acc, q_blk)
+        q_blk = _svqb_polar_pass(
+            q_blk, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
+        return jax.lax.dynamic_update_slice_in_dim(q_acc, q_blk, start, axis=col_axis)
+
+    q_all = jax.lax.fori_loop(0, n_panels, _panel_body, q_init)
+    return q_all[..., :, :b] if pad_w else q_all
 
 
 def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,

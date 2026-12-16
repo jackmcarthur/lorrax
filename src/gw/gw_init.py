@@ -2952,20 +2952,21 @@ def _prepare_fresh_parent_faces(
     			faces_bytes=_faces_bytes_pre,
     			mubatch_plan=_mb_plan,
     		)
-    		precompile_cct_ahead(
-    			k_unfold_plan=_parent_zeta_plan, kgrid=meta.kgrid,
-    			mesh_xy=mesh_xy,
-    			nb=int(band_slices.full_range[1] - band_slices.full_range[0]),
-    			n_q_rows=_nq_pre, layout="face",
-    			has_partners=_complete_pairs_pre, fft_close=_fft_close_pre,
-    			fuse_pad_diag=_fuse_pad_pre,
-    			equal_windows=(not _complete_pairs_pre),
-    			return_q_host_spill=_ret_q_host_pre,
-    			left_is_nmu=_use_1x_pre)
-    		precompile_charge_factor_ahead(
-    			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
-    			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond,
-    			return_q_host_spill=_ret_q_host_pre)
+    		with timing.section("gw_jax.isdf_precompile"):
+    			precompile_cct_ahead(
+    				k_unfold_plan=_parent_zeta_plan, kgrid=meta.kgrid,
+    				mesh_xy=mesh_xy,
+    				nb=int(_nb_c_pre),
+    				n_q_rows=_nq_pre, layout="face",
+    				has_partners=_complete_pairs_pre, fft_close=_fft_close_pre,
+    				fuse_pad_diag=_fuse_pad_pre,
+    				equal_windows=(not _complete_pairs_pre),
+    				return_q_host_spill=_ret_q_host_pre,
+    				left_is_nmu=_use_1x_pre)
+    			precompile_charge_factor_ahead(
+    				mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
+    				n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond,
+    				return_q_host_spill=_ret_q_host_pre)
     	_reuse_T_pre = tuple(bool(v) for v in zeta_contract.reuse_transverse)
     	_need_current_fit = bool(cfg.bispinor and not all(_reuse_T_pre))
     	_planned_transverse = None

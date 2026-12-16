@@ -23,7 +23,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.scipy.special import erf
-from scipy.special import erf as scipy_erf
+from psp.radial_tables import erf_np, spherical_jn_np
 
 
 @dataclass(frozen=True)
@@ -372,20 +372,14 @@ def _spherical_hankel_table_np(
     q: np.ndarray,
     weights: np.ndarray,
 ) -> np.ndarray:
-    """CPU-only Hankel transform: ∫ dr r² f(r) j_l(qr) w(r).
-
-    Uses scipy.special.spherical_jn — no JIT compilation overhead.
-    Preferred for one-time table construction at setup.
-    """
-    from scipy.special import spherical_jn as _scipy_jn
-
+    """CPU-only Hankel transform: ∫ dr r² f(r) j_l(qr) w(r) (pure NumPy, no JIT/SciPy)."""
     r = np.asarray(r, dtype=np.float64)
     f_r = np.asarray(f_r, dtype=np.float64)
     q = np.asarray(q, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float64)
 
     qr = q[:, None] * r[None, :]                         # (n_q, n_r)
-    j_l = _scipy_jn(l, qr)                               # (n_q, n_r)
+    j_l = spherical_jn_np(l, qr)                         # (n_q, n_r)
     integrand = j_l * (r * r * f_r)[None, :] * weights[None, :]
     return np.sum(integrand, axis=1)                      # (n_q,)
 
@@ -415,7 +409,7 @@ def make_local_sr_table(
     with np.errstate(divide="ignore", invalid="ignore"):
         sr = v_np + z_valence * 2.0 * np.where(
             r_np > 0.0,
-            scipy_erf(r_np) / r_np,
+            erf_np(r_np) / r_np,
             2.0 / np.sqrt(np.pi),
         )
     values = _spherical_hankel_table_np(0, r_np, sr, np.asarray(q_grid), weights)
@@ -447,6 +441,8 @@ __all__ = [
     "spherical_hankel_table_batch_jax",
     "spherical_hankel_table_jax",
     "spherical_hankel_table_multi_l_jax",
+    "erf_np",
     "spherical_jn_deriv_jax",
     "spherical_jn_jax",
+    "spherical_jn_np",
 ]

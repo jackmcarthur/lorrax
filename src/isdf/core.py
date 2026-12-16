@@ -1167,8 +1167,9 @@ def precompile_cct_ahead(
     np_, ns, mu = int(plan.n_parent), int(plan.nspinor), int(plan.n_centroid_packed)
     nb, nk, nq = int(nb), math.prod(kgrid), int(n_q_rows)
     left_is_nmu = bool(left_is_nmu)
+    hs = min(ns, 2)
     gemm = _gemm_plan(
-        mesh_xy, m=mu * ns, k=nb, n=mu * ns, nq=np_,
+        mesh_xy, m=hs * mu, k=nb, n=hs * mu, nq=np_,
         dtype=jnp.complex128, layout=layout, warmup=False)
     term_list, multi_term, flip_groups, eq_win, n_terms_prog = _cct_term_spec(
         ns, gamma_L, gamma_R, equal_windows, terms)

@@ -2624,7 +2624,11 @@ def run_main_and_finalize(main, argv=None) -> None:
         try:
             from common.jax_compile_cache import compile_receipt
             spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-            compile_receipt(f"stage {spec.name if spec is not None else main.__module__}")
+            prog = spec.name if spec is not None else main.__module__
+            if prog in ("cli", "cli.__main__"):
+                from .renames import main_program
+                prog = main_program() or prog
+            compile_receipt(f"stage {prog}")
         except Exception:                                      # noqa: BLE001
             pass
     if rc is None:
@@ -2924,6 +2928,9 @@ def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
         return ""
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
     main_name = spec.name if spec is not None else ""
+    if main_name in ("cli", "cli.__main__"):
+        from .renames import main_program
+        main_name = main_program() or main_name
     if main_name and not main_name.startswith(("gw.", "bse.", "bandstructure.")):
         return ""
     if _local_node_rank() != 0:

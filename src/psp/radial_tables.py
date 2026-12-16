@@ -26,10 +26,116 @@ offsets (-0.08 meV rectangle constant, +0.068 meV FR full-mesh tail,
 """
 from __future__ import annotations
 
+import math
 import numpy as np
-from scipy.special import spherical_jn, erf as scipy_erf
 
 from psp.species import SpeciesData
+
+_BESSEL_SMALL_THRESH_NP = (0.2, 0.4, 0.8, 1.3, 1.8, 2.3)
+
+
+def erf_np(x) -> np.ndarray:
+    """Pure-Python/NumPy ``erf`` via ``math.erf`` (no SciPy or JAX import)."""
+    arr = np.asarray(x, dtype=np.float64)
+    flat = np.fromiter((math.erf(v) for v in arr.ravel()), dtype=np.float64, count=arr.size)
+    return flat.reshape(arr.shape)
+
+
+def _spherical_jn_taylor_np(l: int, x: np.ndarray, x2: np.ndarray, n_terms: int = 12) -> np.ndarray:
+    """Small-x Horner Taylor series for spherical Bessel j_l(x) on NumPy arrays."""
+    double_fact = 1.0
+    for k in range(1, 2 * l + 2, 2):
+        double_fact *= float(k)
+    acc = np.ones_like(x, dtype=np.float64)
+    for k in range(n_terms, 0, -1):
+        denom = float(2 * k * (2 * l + 2 * k + 1))
+        acc = 1.0 - acc * (x2 / denom)
+    if l == 0:
+        xl = np.ones_like(x, dtype=np.float64)
+    elif l == 1:
+        xl = x
+    elif l == 2:
+        xl = x2
+    elif l == 3:
+        xl = x * x2
+    elif l == 4:
+        xl = x2 * x2
+    elif l == 5:
+        xl = x * (x2 * x2)
+    else:
+        xl = x ** l
+    return (xl / double_fact) * acc
+
+
+def spherical_jn_np(l: int, x) -> np.ndarray:
+    """Pure-NumPy spherical Bessel j_l(x), matching ``scipy.special.spherical_jn`` to <= 4e-15."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    x2 = x_arr * x_arr
+    if 0 <= l <= 5:
+        thresh = _BESSEL_SMALL_THRESH_NP[l]
+        small = np.abs(x_arr) < thresh
+        sx = np.where(np.abs(x_arr) < _BESSEL_SMALL_THRESH_NP[0], 1.0, x_arr)
+        inv = 1.0 / sx
+        inv2 = inv * inv
+        sinx = np.sin(sx)
+        cosx = np.cos(sx)
+        if l == 0:
+            large, n_terms = sinx * inv, 6
+        elif l == 1:
+            large, n_terms = (sinx * inv - cosx) * inv, 7
+        elif l == 2:
+            large, n_terms = ((3.0 * inv2 - 1.0) * sinx - 3.0 * inv * cosx) * inv, 9
+        elif l == 3:
+            large, n_terms = ((15.0 * inv2 - 6.0) * inv * sinx - (15.0 * inv2 - 1.0) * cosx) * inv, 10
+        elif l == 4:
+            inv4 = inv2 * inv2
+            large = ((105.0 * inv4 - 45.0 * inv2 + 1.0) * sinx - (105.0 * inv2 - 10.0) * inv * cosx) * inv
+            n_terms = 11
+        else:
+            inv4 = inv2 * inv2
+            large = ((945.0 * inv4 - 420.0 * inv2 + 15.0) * inv * sinx - (945.0 * inv4 - 105.0 * inv2 + 1.0) * cosx) * inv
+            n_terms = 12
+        jl_small = _spherical_jn_taylor_np(l, x_arr, x2, n_terms=n_terms)
+        return np.where(small, jl_small, large)
+
+    # For l >= 6: Taylor for |x| < 0.1, upward recurrence for |x| > l,
+    # and renormalized Miller backward recurrence for 0.1 <= |x| <= l.
+    ax = np.abs(x_arr)
+    small = ax < 0.1
+    up = ax > float(l)
+    out = np.empty_like(x_arr, dtype=np.float64)
+    if np.any(small):
+        xs = x_arr[small]
+        out[small] = _spherical_jn_taylor_np(l, xs, xs * xs, n_terms=12)
+    if np.any(up):
+        xu = x_arr[up]
+        j_prev = np.sin(xu) / xu
+        j_curr = (j_prev - np.cos(xu)) / xu
+        for n in range(1, l):
+            j_next = (2 * n + 1) / xu * j_curr - j_prev
+            j_prev, j_curr = j_curr, j_next
+        out[up] = j_curr
+    mid = (~small) & (~up)
+    if np.any(mid):
+        xm = x_arr[mid]
+        j0_exact = np.sin(xm) / xm
+        l_start = max(int(l) + 40, int(np.ceil(np.max(np.abs(xm)))) + 40)
+        jn_lo = np.ones_like(xm)
+        jn_hi = np.zeros_like(xm)
+        jl_unnorm = np.zeros_like(xm)
+        for n in range(l_start, 0, -1):
+            jn_prev = (2 * n + 1) / xm * jn_lo - jn_hi
+            if n - 1 == l:
+                jl_unnorm = jn_prev.copy()
+            jn_hi, jn_lo = jn_lo, jn_prev
+            peak = np.max(np.abs(jn_lo))
+            if peak > 1e100:
+                scale_down = 1.0 / peak
+                jn_lo *= scale_down
+                jn_hi *= scale_down
+                jl_unnorm *= scale_down
+        out[mid] = jl_unnorm * (j0_exact / jn_lo)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +161,7 @@ def _hankel_weighted(l: int, r: np.ndarray, f_r: np.ndarray, q: np.ndarray,
     table : (n_q,)
     """
     qr = q[:, None] * r[None, :]                     # (n_q, n)
-    j_l = spherical_jn(l, qr)                        # (n_q, n)
+    j_l = spherical_jn_np(l, qr)                     # (n_q, n)
     return np.sum(j_l * (r * r * f_r)[None, :] * w[None, :], axis=1)
 
 
@@ -320,7 +426,7 @@ def build_all_tables(
             r0_j = jnp.asarray(r0, dtype=jnp.float64)
             w0_j = jnp.asarray(w0_np, dtype=jnp.float64)
             safe_r = np.where(r0 > 0, r0, 1.0)
-            erf_over_r = np.where(r0 > 0, scipy_erf(r0) / safe_r,
+            erf_over_r = np.where(r0 > 0, erf_np(r0) / safe_r,
                                   2.0 / np.sqrt(np.pi))
             v_sr_rows = [
                 sp.vloc_r[:msh] + sp.z_valence * e2 * erf_over_r,

@@ -4,6 +4,65 @@ from __future__ import annotations
 import numpy as np
 
 
+def _linear_sum_assignment_max(weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact maximum-weight bipartite matching (pure-NumPy Hungarian, zero SciPy).
+
+    Equivalent to ``scipy.optimize.linear_sum_assignment(weights, maximize=True)``.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    n_rows, n_cols = w.shape
+    if n_rows == 0 or n_cols == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    transposed = n_rows > n_cols
+    cost = (-w.T) if transposed else (-w)
+    m, n = cost.shape  # m <= n
+    u = np.zeros(m + 1, dtype=np.float64)
+    v = np.zeros(n + 1, dtype=np.float64)
+    p = np.zeros(n + 1, dtype=np.int64)
+    way = np.zeros(n + 1, dtype=np.int64)
+    for i in range(1, m + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(n + 1, np.inf, dtype=np.float64)
+        used = np.zeros(n + 1, dtype=bool)
+        while True:
+            used[j0] = True
+            i0 = int(p[j0])
+            cur = cost[i0 - 1] - u[i0] - v[1:]
+            mask = ~used[1:]
+            better = mask & (cur < minv[1:])
+            if np.any(better):
+                idx = np.flatnonzero(better) + 1
+                minv[idx] = cur[better]
+                way[idx] = j0
+            # Choose unused column j1 minimizing minv[j1]
+            rem = np.where(mask, minv[1:], np.inf)
+            j1 = int(np.argmin(rem)) + 1
+            delta = float(minv[j1])
+            used_cols = np.flatnonzero(used)
+            u[p[used_cols]] += delta
+            v[used_cols] -= delta
+            minv[1:][mask] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = int(way[j0])
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    col_for_row = np.empty(m, dtype=np.int64)
+    for j in range(1, n + 1):
+        if p[j] > 0:
+            col_for_row[p[j] - 1] = j - 1
+    rows = np.arange(m, dtype=np.int64)
+    if transposed:
+        order = np.argsort(col_for_row)
+        return col_for_row[order], rows[order]
+    return rows, col_for_row
+
+
 def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=None):
     """Match QP columns to fixed labels by projector overlap, not by sorting.
 
@@ -30,8 +89,6 @@ def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=No
         columns is a gauge choice; the set of columns the multiplet takes is
         not, and every consumer reads energies, which are equal there.
     """
-    from scipy.optimize import linear_sum_assignment
-
     u = np.asarray(current_u)
     u0 = None if reference_u is None else np.asarray(reference_u)
     nk, nb = u.shape[:2]
@@ -59,8 +116,8 @@ def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=No
                        np.flatnonzero(~priority[k, labels])):
             if not chosen.size:
                 continue
-            rows, columns = linear_sum_assignment(
-                overlap[np.ix_(chosen, available)], maximize=True)
+            rows, columns = _linear_sum_assignment_max(
+                overlap[np.ix_(chosen, available)])
             indices[k, labels[chosen[rows]]] = available[columns]
             weights[k, labels[chosen[rows]]] = overlap[chosen[rows], available[columns]]
             available = np.setdiff1d(available, available[columns])
@@ -253,8 +310,6 @@ def assign_qp_identity_from_overlaps(
     on every label in ``trusted_mask``, without materializing full ``(nk, nb, nb)``
     eigenvectors on host.
     """
-    from scipy.optimize import linear_sum_assignment
-
     ov = np.asarray(overlaps_k_tr_nb, dtype=np.float64)
     cols = np.asarray(cols_union, dtype=np.int64)
     if ov.ndim != 3 or ov.shape[1] != cols.size:
@@ -285,8 +340,8 @@ def assign_qp_identity_from_overlaps(
                        np.flatnonzero(~priority[k, labels])):
             if not chosen.size:
                 continue
-            rows, columns = linear_sum_assignment(
-                ov_k[np.ix_(chosen, available)], maximize=True)
+            rows, columns = _linear_sum_assignment_max(
+                ov_k[np.ix_(chosen, available)])
             indices[k, labels[chosen[rows]]] = available[columns]
             weights[k, labels[chosen[rows]]] = ov_k[chosen[rows], available[columns]]
             available = np.setdiff1d(available, available[columns])

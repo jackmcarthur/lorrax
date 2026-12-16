@@ -1338,16 +1338,20 @@ def _report_environment(report, args):
         # (matches gw_jax.py so BSE overlaps header/kfft precompile with loading).
         try:
             from ffi import fft as _ffi_fft
-            _pw_kgrid = tuple(int(x) for x in wfn.kgrid)
+            _ns_pw = int(getattr(wfn, "nspinor", 1) or 1)
+            _coarse_pw = tuple(int(x) for x in wfn.kgrid)
+            _pw_grids = [_coarse_pw]
             _kf_raw = params.get("kgrid_fine")
             if _kf_raw:
                 _kf_toks = [int(t) for t in str(_kf_raw).replace(",", " ").split()]
                 if len(_kf_toks) == 3 and min(_kf_toks) >= 1:
-                    _pw_kgrid = tuple(_kf_toks)
-            _ffi_fft.prewarm_bse_kgrid(
-                RUNTIME.mesh, _pw_kgrid, ns=int(getattr(wfn, "nspinor", 1) or 1),
-                leader_partition=True,
-            )
+                    _fine_pw = tuple(_kf_toks)
+                    if _fine_pw != _coarse_pw:
+                        _pw_grids.append(_fine_pw)
+            for _pw_kgrid in _pw_grids:
+                _ffi_fft.prewarm_bse_kgrid(
+                    RUNTIME.mesh, _pw_kgrid, ns=_ns_pw, leader_partition=True,
+                )
         except Exception as _pw_exc:  # noqa: BLE001
             log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")
         from common.input_preflight import InputFileSpec, validate_input_files
