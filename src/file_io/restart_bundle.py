@@ -3314,13 +3314,33 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
         filename, stage="restart.read_coarse_interactions/meta",
         read=lambda: read_metadata(filename), mesh=mesh_xy)
     nb = int(m["logical_band_count"])
-    full = read_wavefunctions(filename, input_file, mesh_xy, bands=np.arange(nb))
+    pop_rel = m.get("psi_populated_band_range_rel")
+    if pop_rel is not None:
+        pop_lo, pop_hi = int(pop_rel[0]), int(pop_rel[1])
+        band_ids = np.arange(pop_lo, pop_hi, dtype=np.int64)
+        enk_out = m["energies"][:, pop_lo:pop_hi]
+        bw_raw = m["band_window"]
+        if bw_raw is not None:
+            bw_arr = np.asarray(bw_raw, dtype=np.int64).copy()
+            b0_abs = int(bw_arr[0])
+            bw_arr[0] = b0_abs + pop_lo
+            bw_arr[1] = max(bw_arr[0], min(bw_arr[1], b0_abs + pop_hi))
+            bw_arr[3] = max(bw_arr[2], min(bw_arr[3], b0_abs + pop_hi))
+            bw_arr[4] = b0_abs + pop_hi
+            bw_out = bw_arr
+        else:
+            bw_out = bw_raw
+    else:
+        band_ids = np.arange(nb, dtype=np.int64)
+        enk_out = m["energies"][:, :nb]
+        bw_out = m["band_window"]
+    full = read_wavefunctions(filename, input_file, mesh_xy, bands=band_ids)
     width = int(m["centroid_count"])
     carrier = int(padded_mu_extent(width, mesh_xy))
     canonical = _canonical_coarse_psi(mesh_xy, width, carrier)
 
     payload = {"psi": canonical(full), "kgrid": m["grid"],
-               "enk": m["energies"][:, :nb], "band_window": m["band_window"],
+               "enk": enk_out, "band_window": bw_out,
                "n_mu_logical": width}
     if include_interactions:
         payload["Vqmunu"] = read_interaction(filename, "bare", mesh_xy)

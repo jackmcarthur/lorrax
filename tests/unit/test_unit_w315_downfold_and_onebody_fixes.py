@@ -885,4 +885,45 @@ def test_downfold_stage_bse_deck_wires_parent_onebody_dipoles(tmp_path):
     assert 'str(_zfit_meta["zeta_fit_provenance"])' not in df_src
 
 
+def test_read_coarse_interactions_respects_downfolded_populated_band_range(monkeypatch):
+    """read_coarse_interactions must read only psi_populated_band_range_rel on downfolded bundles."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import file_io.restart_bundle as rb
+
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip("requires 4 emulated CPU JAX devices")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+    seen_bands = []
+
+    def _fake_meta(_fn):
+        return {
+            "logical_band_count": 600,
+            "psi_populated_band_range_rel": (20, 34),
+            "energies": np.arange(36 * 600, dtype=np.float64).reshape(36, 600),
+            "band_window": np.array([0, 12, 26, 48, 600], dtype=np.int64),
+            "grid": np.array([6, 6, 1], dtype=np.int64),
+            "centroid_count": 4,
+            "screened_ready": False,
+        }
+
+    def _fake_read_wfns(_fn, _inp, _mesh, *, bands):
+        seen_bands.append(np.asarray(bands, dtype=np.int64))
+        sh = NamedSharding(_mesh, P(None, None, None, ("x", "y")))
+        return jax.device_put(np.zeros((36, len(bands), 2, 4), dtype=np.complex128), sh)
+
+    monkeypatch.setattr(rb, "read_metadata", _fake_meta)
+    monkeypatch.setattr(rb, "read_wavefunctions", _fake_read_wfns)
+    out = rb.read_coarse_interactions("fake.h5", "lorrax.in", mesh, include_interactions=False)
+    assert len(seen_bands) == 1
+    np.testing.assert_array_equal(seen_bands[0], np.arange(20, 34, dtype=np.int64))
+    assert out["psi"].shape == (36, 14, 2, 4)
+    assert out["enk"].shape == (36, 14)
+    np.testing.assert_array_equal(out["band_window"], np.array([20, 20, 26, 34, 34], dtype=np.int64))
+
+
+
 
