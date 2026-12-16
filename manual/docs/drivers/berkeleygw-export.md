@@ -17,9 +17,9 @@ LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW
     [gw]
     restart              = true
     write_zeta           = true
-    frequency_dependence = "hf"
+    frequency_dependence = "hf"   # does Sigma_x only, very fast
     ```
-    Run `lorrax gw` once; only `tmp/zeta.h5` is written.
+    Run `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw` once; only `tmp/zeta.h5` is written.
 
 ## Inverse dielectric matrix {: #epsmat }
 
@@ -43,13 +43,16 @@ This recovers the GW run's exact plane-wave RPA $\varepsilon^{-1}$ within the sp
 
 ## Importing BerkeleyGW screening {: #import }
 
+!!! warning "Experimental (planned for 1.1 audit)"
+    `mode = "project"` currently supports **only** BerkeleyGW static (`frequency_dependence 0`) and Godby–Needs (`frequency_dependence 3`, GN-PPM matching `ppm_omega_p`) files—HL-PPM (`1`) and full-frequency (`2`) are refused. At $\Gamma$, the $\bG = 0$ wings are dropped and only the scalar head $\varepsilon^{-1}_{00}(\bq_0, \omega)$ is carried into GW; full head/wing parity with BerkeleyGW still needs a dedicated audit before relying on this path for production.
+
 Setting `mode = "project"` contracts BerkeleyGW's $\varepsilon^{-1}_\bq(\bG,\bG')$ with $\tilde\zeta_{\bq\mu}(\bG)$:
 
 $$
 W_\bq(\mu,\nu) = V_\bq(\mu,\nu) + \sum_{\bG\bG'} \tilde\zeta^{\,*}_{\bq\mu}(\bG)\,\big[\varepsilon^{-1}_\bq(\bG,\bG') - \delta_{\bG\bG'}\big]\,v_\bq(\bG')\,\tilde\zeta_{\bq\nu}(\bG').
 $$
 
-Run a quick HF job (`frequency_dependence = "hf"`, `write_zeta = true`) for $V$ and `tmp/zeta.h5`, then project into a new directory:
+Run a quick HF job (`frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast — with `write_zeta = true`) for $V$ and `tmp/zeta.h5`, then project into a new directory:
 
 ```toml
 [epsmat]
@@ -60,12 +63,12 @@ bgw_reference  = "../bgw/epsilon"
 ```
 
 ```bash
-lorrax epsmat   # writes projected W into ./tmp/
-lorrax gw       # restart = true, [expert] screening_source = "bgw_epsmat"
-lorrax bse      # optional: BSE on projected W(0)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax epsmat   # writes projected W into ./tmp/
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # restart = true, [expert] screening_source = "bgw_epsmat"
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bse      # optional: BSE on projected W(0)
 ```
 
-Projection writes an automatic internal cache at `<output_dir>/tmp/interactions.h5` (a copy of the source bundle populated with projected static `W0_qmunu`, optional GN-PPM probe-frequency `Wp_qmunu`, and BerkeleyGW's $\bq \to 0$ head `bgw_epsinv_head`) alongside a symlinked `<output_dir>/tmp/zeta.h5` and the log `epsmat.out`—do not edit `<output_dir>/tmp/` manually; downstream `lorrax gw` (`[expert] screening_source = "bgw_epsmat"`) and `lorrax bse` read it directly. Static (`frequency_dependence 0`) and GN-PPM (`3`, matching `ppm_omega_p`) files are supported; full-frequency (`2`) files are not. BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
+Projection writes an automatic internal cache at `<output_dir>/tmp/interactions.h5` (a copy of the source bundle populated with projected static `W0_qmunu`, optional GN-PPM probe-frequency `Wp_qmunu`, and BerkeleyGW's scalar $\bq \to 0$ head `bgw_epsinv_head`) alongside a symlinked `<output_dir>/tmp/zeta.h5` and the log `epsmat.out`—do not edit `<output_dir>/tmp/` manually; downstream `lorrax gw` (`[expert] screening_source = "bgw_epsmat"`) and `lorrax bse` read it directly. BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
 
 ## BSE kernel {: #bsemat }
 
@@ -80,7 +83,7 @@ output = "bsemat.h5"   # alias: out; writes bsemat.out beside it
 ```
 
 ```bash
-lorrax bsemat          # optional: --summary bsemat.json
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bsemat   # optional: --summary bsemat.json
 ```
 
 Precedence is **CLI > `[bsemat]` > `[bse]`**. Other `[bsemat]` keys (and matching CLI flags): `exciton_q` (`[Qx, Qy, Qz]`, plus `wfnq_co` for off-grid $\bQ$), `extended_kernel`, `bgw_eps`, `gauge` (`"map"` or `"identity"`), `q0_body` (`"head-less"` or `"dipole"`), and `mu_small` (`"off"`, integer, `"<N>x"`, `"auto"`). Multi-value lists write tagged files from one load.

@@ -139,7 +139,7 @@ Lowest 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ (top) and near-$\Gamm
 
 ## 5. Optional BerkeleyGW export (`epsmat.h5` & `bsemat.h5`) {: #bgw-export }
 
-Because `lorrax gw` skips `tmp/zeta.h5` by default, backfill it inside `gw_ff/` using `lorrax_bgw_export.in` (`restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`), then export:
+Because `lorrax gw` skips `tmp/zeta.h5` by default, backfill it inside `gw_ff/` using `lorrax_bgw_export.in` (`restart = true`, `write_zeta = true`, `frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast), then export:
 
 ```bash
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw     -i lorrax_bgw_export.in   # backfills tmp/zeta.h5 (682 MB)
