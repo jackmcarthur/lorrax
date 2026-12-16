@@ -1425,6 +1425,7 @@ _DECK_PATH_KEYS = frozenset({
 
 _DEFAULT_PARENT_FILES = (
     ("wfn_file", "WFN.h5"),
+    ("onebody_file", "onebody.h5"),
     ("dipole_file", "dipole.h5"),
     ("kin_ion_file", "kin_ion.h5"),
 )

@@ -853,3 +853,31 @@ def test_slab_io_replace_inode_refuses_append_and_contig_resume_preserves_state(
         np.testing.assert_array_equal(h5["V_qmunu"][0], np.arange(16, dtype=np.complex128).reshape(4, 4))
         np.testing.assert_array_equal(h5["V_qmunu"][1], 2.0 * np.arange(16, dtype=np.complex128).reshape(4, 4))
 
+
+def test_downfold_stage_bse_deck_wires_parent_onebody_dipoles(tmp_path):
+    """stage_bse_deck must discover parent onebody.h5 and wire [gw] onebody_file + [bse] dipoles."""
+    from file_io.commit_state import set_commit_state
+    from gw.downfold_run import stage_bse_deck
+
+    with h5py.File(tmp_path / "onebody.h5", "w") as h5:
+        set_commit_state(h5, True)
+        h5.create_group("dipole").create_dataset("dipole_cart", data=np.zeros((1, 1, 1, 3)))
+    (tmp_path / "WFN.h5").write_bytes(b"")
+    (tmp_path / "eqp1.dat").write_bytes(b"")
+    deck = tmp_path / "lorrax.in"
+    deck.write_text(
+        '[system]\ncoulomb_truncation = "slab"\nkgrid = [6, 6, 1]\n'
+        '[gw]\ncalculation = "g0w0"\nfrequency_dependence = "tangential"\n'
+        "number_bands = 60\nnval = 6\nncond = 12\n"
+        "[bse]\nnval = 4\nncond = 4\nnumber_cond_bands_coarse = 12\n"
+        "kgrid_fine = [12, 12, 1]\nnumber_eigenvalues = 16\n",
+        encoding="utf-8",
+    )
+    out = stage_bse_deck(str(deck), str(tmp_path / "downfold"), str(tmp_path / "downfold" / "pts.dat"))
+    txt = Path(out).read_text(encoding="utf-8")
+    assert f'onebody_file = "{(tmp_path / "onebody.h5").resolve()}"' in txt
+    assert f'dipoles = "{(tmp_path / "onebody.h5").resolve()}"' in txt
+    assert f'eqp_corrections = "{(tmp_path / "eqp1.dat").resolve()}"' in txt
+    assert "number_cond_bands_coarse = 12" in txt
+
+

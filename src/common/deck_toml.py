@@ -1428,10 +1428,10 @@ def stage_downfold_bse_toml(
     elif not dip_off:
         if present.get("onebody.h5", False):
             target_p = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
-            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
+            bse_tbl["dipole_file" if "dipole_file" in bse_tbl else "dipoles"] = target_p
         elif present.get("dipole.h5", False):
             target_p = os.path.abspath(os.path.join(parent_dir, "dipole.h5"))
-            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
+            bse_tbl["dipole_file" if "dipole_file" in bse_tbl else "dipoles"] = target_p
 
     if "eqp_corrections" in bse_tbl:
         eqp_v = bse_tbl["eqp_corrections"]
