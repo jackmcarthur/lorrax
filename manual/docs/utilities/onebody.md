@@ -5,8 +5,8 @@
 
 <div class="workflow-map" data-driver="onebody" data-page="files"></div>
 
-Setting **`[gw] restart = "do_preprocessing"`** builds `onebody.h5` automatically before GW; running `lorrax onebody` standalone is optional (legacy `lorrax kin-ion` and `lorrax dipole` also remain available). One pass over `WFN.h5` and `*.upf` builds all groups without `WFNq` or `vxc.dat`.
-{: .lead }
+!!! note "Most users never run this manually"
+    Setting **`[gw] restart = "do_preprocessing"`** builds `onebody.h5` (and `interp_points.dat`) automatically in one pass before Stage 1 of `lorrax gw`. Run `lorrax onebody` standalone only if you want to inspect `onebody.out` beforehand or customize flags. One pass over `WFN.h5`, `data-file-schema.xml`, and your norm-conserving `*.upf` files builds all groups without `WFNq` or `vxc.dat`.
 
 ## What it computes {: #what }
 

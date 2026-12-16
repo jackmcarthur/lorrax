@@ -47,8 +47,6 @@
 - [Exciton bands Files](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/files/): manual/docs/drivers/exciton-bands/files.md
 - [BerkeleyGW export and import](https://jackmcarthur.github.io/lorrax/drivers/berkeleygw-export/): manual/docs/drivers/berkeleygw-export.md
 - [qe2wfn utility](https://jackmcarthur.github.io/lorrax/utilities/qe2wfn/): manual/docs/utilities/qe2wfn.md
-- [Interpolation points](https://jackmcarthur.github.io/lorrax/utilities/centroids/): manual/docs/utilities/centroids.md
-- [One-body utility (`onebody`)](https://jackmcarthur.github.io/lorrax/utilities/onebody/): manual/docs/utilities/onebody.md
 - [Bands / H-transform utility](https://jackmcarthur.github.io/lorrax/utilities/bands/): manual/docs/utilities/bands.md
 - [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
 - [Physics overview](https://jackmcarthur.github.io/lorrax/theory/physics/): manual/docs/theory/physics.md
@@ -71,6 +69,8 @@
 ## Unlisted pages (not in the sidebar)
 
 - [HSE06 references with Quantum ESPRESSO](https://jackmcarthur.github.io/lorrax/using/hse06-reference/): manual/docs/using/hse06-reference.md
+- [Interpolation points](https://jackmcarthur.github.io/lorrax/utilities/centroids/): manual/docs/utilities/centroids.md
+- [One-body utility (`onebody`)](https://jackmcarthur.github.io/lorrax/utilities/onebody/): manual/docs/utilities/onebody.md
 - [NSCF driver](https://jackmcarthur.github.io/lorrax/drivers/nscf/): manual/docs/drivers/nscf/index.md
 - [NSCF Input keywords](https://jackmcarthur.github.io/lorrax/drivers/nscf/keywords/): manual/docs/drivers/nscf/keywords.md
 - [NSCF Theory](https://jackmcarthur.github.io/lorrax/drivers/nscf/theory/): manual/docs/drivers/nscf/theory.md

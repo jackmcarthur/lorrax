@@ -40,17 +40,16 @@ coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
 
 [gw]
-calculation          = "qsgw"
+calculation          = "g0w0"       # or "qsgw" (with sc = { max_iter = 6, tol_ev = 0.005 })
 frequency_dependence = "tangential" # "gn_ppm" default on insulators
-restart              = "do_preprocessing"
+restart              = "do_preprocessing"   # auto-builds interp_points.dat and onebody.h5
 number_bands         = 200
 nval                 = 8
 ncond                = 24
 broadening           = 0.25         # eV
-sc                   = { max_iter = 6, tol_ev = 0.005 }
 ```
 
-Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5`, and avoid cutting through a degenerate set of bands. Omitting `nval` selects every valence band; setting a smaller `nval` skips deep semicore. `sigma_omega_range` is optional (defaulting to the requested QP band span $\pm 2$ eV), and its width divided by `broadening` controls real-axis $\Sigma$ runtime—leave `broadening = 0.25` eV unless you need sharper spectral resolution. Metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
+With `restart = "do_preprocessing"`, `lorrax gw` automatically selects the ISDF interpolation points (`interp_points.dat`) and computes all kinetic, ionic, and dipole matrix elements (`onebody.h5`) in one pass before Stage 1, reusing valid caches on restarts. For self-consistent QSGW set `calculation = "qsgw"` (tuned via `sc = { max_iter = 6, tol_ev = 0.005 }`); for electron–hole vertex corrections in $W$, set `screening = "bse_ladder"`. Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5`, and avoid cutting through a degenerate set of bands. Omitting `nval` selects every valence band; setting a smaller `nval` skips deep semicore. `sigma_omega_range` is optional (defaulting to the requested QP band span $\pm 2$ eV), and its width divided by `broadening` controls real-axis $\Sigma$ runtime—leave `broadening = 0.25` eV unless you need sharper spectral resolution. Metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
 
 ## Σ treatments {: #treatment }
 

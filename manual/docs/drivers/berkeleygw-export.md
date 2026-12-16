@@ -23,7 +23,7 @@ LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW
 
 ## Inverse dielectric matrix {: #epsmat }
 
-Add `[epsmat]` to `lorrax.in` and run `lorrax epsmat`. Inside a unified `lorrax.in`, `source_restart` defaults to `"."` and `parent_input_file` defaults to `lorrax.in`:
+Add `[epsmat]` to `lorrax.in` and run `srun -N 1 -n 4 --gpus-per-node=4 lorrax epsmat`. Inside a unified `lorrax.in`, `source_restart` defaults to `"."` and `parent_input_file` defaults to `lorrax.in`:
 
 ```toml
 [epsmat]

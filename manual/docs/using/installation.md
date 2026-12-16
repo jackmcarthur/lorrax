@@ -10,11 +10,7 @@ If you have access to `m4598` on NERSC Perlmutter, load the shared module—no b
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
-```
 
-Each job unpacks a pre-verified node-local runtime image once per node into `/tmp` (~7 s), bypassing Perlmutter's CFS/DVS metadata latency. Every user shares the precompiled NVRTC cubin store and verification stamp under `$LORRAX_PREFIX/share/lorrax/`, avoiding per-user compilation and venv startup wait. Login-node utilities run directly, and compute jobs launch with a single command:
-
-```bash
 lorrax qe2wfn                                    # login node: *.save/ -> WFN.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # compute node: 1 rank per GPU
 ```
@@ -44,6 +40,8 @@ bash config/perlmutter/module/install_image_module.sh \
 
 ### Frontier (OLCF) {: #frontier }
 
+**Slightly more testing is needed before this is available.**
+
 Frontier's eight-GCD MI250X nodes run bare-metal JAX 0.9.1 with `rocm-sdk 7.14.1` and ELPA for distributed eigensolves. Create the pinned Python 3.12 virtual environment following [`docs/installation/frontier.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/installation/frontier.md#fresh-python-installation), then build and certify both FFI legs:
 
 ```bash
@@ -68,7 +66,7 @@ lorrax gw                                        # single GPU or CPU
 # bash config/local/launch.sh -n 4 lorrax gw     # four-GPU workstation
 ```
 
-For CPU-only machines, run `uv sync` and compile `liblorrax_ffi_host.so` against your site MPI, parallel HDF5 ≥ 1.12, FFTW3-ABI, and ScaLAPACK. <span id="frontera"></span>TACC Frontera runs this CPU host leg inside Apptainer via the scripts and Slurm template in `config/frontera/`.
+For CPU-only machines, run `uv sync` and compile `liblorrax_ffi_host.so` against your site MPI, parallel HDF5 ≥ 1.12, FFTW3-ABI, and ScaLAPACK. <span id="frontera"></span>**Slightly more testing is needed before TACC Frontera is available** (CPU host leg inside Apptainer via `config/frontera/`).
 
 <span id="ffi"></span>
 

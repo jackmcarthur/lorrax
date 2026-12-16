@@ -97,9 +97,6 @@ Better left unset in LORRAX: because screening operates in the real-space ISDF b
 ### `[gw] screening` {: .kw data-type='"rpa" | "bse_ladder"' data-default='"rpa"' #screening }
 Screening diagrams: standard `"rpa"`, or `"bse_ladder"` for electron–hole ladder vertex corrections in $G_0W_0$ and $\mathrm{QSG}\hat{W}$ (time-reversal-symmetric insulators).
 
-### `[gw] relativity`, `bispinor_route` {: .kw data-type='"scalar" | "2c" | "4c"' data-default='"scalar", "bare_transverse"' #relativity }
-Standard non-relativistic or two-component spinor GW (`"scalar"`/`"2c"`), or four-component Dirac-current GW (`"4c"`, with `bispinor_route` `"bare_transverse"`, `"full_tangential"`, or `"full_static_cohsex"`).
-
 ### `[gw] sc` {: .kw data-type="table" data-default="{ max_iter = 30, tol_ev = 1e-4 }" #sc }
 QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval`; `"qp"` updates them), `frozen_core_bands` (`0`), `initial_qp_rotations_file`, and `head_update` (`"berry"`, `"dft_velocity"`, or `"off"`).
 
@@ -107,7 +104,12 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
 <span id="write_wfn"></span><span id="write_poles"></span>Optional extra outputs: `write_zeta` writes `tmp/zeta.h5` (only needed for `lorrax epsmat`/`bsemat`), `write_wfn` writes `WFN_qp.h5`, `write_poles` writes `tmp/screening/<label>_poles.h5`, and `write_qsgw_datasets` writes extra QSGW matrices to `sigma_mnk.h5`.
 
 ### `[system] wfn_file`, `pseudo_dir`, `verbose` {: .kw data-type="path, path, bool" data-default='"WFN.h5", auto, false' #wfn_file }
-<span id="pseudo_dir"></span><span id="verbose"></span><span id="interp_points_file"></span><span id="onebody_file"></span>Override the wavefunction path, `*.upf` pseudopotential directory, or verbose log output (`[gw] interp_points_file`, `onebody_file`, `hubbard_input`, and `hubbard_occupations` override default preprocessing paths).
+<span id="pseudo_dir"></span><span id="verbose"></span><span id="interp_points_file"></span><span id="onebody_file"></span>Override the wavefunction path, `*.upf` pseudopotential directory (needed for kinetic, ionic, and dipole matrix elements), or verbose log output (`[gw] interp_points_file`, `onebody_file`, `hubbard_input`, and `hubbard_occupations` override default preprocessing paths).
+
+<span id="relativity"></span>
+??? note "Experimental: 4-component Dirac-current GW (`relativity`, `bispinor_route`)"
+    - **`[gw] relativity`** (`"scalar" | "2c" | "4c"`, default `"scalar"`): standard non-relativistic or two-component spinor GW (`"scalar"`/`"2c"`), or four-component Dirac-current GW (`"4c"`).
+    - **`[gw] bispinor_route`** (`"bare_transverse" | "full_tangential" | "full_static_cohsex"`, default `"bare_transverse"`): transverse-current screening route under `relativity = "4c"`.
 
 ??? note "Expert options"
 

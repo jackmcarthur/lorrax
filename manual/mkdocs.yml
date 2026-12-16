@@ -63,6 +63,8 @@ extra_javascript:
 # llms.txt for developers/agents, but kept out of the user sidebar.
 not_in_nav: |
   /using/hse06-reference.md
+  /utilities/centroids.md
+  /utilities/onebody.md
   /drivers/nscf/index.md
   /drivers/nscf/keywords.md
   /drivers/nscf/theory.md
@@ -107,8 +109,6 @@ nav:
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
   - Utilities:
       - qe2wfn: utilities/qe2wfn.md
-      - interp-points: utilities/centroids.md
-      - onebody: utilities/onebody.md
       - bands (H-transform): utilities/bands.md
       - downfold: utilities/downfold.md
   - Theory:
