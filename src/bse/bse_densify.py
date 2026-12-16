@@ -1158,22 +1158,8 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         on_d = device_put_process_local(on.astype(np.int32), rep)
         g_d = device_put_process_local(g.astype(np.int32), rep)
 
-        def _eval_local(cF_l, rmu_l, gam_l, A_l, qc_l, on_l, g_l):
-            out = jnp.zeros((n, n_L, rmu_l.shape[0]), dtype=jnp.complex128)
-            if has_on:
-                F_on = (jnp.einsum("qm,mlu->qlu", A_l, cF_l)
-                        * jnp.exp(-1j * (qc_l @ rmu_l.T))[:, None, :])
-                out = out.at[on_l].set(F_on)
-            if has_g:
-                out = out.at[g_l].set(gam_l[None])
-            return out
-
-        A = jax.jit(
-            shard_map(_eval_local, mesh=mesh_xy,
-                      in_specs=(P(None, None, ('x', 'y')), P(('x', 'y'), None),
-                                P(None, ('x', 'y')), P(), P(), P(), P()),
-                      out_specs=P(None, None, ('x', 'y')), check_vma=False),
-            out_shardings=mu_sh)(cF_dev, rmu_dev, gam_dev, A_on_d, qc_on_d, on_d, g_d)
+        A = _srlr_terms_kernel(mesh_xy, int(n), int(n_L), has_on, has_g)(
+            cF_dev, rmu_dev, gam_dev, A_on_d, qc_on_d, on_d, g_d)
         return A, D, on.size
 
     A_c, D_c, n_on_c = terms(qc, v_c)
@@ -1224,6 +1210,31 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         extra=_log_block("detail", label="W densify (srlr)"),
     )
     return A_c, D_c, A_f, D_f
+
+
+@lru_cache(maxsize=32)
+def _srlr_terms_kernel(mesh_xy: Mesh, n: int, n_L: int, has_on: bool, has_g: bool):
+    """Cached ``shard_map`` kernel for SR/LR long-range channel evaluation."""
+    from jax import shard_map
+
+    mu_sh = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+
+    def _eval_local(cF_l, rmu_l, gam_l, A_l, qc_l, on_l, g_l):
+        out = jnp.zeros((n, n_L, rmu_l.shape[0]), dtype=jnp.complex128)
+        if has_on:
+            F_on = (jnp.einsum("qm,mlu->qlu", A_l, cF_l)
+                    * jnp.exp(-1j * (qc_l @ rmu_l.T))[:, None, :])
+            out = out.at[on_l].set(F_on)
+        if has_g:
+            out = out.at[g_l].set(gam_l[None])
+        return out
+
+    return jax.jit(
+        shard_map(_eval_local, mesh=mesh_xy,
+                  in_specs=(P(None, None, ('x', 'y')), P(('x', 'y'), None),
+                            P(None, ('x', 'y')), P(), P(), P(), P()),
+                  out_specs=P(None, None, ('x', 'y')), check_vma=False),
+        out_shardings=mu_sh)
 
 
 def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):

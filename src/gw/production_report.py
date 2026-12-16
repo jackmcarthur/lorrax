@@ -1801,8 +1801,10 @@ _STAGE_OF = (
                "input + run setup", "input & deck setup")),
     ("ISDF basis and bare Coulomb", (
         "restart load", "wavefunction I/O", "wavefunctions", "wavefunctions + I/O",
-        "ISDF setup + I/O", "fit ISDF basis zeta_q,mu(G)", "fit transverse zeta_q,mu(G)",
-        "zeta", "zeta fit", "zeta transverse",
+        "ISDF kernel precompile", "ISDF setup + I/O",
+        "fit ISDF basis zeta_q,mu(G)", "backfill ISDF basis zeta_q,mu(G)",
+        "fit transverse zeta_q,mu(G)", "backfill transverse zeta_q,mu(G)",
+        "zeta", "zeta fit", "zeta backfill", "zeta transverse", "zeta backfill transverse",
         "Coulomb matrix <zeta|V_q|zeta>", "V(q)", "bare Coulomb V(q)",
     )),
     ("Quadrature & q->0 head", (
@@ -2678,15 +2680,24 @@ class GWProductionReport(ProductionReport):
         isdf_total = top_level("gw_jax.isdf")
         zeta = total(lambda r: r["name"] == "gw_jax.zeta_fit_chunked"
                      and tuple(r.get("path", ()))[:1] == ("gw_jax.isdf",))
+        zeta_backfill = total(
+            lambda r: r["name"] == "gw_jax.restart_zeta_backfill"
+            and tuple(r.get("path", ()))[:1] == ("gw_jax.isdf",))
         zeta_transverse = outer_prefixed(
             "gw_jax.zeta_fit_transverse", within="gw_jax.isdf")
+        zeta_backfill_t = total(
+            lambda r: r["name"] == "gw_jax.restart_zeta_backfill_transverse"
+            and tuple(r.get("path", ()))[:1] == ("gw_jax.isdf",))
+        isdf_precompile = outer_prefixed(
+            "gw_jax.isdf_precompile", within="gw_jax.isdf")
         # The bispinor's CC and TT tiles (V_q_compute_cc / _tt) are V(q) too.
         v_q = outer_prefixed("gw_jax.V_q_compute", within="gw_jax.isdf")
         restart_load = total(
             lambda r: r["name"] == "gw_jax.restart_load"
             and tuple(r.get("path", ()))[:1] == ("gw_jax.isdf",))
         isdf_support = (
-            isdf_total - zeta - zeta_transverse - v_q - restart_load).floor()
+            isdf_total - zeta - zeta_backfill - zeta_transverse - zeta_backfill_t
+            - isdf_precompile - v_q - restart_load).floor()
 
         screening_total = top_level("gw_jax.screening")
         # A tangential bank or lazy static W(0) persist may call chi/W owners
@@ -2790,9 +2801,12 @@ class GWProductionReport(ProductionReport):
                 ("pre-main + imports", setup_imp),
                 ("input + run setup", setup_in),
                 ("zeta", zeta),
+                ("zeta backfill", zeta_backfill),
                 ("zeta transverse", zeta_transverse),
+                ("zeta backfill transverse", zeta_backfill_t),
                 ("V(q)", v_q),
                 ("restart load", restart_load),
+                ("ISDF kernel precompile", isdf_precompile),
                 ("ISDF setup + I/O", isdf_support),
                 ("minimax tau-quadrature", minimax),
                 ("DFT head & wings (q->0)", head_dft),
@@ -2929,8 +2943,11 @@ class GWProductionReport(ProductionReport):
                 ("input & deck setup", setup_in),
                 ("restart load", restart_load),
                 ("wavefunction I/O", isdf_support),
+                ("ISDF kernel precompile", isdf_precompile),
                 ("fit ISDF basis zeta_q,mu(G)", zeta),
+                ("backfill ISDF basis zeta_q,mu(G)", zeta_backfill),
                 ("fit transverse zeta_q,mu(G)", zeta_transverse),
+                ("backfill transverse zeta_q,mu(G)", zeta_backfill_t),
                 ("Coulomb matrix <zeta|V_q|zeta>", v_q),
                 ("minimax tau-quadrature", minimax),
                 ("DFT head & wings (q->0)", head_dft),

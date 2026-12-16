@@ -204,6 +204,29 @@ def _real_range(columns, rtol=_RANK_DROP_RTOL):
     return U[:, s > rtol * max(s[0], 1e-300)]
 
 
+def _solve_triangular_np(T: np.ndarray, B: np.ndarray, *, lower: bool = True) -> np.ndarray:
+    """Exact pure-NumPy triangular solve ``T X = B`` (forward/backward substitution, zero SciPy).
+
+    Matches ``scipy.linalg.solve_triangular`` to machine precision without LU
+    pivoting overhead or rounding drift on ill-conditioned Cholesky factors.
+    """
+    n = T.shape[0]
+    is_1d = (B.ndim == 1)
+    rhs = np.asarray(B, dtype=np.result_type(T.dtype, B.dtype))
+    if is_1d:
+        rhs = rhs[:, None]
+    X = np.empty_like(rhs)
+    if lower:
+        for i in range(n):
+            acc = rhs[i] if i == 0 else rhs[i] - T[i, :i] @ X[:i]
+            X[i] = acc / T[i, i]
+    else:
+        for i in range(n - 1, -1, -1):
+            acc = rhs[i] if i == n - 1 else rhs[i] - T[i, i + 1:] @ X[i + 1:]
+            X[i] = acc / T[i, i]
+    return X[:, 0] if is_1d else X
+
+
 def solve_projected_definite(Mr, S, n_roots):
     """Lowest positive roots of ``M_r c = omega (i S) c``, Eq. (3), for a
     positive definite ``M_r``.
@@ -227,20 +250,18 @@ def solve_projected_definite(Mr, S, n_roots):
 
     Raises ``numpy.linalg.LinAlgError`` when ``M_r`` is not positive definite.
     """
-    import scipy.linalg as sla
-
     if Mr.shape[0] == 0 or int(n_roots) <= 0:
         return np.empty(0, dtype=float), np.empty((Mr.shape[0], 0), dtype=complex)
     L = np.linalg.cholesky(Mr)
-    T = sla.solve_triangular(L, S, lower=True)
-    Sh = sla.solve_triangular(L, T.T, lower=True).T
+    T = _solve_triangular_np(L, S, lower=True)
+    Sh = _solve_triangular_np(L, T.T, lower=True).T
     mu, Yv = np.linalg.eigh(0.5j * (Sh - Sh.T))
     mu, Yv = mu[::-1], Yv[:, ::-1]
     keep = int(min(n_roots, np.sum(mu > 1e-14 * max(mu[0], 0.0))))
     if keep == 0:
         return np.empty(0, dtype=float), np.empty((Mr.shape[0], 0), dtype=complex)
     mu, Yv = mu[:keep], Yv[:, :keep]
-    C = sla.solve_triangular(L.T, Yv, lower=False) / np.sqrt(2.0 * mu)[None, :]
+    C = _solve_triangular_np(L.T, Yv, lower=False) / np.sqrt(2.0 * mu)[None, :]
     return 1.0 / mu, C
 
 
@@ -256,20 +277,18 @@ def solve_pencil_definite(G, St, n_roots):
     pencil holds), and ``C`` (m, k) complex with ``c_i^H St c_j = delta_ij``.
     Raises ``numpy.linalg.LinAlgError`` when ``G`` is not positive definite.
     """
-    import scipy.linalg as sla
-
     if G.shape[0] == 0 or int(n_roots) <= 0:
         return np.empty(0, dtype=float), np.empty((G.shape[0], 0), dtype=complex)
     L = np.linalg.cholesky(G)
-    T = sla.solve_triangular(L, St, lower=True)
-    Sh = sla.solve_triangular(L, T.conj().T, lower=True).conj().T
+    T = _solve_triangular_np(L, St, lower=True)
+    Sh = _solve_triangular_np(L, T.conj().T, lower=True).conj().T
     mu, Yv = np.linalg.eigh(0.5 * (Sh + Sh.conj().T))
     mu, Yv = mu[::-1], Yv[:, ::-1]
     keep = int(min(n_roots, np.sum(mu > 1e-14 * max(mu[0], 0.0))))
     if keep == 0:
         return np.empty(0, dtype=float), np.empty((G.shape[0], 0), dtype=complex)
     mu, Yv = mu[:keep], Yv[:, :keep]
-    C = sla.solve_triangular(L.conj().T, Yv, lower=False) / np.sqrt(mu)[None, :]
+    C = _solve_triangular_np(L.conj().T, Yv, lower=False) / np.sqrt(mu)[None, :]
     return 1.0 / mu, C
 
 
@@ -292,9 +311,7 @@ def _metric_orthonormal(V, St):
     except np.linalg.LinAlgError:
         diag_safe = np.maximum(np.abs(np.real(np.diag(G))), np.finfo(float).tiny)
         return V / np.sqrt(diag_safe)[None, :]
-    import scipy.linalg as sla
-
-    return sla.solve_triangular(R, V.T, trans="T", lower=False).T
+    return _solve_triangular_np(R.T, V.T, lower=True).T
 
 
 def _sigma_orthonormal(V, S):
@@ -551,11 +568,9 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True,
         general solve).
     reals : (2,) — ``lam_min(M_r)`` and the positive-definiteness floor.
     """
-    import scipy.linalg as sla
-
     m, nb = Mr.shape[0], n_block
     scale = float(np.max(np.abs(np.diag(Mr))))
-    lam_min = float(sla.eigh(Mr, eigvals_only=True, subset_by_index=[0, 0])[0])
+    lam_min = float(np.linalg.eigvalsh(Mr)[0])
     floor = PD_RTOL * scale
     definite = lam_min > floor
     solve = _solve_projected if paired else _solve_pencil

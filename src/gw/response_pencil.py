@@ -254,7 +254,6 @@ class DevicePencils:
                              "would run in complex64 and every rule decision would move; refusing.")
         size = int(size)
         if size <= _host_pencil_max_size():
-            import scipy.linalg as sla
             from minimax import RESPONSE_RULE_CAPACITY
             zps_arr = np.asarray(zps, dtype=np.complex128)
             cols = np.asarray(columns, dtype=np.int64)
@@ -266,11 +265,11 @@ class DevicePencils:
                     blocks, shifted = [], []
                     for zp in zps_arr:
                         block = 1.0 / (base - zp)
-                        scale = 1.0 / sla.norm(block)
+                        scale = 1.0 / np.linalg.norm(block)
                         blocks.append(scale * block)
                         shifted.append(scale / (base + float(step) - zp))
-                    q, r = sla.qr(np.hstack(blocks).conj().T, mode="economic", check_finite=False)
-                    u, s, wh = sla.svd(r.conj().T, check_finite=False)
+                    q, r = np.linalg.qr(np.hstack(blocks).conj().T, mode="reduced")
+                    u, s, wh = np.linalg.svd(r.conj().T, full_matrices=False)
                     rk = min(rank, len(s))
                     s_out = s[:rk]
                     shift = u[:, :rk].conj().T @ (np.hstack(shifted) @ q) @ wh[:rk].conj().T
