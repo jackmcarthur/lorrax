@@ -1,6 +1,6 @@
 # Ladder vertex corrections
 
-`[gw] screening = "bse_ladder"` Vertex-corrected screening $W^{\mathrm{BSE}}$ summing electron–hole ladder diagrams inside $W$ for $G_0W_0$ and $\mathrm{QSG\hat{W}}$.
+`[gw] screening = "bse_ladder"` Vertex-corrected screening $W^{\mathrm{BSE}}$ summing electron–hole ladder diagrams inside $W$ for $G_0W_0$ and $\mathrm{QSG}\hat{W}$.
 {: .page-summary }
 
 The random-phase approximation screens the Coulomb interaction through independent virtual electron–hole pairs. Omitting their mutual attraction systematically underestimates dielectric constants and overshoots quasiparticle gaps in QSGW [3, 4]. That omission bites hardest whenever excitonic correlation reshapes screening itself—in strongly correlated transition-metal and ionic oxides, wide-gap insulators, and excitonic insulators bordering a condensate. Summing repeated electron–hole scattering inside the polarizability upgrades $W^{\mathrm{RPA}}$ to $W^{\mathrm{BSE}}$ ($\hat{W}$) while preserving $\Sigma=iGW$ [1, 2, 4].
@@ -28,7 +28,7 @@ $$
 \bar{W}^c_{00}(z)=\left\langle\frac{v(\bq)^2 q_a\Xi_{ab}(z)q_b}{1-v(\bq)q_a\Xi_{ab}(z)q_b}\right\rangle_{\mathrm{mBZ}}.
 $$
 
-In self-consistent $\mathrm{QSG\hat{W}}$ (`calculation = "qsgw"`), each map rebuilds the RPA rung, QP-basis ladder resolvent, and QP velocity head (`head_correction = "full"` requires `sc.head_update != "off"`).
+In self-consistent $\mathrm{QSG}\hat{W}$ (`calculation = "qsgw"`), each map rebuilds the RPA rung, QP-basis ladder resolvent, and QP velocity head (`head_correction = "full"` requires `sc.head_update != "off"`).
 
 ## Matrix-free scaling {: #scaling }
 
@@ -36,7 +36,7 @@ A dense $N_t\times N_t$ Bethe–Salpeter kernel ($N_t=n_v n_c N_k$) scales as $O
 
 ## Enabling $W^{\mathrm{BSE}}$ in LORRAX {: #lorrax }
 
-Activate ladder screening in `lorrax.in` via `[gw] screening = "bse_ladder"`—or equivalently `[expert] screening_diagrams = "w_bse"` (with `"w_rpa_resolvent"` for one-shot cross-checks). Both $G_0W_0$ and $\mathrm{QSG\hat{W}}$ support `"tangential"`, `"cohsex"`, and `"gn_ppm"`, requiring a time-reversal-symmetric scalar or two-component insulator, orbit-closed points, and a bound `data-file-schema.xml` on spinor decks.
+Activate ladder screening in `lorrax.in` via `[gw] screening = "bse_ladder"`—or equivalently `[expert] screening_diagrams = "w_bse"` (with `"w_rpa_resolvent"` for one-shot cross-checks). Both $G_0W_0$ and $\mathrm{QSG}\hat{W}$ support `"tangential"`, `"cohsex"`, and `"gn_ppm"`, requiring a time-reversal-symmetric scalar or two-component insulator, orbit-closed points, and a bound `data-file-schema.xml` on spinor decks.
 
 While $\Sigma$ uses $W^{\mathrm{BSE}}$, `tmp/interactions.h5` keeps the RPA rung in `W0_qmunu` (storing static ladder screening as `W0_ladder_qmunu` on static/PPM runs for `[expert] bse_screening_diagrams = "w_bse"`). Solving $N_\mu$ probes per irreducible $\bq$ and frequency makes ladder screening costlier than Dyson RPA; tune `LORRAX_LADDER_PROBE_CHUNK` to cap GPU memory.
 

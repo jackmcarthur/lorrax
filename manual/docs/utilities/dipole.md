@@ -34,13 +34,20 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody # Perlmutter
 
 Physics settings inherit from `lorrax.in` `[system]` and `[gw]` (`number_bands`, `nval`, `ncond`, `coulomb_truncation`, `pseudo_dir`). For DFT+$U$ (`nspinor = 2`, `ortho-atomic` UPFs), set `[gw]` <span id="other-features"></span>`hubbard_input` and `hubbard_occupations` so $\partial_\bk V^{\mathrm U}$ enters `/dipole`. Legacy `lorrax dipole` remains available for standalone `dipole.h5`.
 
-| Flag | Default | Purpose |
-|---|---|---|
-| `-i`, `-o` | `./lorrax.in`, `onebody.h5` | Input deck and output HDF5 (`onebody.out` beside it). |
-| `--components`, `--with-hall` | all three, off | Select groups from `{kin_ion,dipole,parallel_transport,hall}`; append 4c `/hall`. |
-| `--pseudo-dir`, `--parallel-transport-bands` | inherited, `0` (auto) | `*.upf` directory; explicit band count for `/parallel_transport`. |
-| `--dipole-band-rows N` | `0` (square) | Cap rows to `(3,nk,N,nb)` for large $G_0W_0$ heads ($N\ge n_{\mathrm{occ}}$); refused by QSGW and BSE. |
-| <span id="-skip-vnl"></span><span id="skip-vnl"></span>`--skip-vnl` | off | Bare $\hat{p}_\alpha$ for BGW `use_momentum` tests; forbidden for the GW head, DFT+$U$, or Berry connection. |
+### `-i`, `-o` {: .kw data-type="path, path" data-default="./lorrax.in, onebody.h5" #dip_io }
+Input deck and output HDF5 container (`onebody.out` written beside it).
+
+### `--components`, `--with-hall` {: .kw data-type="csv, flag" data-default="all three, off" #dip_comp }
+Select groups from `kin_ion`, `dipole`, `parallel_transport`, `hall`; `--with-hall` appends the 4c `/hall` pseudovector.
+
+### `--pseudo-dir`, `--parallel-transport-bands` {: .kw data-type="path, int" data-default="inherited, 0 (auto)" #dip_psp }
+Directory holding `*.upf` files; explicit band count for `/parallel_transport`.
+
+### `--dipole-band-rows` {: .kw data-type="int" data-default="0 (square)" #dip_rows }
+Cap rows to `(3, nk, N, nb)` for large $G_0W_0$ heads ($N \ge n_{\mathrm{occ}}$; refused by QSGW and BSE).
+
+### `--skip-vnl` {: .kw data-type="flag" data-default="off" #-skip-vnl }
+<span id="skip-vnl"></span>Bare $\hat{p}_\alpha$ for BerkeleyGW `use_momentum` tests; forbidden for the GW head, DFT+$U$, or Berry connection.
 
 ## Outputs and checks {: #output }
 

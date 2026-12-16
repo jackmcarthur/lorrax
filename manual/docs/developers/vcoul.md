@@ -109,7 +109,7 @@ build_v_head_miniBZ_fn_3d(kgrid, bvec, cell_volume, *, nmc=2**18, seed=42) -> he
 | `wrap_points_to_voronoi(randcart, bvec, nmax=1)` | jitted Voronoi fold (`nmax=3` matches BGW `ncell`) |
 | `minibz_voronoi_batches(bvec, kgrid, *, nsamples=2**18, method="sobol", qmc_reps=10, nmax=1, is_2d=False, seed_offset=0)` | list of `(N, 3)` Cartesian $\delta\bq$ replicate batches (`sample_minibz_qpoints` accepts `CoulombGeometry` and `stream_reps=True`) |
 | `minibz_inscribed_sphere_r2(bvec, kgrid, *, is_2d=False)` | squared inscribed radius ($\text{bohr}^{-2}$) |
-| `minibz_average(shift_cart, dq_batches, *, kind, celvol, n_kpts, q0sph2, alpha=None, zc=None, analytic_sphere=False, adaptive=True, n_coarse=250000)` | BGW `minibzaverage.f90` cell average $\langle v(\text{shift}+\delta\bq)\rangle$ in bare units (`kind = "bulk_3d"\|"bulk_3d_lr"\|"slab"\|"slab_lr"`) |
+| `minibz_average(shift_cart, dq_batches, *, kind, celvol, n_kpts, q0sph2, alpha=None, zc=None, analytic_sphere=False, adaptive=True, n_coarse=250000)` | BGW `minibzaverage.f90` cell average $\langle v(\text{shift}+\delta\bq)\rangle$ in bare units (`kind`: `"bulk_3d"`, `"bulk_3d_lr"`, `"slab"`, or `"slab_lr"`) |
 | `minibz_moment_tensor(shift_cart, dq_batches, *, kind, celvol, n_kpts, q0sph2, alpha=None, zc=None, analytic_sphere=False, adaptive=True, n_coarse=250000)` | `(3, 3)` tensor $\langle v(\bq) q_a q_b \rangle$ in bare units |
 | `minibz_coulomb_moment(bvec, kgrid, *, is_2d=False, ndirections=8192)` | `(3, 3)` Coulomb-weighted second moment $Q_{ab}$ ($\text{bohr}^{-2}$) |
 | `_minibz_kernel_bare(shift_cart, dq_cart, *, kind, alpha=None, zc=None)` | `(v, len2)` raw bare kernel on a batch |

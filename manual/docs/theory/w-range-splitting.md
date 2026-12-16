@@ -8,7 +8,7 @@
 <figcaption markdown="span"><strong>Fig. B4.</strong> Densifying static $W(0)$: coarse screening (1), Schur complement on $\bG_L$ yielding $P$, $D$, and $\tilde\zeta$ (2), and direct real-space assembly of $W_\bR^{\mathrm{fi}}$ with the fine $\Gamma$ head (3).</figcaption>
 </figure>
 
-Exciton binding energies demand far denser $\bk$ grids than GW gaps, especially in 2D semiconductors where screening varies steeply near $\Gamma$. Plane-wave dual-grid BSE interpolates kernel elements onto fine wavefunctions (`WFN_fi`/`WFNq_fi`), yet inherits the coarse-grid binding error [2]. LORRAX obviates both fine-grid DFT files: because its matrix-free BSE acts directly with real-space $W_\bR(\mu,\nu)$, it densifies static $W(0)$ itself from $\bq_{\mathrm{co}}$ to $\bq_{\mathrm{fi}}$.
+Exciton binding energies demand far denser $\bk$ grids than GW gaps, especially in 2D semiconductors where screening varies steeply near $\Gamma$. Plane-wave dual-grid BSE interpolates kernel elements onto fine wavefunctions (`WFN_fi`/`WFNq_fi`), yet inherits the coarse-grid binding error [2]. LORRAX removes the need for both fine-grid DFT files: because its matrix-free BSE acts directly with real-space $W_\bR(\mu,\nu)$, it densifies static $W(0)$ itself from $\bq_{\mathrm{co}}$ to $\bq_{\mathrm{fi}}$.
 
 ## Separating short- and long-range screening {: #overview }
 

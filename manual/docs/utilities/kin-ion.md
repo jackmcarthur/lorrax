@@ -34,13 +34,17 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody # Perlmutter
 
 Physics settings inherit from `lorrax.in` `[system]` (`coulomb_truncation`, `kgrid`, `kshift`, `pseudo_dir`) and `[gw]` (`nval`, `ncond`, or <span id="number_bands_protected"></span>`number_bands_protected`). Legacy `lorrax kin-ion` remains available to write standalone `kin_ion.h5`.
 
-| Flag | Default | Purpose |
-|---|---|---|
-| `-i`, `-o` | `./lorrax.in`, `onebody.h5` | Input deck and output HDF5 container. |
-| `--components` | `kin_ion,dipole,parallel_transport` | Comma-separated subset of `{kin_ion,dipole,parallel_transport,hall}`. |
-| `--pseudo-dir` | `[system] pseudo_dir` | `*.upf` directory (fallback: deck dir, `../qe/scf`, `../qe/nscf`). |
-| `--sys-dim` | inherited | Confirm boundary dimensionality (`0`, `2`, or `3`). |
-| `--report-file` | `onebody.out` | Custom path for the human-readable report. |
+### `-i`, `-o` {: .kw data-type="path, path" data-default="./lorrax.in, onebody.h5" #ki_io }
+Input deck and output HDF5 container.
+
+### `--components` {: .kw data-type="csv" data-default="kin_ion,dipole,parallel_transport" #ki_comp }
+Comma-separated subset of `kin_ion`, `dipole`, `parallel_transport`, and `hall`.
+
+### `--pseudo-dir` {: .kw data-type="path" data-default="[system] pseudo_dir" #ki_psp }
+Directory holding `*.upf` files (falls back to deck dir, `../qe/scf`, `../qe/nscf`).
+
+### `--sys-dim`, `--report-file` {: .kw data-type="0 | 2 | 3, path" data-default="inherited, onebody.out" #ki_misc }
+Confirm boundary dimensionality and override the text report path.
 
 ## Outputs and checks {: #output }
 

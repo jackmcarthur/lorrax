@@ -26,7 +26,7 @@ Converged band sums span hundreds of eV—537 silicon bands at 25 Ry reach 320 e
 
 <figure class="flowchart" markdown>
 [![The poles of G and the three prescriptions in time](../assets/figures/theory-timefreq-prescriptions.png)](../assets/figures/theory-timefreq-prescriptions.png)
-<figcaption><strong>Fig. 1.</strong> Poles of time-ordered $G$ shifted by $\eta$ (a), contrasting imaginary-time decay (b), $\eta$-damped real time setting horizon $T$ and step $\Delta t$ (c), and undamped exact real time (d).</figcaption>
+<figcaption markdown="span"><strong>Fig. 1.</strong> Poles of time-ordered $G$ shifted by $\eta$ (a), contrasting imaginary-time decay (b), $\eta$-damped real time setting horizon $T$ and step $\Delta t$ (c), and undamped exact real time (d).</figcaption>
 </figure>
 
 <span id="sampling-count"></span>Resolving bandwidth $B$ to tolerance $\varepsilon$ on a uniform real-time grid requires horizon $T = \ln(1/\varepsilon)/\eta$ and anti-aliasing step $\Delta t \le 2\pi/B$ [4]:
@@ -52,7 +52,7 @@ Minimizing the worst-case error over $\{t_i, w_i\}$ yields an equioscillating mi
 
 <figure class="flowchart" markdown>
 [![Error of the minimax rule and generic rules](../assets/figures/theory-timefreq-laplace-error.png)](../assets/figures/theory-timefreq-laplace-error.png)
-<figcaption><strong>Fig. 2.</strong> Minimax equioscillation for $1/x$ at $N = 11$ (a) and worst-case error versus $N$ (b), demonstrating logarithmic growth from $R = 10^2$ to $10^4$.</figcaption>
+<figcaption markdown="span"><strong>Fig. 2.</strong> Minimax equioscillation for $1/x$ at $N = 11$ (a) and worst-case error versus $N$ (b), demonstrating logarithmic growth from $R = 10^2$ to $10^4$.</figcaption>
 </figure>
 
 ## Product windows and bent-contour rules for Σ {: #windows }
@@ -65,14 +65,14 @@ $$
 
 <figure class="flowchart" markdown>
 [![Product windows of one branch of Σ](../assets/figures/theory-timefreq-windows.png)](../assets/figures/theory-timefreq-windows.png)
-<figcaption><strong>Fig. 3.</strong> Empty $\omega \ge E_F$ branch in Si partitioned into a resonant square (110 nodes) plus state (8) and pole (11) sign-definite tails—129 nodes total versus 187 for one global window.</figcaption>
+<figcaption markdown="span"><strong>Fig. 3.</strong> Empty $\omega \ge E_F$ branch in Si partitioned into a resonant square (110 nodes) plus state (8) and pole (11) sign-definite tails—129 nodes total versus 187 for one global window.</figcaption>
 </figure>
 
 <span id="sigma-boxes"></span>Each box rule $Q(d) = \sum_i w_i e^{it_i d}$ builds on the cotangent-plus-remainder representation [4]. Near resonance, trapezoid nodes follow a bent contour dipping below the real axis—attenuating the high-energy flank while bounding narrow-side growth—paired with compact imaginary-axis Gauss sets (Fig. 4). Sign-definite boxes instead use rotated elliptic-decay nodes whose count scales with $\ln|d|$; lower-half-plane occupied branches take the conjugate rule.
 
 <figure class="flowchart" markdown>
 [![Denominators near and far from resonance](../assets/figures/theory-timefreq-sigma-kinds.png)](../assets/figures/theory-timefreq-sigma-kinds.png)
-<figcaption><strong>Fig. 4.</strong> Si rules ($\eta = 0.25$ eV, $\varepsilon_\Sigma = 10^{-4}$): 8 log-spaced rotated nodes on a sign-definite tail (a) versus 110 bent-contour and imaginary-axis nodes near resonance (b–c).</figcaption>
+<figcaption markdown="span"><strong>Fig. 4.</strong> Si rules ($\eta = 0.25$ eV, $\varepsilon_\Sigma = 10^{-4}$): 8 log-spaced rotated nodes on a sign-definite tail (a) versus 110 bent-contour and imaginary-axis nodes near resonance (b–c).</figcaption>
 </figure>
 
 Boundary least-squares weights are certified on each box boundary to $\sup_{d\in\partial\mathrm{box}} \rho(d)|Q(d) - 1/d| \le \varepsilon_\Sigma$ under strict weight-norm stability bounds, with $\rho(d) = \eta_{\min}$ near resonance and $\rho(d) = |d|$ on sign-definite tails. Isolating the tails certifies true relative accuracy $\varepsilon_\Sigma$ across the high-energy background rather than $\varepsilon_\Sigma |d|/\eta$; any uncertified box halts during planning.

@@ -7,7 +7,7 @@ Setting `[gw] frequency_dependence = "cd"` (<span class="status in-progress">In 
 
 <figure class="flowchart" markdown>
 [![Contour-deformation self-energy](../assets/figures/g17.png)](../assets/figures/g17.png)
-<figcaption><strong>Fig. G17.</strong> ISDF contour deformation: imaginary nodes and Hermite knots (1), chunk-streamed $\chi^0$ and Dyson $W^c, \partial_s W^c$ (2), imaginary, anchor, and residue sums (3), and on-shell finalization (4).</figcaption>
+<figcaption markdown="span"><strong>Fig. G17.</strong> ISDF contour deformation: imaginary nodes and Hermite knots (1), chunk-streamed $\chi^0$ and Dyson $W^c, \partial_s W^c$ (2), imaginary, anchor, and residue sums (3), and on-shell finalization (4).</figcaption>
 </figure>
 
 ## Imaginary-axis split and anchor {: #contour }

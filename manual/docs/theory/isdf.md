@@ -21,7 +21,7 @@ LORRAX auto-discovers `interp_points.dat` (from `[interp_points]`, default `p_to
 
 <figure class="flowchart" markdown>
 [![ζ fit and bare Coulomb (route G)](../assets/figures/g1.png)](../assets/figures/g1.png)
-<figcaption><strong>Fig. G1.</strong> Route-G $\zeta$ fit: (1) form projectors $P^X_\bk(\br_\mu,\bG)$, (2) build $C_\bq, Z_\bq$ via $\bk$-convolution and solve per $\bG$-tile, and (3) contract into $V_\bq$.</figcaption>
+<figcaption markdown="span"><strong>Fig. G1.</strong> Route-G $\zeta$ fit: (1) form projectors $P^X_\bk(\br_\mu,\bG)$, (2) build $C_\bq, Z_\bq$ via $\bk$-convolution and solve per $\bG$-tile, and (3) contract into $V_\bq$.</figcaption>
 </figure>
 
 <span id="isdf-normal"></span>Minimizing the squared residual over $\bk$ and $L \times R$ yields $\sum_\nu C_\bq(\br_\mu,\br_\nu)\,\zeta_{\bq\nu}(\bG) = Z_\bq(\br_\mu,\bG)$ directly in $\bG$-space. To avoid enumerating band pairs or storing real-space wavefunctions, LORRAX factors band sums through single-window projectors $P^X_\bk(\br_\mu,\bG) = \sum_{n\in X}\psi_{n\bk}(\br_\mu)\overline{c_{n\bk}(\bG)}$. <span id="isdf-kconv"></span>Transforming $P^X_\bk$ to the Born–von Kármán lattice $\bR$ turns $C_\bq$ and $Z_\bq$ into $O(N_k\log N_k)$ correlations:
@@ -46,7 +46,7 @@ $$
 
 with $v(\bq+\bG) = 8\pi/|\bq+\bG|^2$ in 3D bulk (or slab/box-truncated kernels for 2D/0D) and `bare_coulomb_cutoff <= zeta_cutoff <= ecutrho`. Applying $C_\bq^+$ per $\bG$-tile and contracting through $\zeta$ keeps round-off linear rather than quadratic in $\kappa(C_\bq)$.
 
-Crucially, `tmp/zeta.h5` is **not** written by default (`[gw] write_zeta = false`): LORRAX computes $\zeta_{\bq\mu}(\bG)$ on the fly per $\bq$-point and writes $V_\bq$, static $W_\bq(0)$, heads, and compact low-$\bG$ slab shells to `tmp/interactions.h5`. GW restarts, BSE (`kgrid_fine`), exciton bands, and downfolding all run solely from `tmp/interactions.h5`; enable `write_zeta = true` only for BerkeleyGW exports (`lorrax epsmat`/`bsemat`). <span id="isdf-head"></span>In 3D bulk (`mc_average_vcoul_body = true`), the $\bq+\bG\to 0$ slot uses the mini-BZ average $\langle v\rangle$ while retaining $\zeta(\bG=0)$ for the analytic head ([q → 0 head](q0-head.md)); $V_{-\bq} = \overline{V_\bq}$ verifies the fit independently of time reversal.
+`tmp/zeta.h5` is **not** written by default (`[gw] write_zeta = false`): LORRAX computes $\zeta_{\bq\mu}(\bG)$ on the fly per $\bq$-point and writes $V_\bq$, static $W_\bq(0)$, heads, and compact low-$\bG$ slab shells to `tmp/interactions.h5`. GW restarts, BSE (`kgrid_fine`), exciton bands, and downfolding all run solely from `tmp/interactions.h5`; enable `write_zeta = true` only for BerkeleyGW exports (`lorrax epsmat`/`bsemat`). <span id="isdf-head"></span>In 3D bulk (`mc_average_vcoul_body = true`), the $\bq+\bG\to 0$ slot uses the mini-BZ average $\langle v\rangle$ while retaining $\zeta(\bG=0)$ for the analytic head ([q → 0 head](q0-head.md)); $V_{-\bq} = \overline{V_\bq}$ verifies the fit independently of time reversal.
 
 ## Sizing heuristic, accuracy, and pitfalls {: #isdf-accuracy }
 
@@ -54,14 +54,14 @@ Crucially, `tmp/zeta.h5` is **not** written by default (`[gw] write_zeta = false
 
 <figure class="flowchart" markdown>
 [![Σx error against N_μ/S](../assets/figures/theory-isdf-sigmax-accuracy.png)](../assets/figures/theory-isdf-sigmax-accuracy.png)
-<figcaption>RMS (top) and max (bottom) near-gap $\Sigma^x$ error vs. unrefined $N_\mu/S$ for $\mathrm{CrI}_3$, $\mathrm{NiPS}_3$, and CrSBr (diamonds: QR; dashed: 5 meV).</figcaption>
+<figcaption markdown="span">RMS (top) and max (bottom) near-gap $\Sigma^x$ error vs. unrefined $N_\mu/S$ for $\mathrm{CrI}_3$, $\mathrm{NiPS}_3$, and CrSBr (diamonds: QR; dashed: 5 meV).</figcaption>
 </figure>
 
 Four-component transverse bare exchange $\Sigma^B$ converges just as rapidly, reaching 1% RMS by $1.1\text{–}1.7\,S$ unrefined points and fewer with refinement.
 
 <figure class="flowchart" markdown>
 [![Σ^B error against N_μ/S](../assets/figures/theory-isdf-sigmab-convergence.png)](../assets/figures/theory-isdf-sigmab-convergence.png)
-<figcaption>Diagonal RMS relative error of transverse exchange $\Sigma^B$ vs. unrefined current-mode $N_\mu/S$ for $\mathrm{MoS}_2$ ($S = 226$) and $\mathrm{CrI}_3$ ($S = 769$).</figcaption>
+<figcaption markdown="span">Diagonal RMS relative error of transverse exchange $\Sigma^B$ vs. unrefined current-mode $N_\mu/S$ for $\mathrm{MoS}_2$ ($S = 226$) and $\mathrm{CrI}_3$ ($S = 769$).</figcaption>
 </figure>
 
 <span id="isdf-selection-window"></span>This is precisely why selection-window hygiene matters as much as $N_\mu$. Picking points on a window narrower than the GW band sum leaves $\Sigma^x$ and the Gram rank deceptively intact while inducing a catastrophic gap collapse. On 1024-band $\mathrm{MoS}_2$ at 897 orbits, selecting on 52 bands drives `eqp1` from 3.455 eV down to −0.364 eV; always span the full `WFN.h5` band window.

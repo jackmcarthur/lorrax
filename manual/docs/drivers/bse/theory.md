@@ -14,7 +14,7 @@ Every operator entering the optical ($\bQ = 0$) BSE comes directly from `tmp/int
 
 ## Active window, interpolation, and static W {: #grid }
 
-<span id="grid-bands"></span>The BSE spans vertical transitions $|cv\bk\rangle$ ($N = n_c n_v N_k$) around $n_{\mathrm{occ}}$ inside the parent $\zeta$-fit window, enforcing 1 meV multiplet closure at its edges. Under `eqp_corrections = "auto"`, LORRAX unfolds $G_0W_0$ energies (`eqp1.dat`) or rotates into the QSGW eigenbasis (`sigma_mnk.h5` `/qp_rotations`).
+<span id="grid-bands"></span>The BSE spans vertical transitions $|cv\bk\rangle$ ($N = n_c n_v N_k$) around $n_{\mathrm{occ}}$ inside the parent $\zeta$-fit window, avoiding cuts through degenerate bands at its edges. Under `eqp_corrections = "auto"`, LORRAX unfolds $G_0W_0$ energies (`eqp1.dat`) or rotates into the QSGW eigenbasis (`sigma_mnk.h5` `/qp_rotations`).
 
 Under `kgrid_fine`, an in-memory [H-transform](../../utilities/htransform.md#how) maps $\{\psi_{n\bk_{\mathrm{co}}}(\br_\mu), E^{\mathrm{QP}}_{n\bk_{\mathrm{co}}}\} \to \{\psi_{n\bk_{\mathrm{fi}}}(\br_\mu), E^{\mathrm{QP}}_{n\bk_{\mathrm{fi}}}\}$ with no fine-grid DFT calculation. Smoothness of the occupied projector and spectral cutoff requires **all valence bands** (barring a $\ge 3$ eV semicore gap) plus **$\ge 4$ protecting conduction bands** (`number_cond_bands_coarse >= ncond + 4`) in the coarse GW `WFN.h5`.
 
@@ -61,7 +61,7 @@ Numerically real $W_\bR$ compresses automatically to `float64`, halving bandwidt
 
 <figure class="flowchart" markdown>
 [![The BSE matvec](../../assets/figures/b2.png)](../../assets/figures/b2.png)
-<figcaption><strong>Fig. B2.</strong> Matrix-free TDA action: low-rank exchange via $\rho(\br_\mu)$, direct FFT convolution with $W_\bR$, and assembly into $(HX)_{cv\bk}$.</figcaption>
+<figcaption markdown="span"><strong>Fig. B2.</strong> Matrix-free TDA action: low-rank exchange via $\rho(\br_\mu)$, direct FFT convolution with $W_\bR$, and assembly into $(HX)_{cv\bk}$.</figcaption>
 </figure>
 
 ## Iterative diagonalization {: #solve }

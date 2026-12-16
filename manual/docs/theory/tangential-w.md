@@ -66,14 +66,14 @@ One shared support set serves all irreducible $\bq$, fixed by the eigenvalues, `
 
 <figure class="flowchart" markdown>
 [![Supports of the tangential W model](../assets/figures/theory-tangential-supports.png)](../assets/figures/theory-tangential-supports.png)
-<figcaption><strong>Fig. 1.</strong> Si supports ($4^3$ $\bk$ grid, $\eta=0.25$ eV): (a) filled circles enter the pencil, open circles are held checks; (b) line sites partition $g^{1/2}$.</figcaption>
+<figcaption markdown="span"><strong>Fig. 1.</strong> Si supports ($4^3$ $\bk$ grid, $\eta=0.25$ eV): (a) filled circles enter the pencil, open circles are held checks; (b) line sites partition $g^{1/2}$.</figcaption>
 </figure>
 
 Each solve yields multiplet-closed probe blocks $Q_a$: right singular vectors on the line, eigenvectors of $-\mathrm{Re}\,W^c(iu_a)$ on the imaginary ladder, and eigenvectors of $M_1$ at infinity (Fig. G9).
 
 <figure class="flowchart" markdown>
 [![Tangential W model assembly](../assets/figures/g9.png)](../assets/figures/g9.png)
-<figcaption><strong>Fig. G9.</strong> Model build: sample $W^c, \partial_s W^c$ (1), form $(\mathbb{H},\mathbb{G})$ with $M_1, M_3$ (2), whiten and diagonalize into $(\Omega_{j\bq}, b_{j\bq})$ (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G9.</strong> Model build: sample $W^c, \partial_s W^c$ (1), form $(\mathbb{H},\mathbb{G})$ with $M_1, M_3$ (2), whiten and diagonalize into $(\Omega_{j\bq}, b_{j\bq})$ (3).</figcaption>
 </figure>
 
 <span id="ritz"></span><span id="ritz-count"></span>LORRAX truncates redundant directions of the Gram matrix (retaining at most $K_\bq \le N_\mu$ modes), whitens $\mathbb{G}$, and diagonalizes the reduced pencil. Against exact contour deformation on Si, $K_\bq \le N_\mu$ achieves ~5 meV QP RMS error, falling to 0.80 meV at $1.8N_\mu$. Before $\Sigma$ starts, automated gates verify Gram positivity, passivity $0 \preceq -\mathrm{Re}[V_\bq^{-1/2}W^c_\bq(i\eta)V_\bq^{-1/2}] \preceq I$, high-frequency moments, and reciprocity; accuracy tiers are set via `[expert] sigma_w_accuracy` (`"production"`, `"optical"` via `sigma_w_qp_window_ev`, `"relaxed"`).
@@ -92,7 +92,7 @@ Fusing all $K_\bq$ poles per node keeps FFT work independent of pole count, scal
 
 <figure class="flowchart" markdown>
 [![Tangential W in the self-energy](../assets/figures/g9b.png)](../assets/figures/g9b.png)
-<figcaption><strong>Fig. G9b.</strong> Evaluating $\Sigma$: synthesize $W^c_\bq(\pm t_\ell)$ per node, multiply with $G^{\gtrless}$ in $\bR$, fold to frequency, and save $W_\bq(0)$ for BSE.</figcaption>
+<figcaption markdown="span"><strong>Fig. G9b.</strong> Evaluating $\Sigma$: synthesize $W^c_\bq(\pm t_\ell)$ per node, multiply with $G^{\gtrless}$ in $\bR$, fold to frequency, and save $W_\bq(0)$ for BSE.</figcaption>
 </figure>
 
 <span id="bank-times"></span><span id="bank-accuracy"></span>To evaluate $\chi^0_\bq(z_a)$ and $\partial_s\chi^0_\bq(z_a)$ in a single pass, LORRAX constructs one shared complex-time response bank ($\mathrm{Re}\,t_i \ge 0$, [time–frequency transforms](time-frequency.md#response)) fitting $1/(\Delta-p)$ and $1/(\Delta-p)^2$ simultaneously across all transitions. Every support is certified to $10^{-8}$ ($10^{-7}$ in `"relaxed"` mode) under bounded quadrature weights. If an unusually wide frequency line fails certification at high aspect ratio, narrow `sigma_omega_range` or raise the line height via `[expert] sigma_w_support_sites_ev`.

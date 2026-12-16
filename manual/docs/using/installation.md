@@ -12,7 +12,7 @@ module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
 ```
 
-Each job unpacks a pre-verified node-local runtime image once per node into `/tmp` (~7 s), bypassing Perlmutter's CFS/DVS metadata latency. Every user also shares the precompiled NVRTC cubin store and verification stamp under `$LORRAX_PREFIX/share/lorrax/`, obviating per-user compilation and venv startup wait. Login-node utilities run directly, and compute jobs launch with a single command:
+Each job unpacks a pre-verified node-local runtime image once per node into `/tmp` (~7 s), bypassing Perlmutter's CFS/DVS metadata latency. Every user shares the precompiled NVRTC cubin store and verification stamp under `$LORRAX_PREFIX/share/lorrax/`, avoiding per-user compilation and venv startup wait. Login-node utilities run directly, and compute jobs launch with a single command:
 
 ```bash
 lorrax qe2wfn                                    # login node: *.save/ -> WFN.h5

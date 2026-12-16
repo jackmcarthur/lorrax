@@ -30,7 +30,7 @@ Factoring the least-squares normal equations through $\bG$-space band projectors
 
 <figure class="flowchart" markdown>
 [![ζ fit and bare Coulomb](../../assets/figures/g1.png)](../../assets/figures/g1.png)
-<figcaption><strong>Fig. G1.</strong> Factored $\bG$-space projectors, $\bk$-convolution, pseudo-inverse $\zeta$ solve, and contraction into $V_\bq$.</figcaption>
+<figcaption markdown="span"><strong>Fig. G1.</strong> Factored $\bG$-space projectors, $\bk$-convolution, pseudo-inverse $\zeta$ solve, and contraction into $V_\bq$.</figcaption>
 </figure>
 
 ## 2. Screening and the tangential model {: #screening }
@@ -44,7 +44,7 @@ $$
 
 <figure class="flowchart" markdown>
 [![Independent-particle response and RPA screening](../../assets/figures/g3.png)](../../assets/figures/g3.png)
-<figcaption><strong>Fig. G3.</strong> Minimax time nodes, $\bR$-space $\chi^0$ accumulation, and per-$\bq$ Dyson solves.</figcaption>
+<figcaption markdown="span"><strong>Fig. G3.</strong> Minimax time nodes, $\bR$-space $\chi^0$ accumulation, and per-$\bq$ Dyson solves.</figcaption>
 </figure>
 
 On `"tangential"`, Loewner–Hermite projection of $W^c=W-V$ and $\partial_zW^c$ across 18–40 complex probes—anchored by moments $M_1,M_3$—extracts $K_\bq\le N_\mu$ shared positive real poles with positive semidefinite residues $b_{j\bq}b^\dagger_{j\bq}$ ([Tangential W](../../theory/tangential-w.md#loewner)):
@@ -61,12 +61,12 @@ Bare exchange $\Sigma^x_\bk=i\sum_\bq G^<_{\bk-\bq}(0)V_\bq$ is one static $\bk$
 
 <figure class="flowchart" markdown>
 [![Σ at one time node: the G·W kernel](../../assets/figures/g4.png)](../../assets/figures/g4.png)
-<figcaption><strong>Fig. G4.</strong> Real-time $G^{\gtrless}\cdot W^c$ kernel in $\bR$ space folded to target frequencies.</figcaption>
+<figcaption markdown="span"><strong>Fig. G4.</strong> Real-time $G^{\gtrless}\cdot W^c$ kernel in $\bR$ space folded to target frequencies.</figcaption>
 </figure>
 
 <figure class="flowchart" markdown>
 [![Dynamic correlation Σ(ω): branches, windows and time rules](../../assets/figures/g6.png)](../../assets/figures/g6.png)
-<figcaption><strong>Fig. G6.</strong> Causal branches of $\Sigma^c(\omega)$ split into product windows with minimax time rules.</figcaption>
+<figcaption markdown="span"><strong>Fig. G6.</strong> Causal branches of $\Sigma^c(\omega)$ split into product windows with minimax time rules.</figcaption>
 </figure>
 
 <span id="sig-treat"></span>`[gw] frequency_dependence` selects the $W^c$ model ([Frequency treatments](../../theory/frequency-treatments.md#compare)):
@@ -88,11 +88,11 @@ $$
 H_\bk=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}}.\tag{4}
 $$
 
-One-shot `"g0w0"` diagonalizes $H_\bk$ once alongside diagonal `eqp0.dat` and $Z$-linearized `eqp1.dat` (Fig. G11); `"qsgw"` rotates $\psi^{\mathrm{QP}}=U\psi$ and iterates $H_\bk$ with Anderson mixing ([QSGW](../../theory/qsgw.md)). The $\bq\to 0$ head is integrated analytically from `onebody.h5` (`/dipole`, updated via `/parallel_transport` Berry curvature in QSGW; [q → 0 head](../../theory/q0-head.md), [Metals](../../theory/metals.md)), while dynamic modes extrapolate $\Sigma^c$ across three multiplet-clean brackets ([Band extrapolation](../../theory/band-extrapolation.md)).
+One-shot `"g0w0"` diagonalizes $H_\bk$ once alongside diagonal `eqp0.dat` and $Z$-linearized `eqp1.dat` (Fig. G11); `"qsgw"` rotates $\psi^{\mathrm{QP}}=U\psi$ and iterates $H_\bk$ with Anderson mixing ([QSGW](../../theory/qsgw.md)). The $\bq\to 0$ head is integrated analytically from `onebody.h5` (`/dipole`, updated via `/parallel_transport` Berry curvature in QSGW; [q → 0 head](../../theory/q0-head.md), [Metals](../../theory/metals.md)), while dynamic modes extrapolate $\Sigma^c$ across three band brackets ([Band extrapolation](../../theory/band-extrapolation.md)).
 
 <figure class="flowchart" markdown>
 [![One-shot quasiparticles](../../assets/figures/g11.png)](../../assets/figures/g11.png)
-<figcaption><strong>Fig. G11.</strong> Static Hermitian $\Sigma^{\mathrm{QSGW}}$, diagonalization of $H_\bk$, and <code>eqp0.dat</code> / <code>eqp1.dat</code> outputs.</figcaption>
+<figcaption markdown="span"><strong>Fig. G11.</strong> Static Hermitian $\Sigma^{\mathrm{QSGW}}$, diagonalization of $H_\bk$, and <code>eqp0.dat</code> / <code>eqp1.dat</code> outputs.</figcaption>
 </figure>
 
 ## 5. Four-current GW {: #four-current }

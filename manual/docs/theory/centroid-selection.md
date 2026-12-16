@@ -17,7 +17,7 @@ Balanced equally with the exchange-pair residual, this positive-semidefinite Cou
 
 ## Weighted k-means and orbit closure {: #cs-symmetry }
 
-Seeding runs periodic orbit-summed weighted k-means [2] at the target $N_\mu$: 3D bulk cells weight by occupied charge density, while slabs with vacuum weight by a vacuum-masked full-window density so empty space never starves the material. Throughout refinement, LORRAX moves one representative per crystal space-group orbit inside its stabilizer-invariant subspace and regenerates all symmetry images exactly. <span id="cs-closure-check"></span>Crucially, strict orbit closure prevents spurious splitting of crystallographic or magnetic multiplets and keeps GW, BSE, downfolding, and H-transform stages confined to the irreducible $\bk$- and $\bq$-wedges.
+Seeding runs periodic orbit-summed weighted k-means [2] at the target $N_\mu$: 3D bulk cells weight by occupied charge density, while slabs with vacuum weight by a vacuum-masked full-window density so empty space never starves the material. Throughout refinement, LORRAX moves one representative per crystal space-group orbit inside its stabilizer-invariant subspace and regenerates all symmetry images exactly. <span id="cs-closure-check"></span>Strict orbit closure prevents spurious splitting of crystallographic or magnetic multiplets and keeps GW, BSE, downfolding, and H-transform stages confined to the irreducible $\bk$- and $\bq$-wedges.
 
 ## Automatic point count and FFT-grid fallback {: #cs-count }
 

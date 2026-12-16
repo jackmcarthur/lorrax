@@ -1,6 +1,6 @@
 # Running on clusters
 
-Perlmutter Slurm templates, square processor-grid rules, $O(N_q^0)$ three-tier memory scaling, and measured production runtimes.
+Perlmutter Slurm templates, square GPU-count rules, $N_q^0$ three-tier memory scaling, and measured runtimes.
 {: .page-summary }
 
 ## Perlmutter batch script {: #rules }
@@ -25,7 +25,7 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 
 Four rules govern every Perlmutter launch:
 
-- **Square processor grid:** Launch one MPI rank per GPU on a square mesh, $P = p^2 \in \{1, 4, 9, 16, 25, 36, \dots\}$ ($1, 4, 9, 16$ four-GPU nodes); non-square counts (2, 3, 8 nodes) halt at startup.
+- **Square GPU count:** Launch one MPI rank per GPU on a square number of GPUs ($P = 1, 4, 9, 16, 25, 36, \dots$, i.e. 1, 4, 9, 16 four-GPU nodes); non-square counts (2, 3, 8 nodes) halt at startup.
 - **No wrapper boilerplate:** `lorrax` binds one GPU per rank, trims CPU affinity to physical cores, and sets `MPICH_GPU_SUPPORT_ENABLED=0`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS=1`, and `CUDA_CACHE_PATH` automatically. Loading `lorrax/1.0` also exports `SLURM_NETWORK=no_vni` for multi-node steps.
 - **Never pass `--gpus-per-task=1` on Perlmutter:** Per-task GPU isolation masks peer GPUs and breaks intra-node NCCL (`invalid device ordinal`). Always pass `--gpus-per-node=4` and pin `-C 'gpu&hbm80g'` or `'gpu&hbm40g'` so 40 GB and 80 GB nodes never mix.
 - **Run on `$PSCRATCH`, never CFS:** Keep working directories and `tmp/` on striped Lustre `$PSCRATCH`. Collective MPI-IO onto CFS hits DVS and stalls or stops at startup.
@@ -34,7 +34,7 @@ Four rules govern every Perlmutter launch:
 
 Inverting $\varepsilon_{\bq}$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs; at `p_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (two-component SOC). <span id="linalg"></span>From live headroom (~31.6 GB usable on A100-40GB, ~66.4 GB on A100-80GB; leave `[expert] memory_per_device_gb = 0`), LORRAX routes dense linear algebra automatically between local solves and 1-$\bq$ distributed cuSOLVERMp, ELPA, or ScaLAPACK.
 
-Size $P$ so aggregate HBM holds a few $N_\mu \times N_\mu$ matrices ($16 N_\mu^2 / P$ per rank). Crucially, workspace memory scales as **$O(N_q^0)$**, independent of the $\bq$-grid: LORRAX streams $\bq$-indexed intermediates across **Tier 1 (GPU HBM) → Tier 2 (host RAM) → Tier 3 (unlinked rank-local scratch disk)** with zero flags and bit-exact energies ($\max |\Delta E_{\mathrm{QP}}| = 0.0\;\text{eV}$). Extra HBM buys speed, not feasibility. (Debug overrides: [`LORRAX_TIER_PIN`](environment.md#lorrax_tier_pin), [`LORRAX_DISK_Q_SPILL`](environment.md#lorrax_disk_q_spill), [`LORRAX_DISK_POLES`](environment.md#lorrax_disk_poles).)
+Size $P$ so aggregate HBM holds a few $N_\mu \times N_\mu$ matrices ($16 N_\mu^2 / P$ per rank). Workspace memory scales as **$N_q^0$**, independent of the $\bq$-grid: LORRAX streams $\bq$-indexed intermediates across **Tier 1 (GPU HBM) → Tier 2 (host RAM) → Tier 3 (unlinked rank-local scratch disk)** with zero flags and bit-exact energies ($\max |\Delta E_{\mathrm{QP}}| = 0.0\;\text{eV}$). Extra HBM buys speed, not feasibility. (Debug overrides: [`LORRAX_TIER_PIN`](environment.md#lorrax_tier_pin), [`LORRAX_DISK_Q_SPILL`](environment.md#lorrax_disk_q_spill), [`LORRAX_DISK_POLES`](environment.md#lorrax_disk_poles).)
 
 Measured warm GN-PPM scaling across forced tiers on Perlmutter (1N × 4 × A100-40GB; AFM2 NiO, 4×4×4 $\bk$-grid, 800 bands, 2,116 points):
 

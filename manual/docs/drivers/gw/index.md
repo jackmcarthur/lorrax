@@ -27,7 +27,7 @@ page: overview
 
 ## Running {: #run }
 
-Launch on a square $P=p^2$ GPU grid ($P\in\{1,4,9,16,\dots\}$). `lorrax gw` reads `lorrax.in` and binds ranks automatically ([Installation](../../using/installation.md#routes)):
+Launch on a square number of GPUs ($P = 1, 4, 9, 16, \dots$). `lorrax gw` reads `lorrax.in` and binds ranks automatically ([Installation](../../using/installation.md#routes)):
 
 ```bash
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
@@ -43,14 +43,13 @@ calculation          = "qsgw"
 frequency_dependence = "tangential" # "gn_ppm" default on insulators
 restart              = "do_preprocessing"
 number_bands         = 200
-nval                 = 8            # frontier subset
+nval                 = 8
 ncond                = 24
-sigma_omega_range    = [-8.0, 8.0]  # eV rel. E_F/midgap
 broadening           = 0.25         # eV
 sc                   = { max_iter = 6, tol_ev = 0.005 }
 ```
 
-Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5`, and request a frontier `nval`/`ncond` subset rather than every valence band. Real-axis minimax nodes scale as $(\omega_{\max}-\omega_{\min})/\eta$, so `sigma_omega_range` and `broadening` directly control $\Sigma$ runtime—leave `broadening = 0.25` eV unless you need sharper spectral resolution. Metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
+Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5`, and avoid cutting through a degenerate set of bands. Omitting `nval` selects every valence band; setting a smaller `nval` skips deep semicore. `sigma_omega_range` is optional (defaulting to the requested QP band span $\pm 2$ eV), and its width divided by `broadening` controls real-axis $\Sigma$ runtime—leave `broadening = 0.25` eV unless you need sharper spectral resolution. Metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
 
 ## Σ treatments {: #treatment }
 
@@ -58,14 +57,14 @@ Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spar
 |---|---|---|
 | `"tangential"` | Shared real poles | Production full-frequency (insulators, metals, magnets, QSGW) |
 | `"gn_ppm"` *(default)* | Godby–Needs pole | Fast insulators (broken TRS, QSGW) |
-| `"hl_ppm"` | Hybertsen–Louie pole | Insulators with TRS (BGW parity) |
-| `"cd"` | Contour deformation | One-shot benchmark (`head_correction = "off"`) |
-| `"cohsex"` / `"hf"` | Static $W(0)$ / $\Sigma^c=0$ | Static reference / bare exchange |
+| `"cohsex"` *(advanced)* | Static $W(0)$ | Static reference on insulators |
+| `"cd"` *(advanced)* | Contour deformation | One-shot benchmark (`head_correction = "off"`) |
+| `"hl_ppm"` *(advanced)* | Hybertsen–Louie pole | High-frequency probe ($200$ Ry) on TRS insulators; prefer `"gn_ppm"`/`"tangential"` |
 
 See [Theory](theory.md#sig-treat) and [Frequency treatments](../../theory/frequency-treatments.md).
 
 ## Memory, accuracy, and preflight {: #accuracy }
 
-<span id="refusals"></span>Dielectric inversion distributes $N_\mu\times N_\mu$ `complex128` matrices ($16N_\mu^2$ bytes each; $N_\mu\approx 5N_b$ scalar or $\sim 3N_b$ SOC at 5 meV) across all $P$ GPUs. Automatic three-tier GPU → host → disk streaming holds device memory at $O(N_q^0)$, trading wall time and scratch disk instead of HBM as you refine the $\bk$-grid.
+<span id="refusals"></span>Dielectric inversion distributes $N_\mu\times N_\mu$ `complex128` matrices ($16N_\mu^2$ bytes each; $N_\mu\approx 5N_b$ scalar or $\sim 3N_b$ SOC at 5 meV) across all $P$ GPUs. Automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$, trading wall time and scratch disk instead of HBM as you refine the $\bk$-grid.
 
-Default numerical controls hit ~1 meV precision; converge `number_bands`, `kgrid`, and QSGW `ncond` per material. Matched SOC Si $G_0W_0$ agrees with BerkeleyGW contour deformation to +0.1 meV indirect and +1.5 meV direct ([Measured agreement](../../using/berkeleygw-users.md#agreement)). Preflight gates check `kgrid`, multiplet-clean cuts, metallic `smearing`, striped `tmp/`, and `MEMORY PLAN` before Stage 1.
+Default numerical controls hit ~1 meV precision; converge `number_bands`, `kgrid`, and QSGW `ncond` per material. Matched SOC Si $G_0W_0$ agrees with BerkeleyGW contour deformation to +0.1 meV indirect and +1.5 meV direct ([Measured agreement](../../using/berkeleygw-users.md#agreement)). Preflight gates check `kgrid`, degenerate band edges, metallic `smearing`, striped `tmp/`, and `MEMORY PLAN` before Stage 1.

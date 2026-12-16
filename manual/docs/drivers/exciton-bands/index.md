@@ -51,11 +51,11 @@ Direct $W$ sees only on-grid transfers $\bk-\bk'$, whereas bare exchange needs o
 <span id="files"></span><span id="notes"></span><span id="refusals"></span>Once every $\bQ$ converges, rank 0 writes `exciton_bands.out`, `exciton_bands.dat`, `exciton_bands_continuum.dat`, and `exciton_bands.png` ([Files](files.md), [Keywords](keywords.md)).
 
 - **Non-analytic $\bQ \to 0$ limit.** Finite $\bQ$ keeps $\bG=0$ exchange (BerkeleyGW `energy_loss`), whereas $\Gamma$ solves the optical head–body problem; longitudinal branches need not meet $\Omega_S(\Gamma)$ continuously.
-- **Refusals.** Gates halt before writing on missing `qpath`, 3D `interp`, off-grid `ongrid`, cut multiplets, failed certification, unconverged Davidson, or unsupported `[bse]` keys (`sigma_mnk.h5` `/qp_rotations`, `highest_occupied_band`, nonzero `kshift_fine`, `spin_channel = "rpa"`).
+- **Refusals.** Gates halt before writing on missing `qpath`, 3D `interp`, off-grid `ongrid`, cutting through degenerate bands, failed certification, unconverged Davidson, or unsupported `[bse]` keys (`sigma_mnk.h5` `/qp_rotations`, `highest_occupied_band`, nonzero `kshift_fine`, `spin_channel = "rpa"`).
 
 <figure class="flowchart" markdown>
 [![Exciton bands at finite momentum](../../assets/figures/x1.png)](../../assets/figures/x1.png)
-<figcaption><strong>Fig. X1.</strong> Finite-$\bQ$ pipeline: H-transform $\psi_{c,\bk+\bQ}$, finite-$\bQ$ exchange $V_\bQ$, static $W$, and one compiled Davidson solver.</figcaption>
+<figcaption markdown="span"><strong>Fig. X1.</strong> Finite-$\bQ$ pipeline: H-transform $\psi_{c,\bk+\bQ}$, finite-$\bQ$ exchange $V_\bQ$, static $W$, and one compiled Davidson solver.</figcaption>
 </figure>
 
 See [Theory](theory.md) for the complete equations.

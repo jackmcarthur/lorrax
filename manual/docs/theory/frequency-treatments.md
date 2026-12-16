@@ -14,7 +14,7 @@ Every GW run in LORRAX shares bare exchange $\Sigma^x$, the analytic $\bq\to 0$ 
 | `"hf"` | 0 | $W^c = 0$ | Yes | Bare exchange |
 | `"cohsex"` | 1 ($z=0$) | Static ($t=0$) | No | Static screening |
 | `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | 1 pole/entry | No | Production fast insulators |
-| `"hl_ppm"` | 2 ($0, \omega_p>\Delta_{\max}$) | 1 pole/entry | No | BerkeleyGW HL-GPP parity |
+| `"hl_ppm"` | 2 ($0, \omega_p>\Delta_{\max}$) | 1 pole/entry | No | High-frequency probe (200 Ry, TRS insulators) |
 | `"tangential"` | 18–40 complex + $M_1, M_3$ | $K_\bq \le N_\mu$ shared poles | Yes | Production full-frequency |
 | `"cd"` | 100s (imag. GL + knots) | Exact ISDF $W^c(z)$ | Yes | Pole-free benchmark (`[expert]`) |
 
@@ -25,10 +25,13 @@ Every GW run in LORRAX shares bare exchange $\Sigma^x$, the analytic $\bq\to 0$ 
 In real time, $\Sigma^c_{\bk}(\br_\mu,\br_\nu;t) = \frac{i}{N_k}\sum_{\bq} G^{\gtrless}_{\bk-\bq}(\br_\mu,\br_\nu;t)W^c_{\bq}(\mu,\nu;t)$ ($t \gtrless 0$) on the ISDF points $\br_\mu$. <span id="frame-poles"></span>Any pole model $W^c_\bq(z) = \sum_j R_{j\bq}[(z-\Omega_{j\bq})^{-1} - (z+\Omega_{j\bq})^{-1}]$ closes the frequency convolution analytically:
 
 $$
-\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,j} \psi_{n\bk-\bq}(\br_\mu)\psi^*_{n\bk-\bq}(\br_\nu)\,R_{j\bq}(\mu,\nu)\left[\frac{1-f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}-\Omega_{j\bq}+i\eta} + \frac{f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}+\Omega_{j\bq}-i\eta}\right].
+\begin{aligned}
+\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,j} &\psi_{n\bk-\bq}(\br_\mu)\psi^*_{n\bk-\bq}(\br_\nu)\,R_{j\bq}(\mu,\nu) \\
+&\times\left[\frac{1-f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}-\Omega_{j\bq}+i\eta} + \frac{f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}+\Omega_{j\bq}-i\eta}\right].
+\end{aligned}
 $$
 
-Crucially, the broadening $\eta$ (`[gw] broadening`, default `0.25` eV) enters once inside $\Sigma$, never inside $\chi^0$. Keep `[gw] sigma_omega_range` tight around (`nval`, `ncond`), since $(\omega_{\max}-\omega_{\min})/\eta$ sets the minimax time-node count and $\Sigma$ cost ([time–frequency transforms](time-frequency.md#sampling-count)).
+The broadening $\eta$ (`[gw] broadening`, default `0.25` eV) enters once inside $\Sigma$, never inside $\chi^0$. Keep `[gw] sigma_omega_range` tight around (`nval`, `ncond`) if you override the automatic window, since $(\omega_{\max}-\omega_{\min})/\eta$ sets the minimax time-node count and $\Sigma$ cost ([time–frequency transforms](time-frequency.md#sampling-count)).
 
 ## Static treatments: exchange and COHSEX {: #static }
 
@@ -42,7 +45,7 @@ with $W(0)$ from Laplace minimax quadrature ([time–frequency transforms](time-
 
 <figure class="flowchart" markdown>
 [![Static self-energies: exchange and COHSEX](../assets/figures/g5.png)](../assets/figures/g5.png)
-<figcaption><strong>Fig. G5.</strong> Exchange (1) and static COHSEX (2) as equal-time FFT $\bk$-convolutions, plus $\bq\to 0$ head shifts (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G5.</strong> Exchange (1) and static COHSEX (2) as equal-time FFT $\bk$-convolutions, plus $\bq\to 0$ head shifts (3).</figcaption>
 </figure>
 
 ## Plasmon-pole models {: #ppm }
@@ -57,7 +60,7 @@ $$
 
 <figure class="flowchart" markdown>
 [![Plasmon-pole models: GN and HL](../assets/figures/g7.png)](../assets/figures/g7.png)
-<figcaption><strong>Fig. G7.</strong> Elementwise plasmon poles (GN at $i\omega_p$, HL at $\omega_p > \Delta_{\max}$) feeding the time-node $\Sigma^c$ sweep.</figcaption>
+<figcaption markdown="span"><strong>Fig. G7.</strong> Elementwise plasmon poles (GN at $i\omega_p$, HL at $\omega_p > \Delta_{\max}$) feeding the time-node $\Sigma^c$ sweep.</figcaption>
 </figure>
 
 <span id="ppm-invalid"></span>Invalid entries ($\mathrm{Re}\,\Omega^2 \le 0$) obey `[expert] ppm_invalid_mode`: `"static_limit"` (default, BGW mode 3) adds the $\Omega\to\infty$ COHSEX term, `"zero"` drops them, and `"2ry"` uses `ppm_fallback_omega` (`2.0` Ry). GN-PPM also clamps the extreme 0.2% tails of valid poles.

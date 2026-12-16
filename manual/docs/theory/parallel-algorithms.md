@@ -37,7 +37,7 @@ $$
 
 <figure class="flowchart" markdown>
 [![ζ fit and bare Coulomb (route G)](../assets/figures/g1.png)](../assets/figures/g1.png)
-<figcaption><strong>Fig. G1.</strong> Route-G $\zeta$ fit: forming band projectors (1), evaluating the $\bk$-convolution and Gram solve directly on the $\zeta$ sphere (2), and accumulating $V_\bq$ by $\bG$-tiled Coulomb contraction (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G1.</strong> Route-G $\zeta$ fit: forming band projectors (1), evaluating the $\bk$-convolution and Gram solve directly on the $\zeta$ sphere (2), and accumulating $V_\bq$ by $\bG$-tiled Coulomb contraction (3).</figcaption>
 </figure>
 
 The Stage-1 planner selects one of **three plane-wave residency tiers** automatically with no user switches. **Tier 1** holds $\overline{\psi(\bG)}$ sharded across GPU HBM when space permits; **Tier 2** keeps it in host RAM and double-buffers H2D transfers; **Tier 3** streams multi-pass right-band slabs whenever the full wavefunction exceeds host RAM.
@@ -60,7 +60,7 @@ Both $\chi^0$ and $\Sigma^c$ evaluate sums over complex time nodes ([time–freq
 
 <figure class="flowchart" markdown>
 [![Independent-particle response and RPA screening](../assets/figures/g3.png)](../assets/figures/g3.png)
-<figcaption><strong>Fig. G3.</strong> Streaming $\chi^0$ loop: building $G^{\gtrless}(t_\ell)$ and multiplying in $\bR$ one node at a time, folding directly into $\chi^0_\bR(z_o)$ (2), then transforming to $\bq$ for the Dyson solve (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G3.</strong> Streaming $\chi^0$ loop: building $G^{\gtrless}(t_\ell)$ and multiplying in $\bR$ one node at a time, folding directly into $\chi^0_\bR(z_o)$ (2), then transforming to $\bq$ for the Dyson solve (3).</figcaption>
 </figure>
 
 On static and plasmon-pole routes, one device loop accumulates $\chi^0_\bR(z_o)$ in real space before a single final $\bR \to \bq$ FFT:
@@ -79,7 +79,7 @@ $$
 
 <figure class="flowchart" markdown>
 [![Σ at one time node: the G·W kernel](../assets/figures/g4.png)](../assets/figures/g4.png)
-<figcaption><strong>Fig. G4.</strong> One $\Sigma^c$ time node: constructing $G^{\gtrless}(t_\ell)$ and $W^c(t_\ell)$ (1), multiplying in $\bR$ (2), and folding band matrix elements directly into on-shell energies (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G4.</strong> One $\Sigma^c$ time node: constructing $G^{\gtrless}(t_\ell)$ and $W^c(t_\ell)$ (1), multiplying in $\bR$ (2), and folding band matrix elements directly into on-shell energies (3).</figcaption>
 </figure>
 
 ## Dense per-q linear algebra {: #par-dense-dyson }

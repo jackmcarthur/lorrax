@@ -27,22 +27,33 @@ Truncating $H_\bk$ sharply at an upper band cutoff kinks the subspace projector 
     f(H_{\bk_{\mathrm{co}}})=C_{\bk_{\mathrm{co}}}\,f(E_{\bk_{\mathrm{co}}})\,C_{\bk_{\mathrm{co}}}^\dagger.
     $$
 
-3. **Fourier interpolation:** Real-space hoppings $f(H)_\bR$ evaluate onto target points via minimum-image Wigner–Seitz shifts (paths) or box-pruned FFT (fine grids), while bit-exact **1-$\bR$ streaming** keeps GPU memory $O(1)$ in the fine-grid size.
+3. **Fourier interpolation:** Real-space hoppings $f(H)_\bR$ evaluate onto target points via minimum-image Wigner–Seitz shifts (paths) or box-pruned FFT (fine grids), while bit-exact **1-$\bR$ streaming** keeps GPU memory independent of the fine-grid size.
 4. **Eigensolve:** Subspace iteration diagonalizes $f(H_{\bk_{\mathrm{fi}}})$, Newton inversion recovers $E_{n\bk_{\mathrm{fi}}}$, and the eigenvectors supply $\psi_{n\bk_{\mathrm{fi}}}(\br_\mu)$.
 
 ## Running and keywords {: #run }
 
 <span id="keywords"></span>Run **`lorrax bands`** (reading `./lorrax.in`); `lorrax bse` and `lorrax exciton-bands` invoke the same engine in memory.
 
-| Key / flag | Default | Meaning |
-|---|---|---|
-| `[bands] kpath`, `kpath_points` | path, `30` | Hexagonal labels (`["G","M","K","G"]`) or inline `[kx,ky,kz,"Label"]` vertices ([Band structures](htransform-bands.md#k-points)). |
-| `[bands] eqp_corrections` | `"auto"` | `sigma_mnk.h5` (`/qp_rotations`) on QSGW or `eqp1.dat` on $G_0W_0$; `"dft"` for bare DFT. |
-| `[bands] number_bands`, `color` | `[gw]`, none | Output bands counted from band 1; spin or orbital path coloring. |
-| `[bands] kgrid_fine`, `kshift_fine` | unset, `[0,0,0]` | Dump standalone fine-grid eigenvalues to `<stem>_fine.h5` ([Fine grids](htransform-fine-grid.md)). |
-| <span id="-guard-bands"></span>`--guard-bands`, `--a-band` | `4`, top | Protecting conduction guard bands; band $b_a$ setting shoulder width $a$. |
-| <span id="-eqp-file"></span>`--eqp-file`, `--qp-rotations` | auto | Explicit diagonal QP table (rigid scissor on guards) or full QSGW rotations. |
-| <span id="htransform_qr_eps"></span>`[expert] htransform_qr_eps` | `1e-3` | Full-grid refit pseudoinverse cutoff (never controls basis rank). |
+### `[bands] kpath`, `kpath_points` {: .kw data-type="list | table, int" data-default="required, 30" #ht_kpath }
+High-symmetry path labels (`["G", "M", "K", "G"]`) or inline `[kx, ky, kz, "Label"]` vertices ([Band structures](htransform-bands.md#k-points)).
+
+### `[bands] eqp_corrections` {: .kw data-type='"auto" | "dft" | path' data-default='"auto"' #ht_eqp }
+Uses `sigma_mnk.h5` (`/qp_rotations`) on QSGW or `eqp1.dat` on $G_0W_0$; `"dft"` plots bare DFT bands.
+
+### `[bands] number_bands`, `color` {: .kw data-type="int, str" data-default="[gw], none" #ht_nbnd }
+Output bands counted from band 1, plus optional spin or orbital coloring along the path.
+
+### `[bands] kgrid_fine`, `kshift_fine` {: .kw data-type="int[3], float[3]" data-default="unset, [0, 0, 0]" #ht_fine }
+Dump standalone fine-grid eigenvalues to `<stem>_fine.h5` ([Fine grids](htransform-fine-grid.md)).
+
+### `--guard-bands`, `--a-band` {: .kw data-type="int, int" data-default="4, top" #-guard-bands }
+Protecting conduction guard bands above the target window and band $b_a$ setting the shoulder width $a$.
+
+### `--eqp-file`, `--qp-rotations` {: .kw data-type="path, path" data-default="auto" #-eqp-file }
+Explicit diagonal QP table (rigid scissor on guards) or full QSGW rotation file.
+
+### `[expert] htransform_qr_eps` {: .kw data-type="float" data-default="1e-3" #htransform_qr_eps }
+Full-grid refit pseudoinverse cutoff (does not control basis rank).
 
 ## Outputs and checks {: #output }
 

@@ -23,4 +23,5 @@ window.LX_MACROS = {
   }
   if (window.document$) window.document$.subscribe(({ body }) => render(body));
   else document.addEventListener("DOMContentLoaded", () => render(document.body));
+  window.addEventListener("load", () => render(document.body));
 })();

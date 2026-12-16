@@ -3,7 +3,7 @@
 Convert LORRAX ISDF interactions to BerkeleyGW 4.0 HDF5 (`eps0mat.h5`, `epsmat.h5`, `bsemat.h5`), or project BerkeleyGW screening into LORRAX for $\Sigma$ and BSE.
 {: .page-summary }
 
-LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW uses plane waves. `lorrax epsmat` and `lorrax bsemat` convert between them on a shared `WFN.h5`. Both auto-discover `-i lorrax.in`, stream one irreducible $\bq$ at a time ($O(N_q^0)$ memory), and accept `--summary <path>` for an optional JSON receipt.
+LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW uses plane waves. `lorrax epsmat` and `lorrax bsemat` convert between them on a shared `WFN.h5`. Both auto-discover `-i lorrax.in`, stream one irreducible $\bq$ at a time ($N_q^0$ memory), and accept `--summary <path>` for an optional JSON receipt.
 
 | Command | Writes | Read by |
 |---|---|---|

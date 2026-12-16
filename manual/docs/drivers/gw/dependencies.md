@@ -77,7 +77,7 @@ By default, `[gw] write_zeta = false` skips writing `tmp/zeta.h5` (saving ~0.4�
 
 ## Runtime {: #runtime }
 
-Launch `lorrax gw` on a square 2D GPU grid with one MPI rank per device ($P = 1, 4, 9, 16, \dots$). Large tensors ($\zeta$, $V_\bq$, $W$) stream one $\bq$ at a time across the mesh ($O(N_q^0)$ workspace floor, ~1 GiB inner tiles and 256 MiB strips per rank) with automatic three-tier GPU → host RAM → scratch spill and automatic local-vs-distributed dense linear algebra ([Running on clusters](../../using/clusters.md#workspace-heuristics)).
+Launch `lorrax gw` on a square number of GPUs with one MPI rank per device ($P = 1, 4, 9, 16, \dots$). Large tensors ($\zeta$, $V_\bq$, $W$) stream one $\bq$ at a time across the mesh ($N_q^0$ workspace floor, ~1 GiB inner tiles and 256 MiB strips per rank) with automatic three-tier GPU → host RAM → scratch spill and automatic local-vs-distributed dense linear algebra ([Running on clusters](../../using/clusters.md#workspace-heuristics)).
 
 Native FFI libraries and collective parallel HDF5 initialize before `WFN.h5` is read ([Installation](../../using/installation.md#ffi)). Keep `<run>/tmp` on a striped scratch filesystem (e.g., symlink `tmp` to `$PSCRATCH`), because collective HDF5 writes on unstriped CFS or DVS fail preflight at startup. On one Perlmutter GPU node:
 

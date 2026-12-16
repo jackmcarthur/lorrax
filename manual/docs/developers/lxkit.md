@@ -146,7 +146,7 @@ Not re-exported at top level; import by path: `lxkit.testing` (`pytest11` plugin
 | `SLURM_PROCID`, `PMI_RANK`, `OMPI_COMM_WORLD_RANK` | `rank_id` | pre-init launcher rank |
 | `LORRAX_BANDS_GEMM_FFI` | CPU GEMM `Gate` | `0` selects XLA dot fallback (announced) |
 | `LORRAX_CHECK_REPLICA=1` | `device_put_process_local` | restores JAX's cross-process equality all-gather |
-| `LORRAX_REDUCTION_GUARD=log\|raise` | `install_reduction_guard_from_env` | logs or rejects raw floating `lax.psum` over $> 2$ ranks |
+| `LORRAX_REDUCTION_GUARD` (`log` / `raise`) | `install_reduction_guard_from_env` | logs or rejects raw floating `lax.psum` over $> 2$ ranks |
 | `LORRAX_MEMORY_RECEIPTS=calibrate` | `lxkit.memory` | synchronizes priced stages for exact allocator receipts |
 | `LORRAX_MEMORY_STRICT=1` | `lxkit.memory` | raises `GATE memory_unpriced` on unpriced terms; flags missing provenance |
 | `LORRAX_MEMORY_TRACE=<path>` | `lxkit.memory` | writes one JSON line per closed timing section |

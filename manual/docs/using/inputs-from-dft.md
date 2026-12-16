@@ -6,7 +6,7 @@
 Every LORRAX run starts from **one Quantum ESPRESSO SCF, one coarse-grid NSCF, and a single zero-flag `lorrax qe2wfn` call**.
 {: .lead }
 
-Compared with BerkeleyGW, nearly the entire mean-field scaffolding disappears: no `WFNq`, `WFN_fi`, `WFNq_fi`, `WFN_inteqp`, `vxc.dat`, `kih.dat`, or `kgrid.x`. The $\bq \to 0$ head and optical dipoles are evaluated analytically in `onebody.h5`, while fine grids and band paths come from the in-memory H-transform ([For BerkeleyGW users](berkeleygw-users.md)).
+Compared with BerkeleyGW, no `WFNq`, `WFN_fi`, `WFNq_fi`, `WFN_inteqp`, `vxc.dat`, `kih.dat`, or `kgrid.x` files are needed. The $\bq \to 0$ head and optical dipoles come analytically from `onebody.h5`, while fine grids and $\bk$-paths are interpolated in memory by the H-transform ([For BerkeleyGW users](berkeleygw-users.md)).
 
 ## One coarse workflow {: #chain }
 
@@ -26,9 +26,9 @@ lorrax qe2wfn                    # replaces pw2bgw.x + wfn2hdf.x; zero flags
 
 Never set `nosym`, `noinv`, or `no_t_rev`. LORRAX unfolds `K_POINTS automatic` using QE's exact space-group and time-reversal operations ([Symmetry](../theory/symmetry.md#sym-used)); `kgrid.x` lists work only when every reducing operation stays in the WFN header. Keep `data-file-schema.xml` beside `WFN.h5`—`lorrax qe2wfn` copies it automatically, and LORRAX also searches `*.save/` up to two parent directories. Because `WFN.h5` omits `t_rev` flags and `<spinorbit>`, a missing schema breaks SOC validation and forces broken-TRS execution.
 
-### 2. Leave multiplet-clean guard bands {: #bands }
+### 2. Leave spare guard bands {: #bands }
 
-Request guard bands in NSCF (`nbnd = number_bands + 4` to `+8`, strictly $\ge \text{number\_bands} + 1$) so neither `number_bands` nor your `[gw]`/`[bse]` `(nval, ncond)` edges slice a degenerate multiplet. Splitting a multiplet breaks little-group closure and halts startup. Band extrapolation also requires `number_bands_sigma >= 2 * n_occ`, with spinor bands counted singly. H-transform runs ([`lorrax bands`](../utilities/htransform.md), fine-grid [`lorrax bse`](../drivers/bse/index.md)) need **all** valence bands from band 1 (barring a $\ge 3\;\text{eV}$ semicore gap) plus at least 4 protecting conduction bands above `[bse] ncond`.
+Request spare bands in NSCF (`nbnd = number_bands + 4` to `+8`, strictly $\ge \text{number\_bands} + 1$) so neither `number_bands` nor your `[gw]`/`[bse]` `(nval, ncond)` edges cut through a degenerate set of bands. Cutting a degenerate subspace breaks symmetry closure and halts startup. Band extrapolation also requires `number_bands_sigma >= 2 * n_occ`, with spinor bands counted singly. H-transform runs ([`lorrax bands`](../utilities/htransform.md), fine-grid [`lorrax bse`](../drivers/bse/index.md)) need **all** valence bands from band 1 (barring a $\ge 3\;\text{eV}$ semicore gap) plus at least 4 protecting conduction bands above `[bse] ncond`.
 
 ### 3. Match 2D slab and 0D geometry
 
@@ -40,4 +40,4 @@ LORRAX evaluates $T + V^{\mathrm{ion}}$ and $i[V^{\mathrm{NL}}, \hat{\mathbf r}]
 
 ### 5. Norm-conserving spinors, magnets, and metals {: #spinors }
 
-<span id="magnets"></span>Use norm-conserving UPFs exclusively (ONCV, SG15, or PseudoDojo; fully relativistic ONCV with `noncolin = .true., lspinorb = .true.` for SOC). Collinear `nspin = 2` halts at load. Run magnets noncollinear (`nspinor = 2`) with full symmetries and keep SCF `<prefix>.save/` accessible for the magnetic moment (TRS holds below $10^{-4}\,\mu_B$/cell; [`LORRAX_TRS_CHECK`](environment.md#lorrax_trs_check)). Tangential GW, GN-PPM, COHSEX, and HF support broken TRS; only `hl_ppm` and `screening = "bse_ladder"` forbid it. Metals require Fermi–Dirac smearing (`smearing = 'fd'`) in QE and `[gw] smearing` (eV) in `lorrax.in`.
+<span id="magnets"></span>Use norm-conserving UPFs exclusively (ONCV, SG15, or PseudoDojo; fully relativistic ONCV with `noncolin = .true., lspinorb = .true.` for SOC). Collinear `nspin = 2` halts at load. Run magnets noncollinear (`nspinor = 2`) with full symmetries and keep SCF `<prefix>.save/` accessible for the magnetic moment (TRS holds below $10^{-4}\,\mu_B$/cell; [`LORRAX_TRS_CHECK`](environment.md#lorrax_trs_check)). Tangential GW, GN-PPM, and COHSEX support broken TRS; `hl_ppm` and `screening = "bse_ladder"` forbid it. Metals require Fermi–Dirac smearing (`smearing = 'fd'`) in QE and `[gw] smearing` (eV) in `lorrax.in`.

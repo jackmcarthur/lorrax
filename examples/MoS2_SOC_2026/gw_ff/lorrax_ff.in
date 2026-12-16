@@ -1,8 +1,9 @@
-# Unified LORRAX 1.0 deck for monolayer MoS2 with spin-orbit coupling.
-# Runs full-frequency G0W0 (with automatic preprocessing), QP bands,
-# BSE downfolding, 30x30 optical BSE (Davidson + Haydock), and finite-Q exciton bands.
+# Monolayer MoS2 with spin-orbit coupling: full-frequency (tangential) G0W0 deck.
+# Feeds bands, downfold, 30x30 optical BSE, and finite-Q exciton bands.
 
 [system]
+wfn_file           = "../WFN.h5"
+pseudo_dir         = ".."
 coulomb_truncation = "slab"
 kgrid              = [6, 6, 1]
 
@@ -13,11 +14,11 @@ restart              = "do_preprocessing"
 number_bands         = 600
 nval                 = 14
 ncond                = 22
-sigma_omega_range    = [-8.5, 13.0]
+sigma_omega_range    = [-8.5, 13.0]         # optional; defaults to QP bands +/- 2 eV
 broadening           = 0.25
 
 [interp_points]
-p_tolerance = 5.0
+p_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)
 
 [bands]
 kpath        = ["G", "M", "K", "G"]
@@ -30,7 +31,7 @@ n_points       = "auto"
 [bse]
 nval                     = 6
 ncond                    = 8
-number_cond_bands_coarse = 22
+number_cond_bands_coarse = 22               # protecting conduction bands for H-transform
 kgrid_fine               = [30, 30, 1]
 polarization             = [1, 1, 0]
 number_eigenvalues       = 64
@@ -38,7 +39,7 @@ haydock                  = true
 number_iterations        = 200
 energy_resolution        = 0.05
 omega_range_ev           = [0.0, 4.5, 0.005]
-qpath                    = [
+qpath                    = [                # for exciton-bands
     [0.0, 0.0, 0.0, "G", 8],
     [0.004, 0.004, 0.0, 20],
     [0.333333333333, 0.333333333333, 0.0, "K"],

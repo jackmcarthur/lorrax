@@ -5,7 +5,7 @@
 
 <div class="workflow-map" data-driver="downfold" data-page="files"></div>
 
-Full GW demands thousands to tens of thousands of interpolation points $N_\mu$ to resolve deep valence states and hundreds or thousands of empty bands. Optical BSE, by contrast, acts only within a narrow window (`nval`, `ncond`) around the gap. Small unit cells run BSE directly on the GW bundle. **On large supercells, however, full-basis BSE exhausts GPU memory.** `lorrax downfold` projects static $V_\bq$, $W_\bq(0)$, long-range `W0_lr`, and $\bq \to 0$ head wings onto a compact BSE-window basis of $N_{\mu_S} \ll N_\mu$ points, slashing interaction memory and matrix–vector cost by $(N_\mu / N_{\mu_S})^2$. An 8 × 8 MoS₂ supercell drops from $45{,}120$ to $6{,}144$ points—more than 50× smaller.
+GW represents $W$ on thousands to tens of thousands of interpolation points $N_\mu$ to cover deep valence states and hundreds of empty bands, whereas optical BSE only acts on a narrow window (`nval`, `ncond`) around the gap. `lorrax downfold` projects static $V_\bq$, $W_\bq(0)$, long-range `W0_lr`, and $\bq \to 0$ head wings onto a much smaller BSE basis of $N_{\mu_S} \ll N_\mu$ points, reducing interaction memory and matrix–vector cost by $(N_\mu / N_{\mu_S})^2$ so large fine-grid BSEs run with low memory (an 8 × 8 MoS₂ supercell drops from $45{,}120$ to $6{,}144$ points, over 50× smaller).
 {: .lead }
 
 ## How it works {: #what }
@@ -40,14 +40,23 @@ Run `lorrax downfold --print-schema` to inspect every accepted key and default w
 
 <span id="mu-small"></span>For DFT parents, `n_points = "auto"` at `tolerance_mev = 1.0` sizes $N_{\mu_S}$ from the BSE-window density ([count rule](../theory/centroid-selection.md#cs-count)), omitting semicore states. Explicit integers, `"<N>x"` multipliers (in `"overlap"` mode), or a precomputed `centroids_file_small` also work; QSGW (`"cur"`) accepts an integer or `"auto"`.
 
-| `[downfold]` key | Default | Purpose |
-|---|---|---|
-| `output_restart`, `source_restart` | `"downfold"`, `"."` | Child and parent directories (must differ). |
-| `nval`, `ncond` | `[bse]` | VBM-centered window (or `band_range = "lo:hi"`). |
-| `n_points`, `tolerance_mev` | `"auto"`, `1.0` | Target $N_{\mu_S}$ and calibrated `[1.0, 10.0]` meV tolerance. |
-| `mode`, `downfold_rcond` | `"auto"`, `1e-8` | `"overlap"` or `"cur"`; $S_{SS}(\bq)$ pseudoinverse cutoff. |
-| `report_residual`, `residual_refuse_above` | `false`, unset | Frobenius residual $\epsilon_W(\bq)$ diagnostic and commit gate. |
-| `write_bse_deck` | `true` | Stage ready-to-run `<output_restart>/lorrax.in`. |
+### `output_restart`, `source_restart` {: .kw data-type="path, path" data-default='"downfold", "."' #df_dirs }
+Output child bundle directory and parent GW directory (must differ).
+
+### `nval`, `ncond` {: .kw data-type="int, int" data-default="[bse]" #df_bands }
+VBM-centered valence and conduction band counts (or explicit `band_range = "lo:hi"`).
+
+### `n_points`, `tolerance_mev` {: .kw data-type='"auto" | int | "<N>x", float (meV)' data-default='"auto", 1.0' #df_npts }
+Target downfolded point count $N_{\mu_S}$ and tolerance in `[1.0, 10.0]` meV.
+
+### `mode`, `downfold_rcond` {: .kw data-type='"auto" | "overlap" | "cur", float' data-default='"auto", 1e-8' #df_mode }
+Projection mode (`"overlap"` for DFT parents, `"cur"` for QSGW) and $S_{SS}(\bq)$ pseudoinverse cutoff.
+
+### `report_residual`, `residual_refuse_above` {: .kw data-type="bool, float" data-default="false, unset" #df_res }
+Optional Frobenius residual $\epsilon_W(\bq)$ diagnostic and abort threshold.
+
+### `write_bse_deck` {: .kw data-type="bool" data-default="true" #df_deck }
+Stages a ready-to-run `<output_restart>/lorrax.in` pointing to the compressed bundle.
 
 ## Outputs {: #output }
 
@@ -55,4 +64,4 @@ Run `lorrax downfold --print-schema` to inspect every accepted key and default w
 
 ### Child restart bundle {: #bundle }
 
-`downfold/tmp/interactions.h5` holds projected `V_qmunu` and `W0_qmunu`, native $Q_{\mathrm{ibz}}$ unfold tables, `W0_lr/` channels, low-$\bG$ slab shells for fine-grid `srlr`, `psi_parent_y`, `enk_full`, covariant head wings, and `downfold_provenance/`. Frequency poles are omitted because downfolded bundles target static-kernel BSE; if a parent `tmp/zeta.h5` is present, it is compressed alongside automatically. <span id="refusals"></span>Startup refuses `"overlap"` on QSGW parents, out-of-range band windows, `output_restart == source_restart`, unknown keys, non-orbit-closed tables, or Hermiticity, Schur-fold, and residual-gate failures.
+`downfold/tmp/interactions.h5` holds projected `V_qmunu` and `W0_qmunu`, native $Q_{\mathrm{ibz}}$ unfold tables, `W0_lr/` channels, low-$\bG$ slab shells for fine-grid `srlr`, `psi_parent_y`, `enk_full`, covariant head wings, and `downfold_provenance/`. Frequency poles are omitted because downfolded bundles target static-kernel BSE; if a parent `tmp/zeta.h5` is present, it is compressed alongside automatically. <span id="refusals"></span>Startup refuses `"overlap"` on QSGW parents, out-of-range band windows, `output_restart == source_restart`, non-orbit-closed tables, or Hermiticity, Schur-fold, and residual-gate failures.

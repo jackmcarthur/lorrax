@@ -36,16 +36,25 @@ workers      = 16
 
 CLI flags override `[qe2wfn]`, which in turn overrides `[system]`.
 
-| Flag / `[qe2wfn]` key | Default | Purpose |
-|---|---|---|
-| `--save-dir` / `save_dir` | sole `*.save/` | Path to QE `prefix.save/`. |
-| `--out`, `-o` / `out` | `WFN.h5` | Output path (inherits `[system] wfn_file`). |
-| `--nbnd` / `number_bands` | all | Truncate to $N \le N_b^{\mathrm{xml}}$ bands. |
-| `--workers` / `workers` | `min(16, cpus)` | Local worker processes (`1` under MPI). |
-| `--kgrid`, `--kshift` / `kgrid`, `kshift` | XML | Override mesh or shift (for `K_POINTS crystal`). |
-| `--verify-norm`, `--no-copy-schema` / `verify_norm`, `copy_schema` | `false`, `true` | Enforce unit norm; skip copying the QE XML. |
+### `save_dir` / `--save-dir` {: .kw data-type="path" data-default="sole *.save/" #qe_save_dir }
+Path to the Quantum ESPRESSO `prefix.save/` directory.
 
-Additional options: `--real-or-complex` (`2`, required by LORRAX), `--symm-type` (`cubic` or `hexagonal` when `ibrav = 0`), `--chunk-mb`, `--log-file`, and `--quiet`.
+### `out` / `--out`, `-o` {: .kw data-type="path" data-default='"WFN.h5"' #qe_out }
+Output wavefunction path (inherits `[system] wfn_file`).
+
+### `number_bands` / `--nbnd` {: .kw data-type="int" data-default="all" #qe_nbnd }
+Truncate output to $N \le N_b^{\mathrm{xml}}$ bands.
+
+### `workers` / `--workers` {: .kw data-type="int" data-default="min(16, cpus)" #qe_workers }
+Local worker processes on a single node (set `1` under MPI).
+
+### `kgrid`, `kshift` / `--kgrid`, `--kshift` {: .kw data-type="int[3], float[3]" data-default="from XML" #qe_kgrid }
+Override the mesh or shift when QE used `K_POINTS crystal`.
+
+### `verify_norm`, `copy_schema` / `--verify-norm`, `--no-copy-schema` {: .kw data-type="bool, bool" data-default="false, true" #qe_checks }
+Verify unit wavefunction norm; copy `data-file-schema.xml` beside `WFN.h5`.
+
+Additional flags: `--real-or-complex` (`2`, required by LORRAX), `--symm-type` (`cubic` or `hexagonal` when `ibrav = 0`), `--chunk-mb`, `--log-file`, and `--quiet`.
 
 ## Outputs and checks {: #output }
 
