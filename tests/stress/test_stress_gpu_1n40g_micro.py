@@ -809,7 +809,7 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
 
     # Verify zero pending PHDF5 async controls and zero open fd leaks.
     plat = distrib_la.mesh_platform(stress_gpu_mesh)
-    assert ffi_loader.phdf5_pending_controls(platform=plat.lower()) == 0, (
+    assert ffi_loader.phdf5_pending_controls(platform=plat) == 0, (
         "PHDF5 pending async controls leaked after SlabIO close!"
     )
 
