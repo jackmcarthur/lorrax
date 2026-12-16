@@ -189,14 +189,14 @@ def stress_shared_dir(tmp_path_factory):
     gathered = np.asarray(all_gather_processes(buf), dtype=np.uint8)
     raw0 = bytes(gathered[0]).split(b"\x00", 1)[0]
     shared = Path(raw0.decode("utf-8"))
-    barrier()
+    barrier("stress_shared_dir_ready")
     try:
         yield shared
     finally:
-        barrier()
+        barrier("stress_shared_dir_pre_cleanup")
         if is_rank0():
             shutil.rmtree(shared, ignore_errors=True)
-        barrier()
+        barrier("stress_shared_dir_post_cleanup")
 
 
 @pytest.fixture(scope="session")

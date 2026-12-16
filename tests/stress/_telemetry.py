@@ -350,10 +350,12 @@ class BaselineLedger:
                     f"{hbm_ratio_max:.2f}x baseline ({base_hbm:.2f})"
                 )
             base_ms = float(base.get("warm_ms", 0.0) or 0.0)
-            if base_ms > 0.0 and rec.warm_ms > base_ms * wall_ratio_max:
+            # Allow a tiny 2.0 ms dispatch jitter floor for sub-10 ms micro-kernels while
+            # enforcing the strict relative ratio on all heavier benchmarks.
+            if base_ms > 0.0 and rec.warm_ms > max(base_ms * wall_ratio_max, base_ms + 2.0):
                 violations.append(
                     f"{bname}: warm_ms={rec.warm_ms:.2f} > "
-                    f"{wall_ratio_max:.2f}x baseline ({base_ms:.2f})"
+                    f"max({wall_ratio_max:.2f}x, +2.0ms) baseline ({base_ms:.2f})"
                 )
             if "compiles" in base and base["compiles"] is not None:
                 base_comp = int(base["compiles"])

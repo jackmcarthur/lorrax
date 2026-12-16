@@ -125,104 +125,106 @@ def test_gpu_0_lazy_cusolvermp_and_tight_budget_factor(
 
     # Wire multi-rank agreed 4.5 GB tight budget via canonical gpu_utils.resolve_device_budget_gb.
     gpu_utils.resolve_device_budget_gb(4.5)
-
-    # Verify pricing / workspace queries never open cuSOLVERMp.
-    mp_plan = distrib_la.plan("eigh", stress_gpu_mesh, backend="auto", n=2048, budget_bytes=int(4.5e9))
-    ws_est = workspace.workspace_bytes_per_rank(mp_plan, "eigh", ((2048, 2048),), np.complex128)
-    assert ws_est >= 0
-    if is_cuda:
-        assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False)
-
-    nq, n = 16, 1024
-    rng = np.random.default_rng(35001)
-    c_np = _make_spd_stack_np(rng, nq, n, rank_k=32, diag_lo=0.6)
-    c_ref_dev = _put_face(c_np, stress_gpu_mesh)
-
-    gc.collect()
-    live0 = reset_gpu_peak_marker(stress_gpu_mesh)
-
-    # 1. Resident C_q (consume=True) under 4.5 GB tight budget.
-    c_res = _put_face(c_np, stress_gpu_mesh)
-    b_res = isdf_core._factor_c_q_face(
-        c_res, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
-    )
-    jax.block_until_ready(b_res)
-    err_res = _check_b_bh_c_identity(b_res, c_ref_dev, stress_gpu_mesh)
-    assert err_res < 1e-10, f"Resident _factor_c_q_face B B^H C != I: {err_res:.3e}"
-    b_res.delete()
-    if is_cuda:
-        assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
-            "Tight-budget resident _factor_c_q_face unexpectedly opened cuSOLVERMp!"
-        )
-
-    # 2. QHostSpill C_q (consume=True, timed warm run).
-    c_for_host = _put_face(c_np, stress_gpu_mesh)
-    c_host = collectives.spill_to_q_host(c_for_host, delete=True)
-    t_warm0 = time.perf_counter()
-    b_host = isdf_core._factor_c_q_face(
-        c_host, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
-    )
-    jax.block_until_ready(b_host)
-    warm_ms = (time.perf_counter() - t_warm0) * 1000.0
-    err_host = _check_b_bh_c_identity(b_host, c_ref_dev, stress_gpu_mesh)
-    assert err_host < 1e-10, f"QHostSpill _factor_c_q_face B B^H C != I: {err_host:.3e}"
-    b_host.delete()
-    if is_cuda:
-        assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
-            "Tight-budget QHostSpill _factor_c_q_face unexpectedly opened cuSOLVERMp!"
-        )
-
-    # 3. QDiskSpill C_q (consume=True).
-    disk_dir = stress_shared_dir / "gpu0_qdisk"
-    if is_rank0():
-        disk_dir.mkdir(parents=True, exist_ok=True)
-    collectives.barrier()
-    c_for_disk = _put_face(c_np, stress_gpu_mesh)
-    c_disk = collectives.spill_to_q_disk(
-        c_for_disk, delete=True, scratch_dir=str(disk_dir), tag="gpu0_cq",
-    )
     try:
-        b_disk = isdf_core._factor_c_q_face(
-            c_disk,
-            stress_gpu_mesh,
-            n_rmu_logical=n,
-            zeta_rcond=1e-10,
-            consume=True,
-            disk_spill_dir=str(disk_dir),
-        )
-        jax.block_until_ready(b_disk)
-        err_disk = _check_b_bh_c_identity(b_disk, c_ref_dev, stress_gpu_mesh)
-        assert err_disk < 1e-10, f"QDiskSpill _factor_c_q_face B B^H C != I: {err_disk:.3e}"
-        b_disk.delete()
-    finally:
-        collectives.release_host_spill(c_disk)
-    c_ref_dev.delete()
-    if is_cuda:
-        assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
-            "Tight-budget QDiskSpill _factor_c_q_face unexpectedly opened cuSOLVERMp!"
-        )
+        # Verify pricing / workspace queries never open cuSOLVERMp.
+        mp_plan = distrib_la.plan("eigh", stress_gpu_mesh, backend="auto", n=2048, budget_bytes=int(4.5e9))
+        ws_est = workspace.workspace_bytes_per_rank(mp_plan, "eigh", ((2048, 2048),), np.complex128)
+        assert ws_est >= 0
+        if is_cuda:
+            assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False)
 
-    # Steady-state leak check across 2 repeat QHostSpill calls (warm RSS baseline).
-    gc.collect()
-    live_s0, _ = gpu_hbm_stats(stress_gpu_mesh)
-    rss_s0, _ = host_rss_mib()
-    for _ in range(2):
-        ch = collectives.spill_to_q_host(_put_face(c_np, stress_gpu_mesh), delete=True)
-        bh = isdf_core._factor_c_q_face(
-            ch, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
+        nq, n = 16, 1024
+        rng = np.random.default_rng(35001)
+        c_np = _make_spd_stack_np(rng, nq, n, rank_k=32, diag_lo=0.6)
+        c_ref_dev = _put_face(c_np, stress_gpu_mesh)
+
+        gc.collect()
+        live0 = reset_gpu_peak_marker(stress_gpu_mesh)
+
+        # 1. Resident C_q (consume=True) under 4.5 GB tight budget.
+        c_res = _put_face(c_np, stress_gpu_mesh)
+        b_res = isdf_core._factor_c_q_face(
+            c_res, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
         )
-        jax.block_until_ready(bh)
-        bh.delete()
-    gc.collect()
-    live_end, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
-    rss1, _ = host_rss_mib()
-    hbm_leak = max(0.0, live_end - live_s0)
-    warm_ms, rss_leak = _cross_rank_max_scalars(warm_ms, max(0.0, rss1 - rss_s0))
+        jax.block_until_ready(b_res)
+        err_res = _check_b_bh_c_identity(b_res, c_ref_dev, stress_gpu_mesh)
+        assert err_res < 1e-10, f"Resident _factor_c_q_face B B^H C != I: {err_res:.3e}"
+        b_res.delete()
+        if is_cuda:
+            assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
+                "Tight-budget resident _factor_c_q_face unexpectedly opened cuSOLVERMp!"
+            )
+
+        # 2. QHostSpill C_q (consume=True, timed warm run).
+        c_for_host = _put_face(c_np, stress_gpu_mesh)
+        c_host = collectives.spill_to_q_host(c_for_host, delete=True)
+        t_warm0 = time.perf_counter()
+        b_host = isdf_core._factor_c_q_face(
+            c_host, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
+        )
+        jax.block_until_ready(b_host)
+        warm_ms = (time.perf_counter() - t_warm0) * 1000.0
+        err_host = _check_b_bh_c_identity(b_host, c_ref_dev, stress_gpu_mesh)
+        assert err_host < 1e-10, f"QHostSpill _factor_c_q_face B B^H C != I: {err_host:.3e}"
+        b_host.delete()
+        if is_cuda:
+            assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
+                "Tight-budget QHostSpill _factor_c_q_face unexpectedly opened cuSOLVERMp!"
+            )
+
+        # 3. QDiskSpill C_q (consume=True).
+        disk_dir = stress_shared_dir / "gpu0_qdisk"
+        if is_rank0():
+            disk_dir.mkdir(parents=True, exist_ok=True)
+        collectives.barrier("stress_gpu0_disk_dir")
+        c_for_disk = _put_face(c_np, stress_gpu_mesh)
+        c_disk = collectives.spill_to_q_disk(
+            c_for_disk, delete=True, scratch_dir=str(disk_dir), tag="gpu0_cq",
+        )
+        try:
+            b_disk = isdf_core._factor_c_q_face(
+                c_disk,
+                stress_gpu_mesh,
+                n_rmu_logical=n,
+                zeta_rcond=1e-10,
+                consume=True,
+                disk_spill_dir=str(disk_dir),
+            )
+            jax.block_until_ready(b_disk)
+            err_disk = _check_b_bh_c_identity(b_disk, c_ref_dev, stress_gpu_mesh)
+            assert err_disk < 1e-10, f"QDiskSpill _factor_c_q_face B B^H C != I: {err_disk:.3e}"
+            b_disk.delete()
+        finally:
+            collectives.release_host_spill(c_disk)
+        c_ref_dev.delete()
+        if is_cuda:
+            assert not _cusolvermp.has_context(stress_gpu_mesh, col_major=False), (
+                "Tight-budget QDiskSpill _factor_c_q_face unexpectedly opened cuSOLVERMp!"
+            )
+
+        # Steady-state leak check across 2 repeat QHostSpill calls (warm RSS baseline).
+        gc.collect()
+        live_s0, _ = gpu_hbm_stats(stress_gpu_mesh)
+        rss_s0, _ = host_rss_mib()
+        for _ in range(2):
+            ch = collectives.spill_to_q_host(_put_face(c_np, stress_gpu_mesh), delete=True)
+            bh = isdf_core._factor_c_q_face(
+                ch, stress_gpu_mesh, n_rmu_logical=n, zeta_rcond=1e-10, consume=True,
+            )
+            jax.block_until_ready(bh)
+            bh.delete()
+        gc.collect()
+        live_end, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
+        rss1, _ = host_rss_mib()
+        hbm_leak = max(0.0, live_end - live_s0)
+        warm_ms, rss_leak = _cross_rank_max_scalars(warm_ms, max(0.0, rss1 - rss_s0))
+    finally:
+        gpu_utils.resolve_device_budget_gb()
 
     # 4.5 GB decimal budget = 4291.53 MiB.
     assert peak_mib < 4500.0 / (1.048576), f"Peak HBM {peak_mib:.1f} MiB exceeded 4.5 GB budget!"
     assert hbm_leak <= 16.0, f"HBM leak {hbm_leak:.2f} MiB > 16.0 MiB"
-    collectives.barrier()
+    collectives.barrier("stress_gpu0_leftover_check")
     leftover_n = float(len(list(disk_dir.iterdir()))) if is_rank0() else 0.0
     (leftover_max,) = _cross_rank_max_scalars(leftover_n)
     assert leftover_max == 0.0, f"Leftover scratch files ({int(leftover_max)}) in {disk_dir}"
@@ -700,10 +702,10 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         wio.create_dataset("warm", shape=(1, 8, 8), dtype=np.float64)
         warr = collectives.device_put_process_local(np.zeros((1, 8, 8), dtype=np.float64), sh3)
         wio.write_slab("warm", warr, offset=(0, 0, 0), delete=True)
-    collectives.barrier()
+    collectives.barrier("stress_gpu4_warm_pre_unlink")
     if is_rank0() and warm_path.exists():
         warm_path.unlink()
-    collectives.barrier()
+    collectives.barrier("stress_gpu4_warm_post_unlink")
 
     gc.collect()
     fd_before = open_fd_count()
@@ -811,12 +813,12 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         "PHDF5 pending async controls leaked after SlabIO close!"
     )
 
-    collectives.barrier()
+    collectives.barrier("stress_gpu4_pre_unlink")
     if is_rank0():
         for p_clean in (torture_path, multi_path):
             if p_clean.exists():
                 p_clean.unlink()
-    collectives.barrier()
+    collectives.barrier("stress_gpu4_post_unlink")
 
     gc.collect()
     fd_after = open_fd_count()
@@ -866,7 +868,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
     scratch_dir = stress_shared_dir / "gpu5_multitier"
     if is_rank0():
         scratch_dir.mkdir(parents=True, exist_ok=True)
-    collectives.barrier()
+    collectives.barrier("stress_gpu5_scratch_dir")
 
     # Build Tier-1 (Device), Tier-2 (QHostSpill), and Tier-3 (QDiskSpill) sources for H_q & chi_q.
     h_dev = _put_face(h_np, stress_gpu_mesh)
@@ -1000,7 +1002,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
     )
     extra_comp = int(extra_comp_f)
 
-    collectives.barrier()
+    collectives.barrier("stress_gpu5_leftover_check")
     leftover_n = float(len(list(scratch_dir.iterdir()))) if is_rank0() else 0.0
     (leftover_max,) = _cross_rank_max_scalars(leftover_n)
     assert leftover_max == 0.0, f"Leftover scratch files ({int(leftover_max)}) in {scratch_dir}"
@@ -1027,11 +1029,9 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
 
 
 def test_gpu_6_scorecard_and_total_time_budget(stress_gpu_mesh, stress_ledger):
-    """Assert total GPU stress wall-time <= 300 s, validate baseline tolerances, and print scorecard."""
+    """Assert total GPU stress wall-time <= 300 s and validate baseline tolerances."""
     del stress_gpu_mesh
     assert hasattr(runtime, "initialize_communicator_stack")
     (elapsed_s,) = _cross_rank_max_scalars(stress_ledger.elapsed_s)
-    if is_rank0():
-        print(stress_ledger.format_scorecard(), flush=True)
     stress_ledger.assert_within_baseline()
     assert elapsed_s <= 300.0, f"GPU 1N-40G stress suite exceeded 300 s budget: {elapsed_s:.2f} s"
