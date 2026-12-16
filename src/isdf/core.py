@@ -1989,6 +1989,11 @@ def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
     return eig.stack_route(shape, dtype, traced=False).route != ROUTE_BATCH_RESHARD
 
 
+def _is_accel_mesh(mesh_xy) -> bool:
+    """True when the mesh carries any non-CPU accelerator device."""
+    return any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+
+
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                      consume: bool = False, _force_1q_host_spill: bool = False,
                      return_q_host_spill: bool = False,
@@ -2105,60 +2110,64 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                        if r > route0.rounds and share < route0.per_rank]
     names = {r: 'first' if r is None else f'{r} rounds' for r in candidates}
     from runtime.aot_memory import agreed_chunk
-    is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh_xy.local_devices)
+    is_accel = _is_accel_mesh(mesh_xy)
     agreed_room = int(room)
     qm_bytes = nq * slice_bytes
     batch_q = 1
     batched_spill_prog = None
-    if c_is_host_spill:
-        # Try room-sized B_q = k * P chunks via ROUTE_BATCH_RESHARD (P-way parallel local
-        # syevd) whenever B_q >= P matrices fit room; fall back seamlessly to 1-q when M is huge.
-        p_size = int(mesh_xy.size)
+    p_size = int(mesh_xy.size)
+
+    def _try_batched_spill(eff_room_bytes: int):
+        """Try room-sized B_q = k * P chunks via ROUTE_BATCH_RESHARD (0 B distributed context)."""
         cand_bq = _choose_host_spill_eigh_batch(
-            nq, n, c_dtype, mesh_xy, agreed_room, force_1q=bool(_force_1q_host_spill),
+            nq, n, c_dtype, mesh_xy, eff_room_bytes, force_1q=bool(_force_1q_host_spill),
         )
-        if cand_bq >= p_size and cand_bq > 1:
-            tried_bqs = [cand_bq] if cand_bq == p_size else [cand_bq, p_size]
-            for try_bq in tried_bqs:
-                eig_b = plan("eigh", mesh_xy, n=n, budget_bytes=agreed_room)
-                chunk_shape = (int(try_bq), n, n)
-                rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
-                if rt_b.route != ROUTE_BATCH_RESHARD:
-                    break
-                chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
-                eig_c, prog_c, get_phase_c = _charge_factor_program(
-                    chunk_abs, mesh_xy, n_log, float(rcond), agreed_room, None,
-                    prefer_local_batch=True, force_distributed=False, donate=False,
-                    pad_mask=pad_mask_np,
-                )
-                comp_c = get_phase_c('first')
-                ws_c = _charge_factor_workspace(
-                    eig_c, chunk_shape, c_dtype, first=True, rounds=None,
-                    force_distributed=False,
-                )
-                priced_c = compiled_price(
-                    compiled=comp_c, extra=ws_c + int(try_bq) * slice_bytes,
-                    ranks=p_size, face=True, contexts=False,
-                    source=f"complete {try_bq}-q host-staged Cplus local-batch program plus queried workspace",
-                )
-                need_c = -agreed_chunk(-int(priced_c.bytes()))
-                if need_c <= agreed_room:
-                    batch_q = int(try_bq)
-                    batched_spill_prog = (eig_c, prog_c, get_phase_c)
-                    chosen = memory.admit(
-                        "charge Cplus factor",
-                        [(f'{batch_q}-q host spill', lambda nb=need_c, bq=batch_q: replace(
-                            memory.priced(int(nb), f"{bq}-q host-staged Cplus local-batch"),
-                            whole=0,
-                        ))],
-                        agreed_room,
-                    )
-                    rounds = None
-                    whole_plan = False
-                    use_1q = False
-                    chosen_bytes = int(need_c)
-                    use_1q_host_spill = True
-                    break
+        if not (cand_bq >= p_size and cand_bq > 1):
+            return None
+        tried_bqs = [cand_bq] if cand_bq == p_size else [cand_bq, p_size]
+        for try_bq in tried_bqs:
+            eig_b = plan("eigh", mesh_xy, n=n, budget_bytes=eff_room_bytes)
+            chunk_shape = (int(try_bq), n, n)
+            rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
+            if rt_b.route != ROUTE_BATCH_RESHARD:
+                break
+            chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
+            eig_c, prog_c, get_phase_c = _charge_factor_program(
+                chunk_abs, mesh_xy, n_log, float(rcond), eff_room_bytes, None,
+                prefer_local_batch=True, force_distributed=False, donate=False,
+                pad_mask=pad_mask_np,
+            )
+            comp_c = get_phase_c('first')
+            ws_c = _charge_factor_workspace(
+                eig_c, chunk_shape, c_dtype, first=True, rounds=None,
+                force_distributed=False,
+            )
+            priced_c = compiled_price(
+                compiled=comp_c, extra=ws_c + int(try_bq) * slice_bytes,
+                ranks=p_size, face=True, contexts=False,
+                source=f"complete {try_bq}-q host-staged Cplus local-batch program plus queried workspace",
+            )
+            need_c = -agreed_chunk(-int(priced_c.bytes()))
+            if need_c <= eff_room_bytes:
+                return int(try_bq), (eig_c, prog_c, get_phase_c), int(need_c)
+        return None
+
+    if c_is_host_spill:
+        hit_b = _try_batched_spill(agreed_room)
+        if hit_b is not None:
+            batch_q, batched_spill_prog, chosen_bytes = hit_b
+            chosen = memory.admit(
+                "charge Cplus factor",
+                [(f'{batch_q}-q host spill', lambda nb=chosen_bytes, bq=batch_q: replace(
+                    memory.priced(int(nb), f"{bq}-q host-staged Cplus local-batch"),
+                    whole=0,
+                ))],
+                agreed_room,
+            )
+            rounds = None
+            whole_plan = False
+            use_1q = False
+            use_1q_host_spill = True
         if batched_spill_prog is None:
             spill_1q_phase = (
                 'first' if (prefer_local_batch or _use_1q(False))
@@ -2179,10 +2188,39 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     else:
         spill_1q_phase = ('first' if _use_1q(False) else ('whole' if _use_1q(True) else None))
         can_1q_spill = bool(consume and nq > 1 and is_accel and spill_1q_phase is not None)
-        admit_routes = (
-            [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
-            + [('whole', lambda: price(None, 'whole'))]
+        eff_spill_room = agreed_room + qm_bytes
+        can_batched_spill = bool(
+            consume and nq > 1 and is_accel and not _force_1q_host_spill
+            and _choose_host_spill_eigh_batch(
+                nq, n, c_dtype, mesh_xy, eff_spill_room, force_1q=False,
+            ) >= max(2, p_size)
         )
+        batched_hit_box: list = []
+        admit_routes = [
+            (names[r], lambda r=r: price(r, 'first')) for r in candidates
+        ]
+        # Offer P-q local-batch host spill (0 B distributed vendor context) BEFORE
+        # whole-mesh cuSOLVERMp so tight-budget small/medium matrices never burn 3.6 GB
+        # opening a permanent distributed context when chunked local-batch fits cleanly.
+        if can_batched_spill:
+            def _price_batched_spill():
+                hit = _try_batched_spill(eff_spill_room)
+                if hit is not None:
+                    batched_hit_box.clear()
+                    batched_hit_box.append(hit)
+                    bq_h, _, need_h = hit
+                    net_need = max(0, int(need_h) - qm_bytes)
+                    return replace(
+                        memory.priced(net_need, f"{bq_h}-q host-spilled Cplus local-batch"),
+                        whole=0,
+                    )
+                # Did not fit eff_spill_room; report over-room so admit falls through to 'whole'.
+                return replace(
+                    memory.priced(int(agreed_room) + 1, "batched host-spilled Cplus local-batch (over room)"),
+                    whole=0,
+                )
+            admit_routes.append(('batched host spill', _price_batched_spill))
+        admit_routes.append(('whole', lambda: price(None, 'whole')))
         if can_1q_spill:
             def _price_1q_spill():
                 p1 = price(None, spill_1q_phase)
@@ -2193,7 +2231,13 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                     whole=0)
             admit_routes.append(('1-q host spill', _price_1q_spill))
         chosen = memory.admit("charge Cplus factor", admit_routes, agreed_room)
-        if chosen == '1-q host spill':
+        if chosen == 'batched host spill' and batched_hit_box:
+            batch_q, batched_spill_prog, chosen_bytes = batched_hit_box[0]
+            rounds = None
+            whole_plan = False
+            use_1q = False
+            use_1q_host_spill = True
+        elif chosen == '1-q host spill':
             rounds = None
             whole_plan = (spill_1q_phase == 'whole')
             use_1q = True
@@ -2308,9 +2352,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         else:
             _kind_lbl = "QDiskSpill" if _disk_route else "QHostSpill"
             log.info(
-                f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
-                f"to {_kind_lbl} across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
-                f"> room {agreed_room / 1e9:.2f} GB, async_d2h={overlap}, "
+                f"  [ISDF {batch_q}-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
+                f"to {_kind_lbl} across {nq} {batch_q}-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
+                f"<= eff_room {eff_room_1q / 1e9:.2f} GB, async_d2h={overlap}, "
                 f"return_q_host_spill={bool(return_q_host_spill)})"
             )
             C_q_face = ensure_sharding(C_q, face)

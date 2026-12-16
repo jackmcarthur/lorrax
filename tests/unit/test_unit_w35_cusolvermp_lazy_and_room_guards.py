@@ -639,3 +639,69 @@ def test_w35_cct_fixed_floor_above_room_never_collapses_to_width_1(monkeypatch):
         isdf_core._isdf_pipeline_cache.update(saved_cache)
         isdf_core._isdf_ahead_futures.clear()
         isdf_core._isdf_ahead_futures.update(saved_futs)
+
+
+def test_w35_resident_c_q_tight_room_prefers_batched_local_host_spill_before_whole_cusolvermp(monkeypatch):
+    """When resident C_q (c_is_host_spill=False, consume=True) exceeds room for all-q
+    local-batch, _factor_c_q_face MUST offer P-q local-batch host spill (0 B cuSOLVERMp context)
+    BEFORE 'whole' so tight-budget runs (e.g. NiO Tangential T2 mem=6.0 GB) never open a 3.6 GB
+    permanent cuSOLVERMp context for small n."""
+    from common.collectives import device_put_process_local
+    from isdf import core as isdf_core
+    from lxkit import memory
+    from runtime import aot_memory as _aot_mem
+
+    mesh = _mesh2x2()
+    if int(mesh.size) < 4:
+        pytest.skip("requires 4 CPU devices for 2x2 mesh")
+    nq, n = 8, 16
+    rng = np.random.default_rng(3506)
+    mats = rng.standard_normal((nq, n, n)) + 1j * rng.standard_normal((nq, n, n))
+    mats = np.einsum("qik,qjk->qij", mats, mats.conj()) + 2.0 * np.eye(n)[None, :, :]
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    C_q = device_put_process_local(mats, face)
+
+    # Simulate accelerator with tight room where all-8-q resident local-batch is over room,
+    # while 4-q host-spilled local-batch fits cleanly without opening cuSOLVERMp.
+    # On CPU devices, force is_accel=True via a tiny device-platform stub on mesh_xy.local_devices?
+    # Simpler: test via monkeypatching memory.admit to inspect route order & verify 'batched host spill'
+    # precedes 'whole' and wins without calling 'whole'.
+    seen_route_names: list[str] = []
+    whole_priced: list[bool] = []
+    orig_admit = memory.admit
+
+    def _spy_admit(where, candidates, room_arg, *a, **kw):
+        if where == "charge Cplus factor":
+            seen_route_names[:] = [name for name, _ in candidates]
+        return orig_admit(where, candidates, room_arg, *a, **kw)
+
+    monkeypatch.setattr(memory, "admit", _spy_admit)
+    # Mark local devices as non-cpu platform via a thin mesh proxy or patch _factor_c_q_face pricing:
+    # Force all-q resident price > room=50_000 while batched 4-q spill price <= eff_room.
+    orig_compiled_price = _aot_mem.compiled_price
+
+    def _fake_compiled_price(*, compiled, extra, ranks, face, contexts, source):
+        if "whole" in source:
+            whole_priced.append(True)
+        if "host-staged" in source:
+            return memory.priced(4_000, source)
+        # All-q resident local-batch: exceed room=50_000 so admit advances to batched host spill!
+        return memory.priced(500_000, source)
+
+    monkeypatch.setattr(_aot_mem, "compiled_price", _fake_compiled_price)
+    monkeypatch.setattr(
+        isdf_core,
+        "_charge_factor_room_plan",
+        lambda _m, _sh, _dt: (50_000, 50_000, True),
+    )
+    monkeypatch.setattr(isdf_core, "_is_accel_mesh", lambda _m: True)
+    monkeypatch.setattr(isdf_core, "_choose_host_spill_eigh_batch", lambda *a, **kw: 4)
+    B = isdf_core._factor_c_q_face(C_q, mesh, n, consume=True)
+    B_np = np.asarray(B)
+    assert "batched host spill" in seen_route_names
+    assert seen_route_names.index("batched host spill") < seen_route_names.index("whole")
+    assert whole_priced == [], "must never price or compile whole-mesh cuSOLVERMp when batched local-batch host spill fits"
+    # Verify numerical accuracy: B @ B^H == C_q^+ == C_q^{-1} (all mats SPD)
+    for q in range(nq):
+        recon = B_np[q] @ B_np[q].conj().T
+        np.testing.assert_allclose(recon @ mats[q], np.eye(n), rtol=1e-10, atol=1e-10)
