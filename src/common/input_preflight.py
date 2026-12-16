@@ -39,15 +39,16 @@ class InputFileRow:
 
 
 _REMEDIES = {
-    "wfn": "check `wfn_file` in the deck and ensure pw2bgw or `python -m file_io.qe2wfn` produced WFN.h5",
-    "centroids": "run `python -m centroid.kmeans_cli -i deck.in` to generate centroids",
-    "dipole": "run `python -m psp.get_dipole_mtxels -i deck.in` to generate dipole.h5",
-    "kin_ion": "run `python -m gw.kin_ion_io -i deck.in` to generate kin_ion.h5",
-    "parallel_transport": "run `python -m psp.get_dipole_mtxels -i deck.in` or set `sc_head_update = dft_velocity`",
-    "restart": "run GWJAX (`python -m gw.gw_jax -i deck.in` with `write_restart_tensors = true`) first",
-    "eqp": "run GWJAX (`python -m gw.gw_jax -i deck.in`) to produce eqp1.dat, or drop `eqp_corrections`",
-    "qp_rotations": "run GWJAX with full-matrix QP output to produce qp_wfn_rotations.h5",
-    "zeta": "run GWJAX with `write_zeta_file = true` first, or pass `--vq-mode refit`",
+    "wfn": "check `wfn_file` in the deck and ensure pw2bgw or `lorrax qe2wfn` (`python -m file_io.qe2wfn`) produced WFN.h5",
+    "centroids": "run `lorrax interp-points -i lorrax.toml` (or set `restart = 'do_preprocessing'` in [gw]) to generate interp_points.dat",
+    "dipole": "run `lorrax onebody -i lorrax.toml` (or `lorrax dipole -i lorrax.toml`) to generate onebody.h5",
+    "kin_ion": "run `lorrax onebody -i lorrax.toml` (or `lorrax kin-ion -i lorrax.toml`) to generate onebody.h5",
+    "parallel_transport": "run `lorrax onebody -i lorrax.toml` or set `sc_head_update = dft_velocity`",
+    "onebody": "run `lorrax onebody -i lorrax.toml` (or set `restart = 'do_preprocessing'` in [gw]) to generate onebody.h5",
+    "restart": "run `lorrax gw -i lorrax.toml` first to produce tmp/interactions.h5",
+    "eqp": "run `lorrax gw -i lorrax.toml` to produce eqp1.dat, or drop `eqp_corrections`",
+    "qp_rotations": "run `lorrax gw -i lorrax.toml` to produce sigma_mnk.h5 (/qp_rotations)",
+    "zeta": "re-run `lorrax gw` with `restart = true`, `write_zeta_file = true`, and `frequency_dependence = 'hf'` (`compute_mode = x_only`) to backfill tmp/zeta.h5",
     "upf": "stage the QE pseudopotential *.upf file(s) in the run directory",
     "deck": "check the `-i` / `--input` path",
 }
@@ -144,26 +145,28 @@ def _inspect_centroids(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
 
 
 def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
+    import h5py
     from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
     name = os.path.basename(path)
     try:
         with open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S) as h5:
             k = sp.kind
             if k == "dipole":
-                if "dipole_cart" in h5:
-                    ds = h5["dipole_cart"]
+                grp = h5["dipole"] if ("dipole" in h5 and isinstance(h5["dipole"], h5py.Group)) else h5
+                if "dipole_cart" in grp:
+                    ds = grp["dipole_cart"]
                     nk_s, nb = (int(ds.shape[1]), int(ds.shape[-1])) if ds.ndim >= 4 else (None, None)
                     k_mode = str(ds.attrs.get("k_storage", "")).lower()
-                elif "band_energies" in h5:
-                    sh = h5["band_energies"].shape
+                elif "band_energies" in grp:
+                    sh = grp["band_energies"].shape
                     nk_s, nb, k_mode = (int(sh[0]), int(sh[-1]), "") if len(sh) >= 2 else (None, None, "")
                 else:
                     return "invalid HDF5", _gate("input_file_invalid", f"{name} missing `dipole_cart`/`band_energies`", sp)
-                if sp.expected_nspinor and "prov_nspinor" in h5.attrs and int(h5.attrs["prov_nspinor"]) != int(sp.expected_nspinor):
-                    return "nspinor mismatch", _gate("input_wfn_mismatch", f"{name} nspinor={int(h5.attrs['prov_nspinor'])}, want {sp.expected_nspinor}", sp)
+                if sp.expected_nspinor and "prov_nspinor" in grp.attrs and int(grp.attrs["prov_nspinor"]) != int(sp.expected_nspinor):
+                    return "nspinor mismatch", _gate("input_wfn_mismatch", f"{name} nspinor={int(grp.attrs['prov_nspinor'])}, want {sp.expected_nspinor}", sp)
                 wfn_verified = False
                 if sp.expected_wfn_fingerprint:
-                    raw_fp = h5.attrs.get("prov_wfn_sha256", h5.attrs.get("wfn_fingerprint"))
+                    raw_fp = grp.attrs.get("prov_wfn_sha256", grp.attrs.get("wfn_fingerprint", h5.attrs.get("wfn_fingerprint")))
                     if isinstance(raw_fp, bytes):
                         raw_fp = raw_fp.decode("utf-8", "replace")
                     got_fp = str(raw_fp or "").strip()
@@ -180,9 +183,10 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 return (", ".join(parts) + tag) if parts else ("WFN ok" if wfn_verified else "shapes ok"), None
 
             if k == "kin_ion":
-                if "kin_ion" not in h5:
+                grp = h5["kin_ion"] if ("kin_ion" in h5 and isinstance(h5["kin_ion"], h5py.Group)) else h5
+                if "kin_ion" not in grp:
                     return "invalid HDF5", _gate("input_file_invalid", f"{name} missing dataset `kin_ion`", sp)
-                ds = h5["kin_ion"]
+                ds = grp["kin_ion"]
                 a = ds.attrs
                 nb = int(a["nb"]) if "nb" in a else (int(ds.shape[-1]) if ds.ndim >= 2 else None)
                 nk = int(a["nk"]) if "nk" in a else (int(ds.shape[0]) if ds.ndim >= 1 else None)
@@ -196,7 +200,7 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 wfn_verified = False
                 if sp.expected_wfn_fingerprint:
                     got_fp = ""
-                    for _src in (a, h5.attrs):
+                    for _src in (a, grp.attrs, h5.attrs):
                         for _fk in ("prov_wfn_sha256", "wfn_fingerprint"):
                             raw_fp = _src.get(_fk)
                             if isinstance(raw_fp, bytes):
@@ -220,15 +224,28 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 return (", ".join(parts) + tag) if parts else ("WFN ok" if wfn_verified else "shapes ok"), None
 
             if k == "parallel_transport":
-                b0, b1 = _scalar_h5(h5, "band_start"), _scalar_h5(h5, "band_stop")
-                nb = int(b1) if b1 is not None else (int(h5["links"].shape[-1]) if "links" in h5 else int(h5["velocity_dft"].shape[-1]) if "velocity_dft" in h5 else None)
+                grp = (
+                    h5["parallel_transport"]
+                    if ("parallel_transport" in h5 and isinstance(h5["parallel_transport"], h5py.Group))
+                    else h5
+                )
+                b0, b1 = _scalar_h5(grp, "band_start"), _scalar_h5(grp, "band_stop")
+                lk_key = "links_ibz" if "links_ibz" in grp else ("links" if "links" in grp else None)
+                vl_key = "velocity_dft_cart" if "velocity_dft_cart" in grp else ("velocity_dft" if "velocity_dft" in grp else None)
+                nb = int(b1) if b1 is not None else (int(grp[lk_key].shape[-1]) if lk_key else int(grp[vl_key].shape[-1]) if vl_key else None)
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} covers band {nb}; want >= {sp.min_bands}", sp)
                 b_txt = f"[{int(b0) + 1}:{int(b1)}]" if (b0 is not None and b1 is not None) else (f"[1:{nb}]" if nb else "")
-                k_txt = f"{int(h5['links'].shape[0])} IBZ k" if "links" in h5 else (f"{int(h5['velocity_dft'].shape[1])} k vel" if "velocity_dft" in h5 else "")
+                k_txt = f"{int(grp[lk_key].shape[0])} IBZ k" if lk_key else (f"{int(grp[vl_key].shape[1])} k vel" if vl_key else "")
                 parts = [p for p in (k_txt, f"bands {b_txt}" if b_txt else "") if p]
                 note = f" ({sp.note})" if sp.note else ""
                 return (", ".join(parts) + note) if parts else (sp.note or "ok"), None
+
+            if k == "onebody":
+                comps = [c for c in ("kin_ion", "dipole", "parallel_transport", "hall") if c in h5 and isinstance(h5[c], h5py.Group)]
+                if not comps:
+                    return "empty onebody", _gate("input_file_invalid", f"{name} contains no onebody component groups", sp)
+                return f"groups: {', '.join(comps)}", None
 
             if k == "restart":
                 if sp.need_W:
@@ -245,17 +262,22 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 return ", ".join(parts) or "ok", None
 
             if k == "qp_rotations":
-                if "U_mnk" not in h5 or "E_qp_nk_rydberg" not in h5:
+                grp = (
+                    h5["qp_rotations"]
+                    if ("qp_rotations" in h5 and isinstance(h5["qp_rotations"], h5py.Group) and "U_mnk" in h5["qp_rotations"])
+                    else h5
+                )
+                if "U_mnk" not in grp or "E_qp_nk_rydberg" not in grp:
                     return "invalid HDF5", _gate("input_file_invalid", f"{name} missing `U_mnk`/`E_qp_nk_rydberg`", sp)
-                br = np.asarray(h5["band_range"][()], dtype=np.int64).reshape(-1) if "band_range" in h5 else None
+                br = np.asarray(grp["band_range"][()], dtype=np.int64).reshape(-1) if "band_range" in grp else None
                 b_txt = f"bands [{int(br[0]) + 1}:{int(br[1])}]" if (br is not None and br.size == 2) else ""
                 if sp.min_bands is not None and br is not None and br.size == 2 and int(br[1]) < int(sp.min_bands):
                     return b_txt, _gate("input_bands_insufficient", f"{name} covers {b_txt}; want >= band {sp.min_bands}", sp)
-                return ", ".join(p for p in (f"{int(h5['U_mnk'].shape[0])} k", b_txt) if p) or "ok", None
+                return ", ".join(p for p in (f"{int(grp['U_mnk'].shape[0])} k", b_txt) if p) or "ok", None
 
             if k == "zeta":
-                key = next((key for key in ("zeta_q", "zeta", "Zeta_q") if key in h5 and h5[key].ndim >= 2), None)
-                return (f"{int(h5[key].shape[0])} q, {int(h5[key].shape[1])} centroids" if key else "ok"), None
+                key = next((key for key in ("zeta_q_G", "zeta_q", "zeta", "Zeta_q") if key in h5 and h5[key].ndim >= 2), None)
+                return (f"{int(h5[key].shape[0])} q, {int(h5[key].shape[1])} pts" if key else "ok"), None
 
             return sp.note or "ok", None
     except Exception as exc:  # noqa: BLE001
