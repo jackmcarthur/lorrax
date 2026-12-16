@@ -2494,9 +2494,18 @@ def run_downfold(
                 )
                 _zfit_meta = geom.get("zeta_fit_metadata") or {}
                 if _zfit_meta.get("zeta_fit_provenance") is not None:
+                    _zfp = _zfit_meta["zeta_fit_provenance"]
+                    if isinstance(_zfp, dict):
+                        _zfp_bytes = _df_art_json.dumps(
+                            _zfp, sort_keys=True, separators=(",", ":")
+                        ).encode("utf-8")
+                    elif isinstance(_zfp, str):
+                        _zfp_bytes = _zfp.encode("utf-8")
+                    else:
+                        _zfp_bytes = bytes(_zfp)
                     dst_io.write_attr(
                         ZETA_FIT_PROVENANCE_DATASET,
-                        np.asarray(str(_zfit_meta["zeta_fit_provenance"]).encode("utf-8"), dtype="S"),
+                        np.asarray(_zfp_bytes, dtype="S"),
                     )
                 _child_zcut = _zfit_meta.get("zeta_cutoff_ry")
                 if _child_zcut is None and vq_lr_meta is not None:

@@ -880,4 +880,9 @@ def test_downfold_stage_bse_deck_wires_parent_onebody_dipoles(tmp_path):
     assert f'eqp_corrections = "{(tmp_path / "eqp1.dat").resolve()}"' in txt
     assert "number_cond_bands_coarse = 12" in txt
 
+    # Regression guard: downfold_run must serialize zeta_fit_provenance dicts with json.dumps (not str())
+    df_src = (Path(__file__).resolve().parents[2] / "src" / "gw" / "downfold_run.py").read_text(encoding="utf-8")
+    assert 'str(_zfit_meta["zeta_fit_provenance"])' not in df_src
+
+
 
