@@ -1,44 +1,46 @@
 {
-  "schema_version": 1,
-  "platform": "perlmutter_1n40g",
-  "calibrated": false,
-  "tolerances": {
-    "hbm_peak_ratio_max": 1.15,
-    "wall_ms_ratio_max": 1.25,
-    "hbm_leak_mib_max": 16.0,
-    "rss_leak_mib_max": 64.0,
-    "extra_compiles_max": 0
-  },
   "benchmarks": {
     "gpu_0_lazy_cusolvermp_tight_budget_factor": {
+      "compiles": 0,
       "description": "Tight-budget 4.5 GB _factor_c_q_face (nq=16, n=1024) resident/host/disk with 0 cuSOLVERMp init",
-      "hbm_peak_mib": 0.0,
-      "warm_ms": 0.0,
-      "compiles": 0
+      "hbm_peak_mib": 128.003,
+      "warm_ms": 386.739
     },
     "gpu_1_distrib_la_local_batch_and_cusolvermp": {
+      "compiles": 0,
       "description": "local-batch eigh/solve_lu (incl nb=5 zero-padded cut=1e-6) + cuSOLVERMp eigh/solve_lu n=2048/2064",
-      "hbm_peak_mib": 0.0,
-      "warm_ms": 0.0,
-      "compiles": 0
+      "hbm_peak_mib": 227.276,
+      "warm_ms": 256.517
     },
     "gpu_3_kconv_and_sigma_subtile_throughput": {
+      "compiles": 0,
       "description": "CUDA mathdx kconv modes 0/1 (4x4x4 ns=2) + _sigma_subtile_kernel parity & throughput",
-      "hbm_peak_mib": 0.0,
-      "warm_ms": 0.0,
-      "compiles": 0
+      "hbm_peak_mib": 9.848,
+      "warm_ms": 1.603
     },
     "gpu_4_slabio_phdf5_contig_suspend_resume": {
+      "compiles": 0,
       "description": "P=4 MPI PHDF5 _finalize_model suspend/resume + async_contig + read_multi 20 panels",
-      "hbm_peak_mib": 0.0,
-      "warm_ms": 0.0,
-      "compiles": 0
+      "hbm_peak_mib": 2.75,
+      "warm_ms": 10.426
     },
     "gpu_5_multitier_qspill_dyson_stationarity": {
+      "compiles": 0,
       "description": "10-round dyson_sym_sweep_1q (nq=16, n=1024) across Device / QHostSpill / QDiskSpill",
-      "hbm_peak_mib": 0.0,
-      "warm_ms": 0.0,
-      "compiles": 0
+      "hbm_peak_mib": 640.014,
+      "warm_ms": 82.469
     }
-  }
+  },
+  "calibrated": true,
+  "git_sha": "9fc43ac",
+  "platform": "perlmutter_1n40g",
+  "schema_version": 1,
+  "tolerances": {
+    "extra_compiles_max": 0,
+    "hbm_leak_mib_max": 16.0,
+    "hbm_peak_ratio_max": 1.15,
+    "rss_leak_mib_max": 64.0,
+    "wall_ms_ratio_max": 1.25
+  },
+  "updated_utc": "2026-12-16T05:39:29Z"
 }
