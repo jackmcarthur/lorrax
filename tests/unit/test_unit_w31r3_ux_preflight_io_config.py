@@ -1012,8 +1012,8 @@ def test_rotate_wfn_to_qp_cwd_paths_mesh_and_cli_aliases(tmp_path, monkeypatch):
 
 def test_quickstart_doc_correctness():
     text = (_REPO_ROOT / "docs" / "quickstart.md").read_text(encoding="utf-8")
-    assert "compute_mode = tangential" in text
+    assert 'frequency_dependence = "tangential"' in text
     assert "sigma_w_model = tangential" not in text
-    assert "dipole_file = dipole.h5" in text
-    assert "eqp_corrections = eqp1.dat" in text
-    assert "python -m file_io.qe2wfn --save-dir <prefix>.save --out WFN.h5 --workers 32" in text
+    assert 'eqp_corrections' in text
+    assert "lorrax qe2wfn" in text
+    assert "lorrax.in" in text

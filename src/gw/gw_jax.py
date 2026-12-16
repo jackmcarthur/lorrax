@@ -617,21 +617,20 @@ def _run_do_preprocessing_if_needed(
     from dataclasses import replace as _dc_replace
     from common.production_report import emit_milestone
     from file_io.paths import ONEBODY_FILENAME
-    from .restart_state import format_preprocessing_checklist, probe_preprocessing_state
+    from .restart_state import preprocessing_summary_checks, probe_preprocessing_state
 
     config_probe = config.with_band_request(wfn, lambda *a, **k: None)
     pre_plan = probe_preprocessing_state(
         config_probe, wfn=wfn, sym=sym, mesh_xy=mesh_xy,
-    )
-    _emit_report_lines(
-        report,
-        format_preprocessing_checklist(pre_plan, base_dir=config.input_dir),
     )
 
     c_path = pre_plan.resolved_interp_points_charge
     cc_path = pre_plan.resolved_interp_points_current
     ob_path = pre_plan.resolved_onebody_path
     ran_any = False
+    rec_c = None
+    rec_cc = None
+    rec_ob = None
 
     if pre_plan.need_interp_points_charge:
         from centroid.kmeans_cli import run_interp_points_in_process
@@ -641,22 +640,12 @@ def _run_do_preprocessing_if_needed(
             wfn=wfn,
             mesh=mesh_xy,
             density_mode="scalar",
-            n_centroids="auto",
-            refine="auto",
         )
         c_path = rec_c["path"]
         ran_any = True
-        _ref_note = (
-            f"Coulomb refined (J {rec_c['j_start']:.3e} -> {rec_c['j_end']:.3e})"
-            if rec_c.get("refined") else (rec_c.get("refine_reason") or "k-means")
-        )
         emit_milestone(
-            "Generated charge interpolation points",
+            f"Built {os.path.basename(c_path)} ({int(rec_c['n_points'])} points)",
             elapsed_s=float(rec_c.get("elapsed_s", 0.0)),
-            details=(
-                ("written to", os.path.abspath(c_path)),
-                ("points", f"{int(rec_c['n_points'])} ({_ref_note})"),
-            ),
         )
 
     if pre_plan.need_interp_points_current:
@@ -667,22 +656,12 @@ def _run_do_preprocessing_if_needed(
             wfn=wfn,
             mesh=mesh_xy,
             density_mode="current",
-            n_centroids="auto",
-            refine="auto",
         )
         cc_path = rec_cc["path"]
         ran_any = True
-        _ref_note_c = (
-            f"Coulomb refined (J {rec_cc['j_start']:.3e} -> {rec_cc['j_end']:.3e})"
-            if rec_cc.get("refined") else (rec_cc.get("refine_reason") or "k-means")
-        )
         emit_milestone(
-            "Generated current interpolation points (4c)",
+            f"Built {os.path.basename(cc_path)} ({int(rec_cc['n_points'])} points)",
             elapsed_s=float(rec_cc.get("elapsed_s", 0.0)),
-            details=(
-                ("written to", os.path.abspath(cc_path)),
-                ("points", f"{int(rec_cc['n_points'])} ({_ref_note_c})"),
-            ),
         )
 
     if pre_plan.need_onebody_groups:
@@ -703,12 +682,13 @@ def _run_do_preprocessing_if_needed(
         ob_path = rec_ob.out_path
         ran_any = True
         emit_milestone(
-            f"Built {os.path.basename(ob_path)}",
+            f"Built {os.path.basename(ob_path)} ({', '.join(rec_ob.components_written)})",
             elapsed_s=float(rec_ob.elapsed_s),
-            details=(
-                ("written to", os.path.abspath(ob_path)),
-                ("groups", ", ".join(f"/{g}" for g in rec_ob.components_written)),
-            ),
+        )
+
+    if report is not None:
+        report._preprocessing_checks = preprocessing_summary_checks(
+            pre_plan, charge_rec=rec_c, current_rec=rec_cc, onebody_rec=rec_ob,
         )
 
     if ran_any:
@@ -802,10 +782,15 @@ def _probe_and_report_restart_plan(
         mesh_xy=mesh_xy,
     )
     log.debug("  [restart_state] %s", restart_plan_summary_json(plan))
-    if plan.mode is not RestartMode.OFF or plan.fatal_errors:
+    pre_checks = tuple(getattr(report, "_preprocessing_checks", ()) or ()) if report is not None else ()
+    if plan.mode is not RestartMode.OFF or plan.fatal_errors or pre_checks:
         _emit_report_lines(
             report,
-            format_restart_checklist(plan, base_dir=config.input_dir),
+            format_restart_checklist(
+                plan,
+                base_dir=config.input_dir,
+                preprocessing_checks=pre_checks,
+            ),
         )
     if plan.fatal_errors:
         raise RuntimeError(

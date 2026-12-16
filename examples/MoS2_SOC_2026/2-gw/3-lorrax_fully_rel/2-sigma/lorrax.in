@@ -14,7 +14,7 @@ band_extrapolation = false
 centroids_file = "centroids.txt"
 
 [bse]
-nval = 12                            # exported bsemat.h5 kernel window (read via 1-kernel/lorrax.toml symlink)
+nval = 12                            # exported bsemat.h5 kernel window (read via 1-kernel/lorrax.in symlink)
 ncond = 12
 
 [epsmat]

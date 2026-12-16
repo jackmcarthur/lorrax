@@ -10,12 +10,12 @@ page: overview
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="overview"></div>
 
-The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point along a chosen Brillouin-zone path. It runs in a finished GW directory (or a downfolded bundle directory) directly from `tmp/interactions.h5`—requiring no `tmp/zeta.h5` in any mode—and reads the path from `[bse] qpath` in `lorrax.toml`. Shifted conduction states at $\bk + \bQ$ are interpolated in memory by H-transform, or taken directly by periodic grid permutation whenever every path point lies on the BSE grid, so no shifted DFT calculation is needed.
+The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point along a chosen Brillouin-zone path. It runs in a finished GW directory (or a downfolded bundle directory) directly from `tmp/interactions.h5`—requiring no `tmp/zeta.h5` in any mode—and reads the path from `[bse] qpath` in `lorrax.in` (TOML syntax; `lorrax.toml` also accepted). Shifted conduction states at $\bk + \bQ$ are interpolated in memory by H-transform, or taken directly by periodic grid permutation whenever every path point lies on the BSE grid, so no shifted DFT calculation is needed.
 {: .lead }
 
 ## A first run {: #run }
 
-Add the `[bse]` settings and a `qpath` table to your GW `lorrax.toml`, leaving `[system]` and `[gw]` unchanged. The example below follows the monolayer MoS₂ calculation in [`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026): spin–orbit coupling, GW on a 3 × 3 × 1 grid, and the electron–hole sum interpolated onto an 18 × 18 × 1 fine grid.
+Add the `[bse]` settings and a `qpath` table to your GW `lorrax.in`, leaving `[system]` and `[gw]` unchanged. The example below follows the monolayer MoS₂ calculation in [`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026): spin–orbit coupling, GW on a 3 × 3 × 1 grid, and the electron–hole sum interpolated onto an 18 × 18 × 1 fine grid.
 
 ```toml
 [bse]
@@ -36,7 +36,7 @@ lorrax exciton-bands --vq-mode refit --refit-window bse \
     --cert-grade visualization --q-per-segment 1
 ```
 
-`lorrax exciton-bands` defaults to `-i lorrax.toml` in the working directory (`lorrax-exciton-bands` and `python -m bse.exciton_bands -i lorrax.toml` remain supported). In the `coords`/`counts` form, each count gives the number of steps from that corner to the next (the last count is unused). Notice that the first segment takes a short step away from $\Gamma$; this resolves the non-analytic longitudinal branch near $\bQ \to 0$ ([below](#notes)).
+`lorrax exciton-bands` auto-discovers `-i lorrax.in` in the working directory (`lorrax-exciton-bands` and `python -m bse.exciton_bands -i lorrax.in` remain supported). In the `coords`/`counts` form, each count gives the number of steps from that corner to the next (the last count is unused). Notice that the first segment takes a short step away from $\Gamma$; this resolves the non-analytic longitudinal branch near $\bQ \to 0$ ([below](#notes)).
 
 - **Coarse GW grid only.** Omit `kgrid_fine` and `number_cond_bands_coarse` to stay on the coarse GW grid.
 - **Full BSE beyond TDA.** Set `full_bse = true` in `[bse]` to couple excitations at $+\bQ$ to de-excitations at $-\bQ$ along the whole path. Both TDA and full BSE apply the finite-$\bQ$ exchange kernel in fused factorized form directly from $V_\bQ$, without hoisting pair-amplitude tensors.

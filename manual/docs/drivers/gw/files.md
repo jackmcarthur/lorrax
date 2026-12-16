@@ -12,11 +12,11 @@ page: files
 
 ## Inputs {: #inputs }
 
-Here `<run>` denotes the directory containing the `-i` input file (defaulting to `./lorrax.toml` under `lorrax gw`), and `tmp/` is always `<run>/tmp`. If `<run>` is on CFS or DVS, symlink `tmp` to a striped directory on `$PSCRATCH`.
+Here `<run>` denotes the directory containing the `-i` input file (auto-discovering `./lorrax.in` under `lorrax gw`), and `tmp/` is always `<run>/tmp`. If `<run>` is on CFS or DVS, symlink `tmp` to a striped directory on `$PSCRATCH`.
 
-| File | `lorrax.toml` key | Produced by | Role |
+| File | `lorrax.in` key | Produced by | Role |
 |---|---|---|---|
-| `lorrax.toml` | `-i` (CLI, default `./lorrax.toml`) | user | Unified input deck; legacy `[cohsex]` INI also parses. |
+| `lorrax.in` | `-i` (CLI, default `./lorrax.in`) | user | Unified input deck (TOML syntax; `lorrax.toml` and legacy `[cohsex]` INI also parse). |
 | `WFN.h5` | `[system] wfn_file` | [`lorrax qe2wfn`](../../utilities/qe2wfn.md), `pw2bgw`, or [nscf](../nscf/index.md) | BerkeleyGW wavefunction whose SHA-256 fingerprint is recorded in restart and rotation files. |
 | `interp_points.dat` | `[gw] interp_points_file` (auto-discovered) | [`lorrax interp-points`](../../utilities/centroids.md) or GW `do_preprocessing` | $N_\mu$ ISDF points whose content hash is verified on restart; legacy `centroids_frac_<N>.txt` files still auto-discover. |
 | `interp_points_current.dat` | `[gw] interp_points_file_current` (auto-discovered) | [`lorrax interp-points`](../../utilities/centroids.md) or GW `do_preprocessing` | Transverse-current interpolation points for `relativity = "4c"` only (legacy `centroids_frac_<N>_current.txt` also read). |

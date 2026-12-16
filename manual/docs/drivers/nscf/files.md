@@ -12,11 +12,11 @@ page: files
 
 ## Inputs {: #inputs }
 
-`lorrax nscf` defaults to `-i lorrax.toml` in the current directory (`lorrax-nscf` and `python -m psp.run_nscf` aliases remain supported).
+`lorrax nscf` auto-discovers `-i lorrax.in` in the current directory (`lorrax-nscf` and `python -m psp.run_nscf` aliases remain supported).
 
 | File | Key / flag | Produced by | Contents |
 |---|---|---|---|
-| `lorrax.toml` (or INI) | `-i` | User | `[system]` + `[nscf]` (or `[nscf]` INI); relative paths resolve from the deck directory |
+| `lorrax.in` (or INI) | `-i` | User | `[system]` + `[nscf]` (TOML syntax; `lorrax.toml` and `[nscf]` INI also accepted); relative paths resolve from the deck directory |
 | `<prefix>.save/data-file-schema.xml` | `save_dir` | QE `pw.x` SCF | Cell, atoms, symmetry, cutoffs, FFT grid, `nelec`, spin and SOC flags, `assume_isolated`, functional |
 | `<prefix>.save/charge-density.hdf5` | `save_dir` | QE `pw.x` SCF (HDF5) | Valence charge density `rhotot_g` on `MillerIndices` |
 | `*.upf` (else `*.UPF`) | `--pseudo_dir` | Pseudopotential library | Norm-conserving UPFs copied into `.save` by QE by default, keyed by element |

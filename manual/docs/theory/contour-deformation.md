@@ -131,7 +131,7 @@ One $\eta$ plays every role: it sets the propagator width, the height of the kno
 
 ## Configuration and comparison with other routes {: #select }
 
-Select contour deformation in `[gw]` of `lorrax.toml`. Because it currently supports only one-shot RPA with a single $\eta$, local linear algebra, no $\bq\to 0$ head correction, and no band extrapolation, set `head_correction = "off"` and `band_extrapolation = false` explicitly—any unused pole-model or head-fit keys stop during validation:
+Select contour deformation in `[gw]` of `lorrax.in`. Because it currently supports only one-shot RPA with a single $\eta$, local linear algebra, no $\bq\to 0$ head correction, and no band extrapolation, set `head_correction = "off"` and `band_extrapolation = false` explicitly—any unused pole-model or head-fit keys stop during validation:
 
 ```toml
 [gw]

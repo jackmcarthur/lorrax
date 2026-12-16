@@ -12,11 +12,11 @@ page: files
 
 ## Inputs {: #inputs }
 
-`lorrax bse` defaults to `-i lorrax.toml` in the current directory (`lorrax-bse` and `python -m bse.bse_jax` aliases remain supported). Relative paths in the deck resolve against the directory containing `-i`, while CLI paths resolve against the working directory. When `kgrid_fine` is set, band interpolation runs inside the driver and reads no external `htransform` outputs ([Theory](theory.md#grid-bands)).
+`lorrax bse` auto-discovers `-i lorrax.in` in the current directory (`lorrax-bse` and `python -m bse.bse_jax` aliases remain supported). Relative paths in the deck resolve against the directory containing `-i`, while CLI paths resolve against the working directory. When `kgrid_fine` is set, band interpolation runs inside the driver and reads no external `htransform` outputs ([Theory](theory.md#grid-bands)).
 
 | File | Key | Producer | Role |
 |---|---|---|---|
-| `lorrax.toml` (or `bse.in`) | `-i` | user or downfold | Input deck; `lorrax downfold` stages `<output>/lorrax.toml` (`bse.in` for legacy INI parents). Its directory locates `tmp/`. |
+| `lorrax.in` (or `bse.in`) | `-i` | user or downfold | Input deck (TOML syntax; `lorrax.toml` also accepted); `lorrax downfold` stages `<output>/lorrax.in` (`bse.in` for legacy INI parents). Its directory locates `tmp/`. |
 | `tmp/interactions.h5` | — | `lorrax gw` or `lorrax downfold` | Unique restart bundle (legacy `tmp/isdf_tensors_<N_mu>.h5` also read transparently), opened read-only. |
 | `WFN.h5` (or `WFN_qp.h5`) | `wfn_file` | `lorrax qe2wfn`, `nscf`, `pw2bgw`, or `rotate-wfn` | Occupied band count, cell volume, bundle consistency checks, and H-transform input under `kgrid_fine`. |
 | `interp_points.dat` | `centroids_file` | `lorrax interp-points` or `downfold` | Auto-discovered if unique (legacy `centroids_frac_<N>.txt` still read); hash checked against the bundle. Downfolded bundles read `<output>/tmp/`. |

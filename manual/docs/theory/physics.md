@@ -47,7 +47,7 @@ $$
 
 In a one-shot run, $\chi^0$ is built from the mean-field states; in QSGW, it is rebuilt at each iteration from the current quasiparticle states. For time-reversal-symmetric insulators—both one-shot $G_0W_0$ and self-consistent $\mathrm{QSG\hat{W}}$ (`calculation = "qsgw"` under `"tangential"`, `"cohsex"`, or `"gn_ppm"`)—setting `[gw] screening = "bse_ladder"` adds electron–hole ladder vertex corrections inside $W$ while keeping $\Sigma = iGW$ ([ladder vertex corrections](ladder-w.md)).
 
-| Approximation | Where it enters | `lorrax.toml` control | Details |
+| Approximation | Where it enters | `lorrax.in` control | Details |
 |---|---|---|---|
 | $\Gamma = 1$ in $\Sigma$ | $\Sigma$ | — | this page |
 | RPA vs. electron–hole ladder screening | $W$ | `[gw] screening` (`"rpa"` or `"bse_ladder"`) | [ladder vertex corrections](ladder-w.md) |
@@ -122,7 +122,7 @@ At a fixed $\bk$-grid, the number of bands $N_b$, the number of interpolation po
 
 A consistent notation runs through the theory pages and figures. Word labels are written as superscripts and indices as subscripts—$V^{\mathrm H}$, $V^{\mathrm{ion}}$, $V^{\mathrm{NL}}_\bk$, $\Sigma^x$, $\Sigma^c$, $\Sigma^{xc}$, $\Sigma^{\mathrm{QSGW}}$, and $E^{\mathrm{QP}}_{n\bk}$—while mean-field energies are plain $E_{n\bk}$. Objects sampled at the ISDF interpolation points take $(\br_\mu,\br_\nu)$, such as $\psi_{n\bk}(\br_\mu)$, $G^{\gtrless}_\bk(\br_\mu,\br_\nu;t)$, and $\chi^0_\bR(\br_\mu,\br_\nu;t)$, whereas two-body operators expanded in the $\zeta$ basis take $(\mu,\nu)$, such as $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;z)$, and $b_{j\bq}(\mu)$.
 
-Reciprocal-to-real transforms ($\bk\to\bR$, $\bq\to\bR$, $\bG\to\br$) are always inverse FFTs, and real-to-reciprocal transforms are forward FFTs. Overview equations on this page suppress the $1/N_k$ grid weight and the spin factor of 2 in $\chi^0$; individual theory pages retain exact normalizations where they are defined (for example in [frequency treatments](frequency-treatments.md#frame-time)). Internally LORRAX works in Rydberg atomic units, while user-facing energies in `lorrax.toml` (`broadening`, `sigma_omega_range`, `smearing`, `sc.tol_ev`), `eqp0.dat`, `eqp1.dat`, and log files are reported in eV.
+Reciprocal-to-real transforms ($\bk\to\bR$, $\bq\to\bR$, $\bG\to\br$) are always inverse FFTs, and real-to-reciprocal transforms are forward FFTs. Overview equations on this page suppress the $1/N_k$ grid weight and the spin factor of 2 in $\chi^0$; individual theory pages retain exact normalizations where they are defined (for example in [frequency treatments](frequency-treatments.md#frame-time)). Internally LORRAX works in Rydberg atomic units, while user-facing energies in `lorrax.in` (`broadening`, `sigma_omega_range`, `smearing`, `sc.tol_ev`), `eqp0.dat`, `eqp1.dat`, and log files are reported in eV.
 
 | Topic | Figures | Pages |
 |---|---|---|

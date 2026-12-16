@@ -71,7 +71,18 @@ coupling and fully-relativistic ONCV pseudopotentials:
 /
 ```
 
-Export with `pw2bgw.x`, then convert the binary to HDF5:
+Export directly from `<prefix>.save/` with `lorrax qe2wfn` on a login node
+(zero flags: auto-detects a single `*.save/` directory, defaults `--out` to
+`WFN.h5`, auto-selects `min(16, cpus)` parallel workers, and copies
+`data-file-schema.xml`; pass `--save-dir <prefix>.save` if multiple `.save/`
+directories exist):
+
+```bash
+lorrax qe2wfn
+```
+
+Or, for BerkeleyGW parity (`vxc.dat` / `kih.dat`), export with `pw2bgw.x` and
+convert the binary to HDF5:
 
 ```fortran
 &input_pw2bgw

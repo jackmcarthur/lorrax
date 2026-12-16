@@ -12,11 +12,11 @@ page: files
 
 ## Inputs {: #inputs }
 
-`lorrax exciton-bands` defaults to `-i lorrax.toml` in the current directory (`lorrax-exciton-bands` and `python -m bse.exciton_bands` aliases remain supported).
+`lorrax exciton-bands` auto-discovers `-i lorrax.in` in the current directory (`lorrax-exciton-bands` and `python -m bse.exciton_bands` aliases remain supported).
 
 | File | Key | Producer | Role |
 |---|---|---|---|
-| `lorrax.toml` (or INI deck) | `-i` | user or downfold | Input deck containing `[bse] qpath` (or `K_POINTS crystal_b`); its directory locates `tmp/`. |
+| `lorrax.in` (or INI deck) | `-i` | user or downfold | Input deck (TOML syntax; `lorrax.toml` also accepted) containing `[bse] qpath` (or `K_POINTS crystal_b`); its directory locates `tmp/`. |
 | `tmp/interactions.h5` | — | `lorrax gw` or `lorrax downfold` | Unique restart bundle (legacy `tmp/isdf_tensors_<N_mu>.h5` also read) holding wavefunctions, energies, $V_\bq$, static $W_\bq(0)$, `W0_lr`, heads, and embedded low-$\bG$ slab shells `zeta_vq_lr` plus fit metadata. |
 | `WFN.h5` (or `WFN_qp.h5`) | `wfn_file` | `lorrax qe2wfn`, `nscf`, `pw2bgw`, or `rotate-wfn` | H-transform input and occupied band count. |
 | `interp_points.dat` | `centroids_file` | `lorrax interp-points` or `downfold` | Required interpolation points (auto-discovered if unique; legacy `centroids_frac_<N>.txt` still read; uses the downfolded child table on compressed bundles). |

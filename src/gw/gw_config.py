@@ -4560,8 +4560,17 @@ def validate_material_inputs(config, material_class):
                 "  doc:  docs/self_consistency.md, 'Metals: direct Drude head'")
         if width_ry is None:
             raise ValueError(
-                "metallic WFN occupations require occ_smearing_width_ry="
-                "<Fermi-Dirac kBT in Ry>; WFN.h5 does not store it.")
+                "metallic WFN occupations require a Fermi-Dirac smearing width "
+                "(WFN.h5 does not store QE's smearing width; metallic occupations "
+                "in LORRAX are always Fermi-Dirac).\n"
+                "  fix:  set `smearing = 0.1` (eV) in [gw] of lorrax.in "
+                "(0.1 eV ≈ 1160 K; typical literature Fermi-Dirac values for "
+                "metals are 0.05-0.1 eV ≈ 580-1160 K, matching or slightly "
+                "above your DFT smearing; 1 eV ≈ 11605 K).\n"
+                "        In legacy [cohsex] INI decks, set "
+                "`occ_smearing_width_ry = 0.00735` (Fermi-Dirac kBT in Ry; "
+                "0.00735 Ry ≈ 0.1 eV ≈ 1160 K).\n"
+                "  doc:  docs/input_reference.md, occ_smearing_width_ry.")
         if family != "fd":
             raise ValueError(
                 "GATE metal_occupations_fermi_dirac: got occupation family "

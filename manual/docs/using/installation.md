@@ -57,8 +57,8 @@ A CPU run loads the host leg alone, whereas a GPU run loads both the host leg an
 
 ```bash
 module load lorrax
-lorrax qe2wfn --save-dir Si.save --out WFN.h5   # login node (also: lorrax doctor, lorrax migrate, lorrax --help)
-srun -N 1 -n 4 --gpus-per-node=4 lorrax gw      # compute node (always --gpus-per-node=4 on Perlmutter)
+lorrax qe2wfn                                    # login node (auto-detects *.save/ -> WFN.h5; also: lorrax doctor, lorrax migrate)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # compute node (always --gpus-per-node=4 on Perlmutter)
 ```
 
 <span id="perlmutter-script"></span>**Installing yourself.** Build once on a login node, precompile and verify once on a GPU node, then source `lorrax-env.sh` before `srun`:
@@ -219,7 +219,7 @@ Before choosing where to store the runtime and caches, measure the file-open lat
 
 ## Checking an installation {: #check }
 
-On a login node, `lorrax doctor` checks your environment (and `lorrax doctor -i lorrax.toml` validates a deck). On a Perlmutter runtime-image install, `lorrax-postinstall` runs the 4-GPU performance self-check (`INSTALL VERIFIED`).
+On a login node, `lorrax doctor` checks your environment (and `lorrax doctor -i lorrax.in` validates a deck; parsed as TOML, with `lorrax.toml` also accepted). On a Perlmutter runtime-image install, `lorrax-postinstall` runs the 4-GPU performance self-check (`INSTALL VERIFIED`).
 
 From a developer clone (or `--in-place` install), run the bundled magnetic H₂⁻ end-to-end test suite (`tests/hsuite`), which takes about 5 min cold or 2.5 min warm on four A100 GPUs and ends with `1 passed`:
 

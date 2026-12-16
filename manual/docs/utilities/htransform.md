@@ -16,10 +16,10 @@ LORRAX uses the H-transform instead of BerkeleyGW's `inteqp.x` or Wannier90 beca
 <div class="glance" markdown>
 
 Invoke
-:   `lorrax bands -i lorrax.toml` (defaults to `./lorrax.toml`; aliases `lorrax htransform`, `lorrax-htransform`, `python -m bandstructure.htransform`)
+:   `lorrax bands` (auto-discovers `-i lorrax.in`; aliases `lorrax htransform`, `lorrax-htransform`, `python -m bandstructure.htransform -i lorrax.in`)
 
 Reads
-:   `lorrax.toml` (or INI), `WFN.h5` (or `WFN_qp.h5`), `interp_points.dat` (legacy `centroids_frac_*.txt`); optionally `sigma_mnk.h5` (`/qp_rotations`), `eqp1.dat`, `dipole_qsgw.h5` / `onebody.h5` (`/dipole`), `interp_basis_<N>.h5`
+:   `lorrax.in` (TOML; `lorrax.toml` or INI also accepted), `WFN.h5` (or `WFN_qp.h5`), `interp_points.dat` (legacy `centroids_frac_*.txt`); optionally `sigma_mnk.h5` (`/qp_rotations`), `eqp1.dat`, `dipole_qsgw.h5` / `onebody.h5` (`/dipole`), `interp_basis_<N>.h5`
 
 Writes
 :   `bandstructure.dat`, `htransform.out`, `interp_basis_<N>.h5` (plus `<stem>_fine.h5` or operator files when requested)
@@ -72,9 +72,9 @@ Invoke `lorrax bands` directly to interpolate band structures along a path or wr
 
 ## Keywords {: #keywords }
 
-Configure standalone runs under `[bands]` in `lorrax.toml`, which coexists cleanly with `[bse]` in the same deck. System settings (`coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`) come from `[system]`, while band-window settings (`nval`, `ncond`, `centroids_file`, `smearing`) come from `[gw]`. Legacy `[cohsex]` INI decks remain supported, and relative paths resolve from the deck directory.
+Configure standalone runs under `[bands]` in `lorrax.in`, which coexists cleanly with `[bse]` in the same deck. System settings (`coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`) come from `[system]`, while band-window settings (`nval`, `ncond`, `centroids_file`, `smearing`) come from `[gw]`. Legacy `[cohsex]` INI decks remain supported, and relative paths resolve from the deck directory.
 
-`[bands]` keys (in `lorrax.toml`)
+`[bands]` keys (in `lorrax.in`)
 {: .kw-group }
 
 ### `kpath` {: .kw data-type="table" data-default="required for path" }
@@ -87,7 +87,7 @@ Selects the quasiparticle energy source. Setting `"auto"` or `true` reads `/qp_r
 Overrides the returned band count starting from band 1 without editing `[gw] nval` or `ncond`.
 
 ### `kgrid_fine`, `kshift_fine` {: .kw data-type="int[3], float[3]" data-default="unset, [0, 0, 0]" }
-Uniform fine grid and shift for standalone `<stem>_fine.h5` output ([Fine grids](htransform-fine-grid.md)). `[bands]` coexists cleanly with `[bse]` in the same `lorrax.toml`: `lorrax bands` uses `[bands] kgrid_fine`/`kshift_fine` for standalone `<stem>_fine.h5` output while `lorrax bse` reads `[bse] kgrid_fine`/`kshift_fine`.
+Uniform fine grid and shift for standalone `<stem>_fine.h5` output ([Fine grids](htransform-fine-grid.md)). `[bands]` coexists cleanly with `[bse]` in the same `lorrax.in`: `lorrax bands` uses `[bands] kgrid_fine`/`kshift_fine` for standalone `<stem>_fine.h5` output while `lorrax bse` reads `[bse] kgrid_fine`/`kshift_fine`.
 
 ### `color` {: .kw data-type="str | list" data-default="none" }
 Enables band-character coloring using `"spin"`, `"orbital"`, or `"orbital:[EL:]l"`. Choosing `"orbital"` probes velocity files in order: `dipole_qsgw.h5`, then `onebody.h5` (`/dipole`), then legacy `dipole.h5`.
@@ -97,7 +97,7 @@ CLI overrides & `[expert]` keys
 
 | Flag / key | Default | Meaning |
 |---|---|---|
-| `-i`, `--input` | `./lorrax.toml` via `lorrax bands` | Path to `lorrax.toml` (or legacy INI file) |
+| `-i`, `--input` | `./lorrax.in` via `lorrax bands` | Path to `lorrax.in` (or legacy INI file) |
 | <span id="-guard-bands"></span>`--guard-bands` | `4` | Extra conduction bands fitted above the returned window and discarded; `0` normally stops at the shoulder check |
 | <span id="-eqp-file"></span>`--eqp-file` | none | Wedge `eqp1.dat` (eV) for diagonal QP energies; guard bands above its ceiling get a rigid mean conduction scissor |
 | `--qp-rotations` | none | Full QSGW rotations from `sigma_mnk.h5` (`/qp_rotations`, or legacy `qp_wfn_rotations.h5`), applying $f(H^{\mathrm{QP}}) = U f(E^{\mathrm{QP}}) U^\dagger$; mutually exclusive with `--eqp-file` and `WFN_qp.h5` |

@@ -13,7 +13,7 @@ $$
 \rho_P(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\rho_P(\br_\mu).
 $$
 
-With `-i lorrax.toml`, the left window $L$ covers every occupied band plus the GW conduction window (`ncond`), and the right window $R$ covers all bands in `WFN.h5`. Keeping $L$ narrower than $R$ avoids spending points on high-conduction pairs that never enter $\chi^0$ or $\Sigma$.
+With `-i lorrax.in`, the left window $L$ covers every occupied band plus the GW conduction window (`ncond`), and the right window $R$ covers all bands in `WFN.h5`. Keeping $L$ narrower than $R$ avoids spending points on high-conduction pairs that never enter $\chi^0$ or $\Sigma$.
 
 Collecting the pair densities at momentum transfer $\bq$ into columns of a matrix $\phi_\bq$ and their values at the interpolation points into $\Phi_\bq$, the least-squares ISDF fit is a rank-$N_\mu$ projection in pair space,
 
@@ -77,7 +77,7 @@ $$
 \big(\Pi_\bq \mathcal{V}_\bq \Pi_\bq - \mathcal{V}_\bq\big)_{PP} \approx \sum_{p=1}^{n_p} \Big(|\hat{c}_{pP}|^2 - |c_{pP}|^2\Big).
 $$
 
-LORRAX evaluates this score once per finished seed on the exact bands within 10 eV of the gap using **8 independent validation probes**, preventing in-sample bias from underestimating the error. Charge-channel seeds are refined lazily until the estimated near-gap RMS exchange error meets `--tolerance` (trying up to 3 starts, or 10 for small cells with fewer than 12 orbits), and the best start is written out. For the four-component transverse-current channel, the transverse exchange is suppressed by $\alpha_{\mathrm{fs}}^2$ relative to charge exchange, so the transverse estimate is reported in its own scale rather than compared against the charge-scale `--tolerance`.
+LORRAX evaluates this score once per finished seed on the exact bands within 10 eV of the gap using **8 independent validation probes**, preventing in-sample bias from underestimating the error. Charge-channel seeds are refined lazily until the estimated near-gap RMS exchange error meets `p_tolerance` / `--tolerance` (trying up to 3 starts, or 10 for small cells with fewer than 12 orbits), and the best start is written out. For the four-component transverse-current channel, the transverse exchange is suppressed by $\alpha_{\mathrm{fs}}^2$ relative to charge exchange, so the transverse estimate is reported in its own scale rather than compared against the charge-scale `p_tolerance`.
 
 ## Choosing the number of points {: #cs-count }
 
@@ -91,7 +91,7 @@ N_{\mathrm{floor}}(J_v) = \int d^3r \int \frac{d^3k}{(2\pi)^3}\,\theta\!\left[\f
 \int_{v n < \lambda} v\,n = J_v \int v\,n,
 $$
 
-where $n(\br,k)$ is the overlap volume of the two local Fermi balls with an exponential tail matched past $k_L + k_B$, and $v = 4\pi/k^2$. Because $n(\br,k)$ vanishes wherever $\rho_L(\br)$ vanishes, vacuum in a slab adds nothing to the count, and the integral is independent of the $\bk$-grid. LORRAX maps the requested `--tolerance` $\epsilon$ (default 5 meV, allowed in 1–10 meV) to $J_v$ and multiplies the subspace floor by the empirical point-to-subspace overhead ($1.45\times$) and a 10% safety margin:
+where $n(\br,k)$ is the overlap volume of the two local Fermi balls with an exponential tail matched past $k_L + k_B$, and $v = 4\pi/k^2$. Because $n(\br,k)$ vanishes wherever $\rho_L(\br)$ vanishes, vacuum in a slab adds nothing to the count, and the integral is independent of the $\bk$-grid. LORRAX maps the requested `[interp_points]` / `[gw]` `p_tolerance` (CLI `--tolerance`, default `5.0`, continuous float in the calibrated range `[1.0, 10.0]` meV; values outside `[1.0, 10.0]` are rejected) $\epsilon$ to $J_v$ and multiplies the subspace floor by the empirical point-to-subspace overhead ($1.45\times$) and a 10% safety margin:
 
 $$
 N_\mu^{\mathrm{refined}} = 1.10 \times 1.45 \times N_{\mathrm{floor}}(J_v),
@@ -105,7 +105,7 @@ Across 15 benchmark bulk crystals and monolayers at the default 5 meV setting, a
 
 ## FFT-grid fallback {: #cs-pool-rank }
 
-When Coulomb refinement is disabled (`--refine none`) or ineligible—metals, 0D boxes, non-uniform $\bk$-grids, runs without `-i lorrax.toml`, or cells whose refinement workspace exceeds GPU memory—LORRAX falls back to selecting orbit-closed points on the FFT grid. In that fallback path, weighted k-means places an oversampled pool of $\lceil 3N_\mu \rceil$ candidates weighted by $s(\br)^{5/6}$ (masked to the slab support on vacuum cells, where $s(\br)$ is the diagonal of the $\bq = 0$ pair-density Gram), resolves snapping duplicates onto the highest-weight unoccupied grid sites, and reduces the pool to $N_\mu$ by blocked column-pivoted QR on a Khatri–Rao Gaussian sketch [7] in whole symmetry orbits, logging `pool rank=` in `interp_points.out`.
+When Coulomb refinement is disabled (`--refine none`) or ineligible—metals, 0D boxes, non-uniform $\bk$-grids, runs without `-i lorrax.in`, or cells whose refinement workspace exceeds GPU memory—LORRAX falls back to selecting orbit-closed points on the FFT grid. In that fallback path, weighted k-means places an oversampled pool of $\lceil 3N_\mu \rceil$ candidates weighted by $s(\br)^{5/6}$ (masked to the slab support on vacuum cells, where $s(\br)$ is the diagonal of the $\bq = 0$ pair-density Gram), resolves snapping duplicates onto the highest-weight unoccupied grid sites, and reduces the pool to $N_\mu$ by blocked column-pivoted QR on a Khatri–Rao Gaussian sketch [7] in whole symmetry orbits, logging `pool rank=` in `interp_points.out`.
 
 ## References
 

@@ -135,7 +135,8 @@ def test_do_preprocessing_runs_missing_artifacts_then_reuses_and_supports_4c(tmp
     monkeypatch.setattr(kmeans_cli, "run_interp_points_in_process", _fake_interp)
     monkeypatch.setattr(onebody_mod, "run_onebody_in_process", _fake_onebody)
 
-    # First run: both missing -> generated & wired into config.paths
+    # First run: both missing -> generated & wired into config.paths;
+    # no separate PREPROCESSING CHECKLIST table — folded into RESTART CHECKLIST!
     rep1 = _CaptureReport()
     cfg1 = gw_jax._run_do_preprocessing_if_needed(
         cfg, wfn, sym, "insulator", None, rep1, lambda *_: None,
@@ -146,22 +147,40 @@ def test_do_preprocessing_runs_missing_artifacts_then_reuses_and_supports_4c(tmp
     assert calls["onebody"][0][1] is False
     assert Path(cfg1.paths.centroids_file).name == "interp_points.dat"
     assert Path(cfg1.paths.onebody_file).name == "onebody.h5"
-    text1 = "\n".join(rep1.lines)
-    assert "PREPROCESSING CHECKLIST (DO_PREPROCESSING)" in text1
-    assert "will run" in text1
+    assert rep1.lines == []
+    pre1 = getattr(rep1, "_preprocessing_checks", ())
+    assert [c.label for c in pre1] == ["Interpolation points", "One-body operators"]
+    assert all(c.action.value == "built" for c in pre1)
+    assert all("k-means + Coulomb refine" not in c.detail for c in pre1)
 
-    # Second run: both already present -> zero builder calls, checklist shows reuse!
+    # Second run: both already present -> zero builder calls, folded summary shows reuse!
     rep2 = _CaptureReport()
     cfg2 = gw_jax._run_do_preprocessing_if_needed(
         cfg1, wfn, sym, "insulator", None, rep2, lambda *_: None,
     )
     assert calls["interp"] == ["scalar"]
     assert len(calls["onebody"]) == 1
-    text2 = "\n".join(rep2.lines)
-    assert "PREPROCESSING CHECKLIST (DO_PREPROCESSING)" in text2
-    assert "will run" not in text2
-    assert "reuse" in text2
+    assert rep2.lines == []
+    pre2 = getattr(rep2, "_preprocessing_checks", ())
+    assert [c.label for c in pre2] == ["Interpolation points", "One-body operators"]
+    assert all(c.action.value == "reuse" for c in pre2)
     assert cfg2.paths.onebody_file == cfg1.paths.onebody_file
+
+    # Folded into ONE RESTART CHECKLIST table when _probe_and_report_restart_plan runs
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    _, _ = gw_jax._probe_and_report_restart_plan(
+        cfg2, wfn=wfn, sym=sym, meta=SimpleNamespace(n_rmu=2),
+        band_slices=SimpleNamespace(), centroid_basis=SimpleNamespace(),
+        tensors_filename=str(tmp_dir / "interactions.h5"), tmp_dir=str(tmp_dir),
+        mesh_xy=None, report=rep2,
+    )
+    text_combined = "\n".join(rep2.lines)
+    assert "RESTART CHECKLIST (MODE = DO_PREPROCESSING)" in text_combined
+    assert "PREPROCESSING CHECKLIST" not in text_combined
+    assert "Interpolation points" in text_combined
+    assert "One-body operators" in text_combined
+    assert "write_zeta=false" not in text_combined
 
     # 4c bispinor run: detects missing current points & builds Hall with onebody
     cfg_4c = _dc_replace(cfg1, bispinor=True)

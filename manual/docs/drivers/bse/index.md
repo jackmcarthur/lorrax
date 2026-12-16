@@ -10,18 +10,18 @@ page: overview
 
 <div class="workflow-map" data-driver="bse" data-page="overview"></div>
 
-The BSE driver runs after GW, in the GW run directory or in a downfolded bundle directory. It reads the wavefunctions, bare exchange $V_\bq$, and static screened interaction $W(0)$ stored in `tmp/interactions.h5`, solves the Bethe–Salpeter equation for optical ($\bQ = 0$) excitons, and writes their energies, eigenvectors, and absorption spectra. All BSE settings live in the `[bse]` table of the same `lorrax.toml` file used for GW, and neither coarse nor `kgrid_fine` BSE requires `tmp/zeta.h5`.
+The BSE driver runs after GW, in the GW run directory or in a downfolded bundle directory. It reads the wavefunctions, bare exchange $V_\bq$, and static screened interaction $W(0)$ stored in `tmp/interactions.h5`, solves the Bethe–Salpeter equation for optical ($\bQ = 0$) excitons, and writes their energies, eigenvectors, and absorption spectra. All BSE settings live in the `[bse]` table of the same `lorrax.in` file (TOML syntax; `lorrax.toml` also accepted) used for GW, and neither coarse nor `kgrid_fine` BSE requires `tmp/zeta.h5`.
 {: .lead }
 
 ```bash
 lorrax bse
 ```
 
-`lorrax bse` defaults to `-i lorrax.toml` in the working directory (`lorrax-bse` and `python -m bse.bse_jax -i lorrax.toml` remain supported). On a cluster, run the same command under `srun` with one MPI rank per GPU ([Running on clusters](../../using/clusters.md)).
+`lorrax bse` auto-discovers `-i lorrax.in` in the working directory (`lorrax-bse` and `python -m bse.bse_jax -i lorrax.in` remain supported). On a cluster, run the same command under `srun` with one MPI rank per GPU ([Running on clusters](../../using/clusters.md)).
 
 ## Common calculations {: #recipes }
 
-Open any row below to see what to add to your GW `lorrax.toml`; the `[system]` and `[gw]` tables stay unchanged. The silicon examples follow [`examples/Si_soc`](https://github.com/jackmcarthur/lorrax/tree/main/examples/Si_soc), which includes spin–orbit coupling (8 valence spinor bands) and GW on a 6 × 6 × 6 grid; the large-cell and exciton-band examples use monolayer MoS₂.
+Open any row below to see what to add to your GW `lorrax.in`; the `[system]` and `[gw]` tables stay unchanged. The silicon examples follow [`examples/Si_soc`](https://github.com/jackmcarthur/lorrax/tree/main/examples/Si_soc), which includes spin–orbit coupling (8 valence spinor bands) and GW on a 6 × 6 × 6 grid; the large-cell and exciton-band examples use monolayer MoS₂.
 
 ??? treatment recipe "I ran GW on a 6 × 6 × 6 grid. I want the 10 lowest excitons on a 10 × 10 × 10 grid."
     ```toml
@@ -71,7 +71,7 @@ Open any row below to see what to add to your GW `lorrax.toml`; the `[system]` a
     lorrax downfold && cd bse_small && lorrax bse
     ```
 
-    Downfolding compresses $V$, $W(0)$, the long-range `W0_lr` channels, and the embedded 2D-slab `zeta_vq_lr` shells from the large GW basis of $N_{\mu_L}$ points onto a compact BSE-window basis of $N_{\mu_S}$ points without needing `tmp/zeta.h5`. That reduces interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ while keeping full fine-grid `srlr` accuracy, and stages a ready-to-run `lorrax.toml` inside `bse_small` ([Downfold utility](../../utilities/downfold.md)).
+    Downfolding compresses $V$, $W(0)$, the long-range `W0_lr` channels, and the embedded 2D-slab `zeta_vq_lr` shells from the large GW basis of $N_{\mu_L}$ points onto a compact BSE-window basis of $N_{\mu_S}$ points without needing `tmp/zeta.h5`. That reduces interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ while keeping full fine-grid `srlr` accuracy, and stages a ready-to-run `lorrax.in` inside `bse_small` ([Downfold utility](../../utilities/downfold.md)).
 
 ??? treatment recipe "I want the full BSE, without the Tamm–Dancoff approximation."
     ```toml
@@ -90,7 +90,7 @@ Open any row below to see what to add to your GW `lorrax.toml`; the `[system]` a
     ```
 
     ```bash
-    lorrax bsemat -i lorrax.toml --wfn-co WFN_co.h5 -o bsemat.h5
+    lorrax bsemat -i lorrax.in --wfn-co WFN_co.h5 -o bsemat.h5
     ```
 
     BerkeleyGW's `absorption.x` reads `bsemat.h5` in place of the output of `kernel.x`. Here `WFN_co.h5` is the full-grid coarse wavefunction file (without symmetry reduction) that `absorption.x` will read. Plane-wave export is the one step that requires `tmp/zeta.h5` (`[gw] write_zeta = true`, or a cheap `hf` backfill); omit `extended_kernel` if you only need the Tamm–Dancoff kernel ([BerkeleyGW export and import](../berkeleygw-export.md#bsemat)).

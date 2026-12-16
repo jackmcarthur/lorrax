@@ -1,22 +1,23 @@
 # Input reference
 
-LORRAX 1.0 uses a single unified `lorrax.toml` input deck (`common.deck_toml`)
+LORRAX 1.0 uses a single unified `lorrax.in` input deck (parsed as TOML via
+`common.deck_toml`; `lorrax.toml` is also accepted as an alias)
 covering every driver through structured tables: `[system]`, `[gw]`, `[bse]`,
 `[bands]`, `[interp_points]` (alias `[centroids]`), `[nscf]`, `[downfold]`,
 `[epsmat]`, `[qe2wfn]`, `[bsemat]`, and `[expert]`. Legacy `[cohsex]` INI decks
 continue to parse unchanged through `gw.gw_config.read_lorrax_input`.
 
 The flat GW/BSE key registry below is `gw_config._DEFAULTS` (also accepted
-verbatim under `[expert]` in `lorrax.toml`). Keys are case-insensitive. An
+verbatim under `[expert]` in `lorrax.in`). Keys are case-insensitive. An
 unknown key refuses in one error naming every such key and its line; a retired
 or renamed key refuses by name via `runtime.renames.DECK_KEYS` and states its
 replacement (or the `LORRAX_*` environment variable for runtime chunk/storage
 overrides). Energies are in Ry unless the key name ends in `_ev` (in
-`lorrax.toml`, `[gw] smearing` and `[gw] broadening` are in eV). Environment
+`lorrax.in`, `[gw] smearing` and `[gw] broadening` are in eV). Environment
 overrides are listed in [env_vars.md](reference/env_vars.md); longer
 discussions of the load-bearing keys are in [drivers.md](drivers.md).
 
-In `lorrax.toml`, band paths live in `[bands] kpath` and exciton-dispersion
+In `lorrax.in`, band paths live in `[bands] kpath` and exciton-dispersion
 paths live in `[bse] qpath`. In legacy INI decks, an optional
 `K_POINTS {crystal_b}` block after `[cohsex]` gives the path: a segment count,
 then one line per vertex, `kx ky kz n  # label`.
@@ -77,8 +78,8 @@ The material class is inferred from the WFN occupations; no deck key selects it.
 
 | key | type | default | meaning |
 |---|---|---|---|
-| `centroids_file` | str | `interp_points.dat` | Charge-channel interpolation-point table written by `lorrax interp-points` (`centroid.kmeans_cli`); legacy `centroids_frac_*.txt` files remain auto-discovered on read. In `lorrax.toml`, spelled `[gw] interp_points_file`. |
-| `centroids_file_current` | str | `""` | Bispinor transverse-channel interpolation-point table, selected from the Dirac-current feature norm (`interp_points_current.dat` auto-discovered on 4c runs). In `lorrax.toml`, spelled `[gw] interp_points_file_current`. |
+| `centroids_file` | str | `interp_points.dat` | Charge-channel interpolation-point table written by `lorrax interp-points` (`centroid.kmeans_cli`); legacy `centroids_frac_*.txt` files remain auto-discovered on read. In `lorrax.in`, spelled `[gw] interp_points_file` (with `[interp_points]` / `[gw]` `p_tolerance`, default `5.0`, calibrated range `1.0`–`10.0` meV bare-exchange RMS). |
+| `centroids_file_current` | str | `""` | Bispinor transverse-channel interpolation-point table, selected from the Dirac-current feature norm (`interp_points_current.dat` auto-discovered on 4c runs). In `lorrax.in`, spelled `[gw] interp_points_file_current`. |
 | `zeta_rcond` | float | `1e-8` | Rank-truncation cutoff of the charge CCT, relative to λ_max. A cut that discards directions while the achieved κ_eff exceeds the certified 1e8 refuses ([rank-truncation policy](architecture/rank_truncation_policy.md)). |
 | `zeta_cutoff` | float | unset (= ecutwfc) | G-sphere cutoff (Ry) of the per-q ζ_q(G) writes. It must be ≥ `bare_coulomb_cutoff`. |
 | `linalg` | — | retired | Refuses by name: dense linear-algebra routing (local vs distributed) is now automatic from device memory and matrix size. |
@@ -210,8 +211,8 @@ with `head_correction`, and a deck that names the key refuses at parse.
 | `restart` | bool | `false` | Restart policy: `false` (fresh physics), `true` (strict authenticated reuse of `tmp/interactions.h5` / checkpoints; refuses if missing/stale), `auto` (collective rank-0 reuse if valid, else fresh), or `do_preprocessing` (run missing interpolation-point and `onebody.h5` preprocessing in-process before Stage 1, then reuse valid restart artifacts). |
 | `do_preprocessing` | bool | `false` | Run missing preprocessing steps (`interp_points[_current].dat` and `onebody.h5` components) in-process before Stage 1. Also enabled implicitly by `restart = do_preprocessing`. |
 | `write_restart_tensors` | bool | `true` | Persists the restart tensors and raw-parent face pairs to `tmp/interactions.h5` (legacy `tmp/isdf_tensors_{n_rmu}.h5`), and on a bispinor run the four-current V file `tmp/v_bispinor.h5`. With `false`, consumers that need the file refuse, and a bispinor run keeps its V tiles in the process (on host) instead of writing them. With `true`, a `tmp/` on Cray DVS refuses (`GATE tmp_on_dvs`, and `lx doctor`'s `LX-DECK-TMP-DVS`). Perlmutter's compute nodes mount CFS and home through DVS (`config/perlmutter/site.toml` `compute_dvs_roots`), which serves a collective write at stripe width 1: a 440 GB `zeta.h5` ran at about 70 MB/s. Keep the run directory, or a `tmp/` symlink, on `$PSCRATCH`. With `false` it warns, and a collective dataset over 1 GB there refuses (`GATE collective_write_on_dvs`). |
-| `write_zeta_file` | bool | `false` | Under `write_restart_tensors = true`, also writes `tmp/zeta.h5` (16·N_q·N_μ·N_G bytes). `false` (the 1.0 default) keeps `tmp/interactions.h5` and skips the ζ file: same-grid GW and BSE read `tmp/interactions.h5` alone, while `kgrid_fine` BSE, `bse.exciton_bands`, and `bsemat` / `epsmat` exports need `tmp/zeta.h5` (`[gw] write_zeta = true` in `lorrax.toml`). |
-| `write_wfn_h5` | bool | `false` | Writes `WFN_qp.h5` at the end of the run (ψ rotated by the final U, QP energies). QP rotations are always stored in `sigma_mnk.h5` (`/qp_rotations`). In `lorrax.toml`, spelled `[gw] write_wfn`. |
+| `write_zeta_file` | bool | `false` | Under `write_restart_tensors = true`, also writes `tmp/zeta.h5` (16·N_q·N_μ·N_G bytes). `false` (the 1.0 default) keeps `tmp/interactions.h5` and skips the ζ file: same-grid GW and BSE read `tmp/interactions.h5` alone, while `kgrid_fine` BSE, `bse.exciton_bands`, and `bsemat` / `epsmat` exports need `tmp/zeta.h5` (`[gw] write_zeta = true` in `lorrax.in`). |
+| `write_wfn_h5` | bool | `false` | Writes `WFN_qp.h5` at the end of the run (ψ rotated by the final U, QP energies). QP rotations are always stored in `sigma_mnk.h5` (`/qp_rotations`). In `lorrax.in`, spelled `[gw] write_wfn`. |
 | `write_qsgw_datasets` | bool | `false` | Adds `sigma_xc_qsgw_kij_ev`, `qp_omega0_ev` (only under `sigma_omega_grid_debug = true`; on shell it is omitted by name) and (only under `compute_mode = cohsex`) `qp_static_cohsex_ev` to `sigma_mnk.h5` on its own k set. The cost is one (nk, nb, nb) eigh. |
 | `write_poles` | bool | `false` | `compute_mode = tangential` only: exports `tmp/mpa/<map>_poles.h5` with `b[q, μ, spin, j]`, Λ = Ω² (`poles2_ry2[q, j]`) and the active columns `K[q]`, where W_c(z) = b(z² − Λ)⁻¹b†. It is complete for a static-W consumer: W(0) = v − bΛ⁻¹b†. Existing outputs are immutable. |
 | `write_w` | bool | `false` | Debug, `compute_mode = tangential` only: writes the full W_c sample bank to `tmp/mpa/<map>_w.h5`, about 16× the pole export. BSE does not need it; use `write_poles`. |
@@ -272,7 +273,7 @@ exact replacement guidance. Low-level chunk, tile, and storage overrides
 
 This is not a GW deck. `gw.downfold_cli` compresses a finished GW calculation
 onto a smaller ISDF basis for BSE and exciton-band work. The section header must
-be `[downfold]` (or `[downfold]` inside `lorrax.toml`); a `[cohsex]` section
+be `[downfold]` (or `[downfold]` inside `lorrax.in`); a `[cohsex]` section
 refuses, and an unknown key refuses. Retired keys (`linalg`, `plan`, `n_val`,
 `n_cond`) refuse with structured `GATE downfold_retired_*` diagnostics. The keys
 are `downfold_config.DOWNFOLD_DEFAULTS`, and `--print-schema` prints them.
@@ -284,7 +285,7 @@ choose each value.
 | `source_restart` | unset (required) | The finished GW run: its directory, or its `tmp/interactions.h5` / `tmp/isdf_tensors_<mu>.h5`. A directory holding more than one bundle refuses. Relative paths resolve against the input file's directory. |
 | `output_restart` | unset (required) | Output directory; the driver writes `<dir>/tmp/interactions.h5` (or legacy `isdf_tensors_<mu_S>.h5`). It may not be the source directory. |
 | `parent_centroids_file` | `""` | The parent's interpolation-point table. Optional; when unset, resolved from `parent_input_file`, `zeta.h5`, or sibling point files. |
-| `parent_input_file` | `""` | The producer GW deck (`lorrax.toml` or `[cohsex]` INI). When empty, auto-discovered as the unique GW deck in the parent run directory (refuses if 0 or >1). |
+| `parent_input_file` | `""` | The producer GW deck (`lorrax.in` or `[cohsex]` INI). When empty, auto-discovered as the unique GW deck in the parent run directory (refuses if 0 or >1). |
 | `centroids_file_small` | `""` | Precomputed small interpolation-point table for `mode = overlap`. When empty under `mode = overlap`, fresh orbit-closed BSE-window points are generated automatically using `mu_small` / the interior count rule. |
 | `w0_lr_file` | `""` | Optional sidecar HDF5 file carrying `W0_lr` for legacy parents written without `W0_lr` / `zeta.h5` (e.g. produced by `reconstruct_w0_lr_sidecar`). |
 | `band_range` | `""` | Symmetric retained window `lo:hi`, half-open, 0-based absolute band indices (sets both legs equal). |

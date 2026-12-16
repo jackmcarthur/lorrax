@@ -504,7 +504,7 @@ import numpy as np
 import pytest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SI_SOC_GW_IN = os.path.join(HERE, "..", "examples", "Si_soc", "lorrax", "lorrax.toml")
+SI_SOC_GW_IN = os.path.join(HERE, "..", "examples", "Si_soc", "lorrax", "lorrax.in")
 quiet = lambda *a, **k: None
 
 
@@ -523,7 +523,7 @@ def test_si_soc_gw_input_file_returns_its_qp_bands():
     (n_return, n_fit), lines = _window(params, nelec=8)
     assert (n_return, n_fit) == (28, 32)      # bands 1-28 as sigma.inp, 4 guards
     assert len(lines) == 1 and "number_cond_bands_coarse" in lines[0]
-    assert params["kpoints_crystal_b"]["segments"]   # the path is in lorrax.toml too
+    assert params["kpoints_crystal_b"]["segments"]   # the path is in lorrax.in too
 
 
 def test_number_bands_protected_sets_the_window(tmp_path):

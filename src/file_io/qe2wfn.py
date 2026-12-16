@@ -13,12 +13,12 @@ Uses ONE unified engine everywhere — 4 MiB-aligned contiguous HDF5 + zero-copy
 ``i_rwsem`` serialization for 5–14 GB/s on 1 Perlmutter node) — with zero JAX,
 zero GPU, and zero parallel-HDF5 dependencies:
 
-- **Single process** (default ``--workers 1``): runs directly in-process.
-- **Single-node parallel** (``--workers N``, e.g. ``--workers 32``): local
-  ``multiprocessing`` workers straight from LORRAX's ``.venv`` (no MPI needed).
+- **Single-node parallel** (default ``--workers`` auto-selects ``min(16, cpu_count)``
+  when launched without MPI; pass ``--workers N`` to override, e.g. ``--workers 1``
+  in-process or ``--workers 32`` to saturate Lustre straight from LORRAX's ``.venv``).
 - **Multi-node parallel** (optional ``mpi4py`` / ``comm``): distributes disjoint
   band/k-point slabs across MPI ranks with collective error agreement at every
-  phase before atomic ``os.replace``.
+  phase before atomic ``os.replace`` (auto-selects ``workers=1`` per rank).
 
 CLI usage
 ---------
@@ -3099,6 +3099,34 @@ def _warn_dvs_if_large(out_path: str, expected_bytes: int, verbose: bool) -> Non
 # Main public entry point
 # ---------------------------------------------------------------------------
 
+def _auto_workers(*, comm=None) -> int:
+    """Resolve local worker count when omitted: 1 under multi-rank MPI, else ``min(16, cpu_count)``."""
+    if comm is not None:
+        try:
+            if int(comm.Get_size()) > 1:
+                return 1
+        except Exception:
+            pass
+    if _launcher_world_size() > 1:
+        return 1
+    return max(1, min(16, int(os.cpu_count() or 1)))
+
+
+def _discover_save_dir(cwd: str = ".") -> tuple[str | None, list[str]]:
+    """Single non-recursive scan for ``*.save`` directories in ``cwd``."""
+    try:
+        entries = sorted(os.listdir(cwd))
+    except OSError:
+        return None, []
+    cands = [
+        e for e in entries
+        if e.endswith(".save") and os.path.isdir(os.path.join(cwd, e))
+    ]
+    if len(cands) == 1:
+        return cands[0], cands
+    return None, cands
+
+
 def qe_save_to_wfn_h5(
     save_dir: str | os.PathLike[str],
     out_path: str | os.PathLike[str],
@@ -3113,7 +3141,7 @@ def qe_save_to_wfn_h5(
     copy_schema: bool = True,
     require_charge_density: bool = True,
     backend: str = "auto",
-    workers: int = 1,
+    workers: int | None = 1,
     comm=None,
     log_file: str | os.PathLike[str] | None = None,
     verbose: bool = True,
@@ -3150,6 +3178,8 @@ def qe_save_to_wfn_h5(
     _load_deps()
     if chunk_mb is not None and chunk_mb <= 0.0:
         raise ValueError(f"chunk_mb must be positive, got {chunk_mb!r}.")
+    if workers is None:
+        workers = _auto_workers(comm=comm)
     if int(workers) < 1:
         raise ValueError(f"workers must be >= 1, got {workers!r}.")
 
@@ -3188,11 +3218,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-i", "--input",
         default=None,
-        help="Optional unified lorrax.toml deck with a [qe2wfn] table (CLI flags override [qe2wfn]).",
+        help="Optional unified lorrax.in (or lorrax.toml) deck with a [qe2wfn] table (CLI flags override [qe2wfn]).",
     )
-    p.add_argument("--save-dir", default=None, help="Path to QE prefix.save directory (or [qe2wfn] save_dir).")
-    p.add_argument("--out", "-o", "--output", dest="out", default=None,
-                   help="Output BerkeleyGW WFN.h5 path (or [qe2wfn] out / [system] wfn_file).")
+    p.add_argument(
+        "--save-dir",
+        default=None,
+        help="Path to QE prefix.save directory (default: auto-detect sole *.save/ in CWD, or [qe2wfn] save_dir).",
+    )
+    p.add_argument(
+        "--out", "-o", "--output",
+        dest="out",
+        default=None,
+        help="Output BerkeleyGW WFN.h5 path (default: WFN.h5, or [qe2wfn] out / [system] wfn_file).",
+    )
     p.add_argument(
         "--backend",
         choices=BACKENDS,
@@ -3202,10 +3240,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=None,
         help=(
             "Local parallel worker processes for single-node posix-direct O_DIRECT "
-            "(default: 1; e.g. --workers 32 saturates Lustre from LORRAX .venv with zero MPI)."
+            "(default: auto = min(16, cpu_count) without MPI, or 1 under multi-rank MPI)."
         ),
     )
     p.add_argument(
@@ -3277,13 +3315,15 @@ build_parser = _build_parser
 
 
 def resolve_qe2wfn_args(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI args and merge optional ``-i lorrax.toml`` ``[qe2wfn]`` defaults (CLI > TOML > default)."""
+    """Parse CLI args and merge optional ``-i lorrax.in`` ``[qe2wfn]`` defaults (CLI > TOML > default)."""
     args = parser.parse_args(argv)
     if args.input is not None:
         from common.deck_toml import explicit_cli_dests, extract_qe2wfn_toml, is_toml_deck
 
         if not is_toml_deck(args.input):
-            parser.error(f"-i/--input for qe2wfn expects a lorrax.toml file with [qe2wfn], got {args.input!r}")
+            parser.error(
+                f"-i/--input for qe2wfn expects a lorrax.in (or lorrax.toml) file with [qe2wfn], got {args.input!r}"
+            )
         try:
             tbl = extract_qe2wfn_toml(args.input)
         except (OSError, ValueError) as exc:
@@ -3297,9 +3337,25 @@ def resolve_qe2wfn_args(parser: argparse.ArgumentParser, argv: Sequence[str] | N
             if key in tbl and key not in explicit:
                 setattr(args, key, tbl[key])
     if not args.save_dir:
-        parser.error("--save-dir is required (or set save_dir in [qe2wfn] of -i lorrax.toml)")
+        found, cands = _discover_save_dir(".")
+        if found is not None:
+            args.save_dir = found
+        elif cands:
+            parser.error(
+                f"multiple *.save directories found in current directory ({', '.join(cands)}); "
+                "pass --save-dir explicitly or set save_dir in [qe2wfn] of -i lorrax.in"
+            )
+        else:
+            parser.error(
+                "--save-dir is required (no *.save directory found in current directory; "
+                "pass --save-dir <prefix>.save or set save_dir in [qe2wfn] of -i lorrax.in)"
+            )
     if not args.out:
-        parser.error("--out is required (or set out in [qe2wfn] / wfn_file in [system] of -i lorrax.toml)")
+        args.out = "WFN.h5"
+    if args.workers is None:
+        args.workers = _auto_workers()
+    elif int(args.workers) < 1:
+        parser.error(f"--workers must be >= 1, got {args.workers!r}")
     return args
 
 

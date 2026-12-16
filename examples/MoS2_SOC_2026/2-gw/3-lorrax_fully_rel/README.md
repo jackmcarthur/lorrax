@@ -12,7 +12,7 @@ Steps
    bash 01-link_files.sh
    ```
 
-   Compare `1-epsilon/lorrax.toml` and `2-sigma/lorrax.toml` against `../2-fully_rel/1-epsilon/epsilon.inp` and `../2-fully_rel/2-sigma/sigma.inp`.
+   Compare `1-epsilon/lorrax.in` and `2-sigma/lorrax.in` against `../2-fully_rel/1-epsilon/epsilon.inp` and `../2-fully_rel/2-sigma/sigma.inp`.
 
 2. **ISDF basis and mean-field operators (`1-epsilon`)**:
 
@@ -28,7 +28,7 @@ Steps
    cd ../2-sigma && bash 01-run_sigma.run
    ```
 
-   `gw.gw_jax` evaluates screening and Σ together from `lorrax.toml`, then `gw.epsmat_cli -i lorrax.toml` reads `[epsmat]` in the same deck to write `eps0mat.h5` and `epsmat.h5` into `../1-epsilon` at `epsmat_ecut = 25.0`. Check `gwjax.out` for completion and zero `sigma_grid_incomplete` / `INCOMPLETE` coverage warnings (verbose runs also print `coverage COMPLETE`; `validate_tutorial.py` verifies `sigma_mnk.h5` directly).
+   `gw.gw_jax` evaluates screening and Σ together from `lorrax.in`, then `gw.epsmat_cli -i lorrax.in` reads `[epsmat]` in the same deck to write `eps0mat.h5` and `epsmat.h5` into `../1-epsilon` at `epsmat_ecut = 25.0`. Check `gwjax.out` for completion and zero `sigma_grid_incomplete` / `INCOMPLETE` coverage warnings (verbose runs also print `coverage COMPLETE`; `validate_tutorial.py` verifies `sigma_mnk.h5` directly).
 
 4. **Band structure (`3-bs`)**:
 

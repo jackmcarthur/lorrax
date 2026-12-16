@@ -2,7 +2,7 @@
 
 This page runs LORRAX 1.0 on the bundled test fixture, `tests/hsuite/fixture`:
 a tiny magnetic H2⁻ crystal (three electrons, noncollinear with spin–orbit, 9
-bands, 5×5×1 k). §2 is a first GW calculation from one `lorrax.toml` deck. §3
+bands, 5×5×1 k). §2 is a first GW calculation from one `lorrax.in` deck. §3
 runs every driver in one command and checks the answers. §4 adapts the same
 workflow to your own crystal. LORRAX must be installed first
 ([Installation](installation/index.md)).
@@ -64,8 +64,9 @@ cp $LORRAX/tests/hsuite/fixture/{WFN.h5,H.upf,data-file-schema.xml} .
 | `H.upf` | pseudopotentials of the DFT run, one `*.upf` per species |
 | `data-file-schema.xml` | Quantum ESPRESSO's run record from its `.save` directory (required for magnetic WFNs to record time-reversal symmetry) |
 
-Write one `lorrax.toml` deck. This runs a quick static COHSEX one-shot and
-automatically generates any missing preprocessing files:
+Write one `lorrax.in` deck (parsed as TOML; `lorrax.toml` is also accepted as
+an alias). This runs a quick static COHSEX one-shot and automatically generates
+any missing preprocessing files:
 
 ```toml
 [system]
@@ -74,7 +75,7 @@ kgrid              = [5, 5, 1]      # checked against WFN.h5 at startup
 
 [gw]
 calculation          = "g0w0"             # "g0w0" or "qsgw"
-frequency_dependence = "cohsex"           # use "tangential" for full-frequency GW/QSGW
+frequency_dependence = "cohsex"           # defaults to "gn_ppm" on insulators; use "tangential" for full-frequency / metals / QSGW
 restart              = "do_preprocessing" # auto-builds interp_points.dat and onebody.h5
 number_bands         = 7                  # top of chi0 and Sigma band sums
 nval                 = 1                  # valence bands in the output window
@@ -83,9 +84,10 @@ ncond                = 2                  # conduction bands in the output windo
 
 `number_bands` must leave at least one spare band in `WFN.h5` above it and must
 not cut a degenerate multiplet; a deck that does either refuses and names the
-fix. Check a deck on the login node before submitting with `lorrax doctor -i lorrax.toml`.
+fix. Check a deck on the login node before submitting with `lorrax doctor -i lorrax.in`.
 
-Run GW (it defaults to `-i lorrax.toml` in the current directory):
+Run GW (every `lorrax <subcommand>` auto-discovers `-i lorrax.in` in the
+current directory):
 
 ```bash
 $RUN gw
@@ -97,7 +99,7 @@ preprocessing explicitly—for instance to inspect `interp_points.out` or set an
 explicit point count—invoke the utilities separately:
 
 ```bash
-$RUN interp-points -i lorrax.toml   # writes interp_points.dat, interp_points.out
+$RUN interp-points                  # writes interp_points.dat, interp_points.out
 $RUN onebody                        # writes onebody.h5, onebody.out
 $RUN gw                             # writes eqp*.dat, sigma_mnk.h5, gw.out, tmp/interactions.h5
 ```
@@ -155,30 +157,37 @@ chain ([Contributing](contributing.md#the-test-suite)).
    login node ([Preparing inputs from DFT](preprocessing.md)):
 
    ```bash
-   lorrax qe2wfn --save-dir <prefix>.save --out WFN.h5 --workers 32
+   lorrax qe2wfn                        # auto-detects *.save/ -> WFN.h5, auto workers
+   # or, if multiple .save/ directories exist:
+   lorrax qe2wfn --save-dir <prefix>.save
    ```
 
-   This reads both QE HDF5 and legacy `.dat` saves and copies
+   `lorrax qe2wfn` auto-detects a single `*.save/` directory in the current
+   directory, defaults `--out` to `WFN.h5`, auto-selects parallel workers
+   (`min(16, cpus)`), reads both QE HDF5 and legacy `.dat` saves, and copies
    `data-file-schema.xml` beside `WFN.h5`.
 2. In your run directory, stage `WFN.h5`, the DFT `*.upf` pseudopotentials,
-   `data-file-schema.xml`, and `lorrax.toml` (setting `coulomb_truncation`,
-   `kgrid`, `nval`, `ncond`, and `number_bands`). Older INI decks convert on
-   the login node with `lorrax migrate <old.in> -o lorrax.toml`.
-3. Validate on the login node with `lorrax doctor -i lorrax.toml`, then run on
-   a compute node with `$RUN gw`. By default, `lorrax interp-points` chooses
-   the point count automatically (`n_centroids = "auto"`, calibrated to 5 meV
-   RMS bare exchange; [how many](theory/isdf-exchange-accuracy.md)).
+   `data-file-schema.xml`, and `lorrax.in` (setting `coulomb_truncation`,
+   `kgrid`, `nval`, `ncond`, and `number_bands`; `frequency_dependence` defaults
+   to `"gn_ppm"` on insulators, and band extrapolation is on by default). Older
+   INI decks convert on the login node with `lorrax migrate <old.in> -o lorrax.in`.
+3. Validate on the login node with `lorrax doctor -i lorrax.in`, then run on a compute node
+   with `$RUN gw`. By default, `lorrax interp-points` chooses the point count
+   automatically (`n_centroids = "auto"`, calibrated to `[interp_points]` /
+   `[gw]` `p_tolerance = 5.0` meV bare-exchange RMS, valid in `1.0`–`10.0` meV;
+   [how many](theory/isdf-exchange-accuracy.md)).
 
 Any `onebody.h5` or `tmp/interactions.h5` that does not match the deck or WFN
 refuses by name; rerun the step that wrote it.
 
-From here, add tables to the same `lorrax.toml`:
+From here, add tables to the same `lorrax.in`:
 
 - **Production QSGW.** Set `calculation = "qsgw"`,
   `frequency_dependence = "tangential"`, and
   `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]`
-  ([production QSGW](how-to/production-qsgw.md)); a metal also sets
-  `smearing = 0.1` ([metals](how-to/metals.md)).
+  ([production QSGW](how-to/production-qsgw.md)); a metal also requires
+  `smearing = 0.1` in eV (Fermi–Dirac $k_B T \approx 1160\ \mathrm{K}$; typical
+  range `0.05`–`0.1` eV ≈ 580–1160 K; [metals](how-to/metals.md)).
 - **Bands.** Add a `[bands]` table with `kpath` and `eqp_corrections = "auto"`,
   then run `$RUN bands` ([drivers](drivers.md#htransform-bandstructurehtransform)).
 - **Excitons.** Add a `[bse]` table (`nval`, `ncond`, `number_eigenvalues`,

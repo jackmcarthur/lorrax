@@ -20,7 +20,7 @@ f_{n\bk} = \frac{1}{1 + e^{(E_{n\bk} - E_F)/(k_B T)}},
 \frac{2}{n_{\mathrm{spin}}n_{\mathrm{spinor}}}\sum_{\bk} w_\bk \sum_n f_{n\bk} = N_e.
 $$
 
-Because `WFN.h5` does not record the DFT smearing width, `[gw] smearing` is required on metals and rejected on insulators. When preparing inputs with Quantum ESPRESSO using `smearing = 'fd'`, convert `degauss` from Rydberg to eV via `smearing = degauss * 13.605693`. At startup, LORRAX verifies that the solved Fermi–Dirac table matches `WFN.h5` to $10^{-8}$ in $N_e$ and $10^{-6}$ in $\max|\Delta f|$.
+Because `WFN.h5` does not record the DFT smearing width, `[gw] smearing` is required on metals (e.g. `0.1` eV ≈ 1160 K; typical literature range `0.05`–`0.1` eV ≈ 580–1160 K) and rejected on insulators. When preparing inputs with Quantum ESPRESSO using `smearing = 'fd'`, convert `degauss` from Rydberg to eV via `smearing = degauss * 13.605693`. At startup, LORRAX verifies that the solved Fermi–Dirac table matches `WFN.h5` to $10^{-8}$ in $N_e$ and $10^{-6}$ in $\max|\Delta f|$.
 
 A band belongs to the occupied support whenever $|f_{n\bk}| \ge 10^{-5}$ and to the empty support whenever $|1 - f_{n\bk}| \ge 10^{-5}$, which for Fermi–Dirac occupations corresponds to
 

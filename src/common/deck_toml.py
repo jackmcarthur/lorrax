@@ -1,22 +1,30 @@
-"""Unified ``lorrax.toml`` input deck parser and BerkeleyGW-aligned schema mapper.
+"""Unified ``lorrax.in`` / ``lorrax.toml`` input deck parser and BerkeleyGW-aligned schema mapper.
 
 Layer 1 (pure stdlib — no numpy, jax, h5py, or runtime imports) so it stays
 safe under login-node AST lints and isolated config tests.
 
-One ``lorrax.toml`` file serves every LORRAX driver through clear tables:
-``[system]``, ``[gw]``, ``[bse]``, ``[bands]``, ``[centroids]``, ``[nscf]``,
-``[downfold]``, ``[epsmat]``, ``[qe2wfn]``, ``[bsemat]``, and ``[expert]``.
-Legacy ``[cohsex]`` / ``[nscf]`` / ``[downfold]`` / ``[epsmat]`` INI decks
-continue to parse unchanged.
+One ``lorrax.in`` (or ``lorrax.toml``) file serves every LORRAX driver through
+clear tables: ``[system]``, ``[gw]``, ``[bse]``, ``[bands]``, ``[interp_points]``
+(alias ``[centroids]``), ``[nscf]``, ``[downfold]``, ``[epsmat]``, ``[qe2wfn]``,
+``[bsemat]``, and ``[expert]``. Legacy ``[cohsex]`` / ``[nscf]`` / ``[downfold]``
+/ ``[epsmat]`` INI decks continue to parse unchanged.
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 import tomllib
 from typing import Any, Iterator, Mapping, Sequence
 
 RY_TO_EV = 13.605693122994
+
+#: Calibrated bare-exchange RMS tolerance span (meV) matching ``centroid.count_rule``.
+P_TOLERANCE_RANGE: tuple[float, float] = (1.0, 10.0)
+DEFAULT_P_TOLERANCE: float = 5.0
+
+_COHSEX_HEADER_RE = re.compile(r"^\s*\[cohsex\]\s*$", re.IGNORECASE | re.MULTILINE)
 
 #: Top-level tables recognized in a ``lorrax.toml`` deck.
 ALLOWED_TABLES = frozenset({
@@ -80,16 +88,28 @@ _RELATIVITY_TO_BISPINOR = {
 
 
 def is_toml_deck(path: str, text: str | None = None) -> bool:
-    """True when ``path`` is a ``.toml`` deck (or TOML text without ``[cohsex]``)."""
+    """True when ``path`` is a ``.toml`` deck or a TOML-formatted deck (e.g. ``lorrax.in``)."""
     if str(path).lower().endswith(".toml"):
         return True
     if text is None:
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            return False
+    if _COHSEX_HEADER_RE.search(text):
         return False
-    low = text.lower()
-    if "[cohsex]" in low:
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
         return False
-    return any(f"[{tbl}]" in low for tbl in ("system", "gw", "bse", "bands", "interp_points", "centroids", "qe2wfn", "bsemat")) and (
-        '"' in text or "[" in text.split("]", 1)[-1]
+    return (
+        isinstance(parsed, dict)
+        and bool(parsed)
+        and all(isinstance(v, dict) for v in parsed.values())
+        and all(k in ALLOWED_TABLES for k in parsed)
     )
 
 
@@ -370,6 +390,25 @@ def _set_unique(flat: dict[str, Any], key: str, val: Any, src: str, origins: dic
     origins[kl] = src
 
 
+def _validate_p_tolerance(val: Any, src: str) -> float:
+    """Validate ``p_tolerance`` (meV) against the calibrated count-rule range (pure stdlib)."""
+    lo, hi = P_TOLERANCE_RANGE
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(
+            f"GATE toml_invalid_value: {src} must be a number in meV inside the "
+            f"calibrated count-rule validity range {lo:g} to {hi:g} meV "
+            f"(default {DEFAULT_P_TOLERANCE:g}), got {val!r}."
+        )
+    fval = float(val)
+    if not (math.isfinite(fval) and lo <= fval <= hi):
+        raise ValueError(
+            f"GATE toml_invalid_value: {src} = {fval:g} meV is outside the calibrated "
+            f"count-rule validity range {lo:g} to {hi:g} meV (default {DEFAULT_P_TOLERANCE:g}). "
+            "p_tolerance sets the bare-exchange RMS target (in meV) for ISDF interpolation points."
+        )
+    return fval
+
+
 def _check_allowed_keys(tbl: dict[str, Any], allowed: set[str], section: str, path: str) -> None:
     bad = sorted(set(tbl) - allowed)
     if bad:
@@ -457,6 +496,7 @@ def flatten_gw_bse_toml(
             "sc",
             "interp_points_file", "interp_points_file_current",
             "centroids_file", "centroids_file_current",
+            "p_tolerance",
             "onebody_file",
             "write_zeta", "write_zeta_file",
             "write_wfn", "write_wfn_h5",
@@ -614,6 +654,10 @@ def flatten_gw_bse_toml(
     if "write_wfn" in gw_tbl:
         _set_unique(flat, "write_wfn_h5", bool(gw_tbl["write_wfn"]), "[gw] write_wfn", origins)
 
+    gw_ptol: float | None = None
+    if "p_tolerance" in gw_tbl:
+        gw_ptol = _validate_p_tolerance(gw_tbl["p_tolerance"], "[gw] p_tolerance")
+
     # Auto-discover interp_points.dat (or legacy centroids_frac_*.txt) if omitted
     if discover_centroids and "centroids_file" not in flat:
         auto_c = discover_centroids_file(deck_dir, current=False)
@@ -656,13 +700,36 @@ def flatten_gw_bse_toml(
     ip_sec = "interp_points" if "interp_points" in raw else "centroids"
     c_tbl = raw.get(ip_sec, {})
     _check_allowed_keys(
-        c_tbl, {"n_points", "n_centroids", "refine", "density_mode", "seed", "fit_window"}, ip_sec, path,
+        c_tbl,
+        {"n_points", "n_centroids", "p_tolerance", "tolerance", "refine", "density_mode", "seed", "fit_window"},
+        ip_sec, path,
     )
     if "n_points" in c_tbl and "n_centroids" in c_tbl and c_tbl["n_points"] != c_tbl["n_centroids"]:
         raise ValueError(f"[{ip_sec}] n_points and n_centroids disagree; keep one.")
+    ip_ptol: float | None = None
+    if "p_tolerance" in c_tbl:
+        ip_ptol = _validate_p_tolerance(c_tbl["p_tolerance"], f"[{ip_sec}] p_tolerance")
+    if "tolerance" in c_tbl:
+        t_val = _validate_p_tolerance(c_tbl["tolerance"], f"[{ip_sec}] tolerance")
+        if ip_ptol is not None and abs(ip_ptol - t_val) > 1e-9 * max(abs(ip_ptol), abs(t_val)):
+            raise ValueError(
+                f"GATE toml_duplicate_key: `p_tolerance` set both by [{ip_sec}] p_tolerance ({ip_ptol:g}) "
+                f"and by [{ip_sec}] tolerance ({t_val:g}). Keep one."
+            )
+        ip_ptol = t_val
+    if gw_ptol is not None and ip_ptol is not None:
+        if abs(gw_ptol - ip_ptol) > 1e-9 * max(abs(gw_ptol), abs(ip_ptol)):
+            raise ValueError(
+                f"GATE toml_duplicate_key: `p_tolerance` set both by [gw] p_tolerance ({gw_ptol:g}) "
+                f"and by [{ip_sec}] p_tolerance ({ip_ptol:g}). Keep one."
+            )
+    resolved_ptol = ip_ptol if ip_ptol is not None else gw_ptol
     tc_norm = dict(c_tbl)
     if "n_points" in tc_norm and "n_centroids" not in tc_norm:
         tc_norm["n_centroids"] = tc_norm["n_points"]
+    if resolved_ptol is not None:
+        tc_norm["p_tolerance"] = resolved_ptol
+        tc_norm["tolerance"] = resolved_ptol
     meta["toml_centroids"] = tc_norm
 
     # ---- [bands] ------------------------------------------------------------
@@ -1433,9 +1500,9 @@ def migrate_ini_to_toml(in_path: str) -> str:
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Convert a legacy [cohsex] .in deck to lorrax.toml")
+    ap = argparse.ArgumentParser(description="Convert a legacy [cohsex] .in deck to lorrax.in (TOML syntax)")
     ap.add_argument("input", help="Legacy [cohsex] input file")
-    ap.add_argument("-o", "--output", default=None, help="Output lorrax.toml path (default: stdout)")
+    ap.add_argument("-o", "--output", default=None, help="Output lorrax.in path (default: stdout)")
     ns = ap.parse_args()
     out_text = migrate_ini_to_toml(ns.input)
     if ns.output:

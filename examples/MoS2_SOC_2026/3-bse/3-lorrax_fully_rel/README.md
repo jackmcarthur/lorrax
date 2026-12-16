@@ -12,7 +12,7 @@ Steps
    bash 01-link_files.sh
    ```
 
-   Compare `1-kernel/lorrax.toml` (symlinked from `2-sigma/lorrax.toml`) and `2-absorption/lorrax.toml` with `../2-fully_rel/1-kernel/kernel.inp` and `../2-fully_rel/2-absorption/absorption.inp`.
+   Compare `1-kernel/lorrax.in` (symlinked from `2-sigma/lorrax.in`) and `2-absorption/lorrax.in` with `../2-fully_rel/1-kernel/kernel.inp` and `../2-fully_rel/2-absorption/absorption.inp`.
 
 2. **BSE kernel export (`1-kernel`)**:
 
@@ -45,5 +45,5 @@ Settings and notes
 ------------------
 
 - **Bands & optics**: `number_cond_bands_coarse = 22` provides the 48-band coarse H-transform manifold (49.79 meV global upper DFT gap, enabling the unweighted velocity route); the fine BSE space is 6v × 8c. Polarization is `(1, 1, 0)` with LORRAX's analytic velocity operator (`use_velocity = true`), 0.15 eV Gaussian broadening, and 0–17 eV in 0.01 eV steps.
-- **Optional downfolding on larger cells**: For larger production cells where BSE is ISDF-rank limited, you can insert `gw.downfold_cli` (via a `[downfold]` table in `lorrax.toml`) between GW and BSE to compress the ISDF basis to the active BSE band window.
+- **Optional downfolding on larger cells**: For larger production cells where BSE is ISDF-rank limited, you can insert `gw.downfold_cli` (via a `[downfold]` table in `lorrax.in`) between GW and BSE to compress the ISDF basis to the active BSE band window.
 - **Comparison**: The saved fine-grid onset is 2.511 eV in LORRAX vs 1.592 eV in BerkeleyGW because both interpolate from the sparse 3 × 3 × 1 grid using different coarse-to-fine kernel schemes. See [results/README.md](https://github.com/jackmcarthur/lorrax/blob/main/examples/MoS2_SOC_2026/results/README.md) for coarse-grid parity and the [manual tutorial](https://jackmcarthur.github.io/lorrax/tutorials/mos2-soc/#interpolation-validation) for the converged 9 × 9 → 12 × 12 benchmark.

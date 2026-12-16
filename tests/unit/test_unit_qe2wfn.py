@@ -1511,3 +1511,67 @@ def test_hardening_refusals_copy_schema_refresh_and_notices(tmp_path, capsys):
     # Stale schema was atomically overwritten with fresh XML
     assert (stale_dst / "data-file-schema.xml").read_text(encoding="utf-8") == dftu_xml.read_text(encoding="utf-8")
 
+
+def test_qe2wfn_zero_flag_defaults_save_dir_autodetect_and_auto_workers(tmp_path, monkeypatch, capsys):
+    """Zero-flag qe2wfn defaults --out WFN.h5, auto-detects sole *.save/, and auto-selects workers."""
+    import os
+    import types
+    import file_io.qe2wfn as qmod
+
+    for k in ("PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE",
+              "SLURM_STEP_NUM_TASKS", "SLURM_STEP_ID", "SLURM_PROCID", "SLURM_NTASKS"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Parser default for --workers is None (auto)
+    assert qmod.build_parser().parse_args([]).workers is None
+
+    # 1. Zero *.save/ directories -> clean refusal
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    monkeypatch.chdir(empty_dir)
+    with pytest.raises(SystemExit) as exc0:
+        qmod.resolve_qe2wfn_args(qmod.build_parser(), [])
+    assert exc0.value.code == 2
+    err0 = capsys.readouterr().err
+    assert "--save-dir" in err0 and "lorrax.in" in err0
+
+    # 2. Sole *.save/ directory -> auto-detected, --out defaults to WFN.h5, --workers auto-selected
+    one_dir = tmp_path / "sole"
+    one_dir.mkdir()
+    save_dir = one_dir / "si.save"
+    _write_synthetic_qe_save(save_dir, nbnd=6, n_occ=2, seed=1501)
+    monkeypatch.chdir(one_dir)
+
+    resolved = qmod.resolve_qe2wfn_args(qmod.build_parser(), [])
+    expected_auto = min(16, os.cpu_count() or 1)
+    assert resolved.save_dir == "si.save"
+    assert resolved.out == "WFN.h5"
+    assert resolved.workers == expected_auto
+
+    # Explicit --workers overrides auto; MPI launcher env or multi-rank comm selects 1 worker
+    assert qmod.resolve_qe2wfn_args(qmod.build_parser(), ["--workers", "3"]).workers == 3
+    monkeypatch.setenv("PMI_SIZE", "4")
+    assert qmod.resolve_qe2wfn_args(qmod.build_parser(), []).workers == 1
+    monkeypatch.delenv("PMI_SIZE", raising=False)
+    assert qmod._auto_workers(comm=types.SimpleNamespace(Get_size=lambda: 4)) == 1
+
+    # End-to-end zero-flag main([]) writes WFN.h5 cleanly
+    assert main(["--quiet"]) == 0
+    assert (one_dir / "WFN.h5").is_file()
+    _assert_bgw_schema(one_dir / "WFN.h5")
+
+    # 3. Multiple *.save/ directories -> clean refusal listing candidates; explicit --save-dir works
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    (multi_dir / "alpha.save").mkdir()
+    (multi_dir / "beta.save").mkdir()
+    monkeypatch.chdir(multi_dir)
+    with pytest.raises(SystemExit) as excm:
+        qmod.resolve_qe2wfn_args(qmod.build_parser(), [])
+    assert excm.value.code == 2
+    errm = capsys.readouterr().err
+    assert "alpha.save" in errm and "beta.save" in errm
+    explicit_res = qmod.resolve_qe2wfn_args(qmod.build_parser(), ["--save-dir", "beta.save"])
+    assert explicit_res.save_dir == "beta.save" and explicit_res.out == "WFN.h5"
+
+

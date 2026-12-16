@@ -5,14 +5,14 @@ page: keywords
 
 # Input keywords
 
-`lorrax gw` (`gw.gw_jax`) Every key in `lorrax.toml` read by the GW driver and its preprocessors.
+`lorrax gw` (`gw.gw_jax`) Every key in `lorrax.in` read by the GW driver and its preprocessors.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="gw" data-page="keywords"></div>
 
-A single `lorrax.toml` file drives `lorrax interp-points`, `lorrax onebody`, `lorrax gw`, `lorrax bse`, `lorrax bands`, `lorrax exciton-bands`, and `lorrax downfold` through its `[system]`, `[interp_points]`, `[gw]`, `[bse]`, `[bands]`, and `[expert]` tables. Unknown tables, top-level keys outside a table, and unknown or retired keywords stop with an error at startup. Legacy `[cohsex]` INI decks remain supported and convert automatically with `lorrax migrate gw.in -o lorrax.toml`.
+A single `lorrax.in` file (parsed as TOML; `lorrax.toml` is also accepted as an alias) drives `lorrax interp-points`, `lorrax onebody`, `lorrax gw`, `lorrax bse`, `lorrax bands`, `lorrax exciton-bands`, and `lorrax downfold` through its `[system]`, `[interp_points]`, `[gw]`, `[bse]`, `[bands]`, and `[expert]` tables. Unknown tables, top-level keys outside a table, and unknown or retired keywords stop with an error at startup. Legacy `[cohsex]` INI decks remain supported and convert automatically with `lorrax migrate gw.in -o lorrax.in`.
 
-## Minimal `lorrax.toml` {: #minimal }
+## Minimal `lorrax.in` {: #minimal }
 
 ```toml
 [system]
@@ -21,7 +21,7 @@ kgrid              = [4, 4, 4]            # verified against WFN.h5 at startup
 
 [gw]
 calculation          = "qsgw"             # "g0w0" or "qsgw"
-frequency_dependence = "tangential"       # full-frequency real-axis minimax (recommended)
+frequency_dependence = "tangential"       # full-frequency real-axis minimax (default: "gn_ppm" on insulators)
 restart              = "do_preprocessing" # auto-builds missing interp_points.dat and onebody.h5
 number_bands         = 200                # total bands in chi0 and Sigma sums
 nval                 = 8                  # valence subset near VBM/E_F (skip deep semicore!)
@@ -37,7 +37,7 @@ sc                   = { max_iter = 6, tol_ev = 0.005 }
 ### `coulomb_truncation` {: .kw data-type="str" data-default="required" }
 <span id="sys_dim"></span>Coulomb truncation geometry: `"none"` for 3D bulk, `"slab"` for 2D slabs with vacuum along $c$, or `"box"` for isolated 0D systems.
 
-GWJAX supports `"none"` (3D bulk) and `"slab"` (2D slab) only—setting `"box"` or 1D stops GWJAX at startup (`GATE sys_dim_unsupported`), though `lorrax onebody` / `kin-ion` / `dipole` accept `"box"`. The chosen geometry enters $V_\bq$, $W$, and $V^{\mathrm H}$. In `lorrax.toml`, the legacy integer spelling `sys_dim` is retired and refused (`GATE toml_retired_alias`); it remains accepted only in legacy `[cohsex]` INI decks.
+GWJAX supports `"none"` (3D bulk) and `"slab"` (2D slab) only—setting `"box"` or 1D stops GWJAX at startup (`GATE sys_dim_unsupported`), though `lorrax onebody` / `kin-ion` / `dipole` accept `"box"`. The chosen geometry enters $V_\bq$, $W$, and $V^{\mathrm H}$. In `lorrax.in`, the legacy integer spelling `sys_dim` is retired and refused (`GATE toml_retired_alias`); it remains accepted only in legacy `[cohsex]` INI decks.
 {: .kw-details }
 
 `"none"` `"slab"` `"box"`
@@ -50,7 +50,7 @@ Monkhorst–Pack grid `[Nx, Ny, Nz]`, checked against `WFN.h5` at startup so tha
 $\bk$-grid shift `[dx, dy, dz]`, verified against `WFN.h5` at startup.
 
 ### `wfn_file` {: .kw data-type="path" data-default="WFN.h5" }
-Mean-field wavefunction in BerkeleyGW HDF5 format, resolved relative to the `lorrax.toml` directory.
+Mean-field wavefunction in BerkeleyGW HDF5 format, resolved relative to the `lorrax.in` directory.
 
 ### `pseudo_dir` {: .kw data-type="path" data-default="auto" }
 Directory containing `*.upf` pseudopotentials, inherited by [`lorrax onebody`](../../utilities/kin-ion.md) (`kin-ion` and `dipole`) and inline `do_preprocessing`. Command-line `--pseudo-dir` / `--pseudo_dir` takes precedence.
@@ -61,7 +61,7 @@ Enables verbose diagnostic sections in `.out` reports, matching `--verbose` and 
 `[interp_points]` — ISDF point selection (alias `[centroids]`)
 {: .kw-group }
 
-Optional table read by [`lorrax interp-points`](../../utilities/centroids.md) and by inline `restart = "do_preprocessing"`. Accepts `n_points` (alias `n_centroids`, default `"auto"`), `refine` (`"auto"` / `"coulomb"` / `"none"`), `density_mode` (`"scalar"` / `"current"`), `seed` (`0`), and `fit_window` (`"L0:L1,R0:R1"`). Defining both `[interp_points]` and `[centroids]` in the same deck refuses.
+Optional table read by [`lorrax interp-points`](../../utilities/centroids.md) and by inline `restart = "do_preprocessing"`. Accepts `p_tolerance` (default `5.0`, continuous float in the calibrated range `1.0`–`10.0` meV bare-exchange RMS; values outside `[1.0, 10.0]` are rejected; also accepted in `[gw]`), `n_points` (alias `n_centroids`, default `"auto"`), `refine` (`"auto"` / `"coulomb"` / `"none"`), `density_mode` (`"scalar"` / `"current"`), `seed` (`0`), and `fit_window` (`"L0:L1,R0:R1"`). Defining both `[interp_points]` and `[centroids]` in the same deck refuses.
 
 `[gw]` — Required and core settings
 {: .kw-group }
@@ -75,10 +75,10 @@ One-shot `"g0w0"` builds and diagonalizes the static Hermitian QP Hamiltonian on
 `"g0w0"` `"qsgw"`
 {: .kw-values }
 
-### `frequency_dependence` {: .kw data-type="str" data-default="required" }
-<span id="compute_mode"></span>Frequency model for $W^c(z)$ (INI key `compute_mode`). See [Frequency treatments](../../theory/frequency-treatments.md).
+### `frequency_dependence` {: .kw data-type="str" data-default='"gn_ppm"' }
+<span id="compute_mode"></span>Frequency model for $W^c(z)$ (INI key `compute_mode`). Defaults to `"gn_ppm"` on insulators; set `"tangential"` explicitly for full-frequency GW, metals, or QSGW. See [Frequency treatments](../../theory/frequency-treatments.md).
 
-`"tangential"` is the production full-frequency route for insulators, metals, and systems with broken time-reversal symmetry. `"gn_ppm"` and `"hl_ppm"` are plasmon-pole models for insulators only, with `"hl_ppm"` also requiring time-reversal symmetry. `"cd"` runs exact one-shot contour deformation and requires `head_correction = "off"` and `band_extrapolation = false`. `"cohsex"` evaluates static screening on insulators, and `"hf"` (alias `"x_only"`) evaluates bare exchange alone. Elementwise body MPA (`"mpa"`) is removed and refuses at startup.
+`"tangential"` is the recommended full-frequency route for insulators, metals, and systems with broken time-reversal symmetry. `"gn_ppm"` (the default on insulators) and `"hl_ppm"` are plasmon-pole models for insulators only, with `"hl_ppm"` also requiring time-reversal symmetry. `"cd"` runs exact one-shot contour deformation and requires `head_correction = "off"` and `band_extrapolation = false`. `"cohsex"` evaluates static screening on insulators, and `"hf"` (alias `"x_only"`) evaluates bare exchange alone. Elementwise body MPA (`"mpa"`) is removed and refuses at startup.
 {: .kw-details }
 
 `"tangential"` `"gn_ppm"` `"hl_ppm"` `"cd"` `"cohsex"` `"hf"`
@@ -136,7 +136,10 @@ Treatment of the singular $\bq \to 0$ Coulomb head ([the q → 0 head](../../the
 {: .kw-values }
 
 ### `smearing` {: .kw data-type="float" data-default="unset" }
-<span id="occ_smearing_width_ry"></span>Fermi–Dirac electronic temperature $k_B T$ in eV for metals (converted internally to `occ_smearing_width_ry`). It is required when `WFN.h5` has fractional occupations and disallowed on insulators ([Metals](../../theory/metals.md)).
+<span id="occ_smearing_width_ry"></span>Fermi–Dirac electronic temperature $k_B T$ in eV for metals (e.g. `0.1` eV ≈ 1160 K; typical literature range `0.05`–`0.1` eV ≈ 580–1160 K; converted internally to `occ_smearing_width_ry`). It is required when `WFN.h5` has fractional occupations and disallowed on insulators ([Metals](../../theory/metals.md)).
+
+### `p_tolerance` {: .kw data-type="float" data-default="5.0" }
+Target bare-exchange RMS error in meV for automatic ISDF point selection (`n_points = "auto"` and multi-start Coulomb refinement, in `[interp_points]` or `[gw]`; CLI `--tolerance`). Accepts any continuous float in the calibrated range `[1.0, 10.0]` meV; values outside `[1.0, 10.0]` are rejected ([Interpolation points](../../utilities/centroids.md)).
 
 ### `restart`, `do_preprocessing` {: .kw data-type="str | bool, bool" data-default="false, false" }
 <span id="restart_1"></span><span id="do_preprocessing"></span>Controls inline preprocessing and authenticated reuse of `tmp/interactions.h5` and checkpoints ([Caches](dependencies.md#caches)).
@@ -201,7 +204,7 @@ Leaving `screened_coulomb_cutoff` unset (or equal to `bare_coulomb_cutoff`) uses
 
 ## Expert overrides {: #expert }
 
-Place low-level GW overrides inside `[expert]` in `lorrax.toml`, or directly under `[cohsex]` in a legacy INI deck. Energies in `[expert]` are in Ry unless the key ends in `_ev`.
+Place low-level GW overrides inside `[expert]` in `lorrax.in`, or directly under `[cohsex]` in a legacy INI deck. Energies in `[expert]` are in Ry unless the key ends in `_ev`.
 
 ### Screening, tangential model, and PPM
 
@@ -289,7 +292,7 @@ Incompatible combinations stop before Stage 1 with a named gate rather than sile
 
 All retired keys below **refuse at parse time** with exact replacement instructions so old decks never silently drift:
 
-- **Retired legacy INI aliases:** `nband` → `number_bands`; `do_screened` → `compute_mode`; `use_ppm_sigma` / `ppm_model` → `compute_mode = gn_ppm | hl_ppm`; `self_consistent` → `qp_solver = self_consistent`; `sigma_at_dft_energies` → `qp_solver = one_shot_dft`; `sigma_band_extrapolation` → `use_band_extrapolation`; `do_G0` → `head_correction = full | off`. In `lorrax.toml`, `[system] sys_dim` is retired in favor of `coulomb_truncation`.
+- **Retired legacy INI aliases:** `nband` → `number_bands`; `do_screened` → `compute_mode`; `use_ppm_sigma` / `ppm_model` → `compute_mode = gn_ppm | hl_ppm`; `self_consistent` → `qp_solver = self_consistent`; `sigma_at_dft_energies` → `qp_solver = one_shot_dft`; `sigma_band_extrapolation` → `use_band_extrapolation`; `do_G0` → `head_correction = full | off`. In `lorrax.in`, `[system] sys_dim` is retired in favor of `coulomb_truncation`.
 - **Retired single-value dead keys:** `screening_method` (always minimax), `w_head_densify` (always `srlr`), <span id="band_extrapolation_estimator"></span>`band_extrapolation_estimator` (always `spectral_shell`), `zeta_ridge` (always rank-truncated `zeta_rcond`), `gamma_contract_mode` (fixed `take`), <span id="sc_accelerator"></span>`sc_accelerator` (always Anderson), and <span id="sc_mixing"></span>`sc_mixing` (linear mixing retired).
 - **Removed MPA and legacy keys:** `compute_mode = mpa` / `frequency_dependence = "mpa"` and all `mpa_*` keys (scalar head fit uses its converged defaults), `bgw_metal_q0_treatment`, `bgw_metal_q0_vector`, `sigma_frequency_integration`, `sigma_w_model`, `fermi_reference`, `minimax_energy_reference`, `sigma_quadrature_cache_dir`, `write_eqp2`, `eqp2_*`, `htransform_rank_multiplier`, `htransform_qrcp_seed`, and retired solver keys (`linalg`, `distributed_*`, `w_dyson_solver`, `eigh_backend`, `sc_eigh`, `qp_solver = fixed_point`).
 - **Chunk, tile, and storage keys moved to environment variables:** `vq_g_chunk_size` (`LORRAX_VQ_G_CHUNK_SIZE`), <span id="ladder_probe_chunk"></span>`ladder_probe_chunk` (`LORRAX_LADDER_PROBE_CHUNK`), <span id="cd_knot_chunk"></span>`cd_knot_chunk` (`LORRAX_CD_KNOT_CHUNK`), <span id="cd_band_tile"></span>`cd_band_tile` (`LORRAX_CD_BAND_TILE`), `wfn_fi_q_chunk` (`LORRAX_WFN_FI_Q_CHUNK`), <span id="restart_q_storage"></span>`restart_q_storage` (`LORRAX_RESTART_Q_STORAGE`), and <span id="qp_rotations_k_storage"></span>`qp_rotations_k_storage` (`LORRAX_QP_ROTATIONS_K_STORAGE`). Leave them unset in normal runs; see [Environment variables](../../using/environment.md#memory).

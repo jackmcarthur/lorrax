@@ -12,7 +12,7 @@ for input in WFN.h5 data-file-schema.xml centroids.txt dipole.h5 kin_ion.h5 tmp 
     ln -sfn "../2-absorption/$input" "$input"
 done
 # Default deck: 128 roots at 37 Q points along Gamma--K.
-input=${1:-lorrax.toml}
+input=${1:-lorrax.in}
 prefix=${2:-exciton_bands}
 grade=${3:-visualization}
 lorrax_run bse.exciton_bands -i "$input" --vq-mode refit --refit-window bse \

@@ -204,7 +204,7 @@ where $\epsilon_{\mathrm{bank}} = 10^{-8}$ in production ($10^{-7}$ in relaxed m
 
 ## Configuration, static W(0), and outputs {: #keys }
 
-Select the tangential model in `[gw]` of `lorrax.toml` ([GW keywords](../drivers/gw/keywords.md#frequency_dependence)); one-shot models are reused automatically whenever `[gw] restart = "auto"`:
+Select the tangential model in `[gw]` of `lorrax.in` ([GW keywords](../drivers/gw/keywords.md#frequency_dependence)); one-shot models are reused automatically whenever `[gw] restart = "auto"`:
 
 ```toml
 [gw]

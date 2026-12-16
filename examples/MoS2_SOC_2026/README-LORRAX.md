@@ -54,12 +54,12 @@ Workflow
 
    Check `status` in `validation.json` (`PENDING` = missing files, `FAIL` = structural/convergence error, `PASS` = format, q-coverage, on-shell Σ coverage, and BSE residual checks passed).
 
-Key `lorrax.toml` settings
---------------------------
+Key `lorrax.in` settings
+------------------------
 
-- **GW (`2-gw/3-lorrax_fully_rel/2-sigma/lorrax.toml`)**: `[system]` `coulomb_truncation = "slab"`, `kgrid = [3, 3, 1]` (ionic/Hartree terms still follow QE's periodic XML); `[gw]` `calculation = "g0w0"`, `frequency_dependence = "hl_ppm"`, `number_bands = 200`, `nval = 26`, `ncond = 22`, `sigma_omega_range = [-65.0, 14.0]`, `broadening = 0.25`, `band_extrapolation = false`; `[epsmat]` exports `eps0mat.h5`/`epsmat.h5` at `epsmat_ecut = 25.0`; `[expert]` sets `mc_average_vcoul_body = false` and `ppm_invalid_mode = "static_limit"`.
-- **Bands (`3-bs/lorrax.toml`)**: 106-point Γ–M–K–Γ path (`[bands.kpath]`), 40 plotted bands + 4 guards, exported to eight-column `bandstructure.dat`.
-- **BSE (`3-bse/3-lorrax_fully_rel/2-absorption/lorrax.toml`)**: 6v × 8c on shifted 8 × 8 × 1 `(0.47, 0.37, 0)`, polarization `(1, 1, 0)`, 0.15 eV Gaussian broadening, all 3,072 TDA roots. On larger cells, optional downfolding (`gw.downfold_cli` with `[downfold]`) can compress the ISDF basis before BSE.
-- **Exciton bands (`3-exciton-bands/lorrax.toml`)**: 6v × 8c on Γ-centered 18 × 18 × 1, 128 roots at 37 Q points along Γ–K (0.25 meV Davidson tol, 1 meV `visualization` exchange check). See [3-exciton-bands/README.md](3-bse/3-lorrax_fully_rel/3-exciton-bands/README.md).
+- **GW (`2-gw/3-lorrax_fully_rel/2-sigma/lorrax.in`)**: `[system]` `coulomb_truncation = "slab"`, `kgrid = [3, 3, 1]` (ionic/Hartree terms still follow QE's periodic XML); `[gw]` `calculation = "g0w0"`, `frequency_dependence = "hl_ppm"`, `number_bands = 200`, `nval = 26`, `ncond = 22`, `sigma_omega_range = [-65.0, 14.0]`, `broadening = 0.25`, `band_extrapolation = false`; `[epsmat]` exports `eps0mat.h5`/`epsmat.h5` at `epsmat_ecut = 25.0`; `[expert]` sets `mc_average_vcoul_body = false` and `ppm_invalid_mode = "static_limit"`.
+- **Bands (`3-bs/lorrax.in`)**: 106-point Γ–M–K–Γ path (`[bands.kpath]`), 40 plotted bands + 4 guards, exported to eight-column `bandstructure.dat`.
+- **BSE (`3-bse/3-lorrax_fully_rel/2-absorption/lorrax.in`)**: 6v × 8c on shifted 8 × 8 × 1 `(0.47, 0.37, 0)`, polarization `(1, 1, 0)`, 0.15 eV Gaussian broadening, all 3,072 TDA roots. On larger cells, optional downfolding (`gw.downfold_cli` with `[downfold]`) can compress the ISDF basis before BSE.
+- **Exciton bands (`3-exciton-bands/lorrax.in`)**: 6v × 8c on Γ-centered 18 × 18 × 1, 128 roots at 37 Q points along Γ–K (0.25 meV Davidson tol, 1 meV `visualization` exchange check). See [3-exciton-bands/README.md](3-bse/3-lorrax_fully_rel/3-exciton-bands/README.md).
 
 Saved outputs and code comparisons (2.511 eV vs 1.592 eV fine-grid BSE onset; coarse binding parity and grid-refinement checks) are documented in [results/README.md](https://github.com/jackmcarthur/lorrax/blob/main/examples/MoS2_SOC_2026/results/README.md).

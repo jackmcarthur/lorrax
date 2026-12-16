@@ -32,8 +32,8 @@ salloc -N 1 -C gpu -G 4 -q interactive -t 0:30:00 -A <project>_g $SCRATCH/lorrax
 
 # 3. Login-node tools (no allocation needed)
 source $SCRATCH/lorrax/lorrax-env.sh
-lorrax qe2wfn --save-dir Si.save --out WFN.h5 --workers 32
-lorrax doctor -i lorrax.toml
+lorrax qe2wfn                         # auto-detects *.save/ -> WFN.h5, auto workers
+lorrax doctor -i lorrax.in            # validates deck (TOML; .toml also accepted)
 
 # 4. Compute-node runs (always --gpus-per-node=4 on Perlmutter)
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
@@ -101,8 +101,8 @@ module use <prefix>/modulefiles
 module load lorrax
 
 # Login node
-lorrax qe2wfn --save-dir Si.save --out WFN.h5 --workers 32
-lorrax doctor -i lorrax.toml
+lorrax qe2wfn                         # auto-detects *.save/ -> WFN.h5, auto workers
+lorrax doctor -i lorrax.in            # validates deck (TOML; .toml also accepted)
 
 # Compute node (4 A100 GPUs; zero build, zero postinstall)
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw

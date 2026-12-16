@@ -6,7 +6,7 @@ Computes the lowest 128 finite-momentum exciton bands along Γ–K from the 3 ×
 Run and plot
 ------------
 
-1. Finish GW and `../01-link_files.sh`. Review `lorrax.toml`: 6 valence × 8 conduction bands on a Γ-centered 18 × 18 × 1 integration grid, 48-band H-transform manifold, 128 roots with a 0.25 meV Davidson residual tolerance, and 37 Q points (`[bse.qpath]`: 8 steps from Γ to `(0.003, 0.003, 0)`, then 28 steps to `K = (1/3, 1/3, 0)` in the cell's 60° reciprocal basis where `(1/2, 0, 0)` is M).
+1. Finish GW and `../01-link_files.sh`. Review `lorrax.in`: 6 valence × 8 conduction bands on a Γ-centered 18 × 18 × 1 integration grid, 48-band H-transform manifold, 128 roots with a 0.25 meV Davidson residual tolerance, and 37 Q points (`[bse.qpath]`: 8 steps from Γ to `(0.003, 0.003, 0)`, then 28 steps to `K = (1/3, 1/3, 0)` in the cell's 60° reciprocal basis where `(1/2, 0, 0)` is M).
 
 2. Run on four GPUs:
 
@@ -30,7 +30,7 @@ Exchange certification
 
 `01-run_exciton_bands.run` runs with `--vq-mode refit --refit-window bse`, evaluating H-transform and exchange directly at each arbitrary Q so the Q path can be refined independently of the 18 × 18 integration grid. It requests the 1 meV `visualization` exchange certificate (measured 0.03911 meV at on-grid Q points, with all 128 roots converged within 0.25 meV at every Q).
 
-Optional positional arguments are `deck`, `prefix`, and `grade`—for example, `bash 01-run_exciton_bands.run lorrax.toml reference reference` selects the stricter default `reference` grade and stops with an error if the tighter gate is missed.
+Optional positional arguments are `deck`, `prefix`, and `grade`—for example, `bash 01-run_exciton_bands.run lorrax.in reference reference` selects the stricter default `reference` grade and stops with an error if the tighter gate is missed.
 
 Physics notes and grid sensitivity
 ----------------------------------

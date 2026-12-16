@@ -16,7 +16,7 @@ Off-grid refined interpolation-point tables (`interp_points.dat` or legacy `cent
 
 ## Keywords {: #keywords }
 
-To write standalone fine-grid eigenvalues to `<stem>_fine.h5` (containing `kpoints`, `energies_ev`, `bands`, and the grid attributes) via `lorrax bands -i lorrax.toml`, set `[bands] kgrid_fine` in a `lorrax.toml` that has no `[bse]` section. When `[bse]` is present, `[bse] kgrid_fine` and `kshift_fine` drive in-process BSE interpolation instead:
+To write standalone fine-grid eigenvalues to `<stem>_fine.h5` (containing `kpoints`, `energies_ev`, `bands`, and the grid attributes) via `lorrax bands`, set `[bands] kgrid_fine` in a `lorrax.in` that has no `[bse]` section. When `[bse]` is present, `[bse] kgrid_fine` and `kshift_fine` drive in-process BSE interpolation instead:
 
 ```toml
 [bands]

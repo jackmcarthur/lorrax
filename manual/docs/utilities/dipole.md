@@ -11,10 +11,10 @@ Velocity matrix elements fix the $\bq \to 0$ head of $W$, which a finite $\bk$-g
 <div class="glance" markdown>
 
 Invoke
-:   `lorrax onebody -i lorrax.toml` (`lorrax-onebody` / `python -m psp.get_onebody_mtxels`; wrapper: `lorrax dipole -i lorrax.toml`)
+:   `lorrax onebody` (`lorrax-onebody` / `python -m psp.get_onebody_mtxels -i lorrax.in`; wrapper: `lorrax dipole`)
 
 Reads
-:   `lorrax.toml` (`[system]` and `[gw]`; defaults to `./lorrax.toml`), `WFN.h5`, `*.upf` pseudopotentials
+:   `lorrax.in` (`[system]` and `[gw]`, TOML; `lorrax.toml` also accepted; auto-discovered from `./lorrax.in`), `WFN.h5`, `*.upf` pseudopotentials
 
 Writes
 :   `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, optional `/hall`), `onebody.out` (wrapper: `dipole.h5`, `parallel_transport.h5`, `dipole.out`)
@@ -48,21 +48,21 @@ For the DFT Hamiltonian, LORRAX evaluates `/dipole` analytically on the WFN wedg
 
 === "Local"
     ```bash
-    lorrax onebody -i lorrax.toml
+    lorrax onebody
     # or single-group wrapper:
-    lorrax dipole -i lorrax.toml
+    lorrax dipole
     ```
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody -i lorrax.toml
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody
     ```
 === "Frontera"
     ```bash
-    $LORRAX_PY -u -m psp.get_onebody_mtxels -i lorrax.toml
+    $LORRAX_PY -u -m psp.get_onebody_mtxels -i lorrax.in
     ```
 
-When `lorrax.toml` sits in the working directory, `-i lorrax.toml` may be omitted. Both `lorrax onebody` and `lorrax dipole` read `[system]` and `[gw]` directly from your GW deck and require both the QP band window (`nval`/`ncond`) and `number_bands`, writing $n_b = \min(N_{\mathrm{WFN}}, \max(n_{\mathrm{occ}} + n_{\mathrm{cond}}, \texttt{number\_bands}))$ bands so the head and BSE see every band included in $\chi^0$. `lorrax onebody` writes `<input_dir>/onebody.h5` by default; the standalone `lorrax dipole` wrapper defaults `--out` to `./dipole.h5` in the working directory, so pass `-o` explicitly if launching `lorrax dipole` from outside the deck directory.
+When `lorrax.in` sits in the working directory, `-i lorrax.in` may be omitted. Both `lorrax onebody` and `lorrax dipole` read `[system]` and `[gw]` directly from your GW deck and require both the QP band window (`nval`/`ncond`) and `number_bands`, writing $n_b = \min(N_{\mathrm{WFN}}, \max(n_{\mathrm{occ}} + n_{\mathrm{cond}}, \texttt{number\_bands}))$ bands so the head and BSE see every band included in $\chi^0$. `lorrax onebody` writes `<input_dir>/onebody.h5` by default; the standalone `lorrax dipole` wrapper defaults `--out` to `./dipole.h5` in the working directory, so pass `-o` explicitly if launching `lorrax dipole` from outside the deck directory.
 
 ```toml
 [system]
@@ -91,7 +91,7 @@ broadening           = 0.25
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-i`, `--input` | `./lorrax.toml` via `lorrax` | Path to `lorrax.toml` or a legacy `[cohsex]` INI deck. |
+| `-i`, `--input` | `./lorrax.in` via `lorrax` | Path to `lorrax.in` or a legacy `[cohsex]` INI deck. |
 | `-o`, `--output`, `--out`, `--report-file` | `<input_dir>/onebody.h5`, `<out_dir>/onebody.out` (wrapper: `./dipole.h5`, `<out_dir>/dipole.out`) | Output HDF5 and report paths. |
 | `--components`, `--with-hall` | `kin_ion,dipole,parallel_transport`, off | `lorrax onebody` only: select a subset of `{kin_ion,dipole,parallel_transport,hall}` or include 4c `/hall`. |
 | `--pseudo-dir`, `--pseudo_dir` | inherited | Directory scanned for `*.upf` files. Precedence: CLI flag, then `[system] pseudo_dir`, then `<input_dir>`, `../qe/scf`, and `../qe/nscf`. |
@@ -102,7 +102,7 @@ broadening           = 0.25
 
 Wrapper-specific diagnostic options—`--parallel-transport-out`, `--no-parallel-transport`, `--vnl-mode numeric`, `--static-gauge-hall-only`, and validation tolerances—are listed in `lorrax onebody --help` and `lorrax dipole --help`.
 
-All physical settings come from `[system]` and `[gw]` in `lorrax.toml` (`number_bands`, `nval`, `ncond`, `coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`, and `relativity`), and dense linear algebra routing for Berry-curvature polar factors is always automatic. For DFT+U wavefunctions, include $\partial_{k_a} V^{\mathrm U}$ by setting `[gw]` <span id="other-features"></span>`hubbard_input` to the Quantum ESPRESSO `pw.x` input containing the `HUBBARD` card and `hubbard_occupations` to `prefix.save/occup.txt`. This mode requires noncollinear `nspinor = 2`, `ortho-atomic` projectors, norm-conserving UPFs, and analytic $V^{\mathrm{NL}}$.
+All physical settings come from `[system]` and `[gw]` in `lorrax.in` (`number_bands`, `nval`, `ncond`, `coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`, and `relativity`), and dense linear algebra routing for Berry-curvature polar factors is always automatic. For DFT+U wavefunctions, include $\partial_{k_a} V^{\mathrm U}$ by setting `[gw]` <span id="other-features"></span>`hubbard_input` to the Quantum ESPRESSO `pw.x` input containing the `HUBBARD` card and `hubbard_occupations` to `prefix.save/occup.txt`. This mode requires noncollinear `nspinor = 2`, `ortho-atomic` projectors, norm-conserving UPFs, and analytic $V^{\mathrm{NL}}$.
 
 ## Outputs {: #output }
 

@@ -23,7 +23,7 @@ $$
 
 The real-axis broadening $\eta$ (`[gw] broadening`, default 0.25 eV) is applied once, inside $\Sigma$. Treatments differ in their pole structure: plasmon-pole models fit one pole per matrix element $(\bq,\mu,\nu)$, whereas the tangential model constructs one set of real poles shared by all elements at a given $\bq$, with rank-1 residues $R_{j\bq}(\mu,\nu) = b_{j\bq}(\mu)b^*_{j\bq}(\nu)$ ([normalization of $b$](tangential-w.md#model-form)). LORRAX never sums this double series explicitly; instead, it evaluates it with certified complex-time quadrature.
 
-Choose a treatment with `[gw] frequency_dependence` in `lorrax.toml` ([GW keywords](../drivers/gw/keywords.md#frequency_dependence); legacy INI names are listed under [retired keywords](../drivers/gw/keywords.md#retired)). Every dynamic run also sets the frontier valence and conduction subset (`nval`, `ncond`), the evaluation window `sigma_omega_range` in eV relative to $E_F$ or the VBM, and `broadening`:
+Choose a treatment with `[gw] frequency_dependence` in `lorrax.in` (defaults to `"gn_ppm"` on insulators; set `"tangential"` explicitly for full-frequency GW, metals, or QSGW; [GW keywords](../drivers/gw/keywords.md#frequency_dependence); legacy INI names are listed under [retired keywords](../drivers/gw/keywords.md#retired)). Every dynamic run also sets the frontier valence and conduction subset (`nval`, `ncond`), the evaluation window `sigma_omega_range` in eV relative to $E_F$ or the VBM, and `broadening`:
 
 ```toml
 [gw]
@@ -45,7 +45,7 @@ Keep `sigma_omega_range` tight around the states you actually need. The ratio $(
 |---|---|---|---|---|---|---|
 | Exchange only | `"hf"` | — | $W^c = 0$ | 0 | supported | <span class="status supported">Supported</span> |
 | COHSEX | `"cohsex"` | $z = 0$ | static ($t = 0$) | 1 | unsupported | <span class="status supported">Supported</span> |
-| GN-PPM | `"gn_ppm"` | $0$, $i\omega_p$ | 1 real pole per element | 2 | unsupported | <span class="status supported">Supported</span> |
+| GN-PPM *(default on insulators)* | `"gn_ppm"` | $0$, $i\omega_p$ | 1 real pole per element | 2 | unsupported | <span class="status supported">Supported</span> |
 | HL-GPP | `"hl_ppm"` | $0$, real $\omega_p > \Delta_{\max}$ | 1 real pole per element | 2 | unsupported | <span class="status in-progress">In progress</span> |
 | Tangential | `"tangential"` | 18–40 complex supports + $M_1, M_3$ | $K_\bq$ shared real poles | 18–40 | supported | <span class="status production">Production</span> |
 | Contour deformation | `"cd"` | imaginary rule + knots $x_j + i\eta$ | none (exact ISDF $W^c(z)$) | hundreds | supported | <span class="status in-progress">In progress</span> |

@@ -1,7 +1,7 @@
 Hands-on Session: Spin-Orbit Coupling (SOC) with LORRAX
 =======================================================
 
-This directory adds parallel fully relativistic LORRAX tracks (`lorrax.toml` decks, scripts, and validation) to the 2026 BerkeleyGW workshop `6a-SOC` monolayer MoS₂ exercise.
+This directory adds parallel fully relativistic LORRAX tracks (`lorrax.in` decks, parsed as TOML; scripts, and validation) to the 2026 BerkeleyGW workshop `6a-SOC` monolayer MoS₂ exercise.
 
 The workshop grids (3 × 3 × 1 coarse → shifted 8 × 8 × 1 fine) are intentionally small for teaching, so fine-grid BSE onsets differ between codes (2.511 eV in LORRAX vs 1.592 eV in BerkeleyGW) due to coarse-to-fine kernel interpolation. On converged grids both agree closely; see the [MoS₂ SOC tutorial](https://jackmcarthur.github.io/lorrax/tutorials/mos2-soc/) for the 9 × 9 → 12 × 12 validation.
 

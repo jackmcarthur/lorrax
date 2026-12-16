@@ -5,12 +5,12 @@ page: keywords
 
 # Input keywords
 
-`lorrax exciton-bands` (`bse.exciton_bands`) Input keys in `lorrax.toml` and command-line flags for finite-$\bQ$ exciton bands.
+`lorrax exciton-bands` (`bse.exciton_bands`) Input keys in `lorrax.in` and command-line flags for finite-$\bQ$ exciton bands.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="keywords"></div>
 
-Physics settings come from `[system]`, `[gw]`, and `[bse]` in `lorrax.toml`, shared with [`lorrax bse`](../bse/keywords.md) (legacy INI decks with `K_POINTS crystal_b` remain supported). Path sampling, finite-$\bQ$ exchange route, and output controls are set on the command line.
+Physics settings come from `[system]`, `[gw]`, and `[bse]` in `lorrax.in` (TOML syntax; `lorrax.toml` also accepted), shared with [`lorrax bse`](../bse/keywords.md) (legacy INI decks with `K_POINTS crystal_b` remain supported). Path sampling, finite-$\bQ$ exchange route, and output controls are set on the command line.
 
 ## Momentum path {: #path }
 
@@ -18,7 +18,7 @@ Required
 {: .kw-group }
 
 ### `qpath` {: .kw data-type="table" data-default="required" }
-Exciton momentum path inside `[bse]` of `lorrax.toml` (replacing legacy `K_POINTS crystal_b`). Three equivalent forms are supported:
+Exciton momentum path inside `[bse]` of `lorrax.in` (replacing legacy `K_POINTS crystal_b`). Three equivalent forms are supported:
 
 - **High-symmetry labels** (hexagonal and $\Gamma$ points): `qpath = { points = ["G", "M", "K", "G"], n_per_segment = 16 }`, recognizing `G`, `GAMMA`, `Γ`, `M`, `K`, `A`, `H`, and `L`.
 - **Explicit crystal coordinates:** `qpath = { coords = [[0, 0, 0], [0.5, 0, 0]], labels = ["G", "X"], n_per_segment = 16 }`, or `counts = [n1, ..., 1]` with one entry per corner matching `coords`.
@@ -82,7 +82,7 @@ Under `--vq-mode refit`, sets the maximum allowed on-grid exciton eigenvalue dif
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-i`, `--input` | `./lorrax.toml` via `lorrax exciton-bands` | Path to `lorrax.toml` (or legacy INI deck; required when invoking `python -m bse.exciton_bands` directly). |
+| `-i`, `--input` | `./lorrax.in` via `lorrax exciton-bands` | Path to `lorrax.in` (or legacy INI deck; required when invoking `python -m bse.exciton_bands` directly). |
 | `--w-coarse-grid` | `[bse] qgrid` or none | `NX,NY,NZ` sub-grid to decimate and `srlr`-densify $W$ for testing coarse-$W$ accuracy. Works natively on downfolded bundles that include `W0_lr`, and stops with an error if `W0_lr` is absent. |
 | `--out-prefix` | `exciton_bands` | Prefix for `<prefix>.dat`, `<prefix>_continuum.dat`, `<prefix>.png`, and the default report `<prefix>.out`. |
 | `--no-plot` | `false` | Skip generating `<prefix>.png` while still writing the data tables. |
@@ -91,7 +91,7 @@ Under `--vq-mode refit`, sets the maximum allowed on-grid exciton eigenvalue dif
 
 ## Expert and numerical controls {: #numerics }
 
-Place low-level deck overrides in `[expert]` of `lorrax.toml`. `[system] coulomb_truncation` (`"none"` for 3D bulk or `"slab"` for 2D slabs; legacy INI `sys_dim = 3` or `2`) is required; `"box"` is refused (`GATE sys_dim_unsupported`). Dense linear algebra routing for H-transform eigensolves is automatic, and fine $\bk+\bQ$ batching overrides use [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory).
+Place low-level deck overrides in `[expert]` of `lorrax.in`. `[system] coulomb_truncation` (`"none"` for 3D bulk or `"slab"` for 2D slabs; legacy INI `sys_dim = 3` or `2`) is required; `"box"` is refused (`GATE sys_dim_unsupported`). Dense linear algebra routing for H-transform eigensolves is automatic, and fine $\bk+\bQ$ batching overrides use [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory).
 
 ??? treatment "All CLI tuning and `[expert]` controls"
     | Setting | Default | Meaning |

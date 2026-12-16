@@ -6,7 +6,7 @@ $\chi_0$/$\Sigma$ bands) onto a compact BSE-window ISDF basis ($\mu_S$
 centroids), writing a drop-in child restart bundle natively on the parent's
 irreducible $Q_{\mathrm{ibz}}$ wedge with transported long-range channels
 (`W0_lr`), covariant head wings, child centroid table, and a ready-to-run
-`<output_restart>/lorrax.toml` (for TOML parents) or `<output_restart>/bse.in`
+`<output_restart>/lorrax.in` (for TOML parents) or `<output_restart>/bse.in`
 (for legacy INI parents).
 
 `bse.bse_jax` (including fine-grid `kgrid_fine` densification with
@@ -29,7 +29,7 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
      `gw.downfold_run.reconstruct_w0_lr_sidecar` (bounded-HBM 2D-sharded
      projection of only the $n_L$ long-range $G_z$ plane waves, zero full-sphere
      Route-G FFTs) and pass the sidecar via `w0_lr_file`.
-2. **Run downfold** (`lorrax-downfold -i lorrax.toml` or
+2. **Run downfold** (`lorrax downfold` / `lorrax-downfold -i lorrax.in` or
    `python3 -u -m gw.downfold_cli -i downfold.in`) targeting the BSE
    valence/conduction window (`nval`/`ncond` in `[downfold]`,
    `bse_val_bands`/`bse_cond_bands`, or auto-inherited from `[bse]` /
@@ -39,7 +39,7 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
    eigenvalues agree to **1–2 meV** (see [Procedure](#procedure)).
 4. **Run dense BSE** (`kgrid_fine = [20, 20, 1]`, `w_head_densify = srlr`) or
    `bse.exciton_bands` directly in `output_restart` using the auto-staged
-   `lorrax.toml` (or `bse.in` for INI parents).
+   `lorrax.in` (or `bse.in` for INI parents).
 
 ## Equations
 
@@ -178,7 +178,7 @@ memory is only **~4–8 GB/rank** (far below GW's ~35–39 GB/rank).
 ## Input
 
 `gw.downfold_cli` (`lorrax-downfold`) reads either the `[downfold]` table of a
-unified `lorrax.toml` deck (automatically inheriting `nval`/`ncond` from `[bse]`,
+unified `lorrax.in` deck (TOML syntax; `lorrax.toml` also accepted; automatically inheriting `nval`/`ncond` from `[bse]`,
 `verbose` from `[system]`, `linalg` from `[expert]`, `source_restart = "."`, and
 `parent_input_file`) or a standalone `[downfold]` INI file (never a bare GW
 `[cohsex]` INI deck). The [input reference](input_reference.md#downfold-the-downfold-input-file)
@@ -230,7 +230,7 @@ Key highlights:
   which over-truncate narrow BSE windows and cause rank jumps across $q$ that
   degrade Wigner–Seitz `srlr` interpolation.
 - **`parent_input_file` (optional):** when omitted, defaults to the same
-  `lorrax.toml` (when invoked on a TOML deck) or is auto-discovered as the
+  `lorrax.in` (when invoked on a TOML deck) or is auto-discovered as the
   unique `[gw]`/`[cohsex]` `.toml`/`.in` deck in the parent run directory
   (refuses if 0 or more than 1).
 - **`w0_lr_file` (optional):** path to an HDF5 sidecar holding `W0_lr`
@@ -239,10 +239,10 @@ Key highlights:
 - **`linalg` (default `""` = inherit `[expert] linalg` or parent deck, else `auto`):**
   selects `local`, `distributed`, or `auto` dense eigensolve routing consistently
   across all `eigh` stages.
-- **`verbose` (default `false`; inherits `[system] verbose` in `lorrax.toml`):**
+- **`verbose` (default `false`; inherits `[system] verbose` in `lorrax.in`):**
   enables verbose diagnostics in `downfold.out`.
-- **`write_bse_deck` (default `true`):** stages `<output_restart>/lorrax.toml`
-  when `parent_input_file` is `lorrax.toml`, or `<output_restart>/bse.in` for
+- **`write_bse_deck` (default `true`):** stages `<output_restart>/lorrax.in`
+  when `parent_input_file` is a TOML deck (`lorrax.in`), or `<output_restart>/bse.in` for
   legacy INI parents, resolving all relative paths to absolute paths, pointing
   `centroids_file` to the child centroid table, and clamping coarse BSE band
   counts (`number_val_bands_coarse`/`number_cond_bands_coarse`) to the retained
@@ -308,7 +308,7 @@ Key highlights:
 
 ## Output
 
-All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.toml`
+All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.in`
 (for TOML parents) or `bse.in` (for INI parents) and `downfold.out` in
 `<output_restart>/`:
 
@@ -339,8 +339,8 @@ All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.toml`
 - `tmp/zeta_q.h5` (optional): streamed 1-$q$ transported $\zeta_S(q)$ when the
   parent carries a finished `G_flat` `zeta_q.h5`, verified at $(q=0, G=0)$
   against `G0_mu_nu`.
-- `lorrax.toml` / `bse.in` (when `write_bse_deck = true`): ready-to-run BSE deck
-  staged as `<output_restart>/lorrax.toml` for TOML parents or `bse.in` for
+- `lorrax.in` / `bse.in` (when `write_bse_deck = true`): ready-to-run BSE deck
+  staged as `<output_restart>/lorrax.in` for TOML parents or `bse.in` for
   legacy INI parents, with absolute paths, `centroids_file` pointing to
   `tmp/centroids_frac_<mu_S>_downfold.txt`, and coarse BSE band counts clamped
   to the retained window.

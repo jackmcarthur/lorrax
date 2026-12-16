@@ -5,19 +5,19 @@
 
 <div class="workflow-map" data-driver="downfold" data-page="files"></div>
 
-A GW calculation needs a large ISDF basis ($N_{\mu_L}$ interpolation points, historically called centroids) to resolve deep valence states and hundreds or thousands of empty bands, whereas the BSE acts only on a narrow window around the gap. For small and medium unit cells you do not need to downfold at all, and BSE runs directly on the GW bundle. On large supercells, `lorrax downfold` projects $V_\bq(\mu,\nu)$, static $W_\bq(\mu,\nu;0)$, the long-range `W0_lr` channels, and the $\bq \to 0$ head wings onto a compact BSE-window basis ($N_{\mu_S}$ points), shrinking interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ and staging a ready-to-run `<output>/lorrax.toml` (or `bse.in` for legacy INI parents) with absolute paths and clamped coarse BSE band counts. Both [`lorrax bse`](../drivers/bse/index.md) (including fine-grid `kgrid_fine` `srlr`) and [`lorrax exciton-bands`](../drivers/exciton-bands/index.md) read the compressed bundle with no extra flags, and downfolding works completely without `tmp/zeta.h5`.
+A GW calculation needs a large ISDF basis ($N_{\mu_L}$ interpolation points, historically called centroids) to resolve deep valence states and hundreds or thousands of empty bands, whereas the BSE acts only on a narrow window around the gap. For small and medium unit cells you do not need to downfold at all, and BSE runs directly on the GW bundle. On large supercells, `lorrax downfold` projects $V_\bq(\mu,\nu)$, static $W_\bq(\mu,\nu;0)$, the long-range `W0_lr` channels, and the $\bq \to 0$ head wings onto a compact BSE-window basis ($N_{\mu_S}$ points), shrinking interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ and staging a ready-to-run `<output>/lorrax.in` (or `bse.in` for legacy INI parents) with absolute paths and clamped coarse BSE band counts. Both [`lorrax bse`](../drivers/bse/index.md) (including fine-grid `kgrid_fine` `srlr`) and [`lorrax exciton-bands`](../drivers/exciton-bands/index.md) read the compressed bundle with no extra flags, and downfolding works completely without `tmp/zeta.h5`.
 {: .lead }
 
 <div class="glance" markdown>
 
 Invoke
-:   `lorrax downfold -i lorrax.toml` (defaults to `./lorrax.toml`; aliases `lorrax-downfold`, `python -m gw.downfold_cli`)
+:   `lorrax downfold` (auto-discovers `-i lorrax.in`; aliases `lorrax-downfold`, `python -m gw.downfold_cli -i lorrax.in`)
 
 Reads
-:   `[downfold]` in `lorrax.toml` (or standalone `[downfold]` INI), `<source>/tmp/interactions.h5` (legacy `tmp/isdf_tensors_<N>.h5`), parent deck, `WFN.h5`, optional `centroids_file_small`, `w0_lr_file`, optional `<source>/tmp/zeta.h5`
+:   `[downfold]` in `lorrax.in` (TOML; `lorrax.toml` or standalone `[downfold]` INI also accepted), `<source>/tmp/interactions.h5` (legacy `tmp/isdf_tensors_<N>.h5`), parent deck, `WFN.h5`, optional `centroids_file_small`, `w0_lr_file`, optional `<source>/tmp/zeta.h5`
 
 Writes
-:   `<output>/tmp/interactions.h5`, compressed interpolation-point table in `<output>/tmp/`, `<output>/lorrax.toml` (or `bse.in`), `<output>/downfold.out`, optional `<output>/tmp/zeta.h5`
+:   `<output>/tmp/interactions.h5`, compressed interpolation-point table in `<output>/tmp/`, `<output>/lorrax.in` (or `bse.in`), `<output>/downfold.out`, optional `<output>/tmp/zeta.h5`
 
 Modes
 :   `auto` (default: `overlap` on DFT parents, `cur` on QP-rotated QSGW parents) · `overlap` (fresh orbit-closed BSE-window points) · `cur` (orbit-closed parent subset; required for QP-rotated QSGW parents)
@@ -43,7 +43,7 @@ Sizing
 3. **Stream 1-$\bq$ ($N_q^0$) $Q_{\mathrm{ibz}}$ transfer and projection**
    Streams one stored irreducible momentum $\bq \in Q_{\mathrm{ibz}}$ at a time with bounded $\le 256\text{ MiB/rank}$ strips (and gated disk `QDiskSpill` when hoisted Grams exceed host RAM headroom), forms the rectangular pair-density Grams $S_{SS}(\bq)$ and $S_{SL}(\bq)$ on the retained window, and solves $T_\bq = S_{SS}(\bq)^+ S_{SL}(\bq)$ with relative eigenvalue cutoff `downfold_rcond` (`1e-8`). It then projects every static interaction onto the small basis: $V_S = T_\bq V_L T_\bq^\dagger$, $W_S = T_\bq W_L T_\bq^\dagger$ (plus `_nohead` twins), dressed long-range channels $\tilde{F}_S = \tilde{F}_L T_\bq^\dagger$ for fine-grid `srlr`, the head vector $g_{0,S} = \bar{T}_0 g_{0,L}$, optional `tmp/zeta.h5`, and covariant head wings $L_S = L_L T_0^+$ and $R_S = (T_0^+)^\dagger R_L$, where the right pseudo-inverse $T_0^+ = T_0^\dagger(T_0 T_0^\dagger)^+$ preserves the Schur fold $L_S W_S R_S = L_L W_L R_L$.
 4. **Verify, commit, and stage child deck**
-   Runs pre-commit finiteness, Hermiticity, $\bq = 0$ head-wing Schur-fold, and $\zeta(\bq = 0, \bG = 0)$–$g_0$ parity gates, publishes the self-contained child bundle `<output>/tmp/interactions.h5` (with native child $Q_{\mathrm{ibz}}$ unfold tables) and child point table via atomic `rank0_transaction` staging with `COMMIT_STATE` verification, and stages a ready-to-run `<output_restart>/lorrax.toml` (or `bse.in` for legacy INI parents) with absolute paths and coarse BSE band counts clamped to the retained window.
+   Runs pre-commit finiteness, Hermiticity, $\bq = 0$ head-wing Schur-fold, and $\zeta(\bq = 0, \bG = 0)$–$g_0$ parity gates, publishes the self-contained child bundle `<output>/tmp/interactions.h5` (with native child $Q_{\mathrm{ibz}}$ unfold tables) and child point table via atomic `rank0_transaction` staging with `COMMIT_STATE` verification, and stages a ready-to-run `<output_restart>/lorrax.in` (or `bse.in` for legacy INI parents) with absolute paths and coarse BSE band counts clamped to the retained window.
 
 </div>
 
@@ -57,7 +57,7 @@ Whenever you downfold a new material, validate the compressed bundle against the
 
 ## Running {: #run }
 
-Add a `[downfold]` table to the same `lorrax.toml` used for GW and BSE. It automatically inherits `nval` and `ncond` from `[bse]`, `parent_input_file` from the same `lorrax.toml`, and `source_restart = "."`:
+Add a `[downfold]` table to the same `lorrax.in` used for GW and BSE. It automatically inherits `nval` and `ncond` from `[bse]`, `parent_input_file` from the same `lorrax.in`, and `source_restart = "."`:
 
 ```toml
 [downfold]
@@ -69,21 +69,21 @@ tolerance_mev  = 1.0
 
 === "Local"
     ```bash
-    lorrax downfold -i lorrax.toml
-    cd bse_small && lorrax bse -i lorrax.toml
+    lorrax downfold
+    cd bse_small && lorrax bse
     ```
 === "Perlmutter"
     ```bash
-    srun --kill-on-bad-exit=1 -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 \
-      --gpus-per-node=4 lorrax downfold -i lorrax.toml
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax downfold
     ```
 === "Frontera"
     ```bash
-    # Launch -m gw.downfold_cli -i lorrax.toml in your Frontera batch script (see Installation)
+    # Launch -m gw.downfold_cli -i lorrax.in in your Frontera batch script (see Installation)
     sbatch downfold.sbatch
     ```
 
-When `lorrax.toml` sits in the working directory, `-i lorrax.toml` can be omitted (`lorrax downfold`). Standalone legacy `[downfold]` INI files remain supported (in that format both `source_restart` and `output_restart` are required). Run `lorrax downfold --print-schema` to list every accepted key and its default without starting JAX.
+When `lorrax.in` sits in the working directory, `-i lorrax.in` can be omitted (`lorrax downfold`). Standalone legacy `[downfold]` INI files remain supported (in that format both `source_restart` and `output_restart` are required). Run `lorrax downfold --print-schema` to list every accepted key and its default without starting JAX.
 
 ## Choosing the compressed basis size {: #mu-small }
 
@@ -99,9 +99,9 @@ Unknown keys in `[downfold]` stop with an error (for example, use `output_restar
 
 | Key (TOML / INI) | Default | Meaning |
 |---|---|---|
-| `output_restart` | **required** | Target directory for the child bundle, child point table, staged `lorrax.toml` (or `bse.in`), and `downfold.out`. Must differ from `source_restart`. |
+| `output_restart` | **required** | Target directory for the child bundle, child point table, staged `lorrax.in` (or `bse.in`), and `downfold.out`. Must differ from `source_restart`. |
 | `source_restart` | `"."` (TOML) / required (INI) | Parent GW run directory (with `tmp/interactions.h5` or legacy `tmp/isdf_tensors_*.h5`) or a direct `.h5` path. |
-| `parent_input_file` | auto | Parent GW deck used for `WFN.h5`, symmetry checks, band inheritance, and staging `<output_restart>/lorrax.toml` (or `bse.in`). |
+| `parent_input_file` | auto | Parent GW deck used for `WFN.h5`, symmetry checks, band inheritance, and staging `<output_restart>/lorrax.in` (or `bse.in`). |
 | `parent_centroids_file`, `centroids_file_small` | auto / empty | Optional parent point-table override, or a precomputed orbit-closed child table (`overlap` mode). |
 | `w0_lr_file` | empty | Optional `W0_lr` HDF5 sidecar for legacy parent bundles that predate `W0_lr`. |
 | `nval`, `ncond` (`bse_val_bands`, `bse_cond_bands`) | inherited from `[bse]` | Preferred VBM-centered BSE window $[n_{\mathrm{occ}} - N_v, n_{\mathrm{occ}} + N_c)$. |
@@ -111,13 +111,13 @@ Unknown keys in `[downfold]` stop with an error (for example, use `output_restar
 | `mode` | `"auto"` | `"auto"` (picks `"overlap"` on DFT parents and `"cur"` on QP-rotated QSGW parents), `"overlap"`, or `"cur"`. Dense linear algebra routing is automatic. |
 | `downfold_rcond`, `downfold_select_tol` | `1e-8`, $\sqrt{\varepsilon}$ | Relative eigenvalue cutoff on $S_{SS}(\bq)$ and pivoted-Cholesky stopping tolerance (`cur`), both in $(0, 1)$. |
 | `report_residual`, `residual_refuse_above` | `false`, empty | Evaluate $\epsilon_W(\bq)$ for $W(0)$ and $V$; abort before publishing if the worst $\epsilon_W$ exceeds the threshold. |
-| `memory_per_device_gb`, `write_bse_deck`, `verbose` | `0.0` (auto), `true`, inherited (`false`) | Optional per-device memory limit (GB), whether to stage `<output_restart>/lorrax.toml` (or `bse.in`), and verbose diagnostics (inherits `[system] verbose`). |
+| `memory_per_device_gb`, `write_bse_deck`, `verbose` | `0.0` (auto), `true`, inherited (`false`) | Optional per-device memory limit (GB), whether to stage `<output_restart>/lorrax.in` (or `bse.in`), and verbose diagnostics (inherits `[system] verbose`). |
 
 Command-line flags are `-i` / `--input`, `--report-file` (default `downfold.out` inside `output_restart`), `--px` / `--py` to verify the square 2D mesh, and `--print-schema`.
 
 ## Outputs {: #output }
 
-Running `lorrax downfold` writes the compressed restart bundle (atomically committed via `rank0_transaction` with `COMMIT_STATE` verification), the compressed interpolation-point table inside `<output_restart>/tmp/`, a staged `<output_restart>/lorrax.toml` (or `bse.in` for legacy INI parents, with absolute paths and clamped coarse BSE band counts), and `<output_restart>/downfold.out` summarizing the memory plan, stage timings, rank statistics, optional window residuals, and parent-vs-child validation commands.
+Running `lorrax downfold` writes the compressed restart bundle (atomically committed via `rank0_transaction` with `COMMIT_STATE` verification), the compressed interpolation-point table inside `<output_restart>/tmp/`, a staged `<output_restart>/lorrax.in` (or `bse.in` for legacy INI parents, with absolute paths and clamped coarse BSE band counts), and `<output_restart>/downfold.out` summarizing the memory plan, stage timings, rank statistics, optional window residuals, and parent-vs-child validation commands.
 
 ### Child restart bundle {: #bundle }
 
