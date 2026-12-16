@@ -18,23 +18,23 @@ page: deps
 
 #### Reads, produced by
 
-`tmp/interactions.h5`
-:   `lorrax gw` or [`lorrax downfold`](../../utilities/downfold.md#bundle) (legacy `tmp/isdf_tensors_<N_mu>.h5` also read)
+`tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)
+:   `lorrax gw` or [`lorrax downfold`](../../utilities/downfold.md#bundle)
 
 `WFN.h5` / `WFN_qp.h5`
-:   `lorrax qe2wfn`, `pw2bgw`, `psp.run_nscf`, or QSGW `lorrax gw` (`write_wfn = true`) / `lorrax rotate-wfn`
+:   `lorrax qe2wfn`, `pw2bgw`, `lorrax nscf`, or QSGW `lorrax gw` (`write_wfn = true`) / `lorrax rotate-wfn`
 
 `interp_points.dat`
-:   `lorrax interp-points`, GW `do_preprocessing`, or `lorrax downfold` (child table; legacy `centroids_frac_<N>.txt` also read)
+:   `lorrax interp-points`, GW `do_preprocessing`, or `lorrax downfold` (child table)
 
 `eqp1.dat`
 :   `lorrax gw` (optional)
 
 `onebody.h5` (`/dipole`)
-:   `lorrax onebody` or GW `do_preprocessing` (only for `head_minibz_average = true` under `interp`; legacy `dipole.h5` also read)
+:   `lorrax onebody` or GW `do_preprocessing` (only for `head_minibz_average = true` under `interp`)
 
 `interp_basis_<N>.h5`
-:   Optional immutable IBZ H-transform basis cache with embedded `/nodes` (legacy `galerkin_dft*.h5` also read)
+:   Optional immutable IBZ H-transform basis cache with embedded `/nodes`
 
 </div>
 
@@ -53,9 +53,9 @@ The H-transform is not a separate preprocessing step: `lorrax exciton-bands` bui
 
 ## Route-dependent inputs and shared behavior {: #inputs }
 
-<span id="shared"></span>`lorrax exciton-bands` shares its $\bQ$-independent loader and matrix-free action with [`lorrax bse`](../bse/dependencies.md), including restart-bundle discovery, multiplet checks, $\bq \to 0$ head handling, fine-grid `srlr` densification, `eqp1.dat` unfolding, fused factorized exchange from $V_\bQ$, and 2D device sharding. Four inputs behave differently across the two drivers:
+<span id="shared"></span>`lorrax exciton-bands` shares its $\bQ$-independent loader and matrix-free action with [`lorrax bse`](../bse/dependencies.md): bundle discovery, multiplet checks, $\bq \to 0$ head handling, range-split $W(0)$ densification, `eqp1.dat` unfolding, fused factorized exchange from $V_\bQ$, and 2D device sharding. Four inputs differ between the two drivers:
 
-- **Zeta-free `tmp/interactions.h5`:** Neither `ongrid`, `refit`, nor `interp` requires `tmp/zeta.h5` (which GW skips by default via `write_zeta = false`). `interp` reads the embedded low-$\bG$ slab shells `zeta_vq_lr` directly from `tmp/interactions.h5`, `refit` reads the embedded fit metadata (`r_mu_fft_idx` and `zeta_fit_provenance`), and `ongrid` reads `V_qmunu` alone (legacy pre-1.0 bundles without embedded metadata fall back to `tmp/zeta.h5` / `tmp/zeta_q.h5` if present).
+- **Zeta-free `tmp/interactions.h5`:** None of `ongrid`, `refit`, or `interp` needs `tmp/zeta.h5` (which GW skips by default). `interp` reads the embedded low-$\bG$ slab shells `zeta_vq_lr`, `refit` reads the embedded fit metadata (`r_mu_fft_idx` and `zeta_fit_provenance`), and `ongrid` reads `V_qmunu` alone.
 - **`WFN.h5`:** Read for H-transform interpolation, and read a second time with `--refit-guard-bands` extra bands under `refit`, unless every path $\bQ$ lies on the BSE grid.
 - **`onebody.h5` (`/dipole`):** Used exclusively for the finite-$\bQ$ mini-BZ exchange head tensor (`head_minibz_average = true` under `interp`), rather than for exciton oscillator strengths.
 - **Occupied count:** Taken directly from `WFN.h5` (`highest_occupied_band` is not accepted).

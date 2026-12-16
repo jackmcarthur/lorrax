@@ -1,86 +1,58 @@
 # Analytic structure of W
 
-$W^c(z)$ The screened interaction as the resolvent of a particle–hole Hamiltonian, and the two formalisms LORRAX builds on that structure.
+$W^c(z)$ The screened interaction as a particle–hole resolvent, and how its analytic structure shapes LORRAX.
 {: .page-summary }
 
-GW calculations usually obtain the screened interaction one frequency at a time from the Dyson equation,
-
-$$
-\chi = \chi^0 + \chi^0 v \chi, \qquad
-W = v + v\chi v = \big[1 - v\chi^0\big]^{-1} v, \qquad
-W^c = W - v.
-$$
-
-Written that way, $W$ appears as a separate matrix inverse at every complex frequency $z$. In reality, $W^c(z)$ is a single rational function of frequency whose poles and residues come from one particle–hole eigenvalue problem. LORRAX is organized around this structure: it turns a handful of frequency samples into a compact pole model for full-frequency GW, and it lets electron–hole ladder diagrams enter screening simply by changing the Hamiltonian inside the resolvent.
+Plane-wave GW codes typically evaluate $W_\bq(z) = [1 - v\chi^0_\bq(z)]^{-1}v$ as an independent matrix inverse at each frequency. Analytically, however, $W^c_\bq(z) = W_\bq(z) - v$ is the resolvent of one particle–hole Hamiltonian—a single meromorphic function whose analyticity and symmetries anchor LORRAX's screening models.
 
 ## W as a particle–hole resolvent {: #resolvent }
 
-Denote the pair densities at momentum transfer $\bq$ by $M_{mn\bk\bq}(\br) = \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br)$, their bare Coulomb potentials by $\phi_{mn\bk\bq} = v M_{mn\bk\bq}$, and the occupation differences by $\sigma_{mn\bk} = f_{m\bk} - f_{n\bk+\bq}$. The $2N_t$ resonant and antiresonant transitions with nonzero $\sigma_{mn\bk}$ span the RPA particle–hole Hamiltonian of Casida's equation [3],
+With pair densities $M_{mn\bk\bq} = \psi^*_{m\bk}\psi_{n\bk+\bq}$, bare potentials $\phi_{mn\bk\bq} = vM_{mn\bk\bq}$, and occupation differences $\sigma_{mn\bk} = f_{m\bk} - f_{n\bk+\bq}$, summing the RPA Dyson series across the $2N_t$ active transitions yields Casida's resolvent [1–3]:
 
 $$
-\big(H_\bq\big)_{\substack{mn\bk \\ m'n'\bk'}} = \big(E_{n\bk+\bq} - E_{m\bk}\big)\,\delta_{\substack{mn\bk \\ m'n'\bk'}} + \sigma_{mn\bk}\int d\br\,d\br'\,M^*_{mn\bk\bq}(\br)\,v(\br,\br')\,M_{m'n'\bk'\bq}(\br').
-$$
-
-Summing the Dyson series in this transition basis expresses the correlation part of $W$ directly as the resolvent of $H_\bq$ sandwiched between pair potentials [1, 2]:
-
-$$
-W^c_\bq(z) = \phi\,(z - H_\bq)^{-1}\sigma\phi^\dagger = \sum_S \mathrm{sgn}(\Omega_S)\,\frac{b_S\,b_S^\dagger}{z - \Omega_S},
+W^c_\bq(z) = \phi(z - H_\bq)^{-1}\sigma\phi^\dagger = \sum_S \mathrm{sgn}(\Omega_S)\,\frac{b_S b_S^\dagger}{z - \Omega_S},
 \qquad
-b_S = \sum_{mn\bk} x_S^{mn\bk}\,\phi_{mn\bk\bq}.
+b_S = \sum_{mn\bk} x_S^{mn\bk}\phi_{mn\bk\bq},
 $$
 
-Here $\phi$ collects the pair potentials as columns, and the eigenpairs $(\Omega_S, x_S)$ of $H_\bq$ are normalized in the metric $\sigma^{-1}$, $x_S^\dagger\sigma^{-1}x_{S'} = \mathrm{sgn}(\Omega_S)\,\delta_{SS'}$, which reduces to the block signature $\pm 1$ for integer occupations (spin weights and $1/N_k$ factors are suppressed here and included in the implementation). Each neutral excitation $S$ of the system contributes one pole, and its residue is the outer product of the Coulomb potential $b_S$ of its transition density. The plasmon of a plasmon-pole model is simply one such excitation, or a weighted average over many of them.
+where $x_S^\dagger\sigma^{-1}x_{S'} = \mathrm{sgn}(\Omega_S)\delta_{SS'}$ (absorbing $1/N_k$ and spin factors). Each neutral excitation contributes a simple real pole with a positive semidefinite residue $b_S b_S^\dagger$. Because the spectrum is real, $W^c_\bq(z)$ is holomorphic throughout $\mathrm{Im}\,z \neq 0$, obeying Hermitian symmetry $W^c_\bq(\bar{z}) = W^c_\bq(z)^\dagger$ and reciprocity $W^c_\bq(z) = W^c_{-\bq}(-z)^{\mathsf T}$.
 
 ## Positivity and high-frequency moments {: #positivity }
 
-When time-reversal symmetry holds, every antiresonant transition mirrors a resonant one, so $W^c_\bq$ depends on frequency only through $s = z^2$. For insulating RPA restricted to the $N_t$ resonant transitions—with bare transition energies $\Delta$ and exchange integrals $K$—the resolvent collapses to a Hermitian eigenvalue problem:
+Under time-reversal symmetry, resonant and antiresonant branches pair so $W^c_\bq$ depends only on $s = z^2$. For gapped RPA with bare energies $\Delta$ and exchange kernel $K$, Casida's Hermitian operator $C_\bq = \Delta^{1/2}(\Delta + 2K)\Delta^{1/2}$ gives
 
 $$
-W^c_\bq(s) = F^\dagger\,(s - C_\bq)^{-1} F,
-\qquad
-C_\bq = \Delta^{1/2}(\Delta + 2K)\Delta^{1/2},
+W^c_\bq(s) = F^\dagger(s - C_\bq)^{-1}F,
 \qquad
 F = \sqrt{2}\,\Delta^{1/2}\phi^\dagger.
 $$
 
-Because $C_\bq$ is Hermitian and positive definite for an insulator, its eigenvalues $\Omega_S^2$ are strictly real and positive, and every residue is positive semidefinite, making $-W^c$ a matrix Stieltjes function of $-s$. When an attractive ladder interaction is added to $H_\bq$, a band gap alone no longer guarantees positive definiteness, so stability must be checked separately. Expanding the resolvent in $1/s$ yields the exact high-frequency moments directly from band sums without any Dyson solve:
+Because $C_\bq \succ 0$, every $\Omega_S^2$ is positive and $-W^c_\bq$ is a matrix Stieltjes function of $-s$, guaranteeing upper-half-plane passivity (attractive ladders lift automatic positivity, requiring an explicit stability check). Expanding in $1/s$ fixes exact high-frequency moments from band sums alone:
 
 $$
-W^c_\bq(z) = \frac{2M_1}{z^2} + \frac{2M_3}{z^4} + \dots,
+W^c_\bq(z) = \frac{2M_1}{z^2} + \frac{2M_3}{z^4} + \cdots,
 \qquad
 M_1 = \phi\Delta\phi^\dagger,
 \qquad
 M_3 = \phi\Delta^{1/2}C_\bq\Delta^{1/2}\phi^\dagger.
 $$
 
-Here $2M_1$ is the $f$-sum weight of the band window. When electron–hole ladder interactions are included, the moments instead follow from powers of the full Hamiltonian, $M_1 = \mathcal{C}\mathcal{A}\mathcal{B}/2$ and $M_3 = \mathcal{C}\mathcal{A}^3\mathcal{B}/2$ ([ladder vertex corrections](ladder-w.md#head)).
+Here $2M_1$ is the $f$-sum weight of the $\chi^0$ window; with a ladder vertex, $M_1 = \mathcal{C}\mathcal{A}\mathcal{B}/2$ and $M_3 = \mathcal{C}\mathcal{A}^3\mathcal{B}/2$ ([ladder vertex corrections](ladder-w.md#head)).
 
-## Transfer function and matrix-free products {: #transfer }
+## Transfer function and inexpensive probes {: #transfer }
 
-In linear-systems theory [4], the resolvent form of $W^c$ is the transfer function of a dynamical system of order $2N_t$:
-
-$$
-W^c_\bq(z) = \mathcal{C}\,(z - \mathcal{A})^{-1}\mathcal{B},
-\qquad
-\mathcal{C} = \phi, \quad \mathcal{A} = H_\bq, \quad \mathcal{B} = \sigma\phi^\dagger.
-$$
-
-A potential applied at the $N_\mu$ ISDF points enters the transitions through $\sigma\phi^\dagger$, evolves under $H_\bq$, and is read out through $\phi$ as the induced potential. Although $N_t$ runs into the millions in a converged GW calculation—far too large to diagonalize explicitly—two operations remain inexpensive.
-
-First, evaluating $W^c_\bq(z)$ at a single complex frequency is cheap under RPA. Because the bare Coulomb term in $H_\bq$ has rank at most $N_\mu$, the Woodbury identity collapses $(z - H_\bq)^{-1}$ to the $N_\mu \times N_\mu$ Dyson solve $[1 - V_\bq\chi^0_\bq(z)]^{-1}V_\bq$. Samples of $W^c$ therefore probe $H_\bq$ through its resolvent without ever forming the $N_t \times N_t$ matrix.
-
-Second, applying $H_\bq$ directly to a block of trial transition vectors $X$ is also fast in the ISDF basis. The diagonal transition energies act elementwise, the bare exchange term passes through a density on the $N_\mu$ interpolation points, and—when the statically screened ladder is included—the direct attraction becomes a $\bk$-grid convolution evaluated by FFT in $O(N_k\log N_k)$. With $n_v$ occupied and $n_c$ empty bands, one product costs $O\big(N_k N_\mu^2(n_v + n_c) + N_\mu^2 N_k\log N_k\big)$ operations and holds only a few $N_\mu \times N_\mu$ arrays per $\bk$-point, enabling matrix-free Krylov solves when the ladder breaks the low-rank structure of RPA.
+Equivalently, $W^c_\bq(z) = \mathcal{C}(z - \mathcal{A})^{-1}\mathcal{B}$ ($\mathcal{C}=\phi$, $\mathcal{A}=H_\bq$, $\mathcal{B}=\sigma\phi^\dagger$) is an $N_\mu\times N_\mu$ transfer function of order $2N_t$ [4]. Direct diagonalization is prohibitive for $N_t \sim 10^6$, yet two ISDF operations remain cheap. Under RPA, bare exchange has rank at most $N_\mu$, so the Woodbury identity collapses $(z - H_\bq)^{-1}$ to one $N_\mu\times N_\mu$ Dyson solve $[1 - V_\bq\chi^0_\bq(z)]^{-1}V_\bq$. Beyond RPA, matrix-free $H_\bq$ products contract exchange on $N_\mu$ points and apply the screened ladder via $O(N_k\log N_k)$ FFT convolution.
 
 ## Two formalisms built on the resolvent {: #formalisms }
 
-LORRAX builds two complementary methods on top of this resolvent structure:
+This is precisely why LORRAX avoids dense frequency grids and elementwise pole fits, anchoring two formalisms on one resolvent:
 
-- **[Tangential W model](tangential-w.md):** A few dozen complex-frequency samples of $W^c$ together with the exact moments $M_1$ and $M_3$ assemble a Loewner projection of $H_\bq$ from samples alone. Its Ritz pairs give one shared set of real poles per $\bq$ with positive semidefinite residues and exact high-frequency moments—LORRAX's production full-frequency GW route.
-- **[Ladder vertex corrections](ladder-w.md):** Replacing $H^{\mathrm{RPA}}_\bq$ with the Bethe–Salpeter Hamiltonian $H^{\mathrm{BSE}}_\bq$ inserts the full electron–hole ladder into the screening. Matrix-free Krylov solves evaluate the resolvent over the entire $\chi^0$ band window at $O(N_k\log N_k)$ cost per $\bq$, without subspace truncation.
+- **[Tangential W model](tangential-w.md):** Combines 18–40 complex probes of $W^c_\bq(z)$ with exact $M_1, M_3$ in a Hermitian Loewner pencil for passive, shared-pole full-frequency GW.
+- **[Ladder vertex corrections](ladder-w.md):** Substitutes $H^{\mathrm{BSE}}_\bq$ for $H^{\mathrm{RPA}}_\bq$ inside the resolvent, summing the electron–hole ladder across all $\chi^0$ bands via matrix-free Krylov solves.
 
 ## References
 
 1. L. Hedin, *Phys. Rev.* **139**, A796 (1965).
 2. G. Strinati, *Riv. Nuovo Cimento* **11**, 1 (1988).
-3. M. E. Casida, in *Recent Advances in Density Functional Methods, Part I*, edited by D. P. Chong (World Scientific, 1995), p. 155.
+3. M. E. Casida, *Recent Advances in Density Functional Methods*, Part I (World Scientific, 1995), p. 155.
 4. A. C. Antoulas, C. A. Beattie, and S. Gugercin, *Interpolatory Methods for Model Reduction* (SIAM, 2020).

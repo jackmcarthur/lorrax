@@ -960,21 +960,53 @@ def _write_cct_tile_to_q_host_spill(
     width = int(shards[0].data.shape[2])
     itemsize = int(np.dtype(C_host.dtype).itemsize)
 
-    # Resolve per-device valid source columns and destination local columns.
-    per_dev = []
+    # Resolve global cross-rank tile-contiguity agreement across ALL py mesh columns
+    # using replicated mu_tiles_beta BEFORE touching any local shard: on multi-process
+    # GPU runs u.addressable_shards only exposes this rank's yi column, so checking
+    # only local shards causes ranks with different valid column counts (e.g. odd
+    # mu_S = 453 -> yi=0 has 227 valid cols, yi=1 has 226) to dispatch divergent JIT
+    # slice shapes into write_q_host_subtile and fail GATE cross_rank_compile_agreement.
+    mu_tiles_arr = np.asarray(mu_tiles_beta, dtype=np.int32)
     common_contig: tuple[int, int] | None = None
     can_use_subtile = True
+    any_global_valid = False
+    for yi_all in range(int(mu_tiles_arr.shape[0])):
+        gcols_all = mu_tiles_arr[yi_all]
+        src_all = np.flatnonzero(gcols_all >= 0)
+        if src_all.size > 0:
+            any_global_valid = True
+        lcols_all = (gcols_all[src_all] - yi_all * nl).astype(np.int64, copy=False)
+        if lcols_all.size and (int(lcols_all.min()) < 0 or int(lcols_all.max()) >= nl):
+            raise IndexError(
+                f"CCT host-stream local column indices out of bounds [0, {nl}): "
+                f"min={int(lcols_all.min())}, max={int(lcols_all.max())}"
+            )
+        all_prefix_contig = bool(
+            src_all.size > 0
+            and int(src_all[0]) == 0
+            and int(src_all[-1]) == int(src_all.size) - 1
+            and np.array_equal(
+                lcols_all,
+                np.arange(int(lcols_all[0]), int(lcols_all[0]) + int(lcols_all.size), dtype=np.int64),
+            )
+        )
+        if not all_prefix_contig:
+            can_use_subtile = False
+        else:
+            span = (int(lcols_all[0]), int(lcols_all.size))
+            if common_contig is None:
+                common_contig = span
+            elif common_contig != span:
+                can_use_subtile = False
+
+    # Resolve per-device valid source columns and destination local columns.
+    per_dev = []
     for shard in shards:
         dev = shard.device
         _, yi = dev_coords[dev]
-        gcols = np.asarray(mu_tiles_beta[yi], dtype=np.int32)
+        gcols = mu_tiles_arr[yi]
         src_cols = np.flatnonzero(gcols >= 0)
         lcols = (gcols[src_cols] - yi * nl).astype(np.int64, copy=False)
-        if lcols.size and (int(lcols.min()) < 0 or int(lcols.max()) >= nl):
-            raise IndexError(
-                f"CCT host-stream local column indices out of bounds [0, {nl}): "
-                f"min={int(lcols.min())}, max={int(lcols.max())}"
-            )
         is_prefix_contig = bool(
             src_cols.size > 0
             and int(src_cols[0]) == 0
@@ -982,14 +1014,6 @@ def _write_cct_tile_to_q_host_spill(
             and np.array_equal(lcols, np.arange(int(lcols[0]), int(lcols[0]) + int(lcols.size), dtype=np.int64))
         )
         per_dev.append((dev, shard.data, src_cols, lcols, is_prefix_contig))
-        if not is_prefix_contig:
-            can_use_subtile = False
-        else:
-            span = (int(lcols[0]), int(lcols.size))
-            if common_contig is None:
-                common_contig = span
-            elif common_contig != span:
-                can_use_subtile = False
 
     if can_use_subtile and common_contig is not None:
         c0, valid_w = common_contig
@@ -998,7 +1022,7 @@ def _write_cct_tile_to_q_host_spill(
         )
         return
 
-    if not any(src.size > 0 for _, _, src, _, _ in per_dev):
+    if not any_global_valid:
         if delete and hasattr(u, "delete") and not u.is_deleted():
             u.delete()
         return
@@ -1067,13 +1091,18 @@ def _write_cct_tile_to_q_host_spill(
                 subs_t = []
                 try:
                     for dev, data, src_cols, lcols, is_contig in per_dev:
-                        if src_cols.size == 0:
-                            continue
+                        # Always invoke the identical full-width slice on every rank
+                        # so XLA compile-agreement holds even when one yi column has
+                        # zero valid columns; skip only the host copy when empty.
                         sub = (
                             _dynamic_slice_1q(data, q_t)
                             if whole_q else
                             _dynamic_slice_subtile_3d(data, q_t, r0_t, h_t, 0, width)
                         )
+                        if src_cols.size == 0:
+                            if hasattr(sub, "delete") and not sub.is_deleted():
+                                sub.delete()
+                            continue
                         if hasattr(sub, "copy_to_host_async"):
                             sub.copy_to_host_async()
                         subs_t.append((dev, sub, src_cols, lcols, is_contig))

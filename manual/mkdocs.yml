@@ -68,7 +68,6 @@ not_in_nav: |
   /drivers/bse/dependencies.md
   /drivers/exciton-bands/dependencies.md
   /drivers/nscf/dependencies.md
-  /theory/multipole-w.md
 
 nav:
   - Home: index.md
@@ -98,7 +97,7 @@ nav:
           - Input keywords: drivers/exciton-bands/keywords.md
           - Theory: drivers/exciton-bands/theory.md
           - Files: drivers/exciton-bands/files.md
-      - nscf:
+      - nscf (optional):
           - Overview: drivers/nscf/index.md
           - Input keywords: drivers/nscf/keywords.md
           - Theory: drivers/nscf/theory.md
@@ -106,32 +105,33 @@ nav:
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
   - Utilities:
       - qe2wfn: utilities/qe2wfn.md
-      - centroids: utilities/centroids.md
+      - interp-points: utilities/centroids.md
       - downfold: utilities/downfold.md
-      - kin-ion: utilities/kin-ion.md
-      - dipole: utilities/dipole.md
-      - htransform:
+      - onebody (kin-ion): utilities/kin-ion.md
+      - onebody (dipole): utilities/dipole.md
+      - bands (H-transform):
           - Overview: utilities/htransform.md
           - Band structures: utilities/htransform-bands.md
           - Fine grids: utilities/htransform-fine-grid.md
   - Theory:
-      - Physics overview: theory/physics.md
-      - Frequency treatments of Σ: theory/frequency-treatments.md
-      - Time–frequency transforms: theory/time-frequency.md
-      - Analytic structure of W:
-          - theory/w-structure.md
+      - Core theory:
+          - Physics overview: theory/physics.md
+          - ISDF and V(q): theory/isdf.md
+          - Frequency treatments of Σ: theory/frequency-treatments.md
           - Tangential W model: theory/tangential-w.md
+          - Short- and long-range W: theory/w-range-splitting.md
+          - The q → 0 head: theory/q0-head.md
+          - Quasiparticle self-consistency: theory/qsgw.md
+      - Specialized formalism:
+          - Time–frequency transforms: theory/time-frequency.md
+          - Analytic structure of W: theory/w-structure.md
+          - Contour deformation: theory/contour-deformation.md
+          - Interpolation points: theory/centroid-selection.md
+          - Metals: theory/metals.md
+          - Band extrapolation: theory/band-extrapolation.md
+          - Symmetry: theory/symmetry.md
+          - Velocity & Berry curvature: theory/velocity-operator.md
           - Ladder vertex corrections: theory/ladder-w.md
-      - Contour deformation: theory/contour-deformation.md
-      - The q → 0 head: theory/q0-head.md
-      - Short- and long-range W: theory/w-range-splitting.md
-      - Metals: theory/metals.md
-      - Band extrapolation: theory/band-extrapolation.md
-      - Quasiparticle self-consistency: theory/qsgw.md
-      - ISDF and V(q): theory/isdf.md
-      - Centroid selection: theory/centroid-selection.md
-      - Symmetry: theory/symmetry.md
-      - Velocity operator: theory/velocity-operator.md
   - Developer reference:
       - Overview: developers/index.md
       - Execution & memory taxonomy: developers/execution_taxonomy.md
