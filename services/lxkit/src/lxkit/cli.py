@@ -80,8 +80,20 @@ def _git_summary(source_root: Path | None) -> dict[str, Any]:
     }
 
 
-def _lorrax_version() -> str:
-    """Return installed ``lorrax`` distribution version (lazy stdlib import)."""
+def _lorrax_version(source_root: Path | None = None) -> str:
+    """Return active LORRAX version (checkout ``pyproject.toml`` first, else installed dist)."""
+    if source_root is not None:
+        pyproject = source_root / "pyproject.toml"
+        if pyproject.is_file():
+            import tomllib
+
+            try:
+                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                ver = str(data.get("project", {}).get("version", "")).strip()
+                if ver:
+                    return ver
+            except (OSError, ValueError):
+                pass
     from importlib import metadata as _meta
 
     try:
@@ -160,7 +172,7 @@ def _collect_env_report(source_root: Path | None) -> dict[str, Any]:
     }
 
     return {
-        "lorrax_version": _lorrax_version(),
+        "lorrax_version": _lorrax_version(source_root),
         "python": {
             "version": sys.version.split()[0],
             "executable": sys.executable,

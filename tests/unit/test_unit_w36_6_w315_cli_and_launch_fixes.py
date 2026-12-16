@@ -482,3 +482,48 @@ def test_runtime_image_multiuser_permissions_fallback_and_all_gpus(tmp_path):
             assert (expected_shared / "lorrax" / "legacy.txt").is_file()
         finally:
             old_parent.chmod(0o755)
+
+
+# ---------------------------------------------------------------------------
+# Bugs #15 & #16: `lorrax doctor` TOML kgrid check + `restart = "do_preprocessing"`
+# ---------------------------------------------------------------------------
+
+def test_lorrax_doctor_toml_kgrid_and_do_preprocessing(tmp_path, monkeypatch, capsys):
+    """`lorrax doctor` passes header.kgrid to with_band_request and allows do_preprocessing."""
+    import lxkit.cli as lxcli
+
+    fixture_wfn = _REPO / "tests" / "hsuite" / "fixture" / "WFN.h5"
+    if not fixture_wfn.is_file():
+        pytest.skip("tests/hsuite/fixture/WFN.h5 not available")
+
+    run_dir = tmp_path / "doctor_preproc"
+    run_dir.mkdir()
+    shutil.copy(fixture_wfn, run_dir / "WFN.h5")
+
+    # 1. Valid TOML lorrax.in with restart = "do_preprocessing" passes without pre-built centroids/onebody.
+    (run_dir / "lorrax.in").write_text(
+        '[system]\ncoulomb_truncation = "none"\nkgrid = [5, 5, 1]\n\n'
+        '[gw]\ncalculation = "g0w0"\nfrequency_dependence = "cohsex"\n'
+        'restart = "do_preprocessing"\np_tolerance = 5.0\n'
+        'number_bands = 7\nnval = 3\nncond = 2\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(run_dir)
+    rc = lxcli.main(["doctor", "--source-root", str(_REPO)])
+    out = capsys.readouterr()
+    assert rc == 0, f"doctor failed: stdout={out.out}\nstderr={out.err}"
+    assert "LORRAX doctor (v1.0.0)" in out.out
+    assert "INPUT_FILE WILL_BUILD role='ISDF centroids'" in out.out
+    assert "DECK_DOCTOR_OK" in out.out
+
+    # 2. Mismatched [system] kgrid is now caught live by `lorrax doctor` via GATE kgrid_mismatch.
+    (run_dir / "lorrax.in").write_text(
+        '[system]\ncoulomb_truncation = "none"\nkgrid = [4, 4, 1]\n\n'
+        '[gw]\ncalculation = "g0w0"\nfrequency_dependence = "cohsex"\n'
+        'restart = "do_preprocessing"\nnumber_bands = 7\nnval = 3\nncond = 2\n',
+        encoding="utf-8",
+    )
+    rc_bad = lxcli.main(["doctor", "--source-root", str(_REPO)])
+    out_bad = capsys.readouterr()
+    assert rc_bad == 2
+    assert "kgrid_mismatch" in out_bad.err

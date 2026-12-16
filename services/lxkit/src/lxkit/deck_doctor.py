@@ -111,7 +111,16 @@ def _resolve_centroids_input(
     return resolved
 
 
-def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, ...]:
+_PREPROC_OUTPUT_ROLES: frozenset[str] = frozenset({
+    "ISDF centroids",
+    "current centroids",
+    "mean-field Hamiltonian",
+    "long-wave dipoles",
+    "parallel transport",
+})
+
+
+def required_input_paths(config, deck: Path, *, n_rmu: int | None) -> tuple[InputPath, ...]:
     """Return every file path consumed by this resolved GW configuration.
 
     Output paths are intentionally absent.  Optional inputs appear only when
@@ -187,11 +196,12 @@ def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, 
 
     if bool(getattr(config, "restart", False)):
         canon_rst = (deck.parent / "tmp" / "interactions.h5").resolve()
-        legacy_rst = (deck.parent / "tmp" / f"isdf_tensors_{int(n_rmu)}.h5").resolve()
-        rows.append(InputPath(
-            "ISDF restart tensors",
-            canon_rst if canon_rst.is_file() else legacy_rst,
-        ))
+        if n_rmu is not None:
+            legacy_rst = (deck.parent / "tmp" / f"isdf_tensors_{int(n_rmu)}.h5").resolve()
+            chosen_rst = canon_rst if canon_rst.is_file() else legacy_rst
+        else:
+            chosen_rst = canon_rst
+        rows.append(InputPath("ISDF restart tensors", chosen_rst))
     return tuple(rows)
 
 
@@ -206,6 +216,7 @@ def _check_input_rows(
     rows: Sequence[InputPath],
     *,
     already_reported: set[Path] | None = None,
+    deferred_roles: frozenset[str] | tuple[str, ...] = (),
 ) -> set[Path]:
     """Report resolved inputs and refuse before a consumer opens a missing one."""
     reported = set() if already_reported is None else set(already_reported)
@@ -214,10 +225,16 @@ def _check_input_rows(
         if row.path in reported:
             continue
         exists = row.path.is_file()
-        print(f"INPUT_FILE {'OK' if exists else 'MISSING'} "
+        if exists:
+            status = "OK"
+        elif row.role in deferred_roles:
+            status = "WILL_BUILD"
+        else:
+            status = "MISSING"
+        print(f"INPUT_FILE {status} "
               f"role={row.role!r} path={row.path}")
         reported.add(row.path)
-        if not exists:
+        if not exists and row.role not in deferred_roles:
             missing.append(row)
     if missing:
         _fail(
@@ -446,7 +463,9 @@ def inspect_deck(args) -> None:
     )
     if current_centroids is not None:
         early_inputs.append(InputPath("current centroids", current_centroids))
-    reported_inputs = _check_input_rows(early_inputs)
+    do_preproc = bool(getattr(config, "do_preprocessing", False))
+    deferred_roles = _PREPROC_OUTPUT_ROLES if do_preproc else ()
+    reported_inputs = _check_input_rows(early_inputs, deferred_roles=deferred_roles)
 
     from file_io.centroids import read_centroid_table
     from file_io.mf_header import read_mf_header
@@ -454,9 +473,20 @@ def inspect_deck(args) -> None:
     header = read_mf_header(config.paths.wfn_file)
     material = infer_material_class(header.occs)
     validate_material_inputs(config, material)
-    _, _, _, n_rmu = read_centroid_table(
-        str(centroids_path), header.fft_grid)
-    if current_centroids is not None:
+    n_rmu: int | None
+    if centroids_path.is_file():
+        _, _, _, n_rmu = read_centroid_table(
+            str(centroids_path), header.fft_grid)
+    elif do_preproc:
+        n_rmu = None
+        print(
+            f"PREPROCESSING_DEFERRED centroids={centroids_path} "
+            "(will be generated in-process by restart = do_preprocessing)"
+        )
+    else:
+        _, _, _, n_rmu = read_centroid_table(
+            str(centroids_path), header.fft_grid)
+    if current_centroids is not None and (current_centroids.is_file() or not do_preproc):
         try:
             read_centroid_table(str(current_centroids), header.fft_grid)
         except Exception as exc:
@@ -469,7 +499,7 @@ def inspect_deck(args) -> None:
     print(f"MATERIAL_CLASS {material} source=WFN occupations")
 
     rows = required_input_paths(config, deck, n_rmu=n_rmu)
-    _check_input_rows(rows, already_reported=reported_inputs)
+    _check_input_rows(rows, already_reported=reported_inputs, deferred_roles=deferred_roles)
     for line in _tmp_filesystem_lines(config, deck):
         print(line)
 
@@ -492,8 +522,14 @@ def inspect_deck(args) -> None:
     nelec = (int(header.ifmax.max()) if header.ifmax.size
              else int((header.occs[0, 0] > 0.5).sum()))
     from types import SimpleNamespace
-    config = config.with_band_request(SimpleNamespace(nelec=nelec),
-                                      print_fn=lambda *_: None)
+    config = config.with_band_request(
+        SimpleNamespace(
+            nelec=nelec,
+            kgrid=header.kgrid,
+            shift=getattr(header, "shift", None),
+        ),
+        print_fn=lambda *_: None,
+    )
     sigma_window = nelec + int(config.ncond)
     from gw.ppm_sigma import sigma_band_axis
 
@@ -507,13 +543,19 @@ def inspect_deck(args) -> None:
           f"pad={band_axis.pad} nelec={nelec} "
           f"ncond={config.ncond}")
 
-    for line in _lu_workspace_lines(config, n_rmu=n_rmu, science_mesh=(px, py)):
-        print(line)
+    if n_rmu is not None:
+        for line in _lu_workspace_lines(config, n_rmu=n_rmu, science_mesh=(px, py)):
+            print(line)
+    else:
+        print("LU_WORKSPACE deferred (interp_points.dat will be built by do_preprocessing)")
     for line in _device_lines(gpu=args.gpu):
         print(line)
-    for line in _backend_lines(
-            config, n_rmu=n_rmu, gpu=args.gpu, science_mesh=(px, py)):
-        print(line)
+    if n_rmu is not None:
+        for line in _backend_lines(
+                config, n_rmu=n_rmu, gpu=args.gpu, science_mesh=(px, py)):
+            print(line)
+    else:
+        print("BACKEND_PLAN deferred (interp_points.dat will be built by do_preprocessing)")
     print("DECK_DOCTOR_OK")
 
 
