@@ -370,7 +370,7 @@ def capture_zeta_vq_lr_from_loader(
                     zeta_loader.read_zeta_G_local((qi, slice(lo, hi), uniq_list)),
                     dtype=np.complex128,
                 )
-                out_loc[qi, :hi - lo, valid_j] = blk[:, inv]
+                out_loc[qi][:hi - lo, valid_j] = blk[:, inv]
         return out_loc[index[0], :, index[2]]
 
     z_dev = device_put_process_tiles(

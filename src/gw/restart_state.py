@@ -699,8 +699,8 @@ def probe_restart_state(
                     with open_h5_settled(cd_ckpt, "r", settle_s=GUARD_SETTLE_S) as h5:
                         axis_s = _decode_str(h5.attrs.get("axis", "imag"))
                         next_c = int(h5.attrs.get("ic", 0))
-                except Exception:
-                    pass
+                except (OSError, KeyError, ValueError, TypeError):
+                    axis_s, next_c = "imag", 0
                 resume_cd = (cd_ckpt, axis_s, next_c)
                 checks.append(dict(
                     key="checkpoint.cd", label="CD Sigma checkpoint", path=cd_ckpt,

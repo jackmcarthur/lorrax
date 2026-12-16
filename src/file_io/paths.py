@@ -21,8 +21,8 @@ def _note_legacy_file(old_name: str, new_name: str) -> None:
 	try:
 		from runtime.renames import _note
 		_note(old_name, new_name, "file on disk")
-	except Exception:
-		pass
+	except ImportError:
+		return
 
 
 def zeta_channel_filename(mu_l: int = 0, *, legacy: bool = False) -> str:
