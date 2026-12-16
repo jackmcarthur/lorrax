@@ -165,3 +165,36 @@ def lift_to_4spinor(
     psi_S = jnp.complex128(HALFALPHA) * sigma_dot_cartesian(
         psi_2, p_cart)
     return jnp.concatenate([psi_2, psi_S], axis=2)
+
+
+def lift_to_4spinor_host(
+    psi_2, gvecs, kvecs, bvec_cart_bohr, *,
+    representation: str,
+):
+    """Pure-NumPy host equivalent of :func:`lift_to_4spinor` (zero JAX calls or compiles).
+
+    Used by process-local loaders (``WfnLoader.load_process_local``) where ranks
+    load different ``(bands, k)`` subsets without cross-rank compile agreement.
+    """
+    import numpy as np
+
+    mode = str(representation).strip().lower()
+    kinetic_balance_lift_provenance(mode)
+    psi = np.asarray(psi_2, dtype=np.complex128)
+    if mode == LARGE_BLOCK_LIFT:
+        out = np.zeros(psi.shape[:-2] + (4, psi.shape[-1]), dtype=np.complex128)
+        out[..., :2, :] = psi
+        return out
+    pkG = np.asarray(gvecs, dtype=np.float64) + np.asarray(kvecs, dtype=np.float64)[:, None, :]
+    p_cart = pkG @ np.asarray(bvec_cart_bohr, dtype=np.float64)  # (n_k, ngkmax, 3)
+    px = p_cart[:, None, :, 0]
+    py = p_cart[:, None, :, 1]
+    pz = p_cart[:, None, :, 2]
+    psi0 = psi[:, :, 0, :]
+    psi1 = psi[:, :, 1, :]
+    out = np.empty(psi.shape[:-2] + (4, psi.shape[-1]), dtype=np.complex128)
+    out[:, :, 0, :] = psi0
+    out[:, :, 1, :] = psi1
+    out[:, :, 2, :] = HALFALPHA * (pz * psi0 + (px - 1j * py) * psi1)
+    out[:, :, 3, :] = HALFALPHA * ((px + 1j * py) * psi0 - pz * psi1)
+    return out

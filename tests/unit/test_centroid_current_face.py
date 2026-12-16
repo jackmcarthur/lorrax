@@ -639,3 +639,55 @@ def test_current_count_rule_half_scale_and_reporting():
     assert any("0.5x charge rule" in line for line in lines)
     compact = production_output.compact_count_rule_rows(curr, written=curr.refined, refined=True)
     assert any("0.5x charge" in v for _, v in compact)
+
+
+def test_lift_to_4spinor_host_matches_jax_lift_and_scan_q_gram():
+    """Pure-NumPy host RKB lift matches JAX lift_to_4spinor to 1e-14, and face_gram scan_q=True (nq>8) matches brute force."""
+    from common.bispinor_init import LARGE_BLOCK_LIFT, RAW_KINETIC_BALANCE_LIFT, lift_to_4spinor, lift_to_4spinor_host
+
+    rng = np.random.default_rng(123)
+    psi_2 = rng.standard_normal((3, 5, 2, 17)) + 1j * rng.standard_normal((3, 5, 2, 17))
+    gvecs = rng.integers(-3, 4, size=(3, 17, 3)).astype(np.float64)
+    kvecs = rng.uniform(-0.5, 0.5, size=(3, 3))
+    bvec = np.array([[1.2, 0.1, 0.0], [0.0, 1.1, 0.2], [0.05, 0.0, 0.9]])
+    for rep in (RAW_KINETIC_BALANCE_LIFT, LARGE_BLOCK_LIFT):
+        got_host = lift_to_4spinor_host(psi_2, gvecs, kvecs, bvec, representation=rep)
+        got_jax = np.asarray(
+            lift_to_4spinor(jnp.asarray(psi_2), jnp.asarray(gvecs), jnp.asarray(kvecs), jnp.asarray(bvec), representation=rep)
+        )
+        np.testing.assert_allclose(got_host, got_jax, rtol=1e-14, atol=1e-14)
+
+    # Exercise face_gram.gram_owner with scan_q=True (nq = 12 = 4 q * 3 vertices > 8) on 2x2 mesh!
+    syn = _make_synthetic_4spinor(kgrid=(2, 2, 1), fft_grid=(6, 6, 4), n_band=4, n_occ=2, seed=91, trs=False)
+    mesh2 = _mesh_2d()
+    nq_base = len(syn["q_all"])  # 4
+    qpts = syn["q_all"]
+    kq_base = syn["kq_all"]
+    w_base = np.ones(nq_base, dtype=np.float64)
+    pm = syn["miller"][0]
+    xi = rng.standard_normal((nq_base, 2, len(pm))) + 1j * rng.standard_normal((nq_base, 2, len(pm)))
+    prob_base = RefineProblem(
+        read_psi_G=syn["read_psi"], miller=syn["miller"], live=syn["live"], kpts=syn["kpts"],
+        kq=kq_base, couplings=None, q_weight=w_base, left=(0, 4), right=(0, 4), n_occ=2, ridge_rel=1e-9,
+    )
+    c_all = np.asarray(
+        refine_probes.project_probes(prob_base, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh2, vertices=(1, 2, 3))
+    )
+    kq_slots = np.tile(kq_base, (3, 1))  # 12 slots -> scan_q=True!
+    w_slots = np.tile(w_base, 3)
+    qv_slots = np.repeat(np.array([1, 2, 3], dtype=np.int32), nq_base)
+    prob = prob_base._replace(kq=kq_slots, q_weight=w_slots, q_vertex=qv_slots, couplings=c_all)
+    lattice = (24, 24, 16)
+    rows = np.array([[1, 3, 2], [7, 5, 6], [13, 11, 10], [19, 17, 14], [4, 18, 5], [15, 2, 11], [9, 21, 3], [20, 8, 13]], dtype=np.int64)
+    ref_j, ref_jv, ref_jx, ref_grams, _ = _bruteforce_objective_and_caps(
+        syn["psi"], syn["miller"], syn["kpts"], kq_slots, w_slots, qv_slots, c_all, rows, lattice,
+        (0, 4), (0, 4), 2, ridge_rel=1e-9,
+    )
+    refine_face.release()
+    face_gram._PROGRAMS.clear()
+    out_scan = refine_face.value_and_grad_face(prob, rows, lattice, mesh=mesh2, orbitals="direct", route="owners")
+    np.testing.assert_allclose(out_scan.value, ref_j, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(out_scan.j_v, ref_jv, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(out_scan.j_x, ref_jx, rtol=1e-11, atol=1e-11)
+    assert any(isinstance(k, tuple) and k[0] == "gram_owner_scan" for k in face_gram._PROGRAMS)
+    refine_face.release()

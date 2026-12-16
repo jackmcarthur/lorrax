@@ -3095,12 +3095,16 @@ class WfnLoader:
         psi_np = self._eager_build(
             b_lo=b_lo, b_hi=b_hi, k_idxs=k_idxs, unfold=unfold,
             nb_padded=b_hi - b_lo)
-        psi = jax.device_put(psi_np, jax.local_devices()[0])
         if bispinor:
-            psi = self._apply_bispinor_lift(
-                psi, k=k, sharding=None,
+            from common.bispinor_init import lift_to_4spinor_host
+            gvecs = np.asarray(self.gvecs(k=k, cache=False), dtype=np.float64)
+            kvecs_np = np.asarray(self.kvecs(k=k), dtype=np.float64)
+            bvec_cart_bohr = (
+                float(self.blat) * np.asarray(self.bvec, dtype=np.float64))
+            psi_np = lift_to_4spinor_host(
+                psi_np, gvecs, kvecs_np, bvec_cart_bohr,
                 representation=bispinor_lift)
-        return psi
+        return jax.device_put(psi_np, jax.local_devices()[0])
 
     def _eager_build_process_local(
         self,
