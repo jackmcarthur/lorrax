@@ -27,9 +27,9 @@ Add `[bse]` to your GW `lorrax.in`:
 [bse]
 nval                     = 8
 ncond                    = 8
-number_cond_bands_coarse = 16       # >= ncond + 4 protecting bands
+number_cond_bands_coarse = 16       # >= ncond + 4 protecting bands (~2+ eV above ncond)
 kgrid_fine               = [12, 12, 12]
-kshift_fine              = [0.47, 0.37, 0.31]  # optional subgrid shift
+kshift_fine              = [0.47, 0.37, 0.31]  # optional fine-grid shift (fractions of one step)
 number_eigenvalues       = 20
 write_eigenvectors       = -1       # write all converged states
 energy_resolution        = 0.1      # broadening in eV
@@ -40,7 +40,7 @@ By default, `eqp_corrections = "auto"` selects `sigma_mnk.h5` (`/qp_rotations`) 
 ## Fine grids, band windows, and downfolding {: #what }
 
 - **Range-split $W(0)$ interpolation (`kgrid_fine`, `kshift_fine`).** Dual-grid kernel interpolation inherits severe coarse-grid exciton overbinding. LORRAX removes this error without any fine-grid DFT run by splitting $W(0) = W^{\mathrm{SR}} + W^{\mathrm{LR}}$, reconstructing singular long-range screening analytically on `kgrid_fine`, and Fourier-interpolating only the smooth remainder ([Short- and long-range W](../../theory/w-range-splitting.md)).
-- **H-transform band window.** In-memory wavefunction interpolation requires **all valence bands** (barring a $\ge 3$ eV semicore gap) plus **protecting conduction bands** (`number_cond_bands_coarse >= ncond + 4`) in the coarse GW `WFN.h5`.
+- **H-transform band window.** In-memory wavefunction interpolation requires **all valence bands** (barring a $\ge 3$ eV semicore gap) plus a couple eV of **protecting conduction bands** (`number_cond_bands_coarse >= ncond + 4`, more if conduction bands are closely spaced) so the smooth upper filter shoulder stays well above the BSE target window.
 - **Downfolding large BSEs.** GW represents $W$ on the basis needed for hundreds of bands, whereas BSE only spans a handful of valence and conduction bands. Run [`lorrax downfold`](../../utilities/downfold.md) before large fine-grid BSEs to shrink $V$ and $W(0)$ onto a much smaller BSE basis (`lorrax downfold && cd downfold && lorrax bse`), cutting memory and matvec cost by $(N_\mu / N_{\mu_S})^2$.
 
 <figure class="flowchart" markdown>

@@ -3,7 +3,7 @@
 `WFN.h5` + `data-file-schema.xml` Space-group and time-reversal unfolding from Quantum ESPRESSO, spinor/magnetic handling, and orbit-closed interpolation points.
 {: .page-summary }
 
-LORRAX stores wavefunctions exclusively on Quantum ESPRESSO's irreducible $\bk$-wedge and unfolds full-zone operators on the fly. QE's reduced `K_POINTS automatic` mesh feeds straight into `WFN.h5` without `kgrid.x` ([required DFT inputs](../using/inputs-from-dft.md#kgrid)).
+LORRAX stores wavefunctions exclusively on Quantum ESPRESSO's irreducible $\bk$-wedge and unfolds full-zone operators on the fly. QE's reduced `K_POINTS automatic` mesh feeds straight into `WFN.h5` without `kgrid.x` ([QE requirements](../utilities/qe2wfn.md#dft-requirements)).
 
 ## Space-group operations and QE hygiene {: #sym-used }
 
@@ -44,7 +44,7 @@ $$
 G_{\Theta\bk}(\br,\br';t)=\Theta\,G_\bk(\br',\br;t)^{\mathsf T}\Theta^{-1},\qquad \Sigma_{\Theta\bk,mn}(z)=\Sigma_{\bk,nm}(z).
 $$
 
-Conjugating $G(t)$ would invert $t\to-t$ and flip $\mathrm{Im}\,\Sigma$. Band edges must likewise respect multiplet closure ([band counts](../using/inputs-from-dft.md#bands)).
+Conjugating $G(t)$ would invert $t\to-t$ and flip $\mathrm{Im}\,\Sigma$. Band edges must likewise respect multiplet closure ([band counts](../utilities/qe2wfn.md#bands)).
 
 ## Orbit-closed interpolation points {: #sym-work }
 

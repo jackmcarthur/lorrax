@@ -11,7 +11,7 @@
 <span id="window"></span>
 
 !!! warning "Mandatory band window: band 1 + protecting conduction bands"
-    Unlike `inteqp.x` or Wannier90, the H-transform **requires starting at band 1 (all valence bands, `nval` $= n_{\mathrm{occ}}$)** so the occupied projector stays analytic across $\bk$ (drop deep semicore states only across a verified $\ge 3.0\;\text{eV}$ gap), plus **$\ge 4$ protecting conduction guard bands** above the target window to absorb the upper $f'(E) \to 0$ shoulder. `lorrax bands` adds 4 automatically ([`--guard-bands`](#-guard-bands)); fine-grid BSE adds none, so keep `[bse] number_cond_bands_coarse` $\ge$ `[bse] ncond + 4` (and $\le$ `[bse] ncond + 16` in `exciton-bands`).
+    Unlike `inteqp.x` or Wannier90, the H-transform **requires starting at band 1 (all valence bands, `nval` $= n_{\mathrm{occ}}$)** so the occupied projector stays analytic across $\bk$ (drop deep semicore states only across a verified $\ge 3.0\;\text{eV}$ gap). At the top of the window, the smooth filter $f(H)$ rolls off to zero over an upper shoulder, so **pad by a couple eV above your highest target band** (at least **4 protecting conduction guard bands**, more when conduction bands are closely spaced) to get clean interpolation. `lorrax bands` adds 4 automatically ([`--guard-bands`](#-guard-bands)); fine-grid BSE adds none, so keep `[bse] number_cond_bands_coarse` $\ge$ `[bse] ncond + 4` (and $\le$ `[bse] ncond + 16` in `exciton-bands`).
 
 ## How it works {: #how }
 

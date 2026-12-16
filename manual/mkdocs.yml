@@ -85,8 +85,6 @@ nav:
       - Quickstart: using/quickstart.md
       - Installation: using/installation.md
       - Running on clusters: using/clusters.md
-      - Required DFT inputs: using/inputs-from-dft.md
-      - Environment variables: using/environment.md
       - For BerkeleyGW users: using/berkeleygw-users.md
   - Tutorials:
       - "MoS₂ with spin–orbit coupling": tutorials/mos2-soc.md

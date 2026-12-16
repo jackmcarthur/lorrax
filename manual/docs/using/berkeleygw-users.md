@@ -13,13 +13,13 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
 - **One `WFN.h5` instead of many DFT files.** BerkeleyGW requires `WFN`, shifted `WFNq`, `RHO`, `vxc.dat` (or `VXC`/`kih.dat`), and separate fine-grid wavefunctions (`WFN_fi`, `WFNq_fi`, `WFN_inteqp`).
 
-    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` and your `*.upf` files.
+    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` (for symmetry, time-reversal, and spin–orbit metadata) and your norm-conserving `*.upf` pseudopotentials (needed for kinetic, ionic, and dipole matrix elements; see [QE requirements](../utilities/qe2wfn.md#dft-requirements)).
 
 - **Empty-band extrapolation.** To accelerate empty-band convergence in $\Sigma^c$, BerkeleyGW adds the static COHSEX remainder (`exact_static_ch`). LORRAX instead evaluates a few partial band sums in one pass and fits a tail function to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [band extrapolation](../theory/band-extrapolation.md)).
 
 - **Real-axis full frequency and plasmon-pole differences.** For full-frequency GW, LORRAX uses a different algorithm—a real-axis [tangential interpolation model](../theory/tangential-w.md) (`frequency_dependence = "tangential"`) that converges within ~5 meV on both insulators and metals. Note that Godby–Needs plasmon-pole runs (`"gn_ppm"`, the insulator default) can differ from BerkeleyGW's plasmon-pole results on the order of ~50 meV because the plasmon-pole fit is basis-dependent.
 
-- **In-memory interpolation and matrix-free BSE.** Both [`lorrax bands`](../utilities/bands.md) and fine-grid `lorrax bse` interpolate wavefunctions via the H-transform, which requires **all valence bands** (from band 1) plus at least **four protecting conduction bands** above the target window. `lorrax bse` applies static $V$ and $W(0)$ matrix-free in real space instead of forming `bsemat.h5`; for large systems, run [`lorrax downfold`](../utilities/downfold.md) first to compress $W$ onto the small BSE band window.
+- **In-memory interpolation and matrix-free BSE.** Both [`lorrax bands`](../utilities/bands.md) and fine-grid `lorrax bse` interpolate wavefunctions via the H-transform, which requires **all valence bands** (from band 1) plus a couple eV of **protecting conduction bands** (at least 4 bands above the target window) for accurate interpolation. `lorrax bse` applies static $V$ and $W(0)$ matrix-free in real space instead of forming `bsemat.h5`; for large systems, run [`lorrax downfold`](../utilities/downfold.md) first to compress $W$ onto the small BSE band window.
 
 - **Optional BerkeleyGW export.** To write `epsmat.h5`/`eps0mat.h5` or `bsemat.h5` for BerkeleyGW, set `[gw] write_zeta = true` and run [`lorrax epsmat` or `lorrax bsemat`](../drivers/berkeleygw-export.md).
 

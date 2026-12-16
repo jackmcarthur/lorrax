@@ -3,7 +3,7 @@
 `lorrax.in` End-to-end GW, bands, and BSE on Perlmutter from a single `WFN.h5`.
 {: .page-summary }
 
-Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (unshifted coarse GW $\bk$-grid with empty bands) and matching `*.upf` files. Only a single `WFN.h5` is needed—no shifted `WFNq`, fine `WFN_fi`, or $\bk$-path wavefunctions are required—and one `lorrax.in` deck drives every step.
+Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (unshifted coarse GW $\bk$-grid with full symmetries and spare empty bands) and the exact **norm-conserving `*.upf` pseudopotentials**. Running `lorrax qe2wfn` writes the single `WFN.h5` and copies `data-file-schema.xml` beside it—no `WFNq`, `WFN_fi`, `vxc.dat`, or $\bk$-path wavefunctions are needed (see [QE requirements](../utilities/qe2wfn.md#dft-requirements) for symmetries, UPFs, magnets, and metals, or [For BerkeleyGW users](berkeleygw-users.md) if migrating from BerkeleyGW).
 
 ## 1. Load and launch {: #launch }
 
@@ -14,18 +14,19 @@ module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
 ```
 
-Run `lorrax qe2wfn` and `lorrax doctor` on a login node; launch compute steps directly with `srun`:
+Run `lorrax qe2wfn` and `lorrax doctor` on a login node; launch compute steps directly with `srun` on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes):
 
 ```bash
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```
 
-No wrapper scripts or manual environment variables are needed: `lorrax` binds one GPU per rank, sets `MPICH_GPU_SUPPORT_ENABLED=0`, configures thread affinity, and unpacks its node-local runtime image automatically. Launch on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes). Other clusters: [Installation](installation.md#routes).
+See [Running on clusters](clusters.md) for Slurm scripts and GPU sizing, or [Installation](installation.md#routes) for other machines.
 
 ## 2. Minimal `lorrax.in` {: #deck }
 
 ```toml
 [system]
+pseudo_dir         = "."            # UPFs needed for kinetic, ionic, and dipole matrix elements
 coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
 
@@ -43,11 +44,14 @@ kpath        = [[0.5, 0.5, 0.5, "L"], [0, 0, 0, "G"], [0.5, 0, 0.5, "X"]]
 kpath_points = 20
 
 [bse]
-nval               = 4
-ncond              = 4
-number_eigenvalues = 20
-kgrid_fine         = [12, 12, 12]
-energy_resolution  = 0.1
+nval                     = 4
+ncond                    = 4
+number_cond_bands_coarse = 8        # >= ncond + 4 protecting bands (~2+ eV above ncond)
+kgrid_fine               = [12, 12, 12]
+kshift_fine              = [0.47, 0.37, 0.31]  # optional fine-grid shift
+number_eigenvalues       = 20
+write_eigenvectors       = -1       # write all converged states
+energy_resolution        = 0.1      # broadening in eV
 
 # Optional for large BSEs (-> downfold/tmp/interactions.h5, downfold/lorrax.in):
 # [downfold]
@@ -55,11 +59,11 @@ energy_resolution  = 0.1
 # n_points       = "auto"
 ```
 
-With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`eqp_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5`.
+With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`eqp_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5` (all options: [GW keywords](../drivers/gw/keywords.md), [BSE driver](../drivers/bse/index.md)).
 
 - **`broadening` and `sigma_omega_range`:** The width of `sigma_omega_range` divided by `broadening` controls real-axis $\Sigma$ cost; leave `broadening = 0.25` eV unless you need sharper spectral features.
-- **`nval` and `ncond`:** Omitting `nval` selects all valence bands; setting a smaller `nval` skips deep semicore separated by $\ge 3$ eV. For H-transform `bands` and fine-grid `bse`, keep all remaining valence bands plus $\ge 4$ protecting conduction bands above `[bse] ncond`.
-- **`restart = "do_preprocessing"`:** Builds missing `interp_points.dat` and `onebody.h5` inline before GW.
+- **`nval` and `ncond`:** Omitting `nval` selects all valence bands; setting a smaller `nval` skips deep semicore separated by $\ge 3$ eV. For H-transform [`lorrax bands`](../utilities/bands.md#window) and fine-grid `lorrax bse`, keep all valence bands plus a couple eV of protecting conduction bands (`>= 4` bands above `[bse] ncond`) so the smooth upper filter roll-off stays well above the target window.
+- **`restart = "do_preprocessing"`:** Builds missing `interp_points.dat` and `onebody.h5` inline before GW (reading your `*.upf` files from `pseudo_dir`).
 
 ## 3. Run the workflow {: #workflow }
 

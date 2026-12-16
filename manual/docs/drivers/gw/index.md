@@ -35,6 +35,7 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 
 ```toml
 [system]
+pseudo_dir         = "."            # UPFs needed for kinetic, ionic, and dipole matrix elements
 coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
 
@@ -57,9 +58,11 @@ Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spar
 |---|---|---|
 | `"tangential"` | Shared real poles | Production full-frequency (insulators, metals, magnets, QSGW) |
 | `"gn_ppm"` *(default)* | Godby–Needs pole | Fast insulators (broken TRS, QSGW) |
-| `"cohsex"` *(advanced)* | Static $W(0)$ | Static reference on insulators |
-| `"cd"` *(advanced)* | Contour deformation | One-shot benchmark (`head_correction = "off"`) |
-| `"hl_ppm"` *(advanced)* | Hybertsen–Louie pole | High-frequency probe ($200$ Ry) on TRS insulators; prefer `"gn_ppm"`/`"tangential"` |
+
+??? note "Advanced Σ treatments (`cohsex`, `cd`, `hl_ppm`)"
+    - `"cohsex"` — static $W(0)$ COHSEX reference on insulators.
+    - `"cd"` — one-shot contour deformation benchmark (requires `head_correction = "off"` and `band_extrapolation = false`).
+    - `"hl_ppm"` — Hybertsen–Louie plasmon-pole probe ($200$ Ry) on TRS insulators; prefer `"gn_ppm"` or `"tangential"` for production.
 
 See [Theory](theory.md#sig-treat) and [Frequency treatments](../../theory/frequency-treatments.md).
 

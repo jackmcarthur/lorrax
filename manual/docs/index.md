@@ -27,4 +27,4 @@ For BerkeleyGW export (`epsmat.h5`, `bsemat.h5`), set `[gw] write_zeta = true` a
 - [Quickstart](using/quickstart.md) — Perlmutter module load, `srun` launch, minimal deck, and memory sizing.
 - [For BerkeleyGW users](using/berkeleygw-users.md) — shifts, `.inp` → `lorrax.in` mappings, and parity checks.
 - [MoS₂ with spin–orbit coupling](tutorials/mos2-soc.md) — worked relativistic GW, BSE, and exciton-band tutorial.
-- [Installation](using/installation.md), [Clusters](using/clusters.md), and [Required DFT inputs](using/inputs-from-dft.md).
+- [Installation](using/installation.md) and [Running on clusters](using/clusters.md) — builds, Slurm scripts, and GPU sizing.

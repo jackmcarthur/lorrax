@@ -7,7 +7,7 @@ All input files sit in [`examples/MoS2_SOC_2026/`](https://github.com/jackmcarth
 
 ## 1. Mean field and `lorrax qe2wfn` {: #mean-field }
 
-In a `$PSCRATCH` directory with the fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` ($6\times 6\times 1$, `nbnd = 616` for 600 GW bands with spare states). Then convert `MoS2.save/` on a login node:
+In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`—copied, not symlinked; needed by LORRAX for kinetic, ionic, and dipole matrix elements) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` ($6\times 6\times 1$, full symmetries kept, `nbnd = 616` for 600 GW bands with spare states). Then convert `MoS2.save/` on a login node (`lorrax qe2wfn` automatically copies `data-file-schema.xml` beside `WFN.h5`, carrying symmetry and spin–orbit metadata):
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
@@ -26,7 +26,7 @@ Copy `gw_gnppm/` and `gw_ff/` alongside `WFN.h5` and the `.upf` files. Both shar
 ```toml
 [system]
 wfn_file           = "../WFN.h5"
-pseudo_dir         = ".."
+pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements
 coulomb_truncation = "slab"
 kgrid              = [6, 6, 1]
 
@@ -54,13 +54,15 @@ n_points       = "auto"
 [bse]
 nval                     = 6
 ncond                    = 8
-number_cond_bands_coarse = 22               # protecting conduction bands for H-transform
+number_cond_bands_coarse = 22               # >= ncond + 4 protecting bands (~2+ eV above ncond) for H-transform
 kgrid_fine               = [30, 30, 1]
-polarization             = [1, 1, 0]
+# kshift_fine            = [0.5, 0.5, 0.0]  # optional fine-grid shift (fractions of one step)
 number_eigenvalues       = 64
-haydock                  = true
+write_eigenvectors       = -1               # write all converged states (omit or 0 to skip)
+energy_resolution        = 0.05             # broadening in eV
+polarization             = [1, 1, 0]
+haydock                  = true             # full-window TDA absorption spectrum
 number_iterations        = 200
-energy_resolution        = 0.05
 omega_range_ev           = [0.0, 4.5, 0.005]
 qpath                    = [                # for exciton-bands
     [0.0, 0.0, 0.0, "G", 8],
@@ -69,7 +71,7 @@ qpath                    = [                # for exciton-bands
 ]
 ```
 
-With these defaults, `lorrax gw` includes the analytic $\bq\to 0$ head correction, band extrapolation to the complete Coulomb-hole sum limit, full bare Coulomb screening, and skips `tmp/zeta.h5`. For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap plus protecting conduction bands (`number_cond_bands_coarse >= ncond + 4`).
+With these defaults, `lorrax gw` includes the analytic $\bq\to 0$ head correction, band extrapolation to the complete Coulomb-hole sum limit, full bare Coulomb screening, and skips `tmp/zeta.h5`. For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap and pad the top conduction window by a couple eV (`number_cond_bands_coarse >= ncond + 4`) so the smooth upper filter shoulder stays well above the target bands.
 
 ## 3. Run the pipeline {: #run }
 

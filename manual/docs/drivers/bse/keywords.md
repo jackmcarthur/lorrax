@@ -24,10 +24,10 @@ Optional
 {: .kw-group }
 
 ### `kgrid_fine`, `kshift_fine` {: .kw data-type="int[3], float[3]" data-default="GW grid, [0, 0, 0]" #kgrid_fine }
-Fine $\bk$-grid `[Nx, Ny, Nz]` and shift for in-memory H-transform orbital interpolation and short-/long-range $W(0)$ densification.
+Fine $\bk$-grid `[Nx, Ny, Nz]` and optional subgrid shift (in fractions of one fine grid step, following `kgrid.x`: `(i + dk)/N`) for in-memory H-transform orbital interpolation and short-/long-range $W(0)$ densification.
 
 ### `number_cond_bands_coarse` {: .kw data-type="int" data-default="[gw] ncond" #number_cond_bands_coarse }
-Coarse conduction bands entering the H-transform; keep at least `ncond + 4` protecting bands above the fine BSE window.
+Coarse conduction bands entering the H-transform; pad by a couple eV (at least `ncond + 4` protecting bands) above the fine BSE window so the smooth upper filter roll-off stays safely above the target bands.
 
 ### `number_eigenvalues` {: .kw data-type="int" data-default="5" #number_eigenvalues }
 Lowest exciton eigenstates converged by Davidson iterative diagonalization.

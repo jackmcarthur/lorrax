@@ -18,6 +18,8 @@ REDIRECTS = {
     "drivers/bse/dependencies/": "drivers/bse/files/",        # 2026-12-16, folded into Files
     "drivers/exciton-bands/dependencies/": "drivers/exciton-bands/files/",
     "drivers/nscf/dependencies/": "drivers/nscf/files/",
+    "using/environment/": "using/clusters/",                  # 2026-12-16, retired user env page
+    "using/inputs-from-dft/": "utilities/qe2wfn/",            # 2026-12-16, folded into qe2wfn & quickstart
 }
 
 _STUB = """<!doctype html>

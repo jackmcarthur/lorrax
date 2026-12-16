@@ -56,6 +56,6 @@ Input deck path, output stem, log file path, and option to skip `<prefix>.png` (
 
 <span id="not-accepted"></span><span id="retired"></span>
 ??? note "Expert controls and refusals"
-    - **CLI tuning:** `--alpha` (`0.30` bohr⁻¹), `--eps-tik` (`1e-4`), `--refit-guard-bands` (`4`), `--refit-r-chunk` (`2048`), `--a-band` (top band); $\bk+\bQ$ batching uses [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory).
+    - **CLI tuning:** `--alpha` (`0.30` bohr⁻¹), `--eps-tik` (`1e-4`), `--refit-guard-bands` (`4`), `--refit-r-chunk` (`2048`), `--a-band` (top band); $\bk+\bQ$ batching uses `LORRAX_WFN_FI_Q_CHUNK` ([`docs/reference/env_vars.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/reference/env_vars.md)).
     - **`[expert]`:** `head_minibz_average` (`false`, `interp` only, reads `onebody.h5`), `band_degeneracy` (`"strict"`), `htransform_qr_eps` (`1e-3`), and shared `davidson_*` / `solver_max_iter` / `full_bse_*` ([BSE keywords](../bse/keywords.md#numerics)).
     - **Refused:** `"box"` truncation, `/qp_rotations`, `highest_occupied_band`, nonzero `kshift_fine`, `spin_channel = "rpa"`, and `kgrid_fine` combined with `--w-coarse-grid` or `head_minibz_average`.

@@ -14,6 +14,7 @@ One TOML deck, `lorrax.in`, drives `lorrax interp-points`, `lorrax onebody`, `lo
 
 ```toml
 [system]
+pseudo_dir         = "."            # UPFs needed for kinetic, ionic, and dipole matrix elements
 coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
 
@@ -110,7 +111,7 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
 
 ??? note "Expert options"
 
-    <span id="expert"></span>Place low-level numerical, contour-deformation, and diagnostic overrides inside `[expert]` in `lorrax.in`. Energies are in Ry unless the key ends in `_ev`. Chunking and GPU/host/disk residency are automatic; override only via [Environment variables](../../using/environment.md#memory).
+    <span id="expert"></span>Place low-level numerical, contour-deformation, and diagnostic overrides inside `[expert]` in `lorrax.in`. Energies are in Ry unless the key ends in `_ev`. Chunking and GPU/host/disk residency are automatic (low-level `LORRAX_*` debug overrides are documented in [`docs/reference/env_vars.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/reference/env_vars.md)).
 
     | Key | Default | Role |
     |---|---|---|

@@ -3,7 +3,7 @@
 
 [system]
 wfn_file           = "../WFN.h5"
-pseudo_dir         = ".."
+pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements
 coulomb_truncation = "slab"
 kgrid              = [6, 6, 1]
 
