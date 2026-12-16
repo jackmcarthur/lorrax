@@ -35,11 +35,16 @@ from runtime import (
 )
 
 STAGE_MODULES: dict[str, str] = {
+    "interp_points": "centroid.kmeans_cli",
+    "centroids": "centroid.kmeans_cli",
+    "onebody": "psp.get_onebody_mtxels",
     "kin_ion": "gw.kin_ion_io",
     "dipole": "psp.get_dipole_mtxels",
     "gw": "gw.gw_jax",
+    "downfold": "gw.downfold_cli",
     "bse": "bse.bse_jax",
     "htransform": "bandstructure.htransform",
+    "bands": "bandstructure.htransform",
     "exciton_bands": "bse.exciton_bands",
 }
 

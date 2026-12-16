@@ -124,19 +124,31 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 	# this guard can run before the fit that is about to overwrite the
 	# file.  ``probe.error`` is the ``f"{type(exc).__name__}: {exc}"`` this
 	# site used to format itself, so the print below is unchanged.
-	probe = probe_zeta_file(zeta_h5_path)
-	if not probe.readable:
+	def _read_probe():
+		p = probe_zeta_file(zeta_h5_path)
+		return {
+			"readable": bool(p.readable),
+			"error": p.error,
+			"mu_extent": p.mu_extent,
+			"zeta_done": p.zeta_done,
+			"r_mu_fft_idx": p.r_mu_fft_idx,
+			"centroid_lattice": p.centroid_lattice,
+		}
+	probe = rank0_read_payload(
+		zeta_h5_path, stage="zeta_guard.probe",
+		read=_read_probe, mesh=mesh)
+	if not probe["readable"]:
 		# Unreadable/partial file: say so, then let the writer deal with it.
 		# ``readable=False`` with the file present means exactly what the
 		# ``except Exception`` here used to catch.
 		log.info(f"  [zeta guard] could not read {zeta_h5_path} "
-		         f"({probe.error}); continuing.")
+		         f"({probe['error']}); continuing.")
 		return
-	existing = probe.mu_extent          # μ off the ζ BLOCK (dispatch: public API)
-	zeta_done = probe.zeta_done         # isdf_header/zeta_is_done
-	header_grid = probe.r_mu_fft_idx    # isdf_header/centroids/r_mu_fft_idx
+	existing = probe["mu_extent"]          # μ off the ζ BLOCK (dispatch: public API)
+	zeta_done = probe["zeta_done"]         # isdf_header/zeta_is_done
+	header_grid = probe["r_mu_fft_idx"]    # isdf_header/centroids/r_mu_fft_idx
 	from file_io.isdf_header import refuse_isdf_lattice
-	refuse_isdf_lattice(probe.centroid_lattice, off_box_lattice(lattice, fft_grid),
+	refuse_isdf_lattice(probe["centroid_lattice"], off_box_lattice(lattice, fft_grid),
 	                    zeta_h5_path)
 	if existing is not None and existing != int(n_rmu):
 		raise ValueError(
@@ -164,9 +176,9 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 		# for box cells); a row at or beyond it proves a different grid.
 		if bool(np.any(header_grid.max(axis=0) >= fg)):
 			raise ValueError(
-				f"{zeta_h5_path} was built on a different FFT grid: its "
+				f"{zeta_h5_path} was built on a different centroid lattice/FFT grid: its "
 				f"centroid indices reach {tuple(header_grid.max(axis=0))} "
-				f"but this run's grid is {tuple(int(v) for v in fg)}.  The "
+				f"but this run's lattice is {tuple(int(v) for v in fg)}.  The "
 				f"pair densities would be sampled at the wrong points.  "
 				f"Delete the stale ζ or use a separate run directory.")
 
@@ -832,6 +844,17 @@ def _transverse_wfn_data(wfn, sym, meta_T, cent_T_idx, cfg, mesh_xy,
 			centroid_indices=cent_T_idx, mesh_xy=mesh_xy)
 	if faces is not None:
 		psi_y, psi_x = faces
+	elif tuple(meta_T.mu_basis.lattice) != tuple(int(v) for v in meta_T.fft_grid):
+		from common.psi_G_store import load_parent_psi_G
+		with timing.section("gw_jax.load_centroid_wfns_current"):
+			psi_y, psi_x = load_parent_psi_G(
+				wfn=wfn, mesh_xy=mesh_xy, meta=meta_T,
+				band_range=band_slices.full_range,
+				band_chunk=int(band_chunk_size),
+				centroid_indices=cent_T_idx, placement="none",
+				bispinor=True, bispinor_lift=representation.current_lift,
+				k_domain=sym.parent_k_domain).faces
+		wfn.release_read_staging()
 	else:
 		with timing.section("gw_jax.load_centroid_wfns_current"):
 			psi_y, psi_x = load_centroids_band_chunked(
@@ -1513,9 +1536,10 @@ def _resolve_zeta_fit_contract(
 		zeta_edge, logical_band_stop,
 		logical_left_stop=logical_left_stop, log=print_fn)
 
-	zeta_h5_path = os.path.join(tmp_dir, "zeta_q.h5")
+	from file_io.paths import resolve_zeta_path
+	zeta_read_path = resolve_zeta_path(tmp_dir, mu_l=0, for_write=False)
 	_check_zeta_h5_matches_basis(
-		zeta_h5_path, int(meta.n_rmu), print_fn,
+		zeta_read_path, int(meta.n_rmu), print_fn,
 		lattice=meta.mu_basis.lattice, fft_grid=meta.fft_grid)
 	band_norms = getattr(wfn, "band_norms", None)
 
@@ -1552,15 +1576,15 @@ def _resolve_zeta_fit_contract(
 	centroids_transverse = None
 	transverse_identity = None
 	write_ibz_only_transverse = False
+	transverse_read_paths = ()
 	transverse_paths = ()
 	if cfg.bispinor:
 		if not getattr(cfg.paths, "centroids_file_current", None):
 			raise ValueError(
 				"Bispinor calculation requires centroids_file_current in "
 				"cohsex.in (set it to a current-density kmeans output).")
-		from file_io.centroids import load_centroids as _load_cent_pf
-		from runtime.padding import padded_mu_extent
-		_, cent_T_np, n_rmu_T = _load_cent_pf(
+		from file_io.centroids import read_centroid_table as _read_cent_pf
+		_, cent_T_np, lattice_T, n_rmu_T = _read_cent_pf(
 			cfg.paths.centroids_file_current, meta.fft_grid)
 		# Keep the pre-fit contract on the host.  The centroid table becomes a
 		# device array only after the canonical all-channel reuse verdict says
@@ -1576,7 +1600,7 @@ def _resolve_zeta_fit_contract(
 		         f"action is monomial in it; symmetry_maps.select_current_basis)")
 		from common.centroid_basis import PackedCentroidBasis
 		basis_T = PackedCentroidBasis.build(
-			centroids_transverse, sym, meta.fft_grid, mesh_xy)
+			centroids_transverse, sym, lattice_T, mesh_xy)
 		meta_transverse = replace(
 			meta, n_rmu=int(n_rmu_T), nspinor=4, npol=4, mu_basis=basis_T,
 			n_rmu_padded=basis_T.n_packed)
@@ -1593,8 +1617,8 @@ def _resolve_zeta_fit_contract(
 			"solver_kind": str(solver_kind_T),
 		}
 		write_ibz_only_transverse = write_ibz_only_charge
-		transverse_paths = tuple(
-			os.path.join(tmp_dir, f"zeta_q_mu{mu_L}.h5")
+		transverse_read_paths = tuple(
+			resolve_zeta_path(tmp_dir, mu_l=mu_L, for_write=False)
 			for mu_L in (1, 2, 3))
 
 	representation = resolve_four_current_representation(
@@ -1627,12 +1651,16 @@ def _resolve_zeta_fit_contract(
 		for mu_L in ((1, 2, 3) if cfg.bispinor else ()))
 	q_irr_identity = bool(sym.q_irr_is_full_identity)
 	reuse_charge = _zeta_reuse_ok(
-		zeta_h5_path, provenance, centroid_indices,
+		zeta_read_path, provenance, centroid_indices,
 		print_fn=print_fn,
 		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
 		n_rmu_expected=int(meta.n_rmu),
 		q_irr_is_full_identity=q_irr_identity,
 		mesh=mesh_xy)
+	zeta_h5_path = (
+		zeta_read_path if reuse_charge
+		else resolve_zeta_path(tmp_dir, mu_l=0, for_write=True)
+	)
 	reuse_transverse = tuple(
 		bool(_zeta_reuse_ok(
 			path_T, provenance_T, centroids_transverse,
@@ -1643,7 +1671,12 @@ def _resolve_zeta_fit_contract(
 			q_irr_is_full_identity=q_irr_identity,
 			mesh=mesh_xy))
 		for path_T, provenance_T in
-		zip(transverse_paths, provenance_transverse))
+		zip(transverse_read_paths, provenance_transverse))
+	if cfg.bispinor:
+		transverse_paths = tuple(
+			(read_p if reused else resolve_zeta_path(tmp_dir, mu_l=mu_L, for_write=True))
+			for mu_L, read_p, reused in
+			zip((1, 2, 3), transverse_read_paths, reuse_transverse))
 
 	from common.wfn_layout import band_sphere_spec
 	from runtime.padding import spec_divisor
@@ -1967,11 +2000,10 @@ def _fit_charge_zeta_channel(
             "G-flat chunk plan")
     peak_bytes = 0
     zeta_g = None
-    # zeta_q.h5 is written for the consumers that read it back: the restart /
-    # reuse / BSE bundle (write_restart_tensors).  The four-current V_q takes
-    # its CC tile from the in-memory ζ (``_bispinor_charge_tile``).
-    _write_zeta_file = (bool(getattr(cfg, 'write_restart_tensors', True))
-                        and bool(getattr(cfg, 'write_zeta_file', True)))
+    # zeta_q.h5 is controlled directly by write_zeta_file (decoupled from
+    # write_restart_tensors so an explicit write_zeta_file = true is never
+    # silently ignored).
+    _write_zeta_file = bool(getattr(cfg, 'write_zeta_file', True))
     if _reuse_charge:
         log.info(f"  [zeta reuse] charge ζ accepted at {zeta_h5_path}; "
                  "charge fit skipped independently.")
@@ -2126,7 +2158,7 @@ def _fit_transverse_zeta_channels(
     # for restart or reuse.  With a channel accepted for reuse, the V_q forms
     # the TT tiles from files, so the fresh channels write theirs.
     tt_from_fit = len(missing) == 3
-    write_T = (bool(getattr(cfg, 'write_restart_tensors', True))
+    write_T = (bool(getattr(cfg, 'write_zeta_file', True))
                or not tt_from_fit)
     _parent_psi_arg = parent_psi
     parent_psi = None
@@ -2321,8 +2353,12 @@ from .gw_init_vcoul import (
 	_vcoul_bvec_and_cutoff,
 	_vcoul_geometry_and_budget,
 	_vcoul_transverse_inputs,
+	clear_screened_coulomb,
 	compute_V_q,
+	is_split_screened_coulomb,
 	precompile_coulomb_wedge_ahead,
+	register_screened_coulomb,
+	resolve_screened_coulomb_cutoff,
 )
 
 
@@ -3647,15 +3683,22 @@ def _should_use_lazy_disk_v_restart(
 
 def _prepare_fresh_coulomb(
         basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym,
-        wfn, zeta_path, *, write_v_file=True, return_host_spill: bool = False):
+        wfn, zeta_path, *, write_v_file=True, return_host_spill: bool = False,
+        return_v_scr: bool = False):
     """Produce Coulomb tensors and their canonical Gamma vectors."""
     from common.collectives import is_host_spill
-    V_qmunu, G0, head_channel, photon_g0_vectors = compute_V_q(
+    _res = compute_V_q(
     	zeta_path, wfn, meta, mesh_xy, cfg,
     	mem_est=mem_est, print_fn=print0,
     	bgw_v_grid_fn=bgw_v_grid_fn,
     	sym=sym, centroid_indices=centroid_indices, write_v_file=write_v_file,
-    	return_host_spill=bool(return_host_spill))
+    	return_host_spill=bool(return_host_spill),
+    	return_v_scr=bool(return_v_scr))
+    if return_v_scr:
+        V_qmunu, V_q_scr, G0, head_channel, photon_g0_vectors = _res
+    else:
+        V_qmunu, G0, head_channel, photon_g0_vectors = _res
+        V_q_scr = V_qmunu
     if photon_g0_vectors is not None:
     	photon_g0_vectors = tuple(
     		(meta.mu_basis if channel == 0 else basis_T).pack_axis(vector, -1)
@@ -3663,6 +3706,8 @@ def _prepare_fresh_coulomb(
     _v_val = getattr(V_qmunu, 'values', V_qmunu)
     if debug_print_enabled() and not is_host_spill(_v_val):
         jax.block_until_ready(_v_val)
+    if return_v_scr:
+        return (V_qmunu, V_q_scr, G0, head_channel, photon_g0_vectors)
     return (V_qmunu, G0, head_channel, photon_g0_vectors)
 
 
@@ -3688,7 +3733,8 @@ def _write_fresh_restart(
         get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
         tensors_filename, transverse_wfn_data, wfn, wfns_transverse,
-        *, async_close: bool = False):
+        *, async_close: bool = False, V_q_scr=None,
+        zeta_fit_provenance=None, zeta_cutoff_ry: float | None = None):
     """Write the authenticated schema-v3 Coulomb + parent-face restart bundle in ONE SlabIO open.
 
     Schema v3 writes ONLY ``psi_parent_y`` (and ``psi_parent_y_transverse``),
@@ -3706,11 +3752,14 @@ def _write_fresh_restart(
     _qirr = resolve_restart_q_storage_for_run(
         cfg, sym=sym, centroid_indices=centroid_indices,
         lattice=meta.mu_basis.lattice, print_fn=print0)
-    # Drain the pre-unfold capture unconditionally so a disabled restart writer
-    # never retains canonical V_qmunu across Stages 2-4.
+    # Drain pre-unfold & slab-shell captures unconditionally so a disabled
+    # restart writer never retains Stage-1E spills across Stages 2-4.
+    from .lr_channels import take_zeta_vq_lr
     _captured_v = take_pre_unfold("V_qmunu")
+    _captured_v_scr = take_pre_unfold("V_qmunu_scr")
+    _zeta_vq_lr = take_zeta_vq_lr()
     if not _write_restart:
-        del _captured_v
+        del _captured_v, _captured_v_scr, _zeta_vq_lr
         return None
 
     from file_io import coulomb_policy_from_config
@@ -3723,6 +3772,9 @@ def _write_fresh_restart(
     if (_bare_lr is not None
             and int(_bare_lr.get("n_rmu", -1)) != int(meta.n_rmu)):
         _bare_lr = None
+    if (_zeta_vq_lr is not None
+            and int(_zeta_vq_lr.get("n_rmu_logical", -1)) != int(meta.n_rmu)):
+        _zeta_vq_lr = None
 
     _qirr = _qirr.with_capture(_captured_v)
     del _captured_v
@@ -3732,6 +3784,33 @@ def _write_fresh_restart(
             if _qirr.store_wedge and _qirr.capture is not None
             else (_full_coulomb_for_restart(V_qmunu, mesh_xy)
                   if hasattr(V_qmunu, 'values') else V_qmunu))
+    _has_split_v_scr = (V_q_scr is not None and V_q_scr is not V_qmunu)
+    V_scr_for_write = None
+    V_scr_ibz_for_write = None
+    if _has_split_v_scr:
+        if _qirr.store_wedge and _captured_v_scr is not None:
+            V_scr_ibz_for_write = _captured_v_scr.X_ibz
+        else:
+            V_scr_for_write = (
+                _full_coulomb_for_restart(V_q_scr, mesh_xy)
+                if hasattr(V_q_scr, 'values') else V_q_scr)
+    del _captured_v_scr
+    _rmu_idx_host = (
+        np.asarray(jax.device_get(centroid_indices), dtype=np.int32)
+        if centroid_indices is not None else None)
+    _rmu_attrs = (
+        {
+            "centroid_lattice": tuple(int(v) for v in meta.mu_basis.lattice),
+            "fft_grid": tuple(int(v) for v in meta.fft_grid),
+        }
+        if _rmu_idx_host is not None else None)
+    _sym_mats = (
+        np.asarray(sym.sym_matrices, dtype=np.int32)
+        if (sym is not None and getattr(sym, "sym_matrices", None) is not None)
+        else None)
+    _zcut_meta = (
+        float(zeta_cutoff_ry) if zeta_cutoff_ry is not None
+        else float(cfg.head.zeta_cutoff if getattr(getattr(cfg, "head", None), "zeta_cutoff", None) is not None else wfn.ecutwfc))
     parent_T = None if wfns_transverse is None else wfns_transverse.green_parent
     basis_T = (None if transverse_wfn_data is None
                else transverse_wfn_data['meta'].mu_basis)
@@ -3783,11 +3862,18 @@ def _write_fresh_restart(
         sections=("wfn", "basis", "coulomb", "window"),
         extras=_art_id_extras,
     )
+    from file_io.paths import resolve_v_bispinor_path
+    _v_bispinor_receipt_path = (
+        resolve_v_bispinor_path(os.path.dirname(tensors_filename), for_write=False)
+        if wfns_transverse is not None else None
+    )
     session = open_restart_bundle_v3_session(
         tensors_filename,
         n_rmu_logical=int(meta.n_rmu),
         coulomb_policy=coulomb_policy_from_config(cfg, meta),
         V_qmunu=V_for_write,
+        V_qmunu_scr=V_scr_for_write,
+        V_qmunu_scr_ibz=V_scr_ibz_for_write,
         G0_mu_nu=G0,
         enk_full=enk_full,
         psi_parent_y=_to_file_order(sigma_parent_carrier.psi_nmu, (3,)),
@@ -3807,8 +3893,7 @@ def _write_fresh_restart(
         charge_zeta_identity=charge_zeta_identity_receipt,
         bispinor_v_receipt=(
             None if wfns_transverse is None else
-            read_bispinor_v_receipt(os.path.join(
-                os.path.dirname(tensors_filename), "v_q_bispinor.h5"))),
+            read_bispinor_v_receipt(_v_bispinor_receipt_path)),
         band_slices=band_slices,
         zeta_fit_windows=zeta_fit_band_ranges(
             band_slices,
@@ -3818,6 +3903,12 @@ def _write_fresh_restart(
         qirr=_qirr,
         file_attrs=file_attrs,
         bare_lr_channels=_bare_lr,
+        zeta_vq_lr=_zeta_vq_lr,
+        zeta_fit_provenance=zeta_fit_provenance,
+        zeta_cutoff_ry=_zcut_meta,
+        r_mu_fft_idx=_rmu_idx_host,
+        r_mu_fft_idx_attrs=_rmu_attrs,
+        sym_matrices=_sym_mats,
         artifact_identity=_restart_art_id,
     )
     if session is not None:
@@ -3834,7 +3925,8 @@ def _prepare_fresh_isdf(
         print0, representation, resolve_restart_q_storage_for_run,
         restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
         *, restart_session_out=None,
-        return_v_host_spill: bool | None = None):
+        return_v_host_spill: bool | None = None,
+        state_out: dict | None = None):
     """Produce the fitted Coulomb and wavefunction state with restart provenance."""
     from common.parallel_transport import bind_wfn_fingerprint
     basis_wfn_fingerprint_binding = bind_wfn_fingerprint(wfn)
@@ -3854,6 +3946,7 @@ def _prepare_fresh_isdf(
         load_centroids_band_chunked, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn)
     zeta_path = None
     V_qmunu = None
+    V_q_scr = None
     try:
         (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
             WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
@@ -3913,26 +4006,31 @@ def _prepare_fresh_isdf(
             if (_v_host_spill or _vq_b_host)
             else (_vq_f + 2.0 * _vq_qm + _vq_m)
         )
+        _vq_split_scr = is_split_screened_coulomb(cfg, wfn)
+        _vq_host_mult = 2.0 if _vq_split_scr else 1.0
         with vacate_psi_faces_for_class2(
             (None if cfg.bispinor else sigma_parent_carrier),
             mesh_xy,
             estimated_peak_with_f=_vq_peak_est,
             pending_host_growth_bytes=(
-                0.0 if _vq_will_disk else (_vq_qm if _v_host_spill else 0.0)
+                0.0 if _vq_will_disk else (_vq_host_mult * _vq_qm if _v_host_spill else 0.0)
             ),
             stage_label="V_q",
         ):
-            (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
+            (V_qmunu, V_q_scr, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
                 basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
                 zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
-                return_host_spill=_v_host_spill)
+                return_host_spill=_v_host_spill, return_v_scr=True)
         restart_session = _write_fresh_restart(
             G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
             basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
             get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
             restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
             tensors_filename, transverse_wfn_data, wfn, wfns_transverse,
-            async_close=(restart_session_out is not None))
+            async_close=(restart_session_out is not None),
+            V_q_scr=V_q_scr,
+            zeta_fit_provenance=getattr(zeta_contract, "provenance", None),
+            zeta_cutoff_ry=float(zeta_contract.zeta_cutoff))
         if restart_session_out is not None and restart_session is not None:
             restart_session_out.append(restart_session)
     except BaseException:
@@ -3964,6 +4062,11 @@ def _prepare_fresh_isdf(
                 _rel_spill(getattr(V_qmunu, "values", V_qmunu))
             except BaseException as _cleanup_exc:
                 log.debug("error unwind: release_host_spill(V_qmunu) failed: %s", _cleanup_exc)
+        if V_q_scr is not None and V_q_scr is not V_qmunu:
+            try:
+                _rel_spill(getattr(V_q_scr, "values", V_q_scr))
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: release_host_spill(V_q_scr) failed: %s", _cleanup_exc)
         raise
     if ((hasattr(zeta_path, 'contract_v') or cfg.bispinor)
             and jax.process_index() == 0):
@@ -3976,6 +4079,9 @@ def _prepare_fresh_isdf(
         log.debug("  μ-batch timing through V_q (rank 0, s):\n" + "\n".join(_rows))
     timing.stage_wait(V_qmunu)
     log.debug("  Chunked ISDF path complete")
+    if state_out is not None:
+        state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
+        state_out["zeta_backfilled"] = False
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
@@ -3985,16 +4091,10 @@ def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
     if not getattr(cfg.paths, "centroids_file_current", None):
         raise ValueError(
             "bispinor restart requires centroids_file_current in the input deck.")
-    from file_io.centroids import load_centroids as _load_cent_r
-    _, cent_T_np, n_rmu_T = _load_cent_r(
+    from file_io.centroids import read_centroid_table as _read_cent_r
+    _, cent_T_np, lattice_T_file, n_rmu_T = _read_cent_r(
         cfg.paths.centroids_file_current, meta.fft_grid)
-    if sym is not None and mesh_xy is not None:
-        from common.centroid_basis import PackedCentroidBasis
-        basis_T_chk = PackedCentroidBasis.build(
-            np.asarray(cent_T_np, dtype=np.int32), sym, meta.fft_grid, mesh_xy)
-        lattice_T = basis_T_chk.lattice
-    else:
-        lattice_T = meta.fft_grid
+    lattice_T = tuple(int(v) for v in np.asarray(lattice_T_file).reshape(3))
     return {
         "n_rmu": int(n_rmu_T),
         "centroids_md5": _centroid_table_md5(
@@ -4203,6 +4303,9 @@ def _read_authenticated_restart(
         wfn=None, sym=None, centroid_indices=None, basis_wfn_fingerprint_binding=None):
     """Produce the validated stored tensors and their charge zeta identity."""
     _load_kw = {"lazy_disk_v": True} if lazy_disk_v else {}
+    _split_v_scr = is_split_screened_coulomb(cfg, wfn)
+    if _split_v_scr:
+        _load_kw["require_v_scr"] = True
     _derive_mun = (
         bool(getattr(cfg, "bispinor", False))
         or int(mesh_xy.shape["x"]) != int(mesh_xy.shape["y"]))
@@ -4229,6 +4332,7 @@ def _read_authenticated_restart(
             basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding,
         )
         V_qmunu = rs.V_qmunu
+        V_qmunu_scr = getattr(rs, "V_qmunu_scr", None) if _split_v_scr else None
         log.info("  Loaded restart tensors from H5.")
         from common import sanity
         from common.collectives import is_host_spill
@@ -4269,6 +4373,23 @@ def _read_authenticated_restart(
         sanity.check_positive(
         	"restart V_q[q=0] trace",
             _vq0_trace, print_fn=print0)
+        if V_qmunu_scr is not None:
+            _vs_inner = getattr(V_qmunu_scr, "values", V_qmunu_scr)
+            if is_disk_v_source(_vs_inner):
+                _q0_s = int(V_qmunu_scr.irr_idx[0]) if isinstance(V_qmunu_scr, QirrOperator) else 0
+                _vs0 = _vs_inner.read_1q_3d(_q0_s)
+                try:
+                    sanity.check_finite("restart V_q_scr[q=0]", _vs0, print_fn=print0)
+                finally:
+                    if isinstance(_vs0, jax.Array) and not _vs0.is_deleted():
+                        _vs0.delete()
+            elif isinstance(V_qmunu_scr, QirrOperator):
+                _s_stats, _, _, _, _ = _canonical_coulomb_stats(
+                    V_qmunu_scr, tuple(meta.kgrid), reciprocity=False,
+                    return_gamma_checks=True, return_gamma=False)
+                sanity.report_finite_stats("restart V_q_scr", _s_stats, print_fn=print0)
+            elif not is_host_spill(V_qmunu_scr):
+                sanity.check_finite("restart V_q_scr", V_qmunu_scr, print_fn=print0)
         sanity.check_finite("restart ψ (psi_parent_y)",
                             rs.psi_nmu_parent, print_fn=print0)
         if rs.psi_mun_parent is not None:
@@ -4277,12 +4398,13 @@ def _read_authenticated_restart(
         sanity.check_finite("restart E_nk", rs.enk_full, print_fn=print0)
     except BaseException:
         from common.collectives import is_disk_spill as _is_ds_r, release_host_spill as _rel_hs_r
-        _v_leak = getattr(getattr(rs, "V_qmunu", None), "values", getattr(rs, "V_qmunu", None))
-        if _is_ds_r(_v_leak):
-            try:
-                _rel_hs_r(_v_leak)
-            except BaseException as _cleanup_exc:
-                log.debug("error unwind: release_host_spill(rs.V_qmunu) failed: %s", _cleanup_exc)
+        for _v_cand in (getattr(rs, "V_qmunu", None), getattr(rs, "V_qmunu_scr", None)):
+            _v_leak = getattr(_v_cand, "values", _v_cand)
+            if _is_ds_r(_v_leak):
+                try:
+                    _rel_hs_r(_v_leak)
+                except BaseException as _cleanup_exc:
+                    log.debug("error unwind: release_host_spill(rs.V) failed: %s", _cleanup_exc)
         raise
     return (rs, charge_zeta_identity_receipt, V_qmunu)
 
@@ -4427,8 +4549,8 @@ def _restart_current_carrier(
     			"bispinor restart requires centroids_file_current "
     			"in the input file (same requirement as the "
     			"non-restart bispinor path).")
-    	from file_io.centroids import load_centroids as _load_cent
-    	_, _cent_T_idx_now, _n_rmu_curr_now = _load_cent(
+    	from file_io.centroids import read_centroid_table as _read_cent
+    	_, _cent_T_idx_now, _lattice_T_now, _n_rmu_curr_now = _read_cent(
     		cfg.paths.centroids_file_current, meta.fft_grid)
     	if int(_n_rmu_curr_now) != int(rs.n_rmu_transverse_disk):
     		raise ValueError(
@@ -4444,7 +4566,7 @@ def _restart_current_carrier(
     	transverse_basis_receipt = None
     	from common.centroid_basis import PackedCentroidBasis
     	basis_T = PackedCentroidBasis.build(
-    		_cent_T_idx_now, sym, meta.fft_grid, mesh_xy)
+    		_cent_T_idx_now, sym, _lattice_T_now, mesh_xy)
     	_n_rmu_T_padded = basis_T.n_packed
     	meta_restart_transverse = replace(
     		meta, n_rmu=int(_n_rmu_curr_now), mu_basis=basis_T,
@@ -4536,13 +4658,197 @@ def _restart_gamma_vectors(
             for vector, basis in zip(read_photon_gamma(tmp_dir, mesh_xy, bases), bases))
     return (photon_g0_vectors)
 
+def _backfill_missing_zeta_on_restart(
+        *, wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_dir,
+        sigma_parent_carrier, wfns_transverse=None, print0=print) -> bool:
+    """Backfill missing/stale ``zeta_q.h5`` (and transverse ``zeta_q_mu*.h5``) on restart.
+
+    Triggered only when ``restart = true`` and ``write_zeta_file = true``.
+    Uses the already-loaded parent wavefunction faces to run
+    ``fit_zeta_to_h5(..., write_zeta_file=True, defer_zeta_write=False)`` with
+    ZERO ``V_q`` recompute and WITHOUT opening ``isdf_tensors_*.h5`` in write
+    mode, keeping persisted ``W0_qmunu`` and ``W0_lr`` 100% intact.
+    """
+    if not bool(getattr(cfg, "write_zeta_file", False)):
+        return False
+    zeta_contract = _resolve_zeta_fit_contract(
+        wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices,
+        tmp_dir, print_fn=print0)
+    if zeta_contract.reuse:
+        log.info(
+            f"  [restart zeta] {zeta_contract.zeta_h5_path} already valid; "
+            "backfill skipped."
+        )
+        return False
+
+    from common.gamma_matrices import set_gamma_contract_mode
+    from gw.isdf_fitting import fit_zeta_to_h5
+    from file_io.isdf_header import stamp_fit_provenance
+
+    representation = resolve_four_current_representation(
+        cfg.bispinor, cfg.bispinor_gw)
+    set_gamma_contract_mode(cfg.backend.gamma_contract_mode)
+    backfilled = False
+
+    if not zeta_contract.reuse_charge:
+        log.info(
+            f"  [restart zeta backfill] {zeta_contract.zeta_h5_path} missing or stale; "
+            "fitting and writing zeta_q.h5 from loaded parent faces (no V_q recompute)."
+        )
+        _n_q_sel = (
+            int(np.asarray(sym.q_irr_full_idx).shape[0])
+            if zeta_contract.write_ibz_only_charge else int(meta.nk_tot)
+        )
+        _plan_c = sigma_parent_carrier.plan
+        _chunks_c = _plan_route_g_for_channel(
+            meta=meta, cfg=cfg, band_slices=band_slices, mesh_xy=mesh_xy,
+            n_q_selected=_n_q_sel, k_unfold_plan=_plan_c,
+            print_fn=print0,
+            zeta_ngkmax=zeta_sphere_ngkmax(
+                wfn, sym, meta, zeta_contract.zeta_cutoff),
+            psi_ngkmax=int(wfn.ngkmax),
+            psi_cylinder=_route_g_cylinder(wfn, meta),
+            n_vertex=1)
+        _zetas = {}
+        try:
+            with timing.section("gw_jax.restart_zeta_backfill"), \
+                 jax_profile.trace_section("restart_zeta_backfill"):
+                _, _zetas = fit_zeta_to_h5(
+                    wfn=wfn, sym=sym, meta=meta,
+                    centroid_indices=centroid_indices, mesh_xy=mesh_xy,
+                    output_files={0: zeta_contract.zeta_h5_path},
+                    bispinor=bool(int(meta.nspinor) == 4),
+                    band_range_left=zeta_contract.band_range_left,
+                    band_range_right=zeta_contract.band_range_right,
+                    band_norms=zeta_contract.band_norms,
+                    zeta_rcond=cfg.backend.zeta_rcond,
+                    write_ibz_only=zeta_contract.write_ibz_only_charge,
+                    zeta_cutoff_ry=zeta_contract.zeta_cutoff,
+                    layout="face",
+                    print_fn=print0,
+                    bispinor_lift=representation.charge_lift,
+                    k_unfold_plan=_plan_c,
+                    psi_nmu_parent=sigma_parent_carrier.psi_nmu,
+                    psi_mun_parent=sigma_parent_carrier.psi_mun,
+                    psi_faces_carrier=(
+                        None if cfg.bispinor else sigma_parent_carrier),
+                    mubatch_plan=_chunks_c.get("mubatch"),
+                    parent_psi=None,
+                    precomputed_zstores=None,
+                    release_host_psi=True,
+                    write_zeta_file=True,
+                    defer_zeta_write=False,
+                )
+        finally:
+            for _zg in _zetas.values():
+                if _zg is not None and hasattr(_zg, "close"):
+                    _zg.close()
+        _gate_fresh_zeta_rank_findings(
+            "the restart ζ backfill's rank truncation", print_fn=print0)
+        rank0_transaction(
+            zeta_contract.zeta_h5_path,
+            stage="restart_zeta_backfill_provenance",
+            write=lambda: stamp_fit_provenance(
+                zeta_contract.zeta_h5_path, zeta_contract.provenance),
+        )
+        backfilled = True
+
+    if cfg.bispinor and not all(zeta_contract.reuse_transverse):
+        missing_T = [
+            mu for mu in (1, 2, 3)
+            if not zeta_contract.reuse_transverse[mu - 1]
+        ]
+        parent_T = getattr(wfns_transverse, "green_parent", None)
+        if parent_T is None:
+            raise ValueError(
+                "GATE restart_zeta_backfill_missing_transverse_carrier: "
+                "cannot backfill transverse zeta_q_mu{1,2,3}.h5 without a loaded "
+                "transverse parent carrier."
+            )
+        _meta_T = zeta_contract.meta_transverse
+        _cent_T_idx = np.asarray(zeta_contract.centroids_transverse, dtype=np.int32)
+        _n_q_sel_T = (
+            int(np.asarray(sym.q_irr_full_idx).shape[0])
+            if zeta_contract.write_ibz_only_transverse else int(_meta_T.nk_tot)
+        )
+        _chunks_T = _plan_route_g_for_channel(
+            meta=_meta_T, cfg=cfg, band_slices=band_slices, mesh_xy=mesh_xy,
+            n_q_selected=_n_q_sel_T, k_unfold_plan=parent_T.plan,
+            print_fn=print0,
+            zeta_ngkmax=zeta_sphere_ngkmax(
+                wfn, sym, _meta_T, zeta_contract.zeta_cutoff),
+            psi_ngkmax=int(wfn.ngkmax),
+            psi_cylinder=_route_g_cylinder(wfn, _meta_T),
+            n_vertex=len(missing_T))
+        _zeta_T_paths = {
+            mu: zeta_contract.zeta_transverse_paths[mu - 1]
+            for mu in missing_T
+        }
+        log.info(
+            f"  [restart zeta backfill] transverse μ_L={missing_T} missing or stale; "
+            "fitting and writing transverse zeta files from loaded parent faces."
+        )
+        _zetas_T = {}
+        try:
+            with timing.section("gw_jax.restart_zeta_backfill_transverse"), \
+                 jax_profile.trace_section("restart_zeta_backfill_transverse"):
+                _, _zetas_T = fit_zeta_to_h5(
+                    wfn=wfn, sym=sym, meta=_meta_T,
+                    centroid_indices=_cent_T_idx, mesh_xy=mesh_xy,
+                    output_files=_zeta_T_paths,
+                    k_unfold_plan=parent_T.plan,
+                    psi_nmu_parent=parent_T.psi_nmu,
+                    psi_mun_parent=parent_T.psi_mun,
+                    bispinor=True,
+                    band_range_left=zeta_contract.band_range_left,
+                    band_range_right=zeta_contract.band_range_right,
+                    band_norms=zeta_contract.band_norms,
+                    bispinor_lift=representation.current_lift,
+                    write_ibz_only=zeta_contract.write_ibz_only_transverse,
+                    zeta_cutoff_ry=zeta_contract.zeta_cutoff,
+                    layout="face",
+                    mubatch_plan=_chunks_T.get("mubatch"),
+                    parent_psi=None,
+                    precomputed_zstores=None,
+                    release_host_psi=True,
+                    write_zeta_file=True,
+                    defer_zeta_write=False,
+                    current_basis_rows=_meta_T.current_basis_rows,
+                    print_fn=print0,
+                )
+        finally:
+            for _zg in _zetas_T.values():
+                if _zg is not None and hasattr(_zg, "close"):
+                    _zg.close()
+        for mu in missing_T:
+            _gate_fresh_zeta_rank_findings(
+                f"the restart μ_L={mu} transverse ζ backfill's rank truncation",
+                transverse=True, print_fn=print0)
+            rank0_transaction(
+                _zeta_T_paths[mu],
+                stage=f"restart_zeta_backfill_provenance_mu{mu}",
+                write=(lambda _mu=mu: stamp_fit_provenance(
+                    _zeta_T_paths[_mu],
+                    zeta_contract.provenance_transverse[_mu - 1])),
+            )
+        backfilled = True
+
+    return backfilled
+
+
 def _prepare_restart_isdf(
         WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
         centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors,
         print0, sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn,
-        *, return_v_host_spill: bool | None = None):
+        *, return_v_host_spill: bool | None = None,
+        state_out: dict | None = None):
     """Produce authenticated restarted Coulomb and wavefunction state."""
     head_channel = None
+    if bool(cfg.bispinor):
+        from symmetry_maps import select_current_basis
+        _basis_name, meta.current_basis_rows = select_current_basis(wfn.symmetry())
+        log.debug(f"  current fit basis: {_basis_name} (the physical group's current "
+                  f"action is monomial in it; symmetry_maps.select_current_basis)")
     if str(getattr(cfg.head, 'mc_average_placement', 'off')) != 'off':
     	raise RuntimeError(
     		"mc_average_placement = "
@@ -4570,7 +4876,10 @@ def _prepare_restart_isdf(
         else _should_return_v_host_spill_restart(
             cfg, meta, mesh_xy, sym, return_v_host_spill=return_v_host_spill)
     )
+    _split_v_scr = is_split_screened_coulomb(cfg, wfn)
     V_qmunu = None
+    V_q_scr = None
+    zeta_backfilled = False
     try:
         with timing.section(
                 "gw_jax.restart_load", announce=True,
@@ -4581,6 +4890,17 @@ def _prepare_restart_isdf(
                 lazy_disk_v=_lazy_disk_v,
                 wfn=wfn, sym=sym, centroid_indices=centroid_indices,
                 basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding)
+            if _split_v_scr:
+                V_q_scr = getattr(rs, "V_qmunu_scr", None)
+                if V_q_scr is None:
+                    raise ValueError(
+                        f"GATE restart_missing_v_scr: restart bundle {tensors_filename} does not "
+                        "contain V_qmunu_scr (V_scr_ready is missing or False), but this run uses "
+                        "a split screened_coulomb_cutoff. Re-run with restart = false to build "
+                        "V_qmunu_scr (or unset screened_coulomb_cutoff)."
+                    )
+            else:
+                V_q_scr = V_qmunu
             (_stamped, charge_basis_receipt) = _restart_charge_basis(
                 WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
                 basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
@@ -4670,9 +4990,13 @@ def _prepare_restart_isdf(
                 ("dimensions", f"V_q ({' x '.join(str(d) for d in _v_sh)})"),
             ),
         )
-        _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
+        from file_io.paths import resolve_v_bispinor_path
+        _v_path = resolve_v_bispinor_path(tmp_dir, for_write=False)
+        _v_canon = resolve_v_bispinor_path(tmp_dir, for_write=True)
         from .v_q_bispinor import forget_resident_bispinor_v
         forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
+        if _v_canon != _v_path:
+            forget_resident_bispinor_v(_v_canon)
         from file_io.commit_state import rank0_read_payload
         if cfg.bispinor and rank0_read_payload(
             _v_path, stage="restart_bispinor_v.exists",
@@ -4683,16 +5007,25 @@ def _prepare_restart_isdf(
                                        _bispinor_v_policy(cfg, meta))
         (photon_g0_vectors) = _restart_gamma_vectors(
             _to_run_order, basis_T, cfg, mesh_xy, meta, photon_g0_vectors, tmp_dir)
+        zeta_backfilled = _backfill_missing_zeta_on_restart(
+            wfn=wfn, sym=sym, meta=meta, centroid_indices=centroid_indices,
+            mesh_xy=mesh_xy, cfg=cfg, band_slices=band_slices, tmp_dir=tmp_dir,
+            sigma_parent_carrier=sigma_parent_carrier,
+            wfns_transverse=wfns_transverse, print0=print0)
     except BaseException:
-        if V_qmunu is not None:
-            from common.collectives import is_disk_spill as _is_ds_pr, release_host_spill as _rel_hs_pr
-            _v_pr_val = getattr(V_qmunu, "values", V_qmunu)
-            if _is_ds_pr(_v_pr_val):
-                try:
-                    _rel_hs_pr(_v_pr_val)
-                except BaseException as _cleanup_exc:
-                    log.debug("error unwind: release_host_spill(V_qmunu) in _prepare_restart_isdf failed: %s", _cleanup_exc)
+        from common.collectives import is_disk_spill as _is_ds_pr, release_host_spill as _rel_hs_pr
+        for _v_pr in (V_qmunu, (V_q_scr if V_q_scr is not V_qmunu else None)):
+            if _v_pr is not None:
+                _v_pr_val = getattr(_v_pr, "values", _v_pr)
+                if _is_ds_pr(_v_pr_val):
+                    try:
+                        _rel_hs_pr(_v_pr_val)
+                    except BaseException as _cleanup_exc:
+                        log.debug("error unwind: release_host_spill(V) in _prepare_restart_isdf failed: %s", _cleanup_exc)
         raise
+    if state_out is not None:
+        state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
+        state_out["zeta_backfilled"] = bool(zeta_backfilled)
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _make_restart_session_closer(
@@ -4774,6 +5107,17 @@ def prepare_isdf_and_wavefunctions(
 	from .restart_q_storage import (resolve_restart_q_storage_for_run,
 	                                take_pre_unfold)
 	refuse_unsupported_bispinor_gw(cfg)
+	_head_cfg = getattr(cfg, "head", None)
+	_scr_raw = getattr(_head_cfg, "screened_coulomb_cutoff", None)
+	_bare_ry = None
+	_scr_ry = None
+	_split_v_scr = False
+	if _scr_raw is not None or (
+		_head_cfg is not None
+		and (getattr(_head_cfg, "bare_coulomb_cutoff", None) is not None
+		     or (wfn is not None and getattr(wfn, "ecutwfc", None) is not None))
+	):
+		_bare_ry, _scr_ry, _split_v_scr = resolve_screened_coulomb_cutoff(cfg, wfn)
 	from file_io.wfn_basis import WavefunctionBasisReceipt
 	representation = resolve_four_current_representation(
 		cfg.bispinor, cfg.bispinor_gw)
@@ -4818,7 +5162,10 @@ def prepare_isdf_and_wavefunctions(
 		shape_box=_restart_shapes,
 	)
 	_session_error = None
+	_isdf_extra: dict = {}
 	V_qmunu = None
+	V_q_scr = None
+	zeta_backfilled = False
 	try:
 		if not cfg.restart:
 		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_fresh_isdf(
@@ -4827,13 +5174,17 @@ def prepare_isdf_and_wavefunctions(
 		        print0, representation, resolve_restart_q_storage_for_run,
 		        restart_tensor_writes_enabled, sym, take_pre_unfold, tensors_filename, tmp_dir, wfn,
 		        restart_session_out=_restart_sessions,
-		        return_v_host_spill=return_v_host_spill)
+		        return_v_host_spill=return_v_host_spill,
+		        state_out=_isdf_extra)
 		else:
 		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_restart_isdf(
 		        WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
 		        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
 		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn,
-		        return_v_host_spill=return_v_host_spill)
+		        return_v_host_spill=return_v_host_spill,
+		        state_out=_isdf_extra)
+		V_q_scr = _isdf_extra.get("V_q_scr") if _split_v_scr else None
+		zeta_backfilled = bool(_isdf_extra.get("zeta_backfilled", False))
 		if _restart_sessions:
 			_v_val_s = getattr(V_qmunu, "values", V_qmunu)
 			_restart_shapes["v_shape"] = tuple(
@@ -4859,8 +5210,9 @@ def prepare_isdf_and_wavefunctions(
 		if _is_ds_sel(_v_before_val) and _v_before_val is not getattr(V_qmunu, "values", V_qmunu):
 			_rel_hs_sel(_v_before_val)
 		del _v_before_select, _v_before_val
+		from file_io.paths import resolve_v_bispinor_path
 		from .v_q_bispinor import ResidentBispinorV, bispinor_v_source
-		_res_v = (bispinor_v_source(os.path.join(tmp_dir, "v_q_bispinor.h5"))
+		_res_v = (bispinor_v_source(resolve_v_bispinor_path(tmp_dir, for_write=False))
 		          if cfg.bispinor else None)
 		_v_consume = not (
 		    isinstance(_res_v, ResidentBispinorV)
@@ -4868,6 +5220,25 @@ def prepare_isdf_and_wavefunctions(
 		)
 		V_qmunu = _coulomb_on_wedge(
 		    V_qmunu, q_tables=_coulomb_q_tables, meta=meta, consume=_v_consume)
+		if _split_v_scr and V_q_scr is not None and V_q_scr is not V_qmunu:
+			_vs_before_select = V_q_scr
+			V_q_scr, _coulomb_q_tables_scr = _select_coulomb_q_rows(
+			    V_q_scr, sym=sym, centroid_indices=centroid_indices, meta=meta)
+			_vs_before_val = getattr(_vs_before_select, "values", _vs_before_select)
+			if _is_ds_sel(_vs_before_val) and _vs_before_val is not getattr(V_q_scr, "values", V_q_scr):
+				_rel_hs_sel(_vs_before_val)
+			del _vs_before_select, _vs_before_val
+			V_q_scr = _coulomb_on_wedge(
+			    V_q_scr, q_tables=_coulomb_q_tables_scr, meta=meta, consume=_v_consume)
+		else:
+			V_q_scr = V_qmunu
+		register_screened_coulomb(
+		    V_q_scr,
+		    split=bool(_split_v_scr and V_q_scr is not V_qmunu),
+		    scr_ry=_scr_ry,
+		    bare_ry=_bare_ry,
+		    tensors_filename=tensors_filename,
+		)
 		if green_parent_carrier is not None:
 			wfns = replace(wfns, green_parent=green_parent_carrier)
 		for family, bundle in (("charge", wfns), ("current", wfns_transverse)):
@@ -4891,14 +5262,16 @@ def prepare_isdf_and_wavefunctions(
 				wfns_transverse, transverse_basis_receipt))
 	except BaseException as _exc:
 		_session_error = _exc
-		if V_qmunu is not None:
-			from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
-			_v_err_val = getattr(V_qmunu, "values", V_qmunu)
-			if _is_ds_err(_v_err_val):
-				try:
-					_rel_hs_err(_v_err_val)
-				except BaseException as _cleanup_exc:
-					log.debug("error unwind: release_host_spill(V_qmunu) failed: %s", _cleanup_exc)
+		clear_screened_coulomb()
+		from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
+		for _v_err in (V_qmunu, (V_q_scr if V_q_scr is not V_qmunu else None)):
+			if _v_err is not None:
+				_v_err_val = getattr(_v_err, "values", _v_err)
+				if _is_ds_err(_v_err_val):
+					try:
+						_rel_hs_err(_v_err_val)
+					except BaseException as _cleanup_exc:
+						log.debug("error unwind: release_host_spill(V) failed: %s", _cleanup_exc)
 		raise
 	finally:
 		try:
@@ -4917,6 +5290,8 @@ def prepare_isdf_and_wavefunctions(
 				backend_module("cusolvermp").release_cusolvermp_workspace()
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
+		V_q_scr=V_q_scr,
+		zeta_backfilled=bool(zeta_backfilled),
 		wf_bundle=wfns,
 		wf_bundle_transverse=wfns_transverse,
 		mu_bases=(meta.mu_basis, basis_T),
@@ -5086,6 +5461,10 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
     meta.coarse_class = coarse
     meta.bispinor = charge_bispinor
     if bool(config.bispinor):
+        from symmetry_maps import select_current_basis
+        _basis_name, meta.current_basis_rows = select_current_basis(wfn.symmetry())
+        log.debug(f"  current fit basis: {_basis_name} (the physical group's current "
+                  f"action is monomial in it; symmetry_maps.select_current_basis)")
         meta.transverse_exchange = bool(config.bispinor_transverse_exchange)
         meta.transverse_exchange_skip_bands = transverse_exchange_skip_bands(
             config, wfn, print0)

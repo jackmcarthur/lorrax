@@ -55,6 +55,7 @@ from isdf.galerkin import (
     fit_galerkin_basis,
     galerkin_rank_record,
     htransform_node_budget,
+    read_embedded_nodes,
     read_galerkin_basis,
     spinor_band_count,
     verify_lower_manifold_split,
@@ -209,9 +210,11 @@ def _build_mesh_xy() -> Mesh:
     return resolve_mesh()
 
 
-# The deck's own Galerkin basis artifact, resolved beside the input deck.
+# Canonical 1.0 interpolation basis cache prefix (``interp_basis_<N>.h5``)
+# and legacy alias (``galerkin_dft.h5``) kept readable for existing runs.
 # A QP run reuses a DFT fit only when this file (or a link the user placed
 # here) carries the exact provenance; no other directory is searched.
+INTERP_BASIS_PREFIX = "interp_basis"
 GALERKIN_BASIS_FILE = "galerkin_dft.h5"
 
 _WARMED_MESH_KEYS: set = set()
@@ -229,21 +232,48 @@ def _prewarm_mesh_cliques(mesh_xy: Mesh) -> None:
     _WARMED_MESH_KEYS.add(mkey)
 
 
-def galerkin_basis_cache_path(input_dir: str, band_range: tuple[int, int], *,
-                              centroid_subset_idx=None) -> str | None:
-    """Resolve a collision-safe Galerkin basis cache path beside ``input_dir``.
+def _read_basis_header_probe(path: str) -> tuple[tuple[int, int] | None, int | None]:
+    """Rank-local probe of ``(band_range, n_nodes)`` from a basis HDF5 file."""
+    try:
+        from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
+        with open_h5_settled(path, "r", settle_s=GUARD_SETTLE_S) as f:
+            stored_br = None
+            if "galerkin_band_range" in f:
+                arr = np.asarray(
+                    f["galerkin_band_range"][()], dtype=np.int64).reshape(-1)
+                if arr.size == 2:
+                    stored_br = (int(arr[0]), int(arr[1]))
+            stored_n = None
+            if "galerkin_node_shape" in f:
+                narr = np.asarray(
+                    f["galerkin_node_shape"][()], dtype=np.int64).reshape(-1)
+                if narr.size >= 1:
+                    stored_n = int(narr[0])
+            return stored_br, stored_n
+    except Exception:
+        return None, None
 
-    - When ``centroid_subset_idx`` is provided (downfolded basis), keys on
-      ``band_range`` and the ordered subset hash:
-      ``galerkin_dft_b<b0>-<b1>_df<hash>.h5``.
-    - Otherwise prefers ``galerkin_dft.h5`` when absent or matching
-      ``band_range``; falls back to ``galerkin_dft_b<b0>-<b1>.h5`` when
-      ``galerkin_dft.h5`` already belongs to a different band window so
-      independent consumers (e.g. ``htransform`` vs ``exciton_bands`` vs
-      ``vq_interp``) never collide and every consumer reuses its own artifact.
-    - Returns ``None`` when the candidate does not exist and ``input_dir`` is
-      not writable.  Rank 0 inspects the filesystem once and broadcasts.
+
+def galerkin_basis_cache_path(input_dir: str, band_range: tuple[int, int], *,
+                              centroid_subset_idx=None,
+                              n_nodes: int | None = None) -> str | None:
+    """Resolve a collision-safe interpolation basis cache path beside ``input_dir``.
+
+    Canonical 1.0 filenames carry the interpolation-point count ``<N>``:
+
+    - Base: ``interp_basis_<N>.h5``
+    - Band-range collision fallback: ``interp_basis_<N>_b<b0>-<b1>.h5``
+    - Downfolded subset: ``interp_basis_<N>_b<b0>-<b1>_df<hash>.h5``
+
+    Readers probe matching ``interp_basis_<N>*.h5`` first, then fall back to
+    legacy ``galerkin_dft*.h5`` (emitting a ``runtime.renames._note``) so
+    existing runs reuse seamlessly.  When ``n_nodes`` is omitted (``None``),
+    any existing matching ``interp_basis_*.h5`` is still preferred before
+    falling back to legacy ``galerkin_dft*.h5`` for backward compatibility.
+    Returns ``None`` when no candidate exists and ``input_dir`` is not
+    writable.  Rank 0 inspects the filesystem once and broadcasts.
     """
+    import re
     from common.collectives import rank0_read
 
     b0, b1 = int(band_range[0]), int(band_range[1])
@@ -252,40 +282,119 @@ def galerkin_basis_cache_path(input_dir: str, band_range: tuple[int, int], *,
     if centroid_subset_idx is not None:
         sel_arr = np.asarray(centroid_subset_idx, dtype=np.int64).ravel()
         sel_tag = hashlib.sha256(sel_arr.tobytes()).hexdigest()[:10]
+    n_int = None if n_nodes is None else int(n_nodes)
 
     def _decide():
-        if sel_tag is not None:
-            candidate = os.path.join(
-                base_dir, f"galerkin_dft_b{b0}-{b1}_df{sel_tag}.h5")
-        else:
-            default_path = os.path.join(base_dir, GALERKIN_BASIS_FILE)
-            candidate = default_path
-            if os.path.isfile(default_path):
-                stored_br = None
-                try:
-                    from file_io.commit_state import open_h5_settled
-                    with open_h5_settled(default_path, "r") as f:
-                        if "galerkin_band_range" in f:
-                            arr = np.asarray(
-                                f["galerkin_band_range"][()], dtype=np.int64).reshape(-1)
-                            if arr.size == 2:
-                                stored_br = (int(arr[0]), int(arr[1]))
-                except Exception:
-                    stored_br = None
-                if stored_br is not None and stored_br != (b0, b1):
-                    candidate = os.path.join(
-                        base_dir, f"galerkin_dft_b{b0}-{b1}.h5")
-        if os.path.isfile(candidate):
-            return candidate
-        if os.path.isdir(base_dir) and os.access(base_dir, os.W_OK | os.X_OK):
-            return candidate
-        return None
+        writable = os.path.isdir(base_dir) and os.access(base_dir, os.W_OK | os.X_OK)
+        if n_int is not None:
+            if sel_tag is not None:
+                new_df = os.path.join(
+                    base_dir,
+                    f"{INTERP_BASIS_PREFIX}_{n_int}_b{b0}-{b1}_df{sel_tag}.h5",
+                )
+                if os.path.isfile(new_df):
+                    return [new_df, None]
+                legacy_df = os.path.join(
+                    base_dir, f"galerkin_dft_b{b0}-{b1}_df{sel_tag}.h5")
+                if os.path.isfile(legacy_df):
+                    _, st_n = _read_basis_header_probe(legacy_df)
+                    if st_n is None or st_n == n_int:
+                        return [legacy_df, [os.path.basename(legacy_df), os.path.basename(new_df)]]
+                return [new_df, None] if writable else [None, None]
 
-    return rank0_read(
-        f"{base_dir}:galerkin_basis_cache_path:b{b0}-{b1}:{sel_tag or 'full'}",
+            new_base = os.path.join(base_dir, f"{INTERP_BASIS_PREFIX}_{n_int}.h5")
+            new_br = os.path.join(
+                base_dir, f"{INTERP_BASIS_PREFIX}_{n_int}_b{b0}-{b1}.h5")
+            target = new_base
+            if os.path.isfile(new_base):
+                st_br, _ = _read_basis_header_probe(new_base)
+                if st_br is None or st_br == (b0, b1):
+                    return [new_base, None]
+                target = new_br
+                if os.path.isfile(new_br):
+                    return [new_br, None]
+
+            # Legacy fallback: reuse matching galerkin_dft*.h5 seamlessly.
+            legacy_base = os.path.join(base_dir, GALERKIN_BASIS_FILE)
+            if os.path.isfile(legacy_base):
+                st_br, st_n = _read_basis_header_probe(legacy_base)
+                if ((st_br is None or st_br == (b0, b1))
+                        and (st_n is None or st_n == n_int)):
+                    return [legacy_base, [os.path.basename(legacy_base), os.path.basename(target)]]
+            legacy_br = os.path.join(base_dir, f"galerkin_dft_b{b0}-{b1}.h5")
+            if os.path.isfile(legacy_br):
+                st_br, st_n = _read_basis_header_probe(legacy_br)
+                if ((st_br is None or st_br == (b0, b1))
+                        and (st_n is None or st_n == n_int)):
+                    return [legacy_br, [os.path.basename(legacy_br), os.path.basename(target)]]
+            return [target, None] if writable else [None, None]
+
+        # n_nodes is None: probe any existing matching interp_basis_<N>*.h5 first.
+        entries = sorted(os.listdir(base_dir)) if os.path.isdir(base_dir) else []
+        if sel_tag is not None:
+            pat_df = re.compile(
+                rf"^{re.escape(INTERP_BASIS_PREFIX)}_\d+_b{b0}-{b1}_df{re.escape(sel_tag)}\.h5$"
+            )
+            for entry in entries:
+                if pat_df.match(entry):
+                    cand = os.path.join(base_dir, entry)
+                    if os.path.isfile(cand):
+                        return [cand, None]
+            legacy_df = os.path.join(
+                base_dir, f"galerkin_dft_b{b0}-{b1}_df{sel_tag}.h5")
+            if os.path.isfile(legacy_df):
+                return [
+                    legacy_df,
+                    [os.path.basename(legacy_df),
+                     f"{INTERP_BASIS_PREFIX}_<N>_b{b0}-{b1}_df{sel_tag}.h5"],
+                ]
+            return [legacy_df, None] if writable else [None, None]
+
+        pat_base = re.compile(rf"^{re.escape(INTERP_BASIS_PREFIX)}_\d+\.h5$")
+        pat_br = re.compile(
+            rf"^{re.escape(INTERP_BASIS_PREFIX)}_\d+_b{b0}-{b1}\.h5$"
+        )
+        fallback_new = None
+        for entry in entries:
+            if pat_base.match(entry):
+                cand = os.path.join(base_dir, entry)
+                if os.path.isfile(cand):
+                    st_br, _ = _read_basis_header_probe(cand)
+                    if st_br == (b0, b1):
+                        return [cand, None]
+                    if st_br is None and fallback_new is None:
+                        fallback_new = cand
+        for entry in entries:
+            if pat_br.match(entry):
+                cand = os.path.join(base_dir, entry)
+                if os.path.isfile(cand):
+                    return [cand, None]
+        if fallback_new is not None:
+            return [fallback_new, None]
+
+        default_path = os.path.join(base_dir, GALERKIN_BASIS_FILE)
+        candidate = default_path
+        if os.path.isfile(default_path):
+            st_br, _ = _read_basis_header_probe(default_path)
+            if st_br is not None and st_br != (b0, b1):
+                candidate = os.path.join(base_dir, f"galerkin_dft_b{b0}-{b1}.h5")
+        if os.path.isfile(candidate):
+            return [
+                candidate,
+                [os.path.basename(candidate), f"{INTERP_BASIS_PREFIX}_<N>.h5"],
+            ]
+        return [candidate, None] if writable else [None, None]
+
+    n_key = "any" if n_int is None else str(n_int)
+    chosen, legacy_note = rank0_read(
+        f"{base_dir}:galerkin_basis_cache_path:b{b0}-{b1}:{sel_tag or 'full'}:n{n_key}",
         stage="galerkin_basis/resolve_path",
         read=_decide,
     )
+    if legacy_note is not None:
+        from runtime import renames
+        renames._note(legacy_note[0], legacy_note[1], "interpolation basis")
+    return chosen
 
 
 def validate_centroid_subset_idx(selection, n_parent: int) -> np.ndarray:
@@ -522,7 +631,8 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                      n_semicore: float = 0.0,
                      centroid_lattice=None,
                      decouple_nodes: bool = False,
-                     return_cache_path: bool = False):
+                     return_cache_path: bool = False,
+                     cache_dir: str | None = None):
     """The node set of the nodal basis, ``(n, 3)`` lattice indices.
 
     Uses Layer-1 :func:`isdf.galerkin.htransform_node_budget` on spinor bands
@@ -533,13 +643,16 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     (rows on their own ``centroid_lattice``); above it an orbit-closed
     density-weighted k-means selection of ``want`` FFT-box points is built
     directly on ``rho_window`` (for ALL ``b0 >= 0``, zero extra WFN reads and
-    zero pair-product QRCP) and cached beside ``basis_path``.  Every rank
-    must enter.
+    zero pair-product QRCP).  Cached nodes are probed from embedded ``/nodes``
+    inside existing ``interp_basis_*.h5`` files first, with read-only legacy
+    fallback to ``galerkin_nodes_*.txt``; no new sidecar ``.txt`` files are
+    written (``write_galerkin_basis`` embeds ``/nodes`` directly inside
+    ``interp_basis_<N>.h5``).  Every rank must enter.
     """
     import hashlib
     import json
     from centroid.kmeans_isdf import KMEANS_VERSION
-    from common.collectives import rank0_atomic_file_transaction, rank0_read
+    from common.collectives import rank0_read
     from common.parallel_transport import wfn_fingerprint
     from isdf.galerkin import KMEANS_ABOVE, NODE_SELECTION_VERSION
     from wfn_loader import WfnLoader
@@ -594,19 +707,81 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                   seed=0, fit_window=[[b0, b1], [b0, b1]])
     key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()
                          ).hexdigest()[:10]
-    tag = f"{want}_b{b0}-{b1}_{wfn_fingerprint(wfn)[:12]}_{key}"
-    cache = (os.path.join(os.path.dirname(os.path.abspath(basis_path)),
-                          f"galerkin_nodes_{tag}.txt")
-             if basis_path is not None else None)
+    wfn_hash = wfn_fingerprint(wfn)
+    tag = f"{want}_b{b0}-{b1}_{wfn_hash[:12]}_{key}"
+    fft_grid_t = tuple(int(v) for v in wfn.fft_grid)
+    nodes_payload = {
+        "selector": selector_name,
+        "version": str(NODE_SELECTION_VERSION),
+        "kmeans_version": str(KMEANS_VERSION),
+        "n_points": int(want),
+        "spinor_bands": int(W),
+        "params_hash": str(key),
+        "wfn_hash": str(wfn_hash),
+        "lattice": fft_grid_t,
+    }
+    if cache_dir is not None:
+        search_dir = os.path.abspath(os.fspath(cache_dir))
+    elif basis_path is not None and basis_path != "auto":
+        bp = os.path.abspath(os.fspath(basis_path))
+        search_dir = bp if os.path.isdir(bp) else os.path.dirname(bp)
+    else:
+        search_dir = None
+    explicit_h5 = (
+        os.path.abspath(os.fspath(basis_path))
+        if (basis_path is not None and basis_path != "auto"
+            and str(basis_path).endswith(".h5"))
+        else None
+    )
     as_nodes = lambda rows: np.asarray(rows, dtype=np.int64).reshape(-1, 3)
-    if cache is not None:
-        rows = rank0_read(cache, stage="htransform_nodes/reuse",
-                          read=lambda: _node_rows(cache))
-        if rows is not None:
+    if search_dir is not None:
+        def _probe_cached_nodes():
+            cands: list[str] = []
+            if explicit_h5 is not None and os.path.isfile(explicit_h5):
+                cands.append(explicit_h5)
+            if os.path.isdir(search_dir):
+                prefix = f"{INTERP_BASIS_PREFIX}_"
+                for entry in sorted(os.listdir(search_dir)):
+                    if (entry.startswith(prefix) and entry.endswith(".h5")
+                            and ".partial." not in entry):
+                        cand = os.path.join(search_dir, entry)
+                        if cand not in cands and os.path.isfile(cand):
+                            cands.append(cand)
+            for cand in cands:
+                try:
+                    embedded = read_embedded_nodes(
+                        cand,
+                        expected_params_hash=key,
+                        expected_wfn_hash=wfn_hash,
+                    )
+                except OSError:
+                    embedded = None
+                if embedded is not None:
+                    return ["embedded", cand, embedded["indices"].tolist()]
+            legacy_txt = os.path.join(search_dir, f"galerkin_nodes_{tag}.txt")
+            rows = _node_rows(legacy_txt)
+            if rows is not None:
+                return ["legacy_txt", legacy_txt, rows]
+            return None
+
+        hit = rank0_read(
+            f"{search_dir}:htransform_nodes:{tag}",
+            stage="htransform_nodes/reuse",
+            read=_probe_cached_nodes,
+        )
+        if hit is not None:
+            src_kind, src_path, rows = hit
             nodes = as_nodes(rows)
-            log(f"  [nodes] REUSED {cache}: {nodes.shape[0]} k-means nodes "
+            if src_kind == "legacy_txt":
+                from runtime import renames
+                renames._note(
+                    os.path.basename(src_path),
+                    f"{INTERP_BASIS_PREFIX}_{nodes.shape[0]}.h5:/nodes",
+                    "interpolation nodes sidecar",
+                )
+            log(f"  [nodes] REUSED {src_path}: {nodes.shape[0]} k-means nodes "
                 f"for {nb} file / {W} spinor bands (budget {want}, N_mu {centroids.shape[0]})")
-            return (nodes, cache) if return_cache_path else nodes
+            return (nodes, nodes_payload) if return_cache_path else nodes
     t0 = time.perf_counter()
     with timing.section("ht.galerkin_kmeans"):
         if use_density_kmeans:
@@ -617,34 +792,15 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                 centroids[:0], centroids, sym_eff,
                 type("_M", (), {"fft_grid": wfn.fft_grid})(),
                 target_n=want)) if sym_eff is not None else centroids[:want]
-    if cache is None:
-        nodes = as_nodes(rank0_read(f"{wfn_path}:htransform_nodes",
-                                    stage="htransform_nodes/broadcast",
-                                    read=local.tolist))
-    else:
-        header = (f"htransform nodes: orbit-closed k-means (symmetric, rho-power "
-                  f"1, fit window {b0}:{b1},{b0}:{b1}), requested {want} "
-                  f"(W={W} spinor bands, floor={budget.floor:.1f}); FFT "
-                  f"indices; WFN {wfn_fingerprint(wfn)}; selector {params}")
-
-        def check(path):
-            if not np.array_equal(np.loadtxt(path, dtype=np.int64, ndmin=2),
-                                  local):
-                raise ValueError(f"htransform node cache {path} does not "
-                                 "read back as written")
-
-        rank0_atomic_file_transaction(
-            cache, stage="htransform_nodes/publish",
-            write=lambda path: np.savetxt(path, local, fmt="%d", header=header),
-            validate_file=check)
-        nodes = as_nodes(rank0_read(cache, stage="htransform_nodes/read",
-                                    read=lambda: _node_rows(cache)))
+    nodes = as_nodes(rank0_read(f"{wfn_path}:htransform_nodes:{tag}",
+                                stage="htransform_nodes/broadcast",
+                                read=local.tolist))
     log(f"  [nodes] k-means: {nodes.shape[0]} orbit-closed nodes for "
         f"{nb} file / {W} spinor bands (L^2 prior {want}, floor "
         f"{budget.floor:.1f}, Weyl {budget.weyl_floor:.0f}, "
         f"f_mat={budget.material_fraction:.2f}) instead of the "
         f"{centroids.shape[0]} ISDF centroids, {time.perf_counter() - t0:.1f} s")
-    return (nodes, cache) if return_cache_path else nodes
+    return (nodes, nodes_payload) if return_cache_path else nodes
 
 
 def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
@@ -661,20 +817,24 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              centroid_lattice=None,
                              decouple_galerkin_nodes: bool | str = False,
                              k_storage: str = "full_bz",
-                             progress_fn=None):
+                             progress_fn=None,
+                             cache_dir: str | None = None,
+                             centroid_subset_idx=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
     ``centroid_indices`` are rows on ``centroid_lattice`` (default: the FFT box).
     The nodes are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
     k-means reads when the bundle has more centroids than the adaptive node
-    budget; ``None`` keeps the centroids).  ``basis_path`` is the one
-    immutable basis artifact this deck owns (the CLI passes
-    ``galerkin_dft.h5`` beside the deck; nothing else is searched).  If it
+    budget; ``None`` keeps the centroids).  ``basis_path`` is either an explicit
+    immutable basis file path, ``"auto"`` (resolved via
+    :func:`galerkin_basis_cache_path` inside ``cache_dir`` using the selected
+    ``n_nodes`` as ``interp_basis_<N>.h5`` with legacy ``galerkin_dft*.h5``
+    fallback), or ``None`` (fit in memory without an artifact).  If the file
     exists and ``read_galerkin_basis`` finds the exact provenance (WFN
     fingerprint, centroids, nodes, band window, grids, selection version), it
     is reused.  A file fitted for other inputs is left untouched and the
-    basis is refit in memory.  With no file the fit is published there.  The
-    log names which case applied.  ``None`` fits without any artifact.
+    basis is refit in memory.  With no file the fit is published there with
+    embedded ``/nodes`` metadata (zero ``galerkin_nodes_*.txt`` sidecars).
     """
     if log_fn is None:
         log_fn = lambda *args, **kwargs: None
@@ -692,37 +852,58 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         (nspinor * int(centroids_arr.shape[0]) < nb_fit)
         if auto_decouple else bool(decouple_galerkin_nodes)
     )
-    node_cache = None
+    auto_path = (basis_path == "auto")
+    nodes_search_dir = (
+        cache_dir if auto_path
+        else (os.path.dirname(os.path.abspath(os.fspath(basis_path)))
+              if basis_path is not None else None)
+    )
+    nodes_payload = None
     if wfn_path is None:
         nodes, node_lat = centroids_arr, cent_lat
     else:
-        nodes, node_cache = htransform_nodes(
+        nodes, nodes_payload = htransform_nodes(
             wfn, centroid_indices, band_range, wfn_path=wfn_path,
-            basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
+            basis_path=(None if auto_path else basis_path),
+            cache_dir=nodes_search_dir,
+            log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
             centroid_lattice=cent_lat,
             decouple_nodes=bool(decouple_flag),
             return_cache_path=True)
+        if not isinstance(nodes_payload, dict):
+            nodes_payload = None
         same_as_centroids = (
             nodes.shape == centroids_arr.shape
             and np.array_equal(nodes, centroids_arr))
         node_lat = cent_lat if same_as_centroids else fft_grid
-    if basis_path is not None:
+    if auto_path:
+        resolved_basis_path = (
+            galerkin_basis_cache_path(
+                cache_dir, band_range,
+                centroid_subset_idx=centroid_subset_idx,
+                n_nodes=int(nodes.shape[0]),
+            )
+            if cache_dir is not None else None
+        )
+    else:
+        resolved_basis_path = os.fspath(basis_path) if basis_path is not None else None
+    if resolved_basis_path is not None:
         from file_io.commit_state import rank0_read_payload
         _basis_exists = bool(rank0_read_payload(
-            basis_path,
+            resolved_basis_path,
             stage="htransform.galerkin_basis.lexists",
-            read=lambda: os.path.lexists(basis_path),
+            read=lambda: os.path.lexists(resolved_basis_path),
             mesh=mesh_xy,
         ))
         publish = not _basis_exists
     else:
         publish = False
-    if basis_path is not None and not publish:
+    if resolved_basis_path is not None and not publish:
         _prewarm_mesh_cliques(mesh_xy)
         try:
             with timing.section("ht.galerkin_load"):
                 basis = read_galerkin_basis(
-                    os.fspath(basis_path), wfn=wfn, meta=meta,
+                    os.fspath(resolved_basis_path), wfn=wfn, meta=meta,
                     centroid_indices=centroid_indices, node_indices=nodes,
                     band_range=band_range, bispinor=bispinor, refit_rcond=qr_eps,
                     mesh_xy=mesh_xy,
@@ -733,12 +914,12 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                     sym=sym,
                     k_storage=k_storage)
         except GalerkinBasisMismatch as exc:
-            log_fn(f"  [galerkin-basis] REFIT: {basis_path} was fitted for "
+            log_fn(f"  [galerkin-basis] REFIT: {resolved_basis_path} was fitted for "
                    f"other inputs ({exc}); fitting in memory, the file is "
                    "left unchanged")
         else:
             log_fn(
-                f"  [galerkin-basis] REUSED {basis_path}: physical rank "
+                f"  [galerkin-basis] REUSED {resolved_basis_path}: physical rank "
                 f"{basis.rank_physical} in carried extent "
                 f"{basis.rank_carrier}, {len(basis.node_indices)} nodes, "
                 f"metric eps {basis.metric_eps:.3e}")
@@ -756,7 +937,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         )
 
     # Fit strictly on IBZ k_domain="ibz" (when sym.nk_red < sym.nk_tot) so
-    # sampling, metric NNLS, Loewdin, and disk galerkin_dft.h5 stay O(nk_irr).
+    # sampling, metric NNLS, Loewdin, and disk interp_basis_<N>.h5 stay O(nk_irr).
     try:
         basis = _fit_ibz(nodes, node_lat)
     except ValueError as exc:
@@ -768,46 +949,65 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                 f"resolve {nb_fit}-band Galerkin Gram; auto-decoupling nodes onto "
                 "the FFT grid"
             )
-            nodes, node_cache = htransform_nodes(
+            nodes, nodes_payload = htransform_nodes(
                 wfn, centroid_indices, band_range, wfn_path=wfn_path,
-                basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
+                basis_path=(None if auto_path else basis_path),
+                cache_dir=nodes_search_dir,
+                log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
                 centroid_lattice=cent_lat, decouple_nodes=True,
                 return_cache_path=True)
+            if not isinstance(nodes_payload, dict):
+                nodes_payload = None
             node_lat = fft_grid
+            if auto_path and cache_dir is not None:
+                resolved_basis_path = galerkin_basis_cache_path(
+                    cache_dir, band_range,
+                    centroid_subset_idx=centroid_subset_idx,
+                    n_nodes=int(nodes.shape[0]),
+                )
+                if resolved_basis_path is not None:
+                    from file_io.commit_state import rank0_read_payload
+                    publish = not bool(rank0_read_payload(
+                        resolved_basis_path,
+                        stage="htransform.galerkin_basis.lexists_decoupled",
+                        read=lambda: os.path.lexists(resolved_basis_path),
+                        mesh=mesh_xy,
+                    ))
+                else:
+                    publish = False
             basis = _fit_ibz(nodes, node_lat)
         else:
             raise
-    if publish:
-        if basis.expanded_from and node_cache is not None:
-            from common.collectives import rank0_atomic_file_transaction
-            expanded_rows = np.asarray(
-                basis.requested_nodes or basis.node_indices, dtype=np.int64
-            ).reshape(-1, 3)
-
-            def _check_expanded(path):
-                if not np.array_equal(
-                        np.loadtxt(path, dtype=np.int64, ndmin=2), expanded_rows):
-                    raise ValueError(
-                        f"expanded node cache {path} does not read back as written")
-
-            rank0_atomic_file_transaction(
-                node_cache, stage="htransform_nodes/layer2_update",
-                write=lambda path: np.savetxt(
-                    path, expanded_rows, fmt="%d",
-                    header=f"htransform nodes: Layer-2 expanded from "
-                           f"{basis.expanded_from} to {expanded_rows.shape[0]} "
-                           f"orbit-closed nodes (eps={basis.metric_eps:.3e})"),
-                validate_file=_check_expanded)
+    if publish and auto_path and cache_dir is not None:
+        final_n = len(basis.requested_nodes or basis.node_indices)
+        if final_n != int(nodes.shape[0]):
+            resolved_basis_path = galerkin_basis_cache_path(
+                cache_dir, band_range,
+                centroid_subset_idx=centroid_subset_idx,
+                n_nodes=int(final_n),
+            )
+            if resolved_basis_path is not None:
+                from file_io.commit_state import rank0_read_payload
+                publish = not bool(rank0_read_payload(
+                    resolved_basis_path,
+                    stage="htransform.galerkin_basis.lexists_expanded",
+                    read=lambda: os.path.lexists(resolved_basis_path),
+                    mesh=mesh_xy,
+                ))
+            else:
+                publish = False
+    if publish and resolved_basis_path is not None:
         with timing.section("ht.galerkin_write"):
             write_galerkin_basis(
-                os.fspath(basis_path), basis, wfn=wfn, meta=meta,
+                os.fspath(resolved_basis_path), basis, wfn=wfn, meta=meta,
                 centroid_indices=centroid_indices, bispinor=bispinor,
                 refit_rcond=qr_eps, mesh_xy=mesh_xy,
-                centroid_lattice=cent_lat, node_lattice=node_lat)
+                centroid_lattice=cent_lat, node_lattice=node_lat,
+                nodes_payload=nodes_payload)
         log_fn(
             f"  [galerkin-basis] FITTED and published physical rank "
-            f"{basis.rank_physical} to {basis_path}")
-    elif basis_path is None:
+            f"{basis.rank_physical} to {resolved_basis_path}")
+    elif resolved_basis_path is None:
         log_fn("  [galerkin-basis] FITTED (no basis artifact requested)")
     if k_storage == "full_bz" and basis.is_ibz:
         from isdf.galerkin import unfold_galerkin_basis
@@ -3773,71 +3973,235 @@ def _apply_qp_block_2d_kernel(mesh_xy: Mesh, band_offset: int, nb_qp: int,
                     tuple(out_spec)), _build)
 
 
-def _read_qp_rotations_metadata_and_slab_u(path: str, mesh_xy: Mesh,
-                                           target_dtype, *, kgrid, kpoints_crys,
-                                           wfn, panel_bytes: int):
-    """Read QP metadata via h5py + stream ``U_mnk`` via ``SlabIO`` at ``P(None,'x','y')``."""
+def _qp_rotations_group(h5):
+    """Return ``(grp, prefix)`` for ``/qp_rotations`` (``sigma_mnk.h5``) or root (legacy)."""
+    import h5py
+    if ("qp_rotations" in h5 and isinstance(h5["qp_rotations"], h5py.Group)
+            and "U_mnk" in h5["qp_rotations"]):
+        return h5["qp_rotations"], "qp_rotations/"
+    return h5, ""
+
+
+def _read_star_map_from_qp_group(grp, h5, ds_name: str, *, path: str,
+                                 k_axis: int = 0):
+    """Read IBZ star-unfold tables for ``grp[ds_name]`` (``/qp_rotations`` or root)."""
+    from file_io.qp_wfn import (
+        IRR_IDX_DATASET,
+        K_STORAGE_ATTR,
+        K_STORAGE_FULL,
+        K_STORAGE_VALUES,
+        K_STORAGE_VERSION,
+        K_STORAGE_VERSION_ATTR,
+        N_SYM_SPATIAL_ATTR,
+        SYM_IDX_DATASET,
+    )
+    base = os.path.basename(path)
+    if ds_name not in grp:
+        raise KeyError(f"Dataset {ds_name!r} missing from {path}")
+    ds = grp[ds_name]
+    raw_stored = ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL)
+    stored = (raw_stored.decode("ascii")
+              if isinstance(raw_stored, (bytes, bytearray)) else str(raw_stored))
+    if stored not in K_STORAGE_VALUES:
+        raise ValueError(
+            f"{base}: {ds_name}.{K_STORAGE_ATTR} is {stored!r}, which is "
+            f"neither {K_STORAGE_VALUES[0]!r} nor {K_STORAGE_VALUES[1]!r}.")
+    if stored == K_STORAGE_FULL:
+        return None
+    version = int(ds.attrs.get(K_STORAGE_VERSION_ATTR, -1))
+    if version != K_STORAGE_VERSION:
+        raise ValueError(
+            f"{base}: {ds_name} is stored on the IBZ at format version "
+            f"{version}, but this reader implements version {K_STORAGE_VERSION}.")
+    if N_SYM_SPATIAL_ATTR not in ds.attrs:
+        raise ValueError(
+            f"{base}: {ds_name} claims IBZ storage without {N_SYM_SPATIAL_ATTR!r}.")
+    n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
+    table_src = (
+        grp if (IRR_IDX_DATASET in grp and SYM_IDX_DATASET in grp)
+        else h5
+    )
+    missing = [n for n in (IRR_IDX_DATASET, SYM_IDX_DATASET) if n not in table_src]
+    if missing:
+        raise ValueError(
+            f"{base}: {ds_name} claims IBZ storage but carries no {missing}.")
+    irr = np.asarray(table_src[IRR_IDX_DATASET][()], dtype=np.int32)
+    sidx = np.asarray(table_src[SYM_IDX_DATASET][()], dtype=np.int32)
+    nk_stored = int(ds.shape[k_axis])
+    if irr.shape != sidx.shape or irr.ndim != 1:
+        raise ValueError(
+            f"{base}: {IRR_IDX_DATASET} {irr.shape} and "
+            f"{SYM_IDX_DATASET} {sidx.shape} must both be (nk_full,)")
+    n_star = int(np.unique(irr).size)
+    if n_star != nk_stored:
+        raise ValueError(
+            f"{base}: {ds_name} stores {nk_stored} k rows but "
+            f"{IRR_IDX_DATASET} describes {n_star} stars over {irr.size} full-BZ k.")
+    if int(sidx.max(initial=-1)) >= 2 * n_sym_spatial:
+        raise ValueError(
+            f"{base}: {SYM_IDX_DATASET} reaches {int(sidx.max())} "
+            f"exceeding 2*{N_SYM_SPATIAL_ATTR}={2 * n_sym_spatial}.")
+    return irr, sidx, n_sym_spatial
+
+
+def _read_qp_rotations_group_header(h5, path: str):
+    """Read QP rotations metadata + small energy tables from ``/qp_rotations`` or root."""
+    from file_io.commit_state import assert_committed
     from file_io.qp_wfn import (
         QP_ROT_FULL_ENERGIES_DATASET,
         QP_ROT_METADATA_DATASETS,
         QP_ROT_WFN_FINGERPRINT_ATTR,
         QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
         _require_wfn_fingerprint,
-        authenticate_qp_rotations_source_wfn,
+        broadcast_ibz_to_full_bz,
     )
-    from file_io.restart_bundle import (
-        open_h5_settled,
-        read_qp_rotations_full_bz,
-        read_star_map,
+
+    assert_committed(h5, path=path)
+    name = os.path.basename(path)
+    grp, prefix = _qp_rotations_group(h5)
+    if "U_mnk" not in grp or "E_qp_nk_rydberg" not in grp:
+        raise ValueError(
+            f"{name} is not a complete QP rotation artifact; missing U_mnk or E_qp_nk_rydberg.")
+
+    def _get_ds(key: str):
+        if key in grp:
+            return grp[key]
+        if grp is not h5 and key in h5:
+            return h5[key]
+        return None
+
+    missing = [k for k in QP_ROT_METADATA_DATASETS if _get_ds(k) is None]
+    if missing:
+        raise ValueError(
+            f"{name} is not a complete QP rotation artifact; missing {sorted(set(missing))}.")
+    star = _read_star_map_from_qp_group(grp, h5, "U_mnk", path=path)
+    u_stored_shape = tuple(int(v) for v in grp["U_mnk"].shape)
+    band_range = np.asarray(_get_ds("band_range")[()], dtype=np.int64)
+    rot_kpts = np.asarray(_get_ds("kpoints_crys")[()], dtype=np.float64)
+    rot_grid = np.asarray(_get_ds("kgrid")[()], dtype=np.int64)
+    kirr_ds = _get_ds("kirr_to_kfull")
+    kirr_to_kfull = (np.asarray(kirr_ds[()], dtype=np.int64)
+                     if kirr_ds is not None else None)
+
+    def _read_small_full(ds_name: str):
+        ds_star = _read_star_map_from_qp_group(grp, h5, ds_name, path=path)
+        arr = np.asarray(grp[ds_name][()], dtype=np.float64)
+        return (arr if ds_star is None
+                else np.asarray(broadcast_ibz_to_full_bz(arr, *ds_star), dtype=np.float64))
+
+    e_qp = _read_small_full("E_qp_nk_rydberg")
+    e_full = (_read_small_full(QP_ROT_FULL_ENERGIES_DATASET)
+              if QP_ROT_FULL_ENERGIES_DATASET in grp else None)
+
+    attr_src = (
+        grp.attrs
+        if (QP_ROT_WFN_FINGERPRINT_ATTR in grp.attrs
+            or QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in grp.attrs)
+        else h5.attrs
     )
+    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in attr_src
+    has_fp = QP_ROT_WFN_FINGERPRINT_ATTR in attr_src
+    if has_scheme != has_fp:
+        raise ValueError(
+            f"{name} has an incomplete source-WFN identity: fingerprint "
+            "and scheme attributes must appear together.")
+    if has_fp:
+        def _txt(v):
+            return v.decode("ascii") if isinstance(v, bytes) else str(v)
+        scheme = _txt(attr_src[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+        fp = _require_wfn_fingerprint(
+            _txt(attr_src[QP_ROT_WFN_FINGERPRINT_ATTR]),
+            where=f"{name} source-WFN fingerprint")
+    else:
+        scheme = fp = None
+    return {
+        "grp_prefix": prefix,
+        "star": star,
+        "u_stored_shape": u_stored_shape,
+        "band_range": band_range,
+        "kpoints_crys": rot_kpts,
+        "kgrid": rot_grid,
+        "kirr_to_kfull": kirr_to_kfull,
+        "E_qp_nk_rydberg": e_qp,
+        "E_full_nk_rydberg": e_full,
+        "source_wfn_fingerprint_scheme": scheme,
+        "source_wfn_fingerprint": fp,
+    }
+
+
+def _read_qp_rotations_artifact_dual(path: str, *, fallback_reader):
+    """Read full QP artifact from ``sigma_mnk.h5`` (``/qp_rotations``) or legacy root."""
+    from file_io.commit_state import open_h5_settled
+    from file_io.qp_wfn import broadcast_ibz_to_full_bz
+
+    with open_h5_settled(path, "r") as h5:
+        grp, prefix = _qp_rotations_group(h5)
+        if not prefix:
+            pass
+        else:
+            hdr = _read_qp_rotations_group_header(h5, path)
+            u_ds = grp["U_mnk"]
+            nk_stored = int(u_ds.shape[0])
+            row_bytes = max(
+                1,
+                int(np.prod(u_ds.shape[1:])) * int(np.dtype(u_ds.dtype).itemsize),
+            )
+            k_chunk = max(1, (256 << 20) // row_bytes)
+            u_stored = np.empty(u_ds.shape, dtype=u_ds.dtype)
+            for k0 in range(0, nk_stored, k_chunk):
+                k1 = min(nk_stored, k0 + k_chunk)
+                u_stored[k0:k1] = u_ds[k0:k1]
+            star = hdr["star"]
+            u_full = (u_stored if star is None
+                      else np.asarray(broadcast_ibz_to_full_bz(u_stored, *star)))
+            out = {
+                "U_mnk": u_full,
+                "E_qp_nk_rydberg": hdr["E_qp_nk_rydberg"],
+                "band_range": hdr["band_range"],
+                "kpoints_crys": hdr["kpoints_crys"],
+                "kgrid": hdr["kgrid"],
+                "kirr_to_kfull": hdr["kirr_to_kfull"],
+                "source_wfn_fingerprint_scheme": hdr["source_wfn_fingerprint_scheme"],
+                "source_wfn_fingerprint": hdr["source_wfn_fingerprint"],
+            }
+            if hdr["E_full_nk_rydberg"] is not None:
+                out["E_full_nk_rydberg"] = hdr["E_full_nk_rydberg"]
+            return out
+    return fallback_reader(path)
+
+
+def _read_qp_rotations_metadata_and_slab_u(path: str, mesh_xy: Mesh,
+                                           target_dtype, *, kgrid, kpoints_crys,
+                                           wfn, panel_bytes: int):
+    """Read QP metadata via settled h5py + stream ``U_mnk`` via ``SlabIO`` at ``P(None,'x','y')``.
+
+    Transparently reads ``/qp_rotations`` inside ``sigma_mnk.h5`` as well as
+    legacy root-level ``qp_wfn_rotations.h5``.
+    """
+    from file_io.commit_state import open_h5_settled
+    from file_io.qp_wfn import authenticate_qp_rotations_source_wfn
     from file_io.slab_io import SlabIO
 
     name = os.path.basename(path)
     px = int(mesh_xy.shape["x"])
-    star = read_star_map(path, "U_mnk")
-    small_names = ("E_qp_nk_rydberg",)
     with open_h5_settled(path, "r") as h5:
-        if "U_mnk" not in h5 or "E_qp_nk_rydberg" not in h5:
-            raise ValueError(
-                f"{name} is not a complete QP rotation artifact; missing U_mnk or E_qp_nk_rydberg.")
-        missing = [k for k in QP_ROT_METADATA_DATASETS if k not in h5]
-        if missing:
-            raise ValueError(
-                f"{name} is not a complete QP rotation artifact; missing {sorted(set(missing))}.")
-        has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in h5
-        u_stored_shape = tuple(int(v) for v in h5["U_mnk"].shape)
-        band_range = np.asarray(h5["band_range"][()], dtype=np.int64)
-        rot_kpts = np.asarray(h5["kpoints_crys"][()], dtype=np.float64)
-        rot_grid = np.asarray(h5["kgrid"][()], dtype=np.int64)
-        kirr_to_kfull = (np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64)
-                         if "kirr_to_kfull" in h5 else None)
-        has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
-        has_fp = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
-        if has_scheme != has_fp:
-            raise ValueError(
-                f"{name} has an incomplete source-WFN identity: fingerprint "
-                "and scheme attributes must appear together.")
-        if has_fp:
-            def _txt(v):
-                return v.decode("ascii") if isinstance(v, bytes) else str(v)
-            scheme = _txt(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
-            fp = _require_wfn_fingerprint(
-                _txt(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
-                where=f"{name} source-WFN fingerprint")
-        else:
-            scheme = fp = None
+        hdr = _read_qp_rotations_group_header(h5, path)
 
-    if has_full_energies:
-        small_names = small_names + (QP_ROT_FULL_ENERGIES_DATASET,)
-    small = read_qp_rotations_full_bz(path, datasets=small_names)
+    u_ds_name = hdr["grp_prefix"] + "U_mnk"
+    star = hdr["star"]
+    u_stored_shape = hdr["u_stored_shape"]
+    band_range = hdr["band_range"]
+    rot_kpts = hdr["kpoints_crys"]
+    rot_grid = hdr["kgrid"]
+    kirr_to_kfull = hdr["kirr_to_kfull"]
     meta_artifact = {
         "band_range": band_range,
         "kpoints_crys": rot_kpts,
         "kgrid": rot_grid,
-        "source_wfn_fingerprint_scheme": scheme,
-        "source_wfn_fingerprint": fp,
-        "E_qp_nk_rydberg": small["E_qp_nk_rydberg"],
-        "E_full_nk_rydberg": small.get(QP_ROT_FULL_ENERGIES_DATASET),
+        "source_wfn_fingerprint_scheme": hdr["source_wfn_fingerprint_scheme"],
+        "source_wfn_fingerprint": hdr["source_wfn_fingerprint"],
+        "E_qp_nk_rydberg": hdr["E_qp_nk_rydberg"],
+        "E_full_nk_rydberg": hdr["E_full_nk_rydberg"],
     }
     authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
 
@@ -3871,7 +4235,7 @@ def _read_qp_rotations_metadata_and_slab_u(path: str, mesh_xy: Mesh,
 
     nk = int(expected_kpts.shape[0])
     nb_qp = q1 - q0
-    E = np.asarray(small["E_qp_nk_rydberg"], dtype=np.float64)
+    E = np.asarray(hdr["E_qp_nk_rydberg"], dtype=np.float64)
     if E.shape != (nk, nb_qp):
         raise ValueError(f"{name} E_qp_nk_rydberg has shape {E.shape}, expected ({nk},{nb_qp}).")
     if not np.all(np.isfinite(E)):
@@ -3898,7 +4262,7 @@ def _read_qp_rotations_metadata_and_slab_u(path: str, mesh_xy: Mesh,
     nb_pad = -(-nb_qp // px) * px
     with SlabIO(path, mode="r", mesh=mesh_xy) as io_h:
         u_raw = io_h.read_slab(
-            "U_mnk", shape=(u_stored_shape[0], nb_pad, nb_pad),
+            u_ds_name, shape=(u_stored_shape[0], nb_pad, nb_pad),
             partition_spec=P(None, "x", "y"))
     if u_raw.dtype != target_dtype:
         u_raw = u_raw.astype(target_dtype)
@@ -4058,7 +4422,13 @@ def resolve_qp_hamiltonian_state(
                 int(mesh_xy.size),
                 (f", U_mnk={u_bytes / (1 << 20):.1f} MiB" if u_bytes is not None else ""),
             )
-        artifact = read_qp_rotations_artifact(path)
+        if (_path_nonempty
+                and getattr(read_qp_rotations_artifact, "__module__", "")
+                == "file_io.restart_bundle"):
+            artifact = _read_qp_rotations_artifact_dual(
+                path, fallback_reader=read_qp_rotations_artifact)
+        else:
+            artifact = read_qp_rotations_artifact(path)
         authenticate_qp_rotations_source_wfn(
             artifact, wfn, artifact_path=path)
         U, E, (q0, q1) = validate_qp_rotations_frame(
@@ -4411,7 +4781,17 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
                 f"uncontrolled off-grid ringing. Set nval={int(wfn.nelec)}. "
                 "Internal BSE interpolation retains its explicit window "
                 "contract and does not use this standalone gate.")
-    centroid_path = _resolve(params.get("centroids_file", "centroids_frac.txt"))
+    _cent_raw = params.get("centroids_file")
+    if not _cent_raw:
+        from file_io.commit_state import agreed_path_exists
+        _cent_raw = (
+            "interp_points.dat"
+            if agreed_path_exists(os.path.join(input_dir, "interp_points.dat"), is_file=True, mesh=mesh_xy)
+            else ("centroids_frac.txt"
+                  if agreed_path_exists(os.path.join(input_dir, "centroids_frac.txt"), is_file=True, mesh=mesh_xy)
+                  else "interp_points.dat")
+        )
+    centroid_path = _resolve(_cent_raw)
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
@@ -4547,10 +4927,9 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
 
     band_range = (int(nsigmarange[0]), int(nsigmarange[1]))
     if basis_path == "auto":
-        basis_path = galerkin_basis_cache_path(
-            input_dir, band_range, centroid_subset_idx=centroid_subset_idx)
+        _solve_basis_path = "auto"
     else:
-        basis_path = _resolve(basis_path) if basis_path else None
+        _solve_basis_path = _resolve(basis_path) if basis_path else None
     _decouple_req: bool | str = decouple_galerkin_nodes
     if (isinstance(decouple_galerkin_nodes, str)
             and decouple_galerkin_nodes.strip().lower() == "auto"):
@@ -4570,7 +4949,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         log_fn=log_fn, bispinor=bispinor,
         qr_eps=params.get("htransform_qr_eps", 1.0e-3),
         rank_record_fn=rank_record_fn,
-        basis_path=basis_path,
+        basis_path=_solve_basis_path,
         wfn_path=wfn_file,
         need_backmap=bool(need_backmap),
         ctilde_spec=(P(None, None, ("x", "y")) if compact_ctilde else None),
@@ -4578,6 +4957,8 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         decouple_galerkin_nodes=_decouple_req,
         k_storage=k_storage,
         progress_fn=progress_fn,
+        cache_dir=input_dir,
+        centroid_subset_idx=centroid_subset_idx,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "
            f"nb={band_range[1]-band_range[0]}, rank={basis.rank_carrier}")

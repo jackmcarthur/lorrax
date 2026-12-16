@@ -16,12 +16,26 @@ import argparse
 
 # The parser is built before the runtime starts (see ``__main__`` below), so
 # what it needs is imported here, from a module without the runtime's imports.
-from .count_rule import AUTO_COUNT, count_argument, tolerance_argument
+from .count_rule import AUTO_COUNT, CURRENT_COUNT_SCALE, count_argument, tolerance_argument
 
 
 # ─────────────────────────────────────────────────────────────────────────
 # Arg parser
 # ─────────────────────────────────────────────────────────────────────────
+
+def _probe_rms_argument(text: str) -> float:
+    value = float(text)
+    if not 0.0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("--require-probe-rms needs a finite, positive value in meV")
+    return value
+
+
+def _starts_argument(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("--starts must be >= 0")
+    return value
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(allow_abbrev=False,
@@ -71,6 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "'_current') and a header comment naming the "
                         "density, so a downstream gw_jax run can read both "
                         "files unambiguously.")
+    p.add_argument("-o", "--output", default=None,
+                   help="Output interpolation-point table path (default: "
+                        "interp_points.dat or interp_points_current.dat).")
     p.add_argument("--out-suffix", type=str, default=None,
                    help="Suffix appended to the output filename.  Default "
                         "is '' for --density-mode scalar and '_current' "
@@ -96,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refine", choices=("auto", "coulomb", "none"),
                    default="auto",
                    help="'auto' (default): 'coulomb' when the run qualifies "
-                        "(charge channel; a scalar or spinor GW input file "
+                        "(charge or current channel; a scalar or spinor GW input file "
                         "-i whose Coulomb settings it reproduces; an "
                         "insulator; the full uniform k grid; an estimate "
                         "within 85%% of a card), else 'none'; kmeans.out "
@@ -162,6 +179,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "random, 1 on the largest v_q(G). Default: 4 for the "
                         "descent, and 8 further probes of its own for the "
                         "exchange-error estimate. --seed seeds them.")
+    p.add_argument("--require-probe-rms", type=_probe_rms_argument, default=None, metavar="MEV",
+                   help="Only write centroids if the selected FACE validation estimate of "
+                        "near-gap exchange RMS is strictly below MEV. Enables automatic "
+                        "retries on unpruned pools as well as density starts. Use --starts 1 "
+                        "for a single attempt. Leaves the count rule and descent unchanged.")
     p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
@@ -177,19 +199,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "pool and no prune; --refine coulomb then moves the "
                         "points with the full band windows. 'pool': k-means "
                         "on an oversampled pool, then the sketched QRCP prune. "
-                        "'auto' (default): density with --refine coulomb on "
-                        "the charge channel for 3D bulk, or unpruned full-window "
+                        "'auto' (default): density with --refine coulomb for "
+                        "3D bulk, or unpruned full-window "
                         "pool (oversample=1) on sys_dim < 3 vacuum cells when "
                         "the fit window includes unoccupied bands; pool otherwise.")
-    p.add_argument("--starts", type=int, default=0, metavar="K",
-                   help="Density start with --refine coulomb: k-means seeds "
+    p.add_argument("--starts", type=_starts_argument, default=0, metavar="K",
+                   help="Density or automatic unpruned starts with Coulomb refinement: k-means seeds "
                         "(seed, seed + 1, ...). Each is refined and scored by "
                         "the refinement's estimate of the exchange error of "
                         "the bands within 10 eV of the gap. K: all K are "
-                        "tried and the lowest estimate is written. 0 "
-                        "(default): seeds are tried until the estimate meets "
-                        "--tolerance, at most 10 when the set has fewer than "
-                        "12 orbits, else at most 3.")
+                        "tried and the lowest estimate is selected. 0 "
+                        "(default): density starts or unpruned pools with --require-probe-rms "
+                        "retry until --tolerance and any required bound are met, "
+                        "up to 10 starts below 12 orbits or 3 otherwise.")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
                    help="Semicore count N_sc (spinor bands of shells below "
                         "the atoms' outermost s shells) of the by-hand row of "
@@ -548,7 +570,7 @@ def _resolve_start_and_oversample(args, *, deck=None, windows=None, n_occ: int |
     """Resolve ``(--start, oversample)`` for this run.
 
     Explicit ``--start density`` or ``--start pool`` overrides are preserved verbatim.
-    Under ``--start auto`` with ``--refine coulomb`` on the charge channel:
+    Under ``--start auto`` with ``--refine coulomb``:
     * 3D bulk (``sys_dim == 3`` or unknown) uses ``('density', 1.0)``;
     * low-dimensional cells with vacuum (``sys_dim < 3``: 2D slab, 1D wire, 0D molecule) whose fit window
       extends into unoccupied bands above ``n_occ`` default to the full-window pair-density start
@@ -561,7 +583,7 @@ def _resolve_start_and_oversample(args, *, deck=None, windows=None, n_occ: int |
     if start == "pool":
         return "pool", float(args.oversample)
     refined = getattr(args, "refine", "none") == "coulomb"
-    if not (refined and args.density_mode == "scalar"):
+    if not refined:
         return "pool", float(args.oversample)
     deck_use = getattr(args, "sigma_deck", None) if deck is None else deck
     raw_dim = (deck_use or {}).get("sys_dim")
@@ -582,12 +604,10 @@ def _start_mode(args, *, deck=None, windows=None, n_occ: int | None = None) -> s
 
 def _count_rule(args, wfn, densities=None):
     """``(rule, species)`` of :mod:`centroid.count_rule` for this run's
-    windows and ``--tolerance``, or ``None`` in current mode (the rule is the
-    charge channel's).  ``densities`` (``{'left': rho_L, 'right': rho_R}`` on
+    windows and ``--tolerance`` (scaled by :data:`CURRENT_COUNT_SCALE` in
+    current mode).  ``densities`` (``{'left': rho_L, 'right': rho_R}`` on
     the FFT grid, from the weight sweep) makes the floor the count from the
     two window densities; without them it is the band-count form."""
-    if args.density_mode == "current":
-        return None
     _load_deps()
     from .count_rule import count_rule_for_windows
     resolve_sigma_ncond(args, wfn, log.debug)
@@ -596,6 +616,7 @@ def _count_rule(args, wfn, densities=None):
             else (densities["left"], densities["right"]))
     rho_occ = densities.get("occupied") if densities else None
     support = densities.get("support") if densities else None
+    scale = CURRENT_COUNT_SCALE if args.density_mode == "current" else 1.0
     return count_rule_for_windows(
         left=left, right=right, nspinor=int(wfn.nspinor),
         n_occ_bands=int(wfn.nelec),
@@ -604,19 +625,8 @@ def _count_rule(args, wfn, densities=None):
         tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
         densities=pair, cell_volume=float(wfn.cell_volume),
-        rho_occ=rho_occ, support=support)
-
-
-def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
-    """Fill ``out`` with the densities of the two pair-density windows when
-    the k-means weight was built on other windows (the density start)."""
-    _load_deps()
-    from .sampling_metric import build_feature_metric_diagonal
-    left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
-    _, pair = build_feature_metric_diagonal(
-        wfn, sym, left, right, gamma_mode="charge", dist_mesh=dist_mesh,
-        verbose=False, return_densities=True)
-    out["left"], out["right"] = pair
+        rho_occ=rho_occ, support=support,
+        count_scale=scale)
 
 
 def _sketched_unoccupied_spec(kept_bands) -> tuple[int, int, int, int] | None:
@@ -681,7 +691,7 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
         f"k-means weight: sqrt(Σ_k w_k Σ_{{m∈{left_range},n∈{right_range}}} "
         f"{channel}); [{range_label}], unit band weights")
     from .sampling_metric import build_feature_metric_diagonal
-    keep = densities is not None and mode == "charge"
+    keep = densities is not None
     deck = getattr(args, "sigma_deck", None) or {}
     raw_dim = deck.get("sys_dim")
     sys_dim = None if raw_dim is None else int(raw_dim)
@@ -694,12 +704,12 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     metric_kw = {}
     if density_windows is not None and keep:
         metric_kw["density_windows"] = density_windows
-    if psi_stash is not None and mode == "charge":
+    if psi_stash is not None:
         metric_kw["retain_psi_out"] = psi_stash
     if want_val:
         metric_kw["valence_window"] = (0, int(n_val))
         metric_kw["valence_density_out"] = val_out
-    if band_sink is not None and mode == "charge":
+    if band_sink is not None:
         metric_kw["band_sink"] = band_sink
         if sketch_unoccupied is not None:
             metric_kw["sketch_unoccupied"] = sketch_unoccupied
@@ -972,12 +982,16 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             keep_weight=keep_weight, stages=stages, row=row, report=report,
         )
     except BaseException:
-        wfn.close()
+        if hasattr(wfn, "close"):
+            wfn.close()
         raise
 
 
 def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight, stages, row, report):
+    _load_deps()
     from types import SimpleNamespace
+    if int(getattr(args, "starts", 0)) < 0:
+        raise ValueError("--starts must be >= 0")
     with timing.section("setup.wfn_io"):
         sym = wfn.symmetry()
 
@@ -1030,6 +1044,21 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         args.refine = "coulomb" if ok else "none"
     args.refine_mode, args.refine_reason = mode, reason
     refine = args.refine == "coulomb"
+    rms_limit = getattr(args, "require_probe_rms", None)
+    if rms_limit is not None:
+        rms_limit = float(rms_limit)
+        if not 0.0 < rms_limit < float("inf"):
+            raise ValueError("--require-probe-rms needs a finite, positive value in meV")
+        from .refine_stage import _refuse, refine_step
+        if not refine or refine_step(args) != "face":
+            _refuse(
+                "refine_probe_rms",
+                f"--refine {args.refine}, --refine-step {refine_step(args)}"
+                + (f" ({reason})" if reason else ""),
+                "Coulomb refinement on the face step",
+                "--require-probe-rms needs the independent FACE validation probes",
+                "use --refine coulomb --refine-step face with an eligible deck or omit --require-probe-rms",
+            )
     oversample_explicit = (
         report.flag_source("--oversample") == "cli"
         if report is not None
@@ -1041,6 +1070,15 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         oversample_explicit=oversample_explicit,
     )
     density_start = start_resolved == "density"
+    if rms_limit is not None and int(getattr(args, "starts", 0)) > 1 and oversample > 1.0:
+        from .refine_stage import _refuse
+        _refuse(
+            "refine_probe_rms",
+            f"--starts {args.starts}, --oversample {oversample:g}",
+            "an unpruned start for multiple attempts",
+            "a new k-means seed would bypass the QRCP prune",
+            "use --starts 1 or --start auto --oversample 1",
+        )
     if stages.total:
         stages.total = _stage_total(args, start_resolved=start_resolved, oversample=oversample)
     if report is not None:
@@ -1084,7 +1122,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         plan = build_kmeans_memory_plan(
             nk_tot=int(sym.nk_tot),
             nb_window=int(prune_right_init[1]) - int(prune_right_init[0]),
-            nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+            nspinor=(4 if args.density_mode == "current" else int(getattr(wfn, "nspinor", 1) or 1)),
             ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
             fft_points=n_rtot, n_centroids=int(n_est),
             oversample=oversample, refine=refine,
@@ -1095,7 +1133,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
             n_judged=int(prune_left_init[1]) - int(prune_left_init[0]),
             n_probes=int(probe_count(args)) if refine else 4,
             g_bounds=_g_bounds_plan,
-            n_windows=2 if args.density_mode == "scalar" else 3,
+            n_windows=(1 if density_start else (1 if prune_left_init == prune_right_init else 2)),
+            n_vertices=(3 if args.density_mode == "current" else 1),
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
             backend=backend,
@@ -1107,8 +1146,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         row("refine", "coulomb (auto)" if refine else f"none (auto): {reason}")
 
     # The weight, and from the same sweep the densities of the two
-    # pair-density windows, which the count rule reads.
-    densities = {} if args.density_mode == "scalar" else None
+    # pair-density windows, which the count rule reads (charge and current).
+    densities = {}
     psi_stash = None
     # The face step: the sweep mixes the bands that step needs as it loads them
     # (the band sink), and no whole-window stash is made.
@@ -1149,9 +1188,11 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         # here on the run is the same as one given that count.
         rule = counted[0]
         args.n_centroids = rule.predicted(refine)
+        scale_note = (f" ({rule.scale:g}x charge rule)"
+                      if abs(float(getattr(rule, "scale", 1.0)) - 1.0) > 1e-12 else "")
         row("count", f"auto: {args.n_centroids} = the count rule at "
                      f"{rule.tolerance_mev:g} meV for "
-                     f"{'refined' if refine else 'unrefined'} points")
+                     f"{'refined' if refine else 'unrefined'} points{scale_note}")
     N_c = int(args.n_centroids)
     M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
     vacuum_masked = bool(vacuum_meta.get("masked", False))
@@ -1244,11 +1285,18 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
     # (orbits are never created or merged).  Seeds are placed lazily one by
     # one inside the refinement loop until the exchange estimate meets the
     # tolerance (or all K are tried for --starts K).
+    is_current = args.density_mode == "current"
     n_starts, starts_fixed = 1, False
-    if refine and (density_start or (int(getattr(args, "starts", 0)) > 0 and oversample <= 1.0)):
+    retry_pool = (
+        refine and oversample <= 1.0
+        and (int(getattr(args, "starts", 0)) > 0 or rms_limit is not None)
+    )
+    if refine and (density_start or retry_pool):
         starts_fixed = int(getattr(args, "starts", 0)) > 0
-        n_starts = int(getattr(args, "starts", 0)) or (
-            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS)
+        if starts_fixed:
+            n_starts = int(getattr(args, "starts", 0))
+        elif (not is_current) or (rms_limit is not None):
+            n_starts = FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS
 
     stages.begin(2, "Weighted k-means", name="centroid.kmeans")
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
@@ -1344,7 +1392,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         lattice, receipt = fft_grid, None
         tried = []
         if refine:
-            from .refine_stage import prepare_refine_context, refine_selection
+            from .refine_stage import _refuse, prepare_refine_context, refine_selection
             stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
             left, right, _ = prune_band_ranges(args, n_val, n_cond)
             with timing.section("refine"):
@@ -1366,8 +1414,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                 kept_bands = None               # the context owns them now
                 if psi_stash is not None:
                     psi_stash.clear()
-            from common.collectives import broadcast_from_process
-            best, best_x_near, met = None, float("inf"), False
+            from common.collectives import all_gather_processes
+            best, best_x_near, best_seed, met = None, float("inf"), int(args.seed), False
             asked = float(getattr(args, "tolerance", 5.0))
             for i in range(n_starts):
                 if i == 0:
@@ -1380,18 +1428,38 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                         windows=(left, right), deck=getattr(args, "sigma_deck", None),
                         mesh=mesh, log=log, accept_cap=(mode == "auto"),
                         context=refine_ctx)
-                # Broadcast rank 0's x_near & stop verdict so multi-rank loops
-                # select the identical start and exit/continue in lockstep.
-                x_local = float(refined.receipt["x_near"])
-                decision = broadcast_from_process(
-                    np.asarray(
-                        [x_local, 1.0 if ((not starts_fixed) and (x_local <= asked)) else 0.0],
-                        dtype=np.float64,
-                    ),
-                    src_rank=0, mesh=mesh,
-                )
-                x_near_cur = float(decision[0])
-                stop_now = bool(decision[1] > 0.5)
+                # One small host-control record per rank. Keep rank zero's tie
+                # break without letting a non-finite score on a peer disappear.
+                scores = np.asarray(
+                    all_gather_processes(np.asarray([refined.receipt["x_near"]], dtype=np.float64)),
+                    dtype=np.float64,
+                )[:, 0]
+                x_near_cur = float(scores[0])
+                invalid = np.flatnonzero(~np.isfinite(scores) | (scores < 0.0))
+                if invalid.size:
+                    bad = int(invalid[0])
+                    _refuse(
+                        "refine_probe_rms",
+                        f"start {i + 1}, rank {bad} RMS {scores[bad]} meV",
+                        "finite nonnegative RMS",
+                        "invalid exchange estimate",
+                        "check the Coulomb solve and validation probes",
+                    )
+                if rms_limit is not None:
+                    if np.any((scores < rms_limit) != (x_near_cur < rms_limit)):
+                        _refuse(
+                            "refine_probe_rms",
+                            f"start {i + 1} RMS {scores.min()} to {scores.max()} meV",
+                            f"all ranks agree on RMS < {rms_limit!r} meV",
+                            "the validation verdict depends on rank",
+                            "check the Coulomb solve and validation probes",
+                        )
+                if is_current:
+                    stop_now = (not starts_fixed) and (rms_limit is not None) and (x_near_cur < rms_limit)
+                else:
+                    stop_now = (not starts_fixed) and (x_near_cur <= asked)
+                    if rms_limit is not None:
+                        stop_now = stop_now and (x_near_cur < rms_limit)
                 tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                               float(refined.receipt["j_start"]),
                               float(refined.receipt["j_end"]),
@@ -1400,27 +1468,41 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                     row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
                                           f"points: J {tried[-1][2]:.4e} -> "
                                           f"{tried[-1][3]:.4e}; exchange error "
-                                          f"near the gap {tried[-1][4]:.2f} meV "
+                                          f"near the gap {_fmt_mev(tried[-1][4])} meV "
                                           f"({_estimate_source(refined.receipt)})")
                 if best is None or x_near_cur < best_x_near:
                     best = refined
                     best_x_near = x_near_cur
-                # the first start whose estimate meets the tolerance is
-                # written; --starts K tries all K
+                    best_seed = tried[-1][0]
+                    if n_starts > 1:
+                        n_pool = tried[-1][1]
+                # the first start whose estimate meets the tolerance (and any required
+                # probe-RMS bound) is written; --starts K tries all K
                 if stop_now:
                     met = True
                     break
             if prepared_grid is not None:
                 prepared_grid.release()
                 prepared_grid = None
+            if rms_limit is not None:
+                if not (best_x_near < rms_limit):
+                    _refuse(
+                        "refine_probe_rms",
+                        f"best of {len(tried)} starts {best_x_near!r} meV",
+                        f"RMS strictly below {rms_limit!r} meV",
+                        "--require-probe-rms failed, no new centroid table was written",
+                        "increase the centroid count or try another seed",
+                    )
+                row("probe RMS gate", f"{best_x_near!r} < {rms_limit!r} meV")
             centroid_indices, lattice, receipt = (
-                best.rows, best.lattice, best.receipt)
+                best.rows, best.lattice, dict(best.receipt, x_near=best_x_near, kmeans_seed=best_seed))
             n_unique = int(np.asarray(centroid_indices).shape[0])
             centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
             row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
                      f"{receipt['evals']} evaluations, lattice {lattice}")
             row("exchange error", _exchange_text(
-                receipt, asked, len(tried), n_starts, met, starts_fixed))
+                receipt, asked, len(tried), n_starts, met, starts_fixed,
+                rms_limit=rms_limit, is_current=is_current))
             stages.result(f"refined {n_unique} centroids (J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e})")
     finally:
         if psi_stash is not None:
@@ -1480,18 +1562,41 @@ def _estimate_source(receipt) -> str:
     return "probe estimate"
 
 
-def _exchange_text(receipt, asked, n_tried, n_max, met, fixed) -> str:
+def _fmt_mev(value: float) -> str:
+    """Format an exchange error in meV via :func:`centroid.refine_stage._fmt_mev`."""
+    from .refine_stage import _fmt_mev as _impl
+    return _impl(value)
+
+
+def _exchange_text(receipt, asked, n_tried, n_max, met, fixed, *, rms_limit=None, is_current: bool = False) -> str:
     """The ``exchange error`` row of the refinement stage: the estimate of the set written, against the
-    tolerance, and how many starts it took."""
+    tolerance (charge channel) or transverse-exchange validation probe RMS (current channel)."""
     del n_max
     source = ("estimated with " + _estimate_source(receipt) if receipt.get("step") == "face"
               else "estimated from the probes")
-    text = (f"{receipt['x_near']:.2f} meV rms (max {receipt['x_near_max']:.2f}) over k and the "
+    rms = _fmt_mev(receipt["x_near"]) if rms_limit is None else repr(float(receipt["x_near"]))
+    if is_current:
+        text = (f"{rms} meV rms (max {_fmt_mev(receipt['x_near_max'])}) over k and the "
+                f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source} "
+                "(transverse exchange)")
+        if rms_limit is not None:
+            if fixed:
+                tail = f"; the lowest of {n_tried} starts" if n_tried > 1 else ""
+                return text + f"; RMS < {rms_limit!r} meV required{tail}"
+            if met:
+                return text + f"; RMS < {rms_limit!r} meV required. Start {n_tried} met it."
+            return text + f"; RMS < {rms_limit!r} meV required; none of {n_tried} starts met it"
+        if n_tried > 1:
+            return text + f"; the lowest of {n_tried} starts"
+        return text
+    text = (f"{rms} meV rms (max {_fmt_mev(receipt['x_near_max'])}) over k and the "
             f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source}; "
             f"{asked:g} meV asked")
     if fixed:
         return text + (f"; the lowest of {n_tried} starts" if n_tried > 1 else "")
     if met:
+        if rms_limit is not None:
+            return text + f" and RMS < {rms_limit!r} meV required. Start {n_tried} met both."
         return text + (f"; start {n_tried} is the first to meet it" if n_tried > 1 else "")
     return text + (f"; the lowest of {n_tried} starts, none meets it" if n_tried > 1 else
                    "; not met") + ": a larger count lowers it (1.15 times the points about halve the error)"
@@ -1503,7 +1608,7 @@ def _refinement_text(args, receipt) -> str:
     if receipt is not None:
         return (f"coulomb ({how}): J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e}, "
                 f"J_v {receipt.get('j_v_end', float('nan')):.3e}, estimated exchange error near the gap "
-                f"{receipt.get('x_near', float('nan')):.2f} meV, stopped by: {receipt['stop']}")
+                f"{_fmt_mev(receipt.get('x_near', float('nan')))} meV, stopped by: {receipt['stop']}")
     if getattr(args, "refine_mode", "none") == "auto":
         return f"none (auto): {getattr(args, 'refine_reason', None) or 'not run'}"
     return "none (--refine none)"
@@ -1528,16 +1633,62 @@ def main(argv=None):
     # destroyed the first one's record -- its band window, seed, candidate
     # pool and achieved rank.
     from common.preprocessing_output import ScientificProductionReport, StageSequence
-    report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
+    report_path = os.path.abspath(f"interp_points{_out_suffix(args)}.out")
     # the TIMING rows: a list read when the report closes, which _select_and_report extends by the refinement
     # stage once select_points has decided that it runs (--refine auto)
     args.stage_specs = list(KMEANS_STAGES) + ([REFINE_STAGE] if args.refine == "coulomb" else [])
-    with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
+    with RunSession(RUNTIME, "interp_points", ScientificProductionReport, report_path,
                     stages=args.stage_specs,
-                    driver="centroids",
-                    purpose="ISDF centroid selection") as run, \
+                    driver="interp_points",
+                    purpose="ISDF interpolation-point selection") as run, \
             StageSequence(_stage_total(args)) as stages:
         return _select_and_report(args, run, stages)
+
+
+def _publish_selection(path, sel, header):
+    """Publish the replicated integer rows only after cross-rank consensus and reader round-trip."""
+    import hashlib
+    from common.collectives import all_gather_processes, rank0_atomic_file_transaction
+    from file_io.centroids import read_centroid_table, write_centroid_file
+
+    indices = np.ascontiguousarray(sel.indices)
+    lattice_t = tuple(int(v) for v in sel.lattice)
+    fft_grid_t = tuple(int(v) for v in sel.fft_grid)
+    # Consensus digest covers path, lattice, fft_grid, shape, dtype, and raw row bytes
+    # before path becomes part of the transaction's collective key.
+    digest = hashlib.sha256()
+    path_bytes = os.fsencode(os.fspath(path))
+    digest.update(len(path_bytes).to_bytes(8, "little"))
+    digest.update(path_bytes)
+    digest.update(np.asarray([lattice_t, fft_grid_t], dtype=np.int64).tobytes())
+    shape_arr = np.asarray(indices.shape, dtype=np.int64)
+    digest.update(len(shape_arr).to_bytes(8, "little"))
+    digest.update(shape_arr.tobytes())
+    dtype_bytes = str(indices.dtype).encode("utf-8")
+    digest.update(len(dtype_bytes).to_bytes(8, "little"))
+    digest.update(dtype_bytes)
+    digest.update(indices.tobytes())
+    signatures = np.asarray(
+        all_gather_processes(np.frombuffer(digest.digest(), dtype=np.uint8)),
+        dtype=np.uint8,
+    )
+    if np.any(signatures != signatures[0]):
+        raise ValueError(
+            "GATE centroid_consensus: got: different selections across ranks; "
+            "want: identical path, lattice, fft_grid, shape, dtype, and rows; "
+            "why: the table must reproduce the same basis on every rank; "
+            "fix: check rank inputs and refinement logs")
+
+    def validate_file(staged):
+        _, rows, lattice, count = read_centroid_table(staged, fft_grid_t)
+        if count != sel.n_unique or lattice != lattice_t or not np.array_equal(rows, indices):
+            raise ValueError(
+                f"Centroid table did not reproduce the {sel.n_unique} selected rows on {lattice_t}")
+
+    rank0_atomic_file_transaction(
+        path, stage="centroid.write_selection",
+        write=lambda staged: write_centroid_file(staged, indices, lattice_t, fft_grid_t, header=header),
+        validate_file=validate_file)
 
 
 def _select_and_report(args, run, stages):
@@ -1557,7 +1708,8 @@ def _select_and_report(args, run, stages):
     try:
         return _report_and_write_selection(args, run, stages, report, wfn_path, selection_start, sel)
     finally:
-        sel.wfn.close()
+        if hasattr(sel.wfn, "close"):
+            sel.wfn.close()
 
 
 def _report_and_write_selection(args, run, stages, report, wfn_path, selection_start, sel):
@@ -1568,45 +1720,28 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
     if specs is not None and sel.band_sink and KMEANS_STAGES[0] in specs:
         at = specs.index(KMEANS_STAGES[0])          # the sweep mixed the face step's bands: show its two parts
         specs[at:at + 1] = list(BAND_SINK_STAGES)
-    (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
-     prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
+    (wfn, centroids_snapped, n_unique, n_pool,
+     prune_rank, unpicked, weight, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
-        sel.wfn, sel.indices, sel.snapped, sel.n_unique, sel.pool, sel.pruned,
-        sel.prune_rank, sel.unpicked, sel.weight, sel.weight_label,
-        sel.weight_band_ranges, sel.M_cand, sel.orbit_aware, sel.n_sym,
+        sel.wfn, sel.snapped, sel.n_unique, sel.pool,
+        sel.prune_rank, sel.unpicked, sel.weight,
+        sel.M_cand, sel.orbit_aware, sel.n_sym,
         sel.fft_grid, sel.N_c)
 
-    out_file = f"centroids_frac_{n_unique}{_out_suffix(args)}.txt"
-    n_val_header, n_cond_header = _resolve_sigma_window(args, wfn)
-    prune_left, prune_right, prune_label = prune_band_ranges(
-        args, n_val_header, n_cond_header)
-    if args.density_mode == "current":
-        feature_fit = (
-            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
-            "sqrt(sum_k w_k sum_i,m,n "
-            "|Psi_mk^dag alpha_i Psi_nk/alpha_fs|^2); unit band weights")
-    else:
-        feature_fit = (
-            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
-            "sqrt(sum_k w_k sum_m,n |psi_mk^dag psi_nk|^2); "
-            "unit band weights")
-    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-    shift = tuple(float(v) for v in np.asarray(wfn.shift).reshape(-1)[:3])
-    prune_state = sketch_pruning_label(args) if pruned else "not applied"
-    budget = (None if args.density_mode == "current" else
-              centroid_budget(left=prune_left, right=prune_right,
-                              nspinor=wfn.nspinor))
-    counted = sel.counted
-    refined = sel.refine is not None
-    rank_warning = pool_rank_warning(
-        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
-        rule=None if counted is None else counted[0], refined=refined)
+    out_file = (
+        str(args.output)
+        if getattr(args, "output", None)
+        else f"interp_points{_out_suffix(args)}.dat"
+    )
+    header, budget, prune_left, prune_right, prune_label, rank_warning = _build_selection_header(
+        args, wfn, wfn_path, sel,
+    )
     if rank_warning is not None:
         # Graded: a WARNING only when the budget stop leaves the set below the
         # count rule (written below the predicted count without its buffer);
         # at or above it, or in current mode (no rule), a NOTE.
         log.warning(
-            f"pair-space rank not established: {n_unique} centroids are not a "
+            f"pair-space rank not established: {n_unique} interpolation points are not a "
             "complete ISDF basis",
             extra=message(
                 id="centroid_rank_not_established",
@@ -1615,63 +1750,31 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
                 lines=(rank_warning,),
                 fix="raise n_centroids or --oversample until the rank reads "
                     "'pool spent'",
-                kind=(None if counted is not None and below_count_rule(
-                    written=n_unique, rule=counted[0], refined=refined)
+                kind=(None if sel.counted is not None and below_count_rule(
+                    written=n_unique, rule=sel.counted[0], refined=sel.refine is not None)
                     else "NOTE")))
-    header = format_centroid_header(
-        feature_fit=feature_fit, source_wfn=wfn_path,
-        weight_label=weight_label,
-        num_electrons=float(getattr(wfn, "num_electrons", np.nan)),
-        occupied_boundary=int(wfn.nelec), fft_grid=fft_grid,
-        kgrid=kgrid, shift=shift, seed=args.seed, requested=N_c, candidates=M_cand, written=n_unique,
-        pruning=prune_state, prune_rank=prune_rank,
-        prune_left=prune_left, prune_right=prune_right,
-        prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
-        density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
-        budget=budget, lattice=sel.lattice)
-    if sel.refine is not None:
-        from .refine_stage import receipt_line
-        header += "\n" + receipt_line(sel.refine)
-    # ONE writer.  Every rank used to reach this write on the same shared
-    # path.  It survived P=16 only because all ranks write identical bytes —
-    # which is precisely the latent form of the bug that DID bite at P=64 in
-    # ``bse_io.write_eigenvectors_stream`` (64 concurrent h5py creators,
-    # rc=1 plus a structurally valid file; wk_REL S4.8).  ``indices``
-    # is a pure function of the WFN + seed + candidate list and is identical on
-    # every rank, so rank 0's file is the file any rank would have written.
-    # No collective below this point, so gating cannot deadlock.  Rows on
-    # the FFT box are the box spelling (no lattice line, ``%.6f``
-    # coordinates); refined rows carry ``centroid lattice: M1 M2 M3``.
-    from common.collectives import rank0_transaction
-
-    def _write_centroids():
-        from file_io.centroids import write_centroid_file
-        write_centroid_file(out_file, indices, sel.lattice, fft_grid,
-                            header=header)
-        log.debug(f"Saved centroids to {out_file}")
+    _publish_selection(out_file, sel, header)
+    if process_rank() == 0:
+        log.debug(f"Saved interpolation points to {out_file}")
         emit_file_written(
             os.path.basename(out_file),
             os.path.abspath(out_file),
             size_bytes=os.path.getsize(out_file) if os.path.exists(out_file) else None,
-            dims=f"{n_unique} centroids on {tuple(int(m) for m in sel.lattice)}",
+            dims=f"{n_unique} interpolation points on {tuple(int(m) for m in sel.lattice)}",
             note="orbit-closed" if orbit_aware else "literal points",
         )
         # The table's own header is the selection's full record.
-        log.debug("centroid table header", extra=record(
+        log.debug("interpolation-point table header", extra=record(
             "centroids.header", file=out_file, lines=header.splitlines()))
-
-    rank0_transaction(
-        out_file,
-        stage="kmeans.write_centroids",
-        write=_write_centroids,
-    )
     stages.end()
 
     selection_wall = time.perf_counter() - selection_start
     if process_rank() == 0 and debug_print_enabled():
-        timing.report(title="--- kmeans_cli timing (s) ---",
+        timing.report(title="--- interp_points timing (s) ---",
                       wall=selection_wall)
 
+    counted = sel.counted
+    refined = sel.refine is not None
     rule_extra: tuple[tuple[str, str], ...] = ()
     if counted is not None:
         if report._verbose():
@@ -1696,9 +1799,14 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
         extra_rows=rule_extra))
 
     if args.plot:
-        from .kmeans_plot import plot_density_and_centroids, interpolate_density
-        rho_plot = interpolate_density(weight, (1.0,) * 3)
-        plot_density_and_centroids(wfn, rho_plot, centroids_snapped)
+        from common.collectives import rank0_transaction
+
+        def _write_plot():
+            from .kmeans_plot import interpolate_density, plot_density_and_centroids
+            rho_plot = interpolate_density(weight, (1.0,) * 3)
+            plot_density_and_centroids(wfn, rho_plot, centroids_snapped)
+
+        rank0_transaction("kmeans_centroids.png", stage="centroid.plot", write=_write_plot)
     # The shared footer without ``RunSession.complete``: that closes with a
     # barrier this driver never ran (print-only rule).
     report.timings(run.stage_rows(), wall=run.wall)
@@ -1706,10 +1814,150 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
     report.files(run.file_rows([
         ("source wavefunctions", "read", wfn_path),
         *((("input deck", "read", args.input),) if args.input else ()),
-        ("ISDF centroids", "written", os.path.abspath(out_file)),
+        ("ISDF interpolation points", "written", os.path.abspath(out_file)),
     ]))
     report.finish(wall=run.wall)
     return 0
+
+
+def _build_selection_header(args, wfn, wfn_path, sel):
+    """Build the provenance header + rank-warning metadata for a completed :class:`Selection`."""
+    n_unique, n_pool, pruned, prune_rank, unpicked = (
+        sel.n_unique, sel.pool, sel.pruned, sel.prune_rank, sel.unpicked,
+    )
+    weight_label, weight_band_ranges, M_cand = (
+        sel.weight_label, sel.weight_band_ranges, sel.M_cand,
+    )
+    orbit_aware, n_sym, fft_grid, N_c = sel.orbit_aware, sel.n_sym, sel.fft_grid, sel.N_c
+    n_val_header, n_cond_header = _resolve_sigma_window(args, wfn)
+    prune_left, prune_right, prune_label = prune_band_ranges(
+        args, n_val_header, n_cond_header)
+    if args.density_mode == "current":
+        feature_fit = (
+            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
+            "sqrt(sum_k w_k sum_i,m,n "
+            "|Psi_mk^dag alpha_i Psi_nk/alpha_fs|^2); unit band weights")
+    else:
+        feature_fit = (
+            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
+            "sqrt(sum_k w_k sum_m,n |psi_mk^dag psi_nk|^2); "
+            "unit band weights")
+    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    shift = tuple(float(v) for v in np.asarray(wfn.shift).reshape(-1)[:3])
+    prune_state = sketch_pruning_label(args) if pruned else "not applied"
+    budget = (None if args.density_mode == "current" else
+              centroid_budget(left=prune_left, right=prune_right,
+                              nspinor=wfn.nspinor))
+    counted = sel.counted
+    refined = sel.refine is not None
+    rank_warning = pool_rank_warning(
+        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
+        rule=None if counted is None else counted[0], refined=refined)
+    header = format_centroid_header(
+        feature_fit=feature_fit, source_wfn=wfn_path,
+        weight_label=weight_label,
+        num_electrons=float(getattr(wfn, "num_electrons", np.nan)),
+        occupied_boundary=int(wfn.nelec), fft_grid=fft_grid,
+        kgrid=kgrid, shift=shift,
+        seed=sel.refine["kmeans_seed"] if (refined and "kmeans_seed" in sel.refine) else args.seed,
+        requested=N_c, candidates=M_cand, written=n_unique,
+        pruning=prune_state, prune_rank=prune_rank,
+        prune_left=prune_left, prune_right=prune_right,
+        prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
+        density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
+        budget=budget, lattice=sel.lattice)
+    if sel.refine is not None:
+        from .refine_stage import receipt_line
+        header += "\n" + receipt_line(sel.refine)
+        if getattr(args, "require_probe_rms", None) is not None:
+            header += (
+                f"\nnear-gap exchange RMS: {sel.refine['x_near']!r} < {args.require_probe_rms!r} meV "
+                f"({_estimate_source(sel.refine)}, {len(sel.starts)} starts tried)"
+            )
+    return header, budget, prune_left, prune_right, prune_label, rank_warning
+
+
+def run_interp_points_in_process(
+    *,
+    input_file: str,
+    output_dir: str,
+    wfn=None,
+    mesh=None,
+    density_mode: str = "scalar",
+    n_centroids: str | int = "auto",
+    refine: str = "auto",
+    seed: int = 42,
+    fit_window: str | None = None,
+    out_path: str | None = None,
+) -> dict:
+    """In-process interpolation-point selection for ``gw.gw_jax`` ``do_preprocessing``.
+
+    Reuses the caller's initialized runtime, mesh, and ``WfnLoader`` without
+    opening a second :class:`RunSession` or resetting global timers. Publishes
+    ``<output_dir>/interp_points[_current].dat`` atomically and returns a
+    compact receipt dict for the parent report.
+    """
+    _load_deps()
+    t0 = time.perf_counter()
+    cli_argv = [
+        str(n_centroids),
+        "-i", str(input_file),
+        "--density-mode", str(density_mode),
+        "--refine", str(refine),
+        "--seed", str(int(seed)),
+    ]
+    if fit_window:
+        cli_argv.extend(["--fit-window", str(fit_window)])
+    parser = build_parser()
+    args = parser.parse_args(cli_argv)
+    args._explicit_cli_dests = frozenset({"input", "density_mode", "refine", "seed"})
+    validate_mode_policy(args)
+    args.sigma_ncond = None
+    args.sigma_deck, wfn_path = _resolve_deck(args)
+
+    from runtime import release_stage_caches
+    own_wfn = wfn is None
+    if own_wfn:
+        sel = select_points(args, wfn_path, keep_weight=False)
+    else:
+        sel = _select_points_with_wfn(
+            args, wfn, wfn_path,
+            mode=str(getattr(args, "refine", "none")),
+            init_mesh=mesh,
+            keep_weight=False,
+            stages=_NoStages(),
+            row=_NoStages.row,
+            report=None,
+        )
+    try:
+        suffix = _out_suffix(args)
+        target = (
+            os.path.abspath(out_path)
+            if out_path
+            else os.path.abspath(os.path.join(output_dir, f"interp_points{suffix}.dat"))
+        )
+        header, _, _, _, _, _ = _build_selection_header(args, sel.wfn, wfn_path, sel)
+        _publish_selection(target, sel, header)
+        rec = {
+            "path": target,
+            "n_points": int(sel.n_unique),
+            "lattice": tuple(int(v) for v in sel.lattice),
+            "fft_grid": tuple(int(v) for v in sel.fft_grid),
+            "orbit_aware": bool(sel.orbit_aware),
+            "density_mode": str(args.density_mode),
+            "refined": sel.refine is not None,
+            "refine_reason": getattr(args, "refine_reason", None),
+            "j_start": (None if sel.refine is None else float(sel.refine["j_start"])),
+            "j_end": (None if sel.refine is None else float(sel.refine["j_end"])),
+            "x_near": (None if sel.refine is None else float(sel.refine["x_near"])),
+            "elapsed_s": time.perf_counter() - t0,
+        }
+    finally:
+        if own_wfn and hasattr(sel.wfn, "close"):
+            sel.wfn.close()
+        release_stage_caches()
+        gc.collect()
+    return rec
 
 
 def cli_main(argv=None) -> int:

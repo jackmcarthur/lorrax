@@ -728,6 +728,8 @@ def stage_fixture(run):
 
 
 def _centroid_file(run):
+    if (run / "interp_points.dat").is_file():
+        return "interp_points.dat"
     found = sorted(p.name for p in run.glob("centroids_frac_*.txt"))
     assert len(found) == 1, f"kmeans left {found} in {run}"
     return found[0]
@@ -1166,14 +1168,16 @@ def write_full_bse_eqp(run, shift_ev=FULL_BSE_SCISSOR_EV, n_occ=3):
 def ensure_auto_refine_deck(run):
     """Ensure ``gnppm.in`` exists for ``kmeans_auto_refine`` (even under ``--only``)."""
     if not (run / "gnppm.in").is_file():
-        (run / "gnppm.in").write_text(GNPPM_DECK.format(centroids="centroids_frac_6.txt"))
+        cfile = "interp_points.dat" if (run / "interp_points.dat").is_file() else "centroids_frac_6.txt"
+        (run / "gnppm.in").write_text(GNPPM_DECK.format(centroids=cfile))
 
 
 def auto_refine_centroid_problems(run, name, suffix):
     """Verify the ``kmeans_auto_refine`` output file, fine lattice, descent, and symmetry closure.
 
     Self-verifying check (no stored ``reference/<name>.npz`` needed): checks that
-    ``kmeans<suffix>.out`` and exactly one ``centroids_frac_*<suffix>.txt`` were
+    ``interp_points<suffix>.out`` (or legacy ``kmeans<suffix>.out``) and
+    ``interp_points<suffix>.dat`` (or legacy ``centroids_frac_*<suffix>.txt``) were
     written, that ``file_io.centroids.read_centroid_table`` reads exact rational
     rows on a fine invariant lattice strictly finer than the WFN FFT box, that
     the header's ``refine: coulomb J <j0> -> <j1>`` strictly decreased, and that
@@ -1184,7 +1188,11 @@ def auto_refine_centroid_problems(run, name, suffix):
     from wfn_loader import WfnLoader
 
     problems = []
-    report = run / f"kmeans{suffix}.out"
+    report = run / f"interp_points{suffix}.out"
+    if not report.is_file():
+        legacy_report = run / f"kmeans{suffix}.out"
+        if legacy_report.is_file():
+            report = legacy_report
     if not report.is_file():
         problems.append(f"{name}: missing report {report.name}")
     else:
@@ -1194,9 +1202,10 @@ def auto_refine_centroid_problems(run, name, suffix):
         if "auto:" not in rep_text:
             problems.append(f"{name}: {report.name} lacks auto count rule line")
 
-    found = sorted(run.glob(f"centroids_frac_*{suffix}.txt"))
+    canonical = run / f"interp_points{suffix}.dat"
+    found = [canonical] if canonical.is_file() else sorted(run.glob(f"centroids_frac_*{suffix}.txt"))
     if len(found) != 1:
-        return problems + [f"{name}: expected 1 centroids_frac_*{suffix}.txt, found {[p.name for p in found]}"]
+        return problems + [f"{name}: expected interp_points{suffix}.dat, found {[p.name for p in found]}"]
     cpath = found[0]
     wfn = WfnLoader(str(run / "WFN.h5"))
     fft_grid = tuple(int(v) for v in wfn.fft_grid)
@@ -1355,7 +1364,8 @@ def run_chain(out, *, regenerate=False, cache_dir=None, timeout=600,
             problems += twin_problems(where, name, rule["twin"])
             continue
         if name == "kmeans":
-            found = list(where.glob("centroids_frac_*.txt"))
+            canonical = where / "interp_points.dat"
+            found = [canonical] if canonical.is_file() else list(where.glob("centroids_frac_*.txt"))
             pts = np.loadtxt(found[0]) if len(found) == 1 else np.zeros((0, 3))
             if pts.ndim != 2 or pts.shape[1] != 3 or not np.isfinite(pts).all():
                 problems.append("kmeans: centroid file malformed")

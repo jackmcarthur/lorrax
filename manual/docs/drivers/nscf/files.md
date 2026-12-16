@@ -5,12 +5,14 @@ page: files
 
 # Files
 
-`psp.run_nscf` Inputs read and outputs written by the NSCF driver.
+`lorrax nscf` (`psp.run_nscf`) Inputs read and outputs written by the NSCF driver.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="nscf" data-page="files"></div>
 
 ## Inputs {: #inputs }
+
+`lorrax nscf` defaults to `-i lorrax.toml` in the current directory (`lorrax-nscf` and `python -m psp.run_nscf` aliases remain supported).
 
 | File | Key / flag | Produced by | Contents |
 |---|---|---|---|
@@ -19,7 +21,7 @@ page: files
 | `<prefix>.save/charge-density.hdf5` | `save_dir` | QE `pw.x` SCF (HDF5) | Valence charge density `rhotot_g` on `MillerIndices` |
 | `*.upf` (else `*.UPF`) | `--pseudo_dir` | Pseudopotential library | Norm-conserving UPFs copied into `.save` by QE by default, keyed by element |
 | Reference `WFN.h5` | `--ref_wfn` | Any BGW writer | Optional; supplies `mf_header/kpoints/{rk, w}` only |
-| Deterministic `WFN.h5` | `--pb-wfn`, `wfn_file` | Prior NSCF or `pw2bgw.x` | Pseudobands-only mode (`--no-davidson`); must match spinor count and $\bG$-spheres |
+| Deterministic `WFN.h5` | `--pb-wfn`, `wfn_file` | Prior NSCF, `lorrax qe2wfn`, or `pw2bgw.x` | Pseudobands-only mode (`--no-davidson`); must match spinor count and $\bG$-spheres |
 
 ## Outputs {: #outputs }
 
@@ -31,12 +33,12 @@ page: files
 `<output stem>_pseudobands.h5`
 :   Written when `pseudobands = true`: the protected Davidson bands followed by Galerkin–Ritz v2 pseudobands in the same HDF5 layout.
 
-stdout
-:   Run summary showing mode, $\bk$-grid, FFT grid, Davidson progress, per-$\bk$ timings, lowest eigenvalue, and optional pseudobands timing (no separate `.out` file is written).
+`nscf.out`
+:   Run report mirrored to rank-0 stdout, recording the mode, $\bk$-grid, FFT grid, Davidson progress, per-$\bk$ timings, lowest eigenvalue, and optional pseudobands timing.
 
 </div>
 
-`psp.run_nscf` does not write a `data-file-schema.xml` file. Downstream utilities look for an authenticating QE schema in the same directory as `WFN.h5` or up to two parent levels above it to verify the spin–orbit flag and the time-reversal character of each symmetry operation; see [Dependencies](dependencies.md#chain).
+`lorrax nscf` does not write a `data-file-schema.xml` file. Downstream utilities look for an authenticating QE schema in the same directory as `WFN.h5` or up to two parent levels above it to verify the spin–orbit flag and the time-reversal character of each symmetry operation; see [Dependencies](dependencies.md#chain).
 
 ## `WFN.h5` layout {: #wfn }
 

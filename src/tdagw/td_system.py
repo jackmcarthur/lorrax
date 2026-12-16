@@ -421,6 +421,8 @@ def build_td_system(input_file: str, mesh_xy, *, bands, dipole_file: str,
     eqp_file : the BSE run's ``eqp1.dat`` (QP energies), or None (DFT).
     pair_rule, gap_ev : same-occupation pairs (module doc); ``gap_ev`` is also
         the smallest accepted c↔v gap.
+    zeta_file : deprecated and ignored (Hartree reads ``V_bar`` directly from
+        the restart's ``V_qmunu[q=0]``).
     eigenvectors_file : a ``bse_jax write_eigenvectors and dipole_file`` file on the same
         bundle and window: adds the ⟨0|r|S⟩ gauge receipt.
     position_fix : densified deck with ``eqp_file``: the loader's opt-in exact

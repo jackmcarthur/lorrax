@@ -146,7 +146,7 @@ _DEFERRED_EXPORTS = frozenset({
     "load_bse_data_from_restart_sharded", "decimate_W_q_to_subgrid",
     "w_pair_embedding", "resolve_w_head_densify", "PAD_EPS_GUARD_RY",
     "_find_restart_file", "create_mesh_xy_from_flags", "make_bse_shardings",
-    "compute_pair_amplitude", "exchange_tiles", "exchange_tile_momentum",
+    "exchange_tiles", "exchange_tile_momentum",
     "path_routes", "apply_eqp_to_bse_window", "require_valence_pad_guard",
     "vq_interp", "deck_flag_rows", "exb_method_rows", "exb_parameter_rows",
     "exciton_band_results_lines", "galerkin_rows", "locality_rows",
@@ -166,7 +166,7 @@ if TYPE_CHECKING:
     load_bse_data_from_restart_sharded = decimate_W_q_to_subgrid = _LAZY
     w_pair_embedding = resolve_w_head_densify = PAD_EPS_GUARD_RY = _LAZY
     _find_restart_file = create_mesh_xy_from_flags = make_bse_shardings = _LAZY
-    compute_pair_amplitude = exchange_tiles = exchange_tile_momentum = _LAZY
+    exchange_tiles = exchange_tile_momentum = _LAZY
     path_routes = apply_eqp_to_bse_window = require_valence_pad_guard = _LAZY
     vq_interp = deck_flag_rows = exb_method_rows = exb_parameter_rows = _LAZY
     exciton_band_results_lines = galerkin_rows = locality_rows = _LAZY
@@ -192,14 +192,13 @@ def _load_deps():
     from common.report_blocks import Setting
     from common.scientific_output import abs_path, band_range, policy
     from distrib_la import eigh_local, mesh_key as _mesh_key
-    from file_io.restart_bundle import _find_restart_file
+    from .bse_deck import find_restart_file as _find_restart_file
     from .bse_davidson_helpers import payload_w_r
     from .bse_stack_matvec import maybe_real_w_r
     from .bse_head import head_shifted_eps_c
     from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid,
                          w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
     from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
-    from .bse_preconditioner import compute_pair_amplitude
     from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
     from .bse_window import (apply_eqp_to_bse_window, require_valence_pad_guard)
     from . import vq_interp
@@ -450,30 +449,32 @@ def _periodic_dq_norm(q_curr, q_prev) -> float:
 
 
 def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
-    """Fused, cached per-Q slice + pair-amplitude kernel (replaces 5–8 jits/Q)."""
+    """Fused, cached per-Q slice + factorized conduction slice kernel."""
     _load_deps()
     key = ("q_row_payload", _mesh_key(mesh_xy), bool(has_head), bool(has_partner))
     if key in _EXB_KERNELS:
         return _EXB_KERNELS[key]
     sh = make_bse_shardings(mesh_xy)
-    out_sh = ((sh.psi_x, sh.psi_y, sh.eps, sh.V, sh.M)
+    sh_c_yx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    out_sh = ((sh.psi_x, sh.psi_y, sh_c_yx, sh.eps, sh.V)
               + ((NamedSharding(mesh_xy, P()),) if has_head else ())
               + ((sh.psi_x, sh.psi_y, sh.eps) if has_partner else ()))
 
     @partial(jax.jit, out_shardings=out_sh)
-    def _slice_and_pair(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra):
+    def _slice_row(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, i, *extra):
         c_X = lax.dynamic_index_in_dim(psi_cQ_X, i, 0, keepdims=False)
+        c_Y = lax.dynamic_index_in_dim(psi_cQ_Y, i, 0, keepdims=False)
         return (
             c_X,
-            lax.dynamic_index_in_dim(psi_cQ_Y, i, 0, keepdims=False),
+            c_Y,
+            lax.with_sharding_constraint(c_Y, sh_c_yx),
             lax.dynamic_index_in_dim(eps_cQ, i, 0, keepdims=False),
             lax.dynamic_index_in_dim(V_Q, i, 0, keepdims=False),
-            compute_pair_amplitude(c_X, psi_v_X),
             *(lax.dynamic_index_in_dim(a, i, 0, keepdims=False) for a in extra),
         )
 
-    _EXB_KERNELS[key] = _slice_and_pair
-    return _slice_and_pair
+    _EXB_KERNELS[key] = _slice_row
+    return _slice_row
 
 
 def _ongrid_q_torus_map(Qpath: np.ndarray, nkx: int, nky: int, nkz: int,
@@ -1169,6 +1170,14 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         has_head = D_head is not None
         has_partner = partner is not None
         row_kernel = _q_row_payload_kernel(mesh_xy, has_head, has_partner)
+        sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+        v_slice_key = ("v_x_vy_slice", _mesh_key(mesh_xy))
+        if v_slice_key not in _EXB_KERNELS:
+            def _reshard_v_xy(pv):
+                return lax.with_sharding_constraint(pv, sh_v_xy)
+
+            _EXB_KERNELS[v_slice_key] = jax.jit(_reshard_v_xy, out_shardings=sh_v_xy)
+        psi_v_X_vY = None if has_partner else _EXB_KERNELS[v_slice_key](psi_v_X)
         extra_args = ((M_Q,) if has_head else ()) + (
             (partner["psi_vQ_X"], partner["psi_vQ_Y"], partner["eps_vQ"])
             if has_partner else ())
@@ -1210,11 +1219,13 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                 else:
                     row_warm = None
                 i = device_put_process_local(np.int32(iQ), rep)
-                sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
-                c_X, c_Y, eps_c, v_q, M = sliced[:5]
-                payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y, eps_c=eps_c, V_q0=v_q,
+                sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, i, *extra_args)
+                c_X, c_Y, c_Y_cX, eps_c, v_q = sliced[:5]
+                payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y,
+                               psi_c_Y_cX=c_Y_cX, psi_v_X_vY=psi_v_X_vY,
+                               eps_c=eps_c, V_q0=v_q,
                                psi_v_X=psi_v_X, psi_v_Y=psi_v_Y, eps_v=eps_v, W_R=W_R,
-                               W_q=None, M=M, _W_q0_for_precond=W_q0)
+                               W_q=None, _W_q0_for_precond=W_q0)
                 pos = 5
                 if has_head:
                     payload["head_tensor"] = (D_head, sliced[pos])
@@ -1566,18 +1577,21 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     quadratic in ``d``, so an older operator would enter at full strength.
     """
     _load_deps()
-    from .absorption_common import build_dipole_vector_bse
+    from .absorption_common import build_dipole_vector_bse, load_dipole_h5_compat
+    from .bse_deck import resolve_dipole_path
     from common.collectives import gather_to_host
-    from file_io.restart_bundle import (load_dipole_h5)
     from .bse_io import resolve_n_occ
     from .bse_window import _parse_wfn_path
 
-    path = args.dipole if getattr(args, "dipole", None) else \
-        os.path.join(os.path.dirname(os.path.abspath(args.input)), "dipole.h5")
+    path, _ = resolve_dipole_path(
+        os.path.dirname(os.path.abspath(args.input)),
+        getattr(args, "dipole", None),
+        mesh=mesh_xy,
+    )
     n_occ = resolve_n_occ(None, input_file=args.input)
     wfn_path = _parse_wfn_path(args.input)
-    # P0-10b: Authenticate dipole.h5 WFN fingerprint, k-grid, band window, and
-    # velocity operator (skip_vnl=False) unconditionally via authenticate_dipole_h5.
+    # P0-10b: Authenticate onebody.h5 (/dipole) or dipole.h5 WFN fingerprint,
+    # k-grid, band window, and velocity operator (skip_vnl=False) unconditionally.
     from file_io.dipole import authenticate_dipole_h5
     from wfn_loader import WfnLoader as _DipWfnLoader
     with _DipWfnLoader(wfn_path, mesh=mesh_xy) as _dip_wfn:
@@ -1593,7 +1607,7 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
             mesh=mesh_xy,
             where="bse.exciton_bands head dipoles",
         )
-    velocity, deltaE, attrs = load_dipole_h5(
+    velocity, deltaE, attrs = load_dipole_h5_compat(
         path, wfn_path=wfn_path, mesh_xy=mesh_xy,
         band_rows=(n_occ, n_occ + n_cond), band_cols=(n_occ - n_val, n_occ),
         band_shape=(nc_pad, nv_pad))
@@ -2022,17 +2036,33 @@ def apply_q_per_segment(params, q_per_segment, log=log.debug) -> int:
 def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     """Check exchange storage before constructing the path wavefunctions.
 
-    Interpolation consumes full-BZ ζ rows; refit uses the stored fit metadata
-    and permits IBZ rows. Inspect only scalar/header counts here, leaving the
-    existing payload and fit-identity gates with their owners.
+    LORRAX 1.0 embeds ``zeta_vq_lr`` (for 2D-slab ``interp``) and lightweight
+    zeta-fit metadata ``r_mu_fft_idx`` / ``zeta_fit_provenance`` (for ``refit``)
+    directly in ``tmp/interactions.h5``, requiring ZERO ``zeta.h5`` on disk
+    (returning ``""``).  Pre-1.0 legacy bundles lacking embedded metadata fall
+    back to ``resolve_zeta_path(tmp_dir)`` (``zeta.h5`` or legacy ``zeta_q.h5``).
     """
     if "_load_deps" in globals():
         _load_deps()
     if vq_mode == "ongrid":
         return ""
     from file_io.commit_state import rank0_read_payload
-    path = os.path.join(os.path.dirname(os.path.abspath(restart_file)),
-                        "zeta_q.h5")
+    from file_io.paths import resolve_zeta_path
+    from file_io.restart_bundle import (
+        read_zeta_fit_metadata_from_bundle,
+        read_zeta_vq_lr_meta,
+    )
+
+    restart_str = os.fspath(restart_file)
+    if vq_mode == "interp":
+        if read_zeta_vq_lr_meta(restart_str) is not None:
+            return ""
+    elif vq_mode == "refit":
+        meta_fit = read_zeta_fit_metadata_from_bundle(restart_str)
+        if meta_fit.get("r_mu_fft_idx") is not None:
+            return ""
+
+    path = resolve_zeta_path(os.path.dirname(os.path.abspath(restart_str)))
     if rank0_read_payload(
         path, stage="exciton_bands.zeta.isfile",
         read=lambda: os.path.isfile(path),
@@ -2055,12 +2085,12 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
                 f"exciton_bands: ζ has {storage['n_q']} rows for a {full}-q grid: {path}")
         if vq_mode == 'interp' and storage['n_q'] != full:
             def _probe_restart_ibz_v():
-                if not os.path.isfile(restart_file):
+                if not os.path.isfile(restart_str):
                     return False
                 try:
                     from file_io.commit_state import open_h5_settled
                     from symmetry_maps import dataset_q_storage
-                    with open_h5_settled(restart_file, "r") as fh:
+                    with open_h5_settled(restart_str, "r") as fh:
                         if "V_qmunu" in fh:
                             st = dataset_q_storage(fh["V_qmunu"])
                             return bool(
@@ -2072,7 +2102,7 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
                 return False
 
             ibz_v_ok = bool(rank0_read_payload(
-                restart_file, stage="exciton_bands.restart.ibz_v_ok",
+                restart_str, stage="exciton_bands.restart.ibz_v_ok",
                 read=_probe_restart_ibz_v,
             ))
             if not ibz_v_ok:
@@ -2087,22 +2117,25 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     prov = None
     try:
         from file_io import read_downfold_provenance
-        prov = read_downfold_provenance(restart_file)
+        prov = read_downfold_provenance(restart_str)
     except Exception as exc:                                   # noqa: BLE001
-        _LOGGER.debug("downfold provenance probe skipped: %s", exc)
+        if "_LOGGER" in globals():
+            _LOGGER.debug("downfold provenance probe skipped: %s", exc)
     nx, ny, nz = (int(v) for v in kgrid)
     raise SystemExit(
         f"exciton_bands: --vq-mode={vq_mode} builds the exchange tile at "
-        f"arbitrary Q using the stored zeta fit, and there is no "
-        f"{path}.\n"
+        f"arbitrary Q, but {os.path.basename(restart_str)} lacks embedded "
+        f"{'zeta_vq_lr' if vq_mode == 'interp' else 'r_mu_fft_idx / zeta_fit_provenance'} "
+        f"metadata and there is no {path}.\n"
         + ("  This bundle is a DOWNFOLD.  gw.downfold_cli transports zeta "
            "into the small basis (zeta_S = conj(T[q]) zeta_L) and writes it "
            "beside the bundle, so a bundle without one was either written "
            "before that existed or lacks its parent's zeta fit. Use "
            "--vq-mode=ongrid for the retained grid.\n"
            if prov is not None else
-           "  The GW run that wrote this bundle left no zeta_q.h5 beside it "
-           "(a moved tmp/, or a restart written without the fit).\n")
+           "  The GW run that wrote this legacy bundle left no zeta.h5 / zeta_q.h5 beside it "
+           "(re-run GW to embed zeta_vq_lr + fit metadata in tmp/interactions.h5, or backfill "
+           "zeta via restart=true + x_only).\n")
         + f"  --vq-mode=ongrid needs no zeta at all and is EXACT at every Q "
           f"that lands on the {nx}x{ny}x{nz} BSE grid.")
 
@@ -3043,18 +3076,16 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     if _cent_raw:
         _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
         _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
-    _zeta_p = str(zeta_path) if zeta_path else (
-        os.path.join(_in_dir, "zeta_q.h5")
-        if str(getattr(args, "vq_mode", "interp")) == "interp"
-        else ""
-    )
+    _zeta_p = str(zeta_path) if zeta_path else ""
     if _zeta_p:
         _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=False))
     if getattr(args, "eqp", None):
         _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
                                     min_bands=_min_b, expected_nk=int(sym.nk_tot)))
     if getattr(args, "dipole", None):
-        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
+        from .bse_deck import resolve_dipole_path
+        _dip_p, _ = resolve_dipole_path(_in_dir, getattr(args, "dipole", None))
+        _specs.append(InputFileSpec("dipole matrix elements", str(_dip_p), kind="dipole",
                                     required=True, min_bands=_min_b,
                                     expected_nk=int(sym.nk_tot),
                                     expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
@@ -3136,9 +3167,10 @@ def _build_exb_file_rows(args, *, restart_file: str, wfn_name: str,
     if args.eqp:
         rows.append(("QP corrections", "read", args.eqp))
     if head_mbz:
-        dipole_path = (args.dipole if args.dipole else
-                       os.path.join(os.path.dirname(os.path.abspath(args.input)),
-                                    "dipole.h5"))
+        from .bse_deck import resolve_dipole_path
+        dipole_path, _ = resolve_dipole_path(
+            os.path.dirname(os.path.abspath(args.input)), args.dipole,
+        )
         rows.append(("dipole head tensor", "read", dipole_path))
     rows.append(("input deck", "read", args.input))
     return rows
@@ -3671,7 +3703,7 @@ def main(argv=None):
                 # is the slab-only half of vq_interp; the refit path fits ζ at the
                 # target Q from the htransform ψ and contracts it with the
                 # producer's own Coulomb entry point.  So this branch loads ζ and stops.
-                zx = vq_interp.read_vq_payload(restart_file, zeta_path,
+                zx = vq_interp.read_vq_payload(restart_file, zeta_path or None,
                                                 mesh=mesh_xy, log_fn=log, input_file=args.input,
                                                 require_slab=False,
                                                 require_full_bz_zeta=False,
@@ -3686,7 +3718,8 @@ def main(argv=None):
                         "which is the pointwise head this key would replace.")
             else:
                 vqm = vq_interp.build_vq_evaluator(
-                    restart_file, mesh_xy, n_rmu_pad, input_file=args.input, alpha=args.alpha,
+                    restart_file, mesh_xy, n_rmu_pad, zeta_file=(zeta_path or None),
+                    input_file=args.input, alpha=args.alpha,
                     eps_tik=args.eps_tik,
                     head_minibz_average=head_mbz, log_fn=log)
                 zx, prep = vqm.zx, vqm.prep

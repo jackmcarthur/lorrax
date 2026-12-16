@@ -1458,14 +1458,13 @@ def test_stress_aot_hbm_ceilings_and_zero_replication():
                     b_args = (
                         _sds(mesh2x2, (n_tr, n_c, n_v, nk_b), P(None, "x", "y", None)),
                         _sds(mesh2x2, (nk_b, n_c, ns_b, n_mu_b), P(None, None, None, "x")),
-                        _sds(mesh2x2, (nk_b, n_c, ns_b, n_mu_b), P(None, None, None, "y")),
-                        _sds(mesh2x2, (nk_b, n_v, ns_b, n_mu_b), P(None, None, None, "x")),
                         _sds(mesh2x2, (nk_b, n_v, ns_b, n_mu_b), P(None, None, None, "y")),
+                        _sds(mesh2x2, (nk_b, n_c, ns_b, n_mu_b), P(None, "x", None, "y")),
+                        _sds(mesh2x2, (nk_b, n_v, ns_b, n_mu_b), P(None, "y", None, "x")),
                         _sds(mesh2x2, (nk_b, n_c), P(None, None), jnp.float64),
                         _sds(mesh2x2, (nk_b, n_v), P(None, None), jnp.float64),
                         _sds(mesh2x2, (n_mu_b, n_mu_b) + kg_b, P("x", "y", None, None, None), w_dtype),
                         _sds(mesh2x2, (n_mu_b, n_mu_b), P("x", "y")),
-                        _sds(mesh2x2, (nk_b, n_c, n_v, n_mu_b), P(None, "x", "y", None)),
                     )
                     mv = B.build_bse_stack_matvec(mesh2x2, *kg_b, kernel="bse")
                     return compiled_peak_summary(mv.lower(*b_args).compile(), name=f"stress_bse_{n_mu_b}_{w_dtype}")

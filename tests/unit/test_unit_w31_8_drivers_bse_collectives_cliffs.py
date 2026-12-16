@@ -325,13 +325,11 @@ def test_p0_6_exchange_diagonal_face_factorized_parity_and_single_ring(mesh_2x2,
     pc_dev = device_put_process_local(psi_c, NamedSharding(mesh_2x2, P(None, "x", None, "y")))
     pv_dev = device_put_process_local(psi_v, NamedSharding(mesh_2x2, P(None, "y", None, "x")))
     V_dev = device_put_process_local(V_q0_np, NamedSharding(mesh_2x2, P("x", "y")))
-    M_dev = device_put_process_local(M_np, NamedSharding(mesh_2x2, P(None, "x", "y", None)))
 
-    # 1. Default (n_kb == 1) square mesh parity against hoisted M and dense reference.
-    diag_hoist = np.asarray(gather_to_host(bdh._exchange_diagonal_face(M_dev, V_dev, mesh_2x2)))
+    # 1. Default (n_kb == 1) square mesh parity against dense reference (hoisted M retired in 1.0).
+    assert not hasattr(bdh, "_exchange_diagonal_face")
     diag_fact = np.asarray(gather_to_host(bdh._exchange_diagonal_face_factorized(pc_dev, pv_dev, V_dev, mesh_2x2)))
     np.testing.assert_allclose(diag_fact, ref_diag, atol=1e-11, rtol=1e-11)
-    np.testing.assert_allclose(diag_fact, diag_hoist, atol=1e-12, rtol=1e-12)
 
     # 2. Force n_kb > 1 (tiny tile cap) and verify BOTH exact parity AND single outer V_loc ring.
     monkeypatch.setattr(bdh, "_EXACT_DIAG_TILE_BYTES", 512)
@@ -353,9 +351,9 @@ def test_p0_6_exchange_diagonal_face_factorized_parity_and_single_ring(mesh_2x2,
         np.testing.assert_allclose(diag_rect, ref_diag, atol=1e-11, rtol=1e-11)
 
 
-def test_p0_15_refit_r_chunk_cap_and_nontda_hoist_warning(mesh_2x2, caplog):
-    """vq_interp._cap_refit_r_chunk prevents Fe 20^3 503 GB OOM; bse_loading warns on huge non-TDA M."""
-    from bse.bse_loading import should_hoist_pair_amplitude
+def test_p0_15_refit_r_chunk_cap_and_nontda_hoist_warning(mesh_2x2):
+    """vq_interp._cap_refit_r_chunk prevents Fe 20^3 503 GB OOM; hoisted M is retired from bse_loading."""
+    import bse.bse_loading as bse_loading
     from bse.vq_interp import _cap_refit_r_chunk
 
     # Fe 20^3: nk=8000, nb=60, n_band=32, N_r=262144, room=32 GB -> caps 2048 -> 13!
@@ -368,13 +366,8 @@ def test_p0_15_refit_r_chunk_cap_and_nontda_hoist_warning(mesh_2x2, caplog):
     assert _cap_refit_r_chunk(2048, 1024, 8, 16, 16, 32e9) == 1024
     assert _cap_refit_r_chunk(512, 100_000, 8, 16, 16, 32e9) == 512
 
-    # Non-TDA: still returns True (preserves bse_nontda contract) but warns when M > 256 MiB/rank.
-    import logging
-    with caplog.at_level(logging.WARNING, logger="lorrax.bse.bse_loading"):
-        assert should_hoist_pair_amplitude(64, 64, 64, 4096, mesh_2x2, coupling_legs=True) is True
-    assert any("non-TDA" in rec.message for rec in caplog.records)
-    # TDA on same huge shape factorizes (returns False).
-    assert should_hoist_pair_amplitude(64, 64, 64, 4096, mesh_2x2, coupling_legs=False) is False
+    # LORRAX 1.0: both TDA and full non-TDA BSE use factorized V; hoisted M is retired.
+    assert not hasattr(bse_loading, "should_hoist_pair_amplitude")
 
 
 # ---------------------------------------------------------------------------
@@ -670,11 +663,11 @@ def test_p0_14a_dipole_load_pseudopotentials_agreed_rank0_broadcast(mesh_2x2, mo
         return {}
 
     monkeypatch.setattr(psp_pseudos, "load_pseudopotentials", _fake_load)
-    pseudos_empty = gdm.load_pseudopotentials_agreed(
-        str(tmp_path), mesh=mesh_2x2, stage="dipole.load_pseudopotentials",
+    pseudos_empty, _ = gdm.load_pseudopotentials_agreed(
+        str(tmp_path), mesh=mesh_2x2, allow_fallback=False, stage="dipole.load_pseudopotentials",
     )
-    pseudos_scf = gdm.load_pseudopotentials_agreed(
-        str(tmp_path / "scf"), mesh=mesh_2x2, stage="dipole.load_pseudopotentials",
+    pseudos_scf, _ = gdm.load_pseudopotentials_agreed(
+        str(tmp_path / "scf"), mesh=mesh_2x2, allow_fallback=False, stage="dipole.load_pseudopotentials",
     )
     assert r0_calls == ["dipole.load_pseudopotentials", "dipole.load_pseudopotentials"]
     assert pseudos_empty == {}

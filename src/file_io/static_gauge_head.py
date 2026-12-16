@@ -206,13 +206,17 @@ def write_static_gauge_hall_artifact(
     *,
     mesh_xy: Mesh,
     operator_stamps: dict,
+    io=None,
+    group: str = "",
 ) -> None:
     """Collectively persist the sealed three-number Hall transaction.
 
-    The final path is create-once.  SlabIO writes ``<path>.partial`` and
-    stamps ``complete=1`` only after its writes drain; a hard-link publish
-    then makes that completed inode visible at the final name without ever
-    replacing an existing artifact.
+    For standalone files (``io is None and not group``), the final path is
+    create-once: rank 0 writes ``<path>.partial`` and hard-link publishes it
+    at the final name without ever replacing an existing artifact.
+    When ``io`` is provided (e.g. an open ``onebody.h5`` ``SlabIO`` handle) or
+    ``group`` is non-empty (e.g. ``group="hall"``), writes the same payload
+    into that HDF5 group through ``SlabIO``.
     """
     from gw.qsgw_head import StaticGaugeHallTransaction
 
@@ -230,11 +234,6 @@ def write_static_gauge_hall_artifact(
     if sigma_H.shape != (3,) or not np.all(np.isfinite(sigma_H)):
         raise ValueError(
             "StaticGaugeHall sigma_H must be three finite real numbers")
-    final_path, partial_path = _immutable_partial_paths(
-        path, artifact_name="StaticGaugeHall")
-    # Every rank must finish the create-once preflight before rank 0 creates
-    # partial_path; otherwise a slower rank sees rank 0's partial as stale.
-    barrier("static_gauge_hall_preflight")
     payload = (
         ("schema_version", np.int32(STATIC_GAUGE_HALL_SCHEMA_VERSION)),
         ("complete", np.int32(1)),
@@ -250,6 +249,22 @@ def write_static_gauge_hall_artifact(
         ("prov_kinetic_balance_lift",
          _text_i32(operator_stamps["prov_kinetic_balance_lift"])),
     )
+    grp = str(group or "").strip("/")
+    if io is not None:
+        target = io.scoped(grp) if grp else io
+        for name, value in payload:
+            target.write_attr(name, np.asarray(value))
+        return
+    if grp:
+        with SlabIO(str(path), mode="a", mesh=mesh_xy, group=grp) as target:
+            for name, value in payload:
+                target.write_attr(name, np.asarray(value))
+        return
+    final_path, partial_path = _immutable_partial_paths(
+        path, artifact_name="StaticGaugeHall")
+    # Every rank must finish the create-once preflight before rank 0 creates
+    # partial_path; otherwise a slower rank sees rank 0's partial as stale.
+    barrier("static_gauge_hall_preflight")
 
     def _write_partial() -> None:
         import h5py
@@ -293,6 +308,7 @@ def load_static_gauge_hall_artifact(
     expected_nk_tot: int,
     expected_operator: dict,
     wfn_fingerprint_binding=None,
+    group: str = "",
 ):
     """Validate and load one immutable Hall transaction artifact.
 
@@ -337,7 +353,12 @@ def load_static_gauge_hall_artifact(
             "expected StaticGaugeHall manifold must be bands [0,stop) "
             "within the WFN and nk_tot>0")
 
-    with SlabIO(str(artifact_path), mode="r", mesh=mesh_xy) as io:
+    from file_io.onebody import detect_slab_group
+
+    eff_group = str(group or "").strip("/")
+    if not eff_group:
+        eff_group = detect_slab_group(artifact_path, "hall", mesh=mesh_xy)
+    with SlabIO(str(artifact_path), mode="r", mesh=mesh_xy, group=eff_group) as io:
         complete = int(np.asarray(_read_required_small(io, "complete")))
         schema = int(np.asarray(_read_required_small(io, "schema_version")))
         artifact_wfn = _decode_i32_text(

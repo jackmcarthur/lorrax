@@ -1,125 +1,97 @@
 # LORRAX site configuration
 
-This directory describes site capabilities. It does not own allocation,
-launcher, JAX, HDF5, compile-cache, or profiling policy.
+This directory holds per-site installation, native FFI build, launch
+environment, and network-transport profiles. It does not own JAX allocator,
+preallocation, HDF5, compile-cache, or profiling policy;
+[`runtime`](../src/runtime/__init__.py) is the single owner of those defaults.
 
-Which runtime is the default on which machine:
-[runtime defaults](../docs/installation/index.md#defaults). A Perlmutter
-development clone builds its FFI pair with
-`config/perlmutter/build_ffi_{host,cuda}.sh`
-([docs/installation/perlmutter.md](../docs/installation/perlmutter.md)). Project m4598
-can use the maintainers' `lx` launcher, which selects the `lorrax_A` base
-module by default (`LX_BASE_MODULE` is an expert override):
+For full installation guides and site defaults, see
+[docs/installation/index.md](../docs/installation/index.md).
+
+## Site layout (`config/<site>/`)
+
+- **`config/perlmutter/`** — NERSC Perlmutter (CUDA 13 / Cray MPICH):
+  - `install_deps.sh` — builds a node-local runtime image (`bin/lorrax-run`,
+    `bin/lorrax-postinstall`, `lorrax-env.sh`) or an `--in-place` developer
+    venv ([docs/installation/perlmutter.md](../docs/installation/perlmutter.md)).
+  - `build_ffi_cuda.sh`, `build_ffi_host.sh`, `ffi_mpi.sh`, `ffi_site.cmake` —
+    compile and verify the CUDA and host native FFI legs against the pinned
+    Cray MPICH / HDF5 / LibSci and CUDA 13 wheel stack.
+  - `gpu_env.sh`, `postinstall.sh` — per-shell GPU launch setup and
+    compute-node self-check / NVRTC cubin prebuild.
+  - `module/` — Lmod image-module renderer (`install_image_module.sh`,
+    `image_module.lua.in`, `cubin_store.py`).
+  - `build_mpiwrapper.sh`, `cpu_mpi_config.sh`, `cpu_mpi_env.sh` — pinned
+    MPIwrapper adapter for CPU multi-process runs against Cray MPICH.
+  - `site.toml` — Perlmutter Slurm/NCCL network profile.
+- **`config/frontier/`** — OLCF Frontier (ROCm / HIP):
+  - `build_ffi_rocm.sh`, `build_ffi_host.sh`, `build_elpa_hip.sh`,
+    `build_openblas_seq.sh`, `rocm_env.sh`, `gpu_env.sh`, `ffi_mpi.sh`,
+    `verify.sh`, and `site.toml`.
+- **`config/frontera/`** — TACC Frontera (CUDA / CPU):
+  - `stage_ffi_deps.sh`, `stage_runtime.sh`, `gpu_env.sh`,
+    `build_ffi_host.sh`, `build_mpiwrapper.sh`, and
+    [`config/frontera/README.md`](frontera/README.md).
+- **`config/local/`** — Local Linux GPU workstation:
+  - `setup_env.sh`, `stack.sh`, `build_ffi.sh`, `build_ffi_host.sh`,
+    `launch.sh`, and [`config/local/README.md`](local/README.md).
+- **`config/xc/`** — Optional exchange-correlation (`jax-xc`) patching
+  helpers ([`config/xc/README.md`](xc/README.md)).
+
+## Perlmutter quick start
+
+Install a node-local runtime image and verify it on a GPU node:
 
 ```bash
-export LORRAX_CHECKOUT=/path/to/lorrax
-lx doctor --refresh
-lx run -N 1 -G 4 -n 4 python3 -u -m gw.gw_jax -i cohsex.in
+bash config/perlmutter/install_deps.sh "$SCRATCH/lorrax"
+salloc -N 1 -C gpu -G 4 -q interactive -t 0:30:00 -A <project>_g \
+    "$SCRATCH/lorrax/bin/lorrax-postinstall"
+source "$SCRATCH/lorrax/lorrax-env.sh"
+srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i deck.in
 ```
 
-Set `LORRAX_CHECKOUT` when launching from a run/data directory. LORRAX startup
-then attests that the imported core and first-party services came from that
-checkout. The base module supplies the machine environment independently.
-
-## What the Perlmutter module owns
-
-`config/modulefiles/lorrax/0.1.0.lua` exports two values consumed by `lx`:
-
-- `LORRAX_ROOT`: the base checkout used as a fallback and to locate helpers;
-- `LORRAX_SHIFTER`: one container capability string containing the image,
-  native bind mounts, MPI settings, native library order, and supplemental
-  third-party Python path.
-
-It also exposes the resolved native stage roots for build diagnostics. The
-module deliberately defines no `lxalloc`, `lxrun`, `lxshell`, or `lxpre`
-functions. It does not set JAX allocator, preallocation, HDF5, or compile-cache
-variables; [`runtime`](../src/runtime/__init__.py) is their single owner.
-
-The native search order contains exactly one selected cuSOLVERMp path and one
-MPI implementation. Do not add a second versioned vendor tree as a fallback:
-duplicate SONAMEs make runtime selection depend on path order.
-
-## Install a base module
-
-Edit `config/perlmutter/site_config.sh`, then install:
+In a developer checkout, rebuild the native FFI pair with:
 
 ```bash
-LORRAX_MODULE_NAME=lorrax_A bash config/perlmutter/install.sh
-LX_BASE_MODULE=lorrax_A lx doctor --refresh
+bash config/perlmutter/build_ffi_host.sh
+bash config/perlmutter/build_ffi_cuda.sh
 ```
-
-The installer requires an explicitly selected, current JAX/JAXLIB image. It
-refuses the retired pre-0.9 images rather than silently reinstalling one.
-
-The site configuration contains only:
-
-- the checkout, module destination, container image, and supplemental
-  third-party Python directory;
-- the Shifter module set and native container layout;
-- immutable host stage roots for NVHPC, parallel HDF5, the Cray runtime, and FFTW;
-- the CPU MPIwrapper build inputs.
 
 First-party Python services are package dependencies in the root
-`pyproject.toml`; do not enumerate their `src` directories in a launcher.
+`pyproject.toml`; do not enumerate their `src` directories manually when
+running from an installed venv or runtime image.
 
-## Native closure
-
-The Perlmutter container mounts these host stages at stable paths:
-
-| Host setting | Container path | Contents |
-|---|---|---|
-| `LORRAX_FFI_NVHPC_DIR` | `/lorrax_nvhpc` | selected cuSOLVERMp/cuBLASMp tree |
-| `LORRAX_FFI_PHDF5_DIR` | `/lorrax_phdf5` | one Cray parallel-HDF5 build |
-| `LORRAX_FFI_CRAY_DIR` | `/lorrax_cray` | Cray LibSci and GPU MPI transport (`stage/cray_runtime_stage.sh`) |
-| `LORRAX_FFI_FFTW_DIR` | `/lorrax_fftw` | double-precision serial FFTW engine |
-
-The corresponding `*_DEFAULT` values in `site_config.sh` are used unless an
-operator overrides a stage before the base module is loaded. A stage change
-invalidates the native build; rebuild and run the FFI gates named in
-[`docs/architecture/ffi_layout.md`](../docs/architecture/ffi_layout.md).
-Never bundle or prepend a second MPI implementation.
-
-The standalone build wrapper uses the same policy:
-
-```bash
-export LORRAX_FFI_IMAGE=<verified-jax-0.9-image>
-src/ffi/cpp/run_shifter.sh bash src/ffi/cpp/build.sh
-```
-
-It sets only container/native/MPI capabilities. LORRAX startup sets runtime
-policy before JAX or HDF5 import.
-
-## CPU multi-process runs
+## CPU multi-process runs (Perlmutter)
 
 The CPU MPI adapter is a pinned MPIwrapper build against Cray MPICH:
 
 ```bash
-export LORRAX_CHECKOUT=/path/to/lorrax
-lx run --cpu -N 1 -n 1 -- "$LORRAX_CHECKOUT/config/perlmutter/build_mpiwrapper.sh" --fresh
+bash config/perlmutter/build_mpiwrapper.sh --fresh
 ```
 
-For the complete CPU rank prelude and validated geometry, follow
+Source `config/perlmutter/cpu_mpi_env.sh` inside each CPU rank before
+importing JAX. For validated geometry and launch details, see
 [`docs/environment/machines/perlmutter.md`](../docs/environment/machines/perlmutter.md).
 
-## Site profile
+## Site profile (`site.toml`)
 
 `config/<site>/site.toml` states what a site provides to a running job: the
-Slurm network option a multi-node step needs, the site NCCL module's
+Slurm network option a multi-node step needs, the site NCCL/RCCL transport
 settings, and the measured collective cost model. `runtime.network_env` reads
-it before NCCL starts and owns the policy: when each table applies, what a
-caller's export overrides, and what refuses
+it before collectives start and owns the policy: when each table applies, what
+a caller's export overrides, and what refuses
 ([network transport at startup](../docs/environment/machines/perlmutter.md#network-transport-at-startup)).
 The profile is selected by `LORRAX_SITE_PROFILE`, else `NERSC_HOST`.
 
 ## Ownership and portability
 
-- `config/perlmutter/site_config.sh` owns Perlmutter paths and vendor stack.
-- `config/perlmutter/site.toml` owns Perlmutter's run-time network values.
+- `config/<site>/site.toml` owns the site's run-time network transport values.
+- `config/<site>/build_ffi_*.sh` and `ffi_mpi.sh` own the site's native FFI
+  build closure and MPI/HDF5 pinning.
 - `docs/architecture/ffi_layout.md` owns native binding and ABI design.
 - `docs/reference/env_vars.md` owns runtime environment variables.
 - `docs/environment/machines/perlmutter.md` owns launch geometry and current
   machine verification.
 
-For another Shifter site, copy the Perlmutter config directory and replace
-only the site capability values, `site.toml` included. A non-Shifter site needs a different
-environment descriptor; do not emulate `lx` with copied shell functions.
+When porting to a new machine, add a new `config/<site>/` directory with a
+site build driver pair, environment script, and `site.toml`.

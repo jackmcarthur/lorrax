@@ -179,10 +179,13 @@ def test_vacuum_slab_default_start_policy():
         assert _resolve_start_and_oversample(
             a_3d, deck=deck, windows=((0, 1216), (0, 20032)), n_occ=832) == ("density", 1.0)
 
-    # 6. Current density channel or --refine none -> unchanged ('pool', args.oversample)
+    # 6. Current density channel shares charge's unified start rule; --refine none stays ('pool', args.oversample)
     assert _resolve_start_and_oversample(
         _args(density_mode="current"), deck={"sys_dim": 2}, windows=((0, 1216), (0, 20032)), n_occ=832
-    ) == ("pool", 2.0)
+    ) == ("pool", 1.0)
+    assert _resolve_start_and_oversample(
+        _args(density_mode="current"), deck={"sys_dim": 3}, windows=((0, 1216), (0, 20032)), n_occ=832
+    ) == ("density", 1.0)
     assert _resolve_start_and_oversample(
         _args(refine="none"), deck={"sys_dim": 2}, windows=((0, 1216), (0, 20032)), n_occ=832
     ) == ("pool", 2.0)

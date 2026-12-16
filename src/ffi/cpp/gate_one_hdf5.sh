@@ -121,12 +121,10 @@ fi
 if [[ -n "$STAGE" ]]; then
     if [[ ! -d "$STAGE/lib" ]]; then
         echo "[$TAG] GATE CANNOT RUN (7b): LORRAX_PHDF5_STAGE=$STAGE has no" >&2
-        echo "[$TAG]   lib/ directory, so what the container will provide is" >&2
-        echo "[$TAG]   unknown.  This is NOT a pass — the whole point of the" >&2
-        echo "[$TAG]   gate is that the build side and the container side are" >&2
-        echo "[$TAG]   populated separately and drifted apart once already." >&2
-        echo "[$TAG]   fix: run src/ffi/cpp/stage/phdf5_stage_cray.sh, or name" >&2
-        echo "[$TAG]        the tree with LORRAX_FFI_PHDF5_DIR." >&2
+        echo "[$TAG]   lib/ directory, so the parallel HDF5 tree is unknown." >&2
+        echo "[$TAG]   This is NOT a pass." >&2
+        echo "[$TAG]   fix: load the site parallel HDF5 module (e.g. cray-hdf5-parallel)" >&2
+        echo "[$TAG]        or point HDF5_ROOT / LORRAX_PHDF5_STAGE at a valid tree." >&2
         exit 1
     fi
     mapfile -t PROV < <(for f in "$STAGE"/lib/libhdf5*.so*; do
@@ -146,11 +144,9 @@ if [[ -n "$STAGE" ]]; then
         echo "[$TAG]   and both get mapped into one process.  It resolves, so" >&2
         echo "[$TAG]   nothing complains, and the two libraries then keep" >&2
         echo "[$TAG]   independent error stacks, file locks and open-file" >&2
-        echo "[$TAG]   tables over the same .h5.  Re-stage from ONE module:" >&2
-        echo "[$TAG]     rm -rf $STAGE" >&2
-        echo "[$TAG]     module load PrgEnv-gnu cray-hdf5-parallel/<one> cray-mpich" >&2
-        echo "[$TAG]     LORRAX_FFI_PHDF5_DIR=$STAGE \\" >&2
-        echo "[$TAG]       src/ffi/cpp/stage/phdf5_stage_cray.sh" >&2
+        echo "[$TAG]   tables over the same .h5.  Point HDF5_ROOT /" >&2
+        echo "[$TAG]   LORRAX_PHDF5_STAGE at ONE parallel HDF5 module (e.g." >&2
+        echo "[$TAG]   module load PrgEnv-gnu cray-hdf5-parallel/<one> cray-mpich)." >&2
         exit 1
     fi
 

@@ -203,8 +203,9 @@ operator or diagonal from the other channel.
 
 With $\psi_{nk,s}(\mu) \equiv \psi_{nk,s}(r_\mu)$:
 
-- pair amplitude $M_{cv}(\mu,k) = \sum_s \psi^*_{ck,s}(\mu)\,\psi_{vk,s}(\mu)$,
-  built once per solve (`compute_pair_amplitude`);
+- pair density $M_{cv}(\mu,k) = \sum_s \psi^*_{ck,s}(\mu)\,\psi_{vk,s}(\mu)$,
+  evaluated **factorized** through the single-particle wavefunctions (the 4-D
+  $M_{cv}(\mu,k)$ tensor is never materialized);
 - exchange, dense in $(k,k')$:
   $(VX)_{cvk} = \dfrac{w_x}{N_k} \sum_{\mu\nu} M_{cv}(\mu,k)\, V_{\mu\nu}
   \sum_{c'v'k'} M^*_{c'v'}(\nu,k')\, X_{c'v'k'}$;
@@ -313,8 +314,14 @@ before the two were joined, character for character, on every W route. Per trial
    `t_groups` SM wave-tail balancing;
 3. one reduce-scatter back to the `X` layout.
 
-The exchange runs outside the scan: a k-summed encode to
-$(n_{trials}, N_\mu)$, one product with $V_{q0}$, a broadcast decode.
+The exchange term is always factorized through the single-particle
+wavefunctions (no hoisted 4-D $M(k,c,v,\mu)$ tensor): a k-summed encode to
+$(n_{\rm trials}, N_\mu)$, one product with $V_{q0}$, and a tiled broadcast
+decode. For `kernel='bse'` (both TDA and full BSE, at $Q = 0$ and finite $Q$),
+exchange is fused directly into the W `shard_map`, reusing $X_{\rm full}$, the
+half-contracted $R_a$/$R_b$ intermediates (and $S_B = \overline{S_A}$ at
+$Q = 0$), and the single trailing `reduce_scatter_to_band_block`; `kernel='rpa'`
+runs the standalone factorized exchange `shard_map`.
 
 For finite-$Q$ exchange refits, `vq_interp.refit_vq` keeps streamed
 $\zeta_Q(\mu,G)$ and $V_{\mu\nu}$ on `P('x','y')` faces via `gw.v_q_g_flat`
@@ -399,12 +406,14 @@ blocking as optical BSE without materializing separate 4-D `M`/`M_A` buffers).
 
 Two builder options carry the finite-$Q$ and head-tensor forms; without them the builder traces what
 it traced before. `partner=True` returns $\mathrm{couple}(X, Y_c, s) = AX + sBY_c$, with the
-antiresonant amplitude $Y_c$ an independent input in place of $\bar X$ and a second exchange vertex
-$M^b$ after $M$. `head_tensor=True` adds the operands $(D_{\rm head}, M_{\rm head})$ to both blocks.
+antiresonant amplitude $Y_c$ an independent input in place of $\bar X$ and three partner
+wavefunction legs $(\psi_{c,Y}^{(A)}, \psi_{v,X}^{(A)}, \psi_{v,Y}^{(B)})$ after $V_{q0}$ for the
+factorized exchange encode/decode (no hoisted $M$ or $M^b$). `head_tensor=True` adds the operands
+$(D_{\rm head}, M_{\rm head})$ to both blocks.
 The applier gives the upper row of $\mathcal K$. The lower row comes from the same program on the
 partner's operand set (`bse_nontda.operand_sets`: the payload's orbitals $(c$ at $k{+}Q$, $v$ at
-$k)$ and `data['partner']`, $(c$ at $k$, $v$ at $k{+}Q)$, each with its energies and its $M$; the lower row takes
-$\overline{V(Q)}$ and the two vertices exchanged):
+$k)$ and `data['partner']`, $(c$ at $k$, $v$ at $k{+}Q)$, each with its energies; the lower row takes
+$\overline{V(Q)}$ and the two orbital sets exchanged):
 $\overline{(\mathcal K z)_{\rm lower}} = \mathrm{couple}(\bar Y, \bar X, 1, \text{partner operands})$,
 which needs only
 $W_{\mu\nu}(q) = \overline{W_{\nu\mu}(q)}$. `bse_nontda.kernel_matvec` applies $\mathcal K$ to pair

@@ -36,9 +36,12 @@ from .tagged_arrays import (ARTIFACT_IDENTITY_DATASET, BAND_WINDOW_SCHEMA_DATASE
     BAND_WINDOW_SCHEMA_VERSION,
     BAND_WINDOW_CARRIER_DATASET, BISPINOR_V_RECEIPT_DATASET,
     CHARGE_ZETA_IDENTITY_DATASET, COULOMB_POLICY_DATASET,
-    DOWNFOLD_PROVENANCE_GROUP, RESTART_LOGICAL_SHAPE_ATTR,
+    DOWNFOLD_PROVENANCE_GROUP, R_MU_FFT_IDX_DATASET,
+    RESTART_LOGICAL_SHAPE_ATTR,
     RESTART_CARRIER_SHAPE_ATTR, RESTART_PADDED_AXES_ATTR,
-    ZETA_FIT_WINDOWS_DATASET, _band_window_receipts,
+    SYM_MATRICES_DATASET, ZETA_CUTOFF_RY_DATASET,
+    ZETA_FIT_PROVENANCE_DATASET, ZETA_FIT_WINDOWS_DATASET,
+    ZETA_VQ_LR_GROUP, _band_window_receipts,
     _decode_charge_zeta_identity, _encode_charge_zeta_identity,
     _loaded_band_axis, _log_restart_write, _logical_storage_shape,
     _mu_logical_shape, _restart_write_log_on, _shape_receipt_attrs,
@@ -483,7 +486,7 @@ def _qirr_wedge_tables(f):
     """Read the symmetry-service tables attached to q-IBZ tensors."""
     from symmetry_maps import read_tables, dataset_q_storage
     return {name: read_tables(f, name)
-            for name in ("V_qmunu", "S_qmunu", "V0_noG0_munu", "W0_qmunu")
+            for name in ("V_qmunu", "V_qmunu_scr", "S_qmunu", "V0_noG0_munu", "W0_qmunu")
             if name in f and dataset_q_storage(f[name]) == "ibz"}
 
 
@@ -584,7 +587,9 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                                band_slices=None, n_rmu_logical=None,
                                derive_psi_mun: bool = True,
                                expected_kgrid=None,
-                               expected_nspinor: int | None = None):
+                               expected_nspinor: int | None = None,
+                               require_v_scr: bool = False,
+                               read_v_scr: bool = False):
     """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
 
     All metadata, window validation, Coulomb policy, and centroid/charge stamps
@@ -611,9 +616,21 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             p_k_rows = np.asarray(f["psi_parent_k_rows"][()], dtype=np.int64)
             wt = {k: _pack_qirr_tables(v) for k, v in _qirr_wedge_tables(f).items()}
             sh = {k: tuple(int(s) for s in f[k].shape)
-                  for k in ("V_qmunu", "S_qmunu", "V0_noG0_munu",
+                  for k in ("V_qmunu", "V_qmunu_scr", "S_qmunu", "V0_noG0_munu",
                             "psi_parent_y", "psi_parent_y_transverse")
                   if k in f}
+            v_scr_ready = (
+                bool(f.attrs.get("V_scr_ready", False))
+                and "V_qmunu_scr" in f
+                and bool(f["V_qmunu_scr"].attrs.get("V_scr_ready", True))
+            )
+            if require_v_scr and not v_scr_ready:
+                raise ValueError(
+                    f"GATE restart_missing_v_scr: restart bundle {filename} does not contain "
+                    "a committed V_qmunu_scr tensor (V_scr_ready is missing or False), but this "
+                    "run uses a split screened_coulomb_cutoff. Re-run with restart = false to "
+                    "build V_qmunu_scr (or unset screened_coulomb_cutoff)."
+                )
             if parent_T and sh[transverse_name][0] != sh["psi_parent_y"][0]:
                 raise ValueError("Restart parent-row count differs between charge and current families.")
             if "psi_parent_y" in sh:
@@ -653,6 +670,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                 "bare_lr_meta": bare_lr_meta,
                 "kgrid": stored_kgrid,
                 "artifact_identity": artifact_identity,
+                "v_scr_ready": bool(v_scr_ready),
             }
 
     meta = rank0_read_payload(
@@ -672,6 +690,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     bare_lr_meta = meta["bare_lr_meta"]
     stored_kgrid = meta["kgrid"]
     artifact_identity = meta["artifact_identity"]
+    v_scr_ready = bool(meta["v_scr_ready"])
 
     divisor = mesh_divisor(mesh_xy)
     n_rmu_disk = int(shapes["V_qmunu"][-1])
@@ -714,16 +733,16 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     from common.wfn_layout import psi_specs
     psi_nmu_spec, psi_mun_spec = psi_specs("face")
 
-    def _read_munu_v_host_spill(io):
+    def _read_munu_v_host_spill(io, name: str = "V_qmunu"):
         from common.collectives import (
             allocate_q_host_spill,
             release_host_spill,
             write_q_host_slice,
         )
-        ds = shapes["V_qmunu"]
+        ds = shapes[name]
         n_q_disk = int(ds[0])
         mu_disk = int(ds[-1])
-        dt = np.dtype(dtypes["V_qmunu"])
+        dt = np.dtype(dtypes[name])
         sh_v = NamedSharding(mesh_xy, P(None, "x", "y"))
         v_spill = allocate_q_host_spill(
             (n_q_disk, n_rmu_pad, n_rmu_pad), dt, sh_v, preallocate=False)
@@ -735,11 +754,11 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             except Exception:
                 _host_avail = None
             with timing.section(
-                    "gw_jax.restart.read.V_qmunu", announce=True,
-                    label="restart 1-q host-stream read V_qmunu"):
+                    f"gw_jax.restart.read.{name}", announce=True,
+                    label=f"restart 1-q host-stream read {name}"):
                 pf = (
                     io.open_prefetch(
-                        "V_qmunu",
+                        name,
                         partition_spec=P(None, "x", "y"),
                         shard_shape=(1, n_rmu_pad, n_rmu_pad),
                         dtype=dt,
@@ -769,10 +788,10 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                                 if q_slot == 0:
                                     authenticate_axis(
                                         slab, mu_axis, axis=-2,
-                                        where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                                        where=f"read_restart_state_from_h5 dataset {name!r}")
                                     authenticate_axis(
                                         slab, mu_axis, axis=-1,
-                                        where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                                        where=f"read_restart_state_from_h5 dataset {name!r}")
                                 write_q_host_slice(v_spill, q_slot, slab, delete=True)
                             except BaseException:
                                 if isinstance(slab, jax.Array) and not slab.is_deleted():
@@ -783,26 +802,26 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                         pf.close(suppress_error=True)
                     for q_slot in range(n_q_disk):
                         slab = read_1q_face_sharded(
-                            io, "V_qmunu", q_slot, mu_disk, n_rmu_pad, mesh_xy, dtype=dt)
+                            io, name, q_slot, mu_disk, n_rmu_pad, mesh_xy, dtype=dt)
                         try:
                             if q_slot == 0:
                                 authenticate_axis(
                                     slab, mu_axis, axis=-2,
-                                    where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                                    where=f"read_restart_state_from_h5 dataset {name!r}")
                                 authenticate_axis(
                                     slab, mu_axis, axis=-1,
-                                    where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                                    where=f"read_restart_state_from_h5 dataset {name!r}")
                             write_q_host_slice(v_spill, q_slot, slab, delete=True)
                         except BaseException:
                             if isinstance(slab, jax.Array) and not slab.is_deleted():
                                 slab.delete()
                             raise
-            tables = wedge_tables.get("V_qmunu")
+            tables = wedge_tables.get(name)
             if tables is None:
                 return v_spill
             with timing.section(
-                    "gw_jax.restart.wedge_transform.V_qmunu", announce=True,
-                    label="restart wedge transform V_qmunu"):
+                    f"gw_jax.restart.wedge_transform.{name}", announce=True,
+                    label=f"restart wedge transform {name}"):
                 t = tables.padded(int(n_rmu_pad))
                 if retain_v_wedge:
                     from symmetry_maps import QirrOperator
@@ -834,17 +853,17 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             release_host_spill(v_spill)
             raise
 
-    def _make_lazy_disk_v():
-        ds = shapes["V_qmunu"]
+    def _make_lazy_disk_v(name: str = "V_qmunu"):
+        ds = shapes[name]
         n_q_disk = int(ds[0])
         mu_disk = int(ds[-1])
-        dt = np.dtype(dtypes["V_qmunu"])
-        tables = wedge_tables.get("V_qmunu")
+        dt = np.dtype(dtypes[name])
+        tables = wedge_tables.get(name)
         if tables is not None and not retain_v_wedge:
             return None
         disk_src = DiskVStaticSource(
             path=os.fspath(filename),
-            dataset_name="V_qmunu",
+            dataset_name=name,
             shape=(n_q_disk, n_rmu_pad, n_rmu_pad),
             dtype=dt,
             mesh_xy=mesh_xy,
@@ -862,12 +881,13 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     def _read_munu(io, name):
         if name not in shapes:
             return None
-        if lazy_disk_v and name == "V_qmunu" and len(shapes[name]) == 3:
-            lazy_v = _make_lazy_disk_v()
+        _is_v_name = name in ("V_qmunu", "V_qmunu_scr")
+        if lazy_disk_v and _is_v_name and len(shapes[name]) == 3:
+            lazy_v = _make_lazy_disk_v(name)
             if lazy_v is not None:
                 return lazy_v
-        if return_v_host_spill and name == "V_qmunu" and len(shapes[name]) == 3:
-            return _read_munu_v_host_spill(io)
+        if return_v_host_spill and _is_v_name and len(shapes[name]) == 3:
+            return _read_munu_v_host_spill(io, name)
         off, shape, spec = _munu_slab_request(shapes[name], n_rmu_pad)
         with timing.section(
                 f"gw_jax.restart.read.{name}", announce=True,
@@ -886,7 +906,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                 where=f"read_restart_state_from_h5 dataset {name!r}")
             arr = _unfold_wedge(
                 arr, wedge_tables.get(name), n_rmu_pad, mesh_xy,
-                retain_wedge=retain_v_wedge and name == 'V_qmunu')
+                retain_wedge=retain_v_wedge and _is_v_name)
         return arr
 
     def _read_psi(io, name, n_mu_logical, *, spec, mu_axis=-1,
@@ -935,6 +955,10 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
 
     with SlabIO(filename, mode="r", mesh=mesh_xy) as io:
         V_qmunu = _read_munu(io, "V_qmunu")
+        V_qmunu_scr = (
+            _read_munu(io, "V_qmunu_scr")
+            if (require_v_scr or (read_v_scr and v_scr_ready)) else None
+        )
         S_qmunu = _read_munu(io, "S_qmunu")
         V0_noG0_munu = _read_munu(io, "V0_noG0_munu")
         psi_mun_parent = psi_nmu_parent_T = psi_mun_parent_T = None
@@ -966,7 +990,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     from common.collectives import is_host_spill as _is_host_spill
     _ready_leaves = [
         getattr(x, "values", x)
-        for x in (V_qmunu, S_qmunu, V0_noG0_munu,
+        for x in (V_qmunu, V_qmunu_scr, S_qmunu, V0_noG0_munu,
                   psi_nmu_parent, psi_mun_parent,
                   psi_nmu_parent_T, psi_mun_parent_T)
         if (x is not None
@@ -1014,7 +1038,8 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             NamedSharding(mesh_xy, P(None, None)))
 
     return SimpleNamespace(
-        V_qmunu=V_qmunu, S_qmunu=S_qmunu, enk_full=enk_full,
+        V_qmunu=V_qmunu, V_qmunu_scr=V_qmunu_scr, v_scr_ready=v_scr_ready,
+        S_qmunu=S_qmunu, enk_full=enk_full,
         V0_noG0_munu=V0_noG0_munu, G0_mu_nu=G0_mu_nu,
         n_rmu_transverse_disk=n_rmu_T_disk,
         charge_zeta_identity=charge_zeta_identity,
@@ -1094,7 +1119,9 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               lazy_disk_v: bool = False,
                               derive_psi_mun: bool = True,
                               expected_kgrid=None,
-                              expected_nspinor: int | None = None):
+                              expected_nspinor: int | None = None,
+                              require_v_scr: bool = False,
+                              read_v_scr: bool = False):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
 
     Window authentication, geometry, Coulomb policy, and centroid/charge
@@ -1122,7 +1149,9 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
         n_rmu_logical=n_rmu_logical,
         derive_psi_mun=bool(derive_psi_mun),
         expected_kgrid=expected_kgrid,
-        expected_nspinor=expected_nspinor)
+        expected_nspinor=expected_nspinor,
+        require_v_scr=bool(require_v_scr),
+        read_v_scr=bool(read_v_scr))
 
 
 class _AsyncRestartWriteSession:
@@ -1136,6 +1165,7 @@ class _AsyncRestartWriteSession:
 
     def __init__(self, *, filename: str, io, qirr, n_rmu_logical: int,
                  v_touched: bool, w0_touched: bool, w0_ready: bool,
+                 v_scr_touched: bool = False,
                  owned_device_arrays: tuple = (),
                  t_started: float | None = None,
                  open_elapsed_s: float = 0.0) -> None:
@@ -1145,6 +1175,7 @@ class _AsyncRestartWriteSession:
         self._qirr = qirr
         self._n_rmu_logical = int(n_rmu_logical)
         self._v_touched = bool(v_touched)
+        self._v_scr_touched = bool(v_scr_touched)
         self._w0_touched = bool(w0_touched)
         self._w0_ready = bool(w0_ready)
         self._owned_device_arrays = tuple(owned_device_arrays)
@@ -1207,7 +1238,7 @@ class _AsyncRestartWriteSession:
             if error is not None:
                 return
             if (self._qirr is not None and self._qirr.store_wedge
-                    and (self._v_touched or self._w0_touched)):
+                    and (self._v_touched or self._v_scr_touched or self._w0_touched)):
                 from common.collectives import rank0_transaction
 
                 def _publish_qirr():
@@ -1216,6 +1247,7 @@ class _AsyncRestartWriteSession:
                         _stamp_qirr(
                             f, self._qirr, self._n_rmu_logical,
                             v_touched=self._v_touched,
+                            v_scr_touched=self._v_scr_touched,
                             w0_placeholder=(self._w0_touched and not self._w0_ready),
                             w0_data=(self._w0_touched and self._w0_ready))
                         set_commit_state(f, True)
@@ -1231,6 +1263,8 @@ def open_restart_bundle_v3_session(
     *,
     n_rmu_logical: int,
     V_qmunu=None,
+    V_qmunu_scr=None,
+    V_qmunu_scr_ibz=None,
     psi_parent_y=None,
     psi_parent_y_transverse=None,
     parent_k_rows=None,
@@ -1254,6 +1288,12 @@ def open_restart_bundle_v3_session(
     bispinor_v_receipt: str | None = None,
     file_attrs: dict | None = None,
     bare_lr_channels: dict | None = None,
+    zeta_vq_lr: dict | None = None,
+    zeta_fit_provenance=None,
+    zeta_cutoff_ry: float | None = None,
+    r_mu_fft_idx=None,
+    r_mu_fft_idx_attrs: dict | None = None,
+    sym_matrices=None,
     artifact_identity: dict | None = None,
 ) -> _AsyncRestartWriteSession:
     """Open ONE async schema-v3 ``SlabIO`` session for a restart bundle (``mode='w'`` or ``'a'``)."""
@@ -1277,6 +1317,13 @@ def open_restart_bundle_v3_session(
                 "open_restart_bundle_v3_session: restart_q_storage resolved to "
                 "'ibz' but no pre-unfold capture reached the writer.")
         V_on_disk = qirr.capture.X_ibz
+
+    V_scr_on_disk = V_qmunu_scr
+    if V_qmunu_scr_ibz is not None:
+        V_scr_on_disk = V_qmunu_scr_ibz
+    elif (qirr is not None and qirr.store_wedge and V_qmunu_scr is not None
+          and hasattr(V_qmunu_scr, "values") and hasattr(V_qmunu_scr, "n_full")):
+        V_scr_on_disk = V_qmunu_scr.values
 
     carrier_divisor = mesh_divisor(
         mesh if mesh is not None else int(jax.device_count()))
@@ -1391,6 +1438,7 @@ def open_restart_bundle_v3_session(
         write_plan[name] = (shape, attrs, arr, arr_dtype)
 
     _plan("V_qmunu", V_on_disk, mu_axes=(-2, -1), extra_attrs={"V_ready": True})
+    _plan("V_qmunu_scr", V_scr_on_disk, mu_axes=(-2, -1), extra_attrs={"V_scr_ready": True})
     _plan("S_qmunu", S_qmunu, mu_axes=(-2, -1))
     _plan("V0_noG0_munu", V0_noG0_munu, mu_axes=(-2, -1))
     _plan("G0_mu_nu", G0_mu_nu, mu_axes=(-1,))
@@ -1457,6 +1505,56 @@ def open_restart_bundle_v3_session(
                 bare_lr_channels.get("wfn_id"),
             )
 
+    zeta_vq_lr_plan = None
+    if zeta_vq_lr is not None:
+        z_src = zeta_vq_lr.get("zeta_spill")
+        if z_src is None:
+            z_src = zeta_vq_lr.get("zeta")
+        if z_src is not None:
+            z_gvec = np.ascontiguousarray(zeta_vq_lr["gvec"], dtype=np.int32)
+            z_q_frac = np.ascontiguousarray(zeta_vq_lr["q_frac"], dtype=np.float64)
+            z_bvec = np.ascontiguousarray(zeta_vq_lr["bvec"], dtype=np.float64)
+            z_adot = np.ascontiguousarray(zeta_vq_lr["adot"], dtype=np.float64)
+            z_shape = tuple(int(s) for s in z_src.shape)
+            if len(z_shape) != 3:
+                raise ValueError(
+                    f"open_restart_bundle_v3_session: zeta_vq_lr zeta has shape "
+                    f"{z_shape}; expected 3D (n_q_stored, mu_carrier, nG_lr)."
+                )
+            nq_z, mu_car_z, ng_z = z_shape
+            z_n_rmu = int(zeta_vq_lr.get("n_rmu_logical", n_rmu_logical))
+            if z_n_rmu != int(n_rmu_logical) or mu_car_z < int(n_rmu_logical):
+                raise ValueError(
+                    f"open_restart_bundle_v3_session: zeta_vq_lr n_rmu_logical={z_n_rmu} "
+                    f"(carrier {mu_car_z}) disagrees with n_rmu_logical={int(n_rmu_logical)}."
+                )
+            if z_gvec.shape != (3, ng_z) or z_q_frac.shape != (nq_z, 3) or z_bvec.shape != (3, 3) or z_adot.shape != (3, 3):
+                raise ValueError(
+                    "open_restart_bundle_v3_session: zeta_vq_lr metadata shapes "
+                    f"disagree with zeta shape {z_shape} (gvec={z_gvec.shape}, q_frac={z_q_frac.shape})."
+                )
+            z_attrs = {
+                "alpha": float(zeta_vq_lr["alpha"]),
+                "eps_lr": float(zeta_vq_lr["eps_lr"]),
+                "e_cut_fit": float(zeta_vq_lr["e_cut_fit"]),
+                "n_z": int(zeta_vq_lr["n_z"]),
+                "bvec": z_bvec,
+                "adot": z_adot,
+                "cell_volume": float(zeta_vq_lr["cell_volume"]),
+                "zeta_cutoff_ry": float(zeta_vq_lr["zeta_cutoff_ry"]),
+                "n_rmu_logical": int(n_rmu_logical),
+            }
+            if zeta_vq_lr.get("q_storage") is not None:
+                z_attrs["q_storage"] = str(zeta_vq_lr["q_storage"])
+            zeta_vq_lr_plan = (
+                ZETA_VQ_LR_GROUP,
+                z_src,
+                (nq_z, int(n_rmu_logical), ng_z),
+                z_gvec,
+                z_q_frac,
+                z_attrs,
+            )
+
     total_restart_bytes = 0
     for _sh, _, _, _dt in write_plan.values():
         total_restart_bytes += int(np.prod([int(s) for s in _sh])) * int(np.dtype(_dt).itemsize)
@@ -1466,6 +1564,9 @@ def open_restart_bundle_v3_session(
     if bare_lr_plan is not None:
         _lr_sh = bare_lr_plan[2]
         total_restart_bytes += int(np.prod([int(s) for s in _lr_sh])) * 16
+    if zeta_vq_lr_plan is not None:
+        _z_sh = zeta_vq_lr_plan[2]
+        total_restart_bytes += int(np.prod([int(s) for s in _z_sh])) * 16
 
     io = SlabIO(
         filename,
@@ -1528,8 +1629,39 @@ def open_restart_bundle_v3_session(
                 )
         if psi_parent_y_transverse is not None:
             io.write_attr("n_rmu_transverse_logical", np.int64(n_T))
-        if file_attrs:
-            clean_attrs = {k: v for k, v in file_attrs.items() if v is not None}
+        if zeta_fit_provenance is not None:
+            if isinstance(zeta_fit_provenance, dict):
+                _zfp_bytes = json.dumps(
+                    zeta_fit_provenance, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            elif isinstance(zeta_fit_provenance, str):
+                _zfp_bytes = zeta_fit_provenance.encode("utf-8")
+            else:
+                _zfp_bytes = bytes(zeta_fit_provenance)
+            io.write_attr(ZETA_FIT_PROVENANCE_DATASET, np.asarray(_zfp_bytes, dtype="S"))
+        if zeta_cutoff_ry is not None:
+            io.write_attr(ZETA_CUTOFF_RY_DATASET, np.float64(zeta_cutoff_ry))
+        if r_mu_fft_idx is not None:
+            _rmu_idx_arr = np.ascontiguousarray(r_mu_fft_idx, dtype=np.int32)
+            io.write_attr(R_MU_FFT_IDX_DATASET, _rmu_idx_arr)
+            if r_mu_fft_idx_attrs:
+                _clean_rmu_attrs = {}
+                for k, v in r_mu_fft_idx_attrs.items():
+                    if v is None:
+                        continue
+                    if k in ("fft_grid", "centroid_lattice") and not isinstance(v, (str, bytes)):
+                        _clean_rmu_attrs[k] = np.asarray(v, dtype=np.int64)
+                    else:
+                        _clean_rmu_attrs[k] = v
+                if _clean_rmu_attrs:
+                    io.stamp_dataset_attrs(R_MU_FFT_IDX_DATASET, _clean_rmu_attrs)
+        if sym_matrices is not None:
+            io.write_attr(SYM_MATRICES_DATASET, np.ascontiguousarray(sym_matrices, dtype=np.int32))
+        _root_attrs = dict(file_attrs or {})
+        if V_scr_on_disk is not None:
+            _root_attrs["V_scr_ready"] = True
+        if _root_attrs:
+            clean_attrs = {k: v for k, v in _root_attrs.items() if v is not None}
             if clean_attrs:
                 io.stamp_dataset_attrs("/", clean_attrs)
 
@@ -1538,13 +1670,13 @@ def open_restart_bundle_v3_session(
         # Write tiny PHDF5 datasets (G0_mu_nu, enk_full) BEFORE large contiguous
         # datasets (psi_parent_y*, V_qmunu, W0_qmunu, ...) so SlabIO transitions
         # into pure-POSIX async_contig AT MOST ONCE with zero resume/reopen.
-        _face_3d_names = ("V_qmunu", "S_qmunu", "V0_noG0_munu", "W0_qmunu")
+        _face_3d_names = ("V_qmunu", "V_qmunu_scr", "S_qmunu", "V0_noG0_munu", "W0_qmunu")
         _psi_4d_names = ("psi_parent_y", "psi_parent_y_transverse")
         _early_alloc_names = _face_3d_names + _psi_4d_names
         ordered_names = (
             "G0_mu_nu", "enk_full",
             "psi_parent_y", "psi_parent_y_transverse",
-            "V_qmunu", "S_qmunu", "V0_noG0_munu", "W0_qmunu",
+            "V_qmunu", "V_qmunu_scr", "S_qmunu", "V0_noG0_munu", "W0_qmunu",
         )
         for name in ordered_names:
             if name not in write_plan:
@@ -1597,9 +1729,16 @@ def open_restart_bundle_v3_session(
             io.stamp_dataset_attrs(lr_grp, lr_attrs)
             io.create_dataset(
                 f"{lr_grp}/F", shape=lr_disk_shape, dtype=np.complex128)
+        if zeta_vq_lr_plan is not None:
+            z_grp, _, z_disk_shape, z_gvec, z_q_frac, z_attrs = zeta_vq_lr_plan
+            io.write_attr(f"{z_grp}/gvec", z_gvec)
+            io.write_attr(f"{z_grp}/q_frac", z_q_frac)
+            io.stamp_dataset_attrs(z_grp, z_attrs)
+            io.create_dataset(
+                f"{z_grp}/zeta", shape=z_disk_shape, dtype=np.complex128)
 
-        # Write bare_lr_plan BEFORE entering async_contig mode for huge 3D faces
-        # so SlabIO never has to suspend/resume PHDF5 between datasets.
+        # Write bare_lr_plan & zeta_vq_lr_plan BEFORE entering async_contig mode
+        # for huge 3D faces so SlabIO never has to suspend/resume PHDF5 between datasets.
         if bare_lr_plan is not None:
             from common.collectives import (
                 _is_cpu_array as _is_cpu_arr,
@@ -1616,6 +1755,40 @@ def open_restart_bundle_v3_session(
             io.write_slab(f"{lr_grp}/F", f_dev)
             _log_restart_write(
                 f"{lr_grp}/F", lr_disk_shape, np.dtype(np.complex128),
+                _time.time() - _t0)
+        if zeta_vq_lr_plan is not None:
+            from common.collectives import (
+                _is_cpu_array as _is_cpu_arr,
+                restore_any_host_spill as _restore_any_host_spill,
+            )
+            z_grp, z_src, z_disk_shape, *_ = zeta_vq_lr_plan
+            _t0 = _time.time()
+            if _is_host_spill(z_src):
+                z_dev = _restore_any_host_spill(z_src, consume=False)
+                if isinstance(z_dev, jax.Array) and not _is_cpu_arr(z_dev):
+                    owned_device_arrays.append(z_dev)
+            elif isinstance(z_src, jax.Array):
+                z_dev = z_src
+            else:
+                z_np = np.ascontiguousarray(z_src, dtype=np.complex128)
+                if mesh is not None:
+                    z_pad_mu = int(padded_mu_extent(int(n_rmu_logical), mesh))
+                    if z_np.shape[1] < z_pad_mu:
+                        pad = np.zeros(
+                            (z_np.shape[0], z_pad_mu - z_np.shape[1], z_np.shape[2]),
+                            dtype=np.complex128,
+                        )
+                        z_np = np.concatenate([z_np, pad], axis=1)
+                    z_dev = device_put_process_local(
+                        np.ascontiguousarray(z_np),
+                        NamedSharding(mesh, P(None, ("x", "y"), None)),
+                    )
+                    owned_device_arrays.append(z_dev)
+                else:
+                    z_dev = z_np
+            io.write_slab(f"{z_grp}/zeta", z_dev)
+            _log_restart_write(
+                f"{z_grp}/zeta", z_disk_shape, np.dtype(np.complex128),
                 _time.time() - _t0)
 
         # Phase 2: enqueue EVERY slab write back-to-back.  Small PHDF5 datasets
@@ -1750,6 +1923,7 @@ def open_restart_bundle_v3_session(
         qirr=qirr,
         n_rmu_logical=int(n_rmu_logical),
         v_touched=V_qmunu is not None,
+        v_scr_touched=V_scr_on_disk is not None,
         w0_touched=(W0_qmunu is not None or init_W0),
         w0_ready=W0_qmunu is not None,
         owned_device_arrays=tuple(owned_device_arrays),
@@ -2764,6 +2938,236 @@ def read_bare_lr_channels(filename, *, mesh):
     from .slab_io import SlabIO
     with SlabIO(filename, mode="r", mesh=mesh) as io:
         return _read_bare_lr_on_slab_io(io, bare_meta, mesh)
+
+
+def _decode_utf8_scalar(raw) -> str:
+    if isinstance(raw, (bytes, np.bytes_)):
+        return bytes(raw).decode("utf-8", "replace")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype.kind == "S":
+            return bytes(raw.tobytes()).decode("utf-8", "replace").rstrip("\x00")
+        return str(raw.item())
+    return str(raw)
+
+
+def _read_zeta_vq_lr_meta_from_open_h5(f) -> dict | None:
+    """Read ``zeta_vq_lr`` metadata from an open HDF5 handle, or ``None`` if absent."""
+    if ZETA_VQ_LR_GROUP not in f:
+        return None
+    g = f[ZETA_VQ_LR_GROUP]
+    missing_ds = [k for k in ("zeta", "gvec", "q_frac") if k not in g]
+    req_attrs = (
+        "alpha", "eps_lr", "e_cut_fit", "n_z", "bvec", "adot",
+        "cell_volume", "zeta_cutoff_ry", "n_rmu_logical",
+    )
+    missing_at = [k for k in req_attrs if k not in g.attrs]
+    if missing_ds or missing_at:
+        raise ValueError(
+            f"GATE restart_zeta_vq_lr_corrupt: {getattr(f, 'filename', '<h5>')}: "
+            f"{ZETA_VQ_LR_GROUP} group is present but incomplete "
+            f"(missing datasets={missing_ds}, missing attrs={missing_at})."
+        )
+    z_shape = tuple(int(s) for s in g["zeta"].shape)
+    if len(z_shape) != 3:
+        raise ValueError(
+            f"GATE restart_zeta_vq_lr_corrupt: {getattr(f, 'filename', '<h5>')}: "
+            f"{ZETA_VQ_LR_GROUP}/zeta has shape {z_shape}; expected 3D (n_q, n_rmu, nG_lr)."
+        )
+    n_rmu = int(g.attrs["n_rmu_logical"])
+    if n_rmu != z_shape[1]:
+        raise ValueError(
+            f"GATE restart_zeta_vq_lr_corrupt: {getattr(f, 'filename', '<h5>')}: "
+            f"{ZETA_VQ_LR_GROUP} n_rmu_logical={n_rmu} != zeta.shape[1]={z_shape[1]}."
+        )
+    gvec = np.ascontiguousarray(g["gvec"][()], dtype=np.int32)
+    q_frac = np.ascontiguousarray(g["q_frac"][()], dtype=np.float64)
+    bvec = np.ascontiguousarray(g.attrs["bvec"], dtype=np.float64)
+    adot = np.ascontiguousarray(g.attrs["adot"], dtype=np.float64)
+    if gvec.shape != (3, z_shape[2]) or q_frac.shape != (z_shape[0], 3) or bvec.shape != (3, 3) or adot.shape != (3, 3):
+        raise ValueError(
+            f"GATE restart_zeta_vq_lr_corrupt: {getattr(f, 'filename', '<h5>')}: "
+            f"{ZETA_VQ_LR_GROUP} metadata shapes disagree with zeta shape {z_shape}."
+        )
+    out = {
+        "gvec": gvec,
+        "q_frac": q_frac,
+        "alpha": float(g.attrs["alpha"]),
+        "eps_lr": float(g.attrs["eps_lr"]),
+        "e_cut_fit": float(g.attrs["e_cut_fit"]),
+        "n_z": int(g.attrs["n_z"]),
+        "bvec": bvec,
+        "adot": adot,
+        "cell_volume": float(g.attrs["cell_volume"]),
+        "zeta_cutoff_ry": float(g.attrs["zeta_cutoff_ry"]),
+        "n_rmu_logical": n_rmu,
+        "n_q": int(z_shape[0]),
+        "nG_lr": int(z_shape[2]),
+        "zeta_shape": z_shape,
+        "zeta_dtype": np.dtype(g["zeta"].dtype),
+    }
+    if "q_storage" in g.attrs:
+        qs = _decode_utf8_scalar(g.attrs["q_storage"]).strip()
+        if qs:
+            out["q_storage"] = qs
+    return out
+
+
+def read_zeta_vq_lr_meta(filename, *, mesh=None) -> dict | None:
+    """Read ``zeta_vq_lr`` metadata without loading the ``zeta`` tensor, or ``None`` if absent."""
+    def _read_meta():
+        if not os.path.isfile(filename):
+            return None
+        with open_h5_settled(filename, "r") as f:
+            assert_committed(f, path=filename)
+            return _read_zeta_vq_lr_meta_from_open_h5(f)
+
+    return rank0_read_payload(
+        filename, stage="restart.read_zeta_vq_lr_meta",
+        read=_read_meta, mesh=mesh)
+
+
+def read_zeta_vq_lr(filename, *, mesh, spill_to_host: bool = True) -> dict | None:
+    """Read 2D-slab low-G shell ``zeta_vq_lr`` from a restart bundle, or ``None`` if absent."""
+    meta = read_zeta_vq_lr_meta(filename, mesh=mesh)
+    if meta is None:
+        return None
+    from common.collectives import spill_to_host as _spill_to_host
+    from .slab_io import SlabIO
+
+    z_shape = tuple(int(s) for s in meta["zeta_shape"])
+    n_rmu = int(meta["n_rmu_logical"])
+    carrier = int(padded_mu_extent(n_rmu, mesh))
+    with SlabIO(filename, mode="r", mesh=mesh) as io:
+        z_dev = io.read_slab(
+            f"{ZETA_VQ_LR_GROUP}/zeta",
+            shape=(z_shape[0], carrier, z_shape[2]),
+            dtype=meta["zeta_dtype"],
+            mesh=mesh,
+            partition_spec=P(None, ("x", "y"), None),
+        )
+        jax.block_until_ready(z_dev)
+    out = dict(meta)
+    if spill_to_host:
+        out["zeta_spill"] = _spill_to_host(z_dev)
+    else:
+        out["zeta"] = z_dev
+    out["mesh_shape"] = (int(mesh.shape["x"]), int(mesh.shape["y"]))
+    out["device_ids"] = tuple(int(d.id) for d in np.asarray(mesh.devices).flat)
+    return out
+
+
+def read_zeta_vq_lr_q_slice(
+    filename,
+    q_index: int,
+    *,
+    mesh,
+    meta: dict | None = None,
+    io=None,
+):
+    """Collectively read one q-slice ``(1, mu_pad, nG_lr)`` of ``zeta_vq_lr/zeta``."""
+    if meta is None:
+        meta = read_zeta_vq_lr_meta(filename, mesh=mesh)
+        if meta is None:
+            raise ValueError(
+                f"read_zeta_vq_lr_q_slice: {filename} does not contain {ZETA_VQ_LR_GROUP}."
+            )
+    z_shape = tuple(int(s) for s in meta["zeta_shape"])
+    q_i = int(q_index)
+    if not (0 <= q_i < z_shape[0]):
+        raise IndexError(
+            f"read_zeta_vq_lr_q_slice: q_index={q_i} out of bounds for n_q={z_shape[0]}."
+        )
+    carrier = int(padded_mu_extent(int(meta["n_rmu_logical"]), mesh))
+
+    def _do_read(handle):
+        return handle.read_slab(
+            f"{ZETA_VQ_LR_GROUP}/zeta",
+            shape=(1, carrier, z_shape[2]),
+            dtype=meta["zeta_dtype"],
+            offset=(q_i, 0, 0),
+            mesh=mesh,
+            partition_spec=P(None, ("x", "y"), None),
+        )
+
+    if io is not None:
+        return _do_read(io)
+    from .slab_io import SlabIO
+    with SlabIO(filename, mode="r", mesh=mesh) as slab_io:
+        return _do_read(slab_io)
+
+
+def _read_zeta_fit_provenance_from_open_h5(f) -> dict | None:
+    """Read ``zeta_fit_provenance`` UTF-8 JSON dict from an open HDF5 handle, or ``None``."""
+    if ZETA_FIT_PROVENANCE_DATASET not in f:
+        return None
+    text = _decode_utf8_scalar(f[ZETA_FIT_PROVENANCE_DATASET][()]).strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def read_zeta_fit_provenance_from_bundle(filename, *, mesh=None) -> dict | None:
+    """Read ``zeta_fit_provenance`` from a restart bundle, or ``None`` if absent."""
+    def _read():
+        if not os.path.isfile(filename):
+            return None
+        with open_h5_settled(filename, "r") as f:
+            assert_committed(f, path=filename)
+            return _read_zeta_fit_provenance_from_open_h5(f)
+
+    return rank0_read_payload(
+        filename, stage="restart.read_zeta_fit_provenance",
+        read=_read, mesh=mesh)
+
+
+def _read_zeta_fit_metadata_from_open_h5(f) -> dict:
+    """Read lightweight zeta-fit provenance & geometry metadata from an open HDF5 handle."""
+    rmu_idx = None
+    rmu_attrs: dict = {}
+    if R_MU_FFT_IDX_DATASET in f:
+        ds = f[R_MU_FFT_IDX_DATASET]
+        rmu_idx = np.ascontiguousarray(ds[()], dtype=np.int32)
+        if "centroid_lattice" in ds.attrs:
+            _raw_lat = ds.attrs["centroid_lattice"]
+            if isinstance(_raw_lat, (str, bytes, np.str_, np.bytes_)):
+                rmu_attrs["centroid_lattice"] = _decode_utf8_scalar(_raw_lat).strip()
+            else:
+                rmu_attrs["centroid_lattice"] = tuple(int(x) for x in np.asarray(_raw_lat).reshape(-1))
+        if "fft_grid" in ds.attrs:
+            rmu_attrs["fft_grid"] = tuple(int(x) for x in np.asarray(ds.attrs["fft_grid"]).reshape(-1))
+    return {
+        "zeta_fit_provenance": _read_zeta_fit_provenance_from_open_h5(f),
+        "zeta_cutoff_ry": (
+            float(np.asarray(f[ZETA_CUTOFF_RY_DATASET])[()])
+            if ZETA_CUTOFF_RY_DATASET in f else None
+        ),
+        "r_mu_fft_idx": rmu_idx,
+        "r_mu_fft_idx_attrs": rmu_attrs,
+        "sym_matrices": (
+            np.ascontiguousarray(f[SYM_MATRICES_DATASET][()], dtype=np.int32)
+            if SYM_MATRICES_DATASET in f else None
+        ),
+    }
+
+
+def read_zeta_fit_metadata_from_bundle(filename, *, mesh=None) -> dict:
+    """Read lightweight zeta-fit metadata (provenance, cutoff, r_mu_fft_idx, sym_matrices)."""
+    def _read():
+        if not os.path.isfile(filename):
+            return {
+                "zeta_fit_provenance": None,
+                "zeta_cutoff_ry": None,
+                "r_mu_fft_idx": None,
+                "r_mu_fft_idx_attrs": {},
+                "sym_matrices": None,
+            }
+        with open_h5_settled(filename, "r") as f:
+            assert_committed(f, path=filename)
+            return _read_zeta_fit_metadata_from_open_h5(f)
+
+    return rank0_read_payload(
+        filename, stage="restart.read_zeta_fit_metadata",
+        read=_read, mesh=mesh)
 
 
 @functools.lru_cache(maxsize=32)
@@ -4458,6 +4862,9 @@ def read_downfold_geometry(
                 "enk_full": (np.asarray(f["enk_full"][:])
                              if "enk_full" in f else None),
                 "has_w0_lr": bool(LR_CHANNELS_GROUP in f),
+                "has_zeta_vq_lr": bool(ZETA_VQ_LR_GROUP in f),
+                "zeta_vq_lr_meta": _read_zeta_vq_lr_meta_from_open_h5(f),
+                "zeta_fit_metadata": _read_zeta_fit_metadata_from_open_h5(f),
                 "coulomb_policy": _read_coulomb_policy_from_open_h5(f),
                 "qp_state_source": qp_rec,
                 "charge_zeta_identity": (
@@ -4622,6 +5029,7 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
     from .dipole import (BAND_ENERGIES_DATASET, DIPOLE_BAND_ROWS_ATTR,
                          LEGACY_DELTA_E_DATASET, require_dipole_bands,
                          require_dipole_basis, require_dipole_format)
+    from .onebody import open_onebody_group
     from .slab_io import SlabIO
 
     del sym
@@ -4632,10 +5040,11 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                 f"dipole file {path!s} not found; build it from the deck's WFN "
                 "with python -m psp.get_dipole_mtxels -i <deck>.in")
         with open_h5_settled(str(path), "r") as f:
-            at = dict(f.attrs)
+            grp, grp_prefix = open_onebody_group(f, "dipole")
+            at = dict(grp.attrs)
             require_dipole_format(at, dipole_path=path)
             require_dipole_basis(at, dipole_path=path, wfn_path=wfn_path)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
@@ -4662,16 +5071,16 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                         f"rows [0,{nb_rows_l}) x cols [0,{nb_l}); requested "
                         f"window rows={r_pair}, cols={c_pair} is not covered "
                         "directly or by Hermiticity.")
-            has_e = BAND_ENERGIES_DATASET in f
+            has_e = BAND_ENERGIES_DATASET in grp
             e_name = BAND_ENERGIES_DATASET if has_e else LEGACY_DELTA_E_DATASET
             expected = (nk_l, nb_l) if has_e else (nk_l, nb_l, nb_l)
-            if e_name not in f or tuple(f[e_name].shape) != expected:
+            if e_name not in grp or tuple(grp[e_name].shape) != expected:
                 raise ValueError(f"{path}: {e_name} must have shape {expected}")
             return (at, nk_l, nb_rows_l, nb_l, r_pair, c_pair,
-                    has_e, e_name, herm_transpose)
+                    has_e, e_name, herm_transpose, grp_prefix)
 
     (attrs, nk, nb_rows_file, nb, rows, cols,
-     has_energies, energy_name, herm_transpose) = rank0_read_payload(
+     has_energies, energy_name, herm_transpose, grp_prefix) = rank0_read_payload(
         str(path), stage="restart.load_dipole/meta",
         read=_read_dipole_meta, mesh=mesh_xy)
     nr, nc = rows[1] - rows[0], cols[1] - cols[0]
@@ -4687,7 +5096,7 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
         _dip_host_avail = float(host_bytes_per_process(0.9))
     except Exception:
         _dip_host_avail = None
-    with SlabIO(path, mode="r", mesh=mesh_xy) as io:
+    with SlabIO(path, mode="r", mesh=mesh_xy, group=grp_prefix) as io:
         if herm_transpose:
             dip_shape = (3, nk, cp, rp)
             dip_off = (0, 0, cols[0], rows[0])
@@ -4826,7 +5235,7 @@ def read_qp_state_source_provenance(path) -> dict | None:
 
 
 def read_qp_rotations_metadata(h5_path: str, *, mesh=None) -> dict:
-    """Read ONLY the small metadata datasets of ``qp_wfn_rotations.h5``.
+    """Read ONLY the small metadata datasets of ``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5``.
 
     Validates that the file is committed and carries ``U_mnk``,
     ``E_qp_nk_rydberg`` and the metadata tables without loading or unfolding
@@ -4834,27 +5243,32 @@ def read_qp_rotations_metadata(h5_path: str, *, mesh=None) -> dict:
     When ``mesh`` is supplied, reads on rank 0 alone via
     :func:`rank0_read_payload`.
     """
-    from .qp_wfn import QP_ROT_METADATA_DATASETS
+    from .qp_wfn import QP_ROT_METADATA_DATASETS, resolve_qp_rotations_group
 
     path = os.fspath(h5_path)
 
     def _read() -> dict:
         with open_h5_settled(path, "r") as h5:
             assert_committed(h5, path=path)
+            try:
+                grp, grp_prefix = resolve_qp_rotations_group(h5)
+            except KeyError:
+                grp, grp_prefix = h5, ""
             required = ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
-            missing = [name for name in required if name not in h5]
+            missing = [name for name in required if name not in grp]
             if missing:
                 raise ValueError(
                     f"{os.path.basename(path)} is not a complete QP rotation "
                     f"artifact; missing {sorted(set(missing))}.")
-            if "kirr_to_kfull" not in h5:
+            if "kirr_to_kfull" not in grp:
                 raise ValueError(_REGENERATE)
             return {
-                "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-                "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-                "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-                "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
-                "U_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+                "band_range": np.asarray(grp["band_range"][()], dtype=np.int64),
+                "kpoints_crys": np.asarray(grp["kpoints_crys"][()], dtype=np.float64),
+                "kgrid": np.asarray(grp["kgrid"][()], dtype=np.int64),
+                "kirr_to_kfull": np.asarray(grp["kirr_to_kfull"][()], dtype=np.int64),
+                "U_shape": tuple(int(s) for s in grp["U_mnk"].shape),
+                "qp_rotations_group": grp_prefix,
             }
 
     if mesh is not None:
@@ -4891,25 +5305,33 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         _require_wfn_fingerprint,
         broadcast_ibz_to_full_bz,
         normalize_qp_sc_seed_policy,
+        resolve_qp_rotations_group,
     )
 
     assert_committed(h5, path=path)
+    try:
+        grp, grp_prefix = resolve_qp_rotations_group(h5)
+    except KeyError:
+        grp, grp_prefix = h5, ""
     missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
-               if name not in h5]
+               if name not in grp]
     if missing:
         raise ValueError(
             f"{os.path.basename(path)} is not a complete QP rotation "
             f"artifact; missing {sorted(set(missing))}.")
-    if "kirr_to_kfull" not in h5:
+    if "kirr_to_kfull" not in grp:
         raise ValueError(_REGENERATE)
 
-    star = _read_star_map_from_handle(h5, "U_mnk", path=path)
-    u_shape = tuple(int(s) for s in h5["U_mnk"].shape)
+    def _qual(ds_name: str) -> str:
+        return f"{grp_prefix}/{ds_name}" if grp_prefix else ds_name
+
+    star = _read_star_map_from_handle(h5, _qual("U_mnk"), path=path)
+    u_shape = tuple(int(s) for s in grp["U_mnk"].shape)
     nk_full = int(star[0].size) if star is not None else int(u_shape[0])
 
     def _read_small_full_bz(ds_name: str, dtype):
-        ds_star = _read_star_map_from_handle(h5, ds_name, path=path)
-        arr = np.asarray(h5[ds_name][()], dtype=dtype)
+        ds_star = _read_star_map_from_handle(h5, _qual(ds_name), path=path)
+        arr = np.asarray(grp[ds_name][()], dtype=dtype)
         return (arr if ds_star is None
                 else np.asarray(broadcast_ibz_to_full_bz(arr, *ds_star), dtype=dtype))
 
@@ -4918,15 +5340,16 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         "U_k_storage": K_STORAGE_IBZ if star is not None else K_STORAGE_FULL,
         "star_tables": star,
         "nk_full": nk_full,
+        "qp_rotations_group": grp_prefix,
         "E_qp_nk_rydberg": _read_small_full_bz("E_qp_nk_rydberg", np.float64),
-        "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-        "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-        "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-        "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+        "band_range": np.asarray(grp["band_range"][()], dtype=np.int64),
+        "kpoints_crys": np.asarray(grp["kpoints_crys"][()], dtype=np.float64),
+        "kgrid": np.asarray(grp["kgrid"][()], dtype=np.int64),
+        "kirr_to_kfull": np.asarray(grp["kirr_to_kfull"][()], dtype=np.int64),
     }
 
-    has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in h5
-    has_occupations = QP_ROT_OCCUPATIONS_DATASET in h5
+    has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in grp
+    has_occupations = QP_ROT_OCCUPATIONS_DATASET in grp
     if has_full_energies:
         full_energies = _read_small_full_bz(QP_ROT_FULL_ENERGIES_DATASET, np.float64)
         band_start, band_stop = (int(x) for x in header["band_range"].tolist())
@@ -4957,7 +5380,7 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         "n_electrons": QP_WFN_OCC_NELEC_ATTR,
     }
     occupation_present = {
-        key: name in h5.attrs for key, name in occupation_attrs.items()}
+        key: name in grp.attrs for key, name in occupation_attrs.items()}
     if has_occupations != all(occupation_present.values()) \
             or (any(occupation_present.values())
                 and not all(occupation_present.values())):
@@ -4979,11 +5402,11 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
                 f"table shape {occupations.shape} for nk_full={nk_full} "
                 f"and band_stop={band_stop}.")
         provenance = {
-            "occ_hash": _text(h5.attrs[QP_WFN_OCC_HASH_ATTR]),
-            "mu_ry": float(h5.attrs[QP_WFN_OCC_MU_RY_ATTR]),
-            "smearing_family": _text(h5.attrs[QP_WFN_OCC_FAMILY_ATTR]),
-            "smearing_width_ry": float(h5.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
-            "n_electrons": float(h5.attrs[QP_WFN_OCC_NELEC_ATTR]),
+            "occ_hash": _text(grp.attrs[QP_WFN_OCC_HASH_ATTR]),
+            "mu_ry": float(grp.attrs[QP_WFN_OCC_MU_RY_ATTR]),
+            "smearing_family": _text(grp.attrs[QP_WFN_OCC_FAMILY_ATTR]),
+            "smearing_width_ry": float(grp.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
+            "n_electrons": float(grp.attrs[QP_WFN_OCC_NELEC_ATTR]),
         }
         if (not provenance["occ_hash"]
                 or provenance["smearing_family"] not in ("mp1", "fd", "fixed")
@@ -4997,8 +5420,8 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     else:
         header["occupation_provenance"] = None
 
-    if QP_ROT_SC_POLICY_GROUP in h5:
-        group = h5[QP_ROT_SC_POLICY_GROUP]
+    if QP_ROT_SC_POLICY_GROUP in grp:
+        group = grp[QP_ROT_SC_POLICY_GROUP]
         schema = group.attrs.get("schema", None)
         if isinstance(schema, bytes):
             schema = schema.decode("ascii")
@@ -5041,17 +5464,17 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     else:
         header["sc_seed_policy"] = None
 
-    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
-    has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
+    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in grp.attrs
+    has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in grp.attrs
     if has_scheme != has_fingerprint:
         raise ValueError(
             f"{os.path.basename(path)} has an incomplete source-WFN "
             "identity: fingerprint and scheme attributes must appear "
             "together.")
     if has_fingerprint:
-        scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+        scheme = _text(grp.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
         fingerprint = _require_wfn_fingerprint(
-            _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
+            _text(grp.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
             where=f"{os.path.basename(path)} source-WFN fingerprint")
     else:
         scheme = fingerprint = None
@@ -5059,12 +5482,12 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     header["source_wfn_fingerprint"] = fingerprint
 
     raw_method = {
-        "qp_solver": (_text(h5.attrs[QP_SOLVER_ATTR])
-                      if QP_SOLVER_ATTR in h5.attrs else None),
-        "qp_energy_definition": (_text(h5.attrs[QP_ENERGY_DEFINITION_ATTR])
-                                 if QP_ENERGY_DEFINITION_ATTR in h5.attrs else None),
-        "sigma_eval_provenance": (_text(h5.attrs[SIGMA_EVAL_PROVENANCE_ATTR])
-                                  if SIGMA_EVAL_PROVENANCE_ATTR in h5.attrs else None),
+        "qp_solver": (_text(grp.attrs[QP_SOLVER_ATTR])
+                      if QP_SOLVER_ATTR in grp.attrs else None),
+        "qp_energy_definition": (_text(grp.attrs[QP_ENERGY_DEFINITION_ATTR])
+                                 if QP_ENERGY_DEFINITION_ATTR in grp.attrs else None),
+        "sigma_eval_provenance": (_text(grp.attrs[SIGMA_EVAL_PROVENANCE_ATTR])
+                                  if SIGMA_EVAL_PROVENANCE_ATTR in grp.attrs else None),
     }
     _qp_provenance_attrs(**raw_method)
     header.update(raw_method)
@@ -5072,7 +5495,7 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
 
 
 def read_qp_rotations_header(h5_path: str, *, mesh=None) -> dict:
-    """Read ALL ``qp_wfn_rotations.h5`` metadata, small tables, and provenance without reading ``U_mnk``.
+    """Read ALL ``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5`` metadata, small tables, and provenance without reading ``U_mnk``.
 
     Performs ONE rank-0 ``open_h5_settled`` + ``assert_committed`` read and
     broadcasts via :func:`rank0_read_payload` so collective consumers such as
@@ -5092,7 +5515,7 @@ def read_qp_rotations_header(h5_path: str, *, mesh=None) -> dict:
 
 
 def read_qp_rotations_artifact(h5_path: str) -> dict:
-    """Read one complete ``qp_wfn_rotations.h5`` Hamiltonian artifact.
+    """Read one complete QP rotations Hamiltonian artifact (``sigma_mnk.h5`` ``/qp_rotations`` or legacy ``qp_wfn_rotations.h5``).
 
     The physics arrays are unfolded through
     :func:`read_qp_rotations_full_bz`, so wedge and full-BZ storage retain
@@ -5103,7 +5526,8 @@ def read_qp_rotations_artifact(h5_path: str) -> dict:
     with open_h5_settled(path, "r") as h5:
         arrays = _read_qp_rotations_header_from_handle(h5, path)
         star = arrays["star_tables"]
-        u_ds = h5["U_mnk"]
+        grp_prefix = arrays.get("qp_rotations_group") or ""
+        u_ds = h5[f"{grp_prefix}/U_mnk"] if grp_prefix else h5["U_mnk"]
         nk_stored = int(u_ds.shape[0])
         row_bytes = max(1, int(np.prod(u_ds.shape[1:])) * int(np.dtype(u_ds.dtype).itemsize))
         k_chunk = max(1, (256 << 20) // row_bytes)
@@ -5270,7 +5694,7 @@ def validate_qp_rotations_artifact(
 
 
 def read_qp_rotations_full_bz(h5_path: str, datasets=None) -> dict:
-    """``qp_wfn_rotations.h5``'s k-indexed arrays, ON THE FULL BZ.
+    """``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5`` k-indexed arrays, ON THE FULL BZ.
 
     THE unfolding option the wedge form owes its consumers, and the reason
     the wedge form is safe to write at all: anything that wants the array
@@ -5283,16 +5707,25 @@ def read_qp_rotations_full_bz(h5_path: str, datasets=None) -> dict:
     refusal have ONE definition across ``kin_ion.h5``, ``sigma_mnk.h5`` and
     this file.
     """
-    from .qp_wfn import (QP_ROT_K_DATASETS, broadcast_ibz_to_full_bz)
+    from .qp_wfn import (
+        QP_ROT_K_DATASETS,
+        broadcast_ibz_to_full_bz,
+        resolve_qp_rotations_group,
+    )
     names = tuple(datasets) if datasets is not None else QP_ROT_K_DATASETS
     out = {}
     with open_h5_settled(h5_path, "r") as f:
         assert_committed(f, path=h5_path)
-        star = _read_star_map_from_handle(f, names[0], path=h5_path)
+        try:
+            grp, grp_prefix = resolve_qp_rotations_group(f)
+        except KeyError:
+            grp, grp_prefix = f, ""
+        star_ds = f"{grp_prefix}/{names[0]}" if grp_prefix else names[0]
+        star = _read_star_map_from_handle(f, star_ds, path=h5_path)
         for name in names:
-            if name not in f:
+            if name not in grp:
                 continue
-            ds = f[name]
+            ds = grp[name]
             if ds.ndim >= 3 and int(ds.size) * int(np.dtype(ds.dtype).itemsize) > (16 << 20):
                 nk_stored = int(ds.shape[0])
                 row_bytes = max(1, int(np.prod(ds.shape[1:])) * int(np.dtype(ds.dtype).itemsize))
@@ -5386,9 +5819,14 @@ def _read_eval_energies_ev(
 	    k-set (the IBZ) and ALL bands, so it is sliced in bands and not
 	    in k.
 	"""
+	from .qp_wfn import resolve_qp_rotations_group
 	with open_h5_settled(path, "r") as f:
 		assert_committed(f, path=path)
-		has_rot = "E_qp_nk_rydberg" in f
+		try:
+			grp, _ = resolve_qp_rotations_group(f)
+		except KeyError:
+			grp = f
+		has_rot = "E_qp_nk_rydberg" in grp
 	if has_rot:
 		e = np.asarray(read_qp_rotations_full_bz(
 			path, datasets=("E_qp_nk_rydberg",))["E_qp_nk_rydberg"],
@@ -5553,7 +5991,8 @@ class BispinorVqReader:
         """Bind the V tables to the run's centroid bases and q plans."""
         mu_bases = self._mu_bases
         if family_plans is not None:
-            from symmetry_maps import (bgw_integer_q_to_fractional,
+            from symmetry_maps import (CLOSURE_TOL_DEFAULT,
+                                       bgw_integer_q_to_fractional,
                                        verify_centroid_orbit_closure)
             from gw.qgrid_symmetry import qgrid_trs_policy_for
             if mu_bases is None:
@@ -5568,7 +6007,8 @@ class BispinorVqReader:
                 from file_io.centroids import rows_to_frac
                 closure = verify_centroid_orbit_closure(
                     rows_to_frac(basis.canonical_indices, basis.lattice),
-                    plan.spatial_ops, tnp=plan.translations)
+                    plan.spatial_ops, tnp=plan.translations,
+                    tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(basis.lattice))))
                 if self.q_headers[family].centroid_hash != closure.centroid_hash:
                     raise ValueError("Photon V centroid set differs from the run; rerun restart=false.")
                 table = self.q_tables[family]
@@ -5671,8 +6111,9 @@ def read_photon_charge(filename, mesh_xy, *, retain_wedge=False):
 
 def read_photon_gamma(directory, mesh_xy, bases):
     """Return canonical Gamma one-leg factors, each sharded on μ_X."""
+    from .paths import resolve_v_bispinor_path
     from .slab_io import SlabIO
-    path = os.path.join(directory, "v_q_bispinor.h5")
+    path = resolve_v_bispinor_path(directory, for_write=False)
     names = tuple(f"photon_g0_vectors_{channel}" for channel in range(len(bases)))
 
     def _validate_photon():
@@ -6054,17 +6495,38 @@ def read_eval_energies(filepath):
 def _find_restart_file(input_file: str) -> str:
     """Locate the unique canonical ISDF restart beside the input deck.
 
-    Centroid counts name different ISDF bases. Neither filename ordering nor
-    modification time identifies the basis used for the run's Σ/eqp inputs;
-    choosing one can silently change the exciton spectrum.
+    Prefers canonical LORRAX 1.0 ``tmp/interactions.h5`` (or
+    ``interactions.h5``) and falls back transparently to legacy
+    ``isdf_tensors_*.h5``.  Multiple competing bundles are refused.
     """
+    from .paths import INTERACTIONS_FILENAME, _note_legacy_file
     input_dir = os.path.dirname(os.path.abspath(input_file))
+    canon_cands = [
+        p for p in (
+            os.path.join(input_dir, "tmp", INTERACTIONS_FILENAME),
+            os.path.join(input_dir, INTERACTIONS_FILENAME),
+        )
+        if os.path.isfile(p)
+    ]
+    if len(canon_cands) == 1:
+        return canon_cands[0]
+    if len(canon_cands) > 1:
+        raise ValueError(
+            f"GATE bse_restart_ambiguous: input_file={input_file!r}; "
+            f"got: {len(canon_cands)} canonical restart bundles: "
+            f"{sorted(canon_cands)}. "
+            f"want: exactly one canonical bundle in the run directory "
+            f"(including tmp/)."
+        )
     candidates = []
     candidates.extend(sorted(glob.glob(os.path.join(input_dir, "tmp", "isdf_tensors_*.h5"))))
     candidates.extend(sorted(glob.glob(os.path.join(input_dir, "isdf_tensors_*.h5"))))
     candidates = [p for p in candidates if os.path.exists(p)]
     if not candidates:
-        raise FileNotFoundError(f"Could not find canonical restart file isdf_tensors_*.h5 in {input_dir}")
+        raise FileNotFoundError(
+            f"Could not find canonical restart file tmp/{INTERACTIONS_FILENAME} "
+            f"(or legacy isdf_tensors_*.h5) in {input_dir}"
+        )
     if len(candidates) > 1:
         raise ValueError(
             f"GATE bse_restart_ambiguous: input_file={input_file!r}; "
@@ -6076,6 +6538,7 @@ def _find_restart_file(input_file: str) -> str:
             f"fix: leave exactly one canonical bundle in {input_dir}, matching "
             f"this run's Σ/eqp inputs; move the other isdf_tensors_*.h5 "
             f"bundles out of the run directory and its tmp/ subdirectory.")
+    _note_legacy_file(os.path.basename(candidates[0]), INTERACTIONS_FILENAME)
     return candidates[0]
 
 
@@ -6210,11 +6673,13 @@ def open_zeta(path, **kwargs):
 def read_dipole_metadata(path, *, mesh=None):
     """Return small dipole provenance and coverage attributes (rank-0 read when distributed)."""
     from .dipole import require_dipole_format
+    from .onebody import open_onebody_group
 
     def _read():
         with open_h5_settled(path, "r") as f:
-            attrs = dict(f.attrs)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            grp, _ = open_onebody_group(f, "dipole")
+            attrs = dict(grp.attrs)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             attrs["stored_band_rows"] = int(sh[-2])
             attrs["stored_bands"] = int(sh[-1])
         require_dipole_format(attrs, dipole_path=path)
@@ -6236,11 +6701,13 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
     operator/window provenance stays with the head's admission owner.
     """
     from .dipole import require_dipole_basis, require_dipole_format
+    from .onebody import open_onebody_group
 
     def _read_cv_meta():
         with open_h5_settled(path, "r") as f:
-            require_dipole_format(f.attrs, dipole_path=path)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            grp, _ = open_onebody_group(f, "dipole")
+            require_dipole_format(grp.attrs, dipole_path=path)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
@@ -6248,7 +6715,7 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
             _, nk_l, nb_rows_l, nb_l = sh
             nv_l = max(0, min(int(nelec), int(nb_l)))
             if nv_l == 0 or nv_l == nb_l:
-                require_dipole_basis(f.attrs, dipole_path=path, wfn_path=wfn_path)
+                require_dipole_basis(grp.attrs, dipole_path=path, wfn_path=wfn_path)
             elif nb_rows_l < nv_l:
                 raise ValueError(
                     f"GATE dipole_band_window: {path!s} stores only {nb_rows_l} "
@@ -6332,6 +6799,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     """
     from runtime.padding import padded_axis
     from .dipole import DIPOLE_DATASET, require_dipole_format
+    from .onebody import detect_slab_group, open_onebody_group
     from .slab_io import SlabIO
 
     if _dipole_shape is not None:
@@ -6341,18 +6809,20 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
                 f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                 f"1 <= nb_rows <= nb, got {sh}")
         nk_file, nb_rows_file, nb_file = int(sh[1]), int(sh[2]), int(sh[3])
+        grp_prefix = detect_slab_group(path, "dipole", mesh=mesh)
     else:
         def _read_parent_window_meta():
             with open_h5_settled(path, "r") as f:
-                require_dipole_format(f.attrs, dipole_path=path)
-                sh = tuple(int(s) for s in f[DIPOLE_DATASET].shape)
+                grp, g_pfx = open_onebody_group(f, "dipole")
+                require_dipole_format(grp.attrs, dipole_path=path)
+                sh = tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
                 if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                     raise ValueError(
                         f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                         f"1 <= nb_rows <= nb, got {sh}")
-                return int(sh[1]), int(sh[2]), int(sh[3])
+                return int(sh[1]), int(sh[2]), int(sh[3]), g_pfx
 
-        nk_file, nb_rows_file, nb_file = rank0_read_payload(
+        nk_file, nb_rows_file, nb_file, grp_prefix = rank0_read_payload(
             str(path), stage="restart.read_dipole_parent_window/meta",
             read=_read_parent_window_meta, mesh=mesh)
     if nk_file != int(nk_full):
@@ -6405,7 +6875,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
         if sorted_rows.size == 0:
             return jnp.zeros((3, 0, rc, cc), dtype=np.complex128,
                              device=NamedSharding(mesh, P(None, None, "x", "y")))
-        with SlabIO(path, mode="r", mesh=mesh) as io:
+        with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
             if (sorted_rows.size == int(nk_file)
                     and np.array_equal(sorted_rows, np.arange(nk_file, dtype=np.int64))
                     and np.array_equal(order, np.arange(nk_file, dtype=np.int64))):
@@ -6436,7 +6906,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     nbp = int(padded_axis(nb, mesh, name="dipole parent band rows").carrier)
     offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)
     valid = np.asarray([(3, 1, nb, nb)] * len(sorted_rows), np.int64)
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
         v = io.read_slabs(DIPOLE_DATASET, shape=(3, 1, nbp, nb),
                           offsets=offsets, valid_shapes=valid,
                           partition_spec=P(None, None, xy, None),
@@ -6463,11 +6933,13 @@ def dipole_operator_mismatches(path, *, skip_vnl, vnl_mode, hubbard=None,
     the two-spinor one's.  Empty when all agree."""
     from .dipole import prov_ne as _prov_ne
     from .dipole import require_dipole_format
+    from .onebody import open_onebody_group
     want = {"prov_skip_vnl": skip_vnl, "prov_vnl_mode": vnl_mode}
     with open_h5_settled(str(path), "r") as h5:
-        require_dipole_format(h5.attrs, dipole_path=path)
-        attrs = {k: h5.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
-                 if k in h5.attrs}
+        grp, _ = open_onebody_group(h5, "dipole")
+        require_dipole_format(grp.attrs, dipole_path=path)
+        attrs = {k: grp.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
+                 if k in grp.attrs}
     bad = [(k, attrs.get(k, "<absent>"), v) for k, v in want.items()
            if k not in attrs or _prov_ne(attrs[k], v)]
     got_hub = attrs.get("prov_hubbard", "none")
@@ -6544,12 +7016,15 @@ def _kin_ion_stat_stamp(h5_path) -> tuple[str, tuple[int, int]]:
 
 def _read_kin_ion_provenance_from_handle(h5, *, h5_path) -> dict:
 	from file_io.kin_ion import (K_STORAGE_FULL, K_STORAGE_IBZ)
+	from file_io.onebody import open_onebody_group
 	raw_path = os.fspath(h5_path)
 	assert_committed(h5, path=raw_path)
-	if "kin_ion" not in h5:
+	grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+	if "kin_ion" not in grp or not isinstance(grp["kin_ion"], h5py.Dataset):
 		raise KeyError("Dataset 'kin_ion' missing from kin_ion file")
-	star = _read_star_map_from_handle(h5, "kin_ion", path=raw_path)
-	ds = h5["kin_ion"]
+	ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+	star = _read_star_map_from_handle(h5, ds_path, path=raw_path)
+	ds = grp["kin_ion"]
 	shape = tuple(int(s) for s in ds.shape)
 	out = {k: v for k, v in ds.attrs.items()}
 	out["_shape"] = shape
@@ -6559,7 +7034,7 @@ def _read_kin_ion_provenance_from_handle(h5, *, h5_path) -> dict:
 		real, stamp = _kin_ion_stat_stamp(raw_path)
 		if len(shape) == 3:
 			_KIN_ION_META_CACHE[(real, "kin_ion")] = (
-				stamp, (star, shape[0], shape[1], shape[2]))
+				stamp, (star, shape[0], shape[1], shape[2], grp_prefix))
 	except OSError:
 		pass
 	return out
@@ -6777,6 +7252,7 @@ def _load_matrix_submatrix(
 	mesh: Mesh | None,
 ) -> jax.Array:
 	"""Format-owned collective slab read plus authenticated star unfold."""
+	from file_io.onebody import open_onebody_group
 	from file_io.slab_io import prechecked_ro_open
 	from file_io.kin_ion import _unfold_if_ibz
 	from file_io.slab_io import SlabIO
@@ -6795,13 +7271,21 @@ def _load_matrix_submatrix(
 			return cached[1]
 		with open_h5_settled(raw_path, "r") as h5:
 			assert_committed(h5, path=raw_path)
-			st = _read_star_map_from_handle(h5, dataset, path=raw_path)
-			nk_s, nb_t, nb_t2 = (int(x) for x in h5[dataset].shape)
-		meta = (st, nk_s, nb_t, nb_t2)
+			grp_prefix = ""
+			if dataset == "kin_ion":
+				grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+				ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+				ds_obj = grp["kin_ion"]
+			else:
+				ds_path = dataset
+				ds_obj = h5[dataset]
+			st = _read_star_map_from_handle(h5, ds_path, path=raw_path)
+			nk_s, nb_t, nb_t2 = (int(x) for x in ds_obj.shape)
+		meta = (st, nk_s, nb_t, nb_t2, grp_prefix)
 		_KIN_ION_META_CACHE[(real, dataset)] = (stamp, meta)
 		return meta
 
-	star, nk_stored, nb_total, nb_total2 = rank0_read_payload(
+	star, nk_stored, nb_total, nb_total2, grp_prefix = rank0_read_payload(
 		raw_path, stage=f"restart.load_matrix_submatrix/{dataset}",
 		read=_read_submatrix_meta, mesh=mesh)
 	if nb_total != nb_total2:
@@ -6827,7 +7311,7 @@ def _load_matrix_submatrix(
 	else:
 		nb_pad_x = nb_pad_y = nb
 		read_spec = P(None, None, None)
-	with prechecked_ro_open(raw_path), SlabIO(raw_path, mode="r", mesh=mesh) as io:
+	with prechecked_ro_open(raw_path), SlabIO(raw_path, mode="r", mesh=mesh, group=grp_prefix) as io:
 		arr = io.read_slab(
 			dataset,
 			shape=(nk_stored, nb_pad_x, nb_pad_y),
@@ -6865,7 +7349,7 @@ def read_kin_ion_provenance(h5_path: str) -> dict:
 
 
 def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):
-	"""One dataset of ``kin_ion.h5``, on the FULL BZ, as a host array.
+	"""One dataset of ``onebody.h5`` (/kin_ion) or legacy ``kin_ion.h5``, on the FULL BZ, as a host array.
 
 	The serial-h5py twin of :func:`load_kin_ion_submatrix`, for the
 	host-side consumers that read this file with no device mesh to be
@@ -6881,15 +7365,32 @@ def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):
 	enough to be caught.
 	"""
 	from file_io.kin_ion import (_unfold_if_ibz)
+	from file_io.onebody import open_onebody_group
 	with open_h5_settled(h5_path, "r") as h5:
-		star = _read_star_map_from_handle(h5, dataset, path=h5_path)
-		arr = np.asarray(h5[dataset][()])
+		assert_committed(h5, path=h5_path)
+		if dataset == "kin_ion":
+			grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+			ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+			ds = grp["kin_ion"]
+		else:
+			ds_path = dataset
+			ds = h5[dataset]
+		star = _read_star_map_from_handle(h5, ds_path, path=h5_path)
+		arr = np.asarray(ds[()])
 	return np.asarray(_unfold_if_ibz(arr, star))
 
 
 def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
                                k_axis: int = 0, path: str = ""):
-	"""Validate and read a dataset's star unfold tables from an open handle."""
+	"""Validate and read a dataset's star unfold tables from an open handle.
+
+	When ``dataset`` lives inside an HDF5 subgroup (e.g. ``"qp_rotations/U_mnk"``
+	or ``"kin_ion/kin_ion"``), reads ``irr_idx_k`` / ``sym_idx_k`` from the
+	parent group FIRST (falling back to ``h5`` root only when absent in the
+	parent group) so distinct wedges inside one container (such as STAR wedge
+	at ``sigma_mnk.h5`` root vs FILE wedge under ``/qp_rotations``) never
+	cross-contaminate.
+	"""
 	from file_io.kin_ion import (
 		IRR_IDX_DATASET,
 		K_STORAGE_ATTR,
@@ -6903,9 +7404,20 @@ def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
 	)
 	label = path or getattr(h5, "filename", "<hdf5>")
 	base = os.path.basename(label)
-	if dataset not in h5:
+	norm_ds = str(dataset).lstrip("/")
+	if ("/" not in norm_ds
+			and norm_ds in h5
+			and isinstance(h5[norm_ds], h5py.Group)
+			and norm_ds in h5[norm_ds]):
+		norm_ds = f"{norm_ds}/{norm_ds}"
+	if norm_ds not in h5:
 		raise KeyError(f"Dataset {dataset!r} missing from {label}")
-	ds = h5[dataset]
+	ds = h5[norm_ds]
+	parent_grp = None
+	if "/" in norm_ds:
+		parent_path = norm_ds.rsplit("/", 1)[0]
+		if parent_path in h5 and isinstance(h5[parent_path], h5py.Group):
+			parent_grp = h5[parent_path]
 	stored = str(ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
 	if stored not in K_STORAGE_VALUES:
 		raise ValueError(
@@ -6927,16 +7439,27 @@ def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
 			f"but carries no {N_SYM_SPATIAL_ATTR!r} attr, so the "
 			f"conjugation predicate has no threshold to test against.")
 	n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
-	missing = [n for n in (IRR_IDX_DATASET, SYM_IDX_DATASET)
-			   if n not in h5]
+
+	def _table_owner(tbl_name: str):
+		if parent_grp is not None and tbl_name in parent_grp:
+			return parent_grp
+		if tbl_name in h5:
+			return h5
+		return None
+
+	irr_owner = _table_owner(IRR_IDX_DATASET)
+	sym_owner = _table_owner(SYM_IDX_DATASET)
+	missing = [n for n, own in ((IRR_IDX_DATASET, irr_owner),
+	                            (SYM_IDX_DATASET, sym_owner))
+	           if own is None]
 	if missing:
 		raise ValueError(
 			f"{base}: {dataset} claims IBZ storage "
 			f"but the file carries no {missing} — the tensor cannot be "
 			f"unfolded at all.  A tensor whose reconstruction tables "
 			f"live elsewhere is a tensor that silently decays.")
-	irr = np.asarray(h5[IRR_IDX_DATASET][()], dtype=np.int32)
-	sidx = np.asarray(h5[SYM_IDX_DATASET][()], dtype=np.int32)
+	irr = np.asarray(irr_owner[IRR_IDX_DATASET][()], dtype=np.int32)
+	sidx = np.asarray(sym_owner[SYM_IDX_DATASET][()], dtype=np.int32)
 	if not (-ds.ndim <= k_axis < ds.ndim):
 		raise ValueError(
 			f"{base}: {dataset} has {ds.ndim} axes, "
@@ -6981,11 +7504,17 @@ def _check_kpoints_from_handle(h5, name, kpoints_crys, *, rows=None,
                                print_fn=print, tol=1e-6):
 	"""Check ``KPOINTS_FULL_DATASET`` on an already-open HDF5 file handle."""
 	from file_io.kin_ion import KPOINTS_FULL_DATASET
-	if KPOINTS_FULL_DATASET not in h5:
+	from file_io.onebody import open_onebody_group
+	grp = h5
+	if KPOINTS_FULL_DATASET not in grp:
+		cand, pfx = open_onebody_group(h5, "kin_ion")
+		if pfx and KPOINTS_FULL_DATASET in cand:
+			grp = cand
+	if KPOINTS_FULL_DATASET not in grp:
 		print_fn(f"  NOTE: {name} carries no {KPOINTS_FULL_DATASET} (written "
 		         f"before 2026-11-16); its k order is not checked.")
 		return False
-	full = np.asarray(h5[KPOINTS_FULL_DATASET][()], dtype=np.float64)
+	full = np.asarray(grp[KPOINTS_FULL_DATASET][()], dtype=np.float64)
 	want = np.asarray(kpoints_crys, dtype=np.float64)
 	got = full if rows is None else full[np.asarray(rows, dtype=np.int64)]
 	if got.shape != want.shape:
@@ -7440,23 +7969,25 @@ def check_dipole_provenance(
         wfn_fingerprint,
     )
     from .dipole import DIPOLE_DATASET, prov_ne as _prov_ne, require_dipole_format
+    from .onebody import open_onebody_group
     from common import sanity
     from common.parallel_transport import fingerprint_from_binding
 
     def _read_dipole_prov():
         try:
             with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
-                require_dipole_format(h5.attrs, dipole_path=path)
-                attrs_l = {k: h5.attrs[k] for k in _PROV_ATTRS if k in h5.attrs}
+                grp, _ = open_onebody_group(h5, "dipole")
+                require_dipole_format(grp.attrs, dipole_path=path)
+                attrs_l = {k: grp.attrs[k] for k in _PROV_ATTRS if k in grp.attrs}
                 ncond_mis = (
                     "prov_ncond" not in attrs_l
                     or _prov_ne(attrs_l["prov_ncond"], int(ncond)))
                 q0_ok, q0_detail = (False, "prov_ncond is absent")
                 if ncond_mis and "prov_ncond" in attrs_l:
                     q0_ok, q0_detail = _q0_ncond_coverage(
-                        h5, wfn=wfn, ncond=ncond, nband=nband)
-                dip_sh = (tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
-                          if DIPOLE_DATASET in h5 else None)
+                        grp, wfn=wfn, ncond=ncond, nband=nband)
+                dip_sh = (tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
+                          if DIPOLE_DATASET in grp else None)
                 return ("ok", attrs_l, bool(ncond_mis), bool(q0_ok), str(q0_detail), dip_sh)
         except OSError as exc:
             return ("oserror", type(exc).__name__, str(exc))
@@ -7577,9 +8108,11 @@ def check_dipole_provenance(
 
 def _q0_ncond_coverage(h5, *, wfn, ncond, nband) -> tuple[bool, str]:
     """Can an ``ncond``-mismatched file represent the identical q→0 matrix?"""
+    from .onebody import open_onebody_group
     from psp.get_dipole_mtxels import (
         _resolve_dipole_nb_written,
     )
+    h5, _ = open_onebody_group(h5, "dipole")
     expected = _resolve_dipole_nb_written(
         wfn, ncond=int(ncond), nband=int(nband))
     if "finite_q" in h5:
@@ -8181,6 +8714,7 @@ def read_kin_ion_diagonal(
     full ``O(nk * nb^2)`` matrix (307 GB at 10k bands).
     """
     from file_io.kin_ion import _unfold_if_ibz
+    from file_io.onebody import open_onebody_group
 
     b0, b1 = int(band_start), int(band_stop)
     if b1 <= b0 or b0 < 0:
@@ -8188,8 +8722,15 @@ def read_kin_ion_diagonal(
     nb = b1 - b0
     step = max(1, min(int(tile), nb))
     with open_h5_settled(h5_path, "r") as h5:
-        star = _read_star_map_from_handle(h5, dataset, path=h5_path)
-        ds = h5[dataset]
+        assert_committed(h5, path=h5_path)
+        if dataset == "kin_ion":
+            grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+            ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+            ds = grp["kin_ion"]
+        else:
+            ds_path = dataset
+            ds = h5[dataset]
+        star = _read_star_map_from_handle(h5, ds_path, path=h5_path)
         if ds.ndim != 3:
             raise ValueError(f"{dataset} dataset must be (nk, nb, nb); got {ds.shape}")
         nk_stored, nb_total, nb_total2 = (int(s) for s in ds.shape)

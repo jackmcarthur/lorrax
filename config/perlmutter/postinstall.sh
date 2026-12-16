@@ -19,9 +19,13 @@
 #    389 images, 3.1 GB, 247 s with 16 workers on a 4xA100 node (2026-10-23).
 #    Without it, each image a run meets first compiles for about 7 s on every
 #    rank that misses it (module gnppm 259 s against 59 s with the images).
+#    When $LORRAX_PREFIX/share/lorrax is writable, new .cubin files are also
+#    published into $LORRAX_PREFIX/share/lorrax/cubin_store/ for shared installs.
 # 2. The performance self-check, scripts/perf_check.py, with the production
 #    launch line.  A pass writes the stamp runtime.install_verification_stamp
-#    names; until then every GPU run's startup block warns INSTALL NOT VERIFIED.
+#    names (and copies it to $LORRAX_PREFIX/share/lorrax/perfcheck/ when writable,
+#    so group members see INSTALL VERIFIED automatically); until then every GPU
+#    run's startup block warns INSTALL NOT VERIFIED.
 #
 # Exit 0: verified.  1: the self-check failed.  2: the store or the check could
 # not run.  3: not inside a GPU allocation (the line above is printed).
@@ -77,17 +81,95 @@ else
 fi
 jobs=$((cpus / 8)); ((jobs < 1)) && jobs=1; ((jobs > 16)) && jobs=16
 
+_user_cache_root() {
+    if [[ -n "${LORRAX_CACHE_ROOT:-}" ]]; then
+        printf '%s\n' "$LORRAX_CACHE_ROOT"
+    elif [[ -n "${SCRATCH:-}" && -d "$SCRATCH" && -w "$SCRATCH" ]]; then
+        printf '%s\n' "$SCRATCH/.cache/lorrax"
+    else
+        printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/lorrax"
+    fi
+}
+
+_publish_shared_cubins() {
+    local src_dir dst_dir f base tmp published=0 host pid
+    src_dir="$(_user_cache_root)/kconv_mathdx/images"
+    dst_dir="$LORRAX_PREFIX/share/lorrax/cubin_store"
+    [[ -d "$src_dir" ]] || return 0
+    mkdir -p "$dst_dir" 2>/dev/null && [[ -w "$dst_dir" ]] || return 0
+    host="$(hostname -s 2>/dev/null || echo host)"
+    pid="$$"
+    for f in "$src_dir"/*.cubin; do
+        [[ -f "$f" ]] || continue
+        base="$(basename "$f")"
+        [[ -e "$dst_dir/$base" ]] && continue
+        tmp="$dst_dir/.${base}.${host}.${pid}.tmp"
+        if cp -L "$f" "$tmp" 2>/dev/null && chmod a+r "$tmp" 2>/dev/null; then
+            if mv -n "$tmp" "$dst_dir/$base" 2>/dev/null; then
+                if [[ -e "$tmp" ]]; then
+                    rm -f "$tmp" 2>/dev/null || true
+                else
+                    published=$((published + 1))
+                fi
+            else
+                rm -f "$tmp" 2>/dev/null || true
+            fi
+        else
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    done
+    chmod a+rX "$LORRAX_PREFIX/share/lorrax" 2>/dev/null || true
+    chmod -R a+rX "$dst_dir" 2>/dev/null || true
+    say "published $published cubins to shared store $dst_dir"
+}
+
+_publish_shared_stamp() {
+    local since_epoch=${1:-0} src_dir dst_dir f mtime newest="" base tmp host pid
+    src_dir="$(_user_cache_root)/perfcheck"
+    dst_dir="$LORRAX_PREFIX/share/lorrax/perfcheck"
+    [[ -d "$src_dir" ]] || return 0
+    mkdir -p "$dst_dir" 2>/dev/null && [[ -w "$dst_dir" ]] || return 0
+    for f in "$src_dir"/verified_*.json; do
+        [[ -f "$f" ]] || continue
+        if ((since_epoch > 0)); then
+            mtime="$(stat -c %Y "$f" 2>/dev/null || echo 0)"
+            ((mtime >= since_epoch - 60)) || continue
+        fi
+        if [[ -z "$newest" || "$f" -nt "$newest" ]]; then
+            newest="$f"
+        fi
+    done
+    [[ -n "$newest" && -f "$newest" ]] || return 0
+    base="$(basename "$newest")"
+    host="$(hostname -s 2>/dev/null || echo host)"
+    pid="$$"
+    tmp="$dst_dir/.${base}.${host}.${pid}.tmp"
+    if cp -L "$newest" "$tmp" 2>/dev/null && chmod a+r "$tmp" 2>/dev/null && mv -f "$tmp" "$dst_dir/$base" 2>/dev/null; then
+        chmod a+rX "$LORRAX_PREFIX/share/lorrax" "$dst_dir" 2>/dev/null || true
+        say "published verification stamp to $dst_dir/$base"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+}
+
 say "NVRTC kernel store: $jobs workers on job $SLURM_JOB_ID ($cpus CPUs per node)"
 t0=$SECONDS
 srun -N 1 -n 1 -c "$cpus" --gpus-per-node=4 "${STORE_RUN[@]}" "$PY" -u "$SRC/scripts/build_cubin_store.py" --jobs "$jobs"
 store_rc=$?
 say "kernel store rc=$store_rc in $((SECONDS - t0)) s"
+if ((store_rc == 0)) && [[ -n "${LORRAX_PREFIX:-}" && -d "$LORRAX_PREFIX/share/lorrax" && -w "$LORRAX_PREFIX/share/lorrax" ]]; then
+    _publish_shared_cubins
+fi
 
 say "performance self-check (4 ranks, the production launch line)"
 t0=$SECONDS
+perf_epoch="$(date +%s 2>/dev/null || echo 0)"
 srun -N 1 -n 4 --gpus-per-node=4 "${RUN[@]}" "$PY" -u "$SRC/scripts/perf_check.py"
 check_rc=$?
 say "self-check rc=$check_rc in $((SECONDS - t0)) s"
+if ((check_rc == 0)) && [[ -n "${LORRAX_PREFIX:-}" && -d "$LORRAX_PREFIX/share/lorrax" && -w "$LORRAX_PREFIX/share/lorrax" ]]; then
+    _publish_shared_stamp "$perf_epoch"
+fi
 
 if ((check_rc == 0 && store_rc == 0)); then
     say "INSTALL VERIFIED"

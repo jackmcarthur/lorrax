@@ -980,10 +980,14 @@ def make_eqp_bgw(
 	identical, and that is the whole defect.  See :func:`compute_eqp_diag`.
 	"""
 	from file_io.commit_state import open_h5_settled
+	from file_io.onebody import resolve_onebody_path
+	from file_io.paths import resolve_qp_rotations_path
 	wfn_path = wfn_path or os.path.join(run_dir, "WFN.h5")
-	kin_ion_path = kin_ion_path or os.path.join(run_dir, "kin_ion.h5")
+	kin_ion_path = resolve_onebody_path(
+		run_dir, kin_ion_path, component="kin_ion", legacy_name="kin_ion.h5",
+	)
 	sigma_mnk_path = sigma_mnk_path or os.path.join(run_dir, "sigma_mnk.h5")
-	qp_rotations_path = qp_rotations_path or os.path.join(run_dir, "qp_wfn_rotations.h5")
+	qp_rotations_path = resolve_qp_rotations_path(run_dir, qp_rotations_path)
 	eqp0_path = (
 		eqp0_out if os.path.isabs(eqp0_out) else os.path.join(run_dir, eqp0_out)
 	)
@@ -1308,11 +1312,11 @@ def _build_parser() -> argparse.ArgumentParser:
 		prog="python -m gw.eqp_bgw",
 		description="Reproduce BGW eqp0.dat / eqp1.dat from a LORRAX gw_jax run.",
 	)
-	p.add_argument("run_dir", help="Run directory containing WFN.h5, kin_ion.h5, sigma_mnk.h5, qp_wfn_rotations.h5")
+	p.add_argument("run_dir", help="Run directory containing WFN.h5, onebody.h5 (or kin_ion.h5), and sigma_mnk.h5")
 	p.add_argument("--wfn", default=None, help="Path to WFN.h5 (default: <run_dir>/WFN.h5)")
-	p.add_argument("--kin-ion", default=None, help="Path to kin_ion.h5")
+	p.add_argument("--kin-ion", default=None, help="Path to onebody.h5 (/kin_ion) or legacy kin_ion.h5")
 	p.add_argument("--sigma-mnk", default=None, help="Path to sigma_mnk.h5")
-	p.add_argument("--qp-rotations", default=None, help="Path to qp_wfn_rotations.h5")
+	p.add_argument("--qp-rotations", default=None, help="Path to sigma_mnk.h5 (/qp_rotations) or legacy qp_wfn_rotations.h5")
 	p.add_argument(
 		"--eval-energies", default=None,
 		help="WFN_qp.h5 or qp_wfn_rotations.h5 holding the energies Sigma "

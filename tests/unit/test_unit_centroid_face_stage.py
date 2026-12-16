@@ -722,10 +722,10 @@ def test_device_limit_is_one_number_on_every_process(monkeypatch):
     assert refine_stage._device_limit(None) is None
 
 
-@pytest.mark.parametrize("which", ["refine_points", "refine_points_scipy"])
+@pytest.mark.parametrize("which", ["refine_points", "refine_points_face"])
 def test_the_descent_ends_where_the_callers_criterion_holds(which):
     """``refine_descent.refine_points(met=...)`` (the log-J L-BFGS of the kernel step) and
-    ``refine_points_scipy`` (SciPy's L-BFGS-B on J, the face step's): the hook is asked at every accepted iterate
+    ``refine_points_face`` (balanced L-BFGS on J, the face step's): the hook is asked at every accepted iterate
     with its rows; the descent ends at the iterate where it holds, and the rows written are that iterate's.
     Without the hook the descent is what it was."""
     from tests.unit import test_unit_centroid_refine as t
@@ -760,7 +760,7 @@ def test_the_two_host_descents_on_one_objective():
     what L-BFGS sees (J against log J) and in the line search.  On a smooth bowl both end by the rule well below
     the start; the cap refuses unless it is to be kept; a set whose every point is fixed is returned as it is."""
     from tests.unit import test_unit_centroid_refine as t
-    from centroid.refine_descent import refine_points, refine_points_scipy
+    from centroid.refine_descent import refine_points, refine_points_face
     W, w = t._group()
     rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
     calls = []
@@ -772,65 +772,66 @@ def test_the_two_host_descents_on_one_objective():
 
     kw = dict(fine_lattice=t.FINE, max_iters=60, stop=(5, 0.03))
     out = {}
-    for name, descend in (("host", refine_points), ("scipy", refine_points_scipy)):
+    for name, descend in (("host", refine_points), ("balanced", refine_points_face)):
         del calls[:]
         res = descend(bowl, rows0, t.BOX, W, w, t.AVEC, **kw)
         out[name] = res
-        assert res.stop == "rule" and res.value < res.value_start - 1.0     # 47.25 at the start, 46 at the bottom
+        assert res.stop in ("rule", "zero projected gradient") and res.value < res.value_start - 1.0
         assert res.history[0] == res.value_start and res.history[-1] == res.value
         assert np.all(np.diff(res.history) <= 0.0)                          # no accepted iterate raises J
-        window = res.history[-6] - res.history[-1]
-        assert window < 0.03 * res.history[-6]                              # the rule, on the same history of J
-        assert len(res.history) < 7 or res.history[-7] - res.history[-2] >= 0.03 * res.history[-7]
+        if res.stop == "rule":
+            window = res.history[-6] - res.history[-1]
+            assert window < 0.03 * res.history[-6]                          # the rule, on the same history of J
+            assert len(res.history) < 7 or res.history[-7] - res.history[-2] >= 0.03 * res.history[-7]
         assert t._is_closed(res.rows, res.lattice) and res.rows.shape == rows0.shape
-        assert res.n_evals >= len(res.history) - 1 and res.n_evals >= len(calls)   # SciPy's count includes cache hits
+        assert res.n_evals >= len(res.history) - 1 and res.n_evals >= len(calls)
         with pytest.raises(ValueError, match="GATE refine_not_converged"):
             descend(bowl, rows0, t.BOX, W, w, t.AVEC, fine_lattice=t.FINE, max_iters=2, stop=(5, 0.03))
         capped = descend(bowl, rows0, t.BOX, W, w, t.AVEC, fine_lattice=t.FINE, max_iters=2, stop=(5, 0.03),
                          accept_cap=True)
         assert capped.stop == "cap (kept: --refine auto)" and len(capped.history) - 1 == 2
-    assert out["host"].value_start == out["scipy"].value_start              # one start, one objective
+    assert out["host"].value_start == out["balanced"].value_start           # one start, one objective
 
 
-def test_the_face_step_descends_with_scipy_and_the_kernel_step_does_not(monkeypatch):
-    """``refine_stage.FACE_DESCENT`` is ``"scipy"``: the face stage calls ``refine_descent.refine_points_scipy``
+def test_the_face_step_descends_with_balanced_and_the_kernel_step_does_not(monkeypatch):
+    """``refine_stage.FACE_DESCENT`` is ``"balanced"``: the face stage calls ``refine_descent.refine_points_face``
     once per start and never the log-J descent; ``"host"`` selects the other for a comparison.  From one start
     and the same couplings the two give the same J at the start and their own J at the end."""
     from centroid import refine_descent, refine_face, refine_stage
-    assert refine_stage.FACE_DESCENT == "scipy"
-    calls = dict(scipy=0, host=0)
-    real = dict(scipy=refine_descent.refine_points_scipy, host=refine_descent.refine_points)
+    assert refine_stage.FACE_DESCENT == "balanced"
+    calls = dict(balanced=0, host=0)
+    real = dict(balanced=refine_descent.refine_points_face, host=refine_descent.refine_points)
 
     def counted(name):
         def run(*a, **k):
             calls[name] += 1
             return real[name](*a, **k)
         return run
-    monkeypatch.setattr(refine_descent, "refine_points_scipy", counted("scipy"))
+    monkeypatch.setattr(refine_descent, "refine_points_face", counted("balanced"))
     monkeypatch.setattr(refine_descent, "refine_points", counted("host"))
     args = _args(refine_sketch="3,2,2", seed=1)
     refine_face.release()
-    by_scipy, ctx, _, _ = _run(args)
-    assert calls == dict(scipy=1, host=0)
+    by_balanced, ctx, _, _ = _run(args)
+    assert calls == dict(balanced=1, host=0)
     ctx.release()
     monkeypatch.setattr(refine_stage, "FACE_DESCENT", "host")
     by_host, ctx, _, _ = _run(args)
-    assert calls == dict(scipy=1, host=1)
+    assert calls == dict(balanced=1, host=1)
     ctx.release()
-    a, b = by_scipy.receipt, by_host.receipt
+    a, b = by_balanced.receipt, by_host.receipt
     assert a["two_phase"] is True and b["two_phase"] is True
     assert a["j_end"] < a["j_start"] and b["j_end"] < b["j_start"]
     assert a["stop"] == b["stop"] == "rule"
     # With two-phase disabled, both methods share the identical single-phase start J(rows0)
     monkeypatch.setattr(refine_face, "FACE_TWO_PHASE", False)
-    monkeypatch.setattr(refine_stage, "FACE_DESCENT", "scipy")
+    monkeypatch.setattr(refine_stage, "FACE_DESCENT", "balanced")
     refine_face.release()
-    by_scipy_1p, ctx, _, _ = _run(args)
+    by_balanced_1p, ctx, _, _ = _run(args)
     ctx.release()
     monkeypatch.setattr(refine_stage, "FACE_DESCENT", "host")
     by_host_1p, ctx, _, _ = _run(args)
     ctx.release()
-    a1, b1 = by_scipy_1p.receipt, by_host_1p.receipt
+    a1, b1 = by_balanced_1p.receipt, by_host_1p.receipt
     assert a1["two_phase"] is False and b1["two_phase"] is False
     assert a1["j_start"] == b1["j_start"] and a1["j_end"] < 0.5 * a1["j_start"] and b1["j_end"] < 0.5 * b1["j_start"]
     assert a1["stop"] == b1["stop"] == "rule"

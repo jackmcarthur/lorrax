@@ -3016,7 +3016,7 @@ def initialize_tangential_bank(path, *, meta, tables, recipe, identity,
         header.update(photon_layout=dict(logical_extents=list(photon_layout.logical_extents),
             carrier_extents=list(photon_layout.carrier_extents), mesh_side=photon_layout.mesh_side,
             ordering=photon_layout.ordering, packed_extent=photon_layout.packed_extent),
-            photon_centroid_digests=[hashlib.sha256(np.asarray(b.canonical_indices, dtype="<i4").tobytes()).hexdigest()
+            photon_centroid_digests=[_basis_digest(b, meta.fft_grid)
                                      for b in mu_bases],
             n_mu_logical=photon_layout.packed_extent,
             capacity_geometry=dict(_capacity(meta).geometry), representation="photon-ordered-z",

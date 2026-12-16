@@ -18,17 +18,17 @@ every imported Python file).
 Use the `srun` line your production runs use; the check judges the install,
 the node and the launch together.
 
-For an `install_deps.sh` install, `lorrax-postinstall` runs it the way every job
-runs (through `lorrax-run`, so it judges the restored image); rerunning
-`lorrax-postinstall` skips the kernel store once it is complete. By hand:
+For an `install_deps.sh` install, `lorrax-postinstall` runs the check through
+the same node-local runtime image used by `lorrax`; rerunning
+`lorrax-postinstall` skips the kernel store once it is complete and re-verifies
+the install. When verified once on a shared module prefix (`$LORRAX_PREFIX`),
+all users of that module share the cubin store and verification stamp.
+
+In a developer clone (or `--in-place` checkout):
 
 ```bash
-source <prefix>/lorrax-env.sh
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run bash -c 'exec python $LORRAX_ROOT/scripts/perf_check.py'
-# an --in-place install, a clone or a module: the tree's own select_gpu.sh
-srun -N 1 -n 4 -c 16 --threads-per-core=1 --cpu-bind=threads --gpus-per-node=4 \
-    env OMP_NUM_THREADS=14 $LORRAX_ROOT/src/ffi/cpp/select_gpu.sh \
-    python $LORRAX_ROOT/scripts/perf_check.py
+source config/perlmutter/gpu_env.sh
+srun -N 1 -n 4 --gpus-per-node=4 .venv/bin/python scripts/perf_check.py
 ```
 
 | where | what happens | exit |
@@ -67,10 +67,10 @@ seconds elapsed.
 
 | component | FAIL when | fix |
 |---|---|---|
-| 1 filesystem {#filesystem} | warm open()+close() median of ~500 install files, all ranks at once, ≥ 1.0 ms (PASS ≤ 0.5 ms), judged overall and for each group on its own (CUDA headers, mathdx headers, site-packages, source tree, libdevice; a group in the runtime image is named so), so a source tree on a slow mount fails even when the venv is fast; warm `os.walk`+`lstat` of the venv < 5000 entries/s; a read-only tree without `.pyc`; an `LD_LIBRARY_PATH` entry ≥ 1.0 ms per failed lookup (0.5 to 1.0 ms warns; a slow `PATH` entry warns) | depends on the launch: on an `install_deps.sh` install launched without it, launch with `lorrax-run`; under `lorrax-run` on a node without node-local room (the image ran from the shared copy), free `/tmp` or set `LORRAX_IMAGE_ROOTS`; otherwise move the install to a fast filesystem (on Perlmutter, reinstall with `install_deps.sh`). `python -m compileall` at install, or `PYTHONPYCACHEPREFIX` on node-local storage |
+| 1 filesystem {#filesystem} | warm open()+close() median of ~500 install files, all ranks at once, ≥ 1.0 ms (PASS ≤ 0.5 ms), judged overall and for each group on its own (CUDA headers, mathdx headers, site-packages, source tree, libdevice; a group in the runtime image is named so), so a source tree on a slow mount fails even when the venv is fast; warm `os.walk`+`lstat` of the venv < 5000 entries/s; a read-only tree without `.pyc`; an `LD_LIBRARY_PATH` entry ≥ 1.0 ms per failed lookup (0.5 to 1.0 ms warns; a slow `PATH` entry warns) | run through the runtime-image `lorrax` (if the node lacked local room and fell back to the shared copy, free `/tmp` or set `LORRAX_IMAGE_ROOTS`); otherwise move the install to a fast filesystem (on Perlmutter, install with `install_deps.sh`). `python -m compileall` at install, or `PYTHONPYCACHEPREFIX` on node-local storage |
 | 2 caches | the compile or cubin cache is not writable; its directory costs ≥ 1.0 ms per open or failed lookup (warm, slowest rank; a run looks up every compiled program and NVRTC image there); a second process misses the persistent compile cache; a cubin store without images for this GPU | `export LORRAX_CACHE_ROOT=<fast filesystem>` (or `ISDF_JAX_CACHE_DIR` for the compile cache) and rerun `lorrax-postinstall`; rebuild the store (`lorrax-postinstall`, or `scripts/build_cubin_store.py`) |
 | 3 kernels | the FFI CUDA leg has no SASS for this GPU's `sm_XX`; `CUDA_FORCE_PTX_JIT` or `JAX_DISABLE_JIT` set; the NVRTC path builds no cubin | rebuild the FFI for this architecture; unset the variable |
-| 4 binding | ranks share CPUs; a thread team larger than the rank's CPUs; fewer than two physical cores | a block of cores per rank and `OMP_NUM_THREADS` = cores − 2, in the launcher's words: `srun -c <n> --threads-per-core=1 --cpu-bind=threads`, `mpirun --map-by slot:PE=<n> --bind-to core`, `mpiexec --depth=<n> --cpu-bind depth` (PALS), `jsrun -c <n> -b packed:<n>`, `flux run -c <n>` ([Perlmutter](../environment/machines/perlmutter.md#cpu)) |
+| 4 binding | ranks share CPUs; a thread team larger than the rank's CPUs; fewer than two physical cores | launch via `lorrax` (which binds one hardware thread per physical core and sets `OMP_NUM_THREADS` = cores − 2 automatically) and leave `OMP_NUM_THREADS` unset; for manual launchers pass `srun -c <n> --threads-per-core=1 --cpu-bind=threads`, `mpirun --map-by slot:PE=<n> --bind-to core`, `mpiexec --depth=<n> --cpu-bind depth` (PALS), `jsrun -c <n> -b packed:<n>`, or `flux run -c <n>` ([Perlmutter](../environment/machines/perlmutter.md#cpu)) |
 | 5 libraries | an FFI leg refuses to open, its mapped closure differs from its record, two copies of a CUDA library are mapped | rebuild, or fix `LD_LIBRARY_PATH` |
 | 6 benchmark | a metric of a GPU model with a reference is more than 15% (and more than its absolute slack) worse: cold compile of 36 fixed programs, the warm re-run, GEMM, FFT, host GEMM. The one NVRTC build is judged by ratio alone: WARN above 1.5x the reference, FAIL above 2.5x, and the line says whether its headers came from the node-local copy (then the node's CPU is the cause) or from the install's filesystem | follow the other components' diagnoses |
 
@@ -95,16 +95,16 @@ both A100 models are measured with both flags (2026-10-24, n = 3; 40 GB:
 
 References and thresholds are constants at the top of the script. They were set
 from the runs below (Perlmutter, 4 ranks, slowest rank, 2026-10-23). "Fast" is an
-`install_deps.sh` install on Lustre `$SCRATCH` (JAX 0.12); "module" is the
-published `lorrax_A` module on `/global/common` (JAX 0.9.1).
+`install_deps.sh` install on Lustre `$SCRATCH` (JAX 0.12); "DVS module" is the
+legacy DVS-hosted module on `/global/common`.
 
 | install, node | warm open ms | venv walk /s | cold XLA compile, 36 programs | NVRTC build | verdict |
 |---|---|---|---|---|---|
 | fast, GPU node (80 GB A100), n = 3 | 0.015–0.157 | 20,234–20,670 | 7.63–7.97 s (spread 4.4%) | 5.8–6.6 s | PASS |
 | fast, GPU node (40 GB A100), n = 3 | 0.015–0.155 | 20,535–20,907 | 7.68–8.02 s | 5.8–7.0 s | PASS; the first run is `lorrax-postinstall`'s, and it wrote the stamp |
-| module, GPU node, n = 2 | 3.27–3.93 | 587–988 | 11.8–12.3 s (1.5–1.6x) | 16.5–32.6 s | FAIL: slow filesystem |
+| DVS module, GPU node, n = 2 | 3.27–3.93 | 587–988 | 11.8–12.3 s (1.5–1.6x) | 16.5–32.6 s | FAIL: slow filesystem |
 | fast, CPU node, n = 5 | 0.015–0.24 | — | — | — | PASS (CPU only) |
-| module, CPU node, n = 5 | 1.37–4.6 | — | — | — | FAIL: slow filesystem |
+| DVS module, CPU node, n = 5 | 1.37–4.6 | — | — | — | FAIL: slow filesystem |
 
 The NVRTC build is one CPU thread compiling, so it moves with the node rather
 than the install: four fast installs on one 80 GB node (after its kernel-store
@@ -128,4 +128,4 @@ Injected faults on the fast install, GPU node:
 | `ISDF_JAX_CACHE_DIR` on a read-only tree | FAIL, 2 caches: compile cache not writable |
 | empty NVRTC image cache | FAIL, 2 caches: cubin store missing, with the command that builds it |
 | a `$HOME` directory first on `LD_LIBRARY_PATH` | FAIL, 1 filesystem: 2.4 ms per failed lookup on DVS |
-| the docs `srun` line with `OMP_NUM_THREADS` unset | PASS: `select_gpu.sh` cuts each rank's CPU mask to one hardware thread per core and sets `OMP_NUM_THREADS` to the core count minus 2. Without that wrapper (the module), the check warns that the OpenMP team runs on SMT siblings; that cost about 8% of a stage (n = 1) |
+| the docs `srun` line with `OMP_NUM_THREADS` unset | PASS: `lorrax` (`runtime.launch_env`) cuts each rank's CPU mask to one hardware thread per physical core and sets `OMP_NUM_THREADS` to the core count minus 2. Without that binding, the check warns that the OpenMP team runs on SMT siblings; that cost about 8% of a stage (n = 1) |

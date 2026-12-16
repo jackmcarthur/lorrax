@@ -443,32 +443,32 @@ _SLAB_IO_DOC = "docs/architecture/slab_io.md#contract"
 _SLAB_IO_FIX = {
     "loader": (
         "the FFI loader itself did not import, so no probe ever ran.  "
-        "Check that PYTHONPATH reaches <lorrax>/src before looking at any "
-        "library -- src/ffi/cpp/run_shifter.sh sets it for you."),
+        "Check that the LORRAX environment is loaded (via the LORRAX module, "
+        "lorrax-env.sh from config/perlmutter/install_deps.sh, or "
+        "PYTHONPATH=<lorrax>/src) before looking at any library."),
     "probe": (
         "probe_target's reason above is three-way, and each state is a "
         "DIFFERENT repair:\n"
         "            * 'unknown target'      -- this platform's library "
-        "never carried the handler.  Rebuild it (GPU leg "
-        "src/ffi/cpp/build.sh, CPU leg config/perlmutter/build_ffi_host.sh) "
-        "and re-stage.\n"
+        "never carried the handler.  Rebuild it (CUDA leg "
+        "bash config/perlmutter/build_ffi_cuda.sh, CPU leg "
+        "bash config/perlmutter/build_ffi_host.sh, or full install "
+        "bash config/perlmutter/install_deps.sh).\n"
         "            * 'could not be loaded' -- the .so may be perfectly "
-        "good; the loader could not open it.  Fix LD_LIBRARY_PATH / the "
-        "Shifter bind-mounts, and measure INSIDE the container: a "
-        "login-node ldd lies about this closure (slab_io.md, Failure "
-        "modes).\n"
+        "good; the loader could not open it.  Fix LD_LIBRARY_PATH or the "
+        "site module/venv closure, and inspect ldd on a compute node "
+        "(slab_io.md, Failure modes).\n"
         "            * 'does not export'     -- a stale .so is first on "
-        "the path.  Read the PROVENANCE file stamped beside it "
-        "(src/ffi/cpp/stage/stamp_provenance.sh) and compare it with the "
-        "build you meant to be running."),
+        "the path.  Read the closure/verification metadata beside it "
+        "and compare with the build you meant to be running."),
     "mpi": (
         "the write handler IS present; MPI could not bootstrap, which is a "
         "LAUNCHER fact and not a library one.  Launch under a "
-        "PMI-providing launcher: on Perlmutter/Shifter that is "
-        "`srun --mpi=cray_shasta` (pmi2 and pmix both yield singleton MPI "
-        "against shifter's Cray MPICH -- src/ffi/cpp/run_shifter.sh).  A "
-        "bare `python3` inside an salloc has every SLURM variable and no "
-        "PMI server, and is not a supported multi-rank launch."),
+        "PMI-providing launcher: on Perlmutter that is `srun` with Cray "
+        "MPICH's native PMI (`--mpi=cray_shasta` / site default; pmi2 and "
+        "pmix both yield singleton MPI against Cray MPICH).  A bare "
+        "`python3` inside an salloc has every SLURM variable and no PMI "
+        "server, and is not a supported multi-rank launch."),
 }
 
 #: PMI/PMIx/PALS variable spellings a launcher (srun --mpi=cray_shasta/pmi2/pmix,
@@ -599,7 +599,7 @@ def _probe_mpi_bootstrap(platform: str) -> tuple[bool, str]:
     NOTE what this does and does not prove.  A PMI environment proves a
     launcher registered this process; it does NOT prove the PMI flavour
     matches the MPI library.  A mismatch (``srun --mpi=pmi2`` against
-    Shifter's Cray MPICH) yields singleton MPI — every rank sees
+    Cray MPICH) yields singleton MPI — every rank sees
     ``MPI_Comm_size()==1`` — which no probe here detects.  That one is
     caught later and unconditionally by :func:`_assert_mpi_world`, at the
     first collective open, against the LIVE communicator.
@@ -2635,16 +2635,25 @@ def _host_attr_value(value):
 
 
 def _apply_dataset_attrs(h5, pending) -> None:
-    """Stamp ``pending`` ``[(dataset_name, attrs_dict), ...]`` onto open ``h5``."""
-    for name, attrs in pending:
+    """Stamp ``pending`` ``[(dataset_name, attrs_dict[, create_group]), ...]`` onto open ``h5``."""
+    for item in pending:
+        if len(item) == 3:
+            name, attrs, create_group = item
+        else:
+            name, attrs = item
+            create_group = False
         if name not in h5:
-            raise KeyError(
-                f"SlabIO: {os.path.basename(h5.filename)} has no dataset "
-                f"{name!r} to stamp {sorted(attrs)} onto.  The attrs were "
-                f"handed to create_dataset({name!r}, ...), so the dataset "
-                f"should exist — refusing to drop them silently, which is "
-                f"the defect this path was written to close.")
-        ds = h5[name]
+            if create_group:
+                ds = h5.require_group(name)
+            else:
+                raise KeyError(
+                    f"SlabIO: {os.path.basename(h5.filename)} has no dataset "
+                    f"{name!r} to stamp {sorted(attrs)} onto.  The attrs were "
+                    f"handed to create_dataset({name!r}, ...), so the dataset "
+                    f"should exist — refusing to drop them silently, which is "
+                    f"the defect this path was written to close.")
+        else:
+            ds = h5[name]
         for key, value in attrs.items():
             ds.attrs[key] = _host_attr_value(value)
 
@@ -2685,9 +2694,20 @@ def _publish_metadata(path, attrs, ds_attrs, slab_writes=()) -> None:
             deferred_slab_hosts.append((name, off, vshape, piece))
         deferred_hosts.extend((name, np.asarray(jax.device_get(value)))
                               for name, value in attrs)
-        dataset_attr_hosts.extend((name, {
-            key: _host_attr_value(value) for key, value in values.items()})
-            for name, values in ds_attrs)
+        for item in ds_attrs:
+            if len(item) == 3:
+                name, values, create_grp = item
+                dataset_attr_hosts.append((
+                    name,
+                    {key: _host_attr_value(value) for key, value in values.items()},
+                    bool(create_grp),
+                ))
+            else:
+                name, values = item
+                dataset_attr_hosts.append((
+                    name,
+                    {key: _host_attr_value(value) for key, value in values.items()},
+                ))
 
     def publish():
         with open_scope(path, STACK_H5PY, "a", where="SlabIO metadata publication"), \
@@ -3007,7 +3027,7 @@ class _FfiBackend(_DatasetGeometry):
         # Deferred metadata and small replicated slabs landed by rank-0 h5py
         # reopen after collective H5Fclose (0 XLA compiles for replicated metadata).
         self._deferred_attrs: list[tuple[str, object]] = []
-        self._deferred_ds_attrs: list[tuple[str, dict]] = []
+        self._deferred_ds_attrs: list[tuple] = []
         self._deferred_slab_writes: list[tuple[str, tuple[int, ...], tuple[int, ...], object, bool]] = []
         self._deferred_slab_bytes: int = 0
         self._deferred_slab_names: set[str] = set()

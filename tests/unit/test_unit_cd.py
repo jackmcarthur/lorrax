@@ -28,10 +28,11 @@ def test_cd_refuses_self_consistent_and_keeps_one_shot(tmp_path):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)      # the self_consistent key is deprecated
             return read_lorrax_input(str(deck))
-    for extra in ("qp_solver = self_consistent\n", "qp_solver = auto\nself_consistent = true\n"):
-        with pytest.raises(NotImplementedError, match="GATE cd_self_consistent_unimplemented") as refusal:
-            read(CD_DECK + extra)
-        assert all(part in str(refusal.value) for part in ("got:", "want:", "why:")), refusal.value
+    with pytest.raises(NotImplementedError, match="GATE cd_self_consistent_unimplemented") as refusal:
+        read(CD_DECK + "qp_solver = self_consistent\n")
+    assert all(part in str(refusal.value) for part in ("got:", "want:", "why:")), refusal.value
+    with pytest.raises(ValueError, match="self_consistent.*qp_solver = self_consistent"):
+        read(CD_DECK + "qp_solver = auto\nself_consistent = true\n")
     for extra in ("", "qp_solver = auto\n", "qp_solver = one_shot_dft\n"):
         assert read(CD_DECK + extra)["compute_mode"] == "cd"
     pole = read("[cohsex]\nsys_dim = 3\ncompute_mode = tangential\nqp_solver = self_consistent\n")

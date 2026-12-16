@@ -2541,7 +2541,6 @@ def build_bse_memory_plan(
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
     layout = str(linalg or "auto").strip().lower()
-    hoist_m_limit = float(256 << 20)
     is_densified = bool(densified) or (nk_coarse is not None and int(nk_coarse) < nk)
     nk_co = max(1, int(nk_coarse)) if (nk_coarse is not None and int(nk_coarse) > 0) else (
         int(math.prod(int(v) for v in kgrid_coarse)) if kgrid_coarse is not None else 0
@@ -2581,8 +2580,8 @@ def build_bse_memory_plan(
         #      (calibrated on MoS2 8x8: 51.1 GB vs measured 50.92 GB).
         #    - Densified (kgrid_fine): direct float64 W_R_fine (1*w_r) + coarse W_q (2*w_r_co)
         #      + bounded scan tile (<= TILE_BYTES).
-        #    Plus V_q0, _W_q0_for_precond, TDA (1/sqrt(P)) or full-BSE (2/sqrt(P)) psi legs,
-        #    and hoisted M (<= 256 MiB/rank or non-TDA) vs factorized TDA exchange slices.
+        #    Plus V_q0, _W_q0_for_precond, TDA (1/sqrt(P) + 1/P exchange slices) or
+        #    full-BSE (2/sqrt(P) psi legs, zero extra exchange slices — no hoisted M).
         w_r = (8.0 * nk * mu_pad * mu_pad / p) if include_w else 0.0
         w_r_co = (8.0 * nk_co * mu_pad * mu_pad / p) if (include_w and is_densified and nk_co > 0) else 0.0
         v_0 = c128 * mu_pad * mu_pad / p
@@ -2590,35 +2589,22 @@ def build_bse_memory_plan(
         psi_legs = c128 * nk * (
             (nc_pad / gx + nv_pad / gy) if tda else (nv_pad + nc_pad) * (1.0 / gx + 1.0 / gy)
         ) * ns * mu_pad
-        m_full = c128 * nk * nv_pad * nc_pad * mu_pad / p
-        factorized = bool(tda) and (m_full > hoist_m_limit)
-        m_or_slices = (2.0 * c128 * nk * (nv_pad + nc_pad) * ns * mu_pad / p) if factorized else m_full
+        exch_slices = (c128 * nk * (nv_pad + nc_pad) * ns * mu_pad / p) if tda else 0.0
         if is_densified:
             w_load_peak = w_r + 2.0 * w_r_co + (min(tile, 2.0 * w_r) if include_w else 0.0)
         else:
             w_load_peak = 5.0 * w_r
-        s_load = w_load_peak + v_0 + w_q0 + psi_legs + m_or_slices
-        # 2. Davidson solve + tiled exact_diag transient (~0.5 GB hoisted, ~3.5 GB factorized).
+        s_load = w_load_peak + v_0 + w_q0 + psi_legs + exch_slices
+        # 2. Davidson solve + tiled factorized exact_diag transient (bounded <= 3.5 GB).
         dav_basis = 2.0 * m_max * c128 * n_tr_pad / p
         w_blk = min(tile, 2.0 * w_r) if include_w else 0.0
-        diag_ws = (
-            min(3.5e9, v_0 + 2.0 * psi_legs + 3.0 * float(128 << 20))
-            if factorized else min(0.5e9, 4.0 * m_full)
-        )
-        s_solve = w_r + w_q0 + v_0 + psi_legs + m_or_slices + max(diag_ws, dav_basis + w_blk)
+        diag_ws = min(3.5e9, v_0 + 2.0 * psi_legs + 3.0 * float(128 << 20))
+        s_solve = w_r + w_q0 + v_0 + psi_legs + exch_slices + max(diag_ws, dav_basis + w_blk)
         if is_densified:
-            load_lbl = (
-                ("W_R(f64) + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
-                if factorized else
-                ("W_R(f64) densify + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
-            )
+            load_lbl = "W_R(f64) + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi"
             load_name = "1. Inputs & W_densify"
         else:
-            load_lbl = (
-                ("W_q->W_R IFFT + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
-                if factorized else
-                ("W_q->W_R IFFT + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
-            )
+            load_lbl = "W_q->W_R IFFT + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi"
             load_name = "1. Inputs & W_ifft"
         solve_lbl = (
             f"W_R + exact_diag + Dav ({m_max} vecs)" if include_w
@@ -2796,6 +2782,7 @@ def build_kmeans_memory_plan(
     n_probes: int = 4,
     g_bounds: tuple[int, int, int] | None = None,
     n_windows: int = 1,
+    n_vertices: int = 1,
     mesh_shape: tuple[int, int] = (1, 1),
     budget_bytes: float = 0.0,
     limit_bytes: float = 0.0,
@@ -2817,6 +2804,7 @@ def build_kmeans_memory_plan(
     nc = max(1, int(n_centroids))
     m_cand = max(nc, int(math.ceil(float(oversample) * nc)))
     nw = max(1, int(n_windows))
+    n_v = max(1, int(n_vertices))
     tile = _tile_bytes_default()
     del refine_step
     lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
@@ -2845,9 +2833,10 @@ def build_kmeans_memory_plan(
         n_occ_eff = int(n_occ) if n_occ > 0 else min(nb, max(1, nb // 4))
         n_j_eff = int(n_judged) if n_judged > 0 else min(nb, max(1, n_occ_eff))
         # Determine route (owners vs 1-q mesh Cholesky) using exact multi-q owners peak
+        n_q_eff = n_v * nk_stored
         lcm = math.lcm(m_px, m_py)
         n_pad_own = -(-nc // lcm) * lcm
-        on_mesh = _owners_matrix_bytes(n_pad_own, nk_stored, nd) > (0.5 * lim_ref)
+        on_mesh = _owners_matrix_bytes(n_pad_own, n_q_eff, nd) > (0.5 * lim_ref)
         route = "mesh" if on_mesh else "owners"
         use_chol = on_mesh and (m_px == m_py) and (is_cuda or is_rocm)
         ws_b = 0.0
@@ -2886,22 +2875,23 @@ def build_kmeans_memory_plan(
             else:
                 orb_b = c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES))
             dev_est = face_bytes_estimate(
-                n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=nk_stored, n_probes=int(n_probes),
+                n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=n_q_eff, n_probes=int(n_probes),
                 n_validation=VALIDATION_PROBES, sketch=(min(n_j_eff, k_val), min(nb, 3 * k_val)),
                 n_sketch=n_sk, n_judged=n_j_eff, n_occ=n_occ_eff, mesh_shape=(m_px, m_py),
                 orbit_bytes=orb_b, limit_bytes=lim_ref, route=route, q_group=1,
                 solver_bytes=ws_b, cholesky_mesh=use_chol, provider_context_bytes=ctx_b,
+                n_k_stored=nk_stored,
             )
             # Host-RAM spill peak per rank: u_grid_spill + cached FP32 L_host + overflow all-q Gram spills
             host_est = u_grid_host_b
             if use_chol:
                 face_tile = c128 * (n_pad_m // m_px) * (n_pad_m // m_py)
                 l_per_q = (0.5 if FACE_L_HOST_FP32 else 1.0) * face_tile
-                l_host_b = nk_stored * l_per_q
-                # Overflow Gram spills only occur when nk_stored face tiles exceed remaining GPU HBM headroom
+                l_host_b = n_q_eff * l_per_q
+                # Overflow Gram spills only occur when n_q_eff face tiles exceed remaining GPU HBM headroom
                 gpu_res_headroom = max(0.0, 0.85 * lim_ref - dev_est)
-                n_gpu_fit = max(1, min(nk_stored, int(gpu_res_headroom // max(1.0, face_tile)) + 1))
-                g_spill_b = max(0, nk_stored - n_gpu_fit) * face_tile
+                n_gpu_fit = max(1, min(n_q_eff, int(gpu_res_headroom // max(1.0, face_tile)) + 1))
+                g_spill_b = max(0, n_q_eff - n_gpu_fit) * face_tile
                 host_est += max(l_host_b, g_spill_b)
             return dev_est, host_est
 
@@ -2910,8 +2900,9 @@ def build_kmeans_memory_plan(
         while k_use > k_floor and est > 0.85 * lim_ref:
             k_use -= 16
             est, host_est = _est_for_k(k_use)
-        note = (f"1-q face Cholesky (K={k_use}, {nk_stored} q)" if use_chol else
-                f"face {route} (K={k_use}, {nk_stored} q)")
+        q_desc = f"{nk_stored} q x {n_v} v" if n_v > 1 else f"{nk_stored} q"
+        note = (f"1-q face Cholesky (K={k_use}, {q_desc})" if use_chol else
+                f"face {route} (K={k_use}, {q_desc})")
         return est, host_est, "O(1)" if on_mesh else "O(P)", note
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:

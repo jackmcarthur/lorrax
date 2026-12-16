@@ -494,14 +494,14 @@ def _galerkin_card_details(*, centroid_file: str, centroids, n_rmu: int,
         zero_w = int(rank_record.get("zero_weight_nodes", 0) or 0)
         drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
         if n_nodes == n_cent and not zero_w:
-            sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
+            sel_txt = f"all {n_nodes} orbit-closed interpolation points ({n_orb} orbits)"
         elif n_nodes + zero_w == n_cent:
-            sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
+            sel_txt = (f"all {n_cent} orbit-closed interpolation points -> "
                        f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
         else:
             sel_txt = (f"orbit-closed density-weighted k-means -> "
                        f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
-                       f"from {n_cent} ISDF centroids)")
+                       f"from {n_cent} interpolation points)")
         details.append(("point selection", sel_txt))
         details.append((
             "Galerkin basis",
@@ -571,7 +571,7 @@ class HTransformProductionReport(ProductionReport):
                           note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb} bands"),
         ]
         if centroid_path:
-            _specs.append(InputFileSpec("ISDF centroids", str(centroid_path), kind="centroids", required=strict_inputs))
+            _specs.append(InputFileSpec("interpolation points", str(centroid_path), kind="centroids", required=strict_inputs))
         if basis_cache_path:
             is_rank0 = (getattr(self, "rank", 0) == 0)
             _specs.append(InputFileSpec(
@@ -693,7 +693,12 @@ class HTransformProductionReport(ProductionReport):
             centroid_file=centroid_file, centroids=centroids, n_rmu=n_rmu,
             rank_record=rank_record, verbose=self._verbose(),
         )
-        base_name = os.path.basename(str(basis_path)) if basis_path else "galerkin_dft.h5"
+        if basis_path:
+            base_name = os.path.basename(str(basis_path))
+        elif isinstance(rank_record, dict) and rank_record.get("nodes"):
+            base_name = f"interp_basis_{int(rank_record['nodes'])}.h5"
+        else:
+            base_name = "interp_basis.h5"
         is_rank0 = (getattr(self, "rank", 0) == 0)
         if basis_state == "written" and basis_path:
             if is_rank0 and os.path.exists(basis_path):

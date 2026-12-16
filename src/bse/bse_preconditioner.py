@@ -1,61 +1,15 @@
-"""The two elementwise BSE-basis helpers every solver shares.
+"""Elementwise BSE-basis helpers shared across solvers.
 
 ``energy_diff_cv_k`` -- the single-particle energy differences E_c(k) - E_v(k)
 that form the D-term diagonal of H_BSE (bse_gmres's diagonal preconditioner);
-``compute_pair_amplitude`` -- the exchange vertex M(k,c,v,μ) the loaders hoist
-into every matvec.  Both lived in the deleted single-device ``bse_serial``
-module until 2026-09-24 (C10).
+``exchange_spin_weight`` and ``occupation_weight_cv_k`` -- exchange spin weights
+and finite-temperature occupation masks.
 """
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-
-
-def compute_pair_amplitude(psi_c: jax.Array, psi_v: jax.Array) -> jax.Array:
-    """M(k,c,v,μ) = Σ_s conj(ψ_c[k,c,s,μ]) * ψ_v[k,v,s,μ]."""
-    return jnp.einsum("kcsm,kvsm->kcvm", jnp.conj(psi_c), psi_v)
-
-
-def compute_pair_amplitude_sharded(
-    psi_c_x: jax.Array,
-    psi_v_y: jax.Array,
-    mesh_xy,
-) -> jax.Array:
-    """Compute ``M(k,c,v,μ)`` directly at ``P(None,'x','y',None)`` inside ``shard_map``.
-
-    Reshards only the single-particle states ``psi_c_x`` (``P(None,None,None,'x') ->
-    P(None,'x',None,None)``) and ``psi_v_y`` (``P(None,None,None,'y') ->
-    P(None,'y',None,None)``) via 1-D ``all_to_all`` before contracting locally,
-    eliminating the ``sqrt(P)x`` intermediate ``(k,c,v,μ/sqrt(P))`` from bare
-    GSPMD einsum.
-    """
-    from jax import shard_map
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    if (px * py > 1
-            and int(psi_c_x.shape[1]) % px == 0 and int(psi_c_x.shape[3]) % px == 0
-            and int(psi_v_y.shape[1]) % py == 0 and int(psi_v_y.shape[3]) % py == 0):
-        def _local(pc_loc, pv_loc):
-            pc_c = (jax.lax.all_to_all(pc_loc, "x", split_axis=1, concat_axis=3, tiled=True)
-                    if px > 1 else pc_loc)
-            pv_v = (jax.lax.all_to_all(pv_loc, "y", split_axis=1, concat_axis=3, tiled=True)
-                    if py > 1 else pv_loc)
-            return compute_pair_amplitude(pc_c, pv_v)
-
-        return shard_map(
-            _local,
-            mesh=mesh_xy,
-            in_specs=(P(None, None, None, "x"), P(None, None, None, "y")),
-            out_specs=P(None, "x", "y", None),
-            check_vma=False,
-        )(psi_c_x, psi_v_y)
-    return jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(psi_c_x, psi_v_y),
-        NamedSharding(mesh_xy, P(None, "x", "y", None)),
-    )
 
 
 def bgw_spin_kernel(nspinor: int, include_w: bool = True, *, channel="singlet") -> int:
@@ -82,8 +36,8 @@ def exchange_spin_weight(nspinor: int, channel: str = "singlet") -> float:
     This is the single owner of the textbook singlet split, ``D + 2V - W`` for a
     spin-restricted scalar run (``nspinor == 1``) against ``D + V - W`` for spinors
     (``docs/architecture/bse.md#hamiltonian``). A scalar run stores one of
-    the two degenerate spin channels per transition. A spinor run's
-    :func:`compute_pair_amplitude` already sums both components through ``Σ_s``.
+    the two degenerate spin channels per transition. A spinor run's factorized
+    exchange contraction already sums both components through ``Σ_s``.
 
     Every exchange ENCODE applies it: the stack TDA/pair V and head terms, both
     ring encodes, and the exact diagonal. Decodes do not apply it, since they sum

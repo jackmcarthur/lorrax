@@ -181,34 +181,29 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
 
 
 @lru_cache(maxsize=16)
-def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_tag,
-                            factorized_v: bool = False):
+def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_tag):
     del backend_tag
     sh = make_bse_shardings(mesh_xy)
     matvec_stack = build_bse_stack_matvec(mesh_xy, *kgrid, kernel="bse",
-                                         exchange_channel=exchange_channel,
-                                         factorized_v=bool(factorized_v))
+                                         exchange_channel=exchange_channel)
     inner_real = _sharded_inner_real_fn(mesh_xy)
     rep = NamedSharding(mesh_xy, P())
-    m_sharding = (
-        (NamedSharding(mesh_xy, P(None, "x", None, "y")),
-         NamedSharding(mesh_xy, P(None, "y", None, "x")))
-        if factorized_v else sh.M
-    )
+    sh_c_yx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
 
     @partial(
         jax.jit,
         in_shardings=(
-            sh.X, sh.psi_x, None, None, sh.psi_y,    # coupling legs: unread (TDA)
-            sh.eps, sh.eps, sh.W, sh.V, m_sharding,
+            sh.X, sh.psi_x, sh.psi_y, sh_c_yx, sh_v_xy,
+            sh.eps, sh.eps, sh.W, sh.V,
         ),
         out_shardings=(rep, rep, rep),
     )
-    def _run(d_seed, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M):
+    def _run(d_seed, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0):
         def matvec_block(X_block):
             return matvec_stack(
                 jax.lax.with_sharding_constraint(X_block, sh.X),
-                psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M)
+                psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0)
 
         return haydock_recursion_block(
             matvec_block, d_seed, n_iter,
@@ -218,16 +213,15 @@ def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_ta
     return _run
 
 
-def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet", *,
-                    factorized_v: bool = False):
-    """The jitted recursion ``(d_seed, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c,
-    eps_v, W_R, V_q0, M) -> (alphas, betas, norms)``: every device array an
+def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
+    """The jitted recursion ``(d_seed, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
+    eps_c, eps_v, W_R, V_q0) -> (alphas, betas, norms)``: every device array an
     argument, the stack matvec inside one ``lax.scan`` of ``n_iter`` steps."""
     from .bse_stack_matvec import _w_route_tag
     kgrid_t = tuple(int(v) for v in kgrid)
     return _haydock_program_cached(
         mesh_xy, kgrid_t, int(n_iter), str(exchange_channel),
-        _w_route_tag(mesh_xy, kgrid_t), bool(factorized_v))
+        _w_route_tag(mesh_xy, kgrid_t))
 
 
 def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
@@ -240,21 +234,21 @@ def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
     argument.  ``data["W_R"]`` is used when present (the eigensolve's), else
     built once by ``bse_davidson_helpers.payload_w_r``.
     """
+    from .bse_stack_matvec import factorized_v_slices
+
     sh = make_bse_shardings(mesh_xy)
     kgrid = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
     W_R = payload_w_r(data, mesh_xy, sh)
     from common import timing
     from common.collectives import device_put_process_local
     d_seed = device_put_process_local(d_block_np, sh.X)
-    factorized_v = data.get("M") is None
-    m_operand = (data["psi_c_Y_cX"], data["psi_v_X_vY"]) if factorized_v else data["M"]
+    psi_c_Y_cX, psi_v_X_vY = factorized_v_slices(data, mesh_xy)
     with timing.section("bse.haydock.iterate", announce=True, label=f"Haydock recursion ({int(n_iter)} steps)"):
         alphas, betas, norms = haydock_program(
-            mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"),
-            factorized_v=factorized_v)(
-            d_seed, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
+            mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"))(
+            d_seed, data["psi_c_X"], data["psi_v_Y"], psi_c_Y_cX, psi_v_X_vY,
             head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R,
-            data["V_q0"], m_operand)
+            data["V_q0"])
         alphas_np, betas_np, norms_np = np.asarray(alphas), np.asarray(betas), np.asarray(norms)
     return alphas_np, betas_np, norms_np
 

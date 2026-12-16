@@ -728,13 +728,11 @@ def test_gate_is_silent_with_time_reversal_and_for_other_diagrams():
 
 
 def test_bse_exact_diagonal_face_vx_and_sharded_pair_amplitude_parity():
-    """2D face-sharded _exact_diagonal_kernel matches dense reference without replicating V_q0,
-    and compute_pair_amplitude_sharded matches compute_pair_amplitude."""
+    """2D face-sharded factorized _exact_diagonal_kernel matches dense reference without replicating V_q0."""
     import jax
     import numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from bse.bse_davidson_helpers import _exact_diagonal_kernel, build_bse_exact_diagonal
-    from bse.bse_preconditioner import compute_pair_amplitude, compute_pair_amplitude_sharded
 
     jax.config.update("jax_enable_x64", True)
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
@@ -753,10 +751,9 @@ def test_bse_exact_diagonal_face_vx_and_sharded_pair_amplitude_parity():
 
     psi_c_X = jax.device_put(psi_c_np, NamedSharding(mesh, P(None, None, None, "x")))
     psi_v_Y = jax.device_put(psi_v_np, NamedSharding(mesh, P(None, None, None, "y")))
-    M_ref = np.asarray(compute_pair_amplitude(psi_c_np, psi_v_np))
-    M_sh = compute_pair_amplitude_sharded(psi_c_X, psi_v_Y, mesh)
-    assert M_sh.sharding.spec == P(None, "x", "y", None), M_sh.sharding.spec
-    np.testing.assert_allclose(np.asarray(M_sh), M_ref, atol=1e-14, rtol=1e-14)
+    psi_c_Y_cX = jax.device_put(psi_c_np, NamedSharding(mesh, P(None, "x", None, "y")))
+    psi_v_X_vY = jax.device_put(psi_v_np, NamedSharding(mesh, P(None, "y", None, "x")))
+    M_ref = np.einsum("kcsm,kvsm->kcvm", np.conj(psi_c_np), psi_v_np)
 
     eps_c_dev = jax.device_put(eps_c_np, NamedSharding(mesh, P(None, "x")))
     eps_v_dev = jax.device_put(eps_v_np, NamedSharding(mesh, P(None, "y")))
@@ -777,7 +774,7 @@ def test_bse_exact_diagonal_face_vx_and_sharded_pair_amplitude_parity():
             for use_occ in (True, False):
                 got = build_bse_exact_diagonal(
                     eps_c_dev, eps_v_dev, psi_c_X, psi_v_Y,
-                    W_dev if use_w else None, M_sh, V_dev, nk,
+                    W_dev if use_w else None, psi_c_Y_cX, psi_v_X_vY, V_dev, nk,
                     sharding=sh_diag,
                     occupation_weights=occ_dev if use_occ else None,
                     complex_out=complex_out,
@@ -790,7 +787,7 @@ def test_bse_exact_diagonal_face_vx_and_sharded_pair_amplitude_parity():
 
     # Compiled HLO must NOT all-gather V_q0 onto every rank (zero c128[nmu, nmu] all-gather).
     exe = _exact_diagonal_kernel.lower(
-        eps_c_dev, eps_v_dev, psi_c_X, psi_v_Y, W_dev, M_sh, V_dev,
+        eps_c_dev, eps_v_dev, psi_c_X, psi_v_Y, W_dev, psi_c_Y_cX, psi_v_X_vY, V_dev,
         nk=nk, sharding=sh_diag, occupation_weights=None,
         complex_out=False, exchange_channel="singlet",
     ).compile()

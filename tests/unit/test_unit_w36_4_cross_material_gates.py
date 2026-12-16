@@ -87,8 +87,10 @@ def test_f2_p0_1_downfold_run_bispinor_lift_wired():
         if "bispinor" in kw:
             assert "bispinor_lift" in kw, "load_parent_psi_G(bispinor=...) must also pass bispinor_lift"
             lift_src = ast.unparse(kw["bispinor_lift"])
-            assert "resolve_four_current_representation" in lift_src
-            assert "charge_lift" in lift_src
+            assert (
+                ("resolve_four_current_representation" in lift_src and "charge_lift" in lift_src)
+                or "LARGE_BLOCK_LIFT" in lift_src
+            ), f"unexpected bispinor_lift expression: {lift_src}"
 
 
 # ---------------------------------------------------------------------------

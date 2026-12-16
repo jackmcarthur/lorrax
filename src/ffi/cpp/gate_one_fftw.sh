@@ -134,10 +134,10 @@ STAGE_REAL=""
 if [[ -n "$STAGE" ]]; then
     if [[ ! -d "$STAGE/lib" ]]; then
         echo "[$TAG] GATE CANNOT RUN (8b): LORRAX_FFTW3_STAGE=$STAGE has no" >&2
-        echo "[$TAG]   lib/ directory, so what the container will provide is" >&2
-        echo "[$TAG]   unknown.  This is NOT a pass." >&2
-        echo "[$TAG]   fix: run src/ffi/cpp/stage/fftw_stage_cray.sh, or name" >&2
-        echo "[$TAG]        the tree with LORRAX_FFI_FFTW_DIR." >&2
+        echo "[$TAG]   lib/ directory, so the FFTW engine path is unknown." >&2
+        echo "[$TAG]   This is NOT a pass." >&2
+        echo "[$TAG]   fix: load the site FFTW module (e.g. cray-fftw) or point" >&2
+        echo "[$TAG]        LORRAX_FFTW3_LIBRARY / LORRAX_FFTW3_STAGE at a valid FFTW tree." >&2
         exit 1
     fi
     # NOTE grep -c, NOT grep -q.  Under `set -o pipefail` a `grep -q` that
@@ -158,11 +158,9 @@ if [[ -n "$STAGE" ]]; then
         echo "[$TAG] GATE FAILED (8b): the stage provides ${#PROV[@]} engines." >&2
         echo "[$TAG]   A stage that carries two lets the ladder bind either" >&2
         echo "[$TAG]   one, and both can end up mapped.  It resolves, so" >&2
-        echo "[$TAG]   nothing complains.  Re-stage from ONE module:" >&2
-        echo "[$TAG]     rm -rf $STAGE" >&2
-        echo "[$TAG]     module load PrgEnv-gnu cray-fftw" >&2
-        echo "[$TAG]     LORRAX_FFI_FFTW_DIR=$STAGE \\" >&2
-        echo "[$TAG]       src/ffi/cpp/stage/fftw_stage_cray.sh" >&2
+        echo "[$TAG]   nothing complains.  Point LORRAX_FFTW3_LIBRARY or" >&2
+        echo "[$TAG]   LORRAX_FFTW3_STAGE at a single site FFTW module (e.g." >&2
+        echo "[$TAG]   module load PrgEnv-gnu cray-fftw)." >&2
         exit 1
     fi
     STAGE_REAL="${PROV[0]}"

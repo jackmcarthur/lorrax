@@ -522,9 +522,12 @@ def test_pyproject_packaging_and_renames_console_script_mapping(monkeypatch):
     assert "package-data" not in doc["tool"]["setuptools"]
 
     expected_scripts = {
+        "lorrax": "cli:main",
         "lorrax-gw": "gw.gw_jax:cli_main",
         "gw_jax": "gw.gw_jax:cli_main",
+        "lorrax-interp-points": "centroid.kmeans_cli:cli_main",
         "lorrax-centroids": "centroid.kmeans_cli:cli_main",
+        "lorrax-onebody": "psp.get_onebody_mtxels:cli_main",
         "lorrax-downfold": "gw.downfold_cli:cli_main",
         "lorrax-bse": "bse.bse_jax:cli_main",
         "lorrax-exciton-bands": "bse.exciton_bands:cli_main",

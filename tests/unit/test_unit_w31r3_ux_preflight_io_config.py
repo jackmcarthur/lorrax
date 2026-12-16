@@ -383,7 +383,7 @@ def test_gw_config_hardening_gates(tmp_path):
     with pytest.raises(ValueError, match="GATE cd_chi0_band_windows_metal"):
         read_lorrax_input(str(deck_cd))
 
-    # (e) unwired screened_coulomb_cutoff refuses cleanly, while ecutrho remains accepted.
+    # (e) screened_coulomb_cutoff is wired into HeadConfig, while ecutrho remains accepted.
     deck_scc = tmp_path / "scc.in"
     deck_scc.write_text(
         "[cohsex]\n"
@@ -394,8 +394,10 @@ def test_gw_config_hardening_gates(tmp_path):
         "number_bands = 6\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match=r"GATE screened_coulomb_cutoff_unwired.*zeta_cutoff.*bare_coulomb_cutoff"):
-        read_lorrax_input(str(deck_scc))
+    cfg_scc = LorraxConfig.from_input_file(
+        str(deck_scc), print_fn=lambda *_: None, resolve_hardware=False,
+    )
+    assert float(cfg_scc.head.screened_coulomb_cutoff) == pytest.approx(15.0)
 
     deck_ecutrho = tmp_path / "ecutrho.in"
     deck_ecutrho.write_text(

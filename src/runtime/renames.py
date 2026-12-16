@@ -87,6 +87,67 @@ DECK_KEYS: dict[tuple[str, str], str | Rename] = {
     # 2026-12-15: linear algebra routing is always automatic from memory and matrix size.
     ("gw", "linalg"): Rename(
         "", "linear algebra routing (local vs distributed) is now automatic from device memory and matrix size; remove the key"),
+    # 2026-12-16: LORRAX 1.0 deck pruning — single-value / dead keys removed.
+    ("gw", "screening_method"): Rename(
+        "", "minimax quadrature is the only screening method; remove the key"),
+    ("gw", "w_head_densify"): Rename(
+        "", "srlr is the only coarse-to-fine W densification model; remove the key"),
+    ("gw", "band_extrapolation_estimator"): Rename(
+        "", "spectral_shell is the only band-extrapolation estimator; remove the key"),
+    ("gw", "zeta_ridge"): Rename(
+        "", "charge zeta fitting always uses rank-truncated pseudoinverse (`zeta_rcond`); remove the key"),
+    ("gw", "gamma_contract_mode"): Rename(
+        "", "the contraction kernel is fixed to `take`; remove the key"),
+    ("gw", "sc_accelerator"): Rename(
+        "", "one-evaluation Anderson acceleration is the only SC accelerator; remove the key"),
+    ("gw", "sc_mixing"): Rename(
+        "", "linear mixing was retired and Anderson has no mixing weight; remove the key"),
+    # 2026-12-16: LORRAX 1.0 deck pruning — manual chunk/tile/storage keys moved to LORRAX_* env vars.
+    ("gw", "vq_g_chunk_size"): Rename(
+        "", "moved to env var LORRAX_VQ_G_CHUNK_SIZE; automatic by default"),
+    ("gw", "ladder_probe_chunk"): Rename(
+        "", "moved to env var LORRAX_LADDER_PROBE_CHUNK; automatic by default"),
+    ("gw", "cd_knot_chunk"): Rename(
+        "", "moved to env var LORRAX_CD_KNOT_CHUNK; automatic by default"),
+    ("gw", "cd_band_tile"): Rename(
+        "", "moved to env var LORRAX_CD_BAND_TILE; automatic by default"),
+    ("gw", "wfn_fi_q_chunk"): Rename(
+        "", "moved to env var LORRAX_WFN_FI_Q_CHUNK; automatic by default"),
+    ("gw", "restart_q_storage"): Rename(
+        "", "moved to env var LORRAX_RESTART_Q_STORAGE; automatic by default"),
+    ("gw", "qp_rotations_k_storage"): Rename(
+        "", "moved to env var LORRAX_QP_ROTATIONS_K_STORAGE; automatic by default"),
+    # 2026-12-16: LORRAX 1.0 deck pruning — scalar q->0 head MPA keys removed.
+    ("gw", "mpa_n_poles"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_sampling_alpha"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_sampling_schedule"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_pole_solver"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_varpi_near_ry"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_varpi_far_ry"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    ("gw", "mpa_metal_origin_shift_ry"): Rename(
+        "", "MPA deck keys were removed; the scalar q->0 head fit uses its converged defaults"),
+    # 2026-12-16: LORRAX 1.0 deck pruning — 8 legacy INI aliases retired.
+    ("gw", "nband"): Rename("number_bands", "legacy alias removed"),
+    ("gw", "do_screened"): Rename(
+        "compute_mode", "use `compute_mode = x_only` for bare exchange, or `cohsex | gn_ppm | hl_ppm | tangential | cd`"),
+    ("gw", "use_ppm_sigma"): Rename(
+        "compute_mode = gn_ppm | hl_ppm", "legacy plasmon-pole toggle removed"),
+    ("gw", "ppm_model"): Rename(
+        "compute_mode = gn_ppm | hl_ppm", "legacy plasmon-pole model key removed"),
+    ("gw", "self_consistent"): Rename(
+        "qp_solver = self_consistent", "legacy QSGW boolean removed"),
+    ("gw", "sigma_at_dft_energies"): Rename(
+        "qp_solver = one_shot_dft", "legacy alias removed (`one_shot_dft` is the default)"),
+    ("gw", "sigma_band_extrapolation"): Rename(
+        "use_band_extrapolation", "legacy alias removed"),
+    ("gw", "do_G0"): Rename(
+        "head_correction = full | off", "legacy Gamma-head toggle removed"),
 }
 
 #: Deck values: {(deck, key, old value): new value or Rename}.  ``key`` is the NEW key.
@@ -257,6 +318,14 @@ DISK_NAMES: dict[str, str] = {
     "lorrax.shared-real-pole.receipt.v1": "lorrax.tangential.receipt.v1",
     # the per-map store directory, <run_dir>/<label>_tangential/:
     "_shared_pole": "_tangential",
+    # 2026-12-15: LORRAX 1.0 canonical file-family names (dual-read fallback).
+    "isdf_tensors": "interactions.h5",
+    "zeta_q.h5": "zeta.h5",
+    "v_q_bispinor.h5": "v_bispinor.h5",
+    "qp_wfn_rotations.h5": "sigma_mnk.h5",
+    "galerkin_dft.h5": "interp_basis",
+    "centroids_frac.txt": "interp_points.dat",
+    "gwjax.out": "gw.out",
 }
 
 #: Spellings kept ON PURPOSE: {spelling: why}.  Not renamed, by the sweep or by
@@ -296,8 +365,9 @@ def refusal(old: str, value, *, flag: bool = False) -> str:
 
 def refuse_old_deck_keys(deck: str, section) -> None:
     """Refuse every old key of ``section`` (a dict or a configparser section)."""
+    lowered = {str(k).lower() for k in section}
     lines = [refusal(old, value) for (family, old), value in DECK_KEYS.items()
-             if family == deck and old in section]
+             if family == deck and (old in section or old.lower() in lowered)]
     if lines:
         raise ValueError("\n".join(lines))
 
@@ -325,9 +395,12 @@ def refuse_old_deck_values(deck: str, params: dict) -> None:
 #: ``pyproject.toml``) -> canonical driver module name, so CLI flag renames
 #: refuse identically via console scripts and ``python -m <module>``.
 CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
+    "lorrax": "cli",
     "lorrax-gw": "gw.gw_jax",
     "gw_jax": "gw.gw_jax",
+    "lorrax-interp-points": "centroid.kmeans_cli",
     "lorrax-centroids": "centroid.kmeans_cli",
+    "lorrax-onebody": "psp.get_onebody_mtxels",
     "lorrax-downfold": "gw.downfold_cli",
     "lorrax-bse": "bse.bse_jax",
     "lorrax-exciton-bands": "bse.exciton_bands",
@@ -341,9 +414,21 @@ CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
     "lorrax-bsemat": "bse.bsemat_cli",
 }
 
+_ACTIVE_PROGRAM: str | None = None
+
+
+def set_active_program(program: str | None) -> str | None:
+    """Override :func:`main_program` during ``lorrax <subcommand>`` dispatch; return prior value."""
+    global _ACTIVE_PROGRAM
+    prev = _ACTIVE_PROGRAM
+    _ACTIVE_PROGRAM = program
+    return prev
+
 
 def main_program() -> str:
     """The running driver's module (``gw.gw_jax``), or the script's base name."""
+    if _ACTIVE_PROGRAM:
+        return _ACTIVE_PROGRAM
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
     if spec is not None and spec.name:
         return spec.name

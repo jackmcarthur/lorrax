@@ -5634,20 +5634,24 @@ def _write_sc_seed(inputs, state, *, eigensystem=None):
     loop already holds it; the writer diagonalises otherwise.
     """
     from common.collectives import rank0_transaction
+    from file_io.paths import SIGMA_MNK_FILENAME
+    from file_io.qp_wfn import QP_ROTATIONS_GROUP
     path = os.path.join(inputs.input_dir, "sc_seed")
     rank0_transaction(path, stage="sc_seed_directory",
                       write=lambda: os.makedirs(path, exist_ok=True))
+    seed_h5 = os.path.join(path, SIGMA_MNK_FILENAME)
     dump_qp_wfn_artifacts(
         state, n_occ=int(inputs.meta.nelec), mesh_xy=inputs.mesh_xy,
         kstar=inputs.kstar, state_on_ibz=inputs.kstar is not None,
         wfn=inputs.wfn, sym=inputs.sym, band_slices=inputs.band_slices,
         kgrid=inputs.meta.kgrid, logical_band_stop=int(inputs.meta.b_id_4_user),
-        output_dir=path, qp_rotations_k_storage=inputs.config.qp_rotations_k_storage,
+        output_dir=path, sigma_h5_path=seed_h5, replace_existing=True,
+        qp_rotations_k_storage=inputs.config.qp_rotations_k_storage,
         write_wfn_h5=False, print_fn=inputs.print_fn,
         clamp_tol=float(inputs.config.occupation_clamp_tol),
         eigensystem=eigensystem,
         config=inputs.config)
-    _record_sc(inputs, f"  SC warm seed: {path}/qp_wfn_rotations.h5; "
+    _record_sc(inputs, f"  SC warm seed: {seed_h5} (/{QP_ROTATIONS_GROUP}); "
                "map output, not a convergence receipt or accelerator checkpoint")
 
 
@@ -6310,6 +6314,9 @@ def _run_anderson(
         u_tracked = identity_state.pop("u_tracked", None)
         if u_tracked is not None:
             cubes["u_tracked"] = u_tracked
+        from file_io.paths import resolve_qp_rotations_path
+        _seed_digest_path = resolve_qp_rotations_path(
+            os.path.join(inputs.input_dir, "sc_seed"))
         state = dict(
             head=int(acc.head), filled=int(acc.filled),
             res=[float(r) for r in acc.res], fallback=bool(acc.fallback),
@@ -6317,8 +6324,7 @@ def _run_anderson(
             floor=list(_floor_history), e_history=list(_e_history),
             rms=list(rms_history), gain=_gain_previous[0],
             session=_held_session(inputs.fixed_quadrature_session),
-            seed_sha256=_seed_sha256(os.path.join(
-                inputs.input_dir, "sc_seed", "qp_wfn_rotations.h5")))
+            seed_sha256=_seed_sha256(_seed_digest_path))
         try:
             nbytes, seconds = write_sigma_checkpoint(
                 checkpoint_path, identity=checkpoint_identity, cubes=cubes,
@@ -6770,8 +6776,6 @@ def load_head_velocity_source(
         np.asarray(wfn.energies)[0], nb_active,
         where=f"sc_head_update={mode}", trs_measured=trs_measured)
 
-    from file_io.paths import resolve_input_path
-
     from gw.gw_config import uses_metal_direct_drude_head
     if (mode == "dft_velocity" and material_class == "metal"
             and uses_metal_direct_drude_head(config)):
@@ -6788,9 +6792,14 @@ def load_head_velocity_source(
         return source
 
     from file_io.commit_state import agreed_path_exists
-
-    pt_path = resolve_input_path(
-        input_dir, config.paths.parallel_transport_file)
+    from file_io.onebody import resolve_onebody_path
+    pt_path, _pt_group = resolve_onebody_path(
+        input_dir,
+        config.paths.parallel_transport_file,
+        component="parallel_transport",
+        legacy_name="parallel_transport.h5",
+        mesh=mesh,
+    )
     if mode == "dft_velocity" and not agreed_path_exists(pt_path, is_file=True, mesh=mesh):
         # No link artifact: the same velocity p + i[r, V_NL] from dipole.h5.
         from .qsgw_head import load_dft_dipole_head
@@ -7142,8 +7151,14 @@ def run_sc_driver(
             "them once through its resident W.")
 
     seed_path = config.sc.initial_qp_rotations_file
-    if seed_path is not None and not os.path.isabs(seed_path):
-        seed_path = os.path.join(input_dir, seed_path)
+    if seed_path is not None:
+        from file_io.paths import SIGMA_MNK_FILENAME, resolve_qp_rotations_path
+        _cand = resolve_qp_rotations_path(input_dir, seed_path)
+        if os.path.isdir(_cand):
+            _cand = resolve_qp_rotations_path(_cand)
+        elif not os.path.isfile(_cand) and os.path.basename(_cand) == SIGMA_MNK_FILENAME:
+            _cand = resolve_qp_rotations_path(os.path.dirname(_cand))
+        seed_path = _cand
     inputs = SCInputs(
         wfns_dft=wfns, V_q=V_q, kin_ion_dft=kin_ion,
         wfns_transverse=wfns_transverse, bispinor_v_q_path=bispinor_v_q_path,
@@ -7454,25 +7469,30 @@ def run_sc_driver(
         ),
     )
 
-    # Post-SC dumps: WFN_qp.h5 (drop-in BSE / restart input),
-    # qp_wfn_rotations.h5 ((U, E_qp) companion), and the converged
-    # sigma_mnk.h5 (intermediate iterations skipped the H5 write, so
-    # this is the single end-of-run write).  WFN_qp.h5 uses the eigh of
-    # ``state_final.H_qp_dft`` — the converged DFT-basis H — so its
-    # eigenvalues + U are the *true* QP eigenstates of the SC fixed
-    # point (the driver's post-Σ-seam eigh differs slightly because the
-    # SC carry applies the band partition).
-    # The small U/E artifact always represents the accepted SC Hamiltonian.
-    # Gating it with the optional full-WFN write lets the generic writer
-    # replace it with the unpartitioned post-Sigma eigensolve.
+    # Post-SC dumps: write the converged sigma_mnk.h5 FIRST (mode='w'),
+    # then append /qp_rotations directly inside sigma_mnk.h5 (and optionally
+    # WFN_qp.h5).  Intermediate SC iterations skipped the H5 write, so this
+    # is the single end-of-run write.  Writing sigma_mnk.h5 before
+    # dump_qp_wfn_artifacts guarantees /qp_rotations lands inside the
+    # converged sigma_mnk.h5 without ever creating a standalone
+    # qp_wfn_rotations.h5 file.
+    sigma_omega_h5_path = dump_sigma_omega_h5_final(
+        state_final, config=config, meta=meta, mesh_xy=mesh_xy,
+        input_dir=input_dir, sym=sym,
+        exact_hartree_dft=state_final.outputs.exact_hartree_dft,
+        sigma_basis_U=state_final.outputs.sigma_basis_U,
+        print_fn=print_fn,
+    )
     with timing.section("sc.write_artifacts"):
         _t_dump = time.perf_counter()
-        dump_qp_wfn_artifacts(
+        _, _rot_p, _, _ = dump_qp_wfn_artifacts(
             state_final, n_occ=int(meta.nelec), mesh_xy=mesh_xy,
             kstar=kstar_io, state_on_ibz=kstar is not None,
             wfn=wfn, sym=sym, band_slices=band_slices, kgrid=meta.kgrid,
             logical_band_stop=int(meta.b_id_4_user),
             output_dir=input_dir,
+            sigma_h5_path=sigma_omega_h5_path,
+            replace_existing=(sigma_omega_h5_path is None),
             qp_rotations_k_storage=config.qp_rotations_k_storage,
             write_wfn_h5=bool(config.debug.write_wfn_h5),
             print_fn=print_fn,
@@ -7481,10 +7501,9 @@ def run_sc_driver(
         )
         if int(meta.rank) == 0:
             from common.production_report import emit_file_written as _emit_fw
-            _rot_p = os.path.join(input_dir, "qp_wfn_rotations.h5")
-            if os.path.isfile(_rot_p):
+            if _rot_p and os.path.isfile(_rot_p):
                 _emit_fw(
-                    "qp_wfn_rotations.h5", os.path.abspath(_rot_p),
+                    "sigma_mnk.h5 (/qp_rotations)", os.path.abspath(_rot_p),
                     elapsed_s=time.perf_counter() - _t_dump,
                     dims=f"bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}] (SC accepted map)",
                 )
@@ -7509,13 +7528,6 @@ def run_sc_driver(
         inputs, state_final, call_index=max(len(rms_history) - 1, 0),
         eqp_paths=(config.paths.eqp0_file, config.paths.eqp1_file))
     qp_energies_ry = np.asarray(state_final.map_output_ev) / RYD_TO_EV
-    sigma_omega_h5_path = dump_sigma_omega_h5_final(
-        state_final, config=config, meta=meta, mesh_xy=mesh_xy,
-        input_dir=input_dir, sym=sym,
-        exact_hartree_dft=state_final.outputs.exact_hartree_dft,
-        sigma_basis_U=state_final.outputs.sigma_basis_U,
-        print_fn=print_fn,
-    )
 
     # Rotate every QP-basis SigmaResult field back to the DFT basis.
     # The Σ matrices live in the basis of the wfn bundle the last
@@ -7875,6 +7887,8 @@ def dump_qp_wfn_artifacts(
     logical_band_stop: int | None = None,
     kgrid,                               # (nkx, nky, nkz)
     output_dir: str,
+    sigma_h5_path: str | None = None,
+    replace_existing: bool = False,
     qp_rotations_k_storage: str = "auto",
     write_wfn_h5: bool = False,
     print_fn: Callable = print,
@@ -7882,16 +7896,17 @@ def dump_qp_wfn_artifacts(
     eigensystem=None,
     config=None,
 ) -> tuple[str | None, str, float, np.ndarray]:
-    """Write canonical SC U/E and optionally the full ``WFN_qp.h5``.
+    """Write canonical SC U/E into ``sigma_mnk.h5`` (``/qp_rotations``) and optionally ``WFN_qp.h5``.
 
     Diagonalises ``state.H_qp_dft`` once (unless ``eigensystem`` is supplied),
     forwarding ``config`` so distributed eigh is used on large ``nb``.
-    Then atomically writes and validates:
+    Then writes and validates:
     * ``WFN_qp.h5`` (when ``write_wfn_h5``) on the **file wedge** via
       ``reduce_full_bz_to_file_wedge`` (never ``KStarMap.select``, which is the
       star wedge);
-    * ``qp_wfn_rotations.h5`` on the **full BZ** (collectively when ``U`` stays
-      2-D band-sharded).
+    * ``sigma_mnk.h5`` ``/qp_rotations`` (collectively when ``U`` stays
+      2-D band-sharded), appending in-place when ``sigma_mnk.h5`` already
+      exists unless ``replace_existing=True``.
 
     Returns ``(qp_wfn_path, qp_rotations_path, efermi_ry, enk_loop_ry)``.
     """
@@ -7936,8 +7951,14 @@ def dump_qp_wfn_artifacts(
              f"rotations {nk_full} (full BZ), "
              f"loop {int(U_loop.shape[0])}"
              f"{' (star wedge)' if state_on_ibz else ' (full BZ)'}")
+    from file_io.commit_state import agreed_path_exists
+    from file_io.paths import SIGMA_MNK_FILENAME
+    from file_io.qp_wfn import QP_ROTATIONS_GROUP
     qp_wfn_path = os.path.join(output_dir, "WFN_qp.h5")
-    qp_rot_path = os.path.join(output_dir, "qp_wfn_rotations.h5")
+    qp_rot_path = (
+        str(sigma_h5_path) if sigma_h5_path
+        else os.path.join(output_dir, SIGMA_MNK_FILENAME)
+    )
     dft_file_ry = np.asarray(wfn.energies[0], dtype=np.float64)
     enk_full_base_ry = None
     tail_fit = (state.outputs.tail_scissor_fit
@@ -8034,7 +8055,10 @@ def dump_qp_wfn_artifacts(
         }
 
     from common.collectives import (
-        collective_atomic_file_transaction, rank0_atomic_file_transaction)
+        collective_atomic_file_transaction,
+        rank0_atomic_file_transaction,
+        rank0_transaction,
+    )
     if write_wfn_h5:
         write_qp_wfn_h5(
             qp_wfn_path, wfn=wfn,
@@ -8051,9 +8075,10 @@ def dump_qp_wfn_artifacts(
         None if final_occ_state is None
         else np.asarray(jax.device_get(final_occ_state.f_kn))
     )
-    def _write_qp_rotations(staging_path):
+
+    def _write_qp_rotations(target_path, *, atomic_write: bool = False):
         write_qp_rotations_artifact(
-            staging_path, U_mnk=U_full, E_qp_ry=enk_full_ry,
+            target_path, U_mnk=U_full, E_qp_ry=enk_full_ry,
             band_start=band_slices.b0, band_stop=band_slices.b3,
             sym=sym, wfn=wfn, kgrid=kgrid, k_storage=qp_rotations_k_storage,
             print_fn=print_fn, mesh=mesh_xy if u_is_sharded else None,
@@ -8061,14 +8086,15 @@ def dump_qp_wfn_artifacts(
             occupation_state=final_occ_state,
             enk_full_nk_ry=final_energies_full_ry,
             sc_seed_policy=sc_seed_policy,
-            atomic=False,
+            atomic=atomic_write,
+            group=QP_ROTATIONS_GROUP,
             **provenance_kwargs,
         )
 
-    def _validate_qp_rotations(staging_path):
+    def _validate_qp_rotations(target_path):
         if u_is_sharded:
             from file_io.restart_bundle import read_qp_rotations_metadata
-            meta_chk = read_qp_rotations_metadata(staging_path)
+            meta_chk = read_qp_rotations_metadata(target_path)
             if tuple(int(v) for v in meta_chk["band_range"].tolist()) != (
                     int(band_slices.b0), int(band_slices.b3)):
                 raise ValueError("QP rotations metadata band_range mismatch")
@@ -8077,7 +8103,7 @@ def dump_qp_wfn_artifacts(
                 raise ValueError("QP rotations U_mnk band shape mismatch")
             return
         validate_qp_rotations_artifact(
-            staging_path,
+            target_path,
             U_mnk=U_full, E_qp_nk_rydberg=enk_full_ry,
             band_range=(band_slices.b0, band_slices.b3),
             kpoints_crys=sym.unfolded_kpts, kgrid=kgrid,
@@ -8086,7 +8112,25 @@ def dump_qp_wfn_artifacts(
             occupation_state=final_occ_state,
             sc_seed_policy=sc_seed_policy)
 
-    if u_is_sharded:
+    append_existing = (
+        not bool(replace_existing)
+        and agreed_path_exists(qp_rot_path, is_file=True, mesh=mesh_xy)
+    )
+    if append_existing:
+        if u_is_sharded:
+            _write_qp_rotations(qp_rot_path, atomic_write=True)
+            rank0_transaction(
+                qp_rot_path, stage="qp_rotations_h5_validate",
+                write=lambda: _validate_qp_rotations(qp_rot_path))
+        else:
+            def _append_and_validate():
+                _write_qp_rotations(qp_rot_path, atomic_write=True)
+                _validate_qp_rotations(qp_rot_path)
+
+            rank0_transaction(
+                qp_rot_path, stage="qp_rotations_h5_write",
+                write=_append_and_validate)
+    elif u_is_sharded:
         collective_atomic_file_transaction(
             qp_rot_path, stage="qp_rotations_h5_write",
             write=_write_qp_rotations, validate_file=_validate_qp_rotations)
@@ -8096,7 +8140,7 @@ def dump_qp_wfn_artifacts(
             write=_write_qp_rotations, validate_file=_validate_qp_rotations)
     if write_wfn_h5:
         log.info(f"  QP WFN:       {qp_wfn_path}")
-    log.info(f"  QP rotations: {qp_rot_path}")
+    log.info(f"  QP rotations: {qp_rot_path} (/{QP_ROTATIONS_GROUP})")
     _ref_kind = ("fixed-N mu" if (state.occupation_state is not None
                  and str(state.occupation_state.smearing_family) in ("mp1", "fd"))
                  else "midgap")

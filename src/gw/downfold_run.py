@@ -272,20 +272,37 @@ def _safe_delete_written(arr) -> None:
 def resolve_restart_file(path: str, *, mesh=None, local_only: bool = False) -> str:
     """A run directory or an ``.h5`` -> THE parent restart file (rank-0 stat/glob + broadcast)."""
     def _resolve_local() -> str:
+        from file_io.paths import INTERACTIONS_FILENAME, _note_legacy_file
         if os.path.isfile(path):
             return os.path.abspath(path)
         if not os.path.isdir(path):
             raise FileNotFoundError(
                 f"GATE downfold_source_missing: got: source_restart={path!r}; "
-                "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
+                f"want: an existing GW run directory or tmp/{INTERACTIONS_FILENAME}; "
                 "why: source_restart is neither a file nor a directory; "
                 "fix: point source_restart at the parent GW run directory or .h5 file."
+            )
+        canon_cands = [
+            p for p in (
+                os.path.join(path, "tmp", INTERACTIONS_FILENAME),
+                os.path.join(path, INTERACTIONS_FILENAME),
+            )
+            if os.path.isfile(p)
+        ]
+        if len(canon_cands) == 1:
+            return os.path.abspath(canon_cands[0])
+        if len(canon_cands) > 1:
+            raise ValueError(
+                f"GATE downfold_bundle_ambiguous: got: {len(canon_cands)} bundles under {path} "
+                f"({[os.path.basename(c) for c in canon_cands]}); want: a single restart file; "
+                "why: multiple bundles exist in one directory; "
+                "fix: set source_restart directly to the intended .h5 file."
             )
         cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
         cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
         if not cands:
             raise FileNotFoundError(
-                f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
+                f"GATE downfold_bundle_missing: got: no {INTERACTIONS_FILENAME} or isdf_tensors_*.h5 under {path}; "
                 "want: a finished GW restart bundle; "
                 "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
                 "fix: run parent GW with write_restart_tensors = true."
@@ -297,6 +314,7 @@ def resolve_restart_file(path: str, *, mesh=None, local_only: bool = False) -> s
                 "why: multiple centroid counts exist in one directory; "
                 "fix: set source_restart directly to the intended .h5 file."
             )
+        _note_legacy_file(os.path.basename(cands[0]), INTERACTIONS_FILENAME)
         return os.path.abspath(cands[0])
 
     if local_only or (mesh is None and "jax" not in sys.modules):
@@ -1891,9 +1909,30 @@ def stage_bse_deck(
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
     # rank-0 transaction so agreed_path_exists never runs asymmetrically on rank 0.
     from file_io.commit_state import agreed_path_exists
+    from file_io.onebody import resolve_onebody_path
     default_parent_present = {
         fname: agreed_path_exists(os.path.join(parent_dir, fname), is_file=True)
         for _, fname in _DEFAULT_PARENT_FILES
+    }
+    _dip_parent, _ = resolve_onebody_path(
+        parent_dir, None, component="dipole", legacy_name="dipole.h5",
+    )
+    _kin_parent, _ = resolve_onebody_path(
+        parent_dir, None, component="kin_ion", legacy_name="kin_ion.h5",
+    )
+    default_parent_paths = {
+        "wfn_file": (
+            os.path.abspath(os.path.join(parent_dir, "WFN.h5"))
+            if default_parent_present.get("WFN.h5", False) else ""
+        ),
+        "dipole_file": (
+            os.path.abspath(_dip_parent)
+            if agreed_path_exists(_dip_parent, is_file=True) else ""
+        ),
+        "kin_ion_file": (
+            os.path.abspath(_kin_parent)
+            if agreed_path_exists(_kin_parent, is_file=True) else ""
+        ),
     }
 
     def _stage_deck_rank0() -> None:
@@ -1949,11 +1988,12 @@ def stage_bse_deck(
         if child_centroids_file:
             resolved["centroids_file"] = os.path.abspath(child_centroids_file)
 
-        # Materialize implicit parent defaults (WFN.h5, dipole.h5, kin_ion.h5) if present in parent_dir
-        for key, fname in _DEFAULT_PARENT_FILES:
+        # Materialize implicit parent defaults (WFN.h5, onebody.h5 / dipole.h5 / kin_ion.h5) if present in parent_dir
+        for key, _fname in _DEFAULT_PARENT_FILES:
             if key not in resolved or not resolved[key]:
-                if default_parent_present.get(fname, False):
-                    resolved[key] = os.path.abspath(os.path.join(parent_dir, fname))
+                cand_p = default_parent_paths.get(key, "")
+                if cand_p:
+                    resolved[key] = cand_p
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
         # to match the downfolded window (overriding wider parent BSE defaults and
@@ -2061,8 +2101,8 @@ def run_downfold(
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
     from bse.bse_window import refuse_metallic_bse_wfn
+    from common.bispinor_init import LARGE_BLOCK_LIFT
     from common.centroid_basis import PackedCentroidBasis
-    from common.four_current_model import resolve_four_current_representation
     from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
     from file_io.centroids import rows_to_frac, write_centroid_file
@@ -2081,7 +2121,12 @@ def run_downfold(
         BAND_WINDOW_SCHEMA_VERSION,
         COULOMB_POLICY_DATASET,
         LR_CHANNELS_GROUP,
+        R_MU_FFT_IDX_DATASET,
+        SYM_MATRICES_DATASET,
+        ZETA_CUTOFF_RY_DATASET,
+        ZETA_FIT_PROVENANCE_DATASET,
         ZETA_FIT_WINDOWS_DATASET,
+        ZETA_VQ_LR_GROUP,
         _shape_receipt_attrs,
         format_coulomb_policy,
     )
@@ -2441,10 +2486,7 @@ def run_downfold(
                         centroid_lattice=lattice_S,
                         placement="none",
                         bispinor=(ns == 4),
-                        bispinor_lift=(
-                            resolve_four_current_representation(True, None).charge_lift
-                            if ns == 4 else None
-                        ),
+                        bispinor_lift=(LARGE_BLOCK_LIFT if ns == 4 else None),
                         k_domain=sym_use.parent_k_domain,
                         single_face=True,
                         print_fn=print_fn,
@@ -2659,10 +2701,39 @@ def run_downfold(
                     "fix: ensure w0_lr_file was built for this exact parent restart bundle."
                 )
 
-        # Optional sibling zeta_q.h5 streaming (zero T_store!)
-        from file_io.commit_state import agreed_path_exists
+        vq_lr_meta = geom.get("zeta_vq_lr_meta")
+        vq_lr_slot_by_qfull: dict[int, int] = {}
+        if vq_lr_meta is not None:
+            if int(vq_lr_meta.get("n_rmu_logical", mu_L)) != mu_L:
+                raise ValueError(
+                    f"GATE downfold_zeta_vq_lr_mu_mismatch: parent zeta_vq_lr has "
+                    f"n_rmu_logical={vq_lr_meta.get('n_rmu_logical')} != parent mu_L={mu_L}."
+                )
+            _kg_vq = np.asarray(kgrid, dtype=np.int64)
+            _vq_q = np.asarray(vq_lr_meta["q_frac"], dtype=np.float64)
+            for si in range(int(_vq_q.shape[0])):
+                qi_xyz = np.rint(_vq_q[si] * _kg_vq).astype(np.int64) % _kg_vq
+                q_flat = int(qi_xyz[0] * (_kg_vq[1] * _kg_vq[2]) + qi_xyz[1] * _kg_vq[2] + qi_xyz[2])
+                vq_lr_slot_by_qfull[q_flat] = si
+            if len(vq_lr_slot_by_qfull) != int(vq_lr_meta["n_q"]) or not set(vq_lr_slot_by_qfull).issubset(q_slots_set):
+                raise ValueError(
+                    f"GATE downfold_zeta_vq_lr_q_mismatch: got: zeta_vq_lr carries "
+                    f"{len(vq_lr_slot_by_qfull)}/{vq_lr_meta['n_q']} q slots matching parent q_slots "
+                    f"({len(q_slots_set)}); want: every zeta_vq_lr q slot covered by parent Q wedge."
+                )
 
-        src_zeta_path = os.path.join(os.path.dirname(os.path.abspath(src)), "zeta_q.h5")
+        # Optional sibling zeta.h5 / legacy zeta_q.h5 streaming (zero T_store!)
+        from file_io.commit_state import agreed_path_exists
+        from file_io.paths import resolve_interactions_path, resolve_zeta_path
+
+        src_zeta_path = str(rank0_read_payload(
+            src,
+            stage="downfold.resolve_src_zeta",
+            read=lambda: resolve_zeta_path(
+                os.path.dirname(os.path.abspath(src)), mu_l=0, for_write=False
+            ),
+            mesh=mesh_xy,
+        ))
         out_zeta_path = ""
         zl_src = None
         zeta_slot_by_qfull: dict[int, int] = {}
@@ -2714,7 +2785,7 @@ def run_downfold(
                     zl_src = None
                     zeta_slot_by_qfull.clear()
                 else:
-                    out_zeta_path = os.path.join(tmp_dir, "zeta_q.h5")
+                    out_zeta_path = resolve_zeta_path(tmp_dir, mu_l=0, for_write=True)
                     staging_zeta = str(rank0_transaction(
                         out_zeta_path,
                         stage="downfold.reserve_zeta",
@@ -2761,7 +2832,7 @@ def run_downfold(
                 )
 
         # ---- Stage 6: Pre-create staged child bundle & run 1-q Q_ibz stream -----
-        out_file = os.path.join(tmp_dir, f"isdf_tensors_{mu_S}.h5")
+        out_file = resolve_interactions_path(tmp_dir, n_rmu=mu_S, for_write=True)
         staging_out = str(rank0_transaction(
             out_file,
             stage="downfold.reserve_out",
@@ -2802,6 +2873,7 @@ def run_downfold(
             + nk_tot * nb_parent * 8
             + (mu_S * 16 if g0_L_dev is not None else 0)
             + (int(lr_meta["n_q"]) * int(lr_meta["n_L"]) * mu_S * 16 if lr_meta is not None else 0)
+            + (int(vq_lr_meta["n_q"]) * mu_S * int(vq_lr_meta["nG_lr"]) * 16 if vq_lr_meta is not None else 0)
         )
 
         try:
@@ -2869,6 +2941,36 @@ def run_downfold(
                         dtype="S",
                     ),
                 )
+                _zfit_meta = geom.get("zeta_fit_metadata") or {}
+                if _zfit_meta.get("zeta_fit_provenance") is not None:
+                    dst_io.write_attr(
+                        ZETA_FIT_PROVENANCE_DATASET,
+                        np.asarray(str(_zfit_meta["zeta_fit_provenance"]).encode("utf-8"), dtype="S"),
+                    )
+                _child_zcut = _zfit_meta.get("zeta_cutoff_ry")
+                if _child_zcut is None and vq_lr_meta is not None:
+                    _child_zcut = vq_lr_meta.get("zeta_cutoff_ry")
+                if _child_zcut is not None:
+                    dst_io.write_attr(ZETA_CUTOFF_RY_DATASET, np.float64(_child_zcut))
+                dst_io.write_attr(
+                    R_MU_FFT_IDX_DATASET,
+                    np.ascontiguousarray(indices_S, dtype=np.int32),
+                )
+                dst_io.stamp_dataset_attrs(
+                    R_MU_FFT_IDX_DATASET,
+                    {
+                        "centroid_lattice": np.asarray(lattice_S, dtype=np.int64),
+                        "fft_grid": np.asarray(fft_grid, dtype=np.int64),
+                    },
+                )
+                _child_sym_mats = _zfit_meta.get("sym_matrices")
+                if _child_sym_mats is None:
+                    _child_sym_mats = sym_mats_spatial
+                if _child_sym_mats is not None:
+                    dst_io.write_attr(
+                        SYM_MATRICES_DATASET,
+                        np.ascontiguousarray(_child_sym_mats, dtype=np.int32),
+                    )
 
                 # Pre-create ALL large child datasets upfront with early_alloc=True
                 _contig_targets: list[str] = []
@@ -2928,6 +3030,14 @@ def run_downfold(
                         early_alloc=True,
                     )
                     _contig_targets.append(f"{LR_CHANNELS_GROUP}/Ft")
+                if vq_lr_meta is not None:
+                    dst_io.create_dataset(
+                        f"{ZETA_VQ_LR_GROUP}/zeta",
+                        shape=(int(vq_lr_meta["n_q"]), mu_S, int(vq_lr_meta["nG_lr"])),
+                        dtype=np.complex128,
+                        early_alloc=True,
+                    )
+                    _contig_targets.append(f"{ZETA_VQ_LR_GROUP}/zeta")
 
                 # Prepare pure-POSIX async_contig writes ONCE across all large child datasets
                 if _contig_targets and hasattr(dst_io, "prepare_contig_write"):
@@ -3033,6 +3143,13 @@ def run_downfold(
                         if (zl_src is not None and staging_zeta)
                         else None
                     )
+                    z_contract_q = z_slice_g0 = zero_i32 = None
+                    if dst_zeta_io is not None or vq_lr_meta is not None:
+                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(
+                            mesh_xy, mu_L, scatter_xy=(mu_S_pad % world_m == 0),
+                        )
+                        rep_sh = NamedSharding(mesh_xy, P())
+                        zero_i32 = device_put_process_local(np.int32(0), rep_sh)
                     if dst_zeta_io is not None:
                         dst_zeta_io.create_dataset(
                             "zeta_q_G",
@@ -3042,11 +3159,6 @@ def run_downfold(
                         )
                         if hasattr(dst_zeta_io, "prepare_contig_write"):
                             dst_zeta_io.prepare_contig_write(("zeta_q_G",))
-                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(
-                            mesh_xy, mu_L, scatter_xy=(mu_S_pad % world_m == 0),
-                        )
-                        rep_sh = NamedSharding(mesh_xy, P())
-                        zero_i32 = device_put_process_local(np.int32(0), rep_sh)
 
                     lr_reader = ext_lr_io if ext_lr_io is not None else src_io
                     ft_fin_fn = (
@@ -3175,7 +3287,7 @@ def run_downfold(
                                 sched_idx = 0
                                 zeta_chunk_bytes = (
                                     _effective_zeta_g_chunk_bytes()
-                                    if dst_zeta_io is not None else None
+                                    if (dst_zeta_io is not None or vq_lr_meta is not None) else None
                                 )
                                 if n_q_disk > 0:
                                     for _g_sp in (S_SS_all, S_SL_all, S_LL_all):
@@ -3476,6 +3588,28 @@ def run_downfold(
                                             dst_io.sync_writes()
                                             _safe_delete_written(Ft_S_q)
 
+                                    if vq_lr_meta is not None and q_full in vq_lr_slot_by_qfull:
+                                        vq_slot = vq_lr_slot_by_qfull[q_full]
+                                        _stream_transport_zeta_1q(
+                                            src_io=src_io,
+                                            src_dset=f"{ZETA_VQ_LR_GROUP}/zeta",
+                                            dst_io=dst_io,
+                                            dst_dset=f"{ZETA_VQ_LR_GROUP}/zeta",
+                                            q_src=vq_slot,
+                                            q_dst=vq_slot,
+                                            T_all=T_q,
+                                            q_T_dev=zero_i32,
+                                            mu_L=mu_L,
+                                            mu_L_pad=mu_L_pad,
+                                            mu_S=mu_S,
+                                            ngkmax=int(vq_lr_meta["nG_lr"]),
+                                            mesh_xy=mesh_xy,
+                                            contract_q=z_contract_q,
+                                            slice_g0=z_slice_g0,
+                                            capture_g0=False,
+                                            chunk_bytes=zeta_chunk_bytes,
+                                        )
+
                                     if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
                                         z_slot = zeta_slot_by_qfull[q_full]
                                         g0_cap = _stream_transport_zeta_1q(
@@ -3547,6 +3681,30 @@ def run_downfold(
                         if lr_series is not None:
                             lr_attrs[W_SERIES_ATTR] = str(lr_series)
                         dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
+                    if vq_lr_meta is not None:
+                        dst_io.write_attr(
+                            f"{ZETA_VQ_LR_GROUP}/gvec",
+                            np.ascontiguousarray(vq_lr_meta["gvec"], dtype=np.int32),
+                        )
+                        dst_io.write_attr(
+                            f"{ZETA_VQ_LR_GROUP}/q_frac",
+                            np.ascontiguousarray(vq_lr_meta["q_frac"], dtype=np.float64),
+                        )
+                        vq_lr_attrs = {
+                            "alpha": float(vq_lr_meta["alpha"]),
+                            "eps_lr": float(vq_lr_meta["eps_lr"]),
+                            "e_cut_fit": float(vq_lr_meta["e_cut_fit"]),
+                            "n_z": int(vq_lr_meta["n_z"]),
+                            "bvec": np.ascontiguousarray(vq_lr_meta["bvec"], dtype=np.float64),
+                            "adot": np.ascontiguousarray(vq_lr_meta["adot"], dtype=np.float64),
+                            "cell_volume": float(vq_lr_meta["cell_volume"]),
+                            "zeta_cutoff_ry": float(vq_lr_meta["zeta_cutoff_ry"]),
+                            "n_rmu_logical": int(mu_S),
+                            "q_storage": str(
+                                vq_lr_meta.get("q_storage", "ibz" if store_child_wedge else "full")
+                            ),
+                        }
+                        dst_io.stamp_dataset_attrs(ZETA_VQ_LR_GROUP, vq_lr_attrs)
                 if zl_src is not None:
                     try:
                         zl_src.close()
@@ -5105,22 +5263,24 @@ def _zeta_q_to_restart_q(zl, kgrid, nq_disk, *, n_q=None, print_fn=print):
 
 def _isdf_fft_grid(src_restart, *, mesh=None, local_only: bool = False):
     from file_io.mf_header import read_mf_header
-    zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
+    from file_io.paths import resolve_zeta_path
+    src_dir = os.path.dirname(os.path.abspath(src_restart))
 
     def _read():
+        zeta = resolve_zeta_path(src_dir, mu_l=0, for_write=False)
         if not os.path.isfile(zeta):
-            return None, None
+            return None, None, zeta
         try:
-            return tuple(int(v) for v in read_mf_header(zeta).fft_grid), None
+            return tuple(int(v) for v in read_mf_header(zeta).fft_grid), None, zeta
         except (OSError, KeyError, ValueError) as exc:
-            return None, str(exc)
+            return None, str(exc), zeta
 
     if local_only or (mesh is None and "jax" not in sys.modules):
-        grid, err = _read()
+        grid, err, zeta = _read()
     else:
         _load_deps()
-        grid, err = rank0_read_payload(
-            zeta, stage="downfold.isdf_fft_grid", read=_read, mesh=mesh,
+        grid, err, zeta = rank0_read_payload(
+            src_dir, stage="downfold.isdf_fft_grid", read=_read, mesh=mesh,
         )
     if err is not None:
         from common.log import message as _log_msg
@@ -5188,7 +5348,8 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                 raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
             return ("found", named, _isdf_fft_grid(src_restart, local_only=True), None)
 
-        src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
+        from file_io.paths import resolve_zeta_path
+        src_zeta = resolve_zeta_path(os.path.dirname(os.path.abspath(src_restart)), mu_l=0, for_write=False)
         if os.path.isfile(src_zeta):
             try:
                 hdr = read_recorded_isdf_header(src_zeta)

@@ -52,9 +52,8 @@ wheel pair. The system dependencies below are supplied by the site.
 | FFTW3 ABI | found at run time, never linked | host |
 | nvidia-mathdx | 25.6.0, the wheel in the venv; not a build dependency | CUDA (run time) |
 
-- **cuSOLVERMp and cuBLASMp.** One stage script per source:
-  `src/ffi/cpp/stage/cusolvermp_stage_pypi.sh` (the standalone wheel),
-  `cusolvermp_stage_nvhpc.sh` (an NVHPC SDK install) and
+- **cuSOLVERMp and cuBLASMp.** Stage scripts live under `src/ffi/cpp/stage/`:
+  `cusolvermp_stage_pypi.sh` (the standalone PyPI wheel pair) and
   `cusolvermp_stage_cublasmp_redist.sh` (the cuBLASMp redistributable).
   Every version exports the same SONAME, `libcusolverMp.so.0`, so the stage
   a leg is built against must be the stage its runs load. Supported versions ≥ 0.9.1
@@ -64,10 +63,10 @@ wheel pair. The system dependencies below are supplied by the site.
   ([the communication path](../architecture/ffi_layout.md#4-the-cusolvermp-version-picks-the-communication-path)).
 - **Parallel HDF5.** Point CMake at it with `-DHDF5_ROOT=<prefix>` (or
   `$HDF5_ROOT` / `$HDF5_DIR`); CMake refuses an HDF5 without
-  `HDF5_IS_PARALLEL`. On Cray, load `cray-hdf5-parallel` and stage it with
-  `src/ffi/cpp/stage/phdf5_stage_cray.sh`; on OpenMPI sites use
-  `phdf5_stage_openmpi.sh`, an MPI build from conda-forge
-  (`hdf5=*=mpi_openmpi_*`) or spack (`hdf5+mpi`).
+  `HDF5_IS_PARALLEL`. On Cray, load `cray-hdf5-parallel` (pinned in
+  `config/perlmutter/ffi_mpi.sh`); on OpenMPI sites, point `-DHDF5_ROOT` at a
+  parallel HDF5 build from source (`config/local/setup_env.sh`), conda-forge
+  (`hdf5=*=mpi_openmpi_*`), or spack (`hdf5+mpi`).
 - **FFTW.** The host leg resolves its FFT engine at first use through the
   FFTW3 ABI ([which engine binds](../architecture/ffi_layout.md#3c-which-fft-engine-the-host-library-binds)).
   The FFTW prefix may reach CMake only as a `dlopen` hint, never as a
@@ -83,10 +82,10 @@ wheel pair. The system dependencies below are supplied by the site.
 |---|---|---|
 | Perlmutter | host | `config/perlmutter/build_ffi_host.sh` |
 | Perlmutter | CUDA | `config/perlmutter/build_ffi_cuda.sh` |
-| Perlmutter module | both | `config/perlmutter/module/build.sh`, which runs the two scripts above and seals ([publishing a module](perlmutter.md#publish)) |
+| Perlmutter runtime-image install & shared module | both | `config/perlmutter/install_deps.sh` (and `config/perlmutter/module/install_image_module.sh`; [publishing a module](perlmutter.md#publish)) |
+| Frontier | host / ROCm | `config/frontier/build_ffi_host.sh`, `config/frontier/build_ffi_rocm.sh` ([Frontier](frontier.md#build)) |
 | Frontera | host | `config/frontera/build_ffi_host.sh` |
 | a workstation, laptop or rented GPU box with only a driver | both | `config/local/build_ffi.sh`, `config/local/build_ffi_host.sh` (`config/local/README.md`) |
-| a Shifter container site | CUDA | `src/ffi/cpp/run_shifter.sh bash src/ffi/cpp/build.sh` |
 | anywhere else | host | `bash src/ffi/cpp/build_host.sh`, or CMake directly (below) |
 
 The generic `src/ffi/cpp/build_host.sh` hands over to the site recipe on
@@ -152,19 +151,18 @@ that file only.
   cuBLASMp 0.10 come from that venv, with an engine-private link stage at
   `<clone>/.build/cusolvermp`.
 - **Library search path.** Each leg's only search path is `$ORIGIN`, a
-  `DT_RUNPATH`, so the run environment decides every machine library.
+  `DT_RUNPATH`, so the recorded closure decides every machine library.
   `/opt/cray/pe/lib64` maps `libhdf5_parallel_gnu.so.310`, the LibSci
   SONAMEs and `libmpi_gnu.so.12` to the site defaults, which link a second
   MPI; `config/perlmutter/ffi_mpi.sh` therefore lists the pinned HDF5,
-  cray-mpich and LibSci directories (`LORRAX_PM_RUNTIME_LIB_DIRS`), and the
-  module puts them on `LD_LIBRARY_PATH` ahead of it, as both legs' verify
-  steps do. `cudatoolkit/13.2` also puts the HPC SDK's cuSOLVERMp 0.8 and
-  cuBLASMp 0.8 on `LD_LIBRARY_PATH` under the same SONAMEs as the staged
-  0.9.1 / 0.10 (found first, they fail the first distributed eigh with
-  `cusolverMpSyevd status=7`). A sealed bundle carries the staged pair
-  beside the legs and preloads it by exact path, so a run should use a
-  sealed pair; an unsealed build finds its private providers only on
-  `LD_LIBRARY_PATH`.
+  cray-mpich and LibSci directories (`LORRAX_PM_RUNTIME_LIB_DIRS`), which both
+  legs' build and verify steps record into `<leg>.closure.json`. Do not load
+  `cudatoolkit` modules at run time: they expose HPC SDK's older cuSOLVERMp
+  0.8 and cuBLASMp 0.8 under the same SONAMEs as the venv's pinned 0.9.1 / 0.10
+  (found first, they fail distributed eigh with `cusolverMpSyevd status=7`).
+  Because startup opens the recorded closure by exact path before loading
+  either leg, a conflicting `LD_LIBRARY_PATH` cannot silently substitute an
+  older library.
 - Build in a zero-GPU compute step
   ([the install page gives the `srun` line](perlmutter.md#build)).
 
@@ -234,9 +232,8 @@ SHA-256, `DT_SONAME` and family. Each name resolves from the first of:
 2. the directories the venv's JAX plugin loads its GPU libraries from (its
    RPATH/RUNPATH: the CUDA wheels, or the ROCm SDK wheels). JAX maps those
    before any leg opens, so the leg must bind the same copy;
-3. the pinned machine directories: MPI, parallel HDF5, LibSci (`ffi_mpi.sh`),
-   and on Perlmutter the toolkit's math and NCCL libraries, which serve a venv
-   without CUDA wheels such as the module's;
+3. the pinned machine directories: MPI, parallel HDF5, and LibSci
+   (`ffi_mpi.sh`);
 4. the needing library's own RPATH/RUNPATH.
 
 The process, compiler and driver runtime (libc, libstdc++, libgomp, libcuda)
@@ -285,7 +282,7 @@ GATE native-closure: got <what is mapped or found>; want <what the record says>;
 | `no closure record for …` | a leg built before this rule, or by a script that does not record | rebuild with the site's build script |
 | `stale closure record …` | the leg was rebuilt without its record, or a recorded file moved, was purged or was replaced (a module upgrade, a `uv sync` that changed the CUDA or ROCm wheels, a purged `.build`) | rebuild the leg |
 | `<leg> records mpi as … but <leg> (opened first) records …` | the two legs were built against different library sets | rebuild both legs in one environment |
-| `libcudart.so on LD_LIBRARY_PATH resolves to <file> …: a second copy of libcudart` (multi-node) | the site transport would dlopen a runtime other than the recorded one (below) | source the site's launch script (`config/perlmutter/gpu_env.sh`, `config/frontier/rocm_env.sh`) before `srun` |
+| `libcudart.so on LD_LIBRARY_PATH resolves to <file> …: a second copy of libcudart` (multi-node) | the site transport would dlopen a runtime other than the recorded one (below) | launch via `lorrax` (which stages the node-local shim automatically) or source `config/perlmutter/gpu_env.sh` / `config/frontier/gpu_env.sh` before `srun` |
 
 **Before the first collective.** A GPU process opens its device leg as
 start-up step 5e, after the backend exists and before the mesh creates the
@@ -298,13 +295,13 @@ closure already mapped it binds the recorded copy.
 unversioned name, which matches no loaded SONAME and so resolves only through
 the launch's `LD_LIBRARY_PATH`: libfabric's CUDA memory interface opens
 `libcudart.so`, its ROCr one `libhsa-runtime64.so`. `site.toml` lists them as
-`launch_libraries`. The site's launch script links each name to the run
-python's wheel runtime, first on `LD_LIBRARY_PATH` (`gpu_env.sh`,
-`rocm_env.sh`); a python without that wheel (the Perlmutter module, which
-records the toolkit runtime) leaves the path as the module sets it. On a
-multi-node step, step 5e refuses when a name's first match is not the recorded
-file of its family (`native_provider.check_launch_libraries`), before the
-transport can map a second runtime. This is the one place where
+`launch_libraries`. On Perlmutter, `lorrax` (`runtime.launch_env`, and
+`config/perlmutter/gpu_env.sh` for manual clone steps) links `libcudart.so` to
+the venv's CUDA wheel runtime inside node-local `/tmp` on multi-node steps; on
+Frontier, `config/frontier/gpu_env.sh` prepares the `libhsa-runtime64.so` link.
+On a multi-node step, step 5e refuses when a name's first match is not the
+recorded file of its family (`native_provider.check_launch_libraries`), before
+the transport can map a second runtime. This is the one place where
 `LD_LIBRARY_PATH` decides a mapped library, so it is checked rather than
 trusted.
 

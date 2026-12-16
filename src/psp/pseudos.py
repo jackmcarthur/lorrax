@@ -80,39 +80,65 @@ def load_pseudopotentials(work_dir: str = ".") -> dict:
 
 def load_pseudopotentials_agreed(
     pseudo_dir: str,
+    input_dir: str | None = None,
     *,
     mesh=None,
-    fallback_dirs: tuple[str, ...] | list[str] = (),
+    allow_fallback: bool = True,
+    fallback_dirs: tuple[str, ...] | list[str] | None = None,
+    return_source: bool = True,
+    return_searched: bool = False,
     stage: str = "psp.load_pseudopotentials",
-    return_source: bool = False,
 ):
     """Discover and parse ``*.upf`` on rank 0 once and broadcast to all ranks.
 
-    Avoids ``P``-rank Lustre MDS directory storms by running
-    :func:`load_pseudopotentials` strictly on rank 0 via
-    :func:`file_io.commit_state.rank0_read_payload` and broadcasting the
-    parsed objects to peer ranks.
+    Avoids P-way Lustre/CFS directory scans and repeated XML parsing across
+    MPI ranks.  When ``fallback_dirs`` is provided, searches those directories
+    in order if ``pseudo_dir`` contains no ``*.upf`` files; otherwise, when
+    ``allow_fallback=True``, falls back to ``<input_dir>/../qe/scf`` and
+    ``<input_dir>/../qe/nscf``.
+
+    Returns ``(pseudos, pseudo_source, searched)`` when ``return_searched=True``,
+    ``(pseudos, pseudo_source)`` when ``return_source=True`` (default), or
+    ``pseudos`` otherwise.
     """
     import pickle
     from file_io.commit_state import rank0_read_payload
 
+    pdir = os.fspath(pseudo_dir)
+    idir = os.fspath(input_dir) if input_dir is not None else pdir
+
     def _read():
-        src = os.path.abspath(pseudo_dir)
-        ps = load_pseudopotentials(pseudo_dir)
-        if not ps and fallback_dirs:
-            for fallback in fallback_dirs:
+        searched = [pdir]
+        src = os.path.abspath(pdir)
+        ps = load_pseudopotentials(pdir)
+        if not ps:
+            if fallback_dirs is not None:
+                fallbacks = tuple(os.fspath(d) for d in fallback_dirs)
+            elif allow_fallback:
+                fallbacks = (
+                    os.path.join(idir, "..", "qe", "scf"),
+                    os.path.join(idir, "..", "qe", "nscf"),
+                )
+            else:
+                fallbacks = ()
+            for fallback in fallbacks:
+                searched.append(fallback)
                 ps = load_pseudopotentials(fallback)
                 if ps:
                     src = os.path.abspath(fallback)
                     log.debug(f"Found pseudopotentials in {fallback}")
                     break
-        return pickle.dumps(ps), src
+        return pickle.dumps(ps), src, searched
 
-    raw_ps, pseudo_source = rank0_read_payload(
-        pseudo_dir, stage=stage, read=_read, mesh=mesh,
+    raw_ps, pseudo_source, searched = rank0_read_payload(
+        pdir, stage=stage, read=_read, mesh=mesh,
     )
-    loaded = pickle.loads(raw_ps)
-    return (loaded, pseudo_source) if return_source else loaded
+    ps = pickle.loads(raw_ps)
+    if return_searched:
+        return ps, pseudo_source, searched
+    if return_source:
+        return ps, pseudo_source
+    return ps
 
 
 # gaunt_pp (breit_salvage/gaunt_pp/build_correction.py) writes this line into

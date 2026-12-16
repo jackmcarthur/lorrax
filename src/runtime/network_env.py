@@ -109,8 +109,9 @@ def _collective_leg(env, platform):
 def _sockets_refusal(site, nodes, cause, step_network, leg):
     """Name why a profiled multi-node step would use sockets, and the relaunch."""
     placement = f'{nodes} nodes' if nodes is not None else 'multiple nodes'
-    relaunch = (f'Relaunch with `SLURM_NETWORK={step_network} srun ...` (`lx run` '
-                'exports it for every multi-node GPU step), and leave ' if step_network
+    relaunch = (f'Relaunch with `SLURM_NETWORK={step_network} srun ...` '
+                '(loading the LORRAX module or sourcing `lorrax-env.sh` exports it '
+                'automatically), and leave ' if step_network
                 else 'Leave ')
     return (f'Refusing multi-node {site} {leg.key} startup on {placement}: {cause}, so '
             f'{leg.collective_library.upper()} would run over TCP sockets. {relaunch}'

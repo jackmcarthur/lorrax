@@ -106,9 +106,9 @@ def run_checks(mesh):
     from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
     from ffi import fft as F
-    from runtime.padding import padded_mu_extent, round_up
+    from runtime.padding import padded_mu_extent
     from bse.bse_stack_matvec import build_bse_stack_matvec
-    from tdagw.model import (ZETA_G_SPEC, V_G_SPEC, assemble_td_model, build_td_agw_apply,
+    from tdagw.model import (V_BAR_SPEC, assemble_td_model, build_td_agw_apply,
                              dense_td_kernel, pad_td_state, strip_td_state, td_state_sharding)
 
     on_cpu = F.kconv_backend(mesh) != "mathdx"
@@ -116,9 +116,7 @@ def run_checks(mesh):
     rng = np.random.default_rng(20261016)
     psi, Wq, zeta, v, g0 = _synthetic(rng)
     nk = int(np.prod(KGRID))
-    p = int(np.prod(mesh.devices.shape))
     nmu_pad = padded_mu_extent(NMU, mesh)
-    nG_pad = round_up(NG, p)
     put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))
     gather = lambda x: np.asarray(multihost_utils.process_allgather(x, tiled=True))
 
@@ -126,11 +124,11 @@ def run_checks(mesh):
         psi_p = np.zeros((nk, NB, NS, nmu_pad), complex); psi_p[..., :NMU] = psi_h
         W_p = np.zeros((nmu_pad, nmu_pad) + KGRID, complex); W_p[:NMU, :NMU] = Wq_h
         W_R = np.fft.ifftn(W_p, axes=(2, 3, 4), norm="ortho")
-        z_p = np.zeros((nmu_pad, nG_pad), complex); z_p[:NMU, :NG] = zeta
-        v_p = np.zeros(nG_pad); v_p[:NG] = v_h
+        Vbar_p = np.zeros((nmu_pad, nmu_pad), complex)
+        Vbar_p[:NMU, :NMU] = np.einsum("uG,G,vG->uv", np.conj(zeta), v_h, zeta)
         return assemble_td_model(
             put(psi_p, P(None, None, None, "x")), put(W_R, P("x", "y", None, None, None)),
-            put(z_p, ZETA_G_SPEC), put(v_p, V_G_SPEC), mesh_xy=mesh, kgrid=KGRID,
+            put(Vbar_p, V_BAR_SPEC), mesh_xy=mesh, kgrid=KGRID,
             k_frac=np.zeros((nk, 3)), band_lo=0, n_bands=NB, n_rmu=NMU)
 
     st = td_state_sharding(mesh)
@@ -175,13 +173,16 @@ def run_checks(mesh):
 
     # G8: the BSE's own matvec on the same window (c = v = window, X = δρ).
     sh_X = NamedSharding(mesh, P(None, "x", "y", None))
-    Z = np.zeros((nmu_pad, nG_pad), complex); Z[:NMU, :NG] = zeta
-    vp = np.zeros(nG_pad); vp[:NG] = v
-    Vbar = np.einsum("uG,G,vG->uv", np.conj(Z), vp, Z)
     eps0 = put(np.zeros((nk, int(model["nb_pad"]))), P(None, None))
     Xb = put(np.moveaxis(pad_td_state(x, model), 1, -1), sh_X.spec)
-    bse_args = (model["psi_X"], model["psi_Y"], model["psi_X"], model["psi_Y"], eps0, eps0,
-                model["W_R"], put(Vbar, P("x", "y")), model["M"])
+    psi_c_Y_cX = jax.jit(
+        lambda a: a, out_shardings=NamedSharding(mesh, P(None, "x", None, "y"))
+    )(model["psi_Y"])
+    psi_v_X_vY = jax.jit(
+        lambda a: a, out_shardings=NamedSharding(mesh, P(None, "y", None, "x"))
+    )(model["psi_X"])
+    bse_args = (model["psi_X"], model["psi_Y"], psi_c_Y_cX, psi_v_X_vY, eps0, eps0,
+                model["W_R"], model["V_bar"])
     with arm():
         rpa = gather(build_bse_stack_matvec(mesh, *KGRID, kernel="rpa")(Xb, *bse_args))
         bse = gather(build_bse_stack_matvec(mesh, *KGRID, kernel="bse")(Xb, *bse_args))

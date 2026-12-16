@@ -44,6 +44,7 @@ from common.collectives import (all_gather_processes, gather_to_host,
                                 process_count, process_rank)
 from common.log import get_logger
 
+from .bse_deck import find_restart_file
 from .bse_densify import (W_HEAD_DENSIFY_MODES, _interpolate_bse_data_to_grid,
                           _parse_grid_spec, _read_lorrax_input_quietly,
                           _resolve_kgrid_fine, build_w_head_channel,
@@ -680,7 +681,7 @@ def estimate_restart_n_mu(
         rst = restart_file
         if rst is None and input_path:
             try:
-                from file_io.restart_bundle import _find_restart_file as _find_rst
+                from .bse_deck import find_restart_file as _find_rst
                 rst = _find_rst(input_path)
             except (OSError, ValueError, KeyError, RuntimeError):
                 rst = None
@@ -736,6 +737,7 @@ __all__ = [
     "check_band_window",
     "decimate_W_q_to_subgrid",
     "estimate_restart_n_mu",
+    "find_restart_file",
     "load_bse_data_from_restart_sharded",
     "make_w_densifier",
     "n_pad_transitions",

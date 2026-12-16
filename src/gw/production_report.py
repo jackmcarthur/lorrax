@@ -295,7 +295,7 @@ def parameter_rows(config) -> list[ParameterRow]:
             "SC loop",
             f"max {int(getattr(sc_cfg, 'max_iter', 30))}, tol {float(getattr(sc_cfg, 'tol_ev', 1e-4)):.0e} eV, "
             f"{getattr(sc_cfg, 'accelerator', 'anderson')}(m={int(getattr(sc_cfg, 'history_depth', 20))}), {kset_s}",
-            src("sc_max_iter", "sc_tol_ev", "sc_accelerator", "sc_history_depth", "sc_on_ibz"),
+            src("sc_max_iter", "sc_tol_ev", "sc_history_depth", "sc_on_ibz"),
         ))
         fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0)
         semi = str(getattr(sc_cfg, "semicore", "dft") or "dft")
@@ -354,7 +354,7 @@ def parameter_rows(config) -> list[ParameterRow]:
         if mpa is not None and getattr(mpa, "n_poles", None) is not None and (head is None or head.correction.value != "off"):
             rows.append(ParameterRow(
                 "head MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
-                src("mpa_n_poles", "mpa_sampling_schedule"),
+                "default",
             ))
     elif mode == "cd" and sig is not None:
         rows.append(ParameterRow(
@@ -377,7 +377,7 @@ def parameter_rows(config) -> list[ParameterRow]:
             lchunk = int(getattr(scr, "ladder_probe_chunk", 0) or 0)
             rows.append(ParameterRow(
                 "ladder W", f"{diag_val}, probe_chunk={'auto' if lchunk <= 0 else lchunk}",
-                src("screening_diagrams", "ladder_probe_chunk"),
+                src("screening_diagrams"),
             ))
 
     if head is not None:
@@ -416,9 +416,7 @@ def parameter_rows(config) -> list[ParameterRow]:
     if backend is not None:
         rcond = getattr(backend, "zeta_rcond", None)
         if rcond is not None:
-            ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
-            rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
-            rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
+            rows.append(ParameterRow("zeta_rcond", f"{float(rcond):.0e}", src("zeta_rcond")))
 
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)
@@ -434,7 +432,7 @@ def parameter_rows(config) -> list[ParameterRow]:
     if st_parts:
         rows.append(ParameterRow(
             "artifact store", ", ".join(st_parts),
-            src("restart_q_storage", "qp_rotations_k_storage", "write_wfn_h5"),
+            src("write_wfn_h5"),
         ))
     return rows
 
@@ -2550,27 +2548,50 @@ class GWProductionReport(ProductionReport):
                 note=f"{grid[0]}x{grid[1]}x{grid[2]} ({nk_red} IBZ), {n_bands} bands",
             ))
 
+        run_dir = str(getattr(config, "input_dir", ".") or ".")
+        explicit_ob = str(getattr(config.paths, "onebody_file", "") or "").strip()
+        onebody_cand = explicit_ob if explicit_ob else os.path.join(run_dir, "onebody.h5")
+
+        def _pick_onebody(comp: str, explicit_legacy: str | None, legacy_name: str) -> tuple[str, bool]:
+            if explicit_ob:
+                return explicit_ob, True
+            try:
+                from file_io.onebody import resolve_onebody_path
+                chosen, grp = resolve_onebody_path(
+                    run_dir, explicit_legacy, component=comp, legacy_name=legacy_name, mesh=None,
+                )
+                return chosen, bool(grp)
+            except Exception:
+                if getattr(self, "rank", 0) == 0 and os.path.isfile(onebody_cand):
+                    return onebody_cand, True
+                return (str(explicit_legacy) if explicit_legacy else os.path.join(run_dir, legacy_name)), False
+
         centroid_file = config.paths.centroids_file
         if centroid_file:
+            from file_io.paths import resolve_interp_points_path
+            resolved_c = resolve_interp_points_path(run_dir, centroid_file, current=False)
             closed = bool(getattr(centroids, "orbit_closed", True)) if centroids is not None else True
             c_note = "orbit-closed" if closed else "orbit open"
             specs.append(InputFileSpec(
-                "ISDF centroids", str(centroid_file), kind="centroids",
+                "ISDF interp. points", str(resolved_c), kind="centroids",
                 required=True, note=c_note,
             ))
         current = getattr(config.paths, "centroids_file_current", None)
         if current and not _same_path(current, centroid_file):
+            from file_io.paths import resolve_interp_points_path
+            resolved_cc = resolve_interp_points_path(run_dir, current, current=True)
             cur_closed = getattr(centroids, "transverse_orbit_closed", None) if centroids is not None else None
             c_note = "orbit open" if cur_closed is False else "orbit-closed"
             specs.append(InputFileSpec(
-                "current centroids", str(current), kind="centroids",
+                "current interp. points", str(resolved_cc), kind="centroids",
                 required=bool(getattr(config, "bispinor", False)), note=c_note,
             ))
 
-        kin_ion = getattr(config.paths, "kin_ion_file", None)
-        if kin_ion:
+        kin_ion_exp = getattr(config.paths, "kin_ion_file", None)
+        if kin_ion_exp or explicit_ob:
+            kin_path, _ = _pick_onebody("kin_ion", kin_ion_exp, "kin_ion.h5")
             specs.append(InputFileSpec(
-                "mean-field H0", str(kin_ion), kind="kin_ion",
+                "mean-field H0", str(kin_path), kind="kin_ion",
                 required=True, min_bands=b_prot, expected_nk=nk_tot, expected_nspinor=nspinor,
             ))
 
@@ -2591,15 +2612,16 @@ class GWProductionReport(ProductionReport):
         scr_src = str(getattr(scr_cfg, "source", "compute") or "compute").strip().lower()
         need_dipole = bool(head_on and not head_overridden and wcoul0_src == "s_tensor" and scr_src != "bgw_epsmat")
         need_eps0 = bool(head_on and not head_overridden and wcoul0_src == "epshead" and scr_src != "bgw_epsmat")
-        dipole = getattr(config.paths, "dipole_file", None) or os.path.join(config.input_dir, "dipole.h5")
-        if need_dipole or dipole:
+        dipole_exp = getattr(config.paths, "dipole_file", None)
+        dipole_path, _ = _pick_onebody("dipole", dipole_exp, "dipole.h5")
+        if need_dipole or dipole_path:
             specs.append(InputFileSpec(
-                "dipole matrix elements", str(dipole), kind="dipole",
+                "dipole matrix elements", str(dipole_path), kind="dipole",
                 required=need_dipole, min_bands=b_prot,
                 expected_nk=nk_tot, expected_nspinor=nspinor,
             ))
         if need_eps0:
-            eps0 = os.path.join(config.input_dir, "eps0mat.h5")
+            eps0 = os.path.join(run_dir, "eps0mat.h5")
             specs.append(InputFileSpec(
                 "BGW head eps0mat", eps0, kind="generic", required=True,
                 remedy="place eps0mat.h5 in the run directory or set `wcoul0_source = s_tensor`",
@@ -2608,10 +2630,11 @@ class GWProductionReport(ProductionReport):
         is_sc = getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent"
         sc_head = str(getattr(getattr(config, "sc", None), "head_update", "off") or "off")
         need_pt = bool(is_sc and sc_head == "parallel_transport")
-        transport = getattr(config.paths, "parallel_transport_file", None)
-        if need_pt or (is_sc and transport):
+        transport_exp = getattr(config.paths, "parallel_transport_file", None)
+        transport_path, _ = _pick_onebody("parallel_transport", transport_exp, "parallel_transport.h5")
+        if need_pt or (is_sc and transport_path):
             specs.append(InputFileSpec(
-                "Berry curvature", str(transport), kind="parallel_transport",
+                "Berry curvature", str(transport_path), kind="parallel_transport",
                 required=need_pt, min_bands=b_prot,
             ))
 
@@ -2626,7 +2649,9 @@ class GWProductionReport(ProductionReport):
         if getattr(config, "bispinor", False) and hall_f:
             specs.append(InputFileSpec(
                 "static Hall gauge", str(hall_f), kind="generic",
-                required=False, note=("ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"),
+                required=False,
+                note=("ok" if (getattr(self, "rank", 0) == 0 and os.path.exists(hall_f))
+                      else "absent -> sigma_H=0"),
             ))
         init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
         if init_rot:

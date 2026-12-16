@@ -62,7 +62,8 @@ def load_system(deck: TdDeck, mesh) -> TdSystem:
             bands=(int(v["system.ibndmin"]) - 1, int(v["system.ibndmax"])),
             dipole_file=v["lorrax.dipole_file"], eqp_file=v["lorrax.eqp_file"] or None,
             n_occ=int(v["system.ivbm"]), pair_rule=v["lorrax.pair_rule"],
-            gap_ev=float(v["lorrax.pair_gap_ev"]), zeta_file=v["lorrax.isdf_zeta"] or None,
+            gap_ev=float(v["lorrax.pair_gap_ev"]),
+            zeta_file=v["lorrax.isdf_zeta"] or None,  # deprecated, ignored by load_td_model
             eigenvectors_file=v["lorrax.check_eigenvectors"] or None,
             position_fix=bool(v["lorrax.dipole_position_fix"]),
             degeneracy_mode=v["lorrax.degeneracy_mode"] or None,
@@ -145,7 +146,7 @@ def build_self_energy(deck: TdDeck, system: TdSystem, mesh) -> SelfEnergyModel:
             v["lorrax.isdf_input"], mesh,
             bands=(int(v["system.ibndmin"]) - 1, int(v["system.ibndmax"])),
             wfn_file=os.path.join(v["control.files.indir"], "WFN.h5"),
-            zeta_file=v["lorrax.isdf_zeta"] or None,
+            zeta_file=v["lorrax.isdf_zeta"] or None,  # deprecated, ignored by load_td_model
             n_occ=None if v["system.ivbm"] is None else int(v["system.ivbm"]))
         return isdf_model(model, mesh, k_frac=system.hdr["kpts"],
                           rho_eq=system.ops.rho_eq, sex=terms in ("both", "sex"),

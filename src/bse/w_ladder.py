@@ -315,7 +315,7 @@ def build_ladder_resolvent(mesh_xy: Mesh, data: dict, *, include_w: bool = True,
     nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
     if not data.get("physical_branches", False):
         data.update(build_finite_q_data(
-            data, (0, 0, 0), mesh_xy, physical_branches=True, omit_M=True))
+            data, (0, 0, 0), mesh_xy, physical_branches=True))
     ensure_W_R(data, include_W=include_w, mesh_xy=mesh_xy)
     # Cache the matvec structurally (like head_resolvent._HEAD_MATVEC_CACHE)
     # so SC maps and repeated sweeps reuse ONE compiled GMRES/Arnoldi/moment
@@ -1550,7 +1550,7 @@ def sweep_q_wedge(
         with _timing.section("w_ladder.precond_diag"):
             dq = build_finite_q_data(
                 _psi_ring_view(data), q, mesh_xy,
-                physical_branches=physical, omit_M=physical)
+                physical_branches=physical)
             # Each physical branch has its own exact diagonal. The lifted
             # solve removes only the Hartree tile from that same operator.
             solve_dq = dict(dq)
@@ -2248,7 +2248,7 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path=N
             restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
             input_file=input_file, inject_head=False, inject_w_head=include_w,
             q0_head="diagonal", load_v_full=False, native_grid_only=True,
-            need_W=include_w, hoist_m=False, exchange_channel="singlet", w_series="w_rpa")
+            need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
         # This Gamma-only payload is owned here. Supplied data is borrowed,
         # including a body's already prepared W_R, and is never donated here.
         if include_w:
@@ -2273,7 +2273,7 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path=N
         n_cond_pad=int(data["n_cond_pad"]),
         n_val_pad=int(data["n_val_pad"]))
     head_data = build_finite_q_data(_psi_ring_view(data), (0, 0, 0), mesh_xy,
-                                    physical_branches=True, omit_M=True)
+                                    physical_branches=True)
     head_op = build_head_operator(mesh_xy, head_data, include_w=include_w)
     return head_op, head_data, d_pair, delta_cv
 
@@ -2435,7 +2435,7 @@ def compute_wc_qwedge(
             restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
             input_file=input_file, inject_head=False, inject_w_head=include_w,
             q0_head="diagonal", load_v_full=False, load_v_qirr=True,
-            native_grid_only=True, need_W=include_w, hoist_m=False,
+            native_grid_only=True, need_W=include_w,
             exchange_channel="singlet", w_series="w_rpa")
         # The public facade owns this restart read; no caller can retain W_q.
         # Per-q diagonals and the optional later head share the small saved q=0

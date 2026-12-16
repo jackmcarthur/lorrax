@@ -499,7 +499,6 @@ def _production_payload(f, mesh):
     import jax
     import jax.numpy as jnp
     from bse.bse_ring_comm import make_bse_shardings
-    from bse.bse_preconditioner import compute_pair_amplitude
     from bse.bse_gmres import ensure_W_R
     sh = make_bse_shardings(mesh)
     p = int(mesh.shape['x'])
@@ -518,8 +517,6 @@ def _production_payload(f, mesh):
         eps_v=put(np.pad(f['eps_v'], ((0, 0), (0, nv-f['nv']))), sh.eps),
         V_q_full=put(V, sh.W), V_q0=put(V[..., 0, 0, 0], sh.V),
         W_q=put(W, sh.W), n_cond_pad=nc, n_val_pad=nv)
-    data['M'] = jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(data['psi_c_X'], data['psi_v_X']), sh.M)
     ensure_W_R(data, True, mesh)
     return data, sh
 

@@ -158,6 +158,10 @@ _L3_MODULES = frozenset({
     # the ordered process end every P > 1 entry point gets (threading shutdown
     # hook + sys.monitoring exit status); stdlib-only, consumed only by ``runtime``
     "runtime.ordered_exit",
+    # stdlib-only per-rank launch environment (line buffering, GPU/core binding,
+    # MPICH_GPU_SUPPORT_ENABLED=0, CUDA_CACHE_PATH, cudart shim); consumed by
+    # ``cli`` and ``runtime.bootstrap`` before any JAX/MPI/GPU init
+    "runtime.launch_env",
     # the cross-process service and its one policy client
     "common.collectives", "centroid.distribution",
     # movement primitives.  Named, owned patterns — NOT generic ``shard_map``
@@ -243,6 +247,10 @@ _L2_MODULES = frozenset({
     "common.spectral_closure",  # where that truncation is allowed to land
     "common.pivoted_cholesky",  # row selection + numerical certificates
     "centroid.kmeans_isdf",    # density-weighted Lloyd loop under a metric
+    "centroid.face_grid",      # FACE NUFFT sampling/pullback & agreed-room helpers
+    "centroid.face_gram",      # FACE tiled TRS + Hermitian owner Gram
+    "centroid.face_split",     # FACE load-balanced owner Cholesky & probe split
+    "centroid.face_projection",  # FACE band-parallel probe projection
 })
 # ``common.minimax`` was here ("minimax quadrature: a Remez problem").  It is
 # the ``minimax`` SERVICE now — ``services/minimax/src/minimax/solver.py`` —
@@ -734,7 +742,7 @@ _DRIVER_MAIN_STATEMENTS = {
     "gw.gw_jax": (("main", "_run_gw_stages"), 53),
     "bse.bse_jax": (("main",), 15),
     "bse.exciton_bands": (("main",), 283),
-    "bandstructure.htransform": (("main",), 92),
+    "bandstructure.htransform": (("main",), 91),
     "gw.kin_ion_io": (("main",), 98),
     "psp.get_dipole_mtxels": (("main",), 130),
     "tdagw.tdgw_jax": (("main",), 12),

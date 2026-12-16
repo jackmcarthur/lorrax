@@ -89,7 +89,7 @@ if TYPE_CHECKING:
 	from typing import Any
 	_LAZY: Any = None
 	np = jax = jnp = _LAZY
-	load_kin_ion_submatrix = load_centroid_basis = refuse_lattice_rows = _LAZY
+	load_kin_ion_submatrix = load_centroid_basis = _LAZY
 	WfnLoader = get_enk_bandrange = _LAZY
 	ComputeMode = HeadCorrection = LorraxConfig = QPSolver = _LAZY
 	ScreeningDiagrams = coerce_screening_diagrams = _LAZY
@@ -126,7 +126,7 @@ def _load_deps():
 	import jax
 	import jax.numpy as jnp
 	from file_io import (
-	    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
+	    load_kin_ion_submatrix, load_centroid_basis,
 	)
 	from wfn_loader import WfnLoader
 	from common.wfn_transforms import get_enk_bandrange
@@ -341,8 +341,12 @@ def _open_production_report(args):
             _config_provenance.append(text)
     print0 = _config_print
     config = LorraxConfig.from_input_file(args.input, print_fn=print0)
-    require_deck_keys(config.raw_input_keys, "number_bands", "band_request",
-                      "centroids_file")
+    _req_keys = (
+        ("number_bands", "band_request")
+        if bool(getattr(config, "do_preprocessing", False))
+        else ("number_bands", "band_request", "centroids_file")
+    )
+    require_deck_keys(config.raw_input_keys, *_req_keys)
     # The bispinor carrier travels with every output file (text headers and
     # sigma_mnk.h5); the restart bundle stamps it on its own.
     from common.four_current_model import PAULI_FOUR_CURRENT_REPRESENTATION
@@ -595,6 +599,225 @@ def _expand_q_grid_only(sym):
     return SymMaps.expand_q_grid_only(sym)
 
 
+def _emit_report_lines(report, lines) -> None:
+    """Emit structured checklist lines to ``report`` (or ``log.info`` when detached)."""
+    if report is not None and hasattr(report, "emit_lines"):
+        report.emit_lines(lines)
+        return
+    for ln in lines:
+        log.info(ln)
+
+
+def _run_do_preprocessing_if_needed(
+    config, wfn, sym, material_class, mesh_xy, report, print0,
+):
+    """Run inline ``interp_points`` and ``onebody.h5`` generation when ``do_preprocessing`` is active."""
+    if not bool(getattr(config, "do_preprocessing", False)):
+        return config
+    from dataclasses import replace as _dc_replace
+    from common.production_report import emit_milestone
+    from file_io.paths import ONEBODY_FILENAME
+    from .restart_state import format_preprocessing_checklist, probe_preprocessing_state
+
+    config_probe = config.with_band_request(wfn, lambda *a, **k: None)
+    pre_plan = probe_preprocessing_state(
+        config_probe, wfn=wfn, sym=sym, mesh_xy=mesh_xy,
+    )
+    _emit_report_lines(
+        report,
+        format_preprocessing_checklist(pre_plan, base_dir=config.input_dir),
+    )
+
+    c_path = pre_plan.resolved_interp_points_charge
+    cc_path = pre_plan.resolved_interp_points_current
+    ob_path = pre_plan.resolved_onebody_path
+    ran_any = False
+
+    if pre_plan.need_interp_points_charge:
+        from centroid.kmeans_cli import run_interp_points_in_process
+        rec_c = run_interp_points_in_process(
+            input_file=config.input_file,
+            output_dir=config.input_dir,
+            wfn=wfn,
+            mesh=mesh_xy,
+            density_mode="scalar",
+            n_centroids="auto",
+            refine="auto",
+        )
+        c_path = rec_c["path"]
+        ran_any = True
+        _ref_note = (
+            f"Coulomb refined (J {rec_c['j_start']:.3e} -> {rec_c['j_end']:.3e})"
+            if rec_c.get("refined") else (rec_c.get("refine_reason") or "k-means")
+        )
+        emit_milestone(
+            "Generated charge interpolation points",
+            elapsed_s=float(rec_c.get("elapsed_s", 0.0)),
+            details=(
+                ("written to", os.path.abspath(c_path)),
+                ("points", f"{int(rec_c['n_points'])} ({_ref_note})"),
+            ),
+        )
+
+    if pre_plan.need_interp_points_current:
+        from centroid.kmeans_cli import run_interp_points_in_process
+        rec_cc = run_interp_points_in_process(
+            input_file=config.input_file,
+            output_dir=config.input_dir,
+            wfn=wfn,
+            mesh=mesh_xy,
+            density_mode="current",
+            n_centroids="auto",
+            refine="auto",
+        )
+        cc_path = rec_cc["path"]
+        ran_any = True
+        _ref_note_c = (
+            f"Coulomb refined (J {rec_cc['j_start']:.3e} -> {rec_cc['j_end']:.3e})"
+            if rec_cc.get("refined") else (rec_cc.get("refine_reason") or "k-means")
+        )
+        emit_milestone(
+            "Generated current interpolation points (4c)",
+            elapsed_s=float(rec_cc.get("elapsed_s", 0.0)),
+            details=(
+                ("written to", os.path.abspath(cc_path)),
+                ("points", f"{int(rec_cc['n_points'])} ({_ref_note_c})"),
+            ),
+        )
+
+    if pre_plan.need_onebody_groups:
+        from psp.get_onebody_mtxels import run_onebody_in_process
+        ob_target = os.path.join(config.input_dir, ONEBODY_FILENAME)
+        rec_ob = run_onebody_in_process(
+            config=config_probe,
+            input_file=config.input_file,
+            out_path=ob_target,
+            wfn=wfn,
+            sym=sym,
+            mesh=mesh_xy,
+            components=pre_plan.need_onebody_groups,
+            with_hall=bool(config.bispinor),
+            sys_dim=int(config.sys_dim),
+            log_fn=print0,
+        )
+        ob_path = rec_ob.out_path
+        ran_any = True
+        emit_milestone(
+            f"Built {os.path.basename(ob_path)}",
+            elapsed_s=float(rec_ob.elapsed_s),
+            details=(
+                ("written to", os.path.abspath(ob_path)),
+                ("groups", ", ".join(f"/{g}" for g in rec_ob.components_written)),
+            ),
+        )
+
+    if ran_any:
+        release_stage_caches()
+
+    new_paths = config.paths
+    updates = {}
+    if c_path:
+        updates["centroids_file"] = c_path
+    if cc_path:
+        updates["centroids_file_current"] = cc_path
+    if ob_path:
+        updates["onebody_file"] = ob_path
+    if updates:
+        new_paths = _dc_replace(new_paths, **updates)
+        config = _dc_replace(config, paths=new_paths)
+    return config
+
+
+def _resolve_onebody_paths_for_run(config, mesh_xy):
+    """Resolve ``onebody.h5`` component paths (with legacy standalone fallbacks)."""
+    from dataclasses import replace as _dc_replace
+    from file_io.onebody import resolve_onebody_path
+    from file_io.paths import ONEBODY_FILENAME
+
+    run_dir = config.input_dir
+    raw_keys = getattr(config, "raw_input_keys", frozenset()) or frozenset()
+    ob_explicit = str(getattr(config.paths, "onebody_file", "") or "").strip() or None
+
+    kin_exp = ob_explicit or (
+        config.paths.kin_ion_file if "kin_ion_file" in raw_keys else None
+    )
+    kin_path, kin_grp = resolve_onebody_path(
+        run_dir, kin_exp, component="kin_ion", legacy_name="kin_ion.h5", mesh=mesh_xy,
+    )
+    pt_exp = ob_explicit or (
+        config.paths.parallel_transport_file if "parallel_transport_file" in raw_keys else None
+    )
+    pt_path, pt_grp = resolve_onebody_path(
+        run_dir, pt_exp, component="parallel_transport",
+        legacy_name="parallel_transport.h5", mesh=mesh_xy,
+    )
+    updates = {}
+    if kin_path != config.paths.kin_ion_file:
+        updates["kin_ion_file"] = kin_path
+    if pt_path != config.paths.parallel_transport_file:
+        updates["parallel_transport_file"] = pt_path
+    if not ob_explicit:
+        for cand_p, cand_g in ((kin_path, kin_grp), (pt_path, pt_grp)):
+            if cand_g and os.path.basename(cand_p) == ONEBODY_FILENAME:
+                updates["onebody_file"] = cand_p
+                break
+    if bool(getattr(config, "bispinor", False)):
+        hall_cur = getattr(config.paths, "static_gauge_hall_file", None)
+        hall_exp = ob_explicit or (
+            hall_cur if "static_gauge_hall_file" in raw_keys else None
+        )
+        hall_path, hall_grp = resolve_onebody_path(
+            run_dir, hall_exp, component="hall",
+            legacy_name="static_gauge_hall.h5", mesh=mesh_xy,
+        )
+        if hall_grp and hall_path != hall_cur:
+            updates["static_gauge_hall_file"] = hall_path
+    if updates:
+        config = _dc_replace(config, paths=_dc_replace(config.paths, **updates))
+    return config
+
+
+def _probe_and_report_restart_plan(
+    config, *, wfn, sym, meta, band_slices, centroid_basis,
+    tensors_filename, tmp_dir, mesh_xy, report,
+):
+    """Run the structured restart probe, emit ``RESTART CHECKLIST``, and resolve effective ``config.restart``."""
+    from dataclasses import replace as _dc_replace
+    from .restart_state import (
+        RestartMode,
+        format_restart_checklist,
+        probe_restart_state,
+        restart_plan_summary_json,
+    )
+
+    plan = probe_restart_state(
+        config,
+        wfn=wfn,
+        sym=sym,
+        meta=meta,
+        band_slices=band_slices,
+        centroid_basis=centroid_basis,
+        tensors_filename=tensors_filename,
+        tmp_dir=tmp_dir,
+        mesh_xy=mesh_xy,
+    )
+    log.debug("  [restart_state] %s", restart_plan_summary_json(plan))
+    if plan.mode is not RestartMode.OFF or plan.fatal_errors:
+        _emit_report_lines(
+            report,
+            format_restart_checklist(plan, base_dir=config.input_dir),
+        )
+    if plan.fatal_errors:
+        raise RuntimeError(
+            "GATE restart_preflight: " + "; ".join(plan.fatal_errors)
+        )
+    if plan.mode is not RestartMode.OFF:
+        effective_restart = bool(plan.reuse_isdf_tensors)
+        if bool(config.restart) != effective_restart:
+            config = _dc_replace(config, restart=effective_restart)
+    return config, plan
+
+
 def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_provenance):
     """Produce wavefunctions, symmetry, centroid basis and output paths."""
     _load_deps()
@@ -616,6 +839,9 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     log.debug(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
     config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
+    config = _run_do_preprocessing_if_needed(
+        config, wfn, sym, material_class, mesh_xy, report, print0)
+    config = _resolve_onebody_paths_for_run(config, mesh_xy)
     # Prewarm kgrid + mode-10 plane FFT immediately; defer cuBLASDx fourier_pair
     # until after non-orbit-closed / ordered_optical sym resolution so we never
     # compile two ~10 s cuBLASDx cubins when sym changes.
@@ -626,13 +852,6 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     if config.bispinor and config.paths.centroids_file_current:
         centroid_sets.append(load_centroid_basis(
             config.paths.centroids_file_current, wfn.fft_grid, sym=sym))
-    # Rows on a lattice other than the FFT box run on the charge set of a
-    # scalar or spinor deck; the bispinor path (the current set and the
-    # four-current charge carrier) reads FFT-box cells only.
-    if config.bispinor:
-        for basis in centroid_sets:
-            refuse_lattice_rows(basis.lattice, wfn.fft_grid,
-                                f"lorrax-gw bispinor ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
         log.warning(
@@ -677,9 +896,15 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     n_rmu = centroid_basis.n_rmu
     tmp_dir = os.path.join(input_dir, "tmp")
     os.makedirs(tmp_dir, exist_ok=True)
+    from file_io.paths import resolve_interactions_path
     from file_io.restart_bundle import refuse_tmp_on_dvs
+    from .restart_state import RestartMode
     refuse_tmp_on_dvs(tmp_dir, config)
-    tensors_filename = os.path.join(tmp_dir, f"isdf_tensors_{n_rmu}.h5")
+    _rmode = getattr(config, "restart_mode", RestartMode.ON if config.restart else RestartMode.OFF)
+    _want_reuse = _rmode in (RestartMode.ON, RestartMode.AUTO, RestartMode.DO_PREPROCESSING)
+    tensors_filename = resolve_interactions_path(
+        tmp_dir, n_rmu=n_rmu, for_write=(not _want_reuse),
+    )
     print_system_summary(
         n_rmu=n_rmu, fft_grid=wfn.fft_grid,
         cell_volume=wfn.cell_volume,
@@ -702,8 +927,8 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
 
 def _report_sampling_and_bands(
         band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,
-        report, sym, wfn, zeta_fit_edge):
-    """Produce DFT band energies and report the sampled system."""
+        report, sym, wfn, zeta_fit_edge, *, tensors_filename=None, tmp_dir=None):
+    """Produce DFT band energies, resolve restart plan, and report the sampled system."""
     _p_x = int(mesh_xy.devices.shape[0])
     _p_y = int(mesh_xy.devices.shape[1])
     _nbs = int(meta.nb_sigma)
@@ -739,10 +964,23 @@ def _report_sampling_and_bands(
         config=config, wfn=wfn, band_slices=band_slices,
         zeta_ranges=_zeta_ranges, centroids=centroid_basis,
         meta=meta, material_class=material_class)
+    if tensors_filename is not None and tmp_dir is not None:
+        config, _restart_plan = _probe_and_report_restart_plan(
+            config,
+            wfn=wfn,
+            sym=sym,
+            meta=meta,
+            band_slices=band_slices,
+            centroid_basis=centroid_basis,
+            tensors_filename=tensors_filename,
+            tmp_dir=tmp_dir,
+            mesh_xy=mesh_xy,
+            report=report,
+        )
     report.memory_and_routing_plan(
         config=config, meta=meta, band_slices=band_slices,
         mesh_xy=mesh_xy, sym=sym, wfn=wfn)
-    return (enk_dft)
+    return (enk_dft, config)
 
 
 def _close_isdf_restart_sessions(isdf, *, error: BaseException | None = None) -> bool:
@@ -891,11 +1129,12 @@ def _prepare_isdf_carriers(
                 "produced (Σ^B would be silently dropped).  Check "
                 "centroids_file_current and, on restart, that the restart "
                 "file carries psi_parent_y_transverse.")
+        from file_io.paths import resolve_v_bispinor_path
         from .v_q_bispinor import bispinor_v_source
         # The V file, or under write_restart_tensors = false the V this process
         # holds for that path (v_q_bispinor.ResidentBispinorV).
         bispinor_v_q_path = (
-            bispinor_v_source(os.path.join(tmp_dir, 'v_q_bispinor.h5'))
+            bispinor_v_source(resolve_v_bispinor_path(tmp_dir, for_write=False))
             if wfns_transverse is not None else None
         )
         from file_io.commit_state import rank0_read_payload
@@ -2137,8 +2376,13 @@ def _write_gw_results(
         if results.sigma_kset == SIGMA_KSET_STAR_WEDGE:
             rotation_U = _sm.unfold_star_wedge_to_full_bz(sym, rotation_U)
             rotation_E = np.asarray(_sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
+        from file_io.paths import SIGMA_MNK_FILENAME
+        from file_io.qp_wfn import QP_ROTATIONS_GROUP
         _t_rot = time.perf_counter()
-        _rot_path = os.path.join(input_dir, "qp_wfn_rotations.h5")
+        _rot_path = (
+            getattr(results, "sigma_omega_h5_path", None)
+            or os.path.join(input_dir, SIGMA_MNK_FILENAME)
+        )
         write_qp_rotations_artifact(
             _rot_path,
             U_mnk=rotation_U, E_qp_ry=rotation_E,
@@ -2148,12 +2392,13 @@ def _write_gw_results(
             print_fn=print0, mesh=mesh_xy,
             qp_solver=getattr(qp_solver, "value", qp_solver),
             qp_energy_definition=semantics.energy_definition,
-            sigma_eval_provenance=semantics.sigma_evaluation_provenance)
+            sigma_eval_provenance=semantics.sigma_evaluation_provenance,
+            group=QP_ROTATIONS_GROUP)
         from common.production_report import emit_file_written
         _u_sh = " x ".join(str(int(d)) for d in np.shape(rotation_U))
         _e_sh = " x ".join(str(int(d)) for d in np.shape(rotation_E))
         emit_file_written(
-            "qp_wfn_rotations.h5",
+            f"{os.path.basename(_rot_path)} (/{QP_ROTATIONS_GROUP})",
             os.path.abspath(_rot_path),
             elapsed_s=time.perf_counter() - _t_rot,
             dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",
@@ -2287,7 +2532,9 @@ def _published_artifacts(rows):
     def manifest():
         from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
         ok, lines = True, []
-        for label, path, required in rows:
+        for row in rows:
+            label, path, required = row[:3]
+            req_group = row[3] if len(row) > 3 else None
             if path is None:
                 lines.append(f"    {label}: not requested")
                 continue
@@ -2304,13 +2551,17 @@ def _published_artifacts(rows):
                         state = f"committed={committed}"
                         if committed != 1:
                             ok = False
+                    if req_group is not None and req_group not in h5:
+                        state = f"{state}, missing /{req_group}"
+                        if required:
+                            ok = False
             except Exception as exc:              # unreadable is not published
                 state = f"unreadable ({type(exc).__name__})"
                 ok = False
             lines.append(f"    {label}: {state} ({path})")
         return {"ok": ok, "lines": lines}
 
-    key = next((str(path) for _, path, _ in rows if path is not None), "gw_artifacts")
+    key = next((str(row[1]) for row in rows if row[1] is not None), "gw_artifacts")
     got = rank0_read(key, stage="gw.published_artifacts", read=manifest)
     log.debug("  published artifacts:")
     for line in got["lines"]:
@@ -2326,14 +2577,32 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
         return []
     raw_columns = getattr(
         sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
+    from file_io.paths import (
+        ONEBODY_FILENAME,
+        SIGMA_MNK_FILENAME,
+        resolve_qp_rotations_path,
+        resolve_v_bispinor_path,
+        resolve_zeta_path,
+    )
+    _ob_path = str(getattr(config.paths, "onebody_file", "") or "").strip()
+    if not _ob_path and os.path.isfile(os.path.join(input_dir, ONEBODY_FILENAME)):
+        _ob_path = os.path.join(input_dir, ONEBODY_FILENAME)
+    _dip_path = (
+        _ob_path if (_ob_path and os.path.isfile(_ob_path))
+        else os.path.join(input_dir, "dipole.h5")
+    )
+    _rot_display = (
+        sigma_omega_h5_path
+        if (sigma_omega_h5_path and os.path.exists(sigma_omega_h5_path))
+        else resolve_qp_rotations_path(input_dir)
+    )
     _file_rows = [
         ("input deck", "read", args.input),
         ("DFT wavefunctions", "read", config.paths.wfn_file),
-        ("ISDF centroids", "read", config.paths.centroids_file),
-        ("mean-field Hamiltonian", "read", config.paths.kin_ion_file),
-        ("long-wave dipoles", "read" if os.path.exists(os.path.join(
-            input_dir, "dipole.h5")) else "absent",
-         os.path.join(input_dir, "dipole.h5")),
+        ("ISDF interp. points", "read", config.paths.centroids_file),
+        ("one-body / kin_ion", "read", config.paths.kin_ion_file),
+        ("long-wave dipoles", "read" if os.path.exists(_dip_path) else "absent",
+         _dip_path),
         # Its raw (no band tail) columns are named under Dynamic Sigma.
         ("self-energy table" + (" (+ raw columns)" if raw_columns else ""),
          "written" if os.path.exists(
@@ -2345,29 +2614,34 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
         (EQP1_FILE_ROLE,
          "written" if os.path.exists(
             config.paths.eqp1_file) else "absent", config.paths.eqp1_file),
-        (QP_ROTATIONS_FILE_ROLE, "written" if os.path.exists(
-            os.path.join(input_dir, "qp_wfn_rotations.h5")) else "absent",
-         os.path.join(input_dir, "qp_wfn_rotations.h5")),
+        (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
+         if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE,
+         "written" if os.path.exists(_rot_display) else "absent",
+         _rot_display),
     ]
-    if os.path.exists(config.paths.parallel_transport_file):
+    if os.path.exists(config.paths.parallel_transport_file) and (
+            os.path.realpath(str(config.paths.parallel_transport_file))
+            != os.path.realpath(str(config.paths.kin_ion_file))):
         _file_rows.insert(5, ("Berry curvature [A_k, Sigma_k]", "read",
                               config.paths.parallel_transport_file))
     if config.restart or (getattr(config, "write_restart_tensors", True)
                           and os.path.exists(tensors_filename)):
-        _file_rows.insert(5, ("ISDF restart tensors (V, W0)",
+        _file_rows.insert(5, ("ISDF interactions (V, W0)",
                               "read" if config.restart else "written", tensors_filename))
     _tmp_dir = os.path.dirname(tensors_filename)
-    _zeta_h5 = os.path.join(_tmp_dir, "zeta_q.h5")
+    _zeta_h5 = resolve_zeta_path(_tmp_dir, mu_l=0, for_write=False)
     if os.path.exists(_zeta_h5):
         _file_rows.insert(5, ("ISDF zeta basis",
-                              "read" if config.restart else "written", _zeta_h5))
+                              "read" if (config.restart and not bool(config.write_zeta_file)) else "written",
+                              _zeta_h5))
     if config.bispinor:
         for _mu_l in (1, 2, 3):
-            _zt = os.path.join(_tmp_dir, f"zeta_q_mu{_mu_l}.h5")
+            _zt = resolve_zeta_path(_tmp_dir, mu_l=_mu_l, for_write=False)
             if os.path.exists(_zt):
                 _file_rows.append((f"transverse zeta (mu_L={_mu_l})",
-                                   "read" if config.restart else "written", _zt))
-        _vq_bi = os.path.join(_tmp_dir, "v_q_bispinor.h5")
+                                   "read" if (config.restart and not bool(config.write_zeta_file)) else "written",
+                                   _zt))
+        _vq_bi = resolve_v_bispinor_path(_tmp_dir, for_write=False)
         if os.path.exists(_vq_bi):
             _file_rows.append(("4-current bare Coulomb V_q",
                                "read" if config.restart else "written", _vq_bi))
@@ -2413,7 +2687,7 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
             os.path.realpath(str(config.paths.centroids_file_current))
             != os.path.realpath(str(config.paths.centroids_file))):
         _file_rows.insert(3, (
-            "current centroids", "read", config.paths.centroids_file_current))
+            "current interp. points", "read", config.paths.centroids_file_current))
     if sigma_omega_h5_path:
         _file_rows.append((
             "dynamic Sigma spectrum",
@@ -2774,9 +3048,10 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
 		    lattice=centroid_basis.lattice)
 		(
-		    enk_dft) = _report_sampling_and_bands(
+		    enk_dft, config) = _report_sampling_and_bands(
 		    band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,
-		    report, sym, wfn, zeta_fit_edge)
+		    report, sym, wfn, zeta_fit_edge,
+		    tensors_filename=tensors_filename, tmp_dir=tmp_dir)
 		q0_certificates = []
 		head_resolver = HeadResolver(
 			config, input_dir, wfn, sym, meta, print0,
@@ -2877,12 +3152,12 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		]
 		if sc_result is not None:
 		    # The SC writer validates each private sibling before atomic replace.
-		    # Requiring both final names in the existing completion manifest makes
-		    # the report's terminal status the bundle receipt: a process killed
-		    # between the two replacements leaves no completed-run claim.
+		    # Requiring sigma_mnk.h5 + /qp_rotations in the completion manifest makes
+		    # the report's terminal status the bundle receipt.
 		    _completion_artifacts.append((
 		        "SC QP rotations",
-		        os.path.join(input_dir, "qp_wfn_rotations.h5"), True))
+		        sigma_omega_h5_path or os.path.join(input_dir, "sigma_mnk.h5"),
+		        True, "qp_rotations"))
 		if bool(config.debug.write_wfn_h5):
 		    _completion_artifacts.append((
 		        "SC QP WFN" if sc_result is not None else "QP WFN (one-shot)",

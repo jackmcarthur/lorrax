@@ -227,8 +227,7 @@ def _args(**over):
 
 def test_auto_count_policy_and_settings():
     validate_mode_policy(_args())
-    with pytest.raises(ValueError, match="charge count rule"):
-        validate_mode_policy(_args(density_mode="current"))
+    validate_mode_policy(_args(density_mode="current"))
     with pytest.raises(ValueError, match="--sketch-rows"):
         validate_mode_policy(_args(sketch_rows=512))
     with pytest.raises(ValueError, match="--semicore-bands"):
@@ -328,9 +327,8 @@ def test_rule_from_densities_and_its_block():
 def test_start_and_starts_policy():
     validate_mode_policy(_args(start="density", refine="coulomb", starts=3))
     validate_mode_policy(_args(start="auto", refine="coulomb", starts=2))
-    with pytest.raises(ValueError, match="--start density"):
-        validate_mode_policy(_args(n_centroids=64, start="density",
-                                   density_mode="current", no_symmetries=False))
+    validate_mode_policy(_args(n_centroids=64, start="density",
+                               density_mode="current", no_symmetries=False))
     with pytest.raises(ValueError, match="--starts"):
         validate_mode_policy(_args(starts=2))                  # no refinement
     with pytest.raises(ValueError, match="--starts"):

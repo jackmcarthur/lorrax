@@ -110,23 +110,31 @@ def _apply(mesh, ops, *, pair=None):
     from bse import bse_stack_matvec as B
     put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))
     n_c, n_v, nk = ops["X"].shape[1], ops["X"].shape[2], ops["X"].shape[3]
-    args = (put(ops["pc"], P(None, None, None, "x")), put(ops["pcY"], P(None, None, None, "y")),
-            put(ops["pvX"], P(None, None, None, "x")), put(ops["pv"], P(None, None, None, "y")),
-            put(np.zeros((nk, n_c)), P(None, None)), put(np.zeros((nk, n_v)), P(None, None)),
-            put(ops["W_R"], P("x", "y", None, None, None)), put(np.zeros((N_MU, N_MU), complex), P("x", "y")),
-            put(np.zeros((nk, n_c, n_v, N_MU), complex), P(None, "x", "y", None)))
+    ec0 = put(np.zeros((nk, n_c)), P(None, None))
+    ev0 = put(np.zeros((nk, n_v)), P(None, None))
+    W_R = put(ops["W_R"], P("x", "y", None, None, None))
+    V0 = put(np.zeros((N_MU, N_MU), complex), P("x", "y"))
     X = put(ops["X"], P(None, "x", "y", None))
     if pair is None:
-        out = B.build_bse_stack_matvec(mesh, *KGRID, kernel="bse")(X, *args)
+        tda_args = (put(ops["pc"], P(None, None, None, "x")), put(ops["pv"], P(None, None, None, "y")),
+                    put(ops["pc"], P(None, "x", None, "y")), put(ops["pv"], P(None, "y", None, "x")),
+                    ec0, ev0, W_R, V0)
+        out = B.build_bse_stack_matvec(mesh, *KGRID, kernel="bse")(X, *tda_args)
     else:
+        pair_args = (put(ops["pc"], P(None, None, None, "x")), put(ops["pcY"], P(None, None, None, "y")),
+                     put(ops["pvX"], P(None, None, None, "x")), put(ops["pv"], P(None, None, None, "y")),
+                     ec0, ev0, W_R, V0)
         partner, s = pair
         if partner:
             out = B.build_bse_stack_pair_matvec(mesh, *KGRID, kernel="bse", partner=True)(
                 X, put(ops["Yc"], P(None, "x", "y", None)), put(np.asarray(s, complex), P()),
-                *args, args[-1])
+                *pair_args,
+                put(ops["pc"], P(None, None, None, "y")),
+                put(ops["pv"], P(None, None, None, "x")),
+                put(ops["pvX"], P(None, None, None, "y")))
         else:
             out = B.build_bse_stack_pair_matvec(mesh, *KGRID, kernel="bse")(
-                X, put(np.asarray(s, complex), P()), *args)
+                X, put(np.asarray(s, complex), P()), *pair_args)
     return np.asarray(multihost_utils.process_allgather(out, tiled=True))
 
 
@@ -322,11 +330,12 @@ def run_memory_case(mesh):
     kg, nk, n_c, n_v, ns, n_mu, nb = (30, 30, 1), 900, 4, 6, 2, 960, 2
     sds = lambda shape, spec, dt=jnp.complex128: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))
     args = (sds((nb, n_c, n_v, nk), P(None, "x", "y", None)),
-            sds((nk, n_c, ns, n_mu), P(None, None, None, "x")), sds((nk, n_c, ns, n_mu), P(None, None, None, "y")),
-            sds((nk, n_v, ns, n_mu), P(None, None, None, "x")), sds((nk, n_v, ns, n_mu), P(None, None, None, "y")),
+            sds((nk, n_c, ns, n_mu), P(None, None, None, "x")),
+            sds((nk, n_v, ns, n_mu), P(None, None, None, "y")),
+            sds((nk, n_c, ns, n_mu), P(None, "x", None, "y")),
+            sds((nk, n_v, ns, n_mu), P(None, "y", None, "x")),
             sds((nk, n_c), P(None, None), jnp.float64), sds((nk, n_v), P(None, None), jnp.float64),
-            sds((n_mu, n_mu) + kg, P("x", "y", None, None, None)), sds((n_mu, n_mu), P("x", "y")),
-            sds((nk, n_c, n_v, n_mu), P(None, "x", "y", None)))
+            sds((n_mu, n_mu) + kg, P("x", "y", None, None, None)), sds((n_mu, n_mu), P("x", "y")))
     tile = 16 * nk * (ns * ns + 1) * 64 * 64
 
     def temp(block_fn):

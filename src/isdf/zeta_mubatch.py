@@ -856,11 +856,14 @@ class ZetaG:
             )
             _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
                             f"zeta face finalize G tile {st.g_tile}")
+            active_tiles = _active_g_tiles(
+                v_np if with_v else None, keep, int(st.g_tile), int(st.n_Gt), need_zt=need_zt,
+            )
             from common.progress import LoopProgress
             _v_title = ("Coulomb matrix elements <zeta|V_q|zeta>" if with_v else "zeta G-tile write")
             _vprog = LoopProgress(
-                st.n_Gt, title=_v_title, item_name="G-tile",
-                max_updates=min(st.n_Gt, 10)).start()
+                max(len(active_tiles), 1), title=_v_title, item_name="G-tile",
+                max_updates=min(max(len(active_tiles), 1), 10)).start()
             V, S = zeros()
             _pf_ctx = (
                 st.read_prefetch_session(single_q=False)
@@ -869,35 +872,36 @@ class ZetaG:
             )
             _has_pf = hasattr(st, "prefetch_tile")
             with _pf_ctx:
-                if _has_pf and st.n_Gt > 0:
-                    st.prefetch_tile(0)
-                nxt = st.read_tile(0)
-                if _has_pf and st.n_Gt > 1:
-                    st.prefetch_tile(1)
-                for t in range(st.n_Gt):
-                    Zt = nxt
-                    t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                    res = e_step(factor_op, Zt, v, ngk, sl, t_dev, V, S)
-                    del Zt
-                    if need_zt:
-                        V, S, zt = res
-                        self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
-                        if st.placement == 'disk' and not getattr(st, '_is_rank_local_disk', False):
-                            zeta_io.sync_writes()
-                        del zt
-                    else:
-                        V, S = res
-                    del res
-                    _vprog.step()
-                    # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
-                    # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
-                    # H2D transfer and overlaps with host->device staging of tile t+1.
-                    if t + 1 < st.n_Gt:
-                        nxt = st.read_tile(t + 1)
-                        if _has_pf and t + 2 < st.n_Gt:
-                            st.prefetch_tile(t + 2)
-                    else:
-                        nxt = None
+                if active_tiles:
+                    if _has_pf:
+                        st.prefetch_tile(active_tiles[0])
+                    nxt = st.read_tile(active_tiles[0])
+                    if _has_pf and len(active_tiles) > 1:
+                        st.prefetch_tile(active_tiles[1])
+                    for idx, t in enumerate(active_tiles):
+                        Zt = nxt
+                        t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                        res = e_step(factor_op, Zt, v, ngk, sl, t_dev, V, S)
+                        del Zt
+                        if need_zt:
+                            V, S, zt = res
+                            self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
+                            if st.placement == 'disk' and not getattr(st, '_is_rank_local_disk', False):
+                                zeta_io.sync_writes()
+                            del zt
+                        else:
+                            V, S = res
+                        del res
+                        _vprog.step()
+                        # Dispatch e_step(t) + async write_slab(t) before staging next active tile
+                        # so tile t's D2H/H5Dwrite enters the collective lane ahead of next tile's
+                        # H2D transfer and overlaps with host->device staging.
+                        if idx + 1 < len(active_tiles):
+                            nxt = st.read_tile(active_tiles[idx + 1])
+                            if _has_pf and idx + 2 < len(active_tiles):
+                                st.prefetch_tile(active_tiles[idx + 2])
+                        else:
+                            nxt = None
             _vprog.finish()
             if use_2gemm:
                 W_shell = S
@@ -1124,17 +1128,29 @@ class ZetaG:
                 admitted_peak_1q = int(_local_bytes((B_1q_abs, *carry_1q)) + peak_1q)
             overlap = bool(with_v and (live_room_1q >= int(admitted_peak_1q)))
 
+            active_by_q = [
+                _active_g_tiles(
+                    v_np[q:q + 1] if with_v else None,
+                    keep[q:q + 1],
+                    int(st.g_tile),
+                    int(st.n_Gt),
+                    need_zt=need_zt,
+                )
+                for q in range(Q)
+            ]
+            active_qt = [(q, t) for q in range(Q) for t in active_by_q[q]]
             _v_title = (
                 f"Coulomb <zeta|V_q|zeta> (1-q host-staged{', 2-GEMM' if use_2gemm else ''})"
                 if with_v else "zeta G-tile write (1-q host-staged)"
             )
             _vprog = LoopProgress(
-                Q * st.n_Gt, title=_v_title,
-                item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
+                max(len(active_qt), 1), title=_v_title,
+                item_name="q-G-tile", max_updates=min(max(len(active_qt), 1), 10)).start()
             b_is_disk = is_disk_spill(B_host)
+            qt_pos = 0
 
             def _v_q_step(chunk_in, q_chunk, _pos_chunk, _reload):
-                nonlocal T_q, B_h
+                nonlocal T_q, B_h, qt_pos
                 q = q_chunk[0]
                 B_q = chunk_in[0]
                 v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
@@ -1143,14 +1159,17 @@ class ZetaG:
                     np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
                 sl_q = device_put_process_local_cached(
                     np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
-                with timing.section("v_q.1q_zstore_read"):
-                    nxt = st.read_tile(0, q_idx=q)
-                if st.n_Gt > 1:
-                    st.prefetch_tile(1, q_idx=q)
-                elif q + 1 < Q:
-                    st.prefetch_tile(0, q_idx=q + 1)
+                q_tiles = active_by_q[q]
+                if q_tiles:
+                    with timing.section("v_q.1q_zstore_read"):
+                        nxt = st.read_tile(q_tiles[0], q_idx=q)
+                    if qt_pos + 1 < len(active_qt):
+                        _nq, _nt = active_qt[qt_pos + 1]
+                        st.prefetch_tile(_nt, q_idx=_nq)
+                else:
+                    nxt = None
                 V_q, S_q = zeros_1q()
-                for t in range(st.n_Gt):
+                for idx, t in enumerate(q_tiles):
                     Zt_q = nxt
                     t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
                     with timing.section("v_q.1q_gemm") as _sec_gemm:
@@ -1169,14 +1188,14 @@ class ZetaG:
                     else:
                         V_q, S_q = res
                     del res
+                    qt_pos += 1
                     _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
-                    if t + 1 < st.n_Gt:
+                    if idx + 1 < len(q_tiles):
                         with timing.section("v_q.1q_zstore_read"):
-                            nxt = st.read_tile(t + 1, q_idx=q)
-                        if t + 2 < st.n_Gt:
-                            st.prefetch_tile(t + 2, q_idx=q)
-                        elif q + 1 < Q:
-                            st.prefetch_tile(0, q_idx=q + 1)
+                            nxt = st.read_tile(q_tiles[idx + 1], q_idx=q)
+                        if qt_pos + 1 < len(active_qt):
+                            _nq, _nt = active_qt[qt_pos + 1]
+                            st.prefetch_tile(_nt, q_idx=_nq)
                     else:
                         nxt = None
                 if use_2gemm:
@@ -1218,8 +1237,8 @@ class ZetaG:
                 return V_q
 
             with st.read_prefetch_session(single_q=True) as _posix_pf_active:
-                if Q > 0 and st.n_Gt > 0:
-                    st.prefetch_tile(0, q_idx=0)
+                if active_qt:
+                    st.prefetch_tile(active_qt[0][1], q_idx=active_qt[0][0])
                 staged_q_sweep(
                     range(Q),
                     mesh_xy=mesh,
@@ -1384,20 +1403,92 @@ def _face_room(room_hint: int | None = None) -> int:
     )
 
 
+def _active_g_tiles(v_np, keep, g_tile: int, n_Gt: int, *, need_zt: bool) -> list[int]:
+    """Return G-tile indices that contribute to ``V``, ``S`` (``keep``), or ``zeta_q_G``."""
+    n_t = int(n_Gt)
+    if need_zt or v_np is None:
+        return list(range(n_t))
+    gt = int(g_tile)
+    v_arr = np.asarray(v_np)
+    k_arr = np.asarray(keep, dtype=np.int32)
+    active: list[int] = []
+    for t in range(n_t):
+        g0 = t * gt
+        g1 = g0 + gt
+        v_sl = v_arr[:, g0:min(g1, v_arr.shape[1])]
+        has_v = bool(v_sl.size and np.any(v_sl))
+        has_k = bool(k_arr.size and np.any((k_arr >= g0) & (k_arr < g1)))
+        if has_v or has_k:
+            active.append(t)
+    return active
+
+
+def _gather_shell_from_face(mesh, zeta, sl, g0, g_t: int):
+    """Zero-allocation O(mu/p * n_keep) masked gather from face-sharded ``zeta`` ``(Q, mu, g_t)``.
+
+    Bit-for-bit equivalent to ``einsum('qmg,qgs->qms', zeta, sl[:, None, :] == g_idx[None, :, None])``
+    without materializing the dense ``(Q, g_t, n_keep)`` indicator tensor.
+    """
+    mush = NamedSharding(mesh, P(None, _XY, None))
+    n_keep = int(sl.shape[1])
+    if n_keep == 0:
+        return jax.lax.with_sharding_constraint(
+            jnp.zeros((zeta.shape[0], zeta.shape[1], 0), dtype=zeta.dtype), mush
+        )
+    py = int(mesh.shape['y'])
+    if int(g_t) % py == 0:
+        key = ('_gather_shell_from_face', id(mesh), py)
+        entry = _kernel_cache.get(key)
+        if entry is None:
+            def _local_gather(z_loc, sl_loc, g0_loc):
+                g_loc = z_loc.shape[-1]
+                y_id = jax.lax.axis_index('y')
+                g_start = g0_loc + y_id * g_loc
+                in_loc = (sl_loc >= g_start) & (sl_loc < g_start + g_loc)       # (Q, n_keep)
+                loc = jnp.clip(sl_loc - g_start, 0, g_loc - 1)                  # (Q, n_keep)
+                gathered = jnp.take_along_axis(z_loc, loc[:, None, :], axis=2)  # (Q, mu/px, n_keep)
+                gathered = jnp.where(in_loc[:, None, :], gathered, jnp.zeros((), z_loc.dtype))
+                if py == 1:
+                    return gathered
+                return ordered_psum_scatter(gathered, 'y', scatter_dimension=1, tiled=True)
+
+            sm = shard_map(
+                _local_gather,
+                mesh=mesh,
+                in_specs=(P(None, 'x', 'y'), P(), P()),
+                out_specs=P(None, _XY, None),
+                check_vma=False,
+            )
+            fn = jax.jit(sm, out_shardings=mush)
+            entry = (sm, fn)
+            _kernel_cache[key] = entry
+        sm, fn = entry
+        if isinstance(zeta, jax.core.Tracer):
+            return sm(zeta, sl, g0)
+        return fn(zeta, sl, g0)
+    in_tile = (sl >= g0) & (sl < g0 + g_t)
+    loc = jnp.clip(sl - g0, 0, g_t - 1)
+    gathered = jnp.take_along_axis(zeta, loc[:, None, :], axis=2)
+    gathered = jnp.where(in_tile[:, None, :], gathered, jnp.zeros((), zeta.dtype))
+    return jax.lax.with_sharding_constraint(gathered, mush)
+
+
 def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,
                    need_zt: bool = True, room: int | None = None):
     """Mask ζ by ngk, accumulate V = conj(ζ) v ζᵀ on the face and shell on μ owners."""
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     mush = NamedSharding(mesh, P(None, _XY, None))
-    g_idx = t * g_tile + jnp.arange(zeta.shape[-1], dtype=jnp.int32)
+    g_t = int(zeta.shape[-1])
+    g0 = t * g_tile
+    g_idx = g0 + jnp.arange(g_t, dtype=jnp.int32)
     mask = g_idx[None, :] < ngk[:, None]
     zeta = jnp.where(mask[:, None, :], zeta, 0)
     if with_v:
         vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
         V = jax.lax.with_sharding_constraint(
             _face_coulomb_gram(mesh, zeta, vt, zeta, acc=V, budget_bytes=room), face)
-    hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
-    S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
+    S = jax.lax.with_sharding_constraint(
+        S + _gather_shell_from_face(mesh, zeta, sl, g0, g_t), mush)
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
 
 
@@ -1588,7 +1679,8 @@ def _face_step_2gemm_kernel(mesh, Q, g_tile, *, direct_face=False):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (1, mu/p, g_t)
         y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                     # (1, g_t, mu/p)
         y = ordered_psum(y, 'x')                                            # (1, g_t, mu/p), n in 'y'
-        g_idx = t * g_t + jnp.arange(g_t, dtype=jnp.int32)                  # (g_t,)
+        g0 = t * g_t
+        g_idx = g0 + jnp.arange(g_t, dtype=jnp.int32)                       # (g_t,)
         mask = g_idx[None, :] < ngk_q[:, None]                              # (1, g_t)
         y = jnp.where(mask[:, :, None], y, jnp.zeros((), y.dtype))
         vt = jnp.where(
@@ -1596,8 +1688,11 @@ def _face_step_2gemm_kernel(mesh, Q, g_tile, *, direct_face=False):
             jnp.take(v_q, jnp.clip(g_idx, 0, v_q.shape[-1] - 1), axis=1),
             jnp.zeros((), v_q.dtype),
         )                                                                   # (1, g_t)
-        hit_m = (sl_q[:, None, :] == g_idx[None, :, None]).astype(y.dtype)  # (1, g_t, n_keep)
-        ws_new = ws_acc + jnp.einsum('qgn,qgs->qns', jnp.conj(y), hit_m)    # (1, mu/p, n_keep)
+        in_tile = (sl_q >= g0) & (sl_q < g0 + g_t)                          # (1, n_keep)
+        loc = jnp.clip(sl_q - g0, 0, g_t - 1)                               # (1, n_keep)
+        gathered = jnp.take_along_axis(jnp.conj(y), loc[:, :, None], axis=1)  # (1, n_keep, mu/p)
+        gathered = jnp.where(in_tile[:, :, None], gathered, jnp.zeros((), y.dtype))
+        ws_new = ws_acc + jnp.swapaxes(gathered, 1, 2)                      # (1, mu/p, n_keep)
         y_x = to_transpose_partner(y, p)                                    # (1, g_t, mu/p), n in 'x'
         lhs = jnp.conj(y_x * vt[:, :, None])                                # (1, g_t, mu/p)
         m_new = m_acc + jnp.einsum('qgn,qgm->qnm', lhs, y)                  # (1, mu/p, mu/p)
@@ -1997,7 +2092,9 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z, *, room_hint: int | None = None)
     face, mush = NamedSharding(mesh, P(None, 'x', 'y')), NamedSharding(mesh, P(None, _XY, None))
 
     def acc(Z, v, ngk, sl, t, V, S):
-        g_idx = t * g_tile + jnp.arange(Z[0].shape[-1], dtype=jnp.int32)
+        g_t = int(Z[0].shape[-1])
+        g0 = t * g_tile
+        g_idx = g0 + jnp.arange(g_t, dtype=jnp.int32)
         mask = g_idx[None, :] < ngk[:, None]                                   # (q, g)
         Z = tuple(jnp.where(mask[:, None, :], z, 0) for z in Z)
         cols = jnp.clip(g_idx, 0, v.shape[-1] - 1)
@@ -2005,8 +2102,8 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z, *, room_hint: int | None = None)
             mesh, Z[a], jnp.where(mask, jnp.take(v[i], cols, axis=1), 0), Z[b],
             acc=V[i], budget_bytes=room),
             face) for i, (a, b) in enumerate(pairs))
-        hit = (sl[:, None, :] == g_idx[None, :, None]).astype(Z[0].dtype)
-        S = tuple(jax.lax.with_sharding_constraint(S[a] + jnp.einsum('qmg,qgs->qms', Z[a], hit), mush)
+        S = tuple(jax.lax.with_sharding_constraint(
+            S[a] + _gather_shell_from_face(mesh, Z[a], sl, g0, g_t), mush)
                   for a in range(n_z))
         return V, S
     from distrib_la import cuda_lhs_jit

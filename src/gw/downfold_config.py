@@ -58,8 +58,6 @@ DOWNFOLD_DEFAULTS = {
     "band_range": "",
     "bse_val_bands": None,
     "bse_cond_bands": None,
-    "n_val": None,
-    "n_cond": None,
     "band_range_left": "",
     "band_range_right": "",
 
@@ -75,7 +73,6 @@ DOWNFOLD_DEFAULTS = {
 
     # ---- how it runs -------------------------------------------------
     "mode": "auto",
-    "plan": "auto",
     "report_residual": False,
     "residual_refuse_above": None,
     "memory_per_device_gb": 0.0,
@@ -84,7 +81,7 @@ DOWNFOLD_DEFAULTS = {
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
-_NORMALIZE_STR = ("mode", "plan", "mu_small")
+_NORMALIZE_STR = ("mode", "mu_small")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
@@ -362,6 +359,22 @@ def read_downfold_input(filename: str) -> dict:
             why="the linalg deck key was retired; downfold routes local vs distributed automatically",
             fix="remove `linalg` from the [downfold] deck",
         )
+    if "n_val" in named or "n_cond" in named:
+        raise _gate(
+            "retired_n_val",
+            got=f"n_val={named.get('n_val')!r}, n_cond={named.get('n_cond')!r}",
+            want="bse_val_bands / bse_cond_bands (VBM-centered) or band_range = 'lo:hi'",
+            why="legacy n_val/n_cond fitted bands [0, n_val) x [n_val, n_val+n_cond), silently including deep semicore states instead of the VBM-centered BSE window",
+            fix="replace n_val/n_cond with bse_val_bands & bse_cond_bands (matching bse_jax), or band_range = 'lo:hi'",
+        )
+    if "plan" in named:
+        raise _gate(
+            "retired_plan",
+            got=f"plan = {named['plan']!r} in {filename}",
+            want="no plan key (the 1-q 2D-sharded distributed plan is the only downfold plan)",
+            why="the plan deck key was removed; P=1 is the 1-device case of the single 1-q plan",
+            fix="remove `plan` from the [downfold] deck",
+        )
     unknown = sorted(set(named) - {k.lower() for k in DOWNFOLD_DEFAULTS})
     if unknown:
         raise _gate(
@@ -525,18 +538,6 @@ class DownfoldConfig:
                 fix="point parent_input_file at the parent GW input file, or omit it for auto-discovery",
             )
 
-        # -- reject retired n_val / n_cond clearly -------------------------
-        raw_nval = str(params.get("n_val") or "").strip()
-        raw_ncond = str(params.get("n_cond") or "").strip()
-        if raw_nval not in ("", "None") or raw_ncond not in ("", "None"):
-            raise _gate(
-                "retired_n_val",
-                got=f"n_val={params['n_val']!r}, n_cond={params['n_cond']!r}",
-                want="bse_val_bands / bse_cond_bands (VBM-centered) or band_range = 'lo:hi'",
-                why="legacy n_val/n_cond fitted bands [0, n_val) x [n_val, n_val+n_cond), silently including deep semicore states instead of the VBM-centered BSE window",
-                fix="replace n_val/n_cond with bse_val_bands & bse_cond_bands (matching bse_jax), or band_range = 'lo:hi'",
-            )
-
         # -- the window: at most one explicit spelling, or auto-inherit ----
         bse_nv = _opt_int(params.get("bse_val_bands"), "bse_val_bands")
         bse_nc = _opt_int(params.get("bse_cond_bands"), "bse_cond_bands")
@@ -598,7 +599,7 @@ class DownfoldConfig:
                 )
             spelling = f"inherited({bse_nv}v x {bse_nc}c from {os.path.basename(parent_input)})"
 
-        # -- mode / plan ---------------------------------------------------
+        # -- mode ----------------------------------------------------------
         mode = str(params["mode"]).strip().lower()
         if mode not in ("auto", "overlap", "cur"):
             raise _gate(
@@ -608,23 +609,7 @@ class DownfoldConfig:
                 why="only auto, overlap, and cur are implemented downfold modes",
                 fix="set mode = auto (default), mode = overlap, or mode = cur",
             )
-        plan = str(params["plan"]).strip().lower()
-        if plan == "local":
-            raise _gate(
-                "plan_local",
-                got="plan = local",
-                want="auto or distributed (one plan)",
-                why="the retired all-q local plan was replaced by the 1-q distributed plan whose P=1 case it is",
-                fix="delete the key or set plan = auto",
-            )
-        if plan not in ("auto", "distributed"):
-            raise _gate(
-                "plan",
-                got=f"plan = {plan!r}",
-                want="auto or distributed",
-                why="there is one downfold plan",
-                fix="delete the key or set plan = auto",
-            )
+        plan = "auto"
 
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()

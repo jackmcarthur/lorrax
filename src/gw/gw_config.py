@@ -83,8 +83,16 @@ from runtime.env_flags import (  # noqa: E402
     ENV_FALSE as _ENV_FALSE,
     ENV_TRUE as _ENV_TRUE,
     env_bool,
+    env_cd_band_tile,
+    env_cd_knot_chunk,
+    env_ladder_probe_chunk,
+    env_qp_rotations_k_storage,
+    env_restart_q_storage,
+    env_vq_g_chunk_size,
+    env_wfn_fi_q_chunk,
     reset_env_announce_state,
 )
+from .restart_state import RestartMode, parse_restart_mode  # noqa: E402
 
 
 def env_float(name: str, default: float, *, print_fn=print,
@@ -963,7 +971,6 @@ _DEFAULTS = {
     "number_bands": 100,
     "number_bands_chi": None,
     "number_bands_sigma": None,
-    "nband": None,
     # ζ-FIT BAND-WINDOW TOP, decoupled from the χ0/Σ band-sum top
     # (2026-08-11).  ``None`` (the default) means "follow ``nband``", which
     # is what this axis did for its whole history and what keeps every
@@ -1061,12 +1068,16 @@ _DEFAULTS = {
     "ecutrho": None,
     # File paths
     "wfn_file": "WFN.h5",
-    "centroids_file": "centroids_frac.txt",
+    "centroids_file": "interp_points.dat",
     # Optional second centroid file used by the bispinor pipeline:
     # μ_L=1,2,3 fits use the three-current feature metric rather than the
     # charge feature metric used by ``centroids_file``.
     # Empty string == "not set" (cfg.centroids_file_current is None then).
     "centroids_file_current": "",
+    # Optional unified one-body HDF5 bundle override (empty = auto-discover
+    # ``onebody.h5``, falling back to legacy ``kin_ion.h5``/``dipole.h5``/
+    # ``parallel_transport.h5``).
+    "onebody_file": "",
     "kin_ion_file": "kin_ion.h5",
     # Three human-readable text outputs (always written):
     #   sigma_diag.dat — LORRAX-native per-(k,n) Σ-decomposition dump.
@@ -1081,15 +1092,15 @@ _DEFAULTS = {
     # Rank-zero, human-readable calculation report.  This is the clean
     # application output; launcher placement and rank-binding diagnostics
     # remain in the launcher's own log.
-    "report_file": "gwjax.out",
+    "report_file": "gw.out",
     "verbose": False,   # read by runtime.read_verbose_switches; declared so it is not refused
     "sigma_omega_h5_file": "sigma_mnk.h5",
-    # Core flags.  Fresh physics is the safe default: a tensor bundle is
-    # loaded only when the deck explicitly requests ``restart = true``, at
-    # which point the restart path authenticates its WFN/band/centroid
-    # provenance before use.  Never infer a restart from file presence: a
-    # stale file beside a deck must not silently replace live physics.
+    # Core flags.  Fresh physics is the safe default: ``restart`` accepts
+    # ``false`` (fresh), ``true`` (strict authenticated reuse), ``auto``
+    # (collective rank-0 reuse if valid, else fresh), or ``do_preprocessing``
+    # (in-process missing preprocessing + auto restart).
     "restart": False,
+    "do_preprocessing": False,
     # ``write_restart_tensors``: does this run PERSIST tmp/isdf_tensors_*.h5
     # at all?  DEFAULT true — today's behaviour, unchanged, until the owner
     # rules otherwise (SPEC_qirr_restart_tensors.md §7 and
@@ -1121,18 +1132,10 @@ _DEFAULTS = {
     # Suppressing the write makes the file ABSENT, which is the loudest of
     # the states those guards distinguish.
     "write_restart_tensors": True,
-    # ``write_zeta_file``: under ``write_restart_tensors = true``, also write
-    # ``tmp/zeta_q.h5``.  DEFAULT true (unchanged).  The file is
-    # 16 N_q N_mu N_G bytes and is read back only by ``restart = true``, by
-    # the BSE on a ``kgrid_fine``, by ``bse.exciton_bands`` and by the
-    # ``bsemat`` / ``epsmat`` exports; a BSE on the GW grid reads
-    # ``isdf_tensors_*.h5`` alone.  On a large cell the zeta file is the
-    # largest thing the run writes (192-atom MoS2, 45,000 centroids, 5 q,
-    # 30 Ry: 598 GB against 324 GB for the tensor file), so a run that
-    # feeds only a same-grid BSE can decline it.  With false, the
-    # consumers above refuse on the absent file, as they do after a
-    # ``write_restart_tensors = false`` run.
-    "write_zeta_file": True,
+    # ``write_zeta_file``: also write ``tmp/zeta.h5`` (default False in 1.0:
+    # same-grid GW+BSE reads ``tmp/interactions.h5`` alone; set True for
+    # ``kgrid_fine`` BSE, ``bse.exciton_bands``, or ``bsemat``/``epsmat``).
+    "write_zeta_file": False,
     # Standalone tangential outputs; internal construction stores remain required.
     #
     # ``write_poles`` is the PRODUCTION export and stays top-level beside
@@ -1192,94 +1195,15 @@ _DEFAULTS = {
     # was not built by the run's compute mode it is omitted and named,
     # rather than manufactured to fill a dataset slot.
     "write_qsgw_datasets": False,
-    # ``restart_q_storage``: on WHICH q-set are V_qmunu / W0_qmunu stored?
-    # DEFAULT auto — storage FOLLOWS THE WFN FILE.  This is the end state the
-    # owner ruled for on 2026-08-08 ~13:20, quoted below, and it became
-    # reachable on 2026-08-15 when the last reader learned to unfold.
-    #   auto — the DEFAULT.  Store the pre-unfold IBZ wedge when the deck's
-    #          centroid set is orbit-closed AND this run's q path actually
-    #          reduced; the full BZ otherwise.  On a non-closed set (the Si
-    #          production 960-centroid deck: 47 of 48 ops violating) this is
-    #          byte-for-byte the old file.  On a CLOSED set it is ~8x smaller
-    #          — MEASURED on ``si_bse_debug`` GW+BSE end to end at P=4:
-    #          ``isdf_tensors_480.h5`` 541,335,584 -> 130,299,936 B (4.15x),
-    #          BSE lowest-8 eigenvalues bit-identical, eqp0/eqp1/sigma_diag
-    #          byte-identical.
-    #   full — preserve the old bytes exactly, unconditionally.  The escape
-    #          hatch for a frozen reference or a stale out-of-tree consumer,
-    #          and the control arm of any A/B: it does not ask the closure
-    #          question at all, so it cannot be changed by the answer.
-    #   ibz  — REFUSE on a set that is not storable, naming which of the two
-    #          conditions failed.  For a deck that believes it is closed and
-    #          wants to be told the day it stops being.
-    #
-    # WHY THE DEFAULT MOVED, AND WHAT HAD TO BE TRUE FIRST.  It shipped
-    # briefly defaulting to ``auto`` and the 2026-08-08 landing census
-    # measured nine red cells across the GW and BSE restart paths — because
-    # at that date THE READERS DID NOT UNFOLD.  That is the sentence this
-    # comment used to carry as a standing warning, and it stopped being true:
-    # the GW restart reader has unfolded since ``536cbac9``
-    # (``file_io.tagged_arrays._unfold_wedge``, applied at ``:1098`` and
-    # ``:1197``), and ``bse._MunuSlabPlan``'s refusal was lifted 2026-08-15
-    # (``bse_loading.py:707-711`` unfolds through the SAME function).  The
-    # cost argument behind that refusal was measured and did not survive:
-    # 57.4 GiB/s unfold against 2.919 GiB/s disk, a 6-17x win at every size
-    # tested, with mu^2 cancelling out of the comparison entirely.
-    #
-    # THE RULING THIS IMPLEMENTS, verbatim: "symmetries should not need an
-    # auto mode — if symmetries are not to be used, the wavefunction file
-    # should've been generated with no symmetries."  The WFN file already
-    # answers the question this key asks.  ``auto`` IS "follow the file";
-    # the key survives only as the escape hatch and the A/B control, and is
-    # still slated for deletion by the GW+BSE restart consolidation
-    # registered in tests/KNOWN_FAILURES.md.  Do not build on it.
-    # See gw/restart_q_storage.py for the resolution and the seam, and
-    # DESIGN_symmetry_restart_followup.md for the pre-unfold-persistence
-    # decision this key selects.
-    "restart_q_storage": "auto",
-    # ``qp_rotations_k_storage``: on WHICH k-set is qp_wfn_rotations.h5
-    # stored?  Same three words as ``restart_q_storage``, and DEFAULT auto
-    # for the same reason — storage follows the WFN file.  The wedge here is
-    # the FILE wedge (``wfn.kpoints``, ``sym.nk_red`` rows), which is the
-    # k-set ``kirr_to_kfull`` already addressed, so a wedge-stored file needs
-    # no change at all in ``postprocess.rotate_wfn_to_qp`` or ``gw.eqp_bgw``.
-    #
-    # ``auto`` IS NOT "reduce whenever symmetry allows".  ``U_mnk`` is a
-    # stack of eigenvectors, defined up to a phase and up to a unitary
-    # mixing inside a degenerate multiplet, so whether the off-wedge rows
-    # are redundant depends on how THIS RUN made them: the SC loop under
-    # ``sc_on_ibz`` broadcasts them from the wedge (redundant), while the
-    # one-shot path runs an independent ``eigh`` at every full-BZ k (NOT
-    # redundant).  ``file_io.qp_wfn.write_qp_rotations_h5`` therefore runs
-    # the reader's own round trip on the arrays in hand and keeps the wedge
-    # only when it reproduces them exactly; ``auto`` falls back to full-BZ
-    # storage and says which array failed and by how much, and ``ibz``
-    # refuses instead of falling back.
-    "qp_rotations_k_storage": "auto",
-    # ``compute_mode`` is the single axis describing the self-energy ansatz.
-    # ``"auto"`` infers from the legacy ``do_screened`` / ``use_ppm_sigma`` /
-    # ``ppm_model`` flags so existing input files keep working unchanged.
-    # New input files should set ``compute_mode`` explicitly:
-    #   "x_only" | "cohsex" | "gn_ppm" | "hl_ppm" | "mpa".
-    #
-    # ``auto`` is ``gn_ppm`` (``x_only`` under do_screened = false); on a
-    # metal it refuses (metals need full-frequency GW, compute_mode =
-    # tangential).
-    # ``mpa`` — the multipole-W ansatz, the owner's "FF" — runs end to end;
-    # ``auto`` never infers it, and no legacy flag combination reaches it.
-    # See the ``ComputeMode`` docstring for why it is spelled ``mpa`` rather
-    # than ``full_freq``.
+    # ``compute_mode`` is the single axis describing the self-energy ansatz:
+    #   "x_only" | "cohsex" | "gn_ppm" | "hl_ppm" | "tangential" | "cd".
+    # ``auto`` defaults to ``gn_ppm`` on insulators and refuses on metals
+    # (metals need full-frequency GW, ``compute_mode = tangential`` or ``cd``).
     "compute_mode": "auto",
     # ``qp_solver`` is the orthogonal axis describing how QP energies are
-    # extracted from Σ (see the ``QPSolver`` enum).  ``"auto"`` resolves
-    # from the deprecated ``self_consistent`` key (true → self_consistent)
-    # and otherwise defaults to "one_shot_dft" (the one-shot full-matrix
-    # effective-Hamiltonian route).  New input
-    # files should set it explicitly:
-    #   "one_shot_dft" | "self_consistent" (``fixed_point`` is retired and
-    #   refuses by name, see _RETIRED_QP_SOLVERS).
+    # extracted from Σ (see the ``QPSolver`` enum):
+    #   "one_shot_dft" (default) | "self_consistent".
     "qp_solver": "auto",
-    "do_screened": True,
     "bispinor": False,
     # Orthogonal four-current screening policy.  The historical
     # charge-screened + bare-transverse exchange path remains the default.
@@ -1304,29 +1228,16 @@ _DEFAULTS = {
     # consumer call; a WFN whose QE schema declares DFT+U refuses without them.
     "hubbard_input": "",
     "hubbard_occupations": "",
-    "do_G0": True,
-    # Deprecated (2026-07-08): ``self_consistent = true`` is honored as an
-    # alias for ``qp_solver = self_consistent`` via auto-resolution.  SC is
-    # wired for ALL modes (mode-agnostic sigma_dispatch), not just COHSEX.
-    "self_consistent": False,
     # Self-consistency loop knobs (read only when qp_solver=self_consistent).
     # Input keys only (the LORRAX_SC_* env twins are gone).  sc_max_iter counts GW map calls; one-evaluation Anderson
     # spends one per iterate (13 on CrI3 8x8 and Fe 4x4x4, claims 2686-2687).
     "sc_max_iter": 30,
     "sc_tol_ev": 1.0e-4,
-    # anderson is the ONLY supported value; `linear` and the retired
-    # `rcrop` refuse by name at ``SCConfig.__post_init__`` (GATE
-    # sc_accelerator_anderson_only).
-    "sc_accelerator": "anderson",
     # Anderson history depth.  20, not BGW's 5: with fewer entries than the
     # map has independent stiff directions Anderson stalls (the history-20
     # measurements are claims 2686-2687); the conditioning filter drops dependent columns, so depth costs only
     # memory, 2(m+1) copies of the (nk, nb, nb) carry over the mesh.
     "sc_history_depth": 20,
-    # Retired linear-mixing α: the linear path was deleted 2026-10-04; a deck
-    # that carries the default still parses, any other value refuses
-    # (GATE sc_mixing_retired).
-    "sc_mixing": 1.0,
     "sc_dump_dir": "",           # E/U-history npy dump dir ("" = off)
     # Optional QP rotation seed.  The reader reconstructs U diag(E) U^H in the
     # selected mean-field WFN's original DFT basis; an authenticated
@@ -1343,26 +1254,14 @@ _DEFAULTS = {
     # protected-semicore element reads Sigma at E_DFT; mixing kept.
     # "qp": it reads Sigma at its own QP energy and moves.
     "sc_semicore": "dft",
-    "use_ppm_sigma": False,
     # BGW-style averaging of diagonal Σ within degenerate sets (mirrors
     # ``Sigma/shiftenergy.f90`` band-averaging).  ``no_degen_averaging =
     # true`` disables it and emits the raw QE-basis-dependent diagonals.
     # ``degen_avg_tol_ry`` matches BGW's ``TOL_Degeneracy = 1e-6 Ry``.
     "no_degen_averaging": False,
     "degen_avg_tol_ry": 1.0e-6,
-    # There is one sharded-slab transport; the deck does not choose it.
-    # ``accumulate_rchunk_to_gflat`` flat-axis chunker.  Bounds the
-    # V_q G-panel width: the columns gathered per step of the V_q kernel's
-    # G scan.  Any positive value (a G tail it does not divide is masked).
-    # 0 (default) = auto (``v_q_g_flat._plan_vq_tiles``: ≤ 4096, capped by
-    # LORRAX_COLLECTIVE_CHUNK_MB and the V_q memory budget).
-    "vq_g_chunk_size": 0,
-    # Charge ζ-fit opt-in Tikhonov ridge ε (rel. to tr/n); default 0.0.
-    "zeta_ridge":           0.0,
     # Rank-truncation cutoff (relative to λ_max, per q); canonical constant above.
     "zeta_rcond":           ZETA_RCOND_DEFAULT,
-    # γ̃-double-contract HLO variant ("take" | "einsum" | "scan"); math identical.
-    "gamma_contract_mode": "take",
     # Memory / chunking
     "memory_per_device_gb": 0.0,  # 0 = auto-detect
     "mc_average_vcoul_body": True,
@@ -1449,11 +1348,6 @@ _DEFAULTS = {
     # every valence band of the window.
     "number_cond_bands_coarse": "",
     "number_val_bands_coarse": "",
-    # Coarse-to-fine W interpolation.  ``srlr`` (the only model since
-    # 2026-10-22) moves W's long-range part (head and, in a slab, its G_z
-    # channels) into a fitted model the trigonometric interpolant never sees;
-    # ``c1`` and ``legacy`` refuse (runtime.renames.DECK_VALUES).
-    "w_head_densify": "srlr",
     # Which stored static W the BSE direct term reads: ``w_rpa`` (W0_qmunu,
     # the default) or ``w_bse`` (the ladder W(0) a screening_diagrams = w_bse
     # GW run stores beside its RPA rung; file_io.restart_bundle.LADDER_W0).
@@ -1482,88 +1376,21 @@ _DEFAULTS = {
     "vhead": None,
     "whead_0freq": None,
     "whead_imfreq": None,
-    # Screening / minimax
-    "screening_method": "minimax",
-    # WHICH DIAGRAMS W sums.  Orthogonal to screening_method (how the chi0
-    # frequency integral is taken) and to compute_mode (which Sigma ansatz
-    # asks for W):
-    #   "w_rpa" (DEFAULT) — W = (1 - V chi0)^-1 V, every deck written
-    #        before 2026-08-15, bit-identical.
-    #   "w_bse" — ladder-corrected W(omega) - v = v (omega - H)^-1 v with
-    #        the statically screened direct rung -W(0) in H's kernel.  The
-    #        RPA W(0) is still computed and persisted first; it IS the
-    #        ladder kernel's W_R.  Refused against x_only / mpa (except
-    #        supported) / hl_ppm / qp_solver = self_consistent /
-    #        mc_average_placement != off.
-    #   "w_rpa_resolvent" — the SAME resolvent identity with the rung
-    #        parameterized out (H_RPA, not H_BSE): a cross-check route to
-    #        w_rpa's own W, not a third physical model.  Same refusal
-    #        family as w_bse, PLUS mpa (unlike w_bse, not yet supported).
+    # Screening / minimax (always minimax quadrature)
+    # WHICH DIAGRAMS W sums: ``w_rpa`` (Dyson RPA), ``w_bse`` (BSE ladder),
+    # or ``w_rpa_resolvent`` (cross-check).
     "screening_diagrams": "w_rpa",
-    # WHERE THE W THAT SIGMA CONSUMES COMES FROM.
-    #   "compute" (DEFAULT) — this run builds it (chi0, then Dyson).
-    #   "bgw_epsmat" — read from the restart's ISDF tensor file, where
-    #        `gw.epsmat_cli mode = project` wrote BerkeleyGW's epsilon
-    #        projected on zeta: W0_qmunu (omega = 0) and, from a
-    #        Godby-Needs epsilon, Wp_qmunu (i omega_p).  No chi0 and no
-    #        Dyson solve run; the q->0 head is BerkeleyGW's eps^-1_00(q0)
-    #        at each frequency.  compute_mode = cohsex or gn_ppm, one-shot,
-    #        restart = true, screening_diagrams = w_rpa
-    #        (GATE screening_source_*).
+    # WHERE THE W THAT SIGMA CONSUMES COMES FROM: ``compute`` | ``bgw_epsmat``.
     "screening_source": "compute",
-    # w_bse / w_rpa_resolvent only: probe columns of the mu^2 ladder tile
-    # solved per block.
-    # 0 (default) = a bounded automatic tile, checked against compiled
-    # seed/solve/project memory and the run budget. A
-    # positive value bounds the per-block solve memory; the facade rounds
-    # it up to the mesh 'y'-axis multiple the reduce-scatter snapshot
-    # tiles by.  This is DISPATCH GRANULARITY, not physics: chunking
-    # preserves the operator and stopping tolerance. Measured
-    # motivation: with the knob unreachable, the fully relativistic LiF
-    # 666-centroid lift solve attempted one 77.83-GiB block allocation
-    # (JID 57288835), while the same deck at probe_chunk=64 passed every
-    # production-W gate (JID 57280453).
-    "ladder_probe_chunk": 0,
     # BerkeleyGW-compatible first-order Methfessel-Paxton width, in eV.
-    # Zero preserves the historical step-occupation path.  The first
-    # consumer is the per-iteration QSGW parallel-transport head; the same
-    # key is intentionally reserved for later Green-function/screening
-    # consumers so there is one occupation convention for the whole code.
     "occ_broadening": 0.0,
     "minimax_target_error": 1.0e-6,
     "minimax_max_nodes": 64,
     # PPM
-    # ppm_model picks the two-point pole-fit ansatz:
-    #   "gn" — Godby-Needs: second probe at ω = i·ppm_omega_p (imaginary,
-    #          default PPM_OMEGA_P_GN_RY = 2 Ry).
-    #   "hl" — Hybertsen-Louie: second probe at ω = ppm_omega_p (real; it
-    #          must exceed every chi0 transition energy: default
-    #          PPM_OMEGA_P_HL_RY = 200 Ry, the f-sum limit).
-    # None: the default of the model that runs (_ppm_omega_p).
-    "ppm_model": "gn",
     "ppm_omega_p": None,
     "ppm_fallback_omega": 2.0,
-    # Override the head pole frequency Ω_h directly (Ry).  Useful for
-    # testing against BGW's analytic head — set to BGW's
-    # √(ω_p²/(1−ε_head⁻¹)) value to remove the LORRAX-vs-BGW
-    # ε_head averaging convention as a source of disagreement.
-    # None = compute Ω_h normally (analytic for HL, 2-pt fit for GN).
+    # Override the head pole frequency Ω_h directly (Ry).
     "ppm_head_omega_h_ry": None,
-    # Scalar q->0 head pole-fit sampling (used by tangential when head_correction=full).
-    "mpa_n_poles": 8,
-    "mpa_sampling_alpha": None,
-    # The incumbent nested extension and the literal Leon/Yambo qPPS
-    # continuation agree through eight poles and differ from nine onward.
-    "mpa_sampling_schedule": "nested",
-    # Pole identification only; residue fitting and guards remain common.
-    "mpa_pole_solver": "loewner",
-    "mpa_varpi_near_ry": 0.2,
-    "mpa_varpi_far_ry": 2.0,
-    # Height (Ry) of the metal near line's FIRST sample, z_1^1 = i*shift --
-    # the published stability dodge around zero-energy intraband
-    # transitions, NOT a broadening.  Unset (the default) = the published
-    # 1e-5 Ha = 2e-5 Ry constant in ``gw.head_fit._METAL_ORIGIN_SHIFT``.
-    "mpa_metal_origin_shift_ry": None,
     # The dynamic Sigma box rule owns one accuracy target.
     # 1e-4 (owner 2026-09-27): at the requested window every deck's eqp0 is
     # within 0.34 meV of an eps 1e-5 reference (QBUDGET, claim 2881).
@@ -1592,7 +1419,6 @@ _DEFAULTS = {
     "cd_imaginary_nodes": 96,
     "cd_knot_step_ev": 0.0625,
     "cd_residue_reach_ev": "auto",
-    "cd_knot_chunk": 0,
     "cd_chi0_rule_tolerance": 1e-8,
     "cd_chi0_rule_capacity": 1088,
     "cd_chi0_rules_file": "",
@@ -1600,7 +1426,6 @@ _DEFAULTS = {
     # of the knot windows' pair space); ``cd_chi0_remote_margin_ev``: remote windows' margin above max|Re z|.
     "cd_chi0_band_windows": "off",
     "cd_chi0_remote_margin_ev": 4.0,
-    "cd_band_tile": 0,
     # ``cd_own_energy_band_min``: 1-based first band of the CD own-energy rows (the DFT-energy
     # diagonal and the reach rule); the omega-grid cube keeps the whole Sigma window.  1 = whole window.
     "cd_own_energy_band_min": 1,
@@ -1658,26 +1483,6 @@ _DEFAULTS = {
     # turns the feature off, and only the former makes a non-PPM mode refuse
     # instead of auto-disabling.  Both keys are tri-state for that reason.
     "use_band_extrapolation": None,
-    # DEPRECATED ALIAS (transitional, 2026-08-16) for use_band_extrapolation.
-    # Kept so committed decks and fixtures do not break.  Naming BOTH keys
-    # with DIFFERENT values REFUSES BY NAME rather than picking a winner --
-    # same migration shape as nband -> number_bands.  Its default is None
-    # ("not named"), not False: the resolver distinguishes "the deck said
-    # false" from "the deck said nothing", and only the former can turn the
-    # feature off.
-    "sigma_band_extrapolation": None,
-    # WHICH band-convergence estimator consumes the three bracket sums.  One
-    # value is accepted; the key changes no compute.
-    #
-    #   spectral_shell   the pooled denominator shell (since 2026-09-28):
-    #                    one (beta, Omega) over the requested states, tail to
-    #                    N_PW = min(ngk)*nspinor; docs/theory/band-extrapolation.md.
-    #   band_index_only  DELETED 2026-09-27 (owner ruling); refuses by name,
-    #                    see _RETIRED_BAND_EXTRAPOLATION_ESTIMATORS.
-    #
-    # See gw.band_extrapolation's module docstring for the model and the
-    # measured errors (the ladder comes from the DFT eigenvalues only).
-    "band_extrapolation_estimator": BAND_EXTRAPOLATION_ESTIMATOR_DEFAULT,
     # WHICH three compile-time band brackets feed the estimator.  Preserve
     # the incumbent total-band 70/85/100 geometry unless a deck explicitly
     # selects a conduction-coordinate experiment.  This is a COMPUTE
@@ -1718,12 +1523,6 @@ _DEFAULTS = {
     # disables it bit-for-bit.  Insulating decks are unaffected by
     # construction (their table is already exactly 0/1).
     "occupation_clamp_tol": 1e-8,
-    # Deprecated (2026-07-08): ``sigma_at_dft_energies = true`` is honored
-    # as an alias for ``qp_solver = one_shot_dft`` — which is now the
-    # default — via auto-resolution.  (The key was parsed-but-unread for
-    # its whole life; its intended meaning, authoritative at-DFT QP
-    # evaluation, is exactly QPSolver.ONE_SHOT_DFT.)
-    "sigma_at_dft_energies": False,
     # Debug
     "sigma_freq_debug_output": False,
     "sigma_freq_debug_file": "sigma_freq_debug.dat",
@@ -1756,20 +1555,6 @@ _DEFAULTS = {
     # (+ kgrid_fine_shift) and writes the bands number_val_bands_fine below and
     # number_cond_bands_fine above the occupied boundary.
     "get_centroids_fi": False,
-    # Fine-grid q CHUNK: how many q-points of the fine set have their
-    # f(H(q)) built and decomposed at once.  0 (DEFAULT) = N_q_co, the
-    # COARSE k-point count prod(kgrid_co) — not a bare constant.  fH_R is
-    # (nk_co, rank, rank) face-sharded, so one chunk of N_q_co q-points is
-    # byte-for-byte the same per-rank residency as fH_R itself: a deck that
-    # could build fH_R at all can afford exactly one such chunk, and the
-    # fine-grid pass then completes for ANY N_q_fi.  Raise it to trade
-    # memory for fewer collectives, lower it on a memory-tight rank.  It is
-    # a FLOOR: rounded up to a multiple of the device count so the q axis
-    # stays shardable (bse_setup pads with runtime.padding.padded_axis).
-    # Ignored by the distributed-eigh path, whose chunk is 1 by
-    # construction.  See bandstructure.bse_setup.compute_wfns_fi.
-    "wfn_fi_q_chunk": 0,
-
 }
 
 #: BSE deck keys (2026-10-21, owner decision D1 = A): the BSE drivers' physics,
@@ -1884,34 +1669,19 @@ _NORMALIZE_STR = {
     "compute_mode",
     "bispinor_gw",
     "qp_solver",
-    "sc_accelerator",
     "sc_head_update",
-    "wcoul0_source", "head_correction", "screening_method",
+    "wcoul0_source", "head_correction",
     "screening_diagrams",
     "screening_source",
-    "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
     "ppm_invalid_mode",
-    "ppm_model",
-    # ``restart_q_storage`` normalises here and is VALIDATED at parse time.
-    "restart_q_storage",
-    # ``qp_rotations_k_storage`` normalises and validates the same way, for
-    # the same reason: its wrong value would otherwise surface as a refusal
-    # in the post-SC artifact dump, after the whole self-consistency.
-    "qp_rotations_k_storage",
 }
 
 # Tri-state booleans: _DEFAULTS value is None (= unset), an explicit
 # input-file value parses as bool.  The parse loop needs the set because
 # ``default is None`` otherwise means "nullable float".
 _NULLABLE_BOOL = frozenset({
-    # Both halves of the 2026-08-16 band-extrapolation migration.  Tri-state
-    # so ``resolve_band_extrapolation`` can distinguish a deck that SAID
-    # false from one that said nothing -- the difference between "turn it
-    # off" and "let the default stand", and the difference between refusing
-    # a non-PPM mode and auto-disabling on it.
     "use_band_extrapolation",
-    "sigma_band_extrapolation",
 })
 
 #: Keys whose default is ``None`` ("unset") but whose explicit value is an
@@ -1926,16 +1696,8 @@ _NULLABLE_INT = frozenset({
     "zeta_nband",
     "number_bands_protected",
     "sys_dim",
-    "mpa_sampling_alpha",
-    # The band-count family's three "the deck did not say" slots.  They are
-    # nullable for the same reason ``zeta_nband`` is — ``None`` has to be
-    # distinguishable from any integer a deck could write — and integer for
-    # the same reason too: a band edge that parsed as ``248.0``, or worse
-    # accepted ``248.5`` and truncated it, is a band edge nobody can reason
-    # about.  See ``resolve_band_counts``.
     "number_bands_chi",
     "number_bands_sigma",
-    "nband",
 })
 
 #: Reserved slot in the params dict holding the set of deck keys the DECK
@@ -2101,7 +1863,7 @@ USE_BAND_EXTRAPOLATION_DEFAULT = True
 _BAND_EXTRAP_KEYS = ("use_band_extrapolation", "sigma_band_extrapolation")
 
 
-def resolve_band_extrapolation(use_val, alias_val, *, print_fn=None) -> tuple:
+def resolve_band_extrapolation(use_val, alias_val=None, *, print_fn=None) -> tuple:
     """Resolve the two spellings into ``(enabled, explicit)``; see docs/dev/gw_config_contracts.md."""
     named = {k: v for k, v in zip(_BAND_EXTRAP_KEYS, (use_val, alias_val))
              if v is not None}
@@ -2233,7 +1995,7 @@ def _resolve_cd_inputs(params):
     """
     named = params[_DECK_NAMED_KEYS]
     mode = str(params["compute_mode"]).strip().lower()
-    cd_keys = ("cd_imaginary_nodes", "cd_knot_step_ev", "cd_residue_reach_ev", "cd_knot_chunk", "cd_band_tile",
+    cd_keys = ("cd_imaginary_nodes", "cd_knot_step_ev", "cd_residue_reach_ev",
                "cd_chi0_rule_tolerance", "cd_chi0_rule_capacity", "cd_chi0_rules_file",
                "cd_chi0_band_windows", "cd_chi0_remote_margin_ev", "cd_own_energy_band_min", "cd_checkpoint")
     if mode != "cd":
@@ -2251,13 +2013,11 @@ def _resolve_cd_inputs(params):
                 f"GATE cd_applicability: {key} got: {params[key]!r} with "
                 "compute_mode=cd; want: the key absent; "
                 "why: CD has no pole model and no W sample bank")
-    # The GWConfig.qp_solver rule: auto is self_consistent iff the deprecated self_consistent key is true.
     solver = str(params.get("qp_solver") or "auto").strip().lower()
-    if solver == "self_consistent" or (solver == "auto" and bool(params.get("self_consistent", False))):
+    if solver == "self_consistent":
         raise NotImplementedError(
             f"GATE cd_self_consistent_unimplemented: qp_solver got: {solver!r}"
-            + (" (resolved from self_consistent = true)" if solver == "auto" else "")
-            + " with compute_mode=cd; want: qp_solver = one_shot_dft, or auto without self_consistent; "
+            " with compute_mode=cd; want: qp_solver = one_shot_dft, or auto; "
             "why: CD is the one-shot reference route (comparisons with BerkeleyGW) and is not validated "
             "inside the QSGW map (IMPLEMENTATION LIMIT, owner 2026-10-20)")
     diagrams = str(params.get("screening_diagrams", "w_rpa")).strip().lower()
@@ -2292,8 +2052,6 @@ def _resolve_cd_inputs(params):
                 f"GATE cd_residue_reach: cd_residue_reach_ev got: {reach!r}; want: auto or a positive "
                 "energy in eV; why: the real-axis knot grid must cover every live residue") from None
     params["cd_residue_reach_ev"] = reach
-    if int(params["cd_knot_chunk"]) < 0:
-        raise ValueError(f"GATE cd_knot_chunk: got: {params['cd_knot_chunk']!r}; want: >= 0 (0 = planner)")
     tol = float(params["cd_chi0_rule_tolerance"])
     if not (np.isfinite(tol) and 1e-13 <= tol < 1e-2):
         raise ValueError(f"GATE cd_chi0_rule_tolerance: got: {params['cd_chi0_rule_tolerance']!r}; want: "
@@ -2324,9 +2082,6 @@ def _resolve_cd_inputs(params):
         raise ValueError(f"GATE cd_chi0_remote_margin_ev: got: {params['cd_chi0_remote_margin_ev']!r}; want: 0 < "
                          "margin <= 100 eV; why: a remote band window starts this far above the chunk's max |Re z|")
     params["cd_chi0_remote_margin_ev"] = margin
-    if int(params["cd_band_tile"]) < 0:
-        raise ValueError(f"GATE cd_band_tile: got: {params['cd_band_tile']!r}; want: >= 0 (0 = planner: the bands "
-                         "of the l sum contracted at a time, gw.cd.sigma.band_bytes_per_unit)")
     if int(params["cd_own_energy_band_min"]) < 1:
         raise ValueError(f"GATE cd_own_energy_band_min: got: {params['cd_own_energy_band_min']!r}; want: a 1-based "
                          "band >= 1 (the upper bound, the Sigma window top, is checked by gw.cd.sigma)")
@@ -2346,7 +2101,7 @@ def _resolve_cd_inputs(params):
                     f"want: one eta = sigma_regularization_ev = {eta:g}; why: a second eta is a second "
                     "W knot set (per-window eta is not implemented in CD v1)")
     enabled, _explicit = resolve_band_extrapolation(
-        params["use_band_extrapolation"], params["sigma_band_extrapolation"],
+        params["use_band_extrapolation"], None,
         print_fn=lambda *a, **k: None)
     if enabled:
         raise NotImplementedError(
@@ -2436,7 +2191,7 @@ def _resolve_tangential_inputs(params):
     if params["sigma_w_accuracy"] == "ordered_optical":
         solver = str(params.get("qp_solver") or "auto").strip().lower()
         _require_ordered_optical_inputs(params["head_correction"], params["screening_diagrams"],
-            one_shot=solver in ("auto", "one_shot_dft") and not params.get("self_consistent", False))
+            one_shot=solver in ("auto", "one_shot_dft"))
     if "sigma_w_support_sites_ev" in named and model != "tangential":
         raise ValueError(
             "GATE tangential_applicability: sigma_w_support_sites_ev got: "
@@ -2450,17 +2205,6 @@ def _resolve_tangential_inputs(params):
             "want: finite > 0 eV; why: the causal evaluation needs positive broadening")
     if model != "tangential":
         return
-    head_enabled = coerce_head_correction(params['head_correction']) is not HeadCorrection.OFF
-    unused_keys: set[str] = set()
-    if not head_enabled:
-        unused_keys.update({"mpa_n_poles", "mpa_sampling_alpha", "mpa_sampling_schedule",
-            "mpa_pole_solver", "mpa_varpi_near_ry", "mpa_varpi_far_ry",
-            "mpa_metal_origin_shift_ry"})
-    unused = sorted(named.intersection(unused_keys))
-    if unused:
-        raise ValueError(
-            f"GATE tangential_unused_inputs: got: {', '.join(unused)}; "
-            "want: remove scalar-head MPA fit keys when head_correction=off; why: tangential body uses its versioned recipe")
     # Refuse a malformed ladder at parse time, not five minutes into the
     # stream, and announce the override the way write_w is announced: the
     # deck no longer gets the resolver's certified support rule.
@@ -2517,19 +2261,22 @@ def _ppm_omega_p(params) -> float:
     if params.get("ppm_omega_p") is not None:
         return float(params["ppm_omega_p"])
     mode = str(params.get("compute_mode") or "auto").strip().lower()
-    hl = mode == "hl_ppm" or (
-        mode == "auto" and bool(params.get("use_ppm_sigma"))
-        and str(params.get("ppm_model", "gn")).strip().lower() == "hl")
-    return PPM_OMEGA_P_HL_RY if hl else PPM_OMEGA_P_GN_RY
+    return PPM_OMEGA_P_HL_RY if mode == "hl_ppm" else PPM_OMEGA_P_GN_RY
 
 
 def _parse_input_keys(section):
     """Produce all declared typed key values and the set explicitly named by the deck."""
     params, named = {}, set()
+    restart_mode = RestartMode.OFF
+    restart_preproc = False
     for key, kind, default, validator in _INPUT_KEY_SCHEMA:
         raw = section.get(key, fallback=None)
         if raw is None:
             value = default
+        elif key == "restart":
+            named.add(key)
+            restart_mode, restart_preproc = parse_restart_mode(raw)
+            value = restart_mode is RestartMode.ON
         else:
             named.add(key)
             if kind is bool:
@@ -2542,6 +2289,8 @@ def _parse_input_keys(section):
             else:
                 value = str(raw)
         params[key] = validator(value) if validator is not None else value
+    params["_restart_mode"] = restart_mode.value
+    params["do_preprocessing"] = bool(params["do_preprocessing"] or restart_preproc)
     params[_DECK_NAMED_KEYS] = frozenset(named)
     return params
 
@@ -2579,33 +2328,16 @@ def _input_paths(
         eqp1_file=str(params["eqp1_file"]),
         report_file=str(params["report_file"]),
         sigma_omega_h5_file=str(params["sigma_omega_h5_file"]),
+        onebody_file=str(params.get("onebody_file") or ""),
     )
     return (paths)
 
 
 def _input_head(
         _mc_average_vcoul_body, _named_keys, params, print_fn):
-    """Produce the Gamma-head policy and its legacy boolean mirror."""
+    """Produce the Gamma-head policy and its boolean mirror."""
+    del _named_keys, print_fn
     _head_correction = coerce_head_correction(params["head_correction"])
-    _legacy_do_g0 = bool(params["do_G0"])
-    if "do_G0" in _named_keys:
-        legacy_policy = (
-            HeadCorrection.FULL if _legacy_do_g0
-            else HeadCorrection.OFF)
-        if ("head_correction" in _named_keys
-                and ((_head_correction is HeadCorrection.OFF)
-                     != (legacy_policy is HeadCorrection.OFF))):
-            raise ValueError(
-                "contradictory deck settings: legacy do_G0 and "
-                "head_correction request opposite Gamma-head policies. "
-                "Remove do_G0 and use head_correction = full | off.")
-        if "head_correction" not in _named_keys:
-            _head_correction = legacy_policy
-            print_fn(
-                "  [config provenance] legacy do_G0 explicitly set: "
-                f"mapping it to head_correction = "
-                f"{_head_correction.value}. Prefer the named policy in "
-                "new decks.")
     _resolved_do_g0 = _head_correction is not HeadCorrection.OFF
     if (not float(params["head_drude_gamma0_ev"]) >= 0.0
             or not float(params["head_drude_gamma_width_ev"]) > 0.0):
@@ -2634,6 +2366,10 @@ def _input_head(
         use_bgw_vcoul=bool(params["use_bgw_vcoul"]),
         bgw_vcoul_file=(str(params["bgw_vcoul_file"]) or None),
         bgw_vcoul_sym_wfn=(str(params["bgw_vcoul_sym_wfn"]) or None),
+        screened_coulomb_cutoff=(
+            None if params.get("screened_coulomb_cutoff") is None
+            else float(params["screened_coulomb_cutoff"])
+        ),
     )
     return (head, _resolved_do_g0)
 
@@ -2641,17 +2377,19 @@ def _input_head(
 def _input_response(
         _named_keys, params):
     """Produce the screening, pole, Sigma and occupation settings."""
+    _cmode = str(params["compute_mode"] or "auto").strip().lower()
+    _qpsolver = str(params.get("qp_solver") or "auto").strip().lower()
     screening = ScreeningConfig(
-        method=str(params["screening_method"]).strip().lower(),
+        method="minimax",
         occ_broadening_ev=float(params["occ_broadening"]),
         minimax_target_error=float(params["minimax_target_error"]),
         minimax_max_nodes=int(params["minimax_max_nodes"]),
         diagrams=coerce_screening_diagrams(params["screening_diagrams"]),
-        ladder_probe_chunk=int(params["ladder_probe_chunk"]),
+        ladder_probe_chunk=env_ladder_probe_chunk(),
         source=str(params["screening_source"]).strip().lower(),
     )
     ppm = PPMConfig(
-        model=str(params["ppm_model"]).strip().lower(),
+        model=("hl" if _cmode == ComputeMode.HL_PPM.value else "gn"),
         omega_p=_ppm_omega_p(params),
         fallback_omega=float(params["ppm_fallback_omega"]),
         head_omega_h_ry=(
@@ -2660,21 +2398,14 @@ def _input_response(
         invalid_mode=str(params["ppm_invalid_mode"] or "static_limit").strip().lower(),
     )
     mpa = MPAConfig(
-        n_poles=int(params["mpa_n_poles"]),
-        sampling_alpha=(
-            int(params["mpa_sampling_alpha"])
-            if params["mpa_sampling_alpha"] is not None else None),
-        sampling_alpha_provenance=(
-            "deck" if "mpa_sampling_alpha" in _named_keys
-            else "unresolved"),
-        sampling_schedule=str(
-            params["mpa_sampling_schedule"]).strip().lower(),
-        pole_solver=str(params["mpa_pole_solver"]).strip().lower(),
-        varpi_near_ry=float(params["mpa_varpi_near_ry"]),
-        varpi_far_ry=float(params["mpa_varpi_far_ry"]),
-        metal_origin_shift_ry=(
-            float(params["mpa_metal_origin_shift_ry"])
-            if params["mpa_metal_origin_shift_ry"] is not None else None),
+        n_poles=8,
+        sampling_alpha=None,
+        sampling_alpha_provenance="unresolved",
+        sampling_schedule="nested",
+        pole_solver="loewner",
+        varpi_near_ry=0.2,
+        varpi_far_ry=2.0,
+        metal_origin_shift_ry=None,
     )
     # A patch list sets both edges before the config (and its cover-only
     # refusal for unset edges) is built.
@@ -2683,7 +2414,7 @@ def _input_response(
         params["sigma_omega_patches_ev"], float(params["sigma_omega_step_ev"]))
     if _patches:
         _edges = [_patches[0][0], _patches[-1][1]]
-    _is_cd_mode = str(params["compute_mode"]).strip().lower() == ComputeMode.CD.value
+    _is_cd_mode = _cmode == ComputeMode.CD.value
     sigma = DynamicSigmaConfig(
         omega_min_ev=None if _edges[0] is None else float(_edges[0]),
         omega_max_ev=None if _edges[1] is None else float(_edges[1]),
@@ -2697,23 +2428,21 @@ def _input_response(
         cd_imaginary_nodes=int(params["cd_imaginary_nodes"]),
         cd_knot_step_ev=float(params["cd_knot_step_ev"]),
         cd_residue_reach_ev=str(params["cd_residue_reach_ev"]),
-        cd_knot_chunk=int(params["cd_knot_chunk"]),
+        cd_knot_chunk=env_cd_knot_chunk(),
         cd_chi0_rule_tolerance=float(params["cd_chi0_rule_tolerance"]),
         cd_chi0_rule_capacity=int(params["cd_chi0_rule_capacity"]),
         cd_chi0_rules_file=str(params["cd_chi0_rules_file"]),
         cd_chi0_band_windows=str(params["cd_chi0_band_windows"]),
         cd_chi0_remote_margin_ev=float(params["cd_chi0_remote_margin_ev"]),
-        cd_band_tile=int(params["cd_band_tile"]),
+        cd_band_tile=env_cd_band_tile(),
         cd_own_energy_band_min=int(params["cd_own_energy_band_min"]),
         cd_checkpoint=str(params["cd_checkpoint"]),
         w_support_sites_ev=str(params["sigma_w_support_sites_ev"]),
         window_edge_factor=float(params["sigma_window_edge_factor"]),
         quadrature_eps=float(params["sigma_quadrature_eps"]),
-        sigma_at_dft_energies=bool(params["sigma_at_dft_energies"]),
+        sigma_at_dft_energies=(_qpsolver != QPSolver.SELF_CONSISTENT.value),
         omega_patches_ev=str(params["sigma_omega_patches_ev"]).strip(),
-        band_extrapolation_estimator=str(
-            params["band_extrapolation_estimator"]
-            or BAND_EXTRAPOLATION_ESTIMATOR_DEFAULT).strip().lower(),
+        band_extrapolation_estimator=BAND_EXTRAPOLATION_ESTIMATOR_DEFAULT,
         band_extrapolation_bracket_scheme=str(
             params["band_extrapolation_bracket_scheme"]
             or BRACKET_SCHEME_DEFAULT).strip().lower(),
@@ -2725,7 +2454,7 @@ def _input_response(
             ("band_extrapolation", "band_extrapolation_explicit"),
             resolve_band_extrapolation(
                 params["use_band_extrapolation"],
-                params["sigma_band_extrapolation"],
+                None,
                 print_fn=_print_deck_report))),
     )
     _occ_width = params["occ_smearing_width_ry"]
@@ -2741,18 +2470,11 @@ def _input_response(
 def _input_iteration(
         params, print_fn):
     """Produce the self-consistency settings."""
-    if float(params["sc_mixing"]) != 1.0:
-        raise ValueError(
-            "GATE sc_mixing_retired: nothing reads sc_mixing; Anderson "
-            "has no damping weight.\n"
-            f"  got:  sc_mixing = {params['sc_mixing']}\n"
-            "  want: no sc_mixing key\n"
-            "  fix:  delete the key\n"
-            "  doc:  docs/self_consistency.md")
+    del print_fn
     sc = SCConfig(
         max_iter=int(params["sc_max_iter"]),
         tol_ev=float(params["sc_tol_ev"]),
-        accelerator=str(params["sc_accelerator"]).strip().lower(),
+        accelerator="anderson",
         history_depth=int(params["sc_history_depth"]),
         dump_dir=str(params["sc_dump_dir"] or "") or None,
         frozen_core_bands=int(params["sc_frozen_core_bands"]),
@@ -2767,10 +2489,11 @@ def _input_iteration(
 def _input_memory_group(
         memory_per_device_gb, params, print_fn):
     """Resolve the memory settings."""
+    del params, print_fn
     memory = MemoryConfig(
         per_device_gb=memory_per_device_gb,
         band_chunk_size=AUTOMATIC_BAND_CHUNK_SIZE,
-        vq_g_chunk_size=int(params["vq_g_chunk_size"]),
+        vq_g_chunk_size=env_vq_g_chunk_size(),
     )
     return (memory)
 
@@ -2785,10 +2508,10 @@ def _input_backend(
                 "runtime_platform must be cpu, gpu, cuda, or rocm, got "
                 f"{runtime_platform!r}")
     backend = BackendConfig(
-        zeta_ridge=float(params["zeta_ridge"]),
+        zeta_ridge=0.0,
         charge_zeta_solve="rank_truncate",
         zeta_rcond=float(params["zeta_rcond"]),
-        gamma_contract_mode=str(params["gamma_contract_mode"]).strip().lower(),
+        gamma_contract_mode="take",
     )
     return (backend)
 
@@ -2797,21 +2520,19 @@ def _input_storage(
         params):
     """Produce validated storage, debugging and BSE settings."""
     from gw.restart_q_storage import RESTART_Q_STORAGE
-    _restart_q_storage = str(
-        params["restart_q_storage"] or "auto").strip().lower()
+    _restart_q_storage = env_restart_q_storage()
     if _restart_q_storage not in RESTART_Q_STORAGE:
         raise ValueError(
-            f"restart_q_storage={_restart_q_storage!r} is not one of "
-            f"{RESTART_Q_STORAGE}.  This key selects the q-set the "
+            f"LORRAX_RESTART_Q_STORAGE={_restart_q_storage!r} is not one of "
+            f"{RESTART_Q_STORAGE}.  This env override selects the q-set the "
             "restart tensors are STORED on; a value nobody recognises "
             "is not silently read as the default.")
     from file_io.qp_wfn import QP_ROTATIONS_K_STORAGE
-    _qp_rot_k_storage = str(
-        params["qp_rotations_k_storage"] or "auto").strip().lower()
+    _qp_rot_k_storage = env_qp_rotations_k_storage()
     if _qp_rot_k_storage not in QP_ROTATIONS_K_STORAGE:
         raise ValueError(
-            f"qp_rotations_k_storage={_qp_rot_k_storage!r} is not one "
-            f"of {QP_ROTATIONS_K_STORAGE}.  This key selects the k-set "
+            f"LORRAX_QP_ROTATIONS_K_STORAGE={_qp_rot_k_storage!r} is not one "
+            f"of {QP_ROTATIONS_K_STORAGE}.  This env override selects the k-set "
             "qp_wfn_rotations.h5 is STORED on; a value nobody "
             "recognises is not silently read as the default.")
     diag_env = resolve_diagnostics()
@@ -2829,12 +2550,8 @@ def _input_storage(
     bse = BSEConfig(
         get_centroids_fi=bool(params["get_centroids_fi"]),
         kgrid_fine=str(params["kgrid_fine"] or ""),
-        wfn_fi_q_chunk=int(params["wfn_fi_q_chunk"]),
+        wfn_fi_q_chunk=env_wfn_fi_q_chunk(),
     )
-    if bse.wfn_fi_q_chunk < 0:
-        raise ValueError(
-            f"wfn_fi_q_chunk={bse.wfn_fi_q_chunk} invalid; expected >= 1, "
-            f"or 0 for the default (= N_q_co, the coarse k-point count).")
     return (_restart_q_storage, _qp_rot_k_storage, debug, bse)
 
 
@@ -2970,6 +2687,10 @@ def _assemble_input_config(
         _resolved_do_g0, _restart_q_storage, _zeta_nband, backend, bse, cls, debug,
         filename, head, input_dir, memory, mpa, params, paths, ppm, sc, screening, sigma):
     """Produce the typed configuration from its resolved groups."""
+    _cmode_raw = str(params["compute_mode"] or "auto").strip().lower()
+    _qpsolver_raw = str(params["qp_solver"] or "auto").strip().lower()
+    _restart_mode = RestartMode(str(params.get("_restart_mode", RestartMode.OFF.value)))
+    _do_preproc = bool(params.get("do_preprocessing", False)) or (_restart_mode is RestartMode.DO_PREPROCESSING)
     resolved = cls(
         nval=None if params["nval"] is None else int(params["nval"]),
         ncond=None if params["ncond"] is None else int(params["ncond"]),
@@ -2979,6 +2700,8 @@ def _assemble_input_config(
         _toml_nval_auto=bool(params.get("_toml_nval_auto", False)),
         _pseudo_dir=params.get("_pseudo_dir"),
         _expert_keys=frozenset(params.get("_expert_keys", ())),
+        restart_mode=_restart_mode,
+        do_preprocessing=_do_preproc,
         nband=int(_bands.isdf),
         bands=_bands,
         zeta_nband=_zeta_nband,
@@ -2996,9 +2719,9 @@ def _assemble_input_config(
         restart_q_storage_raw=_restart_q_storage,
         qp_rotations_k_storage=_qp_rot_k_storage,
         raw_input_keys=frozenset(sorted(_effective_named_keys)),
-        compute_mode_raw=str(params["compute_mode"] or "auto").strip().lower(),
-        qp_solver_raw=str(params["qp_solver"] or "auto").strip().lower(),
-        do_screened=bool(params["do_screened"]),
+        compute_mode_raw=_cmode_raw,
+        qp_solver_raw=_qpsolver_raw,
+        do_screened=(_cmode_raw != ComputeMode.X_ONLY.value),
         bispinor=bool(params["bispinor"]),
         bispinor_gw=coerce_bispinor_gw_mode(params["bispinor_gw"]),
         bispinor_transverse_hartree=bool(params["bispinor_transverse_hartree"]),
@@ -3009,8 +2732,8 @@ def _assemble_input_config(
         hubbard_input=str(params["hubbard_input"] or ""),
         hubbard_occupations=str(params["hubbard_occupations"] or ""),
         do_G0=_resolved_do_g0,
-        self_consistent=bool(params["self_consistent"]),
-        use_ppm_sigma=bool(params["use_ppm_sigma"]),
+        self_consistent=(_qpsolver_raw == QPSolver.SELF_CONSISTENT.value),
+        use_ppm_sigma=(_cmode_raw in (ComputeMode.GN_PPM.value, ComputeMode.HL_PPM.value, "auto")),
         no_degen_averaging=bool(params["no_degen_averaging"]),
         degen_avg_tol_ry=float(params["degen_avg_tol_ry"]),
         paths=paths,
@@ -3315,10 +3038,6 @@ def _report_remaining_retired_keys(end, filename, lines, retired, section, start
             raise ValueError("sigma_omega_accumulation = kij_stream was REMOVED; host-tile accumulation is the only mode and the end-of-stage dynamic Sigma cube is always sharded")
         warnings.warn("Input key 'sigma_omega_accumulation' is no longer supported and will be ignored (host-tile accumulation is the only mode).  Remove it from your input file.", DeprecationWarning, stacklevel=2)
         retired.append(("sigma_omega_accumulation", "IGNORED — host-tile accumulation is the only mode"))
-    for key, repl in (("self_consistent", "qp_solver = self_consistent"), ("sigma_at_dft_energies", "qp_solver = one_shot_dft (the default)")):
-        if section.get(key, fallback=None) is not None:
-            warnings.warn(f"Input key '{key}' is deprecated; it is honored via ``qp_solver = auto`` resolution.  Set '{repl}' instead.", DeprecationWarning, stacklevel=2)
-            retired.append((key, f"deprecated but still HONORED via 'qp_solver = auto' resolution; set '{repl}' instead"))
     if retired:
         _print_deck_report(
             f"read_lorrax_input: {len(retired)} retired deck key(s) in {filename}:\n"
@@ -3465,17 +3184,8 @@ def read_lorrax_input(
             refuse_old_deck_values("gw", params)
         else:
             params = dict(_DEFAULTS)
+            params["_restart_mode"] = RestartMode.OFF.value
             params[_DECK_NAMED_KEYS] = frozenset()
-    if params.get("screened_coulomb_cutoff") is not None:
-        raise ValueError(
-            "GATE screened_coulomb_cutoff_unwired: got: "
-            f"screened_coulomb_cutoff = {params['screened_coulomb_cutoff']!r}; "
-            "want: unset (not wired into the ISDF GW driver and would be silently ignored); "
-            "why: ISDF GW constructs W in the centroid basis built from `zeta_cutoff` and "
-            "`bare_coulomb_cutoff`; "
-            "fix: remove `screened_coulomb_cutoff` and use `zeta_cutoff` / "
-            "`bare_coulomb_cutoff` instead (or `epsmat_ecut` in an [epsmat] deck for BGW export)."
-        )
     _require_sys_dim(params, filename, allow_0d=allow_0d)
     _band_request_form(params, params[_DECK_NAMED_KEYS])
     _resolve_tangential_inputs(params)
@@ -3486,6 +3196,7 @@ def read_lorrax_input(
     params["number_bands_sigma"] = _counts.sigma
     params["number_bands"] = _counts.isdf
     params["nband"] = _counts.isdf
+    params["wfn_fi_q_chunk"] = env_wfn_fi_q_chunk()
     if toml_meta is not None:
         params["_toml_source"] = True
         params["_expected_kgrid"] = toml_meta["expected_kgrid"]
@@ -3533,6 +3244,7 @@ class FilePaths:
     eqp1_file: str
     report_file: str
     sigma_omega_h5_file: str
+    onebody_file: str = ""
 
 
 def _normalize_placement(value):
@@ -4091,6 +3803,7 @@ class HeadConfig:
     use_bgw_vcoul: bool
     bgw_vcoul_file: str | None
     bgw_vcoul_sym_wfn: str | None
+    screened_coulomb_cutoff: float | None = None
 
     @property
     def analytic_q0_sphere(self) -> bool:
@@ -4871,17 +4584,10 @@ def resolve_mpa_sampling_alpha(config, material_class, *, print_fn=print):
     """Resolve and report the MPA sampling exponent from WFN material class; see docs/dev/gw_config_contracts.md."""
     if material_class not in ("insulator", "metal"):
         raise ValueError(f"unknown inferred material class {material_class!r}")
-    named = "mpa_sampling_alpha" in config.raw_input_keys
-    if named:
-        alpha = config.mpa.sampling_alpha
-        if alpha not in (1, 2):
-            raise ValueError("mpa_sampling_alpha must be 1 or 2")
-        provenance = "deck"
-    else:
-        alpha = 2 if material_class == "metal" else 1
-        provenance = (
-            "default for metal" if material_class == "metal"
-            else "default for nonmetal")
+    alpha = 2 if material_class == "metal" else 1
+    provenance = (
+        "default for metal" if material_class == "metal"
+        else "default for nonmetal")
     print_fn(
         f"  [config provenance] mpa_sampling_alpha = {alpha} "
         f"({provenance})")
@@ -5048,6 +4754,10 @@ class LorraxConfig:
     _toml_nval_auto: bool = False
     _pseudo_dir: str | None = None
     _expert_keys: frozenset = frozenset()
+    #: Structured restart policy (``OFF | ON | AUTO | DO_PREPROCESSING``).
+    restart_mode: RestartMode = RestartMode.OFF
+    #: Run missing preprocessing in-process before Stage 1 (from ``do_preprocessing = true`` or ``restart = do_preprocessing``).
+    do_preprocessing: bool = False
 
     def __post_init__(self):
         """Refuse head settings outside their landed scope."""
@@ -5239,6 +4949,11 @@ class LorraxConfig:
         params = read_lorrax_input(filename)
         input_dir = os.path.dirname(os.path.abspath(filename))
         resolve_input_paths(params, input_dir)
+        ob_raw = str(params.get("onebody_file") or "").strip()
+        if ob_raw and not os.path.isabs(ob_raw):
+            params["onebody_file"] = os.path.join(input_dir, ob_raw)
+        else:
+            params["onebody_file"] = ob_raw
         memory_per_device_gb = _resolve_input_memory(
             params, print_fn, resolve_hardware)
         _named_keys = frozenset(params.get(_DECK_NAMED_KEYS, ()))

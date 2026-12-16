@@ -84,13 +84,11 @@ def _operands(seed=7):
 def _payload(mesh, ops):
     from lxkit import device_put_process_local
     put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))  # noqa: E731
-    M = np.einsum("kcsm,kvsm->kcvm", np.conj(ops["pc"]), ops["pv"])
     return dict(
         psi_c_X=put(ops["pc"], P(None, None, None, "x")), psi_c_Y=put(ops["pc"], P(None, None, None, "y")),
         psi_v_X=put(ops["pv"], P(None, None, None, "x")), psi_v_Y=put(ops["pv"], P(None, None, None, "y")),
         eps_c=put(ops["ec"], P(None, None)), eps_v=put(ops["ev"], P(None, None)),
         W_q=put(ops["W_q"], P("x", "y", None, None, None)), V_q0=put(ops["V"], P("x", "y")),
-        M=put(M, P(None, "x", "y", None)),
         nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2], n_cond=NC, n_val=NV,
         n_cond_pad=NC, n_val_pad=NV, n_rmu=NMU, densified=False)
 
@@ -506,7 +504,7 @@ def test_preconditioner_diagonal_is_the_diagonal_of_the_full_operator(ops, dense
     assert w_q0 is w_q0_for_precond(data) and w_q0.shape == (24, 24)         # stashed once
     pair, args = _full_matvec_and_args(data, mesh, sh, include_W=True)
     diag_sh = NamedSharding(mesh, P("x", "y", None))
-    D = build_bse_exact_diagonal(args[4], args[5], args[0], args[3], w_q0, args[8], args[7], NK,
+    D = build_bse_exact_diagonal(args[4], args[5], args[0], args[3], w_q0, args[1], args[2], args[7], NK,
                                  sharding=diag_sh, memo=False)
     A, B = dense[2]["A"], dense[2]["B"]
     D_host = np.asarray(D).reshape(-1)

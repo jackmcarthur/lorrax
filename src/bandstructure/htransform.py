@@ -1,12 +1,13 @@
 """htransform — the fH band-interpolation CLI (``bandstructure.fh_interp``).
 
     python -m bandstructure.htransform -i deck.in [--eqp-file eqp1.dat |
-        --qp-rotations qp_wfn_rotations.h5] [-o bandstructure.dat]
+        --qp-rotations sigma_mnk.h5] [-o bandstructure.dat]
 
-Reads the deck's WFN and centroids, fits or reuses the Galerkin basis, runs
-``fh_interp.h_transform`` on the deck's K_POINTS crystal_b path and writes
-the interpolated bands; with ``get_centroids_fi`` it also builds the fine-k
-BSE handoff (``bse_setup.compute_wfns_fi``).
+Reads the deck's WFN and interpolation points, fits or reuses the Galerkin
+basis (``interp_basis_<N>.h5``), runs ``fh_interp.h_transform`` on the deck's
+K_POINTS crystal_b path and writes the interpolated bands; with
+``get_centroids_fi`` it also builds the fine-k BSE handoff
+(``bse_setup.compute_wfns_fi``).
 """
 from __future__ import annotations
 
@@ -32,8 +33,9 @@ _DEFERRED_EXPORTS = frozenset({
     "np", "jax", "gather_to_host", "infer_material_class",
     "read_cohsex_input", "StageSequence", "stage_row", "emit_file_written",
     "emit_milestone", "HTransformProductionReport", "clean_energy_source_text",
-    "GALERKIN_BASIS_FILE", "_build_mesh_xy", "band_window",
-    "clear_node_tables", "compact_galerkin_state", "galerkin_basis_cache_path",
+    "GALERKIN_BASIS_FILE", "INTERP_BASIS_PREFIX", "_build_mesh_xy", "band_window",
+    "clear_node_tables", "compact_galerkin_state", "estimate_htransform_node_count",
+    "galerkin_basis_cache_path",
     "h_transform", "initialize_kpath", "initialize_wfns",
     "resolve_qp_hamiltonian_state", "setup_wfn_and_sym",
 })
@@ -44,9 +46,9 @@ if TYPE_CHECKING:
     np = jax = gather_to_host = infer_material_class = _LAZY
     read_cohsex_input = StageSequence = stage_row = emit_file_written = _LAZY
     emit_milestone = HTransformProductionReport = clean_energy_source_text = _LAZY
-    GALERKIN_BASIS_FILE = _build_mesh_xy = band_window = _LAZY
-    clear_node_tables = compact_galerkin_state = galerkin_basis_cache_path = _LAZY
-    h_transform = initialize_kpath = initialize_wfns = _LAZY
+    GALERKIN_BASIS_FILE = INTERP_BASIS_PREFIX = _build_mesh_xy = band_window = _LAZY
+    clear_node_tables = compact_galerkin_state = estimate_htransform_node_count = _LAZY
+    galerkin_basis_cache_path = h_transform = initialize_kpath = initialize_wfns = _LAZY
     resolve_qp_hamiltonian_state = setup_wfn_and_sym = _LAZY
 
 
@@ -65,8 +67,9 @@ def _load_deps():
     from common.production_report import emit_file_written, emit_milestone
     from .production_report import HTransformProductionReport, clean_energy_source_text
     from .fh_interp import (
-        GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, clear_node_tables,
-        compact_galerkin_state, galerkin_basis_cache_path, h_transform,
+        GALERKIN_BASIS_FILE, INTERP_BASIS_PREFIX, _build_mesh_xy, band_window,
+        clear_node_tables, compact_galerkin_state, estimate_htransform_node_count,
+        galerkin_basis_cache_path, h_transform,
         initialize_kpath, initialize_wfns, resolve_qp_hamiltonian_state,
         setup_wfn_and_sym,
     )
@@ -228,12 +231,12 @@ def add_band_character_arguments(parser):
              "the deck); repeatable.  Writes bands_<color>.png and "
              "band_operators_path.npz beside the deck.")
     parser.add_argument(
-        "--velocity", default=None, metavar="dipole.h5|dipole_qsgw.h5",
+        "--velocity", default=None, metavar="onebody.h5|dipole_qsgw.h5|dipole.h5",
         help="The stored velocity of the WFN's own states, for --color "
-             "orbital and the per-cell orbital moment: dipole.h5 "
-             "(psp.get_dipole_mtxels) on a DFT WFN, an SC run's "
-             "dipole_qsgw.h5 on its WFN_qp.h5.  Basis and WFN fingerprint "
-             "are authenticated.")
+             "orbital and the per-cell orbital moment: onebody.h5 / dipole.h5 "
+             "(psp.get_onebody_mtxels / psp.get_dipole_mtxels) on a DFT WFN, "
+             "or an SC run's dipole_qsgw.h5 on its WFN_qp.h5.  Basis and WFN "
+             "fingerprint are authenticated.")
     parser.add_argument(
         "--moments-grid", type=int, nargs=3, default=None,
         metavar=("NX", "NY", "NZ"),
@@ -538,13 +541,23 @@ class _BasisStateLog:
     ``initialize_wfns`` prints per branch, for the OUTPUT FILES row."""
 
     def __init__(self, log):
-        self._log, self.state = log, "read"
+        self._log, self.state, self.path = log, "read", None
 
     def __call__(self, *args, **kwargs):
         text = " ".join(str(x) for x in args)
         if "[galerkin-basis]" in text:
-            self.state = ("read" if "REUSED" in text else "written" if "published" in text
-                          else "refit in memory" if "REFIT" in text else self.state)
+            if "REUSED " in text:
+                self.state = "read"
+                tail = text.split("REUSED ", 1)[1]
+                self.path = tail.split(": physical rank", 1)[0].strip() or self.path
+            elif "published" in text:
+                self.state = "written"
+                if " to " in text:
+                    self.path = text.rsplit(" to ", 1)[1].strip() or self.path
+            elif "REFIT:" in text:
+                self.state = "refit in memory"
+                tail = text.split("REFIT:", 1)[1].strip()
+                self.path = tail.split(" was fitted", 1)[0].strip() or self.path
         return self._log(*args, **kwargs)
 
 
@@ -672,9 +685,9 @@ def _htransform_file_rows(*, args, wfn_path, centroid_path, input_dir,
     rows = [
         ("input deck", "read", args.input),
         (wfn_role, "read", wfn_path),
-        ("ISDF centroids", "read", centroid_path),
+        ("interpolation points", "read", centroid_path),
         ("Galerkin basis", basis_state,
-         basis_path or os.path.join(input_dir, GALERKIN_BASIS_FILE)),
+         basis_path or os.path.join(input_dir, f"{INTERP_BASIS_PREFIX}.h5")),
     ]
     if qp_rotations_path:
         rows.append(("QP rotations", "read", qp_rotations_path))
@@ -828,8 +841,9 @@ def build_parser() -> argparse.ArgumentParser:
     qp_group.add_argument(
         "--qp-rotations", default=None,
         help="Full QP Hamiltonian: consume matched U_mnk,E_qp from "
-             "qp_wfn_rotations.h5 so f(H_QP)=U f(E_QP) U^H. The complete "
-             "QP block must lie inside the fitted band window.")
+             "sigma_mnk.h5 (/qp_rotations) or legacy qp_wfn_rotations.h5 "
+             "so f(H_QP)=U f(E_QP) U^H. The complete QP block must lie "
+             "inside the fitted band window.")
     parser.add_argument("-o", "--output-file", default="bandstructure.dat",
                         help="Interpolated band table (relative paths are "
                              "resolved beside the input deck)")
@@ -889,7 +903,11 @@ def _load_htransform_deck(args, input_dir: str) -> dict:
                 and not args.qp_rotations
                 and not args.eqp_file
             )
-            cands = ("dipole_qsgw.h5", "dipole.h5") if use_qsgw_dip else ("dipole.h5",)
+            cands = (
+                ("dipole_qsgw.h5", "onebody.h5", "dipole.h5")
+                if use_qsgw_dip
+                else ("onebody.h5", "dipole.h5")
+            )
             for cand in cands:
                 if os.path.isfile(os.path.join(input_dir, cand)):
                     args.velocity = cand
@@ -910,6 +928,46 @@ def _load_htransform_deck(args, input_dir: str) -> dict:
             from common.deck_toml import _format_seq
             params["kgrid_fine_shift"] = _format_seq(tb["kshift_fine"], "[bands] kshift_fine", length=3, cast=float)
     return params
+
+
+def _resolve_centroid_and_basis_paths(
+    input_dir: str,
+    params: dict,
+    wfn,
+    n_return_bands: int,
+    guard_bands: int,
+    *,
+    mesh_xy,
+    output_path_fn,
+) -> tuple[str, str]:
+    """Resolve the interpolation-points path and expected ``interp_basis_<N>.h5`` path."""
+    from file_io.commit_state import agreed_path_exists
+
+    cent_raw = params.get("centroids_file")
+    if not cent_raw:
+        cent_raw = (
+            "interp_points.dat"
+            if agreed_path_exists(os.path.join(input_dir, "interp_points.dat"), is_file=True, mesh=mesh_xy)
+            else ("centroids_frac.txt"
+                  if agreed_path_exists(os.path.join(input_dir, "centroids_frac.txt"), is_file=True, mesh=mesh_xy)
+                  else "interp_points.dat")
+        )
+    centroid_path = output_path_fn(cent_raw)
+    band_start_0 = max(0, int(wfn.nelec) - int(params["nval"]))
+    fit_band_range = (band_start_0, band_start_0 + n_return_bands + int(guard_bands))
+    basis_cache = galerkin_basis_cache_path(input_dir, fit_band_range)
+    if not (basis_cache and agreed_path_exists(basis_cache, is_file=True, mesh=mesh_xy)):
+        n_nodes_est, _ = estimate_htransform_node_count(
+            wfn,
+            n_return_bands + int(guard_bands),
+            band_start=band_start_0,
+            centroid_path=centroid_path,
+            input_dir=input_dir,
+            params=params,
+            mesh_xy=mesh_xy,
+        )
+        basis_cache = galerkin_basis_cache_path(input_dir, fit_band_range, n_nodes=n_nodes_est)
+    return centroid_path, basis_cache
 
 
 def main(argv=None):
@@ -976,10 +1034,9 @@ def main(argv=None):
 
         from common import sanity
         kpath_data = initialize_kpath(wfn, params)
-        _centroid_path = _output_path(params.get("centroids_file", "centroids_frac.txt"))
-        _band_start_0 = max(0, int(wfn.nelec) - int(params["nval"]))
-        _basis_cache = galerkin_basis_cache_path(
-            input_dir, (_band_start_0, _band_start_0 + n_return_bands + int(args.guard_bands)))
+        _centroid_path, _basis_cache = _resolve_centroid_and_basis_paths(
+            input_dir, params, wfn, n_return_bands, int(args.guard_bands),
+            mesh_xy=mesh_xy, output_path_fn=_output_path)
         report.intro(
             input_file=args.input, args=args, params=params, wfn=wfn, sym=sym,
             wfn_path=_wfn_path, energy_source=_energy_source,
@@ -1002,7 +1059,7 @@ def main(argv=None):
                 centroid_record_fn=_centroid_records.append,
                 rank_record_fn=_rank_records.append,
                 require_all_occupied=True,
-                basis_path=_basis_cache,
+                basis_path="auto",
                 need_backmap=bool(_fine_enabled or _qp_rotations_path),
                 compact_ctilde=(_qp_rotations_path is None),
                 decouple_galerkin_nodes="auto",
@@ -1037,11 +1094,12 @@ def main(argv=None):
             raise RuntimeError(
                 "htransform initialize_wfns returned unexpected receipt counts "
                 f"(centroids={len(_centroid_records)}, rank={len(_rank_records)}).")
+        _actual_basis_path = _basis_log.path or _basis_cache
         report.setup_rows(
             centroid_file=_centroid_path, centroids=_centroid_records[0],
             n_rmu=int(meta.n_rmu), rank_record=_rank_records[0],
             basis_state=_basis_log.state,
-            basis_path=_basis_cache or os.path.join(input_dir, GALERKIN_BASIS_FILE),
+            basis_path=_actual_basis_path,
             elapsed_s=_sec_init.elapsed,
             qp_rotations_path=_qp_rotations_path,
             qp_band_range=qp_corrected_band_range, qp_elapsed_s=_qp_s)
@@ -1111,7 +1169,7 @@ def main(argv=None):
         _file_rows = _htransform_file_rows(
             args=args, wfn_path=_wfn_path, centroid_path=_centroid_path,
             input_dir=input_dir, basis_state=_basis_log.state,
-            basis_path=_basis_cache, qp_rotations_path=_qp_rotations_path,
+            basis_path=_actual_basis_path, qp_rotations_path=_qp_rotations_path,
             eqp_path=_eqp_path, velocity_path=_velocity_path,
             output_path=output_path, wrote_bands=_wrote_bands,
             fine_file=fine_file, moment_files=_moment_files)

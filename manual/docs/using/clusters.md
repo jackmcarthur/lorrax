@@ -21,9 +21,9 @@ Stage planners share a single per-device memory budget, reported in decimal GB t
 | A100-80GB | 66.4 GB | 63.4 GB |
 | MI250X GCD (Frontier) | 49.0 GB | 49.0 GB |
 
-These rounded planning figures assume default outside-pool allowances; always check the resolved budget printed under `MEMORY PLAN` in `gwjax.out`. On CPUs, the budget starts from node memory divided across the node's ranks. Adding ranks on a single CPU node divides distributed arrays, but each rank also adds its own Python and JAX runtime, compiled programs, and host staging buffers, so watch the combined node usage alongside the largest rank.
+These rounded planning figures assume default outside-pool allowances; always check the resolved budget printed under `MEMORY PLAN` in `gw.out`. On CPUs, the budget starts from node memory divided across the node's ranks. Adding ranks on a single CPU node divides distributed arrays, but each rank also adds its own Python and JAX runtime, compiled programs, and host staging buffers, so watch the combined node usage alongside the largest rank.
 
-Inspect `MEMORY PLAN`, `TIMING`, pool and host peaks, the `ISDF μ-batch plan`, and any `memory over budget` warnings in `gwjax.out`; setting `[system] verbose = true` prints detailed per-stage memory breakdowns. Because planners widen batches to use available headroom, an observed peak is not the minimum memory required by that input. If no route fits inside the budget, the planner warns and picks the lowest-memory route available, whereas a compiled executable larger than device memory stops before execution.
+Inspect `MEMORY PLAN`, `TIMING`, pool and host peaks, the `ISDF μ-batch plan`, and any `memory over budget` warnings in `gw.out`; setting `[system] verbose = true` prints detailed per-stage memory breakdowns. Because planners widen batches to use available headroom, an observed peak is not the minimum memory required by that input. If no route fits inside the budget, the planner warns and picks the lowest-memory route available, whereas a compiled executable larger than device memory stops before execution.
 
 ## $N_q^0$ workspace scaling and three-tier spill {: #workspace-heuristics }
 
@@ -43,8 +43,8 @@ Keep these **five $N_q^0$ workspace rules** in mind when sizing a run:
 1. **One $\bq$ on GPU; tile floor is $N_q^0$.** Dense ISDF, screening, and downfold stream one $\bq$ at a time (`3–4 M` where $M = 16\,N_\mu^2 / P$), so GPU workspace scales as $N_q^0$—one 2D face sets the hard floor, and extra memory only buys speed.
 2. **Three-tier spill, zero silent OOM.** Large intermediates automatically spill GPU HBM → host RAM → rank-local disk scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact results; smaller jobs stay GPU- or host-resident at zero disk cost.
 3. **One `psi_face`, never two.** On square non-bispinor meshes, GW and downfold keep strictly `1× psi_face` resident and derive transposed slices on demand, halving wavefunction memory.
-4. **Canonical tile sizes (`1 GiB` inner tiles, `256–512 MiB` strips).** Dense analytic inner tiles cap at `1 GiB`, and all H2D/D2H transfers, `WFN.h5` slabs, and collective payloads chunk into `256–512 MiB` strips—never staging monolithic $N_q \cdot M$ or $N_\bG \cdot N_\mu$ slabs on GPU or pinning multi-GB host buffers.
-5. **Square meshes ($P = p^2$), and skip `zeta_q.h5` unless you export.** Use square GPU grids ($P = 1, 4, 9, 16, 25, \dots$), and set `[gw] write_zeta_file = false` when staying inside LORRAX to save roughly **0.4–5 TB** of disk on large supercells—GW restarts, `downfold`, and default fine-grid `srlr` BSE all read `W0_lr_bare` directly from `isdf_tensors_<N>.h5` (keep `write_zeta_file = true` only when exporting `epsmat.h5`/`bsemat.h5` or running consumers that read `zeta_q.h5`).
+4. **Tile-bounded transfers (~1 GiB inner tiles, 256 MiB strips per rank).** Dense analytic inner tiles cap around `1 GiB`, and H2D/D2H transfers, `WFN.h5` slabs, and collective payloads chunk into `256 MiB` strips—never staging monolithic $N_q \cdot M$ or $N_\bG \cdot N_\mu$ slabs on GPU or pinning multi-GB host buffers.
+5. **Square meshes ($P = p^2$), and `tmp/zeta.h5` is skipped by default.** Use square GPU grids ($P = 1, 4, 9, 16, 25, \dots$). Because `[gw] write_zeta` defaults to `false`, LORRAX skips writing `tmp/zeta.h5`—saving roughly **0.4–5 TB** of scratch disk on large supercells—while GW restarts, `lorrax downfold`, `lorrax bse` (including `kgrid_fine`), `lorrax exciton-bands` (all `--vq-mode` routes), and TD-aGW all read `tmp/interactions.h5` directly (with embedded `W0_lr_bare`, 2D-slab `zeta_vq_lr`, and fit metadata). Enable `write_zeta = true` only when exporting plane-wave `epsmat.h5`/`bsemat.h5` to BerkeleyGW (or backfill it cheaply afterward via `restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`).
 
 ### Measured single-node tier overhead (Perlmutter, 4 × A100-80GB) {: #tier-overhead }
 
@@ -62,7 +62,7 @@ On the 48-atom MoS₂ supercell ($N_\mu = 9{,}920$), streaming $N_q$-indexed scr
 
 ## How many processors? {: #how-many }
 
-Use [`centroids`](../utilities/centroids.md) with its defaults `n_centroids = "auto"` and `refine = "auto"`. Off-grid Coulomb refinement typically needs 32–56% fewer points than the conservative unrefined estimate $N_\mu \approx 4(L^{1/3} + B^{1/3})^3$ discussed in [ISDF accuracy](../theory/isdf.md#isdf-accuracy). Because storage pads the physical point count to align with the device mesh, base memory estimates on the **packed** centroid extent.
+Use [`lorrax interp-points`](../utilities/centroids.md) (or `[gw] restart = "do_preprocessing"`) with its defaults `n_points = "auto"` and `refine = "auto"`. Off-grid Coulomb refinement typically needs 32–56% fewer points than the conservative unrefined estimate $N_\mu \approx 4(L^{1/3} + B^{1/3})^3$ discussed in [ISDF accuracy](../theory/isdf.md#isdf-accuracy). Because storage pads the physical point count to align with the device mesh, base memory estimates on the **packed** point extent.
 
 On a $p \times p$ mesh ($P = p^2$), one 2D sharded `complex128` operator face is
 
@@ -85,7 +85,7 @@ The reported device peak measures active allocations inside the JAX device pool,
 
 ## Automatic local and distributed linear algebra {: #linalg }
 
-LORRAX selects between local and distributed dense linear algebra automatically from live device headroom—there is no manual `linalg` deck switch. Local solves assign whole $N_\mu \times N_\mu$ matrices to individual devices, whereas distributed solves shard each matrix one $\bq$ at a time across the $P$-device mesh via cuSOLVERMp on CUDA (with lazy context accounting, donated in-place workspaces, and relabeled LU blocks capped at `mb <= 1020`, below cuSOLVERMp 0.9.1's `1024` workspace cliff), ELPA on ROCm, or ScaLAPACK on CPU.
+LORRAX selects between local and distributed dense linear algebra automatically from live device headroom—there is no manual dense-LA deck switch. Local solves assign whole $N_\mu \times N_\mu$ matrices to individual devices, whereas distributed solves shard each matrix one $\bq$ at a time across the $P$-device mesh via cuSOLVERMp on CUDA (with lazy context accounting, donated in-place workspaces, and relabeled LU blocks capped at `mb <= 1020`, below cuSOLVERMp 0.9.1's `1024` workspace cliff), ELPA on ROCm, or ScaLAPACK on CPU.
 
 For a $W$ Dyson batch of $Q$ stored $\bq$-rows, local routing stages in rounds of at most $P$ parents and accounts for the face-tiled $V$, $\chi^0$, and $W$ stacks together with one whole parent ($V$, $\chi^0$, $W$) and one LU pair per rank:
 
@@ -93,13 +93,13 @@ $$
 \frac{48\,Q N_\mu^2}{P} + 80\,N_\mu^2\ \text{bytes per GPU},
 $$
 
-plus provider workspace and active arrays. When local solves fit in the budget, they run—and are often faster when matrices are modest—while larger problems switch to 1-$\bq$ distributed solves automatically. Eigensolves make the same fit-and-speed selection, and `gwjax.out` records the route actually used. On AMD ROCm, startup automatically disables XLA communicator splitting to keep ELPA's and XLA's RCCL groups from colliding, so Frontier runs need no extra flag.
+plus provider workspace and active arrays. When local solves fit in the budget, they run—and are often faster when matrices are modest—while larger problems switch to 1-$\bq$ distributed solves automatically. Eigensolves make the same fit-and-speed selection, and `gw.out` records the route actually used. On AMD ROCm, startup automatically disables XLA communicator splitting to keep ELPA's and XLA's RCCL groups from colliding, so Frontier runs need no extra flag.
 
 ## Reference runs on Perlmutter {: #examples }
 
-These $G_0W_0$ benchmarks come from an **immutable historical snapshot from 23 October 2026**, pinned to commit [`2d2ca2f104`](https://github.com/jackmcarthur/lorrax/commit/2d2ca2f104a085876a573e8b1278a7874c479b98). Every run uses native full head corrections, default accuracy, and A100-80GB GPUs with the automatic `local` budget of 66.35 GB. Wall time is the GW `total run` time, which includes compilation but excludes preprocessing and queue wait. These rows document completed workloads rather than converged physical parameters or minimum GPU counts.
+These $G_0W_0$ benchmarks come from an **immutable historical snapshot from 23 October 2026**, pinned to commit [`2d2ca2f104`](https://github.com/jackmcarthur/lorrax/commit/2d2ca2f104a085876a573e8b1278a7874c479b98). Every run uses native full head corrections, default accuracy, and A100-80GB GPUs with the automatic local budget of 66.35 GB. Wall time is the GW `total run` time, which includes compilation but excludes preprocessing and queue wait. These rows document completed workloads rather than converged physical parameters or minimum GPU counts.
 
-The downloadable archive preserves the legacy `[cohsex]` INI decks from that snapshot. LORRAX 1.0 still reads them—on current `main`, remove the retired `fermi_reference = mp1_fixed_n` line from the Fe deck—or converts them to TOML with `python -m common.deck_toml gw.in -o lorrax.toml`.
+The downloadable archive preserves the legacy `[cohsex]` INI decks from that snapshot. To run those decks on LORRAX 1.0, replace any retired legacy aliases (such as `fermi_reference`, `nband`, or `do_G0` — see [retired keys](../drivers/gw/keywords.md#retired)) or convert them to TOML with `lorrax migrate gw.in -o lorrax.toml`.
 
 | System | Full $\bk$-grid / parents | Occ. bands | Sum bands | Physical $N_\mu$ | $n_s$ | Method | Resources | GW wall | Pool peak/rank |
 |---|---|---:|---:|---:|---:|---|---|---:|---:|
@@ -117,9 +117,9 @@ The downloadable archive preserves the legacy `[cohsex]` INI decks from that sna
 
 In the Si SOC and Al₂O₃ runs, the requested band sums were widened from 48 to 52 and from 144 to 154 to keep degenerate multiplets intact, and Al₂O₃ extends its dynamic $\Sigma$ frequency grid down to −24 eV to cover deep valence states. Both runs reached their device pool peaks during $\zeta$ fitting, with maximum host `ru_maxrss` of 2.43 GB per rank for Si SOC and 4.46 GB per rank for Al₂O₃.
 
-The ferromagnetic bcc Fe benchmark pads 110 physical sum bands to 112 and 1099 physical centroids to 1100, evaluating bands 1–22 with a tangential $W$ model of 1099 poles per $\bq$ built from 35 frequency samples. Its post-startup active pool peak reached 33.43 GB per rank inside a 77.90 GB startup pool reservation, with host `VmHWM` at 5.53 GB per rank. That number does not prove a 40 GB card would fit, and the run retained the default `sigma_reads_past_w_support` warning.
+The ferromagnetic bcc Fe benchmark pads 110 physical sum bands to 112 and 1099 physical points to 1100, evaluating bands 1–22 with a tangential $W$ model of 1099 poles per $\bq$ built from 35 frequency samples. Its post-startup active pool peak reached 33.43 GB per rank inside a 77.90 GB startup pool reservation, with host `VmHWM` at 5.53 GB per rank. That number does not prove a 40 GB card would fit, and the run retained the default `sigma_reads_past_w_support` warning.
 
-The 80-atom Cr:Al₂O₃ case is Al₃₁CrO₄₈ with spin–orbit coupling, using 395 occupied spinor bands, 2370 sum bands, and 23,700 physical centroids (23,712 packed). Its explicit −75 to 2.75 eV $\Sigma$ window ran 831 quadrature nodes in 388.23 s and handled 3.02% GN invalid modes with `static_limit`. The device pool peaked at 52.89 GB per rank during $\zeta$ fitting—equal to **2.94 $G/P$** at $G/P = 17.99$ GB per rank—compared with 41.39 GB in screening and 44.85 GB in $\Sigma$, with host `VmHWM` at 15.97 GB per rank. Full qualifications are recorded in the [case notes](../assets/cluster-references/2026-10-23/cr_al2o3_80/case_notes.txt).
+The 80-atom Cr:Al₂O₃ case is Al₃₁CrO₄₈ with spin–orbit coupling, using 395 occupied spinor bands, 2370 sum bands, and 23,700 physical points (23,712 packed). Its explicit −75 to 2.75 eV $\Sigma$ window ran 831 quadrature nodes in 388.23 s and handled 3.02% GN invalid modes with `static_limit`. The device pool peaked at 52.89 GB per rank during $\zeta$ fitting—equal to **2.94 $G/P$** at $G/P = 17.99$ GB per rank—compared with 41.39 GB in screening and 44.85 GB in $\Sigma$, with host `VmHWM` at 15.97 GB per rank. Full qualifications are recorded in the [case notes](../assets/cluster-references/2026-10-23/cr_al2o3_80/case_notes.txt).
 
 Because persistent compile caches had different warm and cold histories across these four rows, their wall times are not controlled cross-system speed comparisons.
 

@@ -237,7 +237,6 @@ def eqp_file(params: dict, named: set, deck_path: str) -> str | None:
 def wfn_spin(wfn_path: str) -> tuple[int, int]:
     """``(nspinor, nspin)`` of a BerkeleyGW-format WFN.h5 (``mf_header/kpoints``)."""
     from file_io.commit_state import open_h5_settled
-    import h5py
     with open_h5_settled(wfn_path, "r") as f:
         k = f["mf_header/kpoints"]
         return int(k["nspinor"][()]), int(k["nspin"][()])
@@ -317,6 +316,91 @@ def check_fine_grid_keys(params: dict, named: set) -> None:
                         f"the interpolation onto kgrid_fine, which this deck does not set")
 
 
+def find_restart_file(input_file: str, *, n_rmu: int | None = None) -> str:
+    """Locate the canonical ISDF restart bundle beside ``input_file``.
+
+    Prefers canonical 1.0 ``tmp/interactions.h5`` (via
+    :func:`file_io.paths.resolve_interactions_path`) and falls back to legacy
+    ``tmp/isdf_tensors_*.h5`` / ``isdf_tensors_*.h5`` while preserving the
+    ``GATE bse_restart_ambiguous`` guard when multiple legacy bundles exist.
+    """
+    import glob
+    from file_io.paths import INTERACTIONS_FILENAME, resolve_interactions_path
+
+    input_dir = os.path.dirname(os.path.abspath(input_file))
+    tmp_dir = os.path.join(input_dir, "tmp")
+    canon_tmp = os.path.join(tmp_dir, INTERACTIONS_FILENAME)
+    if os.path.isfile(canon_tmp):
+        return canon_tmp
+    canon_root = os.path.join(input_dir, INTERACTIONS_FILENAME)
+    if os.path.isfile(canon_root):
+        return canon_root
+
+    candidates = []
+    candidates.extend(sorted(glob.glob(os.path.join(tmp_dir, "isdf_tensors_*.h5"))))
+    candidates.extend(sorted(glob.glob(os.path.join(input_dir, "isdf_tensors_*.h5"))))
+    candidates = [p for p in candidates if os.path.isfile(p)]
+    if len(candidates) > 1:
+        if n_rmu is not None:
+            exact = resolve_interactions_path(tmp_dir, n_rmu=n_rmu)
+            if os.path.isfile(exact):
+                return exact
+        raise ValueError(
+            f"GATE bse_restart_ambiguous: input_file={input_file!r}; "
+            f"got: {len(candidates)} canonical restart bundles: "
+            f"{sorted(candidates)}. "
+            f"want: exactly one canonical bundle in the run directory "
+            f"(including tmp/). why: these bundles can hold different ISDF "
+            f"bases; choosing by mtime can silently change the exciton spectrum. "
+            f"fix: leave exactly one canonical bundle in {input_dir}, matching "
+            f"this run's Σ/eqp inputs; move the other isdf_tensors_*.h5 "
+            f"bundles out of the run directory and its tmp/ subdirectory.")
+    if len(candidates) == 1:
+        if os.path.dirname(candidates[0]) == tmp_dir:
+            resolved = resolve_interactions_path(tmp_dir, n_rmu=n_rmu)
+            if os.path.isfile(resolved):
+                return resolved
+        return candidates[0]
+    raise FileNotFoundError(
+        f"Could not find canonical restart file tmp/{INTERACTIONS_FILENAME} "
+        f"(or legacy isdf_tensors_*.h5) in {input_dir}"
+    )
+
+
+def resolve_dipole_path(
+    deck_dir: str | os.PathLike,
+    explicit_path: str | os.PathLike | None = None,
+    *,
+    mesh=None,
+) -> tuple[str, str]:
+    """Resolve ``(path, slab_group)`` preferring ``onebody.h5`` (``/dipole``) over legacy ``dipole.h5``."""
+    from file_io.onebody import resolve_onebody_path
+    return resolve_onebody_path(
+        deck_dir, explicit_path, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+    )
+
+
+def resolve_qp_rotations_file(
+    deck_dir: str | os.PathLike,
+    explicit_path: str | os.PathLike | None = None,
+    *,
+    mesh=None,
+) -> str:
+    """Resolve QP rotations artifact preferring ``sigma_mnk.h5`` (``/qp_rotations``) with legacy fallback."""
+    from file_io.paths import resolve_qp_rotations_path
+    from file_io.qp_wfn import has_qp_rotations
+
+    cand = resolve_qp_rotations_path(deck_dir, explicit_path)
+    if explicit_path is not None:
+        raw = os.fspath(explicit_path)
+        exp_abs = raw if os.path.isabs(raw) else os.path.join(os.fspath(deck_dir), raw)
+        if os.path.normpath(os.path.abspath(cand)) != os.path.normpath(os.path.abspath(exp_abs)):
+            # Only redirect missing legacy qp_wfn_rotations.h5 -> sigma_mnk.h5 when /qp_rotations exists.
+            if not has_qp_rotations(cand, mesh=mesh):
+                return exp_abs
+    return cand
+
+
 def check_dipole_operator(params: dict, named: set, dipole_path: str | None) -> None:
     """``use_momentum`` / ``use_velocity``: assert which operator ``dipole_path`` holds.
 
@@ -325,6 +409,7 @@ def check_dipole_operator(params: dict, named: set, dipole_path: str | None) -> 
     The keys are therefore checked against the file's ``skip_vnl`` stamp.
     """
     from file_io.commit_state import open_h5_settled
+    from file_io.onebody import open_onebody_group
     given = [k for k in ("use_momentum", "use_velocity")
              if k in named and as_bool(k, params[k])]
     if not given:
@@ -335,9 +420,9 @@ def check_dipole_operator(params: dict, named: set, dipole_path: str | None) -> 
     if dipole_path is None:
         raise DeckError(f"`{given[0]}` names the operator of the dipole file, and this run "
                         f"reads none (set `dipole_file`)")
-    import h5py
     with open_h5_settled(dipole_path, "r") as f:
-        skip = bool(f.attrs.get("skip_vnl", False))
+        grp, _ = open_onebody_group(f, "dipole")
+        skip = bool(grp.attrs.get("skip_vnl", False))
     momentum = given[0] == "use_momentum"
     if momentum != skip:
         have = "p alone (momentum)" if skip else "p + i[V_NL, r] (velocity)"

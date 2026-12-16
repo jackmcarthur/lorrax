@@ -312,7 +312,7 @@ def test_exciton_bands_metal_gate_mesh_rank0_probes_and_cert_version(tmp_path, m
 
     monkeypatch.setattr(commit_state, "rank0_read_payload", _non_rank0_rank0_read)
     zeta_out = exb.require_zeta_for_interp(str(tmp_path / "nonexistent_restart.h5"), "interp", (2, 2, 1))
-    assert zeta_out.endswith("zeta_q.h5")
+    assert zeta_out.endswith(("zeta.h5", "zeta_q.h5"))
     assert "exciton_bands.restart.ibz_v_ok" in recorded_stages
 
     # 5. _log_cert_stamp skips lorrax_version() on non-zero rank and calls it on rank 0.

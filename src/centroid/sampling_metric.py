@@ -97,16 +97,19 @@ def _accumulate_grid_pullback(accumulator, field, pullback, member_weight):
 
 @jax.jit
 def _spin_trace(density):
-    """Return ``Re tr_sigma(density)`` for ``(..., K, ns, ns, nx, ny, nz)``."""
-    return jnp.real(jnp.trace(density, axis1=-5, axis2=-4))
+    """Return ``Re tr_sigma(density)`` for ``(..., K, ns, ns, nx, ny, nz)`` (large block for ``ns=4``)."""
+    d_use = density[..., :2, :2, :, :, :] if int(density.shape[-4]) == 4 else density
+    return jnp.real(jnp.trace(d_use, axis1=-5, axis2=-4))
 
 
 @partial(jax.jit, donate_argnums=(0,))
 def _accumulate_density_rows(row_fields, density, row_weights):
     """``A_g += sum_k W[k, g] tr_sigma D_k`` for one k chunk: the density of
-    one band window.  ``density`` is ``(K, ns, ns, nx, ny, nz)``,
-    ``row_weights`` ``(K, n_rows)``, ``row_fields`` ``(n_rows, nx*ny*nz)``."""
-    rho = jnp.real(jnp.trace(density, axis1=1, axis2=2))
+    one band window (large-component trace for ``ns=4`` bispinor matrices).
+    ``density`` is ``(K, ns, ns, nx, ny, nz)``, ``row_weights`` ``(K, n_rows)``,
+    ``row_fields`` ``(n_rows, nx*ny*nz)``."""
+    d_use = density[:, :2, :2] if int(density.shape[1]) == 4 else density
+    rho = jnp.real(jnp.trace(d_use, axis1=1, axis2=2))
     return row_fields + jnp.einsum(
         "kg,kr->gr", row_weights, rho.reshape(rho.shape[0], -1), optimize=True)
 
@@ -375,7 +378,7 @@ def build_feature_metric_diagonal(
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
-    With ``return_densities`` (charge mode only) the return value is
+    With ``return_densities`` (charge and transverse modes) the return value is
     ``(s, (rho_left, rho_right))``: the densities of the two band windows on
     the FFT grid, ``rho_W(r) = sum_k w_k tr_sigma D_Wk(r)``, from the same
     sweep (the count rule's inputs, :mod:`centroid.count_rule`).  When
@@ -407,7 +410,7 @@ def build_feature_metric_diagonal(
     distinct symmetry row accumulates its weighted parent fields, and the
     FFT-grid pullback of that row is applied once at the end.
 
-    ``band_sink`` (the refinement's face step, charge mode only; default ``None``: nothing of
+    ``band_sink`` (the refinement's face step, charge and transverse modes; default ``None``: nothing of
     it runs and the sweep is what it was).  The Coulomb refinement's face
     step needs random combinations of the same bands this sweep loads
     (:mod:`centroid.refine_sketch`), so it is shown every band chunk here
@@ -445,12 +448,8 @@ def build_feature_metric_diagonal(
             f"got nspinor={int(wfn.nspinor)}")
     if density_windows is not None and not return_densities:
         raise ValueError("density_windows requires return_densities=True")
-    if band_sink is not None and mode != "charge":
-        raise ValueError("band_sink is defined for gamma_mode='charge'")
     if band_sink is not None and retain_psi_out is not None:
         raise ValueError("band_sink and retain_psi_out exclude each other")
-    if return_densities and mode != "charge":
-        raise ValueError("return_densities is defined for gamma_mode='charge'")
     if valence_window is not None:
         if valence_density_out is None:
             raise ValueError("valence_window requires valence_density_out")
@@ -529,7 +528,7 @@ def build_feature_metric_diagonal(
     sk_unocc_cfg: tuple[int, int, int, int] | None = None
     sketched_m_slots: frozenset[int] = frozenset()
     sketched_s_slots: frozenset[int] = frozenset()
-    if sketch_unoccupied is not None and band_sink is not None and mode == "charge":
+    if sketch_unoccupied is not None and band_sink is not None:
         u_lo, u_hi, r_lo, r_hi = (int(v) for v in sketch_unoccupied)
         if (0 <= u_lo < u_hi <= int(wfn.nbands)
                 and 0 <= r_lo < r_hi <= int(getattr(band_sink, "n_rows", 0))
@@ -594,7 +593,7 @@ def build_feature_metric_diagonal(
     )
     per_proc_bytes = (int(parents_used.size) * (union_hi - union_lo) * int(ns)
                       * int(wfn.ngkmax) * 16) // max(1, int(world))
-    want_stash = retain_psi_out is not None and mode == "charge" and contiguous_segs
+    want_stash = retain_psi_out is not None and contiguous_segs
     stash_cap = _psi_stash_cap_bytes() if want_stash else 0.0
     do_stash = want_stash and (per_proc_bytes <= stash_cap)
     if want_stash and not do_stash:
@@ -712,14 +711,20 @@ def build_feature_metric_diagonal(
                     nb_cur = int(psi_g.shape[1])
                     occ_cur = np.zeros((len(chunk), nb_cur), dtype=np.float64)
                     occ_cur[:, :hi - lo] = 1.0
-                    part = rho_from_wfns_local(
-                        psi_g, occ_cur, w_j,
-                        mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
-                        sphere_tx=sphere_tx, fft_grid=fft_grid,
-                        cell_volume=cell_volume, spin_degeneracy=1.0,
-                        return_spin_density_matrix=need_matrix,
-                        per_k=True, memory_budget_bytes=budget,
-                        room_bytes=room_arg)
+                    psi_metric = psi_g[:, :, :2, :] if (not m_slots_use and ns == 4) else psi_g
+                    try:
+                        part = rho_from_wfns_local(
+                            psi_metric, occ_cur, w_j,
+                            mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                            sphere_tx=sphere_tx, fft_grid=fft_grid,
+                            cell_volume=cell_volume, spin_degeneracy=1.0,
+                            return_spin_density_matrix=need_matrix,
+                            per_k=True, memory_budget_bytes=budget,
+                            room_bytes=room_arg)
+                    finally:
+                        if psi_metric is not psi_g and isinstance(psi_metric, jax.Array) and not psi_metric.is_deleted():
+                            psi_metric.delete()
+                        del psi_metric
                     if m_slots_use:
                         _add_to_slots(metric_density, m_slots_use, part)
                         if s_slots_use:
@@ -757,14 +762,20 @@ def build_feature_metric_diagonal(
                 nb_sk = int(psi_sk.shape[1])
                 occ_sk = np.zeros((len(chunk), nb_sk), dtype=np.float64)
                 occ_sk[:, :r_e - r_s] = 1.0
-                part_sk = rho_from_wfns_local(
-                    psi_sk, occ_sk, w_j,
-                    mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
-                    sphere_tx=sphere_tx, fft_grid=fft_grid,
-                    cell_volume=cell_volume, spin_degeneracy=1.0,
-                    return_spin_density_matrix=need_matrix_sk,
-                    per_k=True, memory_budget_bytes=budget,
-                    room_bytes=room_arg)
+                psi_sk_use = psi_sk[:, :, :2, :] if (not m_sk and ns == 4) else psi_sk
+                try:
+                    part_sk = rho_from_wfns_local(
+                        psi_sk_use, occ_sk, w_j,
+                        mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                        sphere_tx=sphere_tx, fft_grid=fft_grid,
+                        cell_volume=cell_volume, spin_degeneracy=1.0,
+                        return_spin_density_matrix=need_matrix_sk,
+                        per_k=True, memory_budget_bytes=budget,
+                        room_bytes=room_arg)
+                finally:
+                    if psi_sk_use is not psi_sk and isinstance(psi_sk_use, jax.Array) and not psi_sk_use.is_deleted():
+                        psi_sk_use.delete()
+                    del psi_sk_use
                 if m_sk:
                     _add_to_slots(metric_density, m_sk, part_sk)
                     if s_sk:

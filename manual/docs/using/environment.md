@@ -91,6 +91,20 @@ Enables best-effort Linux `madvise(MADV_HUGEPAGE)` transparent-hugepage advice o
 Set to `0`, `false`, `no`, or `off` to disable; unset or any other value keeps it on (no-op on non-Linux hosts). Never changes numerical results.
 {: .kw-details }
 
+### Expert chunk, tile, and storage overrides
+
+Automatic memory planners size chunks, band tiles, and wedge-vs-full storage from live per-rank headroom. These former deck keys are environment-only expert knobs—leave them unset in normal production runs:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LORRAX_VQ_G_CHUNK_SIZE` | auto | $\bG$-vector panel width during $V_\bq$ assembly. |
+| `LORRAX_LADDER_PROBE_CHUNK` | auto | Probe columns processed per block in BSE ladder screening solves. |
+| `LORRAX_CD_KNOT_CHUNK` | auto | Streamed real-axis knot chunk size in contour-deformation $\Sigma$. |
+| `LORRAX_CD_BAND_TILE` | auto | Internal $l$-sum band tile in contour-deformation $\Sigma$. |
+| `LORRAX_WFN_FI_Q_CHUNK` | auto (coarse $N_k$) | Fine $\bk$-points batched per pass during BSE `kgrid_fine` band interpolation. |
+| `LORRAX_RESTART_Q_STORAGE` | auto (`ibz` when valid) | Override $\bq$-storage layout (`ibz` vs `full`) in `tmp/interactions.h5`. |
+| `LORRAX_QP_ROTATIONS_K_STORAGE` | auto (`ibz` when valid) | Override $\bk$-storage layout (`ibz` vs `full`) for `/qp_rotations` inside `sigma_mnk.h5`. |
+
 ### Wavefunction reads {: #io }
 
 ### `LORRAX_WFN_BACKEND` {: .kw data-type="env · enum" data-default="auto" }
@@ -144,7 +158,7 @@ These switches are intended for profiling, diagnostics, and porting—leave them
     | Variable | Default | Effect |
     |---|---|---|
     | `LORRAX_CHECKOUT` | unset | Forces a specific checkout as the source root and stops if the imported runtime comes from elsewhere. |
-    | <span id="lorrax_debug_print"></span>`LORRAX_DEBUG_PRINT` | `0` | Unified Python and C++ verbosity flag for stage entry and exit, compile cache misses (without enabling `JAX_EXPLAIN_CACHE_MISSES`), memory probes, HDF5 I/O logs, cuSOLVERMp/ELPA profiles, and `select_gpu.sh` binding. |
+    | <span id="lorrax_debug_print"></span>`LORRAX_DEBUG_PRINT` | `0` | Unified Python and C++ verbosity flag for stage entry and exit, compile cache misses (without enabling `JAX_EXPLAIN_CACHE_MISSES`), memory probes, HDF5 I/O logs, cuSOLVERMp/ELPA profiles, and per-rank GPU/CPU binding. |
     | `LORRAX_STAGE_SYNC` | `0` | Inserts device barriers around timed stages so every `TIMING` row reflects device wall time. |
     | `ISDF_JAX_PROFILE_DIR` / `ISDF_JAX_PROFILE_SECTIONS` | unset / all | Directory and substring filter for `jax.profiler` traces; always filter above $P = 4$ to avoid tracing across collective PHDF5 writes. |
     | `LORRAX_MEMORY_RECEIPTS` / `STRICT` / `TRACE` | unset | Memory calibration (`calibrate`), unpriced-allocation checks (`1`), and per-section JSONL memory traces (`<path>`). |
@@ -158,9 +172,8 @@ These switches are intended for profiling, diagnostics, and porting—leave them
     | `LORRAX_PHDF5_STRIPE_COUNT` / `STRIPE_SIZE_FS` | `clamp(P,4,128)` / `1–4M` | Lustre stripe count (MPI-IO aggregators) and stripe size in `lfs setstripe -S` syntax, such as `4M`. |
     | `LORRAX_FORCE_DISTRIBUTED_LA` | `0` | Forces 2D distributed linear algebra (`cuSOLVERMp`/ELPA/ScaLAPACK) even on small matrices that would normally take the automatic local route (used by small-fixture multi-rank tests). |
     | `LORRAX_BANDS_GEMM_FFI` | `1` | On CPU meshes, setting `0` falls back from vendor-BLAS batched GEMM to XLA dots (1.6–1.9× slower); ignored on GPU. |
-    | `LORRAX_BSE_FACTORIZED_EXCHANGE` | auto (`> 2` GiB/rank) | `1` or `0` forces factorized versus hoisted TDA BSE exchange pair amplitudes. |
     | `LORRAX_KDFT_OUTER` / `LORRAX_KDFT_KBOX_ARM` | `measured` / auto | ROCm BSE outer-kernel (`measured`/`all`) and k-box arm (`single`/`split`/`split2`/`split3`) benchmark overrides. |
-    | `LORRAX_GPU_DEVICE` | unset | Explicit comma-separated device ordinals per local rank for `select_gpu.sh`. |
+    | `LORRAX_GPU_DEVICE` | unset | Explicit comma-separated device ordinals per local rank for `lorrax` GPU binding. |
 
 ## Variables of other software {: #external }
 
@@ -168,7 +181,7 @@ These switches are intended for profiling, diagnostics, and porting—leave them
 |---|---|
 | `JAX_PLATFORMS` | Defaults to `<gpu>,cpu` (`cuda` or `rocm`) unless exported, and selects the matching FFI leg. |
 | `JAX_ENABLE_X64` | Forced to `1`; resolving to off stops with an error because FP64 is mandatory. |
-| `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` | The first set variable defines local devices; `select_gpu.sh` sets `CUDA_VISIBLE_DEVICES` per rank. |
+| `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` | The first set variable defines local devices; `lorrax` binds one GPU per rank automatically inside multi-rank steps. |
 | `XLA_PYTHON_CLIENT_ALLOCATOR`, `XLA_PYTHON_CLIENT_PREALLOCATE`, `XLA_CLIENT_MEM_FRACTION` | When neither of the first two is exported, LORRAX sets the platform allocator (`cuda_async` on CUDA, `bfc` on ROCm), enables preallocation, and applies the platform `pool_fraction` (~0.876 on MI250X). Exporting either transfers pool control to the caller; invalid combinations stop with an error. |
 | `XLA_FLAGS` | Always adds `rematerialization` to `--xla_disable_hlo_passes`. On CUDA it appends `--xla_gpu_autotune_level=0` and `--xla_gpu_enable_triton_gemm=false`, and on ROCm it appends `--xla_gpu_autotune_level=0`, `--xla_gpu_disable_async_collectives=ALLCOLLECTIVES`, and `--xla_gpu_enable_nccl_comm_splitting=false` while defaulting `HSA_NO_SCRATCH_RECLAIM=1`. Any flags you pass take precedence flag by flag. |
 | `JAX_COORDINATOR_ADDRESS` | Overrides the coordinator; otherwise defaults to the first host in `SLURM_STEP_NODELIST` on a job- and step-derived port. |
@@ -178,7 +191,7 @@ These switches are intended for profiling, diagnostics, and porting—leave them
 | `NCCL_NET`, `NCCL_NET_PLUGIN` | Exporting either keeps the caller's transport, though `NCCL_NET=Socket` is blocked on profiled multi-node runs. Otherwise `site.toml` configures OFI (`AWS Libfabric`, `FI_CXI_*`, `FI_MR_CACHE_MONITOR=kdreg2`) for both CUDA/NCCL and ROCm/RCCL. |
 | `SLURM_NETWORK` | Multi-node Perlmutter CUDA steps require `no_vni` before `srun`. |
 | `NERSC_HOST`, `LMOD_SYSTEM_NAME` | Auto-select `config/<name>/site.toml` after `LORRAX_SITE_PROFILE`. |
-| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` | Reported with oversubscription warnings and never set by Python; `select_gpu.sh` supplies defaults unless exported, and Python sets `OPENBLAS_THREAD_TIMEOUT=1` at import. |
+| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` | `lorrax` cuts SMT siblings to one thread per physical core and defaults `OMP_NUM_THREADS` (`cores - 2`) plus `OPENBLAS_NUM_THREADS=1` and `MKL_NUM_THREADS=1` unless `OMP_NUM_THREADS` is exported; `OPENBLAS_THREAD_TIMEOUT=1` is set at import. |
 | `HDF5_USE_FILE_LOCKING` | Defaults to `BEST_EFFORT` unless exported; Perlmutter's task prolog sets `FALSE`. |
-| `MPICH_GPU_SUPPORT_ENABLED` | Must be `0` on Perlmutter, set by `gpu_env.sh` and the module rather than by Python. |
+| `MPICH_GPU_SUPPORT_ENABLED` | Set to `0` automatically on Perlmutter/CUDA and CPU runs by `lorrax` (and by the module / `lorrax-env.sh`). |
 | `SCRATCH` | Default base for caches when `LORRAX_CACHE_ROOT` is unset. On Frontier it is populated automatically from `$MEMBERWORK/$SLURM_JOB_ACCOUNT`; otherwise it falls back to `${XDG_CACHE_HOME:-~/.cache}/lorrax`. |

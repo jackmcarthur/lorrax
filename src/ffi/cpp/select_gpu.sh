@@ -4,7 +4,7 @@
 # execs its arguments in place, keeping PMI environment intact for mpich
 # collective bootstrap.
 #
-# Used by run_shifter.sh and by `lx run` between srun and the user command.
+# Internal per-rank GPU and core-affinity wrapper invoked by lorrax/lorrax-run.
 # Unlike an inline `bash -c 'export ...; exec "$@"'`, writing this as a
 # script file means srun invokes it as a single process image (so PMI_* env
 # vars, which mpich's libmpi reads at MPI_Init_thread, aren't stripped by an

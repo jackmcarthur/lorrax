@@ -2,24 +2,19 @@
 
 ``build_bse_stack_matvec`` returns a jitted
 
-    matvec(X[n_trials, c, v, k], psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-           eps_c, eps_v, W_R, V_q0, M)  ->  out[n_trials, c, v, k]
+    matvec(X[n_trials, c, v, k], psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
+           eps_c, eps_v, W_R, V_q0, *extra)  ->  out[n_trials, c, v, k]
 
 for the TDA BSE (or RPA) Hamiltonian ``H = D + V - W`` (``D + V`` for RPA).
 
-The exchange pair amplitude ``M[k,c,v,μ] = Σ_s conj(ψ_c) ψ_v`` is a pure function
-of ψ (``compute_pair_amplitude``), so it is HOISTED to a matvec input
-(precomputed ONCE per solve at load time, ``bse_io``) rather than rebuilt inside
-every iteration — the matvec is a per-iteration black-box jit whose ψ args XLA
-cannot hoist across calls (audit P3, ``reports/bse_refactor_map_2026-07-15/archive/
-matvec_efficiency_audit``).  ONE copy, in the TRANSITION layout ``sh.M``: (c, v)
-tiled exactly like X (c on x, v on y) and μ whole, so it is 1/P per rank and the
-exchange encode and decode are both local contractions against the rank's own X
-tile; the only collectives are two psums of a (n_trials, μ) vector
-(``_exchange_U``).  It replaced two copies sharded on μ alone (``M_X`` μ on x,
-``M_Y`` ν on y), 2·M/√P per rank.  ``psi_c_Y``/``psi_v_X`` are retained in the
-signature for a uniform calling convention with the ring matvecs (they feed
-only the coupling block's encode here).
+The exchange term (V) is fully **factorized** through the single-particle
+wavefunctions — the 4-D pair amplitude ``M[k,c,v,μ]`` is never materialized.
+For TDA, two compact 2-D slices ``psi_c_Y_cX`` (``P(None,'x',None,'y')``) and
+``psi_v_X_vY`` (``P(None,'y',None,'x')``) feed the tiled encode/decode (fused
+into the W-term ``shard_map`` when ``kernel='bse'`` so ``X_full``, ``R_a``, and
+the final ``reduce_scatter_to_band_block`` are shared).  For full (non-TDA) BSE,
+the coupling legs ``psi_c_Y`` / ``psi_v_X`` are already resident and sliced
+rank-locally with zero collectives and zero extra resident arrays.
 
 Why a stack matvec.  A matvec that carries the trial axis ``b`` on the
 direct-term tensor ``T[b, μ, ν, t, s, k]`` holds ``n_trials · μ_loc · ν_loc ·
@@ -63,8 +58,7 @@ encode/decode/scan.
 
 The W term alone is :func:`make_w_term`; the TD-aGW interaction model
 (``tdagw.model``) applies it to a density matrix with both orbital legs the
-whole TD band window, and reuses :func:`exchange_encode` /
-:func:`exchange_decode` for its G-space Hartree term.
+whole TD band window.
 
 Consumers: ``bse_solve.solve_bse_sharded`` (the Davidson) and the Haydock recursion.  The full (non-TDA)
 BSE runs on the same kernels: :func:`build_bse_stack_pair_matvec` is the coupling
@@ -104,9 +98,10 @@ standard for this class, cf. the ``contract_bands_block_reshard`` note in
 ``bse_ring_comm.py``).
 
 The exchange term fuses the same way and for the same reason (one ``V_q0``
-solve, one ``M`` decode, two encodes), which is worth 0.15% of the traffic and
-is done because it falls out, not because it pays.  The diagonal ``D`` is
-applied ONCE, not twice: ``B`` has no ``D`` term.
+solve, one factorized decode, shared ``R_a``/``R_b`` encodes — and at Q = 0
+``S_B = conj(S_A)`` with zero extra contractions), and shares the W term's
+``reduce_scatter_to_band_block``.  The diagonal ``D`` is applied ONCE, not
+twice: ``B`` has no ``D`` term.
 """
 from __future__ import annotations
 
@@ -276,6 +271,41 @@ class _BseApplier:
 
     def __getattr__(self, name):
         return getattr(self._fn, name)
+
+
+@lru_cache(maxsize=16)
+def _slice_2d_psi_jit(mesh_xy: Mesh):
+    """Cached zero-comm local slice ``(psi_c_Y, psi_v_X) -> (psi_c_Y_cX, psi_v_X_vY)``."""
+    sh_c = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    sh_v = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+
+    def _slice(pc_y, pv_x):
+        return (
+            lax.with_sharding_constraint(pc_y, sh_c),
+            lax.with_sharding_constraint(pv_x, sh_v),
+        )
+
+    return jax.jit(_slice, out_shardings=(sh_c, sh_v))
+
+
+def factorized_v_slices(data: dict, mesh_xy: Mesh):
+    """Return ``(psi_c_Y_cX, psi_v_X_vY)`` at ``P(None,'x',None,'y')`` / ``P(None,'y',None,'x')``.
+
+    Uses pre-sliced ``data["psi_c_Y_cX"], data["psi_v_X_vY"]`` when present;
+    otherwise locally slices ``data["psi_c_Y"], data["psi_v_X"]`` with zero
+    communication (or falls back to ``psi_c_X, psi_v_Y`` if coupling legs are absent).
+    """
+    pc = data.get("psi_c_Y_cX")
+    pv = data.get("psi_v_X_vY")
+    if pc is not None and pv is not None:
+        return pc, pv
+    pc_src = data.get("psi_c_Y")
+    if pc_src is None:
+        pc_src = data["psi_c_X"]
+    pv_src = data.get("psi_v_X")
+    if pv_src is None:
+        pv_src = data["psi_v_Y"]
+    return _slice_2d_psi_jit(mesh_xy)(pc_src, pv_src)
 
 
 def _gather_trial_block(X):
@@ -1015,9 +1045,21 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
             if v_encode_ctx is None:
                 return WX_out
             # Fused route does not materialize R_j when n_v <= n_c; reuse X_full directly for S_part_y.
-            psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
+            psi_c_A_Y_cX, ix_c0, c_loc, partner_v = v_encode_ctx
             X_cx = lax.dynamic_slice_in_dim(xs_full[0], ix_c0, c_loc, axis=1)
-            S_part_y = _factorized_v_encode_local(X_cx, nu[0], psi_c_Y_cX, out_dtype)
+            S_part_a = _factorized_v_encode_local(X_cx, nu[0], psi_c_A_Y_cX, out_dtype)
+            if not coupling:
+                return WX_out, S_part_a
+            s_vec = xs_full[2]
+            if partner_v is None:
+                S_part_b = jnp.conj(S_part_a)
+            else:
+                psi_v_B_Y, psi_c_B_Y_cX, _, _, _, _ = partner_v
+                Yc_cx = lax.dynamic_slice_in_dim(xs_full[1], ix_c0, c_loc, axis=1)
+                S_part_b = _factorized_v_encode_local(
+                    Yc_cx, psi_v_B_Y, psi_c_B_Y_cX, out_dtype, conjugate_vertex=True,
+                )
+            S_part_y = S_part_a + (S_part_b if s_vec is None else s_vec[:, None] * S_part_b)
             return WX_out, S_part_y
 
         # ---- Route: XLA + Mode-2 kconv (exact (bm, bn), zero psi/W_R packing) ----
@@ -1056,18 +1098,42 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     T_c = s_vec[None, None, None, :, None, None] * T_c
                 return T_b + T_c
 
+            def _v_encode_ktmbs_a(R_a, n0):
+                psi_c_A_Y_cX, ix_c0, c_loc, _ = v_encode_ctx
+                pcA_j = psi_c_A_Y_cX if n0 is None else lax.dynamic_slice_in_dim(psi_c_A_Y_cX, n0, bn, axis=3)
+                R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=1)
+                return jnp.einsum("kcbsN,kcsN->bN", R_cx, pcA_j)
+
+            def _v_encode_ktmbs_b(R_b, n0):
+                _, _, _, partner_v = v_encode_ctx
+                _, _, pvB_y_vx, ix_v0, v_xloc, px_v = partner_v
+                pvB_j = pvB_y_vx if n0 is None else lax.dynamic_slice_in_dim(pvB_y_vx, n0, bn, axis=3)
+                if v_xloc is not None:
+                    R_b_vx = R_b if px_v == 1 else lax.dynamic_slice_in_dim(R_b, ix_v0, v_xloc, axis=1)
+                    return jnp.einsum("kvbsN,kvsN->bN", R_b_vx, pvB_j)
+                S_b_full = jnp.einsum("kvbsN,kvsN->bN", R_b, pvB_j)
+                return jnp.where(lax.axis_index("x") == 0, S_b_full, jnp.zeros_like(S_b_full))
+
             if nm * nn == 1:
                 pc0, pv0 = mu[0], nu[0]
                 W_0 = W_0_hoisted
                 R_a = jnp.einsum("kcbv,kvsN->kcbsN", X_kcbv, jnp.conj(pv0))
                 S_part = None
                 if v_encode_ctx is not None:
-                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=1)
-                    S_part = jnp.einsum("kcbsN,kcsN->bN", R_cx, psi_c_Y_cX)
+                    S_a = _v_encode_ktmbs_a(R_a, None)
+                    if not coupling:
+                        S_part = S_a
+                    elif v_encode_ctx[3] is None:
+                        S_b = jnp.conj(S_a)
+                        S_part = S_a + (S_b if s_vec is None else s_vec[:, None] * S_b)
+                    else:
+                        S_part = S_a
                 T_b = jnp.einsum("kctM,kcbsN->ktMbsN", pc0, R_a)
                 if coupling:
                     R_b = jnp.einsum("kvbc,kcsN->kvbsN", Xb_kvbc, jnp.conj(nu[1]))
+                    if v_encode_ctx is not None and v_encode_ctx[3] is not None:
+                        S_b = _v_encode_ktmbs_b(R_b, None)
+                        S_part = S_part + (S_b if s_vec is None else s_vec[:, None] * S_b)
                     T_b = _add_coupling_t(T_b, mu[1], R_b)
                 U_b = _kconv_ktmbs(T_b, W_0)
                 A_0 = _rank_partial(jnp.einsum("kctM,ktMbsN->kcbsN", jnp.conj(pc0), U_b))
@@ -1121,10 +1187,12 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     if coupling else None
                 )
                 if v_encode_ctx is not None:
-                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
-                    pc_y_cx_j = lax.dynamic_slice_in_dim(psi_c_Y_cX, n0, bn, axis=3)
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=1)
-                    S_blk = jnp.einsum("kcbsN,kcsN->bN", R_cx, pc_y_cx_j)
+                    S_a = _v_encode_ktmbs_a(R_a, n0)
+                    if not coupling:
+                        S_blk = S_a
+                    else:
+                        S_b = jnp.conj(S_a) if v_encode_ctx[3] is None else _v_encode_ktmbs_b(R_b, n0)
+                        S_blk = S_a + (S_b if s_vec is None else s_vec[:, None] * S_b)
                     if exact_nu:
                         S_acc = lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1)
                     else:
@@ -1209,16 +1277,32 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
                 return lax.fori_loop(0, bt_cur, _b_body, A_j)
 
+            def _v_encode_bt1(R_a, R_b, n0):
+                psi_c_A_Y_cX, ix_c0, c_loc, partner_v = v_encode_ctx
+                pcA_j = psi_c_A_Y_cX if n0 is None else lax.dynamic_slice_in_dim(psi_c_A_Y_cX, n0, bn, axis=3)
+                R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
+                S_a = jnp.einsum("bkcsN,kcsN->bN", R_cx, pcA_j)
+                if not coupling:
+                    return S_a
+                if partner_v is None:
+                    S_b = jnp.conj(S_a)
+                else:
+                    _, _, pvB_y_vx, ix_v0, v_xloc, px_v = partner_v
+                    pvB_j = pvB_y_vx if n0 is None else lax.dynamic_slice_in_dim(pvB_y_vx, n0, bn, axis=3)
+                    if v_xloc is not None:
+                        R_b_vx = R_b if px_v == 1 else lax.dynamic_slice_in_dim(R_b, ix_v0, v_xloc, axis=2)
+                        S_b = jnp.einsum("bkvsN,kvsN->bN", R_b_vx, pvB_j)
+                    else:
+                        S_b_full = jnp.einsum("bkvsN,kvsN->bN", R_b, pvB_j)
+                        S_b = jnp.where(lax.axis_index("x") == 0, S_b_full, jnp.zeros_like(S_b_full))
+                return S_a + (S_b if s_vec is None else s_vec[:, None] * S_b)
+
             if nm * nn == 1:
                 pv0 = nu[0]
                 W_0 = W_0_hoisted
                 R_a = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(pv0), xs_batch[0])
                 R_b = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(nu[1]), xs_batch[1]) if coupling else None
-                S_part = None
-                if v_encode_ctx is not None:
-                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
-                    S_part = jnp.einsum("bkcsN,kcsN->bN", R_cx, psi_c_Y_cX)
+                S_part = _v_encode_bt1(R_a, R_b, None) if v_encode_ctx is not None else None
                 A0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
                 if dual_decode:
                     Aa0 = mark_varying(jnp.zeros((bt_cur, nk, n_v, ns, bn), out_dtype), ("x", "y"))
@@ -1261,10 +1345,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                 R_a = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(pv_j), xs_batch[0])
                 R_b = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(nu_j[1]), xs_batch[1]) if coupling else None
                 if v_encode_ctx is not None:
-                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
-                    pc_y_cx_j = lax.dynamic_slice_in_dim(psi_c_Y_cX, n0, bn, axis=3)
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
-                    S_blk = jnp.einsum("bkcsN,kcsN->bN", R_cx, pc_y_cx_j)
+                    S_blk = _v_encode_bt1(R_a, R_b, n0)
                     if exact_nu:
                         S_acc = lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1)
                     else:
@@ -1376,75 +1457,6 @@ def _rank_partial(A):
     return mark_varying(A, miss) if miss else A
 
 
-def exchange_encode(X, M):
-    """This rank's partial of the k-summed exchange encode, ``S[b,μ] = Σ_{kcv} M*[k,c,v,μ] X[b,c,v,k]``.
-
-    ``X`` (b, c_loc, v_loc, nk) and ``M`` (nk, c_loc, v_loc, μ) are the rank's
-    tiles in the transition layout ``P(None,'x','y',None)``, so the result is
-    the (b, μ) partial over this rank's (c, v) tile; a psum over ('x','y')
-    completes it.  Conjugated vertex on the encode leg (``_tda`` below).
-    """
-    return jnp.einsum("kcvN,bcvk->bN", jnp.conj(M), X)
-
-
-def exchange_decode(M, U):
-    """The exchange decode ``out[b,c,v,k] = Σ_μ M[k,c,v,μ] U[b,μ]`` on the rank's (c, v) tile.
-
-    ``U`` (b, μ) is replicated; the output is X-tiled, (b, c_loc, v_loc, nk).
-    """
-    return jnp.einsum("kcvM,bM->bcvk", M, U)
-
-
-def _exchange_U(S_part, V_q0):
-    """Inside the (x, y) shard_map: the exchange term's factored reductions.
-
-    ``S_part`` (b, μ) is this rank's partial of the k-summed encode, contracted
-    over its own (c, v) transition tile; ``V_q0`` its (μ_x, ν_y) tile.
-    ``psum_scatter('y')`` followed by ``psum('x')`` delivers each rank's
-    completed ``ν_y`` slice without materializing a full replicated ``(b, μ)``
-    buffer; ``psum('y')`` followed by ``all_gather('x')`` completes and
-    replicates ``U = V_q0 · S`` without zero-padding or reducing empty rows.
-    """
-    S_y = ordered_psum(
-        ordered_psum_scatter(S_part, "y", scatter_dimension=1, tiled=True),
-        "x",
-    )
-    U_x = jnp.einsum("MN,bN->bM", V_q0, S_y)                    # (b, μ_x) partial in ν
-    return lax.all_gather(ordered_psum(U_x, "y"), "x", axis=1, tiled=True)
-
-
-def _make_v_term(mesh_xy, pair: bool):
-    """The exchange (V) term on the transition layout, one shard_map.
-
-    ``pair=False``: ``f(X, M, V_q0, enc, dec) = dec · M (V_q0 (enc · M† X))``.
-    ``pair=True``:  ``f(X, Yc, sc, M, Mb, V_q0, enc, dec)`` adds the coupling
-    block's encode ``sc · Mb^T Yc`` before the ONE V_q0 solve.  ``Mb`` is the
-    antiresonant pair density ``sum_s psi_v(k+Q) conj(psi_c(k))`` in M's
-    layout; at Q = 0 it is ``M`` itself (the bare vertex) and ``Yc`` is
-    ``conj(X)``.  X, Yc, M and Mb are all (c on x, v on y), so both encodes
-    and the decode are rank-local; ``enc``/``dec`` are the scalar
-    normalisations.
-    """
-    xspec = P(None, "x", "y", None)
-
-    def _tda(X, M, V_q0, enc, dec):
-        S = exchange_encode(X, M) * enc                            # (b, μ) partial
-        return exchange_decode(M, _exchange_U(S, V_q0)) * dec
-
-    def _pair(X, Yc, sc, M, Mb, V_q0, enc, dec):
-        S = (exchange_encode(X, M)
-             + sc[:, None] * jnp.einsum("kcvN,bcvk->bN", Mb, Yc)) * enc
-        return exchange_decode(M, _exchange_U(S, V_q0)) * dec
-
-    if pair:
-        return _shard_map_fn(_pair, mesh=mesh_xy,
-                             in_specs=(xspec, xspec, P(), xspec, xspec, P("x", "y"), P(), P()),
-                             out_specs=xspec, check_vma=False)
-    return _shard_map_fn(_tda, mesh=mesh_xy,
-                         in_specs=(xspec, xspec, P("x", "y"), P(), P()),
-                         out_specs=xspec, check_vma=False)
-
-
 _DEFAULT_FACTORIZED_V_TILE_BYTES = 128 << 20
 _FACTORIZED_V_TILE_BYTES = _DEFAULT_FACTORIZED_V_TILE_BYTES
 
@@ -1459,8 +1471,16 @@ def _factorized_v_tile_bytes(room_bytes=None) -> int:
     )
 
 
-def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_bytes: int | None = None):
-    """Rank-local factorized exchange encode ``S_part_y[b, nu_loc]`` tiled to live room."""
+def _factorized_v_encode_local(
+    X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *,
+    tile_bytes: int | None = None,
+    conjugate_vertex: bool = False,
+):
+    """Rank-local factorized exchange encode ``S_part_y[b, nu_loc]`` tiled to live room.
+
+    ``conjugate_vertex=False`` computes ``sum_{k,c_loc,v,s} psi_c conj(psi_v) X`` (``sum M* X``).
+    ``conjugate_vertex=True`` computes ``sum_{k,c_loc,v,s} conj(psi_c) psi_v X`` (``sum M X``).
+    """
     b = int(X_cx.shape[0])
     c_loc = int(X_cx.shape[1])
     nk = int(X_cx.shape[3])
@@ -1474,6 +1494,9 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_byt
         bn = (bn // 8) * 8
 
     if bn >= nu_loc:
+        if conjugate_vertex:
+            T = jnp.einsum("bcvk,kvsN->bkscN", X_cx, psi_v_Y)
+            return jnp.einsum("bkscN,kcsN->bN", T, jnp.conj(psi_c_Y_cX))
         T = jnp.einsum("bcvk,kvsN->bkscN", X_cx, jnp.conj(psi_v_Y))
         return jnp.einsum("bkscN,kcsN->bN", T, psi_c_Y_cX)
 
@@ -1483,8 +1506,12 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_byt
         n0 = jnp.minimum(blk_idx * jnp.int32(bn), jnp.int32(nu_loc - bn))
         pv_blk = lax.dynamic_slice_in_dim(psi_v_Y, n0, bn, axis=3)
         pc_blk = lax.dynamic_slice_in_dim(psi_c_Y_cX, n0, bn, axis=3)
-        T_blk = jnp.einsum("bcvk,kvsN->bkscN", X_cx, jnp.conj(pv_blk))
-        S_blk = jnp.einsum("bkscN,kcsN->bN", T_blk, pc_blk)
+        if conjugate_vertex:
+            T_blk = jnp.einsum("bcvk,kvsN->bkscN", X_cx, pv_blk)
+            S_blk = jnp.einsum("bkscN,kcsN->bN", T_blk, jnp.conj(pc_blk))
+        else:
+            T_blk = jnp.einsum("bcvk,kvsN->bkscN", X_cx, jnp.conj(pv_blk))
+            S_blk = jnp.einsum("bkscN,kcsN->bN", T_blk, pc_blk)
         return lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1), None
 
     S_init = mark_varying(jnp.zeros((b, nu_loc), dtype=out_dtype), ("x", "y"))
@@ -1492,11 +1519,17 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_byt
     return S_part_y
 
 
-def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_bytes: int | None = None):
+def _factorized_v_decode_local(
+    U_x, psi_c_X, psi_v_X_vY, out_dtype, *,
+    tile_bytes: int | None = None,
+    conjugate_vertex: bool = False,
+):
     """Rank-local factorized exchange decode ``V_part[b, nc, v_loc, nk]`` contracting ``u_blk`` onto ``pv_blk``.
 
     Accepts ``U_x`` of shape ``(b, mu_loc)`` (k-independent exchange) or
     ``(b, mu_loc, nk)`` (k-dependent seed/project decode).
+    ``conjugate_vertex=False`` computes ``sum_{s,mu_x} conj(psi_c) psi_v U`` (``M U``).
+    ``conjugate_vertex=True`` computes ``sum_{s,mu_x} psi_c conj(psi_v) U`` (``M* U``).
     """
     b = int(U_x.shape[0])
     u_has_k = (U_x.ndim == 3)
@@ -1517,6 +1550,9 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_byte
         bm = (bm // 8) * 8
 
     if bm >= mu_loc:
+        if conjugate_vertex:
+            W_v = jnp.einsum(u_eq, U_x, jnp.conj(psi_v_X_vY))
+            return jnp.einsum("kcsM,bkvsM->bcvk", psi_c_X, W_v)
         W_v = jnp.einsum(u_eq, U_x, psi_v_X_vY)
         return jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(psi_c_X), W_v)
 
@@ -1532,6 +1568,9 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_byte
             u_blk = jnp.where(mask, u_blk, jnp.zeros((), dtype=u_blk.dtype))
         pc_blk = lax.dynamic_slice_in_dim(psi_c_X, m0, bm, axis=3)
         pv_blk = lax.dynamic_slice_in_dim(psi_v_X_vY, m0, bm, axis=3)
+        if conjugate_vertex:
+            W_v = jnp.einsum(u_eq, u_blk, jnp.conj(pv_blk))
+            return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", pc_blk, W_v), None
         W_v = jnp.einsum(u_eq, u_blk, pv_blk)
         return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(pc_blk), W_v), None
 
@@ -1543,10 +1582,10 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_byte
 def _make_v_term_factorized(mesh_xy: Mesh):
     """Factorized TDA exchange term without materializing ``M(k,c,v,mu)``.
 
-    Exact match to :func:`_make_v_term` (``pair=False``) using only ``psi_c_X``,
-    ``psi_v_Y`` and two 2D slices ``psi_c_Y_cX`` (``P(None,'x',None,'y')``) and
-    ``psi_v_X_vY`` (``P(None,'y',None,'x')``). Tiles ``nu_loc`` / ``mu_loc`` so
-    transients stay <= 128 MiB/rank and uses ordered collectives throughout.
+    Uses only ``psi_c_X``, ``psi_v_Y`` and two 2D slices ``psi_c_Y_cX``
+    (``P(None,'x',None,'y')``) and ``psi_v_X_vY`` (``P(None,'y',None,'x')``).
+    Tiles ``nu_loc`` / ``mu_loc`` so transients stay bounded and uses ordered
+    collectives with leading-axis ``all_gather`` (Rule 5.2B).
     """
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     xspec = P(None, "x", "y", None)
@@ -1558,7 +1597,8 @@ def _make_v_term_factorized(mesh_xy: Mesh):
     def _tda_factorized(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, V_q0, enc, dec):
         out_dtype = jnp.result_type(X.dtype, psi_c_X.dtype, psi_v_Y.dtype, V_q0.dtype)
         # ── Encode: S[b, nu_y] = enc * sum_{k,c,v,s} psi_c[k,c,s,nu_y] conj(psi_v[k,v,s,nu_y]) X[b,c,v,k]
-        X_v = lax.all_gather(X, "y", axis=2, tiled=True) if py > 1 else X
+        X_v = (jnp.moveaxis(lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True), 0, 2)
+               if py > 1 else X)
         S_part_y = _factorized_v_encode_local(X_v, psi_v_Y, psi_c_Y_cX, out_dtype)
         S_y = (ordered_psum(S_part_y, "x") if px > 1 else S_part_y) * enc
 
@@ -1575,6 +1615,81 @@ def _make_v_term_factorized(mesh_xy: Mesh):
         _tda_factorized,
         mesh=mesh_xy,
         in_specs=(xspec, psi_x, psi_y, pc_yx, pv_xy, P("x", "y"), P(), P()),
+        out_specs=xspec,
+        check_vma=False,
+    )
+
+
+def _make_v_term_pair_factorized(mesh_xy: Mesh, *, partner: bool = False):
+    """Factorized full-BSE (coupling) exchange term for standalone RPA (``kernel='rpa'``).
+
+    ``partner=False`` (Q = 0): computes ``S_part_y = S_A + sc * conj(S_A)`` with
+    zero extra contractions, slicing ``psi_c_Y`` / ``psi_v_X`` locally.
+    ``partner=True`` (finite Q): encodes ``S_A`` from ``(psi_c_A_Y, psi_v_Y)`` and
+    ``S_B`` from ``(psi_c_Y, psi_v_B_Y)`` with ``conjugate_vertex=True``, then
+    decodes through ``(psi_c_X, psi_v_A_X)``.  Uses leading-axis gathers (Rule 5.2B).
+    """
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    xspec = P(None, "x", "y", None)
+    psi_x = P(None, None, None, "x")
+    psi_y = P(None, None, None, "y")
+
+    def _pair_q0(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0, enc, dec):
+        out_dtype = jnp.result_type(X.dtype, psi_c_X.dtype, psi_v_Y.dtype, V_q0.dtype)
+        c_loc, v_loc = int(X.shape[1]), int(X.shape[2])
+        ix_c0 = lax.axis_index("x") * jnp.int32(c_loc)
+        iy_v0 = lax.axis_index("y") * jnp.int32(v_loc)
+        pc_y_cx = psi_c_Y if px == 1 else lax.dynamic_slice_in_dim(psi_c_Y, ix_c0, c_loc, axis=1)
+        pv_x_vy = psi_v_X if py == 1 else lax.dynamic_slice_in_dim(psi_v_X, iy_v0, v_loc, axis=1)
+        X_v = (jnp.moveaxis(lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True), 0, 2)
+               if py > 1 else X)
+        S_part_a = _factorized_v_encode_local(X_v, psi_v_Y, pc_y_cx, out_dtype)
+        S_part_y = S_part_a + sc[:, None] * jnp.conj(S_part_a)
+        S_y = (ordered_psum(S_part_y, "x") if px > 1 else S_part_y) * enc
+        U_part = jnp.einsum("MN,bN->bM", V_q0, S_y)
+        U_x = ordered_psum(U_part, "y") if py > 1 else U_part
+        out_part = _factorized_v_decode_local(U_x, psi_c_X, pv_x_vy, out_dtype)
+        out = ordered_psum_scatter(out_part, "x", scatter_dimension=1, tiled=True) if px > 1 else out_part
+        return out * dec
+
+    def _pair_partner(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_Y,
+                      psi_c_A_Y, psi_v_A_X, psi_v_B_Y, V_q0, enc, dec):
+        out_dtype = jnp.result_type(X.dtype, psi_c_X.dtype, psi_v_Y.dtype, V_q0.dtype)
+        c_loc, v_loc = int(X.shape[1]), int(X.shape[2])
+        ix_c0 = lax.axis_index("x") * jnp.int32(c_loc)
+        iy_v0 = lax.axis_index("y") * jnp.int32(v_loc)
+        pcA_y_cx = psi_c_A_Y if px == 1 else lax.dynamic_slice_in_dim(psi_c_A_Y, ix_c0, c_loc, axis=1)
+        pcB_y_cx = psi_c_Y if px == 1 else lax.dynamic_slice_in_dim(psi_c_Y, ix_c0, c_loc, axis=1)
+        pvA_x_vy = psi_v_A_X if py == 1 else lax.dynamic_slice_in_dim(psi_v_A_X, iy_v0, v_loc, axis=1)
+        X_v = (jnp.moveaxis(lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True), 0, 2)
+               if py > 1 else X)
+        Yc_v = (jnp.moveaxis(lax.all_gather(jnp.moveaxis(Yc, 2, 0), "y", axis=0, tiled=True), 0, 2)
+                if py > 1 else Yc)
+        S_part_a = _factorized_v_encode_local(X_v, psi_v_Y, pcA_y_cx, out_dtype)
+        S_part_b = _factorized_v_encode_local(
+            Yc_v, psi_v_B_Y, pcB_y_cx, out_dtype, conjugate_vertex=True,
+        )
+        S_part_y = S_part_a + sc[:, None] * S_part_b
+        S_y = (ordered_psum(S_part_y, "x") if px > 1 else S_part_y) * enc
+        U_part = jnp.einsum("MN,bN->bM", V_q0, S_y)
+        U_x = ordered_psum(U_part, "y") if py > 1 else U_part
+        out_part = _factorized_v_decode_local(U_x, psi_c_X, pvA_x_vy, out_dtype)
+        out = ordered_psum_scatter(out_part, "x", scatter_dimension=1, tiled=True) if px > 1 else out_part
+        return out * dec
+
+    if partner:
+        return _shard_map_fn(
+            _pair_partner,
+            mesh=mesh_xy,
+            in_specs=(xspec, xspec, P(), psi_x, psi_y, psi_y,
+                      psi_y, psi_x, psi_y, P("x", "y"), P(), P()),
+            out_specs=xspec,
+            check_vma=False,
+        )
+    return _shard_map_fn(
+        _pair_q0,
+        mesh=mesh_xy,
+        in_specs=(xspec, P(), psi_x, psi_y, psi_x, psi_y, P("x", "y"), P(), P()),
         out_specs=xspec,
         check_vma=False,
     )
@@ -1617,7 +1732,9 @@ def _make_v_term_physical_factorized(mesh_xy: Mesh, exchange_channel: str = "sin
                if py > 1 else Y)
         S_part_y = (
             _factorized_v_encode_local(X_v, psi_v_Y, pc_y_cx, out_dtype)
-            + _factorized_v_encode_local(Y_v, jnp.conj(psi_v_A_Y), jnp.conj(pcA_y_cx), out_dtype)
+            + _factorized_v_encode_local(
+                Y_v, psi_v_A_Y, pcA_y_cx, out_dtype, conjugate_vertex=True,
+            )
         )
         S_y = (ordered_psum(S_part_y, "x") if px > 1 else S_part_y) * (w_x / sqrt_nk)
 
@@ -1627,7 +1744,9 @@ def _make_v_term_physical_factorized(mesh_xy: Mesh, exchange_channel: str = "sin
 
         # Decode onto both physical bras R and A.
         vr_part = _factorized_v_decode_local(U_x, psi_c_X, pv_x_vy, out_dtype)
-        va_part = _factorized_v_decode_local(U_x, jnp.conj(psi_c_A_X), jnp.conj(pvA_x_vy), out_dtype)
+        va_part = _factorized_v_decode_local(
+            U_x, psi_c_A_X, pvA_x_vy, out_dtype, conjugate_vertex=True,
+        )
         vr = (ordered_psum_scatter(vr_part, "x", scatter_dimension=1, tiled=True) if px > 1 else vr_part) / sqrt_nk
         va = (ordered_psum_scatter(va_part, "x", scatter_dimension=1, tiled=True) if px > 1 else va_part) / sqrt_nk
         return vr, va
@@ -1732,9 +1851,11 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
 
     ``coupling=False, fuse_factorized_v=False``: ``w(X, psi_c_X, psi_v_Y, W_R) -> W X``.
     ``coupling=False, fuse_factorized_v=True``:  ``wv(X, psi_c_X, psi_v_Y, psi_c_Y_cX,
-        psi_v_X_vY, W_R, V_q0, enc, dec) -> V X - W X`` reusing ``X_full``, ``R_j``, and
+        psi_v_X_vY, W_R, V_q0, enc, dec) -> V X - W X`` reusing ``X_full``, ``R_a``, and
         a single ``reduce_scatter_to_band_block``.
-    ``coupling=True``: ``w(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R) -> W_A X + sc W_B conj(X)``.
+    ``coupling=True`` (always fused with factorized exchange V):
+        * ``partner=False``: ``(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R, V_q0, enc, dec) -> (V-W)_A X + sc (V-W)_B conj(X)``.
+        * ``partner=True``:  ``(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R, V_q0, psi_c_A_Y, psi_v_A_X, psi_v_B_Y, enc, dec) -> (V-W)_A X + sc (V-W)_B Yc``.
     """
     nk = nkx * nky * nkz
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -1765,7 +1886,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         cur_v = lax.dynamic_slice_in_dim(combined, v_start, v_loc, axis=2)
         return lax.dynamic_update_slice_in_dim(combined, cur_v + dec * V_part, v_start, axis=2)
 
-    # ── TDA W term (standalone) ──
+    # ── TDA W term (standalone, used by make_w_term / tdagw.model) ──
     def _w_stack(X, psi_c_X, psi_v_Y, W_R):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
@@ -1780,7 +1901,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
             body_fn=lambda X_full, _xb, _sc: wterm((X_full,), mu, nu, sqrt_nk),
         )
 
-    # ── Fused TDA (V - W) term for factorized_v=True ──
+    # ── Fused TDA (V - W) term ──
     def _wv_stack(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, W_R, V_q0, enc, dec):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
@@ -1792,7 +1913,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
             is_coupling=False,
         )
         ix_c0 = lax.axis_index("x") * jnp.int32(c_loc)
-        v_ctx = (psi_c_Y_cX, ix_c0, c_loc)
+        v_ctx = (psi_c_Y_cX, ix_c0, c_loc, None)
 
         def _body(X_full, _xb, _sc):
             WX_part, S_part_y = wterm((X_full,), mu, nu, sqrt_nk, v_encode_ctx=v_ctx)
@@ -1802,19 +1923,46 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
             X, None, None, nc=nc, nv=nv, nk=nk, mesh_xy=mesh_xy, body_fn=_body,
         )
 
-    # ── Non-TDA coupling pair W term ──
-    def _w_pair(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R):
+    # ── Fused non-TDA coupling pair (V - W) term ──
+    def _wv_pair(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R, V_q0,
+                 psi_c_A_Y, psi_v_A_X, psi_v_B_Y, enc, dec):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
+        c_loc, v_loc = int(X.shape[1]), int(X.shape[2])
         mu, nu = (psi_c_X, psi_v_X), (psi_v_Y, psi_c_Y)
         wterm = _blocks(
             2 * min(nc, nv), mu, nu, W_R,
             (X.dtype, psi_c_X.dtype, psi_c_Y.dtype, psi_v_X.dtype, psi_v_Y.dtype, W_R.dtype),
             is_coupling=True,
         )
+        ix_c0 = lax.axis_index("x") * jnp.int32(c_loc)
+        iy_v0 = lax.axis_index("y") * jnp.int32(v_loc)
+        pcA_src = psi_c_Y if psi_c_A_Y is None else psi_c_A_Y
+        pvA_src = psi_v_X if psi_v_A_X is None else psi_v_A_X
+        pcA_y_cx = pcA_src if px == 1 else lax.dynamic_slice_in_dim(pcA_src, ix_c0, c_loc, axis=1)
+        pvA_x_vy = pvA_src if py == 1 else lax.dynamic_slice_in_dim(pvA_src, iy_v0, v_loc, axis=1)
+        if psi_v_B_Y is None:
+            partner_v = None
+        else:
+            pcB_y_cx = psi_c_Y if px == 1 else lax.dynamic_slice_in_dim(psi_c_Y, ix_c0, c_loc, axis=1)
+            if nv % px == 0:
+                v_xloc = nv // px
+                ix_v0 = lax.axis_index("x") * jnp.int32(v_xloc)
+                pvB_y_vx = (psi_v_B_Y if px == 1
+                            else lax.dynamic_slice_in_dim(psi_v_B_Y, ix_v0, v_xloc, axis=1))
+            else:
+                v_xloc = None
+                ix_v0 = None
+                pvB_y_vx = psi_v_B_Y
+            partner_v = (psi_v_B_Y, pcB_y_cx, pvB_y_vx, ix_v0, v_xloc, px)
+        v_ctx = (pcA_y_cx, ix_c0, c_loc, partner_v)
+
+        def _body(X_full, Xb_full, sc_c):
+            WX_part, S_part_y = wterm((X_full, Xb_full, sc_c), mu, nu, sqrt_nk, v_encode_ctx=v_ctx)
+            return _combine_wv_partial(WX_part, S_part_y, psi_c_X, pvA_x_vy, V_q0, enc, dec)
+
         return _chunked_trial_apply(
-            X, Yc, sc, nc=nc, nv=nv, nk=nk, mesh_xy=mesh_xy,
-            body_fn=lambda X_full, Xb_full, sc_c: wterm((X_full, Xb_full, sc_c), mu, nu, sqrt_nk),
+            X, Yc, sc, nc=nc, nv=nv, nk=nk, mesh_xy=mesh_xy, body_fn=_body,
         )
 
     xspec = P(None, "x", "y", None)
@@ -1836,24 +1984,30 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
             mesh=mesh_xy, in_specs=(xspec, psi_x, psi_y, wspec), out_specs=xspec,
         )
 
-    legs = (psi_x, psi_y, psi_x, psi_y, wspec)
+    legs = (psi_x, psi_y, psi_x, psi_y, wspec, P("x", "y"))
     if partner:
         return _shard_map_fn(
-            lambda X, Yc, sc, *rest: _w_pair(X, Yc, sc, *rest),
-            mesh=mesh_xy, in_specs=(xspec, xspec, P()) + legs, out_specs=xspec,
+            _wv_pair,
+            mesh=mesh_xy,
+            in_specs=(xspec, xspec, P()) + legs + (psi_y, psi_x, psi_y, P(), P()),
+            out_specs=xspec,
+            check_vma=False,
         )
     return _shard_map_fn(
-        lambda X, sc, *rest: _w_pair(X, None, sc, *rest),
-        mesh=mesh_xy, in_specs=(xspec, P()) + legs, out_specs=xspec,
+        lambda X, sc, pc_X, pc_Y, pv_X, pv_Y, W_R, V_q0, enc, dec: _wv_pair(
+            X, None, sc, pc_X, pc_Y, pv_X, pv_Y, W_R, V_q0, None, None, None, enc, dec),
+        mesh=mesh_xy,
+        in_specs=(xspec, P()) + legs + (P(), P()),
+        out_specs=xspec,
+        check_vma=False,
     )
 
 
 def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                    exchange_channel: str, head_tensor: bool, coupling: bool,
-                   partner: bool = False, occupations: bool = False,
-                   factorized_v: bool = False):
-    """The ONE assembly of the BSE operator on a trial stack: ``D``, the exchange
-    ``V``, the head tensor and the screened direct term ``W``, for
+                   partner: bool = False, occupations: bool = False):
+    """The ONE assembly of the BSE operator on a trial stack: ``D``, factorized
+    exchange ``V``, the head tensor and the screened direct term ``W``, for
 
     * the Tamm-Dancoff matvec ``A X`` (``coupling=False``;
       :func:`build_bse_stack_matvec`),
@@ -1862,7 +2016,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
       :func:`build_bse_stack_pair_matvec`).
 
     The Tamm-Dancoff operator is the pair applier without its coupling encodes:
-    the same ``D`` term, the same exchange decode, the same W chain
+    the same ``D`` term, the same factorized exchange decode, the same W chain
     (:func:`_make_w`), with the antiresonant terms absent from the trace (not
     multiplied by zero).  Returns the jitted callable of the public builder.
 
@@ -1882,30 +2036,28 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     """
     if kernel not in ("rpa", "bse"):
         raise ValueError(f"kernel must be 'rpa' or 'bse', got {kernel!r}")
-    if factorized_v and coupling:
-        raise ValueError("factorized_v=True is supported for TDA (coupling=False) only")
     include_W = kernel == "bse"
-    fuse_wv = bool(factorized_v and include_W and not coupling)
 
     sh = make_bse_shardings(mesh_xy)
     rep = NamedSharding(mesh_xy, P())
     nk = nkx * nky * nkz
-    # The screened direct term: one shard_map, (ν_block, μ_block) outer, trial batch inner.
+    # Screened direct + factorized exchange fused in ONE shard_map for kernel='bse';
+    # standalone factorized exchange for kernel='rpa'.
     w_term = (
         _make_w(mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner,
-                fuse_factorized_v=fuse_wv)
+                fuse_factorized_v=True)
         if include_W else None
     )
-    v_term = None if fuse_wv else (
-        _make_v_term_factorized(mesh_xy) if factorized_v else _make_v_term(mesh_xy, pair=coupling)
+    v_term = None if include_W else (
+        _make_v_term_pair_factorized(mesh_xy, partner=partner)
+        if coupling else _make_v_term_factorized(mesh_xy)
     )
     head_term = _make_head_term(mesh_xy, pair=coupling) if head_tensor else None
 
-    def _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, Mb,
+    def _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
+               psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0,
+               psi_c_A_Y, psi_v_A_X, psi_v_B_Y,
                D_head, M_head, w=None, wb=None):
-        # M (transition layout, sh.M): the hoisted exchange pair amplitude,
-        # precomputed once per solve (audit P3).  Without a coupling, psi_c_Y /
-        # psi_v_X are unread (the coupling block's legs).
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         X_in = X                                  # the diagonal acts on the unweighted trial
         if occupations:
@@ -1928,58 +2080,45 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         D_term = lax.with_sharding_constraint(delta_E * X_in, sh.X)
 
         w_x = exchange_spin_weight(psi_c_X.shape[2], exchange_channel)
+        enc, dec = w_x / sqrt_nk, 1.0 / sqrt_nk
 
-        if fuse_wv:
-            if not (isinstance(M, tuple) and len(M) == 2 and M[0] is not None and M[1] is not None):
-                raise ValueError("factorized_v=True requires M=(psi_c_Y_cX, psi_v_X_vY)")
-            psi_c_Y_cX, psi_v_X_vY = M
-            VWX = w_term(
-                X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
-                W_R, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk,
-            )
-            if head_tensor:
-                D_head = lax.with_sharding_constraint(D_head, sh.M)
-                M_head = lax.with_sharding_constraint(M_head, rep)
-                VWX = VWX + head_term(X, D_head, M_head, w_x / sqrt_nk, 1.0 / sqrt_nk)
-            if occupations:
-                return D_term + w_scale * VWX
-            return D_term + VWX
-
-        # ── V term: B1 dense exchange, k-summed encode + broadcast decode ──────
-        if factorized_v:
-            if not (isinstance(M, tuple) and len(M) == 2 and M[0] is not None and M[1] is not None):
-                raise ValueError("factorized_v=True requires M=(psi_c_Y_cX, psi_v_X_vY)")
-            psi_c_Y_cX, psi_v_X_vY = M
-            VX = v_term(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, V_q0,
-                        w_x / sqrt_nk, 1.0 / sqrt_nk)
-        elif coupling:
-            VX = v_term(X, Xb, sc, M, Mb, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk)
+        if include_W:
+            if not coupling:
+                K_out = w_term(
+                    X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, W_R, V_q0, enc, dec,
+                )
+            elif not partner:
+                K_out = w_term(
+                    X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R, V_q0, enc, dec,
+                )
+            else:
+                K_out = w_term(
+                    X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R, V_q0,
+                    psi_c_A_Y, psi_v_A_X, psi_v_B_Y, enc, dec,
+                )
         else:
-            VX = v_term(X, M, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk)
+            if not coupling:
+                K_out = v_term(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, V_q0, enc, dec)
+            elif not partner:
+                K_out = v_term(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0, enc, dec)
+            else:
+                K_out = v_term(
+                    X, Yc, sc, psi_c_X, psi_c_Y, psi_v_Y,
+                    psi_c_A_Y, psi_v_A_X, psi_v_B_Y, V_q0, enc, dec,
+                )
 
         if head_tensor:
             D_head = lax.with_sharding_constraint(D_head, sh.M)
             M_head = lax.with_sharding_constraint(M_head, rep)
             if coupling:
-                VX = VX + head_term(X, Xb, sc, D_head, M_head, w_x / sqrt_nk, 1.0 / sqrt_nk)
+                K_out = K_out + head_term(X, Xb, sc, D_head, M_head, enc, dec)
             else:
-                VX = VX + head_term(X, D_head, M_head, w_x / sqrt_nk, 1.0 / sqrt_nk)
+                K_out = K_out + head_term(X, D_head, M_head, enc, dec)
 
-        if not include_W:
-            if occupations:
-                return D_term + w_scale * VX
-            return D_term + VX
-
-        if not coupling:
-            WX = w_term(X, psi_c_X, psi_v_Y, W_R)
-        elif Yc is None:
-            WX = w_term(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R)
-        else:
-            WX = w_term(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R)
         if occupations:
             # sqrt(df) on the kernel's output side.
-            return D_term + w_scale * (VX - WX)
-        return D_term + VX - WX
+            return D_term + w_scale * K_out
+        return D_term + K_out
 
     # D_head is transition-sharded P(None, 'x', 'y', None) inside head_term (constrained
     # via sh.M); keeping in_shardings None accepts both pre-sharded sh.M operands (zero
@@ -1994,7 +2133,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         """``(D_head, M_head, w, wb)`` from the trailing operands."""
         if len(extra) != n_head + len(occ):
             raise TypeError(f"the applier takes {n_head} head and {len(occ)} occupation "
-                            f"operand(s) after M, got {len(extra)}")
+                            f"trailing operand(s), got {len(extra)}")
         weights = tuple(extra[n_head:]) + (None,) * (2 - len(occ))
         return (tuple(extra[:n_head]) if head_tensor else (None, None)) + weights
 
@@ -2002,31 +2141,32 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         return _BseApplier(jitted, mesh_xy, w_idx) if include_W else jitted
 
     if not coupling:
-        def _matvec(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
-            return _apply(X, None, None, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                          V_q0, M, None, *_tail(extra))
+        def _matvec(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0, *extra):
+            return _apply(X, None, None, psi_c_X, None, None, psi_v_Y,
+                          psi_c_Y_cX, psi_v_X_vY, eps_c, eps_v, W_R, V_q0,
+                          None, None, None, *_tail(extra))
 
-        m_sharding = (
-            (NamedSharding(mesh_xy, P(None, "x", None, "y")),
-             NamedSharding(mesh_xy, P(None, "y", None, "x")))
-            if factorized_v else sh.M
-        )
-        in_sh = (sh.X, sh.psi_x, None, None, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V, m_sharding) + head + occ
+        sh_c_yx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+        sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+        in_sh = (sh.X, sh.psi_x, sh.psi_y, sh_c_yx, sh_v_xy,
+                 sh.eps, sh.eps, sh.W, sh.V) + head + occ
         return _wrap(jax.jit(_matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
 
-    operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V, sh.M)
+    operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V)
     if partner:
         def _couple(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                    V_q0, M, Mb, *extra):
-            return _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                          V_q0, M, Mb, *_tail(extra))
+                    V_q0, psi_c_A_Y, psi_v_A_X, psi_v_B_Y, *extra):
+            return _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
+                          None, None, eps_c, eps_v, W_R, V_q0,
+                          psi_c_A_Y, psi_v_A_X, psi_v_B_Y, *_tail(extra))
 
-        in_sh = (sh.X, sh.X, rep) + operands + (sh.M,) + head + occ
+        in_sh = (sh.X, sh.X, rep) + operands + (sh.psi_y, sh.psi_x, sh.psi_y) + head + occ
         return _wrap(jax.jit(_couple, in_shardings=in_sh, out_shardings=sh.X), 9)
 
-    def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
-        return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                      V_q0, M, M, *_tail(extra))
+    def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, *extra):
+        return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
+                      None, None, eps_c, eps_v, W_R, V_q0,
+                      None, None, None, *_tail(extra))
 
     in_sh = (sh.X, rep) + operands + head + occ
     return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8)
@@ -2068,9 +2208,11 @@ def build_bse_stack_matvec(
     head_tensor: bool = False,
     exchange_channel: str = "singlet",
     occupations: bool = False,
-    factorized_v: bool = False,
 ):
     """Build the trial-stack BSE matvec.
+
+    Signature: ``matvec(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_c,
+    eps_v, W_R, V_q0, *extra) -> out``.
 
     ``occupations`` adds one trailing operand, the occupation weights
     ``w = sqrt(f_v - f_c)`` of the transitions: ``A = dE + w K w`` with
@@ -2079,8 +2221,9 @@ def build_bse_stack_matvec(
     Parameters
     ----------
     kernel : {'bse', 'rpa'}
-        ``'bse'`` returns ``D + V - W`` (screened direct term); ``'rpa'`` returns
-        ``D + V`` (the W-term ``shard_map`` is not built).
+        ``'bse'`` returns ``D + V - W`` (screened direct term fused with
+        factorized exchange); ``'rpa'`` returns ``D + V`` (the W-term
+        ``shard_map`` is not built).
     head_tensor : bool
         Add the cell-averaged nonanalytic exchange head as a rank-three term
         over the TRANSITION index, and take two extra runtime arguments
@@ -2099,22 +2242,16 @@ def build_bse_stack_matvec(
 
             K^head_{t,t'} = (1/N_k) · conj(d_a(t)) · M_ab · d_b(t')
 
-        is rank three over transitions and belongs beside ``M``,
-        where this matvec already carries rank-three objects
-        (``LT_HEAD_PROBLEM.md`` §6).
+        is rank three over transitions (``LT_HEAD_PROBLEM.md`` §6).
 
-        Structurally it IS the exchange term with ``(M, M, V_q0)``
-        replaced by ``(D_head, D_head, M_head)``, which is why it reuses the
-        same encode/decode shape and the same ``1/N_k``.  ``D_head`` is
-        ``conj(d)`` with the same ``(k, c, v, a)`` layout as ``M`` and a
-        Cartesian axis of length 3 where μ was; ``M_head`` is the real
-        symmetric ``(3, 3)`` cell moment.  Hermiticity of the added term is
-        then automatic: ``M`` real symmetric ⇒ ``K^head`` Hermitian.
+        ``D_head`` is ``conj(d)`` in the transition layout ``(k, c, v, a)`` at
+        ``sh.M`` (``P(None, 'x', 'y', None)``); ``M_head`` is the real symmetric
+        ``(3, 3)`` cell moment.  Hermiticity of the added term is then
+        automatic: ``M_head`` real symmetric ⇒ ``K^head`` Hermitian.
     """
     return _build_applier(mesh_xy, nkx, nky, nkz, kernel=kernel,
                           exchange_channel=exchange_channel, head_tensor=head_tensor,
-                          coupling=False, occupations=occupations,
-                          factorized_v=bool(factorized_v))
+                          coupling=False, occupations=occupations)
 
 
 # ===========================================================================
@@ -2167,24 +2304,24 @@ def build_bse_stack_pair_matvec(
         (``bse_head``), so the diagonal shift stays on ``A`` alone.
     partner : bool
         The antiresonant amplitude is an INDEPENDENT input ``Yc`` (where the
-        default takes ``conj(X)``) and its exchange vertex a separate operand
-        ``Mb`` after ``M``: the form a finite pair momentum ``Q`` needs.  There
-        the resonant pair is ``(c at k+Q, v at k)`` and the antiresonant pair
-        ``(v at k+Q, c at k)``, both labelled by ``k``, and the four psi operands
-        are read as
+        default takes ``conj(X)``) and three partner wavefunction legs
+        ``(psi_c_A_Y, psi_v_A_X, psi_v_B_Y)`` follow ``V_q0``: the form a finite
+        pair momentum ``Q`` needs.  There the resonant pair is ``(c at k+Q, v at k)``
+        and the antiresonant pair ``(v at k+Q, c at k)``, both labelled by ``k``,
+        and the psi operands are read as
 
-            psi_c_X = psi_c(k+Q) on x,   psi_c_Y = psi_c(k)   on y,
-            psi_v_X = psi_v(k+Q) on x,   psi_v_Y = psi_v(k)   on y,
+            psi_c_X   = psi_c(k+Q) on x,   psi_c_Y   = psi_c(k)   on y,
+            psi_v_X   = psi_v(k+Q) on x,   psi_v_Y   = psi_v(k)   on y,
+            psi_c_A_Y = psi_c(k+Q) on y,   psi_v_A_X = psi_v(k)   on x,
+            psi_v_B_Y = psi_v(k+Q) on y,
 
-        with ``eps_c = eps_c(k+Q)``, ``eps_v = eps_v(k)``, ``V_q0 = V(Q)``,
-        ``M = sum_s conj(psi_c(k+Q)) psi_v(k)`` and
-        ``Mb = sum_s conj(psi_c(k)) psi_v(k+Q)``.  The call returns the upper
-        row ``A(Q) X + s B(Q) Yc`` of ``K = [[A, B], [B^H, A']]``.  The lower
-        row is the same program on the partner operands
-        (``bse_nontda.operand_sets``): ``conj(B^H X + A' Y) =
-        couple(conj(Y), conj(X), 1, ...partner...)``, which holds for
-        ``W_{mu nu}(q) = conj(W_{nu mu}(q))``.  At ``Q = 0`` the two orbital
-        sets coincide, ``Mb = M``, and ``couple(X, conj(X), s) = pair(X, s)``.
+        with ``eps_c = eps_c(k+Q)``, ``eps_v = eps_v(k)``, ``V_q0 = V(Q)``.
+        The call returns the upper row ``A(Q) X + s B(Q) Yc`` of
+        ``K = [[A, B], [B^H, A']]``.  The lower row is the same program on the
+        partner operands (``bse_nontda.operand_sets``):
+        ``conj(B^H X + A' Y) = couple(conj(Y), conj(X), 1, ...partner...)``,
+        which holds for ``W_{mu nu}(q) = conj(W_{nu mu}(q))``.  At ``Q = 0``
+        the two orbital sets coincide and ``couple(X, conj(X), s) = pair(X, s)``.
     occupations : bool
         Trailing operands ``w`` (and ``wb`` with ``partner``): the occupation
         weights ``sqrt(f_v - f_c)`` of the transitions of ``X`` (of ``Yc``).
@@ -2227,7 +2364,7 @@ def build_bse_stack_matvec_full(
     ring matvec this replaces held ``n_trials`` of them.
 
     Signature: ``matvec(X_full, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v,
-    W_R, V_q0, M) -> H X_full`` with ``X_full`` ``(2, b, n_c, n_v, nk)`` at
+    W_R, V_q0) -> H X_full`` with ``X_full`` ``(2, b, n_c, n_v, nk)`` at
     ``P(None, None, 'x', 'y', None)`` (``make_bse_shardings(...).X_full``).
     ``kernel='rpa'`` drops ``W`` and ``W^B`` (``A = D + V``, ``B = V^B``).
     """
@@ -2235,18 +2372,18 @@ def build_bse_stack_matvec_full(
     pair = build_bse_stack_pair_matvec(mesh_xy, nkx, nky, nkz, kernel=kernel,
                                      exchange_channel=exchange_channel)
 
-    def _full(X_full, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M):
+    def _full(X_full, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0):
         X, Yc = X_full[0], jnp.conj(X_full[1])
         b = X.shape[0]
         s = jnp.concatenate([jnp.ones((b,), X.real.dtype), -jnp.ones((b,), X.real.dtype)])
         FG = pair(jnp.concatenate([X + Yc, X - Yc], axis=0), s,
-                  psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M)
+                  psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0)
         F, G = FG[:b], FG[b:]
         return jnp.stack([0.5 * (F + G), 0.5 * jnp.conj(G - F)], axis=0)
 
     return jax.jit(
         _full,
         in_shardings=(sh.X_full, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y,
-                      sh.eps, sh.eps, sh.W, sh.V, sh.M),
+                      sh.eps, sh.eps, sh.W, sh.V),
         out_shardings=sh.X_full,
     )

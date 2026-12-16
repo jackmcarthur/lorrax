@@ -298,13 +298,15 @@ def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
     ``velocity`` attribute: it is the DFT ``p + i[V_NL, r]``.
     """
     from common.parallel_transport import wfn_fingerprint
+    from .onebody import open_onebody_group
 
     def text(value):
         return value.decode() if isinstance(value, bytes) else value
 
     with open_h5_settled(str(path), "r") as h5:
-        attrs = dict(h5.attrs)
-        energies = np.asarray(h5[BAND_ENERGIES_DATASET][()], dtype=np.float64)
+        grp, _ = open_onebody_group(h5, "dipole")
+        attrs = dict(grp.attrs)
+        energies = np.asarray(grp[BAND_ENERGIES_DATASET][()], dtype=np.float64)
     require_dipole_format(attrs, dipole_path=path)
     require_dipole_basis(attrs, dipole_path=path, wfn_path=wfn_path)
     require_dipole_wfn_fingerprint(attrs, dipole_path=path, wfn_path=wfn_path,
@@ -371,18 +373,20 @@ def authenticate_dipole_h5(
     Uses rank-0 read + broadcast when ``mesh`` is provided.
     """
     from .commit_state import rank0_read_payload
+    from .onebody import open_onebody_group
     from .tagged_arrays import file_content_sha256
 
     def _read_meta():
         with open_h5_settled(str(dipole_path), "r") as h5:
-            attrs = dict(h5.attrs)
+            grp, grp_name = open_onebody_group(h5, "dipole")
+            attrs = dict(grp.attrs)
             shape = (
-                tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
-                if DIPOLE_DATASET in h5 else ()
+                tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
+                if DIPOLE_DATASET in grp else ()
             )
-        return attrs, shape
+        return attrs, shape, grp_name
 
-    attrs, shape = rank0_read_payload(
+    attrs, shape, grp_name = rank0_read_payload(
         str(dipole_path), stage="dipole.authenticate", read=_read_meta, mesh=mesh,
     )
     require_dipole_format(attrs, dipole_path=dipole_path)
@@ -485,6 +489,7 @@ def authenticate_dipole_h5(
         "wfn_sha256": _attr_str(attrs.get("prov_wfn_sha256", "")),
         "operator_sig": op_sig,
         "dipole_sha256": dipole_sha256,
+        "group": grp_name,
     }
 
 
@@ -502,8 +507,9 @@ def _moveaxis_1_0(mesh):
 
 
 def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
-                 finite_q=None, nb_rows: int | None = None) -> None:
-    """Write ``dipole.h5`` through SlabIO.  COLLECTIVE over ``mesh``.
+                 finite_q=None, nb_rows: int | None = None,
+                 io=None, group: str = "") -> None:
+    """Write ``dipole.h5`` (or ``onebody.h5:/dipole``) through SlabIO.  COLLECTIVE over ``mesh``.
 
     ``velocity_kmajor`` is ``(nk, 3, nb_pad, nb_pad)``: the sweep's sharded
     output (band axes on ``('x','y')``) or a replicated host array.  The
@@ -526,13 +532,14 @@ def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
         raise ValueError(
             f"velocity must be (nk={nk}, 3, >= {nrows}, >= {nb}); got "
             f"{tuple(velocity_kmajor.shape)}")
-    with DipoleSlabWriter(path, nk=nk, nb=nb, mesh=mesh, nb_rows=nrows) as writer:
+    with DipoleSlabWriter(path, nk=nk, nb=nb, mesh=mesh, nb_rows=nrows,
+                          io=io, group=group) as writer:
         writer.write_k_slab(velocity_kmajor, k_offset=0)
         writer.finalize(energies, attrs=attrs, finite_q=finite_q)
 
 
 class DipoleSlabWriter:
-    """Collective k-streaming SlabIO writer for ``dipole.h5``.
+    """Collective k-streaming SlabIO writer for ``dipole.h5`` or ``onebody.h5:/dipole``.
 
     Produces the exact same HDF5 layout, dataset shapes, and root attributes as
     :func:`write_dipole`, while letting the producer stream one IBZ k-tile (and
@@ -541,7 +548,7 @@ class DipoleSlabWriter:
     """
 
     def __init__(self, path, *, nk: int, nb: int, mesh,
-                 nb_rows: int | None = None):
+                 nb_rows: int | None = None, io=None, group: str = ""):
         from .slab_io import SlabIO
 
         self.path = str(path)
@@ -552,17 +559,26 @@ class DipoleSlabWriter:
             raise ValueError(
                 f"DipoleSlabWriter: nb_rows={self.nb_rows} must lie in [1, {self.nb}]")
         self.mesh = mesh
-        expected_bytes = 3 * self.nk * self.nb_rows * self.nb * 16
-        self._io = SlabIO(self.path, mode="w", mesh=mesh, expected_bytes=expected_bytes)
+        self._group = str(group or "").strip("/")
+        self._owns_io = io is None
+        if io is not None:
+            self._io = io.scoped(self._group) if self._group else io
+        else:
+            expected_bytes = 3 * self.nk * self.nb_rows * self.nb * 16
+            self._io = SlabIO(
+                self.path, mode="w", mesh=mesh,
+                expected_bytes=expected_bytes, group=self._group,
+            )
         try:
             self._io.create_dataset(
                 DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
                 dtype=np.complex128)
         except BaseException as exc:
-            self._io._context_error = exc
-            if getattr(self._io, "_backend", None) is not None:
-                self._io._backend._context_error = exc
-            self.close()
+            if self._owns_io:
+                self._io._context_error = exc
+                if getattr(self._io, "_backend", None) is not None:
+                    self._io._backend._context_error = exc
+                self.close()
             raise
         self._finalized = False
 
@@ -570,11 +586,12 @@ class DipoleSlabWriter:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self._io is not None:
-            self._io._context_error = exc
-            if getattr(self._io, "_backend", None) is not None:
-                self._io._backend._context_error = exc
-        self.close()
+        if self._owns_io:
+            if self._io is not None:
+                self._io._context_error = exc
+                if getattr(self._io, "_backend", None) is not None:
+                    self._io._backend._context_error = exc
+            self.close()
 
     def write_k_slab(self, velocity_kmajor, *, k_offset: int,
                      sync: bool = False) -> None:
@@ -631,15 +648,18 @@ class DipoleSlabWriter:
     def close(self) -> None:
         if self._io is not None:
             io, self._io = self._io, None
-            io.close()
+            if self._owns_io:
+                io.close()
 
 
 def energy_extent(h5) -> tuple[int, ...] | None:
     """``(nk, nb)`` of the ΔE a file describes, from whichever table it has."""
-    if BAND_ENERGIES_DATASET in h5:
-        return tuple(int(n) for n in h5[BAND_ENERGIES_DATASET].shape)
-    if LEGACY_DELTA_E_DATASET in h5:
-        shape = tuple(int(n) for n in h5[LEGACY_DELTA_E_DATASET].shape)
+    from .onebody import open_onebody_group
+    grp, _ = open_onebody_group(h5, "dipole")
+    if BAND_ENERGIES_DATASET in grp:
+        return tuple(int(n) for n in grp[BAND_ENERGIES_DATASET].shape)
+    if LEGACY_DELTA_E_DATASET in grp:
+        shape = tuple(int(n) for n in grp[LEGACY_DELTA_E_DATASET].shape)
         return shape[:1] + shape[-1:] if len(shape) == 3 else shape
     return None
 
@@ -656,20 +676,23 @@ def _whole_float64(h5, name) -> np.ndarray | None:
 
 
 def _band_energies(h5) -> np.ndarray | None:
-    return _whole_float64(h5, BAND_ENERGIES_DATASET)
+    from .onebody import open_onebody_group
+    grp, _ = open_onebody_group(h5, "dipole")
+    return _whole_float64(grp, BAND_ENERGIES_DATASET)
 
 
 def read_band_energies(path) -> np.ndarray:
-    """``(nk, nb)`` float64 ``band_energies`` of a current-format ``dipole.h5`` (Ry).
+    """``(nk, nb)`` float64 ``band_energies`` of a current-format ``dipole.h5`` or ``onebody.h5`` (Ry).
 
     The full-BZ eigenvalues the producer wrote beside ``dipole_cart``; a
     file without the table (written before 2026-09-25) or of an older format
     refuses.
     """
-    import h5py
+    from .onebody import open_onebody_group
     with open_h5_settled(str(path), "r") as h5:
-        require_dipole_format(h5.attrs, dipole_path=path)
-        energies = _band_energies(h5)
+        grp, _ = open_onebody_group(h5, "dipole")
+        require_dipole_format(grp.attrs, dipole_path=path)
+        energies = _whole_float64(grp, BAND_ENERGIES_DATASET)
     if energies is None:
         raise KeyError(f"{path!s} has no {BAND_ENERGIES_DATASET!r} table; "
                        "regenerate it with python -m psp.get_dipole_mtxels")
@@ -689,15 +712,17 @@ def delta_e_block(
     full ``(nk, nb, nb)`` cube.  For legacy files storing ``deltaE``, slices
     only the requested block from HDF5.
     """
+    from .onebody import open_onebody_group
+    grp, _ = open_onebody_group(h5, "dipole")
     r_sl = slice(*row_slice) if isinstance(row_slice, tuple) else (
         slice(None) if row_slice is None else row_slice)
     c_sl = slice(*col_slice) if isinstance(col_slice, tuple) else (
         slice(None) if col_slice is None else col_slice)
-    energies = _band_energies(h5)
+    energies = _whole_float64(grp, BAND_ENERGIES_DATASET)
     if energies is not None:
         return energies[:, r_sl, None] - energies[:, None, c_sl]
-    if LEGACY_DELTA_E_DATASET in h5:
-        return np.asarray(h5[LEGACY_DELTA_E_DATASET][:, r_sl, c_sl], dtype=np.float64)
+    if LEGACY_DELTA_E_DATASET in grp:
+        return np.asarray(grp[LEGACY_DELTA_E_DATASET][:, r_sl, c_sl], dtype=np.float64)
     raise KeyError(
         f"{getattr(h5, 'filename', 'dipole.h5')} has neither "
         f"{BAND_ENERGIES_DATASET!r} nor {LEGACY_DELTA_E_DATASET!r}; it is "
@@ -843,23 +868,25 @@ def delta_e_sharded(
     Legacy files (storing ``deltaE``) read their 2D shard directly via SlabIO.
     """
     from .commit_state import rank0_read_payload
+    from .onebody import open_onebody_group
     from jax.sharding import PartitionSpec as P
     from runtime.padding import padded_axis
     from .slab_io import SlabIO
 
     def _meta():
         with open_h5_settled(str(path), "r") as h5:
-            require_dipole_format(h5.attrs, dipole_path=path)
-            if BAND_ENERGIES_DATASET in h5:
-                return True, np.asarray(h5[BAND_ENERGIES_DATASET][:], dtype=np.float64), None
-            if LEGACY_DELTA_E_DATASET in h5:
-                sh = tuple(int(s) for s in h5[LEGACY_DELTA_E_DATASET].shape)
-                return False, None, sh
+            grp, grp_name = open_onebody_group(h5, "dipole")
+            require_dipole_format(grp.attrs, dipole_path=path)
+            if BAND_ENERGIES_DATASET in grp:
+                return True, np.asarray(grp[BAND_ENERGIES_DATASET][:], dtype=np.float64), None, grp_name
+            if LEGACY_DELTA_E_DATASET in grp:
+                sh = tuple(int(s) for s in grp[LEGACY_DELTA_E_DATASET].shape)
+                return False, None, sh, grp_name
             raise KeyError(
                 f"{path!s} has neither {BAND_ENERGIES_DATASET!r} nor "
                 f"{LEGACY_DELTA_E_DATASET!r}; it is not a psp.get_dipole_mtxels artifact")
 
-    has_e, energies_np, legacy_shape = rank0_read_payload(
+    has_e, energies_np, legacy_shape, grp_name = rank0_read_payload(
         str(path), stage="dipole.delta_e_sharded/meta", read=_meta, mesh=mesh)
     if has_e:
         return delta_e_from_energies_sharded(
@@ -875,7 +902,7 @@ def delta_e_sharded(
         cp = int(padded_axis(nc, mesh, name="dipole deltaE cols", spec=spec, axis=2).carrier)
     else:
         rp, cp = int(band_shape[0]), int(band_shape[1])
-    with SlabIO(str(path), mode="r", mesh=mesh) as io:
+    with SlabIO(str(path), mode="r", mesh=mesh, group=grp_name) as io:
         de = io.read_slab(
             LEGACY_DELTA_E_DATASET,
             shape=(nk, rp, cp),

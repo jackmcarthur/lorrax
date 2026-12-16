@@ -3,11 +3,9 @@
 # driver (a workstation, a laptop under WSL2, or a rented single-node GPU box).
 # Source this file; setup_env.sh, build_ffi.sh, build_ffi_host.sh and launch.sh do so.
 #
-# This is the local twin of config/perlmutter/module/stack.sh.  The
-# two are deliberately STRUCTURALLY PARALLEL so `diff` shows only values.
-# The load-bearing difference: Perlmutter takes the CUDA toolchain from
-# NERSC's Lmod modules and NVHPC; here everything comes from pip wheels.
-# jax[cuda13] pulls the full CUDA 13 userspace INCLUDING nvcc, and the
+# Unlike Perlmutter (which uses NERSC's Cray MPI/HDF5 modules plus CUDA 13
+# wheels from pyproject.toml), here the CUDA toolchain comes entirely from pip
+# wheels.  jax[cuda13] pulls the full CUDA 13 userspace INCLUDING nvcc, and the
 # CUDA-13-generation wheels install into ONE shared prefix,
 # site-packages/nvidia/cu13/{bin,include,lib} — which is exactly the
 # CUDA_TOOLKIT_ROOT shape src/ffi/cpp/CMakeLists.txt expects.  The only

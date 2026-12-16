@@ -1,7 +1,7 @@
 """Matplotlib helpers for k-means / ISDF centroid visualization.
 
 Kept out of ``kmeans_isdf`` so the algorithm module stays free of
-matplotlib + scipy dependencies. The CLI imports from here when
+the matplotlib dependency. The CLI imports from here when
 ``--plot`` is requested.
 """
 from __future__ import annotations
@@ -21,12 +21,24 @@ log = get_logger(__name__)
 
 
 def interpolate_density(rho_np: np.ndarray, zoom_factors=(1, 1, 1)) -> np.ndarray:
-    """Bicubic upsample of ρ for smoother plots. Identity if zoom=1."""
-    zoom_factors = np.asarray(zoom_factors)
-    if np.all(zoom_factors == 1):
+    """Pure-NumPy periodic multilinear upsample of ρ for smoother plots. Identity if zoom=1."""
+    arr = np.asarray(rho_np)
+    zf = np.broadcast_to(np.asarray(zoom_factors, dtype=np.float64), (arr.ndim,))
+    if not np.all(np.isfinite(zf) & (zf > 0.0)):
+        raise ValueError(f"zoom_factors must be finite and positive; got {zoom_factors!r}")
+    if np.all(zf == 1.0):
         return rho_np
-    from scipy.ndimage import zoom
-    return zoom(rho_np, zoom_factors, order=3)
+    out = arr.astype(np.float64, copy=False)
+    for ax, (n, z) in enumerate(zip(out.shape, zf)):
+        m = max(1, int(round(n * float(z))))
+        if m == n:
+            continue
+        pos = (np.arange(m, dtype=np.float64) / float(m)) * float(n)
+        i0 = np.floor(pos).astype(np.int64) % n
+        i1 = (i0 + 1) % n
+        w = (pos - np.floor(pos)).reshape((1,) * ax + (m,) + (1,) * (out.ndim - ax - 1))
+        out = (1.0 - w) * np.take(out, i0, axis=ax) + w * np.take(out, i1, axis=ax)
+    return out
 
 
 def plot_density_and_centroids(

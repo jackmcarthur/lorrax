@@ -212,7 +212,7 @@ def lowrank_kernel_model(u, lam, *, cslice, vslice) -> SelfEnergyModel:
 # The ISDF model of tdagw.model behind the dSigma contract
 # ---------------------------------------------------------------------------
 
-_ISDF_OPERANDS = ("psi_X", "psi_Y", "M", "W_R", "zeta_G", "v_G")
+_ISDF_OPERANDS = ("psi_X", "psi_Y", "W_R", "V_bar")
 
 
 def _isdf_apply(static, params, rho, t):

@@ -611,10 +611,12 @@ def parallel_transport_link_state(path: str, *, mesh: Mesh):
     outer band set, or None when the links are incomplete.  Nothing
     O(nk*nb^2) is read.
     """
+    from file_io.onebody import detect_slab_group
     from file_io.parallel_transport import load_link_singular_values
     from file_io.slab_io import SlabIO
 
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    pt_group = detect_slab_group(path, "parallel_transport", mesh=mesh)
+    with SlabIO(path, mode="r", mesh=mesh, group=pt_group) as io:
         flags = [int(io.read_small(name, dtype=np.int64)) for name in (
             "connection_complete", "velocity_validation_complete")]
         if flags != [1, 1]:
@@ -872,7 +874,9 @@ def load_parallel_transport_head(
     expected_nb = int(meta.b_id_4_user)
     expected_kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
     expected_reciprocal = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    from file_io.onebody import detect_slab_group
+    pt_group = detect_slab_group(path, "parallel_transport", mesh=mesh)
+    with SlabIO(path, mode="r", mesh=mesh, group=pt_group) as io:
         ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
             io,
             path,
@@ -1008,10 +1012,12 @@ def load_dft_velocity_head(
         VELOCITY_DFT_DATASET,
         load_parallel_transport_tensor,
     )
+    from file_io.onebody import detect_slab_group
     from file_io.slab_io import SlabIO
 
     nb = int(meta.b_id_4_user)
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    pt_group = detect_slab_group(path, "parallel_transport", mesh=mesh)
+    with SlabIO(path, mode="r", mesh=mesh, group=pt_group) as io:
         ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
             io,
             path,
@@ -1045,14 +1051,17 @@ def load_dft_velocity_head(
 
 def load_dft_dipole_head(input_dir, *, mesh: Mesh, wfn, meta, config):
     """Use the authenticated charge dipole for a direct-only metallic head."""
-    import os
+    from file_io.onebody import resolve_onebody_path
 
     if int(meta.b_id_0) != 0:
         raise ValueError("metal direct head requires a band manifold starting at 0")
     nb = int(meta.b_id_4_chi_user)
+    dipole_path, _ = resolve_onebody_path(
+        input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+    )
     return DftVelocityHeadData(
         velocity_dft_cart=read_authenticated_dipole_velocity(
-            os.path.join(input_dir, "dipole.h5"), wfn=wfn, meta=meta,
+            dipole_path, wfn=wfn, meta=meta,
             config=config, mesh=mesh, require_square=True),
         nb_logical=nb,
         reciprocal_lattice_cart=np.asarray(wfn.bvec) * float(wfn.blat),
@@ -1432,12 +1441,14 @@ def load_interband_commutator_head(
         VELOCITY_DFT_DATASET,
         load_parallel_transport_tensor,
     )
+    from file_io.onebody import detect_slab_group
     from file_io.slab_io import SlabIO
 
     axes = tuple(int(a) for a in collapsed_axes(wfn.kgrid)) if wfn is not None else ()
     nb_head = int(meta.b_id_4_user)
     position = None
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    pt_group = detect_slab_group(path, "parallel_transport", mesh=mesh)
+    with SlabIO(path, mode="r", mesh=mesh, group=pt_group) as io:
         ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
             io,
             path,
@@ -6728,9 +6739,13 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
     (``GATE dft_head_dipole_provenance``).  A file of the GW mesh's own WFN
     is the GW mesh.
     """
+    from file_io.onebody import resolve_onebody_path
     b0, b4 = int(meta.b_id_0), int(meta.b_id_4_chi_user)
+    _mesh_dip_path, _ = resolve_onebody_path(
+        input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+    )
     mesh_source = HeadSource(
-        velocity_path=os.path.join(input_dir, "dipole.h5"), wfn=wfn,
+        velocity_path=_mesh_dip_path, wfn=wfn,
         nk_sum=int(meta.nk_tot), kgrid_sum=tuple(int(n) for n in wfn.kgrid),
         band_window=(b0, b4))
     name = str(getattr(config.head, "dense_file", "") or "")
@@ -6969,8 +6984,13 @@ def build_dft_head_response(
     metal = occupation_state is not None
     nodes = metal_response_nodes(z, config, metal=metal)
     # The cell set's velocity (S_d,cell, the wings) is always the GW mesh's.
-    dipole_path = (os.path.join(input_dir, "dipole.h5") if source.dense
-                   else source.velocity_path)
+    if source.dense:
+        from file_io.onebody import resolve_onebody_path
+        dipole_path, _ = resolve_onebody_path(
+            input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+        )
+    else:
+        dipole_path = source.velocity_path
     b0 = int(meta.b_id_0)
     b4 = int(meta.b_id_4_chi_user)
     nb_logical = b4 - b0

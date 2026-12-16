@@ -24,10 +24,14 @@ A LORRAX process needs three things.
    ([decisions](../architecture/decisions.md)). How the pair is built,
    verified and sealed is [Building the FFI libraries](ffi-build.md); the
    design of the layer is [the FFI layer](../architecture/ffi_layout.md).
-3. **A launcher that gives each rank one device** and the machine's MPI and
-   network settings; the machine pages own this
-   ([Perlmutter](../environment/machines/perlmutter.md),
-   [Frontera](../environment/machines/frontera.md)).
+3. **A job launch placing one MPI rank on each device** (on Perlmutter,
+   `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw` — `lorrax` automatically
+   handles 1-GPU-per-rank binding, physical-core thread affinity,
+   line-buffered output, `MPICH_GPU_SUPPORT_ENABLED=0`, and
+   `CUDA_CACHE_PATH`; `module load lorrax` or `lorrax-env.sh` sets
+   `SLURM_NETWORK=no_vni` before multi-node `srun`). The machine pages own the
+   site contracts ([Perlmutter](../environment/machines/perlmutter.md),
+   [Frontier](frontier.md), [Frontera](../environment/machines/frontera.md)).
 
 ## The JAX contract {#jax}
 
@@ -80,9 +84,10 @@ handler ABI and its dependency closure are checked separately when it loads
 
 | platform | default route | page |
 |---|---|---|
-| NERSC Perlmutter (A100, CUDA 13.2, JAX 0.12.0.1) | the module stack: one venv, one source snapshot and one sealed FFI bundle, loaded with `module load`; a development clone builds its own pair and runs with plain `srun` | [Perlmutter](perlmutter.md) |
+| NERSC Perlmutter (A100, CUDA 13, JAX 0.12.0.1) | shared runtime-image module (`module load lorrax`) or self-install (`install_deps.sh`, `source $SCRATCH/lorrax/lorrax-env.sh`), launched directly with `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw`; a development clone builds its own FFI pair | [Perlmutter](perlmutter.md) |
+| OLCF Frontier (MI250X, ROCm, JAX 0.9.1) | validated ROCm venv + bare-metal host/ROCm FFI pair (`source config/frontier/gpu_env.sh`, `srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax gw`) | [Frontier](frontier.md) |
 | TACC Frontera (CPU) | a clone with the host leg from `config/frontera/build_ffi_host.sh`, run inside the site's apptainer image | [Frontera](../environment/machines/frontera.md), `config/frontera/README.md` |
-| a workstation, laptop or rented GPU box (one node, NVIDIA driver) | a clone built with `config/local/`: CUDA 13 from pip wheels, parallel HDF5 built once, both legs built by its scripts | `config/local/README.md` |
+| a workstation, laptop or rented GPU box (one node, NVIDIA driver) | a clone built with `config/local/`: CUDA 13 from pip wheels, parallel HDF5 built once, both legs built by its scripts (`lorrax gw`, or `bash config/local/launch.sh -n 4 lorrax gw` for multi-GPU) | `config/local/README.md` |
 | any other machine | a clone: `uv sync` with the platform's JAX extra, both legs built and sealed from the stage scripts | [Building the FFI libraries](ffi-build.md) |
 
 A site with a tuned stack keeps its recipes in one `config/<machine>/`

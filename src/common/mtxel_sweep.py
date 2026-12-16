@@ -158,12 +158,15 @@ __all__ = [
     "axis_window_operator",
     "vnl_operator",
     "vnl_velocity_operator",
+    "vnl_and_velocity_separable",
     "dipole_operator",
     "uniform_gauge_operator",
     "sum_operators",
     "sweep_matrix_elements",
     "sweep_uniform_current_matrix_elements",
     "UniformGaugeCurrentMatrixElements",
+    "slice_band_sphere",
+    "lift_band_sphere_to_4spinor",
     "blocks_to_host",
 ]
 
@@ -719,6 +722,53 @@ def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
         return out
 
     return dict(coeffs=coeffs, couple=couple)
+
+
+def vnl_and_velocity_separable(geom: SweepGeometry, vnl_setup) -> Operator:
+    """Packed 4-component separable operator ``[V_NL, dV_NL/dK_x, dV_NL/dK_y, dV_NL/dK_z]``.
+
+    Shares ONE stacked ``[Z, dZ]`` projector build, ONE ``[Z, dZ]† @ psi``
+    ZGEMM, and ONE collective reduction to produce both ``<m|V_NL|n>`` (slot 0)
+    and ``<m|dV_NL/dK_cart|n>`` (slots 1..3) when ``nb_kin == nb_head``.
+    """
+    from psp import vnl_ops
+
+    ns_e = vnl_ops.coupling_nspinor(vnl_setup)
+    coupling = vnl_ops.preferred_coupling(vnl_setup)
+    px, py = int(geom.mesh.shape["x"]), int(geom.mesh.shape["y"])
+    is_herm = isinstance(coupling, vnl_ops.CompactVNLCoupling) and coupling.is_hermitian
+    use_herm = (px == py) and is_herm
+    transpose_perm = (
+        [(y * px + x, x * px + y) for x in range(px) for y in range(px)]
+        if (use_herm and px > 1) else None
+    )
+
+    def coeffs(psi, gvec, gmask, kvec):
+        del gmask
+        return (vnl_ops.projector_coefficients_stacked_chunked(
+            psi[:, :ns_e], kvec, gvec, vnl_setup),)
+
+    def couple(bra, ket):
+        vnl_0 = vnl_ops.vnl_block_from_coefficients(
+            bra[0][0], ket[0][0], coupling)
+        if use_herm and int(bra[0].shape[-1]) == int(ket[0].shape[-1]):
+            T = vnl_ops.vnl_velocity_half_block_from_stacked(
+                bra[0], ket[0], coupling)
+            T_other = (T if transpose_perm is None
+                       else jax.lax.ppermute(T, ("x", "y"), transpose_perm))
+            vel_3 = T + jnp.conj(jnp.swapaxes(T_other, -1, -2))
+        else:
+            vel_3 = vnl_ops.vnl_velocity_block_from_stacked(
+                bra[0], ket[0], coupling)
+        return jnp.concatenate((vnl_0[None, :, :], vel_3), axis=0)
+
+    return Operator(
+        coeffs=coeffs,
+        couple=couple,
+        post=1.0,
+        ncomp=4,
+        key=("vnl_and_velocity", geom.ngkmax, geom.ns, id(vnl_setup)),
+    )
 
 
 def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
@@ -2156,6 +2206,85 @@ def _host_chunk_bytes() -> int:
     """
     from common.collectives import _owner_gather_chunk_bytes
     return _owner_gather_chunk_bytes()
+
+
+def slice_band_sphere(psi_G: jax.Array, nb_target: int, mesh: Mesh) -> jax.Array:
+    """Slice a band-sharded sphere ``(nk, nb_src_pad, ns, ngkmax)`` to ``[0, nb_target)`` on device.
+
+    Preserves ``band_sphere_spec()`` = ``P(None, ('x', 'y'), None, None)``,
+    re-padding to the target's mesh-divisible carrier and zeroing any pad bands
+    in ``[nb_target, nb_target_pad)``.  Zero disk I/O.
+    """
+    from runtime.padding import padded_axis
+
+    nb_t = int(nb_target)
+    if nb_t <= 0:
+        raise ValueError(f"slice_band_sphere: nb_target must be > 0, got {nb_t}")
+    spec = band_sphere_spec()
+    nb_pad = int(padded_axis(
+        nb_t, mesh, name="band sphere slice", spec=spec, axis=1).carrier)
+    src_nb = int(psi_G.shape[1])
+    if nb_t > src_nb:
+        raise ValueError(
+            f"slice_band_sphere: requested nb_target={nb_t} > source bands {src_nb}")
+    if src_nb == nb_pad and nb_t == nb_pad:
+        return psi_G
+    out_sh = NamedSharding(mesh, spec)
+
+    def _build():
+        def _slice(x):
+            if nb_pad <= src_nb:
+                sub = x[:, :nb_pad, :, :]
+            else:
+                sub = jnp.pad(x, ((0, 0), (0, nb_pad - src_nb), (0, 0), (0, 0)))
+            if nb_t < nb_pad:
+                mask = (jnp.arange(nb_pad, dtype=jnp.int32) < nb_t)[None, :, None, None]
+                sub = jnp.where(mask, sub, jnp.zeros((), dtype=sub.dtype))
+            return sub
+        return jax.jit(_slice, out_shardings=out_sh)
+
+    fn = _cached_jit(
+        "slice_band_sphere",
+        (tuple(int(s) for s in psi_G.shape), str(psi_G.dtype),
+         _sharding_key(psi_G), nb_t, nb_pad, tuple(mesh.shape.items())),
+        _build,
+    )
+    return fn(psi_G)
+
+
+def lift_band_sphere_to_4spinor(
+    psi_2: jax.Array,
+    gvecs,
+    kvecs,
+    bvec_cart_bohr,
+    *,
+    representation: str,
+    mesh: Mesh,
+) -> jax.Array:
+    """In-memory kinetic-balance 2→4 spinor lift on ``band_sphere_spec()`` (zero WFN reread)."""
+    from common.bispinor_init import lift_to_4spinor
+    from common.collectives import replicate_to_mesh
+
+    spec = band_sphere_spec()
+    out_sh = NamedSharding(mesh, spec)
+    rep_mode = str(representation).strip().lower()
+    g_rep = replicate_to_mesh(np.asarray(gvecs, dtype=np.float64), mesh)
+    k_rep = replicate_to_mesh(np.asarray(kvecs, dtype=np.float64), mesh)
+    b_rep = replicate_to_mesh(np.asarray(bvec_cart_bohr, dtype=np.float64), mesh)
+
+    def _build():
+        def _lift(p2, g, k, b):
+            return jax.lax.with_sharding_constraint(
+                lift_to_4spinor(p2, g, k, b, representation=rep_mode), out_sh)
+        return jax.jit(_lift, out_shardings=out_sh)
+
+    fn = _cached_jit(
+        "lift_band_sphere_4spinor",
+        (tuple(int(s) for s in psi_2.shape), str(psi_2.dtype),
+         _sharding_key(psi_2), rep_mode, tuple(mesh.shape.items())),
+        _build,
+    )
+    return fn(psi_2, g_rep, k_rep, b_rep)
 
 
 def blocks_to_host(H, *, nb: int, nb_rows: int | None = None,

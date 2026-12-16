@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CPU MPI adapter and toolchain defaults, shared by build, launch and install.
 # Only this configuration belongs to the CPU adapter's recipe fingerprint;
-# unrelated CUDA/container/site defaults live in site_config.sh.
+# GPU defaults live in gpu_env.sh and site.toml.
 
 # Unmodified, pinned upstream MPIwrapper against Cray MPICH. The builder
 # publishes immutable, content-addressed releases and atomically advances

@@ -839,9 +839,13 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                         "head_pref": pref,
                     }
                 else:
+                    from file_io.onebody import resolve_onebody_path
+                    _dip_path, _ = resolve_onebody_path(
+                        config.input_dir, None, component="dipole",
+                        legacy_name="dipole.h5", mesh=mesh_xy,
+                    )
                     head_kwargs = {
-                        "head_dipole_path": os.path.join(
-                            config.input_dir, "dipole.h5"),
+                        "head_dipole_path": _dip_path,
                         "head_n_occ": int(meta.nelec),
                         "head_pref": pref,
                     }
@@ -1197,8 +1201,7 @@ def compute_screening_ladder(
             wfns, V_q, prepared_live["W0_rpa_full"], meta=meta, mesh_xy=mesh_xy,
             whead_rpa_0=prepared_live["whead_rpa_0"],
             cell_volume=float(meta.cell_volume),
-            include_w=include_w, load_v_full=False, load_v_qirr=True,
-            hoist_m=False)
+            include_w=include_w, load_v_full=False, load_v_qirr=True)
         # Drop unfolded full-BZ RPA W0 once live_data holds W_q; retain compact wedge.
         w0_full = prepared_live.pop("W0_rpa_full")
         if (w0_full is not prepared_live["W0_rpa_wedge"].values

@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Build liblorrax_ffi.so inside the Shifter container.
+# Low-level CMake wrapper to build liblorrax_ffi.so against a staged NVHPC /
+# cuSOLVERMp tree (generic/porting entrypoint).
 #
-# Typical usage (from lorrax root):
-#   export LX_BASE_MODULE=lorrax_A LORRAX_CHECKOUT=$PWD
-#   lx run -N 1 -G 0 -n 1 -- bash src/ffi/cpp/build.sh
-#
-# `lx` enters the selected site image with the HPC SDK bind-mounted at
-# /lorrax_nvhpc so the build can see cuSOLVERMp headers and libraries.
-# `run_shifter.sh` remains the internal/manual composition tool for porting.
+# On standard sites, prefer the site build drivers:
+#   Perlmutter: bash config/perlmutter/build_ffi_cuda.sh
+#   Local GPU:  bash config/local/build_ffi.sh
 #
 # Output: src/ffi/cpp/build/liblorrax_ffi*.so
 
@@ -21,16 +18,12 @@ BUILD_DIR="${LORRAX_FFI_BUILD_DIR:-${SCRIPT_DIR}/build}"
 
 # WHICH staged cuSOLVERMp this .so is COMPILED AND LINKED against.
 #
-# THIS MUST NOT BE HARDCODED, and was until 2026-08-06 — the same defect as
-# run_shifter.sh's LORRAX_NVHPC_SUBPATH (fixed 2026-08-05), one layer down.
-# The default here was `/lorrax_nvhpc/25.5_cuda12.9`, i.e. cuSolverMp 0.6.0,
-# which config/perlmutter/site_config.sh documents as silently returning
-# WRONG getrf/getrs answers on any Px>1 AND Py>1 mesh — while site_config's
-# LORRAX_NVHPC_SUBPATH selected 0.7.2 for the RUN. Every stage exports the
+# THIS MUST NOT BE HARDCODED.  Historically the default here was
+# `/lorrax_nvhpc/25.5_cuda12.9` (cuSolverMp 0.6.0), which silently returns
+# WRONG getrf/getrs answers on any Px>1 AND Py>1 mesh.  Every stage exports the
 # same SONAME (libcusolverMp.so.0), so building against one and running
-# against the other links cleanly and warns about nothing.  It has been
-# latent rather than live only because 0.7.2 came first on LD_LIBRARY_PATH.
-# Supported stages now require >=0.9.1, including its large-N EIGH fixes.
+# against another links cleanly and warns about nothing.
+# Supported stages require >=0.9.1, including its large-N EIGH fixes.
 #
 # THERE IS NO SAFE DEFAULT, which is the reason this refuses instead of
 # picking a better one.  The stages differ in more than a version number:
@@ -39,13 +32,8 @@ BUILD_DIR="${LORRAX_FFI_BUILD_DIR:-${SCRIPT_DIR}/build}"
 #   0.7.2_cuda12.9 cuSolverMp 0.7.2, NCCL-native, ships NO cal.h/libcal ->
 #                  needs -DLORRAX_FFI_HAVE_CAL=OFF (CMakeLists.txt ~L40)
 # So a default does not merely guess a version, it silently picks a
-# COMMUNICATION PATH.  Defaulting to 0.7.2 would trade one silent
-# substitution for another.  State it.
-#
-# Normally you state it once, in the site config, and never think about it:
-# run_shifter.sh exports LORRAX_NVHPC_ROOT derived from the SAME
-# LORRAX_NVHPC_SUBPATH that decides the runtime library, so a build launched
-# through it agrees with the run it is built for BY CONSTRUCTION.
+# COMMUNICATION PATH.  State it explicitly, or use a site build driver
+# (config/perlmutter/build_ffi_cuda.sh or config/local/build_ffi.sh).
 NVHPC_ROOT="${LORRAX_NVHPC_ROOT:-}"
 NVHPC_CUDA="${LORRAX_NVHPC_CUDA:-12.9}"
 NVHPC_MOUNT="${LORRAX_NVHPC_MOUNT:-/lorrax_nvhpc}"
@@ -66,12 +54,12 @@ if [[ -z "${NVHPC_ROOT}" ]]; then
         echo "         LINKED against.  Every stage exports the same SONAME," >&2
         echo "         so building against one and running against another" >&2
         echo "         links cleanly and fails later, as wrong getrf/getrs" >&2
-        echo "         answers on a Px>1 AND Py>1 mesh (site_config.sh)." >&2
+        echo "         answers on a Px>1 AND Py>1 mesh." >&2
         echo "  got    neither LORRAX_NVHPC_ROOT nor LORRAX_NVHPC_SUBPATH." >&2
         echo "  wanted the stage that this build's RUNS will load." >&2
-        echo "  fix    launch through src/ffi/cpp/run_shifter.sh, which" >&2
-        echo "         exports both from config/perlmutter/site_config.sh;" >&2
-        echo "         or name it:  LORRAX_NVHPC_ROOT=${NVHPC_MOUNT}/<stage>" >&2
+        echo "  fix    use config/perlmutter/build_ffi_cuda.sh (Perlmutter) or" >&2
+        echo "         config/local/build_ffi.sh (local), or set" >&2
+        echo "         LORRAX_NVHPC_ROOT=${NVHPC_MOUNT}/<stage> directly." >&2
         echo "  note   this script no longer guesses 25.5_cuda12.9" >&2
         echo "         (cuSolverMp 0.6.0).  Stages present under" >&2
         echo "         ${NVHPC_MOUNT}:" >&2
@@ -97,12 +85,11 @@ fi
 # MPI stack sanity check.  The CMake config (see CMakeLists.txt ~L283-305)
 # reads LORRAX_MPI_INCLUDE_DIR + LORRAX_MPICH_LIB_DIR and silently falls
 # back to /opt/hpcx/ompi/lib if either is unset.  That fallback links the
-# FFI against HPC-X OpenMPI (DT_NEEDED libmpi.so.40), which then races
-# the Cray MPICH bind-mount at runtime — see KNOWN_SANDBOX_ERRORS.md
-# 2026-05-10.  This script is normally invoked via run_shifter.sh which
-# exports both vars; fail loudly when they're missing instead of producing
-# a silently-broken .so.  Set LORRAX_FFI_ALLOW_DEFAULT_MPI=1 to opt out
-# (e.g. for the OpenMPI build path on non-Cray sites).
+# FFI against HPC-X OpenMPI (DT_NEEDED libmpi.so.40), which clashes with
+# Cray MPICH at runtime.  Fail loudly when they're missing instead of
+# producing a silently-broken .so.  Use config/perlmutter/build_ffi_cuda.sh
+# or config/local/build_ffi.sh, or set LORRAX_FFI_ALLOW_DEFAULT_MPI=1 to opt
+# out (e.g. for an OpenMPI build path on non-Cray sites).
 if [[ -z "${LORRAX_FFI_ALLOW_DEFAULT_MPI:-}" ]]; then
     if [[ -z "${LORRAX_MPI_INCLUDE_DIR:-}" || -z "${LORRAX_MPICH_LIB_DIR:-}" ]]; then
         echo "[build] ERROR: LORRAX_MPI_INCLUDE_DIR / LORRAX_MPICH_LIB_DIR not set." >&2
@@ -111,10 +98,10 @@ if [[ -z "${LORRAX_FFI_ALLOW_DEFAULT_MPI:-}" ]]; then
         echo "[build] Without these CMake falls back to HPC-X OpenMPI at /opt/hpcx/ompi" >&2
         echo "[build] and the produced .so will ask for libmpi.so.40 at run time —" >&2
         echo "[build] the wrong MPI library name for Cray MPICH, which segfaults" >&2
-        echo "[build] the runtime path" >&2
-        echo "[build] (see KNOWN_SANDBOX_ERRORS.md 2026-05-10)." >&2
-        echo "[build] Invoke via src/ffi/cpp/run_shifter.sh, which exports both," >&2
-        echo "[build] or set LORRAX_FFI_ALLOW_DEFAULT_MPI=1 to bypass this check." >&2
+        echo "[build] the runtime path." >&2
+        echo "[build] Use config/perlmutter/build_ffi_cuda.sh or config/local/build_ffi.sh," >&2
+        echo "[build] export both variables explicitly, or set" >&2
+        echo "[build] LORRAX_FFI_ALLOW_DEFAULT_MPI=1 to bypass this check." >&2
         exit 2
     fi
 fi
@@ -161,8 +148,7 @@ elif [[ ! -f "${CAL_INC}" ]]; then
     echo "  fix    rebuild with LORRAX_FFI_HAVE_CAL=OFF, i.e." >&2
     echo "           LORRAX_FFI_HAVE_CAL=OFF bash src/ffi/cpp/build.sh" >&2
     echo "         or select a stage that ships cal.h (25.5_cuda12.9 is" >&2
-    echo "         cuSolverMp 0.6.0 — see site_config.sh for why you" >&2
-    echo "         probably do not want it)." >&2
+    echo "         cuSolverMp 0.6.0, which is unsupported on Px>1 && Py>1)." >&2
     exit 2
 else
     echo "[build] CAL comm path: cal.h present in the stage -> HAVE_CAL=ON"
@@ -208,11 +194,9 @@ ldd "${SO_FILE}" | grep -Ei 'cusolver|nccl|cuda|cal' || true
 # file the host leg and the pytest tier use.  See its header for why one
 # script rather than five copies.
 #
-# No expected MPI variant is pinned: inside the Shifter container the ONLY
-# cray-mpich available is shifter's --module=mpich bind-mount (8.1.25 /
-# libmpi_gnu_91), and the phdf5 stage deliberately aliases
-# libmpi_gnu_123.so.12 onto it so HDF5 and the FFI share ONE runtime.  What
-# must hold is one mapped object, not a version.
+# No expected MPI variant is pinned in this generic wrapper (site drivers such
+# as config/perlmutter/build_ffi_cuda.sh pin the site's Cray MPICH SONAME).
+# What must hold is one mapped MPI object, not a specific hardcoded version.
 #
 # On this leg the phdf5 stage is what we built against, so GATE 7's want/have
 # half is near-tautological here — what it catches is a STALE build dir (a

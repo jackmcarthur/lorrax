@@ -7648,7 +7648,10 @@ def photon_bare_operator(wfns, wfns_transverse, meta, *, path, mu_bases, layout,
                   else (lambda st: (int(st.st_size), int(st.st_mtime_ns)))(os.stat(path)))
     # By content, so a later map's endpoint objects of the same bases hit.
     bases = hashlib.sha256(b"".join(
-        np.asarray(b.canonical_indices, dtype="<i4").tobytes() + str(int(b.n_packed)).encode()
+        np.asarray(b.canonical_indices, dtype="<i4").tobytes()
+        + (np.asarray(b.lattice, dtype="<i8").tobytes()
+           if getattr(b, "lattice", None) is not None else b"")
+        + str(int(b.n_packed)).encode()
         for b in mu_bases)).hexdigest()
     key = (str(path), *generation, layout, mesh_xy, bases,
            tuple(int(q) for q in plans[0].sym.q_irr_full_idx))
@@ -7706,7 +7709,7 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
     also this map's ``qsgw_head.qp_velocity`` (DFT basis, head storage), and
     ``off`` the DFT bundle and its fixed-N state.
     """
-    from file_io.tangential_store import validate_tangential_bank
+    from file_io.tangential_store import _basis_digest, validate_tangential_bank
 
     started = time.monotonic()
     # The photon bank's head, fenced so it is no longer an unnamed band of
@@ -7716,8 +7719,7 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
             expected_identity=bank_io["identity"], mesh_xy=mesh_xy)
         if header.get("photon_layout", {}).get("packed_extent") != layout.packed_extent:
             raise ValueError("GATE photon_bank_layout: scratch has a different packed photon layout")
-        expected = [hashlib.sha256(np.asarray(b.canonical_indices, dtype="<i4").tobytes()).hexdigest()
-                    for b in mu_bases]
+        expected = [_basis_digest(b, meta.fft_grid) for b in mu_bases]
         if expected != header["photon_centroid_digests"]:
             raise ValueError("GATE photon_bank_centroids: scratch/current endpoint identity differs")
         bank = dict(bank_io, photon_layout=layout)
@@ -7802,8 +7804,13 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
             if velocity is None:
                 velocity = cache.get("direct_photon_velocity")
             if velocity is None:
+                from file_io.onebody import resolve_onebody_path
+                _dip_path, _ = resolve_onebody_path(
+                    config.input_dir, None, component="dipole",
+                    legacy_name="dipole.h5", mesh=mesh_xy,
+                )
                 velocity = read_authenticated_dipole_velocity(
-                    os.path.join(config.input_dir, "dipole.h5"), wfn=wfn,
+                    _dip_path, wfn=wfn,
                     meta=meta, config=config, mesh=mesh_xy,
                     wfn_fingerprint_binding=wfn_fingerprint_binding,
                     require_square=True)

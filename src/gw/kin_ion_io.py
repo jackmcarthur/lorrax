@@ -104,7 +104,8 @@ if TYPE_CHECKING:
     band_range = pseudopotential_file_rows = WfnLoader = _LAZY
     star_wedge_kpoints = write_kin_ion = dft_sys_dim = _LAZY
     BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
-    read_cohsex_input = load_pseudopotentials = load_pseudopotentials_agreed = build_atom_pp_assignments = _LAZY
+    read_cohsex_input = load_pseudopotentials = load_pseudopotentials_agreed = _LAZY
+    build_atom_pp_assignments = _LAZY
     padded_gvectors = build_local_ionic_potential_on_G_total = _LAZY
     validate_operator_inputs = vnl_ops = _LAZY
     star_wedge_rows = star_tables = broadcast_ibz_to_full_bz = _LAZY
@@ -456,13 +457,10 @@ def main(argv=None):
             pseudo_dir = args.pseudo_dir or params.get("_pseudo_dir") or input_dir
             pseudos, pseudo_source = load_pseudopotentials_agreed(
                 pseudo_dir,
+                input_dir,
                 mesh=mesh_xy,
-                fallback_dirs=(
-                    os.path.join(input_dir, "..", "qe", "scf"),
-                    os.path.join(input_dir, "..", "qe", "nscf"),
-                ),
+                allow_fallback=True,
                 stage="kin_ion.load_pseudopotentials",
-                return_source=True,
             )
 
             # ---- validate (will raise if pseudos missing or sys_dim invalid) ----

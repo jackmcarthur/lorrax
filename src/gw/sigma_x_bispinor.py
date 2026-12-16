@@ -36,6 +36,9 @@ def _packed_key(path, plan, basis, layout, mesh_xy):
     digest = hashlib.sha256()
     for array in (plan.sym_perm, plan.L_table, basis.canonical_indices):
         digest.update(np.ascontiguousarray(array).tobytes())
+    lattice = getattr(basis, "lattice", None)
+    if lattice is not None:
+        digest.update(np.asarray(lattice, dtype="<i8").tobytes())
     if isinstance(path, ResidentBispinorV):     # the V this process holds
         return (path.label, path.generation, 0, digest.hexdigest(), int(layout.packed_extent),
                 tuple(int(device.id) for device in mesh_xy.devices.flat))
