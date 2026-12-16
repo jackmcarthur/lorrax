@@ -478,7 +478,7 @@ def test_lorrax_toml_dropped_aliases_and_moved_expert_keys_refuse(tmp_path):
         ('[system]\ncoulomb_truncation = "none"\n[interp_points]\nn_centroids = 100\n',
          "GATE toml_retired_alias.*n_points"),
         ('[system]\ncoulomb_truncation = "none"\n[interp_points]\ntolerance = 2.0\n',
-         "GATE toml_retired_alias.*p_tolerance"),
+         "GATE toml_retired_alias.*eqp_tolerance"),
         ('[system]\ncoulomb_truncation = "none"\n[bse]\nnumber_val_bands = 4\n', "GATE toml_retired_alias.*nval"),
         ('[system]\ncoulomb_truncation = "none"\n[bse]\nnumber_cond_bands = 4\n', "GATE toml_retired_alias.*ncond"),
         ('[system]\ncoulomb_truncation = "none"\n[gw]\nwrite_restart_tensors = false\n', "GATE toml_unknown_key"),

@@ -28,7 +28,7 @@ broadening           = 0.25         # eV
 ```
 
 !!! note "What this default deck already turns on (vs. BerkeleyGW)"
-    With no extra flags, this minimal deck runs to **5 meV ISDF accuracy** (`p_tolerance = 5.0`), includes a **full $\bq \to 0$ head correction** (`head_correction = "full"`), applies **band extrapolation to the complete Coulomb-hole sum limit** (`band_extrapolation = true`), screens at the **full bare Coulomb cutoff** at no extra cost, evaluates $\Sigma^c(\omega)$ directly on the real axis at `broadening = 0.25` eV, and skips writing `tmp/zeta.h5`.
+    With no extra flags, this minimal deck runs to **5 meV ISDF accuracy** (`eqp_tolerance = 5.0`), includes a **full $\bq \to 0$ head correction** (`head_correction = "full"`), applies **band extrapolation to the complete Coulomb-hole sum limit** (`band_extrapolation = true`), screens at the **full bare Coulomb cutoff** at no extra cost, evaluates $\Sigma^c(\omega)$ directly on the real axis at `broadening = 0.25` eV, and skips writing `tmp/zeta.h5`.
 
 <span id="required"></span>
 
@@ -75,11 +75,11 @@ Retarded broadening ($\eta$, in eV) of $\Sigma^c(\omega)$. Leave at `0.25` eV un
 ### `[gw] restart` {: .kw data-type='false | true | "auto" | "do_preprocessing"' data-default="false" #restart }
 Controls checkpoint reuse and inline preprocessing. `false` runs from scratch; `"do_preprocessing"` builds missing `interp_points.dat` and `onebody.h5` automatically before GW and reuses valid caches; `"auto"` reuses valid `tmp/interactions.h5`, screening, and QSGW checkpoints while rebuilding stale stages; `true` enforces strict reuse and stops if a required restart file is missing.
 
-### `[interp_points] p_tolerance` {: .kw data-type="1.0 .. 10.0 meV" data-default="5.0" #p_tolerance }
+### `[interp_points] eqp_tolerance` {: .kw data-type="1.0 .. 10.0 meV" data-default="5.0" #eqp_tolerance }
 Approximate error target (meV) in $\Sigma^{xc}_{mn\bk}$ used to size the orbit-closed ISDF interpolation points automatically (also accepted in `[gw]`).
 
 ### `[interp_points] n_points` {: .kw data-type='"auto" | int' data-default='"auto"' #n_points }
-Explicit interpolation point count overriding `p_tolerance` ([`lorrax interp-points`](../../utilities/centroids.md)).
+Explicit interpolation point count overriding `eqp_tolerance` ([`lorrax interp-points`](../../utilities/centroids.md)).
 
 ### `[gw] band_extrapolation` {: .kw data-type="bool" data-default="true" #band_extrapolation }
 Extrapolates dynamical $\Sigma^c$ to the complete Coulomb-hole sum limit past `number_bands_sigma` (requires $\ge 2 n_{\mathrm{occ}}$; automatically off on static modes and `false` for `"cd"`).

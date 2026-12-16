@@ -55,7 +55,7 @@ energy_resolution  = 0.1
 # n_points       = "auto"
 ```
 
-With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`p_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5`.
+With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`eqp_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5`.
 
 - **`broadening` and `sigma_omega_range`:** The width of `sigma_omega_range` divided by `broadening` controls real-axis $\Sigma$ cost; leave `broadening = 0.25` eV unless you need sharper spectral features.
 - **`nval` and `ncond`:** Omitting `nval` selects all valence bands; setting a smaller `nval` skips deep semicore separated by $\ge 3$ eV. For H-transform `bands` and fine-grid `bse`, keep all remaining valence bands plus $\ge 4$ protecting conduction bands above `[bse] ncond`.
@@ -77,4 +77,4 @@ Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Bec
 
 ## 4. Sizing GPU memory {: #memory }
 
-Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `p_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).
+Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `eqp_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).

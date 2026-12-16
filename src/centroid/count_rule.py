@@ -122,16 +122,16 @@ CURRENT_COUNT_SCALE = 0.5
 
 
 def tolerance_argument(text: str) -> float:
-    """``--tolerance`` / ``--p-tolerance``: a number of meV inside :data:`TOLERANCE_RANGE` (parser type, no runtime imports)."""
+    """``--tolerance`` / ``--eqp-tolerance``: a number of meV inside :data:`TOLERANCE_RANGE` (parser type, no runtime imports)."""
     try:
         value = float(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
-            f"--tolerance/--p-tolerance must be a number of meV, got {text!r}") from exc
+            f"--tolerance/--eqp-tolerance must be a number of meV, got {text!r}") from exc
     lo, hi = TOLERANCE_RANGE
     if not (math.isfinite(value) and lo <= value <= hi):
         raise argparse.ArgumentTypeError(
-            f"--tolerance/--p-tolerance {value:g} meV is outside {lo:g} to {hi:g} meV, the "
+            f"--tolerance/--eqp-tolerance {value:g} meV is outside {lo:g} to {hi:g} meV, the "
             "range the count rule is calibrated on")
     return value
 

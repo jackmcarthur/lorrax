@@ -61,7 +61,7 @@ rank=` line names the stop: `pool spent` (no unpicked candidate's residual
 is above the floor, so the count is the pool's rank, a lower bound on the
 pair-set rank) or `point budget` (the pool still held directions; the rank is
 not measured and kmeans warns `CentroidRankNotEstablished`). For the charge channel, `centroid.count_rule` computes the target point count
-`n_centroids = auto` for `[interp_points]` / `[gw]` `p_tolerance` / `--tolerance`
+`n_centroids = auto` for `[interp_points]` / `[gw]` `eqp_tolerance` / `--tolerance`
 (default `5.0`, continuous float in `1.0`–`10.0` meV bare-exchange RMS; values
 outside `[1.0, 10.0]` are rejected)
 from the local Thomas–Fermi phase-space floor (`phase_space_floor`, falling
@@ -103,7 +103,7 @@ refused before loading if they do not fit.
 | `--sketch-gamma` | 0.7 | in-block acceptance cut $\gamma$, $0 < \gamma \le 1$ |
 | `--seed` | 0 | k-means start and the sketch (and the probes of `--refine`) |
 | `--out-suffix` | `''` / `_current` | table and report suffix |
-| `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`[1.0, 10.0]`, continuous float; values outside are rejected; deck key `[interp_points]` / `[gw]` `p_tolerance`) for `n_centroids auto` and `grow_to_tolerance` |
+| `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`[1.0, 10.0]`, continuous float; values outside are rejected; deck key `[interp_points]` / `[gw]` `eqp_tolerance`) for `n_centroids auto` and `grow_to_tolerance` |
 | `--start` | `auto` | initial point generator: `auto` (`density` on 3-D bulk with Coulomb refinement; unpruned full-window `pool` on `sys_dim < 3` vacuum cells when fit window has unoccupied bands; else `pool`), `density`, or `pool` |
 | `--starts` | `0` (`auto`) | number of seeds to try (`0` = auto: stop once `--tolerance` is met, capped at 10 when `< 12` orbits else 3) |
 | `--refine` | `auto` | `auto`: refine when `refine_policy` allows, else fall back to `none`; `coulomb`: require Coulomb refinement (refuse if ineligible); `none`: skip refinement |

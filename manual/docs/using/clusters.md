@@ -32,7 +32,7 @@ Four rules govern every Perlmutter launch:
 
 ## GPU memory sizing and three-tier residency {: #workspace-heuristics }
 
-Inverting $\varepsilon_{\bq}$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs; at `p_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (two-component SOC). <span id="linalg"></span>From live headroom (~31.6 GB usable on A100-40GB, ~66.4 GB on A100-80GB; leave `[expert] memory_per_device_gb = 0`), LORRAX routes dense linear algebra automatically between local solves and 1-$\bq$ distributed cuSOLVERMp, ELPA, or ScaLAPACK.
+Inverting $\varepsilon_{\bq}$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs; at `eqp_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (two-component SOC). <span id="linalg"></span>From live headroom (~31.6 GB usable on A100-40GB, ~66.4 GB on A100-80GB; leave `[expert] memory_per_device_gb = 0`), LORRAX routes dense linear algebra automatically between local solves and 1-$\bq$ distributed cuSOLVERMp, ELPA, or ScaLAPACK.
 
 Size $P$ so aggregate HBM holds a few $N_\mu \times N_\mu$ matrices ($16 N_\mu^2 / P$ per rank). Workspace memory scales as **$N_q^0$**, independent of the $\bq$-grid: LORRAX streams $\bq$-indexed intermediates across **Tier 1 (GPU HBM) → Tier 2 (host RAM) → Tier 3 (unlinked rank-local scratch disk)** with zero flags and bit-exact energies ($\max |\Delta E_{\mathrm{QP}}| = 0.0\;\text{eV}$). Extra HBM buys speed, not feasibility. (Debug overrides: [`LORRAX_TIER_PIN`](environment.md#lorrax_tier_pin), [`LORRAX_DISK_Q_SPILL`](environment.md#lorrax_disk_q_spill), [`LORRAX_DISK_POLES`](environment.md#lorrax_disk_poles).)
 

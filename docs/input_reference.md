@@ -78,7 +78,7 @@ The material class is inferred from the WFN occupations; no deck key selects it.
 
 | key | type | default | meaning |
 |---|---|---|---|
-| `centroids_file` | str | `interp_points.dat` | Charge-channel interpolation-point table written by `lorrax interp-points` (`centroid.kmeans_cli`); legacy `centroids_frac_*.txt` files remain auto-discovered on read. In `lorrax.in`, spelled `[gw] interp_points_file` (with `[interp_points]` / `[gw]` `p_tolerance`, default `5.0`, calibrated range `1.0`–`10.0` meV bare-exchange RMS). |
+| `centroids_file` | str | `interp_points.dat` | Charge-channel interpolation-point table written by `lorrax interp-points` (`centroid.kmeans_cli`); legacy `centroids_frac_*.txt` files remain auto-discovered on read. In `lorrax.in`, spelled `[gw] interp_points_file` (with `[interp_points]` / `[gw]` `eqp_tolerance`, default `5.0`, calibrated range `1.0`–`10.0` meV bare-exchange RMS). |
 | `centroids_file_current` | str | `""` | Bispinor transverse-channel interpolation-point table, selected from the Dirac-current feature norm (`interp_points_current.dat` auto-discovered on 4c runs). In `lorrax.in`, spelled `[gw] interp_points_file_current`. |
 | `zeta_rcond` | float | `1e-8` | Rank-truncation cutoff of the charge CCT, relative to λ_max. A cut that discards directions while the achieved κ_eff exceeds the certified 1e8 refuses ([rank-truncation policy](architecture/rank_truncation_policy.md)). |
 | `zeta_cutoff` | float | unset (= ecutwfc) | G-sphere cutoff (Ry) of the per-q ζ_q(G) writes. It must be ≥ `bare_coulomb_cutoff`. |

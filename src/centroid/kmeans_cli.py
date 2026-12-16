@@ -184,11 +184,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "near-gap exchange RMS is strictly below MEV. Enables automatic "
                         "retries on unpruned pools as well as density starts. Use --starts 1 "
                         "for a single attempt. Leaves the count rule and descent unchanged.")
-    p.add_argument("--tolerance", "--p-tolerance", dest="tolerance",
+    p.add_argument("--tolerance", "--eqp-tolerance", dest="tolerance",
                    type=tolerance_argument, default=5.0,
                    metavar="MEV",
-                   help="RMS error of the bare exchange of the bands within "
-                        "10 eV of the gap, in meV, that the count rule aims "
+                   help="Approximate error target in Sigma_xc(m,n,k), in meV, "
+                        "that the count rule aims "
                         "at: any value from 1 to 10 (default 5; calibrated at "
                         "1, 5 and 10). Sets the predicted N "
                         "in interp_points.out and the N of 'auto'; an explicit count "
@@ -473,8 +473,8 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
             raw_nc = tc["n_centroids"]
             args.n_centroids = AUTO_COUNT if str(raw_nc).strip().lower() == "auto" else int(raw_nc)
             args.n_centroids_default = False
-        if _unset("tolerance", 5.0) and ("p_tolerance" in tc or "tolerance" in tc):
-            raw_tol = tc["p_tolerance"] if "p_tolerance" in tc else tc["tolerance"]
+        if _unset("tolerance", 5.0) and ("eqp_tolerance" in tc or "tolerance" in tc):
+            raw_tol = tc["eqp_tolerance"] if "eqp_tolerance" in tc else tc["tolerance"]
             args.tolerance = tolerance_argument(str(raw_tol))
         if "refine" in tc:
             val_refine = str(tc["refine"]).strip().lower()
@@ -1906,7 +1906,7 @@ def run_interp_points_in_process(
     refine: str | None = None,
     seed: int | None = None,
     fit_window: str | None = None,
-    p_tolerance: float | None = None,
+    eqp_tolerance: float | None = None,
     out_path: str | None = None,
 ) -> dict:
     """In-process interpolation-point selection for ``gw.gw_jax`` ``do_preprocessing``.
@@ -1935,8 +1935,8 @@ def run_interp_points_in_process(
     if fit_window:
         cli_argv.extend(["--fit-window", str(fit_window)])
         explicit.add("fit_window")
-    if p_tolerance is not None:
-        cli_argv.extend(["--p-tolerance", str(float(p_tolerance))])
+    if eqp_tolerance is not None:
+        cli_argv.extend(["--eqp-tolerance", str(float(eqp_tolerance))])
         explicit.add("tolerance")
     parser = build_parser()
     args = parser.parse_args(cli_argv)

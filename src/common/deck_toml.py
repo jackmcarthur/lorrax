@@ -20,9 +20,9 @@ from typing import Any, Iterator, Mapping, Sequence
 
 RY_TO_EV = 13.605693122994
 
-#: Calibrated bare-exchange RMS tolerance span (meV) matching ``centroid.count_rule``.
-P_TOLERANCE_RANGE: tuple[float, float] = (1.0, 10.0)
-DEFAULT_P_TOLERANCE: float = 5.0
+#: Calibrated approximate Sigma_xc error tolerance span (meV) matching ``centroid.count_rule``.
+EQP_TOLERANCE_RANGE: tuple[float, float] = (1.0, 10.0)
+DEFAULT_EQP_TOLERANCE: float = 5.0
 
 _COHSEX_HEADER_RE = re.compile(r"^\s*\[cohsex\]\s*$", re.IGNORECASE | re.MULTILINE)
 _SECTION_HEADER_RE = re.compile(
@@ -65,7 +65,7 @@ _GW_TOML_KEYS = frozenset({
     "screening", "relativity", "bispinor_route",
     "sc",
     "interp_points_file", "interp_points_file_current",
-    "p_tolerance",
+    "eqp_tolerance",
     "onebody_file",
     "write_zeta", "write_wfn",
     "write_poles", "write_qsgw_datasets",
@@ -89,11 +89,13 @@ _RETIRED_GW_KEYS: dict[str, str] = {
         '(for [expert] sigma_w_accuracy = "optical", set `sigma_w_qp_window_ev` in [expert]).'
     ),
     "do_preprocessing": 'use `restart = "do_preprocessing"` instead.',
+    "p_tolerance": "use `eqp_tolerance` instead.",
 }
 
 _RETIRED_INTERP_POINTS_KEYS: dict[str, str] = {
     "n_centroids": "use `n_points` instead.",
-    "tolerance": "use `p_tolerance` instead.",
+    "tolerance": "use `eqp_tolerance` instead.",
+    "p_tolerance": "use `eqp_tolerance` instead.",
 }
 
 _RETIRED_BSE_KEYS: dict[str, str] = {
@@ -661,21 +663,21 @@ def _set_unique(flat: dict[str, Any], key: str, val: Any, src: str, origins: dic
     origins[kl] = src
 
 
-def _validate_p_tolerance(val: Any, src: str) -> float:
-    """Validate ``p_tolerance`` (meV) against the calibrated count-rule range (pure stdlib)."""
-    lo, hi = P_TOLERANCE_RANGE
+def _validate_eqp_tolerance(val: Any, src: str) -> float:
+    """Validate ``eqp_tolerance`` (meV) against the calibrated count-rule range (pure stdlib)."""
+    lo, hi = EQP_TOLERANCE_RANGE
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(
             f"GATE toml_invalid_value: {src} must be a number in meV inside the "
             f"calibrated count-rule validity range {lo:g} to {hi:g} meV "
-            f"(default {DEFAULT_P_TOLERANCE:g}), got {val!r}."
+            f"(default {DEFAULT_EQP_TOLERANCE:g}), got {val!r}."
         )
     fval = float(val)
     if not (math.isfinite(fval) and lo <= fval <= hi):
         raise ValueError(
             f"GATE toml_invalid_value: {src} = {fval:g} meV is outside the calibrated "
-            f"count-rule validity range {lo:g} to {hi:g} meV (default {DEFAULT_P_TOLERANCE:g}). "
-            "p_tolerance sets the bare-exchange RMS target (in meV) for ISDF interpolation points."
+            f"count-rule validity range {lo:g} to {hi:g} meV (default {DEFAULT_EQP_TOLERANCE:g}). "
+            "eqp_tolerance sets the approximate error target (in meV) in Sigma_xc(m,n,k) for ISDF interpolation points."
         )
     return fval
 
@@ -894,8 +896,8 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "write_wfn_h5", bool(gw_tbl["write_wfn"]), "[gw] write_wfn", origins)
 
     gw_ptol: float | None = None
-    if "p_tolerance" in gw_tbl:
-        gw_ptol = _validate_p_tolerance(gw_tbl["p_tolerance"], "[gw] p_tolerance")
+    if "eqp_tolerance" in gw_tbl:
+        gw_ptol = _validate_eqp_tolerance(gw_tbl["eqp_tolerance"], "[gw] eqp_tolerance")
 
     # Auto-discover interp_points.dat (or legacy centroids_frac_*.txt) if omitted
     if discover_centroids and "centroids_file" not in flat:
@@ -936,7 +938,7 @@ def flatten_gw_bse_toml(
     _check_retired_keys(c_tbl, _RETIRED_INTERP_POINTS_KEYS, "interp_points", path)
     _check_allowed_keys(
         c_tbl,
-        {"n_points", "p_tolerance", "refine", "density_mode", "seed", "fit_window"},
+        {"n_points", "eqp_tolerance", "refine", "density_mode", "seed", "fit_window"},
         "interp_points", path,
     )
     if "n_points" in c_tbl:
@@ -978,20 +980,20 @@ def flatten_gw_bse_toml(
                 "want 'auto', 'scalar', or 'current'."
             )
     ip_ptol: float | None = None
-    if "p_tolerance" in c_tbl:
-        ip_ptol = _validate_p_tolerance(c_tbl["p_tolerance"], "[interp_points] p_tolerance")
+    if "eqp_tolerance" in c_tbl:
+        ip_ptol = _validate_eqp_tolerance(c_tbl["eqp_tolerance"], "[interp_points] eqp_tolerance")
     if gw_ptol is not None and ip_ptol is not None:
         if abs(gw_ptol - ip_ptol) > 1e-9 * max(abs(gw_ptol), abs(ip_ptol)):
             raise ValueError(
-                f"GATE toml_duplicate_key: `p_tolerance` set both by [gw] p_tolerance ({gw_ptol:g}) "
-                f"and by [interp_points] p_tolerance ({ip_ptol:g}). Keep one."
+                f"GATE toml_duplicate_key: `eqp_tolerance` set both by [gw] eqp_tolerance ({gw_ptol:g}) "
+                f"and by [interp_points] eqp_tolerance ({ip_ptol:g}). Keep one."
             )
     resolved_ptol = ip_ptol if ip_ptol is not None else gw_ptol
     tc_norm = dict(c_tbl)
     if "n_points" in tc_norm:
         tc_norm["n_centroids"] = tc_norm["n_points"]
     if resolved_ptol is not None:
-        tc_norm["p_tolerance"] = resolved_ptol
+        tc_norm["eqp_tolerance"] = resolved_ptol
         tc_norm["tolerance"] = resolved_ptol
     meta["toml_centroids"] = tc_norm
 

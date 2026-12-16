@@ -229,7 +229,7 @@ def test_is_toml_deck_refuses_broken_toml_and_preserves_legacy_ini(tmp_path):
 
     # Pure numeric TOML [gw] still detects as TOML.
     num_toml = tmp_path / "num_toml.in"
-    num_toml.write_text("[gw]\nnumber_bands = 64\nnval = 4\nncond = 4\np_tolerance = 3.0\n", encoding="utf-8")
+    num_toml.write_text("[gw]\nnumber_bands = 64\nnval = 4\nncond = 4\neqp_tolerance = 3.0\n", encoding="utf-8")
     assert is_toml_deck(str(num_toml)) is True
 
     # 2. Broken TOML syntax in lorrax.in does NOT silently fall through to legacy INI.
@@ -504,7 +504,7 @@ def test_lorrax_doctor_toml_kgrid_and_do_preprocessing(tmp_path, monkeypatch, ca
     (run_dir / "lorrax.in").write_text(
         '[system]\ncoulomb_truncation = "none"\nkgrid = [5, 5, 1]\n\n'
         '[gw]\ncalculation = "g0w0"\nfrequency_dependence = "cohsex"\n'
-        'restart = "do_preprocessing"\np_tolerance = 5.0\n'
+        'restart = "do_preprocessing"\neqp_tolerance = 5.0\n'
         'number_bands = 7\nnval = 3\nncond = 2\n',
         encoding="utf-8",
     )

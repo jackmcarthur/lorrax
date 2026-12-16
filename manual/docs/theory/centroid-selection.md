@@ -13,7 +13,7 @@ $$
 J_v = \frac{\sum_{\bq,P} \langle \delta\rho_P | v_\bq | \delta\rho_P \rangle}{\sum_{\bq,P} \langle \rho_P | v_\bq | \rho_P \rangle}.
 $$
 
-Balanced equally with the exchange-pair residual, minimizing this positive-semidefinite error functional cuts $N_\mu$ by 32–56% versus unrefined FFT grids at matched $\Sigma^x$ accuracy. <span id="cs-refine-score"></span>Because distinct seeds can settle into local minima with similar $J_v$ yet different near-gap accuracy, LORRAX scores each refined charge-channel seed out of sample within 10 eV of the gap and halts once `p_tolerance` is met. <span id="cs-current"></span>For four-component GW (`relativity = "4c"`), `density_mode = "current"` (`--density-mode current`) optimizes the same objective with Dirac transverse-current vertices $\psi^\dagger_{m\bk}\alpha^i\psi_{n\bk+\bq}$ and writes `interp_points_current.dat`.
+Balanced equally with the exchange-pair residual, minimizing this positive-semidefinite error functional cuts $N_\mu$ by 32–56% versus unrefined FFT grids at matched $\Sigma^x$ accuracy. <span id="cs-refine-score"></span>Because distinct seeds can settle into local minima with similar $J_v$ yet different near-gap accuracy, LORRAX scores each refined charge-channel seed out of sample within 10 eV of the gap and halts once `eqp_tolerance` is met. <span id="cs-current"></span>For four-component GW (`relativity = "4c"`), `density_mode = "current"` (`--density-mode current`) optimizes the same objective with Dirac transverse-current vertices $\psi^\dagger_{m\bk}\alpha^i\psi_{n\bk+\bq}$ and writes `interp_points_current.dat`.
 
 ## Weighted k-means and orbit closure {: #cs-symmetry }
 
@@ -21,7 +21,7 @@ Seeding runs periodic orbit-summed weighted k-means [2] at the target $N_\mu$: 3
 
 ## Automatic point count and FFT-grid fallback {: #cs-count }
 
-With `n_points = "auto"`, LORRAX predicts the pair-space rank floor $N_{\mathrm{floor}}(J_v)$ from the left- and right-window densities via a local Thomas–Fermi / Weyl phase-space integral over Coulomb-weighted Fermi-ball overlaps [3]. Vacuum contributes zero volume, and the result is independent of the $\bk$-grid. Mapping `p_tolerance` $\epsilon$ (default `5.0` meV, calibrated in `[1.0, 10.0]` meV; out-of-range values are rejected) to the target residual gives
+With `n_points = "auto"`, LORRAX predicts the pair-space rank floor $N_{\mathrm{floor}}(J_v)$ from the left- and right-window densities via a local Thomas–Fermi / Weyl phase-space integral over Coulomb-weighted Fermi-ball overlaps [3]. Vacuum contributes zero volume, and the result is independent of the $\bk$-grid. Mapping `eqp_tolerance` $\epsilon$ (default `5.0` meV, calibrated in `[1.0, 10.0]` meV; out-of-range values are rejected) to the target residual gives
 
 $$
 N_\mu^{\mathrm{refined}} = 1.10 \times 1.45 \times N_{\mathrm{floor}}(J_v),
@@ -29,7 +29,7 @@ N_\mu^{\mathrm{refined}} = 1.10 \times 1.45 \times N_{\mathrm{floor}}(J_v),
 J_v = \min\!\left(10^{-3},\; 1.16 \times 10^{-6}\left(\frac{\epsilon}{5\;\mathrm{meV}}\right)^{1.73}\left(\frac{B}{N_{\mathrm{occ}}}\right)^{1.34}\right),
 $$
 
-with spinor band counts $B$ and $N_{\mathrm{occ}}$; four-component current mode scales this count by $1/2$. Across 15 bulk and monolayer benchmarks at `5.0` meV, refined auto sets achieve 1.0–6.0 meV RMS near-gap $\Sigma^x$ error (14 of 15 $\le 5$ meV). Deep semicore levels or large empty-band GW sums occasionally warrant tighter `p_tolerance` or an explicit integer `n_points`.
+with spinor band counts $B$ and $N_{\mathrm{occ}}$; four-component current mode scales this count by $1/2$. Across 15 bulk and monolayer benchmarks at `5.0` meV, refined auto sets achieve 1.0–6.0 meV RMS near-gap $\Sigma^x$ error (14 of 15 $\le 5$ meV). Deep semicore levels or large empty-band GW sums occasionally warrant tighter `eqp_tolerance` or an explicit integer `n_points`.
 
 <span id="cs-pool-rank"></span>When refinement is disabled (`refine = "none"`) or ineligible—metals, 0D boxes, non-uniform $\bk$-grids, or runs without `-i lorrax.in`—LORRAX scales $N_\mu$ by $1.65\times$ and selects orbit-closed FFT-grid points via weighted k-means and sketched column-pivoted QR [2].
 

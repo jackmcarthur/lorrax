@@ -174,7 +174,7 @@ chain ([Contributing](contributing.md#the-test-suite)).
 3. Validate on the login node with `lorrax doctor -i lorrax.in`, then run on a compute node
    with `$RUN gw`. By default, `lorrax interp-points` chooses the point count
    automatically (`n_centroids = "auto"`, calibrated to `[interp_points]` /
-   `[gw]` `p_tolerance = 5.0` meV bare-exchange RMS, valid in `1.0`–`10.0` meV;
+   `[gw]` `eqp_tolerance = 5.0` meV bare-exchange RMS, valid in `1.0`–`10.0` meV;
    [how many](theory/isdf-exchange-accuracy.md)).
 
 Any `onebody.h5` or `tmp/interactions.h5` that does not match the deck or WFN

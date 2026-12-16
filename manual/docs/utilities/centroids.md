@@ -13,7 +13,7 @@ $$
 $$
 
 !!! note "Most users never run this manually"
-    Setting `[gw] restart = "do_preprocessing"` generates missing `interp_points.dat` (and `onebody.h5`) automatically before Stage 1. Invoke `lorrax interp-points` standalone only to tune `p_tolerance`, inspect `interp_points.out`, or share one point table across decks.
+    Setting `[gw] restart = "do_preprocessing"` generates missing `interp_points.dat` (and `onebody.h5`) automatically before Stage 1. Invoke `lorrax interp-points` standalone only to tune `eqp_tolerance`, inspect `interp_points.out`, or share one point table across decks.
 
 ## How it works {: #what }
 
@@ -21,7 +21,7 @@ Selection proceeds in two stages ([theory](../theory/centroid-selection.md)). Fi
 
 ## Point count {: #count }
 
-As a rule of thumb, converged off-grid tables need **$N_\mu \approx 5 N_b$** for scalar wavefunctions or **$\sim 3 N_b$** with spin–orbit coupling, where $N_b$ is the band count in `WFN.h5`. Under `n_points = "auto"`, LORRAX chooses $N_\mu$ from `p_tolerance` (default `5.0` meV approximate error in $\Sigma^{xc}_{mn\bk}$, valid over `[1.0, 10.0]` meV). Neither slab vacuum nor `kgrid` inflates the count; four-component Dirac current mode (`density_mode = "current"`) halves the `auto` count.
+As a rule of thumb, converged off-grid tables need **$N_\mu \approx 5 N_b$** for scalar wavefunctions or **$\sim 3 N_b$** with spin–orbit coupling, where $N_b$ is the band count in `WFN.h5`. Under `n_points = "auto"`, LORRAX chooses $N_\mu$ from `eqp_tolerance` (default `5.0` meV approximate error in $\Sigma^{xc}_{mn\bk}$, valid over `[1.0, 10.0]` meV). Neither slab vacuum nor `kgrid` inflates the count; four-component Dirac current mode (`density_mode = "current"`) halves the `auto` count.
 
 ## Running and `[interp_points]` {: #run }
 
@@ -35,18 +35,18 @@ Configure defaults in `[interp_points]` of `lorrax.in`; CLI flags always take pr
 ```toml
 [interp_points]
 n_points     = "auto"
-p_tolerance  = 5.0
+eqp_tolerance  = 5.0
 density_mode = "scalar"   # or "current" (4c Dirac current)
 seed         = 0
 ```
 
 ## Keys and CLI flags {: #keywords }
 
-### `p_tolerance` / `--tolerance` {: .kw data-type="1.0 .. 10.0 meV" data-default="5.0" #ip_tol }
+### `eqp_tolerance` / `--tolerance` {: .kw data-type="1.0 .. 10.0 meV" data-default="5.0" #ip_tol }
 Approximate error (meV) in $\Sigma^{xc}_{mn\bk}$ used to choose $N_\mu$ automatically (also accepted in `[gw]`).
 
 ### `n_points` / positional {: .kw data-type='"auto" | int' data-default='"auto"' #ip_npts }
-Target point count $N_\mu$ (`"auto"` or explicit integer overriding `p_tolerance`).
+Target point count $N_\mu$ (`"auto"` or explicit integer overriding `eqp_tolerance`).
 
 ### `refine` / `--refine` {: .kw data-type='"auto" | "coulomb" | "none"' data-default='"auto"' #ip_refine }
 Off-grid Coulomb refinement (`"auto"` / `"coulomb"`) or FFT-grid points only (`"none"`).
@@ -60,7 +60,7 @@ Random seed for k-means initialization.
 ### `fit_window` / `--fit-window` {: .kw data-type='"L0:L1,R0:R1"' data-default="from deck" #ip_window }
 Override the left/right 0-based band slices used during refinement.
 
-Additional CLI flags: `-i`/`--input`, `-o`/`--output`, `--starts` (`0` retries automatically until `p_tolerance` is met), and `--no-symmetries`.
+Additional CLI flags: `-i`/`--input`, `-o`/`--output`, `--starts` (`0` retries automatically until `eqp_tolerance` is met), and `--no-symmetries`.
 
 ## Outputs and errors {: #output }
 
@@ -78,4 +78,4 @@ Additional CLI flags: `-i`/`--input`, `-o`/`--output`, `--starts` (`0` retries a
 
 No internal cache files are written by `lorrax interp-points`.
 
-<span id="refusals"></span>Startup halts on `p_tolerance` outside `[1.0, 10.0]` meV, `kgrid` mismatches, invalid `n_points`, forced `--refine coulomb` on ineligible inputs, or `current` mode without spinor wavefunctions and crystal symmetries.
+<span id="refusals"></span>Startup halts on `eqp_tolerance` outside `[1.0, 10.0]` meV, `kgrid` mismatches, invalid `n_points`, forced `--refine coulomb` on ineligible inputs, or `current` mode without spinor wavefunctions and crystal symmetries.

@@ -20,7 +20,7 @@ $$
 
 Contracting the band-independent vectors $\zeta_{\bq\mu}$ with the bare Coulomb kernel compresses $V_\bq$, $\chi^0_\bq$, and $W_\bq$ into $N_\mu \times N_\mu$ matrices indexed by $(\mu,\nu)$ ([ISDF and V(q)](isdf.md)). Since $N_b$ and $N_\mu$ both grow linearly with atom count $N$ at fixed $\bk$-grid, GW scales as $O(N^3)$ and BSE as $O(N^4)$.
 
-Inverting $\varepsilon_\bq = I - V_\bq\chi^0_\bq$ sets GPU memory: each $N_\mu \times N_\mu$ `complex128` matrix occupies $16 N_\mu^2$ bytes ($16 N_\mu^2/P$ per rank on a square $P = p^2$ GPU mesh). At the default 5 meV tolerance (`[interp_points] p_tolerance = 5.0`), off-grid Coulomb refinement gives $N_\mu \sim 5 N_b$ (scalar) or $3 N_b$ (SOC spinors; [interpolation-point selection](centroid-selection.md)). Three-tier streaming across GPU HBM, host RAM, and rank-local disk keeps device memory scaling as $N_q^0$ on dense $\bq$-meshes ([parallel algorithms](parallel-algorithms.md)).
+Inverting $\varepsilon_\bq = I - V_\bq\chi^0_\bq$ sets GPU memory: each $N_\mu \times N_\mu$ `complex128` matrix occupies $16 N_\mu^2$ bytes ($16 N_\mu^2/P$ per rank on a square $P = p^2$ GPU mesh). At the default 5 meV tolerance (`[interp_points] eqp_tolerance = 5.0`), off-grid Coulomb refinement gives $N_\mu \sim 5 N_b$ (scalar) or $3 N_b$ (SOC spinors; [interpolation-point selection](centroid-selection.md)). Three-tier streaming across GPU HBM, host RAM, and rank-local disk keeps device memory scaling as $N_q^0$ on dense $\bq$-meshes ([parallel algorithms](parallel-algorithms.md)).
 
 ## Real-axis space–time evaluation {: #space-time }
 

@@ -18,7 +18,7 @@ sigma_omega_range    = [-8.5, 13.0]         # optional; defaults to QP bands +/-
 broadening           = 0.25
 
 [interp_points]
-p_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)
+eqp_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)
 
 [bands]
 kpath        = ["G", "M", "K", "G"]

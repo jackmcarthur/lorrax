@@ -17,4 +17,4 @@ ncond                = 22
 broadening           = 0.25
 
 [interp_points]
-p_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)
+eqp_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)
