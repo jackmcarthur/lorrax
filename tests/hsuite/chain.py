@@ -88,8 +88,11 @@ SC_SIGMA_H5 = ("bsc_sigma.h5:", "na_sigma.h5:", "gnppm_sigma.h5:")
 
 # h5 members not compared.  line_charge_* are the W bank's selected
 # direction states: a gauge per direction, and padded to the mesh (P1 6x1,
-# P4 8x2); Wc, dWc_ds and the moments are compared.
-H5_UNCOMPARED = ("_w.h5:line_charge_",)
+# P4 8x2); Wc, dWc_ds and the moments are compared.  :qp_rotations/ is the
+# embedded /qp_rotations subgroup appended to <prefix>_sigma.h5 (LORRAX 1.0),
+# carrying band-gauge U_mnk rotations and metadata absent from pre-1.0
+# reference .npz archives; QP energies and Sigma matrices stay compared.
+H5_UNCOMPARED = ("_w.h5:line_charge_", ":qp_rotations/")
 
 FAILURE_SIGNATURES = (
     "Traceback (most recent call last)",
@@ -274,7 +277,6 @@ qp_solver = one_shot_dft
     # The tangential file-model path: one-shot with the W bank, the folded
     # head and the pole model exported.
     "sp_export.in": _restart_deck("spx", """compute_mode = tangential
-mpa_n_poles = 2
 qp_solver = one_shot_dft
 sigma_regularization_ev = 0.25
 write_w = true
@@ -296,7 +298,6 @@ _BISP_COMMON = """bispinor = true
 centroids_file_current = {centroids}
 bispinor_gw = full_tangential
 compute_mode = tangential
-mpa_n_poles = 2
 sigma_regularization_ev = 0.25
 """
 
@@ -1068,6 +1069,8 @@ def compare(name, got, ref):
             problems.append(f"{name}: {label} |diff| {abs(have - want).ravel()[at]:.3e} > "
                             f"{np.broadcast_to(bound, want.shape).ravel()[at]:.1e}")
     for label in got:
+        if any(tag in label for tag in H5_UNCOMPARED):
+            continue
         if label not in ref:
             problems.append(f"{name}: {label} not in the reference")
     return problems

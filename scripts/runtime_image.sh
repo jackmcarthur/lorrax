@@ -90,27 +90,38 @@ cmd_pack() {
 }
 
 # Remove an image tree: the link target too when it is one of OUR node-local
-# copies (<root>/lorrax-$USER/<base>), never a shared extracted copy.
+# copies (<root>/lorrax-rt/<base> or <root>/lorrax-$USER/<base>) owned by this
+# user, never a shared extracted copy or another user's tree.
 _drop_tree() {
     local tree=$1 base t
     base=$(basename "$tree")
     if [ -L "$tree" ]; then
         t=$(readlink "$tree")
-        case "$t" in */lorrax-"$(_user)"/"$base") rm -rf "$t" ;; esac
+        case "$t" in
+            */lorrax-rt/"$base"|*/lorrax-"$(_user)"/"$base")
+                [ -O "$t" ] && rm -rf "$t" 2>/dev/null || true ;;
+        esac
     fi
-    rm -rf "$tree"
+    rm -rf "$tree" 2>/dev/null || true
 }
 
-# The node has no room: one extracted copy on the install filesystem, shared by
-# every such node (first node extracts under a unique name, rename publishes).
+# The node has no room (or an older per-user canonical parent is not writable by
+# this user): one extracted copy on the install filesystem, shared by every such
+# node (first node extracts under a unique name, rename publishes).
 _restore_shared() {
-    local archive=$1 tree=$2 id=$3 need=$4 tried=$5 base shared tmp t0
+    local archive=$1 tree=$2 id=$3 need=$4 tried=$5 reason=${6:-no_room}
+    local base shared tmp t0 parent
     base=$(basename "$tree")
+    parent=$(dirname "$tree")
     shared=${LORRAX_IMAGE_FALLBACK:-$(dirname "$(dirname "$archive")")/unpacked}
     t0=$(_now)
     if [ "$(cat "$shared/$base/.lorrax-image" 2>/dev/null)" != "$id" ]; then
-        mkdir -p "$shared" 2>/dev/null && [ -w "$shared" ] \
-            || _die "no node-local directory holds $(_gb "$need") (free:$tried) and $shared is not writable; set LORRAX_IMAGE_ROOTS to a node-local directory with room"
+        if ! (mkdir -p "$shared" 2>/dev/null && [ -w "$shared" ]); then
+            if [ "$reason" = "parent_unwritable" ]; then
+                _die "canonical parent $parent is not writable by $(_user) and shared fallback $shared is not writable; set LORRAX_IMAGE_FALLBACK to a writable directory or reinstall with current install_deps.sh (shared /tmp/lorrax-rt)"
+            fi
+            _die "no node-local directory holds $(_gb "$need") (free:$tried) and $shared is not writable; set LORRAX_IMAGE_ROOTS to a node-local directory with room"
+        fi
         tmp="$shared/.$base.tmp.$(hostname).$$"
         rm -rf "$tmp"; mkdir -p "$tmp"
         case "$archive" in
@@ -118,33 +129,63 @@ _restore_shared() {
             *)     dd if="$archive" bs=16M status=none | tar -C "$tmp" -xf - ;;
         esac
         echo "$id" > "$tmp/$base/.lorrax-image"
+        chmod -R a+rX "$tmp/$base" 2>/dev/null || true
         mv -T "$tmp/$base" "$shared/$base" 2>/dev/null || true    # another node published first
         rm -rf "$tmp"
         [ "$(cat "$shared/$base/.lorrax-image" 2>/dev/null)" = "$id" ] \
             || _die "$shared/$base does not hold image $id; remove it and retry"
     fi
-    ln -sfn "$shared/$base" "$tree"
-    echo "[lorrax image] $(hostname): no node-local directory holds $(_gb "$need") (free:$tried); running from the shared copy $shared/$base ($(_since "$t0") s), which reads the install filesystem per file: the self-check (lorrax-postinstall) judges whether that is fast enough" >&2
+    if [ "$reason" = "parent_unwritable" ] || [ ! -w "$parent" ]; then
+        IMAGE_TREE="$shared/$base"
+        echo "[lorrax image] $(hostname): canonical parent $parent is not writable by $(_user) (older per-user archive); running from the shared copy $shared/$base ($(_since "$t0") s); reinstall with current install_deps.sh for shared /tmp/lorrax-rt node-local restores" >&2
+    else
+        ln -sfn "$shared/$base" "$tree"
+        echo "[lorrax image] $(hostname): no node-local directory holds $(_gb "$need") (free:$tried); running from the shared copy $shared/$base ($(_since "$t0") s), which reads the install filesystem per file: the self-check (lorrax-postinstall) judges whether that is fast enough" >&2
+    fi
 }
 
-# Sets IMAGE_TREE; leaves fd 9 holding a SHARED lock on <parent>/.<base>.use.lock
-# for the caller's lifetime (it is inherited across exec).  Extraction is
-# serialised by an EXCLUSIVE lock on .<base>.install.lock, held only while one
-# process extracts: a waiting rank must never ask for the lock that running
-# ranks hold shared, or it waits for their exit (a deadlock seen at P4).
+# Sets IMAGE_TREE; leaves fd 9 holding a SHARED lock on
+# <parent>/.<base>.use.lock.<uid> for the caller's lifetime (inherited across
+# exec).  Per-user lock filenames avoid fs.protected_regular EACCES inside a
+# shared sticky (1777) /tmp/lorrax-rt parent while letting every group member on
+# the node share one read-only (a+rX) unpack at the exact baked path.
+# Extraction is serialised per-user by an EXCLUSIVE lock on
+# .<base>.install.lock.<uid> and published atomically via mv -T.
 cmd_restore() {
     local archive=${1:?archive}
     [ -f "$archive" ] && [ -f "$archive.meta" ] || _die "no image $archive (+ .meta)"
-    local tree bytes id parent base
+    local tree bytes id parent base uid need
     tree=$(_meta "$archive" tree); bytes=$(_meta "$archive" bytes); id=$(_meta "$archive" id)
-    parent=$(dirname "$tree"); base=$(basename "$tree")
+    parent=$(dirname "$tree"); base=$(basename "$tree"); uid=$(id -u)
     IMAGE_TREE=$tree
-    mkdir -p -m 700 "$parent" 2>/dev/null \
-        || _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
-    exec 9>>"$parent/.$base.use.lock"
+    if [ ! -e "$parent" ]; then
+        mkdir -p "$parent" 2>/dev/null || true
+        [ -d "$parent" ] && chmod 1777 "$parent" 2>/dev/null || true
+    elif [ -d "$parent" ] && [ -O "$parent" ]; then
+        case "$parent" in
+            */lorrax-rt) chmod 1777 "$parent" 2>/dev/null || true ;;
+        esac
+    fi
+    if [ ! -d "$parent" ]; then
+        _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
+    fi
+    if [ ! -w "$parent" ]; then
+        # Backward compatibility for older archives whose baked parent was
+        # /tmp/lorrax-<installer> (0700) owned by another user on this node.
+        if [ -r "$tree/.lorrax-image" ] && [ "$(cat "$tree/.lorrax-image" 2>/dev/null)" = "$id" ]; then
+            return 0
+        fi
+        need=$(( bytes + $(stat -c %s "$archive") + bytes / 10 + (1 << 30) ))
+        _restore_shared "$archive" "$tree" "$id" "$need" " (parent $parent not writable)" "parent_unwritable"
+        return 0
+    fi
+    local use_lock="$parent/.$base.use.lock.$uid"
+    exec 9>>"$use_lock"
+    chmod 644 "$use_lock" 2>/dev/null || true
     flock -s 9                                                # in use from here: clean skips it
     [ "$(cat "$tree/.lorrax-image" 2>/dev/null)" = "$id" ] && return 0   # restored before
-    exec 8>>"$parent/.$base.install.lock"
+    local install_lock="$parent/.$base.install.lock.$uid"
+    exec 8>>"$install_lock"
     flock -x 8
     local have
     have=$(cat "$tree/.lorrax-image" 2>/dev/null || true)
@@ -152,28 +193,39 @@ cmd_restore() {
         exec 8>&-; return 0                                   # another rank just did it
     fi
     [ -z "$have" ] || _die "$tree holds image $have, not $id: a release id names one archive; pack under a new id"
-    local t0 need place="" root free tried=""
+    local t0 place="" root free tried=""
     t0=$(_now)
     need=$(( bytes + $(stat -c %s "$archive") + bytes / 10 + (1 << 30) ))   # tree + fetched archive
     for root in "$parent" $(_roots); do
         [ -n "$root" ] && [ -d "$root" ] && [ -w "$root" ] || continue
-        [ "$root" = "$parent" ] || [ "$root/lorrax-$(_user)" != "$parent" ] || continue   # the parent itself
+        if [ "$root" != "$parent" ]; then
+            [ "$root/lorrax-rt" = "$parent" ] && continue
+            [ "$root/lorrax-$(_user)" = "$parent" ] && continue
+        fi
         free=$(_free_bytes "$root"); [ -n "$free" ] || continue
         if [ "$free" -ge "$need" ]; then place=$root; break; fi
         tried+=" $root $(_gb "$free")"
     done
-    # A torn restore of a killed job: its tree, link target and temporaries.
+    # A torn restore of a killed job: its tree, link target and this user's temporaries.
     _drop_tree "$tree"
     for root in "$parent" $(_roots); do
-        [ -n "$root" ] && rm -rf "$root/.$base.tmp."* "$root/lorrax-$(_user)/.$base.tmp."* 2>/dev/null || true
+        [ -n "$root" ] && rm -rf "$root/.$base.tmp.$uid."* "$root/lorrax-rt/.$base.tmp.$uid."* "$root/lorrax-$(_user)/.$base.tmp.$uid."* 2>/dev/null || true
     done
     if [ -z "$place" ]; then
         _restore_shared "$archive" "$tree" "$id" "$need" "$tried"
         exec 8>&-; return 0
     fi
     local dest="$place"
-    [ "$place" = "$parent" ] || { dest="$place/lorrax-$(_user)"; mkdir -p -m 700 "$dest"; }
-    local tmp="$dest/.$base.tmp.$$" t1
+    if [ "$place" != "$parent" ]; then
+        dest="$place/lorrax-rt"
+        mkdir -p "$dest" 2>/dev/null || true
+        chmod 1777 "$dest" 2>/dev/null || true
+        if [ ! -w "$dest" ]; then
+            dest="$place/lorrax-$(_user)"
+            mkdir -p -m 700 "$dest"
+        fi
+    fi
+    local tmp="$dest/.$base.tmp.$uid.$$" t1
     mkdir -p "$tmp"
     # Fetch the archive into node-local memory with parallel 16 MiB reads, then
     # unpack locally.  On a DVS mount (Perlmutter CFS, $HOME, /global/common) every
@@ -197,9 +249,28 @@ cmd_restore() {
     rm -f "$local_copy"
     [ -d "$tmp/$base" ] || _die "$archive does not hold $base/"
     echo "$id" > "$tmp/$base/.lorrax-image"
-    [ "$dest" = "$parent" ] || rm -rf "$dest/$base"
-    mv "$tmp/$base" "$dest/$base"; rmdir "$tmp"
-    [ "$dest" = "$parent" ] || ln -sfn "$dest/$base" "$tree"
+    # Pre-create libcudart.so launch shim inside the immutable image before
+    # chmod a+rX so other group members never need write access to $IMAGE_TREE.
+    local _cudart
+    for _cudart in "$tmp/$base/lorrax/.venv"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
+        [ -e "$_cudart" ] || continue
+        mkdir -p "$tmp/$base/launch"
+        ln -sfn "$tree/${_cudart#"$tmp/$base/"}" "$tmp/$base/launch/libcudart.so" 2>/dev/null || true
+        break
+    done
+    chmod -R a+rX "$tmp/$base" 2>/dev/null || true
+    [ "$dest" = "$parent" ] || rm -rf "$dest/$base" 2>/dev/null || true
+    if ! mv -T "$tmp/$base" "$dest/$base" 2>/dev/null; then
+        rm -rf "$tmp"
+        if [ "$(cat "$dest/$base/.lorrax-image" 2>/dev/null)" != "$id" ]; then
+            _die "failed to publish $dest/$base for image $id"
+        fi
+    else
+        rmdir "$tmp" 2>/dev/null || rm -rf "$tmp"
+    fi
+    if [ "$dest" != "$parent" ]; then
+        ln -sfn "$dest/$base" "$tree" 2>/dev/null || true
+    fi
     echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: restored $base ($(_gb "$bytes")) to $dest in $(_since "$t0") s (fetch $t1 s, $n streams) from $archive" >&2
     exec 8>&-                                                 # waiting ranks proceed
     cmd_clean "$archive" || true
@@ -207,29 +278,58 @@ cmd_restore() {
 
 # Remove this user's other images and staged venvs on this node that no process holds.
 cmd_clean() {
-    local keep="" parent=/tmp/lorrax-$(_user)
+    local keep="" parent="" venv_parent="/tmp/lorrax-$(_user)/venv"
     if [ -n "${1:-}" ]; then
         if [ -f "$1.meta" ]; then
             keep=$(_meta "$1" tree); parent=$(dirname "$keep")
         elif [ -d "$1" ]; then
             keep="$1"
+            if [ "$(basename "$(dirname "$keep")")" = "venv" ]; then
+                venv_parent=$(dirname "$keep")
+            fi
         fi
     fi
-    local lock base tree
-    for lock in "$parent"/.*.use.lock; do
+    if [ -z "$parent" ]; then
+        if [ -d /tmp/lorrax-rt ]; then parent=/tmp/lorrax-rt
+        else parent=/tmp/lorrax-$(_user); fi
+    fi
+    local lock base tree uid
+    uid=$(id -u)
+    local -A seen_bases=()
+    for lock in "$parent"/.*.use.lock "$parent"/.*.use.lock.*; do
         [ -e "$lock" ] || continue
-        base=${lock##*/.}; base=${base%.use.lock}; tree="$parent/$base"
+        base=${lock##*/.}
+        base=${base%%.use.lock*}
+        [ -n "$base" ] || continue
+        seen_bases["$base"]=1
+    done
+    for base in "${!seen_bases[@]}"; do
+        tree="$parent/$base"
         [ "$tree" = "$keep" ] && continue
         [ -e "$tree/.lorrax-image" ] || [ -L "$tree" ] || continue  # not an image
+        if [ -L "$tree" ]; then
+            [ "$(stat -c %u "$tree" 2>/dev/null || echo -1)" = "$uid" ] || continue
+        else
+            [ -O "$tree" ] || continue
+        fi
         (
-            exec 7>>"$lock"
-            flock -xn 7 || exit 0                                   # in use
+            local busy=0 lfd=3 lk
+            for lk in "$parent/.$base.use.lock" "$parent/.$base.use.lock".*; do
+                [ -e "$lk" ] || continue
+                if (( lfd <= 7 )); then
+                    eval "exec ${lfd}<\"\$lk\"" 2>/dev/null || { busy=1; break; }
+                    flock -xn "$lfd" 2>/dev/null || { busy=1; break; }
+                    lfd=$((lfd + 1))
+                else
+                    ( exec 7<"$lk" 2>/dev/null && flock -xn 7 ) || { busy=1; break; }
+                fi
+            done
+            ((busy)) && exit 0
             _drop_tree "$tree"
-            rm -rf "$parent/.$base.tmp."*                           # lock files stay (no inode races)
+            rm -rf "$parent/.$base.tmp.$uid."* "$parent/.$base.tmp."* 2>/dev/null || true
             _say "removed unused image $tree"
         )
     done
-    local venv_parent="$parent/venv"
     if [ -d "$venv_parent" ]; then
         for lock in "$venv_parent"/.*.use.lock; do
             [ -e "$lock" ] || continue
@@ -237,7 +337,7 @@ cmd_clean() {
             [ "$tree" = "$keep" ] && continue
             [ -e "$tree/.lorrax-venv" ] || continue                 # not a staged venv
             (
-                exec 7>>"$lock"
+                exec 7<"$lock" 2>/dev/null || exit 0
                 flock -xn 7 || exit 0                               # in use
                 rm -rf "$tree" "$venv_parent/.$base.tmp."*          # lock files stay
                 _say "removed unused staged venv $tree"
@@ -282,11 +382,20 @@ _enter_image() {
     fi
     # libfabric dlopens the unversioned libcudart.so (gpu_env.sh); point it at the
     # venv's runtime from inside the image instead of a link under $HOME.
-    local cudart
+    local cudart launch_dir
     for cudart in "$IMAGE_VENV"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
         [ -e "$cudart" ] || continue
-        [ -e "$IMAGE_TREE/launch/libcudart.so" ] || { mkdir -p "$IMAGE_TREE/launch"; ln -sfn "$cudart" "$IMAGE_TREE/launch/libcudart.so" 2>/dev/null || true; }
-        export LD_LIBRARY_PATH="$IMAGE_TREE/launch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        launch_dir="$IMAGE_TREE/launch"
+        if [ ! -e "$launch_dir/libcudart.so" ]; then
+            if mkdir -p "$launch_dir" 2>/dev/null && ln -sfn "$cudart" "$launch_dir/libcudart.so" 2>/dev/null; then
+                :
+            else
+                launch_dir="/tmp/lorrax-$(_user)/launch/$(basename "$IMAGE_TREE")"
+                mkdir -p -m 700 "$launch_dir" 2>/dev/null || true
+                ln -sfn "$cudart" "$launch_dir/libcudart.so" 2>/dev/null || true
+            fi
+        fi
+        export LD_LIBRARY_PATH="$launch_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         break
     done
 }
@@ -321,7 +430,10 @@ cmd_run() {
     [ $# -gt 0 ] || _die "run: no command"
     _enter_image "$archive"
     [ "${LORRAX_IMAGE_CHDIR:-}" = source ] && cd "$IMAGE_SRC"
-    ((select)) || exec "$@"
+    if ((!select)); then
+        export LORRAX_ALL_GPUS=1
+        exec "$@"
+    fi
     exec "$IMAGE_SRC/src/ffi/cpp/select_gpu.sh" "$@"
 }
 
@@ -467,6 +579,9 @@ cmd_run_venv() {
     done
     if ((select)) && [ -n "${LORRAX_ROOT:-}" ] && [ -x "$LORRAX_ROOT/src/ffi/cpp/select_gpu.sh" ]; then
         exec "$LORRAX_ROOT/src/ffi/cpp/select_gpu.sh" "$@"
+    fi
+    if ((!select)); then
+        export LORRAX_ALL_GPUS=1
     fi
     exec "$@"
 }

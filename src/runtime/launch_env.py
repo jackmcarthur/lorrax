@@ -32,6 +32,7 @@ _STEP_ENVS = (
     "SLURM_STEP_ID",
     "SLURM_LOCALID",
     "OMPI_COMM_WORLD_RANK",
+    "PMI_LOCAL_RANK",
 )
 _VISIBLE_DEVICE_ENVS = (
     "CUDA_VISIBLE_DEVICES",
@@ -252,6 +253,8 @@ def _bind_rank_gpu(
     has_nvidiactl: bool,
 ) -> tuple[str | None, str]:
     """Bind this rank to one GPU device when inside a multi-rank/Slurm/MPI step."""
+    if env.get("LORRAX_ALL_GPUS", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None, "skipped (LORRAX_ALL_GPUS=1)"
     local_id, local_rank_var = _parse_local_rank(env)
     explicit_raw = env.get("LORRAX_GPU_DEVICE", "").strip()
     if local_rank_var is None and not explicit_raw:

@@ -75,6 +75,7 @@ class PreprocessingPlan:
     resolved_interp_points_charge: str | None
     resolved_interp_points_current: str | None
     resolved_onebody_path: str | None
+    required_onebody_groups: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ def _probe_onebody_component_on_rank0(
     legacy_name: str,
     wfn_fp: str | None,
     min_bands: int | None,
+    strict_explicit: bool = False,
 ) -> tuple[str | None, DiskStatus, str, str | None]:
     """Inspect one onebody component (preferring ``onebody.h5`` then legacy standalone file)."""
     import h5py
@@ -177,14 +179,15 @@ def _probe_onebody_component_on_rank0(
     candidates: list[tuple[str, bool]] = []
     if explicit_path:
         exp_abs = resolve_input_path(run_dir, str(explicit_path))
-        if os.path.basename(exp_abs) != legacy_name or os.path.isfile(exp_abs):
-            candidates.append((exp_abs, os.path.basename(exp_abs) == ONEBODY_FILENAME))
-    ob_path = os.path.join(run_dir, ONEBODY_FILENAME)
-    if all(p != ob_path for p, _ in candidates) and os.path.isfile(ob_path):
-        candidates.append((ob_path, True))
-    leg_path = os.path.join(run_dir, legacy_name)
-    if all(p != leg_path for p, _ in candidates) and os.path.isfile(leg_path):
-        candidates.append((leg_path, False))
+        if strict_explicit or os.path.basename(exp_abs) != legacy_name or os.path.isfile(exp_abs):
+            candidates.append((exp_abs, strict_explicit or os.path.basename(exp_abs) == ONEBODY_FILENAME))
+    if not strict_explicit:
+        ob_path = os.path.join(run_dir, ONEBODY_FILENAME)
+        if all(p != ob_path for p, _ in candidates) and os.path.isfile(ob_path):
+            candidates.append((ob_path, True))
+        leg_path = os.path.join(run_dir, legacy_name)
+        if all(p != leg_path for p, _ in candidates) and os.path.isfile(leg_path):
+            candidates.append((leg_path, False))
 
     for path, _is_ob in candidates:
         if not os.path.isfile(path):
@@ -244,7 +247,12 @@ def _probe_onebody_component_on_rank0(
 
                 if component == "hall":
                     if "sigma_H_cart" not in grp:
+                        if is_grouped:
+                            return path, DiskStatus.PARTIAL, "missing sigma_H_cart", "missing sigma_H_cart"
                         continue
+                    comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
+                    if not bool(int(comp_val)):
+                        return path, DiskStatus.PARTIAL, "incomplete Hall artifact", "hall complete=0"
                     return path, DiskStatus.DONE, "sigma_H_cart ready", None
         except Exception as exc:
             return path, DiskStatus.STALE, f"unreadable ({type(exc).__name__})", str(exc)
@@ -258,28 +266,87 @@ def probe_preprocessing_state(
     wfn,
     sym,
     mesh_xy=None,
+    material_class: str | None = None,
 ) -> PreprocessingPlan:
     """Rank-0-broadcast probe of preprocessing artifacts before Stage 1.
 
     Inspects ``WFN.h5``, ``interp_points[_current].dat`` (or legacy
     ``centroids_frac_*.txt``), and ``onebody.h5`` component groups (or legacy
-    ``kin_ion.h5``, ``dipole.h5``, ``parallel_transport.h5``).
+    ``kin_ion.h5``, ``dipole.h5``, ``parallel_transport.h5``, ``static_gauge_hall.h5``).
     """
     from file_io.commit_state import rank0_read_payload
+    from file_io.onebody import resolve_onebody_path
     from file_io.paths import (
         INTERP_POINTS_CURRENT_FILENAME,
         INTERP_POINTS_FILENAME,
         ONEBODY_FILENAME,
+        resolve_input_path,
         resolve_interp_points_path,
     )
 
     run_dir = str(getattr(config, "input_dir", ".") or ".")
     wfn_path = str(getattr(config.paths, "wfn_file", os.path.join(run_dir, "WFN.h5")))
+    raw_ob = str(getattr(config.paths, "onebody_file", "") or "").strip()
+    explicit_ob = resolve_input_path(run_dir, raw_ob) if raw_ob else None
     bispinor = bool(getattr(config, "bispinor", False))
+
+    cmode = getattr(config, "compute_mode", None)
+    if hasattr(cmode, "needs_screening"):
+        needs_scr = bool(cmode.needs_screening)
+    else:
+        cmode_val = str(getattr(cmode, "value", cmode or "tangential")).strip().lower()
+        needs_scr = cmode_val != "x_only"
+
     head_cfg = getattr(config, "head", None)
-    raw_hc = getattr(head_cfg, "correction", getattr(head_cfg, "head_correction", "full"))
-    need_dipole = str(getattr(raw_hc, "value", raw_hc)).strip().lower() != "off"
-    is_qsgw = str(getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))).lower() == "self_consistent"
+    scr_cfg = getattr(config, "screening", None)
+    raw_hc = (
+        getattr(head_cfg, "correction", getattr(head_cfg, "head_correction", "full"))
+        if head_cfg is not None else "full"
+    )
+    head_on = needs_scr and str(getattr(raw_hc, "value", raw_hc)).strip().lower() != "off"
+    head_overridden = (
+        head_cfg is not None
+        and getattr(head_cfg, "vhead", None) is not None
+        and getattr(head_cfg, "whead_0freq", None) is not None
+    )
+    wcoul0_src = str(getattr(head_cfg, "wcoul0_source", "s_tensor") or "s_tensor").strip().lower()
+    scr_src = str(getattr(scr_cfg, "source", "compute") or "compute").strip().lower()
+    need_dipole = bool(
+        head_on and not head_overridden and wcoul0_src == "s_tensor" and scr_src != "bgw_epsmat"
+    )
+
+    is_qsgw = str(
+        getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))
+    ).strip().lower() == "self_consistent"
+    raw_hu = getattr(getattr(config, "sc", None), "head_update", "auto")
+    head_update = str(getattr(raw_hu, "value", raw_hu) or "auto").strip().lower()
+    need_pt = bool(
+        is_qsgw and need_dipole and head_update not in ("dft_velocity", "off", "none")
+    )
+
+    exact_int_occ = bool(getattr(wfn, "occupations_are_exact_integer", True))
+    if material_class is not None:
+        mat_cls = str(material_class).strip().lower()
+    elif not exact_int_occ:
+        mat_cls = "metal"
+    elif getattr(wfn, "occs", None) is not None:
+        try:
+            from .gw_config import infer_material_class
+            mat_cls = infer_material_class(wfn.occs, ifmax=getattr(wfn, "ifmax", None))
+        except Exception:
+            mat_cls = "insulator"
+    else:
+        mat_cls = "insulator"
+    nspin_ok = int(getattr(wfn, "nspin", 1) or 1) == 1
+    has_hubbard_cfg = bool(
+        str(getattr(config, "hubbard_input", "") or "").strip()
+        or str(getattr(config, "hubbard_occupations", "") or "").strip()
+        or str(getattr(config.paths, "hubbard_input", "") or "").strip()
+        or str(getattr(config.paths, "hubbard_occupations", "") or "").strip()
+        or getattr(wfn, "lda_plus_u", False)
+        or getattr(wfn, "has_hubbard", False)
+    )
+
     nb_kin = min(int(wfn.nbands), int(wfn.nelec) + int(getattr(config, "ncond", 0) or 0))
     nb_cfg = getattr(config, "nband", getattr(config, "number_bands", nb_kin))
     nb_head = min(int(wfn.nbands), max(nb_kin, int(nb_cfg or nb_kin)))
@@ -350,13 +417,32 @@ def probe_preprocessing_state(
                 required=True, mismatch_reason=None,
             ))
 
-        # One-body components (kin_ion, dipole, parallel_transport)
+        has_hubbard = has_hubbard_cfg
+        if bispinor and need_dipole and not has_hubbard:
+            try:
+                from psp.hubbard_ops import qe_dftu_declaration
+                if qe_dftu_declaration(wfn):
+                    has_hubbard = True
+            except (ImportError, OSError, AttributeError, ValueError) as exc:
+                import logging
+                logging.getLogger(__name__).debug(
+                    "  [restart_state] qe_dftu_declaration probe skipped: %s", exc,
+                )
+        need_hall = bool(
+            bispinor and need_dipole and nspin_ok and exact_int_occ
+            and mat_cls == "insulator" and not has_hubbard
+        )
+
+        # One-body components (kin_ion, dipole, parallel_transport, optional hall)
         need_ob: list[str] = []
-        ob_resolved: str | None = None
+        req_ob: list[str] = []
+        ob_resolved: str | None = explicit_ob
+        default_ob_path = explicit_ob or os.path.join(run_dir, ONEBODY_FILENAME)
         for comp, label, exp_attr, leg_name, min_b, req in (
             ("kin_ion", "One-body: kin_ion", "kin_ion_file", "kin_ion.h5", nb_kin, True),
-            ("dipole", "One-body: dipole", None, "dipole.h5", nb_head, need_dipole),
-            ("parallel_transport", "One-body: Berry links", "parallel_transport_file", "parallel_transport.h5", nb_kin, is_qsgw and need_dipole),
+            ("dipole", "One-body: dipole", "dipole_file", "dipole.h5", nb_head, need_dipole),
+            ("parallel_transport", "One-body: Berry links", "parallel_transport_file", "parallel_transport.h5", nb_kin, need_pt),
+            ("hall", "One-body: static Hall", "static_gauge_hall_file", "static_gauge_hall.h5", nb_head, need_hall),
         ):
             if not req:
                 checks.append(dict(
@@ -365,21 +451,25 @@ def probe_preprocessing_state(
                     action=PlannedAction.SKIP.value, required=False, mismatch_reason=None,
                 ))
                 continue
-            exp_p = getattr(config.paths, exp_attr, None) if exp_attr else None
+            req_ob.append(comp)
+            comp_exp = explicit_ob or (getattr(config.paths, exp_attr, None) if exp_attr else None)
+            cand_p, _ = resolve_onebody_path(
+                run_dir, comp_exp, component=comp, legacy_name=leg_name, mesh=None,
+            )
             found_p, st, det, bad = _probe_onebody_component_on_rank0(
-                run_dir, exp_p, component=comp, legacy_name=leg_name,
-                wfn_fp=wfn_fp, min_bands=min_b,
+                run_dir, cand_p, component=comp, legacy_name=leg_name,
+                wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
             )
             if st is DiskStatus.DONE:
                 act = PlannedAction.REUSE
-                if found_p and os.path.basename(found_p) == ONEBODY_FILENAME:
+                if found_p and (explicit_ob or os.path.basename(found_p) == ONEBODY_FILENAME):
                     ob_resolved = found_p
             else:
                 need_ob.append(comp)
                 act = PlannedAction.WILL_RUN if st is DiskStatus.MISSING else PlannedAction.REBUILD
             checks.append(dict(
                 key=f"onebody.{comp}", label=label,
-                path=(found_p or os.path.join(run_dir, ONEBODY_FILENAME)),
+                path=(found_p or default_ob_path),
                 disk_status=st.value, detail=det, action=act.value,
                 required=True, mismatch_reason=bad,
             ))
@@ -389,6 +479,7 @@ def probe_preprocessing_state(
             need_c=need_c,
             need_cc=need_cc,
             need_ob=need_ob,
+            req_ob=req_ob,
             c_path=None if need_c else c_path,
             cc_path=None if (not bispinor or need_cc) else cc_path,
             ob_path=ob_resolved,
@@ -412,6 +503,7 @@ def probe_preprocessing_state(
         resolved_interp_points_charge=raw["c_path"],
         resolved_interp_points_current=raw["cc_path"],
         resolved_onebody_path=raw["ob_path"],
+        required_onebody_groups=tuple(raw["req_ob"]),
     )
 
 
@@ -490,7 +582,10 @@ def probe_restart_state(
                         n_q_v = int(v_ds.shape[0])
                         v_ready = bool(v_ds.attrs.get("V_ready", True))
                     if "V_qmunu_scr" in h5:
-                        v_scr_ready = bool(h5.attrs.get("V_scr_ready", True))
+                        v_scr_ready = (
+                            bool(h5.attrs.get("V_scr_ready", False))
+                            and bool(h5["V_qmunu_scr"].attrs.get("V_scr_ready", True))
+                        )
                     if "W0_qmunu" in h5:
                         w_ds = h5["W0_qmunu"]
                         n_q_w0 = int(w_ds.shape[0])

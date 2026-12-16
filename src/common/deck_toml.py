@@ -25,11 +25,47 @@ P_TOLERANCE_RANGE: tuple[float, float] = (1.0, 10.0)
 DEFAULT_P_TOLERANCE: float = 5.0
 
 _COHSEX_HEADER_RE = re.compile(r"^\s*\[cohsex\]\s*$", re.IGNORECASE | re.MULTILINE)
+_SECTION_HEADER_RE = re.compile(
+    r"^\s*\[{1,2}\s*([A-Za-z0-9_.-]+)\s*\]{1,2}\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+_TOML_VALUE_SYNTAX_RE = re.compile(
+    r'^\s*[A-Za-z0-9_.-]+\s*=\s*(?:["\']|\[|\{)',
+    re.MULTILINE,
+)
 
-#: Top-level tables recognized in a ``lorrax.toml`` deck.
+#: Top-level tables recognized in a ``lorrax.in`` / ``lorrax.toml`` deck.
 ALLOWED_TABLES = frozenset({
     "system", "gw", "bse", "bands", "interp_points", "centroids",
     "nscf", "downfold", "epsmat", "qe2wfn", "bsemat", "expert",
+})
+
+#: Top-level tables that never existed in legacy INI decks.
+_TOML_EXCLUSIVE_TABLES = frozenset({
+    "system", "interp_points", "centroids", "bse", "bands",
+    "qe2wfn", "bsemat", "expert",
+})
+
+#: Keys accepted inside ``[gw]`` in TOML decks (used both for schema validation and
+#: to distinguish bare legacy ``[gw]`` INI decks such as ``sys_dim = 3``).
+_GW_TOML_KEYS = frozenset({
+    "calculation", "frequency_dependence", "number_bands",
+    "number_bands_chi", "number_bands_sigma",
+    "nval", "ncond", "number_bands_protected", "qp_window_ev",
+    "sigma_omega_range", "sigma_omega_min_ev", "sigma_omega_max_ev",
+    "broadening", "band_extrapolation", "head_correction",
+    "smearing", "restart", "do_preprocessing",
+    "screening", "relativity", "bispinor_route",
+    "sc",
+    "interp_points_file", "interp_points_file_current",
+    "centroids_file", "centroids_file_current",
+    "p_tolerance",
+    "onebody_file",
+    "write_zeta", "write_zeta_file",
+    "write_wfn", "write_wfn_h5",
+    "write_poles", "write_qsgw_datasets",
+    "bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff",
+    "hubbard_input", "hubbard_occupations",
 })
 
 #: High-symmetry point coordinates for unambiguous standard labels (hexagonal/cubic Γ).
@@ -101,16 +137,34 @@ def is_toml_deck(path: str, text: str | None = None) -> bool:
             return False
     if _COHSEX_HEADER_RE.search(text):
         return False
+
+    headers = [m.group(1) for m in _SECTION_HEADER_RE.finditer(text)]
+    has_toml_exclusive_table = any(
+        ("." in h) or (h.split(".", 1)[0] in _TOML_EXCLUSIVE_TABLES)
+        for h in headers
+    )
+    has_toml_value_syntax = bool(_TOML_VALUE_SYNTAX_RE.search(text))
+    if has_toml_exclusive_table or has_toml_value_syntax:
+        return True
+
     try:
         parsed = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return False
-    return (
+    if not (
         isinstance(parsed, dict)
         and bool(parsed)
         and all(isinstance(v, dict) for v in parsed.values())
         and all(k in ALLOWED_TABLES for k in parsed)
-    )
+    ):
+        return False
+    # A bare [gw] file without TOML-exclusive tables/value syntax whose keys
+    # include legacy INI-only names (e.g. sys_dim = 3) stays on the INI path.
+    if set(parsed) == {"gw"}:
+        gw_keys = set(parsed["gw"])
+        if gw_keys and not (gw_keys <= _GW_TOML_KEYS):
+            return False
+    return True
 
 
 def explicit_cli_dests(parser: Any, argv: Sequence[str] | None) -> frozenset[str]:
@@ -483,29 +537,7 @@ def flatten_gw_bse_toml(
 
     # ---- [gw] ---------------------------------------------------------------
     gw_tbl = raw.get("gw", {})
-    _check_allowed_keys(
-        gw_tbl,
-        {
-            "calculation", "frequency_dependence", "number_bands",
-            "number_bands_chi", "number_bands_sigma",
-            "nval", "ncond", "number_bands_protected", "qp_window_ev",
-            "sigma_omega_range", "sigma_omega_min_ev", "sigma_omega_max_ev",
-            "broadening", "band_extrapolation", "head_correction",
-            "smearing", "restart", "do_preprocessing",
-            "screening", "relativity", "bispinor_route",
-            "sc",
-            "interp_points_file", "interp_points_file_current",
-            "centroids_file", "centroids_file_current",
-            "p_tolerance",
-            "onebody_file",
-            "write_zeta", "write_zeta_file",
-            "write_wfn", "write_wfn_h5",
-            "write_poles", "write_qsgw_datasets",
-            "bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff",
-            "hubbard_input", "hubbard_occupations",
-        },
-        "gw", path,
-    )
+    _check_allowed_keys(gw_tbl, _GW_TOML_KEYS, "gw", path)
     is_qsgw = False
     if "calculation" in gw_tbl:
         calc = str(gw_tbl["calculation"]).strip().lower()
@@ -706,6 +738,45 @@ def flatten_gw_bse_toml(
     )
     if "n_points" in c_tbl and "n_centroids" in c_tbl and c_tbl["n_points"] != c_tbl["n_centroids"]:
         raise ValueError(f"[{ip_sec}] n_points and n_centroids disagree; keep one.")
+    for nc_key in ("n_points", "n_centroids"):
+        if nc_key in c_tbl:
+            raw_nc = c_tbl[nc_key]
+            if isinstance(raw_nc, bool):
+                raise ValueError(
+                    f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                    "want 'auto' or a positive integer."
+                )
+            if isinstance(raw_nc, str):
+                if raw_nc.strip().lower() != "auto":
+                    raise ValueError(
+                        f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                        "want 'auto' or a positive integer."
+                    )
+            elif isinstance(raw_nc, int):
+                if raw_nc <= 0:
+                    raise ValueError(
+                        f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                        "want 'auto' or a positive integer."
+                    )
+            else:
+                raise ValueError(
+                    f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                    "want 'auto' or a positive integer."
+                )
+    if "refine" in c_tbl:
+        raw_ref = c_tbl["refine"]
+        if not isinstance(raw_ref, str) or raw_ref.strip().lower() not in ("auto", "coulomb", "none"):
+            raise ValueError(
+                f"GATE toml_invalid_value: [{ip_sec}] refine = {raw_ref!r}; "
+                "want 'auto', 'coulomb', or 'none'."
+            )
+    if "density_mode" in c_tbl:
+        raw_dm = c_tbl["density_mode"]
+        if not isinstance(raw_dm, str) or raw_dm.strip().lower() not in ("auto", "scalar", "current"):
+            raise ValueError(
+                f"GATE toml_invalid_value: [{ip_sec}] density_mode = {raw_dm!r}; "
+                "want 'auto', 'scalar', or 'current'."
+            )
     ip_ptol: float | None = None
     if "p_tolerance" in c_tbl:
         ip_ptol = _validate_p_tolerance(c_tbl["p_tolerance"], f"[{ip_sec}] p_tolerance")
@@ -1184,7 +1255,7 @@ def stage_downfold_bse_toml(
     window: Any = None,
     n_occ: int | None = None,
 ) -> str:
-    """Render a ready-to-run child ``lorrax.toml`` for a downfolded restart bundle."""
+    """Render a ready-to-run child ``lorrax.in`` (TOML syntax) for a downfolded restart bundle."""
     raw = load_toml_deck(parent_path)
     parent_abs = os.path.abspath(parent_path)
     parent_dir = os.path.dirname(parent_abs)
@@ -1278,7 +1349,7 @@ def stage_downfold_bse_toml(
 
     lines = [
         f"# Auto-staged BSE deck by gw.downfold_run from {parent_abs}",
-        "# Run with: python -m bse.bse_jax -i lorrax.toml  (or lorrax-bse -i lorrax.toml)",
+        "# Run with: lorrax bse  (or python -m bse.bse_jax -i lorrax.in)",
     ]
     for sec_name, tbl in (
         ("system", sys_tbl),

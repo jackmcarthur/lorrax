@@ -356,8 +356,13 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
     omega_val = complex(omega)
     eta = float(params.get("wcoul0_eta", 0.0) or 0.0)
     eps0_path = os.path.join(input_dir, "eps0mat.h5")
+    explicit_dip = (
+        str(params.get("dipole_file") or "").strip()
+        or str(params.get("onebody_file") or "").strip()
+        or None
+    )
     dipole_path, _ = resolve_onebody_path(
-        input_dir, None, component="dipole", legacy_name="dipole.h5",
+        input_dir, explicit_dip, component="dipole", legacy_name="dipole.h5",
         mesh=params.get("_mesh"),
     )
 
@@ -1398,12 +1403,18 @@ def resolve_head_S_cart(restart_file=None, *, input_file=None, wfn=None,
         return None, ("no S_cart: the restart carries none and the caller "
                       "passed no wfn/sym/meta to rebuild one from dipole.h5")
     from file_io.onebody import resolve_onebody_path
+    _p = params or {}
+    explicit_dip = (
+        str(_p.get("dipole_file") or "").strip()
+        or str(_p.get("onebody_file") or "").strip()
+        or None
+    )
     dipole_path, _ = resolve_onebody_path(
         os.path.dirname(os.path.abspath(input_file)),
-        None,
+        explicit_dip,
         component="dipole",
         legacy_name="dipole.h5",
-        mesh=(params or {}).get("_mesh"),
+        mesh=_p.get("_mesh"),
     )
     if not os.path.exists(dipole_path):
         return None, f"no S_cart: restart carries none and {dipole_path} is absent"
@@ -1439,6 +1450,8 @@ class HeadResolver:
             "nband": config.nband,
             "hubbard_input": getattr(config, "hubbard_input", ""),
             "hubbard_occupations": getattr(config, "hubbard_occupations", ""),
+            "dipole_file": str(getattr(getattr(config, "paths", None), "dipole_file", "") or "").strip(),
+            "onebody_file": str(getattr(getattr(config, "paths", None), "onebody_file", "") or "").strip(),
             "_charge_bispinor": representation.scalar_head_bispinor,
             "_bispinor_run": bool(config.bispinor),
             "wcoul0_source": head.wcoul0_source,

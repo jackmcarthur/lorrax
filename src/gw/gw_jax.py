@@ -617,11 +617,11 @@ def _run_do_preprocessing_if_needed(
     from dataclasses import replace as _dc_replace
     from common.production_report import emit_milestone
     from file_io.paths import ONEBODY_FILENAME
-    from .restart_state import preprocessing_summary_checks, probe_preprocessing_state
+    from .restart_state import DiskStatus, preprocessing_summary_checks, probe_preprocessing_state
 
     config_probe = config.with_band_request(wfn, lambda *a, **k: None)
     pre_plan = probe_preprocessing_state(
-        config_probe, wfn=wfn, sym=sym, mesh_xy=mesh_xy,
+        config_probe, wfn=wfn, sym=sym, mesh_xy=mesh_xy, material_class=material_class,
     )
 
     c_path = pre_plan.resolved_interp_points_charge
@@ -666,7 +666,15 @@ def _run_do_preprocessing_if_needed(
 
     if pre_plan.need_onebody_groups:
         from psp.get_onebody_mtxels import run_onebody_in_process
-        ob_target = os.path.join(config.input_dir, ONEBODY_FILENAME)
+        all_req_groups = pre_plan.required_onebody_groups or tuple(
+            c.key.split(".", 1)[1]
+            for c in pre_plan.checks
+            if c.key.startswith("onebody.") and c.disk_status is not DiskStatus.NOT_NEEDED
+        )
+        ob_target = (
+            pre_plan.resolved_onebody_path
+            or os.path.join(config.input_dir, ONEBODY_FILENAME)
+        )
         rec_ob = run_onebody_in_process(
             config=config_probe,
             input_file=config.input_file,
@@ -674,8 +682,8 @@ def _run_do_preprocessing_if_needed(
             wfn=wfn,
             sym=sym,
             mesh=mesh_xy,
-            components=pre_plan.need_onebody_groups,
-            with_hall=bool(config.bispinor),
+            components=all_req_groups,
+            with_hall=("hall" in all_req_groups),
             sys_dim=int(config.sys_dim),
             log_fn=print0,
         )
@@ -2557,9 +2565,18 @@ def _published_artifacts(rows):
 def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
                       sigma_result=None):
     """Produce the report rows for consumed and generated files (rank 0 only)."""
-    from common.collectives import process_rank
+    from common.collectives import _rank_local_io, process_rank
     if process_rank() != 0:
         return []
+    with _rank_local_io():
+        return _report_file_rows_rank0(
+            args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
+            sigma_result=sigma_result,
+        )
+
+
+def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
+                            sigma_result=None):
     raw_columns = getattr(
         sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
     from file_io.paths import (

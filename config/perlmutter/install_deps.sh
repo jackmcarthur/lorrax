@@ -23,9 +23,10 @@
 #              changes; for those, see --in-place).
 #   --with-xc  also install the patched jax_xc 0.0.11 (the nscf driver only).
 #   --node-dir DIR  the node-local directory the runtime is built in and every
-#              job restores it to (default /tmp/lorrax-$USER; /dev/shm and
-#              $TMPDIR are tried when /tmp is missing or too small here).  It
-#              must exist on every compute node; about 5 GB.
+#              job restores it to (default /tmp/lorrax-rt, sticky 1777 so group
+#              members share one node-local unpack; /dev/shm and $TMPDIR are
+#              tried when /tmp is missing or too small here).  It must exist on
+#              every compute node; about 5 GB.
 #   --rebuild  build a new image even when PREFIX already holds one of this
 #              revision.
 #   --in-place the developer layout instead of an image: the clone and its venv
@@ -110,19 +111,19 @@ if [[ "$MODE" == image && -z "$NODE_DIR" ]]; then
     for _r in /tmp /dev/shm ${TMPDIR:-}; do
         [[ -d "$_r" && -w "$_r" ]] || continue
         if awk -v f="$(_df_free_gb "$_r")" -v n="$NEED_NODE" 'BEGIN { exit !(f >= n) }'; then
-            NODE_DIR="$_r/lorrax-${USER:-$(id -un)}"; break
+            NODE_DIR="$_r/lorrax-rt"; break
         fi
         echo "install_deps: $_r has only $(_df_free_gb "$_r") GB free, the build needs $NEED_NODE GB" >&2
     done
     [[ -n "$NODE_DIR" ]] || { echo "install_deps: REFUSED: no node-local directory (/tmp, /dev/shm, \$TMPDIR) with $NEED_NODE GB free here; pass --node-dir DIR (a directory every compute node has), or --in-place" >&2; exit 3; }
     [[ "$NODE_DIR" == /tmp/* ]] || echo "install_deps: building at $NODE_DIR: every job restores the image there (or links it from another node-local directory with room)" >&2
 fi
-NODE_DIR="${NODE_DIR:-/tmp/lorrax-${USER:-$(id -un)}}"
-# uv's download cache and ccache: $SCRATCH where it is writable, else the
-# node-local build directory; never PREFIX or $HOME (a 40 GB home quota is
-# easily too small for the 4.5 GB a first download takes).
+NODE_DIR="${NODE_DIR:-/tmp/lorrax-rt}"
+# uv's download cache and ccache: $SCRATCH where it is writable, else a per-user
+# subdirectory of the node-local build directory; never PREFIX or $HOME (a 40 GB
+# home quota is easily too small for the 4.5 GB a first download takes).
 if [[ -n "${SCRATCH:-}" && -d "$SCRATCH" && -w "$SCRATCH" ]]; then _bcache="$SCRATCH/.cache"
-else _bcache="$NODE_DIR/cache"; fi
+else _bcache="$NODE_DIR/cache-${USER:-$(id -un)}"; fi
 UV_CACHE_DIR="${UV_CACHE_DIR:-$_bcache/uv}"
 export CCACHE_DIR="${CCACHE_DIR:-$_bcache/ccache}"
 
@@ -237,7 +238,7 @@ fi
 if [[ "$MODE" == image && $HAVE_IMAGE == 0 ]]; then
     trap 'echo "install_deps: FAILED; the build tree is left at $TREE (rm -rf $TREE when done)" >&2' ERR
     say "building the runtime image $ID at $TREE (source ${REV:0:12} from $SRC_REPO)"
-    rm -rf "$TREE"; mkdir -p -m 700 "$NODE_DIR"; mkdir -p "$ROOT"
+    rm -rf "$TREE"; mkdir -p "$NODE_DIR"; chmod 1777 "$NODE_DIR" 2>/dev/null || true; mkdir -p "$ROOT"
     git -C "$ROOT" init -q
     if git -C "$ROOT" fetch -q --depth 1 "$SRC_REPO" "$REV" 2>/dev/null; then
         git -C "$ROOT" checkout -q FETCH_HEAD
@@ -282,6 +283,7 @@ ENVF="$PREFIX/lorrax-env.sh"
 if [[ "$MODE" == image ]]; then
     if [[ $HAVE_IMAGE == 0 ]]; then
         say "packing the image into $PREFIX/images ($(du -sh "$TREE" | cut -f1) unpacked)"
+        chmod -R a+rX "$TREE" 2>/dev/null || true
         bash "$ROOT/scripts/runtime_image.sh" install "$TREE" "$PREFIX"
         cp "$ROOT/config/perlmutter/gpu_env.sh" "$ROOT/config/perlmutter/postinstall.sh" "$PREFIX/share/lorrax/"
         rm -rf "$TREE"                       # every job restores from the archive

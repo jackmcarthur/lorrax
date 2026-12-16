@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 import sys
 from typing import Sequence
 
@@ -91,7 +92,22 @@ def _deck_has_toml_table(path: str, table: str) -> bool:
         return False
     try:
         raw = deck_mod.load_toml_deck(path)
-    except (OSError, ValueError, tomllib.TOMLDecodeError):
+    except OSError:
+        return False
+    except (ValueError, tomllib.TOMLDecodeError) as exc:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        header_re = re.compile(
+            rf"^\s*\[\s*{re.escape(table)}\s*\]\s*(?:#.*)?$",
+            re.MULTILINE,
+        )
+        if header_re.search(text):
+            raise SystemExit(
+                f"lorrax: failed to parse [{table}] in {path}: {exc}"
+            ) from exc
         return False
     return isinstance(raw.get(table), dict)
 

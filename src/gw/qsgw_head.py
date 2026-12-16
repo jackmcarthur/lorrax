@@ -1049,6 +1049,16 @@ def load_dft_velocity_head(
     )
 
 
+def _explicit_dipole_or_onebody_path(config) -> str | None:
+    """Return explicit ``dipole_file`` (if set) or ``onebody_file`` from ``config.paths``."""
+    paths = getattr(config, "paths", None)
+    for attr in ("dipole_file", "onebody_file"):
+        raw = str(getattr(paths, attr, "") or "").strip()
+        if raw:
+            return raw
+    return None
+
+
 def load_dft_dipole_head(input_dir, *, mesh: Mesh, wfn, meta, config):
     """Use the authenticated charge dipole for a direct-only metallic head."""
     from file_io.onebody import resolve_onebody_path
@@ -1057,7 +1067,8 @@ def load_dft_dipole_head(input_dir, *, mesh: Mesh, wfn, meta, config):
         raise ValueError("metal direct head requires a band manifold starting at 0")
     nb = int(meta.b_id_4_chi_user)
     dipole_path, _ = resolve_onebody_path(
-        input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+        input_dir, _explicit_dipole_or_onebody_path(config),
+        component="dipole", legacy_name="dipole.h5", mesh=mesh,
     )
     return DftVelocityHeadData(
         velocity_dft_cart=read_authenticated_dipole_velocity(
@@ -6742,7 +6753,8 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
     from file_io.onebody import resolve_onebody_path
     b0, b4 = int(meta.b_id_0), int(meta.b_id_4_chi_user)
     _mesh_dip_path, _ = resolve_onebody_path(
-        input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+        input_dir, _explicit_dipole_or_onebody_path(config),
+        component="dipole", legacy_name="dipole.h5", mesh=mesh,
     )
     mesh_source = HeadSource(
         velocity_path=_mesh_dip_path, wfn=wfn,
@@ -6987,7 +6999,8 @@ def build_dft_head_response(
     if source.dense:
         from file_io.onebody import resolve_onebody_path
         dipole_path, _ = resolve_onebody_path(
-            input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+            input_dir, _explicit_dipole_or_onebody_path(config),
+            component="dipole", legacy_name="dipole.h5", mesh=mesh,
         )
     else:
         dipole_path = source.velocity_path

@@ -1891,7 +1891,7 @@ def stage_bse_deck(
     window: BandWindow | None = None,
     n_occ: int | None = None,
 ) -> str:
-    """Stage ``<output_restart>/lorrax.toml`` (for TOML parents) or ``bse.in`` (for INI parents).
+    """Stage ``<output_restart>/lorrax.in`` (for TOML parents) or ``bse.in`` (for INI parents).
 
     Resolves every relative path key against ``os.path.dirname(parent_input_file)``
     to an absolute path and points ``centroids_file`` at ``child_centroids_file``.
@@ -1903,7 +1903,7 @@ def stage_bse_deck(
     parent_is_toml = is_toml_deck(parent_abs)
     out_deck = os.path.join(
         os.path.abspath(output_restart),
-        "lorrax.toml" if parent_is_toml else "bse.in",
+        "lorrax.in" if parent_is_toml else "bse.in",
     )
 
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the

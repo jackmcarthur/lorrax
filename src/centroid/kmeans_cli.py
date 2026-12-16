@@ -476,11 +476,23 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
         if _unset("tolerance", 5.0) and ("p_tolerance" in tc or "tolerance" in tc):
             raw_tol = tc["p_tolerance"] if "p_tolerance" in tc else tc["tolerance"]
             args.tolerance = tolerance_argument(str(raw_tol))
-        if _unset("refine", "auto") and "refine" in tc:
-            args.refine = str(tc["refine"]).strip().lower()
-        if _unset("density_mode", "scalar") and "density_mode" in tc:
+        if "refine" in tc:
+            val_refine = str(tc["refine"]).strip().lower()
+            if val_refine not in ("auto", "coulomb", "none"):
+                raise ValueError(
+                    f"GATE interp_points_invalid_refine: invalid [interp_points] refine = {tc['refine']!r}; "
+                    "want 'auto', 'coulomb', or 'none'."
+                )
+            if _unset("refine", "auto"):
+                args.refine = val_refine
+        if "density_mode" in tc:
             dm = str(tc["density_mode"]).strip().lower()
-            if dm != "auto":
+            if dm not in ("auto", "scalar", "current"):
+                raise ValueError(
+                    f"GATE interp_points_invalid_density_mode: invalid [interp_points] density_mode = {tc['density_mode']!r}; "
+                    "want 'auto', 'scalar', or 'current'."
+                )
+            if _unset("density_mode", "scalar") and dm != "auto":
                 args.density_mode = dm
         if _unset("seed", 0) and "seed" in tc:
             args.seed = int(tc["seed"])
@@ -1635,6 +1647,8 @@ def main(argv=None):
     from common.deck_toml import explicit_cli_dests
     args._explicit_cli_dests = explicit_cli_dests(parser, argv)
     _ensure_runtime()
+    args.sigma_ncond = None
+    args.sigma_deck, wfn_path = _resolve_deck(args)
     validate_mode_policy(args)
     # The report carries the SAME suffix as the table it describes.  A charge
     # and a current selection are routinely run in one directory (the deck
@@ -1651,7 +1665,9 @@ def main(argv=None):
                     driver="interp_points",
                     purpose="ISDF interpolation-point selection") as run, \
             StageSequence(_stage_total(args)) as stages:
-        return _select_and_report(args, run, stages)
+        return _select_and_report(
+            args, run, stages, resolved_deck=(args.sigma_deck, wfn_path),
+        )
 
 
 def _publish_selection(path, sel, header):
@@ -1700,7 +1716,7 @@ def _publish_selection(path, sel, header):
         validate_file=validate_file)
 
 
-def _select_and_report(args, run, stages):
+def _select_and_report(args, run, stages, *, resolved_deck=None):
     """Select, write the centroid table, and close ``kmeans<suffix>.out``."""
     _load_deps()
     # (the compile cache was armed at import, by step 7 of
@@ -1711,8 +1727,11 @@ def _select_and_report(args, run, stages):
     log.debug(f"JAX initialized: {dist.device_summary()}")
 
     selection_start = time.perf_counter()
-    args.sigma_ncond = None
-    args.sigma_deck, wfn_path = _resolve_deck(args)
+    if resolved_deck is None:
+        args.sigma_ncond = None
+        args.sigma_deck, wfn_path = _resolve_deck(args)
+    else:
+        args.sigma_deck, wfn_path = resolved_deck
     sel = select_points(args, wfn_path, stages=stages, report=report)
     try:
         return _report_and_write_selection(args, run, stages, report, wfn_path, selection_start, sel)

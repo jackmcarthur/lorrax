@@ -294,8 +294,14 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
         raise ValueError('GATE ladder_head_override: physical response actions cannot fit constant overrides')
     wfn=wfn if wfn is not None else head_resolver.wfn
     from file_io.onebody import resolve_onebody_path
+    _paths = getattr(config, "paths", None)
+    _explicit_dip = (
+        str(getattr(_paths, "dipole_file", "") or "").strip()
+        or str(getattr(_paths, "onebody_file", "") or "").strip()
+        or None
+    )
     _dip_path, _ = resolve_onebody_path(
-        config.input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+        config.input_dir, _explicit_dip, component="dipole", legacy_name="dipole.h5", mesh=mesh,
     )
     if live_data is not None:
         head_dipole_kw = (

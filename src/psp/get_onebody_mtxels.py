@@ -1006,7 +1006,7 @@ def run_onebody_in_process(
     input_path = Path(input_file).resolve()
     input_dir = input_path.parent
     out_p = Path(out_path).resolve()
-    params = read_cohsex_input(str(input_path))
+    params = read_cohsex_input(str(input_path), allow_0d=True)
     deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
         resolve_device_budget_gb(deck_mem_gb)

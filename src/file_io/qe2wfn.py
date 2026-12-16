@@ -3100,16 +3100,24 @@ def _warn_dvs_if_large(out_path: str, expected_bytes: int, verbose: bool) -> Non
 # ---------------------------------------------------------------------------
 
 def _auto_workers(*, comm=None) -> int:
-    """Resolve local worker count when omitted: 1 under multi-rank MPI, else ``min(16, cpu_count)``."""
+    """Resolve local worker count when omitted: 1 under multi-rank MPI, else ``min(16, affinity_cpus)``."""
     if comm is not None:
-        try:
-            if int(comm.Get_size()) > 1:
-                return 1
-        except Exception:
-            pass
+        get_size = getattr(comm, "Get_size", None)
+        if callable(get_size):
+            try:
+                if int(get_size()) > 1:
+                    return 1
+            except (AttributeError, TypeError, ValueError):
+                pass
     if _launcher_world_size() > 1:
         return 1
-    return max(1, min(16, int(os.cpu_count() or 1)))
+    try:
+        n_cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n_cpus = int(os.cpu_count() or 1)
+    if n_cpus < 1:
+        n_cpus = int(os.cpu_count() or 1)
+    return max(1, min(16, int(n_cpus)))
 
 
 def _discover_save_dir(cwd: str = ".") -> tuple[str | None, list[str]]:

@@ -71,6 +71,46 @@ def _resolve_beside(deck: Path, value: str | os.PathLike[str]) -> Path:
     return path.resolve() if path.is_absolute() else (deck.parent / path).resolve()
 
 
+def _resolve_onebody_input(
+    config,
+    deck: Path,
+    legacy_value: str | os.PathLike[str] | None,
+    legacy_name: str,
+) -> Path:
+    """Resolve one-body component path respecting ``[gw] onebody_file`` and ``onebody.h5``."""
+    explicit_ob = str(getattr(config.paths, "onebody_file", "") or "").strip()
+    if explicit_ob:
+        return _resolve_beside(deck, explicit_ob)
+    default_legacy = (deck.parent / legacy_name).resolve()
+    leg_str = str(legacy_value or "").strip()
+    leg_path = _resolve_beside(deck, leg_str) if leg_str else default_legacy
+    if leg_str and leg_path != default_legacy:
+        return leg_path
+    canon_ob = (deck.parent / "onebody.h5").resolve()
+    if canon_ob.is_file():
+        return canon_ob
+    return leg_path
+
+
+def _resolve_centroids_input(
+    deck: Path,
+    value: str | os.PathLike[str] | None,
+    *,
+    current: bool = False,
+) -> Path:
+    """Resolve centroids/interpolation-points path preferring canonical ``interp_points[_current].dat``."""
+    canon_name = "interp_points_current.dat" if current else "interp_points.dat"
+    canon = (deck.parent / canon_name).resolve()
+    raw = str(value or "").strip()
+    if not raw:
+        return canon
+    resolved = _resolve_beside(deck, raw)
+    default_names = {"centroids_frac.txt", "interp_points.dat", "interp_points_current.dat"}
+    if resolved.name in default_names and not resolved.is_file() and canon.is_file():
+        return canon
+    return resolved
+
+
 def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, ...]:
     """Return every file path consumed by this resolved GW configuration.
 
@@ -80,33 +120,55 @@ def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, 
     """
     rows = [
         InputPath("DFT wavefunctions", Path(config.paths.wfn_file).resolve()),
-        InputPath("ISDF centroids", Path(config.paths.centroids_file).resolve()),
-        InputPath("mean-field Hamiltonian",
-                  Path(config.paths.kin_ion_file).resolve()),
+        InputPath(
+            "ISDF centroids",
+            _resolve_centroids_input(deck, getattr(config.paths, "centroids_file", None), current=False),
+        ),
+        InputPath(
+            "mean-field Hamiltonian",
+            _resolve_onebody_input(
+                config, deck, getattr(config.paths, "kin_ion_file", None), "kin_ion.h5",
+            ),
+        ),
     ]
     current = getattr(config.paths, "centroids_file_current", None)
     if current:
-        rows.append(InputPath("current centroids", _resolve_beside(deck, current)))
+        rows.append(InputPath(
+            "current centroids",
+            _resolve_centroids_input(deck, current, current=True),
+        ))
 
+    cmode = getattr(config, "compute_mode", None)
+    needs_scr = (
+        bool(cmode.needs_screening)
+        if hasattr(cmode, "needs_screening")
+        else str(getattr(cmode, "value", cmode or "tangential")).strip().lower() != "x_only"
+    )
     correction = getattr(getattr(config, "head", None), "correction", "off")
     correction = str(getattr(correction, "value", correction)).lower()
-    if correction != "off":
+    if needs_scr and correction != "off":
         source = str(getattr(config.head, "wcoul0_source", "s_tensor")).lower()
         if source == "epshead":
             rows.append(InputPath("long-wave epsilon head",
                                   (deck.parent / "eps0mat.h5").resolve()))
         else:
-            rows.append(InputPath("long-wave dipoles",
-                                  (deck.parent / "dipole.h5").resolve()))
+            dip_exp = getattr(config.paths, "dipole_file", None)
+            rows.append(InputPath(
+                "long-wave dipoles",
+                _resolve_onebody_input(config, deck, dip_exp, "dipole.h5"),
+            ))
 
     solver = getattr(config, "qp_solver", "")
     solver = str(getattr(solver, "value", solver)).lower()
     head_update = str(getattr(getattr(config, "sc", None),
                               "head_update", "off")).lower()
-    if solver == "self_consistent" and head_update != "off":
+    if solver == "self_consistent" and head_update not in ("off", "dft_velocity", "none"):
         rows.append(InputPath(
             "parallel transport",
-            _resolve_beside(deck, config.paths.parallel_transport_file),
+            _resolve_onebody_input(
+                config, deck, getattr(config.paths, "parallel_transport_file", None),
+                "parallel_transport.h5",
+            ),
         ))
 
     hall = str(getattr(config.paths, "static_gauge_hall_file", "")).strip()
@@ -124,9 +186,11 @@ def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, 
                                   _resolve_beside(deck, sym_wfn)))
 
     if bool(getattr(config, "restart", False)):
+        canon_rst = (deck.parent / "tmp" / "interactions.h5").resolve()
+        legacy_rst = (deck.parent / "tmp" / f"isdf_tensors_{int(n_rmu)}.h5").resolve()
         rows.append(InputPath(
             "ISDF restart tensors",
-            (deck.parent / "tmp" / f"isdf_tensors_{int(n_rmu)}.h5").resolve(),
+            canon_rst if canon_rst.is_file() else legacy_rst,
         ))
     return tuple(rows)
 
@@ -362,14 +426,21 @@ def inspect_deck(args) -> None:
     # These files are consumed to derive later report fields.  Refuse
     # them by resolved role/path before h5py or the centroid reader can turn a
     # missing input into an unclassified FileNotFoundError.
+    centroids_path = _resolve_centroids_input(
+        deck, getattr(config.paths, "centroids_file", None), current=False,
+    )
     early_inputs = [
         InputPath("DFT wavefunctions", Path(config.paths.wfn_file).resolve()),
-        InputPath("ISDF centroids", Path(config.paths.centroids_file).resolve()),
-        InputPath("mean-field Hamiltonian",
-                  Path(config.paths.kin_ion_file).resolve()),
+        InputPath("ISDF centroids", centroids_path),
+        InputPath(
+            "mean-field Hamiltonian",
+            _resolve_onebody_input(
+                config, deck, getattr(config.paths, "kin_ion_file", None), "kin_ion.h5",
+            ),
+        ),
     ]
     current_centroids = (
-        _resolve_beside(deck, config.paths.centroids_file_current)
+        _resolve_centroids_input(deck, config.paths.centroids_file_current, current=True)
         if config.bispinor and config.paths.centroids_file_current
         else None
     )
@@ -384,7 +455,7 @@ def inspect_deck(args) -> None:
     material = infer_material_class(header.occs)
     validate_material_inputs(config, material)
     _, _, _, n_rmu = read_centroid_table(
-        config.paths.centroids_file, header.fft_grid)
+        str(centroids_path), header.fft_grid)
     if current_centroids is not None:
         try:
             read_centroid_table(str(current_centroids), header.fft_grid)
