@@ -171,8 +171,7 @@ def test_gw_report_default_concise_and_verbose_detailed(tmp_path):
     deck = tmp_path / "gw.in"
     deck.write_text("[cohsex]\nsys_dim = 3\ncompute_mode = tangential\nqp_solver = one_shot_dft\n"
                     "head_correction = full\nnumber_bands = 100\nnval = 20\nncond = 10\n"
-                    "sigma_omega_min_ev = -10.0\nsigma_omega_max_ev = 10.0\n"
-                    "mpa_sampling_alpha = 2\n")
+                    "sigma_omega_min_ev = -10.0\nsigma_omega_max_ev = 10.0\n")
     cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False,
                                        runtime_platform="CUDA", print_fn=lambda *a: None)
     ns = types.SimpleNamespace
@@ -312,7 +311,7 @@ def test_gw_report_redesign_contracts(tmp_path):
         InputFileSpec("dipole", str(dip), kind="dipole", expected_nk=64, expected_nspinor=2),
         InputFileSpec("pt", str(pt), kind="parallel_transport"),
     ], strict=True, collective=False)
-    assert pf_rows[0].details == "10 IBZ k, bands [1:1212], WFN ok"
+    assert pf_rows[0].details == "10 IBZ k, bands [1:1212], shapes ok"
     assert pf_rows[1].details == "10 IBZ k, bands [1:330]"
 
     # 3. Quadrature table: real-time / imaginary-time, eta, <= 92 cols at col 13.

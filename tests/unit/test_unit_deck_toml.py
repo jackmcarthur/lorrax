@@ -95,6 +95,8 @@ q0_vector      = [0.001, 0.0, 0.0]
 
     assert is_toml_deck(str(deck))
     params = read_lorrax_input(str(deck))
+    assert params["nband"] == 400
+    assert params["_restart_mode"] == "auto"
     cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *a: None)
 
     assert cfg.sys_dim == 2
@@ -106,7 +108,9 @@ q0_vector      = [0.001, 0.0, 0.0]
     assert cfg.sigma.regularization_ev == 0.25
     assert cfg.sigma.band_extrapolation is True
     assert cfg.head.correction is HeadCorrection.FULL
-    assert cfg.restart is False  # no tmp/isdf_tensors_1200.h5 yet
+    from gw.restart_state import RestartMode
+    assert cfg.restart is False
+    assert cfg.restart_mode is RestartMode.AUTO
     assert cfg.paths.centroids_file.endswith("centroids_frac_1200.txt")
     assert cfg._pseudo_dir == str(tmp_path / "upfs")
 
@@ -117,10 +121,12 @@ q0_vector      = [0.001, 0.0, 0.0]
     with pytest.raises(ValueError, match="GATE kgrid_mismatch"):
         cfg.with_band_request(bad_wfn)
 
-    # Restart = "auto" switches to True once tmp/isdf_tensors_1200.h5 exists
+    # Restart = "auto" passes straight through to collective rank-0 restart_state (no rank-local probe!)
     (tmp_path / "tmp").mkdir()
     (tmp_path / "tmp" / "isdf_tensors_1200.h5").write_bytes(b"stub")
-    assert read_lorrax_input(str(deck))["restart"] is True
+    p_auto = read_lorrax_input(str(deck))
+    assert p_auto["restart"] is False
+    assert p_auto["_restart_mode"] == "auto"
 
     # BSE keys + auto dipole + auto eqp_co_corrections routing
     from bse import bse_deck, bse_window, exciton_bands
@@ -525,7 +531,7 @@ epsmat_ecut = 20.0
         "dipole_file = my_dipole.h5\n"
     )
     mig_text = migrate_ini_to_toml(str(ini_bse))
-    assert "write_zeta_file" in mig_text and "false" in mig_text
+    assert "write_zeta" in mig_text and "false" in mig_text
     assert 'broadening_type    = "lorentzian"' in mig_text
     assert "use_velocity       = false" in mig_text
     assert 'dipole_file        = "my_dipole.h5"' in mig_text

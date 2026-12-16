@@ -190,7 +190,7 @@ def test_downfold_overlap_stage3_reads_only_retained_window_with_exact_parity(
     # Append explicit GW band counts matching the parent bundle's band_window [0, 0, 5, nb, nb]
     # so coarse BSE's unfold_parent_faces authenticates the staged bse.in end-to-end.
     with open(parent["gw_in"], "a", encoding="utf-8") as fh:
-        fh.write(f"compute_mode = cohsex\nnval = 5\nncond = {nb_total - 5}\nnband = {nb_total}\n")
+        fh.write(f"compute_mode = cohsex\nnval = 5\nncond = {nb_total - 5}\nnumber_bands = {nb_total}\n")
     cent_S_file = tmp_path / f"cent_small_{tag}.txt"
     write_centroid_file(str(cent_S_file), idx_S, fft_grid, fft_grid, header="test small")
 

@@ -88,7 +88,7 @@ def _write_lorrax_in(
         f"wfn_file = {wfn_path}\n"
         f"nval = {int(nval)}\n"
         f"ncond = {int(ncond)}\n"
-        f"nband = {int(nband)}\n"
+        f"number_bands = {int(nband)}\n"
         f"sys_dim = {int(sys_dim)}\n"
         f"{extra}"
     )

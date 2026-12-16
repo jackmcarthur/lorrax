@@ -149,7 +149,7 @@ def test_deck_doctor_accepts_offbox_bispinor_and_validates_current_centroids(
             "compute_mode = tangential",
             "nval = 2",
             "ncond = 2",
-            "nband = 8",
+            "number_bands = 8",
             "write_restart_tensors = false",
         ]) + "\n",
         encoding="utf-8",

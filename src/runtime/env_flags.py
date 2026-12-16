@@ -50,6 +50,15 @@ import os
 __all__ = [
     "env_bool",
     "env_falsy",
+    "env_int",
+    "env_str",
+    "env_vq_g_chunk_size",
+    "env_ladder_probe_chunk",
+    "env_cd_knot_chunk",
+    "env_cd_band_tile",
+    "env_wfn_fi_q_chunk",
+    "env_restart_q_storage",
+    "env_qp_rotations_k_storage",
     "reset_env_announce_state",
     "ANNOUNCED",
     "ENV_TRUE",
@@ -131,3 +140,85 @@ def env_falsy(name: str, default: str = "1", *, print_fn=print) -> bool:
     return not env_bool(
         name, str(default).strip().lower() not in ENV_FALSE,
         print_fn=print_fn)
+
+
+def _parse_env_int(name: str, raw: str | None, default: int, *,
+                   min_value: int | None = None) -> int:
+    if raw is None or not str(raw).strip():
+        return int(default)
+    tok = str(raw).strip()
+    try:
+        val = int(tok)
+    except ValueError:
+        raise ValueError(
+            f"{name}={raw!r} is not an integer. Accepted: an integer"
+            + (f" >= {min_value}" if min_value is not None else "")
+            + f", or unset/blank for the default ({default!r})."
+        ) from None
+    if min_value is not None and val < min_value:
+        raise ValueError(
+            f"{name}={val} must be >= {min_value} "
+            f"(default {default!r} = automatic)."
+        )
+    return val
+
+
+def _parse_env_str(raw: str | None, default: str) -> str:
+    if raw is None or not str(raw).strip():
+        return str(default).strip().lower()
+    return str(raw).strip().lower()
+
+
+def env_int(name: str, default: int = 0, *, min_value: int | None = None) -> int:
+    """Parse ``name`` as an integer (unset/blank -> ``default``, invalid -> ``ValueError``)."""
+    return _parse_env_int(name, os.environ.get(name), default, min_value=min_value)
+
+
+def env_str(name: str, default: str = "") -> str:
+    """Parse ``name`` as a stripped, lower-cased string (unset/blank -> ``default``)."""
+    return _parse_env_str(os.environ.get(name), default)
+
+
+def env_vq_g_chunk_size() -> int:
+    """Override V_q G-panel width (0 = automatic planner)."""
+    return _parse_env_int(
+        "LORRAX_VQ_G_CHUNK_SIZE", os.environ.get("LORRAX_VQ_G_CHUNK_SIZE"), 0, min_value=0,
+    )
+
+
+def env_ladder_probe_chunk() -> int:
+    """Override BSE-ladder probe column chunk (0 = automatic bounded tile)."""
+    return _parse_env_int(
+        "LORRAX_LADDER_PROBE_CHUNK", os.environ.get("LORRAX_LADDER_PROBE_CHUNK"), 0, min_value=0,
+    )
+
+
+def env_cd_knot_chunk() -> int:
+    """Override contour-deformation knot chunk size (0 = automatic planner)."""
+    return _parse_env_int(
+        "LORRAX_CD_KNOT_CHUNK", os.environ.get("LORRAX_CD_KNOT_CHUNK"), 0, min_value=0,
+    )
+
+
+def env_cd_band_tile() -> int:
+    """Override contour-deformation intermediate band tile (0 = automatic planner)."""
+    return _parse_env_int(
+        "LORRAX_CD_BAND_TILE", os.environ.get("LORRAX_CD_BAND_TILE"), 0, min_value=0,
+    )
+
+
+def env_wfn_fi_q_chunk() -> int:
+    """Override fine-grid f(H(q)) q-point chunk size (0 = automatic N_q_co)."""
+    return _parse_env_int(
+        "LORRAX_WFN_FI_Q_CHUNK", os.environ.get("LORRAX_WFN_FI_Q_CHUNK"), 0, min_value=0,
+    )
+
+
+def env_restart_q_storage() -> str:
+    """Override restart tensor q-set storage ('auto' | 'ibz')."""
+    return _parse_env_str(os.environ.get("LORRAX_RESTART_Q_STORAGE"), "auto")
+
+
+def env_qp_rotations_k_storage() -> str:
+    """Override QP rotations k-set storage ('auto' | 'ibz' | 'full')."""
+    return _parse_env_str(os.environ.get("LORRAX_QP_ROTATIONS_K_STORAGE"), "auto")

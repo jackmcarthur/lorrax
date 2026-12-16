@@ -20,7 +20,7 @@ RY_TO_EV = 13.605693122994
 
 #: Top-level tables recognized in a ``lorrax.toml`` deck.
 ALLOWED_TABLES = frozenset({
-    "system", "gw", "bse", "bands", "centroids",
+    "system", "gw", "bse", "bands", "interp_points", "centroids",
     "nscf", "downfold", "epsmat", "qe2wfn", "bsemat", "expert",
 })
 
@@ -88,7 +88,7 @@ def is_toml_deck(path: str, text: str | None = None) -> bool:
     low = text.lower()
     if "[cohsex]" in low:
         return False
-    return any(f"[{tbl}]" in low for tbl in ("system", "gw", "bse", "bands", "qe2wfn", "bsemat")) and (
+    return any(f"[{tbl}]" in low for tbl in ("system", "gw", "bse", "bands", "interp_points", "centroids", "qe2wfn", "bsemat")) and (
         '"' in text or "[" in text.split("]", 1)[-1]
     )
 
@@ -239,11 +239,14 @@ def parse_toml_path(spec: Any, key: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def discover_centroids_file(deck_dir: str, *, current: bool = False) -> str | None:
-    """Single non-recursive directory scan for a unique centroids table."""
+    """Single non-recursive directory scan for interpolation points (``interp_points.dat`` first, legacy fallback)."""
     try:
         entries = sorted(os.listdir(deck_dir))
     except OSError:
         return None
+    canon = "interp_points_current.dat" if current else "interp_points.dat"
+    if canon in entries:
+        return canon
     if current:
         matches = [
             e for e in entries
@@ -254,43 +257,29 @@ def discover_centroids_file(deck_dir: str, *, current: bool = False) -> str | No
             e for e in entries
             if (e.startswith("centroids_frac_") and e.endswith(".txt")
                 and not e.endswith("_current.txt"))
-            or e == "centroids.txt"
+            or e in ("centroids_frac.txt", "centroids.txt")
         ]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        kind = "current centroids" if current else "centroids"
+        kind = "current interpolation points" if current else "interpolation points"
         raise ValueError(
             f"GATE centroids_ambiguous: found {len(matches)} {kind} files in {deck_dir}: "
-            f"{', '.join(matches)}. Set `centroids_file` explicitly in [gw] or remove stale files."
+            f"{', '.join(matches)}. Set `interp_points_file` explicitly in [gw] or remove stale files."
         )
     return None
 
 
-def _discover_restart_present(deck_dir: str, centroids_file: str | None) -> bool:
-    tmp_dir = os.path.join(deck_dir, "tmp")
-    if not os.path.isdir(tmp_dir):
-        return False
-    try:
-        entries = [e for e in os.listdir(tmp_dir)
-                   if e.startswith("isdf_tensors_") and e.endswith(".h5")]
-    except OSError:
-        return False
-    if not entries:
-        return False
-    if centroids_file:
-        base = os.path.basename(centroids_file)
-        if base.startswith("centroids_frac_") and base.endswith(".txt"):
-            n_tag = base[len("centroids_frac_"):-len(".txt")]
-            if f"isdf_tensors_{n_tag}.h5" in entries:
-                return True
-    return len(entries) == 1
+#: LORRAX 1.0 canonical alias for :func:`discover_centroids_file`.
+discover_interp_points_file = discover_centroids_file
 
 
 def _discover_auto_eqp(deck_dir: str, *, is_qsgw: bool) -> tuple[str | None, str]:
     """Return ``(filename_or_None, kind)`` where kind is ``'rotations' | 'eqp' | 'dft'``."""
-    if is_qsgw and os.path.isfile(os.path.join(deck_dir, "qp_wfn_rotations.h5")):
-        return "qp_wfn_rotations.h5", "rotations"
+    if is_qsgw:
+        for rot_cand in ("qp_wfn_rotations.h5", "sigma_mnk.h5"):
+            if os.path.isfile(os.path.join(deck_dir, rot_cand)):
+                return rot_cand, "rotations"
     for cand in ("eqp1.dat", "eqp_co.dat", "eqp.dat"):
         if os.path.isfile(os.path.join(deck_dir, cand)):
             return cand, "eqp"
@@ -396,9 +385,14 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
 
     # ---- [system] -----------------------------------------------------------
     sys_tbl = raw.get("system", {})
+    if "sys_dim" in sys_tbl:
+        raise ValueError(
+            f"GATE toml_retired_alias: [system] sys_dim in {path} was removed; "
+            'use `coulomb_truncation = "none"` (3D), `"slab"` (2D), or `"box"` (0D) instead.'
+        )
     _check_allowed_keys(
         sys_tbl,
-        {"coulomb_truncation", "sys_dim", "kgrid", "kshift", "wfn_file", "pseudo_dir", "verbose"},
+        {"coulomb_truncation", "kgrid", "kshift", "wfn_file", "pseudo_dir", "verbose"},
         "system", path,
     )
     if "coulomb_truncation" in sys_tbl:
@@ -409,8 +403,6 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
                 "want 'none' (3D), 'slab' (2D), or 'box' (0D, preprocessors only; GWJAX supports 2D/3D)."
             )
         _set_unique(flat, "sys_dim", _TRUNCATION_TO_DIM[trunc], "[system] coulomb_truncation", origins)
-    if "sys_dim" in sys_tbl:
-        _set_unique(flat, "sys_dim", int(sys_tbl["sys_dim"]), "[system] sys_dim", origins)
     if "kgrid" in sys_tbl:
         meta["expected_kgrid"] = _as_int_triplet(sys_tbl["kgrid"], "[system] kgrid")
     if "kshift" in sys_tbl:
@@ -433,11 +425,17 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
             "nval", "ncond", "number_bands_protected", "qp_window_ev",
             "sigma_omega_range", "sigma_omega_min_ev", "sigma_omega_max_ev",
             "broadening", "band_extrapolation", "head_correction",
-            "smearing", "restart", "screening", "relativity", "bispinor_route",
-            "sc", "centroids_file", "centroids_file_current",
-            "kin_ion_file", "parallel_transport_file",
-            "write_wfn_h5", "write_restart_tensors", "write_zeta_file",
-            "hubbard_input", "hubbard_occupations", "report_file",
+            "smearing", "restart", "do_preprocessing",
+            "screening", "relativity", "bispinor_route",
+            "sc",
+            "interp_points_file", "interp_points_file_current",
+            "centroids_file", "centroids_file_current",
+            "onebody_file",
+            "write_zeta", "write_zeta_file",
+            "write_wfn", "write_wfn_h5",
+            "write_poles", "write_qsgw_datasets",
+            "bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff",
+            "hubbard_input", "hubbard_occupations",
         },
         "gw", path,
     )
@@ -576,16 +574,30 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
             hu = str(sc["head_update"]).strip().lower()
             _set_unique(flat, "sc_head_update", "parallel_transport" if hu == "berry" else hu, "[gw.sc] head_update", origins)
 
-    for fk in ("centroids_file", "centroids_file_current", "kin_ion_file",
-               "parallel_transport_file", "hubbard_input",
-               "hubbard_occupations", "report_file"):
+    for fk in ("centroids_file", "centroids_file_current", "onebody_file",
+               "hubbard_input", "hubbard_occupations"):
         if fk in gw_tbl:
             _set_unique(flat, fk, str(gw_tbl[fk]), f"[gw] {fk}", origins)
-    for bk in ("write_wfn_h5", "write_restart_tensors", "write_zeta_file"):
+    if "interp_points_file" in gw_tbl:
+        _set_unique(flat, "centroids_file", str(gw_tbl["interp_points_file"]), "[gw] interp_points_file", origins)
+    if "interp_points_file_current" in gw_tbl:
+        _set_unique(
+            flat, "centroids_file_current", str(gw_tbl["interp_points_file_current"]),
+            "[gw] interp_points_file_current", origins,
+        )
+    for ck in ("bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff"):
+        if ck in gw_tbl:
+            _set_unique(flat, ck, float(gw_tbl[ck]), f"[gw] {ck}", origins)
+    for bk in ("do_preprocessing", "write_poles", "write_qsgw_datasets",
+               "write_wfn_h5", "write_zeta_file"):
         if bk in gw_tbl:
             _set_unique(flat, bk, bool(gw_tbl[bk]), f"[gw] {bk}", origins)
+    if "write_zeta" in gw_tbl:
+        _set_unique(flat, "write_zeta_file", bool(gw_tbl["write_zeta"]), "[gw] write_zeta", origins)
+    if "write_wfn" in gw_tbl:
+        _set_unique(flat, "write_wfn_h5", bool(gw_tbl["write_wfn"]), "[gw] write_wfn", origins)
 
-    # Auto-discover centroids_file (and current centroids for 4c) if omitted
+    # Auto-discover interp_points.dat (or legacy centroids_frac_*.txt) if omitted
     if "centroids_file" not in flat:
         auto_c = discover_centroids_file(deck_dir, current=False)
         if auto_c is not None:
@@ -597,7 +609,8 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
             flat["centroids_file_current"] = auto_cc
             origins["centroids_file_current"] = "auto-discovered"
 
-    # Restart handling (after centroids_file resolution so tmp/isdf_tensors_<N>.h5 matches)
+    # Restart handling: pass policy straight through to gw_config + collective rank-0
+    # restart_state.probe_restart_state (no uncoordinated rank-local filesystem probe!).
     if "restart" in gw_tbl:
         rst = gw_tbl["restart"]
         if isinstance(rst, bool):
@@ -605,24 +618,35 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
         else:
             rs = str(rst).strip().lower()
             if rs == "auto":
-                _set_unique(
-                    flat, "restart",
-                    _discover_restart_present(deck_dir, flat.get("centroids_file")),
-                    "[gw] restart", origins,
-                )
-            elif rs in ("fresh", "false", "no", "off"):
+                _set_unique(flat, "restart", "auto", "[gw] restart", origins)
+            elif rs in ("do_preprocessing", "preprocess", "preprocessing"):
+                _set_unique(flat, "restart", "do_preprocessing", "[gw] restart", origins)
+            elif rs in ("fresh", "false", "no", "off", "0"):
                 _set_unique(flat, "restart", False, "[gw] restart", origins)
-            elif rs in ("true", "yes", "on"):
+            elif rs in ("true", "yes", "on", "1", "resume"):
                 _set_unique(flat, "restart", True, "[gw] restart", origins)
             else:
-                raise ValueError(f"GATE toml_invalid_value: [gw] restart = {rst!r}; want 'auto', 'fresh', true, or false.")
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] restart = {rst!r}; "
+                    "want 'auto', 'do_preprocessing', 'fresh', true, or false."
+                )
 
-    # ---- [centroids] --------------------------------------------------------
-    c_tbl = raw.get("centroids", {})
+    # ---- [interp_points] / [centroids] --------------------------------------
+    if "interp_points" in raw and "centroids" in raw:
+        raise ValueError(
+            f"GATE toml_duplicate_table: {path} defines both [interp_points] and [centroids]; keep one."
+        )
+    ip_sec = "interp_points" if "interp_points" in raw else "centroids"
+    c_tbl = raw.get(ip_sec, {})
     _check_allowed_keys(
-        c_tbl, {"n_centroids", "refine", "density_mode", "seed", "fit_window"}, "centroids", path,
+        c_tbl, {"n_points", "n_centroids", "refine", "density_mode", "seed", "fit_window"}, ip_sec, path,
     )
-    meta["toml_centroids"] = dict(c_tbl)
+    if "n_points" in c_tbl and "n_centroids" in c_tbl and c_tbl["n_points"] != c_tbl["n_centroids"]:
+        raise ValueError(f"[{ip_sec}] n_points and n_centroids disagree; keep one.")
+    tc_norm = dict(c_tbl)
+    if "n_points" in tc_norm and "n_centroids" not in tc_norm:
+        tc_norm["n_centroids"] = tc_norm["n_points"]
+    meta["toml_centroids"] = tc_norm
 
     # ---- [bands] ------------------------------------------------------------
     bd_tbl = raw.get("bands", {})
@@ -642,10 +666,17 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
         _set_unique(flat, "kgrid_fine_shift", _format_seq(bd_tbl["kshift_fine"], "[bands] kshift_fine", length=3, cast=float), "[bands] kshift_fine", origins)
 
     # ---- [bse] --------------------------------------------------------------
+    for bad_bse in ("number_val_bands", "number_cond_bands"):
+        if bad_bse in bse_tbl:
+            repl_bse = "nval" if bad_bse == "number_val_bands" else "ncond"
+            raise ValueError(
+                f"GATE toml_retired_alias: [bse] {bad_bse} in {path} was removed; "
+                f"use `{repl_bse}` instead."
+            )
     _check_allowed_keys(
         bse_tbl,
         {
-            "nval", "ncond", "number_val_bands", "number_cond_bands",
+            "nval", "ncond",
             "number_cond_bands_coarse", "number_eigenvalues",
             "kgrid_fine", "kshift_fine", "qgrid", "full_bse",
             "eqp_corrections", "energy_resolution", "broadening_type",
@@ -656,19 +687,15 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
         },
         "bse", path,
     )
-    bse_nv = bse_tbl.get("nval", bse_tbl.get("number_val_bands"))
-    if "nval" in bse_tbl and "number_val_bands" in bse_tbl and int(bse_tbl["nval"]) != int(bse_tbl["number_val_bands"]):
-        raise ValueError("[bse] nval and number_val_bands disagree; keep one.")
-    if bse_nv is not None:
-        _set_unique(flat, "number_val_bands_fine", int(bse_nv), "[bse] nval", origins)
-        _set_unique(flat, "number_val_bands", int(bse_nv), "[bse] nval", origins)
+    if "nval" in bse_tbl:
+        bse_nv = int(bse_tbl["nval"])
+        _set_unique(flat, "number_val_bands_fine", bse_nv, "[bse] nval", origins)
+        _set_unique(flat, "number_val_bands", bse_nv, "[bse] nval", origins)
 
-    bse_nc = bse_tbl.get("ncond", bse_tbl.get("number_cond_bands"))
-    if "ncond" in bse_tbl and "number_cond_bands" in bse_tbl and int(bse_tbl["ncond"]) != int(bse_tbl["number_cond_bands"]):
-        raise ValueError("[bse] ncond and number_cond_bands disagree; keep one.")
-    if bse_nc is not None:
-        _set_unique(flat, "number_cond_bands_fine", int(bse_nc), "[bse] ncond", origins)
-        _set_unique(flat, "number_cond_bands", int(bse_nc), "[bse] ncond", origins)
+    if "ncond" in bse_tbl:
+        bse_nc = int(bse_tbl["ncond"])
+        _set_unique(flat, "number_cond_bands_fine", bse_nc, "[bse] ncond", origins)
+        _set_unique(flat, "number_cond_bands", bse_nc, "[bse] ncond", origins)
 
     if "number_cond_bands_coarse" in bse_tbl:
         _set_unique(flat, "number_cond_bands_coarse", int(bse_tbl["number_cond_bands_coarse"]), "[bse]", origins)
@@ -766,9 +793,11 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
     if "dipole_file" in bse_tbl:
         _set_unique(flat, "dipole_file", str(bse_tbl["dipole_file"]), "[bse] dipole_file", origins)
     elif bse_tbl and bse_tbl.get("dipoles", True) is not False and "dipole_file" not in flat:
-        if os.path.isfile(os.path.join(deck_dir, "dipole.h5")):
-            flat["dipole_file"] = "dipole.h5"
-            origins["dipole_file"] = "auto-discovered"
+        for dip_cand in ("onebody.h5", "dipole.h5"):
+            if os.path.isfile(os.path.join(deck_dir, dip_cand)):
+                flat["dipole_file"] = dip_cand
+                origins["dipole_file"] = "auto-discovered"
+                break
 
     if "qpath" in bse_tbl:
         qp = parse_toml_path(bse_tbl["qpath"], "[bse] qpath")
@@ -1061,17 +1090,25 @@ def stage_downfold_bse_toml(
         sys_tbl["pseudo_dir"] = _resolve_deck_rel(parent_dir, sys_tbl["pseudo_dir"])
 
     if child_centroids_file:
-        gw_tbl["centroids_file"] = os.path.abspath(child_centroids_file)
+        gw_tbl.pop("centroids_file", None)
+        gw_tbl["interp_points_file"] = os.path.abspath(child_centroids_file)
+    elif "interp_points_file" in gw_tbl and gw_tbl["interp_points_file"]:
+        gw_tbl["interp_points_file"] = _resolve_deck_rel(parent_dir, gw_tbl["interp_points_file"])
     elif "centroids_file" in gw_tbl and gw_tbl["centroids_file"]:
         gw_tbl["centroids_file"] = _resolve_deck_rel(parent_dir, gw_tbl["centroids_file"])
-    for gk in ("centroids_file_current", "kin_ion_file", "parallel_transport_file", "hubbard_input", "hubbard_occupations"):
+    for gk in ("interp_points_file_current", "centroids_file_current", "onebody_file",
+               "hubbard_input", "hubbard_occupations"):
         if gk in gw_tbl and gw_tbl[gk]:
             gw_tbl[gk] = _resolve_deck_rel(parent_dir, gw_tbl[gk])
-    if "kin_ion_file" not in gw_tbl and present.get("kin_ion.h5", False):
-        gw_tbl["kin_ion_file"] = os.path.abspath(os.path.join(parent_dir, "kin_ion.h5"))
+    if "onebody_file" not in gw_tbl and present.get("onebody.h5", False):
+        gw_tbl["onebody_file"] = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
+    elif "kin_ion_file" not in exp_tbl and present.get("kin_ion.h5", False):
+        exp_tbl["kin_ion_file"] = os.path.abspath(os.path.join(parent_dir, "kin_ion.h5"))
 
     if "dipole_file" in bse_tbl and bse_tbl["dipole_file"]:
         bse_tbl["dipole_file"] = _resolve_deck_rel(parent_dir, bse_tbl["dipole_file"])
+    elif present.get("onebody.h5", False):
+        bse_tbl["dipole_file"] = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
     elif present.get("dipole.h5", False):
         bse_tbl["dipole_file"] = os.path.abspath(os.path.join(parent_dir, "dipole.h5"))
 
@@ -1101,7 +1138,9 @@ def stage_downfold_bse_toml(
             if "number_cond_bands_coarse" in bse_tbl:
                 bse_tbl["number_cond_bands_coarse"] = min(int(bse_tbl["number_cond_bands_coarse"]), nc)
 
-    for ek in ("eqp_corrections", "eqp_co_corrections", "qp_rotations_file", "head_dense_file", "wfn_file", "dipole_file"):
+    for ek in ("eqp_corrections", "eqp_co_corrections", "qp_rotations_file",
+               "head_dense_file", "wfn_file", "dipole_file",
+               "kin_ion_file", "parallel_transport_file"):
         if ek in exp_tbl and isinstance(exp_tbl[ek], str) and exp_tbl[ek].strip():
             exp_tbl[ek] = _resolve_deck_rel(parent_dir, exp_tbl[ek])
     if window is not None and n_occ is not None and window.symmetric:
@@ -1227,15 +1266,34 @@ def migrate_ini_to_toml(in_path: str) -> str:
     if "occ_smearing_width_ry" in named and params.get("occ_smearing_width_ry"):
         gw_lines.append(f'smearing             = {float(params["occ_smearing_width_ry"]) * RY_TO_EV:.4f}')
     if "centroids_file" in named:
-        gw_lines.append(f'centroids_file       = "{params["centroids_file"]}"')
+        gw_lines.append(f'interp_points_file   = "{params["centroids_file"]}"')
+    if "centroids_file_current" in named and params.get("centroids_file_current"):
+        gw_lines.append(f'interp_points_file_current = "{params["centroids_file_current"]}"')
+    if "onebody_file" in named and params.get("onebody_file"):
+        gw_lines.append(f'onebody_file         = "{params["onebody_file"]}"')
     if "bispinor" in named and params.get("bispinor"):
         gw_lines.append('relativity           = "4c"')
     if "screening_diagrams" in named and params.get("screening_diagrams") == "w_bse":
         gw_lines.append('screening            = "bse_ladder"')
     if "restart" in named:
-        gw_lines.append(f'restart              = {"true" if params["restart"] else "false"}')
+        rmode = str(params.get("_restart_mode") or ("on" if params["restart"] else "off")).lower()
+        if rmode in ("auto", "do_preprocessing"):
+            gw_lines.append(f'restart              = "{rmode}"')
+        else:
+            gw_lines.append(f'restart              = {"true" if params["restart"] else "false"}')
+    if "do_preprocessing" in named:
+        gw_lines.append(f'do_preprocessing     = {"true" if params["do_preprocessing"] else "false"}')
     if "write_zeta_file" in named:
-        gw_lines.append(f'write_zeta_file      = {"true" if params["write_zeta_file"] else "false"}')
+        gw_lines.append(f'write_zeta           = {"true" if params["write_zeta_file"] else "false"}')
+    if "write_wfn_h5" in named:
+        gw_lines.append(f'write_wfn            = {"true" if params["write_wfn_h5"] else "false"}')
+    if "write_poles" in named:
+        gw_lines.append(f'write_poles          = {"true" if params["write_poles"] else "false"}')
+    if "write_qsgw_datasets" in named:
+        gw_lines.append(f'write_qsgw_datasets  = {"true" if params["write_qsgw_datasets"] else "false"}')
+    for ck in ("bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff"):
+        if ck in named and params.get(ck) is not None:
+            gw_lines.append(f'{ck:<20} = {float(params[ck]):g}')
 
     # BSE keys
     if "number_val_bands_fine" in named:
@@ -1280,11 +1338,14 @@ def migrate_ini_to_toml(in_path: str) -> str:
     # Remaining non-mapped explicit keys -> [expert]
     handled = {
         "sys_dim", "wfn_file", "qp_solver", "compute_mode",
-        "number_bands", "nband", "number_bands_chi", "number_bands_sigma",
+        "number_bands", "number_bands_chi", "number_bands_sigma",
         "nval", "ncond", "number_bands_protected",
         "sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_regularization_ev",
         "use_band_extrapolation", "head_correction", "occ_smearing_width_ry",
-        "centroids_file", "bispinor", "screening_diagrams", "restart", "write_zeta_file",
+        "centroids_file", "centroids_file_current", "onebody_file",
+        "bispinor", "screening_diagrams", "restart", "do_preprocessing",
+        "write_zeta_file", "write_wfn_h5", "write_poles", "write_qsgw_datasets",
+        "bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff",
         "number_val_bands_fine", "number_cond_bands_fine", "number_eigenvalues",
         "kgrid_fine", "kgrid_fine_shift", "eqp_co_corrections", "eqp_corrections",
         "energy_resolution", "gaussian_broadening", "lorentzian_broadening",

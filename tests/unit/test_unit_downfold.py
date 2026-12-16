@@ -153,7 +153,9 @@ def test_downfold_cli_parser_and_print_schema_jax_free():
         assert key in out, f"key {key!r} missing from --print-schema output:\n{out}"
     assert "1e-08" in out
     assert "downfold_tolerance_mev" in out and "1.0" in out
-    assert "<retired>" in out
+    for pruned in ("n_val", "n_cond", "plan"):
+        assert pruned not in DOWNFOLD_DEFAULTS
+        assert f"  {pruned} " not in out
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +241,7 @@ def test_downfold_cli_end_to_end_report_and_width(tmp_path, monkeypatch):
     assert rc == 0
     assert report_path.is_file()
     assert (out_dir / "bse.in").is_file()
-    assert (out_dir / "tmp" / f"isdf_tensors_{len(idx_S)}.h5").is_file()
+    assert (out_dir / "tmp" / "interactions.h5").is_file()
     assert (out_dir / "tmp" / f"centroids_frac_{len(idx_S)}_downfold.txt").is_file()
 
     text = report_path.read_text(encoding="utf-8")
@@ -276,7 +278,7 @@ def test_downfold_cli_end_to_end_report_and_width(tmp_path, monkeypatch):
         "1-2 meV",
         "TIMING",
         "OUTPUT FILES AND INPUTS",
-        f"isdf_tensors_{len(idx_S)}.h5",
+        "interactions.h5",
         f"centroids_frac_{len(idx_S)}_downfold.txt",
         "bse.in",
         "LORRAX downfold COMPLETED",
@@ -687,6 +689,7 @@ def test_p0_4_precommit_gates_nan_rejection_and_atomic_staging(tmp_path, monkeyp
     cfg_nan, out_nan = _run_poisoned("nan", poison="nan")
     with pytest.raises(ValueError, match="downfold_nonfinite"):
         dr.run_downfold(cfg_nan, mesh2x2)
+    assert not (out_nan / "tmp" / "interactions.h5").exists()
     assert not list((out_nan / "tmp").glob("isdf_tensors_*.h5"))
     assert not list((out_nan / "tmp").glob("*.tmp"))
 
@@ -694,6 +697,7 @@ def test_p0_4_precommit_gates_nan_rejection_and_atomic_staging(tmp_path, monkeyp
     cfg_nh, out_nh = _run_poisoned("nh", poison="non_hermitian")
     with pytest.raises(ValueError, match="downfold_non_hermitian"):
         dr.run_downfold(cfg_nh, mesh2x2)
+    assert not (out_nh / "tmp" / "interactions.h5").exists()
     assert not list((out_nh / "tmp").glob("isdf_tensors_*.h5"))
     assert not list((out_nh / "tmp").glob("*.tmp"))
 
@@ -707,6 +711,7 @@ def test_p0_4_precommit_gates_nan_rejection_and_atomic_staging(tmp_path, monkeyp
     )
     with pytest.raises(ValueError, match="downfold_residual_above_limit"):
         dr.run_downfold(cfg_nr, mesh2x2)
+    assert not (out_nr / "tmp" / "interactions.h5").exists()
     assert not list((out_nr / "tmp").glob("isdf_tensors_*.h5"))
     assert not list((out_nr / "tmp").glob("*.tmp"))
 
