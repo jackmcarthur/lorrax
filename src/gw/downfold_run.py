@@ -1544,21 +1544,27 @@ def stage_bse_deck(
                     resolved[key] = cand_p
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
-        # to match the downfolded window (overriding wider parent BSE defaults,
-        # and clamping any explicit coarse counts so staged bse.in never trips
-        # GATE bse_window_outside_zeta_fit).
+        # to match the downfolded window (overriding wider parent BSE defaults).
+        # Preserve number_cond_bands_coarse when kgrid_fine is set, since it sets
+        # the H-transform protecting conduction bands (from WFN.h5 + eqp1.dat).
         if window is not None and n_occ is not None and window.symmetric:
             nv = int(n_occ) - int(window.left[0])
             nc = int(window.left[1]) - int(n_occ)
             if nv > 0 and nc > 0:
                 resolved["number_val_bands_fine"] = str(nv)
                 resolved["number_cond_bands_fine"] = str(nc)
-                for ck, limit in (
-                    ("number_val_bands_coarse", nv),
-                    ("number_cond_bands_coarse", nc),
-                ):
-                    if ck in resolved and resolved[ck]:
-                        resolved[ck] = str(limit)
+                has_kgrid_fine = bool(str(resolved.get("kgrid_fine", "")).strip())
+                if "number_val_bands_coarse" in resolved and resolved["number_val_bands_coarse"]:
+                    resolved["number_val_bands_coarse"] = str(nv)
+                if "number_cond_bands_coarse" in resolved and resolved["number_cond_bands_coarse"]:
+                    if has_kgrid_fine:
+                        try:
+                            cur_nc = int(str(resolved["number_cond_bands_coarse"]).strip())
+                            resolved["number_cond_bands_coarse"] = str(max(cur_nc, nc))
+                        except ValueError:
+                            pass
+                    else:
+                        resolved["number_cond_bands_coarse"] = str(nc)
 
         os.makedirs(os.path.dirname(out_deck), exist_ok=True)
         lines = [

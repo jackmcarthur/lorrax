@@ -801,3 +801,55 @@ def test_write_cct_tile_to_q_host_spill_agrees_across_asymmetric_ranks(monkeypat
 
     # Both ranks executed the exact same full-width _dynamic_slice_1q calls (q=0,1 with width=4).
     assert slice_calls == [(0, width), (1, width), (0, width), (1, width)]
+
+
+def test_slab_io_replace_inode_refuses_append_and_contig_resume_preserves_state(tmp_path):
+    """P0 regression: mode='a' contig resume must never unlink existing staging HDF5 files."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from file_io._slab_io_ffi import _replace_inode_for_write
+    from file_io.slab_io import SlabIO
+
+    # 1. _replace_inode_for_write strictly refuses mode != "w" without touching the file.
+    sentinel = tmp_path / "keep_me.h5"
+    sentinel.write_bytes(b"sentinel-bytes")
+    with pytest.raises(RuntimeError, match="only mode='w'"):
+        _replace_inode_for_write(str(sentinel), mode="a")
+    assert sentinel.is_file() and sentinel.read_bytes() == b"sentinel-bytes"
+
+    # 2. Full SlabIO contig-write -> resume -> write_slab -> stamp_dataset_attrs round-trip
+    #    (exact pattern used by lorrax downfold staging downfold/tmp/interactions.h5).
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip("requires 4 emulated CPU JAX devices")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+    sh_xy = NamedSharding(mesh, P(None, "x", "y"))
+    h5_path = tmp_path / "interactions_downfold.h5"
+
+    with SlabIO(str(h5_path), mode="w", mesh=mesh) as io:
+        io.write_attr("n_rmu_logical", np.int64(4))
+        io.create_dataset("V_qmunu", shape=(2, 4, 4), dtype=np.complex128)
+        io.create_dataset("enk_full", shape=(6,), dtype=np.float64)
+        io.write_slab("enk_full", np.arange(6, dtype=np.float64), offset=(0,))
+        # Simulate downfold contig phase: suspend backend, write dataset on host, then resume.
+        io._suspend_backend_for_contig()
+        with h5py.File(h5_path, "a") as h5:
+            h5.create_dataset("W0_lr_bare", data=np.ones((2, 4, 4), dtype=np.complex128))
+        slab = jax.device_put(jnp.arange(16, dtype=jnp.complex128).reshape(1, 4, 4), sh_xy)
+        io.write_slab("V_qmunu", slab, offset=(0, 0, 0), valid_shape=(1, 4, 4))
+        io.write_slab("V_qmunu", slab * 2.0, offset=(1, 0, 0), valid_shape=(1, 4, 4))
+        io.stamp_dataset_attrs("enk_full", {"verified": True})
+        io.stamp_dataset_attrs("V_qmunu", {"V_ready": True})
+
+    with h5py.File(h5_path, "r") as h5:
+        assert int(h5["lorrax_io_committed"][0]) == 1
+        assert int(h5["n_rmu_logical"][()]) == 4
+        np.testing.assert_array_equal(h5["enk_full"][:], np.arange(6, dtype=np.float64))
+        assert bool(h5["enk_full"].attrs["verified"]) is True
+        assert bool(h5["V_qmunu"].attrs["V_ready"]) is True
+        np.testing.assert_array_equal(h5["W0_lr_bare"][:], np.ones((2, 4, 4), dtype=np.complex128))
+        np.testing.assert_array_equal(h5["V_qmunu"][0], np.arange(16, dtype=np.complex128).reshape(4, 4))
+        np.testing.assert_array_equal(h5["V_qmunu"][1], 2.0 * np.arange(16, dtype=np.complex128).reshape(4, 4))
+

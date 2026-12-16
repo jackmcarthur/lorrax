@@ -207,8 +207,14 @@ def _replace_inode_for_write(
     path: str,
     *,
     expected_bytes: int | None = None,
+    mode: str = "w",
 ) -> tuple[int, int] | None:
     """Rank-0 unlink (+ optional Lustre pre-stripe) + barrier so ``mode='w'`` replaces the inode."""
+    if mode != "w":
+        raise RuntimeError(
+            f"SlabIO: refusing _replace_inode_for_write for mode={mode!r} on {path!r}; "
+            "only mode='w' may unlink/replace an existing file."
+        )
     eff_expected = (
         max(0, int(expected_bytes))
         if expected_bytes is not None
@@ -2924,13 +2930,17 @@ class _FfiBackend(_DatasetGeometry):
                             set_commit_state(h5, False)
 
             rank0_transaction(path, stage="SlabIO.open", write=_preflight_file)
-        elif mode != "r":
+        elif mode == "w":
             # mode='w' must REPLACE the inode (rank-0 unlink + single barrier):
             # Lustre layout is fixed at inode create, so H5Fcreate(TRUNC)
             # over an old file silently keeps its stripe count and the
             # MPI_Info striping hints no-op.  _replace_inode_for_write already
             # ends with _barrier("slab_io_replace_inode").
-            _replace_inode_for_write(path, expected_bytes=self._expected_bytes)
+            # Guard explicitly so mode='a' (including skip_commit_check=True
+            # reopen from contig resume) can never wipe an existing file.
+            _replace_inode_for_write(
+                path, expected_bytes=self._expected_bytes, mode=mode,
+            )
         # Resolve (and validate) the striping policy for the log line.  The C++
         # writer derives the same layout from the world size, or reads the
         # operator's LORRAX_PHDF5_STRIPE_* itself; nothing is exported, since
@@ -3474,7 +3484,19 @@ class _FfiBackend(_DatasetGeometry):
                 f"independent={independent} local_shapes={local_shapes}")
 
 
-        ds_id = self._ds_ids[name]
+        ds_id = self._ds_ids.get(name)
+        if ds_id is None:
+            self._drain_pending()
+            _, ds_dtype = self._dataset_geom(name)
+            with _journal.op_scope("create", self.path, stack=_J_FFI,
+                                   ds=name,
+                                   cnt=tuple(int(s) for s in gshape),
+                                   mode=self.mode, handle=self.fh):
+                ds_id = self._loader.phdf5_ensure_dataset(
+                    self.fh, name, tuple(int(s) for s in gshape),
+                    str(jnp.dtype(ds_dtype).name),
+                )
+            self._ds_ids[name] = ds_id
         ctx_handle = self.fh
         in_specs = A.sharding.spec  # PartitionSpec
 
