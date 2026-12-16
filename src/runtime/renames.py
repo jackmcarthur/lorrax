@@ -325,9 +325,12 @@ def refuse_old_deck_values(deck: str, params: dict) -> None:
 #: ``pyproject.toml``) -> canonical driver module name, so CLI flag renames
 #: refuse identically via console scripts and ``python -m <module>``.
 CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
+    "lorrax": "cli",
     "lorrax-gw": "gw.gw_jax",
     "gw_jax": "gw.gw_jax",
+    "lorrax-interp-points": "centroid.kmeans_cli",
     "lorrax-centroids": "centroid.kmeans_cli",
+    "lorrax-onebody": "psp.get_onebody_mtxels",
     "lorrax-downfold": "gw.downfold_cli",
     "lorrax-bse": "bse.bse_jax",
     "lorrax-exciton-bands": "bse.exciton_bands",
@@ -341,9 +344,21 @@ CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
     "lorrax-bsemat": "bse.bsemat_cli",
 }
 
+_ACTIVE_PROGRAM: str | None = None
+
+
+def set_active_program(program: str | None) -> str | None:
+    """Override :func:`main_program` during ``lorrax <subcommand>`` dispatch; return prior value."""
+    global _ACTIVE_PROGRAM
+    prev = _ACTIVE_PROGRAM
+    _ACTIVE_PROGRAM = program
+    return prev
+
 
 def main_program() -> str:
     """The running driver's module (``gw.gw_jax``), or the script's base name."""
+    if _ACTIVE_PROGRAM:
+        return _ACTIVE_PROGRAM
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
     if spec is not None and spec.name:
         return spec.name
