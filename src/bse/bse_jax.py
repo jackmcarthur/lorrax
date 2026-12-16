@@ -1180,7 +1180,7 @@ def _cli_bootstrap(argv=None):
 def _parse_args_timed(raw):
     """Parse deck settings + HDF5 spin-kernel check inside ``RunSession`` under ``bse.load`` timing."""
     import common.timing as _timing
-    with _timing.timed("bse.load"):
+    with _timing.section("bse.load"):
         return parse_args(raw)
 
 
@@ -1516,7 +1516,7 @@ def _report_environment(report, args):
     import numpy as np
     from common.memory_plan import build_bse_memory_plan, device_memory_limits
     from wfn_loader import WfnLoader
-    with _timing.timed("bse.load"):
+    with _timing.section("bse.load"):
         return _report_environment_body(report, args, np, build_bse_memory_plan,
                                         device_memory_limits, WfnLoader)
 
