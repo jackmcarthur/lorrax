@@ -705,3 +705,30 @@ def test_w35_resident_c_q_tight_room_prefers_batched_local_host_spill_before_who
     for q in range(nq):
         recon = B_np[q] @ B_np[q].conj().T
         np.testing.assert_allclose(recon @ mats[q], np.eye(n), rtol=1e-10, atol=1e-10)
+
+
+def test_w35_distrib_la_eigh_errors_zero_matrix_with_cut_never_underflows_to_nan():
+    """P0 regression guard: when a padded batch slot is an all-zero matrix (e.g. final round
+    of tangential partner directions on P=16 with nq % batch != 0) and cut is set, norm(a)==0
+    and norm(x)==0 used to compute max(0, tiny) * max(0, tiny) == tiny**2 == 0.0 -> 0/0 == NaN."""
+    from distrib_la._result_check import eigh_errors
+    from distrib_la.plan import _eigh_errors_from_sketch, _eigh_sketch, _local_eigh_errors
+
+    n = 8
+    a_zero = jnp.zeros((2, n, n), dtype=jnp.complex128)
+    vals = jnp.zeros((2, n), dtype=jnp.float64)
+    vecs = jnp.broadcast_to(jnp.eye(n, dtype=jnp.complex128), (2, n, n))
+
+    res_e, ortho_e = eigh_errors(a_zero, vals, vecs, mesh=None, cut=1e-6)
+    res_l, ortho_l = _local_eigh_errors(a_zero, vals, vecs, mesh=None, cut=1e-6)
+    sketch = _eigh_sketch(a_zero, mesh=None)
+    res_s, ortho_s = _eigh_errors_from_sketch(sketch, vals, vecs, mesh=None, cut=1e-6)
+
+    for label, (r, o) in (
+        ("eigh_errors", (res_e, ortho_e)),
+        ("_local_eigh_errors", (res_l, ortho_l)),
+        ("_eigh_errors_from_sketch", (res_s, ortho_s)),
+    ):
+        r_f, o_f = float(r), float(o)
+        assert np.isfinite(r_f) and r_f == 0.0, f"{label} residual={r_f} (expected 0.0, not NaN)"
+        assert np.isfinite(o_f) and o_f == 0.0, f"{label} orthogonality={o_f} (expected 0.0)"

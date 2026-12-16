@@ -509,7 +509,7 @@ def eigh_errors(a, values, vectors, *, mesh=None, cut=None):
     vx_y = _probe_rows(vx, mesh=mesh, source="x", target="y")
     residual = _norm(_face_probe_product(a, vx_y, mesh=mesh) -
                      _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh), mesh, _rows(nd)) / (
-        jnp.maximum(_norm(a, mesh, _face(nd)), jnp.finfo(values.dtype).tiny) * norm_x)
+        jnp.maximum(_norm(a, mesh, _face(nd)) * norm_x, jnp.finfo(values.dtype).tiny))
     orthogonality = _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd, "y" if mesh is not None else "x")) / norm_x
     finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
     return (jnp.where(finite, jnp.max(residual), jnp.inf),

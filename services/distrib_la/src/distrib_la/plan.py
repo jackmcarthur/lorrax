@@ -931,7 +931,7 @@ def _local_eigh_errors(a, values, vectors, *, mesh=None, cut=None):
     norm_x = jnp.maximum(_norm(x), jnp.finfo(values.dtype).tiny)
     gram = jnp.conj(jnp.swapaxes(vectors, -1, -2)) @ vx - x
     residual = _norm(0.5 * (a @ vx + left) - vectors @ (values[..., :, None] * x), mesh, _rows(nd)) / (
-        jnp.maximum(_norm(a, mesh, _face(nd)), jnp.finfo(values.dtype).tiny) * norm_x)
+        jnp.maximum(_norm(a, mesh, _face(nd)) * norm_x, jnp.finfo(values.dtype).tiny))
     orthogonality = _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd)) / norm_x
     finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
     return (jnp.where(finite, jnp.max(residual), jnp.inf),
@@ -1358,8 +1358,8 @@ def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
 
         proj_lhs, proj_rhs = _proj(ahw_x, vx, vwx, w_x)
     diff = proj_lhs - proj_rhs
-    residual = jnp.linalg.norm(diff, axis=(-2, -1)) / (
-        np.sqrt(PROBES) * jnp.maximum(norm_a, jnp.finfo(values.dtype).tiny) * norm_x
+    residual = jnp.linalg.norm(diff, axis=(-2, -1)) / jnp.maximum(
+        np.sqrt(PROBES) * norm_a * norm_x, jnp.finfo(values.dtype).tiny
     )
     orthogonality = _norm(
         gram if used is None else jnp.where(used, gram, 0),
