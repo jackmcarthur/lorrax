@@ -1907,17 +1907,14 @@ def run_interp_points_in_process(
     if own_wfn:
         sel = select_points(args, wfn_path, keep_weight=False)
     else:
-        from .refine_stage import resolve_refine_mode
-        mode = str(getattr(args, "refine", "none"))
-        args.refine_mode = mode
-        if mode == "auto":
-            mode_resolved, reason = resolve_refine_mode(args, wfn, deck=args.sigma_deck)
-            args.refine = mode_resolved
-            args.refine_reason = reason
-        else:
-            args.refine_reason = None
         sel = _select_points_with_wfn(
-            args, wfn, wfn_path, mode=mode, init_mesh=mesh, keep_weight=False,
+            args, wfn, wfn_path,
+            mode=str(getattr(args, "refine", "none")),
+            init_mesh=mesh,
+            keep_weight=False,
+            stages=_NoStages(),
+            row=_NoStages.row,
+            report=None,
         )
     try:
         suffix = _out_suffix(args)
