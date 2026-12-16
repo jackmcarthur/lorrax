@@ -697,8 +697,17 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
     from runtime.padding import padded_mu_axis
     from .gw_config import LorraxConfig
 
+    from file_io.commit_state import agreed_path_exists
+
     bundle = _bundle_file(cfg.source_restart, mesh=mesh)
     zeta_path = cfg.zeta_file or os.path.join(os.path.dirname(bundle), "zeta_q.h5")
+    if not agreed_path_exists(zeta_path, is_file=True, mesh=mesh):
+        raise ValueError(
+            f"GATE epsmat_missing_zeta: {zeta_path} was not written "
+            "(write_zeta = false by default). To generate it quickly without "
+            "redoing screening, re-run GW with restart = true, write_zeta = true, "
+            "and frequency_dependence = 'hf' (or compute_mode = x_only)."
+        )
     gw = LorraxConfig.from_input_file(cfg.parent_input_file, print_fn=lambda *a, **k: None)
     if gw.head.use_bgw_vcoul or gw.head.mc_average_placement != "off":
         _refuse("epsmat_coulomb_policy",

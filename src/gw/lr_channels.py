@@ -41,15 +41,408 @@ log = get_logger(__name__)
 
 
 
-def slab_shells(bvec) -> int:
+# Pure-NumPy 2D-slab LR Gaussian-split parameters (kept identical to
+# bse.vq_interp so gw never imports bse — tools/lint/test_layering.py).
+VQ_LR_ALPHA = 0.30
+VQ_LR_EPS_LR = 1e-8
+VQ_LR_E_CUT_FIT = 1.0
+VQ_LR_FIT_SHELL_FLOOR = 2
+VQ_LR_FIT_FLOOR_MARGIN = 1e-6
+
+_PENDING_ZETA_VQ_LR: dict | None = None
+
+
+def deposit_zeta_vq_lr(payload: dict | None) -> None:
+    """Deposit the 2D-slab low-G shell ``zeta_vq_lr`` payload for the restart writer."""
+    global _PENDING_ZETA_VQ_LR
+    _PENDING_ZETA_VQ_LR = payload
+
+
+def peek_zeta_vq_lr() -> dict | None:
+    """Return the pending ``zeta_vq_lr`` payload without clearing it."""
+    return _PENDING_ZETA_VQ_LR
+
+
+def take_zeta_vq_lr() -> dict | None:
+    """Pop and return the pending ``zeta_vq_lr`` payload."""
+    global _PENDING_ZETA_VQ_LR
+    val = _PENDING_ZETA_VQ_LR
+    _PENDING_ZETA_VQ_LR = None
+    return val
+
+
+def clear_zeta_vq_lr() -> None:
+    """Release any pending ``zeta_vq_lr`` host spill."""
+    global _PENDING_ZETA_VQ_LR
+    val = _PENDING_ZETA_VQ_LR
+    _PENDING_ZETA_VQ_LR = None
+    if isinstance(val, dict) and val.get("zeta_spill") is not None:
+        from common.collectives import release_host_spill
+        release_host_spill(val["zeta_spill"])
+
+
+def slab_shells(
+    bvec,
+    *,
+    e_cut: float = VQ_LR_E_CUT_FIT,
+    shell_floor: int = VQ_LR_FIT_SHELL_FLOOR,
+) -> int:
     """|G_z| shells of the slab channel set: the vq_interp long-range criterion.
 
-    One owner for "which G_z channels are long-range": the energy cutoff with
-    a two-shell floor of ``bse.vq_interp.lr_fit_degrees`` (decisions.md
-    2026-08-10).
+    Pure-NumPy single-owner implementation matching ``bse.vq_interp.lr_fit_degrees``
+    (energy cutoff ``E_CUT_FIT = 1.0`` Ry with a two-shell floor) so ``gw`` never
+    imports ``bse``.
     """
-    from bse.vq_interp import lr_fit_degrees
-    return max(lr_fit_degrees({"bvec": np.asarray(bvec, dtype=np.float64)}))
+    e_cut_f = float(e_cut)
+    if not e_cut_f > 0.0:
+        raise ValueError(f"slab_shells: fit cutoff must be positive, got {e_cut}")
+    b3 = float(np.linalg.norm(np.asarray(bvec, dtype=np.float64)[2]))
+    e_eff = max(e_cut_f, (int(shell_floor) * b3) ** 2 * (1.0 + VQ_LR_FIT_FLOOR_MARGIN))
+    return int(np.floor(np.sqrt(e_eff) / b3))
+
+
+def slab_vq_lr_gset(
+    bvec,
+    *,
+    q_irr_frac=None,
+    q_full_frac=None,
+    irr_idx=None,
+    sym_idx=None,
+    sym_matrices=None,
+    n_sym_spatial: int | None = None,
+    alpha: float = VQ_LR_ALPHA,
+    eps_lr: float = VQ_LR_EPS_LR,
+    e_cut_fit: float = VQ_LR_E_CUT_FIT,
+) -> tuple[np.ndarray, int]:
+    """Compute the 2D-slab low-G shell ``GS_closed`` ``(3, nG_lr)`` int32 and ``n_z``.
+
+    Matches ``bse.vq_interp.lr_gset`` (13x13 slab BZ minimum over
+    ``|q+G|^2 <= 4*alpha^2*ln(1/eps_lr)``) restricted to ``|G_z| <= n_z``,
+    and when IBZ symmetry tables are supplied closes ``GS_fit`` under
+    ``S_s^{-1}(q_full + G) - q_irr`` so IBZ-stored ``zeta_vq_lr`` can unfold
+    every full-BZ q-row without ``zeta_q.h5``.
+    """
+    b_arr = np.asarray(bvec, dtype=np.float64)
+    n_z = slab_shells(b_arr, e_cut=e_cut_fit)
+    k2max = 4.0 * float(alpha) ** 2 * float(np.log(1.0 / float(eps_lr)))
+    kmax = float(np.sqrt(k2max))
+    nmax = [int(np.ceil(kmax / float(np.linalg.norm(b_arr[i])))) + 1 for i in range(3)]
+    nmax[2] = min(nmax[2], int(n_z))
+    gr = [np.arange(-n, n + 1, dtype=np.int64) for n in nmax]
+    gx, gy, gz = np.meshgrid(*gr, indexing="ij")
+    g_all = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=0)
+    ts = np.linspace(-0.5, 0.5, 13, endpoint=False)
+    min_k2 = np.full(g_all.shape[1], np.inf, dtype=np.float64)
+    g_all_f = g_all.astype(np.float64)
+    for tx in ts:
+        for ty in ts:
+            qf = np.array([tx, ty, 0.0], dtype=np.float64)
+            k_cart = b_arr.T @ (qf[:, None] + g_all_f)
+            min_k2 = np.minimum(min_k2, np.sum(k_cart * k_cart, axis=0))
+    gs_fit = np.ascontiguousarray(g_all[:, min_k2 <= k2max], dtype=np.int64)
+    if (
+        q_irr_frac is None
+        or q_full_frac is None
+        or irr_idx is None
+        or sym_idx is None
+        or sym_matrices is None
+        or n_sym_spatial is None
+    ):
+        return np.ascontiguousarray(gs_fit, dtype=np.int32), int(n_z)
+
+    sym_mats = np.asarray(sym_matrices, dtype=np.int64)
+    n_sp = int(n_sym_spatial)
+    s_sp = sym_mats[:n_sp].transpose(0, 2, 1)
+    s_all = np.concatenate([s_sp, -s_sp], axis=0)
+    s_all_inv = np.rint(np.linalg.inv(s_all.astype(np.float64))).astype(np.int64)
+    q_irr = np.asarray(q_irr_frac, dtype=np.float64)
+    q_full = np.asarray(q_full_frac, dtype=np.float64)
+    irr_a = np.asarray(irr_idx, dtype=np.int64)
+    sym_a = np.asarray(sym_idx, dtype=np.int64)
+    n_g0 = int(gs_fit.shape[1])
+    gs_f = gs_fit.astype(np.float64)
+    g_lut = {tuple(int(x) for x in gs_fit[:, g]): g for g in range(n_g0)}
+    g_list = [gs_fit[:, g] for g in range(n_g0)]
+    for q in range(int(q_full.shape[0])):
+        p = int(irr_a[q])
+        s = int(sym_a[q])
+        if s < 0 or s >= int(s_all_inv.shape[0]):
+            continue
+        gp_f = (s_all_inv[s] @ (q_full[q][:, None] + gs_f)) - q_irr[p][:, None]
+        gp = np.rint(gp_f).astype(np.int64)
+        if gp.size and float(np.max(np.abs(gp_f - gp))) > 1e-8:
+            continue
+        for g in range(n_g0):
+            gt = (int(gp[0, g]), int(gp[1, g]), int(gp[2, g]))
+            if gt not in g_lut:
+                g_lut[gt] = len(g_list)
+                g_list.append(gp[:, g])
+    gs_closed = (
+        np.ascontiguousarray(np.stack(g_list, axis=1), dtype=np.int32)
+        if g_list else np.zeros((3, 0), dtype=np.int32)
+    )
+    return gs_closed, int(n_z)
+
+
+def slab_vq_lr_slots(gvec_components, gvec_lr, *, ngk_per_q=None) -> np.ndarray:
+    """Map ``gvec_lr (3, nG_lr)`` to per-q sphere slot indices ``(n_q, nG_lr)`` int32 (``-1`` if absent)."""
+    gcomp = np.asarray(gvec_components, dtype=np.int64)
+    g_lr = np.asarray(gvec_lr, dtype=np.int64)
+    n_q = int(gcomp.shape[0])
+    n_g = int(g_lr.shape[1])
+    ngk = (
+        np.full(n_q, int(gcomp.shape[2]), dtype=np.int64)
+        if ngk_per_q is None else np.asarray(ngk_per_q, dtype=np.int64)
+    )
+    cols = [tuple(int(x) for x in g_lr[:, j]) for j in range(n_g)]
+    slots = np.full((n_q, n_g), -1, dtype=np.int32)
+    for qi in range(n_q):
+        lut = {tuple(int(x) for x in g): i for i, g in enumerate(gcomp[qi, :, :int(ngk[qi])].T)}
+        for j, gt in enumerate(cols):
+            hit = lut.get(gt)
+            if hit is not None:
+                slots[qi, j] = int(hit)
+    return slots
+
+
+@lru_cache(maxsize=16)
+def _extract_zeta_vq_lr_program(mesh_xy, carrier: int, n_rmu: int):
+    """Cached local-only extractor from ``ZetaG.shell`` ``(Q, mu, n_shell)`` -> ``(Q, mu, nG_lr)``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    shell_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    idx_sh = NamedSharding(mesh_xy, P(None, None))
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+
+    @partial(jax.jit, in_shardings=(shell_sh, idx_sh, idx_sh), out_shardings=out_sh)
+    def _extract(shell, cols_idx, valid_mask):
+        gathered = jnp.take_along_axis(shell, cols_idx[:, None, :], axis=2)
+        gathered = jnp.where(valid_mask[:, None, :], gathered, jnp.zeros((), gathered.dtype))
+        if int(carrier) > int(n_rmu):
+            mu_ok = jnp.arange(int(carrier), dtype=jnp.int32) < int(n_rmu)
+            gathered = jnp.where(mu_ok[None, :, None], gathered, jnp.zeros((), gathered.dtype))
+        return gathered
+
+    return _extract
+
+
+def capture_zeta_vq_lr(
+    zeta_loader,
+    *,
+    vq_lr_slots: np.ndarray,
+    gvec_lr: np.ndarray,
+    q_frac: np.ndarray,
+    bvec: np.ndarray,
+    cell_volume: float,
+    n_z: int,
+    zeta_cutoff_ry: float,
+    mesh_xy,
+    adot: np.ndarray | None = None,
+    alpha: float = VQ_LR_ALPHA,
+    eps_lr: float = VQ_LR_EPS_LR,
+    e_cut_fit: float = VQ_LR_E_CUT_FIT,
+    q_storage: str | None = None,
+):
+    """Capture 2D-slab low-G shell ``zeta_vq_lr`` from ``ZetaG.shell`` and spill to host RAM (0 B GPU HBM)."""
+    from common.collectives import device_put_process_local, spill_to_host
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.padding import padded_mu_extent
+
+    shell = getattr(zeta_loader, "shell", None)
+    shell_slots = getattr(zeta_loader, "shell_slots", None)
+    if shell is None or shell_slots is None:
+        return None
+    q_arr = np.ascontiguousarray(q_frac, dtype=np.float64)
+    g_arr = np.ascontiguousarray(gvec_lr, dtype=np.int32)
+    sl_arr = np.asarray(vq_lr_slots, dtype=np.int32)
+    n_q = int(q_arr.shape[0])
+    n_g = int(g_arr.shape[1])
+    if sl_arr.shape != (n_q, n_g):
+        return None
+    n_rmu = int(zeta_loader.n_rmu)
+    carrier = int(padded_mu_extent(n_rmu, mesh_xy))
+    if int(shell.shape[0]) != n_q or int(shell.shape[1]) != carrier:
+        return None
+    kept = np.asarray(shell_slots, dtype=np.int32)
+    cols_idx = np.zeros((n_q, n_g), dtype=np.int32)
+    valid_mask = np.zeros((n_q, n_g), dtype=bool)
+    for qi in range(n_q):
+        lut = {int(s): idx for idx, s in enumerate(kept[qi]) if int(s) >= 0}
+        for j in range(n_g):
+            s = int(sl_arr[qi, j])
+            if s < 0:
+                continue
+            pos = lut.get(s)
+            if pos is None:
+                raise ValueError(
+                    f"GATE zeta-mubatch-shell: vq_lr slot {s} at stored q {qi} "
+                    f"was not kept in shell_slots."
+                )
+            cols_idx[qi, j] = int(pos)
+            valid_mask[qi, j] = True
+    cols_dev = device_put_process_local(cols_idx, NamedSharding(mesh_xy, P(None, None)))
+    valid_dev = device_put_process_local(valid_mask, NamedSharding(mesh_xy, P(None, None)))
+    z_dev = _extract_zeta_vq_lr_program(mesh_xy, carrier, n_rmu)(shell, cols_dev, valid_dev)
+    b_arr = np.ascontiguousarray(bvec, dtype=np.float64)
+    if adot is None:
+        a_mat = 2.0 * np.pi * np.linalg.inv(b_arr).T
+        adot_arr = np.ascontiguousarray(a_mat @ a_mat.T, dtype=np.float64)
+    else:
+        adot_arr = np.ascontiguousarray(adot, dtype=np.float64)
+    payload = dict(
+        zeta_spill=spill_to_host(z_dev),
+        gvec=g_arr,
+        q_frac=q_arr,
+        alpha=float(alpha),
+        eps_lr=float(eps_lr),
+        e_cut_fit=float(e_cut_fit),
+        n_z=int(n_z),
+        bvec=b_arr,
+        adot=adot_arr,
+        cell_volume=float(cell_volume),
+        zeta_cutoff_ry=float(zeta_cutoff_ry),
+        n_rmu_logical=n_rmu,
+        mesh_shape=(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
+        device_ids=tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
+    )
+    if q_storage is not None:
+        payload["q_storage"] = str(q_storage)
+    deposit_zeta_vq_lr(payload)
+    return payload
+
+
+def capture_zeta_vq_lr_from_loader(
+    zeta_loader,
+    *,
+    vq_lr_slots: np.ndarray,
+    gvec_lr: np.ndarray,
+    q_frac: np.ndarray,
+    bvec: np.ndarray,
+    cell_volume: float,
+    n_z: int,
+    zeta_cutoff_ry: float,
+    mesh_xy,
+    adot: np.ndarray | None = None,
+    alpha: float = VQ_LR_ALPHA,
+    eps_lr: float = VQ_LR_EPS_LR,
+    e_cut_fit: float = VQ_LR_E_CUT_FIT,
+    q_storage: str | None = None,
+):
+    """Capture 2D-slab low-G shell ``zeta_vq_lr`` from a disk ``ZetaLoader`` and spill to host RAM."""
+    from common.collectives import device_put_process_tiles, spill_to_host
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.padding import padded_mu_extent
+
+    if not hasattr(zeta_loader, "read_zeta_G_local"):
+        return None
+    q_arr = np.ascontiguousarray(q_frac, dtype=np.float64)
+    g_arr = np.ascontiguousarray(gvec_lr, dtype=np.int32)
+    sl_arr = np.asarray(vq_lr_slots, dtype=np.int32)
+    n_q = int(q_arr.shape[0])
+    n_g = int(g_arr.shape[1])
+    if sl_arr.shape != (n_q, n_g):
+        return None
+    n_rmu = int(zeta_loader.n_rmu)
+    carrier = int(padded_mu_extent(n_rmu, mesh_xy))
+    per_q_reads = []
+    for qi in range(n_q):
+        valid_j = np.flatnonzero(sl_arr[qi] >= 0)
+        if valid_j.size == 0:
+            per_q_reads.append((valid_j, np.empty(0, dtype=np.int64), []))
+            continue
+        raw_slots = sl_arr[qi, valid_j]
+        uniq_slots, inv = np.unique(raw_slots, return_inverse=True)
+        per_q_reads.append((valid_j, inv, [int(s) for s in uniq_slots]))
+    shape = (n_q, carrier, n_g)
+
+    def _tile(index):
+        mu = index[1]
+        lo = int(mu.start or 0)
+        hi = min(int(mu.stop or carrier), n_rmu)
+        out_loc = np.zeros((n_q, int(mu.stop or carrier) - lo, n_g), dtype=np.complex128)
+        if hi > lo:
+            for qi, (valid_j, inv, uniq_list) in enumerate(per_q_reads):
+                if not uniq_list:
+                    continue
+                blk = np.asarray(
+                    zeta_loader.read_zeta_G_local((qi, slice(lo, hi), uniq_list)),
+                    dtype=np.complex128,
+                )
+                out_loc[qi, :hi - lo, valid_j] = blk[:, inv]
+        return out_loc[index[0], :, index[2]]
+
+    z_dev = device_put_process_tiles(
+        shape, NamedSharding(mesh_xy, P(None, ("x", "y"), None)), _tile
+    )
+    b_arr = np.ascontiguousarray(bvec, dtype=np.float64)
+    if adot is None:
+        a_mat = 2.0 * np.pi * np.linalg.inv(b_arr).T
+        adot_arr = np.ascontiguousarray(a_mat @ a_mat.T, dtype=np.float64)
+    else:
+        adot_arr = np.ascontiguousarray(adot, dtype=np.float64)
+    payload = dict(
+        zeta_spill=spill_to_host(z_dev),
+        gvec=g_arr,
+        q_frac=q_arr,
+        alpha=float(alpha),
+        eps_lr=float(eps_lr),
+        e_cut_fit=float(e_cut_fit),
+        n_z=int(n_z),
+        bvec=b_arr,
+        adot=adot_arr,
+        cell_volume=float(cell_volume),
+        zeta_cutoff_ry=float(zeta_cutoff_ry),
+        n_rmu_logical=n_rmu,
+        mesh_shape=(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
+        device_ids=tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
+    )
+    if q_storage is not None:
+        payload["q_storage"] = str(q_storage)
+    deposit_zeta_vq_lr(payload)
+    return payload
+
+
+def validate_scr_cutoff_above_lr_channels(q_frac, gvec_lr, bvec, scr_ry: float | None) -> None:
+    """Refuse when any LR channel plane wave ``|q + G_a|^2`` exceeds ``screened_coulomb_cutoff``.
+
+    Accepts ``gvec_lr`` in either canonical ``vcoul.lr_channels`` shape ``(n_q, n_L, 3)``
+    or shared-shell shape ``(3, n_L)``.
+    """
+    if scr_ry is None:
+        return
+    q_arr = np.asarray(q_frac, dtype=np.float64)
+    g_arr = np.asarray(gvec_lr, dtype=np.float64)
+    b_arr = np.asarray(bvec, dtype=np.float64)
+    if q_arr.size == 0 or g_arr.size == 0:
+        return
+    if g_arr.ndim == 2:
+        if g_arr.shape[0] == 3 and g_arr.shape[1] != 3:
+            g_3d = np.broadcast_to(g_arr.T[None, :, :], (q_arr.shape[0], g_arr.shape[1], 3))
+        elif g_arr.shape[1] == 3 and g_arr.shape[0] != 3:
+            g_3d = np.broadcast_to(g_arr[None, :, :], (q_arr.shape[0], g_arr.shape[0], 3))
+        else:
+            # (3, 3): canonical LORRAX 2D G-table convention is (3, n_L).
+            g_3d = np.broadcast_to(g_arr.T[None, :, :], (q_arr.shape[0], g_arr.shape[1], 3))
+    else:
+        g_3d = g_arr
+    q_plus_g = (q_arr[:, None, :] + g_3d) @ b_arr
+    k2_ry = np.sum(q_plus_g * q_plus_g, axis=-1)
+    max_ry = float(np.max(k2_ry))
+    scr_f = float(scr_ry)
+    if max_ry > scr_f + 1e-12:
+        idx = np.unravel_index(int(np.argmax(k2_ry)), k2_ry.shape)
+        g_bad = np.asarray(g_3d[idx[0], idx[1]], dtype=int).tolist()
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_below_lr_channels: got "
+            f"screened_coulomb_cutoff = {scr_f:.6g} Ry < max LR channel "
+            f"|q+G_a|^2 = {max_ry:.6g} Ry (at q_idx={int(idx[0])}, "
+            f"channel={int(idx[1])}, G={g_bad}); "
+            f"want screened_coulomb_cutoff >= {max_ry:.6g} Ry; "
+            "why: Woodbury LR channel splitting requires every LR channel plane wave "
+            "to be present in V_scr; fix: raise screened_coulomb_cutoff."
+        )
 
 
 def lr_channel_slots(
@@ -704,6 +1097,13 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 ),
             )
         return None
+    _scr_cut_cfg = getattr(getattr(config, "head", None), "screened_coulomb_cutoff", None)
+    if _scr_cut_cfg is not None:
+        _bvec_chk = _bvec_exp
+        if _bvec_chk is None and bare is not None and bare.get("bvec") is not None:
+            _bvec_chk = bare["bvec"]
+        if _bvec_chk is not None:
+            validate_scr_cutoff_above_lr_channels(q_frac, ch.gvec, _bvec_chk, float(_scr_cut_cfg))
     basis = getattr(meta, "mu_basis", None)
     F_run = basis.pack_axis(F, 2) if basis is not None else F
     n_q = int(chi0_q.shape[0])

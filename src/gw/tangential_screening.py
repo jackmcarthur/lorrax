@@ -646,7 +646,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                         bispinor_v_q_path=None, mu_bases=None,
                         photon_g0_vectors=None, photon_head_cache=None,
                         photon_head_state=None, bank_source=None,
-                        host_staging_plan=None):
+                        host_staging_plan=None, V_q_scr=None):
     """Build current W; only one-shot models may use ISDF restart membership.
 
     SC labels own separate map scratch. ``restart`` may restore the invariant
@@ -715,10 +715,18 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             wfns = dataclasses.replace(wfns, occ=replicate_to_mesh(occupations, mesh_xy))
             if photon:
                 wfns_transverse = dataclasses.replace(wfns_transverse, occ=wfns.occ)
-        # Compute bare Coulomb / bispinor V digests BEFORE tangential_restart_handle
-        # and sector/bank resume so sys_dim, V_q, v_q_bispinor, zeta_cutoff, and
+        # Compute screened Coulomb / bispinor V digests BEFORE tangential_restart_handle
+        # and sector/bank resume so sys_dim, V_q_scr, v_q_bispinor, zeta_cutoff, and
         # coulomb_policy are unconditionally bound into `identity` (closes P0-3 & P0-4).
-        coulomb = None if (photon or V_q is None) else _coulomb_resource(V_q, meta, sym, mesh_xy)
+        if not photon and V_q is not None:
+            from .gw_init_vcoul import resolve_screened_coulomb
+            V_q_for_dyson, _ = resolve_screened_coulomb(
+                V_q, V_q_scr=V_q_scr, config=config, meta=meta,
+                tensors_filename=tensors_filename, mesh_xy=mesh_xy,
+            )
+        else:
+            V_q_for_dyson = V_q
+        coulomb = None if (photon or V_q_for_dyson is None) else _coulomb_resource(V_q_for_dyson, meta, sym, mesh_xy)
         v_bispinor_sha256 = None
         if photon and bispinor_v_q_path is not None:
             from .v_q_bispinor import ResidentBispinorV
@@ -753,7 +761,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                 if config.head.correction is not HeadCorrection.OFF:
                     from .tangential_head import build_tangential_head
                     head, iteration_head = build_tangential_head(
-                        handle, None, V_q, wfns, meta, config, mesh_xy=mesh_xy, wfn=wfn,
+                        handle, None, V_q_for_dyson, wfns, meta, config, mesh_xy=mesh_xy, wfn=wfn,
                         response=(bank_source["head"]() if bank_source is not None
                                   else iteration_head_response), head_resolver=head_resolver,
                         plan=mpa_plan, material_class=material_class, occupation_state=occupation_state)
@@ -1081,7 +1089,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         elif config.head.correction is not HeadCorrection.OFF:
             from .tangential_head import build_tangential_head
             head, iteration_head = build_tangential_head(
-                handle, header, V_q, wfns, meta, config, mesh_xy=mesh_xy, wfn=wfn,
+                handle, header, V_q_for_dyson, wfns, meta, config, mesh_xy=mesh_xy, wfn=wfn,
                 response=(bank_source["head"]() if bank_source is not None
                           else iteration_head_response), head_resolver=head_resolver,
                 plan=mpa_plan, material_class=material_class, occupation_state=occupation_state)

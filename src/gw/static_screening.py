@@ -27,7 +27,8 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
                             host_staging_plan=None, tensors_filename=None,
                             allow_direct_w0: bool = False,
                             direct_w0_out: dict | None = None,
-                            print_fn=print):
+                            print_fn=print,
+                            V_q_scr=None):
     """Return W(0) and its matching q→0 head from a live or retained state.
 
     ``wfns`` contains the authenticated WFN centroid faces and energies in
@@ -101,6 +102,7 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             iteration_head_response=response,
             occupation_state=occupation_state,
             print_fn=print_fn,
+            V_q_scr=V_q_scr,
         )
         if direct_w0_out is not None and bool(roles.get("_w0_flushed_to_disk", False)):
             direct_w0_out["written"] = True
@@ -112,7 +114,8 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             sym=sym, centroid_indices=centroid_indices, config=config,
             meta=meta, mesh_xy=mesh_xy, print_fn=print_fn,
             iteration_head_response=response, occupation_state=occupation_state,
-            tensors_filename=tensors_filename)
+            tensors_filename=tensors_filename,
+            V_q_scr=V_q_scr)
     W = roles["static"]
     try:
         if response is None:

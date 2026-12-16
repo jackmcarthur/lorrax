@@ -112,27 +112,331 @@ def _vcoul_bvec_and_cutoff(cfg, wfn):
     return bvec, float(cfg.head.bare_coulomb_cutoff)
 
 
+def resolve_screened_coulomb_cutoff(
+    cfg,
+    wfn=None,
+    *,
+    bare_ry: float | None = None,
+) -> tuple[float, float, bool]:
+    """Validate and resolve ``(bare_ry, scr_ry, split_v_scr)`` for ``screened_coulomb_cutoff``.
+
+    Fast path: returns ``(bare_ry, bare_ry, False)`` when unset or within ``1e-12`` Ry
+    of ``bare_ry`` so default runs incur zero extra compute, RAM, or disk.
+    """
+    head = getattr(cfg, "head", None)
+    if bare_ry is None:
+        cfg_bare = getattr(head, "bare_coulomb_cutoff", None)
+        if cfg_bare is not None:
+            bare_f = float(cfg_bare)
+        elif wfn is not None and getattr(wfn, "ecutwfc", None) is not None:
+            bare_f = float(wfn.ecutwfc)
+        else:
+            raise ValueError(
+                "resolve_screened_coulomb_cutoff: bare_coulomb_cutoff and wfn.ecutwfc are both unavailable."
+            )
+    else:
+        bare_f = float(bare_ry)
+
+    raw_scr = getattr(head, "screened_coulomb_cutoff", None)
+    if raw_scr is None:
+        return bare_f, bare_f, False
+
+    try:
+        scr_f = float(raw_scr)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_invalid: got screened_coulomb_cutoff = {raw_scr!r}; "
+            "want a finite positive cutoff in Ry."
+        ) from exc
+    if not math.isfinite(scr_f) or scr_f <= 0.0:
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_invalid: got screened_coulomb_cutoff = {raw_scr!r}; "
+            "want a finite positive cutoff in Ry."
+        )
+    if scr_f > bare_f + 1e-12:
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_exceeds_bare: got screened_coulomb_cutoff = "
+            f"{scr_f:.6g} Ry > bare_coulomb_cutoff = {bare_f:.6g} Ry; "
+            "want screened_coulomb_cutoff <= bare_coulomb_cutoff."
+        )
+    if abs(scr_f - bare_f) <= 1e-12:
+        return bare_f, bare_f, False
+
+    # Split cutoff is active: gate unsupported mode combinations cleanly.
+    if bool(getattr(cfg, "bispinor", False) or getattr(cfg, "bispinor_mode", False)):
+        bgw = str(getattr(cfg, "bispinor_gw", "") or "").strip().lower()
+        if bgw != "bare_transverse":
+            raise ValueError(
+                f"GATE screened_coulomb_cutoff_bispinor_full: got bispinor = true with "
+                f"bispinor_gw = {bgw!r} and split screened_coulomb_cutoff = {scr_f:.6g} Ry; "
+                "want bispinor_gw = 'bare_transverse' (or unset screened_coulomb_cutoff)."
+            )
+    scr_src = str(
+        getattr(cfg, "screening_source", None)
+        or getattr(getattr(cfg, "screening", None), "source", None)
+        or ""
+    ).strip().lower()
+    if scr_src == "bgw_epsmat":
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_bgw_epsmat: screened_coulomb_cutoff = {scr_f:.6g} Ry "
+            "cannot be combined with screening_source = 'bgw_epsmat'."
+        )
+    diag = getattr(
+        getattr(cfg, "screening", None),
+        "diagrams",
+        getattr(cfg, "screening_diagrams", "w_rpa"),
+    )
+    diag_s = str(getattr(diag, "value", diag) or "w_rpa").strip().lower()
+    if diag_s != "w_rpa":
+        raise ValueError(
+            f"GATE screened_coulomb_cutoff_w_bse: screened_coulomb_cutoff = {scr_f:.6g} Ry "
+            f"requires screening_diagrams = 'w_rpa'; got {diag_s!r}."
+        )
+    return bare_f, scr_f, True
+
+
+def is_split_screened_coulomb(cfg, wfn=None, *, bare_ry: float | None = None) -> bool:
+    """Return True iff ``cfg`` uses a split ``screened_coulomb_cutoff < bare_coulomb_cutoff``."""
+    head = getattr(cfg, "head", None)
+    if getattr(head, "screened_coulomb_cutoff", None) is None:
+        return False
+    _, _, split = resolve_screened_coulomb_cutoff(cfg, wfn, bare_ry=bare_ry)
+    return split
+
+
+_ACTIVE_SCREENED_COULOMB: dict | None = None
+_PENDING_BISPINOR_CC_SCR = None
+
+
+def register_screened_coulomb(
+    V_q_scr,
+    *,
+    split: bool,
+    scr_ry: float | None = None,
+    bare_ry: float | None = None,
+    tensors_filename: str | None = None,
+) -> None:
+    """Register the active Stage 1 ``V_q_scr`` operator (or ``split=False`` identity marker)."""
+    global _ACTIVE_SCREENED_COULOMB
+    _ACTIVE_SCREENED_COULOMB = {
+        "V_q_scr": V_q_scr if split else None,
+        "split": bool(split),
+        "scr_ry": None if scr_ry is None else float(scr_ry),
+        "bare_ry": None if bare_ry is None else float(bare_ry),
+        "tensors_filename": None if tensors_filename is None else str(tensors_filename),
+    }
+
+
+def clear_screened_coulomb() -> None:
+    """Clear the active Stage 1 ``V_q_scr`` registry slot without deleting live consumer arrays."""
+    global _ACTIVE_SCREENED_COULOMB, _PENDING_BISPINOR_CC_SCR
+    _ACTIVE_SCREENED_COULOMB = None
+    _PENDING_BISPINOR_CC_SCR = None
+
+
+def _match_v_scr_shape(v_bare, v_scr):
+    """Return ``v_scr`` aligned to ``v_bare``'s wrapper kind (QirrOperator vs raw), or ``None``."""
+    from symmetry_maps import QirrOperator
+
+    if v_scr is None:
+        return None
+    bare_is_op = isinstance(v_bare, QirrOperator)
+    scr_is_op = isinstance(v_scr, QirrOperator)
+    if bare_is_op and scr_is_op:
+        if tuple(int(s) for s in v_scr.values.shape) == tuple(int(s) for s in v_bare.values.shape):
+            return v_scr
+        return None
+    if (not bare_is_op) and scr_is_op:
+        if tuple(int(s) for s in v_scr.values.shape) == tuple(int(s) for s in v_bare.shape):
+            return v_scr.values
+        return None
+    if bare_is_op and (not scr_is_op):
+        if tuple(int(s) for s in v_scr.shape) == tuple(int(s) for s in v_bare.values.shape):
+            import dataclasses as _dc
+            return _dc.replace(v_bare, values=v_scr)
+        return None
+    if tuple(int(s) for s in v_scr.shape) == tuple(int(s) for s in v_bare.shape):
+        return v_scr
+    return None
+
+
+def resolve_screened_coulomb(
+    V_q_bare,
+    *,
+    V_q_scr=None,
+    config=None,
+    meta=None,
+    tensors_filename: str | None = None,
+    mesh_xy=None,
+):
+    """Resolve ``(V_q_scr, is_split)`` for any screening consumer.
+
+    Zero-overhead fast path returns ``(V_q_bare, False)`` whenever
+    ``screened_coulomb_cutoff`` is unset or equal to ``bare_coulomb_cutoff``.
+    """
+    if V_q_scr is not None:
+        return V_q_scr, (V_q_scr is not V_q_bare)
+
+    head = getattr(config, "head", None) if config is not None else None
+    scr_cfg = getattr(head, "screened_coulomb_cutoff", None)
+    bare_cfg = getattr(head, "bare_coulomb_cutoff", None)
+    if config is not None and scr_cfg is None:
+        return V_q_bare, False
+    if config is not None and bare_cfg is not None and abs(float(scr_cfg) - float(bare_cfg)) <= 1e-12:
+        return V_q_bare, False
+
+    reg = _ACTIVE_SCREENED_COULOMB
+    if reg is not None:
+        scr_match = (scr_cfg is None) or (abs(float(scr_cfg) - float(reg["scr_ry"])) <= 1e-9)
+        if scr_match:
+            if not reg["split"]:
+                return V_q_bare, False
+            matched = _match_v_scr_shape(V_q_bare, reg["V_q_scr"])
+            if matched is not None:
+                return matched, True
+
+    if config is None:
+        return V_q_bare, False
+
+    # Fallback: load lazy/disk V_qmunu_scr from tensors_filename if available.
+    tpath = tensors_filename
+    if not tpath and reg is not None:
+        tpath = reg.get("tensors_filename")
+    if tpath and os.path.isfile(str(tpath)) and mesh_xy is not None:
+        from file_io.restart_bundle import DiskVStaticSource
+        from file_io.commit_state import open_h5_settled, rank0_read_payload
+        from symmetry_maps import QirrOperator
+
+        def _probe():
+            with open_h5_settled(str(tpath), "r") as f:
+                if "V_qmunu_scr" not in f or not bool(f.attrs.get("V_scr_ready", False)):
+                    return None
+                ds = f["V_qmunu_scr"]
+                return tuple(int(s) for s in ds.shape), str(ds.dtype)
+
+        info = rank0_read_payload(str(tpath), stage="vcoul.probe_v_scr", read=_probe, mesh=mesh_xy)
+        if info is not None:
+            ds_shape, ds_dt = info
+            bare_vals = V_q_bare.values if isinstance(V_q_bare, QirrOperator) else V_q_bare
+            if int(ds_shape[0]) == int(bare_vals.shape[0]):
+                from runtime.padding import padded_mu_extent
+                n_can = int(padded_mu_extent(int(ds_shape[-1]), mesh_xy))
+                disk_src = DiskVStaticSource(
+                    path=os.fspath(tpath),
+                    dataset_name="V_qmunu_scr",
+                    shape=(int(ds_shape[0]), n_can, n_can),
+                    dtype=np.dtype(ds_dt),
+                    mesh_xy=mesh_xy,
+                    mu_logical=int(ds_shape[-1]),
+                    n_can=n_can,
+                    disk_rows=tuple(range(int(ds_shape[0]))),
+                    mu_basis=getattr(meta, "mu_basis", None),
+                )
+                if isinstance(V_q_bare, QirrOperator):
+                    import dataclasses as _dc
+                    return _dc.replace(V_q_bare, values=disk_src), True
+                return disk_src, True
+
+    raise ValueError(
+        f"GATE screened_coulomb_missing_v_scr: config requests split "
+        f"screened_coulomb_cutoff = {scr_cfg!r} Ry, but V_q_scr was neither "
+        "passed explicitly, registered by Stage 1, nor present in the restart bundle."
+    )
+
+
+def _maybe_prespill_fit_factor_for_two_pass(zeta_io, *, return_host_spill: bool) -> None:
+    """Spill a live route-G device ``L_q`` once before 2-pass Stage 1E when 1-q host will run."""
+    if not hasattr(zeta_io, "contract_v"):
+        return
+    lq = getattr(zeta_io, "L_q", None)
+    if lq is None or not isinstance(lq, jax.Array):
+        return
+    from common.collectives import is_q_spill, spill_to_q_host
+    if is_q_spill(lq):
+        return
+    st = getattr(zeta_io, "store", None)
+    q_cnt = int(getattr(st, "Q", 1)) if st is not None else 1
+    if q_cnt <= 1 and not return_host_spill:
+        return
+    should_spill = bool(return_host_spill)
+    if not should_spill:
+        try:
+            from common.gpu_utils import shared_device_room
+            mesh = getattr(zeta_io, "mesh", None)
+            ranks = max(1, int(mesh.size)) if mesh is not None else 1
+            qm_bytes = int(lq.size) * int(lq.dtype.itemsize) // ranks
+            room = int(shared_device_room("isdf two_pass v_q prespill"))
+            # 1-q host path runs whenever L_q + V + workspace exceeds live room.
+            if 3 * qm_bytes > room:
+                should_spill = True
+        except Exception:
+            should_spill = False
+    if should_spill:
+        zeta_io.L_q = spill_to_q_host(lq, delete=True)
+
+
 def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
                           mesh_xy, print_fn=print):
     """The four-current V_q's CC tile from the charge fit's live ζ; closes it."""
+    global _PENDING_BISPINOR_CC_SCR
     from .v_q_bispinor import compute_bispinor_cc_tile
+    from .v_q_g_flat import compute_all_V_q_g_flat
     bvec, vcoul_cutoff_ry = _vcoul_bvec_and_cutoff(cfg, wfn)
+    bare_ry, scr_ry, split_v_scr = resolve_screened_coulomb_cutoff(
+        cfg, wfn, bare_ry=vcoul_cutoff_ry
+    )
+    _PENDING_BISPINOR_CC_SCR = None
+    _cent_idx_np = (
+        np.asarray(jax.device_get(centroid_indices), dtype=np.int32)
+        if centroid_indices is not None else None
+    )
     try:
+        if split_v_scr:
+            _maybe_prespill_fit_factor_for_two_pass(zeta_g, return_host_spill=False)
+            _saved_pending = getattr(zeta_g, "pending_file", None)
+            if hasattr(zeta_g, "pending_file"):
+                zeta_g.pending_file = None
+            try:
+                with timing.section("gw_jax.V_q_compute_cc_scr"):
+                    v_scr_cc, _ = compute_all_V_q_g_flat(
+                        zeta_g,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=bvec, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy, sys_dim=meta.sys_dim,
+                        bare_coulomb_cutoff_ry=scr_ry,
+                        bdot=(np.asarray(wfn.bdot, dtype=np.float64)
+                              if meta.sys_dim == 0 else None),
+                        g_chunk=(int(cfg.memory.vq_g_chunk_size)
+                                 if cfg.memory.vq_g_chunk_size > 0 else None),
+                        sym=sym,
+                        centroid_indices=_cent_idx_np,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                        consume_fit_factor=False,
+                        retain_wedge=True,
+                        write_g0=False,
+                        capture_bare_lr_channels=False,
+                        capture_head_channel=False,
+                        capture_vq_lr=False,
+                        pre_unfold_name="V_qmunu_scr",
+                    )
+                _PENDING_BISPINOR_CC_SCR = v_scr_cc
+            finally:
+                if hasattr(zeta_g, "pending_file"):
+                    zeta_g.pending_file = _saved_pending
         with timing.section("gw_jax.V_q_compute_cc"):
             return compute_bispinor_cc_tile(
                 zeta_g, mesh_xy=mesh_xy, kgrid=meta.kgrid,
                 fft_grid=meta.fft_grid, bvec=bvec,
                 cell_volume=meta.cell_volume, sys_dim=meta.sys_dim,
                 n_rmu_C=int(meta.n_rmu),
-                bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
+                bare_coulomb_cutoff_ry=bare_ry,
                 bdot=(np.asarray(wfn.bdot, dtype=np.float64)
                       if meta.sys_dim == 0 else None),
                 g_chunk=(int(cfg.memory.vq_g_chunk_size)
                          if cfg.memory.vq_g_chunk_size > 0 else None),
                 sym=sym,
-                centroid_C_idx=(np.asarray(jax.device_get(centroid_indices),
-                                           dtype=np.int32)
-                                if centroid_indices is not None else None),
+                centroid_C_idx=_cent_idx_np,
                 centroid_lattice_C=meta.mu_basis.lattice,
                 mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
                 print_fn=print_fn)
@@ -283,6 +587,10 @@ def _compute_photon_vq(
     log.debug(f"\n  [bispinor] V_q^{{μ_L,ν_L}} → {bispinor_h5_path}")
     from contextlib import nullcontext
     from .v_q_bispinor import BispinorFitV
+    global _PENDING_BISPINOR_CC_SCR
+    bare_ry, scr_ry, split_v_scr = resolve_screened_coulomb_cutoff(
+        cfg, wfn, bare_ry=vcoul_cutoff_ry
+    )
     # Tiles the fits formed from their live ζ; a family accepted for reuse is
     # read from its ζ files.
     fit_v = zeta_h5_path if isinstance(zeta_h5_path, BispinorFitV) else None
@@ -296,6 +604,7 @@ def _compute_photon_vq(
     opened = lambda path, skip, lat_off: (
         nullcontext() if skip
         else ZetaLoader(path, mesh=mesh_xy, centroid_lattice=lat_off))
+    V_q_scr_raw = None
     with timing.section("gw_jax.V_q_compute"), \
          jax_profile.trace_section("V_q_compute_bispinor"):
         from .v_q_bispinor import compute_V_q_bispinor_g_flat_to_h5
@@ -308,6 +617,34 @@ def _compute_photon_vq(
                     raise ValueError(
                         f"{_zt_path} has n_rmu_disk={int(_zt.n_rmu_disk)}, "
                         f"expected n_rmu_T={n_rmu_T} from {_cents_curr_path}.")
+            if split_v_scr:
+                if _PENDING_BISPINOR_CC_SCR is not None:
+                    V_q_scr_raw = _PENDING_BISPINOR_CC_SCR
+                    _PENDING_BISPINOR_CC_SCR = None
+                elif zc is not None:
+                    from .v_q_g_flat import compute_all_V_q_g_flat
+                    V_q_scr_raw, _ = compute_all_V_q_g_flat(
+                        zc,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=bvec, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy, sys_dim=meta.sys_dim,
+                        bare_coulomb_cutoff_ry=scr_ry,
+                        bdot=(np.asarray(wfn.bdot, dtype=np.float64)
+                              if meta.sys_dim == 0 else None),
+                        g_chunk=(int(cfg.memory.vq_g_chunk_size)
+                                 if cfg.memory.vq_g_chunk_size > 0 else None),
+                        sym=sym,
+                        centroid_indices=_cent_C_idx_for_orchestrator,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                        consume_fit_factor=False,
+                        retain_wedge=True,
+                        write_g0=False,
+                        capture_bare_lr_channels=False,
+                        capture_head_channel=False,
+                        capture_vq_lr=False,
+                        pre_unfold_name="V_qmunu_scr",
+                    )
             bispinor_v, photon_g0_vectors = compute_V_q_bispinor_g_flat_to_h5(
                 zeta_C_loader=zc,
                 zeta_T_loaders=(zt1, zt2, zt3),
@@ -317,7 +654,7 @@ def _compute_photon_vq(
                 cell_volume=meta.cell_volume,
                 sys_dim=meta.sys_dim,
                 n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T,
-                bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
+                bare_coulomb_cutoff_ry=bare_ry,
                 bdot=(np.asarray(wfn.bdot, dtype=np.float64)
                        if meta.sys_dim == 0 else None),
                 g_chunk=(int(cfg.memory.vq_g_chunk_size)
@@ -344,6 +681,13 @@ def _compute_photon_vq(
     else:
         from file_io.restart_bundle import read_photon_charge
         V_q_raw = read_photon_charge(bispinor_v, mesh_xy, retain_wedge=True)
+    if not split_v_scr:
+        V_q_scr_raw = V_q_raw
+    elif V_q_scr_raw is None:
+        raise ValueError(
+            "GATE screened_coulomb_missing_v_scr: bispinor bare_transverse split "
+            "screened_coulomb_cutoff failed to produce V_q_scr."
+        )
     # Both views stay on the canonical file carrier, as on the scalar route:
     # Validation and restart I/O keep this order; the final wedge seam packs.
     G0_all = photon_g0_vectors[0]
@@ -356,17 +700,24 @@ def _compute_photon_vq(
         raise NotImplementedError(
             "mc_average_placement is not wired on the bispinor route.  Run "
             "with bispinor = false, or leave mc_average_placement = off.")
-    return V_q_raw, G0_all, head_channel, photon_g0_vectors
+    return V_q_raw, V_q_scr_raw, G0_all, head_channel, photon_g0_vectors
 
 
 def _compute_scalar_vq(
         bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
         vcoul_cutoff_ry, wfn, zeta_h5_path, *, write_v_file: bool = True,
         return_host_spill: bool = False):
-    """Produce the scalar Coulomb operator and its live head views."""
+    """Produce the scalar Coulomb operator (and optional split ``V_q_scr``) and live head views."""
     from .compute_vcoul import compute_all_V_q
     from .v_q_g_flat import compute_all_V_q_g_flat
     import contextlib
+    bare_ry, scr_ry, split_v_scr = resolve_screened_coulomb_cutoff(
+        cfg, wfn, bare_ry=vcoul_cutoff_ry
+    )
+    _adot = (
+        np.asarray(wfn.adot, dtype=np.float64)
+        if getattr(wfn, "adot", None) is not None else None
+    )
     # The μ-batch fit's ZetaG (Z store + C⁺) stands in for the file reader.
     _zeta_ctx = (contextlib.nullcontext(zeta_h5_path)
                  if hasattr(zeta_h5_path, 'contract_v')
@@ -382,6 +733,7 @@ def _compute_scalar_vq(
         and _basis is not None
         and not getattr(_basis, 'is_identity', False)
     )
+    V_q_scr_raw = None
     try:
         with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
             with _zeta_ctx as zeta_io:
@@ -403,8 +755,59 @@ def _compute_scalar_vq(
                     _lr_wfn_id = str(_vc_wfn_fp(wfn))
                 except Exception:
                     _lr_wfn_id = None
-                if _keep_packed_v and getattr(zeta_io, 'zeta_layout', None) == 'G_flat':
-                    _g_chunk = int(cfg.memory.vq_g_chunk_size)
+                _g_chunk = int(cfg.memory.vq_g_chunk_size)
+                _is_gflat = getattr(zeta_io, 'zeta_layout', None) == 'G_flat'
+                if split_v_scr:
+                    if not _is_gflat:
+                        raise NotImplementedError(
+                            "screened_coulomb_cutoff requires G_flat zeta layout; "
+                            f"got {getattr(zeta_io, 'zeta_layout', None)!r}."
+                        )
+                    # Spill live device L_q once before Pass 1 when 1-q host will run.
+                    _maybe_prespill_fit_factor_for_two_pass(
+                        zeta_io, return_host_spill=bool(return_host_spill)
+                    )
+                    log.info(
+                        f"  [V_q 2-pass] screened_coulomb_cutoff = {scr_ry:.2f} Ry "
+                        f"< bare_coulomb_cutoff = {bare_ry:.2f} Ry: Pass 1 (V_q_scr) -> Pass 2 (V_q_bare)"
+                    )
+                    # Pass 1 (V_q_scr): detach pending_file so zeta_q.h5 is NOT written yet;
+                    # skip high-G zero tiles; do NOT consume L_q or capture bare LR/head/vq_lr.
+                    _saved_pending = getattr(zeta_io, "pending_file", None)
+                    if hasattr(zeta_io, "pending_file"):
+                        zeta_io.pending_file = None
+                    try:
+                        with timing.section("gw_jax.V_q_scr_compute"):
+                            V_q_scr_raw, _ = compute_all_V_q_g_flat(
+                                zeta_io,
+                                kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                                bvec=bvec, cell_volume=meta.cell_volume,
+                                mesh_xy=mesh_xy,
+                                sys_dim=meta.sys_dim,
+                                bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                                    if meta.sys_dim == 0 else None,
+                                bare_coulomb_cutoff_ry=scr_ry,
+                                bgw_v_grid_fn=None,
+                                mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                                g_chunk=(_g_chunk if _g_chunk > 0 else None),
+                                sym=sym,
+                                centroid_indices=_cent_idx_np,
+                                centroid_lattice=meta.mu_basis.lattice,
+                                consume_fit_factor=False,
+                                retain_wedge=True,
+                                return_host_spill=bool(return_host_spill),
+                                keep_packed_v=_keep_packed_v,
+                                write_g0=False,
+                                capture_bare_lr_channels=False,
+                                capture_head_channel=False,
+                                capture_vq_lr=False,
+                                pre_unfold_name="V_qmunu_scr",
+                            )
+                    finally:
+                        if hasattr(zeta_io, "pending_file"):
+                            zeta_io.pending_file = _saved_pending
+                    # Pass 2 (V_q_bare): pending_file restored; writes zeta once if requested,
+                    # captures G0, W0_lr_bare, head_channel, zeta_vq_lr, and frees L_q.
                     V_q_raw, G0_all = compute_all_V_q_g_flat(
                         zeta_io,
                         kgrid=meta.kgrid, fft_grid=meta.fft_grid,
@@ -413,7 +816,7 @@ def _compute_scalar_vq(
                         sys_dim=meta.sys_dim,
                         bdot=np.asarray(wfn.bdot, dtype=np.float64)
                             if meta.sys_dim == 0 else None,
-                        bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
+                        bare_coulomb_cutoff_ry=bare_ry,
                         bgw_v_grid_fn=bgw_v_grid_fn,
                         mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
                         g_chunk=(_g_chunk if _g_chunk > 0 else None),
@@ -423,11 +826,43 @@ def _compute_scalar_vq(
                         consume_fit_factor=True,
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
-                        keep_packed_v=True,
+                        keep_packed_v=_keep_packed_v,
                         centroid_md5=_lr_cent_md5,
                         zeta_cutoff=_lr_zcut_ry,
                         wfn_id=_lr_wfn_id,
+                        write_g0=True,
+                        capture_bare_lr_channels=True,
+                        capture_head_channel=True,
+                        capture_vq_lr=True,
+                        pre_unfold_name="V_qmunu",
+                        adot=_adot,
                     )
+                elif _is_gflat:
+                    V_q_raw, G0_all = compute_all_V_q_g_flat(
+                        zeta_io,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=bvec, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy,
+                        sys_dim=meta.sys_dim,
+                        bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                            if meta.sys_dim == 0 else None,
+                        bare_coulomb_cutoff_ry=bare_ry,
+                        bgw_v_grid_fn=bgw_v_grid_fn,
+                        mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                        g_chunk=(_g_chunk if _g_chunk > 0 else None),
+                        sym=sym,
+                        centroid_indices=_cent_idx_np,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        consume_fit_factor=True,
+                        retain_wedge=True,
+                        return_host_spill=bool(return_host_spill),
+                        keep_packed_v=_keep_packed_v,
+                        centroid_md5=_lr_cent_md5,
+                        zeta_cutoff=_lr_zcut_ry,
+                        wfn_id=_lr_wfn_id,
+                        adot=_adot,
+                    )
+                    V_q_scr_raw = V_q_raw
                 else:
                     V_q_raw, G0_all = compute_all_V_q(
                         zeta_io,
@@ -438,16 +873,17 @@ def _compute_scalar_vq(
                         bdot=np.asarray(wfn.bdot, dtype=np.float64)
                             if meta.sys_dim == 0 else None,
                         mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
-                        bare_coulomb_cutoff=vcoul_cutoff_ry,
+                        bare_coulomb_cutoff=bare_ry,
                         bgw_v_grid_fn=bgw_v_grid_fn,
                         sym=sym,
                         centroid_indices=_cent_idx_np,
                         centroid_lattice=meta.mu_basis.lattice,
-                        g_chunk_size=int(cfg.memory.vq_g_chunk_size),
+                        g_chunk_size=_g_chunk,
                         consume_fit_factor=True,
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                     )
+                    V_q_scr_raw = V_q_raw
                     # Enrich bare LR capture from compute_all_V_q with full provenance stamps.
                     from .restart_q_storage import (
                         deposit_bare_lr_channels as _dep_lr,
@@ -467,12 +903,12 @@ def _compute_scalar_vq(
                     zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
                     mesh_xy=mesh_xy, sym=sym,
                     centroid_indices=_cent_idx_np,
-                    vcoul_cutoff_ry=vcoul_cutoff_ry,
+                    vcoul_cutoff_ry=bare_ry,
                     print_fn=print_fn)
     finally:
         if hasattr(zeta_h5_path, 'contract_v'):
             zeta_h5_path.close()
-    return V_q_raw, G0_all, head_channel
+    return V_q_raw, V_q_scr_raw, G0_all, head_channel
 
 
 _COULOMB_AHEAD: dict = {}
@@ -1854,9 +2290,8 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 	rank0_transaction(base_path, stage="zeta_flush", write=_fsync_all)
 
 
-def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False):
-	"""Produce bare Coulomb and head views; see docs/theory/bispinor-gw.md#dyson."""
-	from .compute_vcoul import compute_all_V_q
+def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False, return_v_scr: bool = False):
+	"""Produce bare Coulomb (and optional split ``V_q_scr``) and head views; see docs/theory/bispinor-gw.md#dyson."""
 	photon_g0_vectors = None
 
 	_flush_zeta_files_if_disk(zeta_h5_path, cfg, mesh=mesh_xy)
@@ -1869,13 +2304,16 @@ def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=pr
 	        # The four-current tiles read the charge ζ file the fit wrote.
 	        zeta_h5_path.close()
 	        zeta_h5_path = zeta_h5_path.path
-	    (V_q_raw, G0_all, head_channel, photon_g0_vectors) = _compute_photon_vq(
+	    (V_q_raw, V_q_scr_raw, G0_all, head_channel, photon_g0_vectors) = _compute_photon_vq(
 	        bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym, vcoul_cutoff_ry, wfn,
 	        zeta_T_paths, zeta_dir, zeta_h5_path, write_v_file=write_v_file)
 	else:
-	    (V_q_raw, G0_all, head_channel) = _compute_scalar_vq(
+	    (V_q_raw, V_q_scr_raw, G0_all, head_channel) = _compute_scalar_vq(
 	        bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
 	        vcoul_cutoff_ry, wfn, zeta_h5_path, write_v_file=write_v_file,
 	        return_host_spill=bool(return_host_spill))
-	return _finalize_vq_views(
+	V_q_fin, G0_fin, hc_fin, pg0_fin = _finalize_vq_views(
 	    G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn)
+	if return_v_scr:
+	    return V_q_fin, (V_q_fin if V_q_scr_raw is V_q_raw else V_q_scr_raw), G0_fin, hc_fin, pg0_fin
+	return V_q_fin, G0_fin, hc_fin, pg0_fin

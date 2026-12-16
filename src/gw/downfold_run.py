@@ -1623,7 +1623,12 @@ def run_downfold(
         BAND_WINDOW_SCHEMA_VERSION,
         COULOMB_POLICY_DATASET,
         LR_CHANNELS_GROUP,
+        R_MU_FFT_IDX_DATASET,
+        SYM_MATRICES_DATASET,
+        ZETA_CUTOFF_RY_DATASET,
+        ZETA_FIT_PROVENANCE_DATASET,
         ZETA_FIT_WINDOWS_DATASET,
+        ZETA_VQ_LR_GROUP,
         _shape_receipt_attrs,
         format_coulomb_policy,
     )
@@ -2183,6 +2188,27 @@ def run_downfold(
                     "fix: ensure w0_lr_file was built for this exact parent restart bundle."
                 )
 
+        vq_lr_meta = geom.get("zeta_vq_lr_meta")
+        vq_lr_slot_by_qfull: dict[int, int] = {}
+        if vq_lr_meta is not None:
+            if int(vq_lr_meta.get("n_rmu_logical", mu_L)) != mu_L:
+                raise ValueError(
+                    f"GATE downfold_zeta_vq_lr_mu_mismatch: parent zeta_vq_lr has "
+                    f"n_rmu_logical={vq_lr_meta.get('n_rmu_logical')} != parent mu_L={mu_L}."
+                )
+            _kg_vq = np.asarray(kgrid, dtype=np.int64)
+            _vq_q = np.asarray(vq_lr_meta["q_frac"], dtype=np.float64)
+            for si in range(int(_vq_q.shape[0])):
+                qi_xyz = np.rint(_vq_q[si] * _kg_vq).astype(np.int64) % _kg_vq
+                q_flat = int(qi_xyz[0] * (_kg_vq[1] * _kg_vq[2]) + qi_xyz[1] * _kg_vq[2] + qi_xyz[2])
+                vq_lr_slot_by_qfull[q_flat] = si
+            if len(vq_lr_slot_by_qfull) != int(vq_lr_meta["n_q"]) or not set(vq_lr_slot_by_qfull).issubset(q_slots_set):
+                raise ValueError(
+                    f"GATE downfold_zeta_vq_lr_q_mismatch: got: zeta_vq_lr carries "
+                    f"{len(vq_lr_slot_by_qfull)}/{vq_lr_meta['n_q']} q slots matching parent q_slots "
+                    f"({len(q_slots_set)}); want: every zeta_vq_lr q slot covered by parent Q wedge."
+                )
+
         # Optional sibling zeta_q.h5 streaming (zero T_store!)
         from file_io.commit_state import agreed_path_exists
 
@@ -2332,6 +2358,7 @@ def run_downfold(
                 + nk_tot * nb_parent * 8
                 + (mu_S * 16 if g0_L_dev is not None else 0)
                 + (int(lr_meta["n_q"]) * int(lr_meta["n_L"]) * mu_S * 16 if lr_meta is not None else 0)
+                + (int(vq_lr_meta["n_q"]) * mu_S * int(vq_lr_meta["nG_lr"]) * 16 if vq_lr_meta is not None else 0)
             )
 
             px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -2401,6 +2428,36 @@ def run_downfold(
                         dtype="S",
                     ),
                 )
+                _zfit_meta = geom.get("zeta_fit_metadata") or {}
+                if _zfit_meta.get("zeta_fit_provenance") is not None:
+                    dst_io.write_attr(
+                        ZETA_FIT_PROVENANCE_DATASET,
+                        np.asarray(str(_zfit_meta["zeta_fit_provenance"]).encode("utf-8"), dtype="S"),
+                    )
+                _child_zcut = _zfit_meta.get("zeta_cutoff_ry")
+                if _child_zcut is None and vq_lr_meta is not None:
+                    _child_zcut = vq_lr_meta.get("zeta_cutoff_ry")
+                if _child_zcut is not None:
+                    dst_io.write_attr(ZETA_CUTOFF_RY_DATASET, np.float64(_child_zcut))
+                dst_io.write_attr(
+                    R_MU_FFT_IDX_DATASET,
+                    np.ascontiguousarray(indices_S, dtype=np.int32),
+                )
+                dst_io.stamp_dataset_attrs(
+                    R_MU_FFT_IDX_DATASET,
+                    {
+                        "centroid_lattice": np.asarray(lattice_S, dtype=np.int64),
+                        "fft_grid": np.asarray(fft_grid, dtype=np.int64),
+                    },
+                )
+                _child_sym_mats = _zfit_meta.get("sym_matrices")
+                if _child_sym_mats is None:
+                    _child_sym_mats = sym_mats_spatial
+                if _child_sym_mats is not None:
+                    dst_io.write_attr(
+                        SYM_MATRICES_DATASET,
+                        np.ascontiguousarray(_child_sym_mats, dtype=np.int32),
+                    )
 
                 # Pre-create ALL child datasets upfront (early_alloc=True enables async_contig POSIX)
                 for name in geom["present"]:
@@ -2453,6 +2510,13 @@ def run_downfold(
                     dst_io.create_dataset(
                         f"{LR_CHANNELS_GROUP}/Ft",
                         shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
+                        dtype=np.complex128,
+                        early_alloc=True,
+                    )
+                if vq_lr_meta is not None:
+                    dst_io.create_dataset(
+                        f"{ZETA_VQ_LR_GROUP}/zeta",
+                        shape=(int(vq_lr_meta["n_q"]), mu_S, int(vq_lr_meta["nG_lr"])),
                         dtype=np.complex128,
                         early_alloc=True,
                     )
@@ -2545,6 +2609,13 @@ def run_downfold(
                         if (zl_src is not None and out_zeta_staging)
                         else None
                     )
+                    z_contract_q = z_slice_g0 = zero_i32 = None
+                    if dst_zeta_io is not None or vq_lr_meta is not None:
+                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(
+                            mesh_xy, mu_L, scatter_xy=(mu_S_pad % world_m == 0),
+                        )
+                        rep_sh = NamedSharding(mesh_xy, P())
+                        zero_i32 = device_put_process_local(np.int32(0), rep_sh)
                     if dst_zeta_io is not None:
                         dst_zeta_io.create_dataset(
                             "zeta_q_G",
@@ -2552,11 +2623,6 @@ def run_downfold(
                             dtype=np.complex128,
                             early_alloc=True,
                         )
-                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(
-                            mesh_xy, mu_L, scatter_xy=(mu_S_pad % world_m == 0),
-                        )
-                        rep_sh = NamedSharding(mesh_xy, P())
-                        zero_i32 = device_put_process_local(np.int32(0), rep_sh)
 
                     lr_reader = ext_lr_io if ext_lr_io is not None else src_io
 
@@ -2842,6 +2908,28 @@ def run_downfold(
                                             delete=True,
                                         )
 
+                                    if vq_lr_meta is not None and q_full in vq_lr_slot_by_qfull:
+                                        vq_slot = vq_lr_slot_by_qfull[q_full]
+                                        _stream_transport_zeta_1q(
+                                            src_io=src_io,
+                                            src_dset=f"{ZETA_VQ_LR_GROUP}/zeta",
+                                            dst_io=dst_io,
+                                            dst_dset=f"{ZETA_VQ_LR_GROUP}/zeta",
+                                            q_src=vq_slot,
+                                            q_dst=vq_slot,
+                                            T_all=T_q,
+                                            q_T_dev=zero_i32,
+                                            mu_L=mu_L,
+                                            mu_L_pad=mu_L_pad,
+                                            mu_S=mu_S,
+                                            ngkmax=int(vq_lr_meta["nG_lr"]),
+                                            mesh_xy=mesh_xy,
+                                            contract_q=z_contract_q,
+                                            slice_g0=z_slice_g0,
+                                            capture_g0=False,
+                                            fin_checks_out=pending_zeta_checks,
+                                        )
+
                                     if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
                                         z_slot = zeta_slot_by_qfull[q_full]
                                         g0_cap = _stream_transport_zeta_1q(
@@ -2910,6 +2998,30 @@ def run_downfold(
                         if lr_series is not None:
                             lr_attrs[W_SERIES_ATTR] = str(lr_series)
                         dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
+                    if vq_lr_meta is not None:
+                        dst_io.write_attr(
+                            f"{ZETA_VQ_LR_GROUP}/gvec",
+                            np.ascontiguousarray(vq_lr_meta["gvec"], dtype=np.int32),
+                        )
+                        dst_io.write_attr(
+                            f"{ZETA_VQ_LR_GROUP}/q_frac",
+                            np.ascontiguousarray(vq_lr_meta["q_frac"], dtype=np.float64),
+                        )
+                        vq_lr_attrs = {
+                            "alpha": float(vq_lr_meta["alpha"]),
+                            "eps_lr": float(vq_lr_meta["eps_lr"]),
+                            "e_cut_fit": float(vq_lr_meta["e_cut_fit"]),
+                            "n_z": int(vq_lr_meta["n_z"]),
+                            "bvec": np.ascontiguousarray(vq_lr_meta["bvec"], dtype=np.float64),
+                            "adot": np.ascontiguousarray(vq_lr_meta["adot"], dtype=np.float64),
+                            "cell_volume": float(vq_lr_meta["cell_volume"]),
+                            "zeta_cutoff_ry": float(vq_lr_meta["zeta_cutoff_ry"]),
+                            "n_rmu_logical": int(mu_S),
+                            "q_storage": str(
+                                vq_lr_meta.get("q_storage", "ibz" if store_child_wedge else "full")
+                            ),
+                        }
+                        dst_io.stamp_dataset_attrs(ZETA_VQ_LR_GROUP, vq_lr_attrs)
                 if zl_src is not None:
                     try:
                         zl_src.close()

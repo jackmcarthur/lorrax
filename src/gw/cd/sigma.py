@@ -2168,10 +2168,23 @@ def compute_sigma_c_cd_omega_grid(
         use_face_dyson = (_routed != "local")
         dyson_backend = "distributed" if use_face_dyson else "auto"
 
+    V_q_scr = cd_handle.get("V_q_scr", V_q)
+    if V_q_scr is V_q:
+        v_scr_irr = v_irr
+    else:
+        v_scr_raw = V_q_scr.values if hasattr(V_q_scr, "unfold") else V_q_scr
+        from common import collectives as _cd_coll
+        if _cd_coll.is_host_spill(v_scr_raw):
+            v_scr_raw = _cd_coll.restore_any_host_spill(v_scr_raw, consume=False)
+        v_scr_irr = (
+            meta.mu_basis.pack_operator(v_scr_raw, spec=P(None, "x", "y"))
+            if int(v_scr_raw.shape[-1]) != n else v_scr_raw
+        )
+
     sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
-    h_irr, _, negative, support = sqrt_v(v_irr)
+    h_irr, _, negative, support = sqrt_v(v_scr_irr)
     if bool(np.any(host(negative))):
-        raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q")
+        raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q_scr")
     QZ = qz_flat_programs(mesh_xy, nq_irr=nq_irr, n=n)
     slot_idx_dev = _rep(slot_to_pirr)
     face3_spec = P(None, "x", "y")

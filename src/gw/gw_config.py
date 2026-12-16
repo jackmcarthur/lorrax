@@ -2634,6 +2634,10 @@ def _input_head(
         use_bgw_vcoul=bool(params["use_bgw_vcoul"]),
         bgw_vcoul_file=(str(params["bgw_vcoul_file"]) or None),
         bgw_vcoul_sym_wfn=(str(params["bgw_vcoul_sym_wfn"]) or None),
+        screened_coulomb_cutoff=(
+            None if params.get("screened_coulomb_cutoff") is None
+            else float(params["screened_coulomb_cutoff"])
+        ),
     )
     return (head, _resolved_do_g0)
 
@@ -3457,16 +3461,6 @@ def read_lorrax_input(filename: str) -> dict:
         else:
             params = dict(_DEFAULTS)
             params[_DECK_NAMED_KEYS] = frozenset()
-    if params.get("screened_coulomb_cutoff") is not None:
-        raise ValueError(
-            "GATE screened_coulomb_cutoff_unwired: got: "
-            f"screened_coulomb_cutoff = {params['screened_coulomb_cutoff']!r}; "
-            "want: unset (not wired into the ISDF GW driver and would be silently ignored); "
-            "why: ISDF GW constructs W in the centroid basis built from `zeta_cutoff` and "
-            "`bare_coulomb_cutoff`; "
-            "fix: remove `screened_coulomb_cutoff` and use `zeta_cutoff` / "
-            "`bare_coulomb_cutoff` instead (or `epsmat_ecut` in an [epsmat] deck for BGW export)."
-        )
     _require_sys_dim(params, filename)
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
@@ -4081,6 +4075,7 @@ class HeadConfig:
     use_bgw_vcoul: bool
     bgw_vcoul_file: str | None
     bgw_vcoul_sym_wfn: str | None
+    screened_coulomb_cutoff: float | None = None
 
     @property
     def analytic_q0_sphere(self) -> bool:

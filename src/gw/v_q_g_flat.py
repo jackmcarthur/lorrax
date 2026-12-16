@@ -63,9 +63,24 @@ if TYPE_CHECKING:                       # pragma: no cover — typing only
 _Q_TILE_KERNEL_CACHE: dict = {}
 
 
+def _active_v_chunks(v_arr: np.ndarray, ngkmax: int, g_chunk: int) -> tuple[int, ...] | None:
+    """Return active G-chunk indices where ``v_arr[:, g0:g1]`` has any nonzero weight, or ``None`` if all are active."""
+    n_chunks = -(-int(ngkmax) // int(g_chunk))
+    active = []
+    for i in range(n_chunks):
+        g0 = i * int(g_chunk)
+        g1 = min(int(ngkmax), g0 + int(g_chunk))
+        if np.any(v_arr[:, g0:g1]):
+            active.append(i)
+    if len(active) == n_chunks:
+        return None
+    return tuple(active)
+
+
 def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
                         ngkmax: int, g_chunk: int, q_tile: int,
-                        *, write_g0: bool, same_zeta: bool):
+                        *, write_g0: bool, same_zeta: bool,
+                        active_chunks: tuple[int, ...] | None = None):
     """Compile-once kernel: contract one q-tile into the (V_acc, g0_acc) buffers.
 
     Single signature handles both:
@@ -105,7 +120,8 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
     one the whole-face kernel ran, bit for bit.
     """
     key = (id(mesh_xy), int(n_rmu_L), int(n_rmu_R), int(ngkmax),
-           int(g_chunk), int(q_tile), bool(write_g0), bool(same_zeta))
+           int(g_chunk), int(q_tile), bool(write_g0), bool(same_zeta),
+           active_chunks)
     hit = _Q_TILE_KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -166,8 +182,15 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
             L_w = jnp.conj(L_panel) * v_chunk[None, :]
             return V_carry + L_w @ R_panel.T, None
 
+        if active_chunks is not None and len(active_chunks) == 0:
+            return V0
+        chunk_sched = (
+            jnp.arange(n_chunks, dtype=jnp.int32)
+            if active_chunks is None
+            else jnp.asarray(active_chunks, dtype=jnp.int32)
+        )
         V_blk, _ = jax.lax.scan(
-            _g_chunk_body, V0, jnp.arange(n_chunks, dtype=jnp.int32),
+            _g_chunk_body, V0, chunk_sched,
             unroll=1)
         return V_blk
 
@@ -643,15 +666,28 @@ def _head_shell(n_q, *slot_lists):
     """Route G's kept columns: per stored q, the slots its head consumers read.
 
     Slot 0 first (the full-zone g0 reads ``shell[..., 0]``), then every other
-    slot named by ``slot_lists`` — the one-leg sources
-    (:func:`_one_leg_columns`) and the head channel's argmin |q+G| set
-    (``vcoul.head_slot_table(...).sel``); ``None`` entries are skipped.
-    Padded by repeating slot 0.  ``(n_q, n_shell)`` int32.
+    non-negative slot named by ``slot_lists`` — negative sentinels (``-1`` for
+    outside-sphere G vectors) are filtered out before ``np.unique`` so slot 0
+    stays at index 0.  Nested tuple/list entries in ``slot_lists`` are unpacked;
+    ``None`` entries are skipped.  Padded by repeating slot 0.  ``(n_q, n_shell)`` int32.
     """
-    need = [np.unique(np.concatenate(
-        [np.zeros(1, np.int32)]
-        + [np.asarray(l[q], np.int32).ravel() for l in slot_lists
-           if l is not None])) for q in range(int(n_q))]
+    flat_lists = []
+    for item in slot_lists:
+        if item is None:
+            continue
+        if isinstance(item, (tuple, list)):
+            flat_lists.extend(x for x in item if x is not None)
+        else:
+            flat_lists.append(item)
+    need = []
+    for q in range(int(n_q)):
+        parts = [np.zeros(1, np.int32)]
+        for l in flat_lists:
+            arr = np.asarray(l[q], np.int32).ravel()
+            arr = arr[arr >= 0]
+            if arr.size:
+                parts.append(arr)
+        need.append(np.unique(np.concatenate(parts)))
     out = np.zeros((int(n_q), max(len(c) for c in need)), dtype=np.int32)
     for q, c in enumerate(need):
         out[q, :len(c)] = c                        # sorted: slot 0 first
@@ -1186,6 +1222,7 @@ def _compute_V_q_g_flat_one_tile(
     consume_fit_factor: bool = False,
     return_host_spill: bool = False,
     keep_packed_v: bool = False,
+    pre_unfold_name: str = "V_qmunu",
 ) -> tuple[jax.Array, jax.Array | None]:
     """Contract one q-parent V tile and its separately transported full-q G=0 leg.
 
@@ -1200,7 +1237,7 @@ def _compute_V_q_g_flat_one_tile(
               is_charge_cc=is_charge_cc, write_g0=write_g0,
               one_leg_action=one_leg_action, source_component=source_component,
               head_slots=head_slots, extra_shell_slots=extra_shell_slots,
-              timing_label=timing_label)],
+              timing_label=timing_label, pre_unfold_name=pre_unfold_name)],
         kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy, g_chunk=g_chunk,
         sym=sym, centroid_indices=centroid_indices,
         centroid_lattice=centroid_lattice, qgrid_policy=qgrid_policy,
@@ -1462,10 +1499,13 @@ def _compute_V_q_g_flat_tiles(
         per_q = 16.0 * sum(mu_pad) * ngkmax / mesh_xy.devices.size
 
         compiled_q_tiles = {}
+        for s in specs:
+            s['active_chunks'] = _active_v_chunks(s['v'], ngkmax, g_chunk)
 
         def _q_tile_key(s, c):
             return (int(c), int(s['nL']), int(s['nR']),
-                    bool(s['write_g0'] and not use_ibz), bool(s['same_zeta']))
+                    bool(s['write_g0'] and not use_ibz), bool(s['same_zeta']),
+                    s['active_chunks'])
 
         def build(c):
             from runtime.aot_memory import compiled_new_bytes
@@ -1477,7 +1517,8 @@ def _compute_V_q_g_flat_tiles(
                     ex = _make_q_tile_kernel(
                         mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, c,
                         write_g0=bool(s['write_g0'] and not use_ibz),
-                        same_zeta=s['same_zeta']).lower(
+                        same_zeta=s['same_zeta'],
+                        active_chunks=s['active_chunks']).lower(
                             s['V'], s['g0'], zeta(c, mu_pad[slot(s['L'])]),
                             zeta(c, mu_pad[slot(s['L'] if s['same_zeta'] else s['R'])]),
                             jax.ShapeDtypeStruct((c, ngkmax), jnp.complex128, sharding=v_rows_sh),
@@ -1522,7 +1563,8 @@ def _compute_V_q_g_flat_tiles(
                     kernel = _make_q_tile_kernel(
                         mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, qn,
                         write_g0=bool(s['write_g0'] and not use_ibz),
-                        same_zeta=s['same_zeta'])
+                        same_zeta=s['same_zeta'],
+                        active_chunks=s['active_chunks'])
                     s['V'], s['g0'] = kernel(
                         s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
                 if s['one_leg']:
@@ -2076,10 +2118,11 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
         # check on every other run.  Only the CC tile is offered: the
         # bispinor CT/TT tiles are not restart tensors.  Skipped when
         # ``packed_v_basis is not None`` (restart writes disabled).
-        if is_charge_cc and packed_v_basis is None:
+        _pre_unfold_nm = s.get('pre_unfold_name', 'V_qmunu')
+        if is_charge_cc and packed_v_basis is None and _pre_unfold_nm:
             from .restart_q_storage import deposit_pre_unfold
             deposit_pre_unfold(
-                "V_qmunu", V_acc,
+                _pre_unfold_nm, V_acc,
                 n_rmu_logical=int(s['L'].n_rmu),
                 q_irr_frac=q_irr_frac, irr_idx_q=full_to_irr_idx,
                 sym_idx_q=unfold_sym, sym_perm=sym_perm,
@@ -2157,6 +2200,12 @@ def compute_all_V_q_g_flat(
     centroid_md5: str | None = None,
     zeta_cutoff: float | None = None,
     wfn_id: str | None = None,
+    write_g0: bool = True,
+    capture_bare_lr_channels: bool = True,
+    capture_head_channel: bool = True,
+    capture_vq_lr: bool = True,
+    pre_unfold_name: str = "V_qmunu",
+    adot: np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
@@ -2245,7 +2294,7 @@ def compute_all_V_q_g_flat(
     lr_slots = None
     lr_ch_bare = None
     lr_n_z = 0
-    if hasattr(zeta_loader, "contract_v") and sys_dim in (2, 3):
+    if capture_bare_lr_channels and hasattr(zeta_loader, "contract_v") and sys_dim in (2, 3):
         from .lr_channels import lr_channel_slots
         lr_slots, lr_ch_bare, lr_n_z = lr_channel_slots(
             q_frac, zeta_loader.gvec_components,
@@ -2253,6 +2302,44 @@ def compute_all_V_q_g_flat(
             ngk_per_q=getattr(zeta_loader, "ngk_per_q", None),
             strict=False,
         )
+
+    vq_lr_slots = None
+    vq_lr_gvec = None
+    vq_lr_n_z = 0
+    if capture_vq_lr and int(sys_dim) == 2:
+        from .lr_channels import slab_vq_lr_gset, slab_vq_lr_slots
+        _q_full_vq = None
+        if reduced:
+            from symmetry_maps import bgw_integer_q_to_fractional
+            _nkx, _nky, _nkz = (int(x) for x in kgrid)
+            _q_full_vq = bgw_integer_q_to_fractional(
+                np.array(
+                    [(qx, qy, qz) for qx in range(_nkx)
+                     for qy in range(_nky) for qz in range(_nkz)],
+                    dtype=np.int32,
+                ),
+                kgrid,
+            )
+        vq_lr_gvec, vq_lr_n_z = slab_vq_lr_gset(
+            bvec,
+            q_irr_frac=(q_frac if reduced else None),
+            q_full_frac=_q_full_vq,
+            irr_idx=(irr if reduced else None),
+            sym_idx=(policy.unfold_sym_idx if (reduced and policy is not None) else None),
+            sym_matrices=(getattr(sym, "sym_matrices", None) if reduced else None),
+            n_sym_spatial=(policy.n_sym_spatial if (reduced and policy is not None) else None),
+        )
+        vq_lr_slots = slab_vq_lr_slots(
+            zeta_loader.gvec_components,
+            vq_lr_gvec,
+            ngk_per_q=getattr(zeta_loader, "ngk_per_q", None),
+        )
+
+    extra_shell = tuple(x for x in (lr_slots, vq_lr_slots) if x is not None)
+    if not extra_shell:
+        extra_shell = None
+    elif len(extra_shell) == 1:
+        extra_shell = extra_shell[0]
 
     _packed_basis = getattr(zeta_loader, "mu_basis", None)
     _eff_keep_packed_v = bool(
@@ -2272,30 +2359,32 @@ def compute_all_V_q_g_flat(
         sym=sym, centroid_indices=centroid_indices,
         centroid_lattice=centroid_lattice,
         is_charge_cc=True,
-        write_g0=True,
+        write_g0=bool(write_g0),
         one_leg_action="scalar",
         qgrid_policy=policy,
         ibz_resolution=ibz_res,
-        head_slots=_head_sel if sys_dim == 3 else None,
-        extra_shell_slots=lr_slots,
-        timing_label='CC',
+        head_slots=(_head_sel if (capture_head_channel and sys_dim == 3) else None),
+        extra_shell_slots=extra_shell,
+        timing_label=('CC_scr' if pre_unfold_name == 'V_qmunu_scr' else 'CC'),
         verbose=verbose,
         budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
         return_host_spill=return_host_spill,
         keep_packed_v=_eff_keep_packed_v,
+        pre_unfold_name=pre_unfold_name,
     )
 
-    if (hasattr(zeta_loader, "contract_v")
+    if (capture_bare_lr_channels
+            and hasattr(zeta_loader, "contract_v")
             and getattr(zeta_loader, "shell", None) is not None
             and lr_slots is not None and lr_ch_bare is not None):
-        from .lr_channels import capture_bare_lr_channels
+        from .lr_channels import capture_bare_lr_channels as _capture_bare_lr_channels
         _eff_cent_md5 = centroid_md5
         if _eff_cent_md5 is None and centroid_indices is not None:
             from file_io.wfn_basis import centroid_table_md5 as _vq_cent_md5
             _lat = centroid_lattice if centroid_lattice is not None else fft_grid
             _eff_cent_md5 = _vq_cent_md5(centroid_indices, _lat, fft_grid)
-        capture_bare_lr_channels(
+        _capture_bare_lr_channels(
             zeta_loader,
             q_frac=q_frac,
             bvec=bvec,
@@ -2309,6 +2398,46 @@ def compute_all_V_q_g_flat(
             zeta_cutoff=zeta_cutoff,
             wfn_id=wfn_id,
         )
+
+    if capture_vq_lr and int(sys_dim) == 2 and vq_lr_slots is not None and vq_lr_gvec is not None:
+        _zcut_vq = float(
+            zeta_cutoff if zeta_cutoff is not None
+            else (
+                getattr(zeta_loader, "zeta_cutoff_ry", None)
+                if getattr(zeta_loader, "zeta_cutoff_ry", None) is not None
+                else (bare_coulomb_cutoff_ry or 0.0)
+            )
+        )
+        if hasattr(zeta_loader, "contract_v") and getattr(zeta_loader, "shell", None) is not None:
+            from .lr_channels import capture_zeta_vq_lr as _capture_zeta_vq_lr
+            _capture_zeta_vq_lr(
+                zeta_loader,
+                vq_lr_slots=vq_lr_slots,
+                gvec_lr=vq_lr_gvec,
+                q_frac=q_frac,
+                bvec=bvec,
+                cell_volume=cell_volume,
+                n_z=vq_lr_n_z,
+                zeta_cutoff_ry=_zcut_vq,
+                mesh_xy=mesh_xy,
+                adot=adot,
+                q_storage=("ibz" if reduced else "full"),
+            )
+        elif hasattr(zeta_loader, "read_zeta_G_local"):
+            from .lr_channels import capture_zeta_vq_lr_from_loader as _capture_zeta_vq_lr_disk
+            _capture_zeta_vq_lr_disk(
+                zeta_loader,
+                vq_lr_slots=vq_lr_slots,
+                gvec_lr=vq_lr_gvec,
+                q_frac=q_frac,
+                bvec=bvec,
+                cell_volume=cell_volume,
+                n_z=vq_lr_n_z,
+                zeta_cutoff_ry=_zcut_vq,
+                mesh_xy=mesh_xy,
+                adot=adot,
+                q_storage=("ibz" if reduced else "full"),
+            )
 
     # Scalar initialization owns the last contraction of a live route-G
     # source. Its kept shell serves the head below; the fit factor does not

@@ -1526,14 +1526,48 @@ def fit_zeta_to_h5(
                 fft_grid=meta.fft_grid,
                 bare_coulomb_cutoff_ry=float(zeta_cutoff_ry)).sel
             if int(meta.sys_dim) == 3 else None)
-        from .lr_channels import lr_channel_slots
+        from .lr_channels import lr_channel_slots, slab_vq_lr_gset, slab_vq_lr_slots
         _lr_pre = (
             lr_channel_slots(
                 q_irr_frac, _gflat_gvec_components,
                 bvec=_bvec_pre, sys_dim=int(meta.sys_dim),
                 ngk_per_q=_gflat_ngk_per_q, strict=False)[0]
             if int(meta.sys_dim) in (2, 3) else None)
-        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre).shape[1])
+        _vq_lr_pre = None
+        if int(meta.sys_dim) == 2:
+            _irr_pre = _ibz_pre[2]
+            _perm_pre = _ibz_pre[4]
+            _sym_idx_pre = _rows_pre
+            _q_full_pre = None
+            if _red_pre and _perm_pre is not None:
+                from .qgrid_symmetry import qgrid_trs_policy_for
+                from symmetry_maps import bgw_integer_q_to_fractional
+                _pol_pre = qgrid_trs_policy_for(
+                    sym=sym, irr_idx_q=_irr_pre, sym_idx_q=_rows_pre,
+                    kgrid=tuple(kgrid), n_sym_spatial=len(_perm_pre) // 2,
+                    context="V_q g-flat precompile vq_lr")
+                _sym_idx_pre = _pol_pre.unfold_sym_idx
+                _nkx, _nky, _nkz = (int(x) for x in kgrid)
+                _q_full_pre = bgw_integer_q_to_fractional(
+                    np.array(
+                        [(qx, qy, qz) for qx in range(_nkx)
+                         for qy in range(_nky) for qz in range(_nkz)],
+                        dtype=np.int32,
+                    ),
+                    kgrid,
+                )
+            _g_vq_pre, _ = slab_vq_lr_gset(
+                _bvec_pre,
+                q_irr_frac=(q_irr_frac if _red_pre else None),
+                q_full_frac=_q_full_pre,
+                irr_idx=(_irr_pre if _red_pre else None),
+                sym_idx=(_sym_idx_pre if _red_pre else None),
+                sym_matrices=(getattr(sym, "sym_matrices", None) if _red_pre else None),
+                n_sym_spatial=(len(_perm_pre) // 2 if (_red_pre and _perm_pre is not None) else None),
+            )
+            _vq_lr_pre = slab_vq_lr_slots(
+                _gflat_gvec_components, _g_vq_pre, ngk_per_q=_gflat_ngk_per_q)
+        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre, _vq_lr_pre).shape[1])
 
     _parent_psi_spilled = False
     _is_cpu_mesh = all(

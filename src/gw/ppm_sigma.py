@@ -973,6 +973,7 @@ def fit_ppm(
     q_wedge=None,
     consume_supports: bool = False,
     on_v_consumed=None,
+    V_q_scr: jax.Array | None = None,
 ) -> PPMBuildResult:
     """Fit two-point PPM pole parameters from precomputed W(0) and W(probe).
 
@@ -1015,11 +1016,12 @@ def fit_ppm(
             f"fit_ppm: consume_supports must be False, True, or 'probe'; got {consume_supports!r}")
     consume_w0 = consume_supports is True
     consume_wp = consume_supports in (True, "probe")
+    V_sub = V_q if V_q_scr is None else V_q_scr
     if consume_w0 or consume_wp:
         _require_owned_ppm_supports(
-            W0_q, Wprobe_q, V_q, consume_w0=consume_w0, consume_wp=consume_wp)
-    Wc0_q = _support_correlation_program(consume_w0)(W0_q, V_q)
-    Wci_q = _support_correlation_program(consume_wp)(Wprobe_q, V_q)
+            W0_q, Wprobe_q, V_sub, consume_w0=consume_w0, consume_wp=consume_wp)
+    Wc0_q = _support_correlation_program(consume_w0)(W0_q, V_sub)
+    Wci_q = _support_correlation_program(consume_wp)(Wprobe_q, V_sub)
     for flag, field in ((consume_w0, W0_q), (consume_wp, Wprobe_q)):
         if flag and not field.is_deleted():
             field.delete()
@@ -1144,7 +1146,8 @@ def fit_ppm(
 def pole_fit_plan(V_q, probe_omega, mesh_xy, *, n_mu_logical: int, fallback_omega: float,
                   ordered: bool, coarsen_extreme_tails: bool, q_neg_index=None,
                   mu_active_mask=None, wedge=None, n_nodes_static: int = 0,
-                  model_label: str = "GN-PPM", solve_extent: int | None = None) -> dict:
+                  model_label: str = "GN-PPM", solve_extent: int | None = None,
+                  V_q_scr=None) -> dict:
     """Everything the two-point fit reads except its two W samples, held for a run.
 
     Parameters
@@ -1168,7 +1171,7 @@ def pole_fit_plan(V_q, probe_omega, mesh_xy, *, n_mu_logical: int, fallback_omeg
     """
     from runtime.padding import padded_mu_axis
     return dict(
-        V_q=V_q, probe_omega=complex(probe_omega), mesh_xy=mesh_xy,
+        V_q=V_q, V_q_scr=V_q_scr, probe_omega=complex(probe_omega), mesh_xy=mesh_xy,
         axis=padded_mu_axis(int(n_mu_logical if solve_extent is None else solve_extent),
                             mesh_xy),
         fit=dict(fallback_omega=float(fallback_omega), n_nodes_static=int(n_nodes_static),
@@ -1183,14 +1186,16 @@ def fit_pole_model(W_static_q, W_probe_q, plan: dict, *, print_fn=None,
     """The pole model of W sampled at the plan's two supports, 0 and ``probe_omega``.
 
     :func:`fit_ppm` on ``(W_static_q, W_probe_q, plan['V_q'])``: per element
-    ``(q, mu, nu)`` the pole Omega, the even residue B = (R_+ + R_-)/2 and, on an
-    ordered plan, the odd residue D = (R_+ - R_-)/2
-    (docs/theory/gn-ppm-nonhermitian.md §3).  Shapes and sharding are the
-    inputs': (nq, mu, mu) at ``P(None, 'x', 'y')``, Ry.
+    ``W_c = W - V`` (or ``W - V_q_scr`` when ``plan['V_q_scr']`` is set), the
+    exact two-point frequency and residue, and the ``valid`` mask.
     """
-    return fit_ppm(W_static_q, W_probe_q, plan["V_q"], plan["probe_omega"], plan["mesh_xy"],
-                   print_fn=print_fn, consume_supports=consume_supports,
-                   on_v_consumed=on_v_consumed, **plan["fit"])
+    extra = {}
+    if plan.get("V_q_scr") is not None:
+        extra["V_q_scr"] = plan["V_q_scr"]
+    return fit_ppm(
+        W_static_q, W_probe_q, plan["V_q"], plan["probe_omega"], plan["mesh_xy"],
+        print_fn=print_fn, consume_supports=consume_supports,
+        on_v_consumed=on_v_consumed, **extra, **plan["fit"])
 
 
 def screening_update(W0_at_supports, dchi_at_supports, plan: dict, *, print_fn=None):

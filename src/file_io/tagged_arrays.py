@@ -521,6 +521,7 @@ COULOMB_POLICY_VERSION = 2
 COULOMB_POLICY_KEYS = (
     "sys_dim",
     "bare_coulomb_cutoff",
+    "screened_coulomb_cutoff",
     "zeta_cutoff",
     "zeta_rcond",
     "charge_zeta_solve",
@@ -532,6 +533,11 @@ COULOMB_POLICY_KEYS = (
     "bgw_vcoul_sha256",
     "tt_head_correction",
 )
+
+# Policy keys introduced after legacy bundles whose canonical "unset" value is "".
+# Treating "<absent>" == "" preserves 100% compatibility with existing bundles
+# when the new knob is not active.
+_LEGACY_EMPTY_COULOMB_KEYS = frozenset({"screened_coulomb_cutoff"})
 
 _FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _FILE_SHA256_CACHE_MAX = 128
@@ -594,6 +600,37 @@ def _policy_scalar(v) -> str:
     return str(v)
 
 
+def _normalize_screened_coulomb_cutoff(scr, bare=None) -> str:
+    """Canonical policy value for ``screened_coulomb_cutoff``.
+
+    Returns ``""`` when unset or equal to ``bare_coulomb_cutoff`` (within 1e-12 Ry),
+    else ``f"{float(scr):.12g}"`` so legacy bundles (where the key is absent)
+    remain 100% compatible with default runs.
+    """
+    if scr is None:
+        return ""
+    if isinstance(scr, str):
+        s = scr.strip()
+        if not s:
+            return ""
+        try:
+            scr_f = float(s)
+        except ValueError:
+            return s
+    else:
+        scr_f = float(scr)
+    if not math.isfinite(scr_f):
+        return _policy_scalar(scr)
+    if bare is not None and not (isinstance(bare, str) and not bare.strip()):
+        try:
+            bare_f = float(bare)
+        except (TypeError, ValueError):
+            bare_f = math.nan
+        if math.isfinite(bare_f) and abs(scr_f - bare_f) <= 1e-12:
+            return ""
+    return f"{scr_f:.12g}"
+
+
 def coulomb_policy_from_config(cfg, meta=None) -> dict:
     """The Coulomb-kernel policy of a running config, as a flat str dict.
 
@@ -601,16 +638,41 @@ def coulomb_policy_from_config(cfg, meta=None) -> dict:
     restart file on disk.
     """
     if isinstance(cfg, dict):
-        return {k: _policy_scalar(cfg.get(k)) for k in COULOMB_POLICY_KEYS}
+        bare_d = cfg.get("bare_coulomb_cutoff")
+        if bare_d is None and meta is not None:
+            bare_d = getattr(meta, "ecutwfc", None)
+        out = {}
+        for k in COULOMB_POLICY_KEYS:
+            if k == "screened_coulomb_cutoff":
+                out[k] = _normalize_screened_coulomb_cutoff(cfg.get(k), bare_d)
+            else:
+                out[k] = _policy_scalar(cfg.get(k))
+        return out
     head = getattr(cfg, "head", None)
     backend = getattr(cfg, "backend", None)
     bispinor = bool(getattr(cfg, "bispinor", False) or getattr(cfg, "bispinor_mode", False))
+    bare_raw = getattr(head, "bare_coulomb_cutoff", None)
+    if bare_raw is None:
+        bare_raw = getattr(backend, "bare_coulomb_cutoff", None)
+    if bare_raw is None:
+        bare_raw = getattr(cfg, "bare_coulomb_cutoff", None)
+    bare_for_norm = bare_raw
+    if bare_for_norm is None and meta is not None:
+        bare_for_norm = getattr(meta, "ecutwfc", None)
     out = {}
     for k in COULOMB_POLICY_KEYS:
         if k == "sys_dim":
             v = getattr(meta, "sys_dim", None) if meta is not None else None
             if v is None:
                 v = getattr(cfg, "sys_dim", None)
+        elif k == "screened_coulomb_cutoff":
+            scr_raw = getattr(head, k, None)
+            if scr_raw is None:
+                scr_raw = getattr(backend, k, None)
+            if scr_raw is None:
+                scr_raw = getattr(cfg, k, None)
+            out[k] = _normalize_screened_coulomb_cutoff(scr_raw, bare_for_norm)
+            continue
         elif k == "bgw_vcoul_sha256":
             use_bgw = bool(getattr(head, "use_bgw_vcoul", False))
             bgw_path = getattr(head, "bgw_vcoul_file", None)
@@ -733,8 +795,18 @@ def compare_coulomb_policy(stamped: dict | None, running: dict) -> list:
     if stamped is None:
         return []
     keys = list(dict.fromkeys(list(stamped.keys()) + list(running.keys())))
-    return [(k, stamped.get(k, "<absent>"), running.get(k, "<absent>"))
-            for k in keys if stamped.get(k, "<absent>") != running.get(k, "<absent>")]
+    diffs = []
+    for k in keys:
+        sv = stamped.get(k, "<absent>")
+        ev = running.get(k, "<absent>")
+        if k in _LEGACY_EMPTY_COULOMB_KEYS:
+            sv_cmp = "" if sv in ("<absent>", None) else sv
+            ev_cmp = "" if ev in ("<absent>", None) else ev
+            if sv_cmp == ev_cmp:
+                continue
+        if sv != ev:
+            diffs.append((k, sv, ev))
+    return diffs
 
 
 # ---------------------------------------------------------------------------
@@ -1195,7 +1267,13 @@ def verify_artifact_identity(
                     continue
                 sv = s_pol.get(k, "<absent>")
                 ev = e_pol.get(k, "<absent>")
-                if not _identity_values_equal(sv, ev):
+                if k in _LEGACY_EMPTY_COULOMB_KEYS:
+                    sv_cmp = "" if sv in ("<absent>", None) else sv
+                    ev_cmp = "" if ev in ("<absent>", None) else ev
+                    eq = _identity_values_equal(sv_cmp, ev_cmp)
+                else:
+                    eq = _identity_values_equal(sv, ev)
+                if not eq:
                     mismatches.append(f"coulomb.{k}: stored={sv!r} vs running={ev!r}")
             for extra_k in ("v_q_sha256", "v_bispinor_sha256"):
                 if extra_k in sec_ignore:
@@ -1240,7 +1318,7 @@ DOWNFOLD_PROVENANCE_GROUP = "downfold_provenance"
 
 
 def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
-                w0_data, w0_name="W0_qmunu"):
+                w0_data, w0_name="W0_qmunu", v_scr_touched=False):
     """Stamp the q_irr tables/attrs onto datasets SlabIO has already written.
 
     Rank-0 only, called from inside the one h5py block that owns the
@@ -1275,6 +1353,10 @@ def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
         stamp_qirr_tensor(f, "V_qmunu", tables=tables,
                           closure_verdict=verdict, n_rmu_logical=n_log,
                           data_ready=True)
+    if v_scr_touched:
+        stamp_qirr_tensor(f, "V_qmunu_scr", tables=tables,
+                          closure_verdict=verdict, n_rmu_logical=n_log,
+                          data_ready=True)
     if w0_data or w0_placeholder:
         stamp_qirr_tensor(f, w0_name, tables=tables,
                           closure_verdict=verdict, n_rmu_logical=n_log,
@@ -1287,4 +1369,12 @@ LR_CHANNELS_GROUP = "W0_lr"
 #: persisted beside ``V_qmunu`` so ``restart = true`` runs can build ``W0_lr``
 #: without ``tmp/zeta_q.h5`` (``write_zeta_file = false``).
 BARE_LR_CHANNELS_GROUP = "W0_lr_bare"
+#: Restart group holding the 2D-slab low-G shell ``zeta_q(mu, G)`` for
+#: ``exciton_bands`` / ``kgrid_fine`` without requiring ``zeta_q.h5``.
+ZETA_VQ_LR_GROUP = "zeta_vq_lr"
+#: Lightweight zeta-fit provenance & geometry metadata persisted in all bundles.
+ZETA_FIT_PROVENANCE_DATASET = "zeta_fit_provenance"
+ZETA_CUTOFF_RY_DATASET = "zeta_cutoff_ry"
+R_MU_FFT_IDX_DATASET = "r_mu_fft_idx"
+SYM_MATRICES_DATASET = "sym_matrices"
 
