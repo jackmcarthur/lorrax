@@ -751,10 +751,10 @@ _KEY_HELP = {
         "or omit it to auto-discover the unique [cohsex] deck in the parent directory."),
     "source_restart": (
         "Point it at the finished GW run: either the run directory (the "
-        "driver finds tmp/isdf_tensors_*.h5 inside it) or that .h5 file directly."),
+        "driver finds tmp/interactions.h5 inside it) or that .h5 file directly."),
     "output_restart": (
-        "Name a directory for the small bundle; the driver writes "
-        "<dir>/tmp/isdf_tensors_<mu_S>.h5, which is the layout every BSE consumer expects."),
+        "Name a directory for the downfolded bundle (default: 'downfold'); the driver writes "
+        "<dir>/tmp/interactions.h5 and stages a ready-to-run lorrax.in for lorrax bse."),
     "mu_small": (
         "Set it to a positive integer, 'auto', or a multiplier like '16x' (in overlap mode)."),
 }

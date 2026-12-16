@@ -761,6 +761,95 @@ def _pt_stream_prepare(
     pt_io.write_attr("velocity_validation_passed", np.int32(0))
 
 
+def _probe_existing_onebody_rank0(
+    out_path: str,
+    *,
+    expected_wfn_fp: str,
+    mesh,
+) -> dict:
+    """Rank-0-broadcast inspection of an existing ``onebody.h5`` before write/append.
+
+    Prevents silent data loss when a partial component build (e.g. adding
+    ``/parallel_transport`` onto an existing ``/kin_ion`` + ``/dipole`` bundle)
+    targets an existing committed ``onebody.h5`` for the same WFN.
+    """
+    import h5py
+    from file_io.commit_state import COMMIT_STATE, GUARD_SETTLE_S, open_h5_settled, rank0_read_payload
+
+    target = str(out_path)
+
+    def _read() -> dict:
+        empty = {
+            "committed": False,
+            "wfn_match": False,
+            "all_groups": [],
+            "valid_groups": [],
+            "nb": {},
+        }
+        if not os.path.isfile(target):
+            return empty
+        try:
+            with open_h5_settled(target, "r", settle_s=GUARD_SETTLE_S) as h5:
+                committed = (
+                    True if COMMIT_STATE not in h5
+                    else bool(int(h5[COMMIT_STATE][0]) == 1)
+                )
+                raw_fp = h5.attrs.get("wfn_fingerprint", h5.attrs.get("prov_wfn_sha256", ""))
+                if isinstance(raw_fp, bytes):
+                    raw_fp = raw_fp.decode("utf-8", "replace")
+                got_fp = str(raw_fp or "").strip()
+                wfn_match = (not got_fp) or (got_fp == expected_wfn_fp)
+                all_groups: list[str] = []
+                valid_groups: list[str] = []
+                for comp in ONEBODY_COMPONENTS:
+                    if comp not in h5 or not isinstance(h5[comp], h5py.Group):
+                        continue
+                    all_groups.append(comp)
+                    grp = h5[comp]
+                    if wfn_match and not got_fp:
+                        g_fp = grp.attrs.get("prov_wfn_sha256", grp.attrs.get("wfn_fingerprint", ""))
+                        if isinstance(g_fp, bytes):
+                            g_fp = g_fp.decode("utf-8", "replace")
+                        g_fp_s = str(g_fp or "").strip()
+                        if g_fp_s and g_fp_s != expected_wfn_fp:
+                            wfn_match = False
+                    if comp == "kin_ion" and "kin_ion" in grp:
+                        valid_groups.append(comp)
+                    elif comp == "dipole" and "dipole_cart" in grp:
+                        valid_groups.append(comp)
+                    elif comp == "parallel_transport":
+                        has_pt = any(
+                            k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft")
+                        )
+                        comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
+                        conn_val = (
+                            grp["connection_complete"][()]
+                            if "connection_complete" in grp
+                            else grp.attrs.get("connection_complete", 1)
+                        )
+                        if has_pt and bool(int(comp_val)) and bool(int(conn_val)):
+                            valid_groups.append(comp)
+                    elif comp == "hall" and "sigma_H_cart" in grp:
+                        valid_groups.append(comp)
+                nb = {
+                    k: int(h5.attrs[k])
+                    for k in ("nb_kin", "nb_head", "nb_pt")
+                    if k in h5.attrs
+                }
+                return {
+                    "committed": committed,
+                    "wfn_match": wfn_match,
+                    "all_groups": all_groups,
+                    "valid_groups": valid_groups,
+                    "nb": nb,
+                }
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            log.debug("onebody.probe_existing: could not inspect %s (%s)", target, exc)
+            return empty
+
+    return rank0_read_payload(target, stage="onebody.probe_existing", read=_read, mesh=mesh)
+
+
 def _rollback_onebody_parallel_transport(
     out_path: str,
     *,
@@ -1070,6 +1159,50 @@ def run_onebody_in_process(
         fc_rep = resolve_four_current_representation(four_current_bispinor, bispinor_gw_mode)
         bispinor_dipole = bool(fc_rep.scalar_head_bispinor)
 
+        # Preserve already-committed same-WFN groups in out_p so partial
+        # component updates (e.g. adding /parallel_transport to an existing
+        # onebody.h5 holding /kin_ion and /dipole) never silently truncate them:
+        #   * Strictly disjoint new groups -> collective SlabIO(mode="a") append
+        #     (MPI-IO safe on both _FfiBackend and _SerialBackend; untouched
+        #     groups stay bit-identical on disk and root attrs are merged).
+        #   * Overlapping group rebuild (e.g. resizing a stale group or replacing
+        #     a rolled-back group) -> atomic SlabIO(mode="w") inode replacement
+        #     with untouched valid groups promoted into the same single-pass build.
+        wfn_fp = wfn_fingerprint(active_wfn)
+        _existing_ob = _probe_existing_onebody_rank0(
+            str(out_p), expected_wfn_fp=wfn_fp, mesh=mesh,
+        )
+        _existing_all = tuple(_existing_ob["all_groups"])
+        _existing_valid = tuple(_existing_ob["valid_groups"])
+        _req_now = tuple(
+            c for c, flag in (
+                ("kin_ion", want_kin_ion),
+                ("dipole", want_dipole),
+                ("parallel_transport", want_pt),
+                ("hall", want_hall),
+            )
+            if flag
+        )
+        _existing_untouched = tuple(c for c in _existing_valid if c not in _req_now)
+        slab_mode = "w"
+        preserved_groups: tuple[str, ...] = ()
+        existing_nb: dict[str, int] = {}
+        if _existing_ob["committed"] and _existing_ob["wfn_match"] and _existing_untouched:
+            if set(_existing_all).isdisjoint(_req_now):
+                slab_mode = "a"
+                preserved_groups = _existing_valid
+                existing_nb = dict(_existing_ob["nb"])
+            else:
+                for _carry in _existing_untouched:
+                    if _carry == "kin_ion":
+                        want_kin_ion = True
+                    elif _carry == "dipole":
+                        want_dipole = True
+                    elif _carry == "parallel_transport" and not skip_vnl:
+                        want_pt = True
+                    elif _carry == "hall" and four_current_bispinor and not skip_vnl:
+                        want_hall = True
+
         nb_window = int(active_wfn.nelec) + int(ncond)
         nb_kin = max(1, min(int(active_wfn.nbands), nb_window))
         if want_kin_ion and nb_kin < nb_window:
@@ -1213,7 +1346,6 @@ def run_onebody_in_process(
         gtab_wedge = padded_gvectors(active_wfn, k=k_spec_wedge)
         n_wedge = int(len(gtab_wedge.kvecs))
         nk_full = int(active_sym.nk_tot)
-        wfn_fp = wfn_fingerprint(active_wfn)
         bvec_cart = np.asarray(active_wfn.bvec, dtype=np.float64) * float(active_wfn.blat)
 
         if report is not None:
@@ -1303,7 +1435,10 @@ def run_onebody_in_process(
             kvecs_all = np.asarray(gtab_wedge.kvecs)
             hall_gamma_tiles: list = []
 
-            with SlabIO(str(out_p), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
+            with SlabIO(
+                str(out_p), mode=slab_mode, mesh=mesh,
+                expected_bytes=(expected_bytes if slab_mode == "w" else None),
+            ) as io:
                 kin_io = io.scoped("kin_ion") if want_kin_ion else None
                 if kin_io is not None:
                     irr_idx_k, sym_idx_k, n_sym_spatial = star_wedge_tables(active_sym)
@@ -1633,19 +1768,23 @@ def run_onebody_in_process(
                             io=io, group="hall",
                         )
 
+                _root_components = tuple(
+                    c for c in ONEBODY_COMPONENTS
+                    if c in preserved_groups or c in active_components
+                )
                 io.stamp_dataset_attrs("/", {
                     "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
                     "onebody_schema": ONEBODY_SCHEMA,
-                    "onebody_components": ",".join(active_components),
+                    "onebody_components": ",".join(_root_components),
                     "wfn_fingerprint": wfn_fp,
                     "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
                     "wfn_file": wfn_path.name,
                     "input_file": input_path.name,
                     "nk": np.int32(nk_full),
                     "nrk": np.int32(n_wedge),
-                    "nb_kin": np.int32(nb_kin if want_kin_ion else 0),
-                    "nb_head": np.int32(nb_head if want_dipole else 0),
-                    "nb_pt": np.int32(nb_pt if pt_active else 0),
+                    "nb_kin": np.int32(nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0))),
+                    "nb_head": np.int32(nb_head if want_dipole else int(existing_nb.get("nb_head", 0))),
+                    "nb_pt": np.int32(nb_pt if pt_active else int(existing_nb.get("nb_pt", 0))),
                     "generator_commit": _generator_commit() if rank == 0 else "",
                 })
         else:
@@ -1956,9 +2095,12 @@ def run_onebody_in_process(
                 del rho_cvkq, v_cvkq, alpha_cvkq, ward_residual_cvkq, kminq_idx_kq
 
             # 5. Write /kin_ion, /dipole, /parallel_transport (velocity stage), /hall
-            #    and root onebody_* attrs through ONE SlabIO(out_path, mode="w")!
+            #    and root onebody_* attrs through ONE SlabIO(out_path, mode=slab_mode)!
             with timing.section("write_h5"):
-                with SlabIO(str(out_p), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
+                with SlabIO(
+                    str(out_p), mode=slab_mode, mesh=mesh,
+                    expected_bytes=(expected_bytes if slab_mode == "w" else None),
+                ) as io:
                     if want_kin_ion:
                         write_kin_ion(
                             out_p, H_kin_ion, mesh=mesh, nb=nb_kin,
@@ -2022,19 +2164,23 @@ def run_onebody_in_process(
                             ),
                             io=io, group="hall",
                         )
+                    _root_components = tuple(
+                        c for c in ONEBODY_COMPONENTS
+                        if c in preserved_groups or c in active_components
+                    )
                     io.stamp_dataset_attrs("/", {
                         "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
                         "onebody_schema": ONEBODY_SCHEMA,
-                        "onebody_components": ",".join(active_components),
+                        "onebody_components": ",".join(_root_components),
                         "wfn_fingerprint": wfn_fp,
                         "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
                         "wfn_file": wfn_path.name,
                         "input_file": input_path.name,
                         "nk": np.int32(nk_full),
                         "nrk": np.int32(n_wedge),
-                        "nb_kin": np.int32(nb_kin if want_kin_ion else 0),
-                        "nb_head": np.int32(nb_head if want_dipole else 0),
-                        "nb_pt": np.int32(nb_pt if pt_active else 0),
+                        "nb_kin": np.int32(nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0))),
+                        "nb_head": np.int32(nb_head if want_dipole else int(existing_nb.get("nb_head", 0))),
+                        "nb_pt": np.int32(nb_pt if pt_active else int(existing_nb.get("nb_pt", 0))),
                         "generator_commit": _generator_commit() if rank == 0 else "",
                     })
 
@@ -2081,12 +2227,16 @@ def run_onebody_in_process(
                     raise
                 pt_dropped_reason = str(exc)
                 pt_active = False
-                active_components = list(_rollback_onebody_parallel_transport(
+                _rollback_onebody_parallel_transport(
                     str(out_p),
-                    active_components=active_components,
+                    active_components=tuple(
+                        c for c in ONEBODY_COMPONENTS
+                        if c in preserved_groups or c in active_components
+                    ),
                     reason=str(exc),
                     mesh=mesh,
-                ))
+                )
+                active_components = [c for c in active_components if c != "parallel_transport"]
                 log.warning(
                     "onebody.h5:/parallel_transport rolled back; /kin_ion and /dipole intact",
                     extra=message("onebody_pt_rollback", kind="NOTE", lines=(str(exc),)),

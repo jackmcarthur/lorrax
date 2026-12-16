@@ -136,12 +136,39 @@ cmd_restore() {
     tree=$(_meta "$archive" tree); bytes=$(_meta "$archive" bytes); id=$(_meta "$archive" id)
     parent=$(dirname "$tree"); base=$(basename "$tree")
     IMAGE_TREE=$tree
-    mkdir -p -m 700 "$parent" 2>/dev/null \
-        || _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
-    exec 9>>"$parent/.$base.use.lock"
+    # Multi-user shared image support: when built with a shared --node-dir (not
+    # /tmp/lorrax-$USER), keep $parent sticky-writable (1777) and extracted trees
+    # world-readable (a+rX) so multiple group users on the same login/compute node
+    # share one restored tree cleanly without permission errors.
+    local shared_parent=0
+    case "$parent" in
+        */lorrax-"$(_user)") shared_parent=0 ;;
+        *) shared_parent=1 ;;
+    esac
+    if ((shared_parent)); then
+        mkdir -p "$parent" 2>/dev/null || true
+        chmod 1777 "$parent" 2>/dev/null || true
+        [ -d "$parent" ] \
+            || _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
+    else
+        mkdir -p -m 700 "$parent" 2>/dev/null \
+            || _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
+    fi
+    local use_lock="$parent/.$base.use.lock"
+    local install_lock="$parent/.$base.install.lock"
+    if ((shared_parent)); then
+        if [ -w "$parent" ]; then
+            use_lock="$parent/.$base.use.$(_user).lock"
+            install_lock="$parent/.$base.install.$(_user).lock"
+        else
+            use_lock="${TMPDIR:-/tmp}/.lorrax-$base.use.$(_user).lock"
+            install_lock="${TMPDIR:-/tmp}/.lorrax-$base.install.$(_user).lock"
+        fi
+    fi
+    exec 9>>"$use_lock"
     flock -s 9                                                # in use from here: clean skips it
     [ "$(cat "$tree/.lorrax-image" 2>/dev/null)" = "$id" ] && return 0   # restored before
-    exec 8>>"$parent/.$base.install.lock"
+    exec 8>>"$install_lock"
     flock -x 8
     local have
     have=$(cat "$tree/.lorrax-image" 2>/dev/null || true)
@@ -194,12 +221,31 @@ cmd_restore() {
     rm -f "$local_copy"
     [ -d "$tmp/$base" ] || _die "$archive does not hold $base/"
     echo "$id" > "$tmp/$base/.lorrax-image"
+    # Pre-create launch/libcudart.so inside the extracted tree before publishing
+    # so read-only group users never need write permission to $IMAGE_TREE/launch.
+    local _cudart
+    for _cudart in "$tmp/$base"/lorrax/.venv/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
+        [ -e "$_cudart" ] || continue
+        mkdir -p "$tmp/$base/launch"
+        ln -sfn "../${_cudart#"$tmp/$base/"}" "$tmp/$base/launch/libcudart.so" 2>/dev/null || true
+        break
+    done
+    if ((shared_parent)); then
+        chmod -R a+rX "$tmp/$base" 2>/dev/null || true
+    fi
     [ "$dest" = "$parent" ] || rm -rf "$dest/$base"
-    mv "$tmp/$base" "$dest/$base"; rmdir "$tmp"
+    if mv -T "$tmp/$base" "$dest/$base" 2>/dev/null; then
+        rmdir "$tmp" 2>/dev/null || rm -rf "$tmp"
+    else
+        # Another user/rank published the same release id concurrently.
+        rm -rf "$tmp"
+        [ "$(cat "$dest/$base/.lorrax-image" 2>/dev/null)" = "$id" ] \
+            || _die "failed to publish restored image $base into $dest"
+    fi
     [ "$dest" = "$parent" ] || ln -sfn "$dest/$base" "$tree"
     echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: restored $base ($(_gb "$bytes")) to $dest in $(_since "$t0") s (fetch $t1 s, $n streams) from $archive" >&2
     exec 8>&-                                                 # waiting ranks proceed
-    cmd_clean "$archive" || true
+    ((shared_parent)) || cmd_clean "$archive" || true
 }
 
 # Remove this user's other images on this node that no process holds.

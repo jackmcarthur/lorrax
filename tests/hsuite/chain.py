@@ -411,7 +411,7 @@ NA_SC_TOL_EV = "1.5"
 # models (checked at sp_export), and a fresh run refuses to overwrite a
 # completed model (GATE tangential_output).  The same holds for every
 # bare_transverse stage: each is a fresh tangential one-shot after another.
-_CLEAR_BEFORE = {name: ("tmp/mpa",) for name in (
+_CLEAR_BEFORE = {name: ("tmp/screening", "tmp/mpa") for name in (
     "bt_twin", "bisp_bt", "bisp_bt_null", "bisp_sc", "bisp_sc3")}
 # Stages that run only when --only names them, and have no reference.
 OPT_IN = ("bisp_sc3",)
@@ -622,8 +622,8 @@ CHECKS = {
     # The exported W bank is compared by value; the pole model (b, Lambda)
     # has a gauge per pole, so only its members' shapes are pinned.
     "sp_export": {"eqp": ["spx_eqp0.dat", "spx_eqp1.dat"],
-                  "h5": ["spx_sigma.h5", "tmp/mpa/oneshot_w.h5"],
-                  "shapes": ["tmp/mpa/oneshot_poles.h5"]},
+                  "h5": ["spx_sigma.h5", "tmp/screening/oneshot_w.h5"],
+                  "shapes": ["tmp/screening/oneshot_poles.h5"]},
     "kin_ion_bisp": {"h5": ["kin_ion_bisp.h5"]},
     # Judged through bisp_bt_null (no stored reference of its own).
     "bt_twin": {"twin": None},

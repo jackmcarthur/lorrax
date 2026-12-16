@@ -3735,6 +3735,20 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                         + (entry_occ_state.occ_hash if metal else "insulating step")
                         + "; inactive velocity rotation=identity")
 
+    from .restart_state import RestartMode as _SCRestartMode, resolve_screening_dir as _resolve_sc_scr_dir
+    _sc_rmode = getattr(
+        inputs.config, "restart_mode",
+        _SCRestartMode.ON if getattr(inputs.config, "restart", False) else _SCRestartMode.OFF,
+    )
+    _sc_want_reuse = bool(getattr(inputs.config, "restart", False)) or _sc_rmode in (
+        _SCRestartMode.ON, _SCRestartMode.AUTO, _SCRestartMode.DO_PREPROCESSING,
+    )
+    _sc_screening_dir = _resolve_sc_scr_dir(
+        os.path.join(inputs.input_dir, "tmp"),
+        for_write=(not _sc_want_reuse),
+        mesh=inputs.mesh_xy,
+    )
+
     def _screening(mpa_plan, iteration_head_response, *, producer=None,
                    quad_override=None, e_ref_override=None, V_q_override=None,
                    **extra_kw):
@@ -3761,7 +3775,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 sym=inputs.sym,
                 centroid_indices=inputs.centroid_indices, config=inputs.config,
                 meta=inputs.meta, mesh_xy=inputs.mesh_xy,
-                run_dir=os.path.join(inputs.input_dir, "tmp", "mpa"),
+                run_dir=_sc_screening_dir,
                 label=f"sc_{state.iteration:04d}",
                 head_resolver=inputs.head_resolver,
                 head_channel=getattr(inputs, 'head_channel', None),
@@ -4511,7 +4525,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         if mpa_mode:
             from .tangential_screening import retain_iteration_scratch
             retain_iteration_scratch(
-                os.path.join(inputs.input_dir, "tmp", "mpa"),
+                _sc_screening_dir,
                 f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
 
         timing.record("sc.map_assemble", time.perf_counter() - _assemble_t0)
@@ -5515,7 +5529,8 @@ def _write_sc_seed(inputs, state, *, eigensystem=None):
     from common.collectives import rank0_transaction
     from file_io.paths import SIGMA_MNK_FILENAME
     from file_io.qp_wfn import QP_ROTATIONS_GROUP
-    path = os.path.join(inputs.input_dir, "sc_seed")
+    from .restart_state import resolve_sc_seed_dir
+    path = resolve_sc_seed_dir(inputs.input_dir, for_write=True)
     rank0_transaction(path, stage="sc_seed_directory",
                       write=lambda: os.makedirs(path, exist_ok=True))
     seed_h5 = os.path.join(path, SIGMA_MNK_FILENAME)
@@ -5607,6 +5622,7 @@ def _fit_band_carrier(a, nb, nb_pad, sharding):
 def retire_sc_checkpoint(input_dir):
     """Delete this run's checkpoint once its converged terminal files exist."""
     from file_io.sigma_checkpoint import discard_sigma_checkpoint
+    discard_sigma_checkpoint(os.path.join(input_dir, "tmp", "sc_seed", SC_CHECKPOINT))
     discard_sigma_checkpoint(os.path.join(input_dir, "sc_seed", SC_CHECKPOINT))
 
 
@@ -6179,7 +6195,9 @@ def _run_anderson(
     # the warm seed beside it continues this trajectory.
     checkpoint_identity = _sc_checkpoint_identity(inputs, (nk, nb), history_depth)
 
-    checkpoint_path = os.path.join(inputs.input_dir, "sc_seed", SC_CHECKPOINT)
+    from .restart_state import resolve_sc_seed_dir as _resolve_sc_seed_dir
+    _sc_seed_dir = _resolve_sc_seed_dir(inputs.input_dir, for_write=True)
+    checkpoint_path = os.path.join(_sc_seed_dir, SC_CHECKPOINT)
 
     def _checkpoint(acc):
         import pickle
@@ -6194,8 +6212,7 @@ def _run_anderson(
         if u_tracked is not None:
             cubes["u_tracked"] = u_tracked
         from file_io.paths import resolve_qp_rotations_path
-        _seed_digest_path = resolve_qp_rotations_path(
-            os.path.join(inputs.input_dir, "sc_seed"))
+        _seed_digest_path = resolve_qp_rotations_path(_sc_seed_dir)
         state = dict(
             head=int(acc.head), filled=int(acc.filled),
             res=[float(r) for r in acc.res], fallback=bool(acc.fallback),
@@ -7028,13 +7045,36 @@ def run_sc_driver(
 
     seed_path = config.sc.initial_qp_rotations_file
     if seed_path is not None:
-        from file_io.paths import SIGMA_MNK_FILENAME, resolve_qp_rotations_path
-        _cand = resolve_qp_rotations_path(input_dir, seed_path)
-        if os.path.isdir(_cand):
-            _cand = resolve_qp_rotations_path(_cand)
-        elif not os.path.isfile(_cand) and os.path.basename(_cand) == SIGMA_MNK_FILENAME:
-            _cand = resolve_qp_rotations_path(os.path.dirname(_cand))
-        seed_path = _cand
+        from file_io.commit_state import rank0_read_payload
+        from file_io.paths import SIGMA_MNK_FILENAME, _note_legacy_file, resolve_qp_rotations_path
+
+        def _resolve_seed_r0() -> tuple[str, bool]:
+            _cand = resolve_qp_rotations_path(input_dir, seed_path)
+            if os.path.isdir(_cand):
+                _cand = resolve_qp_rotations_path(_cand)
+            elif not os.path.isfile(_cand) and os.path.basename(_cand) == SIGMA_MNK_FILENAME:
+                _cand = resolve_qp_rotations_path(os.path.dirname(_cand))
+            if os.path.isfile(_cand):
+                return _cand, False
+            # Transparent read fallback between canonical tmp/sc_seed/ and legacy sc_seed/.
+            canon_dir = os.path.abspath(os.path.join(input_dir, "tmp", "sc_seed"))
+            legacy_dir = os.path.abspath(os.path.join(input_dir, "sc_seed"))
+            cand_abs = os.path.abspath(_cand)
+            if cand_abs == canon_dir or os.path.dirname(cand_abs) == canon_dir:
+                alt = resolve_qp_rotations_path(legacy_dir)
+                if os.path.isfile(alt):
+                    return alt, True
+            elif cand_abs == legacy_dir or os.path.dirname(cand_abs) == legacy_dir:
+                alt = resolve_qp_rotations_path(canon_dir)
+                if os.path.isfile(alt):
+                    return alt, False
+            return _cand, False
+
+        seed_path, _used_legacy_seed = rank0_read_payload(
+            input_dir, stage="sc.resolve_initial_seed", read=_resolve_seed_r0, mesh=mesh_xy,
+        )
+        if _used_legacy_seed:
+            _note_legacy_file("sc_seed", "tmp/sc_seed")
     inputs = SCInputs(
         wfns_dft=wfns, V_q=V_q, kin_ion_dft=kin_ion,
         wfns_transverse=wfns_transverse, bispinor_v_q_path=bispinor_v_q_path,
@@ -7294,7 +7334,7 @@ def run_sc_driver(
                     "GATE persist_sc_requires_final_static_w: "
                     f"screening.{'tangential' if mpa else 'static_w'} got: "
                     "None; want: the accepted final-map static W body (its "
-                    "tangential model on compute_mode = mpa); why: restart "
+                    "tangential model on compute_mode = tangential); why: restart "
                     "persistence must not write head samples without their "
                     "matching W.")
             _v_q_persist = (

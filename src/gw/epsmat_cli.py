@@ -21,6 +21,11 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         description="Convert between LORRAX W_μν and BerkeleyGW eps^-1(G,G').")
     p.add_argument("-i", "--input", help="the [epsmat] input file")
+    p.add_argument("--report-file", default="epsmat.out",
+                   help="human-readable calculation report (default: epsmat.out; "
+                        "relative paths resolve inside output_dir)")
+    p.add_argument("--summary", default=None,
+                   help="optional JSON receipt output path (none written by default)")
     p.add_argument("--print-schema", action="store_true",
                    help="list every input-file key with its default and exit")
     return p
@@ -31,11 +36,15 @@ if __name__ == "__main__":
     from runtime.cli_seam import refuse_bad_argv
     refuse_bad_argv(build_parser())
 
-from runtime import initialize_communicator_stack
+from runtime import debug_print, initialize_communicator_stack  # noqa: E402
 
-from common import timing                                    # noqa: E402
-from common.log import get_logger
-from gw.epsmat_config import EPSMAT_DEFAULTS, EpsmatConfig   # noqa: E402
+import json                                                    # noqa: E402
+import os                                                      # noqa: E402
+
+from common import timing                                      # noqa: E402
+from common.log import get_logger                              # noqa: E402
+from gw.epsmat_config import EPSMAT_DEFAULTS, EpsmatConfig     # noqa: E402
+from runtime.run_session import RunSession                     # noqa: E402
 
 log = get_logger(__name__)
 
@@ -49,6 +58,25 @@ if TYPE_CHECKING:
     from typing import Any
     _LAZY: Any = None
     barrier = process_rank = _LAZY
+
+_EPSMAT_EXPORT_STAGES = (
+    ("Export eps^-1(G,G')", "epsmat.export", [
+        ("open source", "open_source"),
+        ("q plan & skeleton", "plan", "skeleton"),
+        ("q algebra & zeta face", "q_algebra", "zeta_face", "q0_wings"),
+        ("eps^-1 block & write", "epsinv_block", "write_slab", "diagonals"),
+        ("roundtrip gate", "roundtrip_gate"),
+    ]),
+)
+
+_EPSMAT_PROJECT_STAGES = (
+    ("Project BGW eps^-1 -> W", "epsmat.project", [
+        ("open source", "open_source"),
+        ("q basis & whiten", "q_basis_and_whiten"),
+        ("project block & gate", "project_block", "passivity_gate"),
+        ("write slab", "write_slab"),
+    ]),
+)
 
 
 def _load_deps():
@@ -66,7 +94,7 @@ def _load_deps():
 def _ensure_runtime():
     global RUNTIME
     if RUNTIME is None:
-        RUNTIME = initialize_communicator_stack()
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
     _load_deps()
     return RUNTIME
 
@@ -78,6 +106,14 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = ["build_parser", "main"]
+
+
+def _print_schema() -> None:
+    """Print every ``[epsmat]`` key and its default directly to stdout (no logger prefix)."""
+    print("[epsmat] input-file schema — section [epsmat]")
+    for key, default in EPSMAT_DEFAULTS.items():
+        shown = "<required>" if default is None else repr(default)
+        print(f"  {key:<18} {shown}")
 
 
 def _json_safe(x):
@@ -94,71 +130,137 @@ def _json_safe(x):
     return x
 
 
+def _parameter_rows(cfg: EpsmatConfig) -> list[tuple[str, str, str]]:
+    rows = [
+        ("mode", cfg.mode, "deck"),
+        ("source_restart", cfg.source_restart, "deck"),
+        ("parent_input_file", cfg.parent_input_file, "deck"),
+        ("output_dir", cfg.output_dir, "deck"),
+        ("rcond", f"{cfg.rcond:g}", "deck"),
+    ]
+    if cfg.mode == "export":
+        rows.append(("files", " ".join(cfg.files), "deck"))
+        if cfg.epsmat_ecut > 0.0:
+            rows.append(("epsmat_ecut", f"{cfg.epsmat_ecut:g} Ry", "deck"))
+        rows.append(("q0_head / wings", f"{cfg.q0_head} / {cfg.q0_wings}", "deck"))
+    if cfg.bgw_reference:
+        rows.append(("bgw_reference", cfg.bgw_reference, "deck"))
+    return rows
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.print_schema:
-        for key, default in EPSMAT_DEFAULTS.items():
-            log.info(f"  {key:<18} {'<required>' if default is None else repr(default)}")
+        _print_schema()
         return 0
     if not args.input:
         build_parser().error("-i/--input is required (an [epsmat] file)")
     _ensure_runtime()
-    timing.reset()
-    rank0 = process_rank() == 0
     cfg = EpsmatConfig.from_input_file(args.input)
     mesh = RUNTIME.mesh
-    log.info("=" * 72)
-    log.info(f"LORRAX epsmat — {cfg.mode}: "
-           + ("W_μν -> BerkeleyGW eps^-1(G,G')" if cfg.mode == "export"
-              else "BerkeleyGW eps^-1(G,G') -> W_μν"))
-    log.info("=" * 72)
-    log.info(cfg.describe())
-    log.info(f"  mesh               {dict(mesh.shape)} on {RUNTIME.n_devices} device(s)")
-    log.info("-" * 72)
+    report_path = (
+        os.path.abspath(args.report_file)
+        if os.path.isabs(args.report_file)
+        else os.path.join(cfg.output_dir, args.report_file)
+    )
+    purpose = (
+        "BerkeleyGW eps^-1(G,G') export"
+        if cfg.mode == "export"
+        else "BerkeleyGW eps^-1(G,G') projection"
+    )
+    stage_specs = (
+        _EPSMAT_EXPORT_STAGES if cfg.mode == "export" else _EPSMAT_PROJECT_STAGES
+    )
 
+    from common.preprocessing_output import ScientificProductionReport, StageSequence
     from gw.epsmat_export import run_epsmat_export, run_epsmat_projection
 
-    with timing.section(f"epsmat.{cfg.mode}"):
+    with RunSession(
+        RUNTIME,
+        "epsmat",
+        ScientificProductionReport,
+        report_path,
+        stages=stage_specs,
+        driver="epsmat",
+        purpose=purpose,
+    ) as run, StageSequence(1) as stages:
+        report = run.report
+        report.begin(input_file=args.input)
+        report.devices(mesh_role="basis axes X x Y")
+        report.parameters(_parameter_rows(cfg))
+
+        stage_title = (
+            "Export W_munu -> BerkeleyGW eps^-1(G,G')"
+            if cfg.mode == "export"
+            else "Project BerkeleyGW eps^-1(G,G') -> W_munu"
+        )
+        stages.begin(1, stage_title, name=f"epsmat.{cfg.mode}")
+        result_rows: list[tuple[str, str]] = []
+        file_rows: list[tuple[str, str, str]] = [
+            ("epsmat input", "read", os.path.abspath(args.input)),
+            ("parent GW deck", "read", cfg.parent_input_file),
+            ("source restart", "read", cfg.source_restart),
+        ]
+        if cfg.bgw_reference:
+            file_rows.append(("BGW reference", "read", cfg.bgw_reference))
+
         if cfg.mode == "export":
             result = run_epsmat_export(cfg, mesh)
             for name, r in result.items():
                 worst = max(q["projection_err"] for q in r["q"])
-                log.info(f"  wrote {r['path']}: {len(r['q'])} q, ecuts {r['ecuts']} Ry, "
-                       f"worst block identity {worst:.2e}")
+                result_rows.append((
+                    name,
+                    f"{len(r['q'])} q, ecuts {r['ecuts']} Ry, worst block identity {worst:.2e}",
+                ))
+                file_rows.append((f"BerkeleyGW {name}", "written", r["path"]))
+            stages.result(f"Wrote {', '.join(result.keys())}")
         else:
             result = run_epsmat_projection(cfg, mesh)
             rels = [q["static"]["rel_Wc_bgw_vs_lorrax"] for q in result["q"]
                     if q["static"]["rel_Wc_bgw_vs_lorrax"] is not None]
             names = " and ".join(f["dataset"] for f in result["frequencies"])
-            log.info(f"  wrote {result['path']}: {names} from BerkeleyGW on "
-                   f"{len(result['q'])} stored q"
-                   + (f"; max |Wc_BGW − Wc_LX|/|Wc_LX| = {max(rels):.4e}" if rels else
-                      "; no LORRAX W(0) in the bundle to compare"))
-    import json
-    import os
-    from common.collectives import rank0_transaction
-    from file_io.commit_state import _reserve_staging_path
+            cmp_txt = (
+                f"max |Wc_BGW - Wc_LX|/|Wc_LX| = {max(rels):.4e}"
+                if rels else "no LORRAX W(0) in bundle to compare"
+            )
+            result_rows.append(("projected screening", f"{names} on {len(result['q'])} stored q ({cmp_txt})"))
+            file_rows.append(("projected restart", "written", result["path"]))
+            stages.result(f"Projected {names} on {len(result['q'])} q")
+        stages.end()
+        report.results(result_rows)
 
-    receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
+        if args.summary:
+            from common.collectives import rank0_atomic_file_transaction
 
-    def _write_receipt():
-        stages = {str(r["name"]): float(r["inclusive"]) for r in timing.records() if r["depth"] <= 1}
-        staging = _reserve_staging_path(receipt)
-        try:
-            with open(staging, "w", encoding="utf-8") as f:
-                json.dump(_json_safe({"mode": cfg.mode, "config": cfg.describe().splitlines(),
-                                      "stages": stages, "result": result}), f, indent=1)
-            os.replace(staging, receipt)
-        except BaseException:
-            try:
-                os.unlink(staging)
-            except OSError:
-                pass
-            raise
-        log.info(f"  receipt {receipt}")
-        timing.report(print_fn=print, title="--- epsmat timing (s) ---", max_depth=2)
+            summary_path = (
+                os.path.abspath(args.summary)
+                if os.path.isabs(args.summary)
+                else os.path.join(cfg.output_dir, args.summary)
+            )
 
-    rank0_transaction(receipt, stage="epsmat.outputs_written", write=_write_receipt, mesh=mesh)
+            def _write_summary(staging: str) -> None:
+                stages_map = {str(r["name"]): float(r["inclusive"]) for r in timing.records() if r["depth"] <= 1}
+                with open(staging, "w", encoding="utf-8") as f:
+                    json.dump(_json_safe({
+                        "mode": cfg.mode,
+                        "config": cfg.describe().splitlines(),
+                        "stages": stages_map,
+                        "result": result,
+                    }), f, indent=1)
+
+            def _validate_summary(staging: str) -> None:
+                with open(staging, "r", encoding="utf-8") as f:
+                    json.load(f)
+
+            rank0_atomic_file_transaction(
+                summary_path,
+                stage="epsmat.summary_written",
+                write=_write_summary,
+                validate_file=_validate_summary,
+            )
+            file_rows.append(("JSON summary", "written", summary_path))
+
+        run.complete(files=file_rows)
     return 0
 
 

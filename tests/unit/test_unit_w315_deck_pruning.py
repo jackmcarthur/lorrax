@@ -139,7 +139,6 @@ def test_restart_modes_and_do_preprocessing_ini(tmp_path, ini_lines, exp_restart
         ('restart = "auto"\n', False, RestartMode.AUTO, False),
         ('restart = "do_preprocessing"\n', False, RestartMode.DO_PREPROCESSING, True),
         ('restart = "preprocess"\n', False, RestartMode.DO_PREPROCESSING, True),
-        ("do_preprocessing = true\n", False, RestartMode.OFF, True),
     ],
 )
 def test_restart_modes_and_do_preprocessing_toml(tmp_path, toml_lines, exp_restart, exp_mode, exp_preproc):
@@ -456,20 +455,69 @@ parallel_transport_file = "legacy_pt.h5"
 def test_lorrax_toml_dropped_aliases_and_moved_expert_keys_refuse(tmp_path):
     cases = (
         ('[system]\nsys_dim = 3\n', "GATE toml_retired_alias.*coulomb_truncation"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\ncentroids_file = "c.txt"\n',
+         "GATE toml_retired_alias.*interp_points_file"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\ncentroids_file_current = "cc.txt"\n',
+         "GATE toml_retired_alias.*interp_points_file_current"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\nwrite_zeta_file = true\n',
+         "GATE toml_retired_alias.*write_zeta"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\nwrite_wfn_h5 = true\n',
+         "GATE toml_retired_alias.*write_wfn"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\nsigma_omega_min_ev = -8.0\n',
+         "GATE toml_retired_alias.*sigma_omega_range"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\nsigma_omega_max_ev = 8.0\n',
+         "GATE toml_retired_alias.*sigma_omega_range"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\nqp_window_ev = [-6.0, 6.0]\n',
+         "GATE toml_retired_alias.*sigma_omega_range"),
+        ('[system]\ncoulomb_truncation = "none"\n[gw]\ndo_preprocessing = true\n',
+         'GATE toml_retired_alias.*restart = "do_preprocessing"'),
+        ('[system]\ncoulomb_truncation = "none"\n[centroids]\nn_points = 10\n',
+         r"GATE toml_retired_table.*table \[centroids\] was renamed to \[interp_points\]"),
+        ('[system]\ncoulomb_truncation = "none"\n[interp_points]\nn_points = 10\n[centroids]\nn_centroids = 10\n',
+         r"GATE toml_retired_table.*table \[centroids\] was renamed to \[interp_points\]"),
+        ('[system]\ncoulomb_truncation = "none"\n[interp_points]\nn_centroids = 100\n',
+         "GATE toml_retired_alias.*n_points"),
+        ('[system]\ncoulomb_truncation = "none"\n[interp_points]\ntolerance = 2.0\n',
+         "GATE toml_retired_alias.*p_tolerance"),
         ('[system]\ncoulomb_truncation = "none"\n[bse]\nnumber_val_bands = 4\n', "GATE toml_retired_alias.*nval"),
         ('[system]\ncoulomb_truncation = "none"\n[bse]\nnumber_cond_bands = 4\n', "GATE toml_retired_alias.*ncond"),
         ('[system]\ncoulomb_truncation = "none"\n[gw]\nwrite_restart_tensors = false\n', "GATE toml_unknown_key"),
         ('[system]\ncoulomb_truncation = "none"\n[gw]\nreport_file = "x.out"\n', "GATE toml_unknown_key"),
         ('[system]\ncoulomb_truncation = "none"\n[gw]\nkin_ion_file = "k.h5"\n', "GATE toml_unknown_key"),
         ('[system]\ncoulomb_truncation = "none"\n[gw]\nparallel_transport_file = "p.h5"\n', "GATE toml_unknown_key"),
-        ('[system]\ncoulomb_truncation = "none"\n[interp_points]\nn_points = 10\n[centroids]\nn_centroids = 10\n',
-         "GATE toml_duplicate_table"),
     )
     for i, (text, pattern) in enumerate(cases):
-        p = tmp_path / f"bad_toml_{i}.toml"
-        p.write_text(text, encoding="utf-8")
-        with pytest.raises(ValueError, match=pattern):
-            read_lorrax_input(str(p))
+        for ext in ("toml", "in"):
+            p = tmp_path / f"bad_toml_{i}.{ext}"
+            p.write_text(text, encoding="utf-8")
+            assert deck_toml.is_toml_deck(str(p)) is True
+            with pytest.raises(ValueError, match=pattern):
+                read_lorrax_input(str(p))
+
+    # [qe2wfn] retired aliases: output -> out, nbnd -> number_bands
+    for key, val, repl in (("output", '"WFN.h5"', "out"), ("nbnd", "80", "number_bands")):
+        qp = tmp_path / f"bad_qe2wfn_{key}.in"
+        qp.write_text(f'[qe2wfn]\nsave_dir = "si.save"\n{key} = {val}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=f"GATE toml_retired_alias.*{repl}"):
+            deck_toml.extract_qe2wfn_toml(str(qp))
+
+    # [downfold] retired aliases: tolerance_ev -> tolerance_mev, n_centroids -> n_points
+    for key, val, repl in (("tolerance_ev", "0.002", "tolerance_mev"), ("n_centroids", '"auto"', "n_points")):
+        dp = tmp_path / f"bad_downfold_{key}.in"
+        dp.write_text(f'[downfold]\noutput_restart = "out"\n{key} = {val}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=f"GATE toml_retired_alias.*{repl}"):
+            deck_toml.extract_downfold_toml(str(dp))
+
+    # Canonical [qe2wfn] out/number_bands and [downfold] n_points/tolerance_mev parse cleanly
+    ok_qe = tmp_path / "ok_qe2wfn.in"
+    ok_qe.write_text('[qe2wfn]\nsave_dir = "si.save"\nout = "WFN_custom.h5"\nnumber_bands = 120\n', encoding="utf-8")
+    q_parsed = deck_toml.extract_qe2wfn_toml(str(ok_qe))
+    assert q_parsed["out"].endswith("WFN_custom.h5") and q_parsed["nbnd"] == 120
+
+    ok_df = tmp_path / "ok_downfold.in"
+    ok_df.write_text('[downfold]\noutput_restart = "out"\nn_points = 128\ntolerance_mev = 1.5\n', encoding="utf-8")
+    d_parsed = deck_toml.extract_downfold_toml(str(ok_df))
+    assert d_parsed["mu_small"] == 128 and d_parsed["downfold_tolerance_mev"] == pytest.approx(1.5)
 
 
 def test_migrate_ini_to_toml_emits_1_0_gw_keys_and_roundtrips(tmp_path):
@@ -522,6 +570,25 @@ def test_migrate_ini_to_toml_emits_1_0_gw_keys_and_roundtrips(tmp_path):
     assert c_toml.head.screened_coulomb_cutoff == pytest.approx(12.0)
     assert c_toml.paths.onebody_file == c_ini.paths.onebody_file
 
+    # Standalone legacy INI do_preprocessing + single-sided sigma_omega_min_ev migrate cleanly
+    ini_pre = tmp_path / "legacy_pre.in"
+    ini_pre.write_text(
+        "[cohsex]\nsys_dim = 3\nnumber_bands = 60\nnval = 4\nncond = 4\n"
+        "do_preprocessing = true\nsigma_omega_min_ev = -15.0\n",
+        encoding="utf-8",
+    )
+    mig_pre = deck_toml.migrate_ini_to_toml(str(ini_pre))
+    assert 'restart              = "do_preprocessing"' in mig_pre
+    assert "do_preprocessing     =" not in mig_pre
+    assert "[expert]\nsigma_omega_min_ev = -15" in mig_pre
+    mig_pre_path = tmp_path / "migrated_pre.in"
+    mig_pre_path.write_text(mig_pre, encoding="utf-8")
+    c_pre = LorraxConfig.from_input_file(str(mig_pre_path), resolve_hardware=False, print_fn=lambda *_: None)
+    assert c_pre.do_preprocessing is True
+    assert c_pre.restart_mode is RestartMode.DO_PREPROCESSING
+    assert c_pre.sigma.omega_min_ev == pytest.approx(-15.0)
+    assert c_pre.sigma.omega_max_ev is None
+
 
 # ---------------------------------------------------------------------------
 # 8. production_report parameter_rows & auxiliary_files onebody/interp_points
@@ -554,7 +621,7 @@ def test_production_report_parameter_rows_and_onebody_auxiliary_files(tmp_path):
     cfg = LorraxConfig.from_input_file(str(deck), resolve_hardware=False, print_fn=lambda *_: None)
 
     p_rows = {r.name: (r.value, r.source) for r in parameter_rows(cfg)}
-    assert p_rows["head MPA poles"][1] == "default"
+    assert p_rows["head rational poles"][1] == "default"
     assert p_rows["zeta_rcond"][0] == "1e-08"
 
     out_path = tmp_path / "gw.out"

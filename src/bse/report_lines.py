@@ -8,7 +8,9 @@ The full htransform receipts behind :func:`galerkin_rows` and
 
 from __future__ import annotations
 
+import functools
 import os
+from pathlib import Path
 import re
 from typing import Sequence
 
@@ -339,6 +341,98 @@ def deck_flag_rows(input_file: str | None) -> list[tuple[str, str]]:
     return rows
 
 
+def _git_commondir(git_dir: Path) -> Path | None:
+    cd = git_dir / "commondir"
+    if not cd.is_file():
+        return None
+    raw = cd.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return (p if p.is_absolute() else (git_dir / p)).resolve()
+
+
+@functools.lru_cache(maxsize=1)
+def _lorrax_rev8() -> str | None:
+    """Short 8-char git revision without spawning subprocesses, or ``None``."""
+    try:
+        from runtime.source_closure import checkout_version
+        ver = checkout_version()
+        if isinstance(ver, str):
+            m = re.search(r"\b([0-9a-fA-F]{8,40})\b", ver)
+            if m:
+                return m.group(1)[:8].lower()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    try:
+        here = Path(__file__).resolve()
+        git_entry = None
+        for parent in tuple(here.parents)[:5]:
+            cand = parent / ".git"
+            if cand.exists():
+                git_entry = cand
+                break
+        if git_entry is None:
+            return None
+        if git_entry.is_file():
+            first = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if not first.startswith("gitdir:"):
+                return None
+            raw = first.split(":", 1)[1].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (git_entry.parent / git_dir).resolve()
+        else:
+            git_dir = git_entry
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if head.startswith("ref:"):
+            ref = head.split(":", 1)[1].strip()
+            for base in (git_dir, _git_commondir(git_dir)):
+                if base is None:
+                    continue
+                ref_file = base / ref
+                if ref_file.is_file():
+                    oid = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{8,40}", oid):
+                        return oid[:8].lower()
+                packed = base / "packed-refs"
+                if packed.is_file():
+                    for ln in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                        parts = ln.strip().split()
+                        if len(parts) >= 2 and parts[1] == ref and re.fullmatch(r"[0-9a-fA-F]{8,40}", parts[0]):
+                            return parts[0][:8].lower()
+            return None
+        if re.fullmatch(r"[0-9a-fA-F]{8,40}", head):
+            return head[:8].lower()
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def lorrax_dat_header(kind: str, details: str = "", *, comment: str = "# ") -> str:
+    """Uniform top provenance line for LORRAX-native ``.dat`` outputs."""
+    rev = _lorrax_rev8()
+    tag = f"LORRAX 1.0 ({rev})" if rev else "LORRAX 1.0"
+    tail = f" | {details}" if details else ""
+    return f"{comment}{tag} | {kind}{tail}"
+
+
+def qp_energy_source_text(args) -> str:
+    """Transparent resolved QP energy source string for BSE / exciton-band METHOD blocks."""
+    qp_rot = getattr(args, "qp_rotations", None)
+    eqp = getattr(args, "eqp", None)
+    auto = bool(getattr(args, "eqp_auto", False))
+    suffix = " (auto)" if auto else ""
+    if qp_rot:
+        base = os.path.basename(str(qp_rot))
+        if "sigma" in base.lower():
+            return f"{base} /qp_rotations{suffix}"
+        return f"{base} (QP-rotated{', auto' if auto else ''})"
+    if eqp:
+        return f"{os.path.basename(str(eqp))}{suffix}"
+    return "DFT (unshifted)"
+
+
 def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None,
                     kshift_fine=(0.0, 0.0, 0.0)) -> list[tuple[str, str]]:
     """Combined METHOD block for ``bse.bse_jax`` (physics + essential user settings)."""
@@ -361,13 +455,6 @@ def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None,
         solver_desc = "structure-preserving Davidson iterative diagonalization"
     else:
         solver_desc = "dense structure-preserving diagonalization"
-    qp_rot = getattr(args, "qp_rotations", None)
-    eqp = getattr(args, "eqp", None)
-    energies_desc = (
-        f"QP-rotated ({os.path.basename(str(qp_rot))})" if qp_rot
-        else f"QP ({os.path.basename(str(eqp))})" if eqp
-        else "DFT"
-    )
     cg = _parse_grid_tuple(kgrid_coarse)
     fg = _parse_grid_tuple(kgrid_fine)
     rows: list[tuple[str, str]] = [("calculation", calc)]
@@ -376,7 +463,7 @@ def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None,
         rows.append(("interpolation", f"{co_s}{fg[0]}x{fg[1]}x{fg[2]} via H-transform (Wu et al., 2025)"))
     rows.extend([
         ("solver", solver_desc),
-        ("energies", energies_desc),
+        ("QP energies", qp_energy_source_text(args)),
     ])
     optics_parts: list[str] = []
     if getattr(args, "dipole", None):
@@ -435,20 +522,50 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
         )
     w_coarse = getattr(args, "w_coarse_grid", None)
     direct_desc = (f"densified from coarse {w_coarse}" if w_coarse else "native k-grid W_R")
-    eqp = getattr(args, "eqp", None)
-    energies_desc = (f"QP ({os.path.basename(str(eqp))})" if eqp else "DFT")
     return [
         ("calculation", formalism),
         ("Q-path", qpath_summary),
         ("exchange V_Q", exch_desc),
         ("direct W", direct_desc),
         ("solver", solver_desc),
-        ("energies", energies_desc),
+        ("QP energies", qp_energy_source_text(args)),
     ]
 
 
-def exb_parameter_rows(args, *, source) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS rows for ``bse.exciton_bands``."""
+_EXB_VERBOSE_ONLY_PARAM_NAMES = frozenset({
+    "--vq-mode",
+    "full_bse",
+    "full_bse_solver",
+    "solver",
+    "davidson_tol_mev",
+    "davidson_precond",
+    "solver_max_iter",
+    "davidson_m_max",
+    "full_bse_instability",
+    "--q-per-segment",
+    "band_degeneracy",
+    "--refit-window",
+    "--cert-grade",
+    "--no-plot",
+})
+
+
+def exb_parameter_rows(
+    args,
+    *,
+    source,
+    compact: bool = False,
+    qpath_summary: str | None = None,
+    kgrid_fine=None,
+) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS rows for ``bse.exciton_bands``.
+
+    When ``compact=True`` (default non-verbose ``exciton_bands.out``), untouched
+    internal/solver defaults are omitted while user overrides and key physics
+    rows (``band_window``, ``Q-path``, ``kgrid_fine``, ``number_eigenvalues``,
+    ``eqp_corrections``) remain upfront.  ``compact=False`` (default) returns
+    every row for verbose logs and existing direct callers.
+    """
     full_bse = bool(getattr(args, "full_bse", False))
     full_solver = str(getattr(args, "full_solver", "davidson"))
     is_dense = full_bse and full_solver == "dense"
@@ -456,10 +573,27 @@ def exb_parameter_rows(args, *, source) -> list[ParameterRow]:
     rows: list[ParameterRow] = [
         ParameterRow("band_window", f"{int(args.n_val)}v x {int(args.n_cond)}c",
                      source("number_val_bands_fine", "number_cond_bands_fine")),
-        ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")),
+    ]
+    if qpath_summary:
+        rows.append(ParameterRow("Q-path", str(qpath_summary), "deck"))
+    fg = _parse_grid_tuple(kgrid_fine)
+    if fg is not None:
+        kf_src = source("kgrid_fine")
+        rows.append(ParameterRow(
+            "kgrid_fine", f"{fg[0]}x{fg[1]}x{fg[2]}",
+            kf_src if str(kf_src).lower() != "default" else "deck",
+        ))
+    rows.append(ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")))
+    has_qp = bool(getattr(args, "eqp", None) or getattr(args, "qp_rotations", None))
+    eqp_src = (
+        "auto" if (has_qp and bool(getattr(args, "eqp_auto", False)))
+        else source("eqp_corrections", "eqp_co_corrections")
+    )
+    rows.append(ParameterRow("eqp_corrections", qp_energy_source_text(args), eqp_src))
+    rows.extend([
         ParameterRow("--vq-mode", vq_mode, source("--vq-mode")),
         ParameterRow("full_bse", "on" if full_bse else "off (TDA)", source("full_bse")),
-    ]
+    ])
     if is_dense:
         rows.append(ParameterRow("full_bse_solver", "dense", source("full_bse_solver")))
     else:
@@ -478,6 +612,10 @@ def exb_parameter_rows(args, *, source) -> list[ParameterRow]:
         if getattr(args, "max_iter", None) is not None:
             rows.append(ParameterRow(
                 "solver_max_iter", str(int(args.max_iter)), source("solver_max_iter"),
+            ))
+        if getattr(args, "davidson_m_max", None) is not None:
+            rows.append(ParameterRow(
+                "davidson_m_max", str(int(args.davidson_m_max)), source("davidson_m_max"),
             ))
         if full_bse:
             rows.append(ParameterRow(
@@ -499,6 +637,15 @@ def exb_parameter_rows(args, *, source) -> list[ParameterRow]:
                                  source("--refit-window")))
         rows.append(ParameterRow("--cert-grade", str(args.cert_grade),
                                  source("--cert-grade")))
+    rows.append(ParameterRow(
+        "--no-plot", "on" if bool(getattr(args, "no_plot", False)) else "off",
+        source("--no-plot"),
+    ))
+    if compact:
+        rows = [
+            r for r in rows
+            if str(r.source).lower() != "default" or r.name not in _EXB_VERBOSE_ONLY_PARAM_NAMES
+        ]
     return rows
 
 
@@ -597,8 +744,10 @@ __all__ = [
     "galerkin_rows",
     "kv_block_lines",
     "locality_rows",
+    "lorrax_dat_header",
     "oscillator_lines",
     "path_node_lines",
+    "qp_energy_source_text",
     "qpath_label_string",
     "spectrum_rows",
     "window_direct_gap",

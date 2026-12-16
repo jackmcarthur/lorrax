@@ -31,39 +31,58 @@ _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
 
 #: Major timing table rows matching the five ``StageSequence(5)`` phases.
 DOWNFOLD_STAGES = (
-    ("1. Parent metadata & symmetry", "downfold.stage_meta"),
-    ("2. Fit-window wavefunctions", "downfold.stage_psi_win"),
-    ("3. Small ISDF basis selection", "downfold.stage_small_basis"),
-    ("4. 1-q Q_ibz overlap transfer", "downfold.stage_transfer"),
-    ("5. Child bundle & BSE deck", "downfold.stage_finalize"),
+    ("Parent metadata & symmetry", "downfold.stage_meta"),
+    ("Fit-window wavefunctions", "downfold.stage_psi_win"),
+    ("Small ISDF basis selection", "downfold.stage_small_basis"),
+    ("1-q Q_ibz overlap transfer", "downfold.stage_transfer"),
+    ("Child bundle & BSE deck", "downfold.stage_finalize"),
 )
 
 
 def run_dir_of(h5_path: str) -> str:
-    """``<run>/tmp/isdf_tensors_<mu>.h5`` -> ``<run>``; anything else -> its dir."""
+    """``<run>/tmp/interactions.h5`` (or legacy ``isdf_tensors_<mu>.h5``) -> ``<run>``; else its dir."""
     d = os.path.dirname(os.path.abspath(h5_path))
     return os.path.dirname(d) if os.path.basename(d) == "tmp" else d
 
 
 def _resolve_restart_file_host(path: str) -> str:
     """Host-only locator matching :func:`gw.downfold_run.resolve_restart_file`."""
+    from file_io.paths import INTERACTIONS_FILENAME
+
     if os.path.isfile(path):
         return os.path.abspath(path)
     if not os.path.isdir(path):
         raise FileNotFoundError(
             f"GATE downfold_source_missing: got: source_restart={path!r}; "
-            "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
+            f"want: an existing GW run directory or tmp/{INTERACTIONS_FILENAME}; "
             "why: source_restart is neither a file nor a directory; "
             "fix: point source_restart at the parent GW run directory or .h5 file."
+        )
+    canon_cands = [
+        p for p in (
+            os.path.join(path, "tmp", INTERACTIONS_FILENAME),
+            os.path.join(path, INTERACTIONS_FILENAME),
+        )
+        if os.path.isfile(p)
+    ]
+    if len(canon_cands) == 1:
+        return os.path.abspath(canon_cands[0])
+    if len(canon_cands) > 1:
+        raise ValueError(
+            f"GATE downfold_bundle_ambiguous: got: {len(canon_cands)} bundles under {path} "
+            f"({[os.path.basename(c) for c in canon_cands]}); want: a single restart file; "
+            "why: multiple bundles exist in one directory; "
+            "fix: set source_restart directly to the intended .h5 file."
         )
     cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
     cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
     if not cands:
         raise FileNotFoundError(
-            f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
+            f"GATE downfold_bundle_missing: got: no {INTERACTIONS_FILENAME} or isdf_tensors_*.h5 under {path}; "
             "want: a finished GW restart bundle; "
             "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
-            "fix: run parent GW with write_restart_tensors = true."
+            "fix: run `lorrax gw` in the parent GW directory first "
+            f"(GW writes tmp/{INTERACTIONS_FILENAME} automatically by default)."
         )
     if len(cands) > 1:
         raise ValueError(
@@ -251,7 +270,7 @@ class DownfoldProductionReport(ScientificProductionReport):
             ("tolerance", f"{cfg.downfold_tolerance_mev:g} meV (interior count-rule target)"),
             ("W0_lr source", _w0_lr_source_text(cfg, preflight, self.directory)),
             ("report_residual", res_desc),
-            ("write_bse_deck", "yes (stage bse.in)" if cfg.write_bse_deck else "no"),
+            ("write_bse_deck", "yes (stage lorrax.in)" if cfg.write_bse_deck else "no"),
         ]
         if cfg.centroids_file_small:
             rows.append(("small centroids", blocks.display_path(cfg.centroids_file_small, self.directory)))
@@ -327,13 +346,18 @@ class DownfoldProductionReport(ScientificProductionReport):
 
         parent_dir = blocks.display_path(run_dir_of(result.source_file), self.directory)
         child_dir = blocks.display_path(run_dir_of(result.output_file), self.directory)
-        deck_name = os.path.basename(result.bse_deck_file) if result.bse_deck_file else "bse.in"
+        deck_name = os.path.basename(result.bse_deck_file) if result.bse_deck_file else "lorrax.in"
+        bse_cmd = (
+            "lorrax bse (same bands in both dirs)"
+            if deck_name == "lorrax.in"
+            else f"lorrax bse -i {deck_name} (same bands in both dirs)"
+        )
         rows.append((
             "BSE validation",
             "Compare parent vs child BSE lowest exciton (target 1-2 meV, e.g. 3x3 -> 4x4):\n"
             f"parent: {parent_dir}\n"
             f"child:  {child_dir}\n"
-            f"cmd:    python -u -m bse.bse_jax -i {deck_name} (same bands in both dirs)",
+            f"cmd:    {bse_cmd}",
         ))
         self.results(rows)
 

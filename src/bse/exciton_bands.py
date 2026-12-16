@@ -150,7 +150,7 @@ _DEFERRED_EXPORTS = frozenset({
     "path_routes", "apply_eqp_to_bse_window", "require_valence_pad_guard",
     "vq_interp", "deck_flag_rows", "exb_method_rows", "exb_parameter_rows",
     "exciton_band_results_lines", "galerkin_rows", "locality_rows",
-    "path_node_lines", "qpath_label_string",
+    "lorrax_dat_header", "path_node_lines", "qpath_label_string",
     "device_put_process_local", "eigh_local", "_mesh_key",
 })
 
@@ -170,7 +170,7 @@ if TYPE_CHECKING:
     path_routes = apply_eqp_to_bse_window = require_valence_pad_guard = _LAZY
     vq_interp = deck_flag_rows = exb_method_rows = exb_parameter_rows = _LAZY
     exciton_band_results_lines = galerkin_rows = locality_rows = _LAZY
-    path_node_lines = qpath_label_string = _LAZY
+    lorrax_dat_header = path_node_lines = qpath_label_string = _LAZY
     device_put_process_local = eigh_local = _mesh_key = _LAZY
 
 
@@ -204,8 +204,8 @@ def _load_deps():
     from . import vq_interp
     from .report_lines import (deck_flag_rows, exb_method_rows,
                                exb_parameter_rows, exciton_band_results_lines,
-                               galerkin_rows, locality_rows, path_node_lines,
-                               qpath_label_string)
+                               galerkin_rows, locality_rows, lorrax_dat_header,
+                               path_node_lines, qpath_label_string)
 
     _ns = locals()
     for _k in _DEFERRED_EXPORTS:
@@ -246,12 +246,12 @@ def _lazy_jit(*jit_args, **jit_kwargs):
     return _decorate
 
 
-def _open_session(report_path, timers):
+def _open_session(report_path, timers=None):
     _ensure_runtime()
     return RunSession(
         RUNTIME, "exciton_bands", ScientificProductionReport, report_path,
-        stages=lambda: _exb_timing_rows(timers),
-        driver="exb", purpose="exciton bandstructure")
+        stages=_EXB_STAGES,
+        driver="exciton-bands", purpose="exciton bandstructure")
 
 
 def __getattr__(name: str):
@@ -2728,6 +2728,30 @@ def _deck_settings_with_runtime(ap, args):
     return deck_settings(ap, args)
 
 
+def _detect_eqp_auto(input_file: str, params: dict, named: set) -> bool:
+    """True when the deck uses automatic QP discovery (explicit ``auto``/``true`` or omitted in TOML ``[bse]``)."""
+    if params.get("_toml_source"):
+        try:
+            from common.deck_toml import load_toml_deck
+            raw = load_toml_deck(input_file)
+            bse_tbl = raw.get("bse", {})
+            exp_lower = {str(k).lower() for k in raw.get("expert", {})}
+            if "eqp_corrections" in bse_tbl:
+                val = bse_tbl["eqp_corrections"]
+                return val is True or str(val).strip().lower() == "auto"
+            if "bse" in raw and not (exp_lower & {"eqp_corrections", "eqp_co_corrections", "qp_rotations_file"}):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+    for key in ("eqp_corrections", "eqp_co_corrections"):
+        if key in named:
+            raw = str(params.get(key, "") or "").strip().lower()
+            if raw in ("", "true", "yes", "on", "1", ".true.", "t"):
+                return True
+    return False
+
+
 def deck_settings(ap, args):
     """``args`` with the deck's shared BSE keys filled in; a key it cannot use refuses."""
     settings_ap = _settings_defaults()
@@ -2742,6 +2766,7 @@ def deck_settings(ap, args):
         from gw.gw_config import require_deck_keys
         require_deck_keys(named, "band_request", "centroids_file", error=DeckError)
         settings.eqp = eqp_file(params, named, args.input)
+        settings.eqp_auto = _detect_eqp_auto(args.input, params, named)
         if settings.degeneracy_check_override:
             if "band_degeneracy" in named and settings.band_degeneracy != "off":
                 raise DeckError("`degeneracy_check_override` is band_degeneracy = off; "
@@ -2970,6 +2995,17 @@ def _record_htransform_receipts(key: str, rank_records=(), quality_records=(), *
     )
 
 
+#: Declarative TIMING table for ``RunSession`` (times & cross-rank peaks via ``common.timing``).
+_EXB_STAGES = (
+    ("read inputs & restart", "exb.load_bse"),
+    ("H-transform psi_c(k+Q)", "exb.htransform"),
+    ("exchange V(Q)", "exb.exchange"),
+    ("direct W_R & solver setup", "exb.direct_kernel"),
+    ("Q-path eigensolve", "exb.solve"),
+    ("outputs", "exb.outputs"),
+)
+
+
 _EXB_TIMER_SECTIONS = {
     "load_bse": ("exb.load_bse",),
     "htransform_setup": ("exb.htransform",),
@@ -2999,21 +3035,14 @@ _EXB_TIMER_LABELS = {
 
 
 def _exb_timing_rows(timers: dict[str, float]) -> tuple:
-    """Map driver-local timer entries onto 3-tuples ``(label, sec, peak_bytes)``."""
-    _load_deps()
+    """Map driver-local timer entries onto 3-tuples ``(label, sec, peak_bytes)`` via ``common.timing``."""
     from common import timing
+    from runtime.run_session import _record_peak
     peak_by_sec: dict[str, float] = {}
     for rec in timing.records():
-        name = str(rec["name"])
-        ranks = rec.get("peak_ranks")
-        val = None
-        if ranks is not None:
-            vals = [float(v) for v in ranks if v is not None and np.isfinite(float(v))]
-            if vals:
-                val = max(vals)
-        if val is None and rec.get("peak") is not None and np.isfinite(float(rec["peak"])):
-            val = float(rec["peak"])
+        val = _record_peak(rec)
         if val is not None:
+            name = str(rec["name"])
             prev = peak_by_sec.get(name)
             peak_by_sec[name] = val if prev is None else max(prev, val)
     rows = []
@@ -3062,10 +3091,15 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     from common.input_preflight import InputFileSpec, validate_input_files
     from common.report_blocks import symmetry_inline_text
 
-    report.flags(deck_flag_rows(args.input))
+    verbose = bool(report._verbose()) if callable(getattr(report, "_verbose", None)) else False
+    if verbose:
+        report.flags(deck_flag_rows(args.input))
     report.heading("Method")
     report.emit_lines(kv_block_lines(exb_method_rows(args, qpath_summary=qpath_summary)))
-    report.parameters(exb_parameter_rows(args, source=_settings_source(args)))
+    report.parameters(exb_parameter_rows(
+        args, source=_settings_source(args), compact=not verbose,
+        qpath_summary=qpath_summary, kgrid_fine=params.get("kgrid_fine"),
+    ))
     _in_dir = os.path.dirname(os.path.abspath(args.input))
     _grid = tuple(int(v) for v in wfn.kgrid)
     _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
@@ -3196,6 +3230,17 @@ def _write_exb_outputs_tx(*, args, solver, nQ, nQ_path, n_val, n_cond, nkx, nky,
         labels = [(lbl or "") for lbl in node_labels]
         dat = args.out_prefix + ".dat"
         with open(dat, "w", encoding="utf8") as fh:
+            mode_tag = (
+                f"full BSE ({args.full_solver})"
+                if getattr(args, "full_bse", False) else "TDA"
+            )
+            fh.write(
+                lorrax_dat_header(
+                    "exciton-bands",
+                    f"{mode_tag} | {n_val}v x {n_cond}c | {nkx}x{nky}x{nkz} | vq={args.vq_mode}",
+                )
+                + "\n"
+            )
             fh.write(_dat_title(args, solver, nQ))
             fh.write(provenance_header())
             fh.write(f"# input: {os.path.abspath(args.input)}\n")
@@ -3246,7 +3291,12 @@ def _write_exb_outputs_tx(*, args, solver, nQ, nQ_path, n_val, n_cond, nkx, nky,
             args.out_prefix + "_continuum.dat",
             np.column_stack((np.arange(nQ), x_path, Qpath, _continuum_ev)),
             fmt=("%4d", "%.9f", "%.9f", "%.9f", "%.9f", "%.9f"),
-            header=("Independent-particle QP continuum before the W-head kernel shift\n"
+            header=(lorrax_dat_header(
+                        "exciton-bands",
+                        f"continuum | {n_val}v x {n_cond}c | {nkx}x{nky}x{nkz}",
+                        comment="",
+                    )
+                    + "\nIndependent-particle QP continuum before the W-head kernel shift\n"
                     + provenance_header().strip("# \n")
                     + "\niQ s_path Qx Qy Qz Econt_eV"))
         _LOGGER.debug(f"Wrote {dat} and {args.out_prefix}_continuum.dat")

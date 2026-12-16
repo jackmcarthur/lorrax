@@ -47,7 +47,7 @@ bash config/perlmutter/install_deps.sh "$SCRATCH/lorrax"
 salloc -N 1 -C gpu -G 4 -q interactive -t 0:30:00 -A <project>_g \
     "$SCRATCH/lorrax/bin/lorrax-postinstall"
 source "$SCRATCH/lorrax/lorrax-env.sh"
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i deck.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```
 
 In a developer checkout, rebuild the native FFI pair with:

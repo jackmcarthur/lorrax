@@ -785,7 +785,7 @@ def test_sc_seed_writes_sigma_mnk_and_resolves_canonical_and_legacy(tmp_path):
         )
         sc._write_sc_seed(inputs, state, eigensystem=(E_full, U_full, 0.02))
 
-    seed_dir = tmp_path / "sc_seed"
+    seed_dir = tmp_path / "tmp" / "sc_seed"
     seed_h5 = seed_dir / SIGMA_MNK_FILENAME
     assert seed_h5.is_file()
     assert not (seed_dir / "qp_wfn_rotations.h5").exists()
@@ -793,7 +793,7 @@ def test_sc_seed_writes_sigma_mnk_and_resolves_canonical_and_legacy(tmp_path):
     assert os.path.abspath(resolve_qp_rotations_path(seed_dir)) == os.path.abspath(str(seed_h5))
     # Explicit legacy path falls back to sibling sigma_mnk.h5
     assert os.path.abspath(
-        resolve_qp_rotations_path(tmp_path, "sc_seed/qp_wfn_rotations.h5")
+        resolve_qp_rotations_path(tmp_path, "tmp/sc_seed/qp_wfn_rotations.h5")
     ) == os.path.abspath(str(seed_h5))
     art = read_qp_rotations_artifact(str(seed_h5))
     assert art["qp_rotations_group"] == QP_ROTATIONS_GROUP if "qp_rotations_group" in art else True

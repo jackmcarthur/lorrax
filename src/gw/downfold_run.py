@@ -300,7 +300,8 @@ def resolve_restart_file(path: str) -> str:
             f"GATE downfold_bundle_missing: got: no {INTERACTIONS_FILENAME} or isdf_tensors_*.h5 under {path}; "
             "want: a finished GW restart bundle; "
             "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
-            "fix: run parent GW with write_restart_tensors = true."
+            "fix: run `lorrax gw` in the parent GW directory first "
+            f"(GW writes tmp/{INTERACTIONS_FILENAME} automatically by default)."
         )
     if len(cands) > 1:
         raise ValueError(
@@ -1437,10 +1438,11 @@ def stage_bse_deck(
     window: BandWindow | None = None,
     n_occ: int | None = None,
 ) -> str:
-    """Stage ``<output_restart>/lorrax.toml`` (for TOML parents) or ``bse.in`` (for INI parents).
+    """Stage ``<output_restart>/lorrax.in`` (for TOML parents) or ``bse.in`` (for legacy INI parents).
 
     Resolves every relative path key against ``os.path.dirname(parent_input_file)``
-    to an absolute path and points ``centroids_file`` at ``child_centroids_file``.
+    to an absolute path and points ``interp_points_file`` / ``centroids_file`` at
+    ``child_centroids_file``.
     """
     _load_deps()
     from common.deck_toml import is_toml_deck, stage_downfold_bse_toml
@@ -1449,7 +1451,7 @@ def stage_bse_deck(
     parent_is_toml = is_toml_deck(parent_abs)
     out_deck = os.path.join(
         os.path.abspath(output_restart),
-        "lorrax.toml" if parent_is_toml else "bse.in",
+        "lorrax.in" if parent_is_toml else "bse.in",
     )
 
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
@@ -1706,7 +1708,19 @@ def run_downfold(
     req_mode = str(getattr(cfg, "mode", "auto")).strip().lower()
     log.info(f"  [downfold] parent bundle: {src}  (mode={req_mode})")
 
-    out_dir = os.path.abspath(cfg.output_restart)
+    raw_out = str(getattr(cfg, "output_restart", "") or "").strip()
+    if raw_out:
+        out_dir = os.path.abspath(raw_out)
+    else:
+        inp_p = str(getattr(cfg, "input_path", "") or "").strip()
+        src_parent = os.path.dirname(os.path.abspath(src))
+        src_run_dir = (
+            os.path.dirname(src_parent)
+            if os.path.basename(src_parent) == "tmp"
+            else src_parent
+        )
+        base_dir = os.path.dirname(os.path.abspath(inp_p)) if inp_p else src_run_dir
+        out_dir = os.path.abspath(os.path.join(base_dir, "downfold"))
     tmp_dir = os.path.join(out_dir, "tmp")
     rank0_transaction(
         tmp_dir, stage="downfold.mkdir", write=lambda: os.makedirs(tmp_dir, exist_ok=True),

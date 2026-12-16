@@ -1648,8 +1648,8 @@ class _WfcStreamReader:
         for _, obj in self._handles.values():
             try:
                 obj.close()
-            except Exception:
-                pass
+            except OSError:
+                continue
         self._handles.clear()
 
     def __enter__(self) -> "_WfcStreamReader":
@@ -3105,8 +3105,8 @@ def _auto_workers(*, comm=None) -> int:
         try:
             if int(comm.Get_size()) > 1:
                 return 1
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError):
+            return 1
     if _launcher_world_size() > 1:
         return 1
     return max(1, min(16, int(os.cpu_count() or 1)))

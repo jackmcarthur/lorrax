@@ -64,7 +64,7 @@ def main():
         eps.mkdir(parents=True, exist_ok=True)
     d = deck("export", mode="export", source_restart=run, parent_input_file=run / "gnppm.in",
              output_dir=eps, files="eps0mat epsmat")
-    assert epsmat_cli.main(["-i", str(d)]) == 0
+    assert epsmat_cli.main(["-i", str(d), "--summary", str(eps / "epsmat_export.json")]) == 0
     with open(eps / "epsmat_export.json") as f:
         rx = json.load(f)["result"]
     for name in ("eps0mat", "epsmat"):
@@ -94,7 +94,7 @@ def main():
         proj.mkdir(parents=True, exist_ok=True)
     d = deck("project", mode="project", source_restart=run, parent_input_file=run / "gnppm.in",
              output_dir=proj, bgw_reference=eps)
-    assert epsmat_cli.main(["-i", str(d)]) == 0
+    assert epsmat_cli.main(["-i", str(d), "--summary", str(proj / "epsmat_project.json")]) == 0
     with open(proj / "epsmat_project.json") as f:
         rows = json.load(f)["result"]["q"]
     direct = [r["static"]["rel_Wc_bgw_vs_lorrax"] for r in rows

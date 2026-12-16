@@ -190,9 +190,83 @@ def htransform_method_rows(*, params, args, energy_source: str,
     return rows
 
 
-def htransform_parameter_rows(*, params, args) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS table ordered from most important to least."""
+_HT_VERBOSE_ONLY_PARAM_NAMES = frozenset({
+    "guard_bands",
+    "f-transform",
+    "subspace eigh",
+    "Newton inv tol",
+    "Galerkin rcond",
+})
+
+
+def _htransform_eqp_row(*, params, args, energy_source: str | None) -> ParameterRow:
+    """Resolved QP energy source row for ``htransform_parameter_rows``."""
+    tb_eqp = (params.get("_toml_bands") or {}).get("eqp_corrections") if isinstance(params, dict) else None
+    is_auto = (tb_eqp is True or (isinstance(tb_eqp, str) and tb_eqp.strip().lower() == "auto"))
+    qp_rot = getattr(args, "qp_rotations", None) if args is not None else None
+    eqp_f = getattr(args, "eqp_file", None) if args is not None else None
+    if qp_rot:
+        base = os.path.basename(str(qp_rot))
+        suffix = " (auto)" if is_auto else ""
+        val = (
+            f"{base} /qp_rotations{suffix}" if "sigma" in base.lower()
+            else f"{base} (QP-rotated{', auto' if is_auto else ''})"
+        )
+        src = "auto" if is_auto else ("deck" if tb_eqp else "CLI")
+        return ParameterRow("eqp_corrections", val, src)
+    if eqp_f:
+        base = os.path.basename(str(eqp_f))
+        val = f"{base} (auto)" if is_auto else base
+        src = "auto" if is_auto else ("deck" if tb_eqp else "CLI")
+        return ParameterRow("eqp_corrections", val, src)
+    esrc = str(energy_source or "").strip()
+    if esrc and not esrc.lower().startswith("dft"):
+        return ParameterRow("eqp_corrections", esrc, "CLI")
+    return ParameterRow("eqp_corrections", "DFT (unshifted)", "default")
+
+
+def htransform_parameter_rows(
+    *,
+    params,
+    args,
+    compact: bool = False,
+    kpath_data=None,
+    fine_enabled: bool = False,
+    energy_source: str | None = None,
+    n_return_bands: int | None = None,
+) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS table ordered from most important to least.
+
+    When ``compact=True`` (default non-verbose ``htransform.out``), untouched
+    internal defaults (``guard_bands``, ``f-transform``, ``subspace eigh``,
+    ``Newton inv tol``, ``Galerkin rcond``) stay behind ``verbose=True`` while
+    key physics rows (``kpath``/``kgrid_fine``, ``bands``, ``eqp_corrections``)
+    and any user overrides remain upfront.
+    """
     rows: list[ParameterRow] = []
+    p = params if isinstance(params, dict) else {}
+    has_path = kpath_data is not None and kpath_data[0] is not None
+    if has_path:
+        rows.append(ParameterRow("kpath", _kpath_label_string(kpath_data), "deck"))
+    raw_grid = str(p.get("kgrid_fine", "") or "").strip()
+    if fine_enabled or raw_grid:
+        grid_s = " x ".join(raw_grid.replace(",", " ").split()) if raw_grid else "unset"
+        raw_shift = str(p.get("kgrid_fine_shift", "") or "").strip()
+        if raw_shift:
+            grid_s += f" (shift {raw_shift})"
+        rows.append(ParameterRow("kgrid_fine", grid_s, "deck"))
+    nv_raw = p.get("nval")
+    nc_raw = p.get("ncond")
+    if nv_raw is not None and nc_raw is not None:
+        nv, nc = int(nv_raw), int(nc_raw)
+        if n_return_bands is not None and int(n_return_bands) != nv + nc:
+            b_val = f"{int(n_return_bands)} ({nv}v x {nc}c)"
+        else:
+            b_val = f"{nv}v x {nc}c"
+        rows.append(ParameterRow("bands", b_val, "deck"))
+    elif n_return_bands is not None:
+        rows.append(ParameterRow("bands", str(int(n_return_bands)), "deck"))
+    rows.append(_htransform_eqp_row(params=p, args=args, energy_source=energy_source))
     guard = int(getattr(args, "guard_bands", 4)) if args is not None else 4
     rows.append(ParameterRow("guard_bands", str(guard), "CLI" if guard != 4 else "default"))
     a_band = getattr(args, "a_band", None) if args is not None else None
@@ -201,19 +275,26 @@ def htransform_parameter_rows(*, params, args) -> list[ParameterRow]:
         "f-transform", f"n = 3.00, a = 4 x BW({a_ref})",
         "CLI" if a_band is not None else "default",
     ))
-    occ_w = params.get("occ_smearing_width_ry")
+    occ_w = p.get("occ_smearing_width_ry")
     if occ_w is not None:
         rows.append(ParameterRow(
             "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)", "deck",
         ))
     rows.append(ParameterRow("subspace eigh", "block subspace iteration (pad 32 bands)", "default"))
     rows.append(ParameterRow("Newton inv tol", "1.0e-12 Ry", "default"))
-    if "htransform_qr_eps" in params:
-        rows.append(ParameterRow(
-            "Galerkin rcond",
-            f"{float(params.get('htransform_qr_eps', 1.0e-3) or 1.0e-3):.1e}",
-            "deck",
-        ))
+    if "htransform_qr_eps" in p:
+        qr_val = float(p.get("htransform_qr_eps", 1.0e-3) or 1.0e-3)
+        named = p.get("_deck_named_keys")
+        if named is not None:
+            qr_src = "deck" if "htransform_qr_eps" in named else "default"
+        else:
+            qr_src = "deck" if abs(qr_val - 1.0e-3) > 1e-12 else "default"
+        rows.append(ParameterRow("Galerkin rcond", f"{qr_val:.1e}", qr_src))
+    if compact:
+        rows = [
+            r for r in rows
+            if str(r.source).lower() != "default" or r.name not in _HT_VERBOSE_ONLY_PARAM_NAMES
+        ]
     return rows
 
 
@@ -541,12 +622,14 @@ class HTransformProductionReport(ProductionReport):
               basis_cache_path: str | None = None,
               material_class: str | None = None,
               strict_inputs: bool = False) -> None:
-        """Emit concise intro narrative: INPUT FLAGS, METHOD, 3-col PARAMETERS,
-        ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (no coarse IBZ K POINTS in
-        default mode), and concise BANDS (interpolated + guard only)."""
+        """Emit concise intro narrative: METHOD, compact PARAMETERS (full INPUT
+        FLAGS & internal defaults in verbose), INPUT FILES, WAVEFUNCTIONS,
+        MEMORY PLAN, SYMMETRY, and concise BANDS (interpolated + guard only)."""
         from common.memory_plan import build_htransform_memory_plan, device_memory_limits
 
-        self.flags(htransform_deck_flags(input_file, args=args))
+        verbose = self._verbose()
+        if verbose:
+            self.flags(htransform_deck_flags(input_file, args=args))
         self.heading("Method")
         for label, value in htransform_method_rows(
             params=params, args=args, energy_source=energy_source,
@@ -554,7 +637,11 @@ class HTransformProductionReport(ProductionReport):
         ):
             wrapped = wrap_value(value, first_col=LABEL + 2)
             self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
-        self.parameters(htransform_parameter_rows(params=params, args=args))
+        self.parameters(htransform_parameter_rows(
+            params=params, args=args, compact=not verbose,
+            kpath_data=kpath_data, fine_enabled=fine_enabled,
+            energy_source=energy_source, n_return_bands=n_return_bands,
+        ))
         self._coarse_grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
         from common.input_preflight import InputFileSpec, validate_input_files
         _grid = self._coarse_grid

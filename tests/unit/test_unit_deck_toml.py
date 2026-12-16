@@ -50,9 +50,9 @@ band_extrapolation   = true
 head_correction      = "auto"
 restart              = "auto"
 
-[centroids]
-n_centroids = "auto"
-refine      = "coulomb"
+[interp_points]
+n_points = "auto"
+refine   = "coulomb"
 
 [bands]
 kpath = { points = ["G", "M", "K", "G"], n_per_segment = 12 }
@@ -82,7 +82,7 @@ nosym        = false
 
 [downfold]
 output_restart = "downfolded"
-n_centroids    = "auto"
+n_points       = "auto"
 tolerance_mev  = 1.0
 
 [epsmat]
@@ -328,7 +328,7 @@ def test_lorrax_toml_wave31_5_fixes_qe2wfn_bsemat_and_downfold_staging(tmp_path)
     (tmp_path / "centroids_frac_600.txt").write_text("0 0 0\n")
     (tmp_path / "calc.save").mkdir()
 
-    # 1. screening="rpa" -> w_rpa; qp_window_ev safe under tangential without optical; write_zeta_file=false
+    # 1. screening="rpa" -> w_rpa; sigma_omega_range; write_zeta=false
     deck = tmp_path / "lorrax.toml"
     deck.write_text(
         """
@@ -352,14 +352,14 @@ screening            = "rpa"
 number_bands         = 120
 nval                 = 8
 ncond                = 8
-qp_window_ev         = [-6.0, 6.0]
+sigma_omega_range    = [-6.0, 6.0]
 broadening           = 0.25
-write_zeta_file      = false
+write_zeta           = false
 
-[centroids]
-n_centroids = 600
-refine      = "coulomb"
-seed        = 7
+[interp_points]
+n_points = 600
+refine   = "coulomb"
+seed     = 7
 
 [bands]
 kgrid_fine  = [12, 12, 1]
@@ -389,7 +389,7 @@ number_bands = 120
 
 [downfold]
 output_restart = "bse_small"
-n_centroids    = "auto"
+n_points       = "auto"
 
 [epsmat]
 output_dir  = "eps_out"
@@ -445,7 +445,8 @@ epsmat_ecut = 20.0
     with pytest.raises(ValueError, match="GATE toml_unsupported_key"):
         read_nscf_input(str(bad_nscf))
 
-    # 6. [bands] kgrid_fine wins in htransform even when [bse] coexists (Bug #8)
+    # 6. [bands] kgrid_fine wins in htransform even when [bse] coexists (Bug #8);
+    #    omitted [bands] eqp_corrections defaults to "auto" and picks up eqp1.dat.
     from bandstructure.htransform import _load_htransform_deck
     ht_args = argparse.Namespace(
         input=str(deck), eqp_file=None, qp_rotations=None, color=None, velocity=None
@@ -453,6 +454,8 @@ epsmat_ecut = 20.0
     ht_params = _load_htransform_deck(ht_args, str(tmp_path))
     assert ht_params["kgrid_fine"] == "12 12 1"
     assert ht_params["get_centroids_fi"] is True
+    assert ht_params["_toml_bands"]["eqp_corrections"] == "auto"
+    assert ht_args.eqp_file == "eqp1.dat"
 
     # 7. [centroids] explicit CLI flags beat [centroids] even when equal to parser default (Bug #10)
     from centroid import kmeans_cli
@@ -604,7 +607,7 @@ number_bands = 80
 
 [downfold]
 output_restart = "df_out"
-n_centroids = "auto"
+n_points = "auto"
 
 [epsmat]
 output_dir = "eps_out"
@@ -651,13 +654,13 @@ epsmat_ecut = 20.0
     assert is_toml_deck(str(tmp_path / "does_not_exist.in")) is False
     assert read_lorrax_input(str(tmp_path / "legacy_cohsex.in"))["sys_dim"] == 3
 
-    # 4. p_tolerance accepted in [gw], [interp_points], [centroids] for continuous floats in [1.0, 10.0]
+    # 4. p_tolerance accepted in [gw] and [interp_points] for continuous floats in [1.0, 10.0]
     for sec, val in (
         ("gw", 1.0),
         ("gw", 2.75),
         ("gw", 10.0),
         ("interp_points", 1.5),
-        ("centroids", 8.25),
+        ("interp_points", 8.25),
     ):
         p = tmp_path / f"ptol_{sec}_{val}.in"
         extra = f"\n[{sec}]\np_tolerance = {val}\n" if sec != "gw" else ""
@@ -801,4 +804,250 @@ epsmat_ecut = 20.0
     assert "eV" in msg
     assert "1160 K" in msg
     assert "occ_smearing_width_ry" in msg
+
+
+def test_default_auto_eqp_in_bse_and_bands_and_explicit_dft_opt_out(tmp_path):
+    """#2: Omitted eqp_corrections in [bse] and [bands] defaults to auto; explicit dft/none/off/false stays DFT."""
+    import argparse
+    from bandstructure.htransform import _load_htransform_deck
+    from bse import bse_deck
+
+    # --- Case 1: Empty directory -> clean DFT fallback (no crash) ---
+    d_empty = tmp_path / "empty"
+    d_empty.mkdir()
+    deck_empty = d_empty / "lorrax.in"
+    deck_empty.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\ncalculation = "g0w0"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bse]\nnval = 4\nncond = 4\n'
+        '[bands]\nkpath = ["G", "M", "K", "G"]\n',
+        encoding="utf-8",
+    )
+    bp_e, bn_e = bse_deck.deck_params(str(deck_empty))
+    assert bse_deck.eqp_file(bp_e, bn_e, str(deck_empty)) is None
+    assert "qp_rotations_file" not in bn_e
+    assert bp_e["_toml_bands"]["eqp_corrections"] == "auto"
+
+    logged_e: list[str] = []
+    args_e = argparse.Namespace(input=str(deck_empty), eqp_file=None, qp_rotations=None, color=None, velocity=None)
+    _load_htransform_deck(args_e, str(d_empty), log=logged_e.append)
+    assert args_e.eqp_file is None and args_e.qp_rotations is None
+    assert any("DFT" in msg for msg in logged_e)
+
+    # --- Case 2: G0W0 + eqp1.dat present -> auto-wired into [bse] & [bands] ---
+    d_g0w0 = tmp_path / "g0w0"
+    d_g0w0.mkdir()
+    (d_g0w0 / "eqp1.dat").write_text("0 0 0 1\n1 1 0.0 0.5\n", encoding="utf-8")
+
+    # Coarse BSE (no kgrid_fine) -> eqp_corrections
+    deck_co = d_g0w0 / "lorrax_co.in"
+    deck_co.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\ncalculation = "g0w0"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bse]\nnval = 4\nncond = 4\n'
+        '[bands]\nkpath = ["G", "M", "K", "G"]\n',
+        encoding="utf-8",
+    )
+    bp_co, bn_co = bse_deck.deck_params(str(deck_co))
+    assert "eqp_corrections" in bn_co and "eqp_co_corrections" not in bn_co
+    assert bse_deck.eqp_file(bp_co, bn_co, str(deck_co)).endswith("eqp1.dat")
+
+    # Fine BSE (kgrid_fine set) -> eqp_co_corrections
+    deck_fi = d_g0w0 / "lorrax_fi.in"
+    deck_fi.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\ncalculation = "g0w0"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bse]\nnval = 4\nncond = 4\nkgrid_fine = [8, 8, 8]\n'
+        '[bands]\nkpath = ["G", "M", "K", "G"]\n',
+        encoding="utf-8",
+    )
+    bp_fi, bn_fi = bse_deck.deck_params(str(deck_fi))
+    assert "eqp_co_corrections" in bn_fi and "eqp_corrections" not in bn_fi
+    assert bse_deck.eqp_file(bp_fi, bn_fi, str(deck_fi)).endswith("eqp1.dat")
+
+    # [bands] auto-discovers eqp1.dat and logs source clearly
+    logged_g: list[str] = []
+    args_g = argparse.Namespace(input=str(deck_co), eqp_file=None, qp_rotations=None, color=None, velocity=None)
+    _load_htransform_deck(args_g, str(d_g0w0), log=logged_g.append)
+    assert args_g.eqp_file == "eqp1.dat" and args_g.qp_rotations is None
+    assert any("eqp1.dat" in msg for msg in logged_g)
+
+    # [expert] explicit eqp_corrections overrides omitted [bse] auto without duplicate-key crash
+    deck_exp = d_g0w0 / "lorrax_exp.in"
+    deck_exp.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\ncalculation = "g0w0"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bse]\nnval = 4\nncond = 4\n'
+        '[expert]\neqp_corrections = "custom_eqp.dat"\n',
+        encoding="utf-8",
+    )
+    bp_exp, bn_exp = bse_deck.deck_params(str(deck_exp))
+    assert bse_deck.eqp_file(bp_exp, bn_exp, str(deck_exp)).endswith("custom_eqp.dat")
+
+    # --- Case 3: QSGW + sigma_mnk.h5 present -> auto-wired into qp_rotations_file / qp_rotations ---
+    d_qsgw = tmp_path / "qsgw"
+    d_qsgw.mkdir()
+    (d_qsgw / "sigma_mnk.h5").write_bytes(b"stub")
+    (d_qsgw / "qp_wfn_rotations.h5").write_bytes(b"stub")
+    (d_qsgw / "eqp1.dat").write_text("0 0 0 1\n1 1 0.0 0.5\n", encoding="utf-8")
+    deck_qs = d_qsgw / "lorrax.in"
+    deck_qs.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\ncalculation = "qsgw"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bse]\nnval = 4\nncond = 4\n'
+        '[bands]\nkpath = ["G", "M", "K", "G"]\n',
+        encoding="utf-8",
+    )
+    bp_qs, bn_qs = bse_deck.deck_params(str(deck_qs))
+    assert bp_qs["qp_rotations_file"] == "sigma_mnk.h5"
+    assert "eqp_corrections" not in bn_qs
+
+    logged_q: list[str] = []
+    args_q = argparse.Namespace(input=str(deck_qs), eqp_file=None, qp_rotations=None, color=None, velocity=None)
+    _load_htransform_deck(args_q, str(d_qsgw), log=logged_q.append)
+    assert args_q.qp_rotations == "sigma_mnk.h5" and args_q.eqp_file is None
+    assert any("sigma_mnk.h5" in msg for msg in logged_q)
+
+    # --- Case 4: Explicit DFT opt-out stays DFT even when eqp1.dat + sigma_mnk.h5 exist ---
+    for opt_out in ('"dft"', '"none"', '"off"', "false"):
+        deck_dft = d_qsgw / f"dft_{opt_out.strip(chr(34))}.in"
+        deck_dft.write_text(
+            '[system]\ncoulomb_truncation = "none"\n'
+            '[gw]\ncalculation = "qsgw"\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+            f'[bse]\nnval = 4\nncond = 4\neqp_corrections = {opt_out}\n'
+            f'[bands]\nkpath = ["G", "M", "K", "G"]\neqp_corrections = {opt_out}\n',
+            encoding="utf-8",
+        )
+        bp_d, bn_d = bse_deck.deck_params(str(deck_dft))
+        assert bse_deck.eqp_file(bp_d, bn_d, str(deck_dft)) is None
+        assert "qp_rotations_file" not in bn_d
+
+        args_d = argparse.Namespace(input=str(deck_dft), eqp_file=None, qp_rotations=None, color=None, velocity=None)
+        _load_htransform_deck(args_d, str(d_qsgw))
+        assert args_d.eqp_file is None and args_d.qp_rotations is None
+
+        # CLI --eqp-file still overrides [bands] eqp_corrections = "dft"
+        args_cli = argparse.Namespace(
+            input=str(deck_dft), eqp_file="eqp_co.dat", qp_rotations=None, color=None, velocity=None
+        )
+        _load_htransform_deck(args_cli, str(d_qsgw))
+        assert args_cli.eqp_file == "eqp_co.dat"
+
+
+def test_compact_kpath_and_qpath_syntax_and_bandstructure_header(tmp_path):
+    """#4 compact kpath/qpath shorthand (labels, inline coords, kpath_points/qpath_points) & #10 bandstructure header."""
+    import numpy as np
+    from bse import exciton_bands
+    from bandstructure.htransform import write_bands_to_file
+
+    # 1. Label list shorthand with default 30 pts/seg + sibling qpath_points override
+    d1 = tmp_path / "labels.in"
+    d1.write_text(
+        '[system]\ncoulomb_truncation = "slab"\n'
+        '[gw]\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bands]\nkpath = ["G", "M", "K", "G"]\n'
+        '[bse]\nnval = 4\nncond = 4\nqpath = ["Γ", "M", "K", "Γ"]\nqpath_points = 12\n',
+        encoding="utf-8",
+    )
+    p1 = read_lorrax_input(str(d1))
+    segs = p1["kpoints_crystal_b"]["segments"]
+    assert [s["label"] for s in segs] == ["G", "M", "K", "G"]
+    assert [s["n"] for s in segs] == [30, 30, 30, 1]
+    assert segs[1]["k"] == pytest.approx([0.5, 0.0, 0.0])
+    assert segs[2]["k"] == pytest.approx([1.0 / 3.0, 1.0 / 3.0, 0.0])
+
+    qsegs = p1["_toml_bse_qpath"]["segments"]
+    assert [s["n"] for s in qsegs] == [12, 12, 12, 1]
+    assert exciton_bands.apply_q_per_segment(dict(p1), 16) == 37
+
+    # 2. Label list with explicit kpath_points = 40
+    d2 = tmp_path / "labels_pts.in"
+    d2.write_text(
+        '[system]\ncoulomb_truncation = "slab"\n'
+        '[gw]\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bands]\nkpath = ["G", "M", "K", "A", "H", "L"]\nkpath_points = 40\n',
+        encoding="utf-8",
+    )
+    p2 = read_lorrax_input(str(d2))
+    assert [s["n"] for s in p2["kpoints_crystal_b"]["segments"]] == [40, 40, 40, 40, 40, 1]
+
+    # 3. Compact coordinate + label list (3-, 4-, 5-element vertices + mixed label string)
+    d3 = tmp_path / "coords_compact.in"
+    d3.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\nnumber_bands = 40\nnval = 4\nncond = 4\n'
+        '[bands]\n'
+        'kpath_points = 25\n'
+        'kpath = [\n'
+        '  [0.5, 0.5, 0.5, "L"],\n'
+        '  [0, 0, 0, "G", 50],\n'
+        '  [0.25, 0.0, 0.25],\n'
+        '  [0.5, 0.0, 0.5, "X"],\n'
+        ']\n'
+        '[bse]\nnval = 4\nncond = 4\n'
+        'qpath = [\n'
+        '  [0.0, 0.0, 0.0, "G", 8],\n'
+        '  [0.003, 0.003, 0.0, 28],\n'
+        '  [0.333333333333, 0.333333333333, 0.0, "K"],\n'
+        ']\n',
+        encoding="utf-8",
+    )
+    p3 = read_lorrax_input(str(d3))
+    c3 = p3["kpoints_crystal_b"]["segments"]
+    assert c3 == [
+        {"k": [0.5, 0.5, 0.5], "n": 25, "label": "L"},
+        {"k": [0.0, 0.0, 0.0], "n": 50, "label": "G"},
+        {"k": [0.25, 0.0, 0.25], "n": 25, "label": None},
+        {"k": [0.5, 0.0, 0.5], "n": 1, "label": "X"},
+    ]
+    q3 = p3["_toml_bse_qpath"]["segments"]
+    assert [(s["n"], s["label"]) for s in q3] == [(8, "G"), (28, None), (1, "K")]
+    assert exciton_bands.apply_q_per_segment(dict(p3), 16) == 37
+
+    # 4. Ambiguous lattice-dependent labels ("X", "W") refuse with inline-coord example
+    for bad_lbl in ("X", "W"):
+        dbad = tmp_path / f"ambig_{bad_lbl}.in"
+        dbad.write_text(
+            '[system]\ncoulomb_truncation = "none"\n'
+            f'[bands]\nkpath = ["G", "{bad_lbl}", "G"]\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=rf'Bravais lattice.*\[\[0\.5, 0\.0, 0\.5, "{bad_lbl}"\]'):
+            read_lorrax_input(str(dbad))
+
+    # Invalid kpath_points / qpath_points refuse cleanly
+    for bad_pts in ("0", "-4", "true"):
+        dbp = tmp_path / f"bad_pts_{bad_pts}.in"
+        dbp.write_text(
+            '[system]\ncoulomb_truncation = "none"\n'
+            f'[bands]\nkpath = ["G", "M"]\nkpath_points = {bad_pts}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="GATE toml_invalid_value"):
+            read_lorrax_input(str(dbp))
+
+    # 5. #10 bandstructure.dat starts with `# LORRAX 1.0 | bands | ...` and preserves column headers + data
+    bs_path = tmp_path / "bandstructure.dat"
+    e_ry = np.array([[0.1, 0.5], [0.2, 0.6]], dtype=np.float64)
+    k_frac = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    x_arc = np.array([0.0, 0.5], dtype=np.float64)
+    write_bands_to_file(
+        str(bs_path),
+        e_ry,
+        k_frac,
+        x_arc,
+        band_start=2,
+        nb_fit=6,
+        energy_reference_ry=0.25,
+        energy_zero="VBM",
+        energy_source="QP (eqp1.dat, diagonal)",
+    )
+    lines = bs_path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "# LORRAX 1.0 | bands | QP (eqp1.dat, diagonal) | 2 bands x 2 k-points | rel. VBM"
+    assert lines[1] == "# idx_k idx_b kx ky kz s energy_eV"
+    assert lines[2].startswith("# energy_reference_eV=")
+    assert lines[3] == "# energy_zero=VBM"
+    assert lines[4] == "# absolute_band_window=[2,4) fit_bands=6 guard_bands=4"
+    table = np.loadtxt(bs_path)
+    assert table.shape == (4, 7)
 

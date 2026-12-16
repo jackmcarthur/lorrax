@@ -45,6 +45,15 @@ class OperatorContext:
     pseudos: dict
 
 
+def _z_to_label(z: int) -> str:
+    """Format atomic number with its element symbol, e.g. ``'Mo (Z=42)'``."""
+    from psp.pseudos import _SYMBOLS
+    idx = int(z) - 1
+    if 0 <= idx < len(_SYMBOLS):
+        return f"{_SYMBOLS[idx]} (Z={int(z)})"
+    return f"Z={int(z)}"
+
+
 def validate_operator_inputs(
     pseudos: dict,
     wfn: WfnLoader,
@@ -77,21 +86,24 @@ def validate_operator_inputs(
     """
     tag = f"[{caller}] " if caller else ""
 
+    import numpy as np
+
+    raw_types = getattr(wfn, "atom_types", None)
+    unique_z = (
+        sorted({int(z) for z in np.asarray(raw_types, dtype=int)})
+        if raw_types is not None else []
+    )
+
     # ---- pseudopotentials must be present ----
     if not pseudos:
+        needed = ", ".join(_z_to_label(z) for z in unique_z) if unique_z else "all species"
         raise RuntimeError(
-            f"{tag}No pseudopotentials loaded.  "
-            "Ensure *.upf files are in the working directory or pass an "
-            "explicit pseudo_dir.  Without pseudopotentials V_loc and V_NL "
-            "are zero and the resulting matrix elements are meaningless."
+            f"{tag}No pseudopotential (.upf) files found (needed for {needed}). "
+            'Fix: set [system] pseudo_dir = "/path/to/upfs" in lorrax.in '
+            "or place the .upf files in the run directory."
         )
 
     # ---- every atom species must have a matching PP ----
-    import numpy as np
-
-    atom_types = np.asarray(wfn.atom_types, dtype=int)
-    unique_z = set(int(z) for z in atom_types)
-
     from psp.pseudos import symbol_to_Z as _symbol_to_Z
 
     covered_z = set()
@@ -100,12 +112,15 @@ def validate_operator_inputs(
         if z is not None:
             covered_z.add(z)
 
-    missing = unique_z - covered_z
+    missing = sorted(set(unique_z) - covered_z)
     if missing:
+        missing_str = ", ".join(_z_to_label(z) for z in missing)
+        loaded_str = ", ".join(_z_to_label(z) for z in sorted(covered_z)) or "none"
         raise RuntimeError(
-            f"{tag}Pseudopotentials missing for atomic numbers {sorted(missing)}.  "
-            f"Loaded PPs cover Z = {sorted(covered_z)}, "
-            f"but the structure contains Z = {sorted(unique_z)}."
+            f"{tag}Missing pseudopotential (.upf) for {missing_str} "
+            f"(loaded: {loaded_str}). "
+            'Fix: set [system] pseudo_dir = "/path/to/upfs" in lorrax.in '
+            "or place the missing .upf file(s) in the run directory."
         )
 
     # ---- sys_dim → truncation_2d ----

@@ -2644,17 +2644,14 @@ class SymMaps:
         if self.qe_symmetry_binding is None:
             import warnings as _warnings
             _warnings.warn(
-                "SYMMETRY PROVENANCE WARNING: no authenticated QE "
-                "data-file-schema.xml is available at SymMaps "
-                f"initialization ({self.qe_symmetry_diagnostic}). WFN.h5 "
-                "does not record which operations are composed with time "
-                "reversal. LORRAX is using the legacy all-spatial header "
-                "interpretation plus the global DFT-reference TRS verdict. "
-                "RESULTS WILL BE WRONG if time reversal is broken and QE "
-                "used an antiunitary magnetic-space-group operation. "
-                "Co-stage the WFN-generating QE *.save directory beside "
-                "WFN.h5.",
-                RuntimeWarning)
+                f"no authenticated QE data-file-schema.xml found ({self.qe_symmetry_diagnostic}; "
+                "searched beside WFN.h5 and up to two parent directories). "
+                "Using all-spatial WFN symmetry headers; results may be wrong for magnetic "
+                "systems with antiunitary symmetries. "
+                "Fix: copy data-file-schema.xml from the QE <prefix>.save directory beside WFN.h5 "
+                "(or re-run lorrax qe2wfn, which copies it automatically).",
+                RuntimeWarning,
+            )
 
     def _initialize_active_operations(self, wfn):
         """Produce the authorized operation rows and their spatial extent."""
@@ -3081,17 +3078,12 @@ class SymMaps:
         if not self.trs_allowed and not np.all(matched):
             n_bad = int(np.count_nonzero(~matched))
             raise ValueError(
-                f"SymMaps: {n_bad} of {full_kpts.shape[0]} full-BZ k-points "
-                f"cannot be reached from the IBZ using the SPATIAL symmetry "
-                f"operations alone, and global time reversal is OFF for this "
-                f"WFN (the [2c-TRS] line gives QE's reason: a t_rev row, an "
-                f"SCF moment of 1e-4 muB/cell or more, or no QE schema or "
-                f"SCF found), so k <-> -k folding must not be used. Fix: "
-                f"stage the WFN-generating NSCF's data-file-schema.xml (its "
-                f"<prefix>.save) and the SCF's <prefix>.save beside WFN.h5 "
-                f"(its directory or the two above it), so the k mesh unfolds "
-                f"with the operations QE reduced it by. Doc: "
-                f"docs/preprocessing.md#magnetic."
+                f"SymMaps: {n_bad} of {full_kpts.shape[0]} full-BZ k-points cannot be unfolded "
+                f"with spatial symmetries alone while global time reversal is OFF "
+                f"({self.qe_symmetry_diagnostic}; searched beside WFN.h5 and up to two parent "
+                f"directories). "
+                "Fix: copy data-file-schema.xml from the QE <prefix>.save directory beside WFN.h5 "
+                "(or re-run lorrax qe2wfn, which copies it automatically)."
             )
 
         if self.trs_allowed and not np.all(matched):

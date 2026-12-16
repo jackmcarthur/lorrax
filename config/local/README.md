@@ -35,8 +35,8 @@ To reuse a parallel HDF5 built elsewhere, point `LORRAX_LOCAL_PHDF5` at its pref
 `launch.sh` sets the library paths and starts N processes, one per GPU, under `mpirun`.
 
 ```bash
-bash config/local/launch.sh -n 1 python -u -m gw.gw_jax -i cohsex.in
-bash config/local/launch.sh -n 4 python -u -m gw.gw_jax -i cohsex.in   # on a 4-GPU box
+bash config/local/launch.sh -n 1 lorrax gw
+bash config/local/launch.sh -n 4 lorrax gw   # on a 4-GPU box
 ```
 
 `mpirun` reports that the process "exited improperly" and returns 1 even after a run that finished correctly. The drivers end with an explicit `os._exit` after their outputs are written, so judge a run by its outputs and its closing log line.

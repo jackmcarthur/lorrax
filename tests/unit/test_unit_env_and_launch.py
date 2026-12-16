@@ -548,7 +548,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
 
     ht_txt = out.read_text()
     for must in (
-        "RESOURCES", "INPUT FLAGS", "METHOD", "PARAMETERS",
+        "RESOURCES", "METHOD", "PARAMETERS",
         "WAVEFUNCTIONS (WFN.h5)", "MEMORY PLAN", "SYMMETRY", "BANDS",
         "DFT band interpolation, H-transform (Wu et al., 2025)",
         "dimensionality   2D slab", "G-M (3 k-points)",
@@ -563,7 +563,10 @@ def test_htransform_report_redesign_contracts(tmp_path):
     ):
         assert must in ht_txt, f"missing {must!r} in:\n{ht_txt}"
     param_pos = ht_txt.index("PARAMETERS")
-    assert ht_txt.index("guard_bands", param_pos) < ht_txt.index("subspace eigh", param_pos)
+    assert ht_txt.index("kpath", param_pos) < ht_txt.index("bands", param_pos) < ht_txt.index("eqp_corrections", param_pos)
+    # Untouched internal defaults & INPUT FLAGS stay behind verbose=True so default preamble stays tight
+    assert "INPUT FLAGS" not in ht_txt
+    assert "guard_bands" not in ht_txt and "subspace eigh" not in ht_txt and "Newton inv tol" not in ht_txt
     assert "INPUT FILES" in ht_txt
     assert ht_txt.index("INPUT FILES") < ht_txt.index("WAVEFUNCTIONS")
     assert "K POINTS (IBZ" not in ht_txt

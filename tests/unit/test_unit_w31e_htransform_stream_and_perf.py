@@ -1367,7 +1367,7 @@ def test_w315_qp_rotations_dual_read_sigma_mnk_and_legacy_plus_cli_defaults(
     vel_dir.mkdir()
     deck_v = vel_dir / "lorrax.toml"
     deck_v.write_text(
-        "[system]\nsys_dim = 3\nwfn_file = 'WFN.h5'\n[bands]\ncolor = ['orbital']\n",
+        "[system]\ncoulomb_truncation = 'none'\nwfn_file = 'WFN.h5'\n[bands]\ncolor = ['orbital']\n",
         encoding="utf-8",
     )
     (vel_dir / "dipole.h5").write_bytes(b"")

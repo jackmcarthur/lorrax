@@ -589,6 +589,19 @@ def compute_wfns_fi(
     ibz_fine_map = None
     if q_list is None:
         kgrid_fine = _parse_kgrid_fine(kgrid_fine)
+        coarse_t = (int(kgrid_co[0]), int(kgrid_co[1]), int(kgrid_co[2]))
+        smaller = [
+            f"{axis} ({f} < {c})"
+            for axis, f, c in zip(("kx", "ky", "kz"), kgrid_fine, coarse_t)
+            if f < c
+        ]
+        if smaller:
+            raise ValueError(
+                f"kgrid_fine {list(kgrid_fine)} is smaller than coarse kgrid "
+                f"{list(coarse_t)} along {', '.join(smaller)}. "
+                f"Fix: set kgrid_fine >= {list(coarse_t)} on every axis in "
+                "lorrax.in (or remove kgrid_fine to run on the coarse grid)."
+            )
         nq_full = kgrid_fine[0] * kgrid_fine[1] * kgrid_fine[2]
         kgrid_shift = parse_kgrid_shift(kgrid_shift)
         if ibz_fine and sym is not None:

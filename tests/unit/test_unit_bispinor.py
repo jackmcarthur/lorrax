@@ -622,8 +622,8 @@ def test_null_decks_differ_by_the_representation_only():
     # bt_twin reads dipole_bisp's file (the window the head authenticates).
     assert (names.index("kin_ion") < names.index("dipole_bisp") < names.index("bt_twin")
             < names.index("bisp_bt") < names.index("bisp_bt_null") < names.index("bisp_sc"))
-    # Each is a fresh tangential one-shot after another one (tmp/mpa cleared).
-    assert all(chain._CLEAR_BEFORE[n] == ("tmp/mpa",)
+    # Each is a fresh tangential one-shot after another one (tmp/screening + legacy tmp/mpa cleared).
+    assert all(chain._CLEAR_BEFORE[n] == ("tmp/screening", "tmp/mpa")
                for n in ("bt_twin", "bisp_bt", "bisp_bt_null"))
     for deck in ("bt_twin.in", "bisp_bt.in", "bisp_bt_null.in"):
         keys = _deck_keys(chain.RESTART_DECKS[deck])

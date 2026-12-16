@@ -658,32 +658,12 @@ def require_extrapolation_band_floor(n_occ: int, nb_logical: int) -> None:
     nb_logical = int(nb_logical)
     if n_cond < n_occ:
         raise BandExtrapolationRefused(
-            f"use_band_extrapolation is ON, but the Σ_c band sum has "
-            f"n_cond = {n_cond} unoccupied bands against n_occ = {n_occ} "
-            f"occupied ones (number_bands_sigma = {nb_logical}).  The feature "
-            f"extrapolates the UNOCCUPIED tail, and it is only meaningful "
-            f"when that tail is at least as large as the occupied block: it "
-            f"requires n_cond >= n_occ, i.e. number_bands_sigma >= 2*n_occ = "
-            f"{2 * n_occ}.\n"
-            f"  The owner's form of this rule is "
-            f"'nband >= 2*N_electrons'.  It is enforced here in n_occ "
-            f"because that is the SPIN-CONVENTION-INDEPENDENT statement of "
-            f"the same thing: under SOC/noncolin n_occ = N_electrons, "
-            f"without SOC n_occ = N_electrons/2, and in both cases the "
-            f"condition means 'at least as many conduction bands as "
-            f"valence'.\n"
-            f"  THE COUNT THIS GATE IS ABOUT IS THE Σ COUNT (merge ruling, "
-            f"2026-08-16).  The feature extrapolates the Σ band sum, so "
-            f"n_cond and n_occ here are both edges of THAT sum; raising "
-            f"`number_bands_chi` will NOT help, because this planner never "
-            f"reads the χ count.  There is deliberately NO 2*n_occ floor on "
-            f"the χ side: χ0 is a full band sum with no 1/N fit and no "
-            f"occupied/unoccupied ratio for the gate to be a statement "
-            f"about.\n"
-            f"  Raise the deck's `number_bands_sigma` (or the umbrella "
-            f"`number_bands`, which sets both counts) to at least "
-            f"{2 * n_occ} (n_occ is set by the electron count, not by a deck "
-            f"key), or set use_band_extrapolation = false.")
+            f"band_extrapolation requires at least as many unoccupied as occupied bands "
+            f"(number_bands >= 2 * n_occ = {2 * n_occ}), but got number_bands = {nb_logical} "
+            f"(n_occ = {n_occ}, n_cond = {n_cond}). "
+            f"Fix: set [gw] number_bands >= {2 * n_occ} in lorrax.in, "
+            f"or set band_extrapolation = false."
+        )
 
 
 def plan_band_brackets(
@@ -1002,21 +982,12 @@ def plan_band_brackets(
             # one point at half and still leave a distinct middle and N3.
             need = max(n_occ + 4, 2 * n_occ)
             why = "the conduction manifold has no room for two interior cuts"
-        geometry = (
-            f"fractions {tuple(fractions)} of number_bands_sigma"
-            if bracket_scheme == "total_fractions" else
-            "conduction-half / k-mean-energy-midpoint geometry")
         raise BandExtrapolationRefused(
-            f"use_band_extrapolation: the three band counts collapsed onto "
-            f"{counts} (requested {requested + (nb_logical,)} from "
-            f"{geometry}, number_bands_sigma = {nb_logical}).  "
-            f"Three DISTINCT, ascending counts are required — two coincident "
-            f"points cannot determine a two-parameter fit.  At "
-            f"number_bands_sigma = {nb_logical} {why}.  Raise the deck's "
-            f"`number_bands_sigma` (or the umbrella `number_bands`, which "
-            f"sets both counts) to at least {need}, or set "
-            f"use_band_extrapolation = false.  `number_bands_chi` is not "
-            f"read by this planner and will not move these cuts.")
+            f"band_extrapolation requires three distinct band cutoffs, but "
+            f"number_bands = {nb_logical} collapsed to {counts} ({why}). "
+            f"Fix: raise [gw] number_bands to at least {need} in lorrax.in, "
+            f"or set band_extrapolation = false."
+        )
 
     bounds = tuple(
         (int(a), int(b)) for a, b in
