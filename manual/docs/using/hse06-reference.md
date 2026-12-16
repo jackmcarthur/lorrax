@@ -17,7 +17,7 @@ module load louiegroup_qe7.6_env
 
 Self-builders elsewhere can apply [`qe-7.5-exx-fixes.patch`](../assets/qe-patches/qe-7.5-exx-fixes.patch) at the QE 7.5 root (`patch -p1 < qe-7.5-exx-fixes.patch`) before configuring with CUDA and OpenMP; match HDF5 build settings between SCF and NSCF so ACE projectors stay readable.
 
-Modifying only `PW/src/exx.f90` and `Modules/mp_exx.f90` without altering energies, the patch terminates the exchange partner loop at $N_v$ rather than $N_b$—slashing FFTs from $2 N_k N_q N_b^2$ to $2 N_k N_q N_b N_v$ whenever $N_b \gg N_v$. On GPUs, it consolidates noncollinear buffer transfers to one copy per call, pre-tabulates the `vexx_k_gpu` pair scan, and enables fused blocks (`EXX_BLOCK_MB`, `EXX_FUSE=1`). Against stock QE 7.5 on antiferromagnetic NiO, SCF energies match to $10^{-8}\;\text{Ry}$ and NSCF bands agree within $0.0\text{–}0.2\;\text{meV}$, while 3,264-band Mg₇NiO₈ GPU NSCF drops from over 3 h 12 m on two CPU nodes to 7 m 16 s on one A100 node.
+Modifying only `PW/src/exx.f90` and `Modules/mp_exx.f90` without altering energies, the patch terminates the exchange partner loop at $N_v$ rather than $N_b$, cutting FFTs from $2 N_k N_q N_b^2$ to $2 N_k N_q N_b N_v$ whenever $N_b \gg N_v$. On GPUs, it consolidates noncollinear buffer transfers to one copy per call, pre-tabulates the `vexx_k_gpu` pair scan, and enables fused blocks (`EXX_BLOCK_MB`, `EXX_FUSE=1`). Against stock QE 7.5 on antiferromagnetic NiO, SCF energies match to $10^{-8}\;\text{Ry}$ and NSCF bands agree within $0.0\text{–}0.2\;\text{meV}$, while 3,264-band Mg₇NiO₈ GPU NSCF drops from over 3 h 12 m on two CPU nodes to 7 m 16 s on one A100 node.
 
 ## Running HSE06 SCF and NSCF {: #run }
 

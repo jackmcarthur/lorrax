@@ -1,9 +1,9 @@
 # Quickstart
 
-`lorrax.in` End-to-end GW, band-structure, and BSE workflow on Perlmutter from a single Quantum ESPRESSO `WFN.h5`.
+`lorrax.in` End-to-end GW, bands, and BSE on Perlmutter from a single `WFN.h5`.
 {: .page-summary }
 
-Work in a `$PSCRATCH` directory holding a converged Quantum ESPRESSO `prefix.save/` (unshifted GW $\bk$-grid with empty bands) and matching `*.upf` files. One TOML deck, `lorrax.in`, drives every step.
+Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (unshifted coarse GW $\bk$-grid with empty bands) and matching `*.upf` files. Only a single `WFN.h5` is needed—no shifted `WFNq`, fine `WFN_fi`, or $\bk$-path wavefunctions are required—and one `lorrax.in` deck drives every step.
 
 ## 1. Load and launch {: #launch }
 
@@ -20,25 +20,23 @@ Run `lorrax qe2wfn` and `lorrax doctor` on a login node; launch compute steps di
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```
 
-No wrapper scripts or manual environment variables are required: `lorrax` binds one GPU per rank, sets `MPICH_GPU_SUPPORT_ENABLED=0`, configures thread affinity, and restores its node-local runtime image. The sole topology constraint is a **square GPU mesh**, $P = p^2 \in \{1, 4, 9, 16, 25, \dots\}$ (1, 4, 9, … four-GPU Perlmutter nodes). Other clusters: [Installation](installation.md#routes).
+No wrapper scripts or manual environment variables are needed: `lorrax` binds one GPU per rank, sets `MPICH_GPU_SUPPORT_ENABLED=0`, configures thread affinity, and unpacks its node-local runtime image automatically. Launch on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes). Other clusters: [Installation](installation.md#routes).
 
 ## 2. Minimal `lorrax.in` {: #deck }
 
 ```toml
 [system]
-coulomb_truncation = "none"         # "none" (3D), "slab" (2D), "box" (0D)
+coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
 
 [gw]
-calculation          = "g0w0"             # or "qsgw"
-frequency_dependence = "tangential"       # "gn_ppm" default on insulators
+calculation          = "g0w0"       # or "qsgw"
+frequency_dependence = "tangential" # "gn_ppm" default on insulators
 restart              = "do_preprocessing"
-p_tolerance          = 5.0
-number_bands         = 52                 # >= 1 spare band in WFN.h5
+number_bands         = 52           # >= 1 spare band in WFN.h5
 nval                 = 4
 ncond                = 8
-sigma_omega_range    = [-10.0, 10.0]      # eV rel. midgap/E_F
-broadening           = 0.25
+broadening           = 0.25         # eV
 
 [bands]
 kpath        = [[0.5, 0.5, 0.5, "L"], [0, 0, 0, "G"], [0.5, 0, 0.5, "X"]]
@@ -51,18 +49,17 @@ number_eigenvalues = 20
 kgrid_fine         = [12, 12, 12]
 energy_resolution  = 0.1
 
-# Optional on large supercells (-> downfold/tmp/interactions.h5, downfold/lorrax.in):
+# Optional for large BSEs (-> downfold/tmp/interactions.h5, downfold/lorrax.in):
 # [downfold]
 # output_restart = "downfold"
 # n_points       = "auto"
 ```
 
-Four `[gw]` choices merit attention:
+With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`p_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5`.
 
-- **`sigma_omega_range` and `broadening`:** Real-axis minimax nodes—and $\Sigma$ runtime—scale as $(\omega_{\max} - \omega_{\min}) / \eta$. Keep `sigma_omega_range` tight around target states and retain `broadening = 0.25` eV unless finer resolution is needed.
-- **Frontier `nval` and `ncond`:** Cover frontier gap states—skipping deep semicore separated by $\ge 3$ eV—while keeping all remaining valence bands plus $\ge 4$ protecting conduction bands above `[bse] ncond` for H-transform `bands`/`bse`.
-- **`p_tolerance = 5.0`:** Auto-sizes orbit-closed ISDF points to a 5 meV bare-exchange RMS target (range `1.0`–`10.0` meV).
-- **`restart = "do_preprocessing"`:** Auto-builds missing `interp_points.dat` and `onebody.h5` inside `lorrax gw`.
+- **`broadening` and `sigma_omega_range`:** The width of `sigma_omega_range` divided by `broadening` controls real-axis $\Sigma$ cost; leave `broadening = 0.25` eV unless you need sharper spectral features.
+- **`nval` and `ncond`:** Omitting `nval` selects all valence bands; setting a smaller `nval` skips deep semicore separated by $\ge 3$ eV. For H-transform `bands` and fine-grid `bse`, keep all remaining valence bands plus $\ge 4$ protecting conduction bands above `[bse] ncond`.
+- **`restart = "do_preprocessing"`:** Builds missing `interp_points.dat` and `onebody.h5` inline before GW.
 
 ## 3. Run the workflow {: #workflow }
 
@@ -76,8 +73,8 @@ $RUN bse               # -> eigenvalues_b*.dat, absorption_b*_eh.dat
 $RUN exciton-bands     # finite-Q dispersion (after adding [bse] qpath)
 ```
 
-Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. On large supercells, run `$RUN downfold` first (writing `downfold/tmp/interactions.h5` and `downfold/lorrax.in`), then run `$RUN bse` inside `downfold/`. For BerkeleyGW export (`lorrax epsmat`, `lorrax bsemat`), set `[gw] write_zeta = true`.
+Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Because GW represents $W$ for hundreds of bands while BSE only spans a handful of valence and conduction bands, run `$RUN downfold` before large fine-grid BSEs (writing `downfold/tmp/interactions.h5` and `downfold/lorrax.in`), then run `$RUN bse` inside `downfold/`. For BerkeleyGW export (`lorrax epsmat`, `lorrax bsemat`), set `[gw] write_zeta = true`.
 
 ## 4. Sizing GPU memory {: #memory }
 
-Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `p_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Crucially, automatic three-tier GPU → host → disk streaming keeps device memory $O(N_q^0)$: finer $\bk$-grids add runtime and scratch disk, not GPU HBM pressure. See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).
+Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `p_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).

@@ -7,7 +7,7 @@ Position is ill-defined in a periodic crystal, yet its interband matrix elements
 
 <figure class="flowchart" markdown>
 [![One-body Hamiltonian, velocity and Berry connection](../assets/figures/p1.png)](../assets/figures/p1.png)
-<figcaption><strong>Fig. P1.</strong> The <code>onebody.h5</code> pass: $T+V^{\mathrm{ion}}$ on the star wedge (1), analytic velocity $\langle m\bk|\hat{v}_\alpha|n\bk\rangle$ (2), and unitary links for the Berry connection $\mathbf{A}_\bk$ (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. P1.</strong> The <code>onebody.h5</code> pass: $T+V^{\mathrm{ion}}$ on the star wedge (1), analytic velocity $\langle m\bk|\hat{v}_\alpha|n\bk\rangle$ (2), and unitary links for the Berry connection $\mathbf{A}_\bk$ (3).</figcaption>
 </figure>
 
 ## One-body Hamiltonian and analytic velocity {: #velocity }

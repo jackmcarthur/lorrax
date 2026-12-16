@@ -67,4 +67,4 @@ python -u -m psp.run_dense_h --save Si.save --wfn WFN.h5 -o WFN_complete.h5 --sy
 ## Scope and refusals {: #refusals }
 
 !!! warning "Supported scope"
-    `lorrax nscf` supports only **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic SOC; 3D or 2D slab). It refuses non-PBE, hybrids, vdW, DFT+U, USPP/PAW, `nspin = 2`, magnetism, metals, `[nscf] kshift`, or Davidson non-convergence (100 iterations or 20-iteration stall). Because it writes no XML schema, spin–orbit runs on a new $\bk$-grid need QE `nscf` + `lorrax qe2wfn` ([Dependencies](dependencies.md#chain)).
+    `lorrax nscf` supports only **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic SOC; 3D or 2D slab). It refuses non-PBE, hybrids, vdW, DFT+U, USPP/PAW, `nspin = 2`, magnetism, metals, `[nscf] kshift`, or Davidson non-convergence (100 iterations or 20-iteration stall). Because it writes no XML schema, spin–orbit runs on a new $\bk$-grid need QE `nscf` + `lorrax qe2wfn`.

@@ -3,12 +3,13 @@
 Convert LORRAX ISDF interactions to BerkeleyGW 4.0 HDF5 (`eps0mat.h5`, `epsmat.h5`, `bsemat.h5`), or project BerkeleyGW screening into LORRAX for $\Sigma$ and BSE.
 {: .page-summary }
 
-LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW uses plane waves. `lorrax epsmat` and `lorrax bsemat` convert between them on a shared `WFN.h5`. Both auto-discover `-i lorrax.in`, stream one irreducible $\bq$ at a time ($O(N_q^0)$ memory), and accept `--summary <path>` for an optional JSON receipt.
+LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW uses plane waves. `lorrax epsmat` and `lorrax bsemat` convert between them on a shared `WFN.h5`. Both auto-discover `-i lorrax.in`, stream one irreducible $\bq$ at a time ($N_q^0$ memory), and accept `--summary <path>` for an optional JSON receipt.
 
-| Command | Writes | Read by |
-|---|---|---|
-| `lorrax epsmat` | `eps0mat.h5`, `epsmat.h5`, `epsmat.out` (or projected $W$) | `sigma.x`, `kernel.x`, LORRAX GW/BSE |
-| `lorrax bsemat` | `bsemat.h5`, `bsemat.out` | `absorption.x` |
+| Command | User / BerkeleyGW outputs | Internal cache outputs | Consumed by |
+|---|---|---|---|
+| `lorrax epsmat` (`export`) | `eps0mat.h5`, `epsmat.h5`, `epsmat.out` | — | BerkeleyGW `sigma.x`, `kernel.x` |
+| `lorrax epsmat` (`project`) | `epsmat.out` | `<output_dir>/tmp/interactions.h5`, symlinked `tmp/zeta.h5` | [`lorrax gw`](gw/index.md), [`lorrax bse`](bse/index.md) |
+| `lorrax bsemat` | `bsemat.h5`, `bsemat.out` | — | BerkeleyGW `absorption.x` |
 
 !!! important "`tmp/zeta.h5` is required for plane-wave export"
     LORRAX 1.0 sets `[gw] write_zeta = false` by default because no LORRAX driver needs `tmp/zeta.h5`. Plane-wave BerkeleyGW exports require it. If a finished GW run skipped it, backfill `tmp/zeta.h5` in the same directory without recomputing $\chi^0$ or touching $W(0)$:
@@ -64,7 +65,7 @@ lorrax gw       # restart = true, [expert] screening_source = "bgw_epsmat"
 lorrax bse      # optional: BSE on projected W(0)
 ```
 
-Static (`frequency_dependence 0`) and GN-PPM (`3`, matching `ppm_omega_p`) files are supported; full-frequency (`2`) files are not. BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
+Projection writes an automatic internal cache at `<output_dir>/tmp/interactions.h5` (a copy of the source bundle populated with projected static `W0_qmunu`, optional GN-PPM probe-frequency `Wp_qmunu`, and BerkeleyGW's $\bq \to 0$ head `bgw_epsinv_head`) alongside a symlinked `<output_dir>/tmp/zeta.h5` and the log `epsmat.out`—do not edit `<output_dir>/tmp/` manually; downstream `lorrax gw` (`[expert] screening_source = "bgw_epsmat"`) and `lorrax bse` read it directly. Static (`frequency_dependence 0`) and GN-PPM (`3`, matching `ppm_omega_p`) files are supported; full-frequency (`2`) files are not. BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
 
 ## BSE kernel {: #bsemat }
 
@@ -83,6 +84,10 @@ lorrax bsemat          # optional: --summary bsemat.json
 ```
 
 Precedence is **CLI > `[bsemat]` > `[bse]`**. Other `[bsemat]` keys (and matching CLI flags): `exciton_q` (`[Qx, Qy, Qz]`, plus `wfnq_co` for off-grid $\bQ$), `extended_kernel`, `bgw_eps`, `gauge` (`"map"` or `"identity"`), `q0_body` (`"head-less"` or `"dipole"`), and `mu_small` (`"off"`, integer, `"<N>x"`, `"auto"`). Multi-value lists write tagged files from one load.
+
+**Exported BerkeleyGW 4.0 HDF5 layouts.**
+`eps0mat.h5` and `epsmat.h5` contain verbatim `mf_header`, `eps_header/{gspace,qpoints,freqs,params}`, `mats/matrix-diagonal`, and `mats/matrix` (`(nq, nmatrix, nfreq, nmtx_max, nmtx_max, 2)` `float64` Re/Im) following BerkeleyGW's transpose convention `[..., a, b, :]` $= \varepsilon^{-1}_\bq(\bG_b, \bG_a)$ (read by `sigma.x` and `kernel.x`).
+`bsemat.h5` contains verbatim `mf_header`, `bse_header/{params,bands,kpoints}`, and `mats/{head,wing,body,exchange}` (`(nk*ns, nk*ns, n2b, n2b, n1b, n1b, 2)` `float64` Re/Im, with valence index `iv` counted down from the VBM; dimensionless head and bohr² wing/body/exchange, read by `absorption.x`).
 
 ## Constraints {: #interop }
 

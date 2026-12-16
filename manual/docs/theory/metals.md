@@ -7,7 +7,7 @@ LORRAX detects metals automatically whenever any `WFN.h5` occupation deviates fr
 
 <figure class="flowchart" markdown>
 [![Metals: Fermi–Dirac occupations](../assets/figures/g14.png)](../assets/figures/g14.png)
-<figcaption><strong>Fig. G14.</strong> Fixed-$N$ Fermi–Dirac occupations propagating through retarded $\chi^0$, the Lindhard intraband head, and $\Sigma$.</figcaption>
+<figcaption markdown="span"><strong>Fig. G14.</strong> Fixed-$N$ Fermi–Dirac occupations propagating through retarded $\chi^0$, the Lindhard intraband head, and $\Sigma$.</figcaption>
 </figure>
 
 ## Mandatory smearing and fixed-N occupations {: #occ-map }

@@ -14,41 +14,43 @@ Inputs and outputs of the optional experimental `lorrax nscf` solver.
 
 `lorrax nscf` auto-discovers `-i lorrax.in` and resolves relative paths from the deck directory.
 
-| File | Key / flag | Contents |
+| File | Key / flag | Contents & role |
 |---|---|---|
-| `lorrax.in` | `-i` | `[system]` and `[nscf]` tables |
-| `<prefix>.save/data-file-schema.xml` | `save_dir` | Cell, symmetry, cutoffs, FFT grid, `nelec`, SOC |
-| `<prefix>.save/charge-density.hdf5` | `save_dir` | QE SCF valence density `rhotot_g` |
-| `*.upf` / `*.UPF` | `--pseudo_dir` | Norm-conserving UPFs (default `save_dir`) |
-| Reference `WFN.h5` | `--ref_wfn` | Optional `rk` and `w` grid |
-| Deterministic `WFN.h5` | `--pb-wfn`, `wfn_file` | Optional bands for `--no-davidson` |
+| `lorrax.in` | `-i` | `[system]` and `[nscf]` deck tables. |
+| `<prefix>.save/data-file-schema.xml` | `save_dir` | Cell, symmetry, cutoffs, FFT grid, `nelec`, and SOC metadata from QE SCF. |
+| `<prefix>.save/charge-density.hdf5` | `save_dir` | QE SCF valence charge density `rhotot_g` defining the fixed Kohn–Sham potential. |
+| `*.upf` / `*.UPF` | `--pseudo_dir` | Norm-conserving UPF pseudopotentials (default `save_dir`). |
+| Reference `WFN.h5` | `--ref_wfn` | Optional `rk` and `w` $\bk$-grid to match an existing calculation. |
+| Deterministic `WFN.h5` | `--pb-wfn`, `wfn_file` | Optional precomputed bands when running `--no-davidson` pseudobands only. |
 
 ## Outputs {: #outputs }
+
+### User and downstream outputs
 
 <div class="file-list" markdown>
 
 `WFN.h5`
-:   BerkeleyGW complex wavefunctions ($N_b$ bands/$\bk$, Ry eigenvalues, insulator occupations).
+:   BerkeleyGW complex (`flavor = 2`) HDF5 wavefunction ($N_b$ bands per $\bk$, eigenvalues in Ry, insulator occupations; [layout below](#wfn)). Consumed by scalar `lorrax gw` and downstream drivers; note the XML caveat below for SOC runs.
 
 `<stem>_pseudobands.h5`
-:   Optional experimental output (`pseudobands = true`) with protected and Galerkin–Ritz bands.
+:   Optional experimental compressed drop-in `WFN.h5` (`pseudobands = true`) combining exact low-lying protected bands with Galerkin–Ritz high-energy pseudobands to test reduced band counts in downstream `lorrax gw`.
 
 `nscf.out`
-:   Log of grids, Davidson convergence, timings, and lowest eigenvalue.
+:   Run report logging grids, Davidson convergence, timings, and lowest eigenvalue.
 
 </div>
 
-`lorrax nscf` writes no XML schema; downstream SOC runs require QE `nscf` + `lorrax qe2wfn` ([Dependencies](dependencies.md#chain)).
+No internal cache files are written by `lorrax nscf`. `lorrax nscf` writes no `data-file-schema.xml`; production and SOC runs should use QE `nscf` + [`lorrax qe2wfn`](../../utilities/qe2wfn.md).
 
 ## `WFN.h5` layout {: #wfn }
 
 Written on rank 0 in BerkeleyGW complex (`flavor = 2`) HDF5 format:
 
-| HDF5 group | Key datasets | Notes |
+| HDF5 group | Key datasets | Units & notes |
 |---|---|---|
-| `mf_header/` | `versionnumber`, `flavor` (`2`) | Complex wavefunctions |
-| `mf_header/kpoints/` | `nspin`, `nspinor`, `nrk`, `mnband`, `kgrid`, `rk`, `el`, `occ` | Unshifted IBZ grid, insulator occupations ([Overview](index.md#refusals)) |
-| `mf_header/gspace/` | `ng`, `ecutrho`, `FFTgrid`, `components` | Master $\bG$-list (QE order) |
-| `mf_header/symmetry/` | `ntran`, `cell_symmetry`, `mtrx`, `tnp` | Space-group operations (`ntran = 1` if `nosym`) |
-| `mf_header/crystal/` | `celvol`, `alat`, `avec`, `bvec`, `atyp`, `apos` | Lattice geometry (bohr) and atoms |
-| `wfns/` | `gvecs`, `coeffs` (`[nbnd, nspinor, ngktot, 2]`) | Concatenated per-$\bk$ spheres |
+| `mf_header/` | `versionnumber`, `flavor` (`2`) | Complex wavefunctions. |
+| `mf_header/kpoints/` | `nspin`, `nspinor`, `nrk`, `mnband`, `ngk`, `kgrid`, `rk`, `el`, `occ` | Unshifted IBZ grid, `rk` crystal, `el` in Ry, `ngk` `(nrk,)` per-$\bk$ plane-wave counts, insulator occupations ([Overview](index.md#refusals)). |
+| `mf_header/gspace/` | `ng`, `ecutrho`, `FFTgrid`, `components` | Master $\bG$-list in QE order (`ecutrho` in Ry). |
+| `mf_header/symmetry/` | `ntran`, `cell_symmetry`, `mtrx`, `tnp` | Space-group operations (`ntran = 1` if `nosym`). |
+| `mf_header/crystal/` | `celvol`, `alat`, `blat`, `avec`, `bvec`, `atyp`, `apos` | `alat` in bohr, `blat` $= 2\pi/\mathrm{alat}$ in bohr⁻¹, `celvol` in bohr³, `avec` and `apos` in units of `alat`, `bvec` in units of `blat`. |
+| `wfns/` | `gvecs` `(ngktot, 3)` `int32`, `coeffs` `(nbnd, nspinor, ngktot, 2)` `float64` | Concatenated per-$\bk$ plane-wave spheres at offsets `cumsum(ngk)`. |

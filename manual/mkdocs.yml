@@ -60,14 +60,24 @@ extra_javascript:
   - javascripts/page.js
 
 # Unlisted pages: built, reachable by URL and links, searchable and listed in
-# llms.txt for agents, but kept out of the sidebar for now.
+# llms.txt for developers/agents, but kept out of the user sidebar.
 not_in_nav: |
+  /using/hse06-reference.md
+  /drivers/nscf/index.md
+  /drivers/nscf/keywords.md
+  /drivers/nscf/theory.md
+  /drivers/nscf/files.md
   /theory/orbital-magnetization.md
   /theory/parallel-algorithms.md
-  /drivers/gw/dependencies.md
-  /drivers/bse/dependencies.md
-  /drivers/exciton-bands/dependencies.md
-  /drivers/nscf/dependencies.md
+  /developers/index.md
+  /developers/minimax.md
+  /developers/kernels.md
+  /developers/distrib_la.md
+  /developers/lxkit.md
+  /developers/symmetry_maps.md
+  /developers/vcoul.md
+  /developers/wfn_loader.md
+  /developers/zeta_loader.md
 
 nav:
   - Home: index.md
@@ -76,7 +86,6 @@ nav:
       - Installation: using/installation.md
       - Running on clusters: using/clusters.md
       - Required DFT inputs: using/inputs-from-dft.md
-      - HSE06 references (patched QE): using/hse06-reference.md
       - Environment variables: using/environment.md
       - For BerkeleyGW users: using/berkeleygw-users.md
   - Tutorials:
@@ -97,22 +106,13 @@ nav:
           - Input keywords: drivers/exciton-bands/keywords.md
           - Theory: drivers/exciton-bands/theory.md
           - Files: drivers/exciton-bands/files.md
-      - nscf (optional):
-          - Overview: drivers/nscf/index.md
-          - Input keywords: drivers/nscf/keywords.md
-          - Theory: drivers/nscf/theory.md
-          - Files: drivers/nscf/files.md
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
   - Utilities:
       - qe2wfn: utilities/qe2wfn.md
       - interp-points: utilities/centroids.md
+      - onebody: utilities/onebody.md
+      - bands (H-transform): utilities/bands.md
       - downfold: utilities/downfold.md
-      - onebody (kin-ion): utilities/kin-ion.md
-      - onebody (dipole): utilities/dipole.md
-      - bands (H-transform):
-          - Overview: utilities/htransform.md
-          - Band structures: utilities/htransform-bands.md
-          - Fine grids: utilities/htransform-fine-grid.md
   - Theory:
       - Core theory:
           - Physics overview: theory/physics.md
@@ -132,18 +132,6 @@ nav:
           - Symmetry: theory/symmetry.md
           - Velocity & Berry curvature: theory/velocity-operator.md
           - Ladder vertex corrections: theory/ladder-w.md
-  - Developer reference:
-      - Overview: developers/index.md
-      - Execution & memory taxonomy: developers/execution_taxonomy.md
-      - GWJAX async offload Gantt: developers/gw_async_offload_gantt.md
-      - minimax: developers/minimax.md
-      - Kernels: developers/kernels.md
-      - distrib_la: developers/distrib_la.md
-      - lxkit: developers/lxkit.md
-      - symmetry_maps: developers/symmetry_maps.md
-      - vcoul: developers/vcoul.md
-      - wfn_loader: developers/wfn_loader.md
-      - zeta_loader: developers/zeta_loader.md
 
 hooks:
   - hooks/strip_comments.py

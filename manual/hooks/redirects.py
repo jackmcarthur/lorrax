@@ -8,7 +8,16 @@ import os
 
 #: {old page directory: new page directory}, both relative to the site root.
 REDIRECTS = {
-    "theory/shared-pole-w/": "theory/tangential-w/",   # 2026-10-21, tangential W model
+    "theory/shared-pole-w/": "theory/tangential-w/",          # 2026-10-21, tangential W model
+    "utilities/kin-ion/": "utilities/onebody/",               # 2026-12-16, unified onebody page
+    "utilities/dipole/": "utilities/onebody/",                # 2026-12-16, unified onebody page
+    "utilities/htransform/": "utilities/bands/",              # 2026-12-16, unified bands page
+    "utilities/htransform-bands/": "utilities/bands/",        # 2026-12-16, unified bands page
+    "utilities/htransform-fine-grid/": "utilities/bands/",    # 2026-12-16, unified bands page
+    "drivers/gw/dependencies/": "drivers/gw/files/",          # 2026-12-16, folded into Files
+    "drivers/bse/dependencies/": "drivers/bse/files/",        # 2026-12-16, folded into Files
+    "drivers/exciton-bands/dependencies/": "drivers/exciton-bands/files/",
+    "drivers/nscf/dependencies/": "drivers/nscf/files/",
 }
 
 _STUB = """<!doctype html>

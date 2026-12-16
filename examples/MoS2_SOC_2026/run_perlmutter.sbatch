@@ -11,9 +11,9 @@
 #SBATCH -J mos2_lorrax_1_0
 #SBATCH -o slurm_mos2_%j.out
 
-# End-to-end LORRAX 1.0 workflow for monolayer MoS2 with spin-orbit coupling:
-#   qe2wfn -> gw (600b tangential G0W0 + auto preproc) -> bands -> downfold
-#   -> 30x30 optical BSE (Davidson + Haydock in one run) -> 18x18 exciton bands.
+# Monolayer MoS2 with SOC (LORRAX 1.0):
+#   qe2wfn -> gw_gnppm (GN-PPM) and gw_ff (full-frequency) -> bands -> downfold
+#   -> 30x30 optical BSE -> 18x18 exciton bands.
 #
 # Prerequisite: run qe/scf.in and qe/nscf.in with Quantum ESPRESSO (producing
 # MoS2.save/) and place Mo_ONCV_PBE_FR-1.0.upf + S_ONCV_PBE_FR-1.1.upf here.
@@ -23,28 +23,32 @@ set -euo pipefail
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
 
-# 1. Convert Quantum ESPRESSO MoS2.save/ -> WFN.h5 (zero flags, runs on host)
+RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
+
+# 1. Convert QE MoS2.save/ -> WFN.h5 + data-file-schema.xml (single WFN for everything)
 if [[ ! -f WFN.h5 ]]; then
     lorrax qe2wfn
 fi
 
-# 2. Full-frequency tangential G0W0 (600 bands, p_tolerance = 5.0 meV)
-#    restart = "do_preprocessing" builds interp_points.dat and onebody.h5 inline.
-srun --kill-on-bad-exit=1 -N 1 -n 4 --gpus-per-node=4 lorrax gw
+# 2. Optional GN-PPM G0W0 run in gw_gnppm/
+(
+    cd gw_gnppm
+    $RUN gw -i lorrax_gnppm.in
+)
 
-# 3. H-transform quasiparticle band structure along G-M-K-G
-srun --kill-on-bad-exit=1 -N 1 -n 4 --gpus-per-node=4 lorrax bands
+# 3. Full-frequency tangential G0W0 in gw_ff/ (feeds bands, downfold, and BSE)
+cd gw_ff
+$RUN gw -i lorrax_ff.in
+$RUN bands -i lorrax_ff.in
 cp bandstructure.dat bandstructure_qp.dat
+$RUN downfold -i lorrax_ff.in
 
-# 4. Downfold V and W(0) onto the active 6v x 8c BSE window -> downfold/
-srun --kill-on-bad-exit=1 -N 1 -n 4 --gpus-per-node=4 lorrax downfold
-
-# 5. Optical BSE on 30x30x1 inside downfold/ (64 Davidson roots + 200-step Haydock)
+# 4. Optical BSE on 30x30x1 inside gw_ff/downfold/
 cd downfold
-srun --kill-on-bad-exit=1 -N 1 -n 4 --gpus-per-node=4 lorrax bse
+$RUN bse
 
-# 6. Finite-Q exciton dispersion along G-K on 18x18x1 (29 Q-points, 16 roots)
+# 5. Finite-Q exciton dispersion along G-K on 18x18x1
 cp lorrax.in lorrax_exb.in
 sed -i 's/kgrid_fine.*/kgrid_fine = [18, 18, 1]/' lorrax_exb.in
 sed -i 's/number_eigenvalues.*/number_eigenvalues = 16/' lorrax_exb.in
-srun --kill-on-bad-exit=1 -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands -i lorrax_exb.in
+$RUN exciton-bands -i lorrax_exb.in

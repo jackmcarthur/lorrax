@@ -1,0 +1,20 @@
+# Monolayer MoS2 with spin-orbit coupling: GN-PPM G0W0 deck.
+# Shares ../WFN.h5, ../data-file-schema.xml, and ../*.upf with gw_ff/.
+
+[system]
+wfn_file           = "../WFN.h5"
+pseudo_dir         = ".."
+coulomb_truncation = "slab"
+kgrid              = [6, 6, 1]
+
+[gw]
+calculation          = "g0w0"
+frequency_dependence = "gn_ppm"
+restart              = "do_preprocessing"
+number_bands         = 600
+nval                 = 14
+ncond                = 22
+broadening           = 0.25
+
+[interp_points]
+p_tolerance = 5.0   # approx. error (meV) in Sigma_xc(m,n,k)

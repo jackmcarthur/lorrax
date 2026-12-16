@@ -5,7 +5,7 @@ page: files
 
 # Files
 
-`lorrax exciton-bands` (`bse.exciton_bands`) Inputs and outputs for finite-$\bQ$ exciton bands.
+`lorrax exciton-bands` Inputs and outputs for finite-$\bQ$ exciton bands.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="files"></div>
@@ -17,32 +17,38 @@ page: files
 | File | Producer | Role |
 |---|---|---|
 | `lorrax.in` | user / `downfold` | Deck with `[system]`, `[gw]`, `[bse]`, `qpath`; locates `tmp/`. |
-| `tmp/interactions.h5` (or `downfold/tmp/interactions.h5`) | `gw` / `downfold` | Wavefunctions, $V_\bq$, static $W_\bq(0)$, `W0_lr`, heads, 2D `zeta_vq_lr`, and fit metadata. |
-| `WFN.h5` / `WFN_qp.h5` | `qe2wfn` / `nscf` / `rotate-wfn` | Occupied count and H-transform input (all valence + protecting conduction bands). |
-| `interp_points.dat` | `interp-points` / `downfold` | Auto-discovered ISDF points (child table when downfolded). |
-| `eqp1.dat` | `gw` | Diagonal QP energies (`eqp_corrections = "auto"` default; rotated `sigma_mnk.h5` `/qp_rotations` refused—use `eqp1.dat` or `WFN_qp.h5`). |
-| `onebody.h5` (`/dipole`) | `onebody` | Only for `head_minibz_average = true` under `interp`. |
-| `interp_basis_<N>.h5` | H-transform | Optional immutable IBZ nodal basis cache with embedded `/nodes`. |
+| `WFN.h5` / `WFN_qp.h5` | [`lorrax qe2wfn`](../../utilities/qe2wfn.md) / `pw2bgw` / `rotate-wfn` | Occupied count and H-transform input (all valence + protecting conduction bands). |
+| `interp_points.dat` | [`lorrax interp-points`](../../utilities/centroids.md) / `downfold` | Auto-discovered ISDF points (child table when downfolded). |
+| `eqp1.dat` | [`lorrax gw`](../gw/index.md) | Diagonal QP energies (`eqp_corrections = "auto"` default; rotated `sigma_mnk.h5` `/qp_rotations` refused—use `eqp1.dat` or `WFN_qp.h5`). |
+| `onebody.h5` (`/dipole`) | [`lorrax onebody`](../../utilities/onebody.md) | Required only for `head_minibz_average = true` under `interp`. |
+| `tmp/interactions.h5` *(internal cache)* | `lorrax gw` / [`lorrax downfold`](../../utilities/downfold.md) | Automatic read-only interaction bundle (ISDF wavefunctions, bare/screened static kernels, $\bq \to 0$ head/long-range data, and fit metadata; [GW caches](../gw/files.md#restart)). |
+| `interp_basis_<N>.h5` *(internal cache)* | H-transform | Optional automatic IBZ nodal basis cache created and reused under `kgrid_fine`. |
 
 ## Outputs {: #outputs }
 
-Rank 0 writes four outputs once every $\bQ$ converges (no eigenvectors written):
+### User outputs (what you plot or parse)
+
+Rank 0 writes four outputs once every $\bQ$ converges (no eigenvectors are written):
 
 <div class="file-list" markdown>
 
 `exciton_bands.out` (`<prefix>.out`)
-:   Run report (`--report-file`): settings, path, corner eigenvalues, certification, timings.
+:   Run report (`--report-file`): settings, $\bQ$-path, corner eigenvalues, refit certification, and timings.
 
 `exciton_bands.dat` (`<prefix>.dat`)
-:   Exciton energies $\Omega_S(\bQ)$ in eV with `# LORRAX 1.0` headers ([below](#dat)).
+:   Exciton dispersion $\Omega_S(\bQ)$ in eV along the $\bQ$-path with `# LORRAX 1.0` headers ([format below](#dat)). Used for plotting exciton bands and extracting effective masses.
 
-`exciton_bands_continuum.dat`
-:   Independent-particle QP continuum before $W$-head shift (`iQ s_path Qx Qy Qz Econt_eV`).
+`exciton_bands_continuum.dat` (`<prefix>_continuum.dat`)
+:   All-numeric (`np.loadtxt`-clean) 6-column table (`iQ s_path Qx Qy Qz Econt_eV`; `s_path` in bohr⁻¹, crystal `Qx Qy Qz`, `Econt_eV` in eV) giving the independent-particle QP electron–hole continuum onset before the $W$-head shift. Used alongside `exciton_bands.dat` to plot exciton binding energies relative to the continuum edge.
 
-`exciton_bands.png`
-:   Dispersion plot of lowest `number_eigenvalues` branches (skipped via `--no-plot`).
+`exciton_bands.png` (`<prefix>.png`)
+:   Dispersion plot of the lowest `number_eigenvalues` branches (skipped via `--no-plot`).
 
 </div>
+
+### Internal caches (managed automatically — do not open manually)
+
+`lorrax exciton-bands` reads `tmp/interactions.h5` read-only and may write or reuse `interp_basis_<N>.h5` under `kgrid_fine` to cache the H-transform IBZ basis across runs on the same fine grid.
 
 ## `exciton_bands.dat` format {: #dat }
 
@@ -53,4 +59,4 @@ Rank 0 writes four outputs once every $\bQ$ converges (no eigenvectors written):
    0 0.000000  0.000000  0.000000  0.000000 gamma  1.924110 1.924110 ...
 ```
 
-Columns give 0-based `iQ`, Cartesian arc length `s_path` (bohr⁻¹), crystal `Qx Qy Qz`, exchange `mode` (`gamma`, `interp`, `refit`, `ongrid`), and ascending $\Omega_S(\bQ)$ (eV). Visualization-grade refits append `# refit-cert-grade:`; `full_bse = true` appends `# stability:`.
+Columns give 0-based `iQ`, Cartesian arc length `s_path` (bohr⁻¹), crystal `Qx Qy Qz`, exchange `mode` (`gamma`, `interp`, `refit`, or `ongrid`), and ascending $\Omega_S(\bQ)$ (eV). Because column 6 (`mode`) is a text string, `np.loadtxt` requires `usecols` (skipping index `5`) or `dtype=None` / `np.genfromtxt`; `exciton_bands_continuum.dat` is all-numeric and loads directly with `np.loadtxt`. Visualization-grade refits append `# refit-cert-grade:`; `full_bse = true` appends `# stability:`.

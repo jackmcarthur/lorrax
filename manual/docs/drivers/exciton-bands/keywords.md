@@ -5,55 +5,57 @@ page: keywords
 
 # Input keywords
 
-`lorrax exciton-bands` (`bse.exciton_bands`) `[bse]` keys in `lorrax.in` and CLI flags.
+`lorrax exciton-bands` `[bse]` keys in `lorrax.in` and CLI flags.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="keywords"></div>
 
-Shared `[system]`, `[gw]`, and `[bse]` keys live in `lorrax.in` ([`lorrax bse`](../bse/keywords.md)); path sampling, exchange, and outputs are CLI flags.
+Shared `[system]`, `[gw]`, and `[bse]` keys live in `lorrax.in` ([`lorrax bse`](../bse/keywords.md)); path sampling, exchange mode, and outputs are CLI flags. Every `--vq-mode` reads `tmp/interactions.h5` without needing `tmp/zeta.h5`.
 
-## Momentum path {: #path }
+<span id="path"></span><span id="bands"></span><span id="fine-grid"></span><span id="full"></span>
 
-### `qpath`, `qpath_points` {: .kw data-type="list | table, int" data-default="required, 30" }
-Finite-$\bQ$ path in `[bse]`:
+Momentum path and bands
+{: .kw-group }
 
-- **Labels** (`G`/`GAMMA`/`Γ`, `M`, `K`, `A`, `H`, `L`): `qpath = ["G", "M", "K", "G"]`, `qpath_points = 30`.
-- **Coordinates:** `qpath = [[0, 0, 0, "G"], [0.003, 0.003, 0], [0.333333, 0.333333, 0, "K"]]` (`[kx, ky, kz, "Label"?, n_pts?]`).
-- **Table (`[bse.qpath]`):** `segments = [{ k = [0, 0, 0], n = 8, label = "G" }, ...]` (default `16`/seg) or `coords`/`labels`/`counts`.
+### `qpath`, `qpath_points` {: .kw data-type="list | table, int" data-default="required, 30" #qpath }
+Finite-$\bQ$ path in `[bse]`: high-symmetry labels (`["G", "M", "K", "G"]`), coordinate lists (`[[0, 0, 0, "G", 8], [0.004, 0.004, 0, 20], [0.333333, 0.333333, 0, "K"]]`), or `[bse.qpath]` tables. `--q-per-segment` (default `16`) floors per-segment counts; pass `1` for exact deck counts.
 
-`--q-per-segment` (default `16`) floors per-segment counts; pass `1` for exact deck counts (`ongrid` or near-$\Gamma$ steps).
+### `nval`, `ncond` {: .kw data-type="int, int" data-default="required" #exb_bands }
+Active valence and conduction bands; H-transform requires all valence bands above any semicore gap plus at least 4 protecting conduction bands (`number_cond_bands_coarse`, default `[gw] ncond`).
 
-## Bands, grid, and screening {: #bands }
+### `number_eigenvalues` {: .kw data-type="int" data-default="6" #exb_neig }
+Lowest exciton eigenvalues converged at each $\bQ$ point.
 
-<span id="fine-grid"></span><span id="full"></span>
+### `kgrid_fine` {: .kw data-type="int[3]" data-default="GW grid" #exb_kgrid }
+Fine `[Nx, Ny, Nz]` $\bk$-mesh for H-transform $\psi_{c,\bk+\bQ}$ and range-split $W(0)$ (excludes `--w-coarse-grid` / `qgrid`).
 
-| `[bse]` key | Default | Role |
-|---|---|---|
-| `nval`, `ncond` | required | Active bands; H-transform needs **all valence** plus $\ge 4$ protecting conduction bands. |
-| `number_cond_bands_coarse` | `[gw] ncond` | Coarse conduction window for H-transform ($\ge$ `ncond + 4`). |
-| `number_eigenvalues` | `6` | Lowest exciton roots per $\bQ$. |
-| `eqp_corrections` | `"auto"` | Applies `eqp1.dat` (`"dft"` opts out) to $\bk$ and $\bk+\bQ$; rotated `/qp_rotations` refused (use `eqp1.dat` or `WFN_qp.h5`). |
-| `kgrid_fine` | GW grid | Fine `[Nx, Ny, Nz]` mesh for H-transform and range-split $W(0)$. |
-| `qgrid` | unset | Sub-grid default for `--w-coarse-grid` (excludes `kgrid_fine`). |
-| `full_bse` | `false` | Couples $+\bQ$ to $-\bQ$ ([Theory](theory.md#full)); needs `[gw] nval >= [bse] nval`. |
+### `eqp_corrections` {: .kw data-type='"auto" | "dft" | path' data-default='"auto"' #exb_eqp }
+Applies `eqp1.dat` (`"dft"` opts out) at both $\bk$ and $\bk+\bQ$; rotated `/qp_rotations` are refused (use `eqp1.dat` or `WFN_qp.h5`).
 
-## Exchange and CLI flags {: #exchange }
+### `full_bse` {: .kw data-type="bool" data-default="false" #exb_full }
+Couples $+\bQ$ to $-\bQ$ beyond TDA ([Theory](theory.md#full)); requires `[gw] nval >= [bse] nval`.
 
-<span id="output"></span>Every `--vq-mode` reads `tmp/interactions.h5` without `tmp/zeta.h5` ([Overview](index.md#route)).
+<span id="exchange"></span><span id="output"></span>
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `-i`, `--input` | `./lorrax.in` | Deck path. |
-| `--vq-mode` | `interp` | `interp` (2D `zeta_vq_lr`), `refit` (3D/2D refit), or `ongrid` (coarse tiles). |
-| `--refit-window`, `--cert-grade` | `zeta`, `reference` | Window (`zeta` \| `bse`) and on-grid gate (`0.01` vs `1.0` meV). |
-| `--w-coarse-grid` | `qgrid`/none | `NX,NY,NZ` sub-grid for range-split $W$ (needs `W0_lr`). |
-| `--out-prefix`, `--report-file`, `--no-plot` | `exciton_bands`, `<prefix>.out`, `false` | Output stem, report path, and skip `<prefix>.png`. |
-| `--px`, `--py` | startup mesh | Assert square 2D GPU mesh (`px == py`). |
+Exchange and CLI flags
+{: .kw-group }
 
-## Expert controls and refusals {: #numerics }
+### `--vq-mode` {: .kw data-type='"interp" | "refit" | "ongrid"' data-default='"interp"' #vq_mode }
+Finite-$\bQ$ exchange route: `"interp"` (2D embedded `zeta_vq_lr`), `"refit"` (3D/2D on-the-fly refit), or `"ongrid"` (coarse tiles).
 
-<span id="not-accepted"></span><span id="retired"></span>Requires `[system] coulomb_truncation` `"none"` or `"slab"` (`"box"` refused); $\bk+\bQ$ batching uses [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory).
+### `--refit-window`, `--cert-grade` {: .kw data-type='"zeta" | "bse", "reference" | "visualization"' data-default='"zeta", "reference"' #refit_window }
+Refit band window and on-grid eigenvalue certificate (`0.01` vs. `1.0` meV).
 
-- **CLI tuning:** `--alpha` (`0.30` bohr⁻¹), `--eps-tik` (`1e-4`), `--refit-guard-bands` (`4`), `--refit-r-chunk` (`2048`), `--a-band` (top band).
-- **`[expert]`:** `head_minibz_average` (`false`, `interp` only, reads `onebody.h5`), `band_degeneracy` (`"strict"`), `htransform_qr_eps` (`1e-3`), and shared `davidson_*` / `solver_max_iter` / `full_bse_*` ([BSE keywords](../bse/keywords.md#numerics)).
-- **Refused & retired:** `/qp_rotations`, `highest_occupied_band`, nonzero `kshift_fine`, `spin_channel = "rpa"`, `kgrid_fine` with `--w-coarse-grid` or `head_minibz_average`, and retired aliases (`number_val_bands`, `number_cond_bands`, `--vq-mode both`, `feast*`, `lanczos_*`).
+### `--w-coarse-grid` {: .kw data-type="NX,NY,NZ" data-default="qgrid / none" #w_coarse_grid }
+Optional sub-grid for range-split $W$ (reads `W0_lr`).
+
+### `-i`, `--out-prefix`, `--report-file`, `--no-plot` {: .kw data-type="path, str, path, flag" data-default="./lorrax.in, exciton_bands, <prefix>.out, false" #cli_io }
+Input deck path, output stem, log file path, and option to skip `<prefix>.png` (`--px`/`--py` verify square GPU mesh).
+
+## Expert options {: #numerics }
+
+<span id="not-accepted"></span><span id="retired"></span>
+??? note "Expert controls and refusals"
+    - **CLI tuning:** `--alpha` (`0.30` bohr⁻¹), `--eps-tik` (`1e-4`), `--refit-guard-bands` (`4`), `--refit-r-chunk` (`2048`), `--a-band` (top band); $\bk+\bQ$ batching uses [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory).
+    - **`[expert]`:** `head_minibz_average` (`false`, `interp` only, reads `onebody.h5`), `band_degeneracy` (`"strict"`), `htransform_qr_eps` (`1e-3`), and shared `davidson_*` / `solver_max_iter` / `full_bse_*` ([BSE keywords](../bse/keywords.md#numerics)).
+    - **Refused:** `"box"` truncation, `/qp_rotations`, `highest_occupied_band`, nonzero `kshift_fine`, `spin_channel = "rpa"`, and `kgrid_fine` combined with `--w-coarse-grid` or `head_minibz_average`.

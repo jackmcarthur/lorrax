@@ -1,6 +1,6 @@
 # Band extrapolation
 
-`[gw] band_extrapolation` Single-pass dynamical extrapolation of $\Sigma^c$'s empty-band sum from three multiplet-clean cutoffs to the complete plane-wave basis.
+`[gw] band_extrapolation` Single-pass dynamical extrapolation of $\Sigma^c$'s empty-band sum from three band cutoffs to the complete plane-wave basis.
 {: .page-summary }
 
 The virtual-state sum inside $G$ of $\Sigma^c$ converges sluggishly, often requiring thousands of empty bands for meV accuracy. Enabled by default (`[gw] band_extrapolation = true`), LORRAX evaluates three cutoffs in one $\Sigma^c$ pass, fits a pooled physical tail, and sums omitted states to the complete plane-wave basis $N^{\mathrm{PW}}=n_{\mathrm{spinor}}\min_\bk N_\bG(\bk)$.
@@ -23,7 +23,7 @@ $$
 
 Leave `band_extrapolation = true` for production calculations. Disable it (`band_extrapolation = false`) **only** when benchmarking strictly against truncated-sum BerkeleyGW runs without static remainder, or read the unextrapolated `sigC_raw`, `eqp0_raw`, and `eqp1_raw` columns written in `sigma_diag.dat`.
 
-## Three multiplet-clean cutoffs in one pass {: #brackets }
+## Three band cutoffs in one pass {: #brackets }
 
 To measure convergence without extra screening solves, LORRAX splits $G^{\gtrless}$ into three slices—$(0,N_1]$, $(N_1,N_2]$, $(N_2,N_3]$ with $N_3=\texttt{number\_bands\_sigma}$—contracted against the shared $W^c_\bR(t)$, ISDF basis, and quadrature, defaulting to $70\%$ and $85\%$ of $N_3$ (`[expert] band_extrapolation_bracket_scheme = "total_fractions"`).
 
