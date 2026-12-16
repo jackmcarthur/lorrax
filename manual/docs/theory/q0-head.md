@@ -3,23 +3,23 @@
 `[gw] head_correction` Analytic restoration of the singular $\bq+\bG=0$ head and local-field wings of $V$ and $W$ via mini-BZ quadrature and closed-form frequency integration.
 {: .page-summary }
 
-A uniform $\bk$ mesh omits $\bq+\bG=0$, leaving that singular term out of $V_\bq(\mu,\nu)$ and $W_\bq(\mu,\nu;z)$. Without a shifted `WFNq` grid, LORRAX constructs the long-wavelength response from velocity elements in `onebody.h5` (`/dipole`), folds in local fields, integrates the singularity over the mini-Brillouin zone (mini-BZ), and injects the analytic head into $\Sigma$ and BSE.
+On a uniform $\bk$-mesh, the bare Coulomb interaction $v(\bq+\bG)$ diverges at $\bq+\bG=0$, leaving that singular head term out of $V_\bq(\mu,\nu)$ and $W_\bq(\mu,\nu;z)$ where it must be integrated over the mini-Brillouin zone (mini-BZ) around $\Gamma$. Instead of running BerkeleyGW's shifted `WFNq` calculation along a single small $\bq_0$ vector, LORRAX constructs the long-wavelength response directly from analytic velocity matrix elements in `onebody.h5` (`/dipole`). One evaluation delivers the full anisotropic $3\times 3$ optical response tensor at once—avoiding finite-$\bq_0$ direction bias, step-size tuning, and wavefunction gauge mismatch between shifted and unshifted grids. After folding in microscopic local fields and integrating over the mini-BZ, LORRAX injects the analytic head directly onto diagonal self-energy elements (bypassing ISDF compression error at $\bq\to 0$) and as rank-1 $\Gamma$ corrections in BSE.
 
 <figure class="flowchart" markdown>
 [![The q→0 head: local fields, mini-BZ quadrature and the head in Σ](../assets/figures/g10.png)](../assets/figures/g10.png)
-<figcaption markdown="span"><strong>Fig. G10.</strong> Velocity matrix elements and the headless $\Gamma$ body yield $S^{\mathrm{eff}}_{ab}(z)$ (1); mini-BZ quadrature and a quadrature-pinned pole model then deliver closed-form $\Sigma^{\mathrm{head}}_{n\bk}$ and rank-1 BSE tiles (2).</figcaption>
+<figcaption markdown="span"><strong>Fig. G10.</strong> Analytic $\bq\to 0$ head pipeline: (1) velocity matrix elements and the $\bG\ne 0$ (headless) $\Gamma$ screening body yield the local-field-dressed tensor $S^{\mathrm{eff}}_{ab}(z)$; (2) mini-BZ quadrature and a quadrature-pinned pole model deliver closed-form $\Sigma^{\mathrm{head}}_{n\bk}$ and rank-1 BSE $\Gamma$ tiles.</figcaption>
 </figure>
 
 ## Long-wavelength response and local fields {: #s-tensor }
 
-Writing $00$ for $\bG=\bG'=0$, $\chi^0_{00}(\bq,z)=q_a S_{ab}(z)q_b$ vanishes as $q^2$ while $v(\bq)=8\pi/q^2$ diverges, leaving a finite directional product $v\chi^0_{00}$. Summed over `number_bands_chi` from `onebody.h5` (`/dipole`, [velocity operator](velocity-operator.md)),
+Writing $00$ for $\bG=\bG'=0$, $\chi^0_{00}(\bq,z)=q_a S_{ab}(z)q_b$ vanishes as $q^2$ while $v(\bq)=8\pi/q^2$ diverges, leaving a finite directional product $v\chi^0_{00}$. Summed over `number_bands_chi` using velocity elements $v^a_{mn\bk}=\langle m\bk|\hat v_a|n\bk\rangle$ from `onebody.h5` (`/dipole`, [velocity operator](velocity-operator.md)),
 
 $$
 S_{ab}(z)=\frac{4}{V_{\mathrm{cell}} N_k\,n_{\mathrm{spin}}n_{\mathrm{spinor}}}\sum_{\bk,E_{m\bk}>E_{n\bk}}\frac{(f_{n\bk}-f_{m\bk})\,v^{a*}_{mn\bk}v^{b}_{mn\bk}}{\Delta_{mn\bk}[(z+i\eta)^2-\Delta_{mn\bk}^2]},\qquad
 \Delta_{mn\bk}=E_{m\bk}-E_{n\bk}.
 $$
 
-Only the symmetric part enters $q_a S_{ab} q_b$, discarding any Hall term. <span id="schur"></span><span id="sources"></span>Taking the Schur complement over $\bG,\bG'\ne 0$ folds microscopic local fields into $S^{\mathrm{eff}}$ [1] via the wings $Y^a(\br_\mu;z)$, $Z^b(\br_\nu;z)$ and headless $\Gamma$ body $W^{\mathrm{body}}_\Gamma(z)$:
+Only the symmetric part of $S_{ab}$ enters $q_a S_{ab} q_b$, discarding any Hall term. <span id="schur"></span><span id="sources"></span>To include microscopic local fields, LORRAX defines the **wings** $Y^a(\br_\mu;z)$ and $Z^b(\br_\nu;z)$ as the $O(q)$ polarizability vectors coupling the macroscopic $\bG=0$ field (along Cartesian axes $a,b$) to the $\bG\ne 0$ density response on the ISDF points, and the **headless $\Gamma$ body** $W^{\mathrm{body}}_\Gamma(\mu,\nu;z)$ as the $\bq=0$ screened interaction evaluated strictly on the non-singular $\bG,\bG'\ne 0$ channels. Taking the Schur complement over $\bG,\bG'\ne 0$ folds these local fields into the effective long-wavelength tensor $S^{\mathrm{eff}}_{ab}(z)$ [1]:
 
 $$
 \chi_{00}(\bq,z)=q_a S^{\mathrm{eff}}_{ab}(z)\,q_b,\qquad
@@ -30,7 +30,7 @@ This fold runs under default `[gw] head_correction = "auto"` or `"full"` ([GW ke
 
 ## Mini-BZ quadrature across geometries {: #minibz }
 
-<span id="minibz-avg"></span>Because $\Gamma$ represents a mini-BZ Voronoi cell, LORRAX replaces $\bq=0$ by cell averages (Ry·bohr³), screening strictly before integrating:
+<span id="minibz-avg"></span>Because $\Gamma$ represents a finite mini-BZ Voronoi cell where $v(\bq)$ and $\chi_{00}(\bq,z)$ depend on the direction and magnitude of $\bq$, LORRAX replaces $\bq=0$ by cell averages (Ry·bohr³), screening strictly before integrating:
 
 $$
 \bar v_{00}=\langle v(\bq)\rangle_{\mathrm{mBZ}},\qquad

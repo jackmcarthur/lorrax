@@ -3,11 +3,11 @@
 `[gw] frequency_dependence = "tangential"` Passive shared-pole real-axis screening built via Hermitian Loewner–Hermite interpolation.
 {: .page-summary }
 
-Evaluating full-rank $W_\bq(z)$ on hundreds of real frequencies is prohibitive in memory and runtime. Fitting each $(\mu,\nu)$ entry independently is no remedy: elementwise fits break rank structure, sacrifice residue positivity, and risk violating causality. LORRAX instead constructs a low-rank, symmetric, passive rational model via Loewner–Hermite tangential interpolation. Matching values and derivatives along dominant singular directions at 18–40 complex probes—plus exact moments $M_1, M_3$—compresses millions of RPA transitions into at most $N_\mu$ shared real poles per irreducible $\bq$.
+Full-frequency GW needs the dynamic screened interaction $W^c_\bq(\omega) = W_\bq(\omega) - V_\bq$ across the excitation spectrum, yet evaluating and storing an $N_\mu \times N_\mu$ matrix on hundreds of real frequencies is prohibitive in memory and runtime. Fitting each $(\mu,\nu)$ matrix entry independently is no remedy: elementwise pole fits break the low-rank structure of $W^c_\bq$ and can violate causality with unphysical gain. LORRAX instead builds a shared-pole model by **tangential** interpolation: rather than matching every entry of $W^c_\bq(z)$ at every frequency (which multiplies the pole count by $N_\mu$), it matches only how $W^c_\bq(z)$ acts along a small set of dominant singular directions $Q_a$ at 18–40 complex probe frequencies—anchored by exact moments $M_1, M_3$—condensing millions of RPA transitions into at most $N_\mu$ shared real poles used by every matrix entry at once. The construction guarantees physical **passivity**—real poles $\Omega_{j\bq}$ paired with positive semidefinite residue matrices $b_{j\bq}b^\dagger_{j\bq} \succeq 0$—ensuring causal response and non-negative absorption everywhere. Because every entry shares these real poles, the Fourier transform to real time $W^c_\bq(t)$ is exact and analytic, letting LORRAX evaluate $\Sigma^c(\omega)$ straight on the real axis without Padé fitting or analytic continuation.
 
 ## Shared real-pole representation {: #model-form }
 
-From the [resolvent form of $W$](w-structure.md#transfer), $W^c_\bq(z) = \phi(z - H_\bq)^{-1}\sigma\phi^\dagger$ is an $N_\mu\times N_\mu$ transfer function of order $2N_t$. Under time-reversal symmetry, resonant and antiresonant branches share factor vectors $b_{j\bq}(\mu)$, reducing $W^c_\bq$ to $K_\bq \le N_\mu$ real positive poles per irreducible $\bq$:
+From the [resolvent form of $W$](w-structure.md#transfer), summing the RPA Dyson series over the $2N_t$ active particle–hole transitions writes $W^c_\bq(z) = \phi(z - H_\bq)^{-1}\sigma\phi^\dagger$, where $H_\bq$ is the $2N_t \times 2N_t$ particle–hole Hamiltonian, $\sigma$ holds the transition occupation differences $f_{m\bk} - f_{n\bk+\bq}$, and $\phi$ maps each bare transition to its bare Coulomb potential on the $N_\mu$ ISDF points. Under time-reversal symmetry, resonant and antiresonant branches share factor vectors $b_{j\bq}(\mu)$, reducing $W^c_\bq$ to $K_\bq \le N_\mu$ real positive poles per irreducible $\bq$:
 
 $$
 W^c_\bq(\mu,\nu;z) = \sum_{j=1}^{K_\bq} b_{j\bq}(\mu)b^*_{j\bq}(\nu)\left[\frac{1}{z-\Omega_{j\bq}} - \frac{1}{z+\Omega_{j\bq}}\right].
@@ -23,9 +23,9 @@ Because $\Sigma^c(\omega)$ weights poles by $1/(\omega - E \mp \Omega \pm i\eta)
 
 ## Hermitian Loewner–Hermite tangential interpolation {: #loewner }
 
-In $s = z^2$, Casida's Hermitian matrix $C_\bq = \Delta^{1/2}(\Delta + 2K)\Delta^{1/2}$ gives $W^c_\bq(s) = F^\dagger(s - C_\bq)^{-1}F$ ($F = \sqrt{2}\Delta^{1/2}\phi^\dagger$) [1, 2]. Direct diagonalization is impossible for $N_t \sim 10^6$, yet probing $W^c_\bq(s)$ takes one $N_\mu\times N_\mu$ Dyson solve and yields $\partial_s W^c_\bq(s) = W_\bq(s)[\partial_s\chi^0_\bq(s)]W_\bq(s)$ for free.
+In $s = z^2$, Casida's $N_t \times N_t$ Hermitian matrix $C_\bq = \Delta^{1/2}(\Delta + 2K)\Delta^{1/2}$ (built from bare transition energies $\Delta$ and bare exchange kernel $K$) writes $W^c_\bq(s) = F^\dagger(s - C_\bq)^{-1}F$ with $F = \sqrt{2}\Delta^{1/2}\phi^\dagger$ [1, 2]. Direct diagonalization is impossible for $N_t \sim 10^6$, yet probing $W^c_\bq(s)$ takes one $N_\mu\times N_\mu$ Dyson solve and yields $\partial_s W^c_\bq(s) = W_\bq(s)[\partial_s\chi^0_\bq(s)]W_\bq(s)$ for free.
 
-The Loewner framework [3, 4] projects $C_\bq$ onto implicit resolvent vectors $U_a = (s_a - C_\bq)^{-1}FQ_a$ along dominant singular directions $Q_a$ at each support $s_a = z_a^2$. Conjugate symmetry $W^c(\bar{s}) = W^c(s)^\dagger$ supplies the paired left block $(\bar{s}_a, Q_a^\dagger)$, while divided differences yield the Gram (Pick) matrix $\mathbb{G}_{ab} = U_a^\dagger U_b$ and projected operator $\mathbb{H}_{ab} = U_a^\dagger C_\bq U_b$ [3, 6]:
+The Loewner framework [3, 4] projects $C_\bq$ onto implicit resolvent vectors $U_a = (s_a - C_\bq)^{-1}FQ_a$ along dominant singular directions $Q_a$ at each support $s_a = z_a^2$. Its two compact Loewner matrices—the Gram (Pick) matrix $\mathbb{G}_{ab} = U_a^\dagger U_b$ of inner products and the projected Hamiltonian $\mathbb{H}_{ab} = U_a^\dagger C_\bq U_b$—never build $C_\bq$ or $U_a$ explicitly; conjugate symmetry $W^c(\bar{s}) = W^c(s)^\dagger$ pairs each right probe $(s_b, Q_b)$ with $(\bar{s}_a, Q_a^\dagger)$ and expresses both matrices straight from divided differences of the $N_\mu \times N_\mu$ probes [3, 6]:
 
 $$
 \mathbb{G}_{ab} = \frac{Q_a^\dagger\big[W^c(s_a)^\dagger - W^c(s_b)\big]Q_b}{s_b - \bar{s}_a},
@@ -38,10 +38,12 @@ On the imaginary axis ($s_a \in \mathbb{R}_-$), diagonal blocks become Hermite d
 Finite supports alone lose high-energy weight and underestimate the $f$-sum rule. Adding a support at $s=\infty$ ($U_\infty = FQ_\infty$) restores exact asymptotics from band-summed moments $2M_1 = V_\bq X_2 V_\bq$ and $2M_3 = V_\bq X_4 V_\bq + V_\bq X_2 V_\bq X_2 V_\bq$:
 
 $$
-\mathbb{G}_{\infty b} = Q_\infty^\dagger W^c(s_b)Q_b, \quad
-\mathbb{H}_{\infty b} = s_b\mathbb{G}_{\infty b} - 2(M_1 Q_\infty)^\dagger Q_b, \quad
-\mathbb{G}_{\infty\infty} = 2Q_\infty^\dagger M_1 Q_\infty, \quad
-\mathbb{H}_{\infty\infty} = 2Q_\infty^\dagger M_3 Q_\infty.
+\begin{aligned}
+\mathbb{G}_{\infty b} &= Q_\infty^\dagger W^c(s_b)Q_b, &
+\mathbb{H}_{\infty b} &= s_b\mathbb{G}_{\infty b} - 2(M_1 Q_\infty)^\dagger Q_b, \\
+\mathbb{G}_{\infty\infty} &= 2Q_\infty^\dagger M_1 Q_\infty, &
+\mathbb{H}_{\infty\infty} &= 2Q_\infty^\dagger M_3 Q_\infty.
+\end{aligned}
 $$
 
 Bare exchange cancels from $M_1$ and enters $M_3$ via the positive semidefinite depolarization term $V_\bq X_2 V_\bq X_2 V_\bq$. Diagonalizing this small Hermitian pencil yields the poles and factor vectors:
@@ -52,7 +54,7 @@ x_j^\dagger\mathbb{G}x_k = \delta_{jk}, \qquad
 \sqrt{2\Omega_j}\,b_j = \sum_a W^c(s_a)Q_a x_{j,a}.
 $$
 
-This is precisely why tangential projection beats nonlinear fitting. Rayleigh–Ritz on a rational Krylov space acts as rational Gauss quadrature [5], guaranteeing exact tangential interpolation $W_r(s_a)Q_a = W^c(s_a)Q_a$, real poles in $[\Omega_{\min}^2,\Omega_{\max}^2]$, positive semidefinite residues $b_j b_j^\dagger$, and exact moments with no iterative optimization.
+Because this eigenproblem is Rayleigh–Ritz projection on a rational Krylov space (a matrix form of rational Gauss quadrature [5]), it requires no iterative optimization and guarantees exact tangential interpolation $W_r(s_a)Q_a = W^c(s_a)Q_a$, real poles in $[\Omega_{\min}^2,\Omega_{\max}^2]$, positive semidefinite residues $b_j b_j^\dagger$, and exact moments.
 
 <span id="pen-ordered"></span>**Broken time-reversal symmetry.** Without TRS, LORRAX forms a linear Loewner pencil in $z$ with indefinite metric $\mathbb{G} = U^\dagger\sigma U$, pairing $(z,\bar{z})$ with $(-z,-\bar{z})$ from $-\bq$ and moments $M_0$–$M_3$. Each $\bq$ stores positive poles while $-\bq$ supplies the negative branch, enforcing reciprocity $W^c_\bq(z) = W^c_{-\bq}(-z)^{\mathsf T}$ automatically:
 
@@ -83,9 +85,10 @@ Each solve yields multiplet-closed probe blocks $Q_a$: right singular vectors on
 Within each $\Sigma$ window ([time–frequency transforms](time-frequency.md#windows)), LORRAX synthesizes $W^c_\bq(\pm t_\ell)$ across active poles $j\in P$ via one $O(N_\mu^2|P|)$ multiply and contracts with $G^{\gtrless}_\bR(\pm t_\ell)$ once per node (Fig. G9b):
 
 $$
-W^c_\bq(\mu,\nu;\pm t_\ell) = -i\sum_{j\in P} b_{j\bq}(\mu)b^*_{j\bq}(\nu)e^{-i\Omega_{j\bq}t_\ell},
-\qquad
-\Sigma^c_\bR(\br_\mu,\br_\nu;\pm t_\ell) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;\pm t_\ell)W^c_\bR(\mu,\nu;\pm t_\ell).
+\begin{aligned}
+W^c_\bq(\mu,\nu;\pm t_\ell) &= -i\sum_{j\in P} b_{j\bq}(\mu)b^*_{j\bq}(\nu)e^{-i\Omega_{j\bq}t_\ell}, \\
+\Sigma^c_\bR(\br_\mu,\br_\nu;\pm t_\ell) &= i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;\pm t_\ell)W^c_\bR(\mu,\nu;\pm t_\ell).
+\end{aligned}
 $$
 
 Fusing all $K_\bq$ poles per node keeps FFT work independent of pole count, scaling only with the minimax nodes set by $(\omega_{\max}-\omega_{\min})/\eta$.

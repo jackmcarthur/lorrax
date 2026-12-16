@@ -51,7 +51,7 @@ The inner sum runs over all bands stored in the velocity file; because terms dec
 
 ## Interpolating operators in the H-transform basis {: #om-basis }
 
-The Pauli matrices $\sigma_a$, Löwdin atomic-orbital projectors, and Cartesian velocity components all reach arbitrary $\bk$-points through the same $\bk$-independent orthonormal real-space nodal basis $\{Q_\alpha\}$ used by the H-transform method of Wu *et al.* [6] ([H-transform overview](../utilities/htransform.md#how)). Each coarse-grid operator $\hat O$ is projected onto the fitted window $S$ in this basis,
+The Pauli matrices $\sigma_a$, Löwdin atomic-orbital projectors, and Cartesian velocity components all reach arbitrary $\bk$-points through the same $\bk$-independent orthonormal real-space nodal basis $\{Q_\alpha\}$ used by the H-transform method of Wu *et al.* [6] ([H-transform overview](../utilities/bands.md#how)). Each coarse-grid operator $\hat O$ is projected onto the fitted window $S$ in this basis,
 
 $$
 O_{\bk_{\mathrm{co}}}(\alpha,\beta) = \sum_{n,m\in S}\langle Q_\alpha|n\bk_{\mathrm{co}}\rangle\,\langle n\bk_{\mathrm{co}}|\hat O|m\bk_{\mathrm{co}}\rangle\,\langle m\bk_{\mathrm{co}}|Q_\beta\rangle,
@@ -63,7 +63,7 @@ Along a band path, the interpolated velocity and eigenvalues enter the sum-over-
 
 ## Running orbital-moment calculations {: #om-run }
 
-To color a band path by orbital moment and compute per-cell totals, first build `onebody.h5` with `lorrax onebody`, then run `lorrax bands` with `[bands] color = ["orbital", "spin"]` (or pass `--color` on the command line; see [Band structures](../utilities/htransform-bands.md#character)):
+To color a band path by orbital moment and compute per-cell totals, first build `onebody.h5` with `lorrax onebody`, then run `lorrax bands` with `[bands] color = ["orbital", "spin"]` (or pass `--color` on the command line; see [Band structures](../utilities/bands.md#character)):
 
 ```bash
 lorrax onebody

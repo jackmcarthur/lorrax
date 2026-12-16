@@ -5,12 +5,12 @@ page: overview
 
 # GW driver
 
-`lorrax gw` (`gw.gw_jax`) Real-axis $G_0W_0$ and QSGW quasiparticle energies and orbitals via ISDF.
+`lorrax gw` Real-axis $G_0W_0$ and QSGW quasiparticle energies and orbitals via ISDF.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="gw" data-page="overview"></div>
 
-`lorrax gw` evaluates one-shot $G_0W_0$ or self-consistent QSGW directly on the real frequency axis from a single coarse `WFN.h5`. With `restart = "do_preprocessing"`, missing `interp_points.dat` and `onebody.h5` build automatically before Stage 1, feeding [`lorrax bands`](../../utilities/htransform.md), [`lorrax downfold`](../../utilities/downfold.md), and [`lorrax bse`](../bse/index.md).
+`lorrax gw` evaluates one-shot $G_0W_0$ or self-consistent QSGW directly on the real frequency axis from a single coarse `WFN.h5`. With `restart = "do_preprocessing"`, missing `interp_points.dat` and `onebody.h5` build automatically before Stage 1, feeding [`lorrax bands`](../../utilities/bands.md), [`lorrax downfold`](../../utilities/downfold.md), and [`lorrax bse`](../bse/index.md).
 {: .lead }
 
 <figure class="flowchart" markdown>

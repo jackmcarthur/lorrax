@@ -5,7 +5,7 @@ page: overview
 
 # Exciton bands
 
-`lorrax exciton-bands` (`bse.exciton_bands`) Finite-momentum exciton dispersion $\Omega_S(\bQ)$ along a Brillouin-zone path.
+`lorrax exciton-bands` Finite-momentum exciton dispersion $\Omega_S(\bQ)$ along a Brillouin-zone path.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="overview"></div>

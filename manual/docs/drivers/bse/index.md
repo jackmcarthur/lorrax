@@ -5,7 +5,7 @@ page: overview
 
 # BSE driver
 
-`lorrax bse` (`bse.bse_jax`) Optical excitons, eigenvectors, and absorption spectra from the matrix-free Bethe–Salpeter equation.
+`lorrax bse` Optical excitons, eigenvectors, and absorption spectra from the matrix-free Bethe–Salpeter equation.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="overview"></div>

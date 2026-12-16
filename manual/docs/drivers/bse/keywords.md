@@ -5,7 +5,7 @@ page: keywords
 
 # Input keywords
 
-`lorrax bse` (`bse.bse_jax`) Reference for `[bse]`, CLI flags, and `[expert]` options in `lorrax.in`.
+`lorrax bse` Reference for `[bse]`, CLI flags, and `[expert]` options in `lorrax.in`.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="keywords"></div>

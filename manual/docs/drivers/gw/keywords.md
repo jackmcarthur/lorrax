@@ -5,7 +5,7 @@ page: keywords
 
 # Input keywords
 
-`lorrax gw` (`gw.gw_jax`) Canonical `lorrax.in` keys for GW and inline preprocessing.
+`lorrax gw` Canonical `lorrax.in` keys for GW and inline preprocessing.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="gw" data-page="keywords"></div>
@@ -119,7 +119,7 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
     | <span id="sigma_w_accuracy"></span>`sigma_w_accuracy`, `sigma_w_qp_window_ev`, `sigma_w_support_sites_ev` | `"production"`, `"-2.5:2.5"`, `""` | Tangential pole tier (`production`, `compact`, `compact_narrow`, `optical`, `ordered_optical`, `relaxed`), optical window, and custom support sites. |
     | <span id="minimax_target_error"></span>`minimax_target_error`, <span id="minimax_max_nodes"></span>`minimax_max_nodes` | `1e-6`, `64` | Static/PPM $\chi^0$ minimax tolerance and node cap. |
     | <span id="sigma_quadrature_eps"></span>`sigma_quadrature_eps`, `sigma_out_of_grid`, `sigma_window_edge_factor` | `1e-4`, `"cover"`, `1.5` | Certified $\Sigma$ time–frequency error bound, QSGW out-of-range policy (`cover`, `clamp`, `static`), and window margin (`factor * eta`). |
-    | `sigma_omega_patches_ev`, `sigma_omega_step_ev`, `sigma_omega_grid_debug` | `""`, `0.25`, `false` | Custom `"lo:hi[:eta]"` semicore patches, frequency step, and full $\Sigma^c(\omega)$ cube debug output. |
+    | `sigma_omega_patches_ev`, `sigma_omega_step_ev` | `""`, `0.25` | Custom `"lo:hi[:eta]"` semicore patches and frequency step. |
     | `band_extrapolation_bracket_scheme`, `band_extrapolation_checkpoints` | `"total_fractions"`, `""` | Bracket geometry (`total_fractions`, `conduction_fractions`, `conduction_energy_midpoint`) and multi-cutoff checkpoints. |
     | `no_degen_averaging`, `degen_avg_tol_ry` | `false`, `1e-6` | Disable or adjust BerkeleyGW-style averaging of written $\Sigma$ diagonals across degenerate DFT multiplets. |
     | `ppm_omega_p`, `ppm_invalid_mode`, `ppm_fallback_omega`, `ppm_head_omega_h_ry` | `2.0` GN / `200` HL, `"static_limit"`, `2.0`, auto | Plasmon-pole probe frequency (Ry), invalid-pole policy (`static_limit`, `zero`, `2ry`), fallback pole, and head pole override. |
@@ -129,6 +129,6 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
     | `mc_average_vcoul_body`, `mc_average_placement`, `mc_average_placement_vcoul`, `head_minibz_average` | `true`, `"off"`, `""`, `false` | Mini-BZ Monte Carlo averaging of $v(\bq+\bG)$ (`"bgw"` placement for parity) and cell-averaged exchange head. |
     | `wcoul0_source`, `wcoul0_eta`, `head_dense_file`, `head_drude_gamma0_ev`, `head_drude_gamma_width_ev` | `"s_tensor"`, `0.0`, `""`, `0.0`, `1.0` | Direct head source (`s_tensor` or `epshead`), head broadening, dense-$\bk$ head file, and metallic Drude damping. |
     | `vhead`, `whead_0freq`, `whead_imfreq`, `use_bgw_vcoul`, `bgw_vcoul_file`, `bgw_vcoul_sym_wfn` | auto / `false` | Manual $\bq \to 0$ head overrides and external BerkeleyGW `vcoul` import. |
-    | `density_self_consistent`, `sc_history_depth`, `sc_on_ibz`, `sc_dump_dir`, `occ_broadening`, `occupation_clamp_tol` | `true`, `20`, `true`, `""`, `0.0`, `1e-8` | QSGW Hartree updates, Anderson depth, IBZ storage, history dump dir, MP1 velocity broadening, and metallic occupation snap tolerance. |
-    | `bispinor_transverse_hartree`, `bispinor_transverse_exchange`, `bispinor_transverse_exchange_skip_bands`, `bispinor_semicore_fold`, `static_gauge_hall_file`, `sigma_lorentz_debug_output` | `true`, `true`, `0`, `false`, `""`, `false` | Four-current Breit/Hartree switches, skipped semicore shells, Hall pseudovector input, and per-map Lorentz dumps. |
-    | `report_file`, `sigma_diag_file`, `eqp0_file`, `eqp1_file`, `sigma_omega_h5_file`, `sigma_freq_debug_output` | standard names / `false` | Override output filenames or emit `sigma_freq_debug.dat`. |
+    | `density_self_consistent`, `sc_history_depth`, `sc_on_ibz`, `occ_broadening`, `occupation_clamp_tol` | `true`, `20`, `true`, `0.0`, `1e-8` | QSGW Hartree updates, Anderson depth, IBZ storage, MP1 velocity broadening, and metallic occupation snap tolerance. |
+    | `bispinor_transverse_hartree`, `bispinor_transverse_exchange`, `bispinor_transverse_exchange_skip_bands`, `bispinor_semicore_fold`, `static_gauge_hall_file` | `true`, `true`, `0`, `false`, `""` | Four-current Breit/Hartree switches, skipped semicore shells, and Hall pseudovector input. |
+    | `report_file`, `sigma_diag_file`, `eqp0_file`, `eqp1_file`, `sigma_omega_h5_file` | standard names | Override output filenames. |

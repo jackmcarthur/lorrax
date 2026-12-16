@@ -3,7 +3,7 @@
 How LORRAX evaluates the frequency convolutions of $\chi^0$ and $\Sigma$ as compact sums over certified complex time nodes, without analytic continuation.
 {: .page-summary }
 
-Direct frequency evaluation of $\chi^0$ and $\Sigma$ requires quartic sums over band or state–pole pairs; transforming to time factorizes every denominator into single-band sums and lowers scaling to $O(N^3)$. Rather than analytically continuing $\Sigma(i\omega)$ from the imaginary axis, LORRAX samples $\chi^0$ on complex-time rules, compresses $W^c$ onto shared real poles, and evaluates $\Sigma^c(\omega)$ directly on the broadened real axis.
+Direct frequency evaluation of $\chi^0$ and $\Sigma$ requires $O(N^4)$ sums over band or state–pole pairs; transforming to time factorizes every denominator into single-band sums and lowers scaling to $O(N^3)$. Whereas a uniform real-time grid spanning a full 370 eV spectrum—like converged silicon—takes ~2,200 nodes, logarithmic minimax exponential rules collapse smooth off-resonant denominators to ~11 nodes. Rather than analytically continuing $\Sigma(i\omega)$ from the imaginary axis, LORRAX samples $\chi^0$ on compact complex-time rules, compresses $W^c$ onto shared real poles, and evaluates $\Sigma^c(\omega)$ directly on the broadened real axis.
 
 ## Frequency convolutions as equal-time products {: #conv-cost }
 
@@ -57,7 +57,9 @@ Minimizing the worst-case error over $\{t_i, w_i\}$ yields an equioscillating mi
 
 ## Product windows and bent-contour rules for Σ {: #windows }
 
-<span id="win-products"></span><span id="win-currency"></span>Across `sigma_omega_range`, empty-branch denominators $d = \omega - (E_m + \Omega_j) + i\eta$ divide into two regimes. **Near resonance**, $\mathrm{Re}\,d$ crosses zero, so any straight rotation of time into the complex plane amplifies half the spectrum; at higher energies, **sign-definite** terms decay rapidly in 8–12 rotated-time nodes. Preserving $O(N^3)$ factorization, LORRAX splits each causal branch—$(\omega \ge E_F, \omega < E_F) \times (\text{empty, occupied})$—into disjoint Cartesian product windows using margin $a = 1.5\eta$ (`[expert] sigma_window_edge_factor`, Fig. 3; cf. [5]):
+<span id="win-products"></span><span id="win-currency"></span>Across `sigma_omega_range`, empty-branch self-energy denominators $d = \omega - (E_m + \Omega_j) + i\eta$ behave in two qualitatively different ways. Near resonance ($\omega \approx E_m + \Omega_j$), $\mathrm{Re}\,d$ crosses zero, so $e^{itd}$ oscillates and cannot be rotated cleanly onto the imaginary time axis without amplifying half the spectrum. High-energy bands and poles, by contrast, stay far from zero and decay exponentially in ~8–12 rotated-time nodes; splitting off those high-energy tails confines the costly real-time grid strictly to the small resonant window, where a gently bent time contour speeds up decay along the flanks.
+
+To preserve $O(N^3)$ separation between $G$ and $W^c$, LORRAX partitions each causal branch—$(\omega \ge E_F, \omega < E_F) \times (\text{empty, occupied})$—into disjoint Cartesian product windows using margin $a = 1.5\eta$ (`[expert] sigma_window_edge_factor`, Fig. 3; cf. [5]):
 
 $$
 G^>(t)\,W^c(t) = G^>_{\mathrm{low}}(t)\,W^c_{\mathrm{low}}(t) + G^>_{\mathrm{high}}(t)\,W^c_{\mathrm{low}}(t) + G^>(t)\,W^c_{\mathrm{high}}(t).

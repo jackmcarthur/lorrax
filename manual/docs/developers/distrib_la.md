@@ -133,7 +133,7 @@ X = run(F_b, Z_face)
 
 ## Backends {: #backends }
 
-`distrib_la` loads LORRAX's native libraries dynamically (`liblorrax_ffi.so` on CUDA, `liblorrax_ffi_rocm.so` on ROCm, `liblorrax_ffi_host.so` on CPU). If no library is present, pure-JAX routes still work and FFI backends raise at resolve time. Environment variables locate libraries only; backend choice comes strictly from `backend=` and the deck's `linalg = local | distributed | auto` keyword.
+`distrib_la` loads LORRAX's native libraries dynamically (`liblorrax_ffi.so` on CUDA, `liblorrax_ffi_rocm.so` on ROCm, `liblorrax_ffi_host.so` on CPU). If no library is present, pure-JAX routes still work and FFI backends raise at resolve time. Environment variables locate libraries only; backend choice comes strictly from the caller's `backend=` argument and automatic headroom routing (`budget_bytes`, [above](#eigh-room); the retired `linalg` deck key is no longer accepted).
 
 | op | `BACKEND_CHOICES[op]` | `auto` resolves to | `distributed` resolves to |
 |---|---|---|---|

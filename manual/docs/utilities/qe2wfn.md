@@ -1,6 +1,6 @@
 # `qe2wfn` utility
 
-`lorrax qe2wfn` (`file_io.qe2wfn`) Converts a Quantum ESPRESSO `prefix.save/` directory directly to BerkeleyGW `WFN.h5`.
+`lorrax qe2wfn` Converts a Quantum ESPRESSO `prefix.save/` directory directly to BerkeleyGW `WFN.h5`.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="qe2wfn" data-page="files"></div>
@@ -10,9 +10,9 @@
 
 ## How it works {: #what }
 
-One `posix-direct` engine handles both single-node and MPI runs using only `numpy` and `h5py` (plus optional `mpi4py`). Rank 0 validates `data-file-schema.xml`, `charge-density.{hdf5,dat}`, and every `wfc*.{hdf5,dat}` (either HDF5 or Fortran `.dat`), prestripes Lustre, and allocates a 4 MiB-aligned `wfns/coeffs` dataset. Workers then stream disjoint band slabs directly via 4 KiB-aligned `O_DIRECT` `os.pwrite`, sustaining 5–14 GB/s on a single Perlmutter node. Once every wavefunction passes finiteness and optional unit-norm checks, rank 0 commits `WFN.h5` atomically with `os.replace`.
+A single parallel streaming writer handles both single-node and MPI runs using only `numpy` and `h5py` (plus optional `mpi4py`). Rank 0 validates `data-file-schema.xml`, `charge-density.{hdf5,dat}`, and every `wfc*.{hdf5,dat}` (either HDF5 or Fortran `.dat`), prestripes Lustre, and allocates `wfns/coeffs`. Workers then stream disjoint band slabs directly to disk, sustaining 5–14 GB/s on a single Perlmutter node. Once every wavefunction passes finiteness and optional unit-norm checks, rank 0 publishes `WFN.h5` atomically.
 
-Scalar, noncollinear spinor (`nspinor = 2`), `gamma_only`, DFT+$U$, and hybrid-functional (e.g. HSE06) saves convert natively. Collinear spin-polarized (`nspin = 2`) saves also convert for BerkeleyGW interoperability, though LORRAX itself requires `nspin = 1` (use `nspinor = 2` for magnetic systems). One-body operators come from [`lorrax onebody`](kin-ion.md) rather than `pw2bgw.x`.
+Scalar, noncollinear spinor (`nspinor = 2`), `gamma_only`, DFT+$U$, and hybrid-functional (e.g. HSE06) saves convert natively. Collinear spin-polarized (`nspin = 2`) saves also convert for BerkeleyGW interoperability, though LORRAX itself requires `nspin = 1` (use `nspinor = 2` for magnetic systems). One-body operators come from [`lorrax onebody`](onebody.md) rather than `pw2bgw.x`.
 
 ## Running {: #run }
 
@@ -58,4 +58,19 @@ Additional flags: `--real-or-complex` (`2`, required by LORRAX), `--symm-type` (
 
 ## Outputs and checks {: #output }
 
-`lorrax qe2wfn` writes a 4 MiB-aligned `WFN.h5` alongside an atomic copy of `data-file-schema.xml`, preserving symmetry, time-reversal, and `<spinorbit>` metadata for downstream drivers. <span id="refusals"></span>Preflight halts immediately on missing or truncated XML, density, or `wfc*` files, mixed `.hdf5`/`.dat` saves, USPP/PAW pseudopotentials, Berry-phase fields, or `wf_collected = false`. It likewise refuses `--workers > 1` under MPI or `--real-or-complex 1` without inversion symmetry at the origin, and any `NaN`/`Inf` or norm failure aborts before commit.
+### User and downstream outputs
+
+`lorrax qe2wfn` writes `WFN.h5` (BerkeleyGW complex `flavor = 2` HDF5 wavefunction) alongside an atomic copy of `data-file-schema.xml` preserving symmetry, time-reversal, pseudopotential, DFT+$U$, and `<spinorbit>` metadata. Both files are consumed automatically by [`lorrax interp-points`](centroids.md), [`lorrax onebody`](onebody.md), [`lorrax gw`](../drivers/gw/index.md), [`lorrax bands`](bands.md), [`lorrax bse`](../drivers/bse/index.md), [`lorrax exciton-bands`](../drivers/exciton-bands/index.md), and BerkeleyGW. No internal cache files are written.
+
+#### `WFN.h5` layout
+
+| HDF5 group | Key datasets | Units & notes |
+|---|---|---|
+| `mf_header/` | `versionnumber`, `flavor` (`2`) | Complex BerkeleyGW wavefunction header. |
+| `mf_header/kpoints/` | `nspin`, `nspinor`, `nrk`, `mnband`, `ngkmax`, `ecutwfc`, `kgrid`, `shift`, `ngk`, `w`, `rk`, `el`, `occ`, `ifmin`, `ifmax` | `rk` in crystal coordinates, `el` and `ecutwfc` in Ry, `ngk` `(nrk,)` plane-wave counts per $\bk$-point. |
+| `mf_header/gspace/` | `ng`, `ecutrho`, `FFTgrid`, `components` | Master density $\bG$-sphere (`ecutrho` in Ry, `components` `(ng, 3)` Miller indices). |
+| `mf_header/symmetry/` | `ntran`, `cell_symmetry`, `mtrx`, `tnp` | Space-group rotations (`mtrx`) and fractional translations (`tnp`). |
+| `mf_header/crystal/` | `celvol`, `recvol`, `alat`, `blat`, `nat`, `avec`, `bvec`, `adot`, `bdot`, `atyp`, `apos` | `alat` in bohr, `blat` $= 2\pi/\mathrm{alat}$ in bohr⁻¹, `celvol` in bohr³, `avec` and `apos` in units of `alat`, `bvec` in units of `blat`. |
+| `wfns/` | `gvecs` `(ngktot, 3)` `int32`, `coeffs` `(mnband, nspin*nspinor, ngktot, 2)` `float64` | Per-$\bk$ plane-wave Miller indices and `(Re, Im)` coefficients concatenated along the $\bG$ axis at offsets `cumsum(ngk)`. |
+
+<span id="refusals"></span>Preflight halts immediately on missing or truncated XML, density, or `wfc*` files, mixed `.hdf5`/`.dat` saves, USPP/PAW pseudopotentials, Berry-phase fields, or `wf_collected = false`. It likewise refuses `--workers > 1` under MPI or `--real-or-complex 1` without inversion symmetry at the origin, and any `NaN`/`Inf` or norm failure aborts before commit.

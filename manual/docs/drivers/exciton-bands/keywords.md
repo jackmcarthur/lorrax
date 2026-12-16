@@ -5,7 +5,7 @@ page: keywords
 
 # Input keywords
 
-`lorrax exciton-bands` (`bse.exciton_bands`) `[bse]` keys in `lorrax.in` and CLI flags.
+`lorrax exciton-bands` `[bse]` keys in `lorrax.in` and CLI flags.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="keywords"></div>

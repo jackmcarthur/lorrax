@@ -4,8 +4,7 @@
   const DRIVERS = [
     { id: 'gw', stage: 'self-energy · QP' },
     { id: 'bse', stage: 'absorption' },
-    { id: 'exciton-bands', stage: 'finite-Q excitons' },
-    { id: 'nscf', stage: 'optional NSCF' }
+    { id: 'exciton-bands', stage: 'finite-Q excitons' }
   ];
   const PAGES = [
     { id: 'overview', path: '', label: 'Overview' },

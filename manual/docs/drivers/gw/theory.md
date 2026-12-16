@@ -5,12 +5,12 @@ page: theory
 
 # Theory
 
-`lorrax gw` (`gw.gw_jax`) Equations evaluated across the four stages of the GW driver.
+`lorrax gw` Equations evaluated across the four stages of the GW driver.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="gw" data-page="theory" data-treatment="tangential"></div>
 
-`lorrax gw` solves Hedin's GW equations [1] in real time ($\hbar=1$, Ry, $\chi^0=-iGG$, $\Sigma=iGW$) across four stages: ISDF compression into $V_\bq$, real-time screening $W_\bq(z)$, real-axis $\Sigma(\omega)$ integration, and diagonalization of a static Hermitian quasiparticle Hamiltonian.
+In plane-wave BerkeleyGW, `epsilon.x` and `sigma.x` form plane-wave matrix elements $M_{mn}(\bk,\bq,\bG)$, invert $N_G \times N_G$ dielectric matrices on a frequency grid, and sum explicitly over band pairs to get diagonal quasiparticle shifts. `lorrax gw` solves the same Hedin GW equations [1] ($\hbar=1$, Ry, $\chi^0=-iGG$, $\Sigma=iGW$) across four stages redesigned for $O(N^3)$ scaling and direct real-axis evaluation. First, ISDF compresses pair densities onto $N_\mu$ real-space points and builds the bare Coulomb matrix $V_\bq$; second, real-time minimax quadrature evaluates $\chi^0_\bq(z)$ and condenses dynamic screening $W^c_\bq(z)$ into shared real poles. Third, $\Sigma^c(\omega)$ integrates straight onto the broadened real axis without analytic continuation; fourth, LORRAX constructs a static Hermitian quasiparticle Hamiltonian $H_\bk$ alongside standard diagonal `eqp0.dat` and `eqp1.dat`.
 
 <figure class="flowchart" markdown>
 [![Full-frequency GW driver](../../assets/figures/g0.png)](../../assets/figures/g0.png)
@@ -19,11 +19,13 @@ page: theory
 
 ## 1. ISDF basis and bare Coulomb {: #isdf }
 
-LORRAX compresses pair densities onto $N_\mu$ orbit-closed interpolation points $\br_\mu$ via shared interpolation vectors $\zeta_{\bq\mu}$ [4]:
+Rather than storing $O(N_b^2)$ plane-wave matrix elements $M_{mn}(\bk,\bq,\bG)$ and carrying $N_G \times N_G$ matrices through every frequency step, Stage 1 builds a compact real-space basis that reconstructs every orbital product from its values at $N_\mu$ symmetry-closed points $\br_\mu$. Once the band-independent interpolation vectors $\zeta_{\bq\mu}$ are fit and contracted against the bare Coulomb kernel, every later GW and BSE operator shrinks to an $N_\mu \times N_\mu$ matrix [4]:
 
 $$
-\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)\approx\sum_\mu\zeta_{\bq\mu}(\br)\psi^*_{m\bk}(\br_\mu)\psi_{n\bk+\bq}(\br_\mu),\qquad
-V_\bq(\mu,\nu)=\sum_{|\bq+\bG|^2\le E_{\mathrm{cut}}}\zeta^*_{\bq\mu}(\bG)v(\bq+\bG)\zeta_{\bq\nu}(\bG).\tag{1}
+\begin{aligned}
+\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br) &\approx \sum_\mu\zeta_{\bq\mu}(\br)\psi^*_{m\bk}(\br_\mu)\psi_{n\bk+\bq}(\br_\mu), \\
+V_\bq(\mu,\nu) &= \sum_{|\bq+\bG|^2\le E_{\mathrm{cut}}}\zeta^*_{\bq\mu}(\bG)v(\bq+\bG)\zeta_{\bq\nu}(\bG).
+\end{aligned}\tag{1}
 $$
 
 Factoring the least-squares normal equations through $\bG$-space band projectors avoids ever building pair densities on the real-space grid. A rank-truncated pseudo-inverse (`zeta_rcond = 1e-8`) contracts $\zeta_{\bq\mu}(\bG)$ directly into $V_\bq$ inside `tmp/interactions.h5` ([ISDF and V(q)](../../theory/isdf.md#isdf-fit)).
@@ -35,7 +37,7 @@ Factoring the least-squares normal equations through $\bG$-space band projectors
 
 ## 2. Screening and the tangential model {: #screening }
 
-In space–time [5], $\chi^0$ is an equal-time product of Green's functions on $\br_\mu$, transformed via minimax quadrature to feed one Dyson solve per irreducible $\bq$:
+In frequency space, computing $\chi^0_\bq(z)$ requires a quartic sum over every occupied–unoccupied band pair at every frequency. Moving to real or complex time separates occupied and empty bands into an equal-time product of single-particle Green's functions on $\br_\mu$ [5], transformed back via minimax quadrature to drive one $N_\mu \times N_\mu$ Dyson solve per irreducible $\bq$:
 
 $$
 \chi^0_\bR(\br_\mu,\br_\nu;t)=-iG^{\gtrless}_\bR(\br_\mu,\br_\nu;t)G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t),\qquad
@@ -47,15 +49,20 @@ $$
 <figcaption markdown="span"><strong>Fig. G3.</strong> Minimax time nodes, $\bR$-space $\chi^0$ accumulation, and per-$\bq$ Dyson solves.</figcaption>
 </figure>
 
-On `"tangential"`, Loewner–Hermite projection of $W^c=W-V$ and $\partial_zW^c$ across 18–40 complex probes—anchored by moments $M_1,M_3$—extracts $K_\bq\le N_\mu$ shared positive real poles with positive semidefinite residues $b_{j\bq}b^\dagger_{j\bq}$ ([Tangential W](../../theory/tangential-w.md#loewner)):
+Evaluating $W^c_\bq = W_\bq - V_\bq$ across hundreds of real frequencies would still be expensive, so `"tangential"` applies Loewner–Hermite projection to $W^c_\bq$ and $\partial_z W^c_\bq$ at 18–40 complex probes—anchored by high-frequency moments $M_1, M_3$—to extract $K_\bq \le N_\mu$ shared positive real poles with positive semidefinite residues $b_{j\bq}b^\dagger_{j\bq}$ ([Tangential W](../../theory/tangential-w.md#loewner)):
 
 $$
-W^c_\bq(\mu,\nu;z)=\sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)\!\left[\frac{1}{z-\Omega_{j\bq}}-\frac{1}{z+\Omega_{j\bq}}\right]\;\Longleftrightarrow\; W^c_\bq(\mu,\nu;t)=-i\sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)e^{-i\Omega_{j\bq}|t|}.\tag{3}
+\begin{aligned}
+W^c_\bq(\mu,\nu;z) &= \sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)\!\left[\frac{1}{z-\Omega_{j\bq}}-\frac{1}{z+\Omega_{j\bq}}\right], \\
+W^c_\bq(\mu,\nu;t) &= -i\sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)e^{-i\Omega_{j\bq}|t|}.
+\end{aligned}\tag{3}
 $$
 
 With `screening = "bse_ladder"`, a matrix-free Krylov resolvent replaces RPA inversion ([Ladder vertex corrections](../../theory/ladder-w.md#vertex)).
 
 ## 3. Self-energy and frequency treatments {: #sigma }
+
+Like $\chi^0$, the correlation self-energy $\Sigma^c = iG * W^c$ is a frequency convolution that collapses to a pointwise product in real time, avoiding both $O(N^4)$ state–pole sums and analytic continuation from the imaginary axis. Because every pole model has an analytic real-time transform $W^c_\bq(t)$, LORRAX integrates $\Sigma^c$ straight onto the broadened real frequency axis.
 
 Bare exchange $\Sigma^x_\bk=i\sum_\bq G^<_{\bk-\bq}(0)V_\bq$ is one static $\bk$-convolution. Every pole model enters the same correlation kernel $\Sigma^c_\bR(t)=iG^{\gtrless}_\bR(t)W^c_\bR(t)$ (Fig. G4), folded onto the real axis with retarded broadening $\eta$ (`broadening = 0.25` eV) via product-window minimax rules (Fig. G6). Crossing-window node counts scale as $(\omega_{\max}-\omega_{\min})/\eta$, so `sigma_omega_range` and `broadening` govern $\Sigma$ runtime ([Time–frequency transforms](../../theory/time-frequency.md#windows)).
 
@@ -73,15 +80,17 @@ Bare exchange $\Sigma^x_\bk=i\sum_\bq G^<_{\bk-\bq}(0)V_\bq$ is one static $\bk$
 
 | Mode | Sampling & model | Scope |
 |---|---|---|
-| `"tangential"` | Line + imag. ladder + $M_1,M_3$; shared real poles | Production (insulators, metals, broken TRS) |
-| `"gn_ppm"` | $W(0),W(i\omega_p)$; single pole per $(\mu,\nu)$ | Insulator default (fast, broken TRS) |
-| `"hl_ppm"` | $W(0),W(\omega_p)$; single pole + $f$-sum head | Insulators with TRS [2] |
+| `"tangential"` | Line + imag. ladder + $M_1,M_3$; shared real poles | Production full-frequency (insulators, metals, broken TRS) |
+| `"gn_ppm"` | $W(0),W(i\omega_p)$; single pole per $(\mu,\nu)$ | Insulator default (fast, supports broken TRS) |
+| `"hl_ppm"` | $W(0)$ + 200 Ry real-frequency probe; single pole per $(\mu,\nu)$ | Insulators with TRS (no plane-wave $f$-sum) [2] |
 | `"cd"` | Imag. GL + real-axis knots; exact ISDF $W^c$ | One-shot benchmark ([CD](../../theory/contour-deformation.md)) |
-| `"cohsex"` / `"hf"` | Static $W(0)$ / $\Sigma^c=0$ | Static reference / bare exchange |
+| `"cohsex"` | Static $W(0)$ only | Static screening reference |
+
+Bare exchange without correlation ($\Sigma^c = 0$) is also available via `"hf"`.
 
 ## 4. Quasiparticles, q → 0 head, and band extrapolation {: #qp }
 
-LORRAX assembles Kotani–van Schilfgaarde–Faleev Mode-A Hermitian $\Sigma^{\mathrm{QSGW}}$ in the DFT basis [3] with $T+V^{\mathrm{ion}}$ from `onebody.h5` (`/kin_ion`):
+Standard one-shot $G_0W_0$ updates only the diagonal quasiparticle energies while leaving the DFT wavefunctions unchanged. To capture band hybridization—and to support self-consistent QSGW or rotated orbitals in BSE—LORRAX also constructs a static, Hermitian quasiparticle Hamiltonian $H_\bk$ in the DFT basis alongside the familiar diagonal shifts. Specifically, it assembles Kotani–van Schilfgaarde–Faleev Mode-A Hermitian $\Sigma^{\mathrm{QSGW}}$ [3] with $T+V^{\mathrm{ion}}$ from [`onebody.h5`](../../utilities/onebody.md) (`/kin_ion`):
 
 $$
 \Sigma^{\mathrm{QSGW}}_{mn\bk}=\tfrac{1}{2}\mathrm{Re}\big[\Sigma^{xc}_{mn\bk}(E_{m\bk})+\Sigma^{xc}_{mn\bk}(E_{n\bk})\big],\qquad

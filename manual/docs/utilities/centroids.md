@@ -1,6 +1,6 @@
 # ISDF interpolation points
 
-`lorrax interp-points` (`centroid.kmeans_cli`) Selects the $N_\mu$ orbit-closed real-space ISDF interpolation points via weighted k-means and off-grid Coulomb refinement.
+`lorrax interp-points` Selects the $N_\mu$ orbit-closed real-space ISDF interpolation points via weighted k-means and off-grid Coulomb refinement.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="centroids" data-page="files"></div>
@@ -64,4 +64,18 @@ Additional CLI flags: `-i`/`--input`, `-o`/`--output`, `--starts` (`0` retries a
 
 ## Outputs and errors {: #output }
 
-`lorrax interp-points` writes `interp_points.dat` (or `interp_points_current.dat` in current mode) with fractional coordinates and provenance headers, together with `interp_points.out` (or `interp_points_current.out`) recording timings and the out-of-sample exchange error. Downstream drivers auto-discover and hash the table, invalidating cached `tmp/interactions.h5` whenever the points change. <span id="refusals"></span>Startup halts on `p_tolerance` outside `[1.0, 10.0]` meV, `kgrid` mismatches, invalid `n_points`, forced `--refine coulomb` on ineligible inputs, or `current` mode without spinor wavefunctions and crystal symmetries.
+### User outputs
+
+<div class="file-list" markdown>
+
+`interp_points.dat` (`interp_points_current.dat` in current mode)
+:   Orbit-closed real-space ISDF points in fractional crystal coordinates $[0, 1)^3$ with `#` provenance headers. Under **default off-grid Coulomb refinement**, the header includes `# centroid lattice: M1 M2 M3` and every row is written as three exact rational strings `n1/M1 n2/M2 n3/M3` (parse by evaluating fractions rather than plain `np.loadtxt`). Under the **FFT-grid fallback** (`refine = "none"`, metals, 0D boxes, or deckless runs), the lattice line is omitted and rows are decimal floats `u1 u2 u3` (`%.6f`, `np.loadtxt`-clean). Consumed automatically by [`lorrax gw`](../drivers/gw/index.md), [`lorrax bands`](bands.md), [`lorrax downfold`](downfold.md), [`lorrax bse`](../drivers/bse/index.md), and [`lorrax exciton-bands`](../drivers/exciton-bands/index.md); its hash invalidates cached `tmp/interactions.h5` whenever the points change.
+
+`interp_points.out` (`interp_points_current.out`)
+:   Run report recording point count, orbit closure, timings, and the out-of-sample exchange error diagnostic.
+
+</div>
+
+No internal cache files are written by `lorrax interp-points`.
+
+<span id="refusals"></span>Startup halts on `p_tolerance` outside `[1.0, 10.0]` meV, `kgrid` mismatches, invalid `n_points`, forced `--refine coulomb` on ineligible inputs, or `current` mode without spinor wavefunctions and crystal symmetries.
