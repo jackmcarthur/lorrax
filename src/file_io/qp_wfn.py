@@ -74,6 +74,44 @@ from .kin_ion import (
 )
 from .sigma_output import SIGMA_EVAL_PROVENANCE_ATTR
 
+#: Canonical HDF5 subgroup inside ``sigma_mnk.h5`` carrying ``(U_mnk, E_qp)``.
+QP_ROTATIONS_GROUP = "qp_rotations"
+
+
+def resolve_qp_rotations_group(h5):
+    """Return ``(group_handle, group_prefix)`` for ``/qp_rotations`` or legacy root ``/``."""
+    import h5py
+
+    if QP_ROTATIONS_GROUP in h5 and isinstance(h5[QP_ROTATIONS_GROUP], h5py.Group):
+        return h5[QP_ROTATIONS_GROUP], QP_ROTATIONS_GROUP
+    if "U_mnk" in h5:
+        return h5, ""
+    raise KeyError(
+        f"Neither group {QP_ROTATIONS_GROUP!r} nor root dataset 'U_mnk' found in "
+        f"{getattr(h5, 'filename', '<h5py.File>')}"
+    )
+
+
+def has_qp_rotations(path: str, *, mesh=None) -> bool:
+    """Rank-0-broadcast check whether ``path`` carries ``/qp_rotations/U_mnk`` or legacy ``/U_mnk``."""
+    from .commit_state import GUARD_SETTLE_S, open_h5_settled, rank0_read_payload
+
+    target = os.fspath(path)
+
+    def _probe() -> bool:
+        if not os.path.isfile(target):
+            return False
+        try:
+            with open_h5_settled(target, "r", settle_s=GUARD_SETTLE_S) as f:
+                assert_committed(f, path=target)
+                resolve_qp_rotations_group(f)
+                return True
+        except Exception:
+            return False
+
+    return bool(rank0_read_payload(target, stage="qp_rotations.probe", read=_probe, mesh=mesh))
+
+
 #: Legal values of the independent ``qp_rotations_k_storage`` input key:
 #:
 #:   auto — store the file wedge IF the round trip reproduces the full-BZ
@@ -458,6 +496,7 @@ def _write_qp_rotations_h5_collective(
     sc_seed_policy,
     say,
     atomic: bool = True,
+    group: str = "",
 ) -> str:
     """COLLECTIVE ``SlabIO`` writer for ``qp_wfn_rotations.h5`` keeping ``U_mnk`` sharded."""
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -551,8 +590,13 @@ def _write_qp_rotations_h5_collective(
     slice_1k = _slice_1k_3d_kernel(mesh, spec_tuple)
     rep = NamedSharding(mesh, P())
 
-    def _write_one(target_path: str) -> None:
-        with SlabIO(target_path, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
+    norm_group = str(group or "").strip("/")
+
+    def _write_one(target_path: str, *, mode: str = "w") -> None:
+        with SlabIO(
+            target_path, mode=mode, mesh=mesh, expected_bytes=expected_bytes,
+            group=norm_group,
+        ) as io:
             io.create_dataset(
                 "U_mnk", shape=u_shape, dtype=np.complex128,
                 attrs=ibz_attrs if ibz_attrs is not None else None,
@@ -620,12 +664,27 @@ def _write_qp_rotations_h5_collective(
                 f"QP rotations staging validation: U_mnk shape {meta_chk['U_shape']} "
                 f"differs from expected {u_shape}")
 
-    if atomic:
+    from .commit_state import agreed_path_exists, set_commit_state
+    append_into_existing = bool(
+        norm_group and agreed_path_exists(filepath, is_file=True, mesh=mesh)
+    )
+    if append_into_existing:
+        from common.collectives import barrier, process_rank
+        if process_rank() == 0:
+            with open_h5_settled(filepath, "a") as fh:
+                if norm_group in fh:
+                    set_commit_state(fh, False)
+                    del fh[norm_group]
+        barrier("qp_rotations_append_clear")
+        _write_one(filepath, mode="a")
+        barrier("qp_rotations_append_done")
+    elif atomic:
         collective_atomic_file_transaction(
             filepath, stage="qp_rotations_h5_write",
-            write=_write_one, validate_file=_validate_one)
+            write=lambda p: _write_one(p, mode="w"),
+            validate_file=_validate_one)
     else:
-        _write_one(filepath)
+        _write_one(filepath, mode="w")
     return stored
 
 
@@ -654,6 +713,7 @@ def write_qp_rotations_h5(
     sc_seed_policy: dict = None,
     mesh=None,
     atomic: bool = True,
+    group: str = "",
 ):
     """Write QP rotation matrices and eigenvalues to HDF5 file.
     
@@ -807,6 +867,7 @@ def write_qp_rotations_h5(
             source_wfn_scheme=source_wfn_scheme,
             source_wfn_fingerprint=source_wfn_fingerprint,
             sc_seed_policy=sc_seed_policy, say=say, atomic=atomic,
+            group=group,
         )
     payload["U_mnk"] = np.asarray(U_mnk)
     stored = K_STORAGE_FULL
@@ -887,99 +948,118 @@ def write_qp_rotations_h5(
     from common.collectives import _reserve_staging_path, _unlink_if_present
     from .commit_state import prestripe_new_file, set_commit_state
     from .hdf5_owner import STACK_H5PY, open_scope
+    norm_group = str(group or "").strip("/")
     expected_bytes = sum(int(np.asarray(v).nbytes) for v in payload.values())
     destination = os.fspath(filepath)
-    staging = _reserve_staging_path(destination)
-    try:
-        prestripe_new_file(staging, expected_bytes=expected_bytes)
-        with open_scope(staging, STACK_H5PY, "w", where="write_qp_rotations_h5"), \
-                open_h5_settled(staging, "w") as f:
-            set_commit_state(f, False)
-            # Main data
-            f.create_dataset('U_mnk', data=payload["U_mnk"], dtype=np.complex128)
-            f.create_dataset('E_qp_nk_hartree', data=payload["E_qp_nk_hartree"], dtype=np.float64)
-            f.create_dataset('E_qp_nk_rydberg', data=payload["E_qp_nk_rydberg"], dtype=np.float64)  # Also save in Ry
+    append_into_existing = bool(norm_group and os.path.isfile(destination))
+
+    def _populate_group(f) -> None:
+        if norm_group:
+            if norm_group in f:
+                del f[norm_group]
+            tgt = f.create_group(norm_group)
+        else:
+            tgt = f
+        # Main data
+        tgt.create_dataset('U_mnk', data=payload["U_mnk"], dtype=np.complex128)
+        tgt.create_dataset('E_qp_nk_hartree', data=payload["E_qp_nk_hartree"], dtype=np.float64)
+        tgt.create_dataset('E_qp_nk_rydberg', data=payload["E_qp_nk_rydberg"], dtype=np.float64)  # Also save in Ry
+        if QP_ROT_FULL_ENERGIES_DATASET in payload:
+            tgt.create_dataset(
+                QP_ROT_FULL_ENERGIES_DATASET,
+                data=payload[QP_ROT_FULL_ENERGIES_DATASET], dtype=np.float64)
+        if QP_ROT_OCCUPATIONS_DATASET in payload:
+            tgt.create_dataset(
+                QP_ROT_OCCUPATIONS_DATASET,
+                data=payload[QP_ROT_OCCUPATIONS_DATASET], dtype=np.float64)
+        if sc_seed_policy is not None:
+            sc_grp = tgt.create_group(QP_ROT_SC_POLICY_GROUP)
+            sc_grp.attrs["schema"] = QP_ROT_SC_POLICY_SCHEMA
+            sc_grp.create_dataset(
+                QP_ROT_SC_PROTECTED_DATASET,
+                data=sc_seed_policy["protected_mask"], dtype=np.bool_)
+            sc_grp.create_dataset(
+                QP_ROT_SC_IN_RANGE_DATASET,
+                data=sc_seed_policy["in_range_mask"], dtype=np.bool_)
+            fit = sc_seed_policy["active_scissor"]
+            sc_grp.attrs["has_active_scissor"] = bool(fit is not None)
+            if fit is not None:
+                for name in QP_ROT_SCISSOR_FIELDS:
+                    sc_grp.attrs[name] = fit[name]
+
+        # Metadata
+        tgt.create_dataset('band_range', data=np.array([band_start, band_stop], dtype=np.int32))
+        tgt.create_dataset('kpoints_crys', data=kpoints_crys, dtype=np.float64)
+        tgt.create_dataset('kgrid', data=np.array([nkx, nky, nkz], dtype=np.int32))
+
+        # Optional: reduced k-points and mapping for easy WFN.h5 lookup
+        if kpoints_reduced is not None:
+            tgt.create_dataset('kpoints_reduced', data=kpoints_reduced, dtype=np.float64)
+        if kirr_to_kfull is not None:
+            tgt.create_dataset('kirr_to_kfull', data=kirr_to_kfull, dtype=np.int32)
+
+        # ---- the k-basis declaration -------------------------------------
+        # Only on the wedge arm.  A full-BZ file is left EXACTLY as it was,
+        # attrs included, so "absent means full" keeps its meaning and this
+        # change cannot be detected downstream of a `full` run at all.
+        if stored == K_STORAGE_IBZ:
+            irr_idx_k, sym_idx_k, n_sym_spatial = star_tables
+            tgt.create_dataset(IRR_IDX_DATASET,
+                               data=np.asarray(irr_idx_k, dtype=np.int32))
+            tgt.create_dataset(SYM_IDX_DATASET,
+                               data=np.asarray(sym_idx_k, dtype=np.int32))
+            moved = tuple(QP_ROT_K_DATASETS)
             if QP_ROT_FULL_ENERGIES_DATASET in payload:
-                f.create_dataset(
-                    QP_ROT_FULL_ENERGIES_DATASET,
-                    data=payload[QP_ROT_FULL_ENERGIES_DATASET], dtype=np.float64)
+                moved += (QP_ROT_FULL_ENERGIES_DATASET,)
             if QP_ROT_OCCUPATIONS_DATASET in payload:
-                f.create_dataset(
-                    QP_ROT_OCCUPATIONS_DATASET,
-                    data=payload[QP_ROT_OCCUPATIONS_DATASET], dtype=np.float64)
-            if sc_seed_policy is not None:
-                group = f.create_group(QP_ROT_SC_POLICY_GROUP)
-                group.attrs["schema"] = QP_ROT_SC_POLICY_SCHEMA
-                group.create_dataset(
-                    QP_ROT_SC_PROTECTED_DATASET,
-                    data=sc_seed_policy["protected_mask"], dtype=np.bool_)
-                group.create_dataset(
-                    QP_ROT_SC_IN_RANGE_DATASET,
-                    data=sc_seed_policy["in_range_mask"], dtype=np.bool_)
-                fit = sc_seed_policy["active_scissor"]
-                group.attrs["has_active_scissor"] = bool(fit is not None)
-                if fit is not None:
-                    for name in QP_ROT_SCISSOR_FIELDS:
-                        group.attrs[name] = fit[name]
+                moved += (QP_ROT_OCCUPATIONS_DATASET,)
+            for name in moved:
+                d = tgt[name]
+                d.attrs[K_STORAGE_ATTR] = K_STORAGE_IBZ
+                d.attrs[K_STORAGE_VERSION_ATTR] = K_STORAGE_VERSION
+                d.attrs[N_SYM_SPATIAL_ATTR] = int(n_sym_spatial)
+                d.attrs['nk_full'] = int(np.asarray(irr_idx_k).size)
 
-            # Metadata
-            f.create_dataset('band_range', data=np.array([band_start, band_stop], dtype=np.int32))
-            f.create_dataset('kpoints_crys', data=kpoints_crys, dtype=np.float64)
-            f.create_dataset('kgrid', data=np.array([nkx, nky, nkz], dtype=np.int32))
-
-            # Optional: reduced k-points and mapping for easy WFN.h5 lookup
-            if kpoints_reduced is not None:
-                f.create_dataset('kpoints_reduced', data=kpoints_reduced, dtype=np.float64)
-            if kirr_to_kfull is not None:
-                f.create_dataset('kirr_to_kfull', data=kirr_to_kfull, dtype=np.int32)
-
-            # ---- the k-basis declaration -------------------------------------
-            # Only on the wedge arm.  A full-BZ file is left EXACTLY as it was,
-            # attrs included, so "absent means full" keeps its meaning and this
-            # change cannot be detected downstream of a `full` run at all.
-            if stored == K_STORAGE_IBZ:
-                irr_idx_k, sym_idx_k, n_sym_spatial = star_tables
-                f.create_dataset(IRR_IDX_DATASET,
-                                 data=np.asarray(irr_idx_k, dtype=np.int32))
-                f.create_dataset(SYM_IDX_DATASET,
-                                 data=np.asarray(sym_idx_k, dtype=np.int32))
-                moved = tuple(QP_ROT_K_DATASETS)
-                if QP_ROT_FULL_ENERGIES_DATASET in payload:
-                    moved += (QP_ROT_FULL_ENERGIES_DATASET,)
-                if QP_ROT_OCCUPATIONS_DATASET in payload:
-                    moved += (QP_ROT_OCCUPATIONS_DATASET,)
-                for name in moved:
-                    d = f[name]
-                    d.attrs[K_STORAGE_ATTR] = K_STORAGE_IBZ
-                    d.attrs[K_STORAGE_VERSION_ATTR] = K_STORAGE_VERSION
-                    d.attrs[N_SYM_SPATIAL_ATTR] = int(n_sym_spatial)
-                    d.attrs['nk_full'] = int(np.asarray(irr_idx_k).size)
-
-            # Attributes for documentation
-            f.attrs['description'] = (
-                'QP rotation data for transforming DFT wavefunctions to QP basis. '
-                'U_mnk[k,m,n] = <m_DFT|n_QP>. '
-                'To rotate: c_qp[n,G] = sum_m U[k,m,n] * c_dft[m,G] (i.e. c_qp = U^T @ c_dft)'
+        # Attributes for documentation
+        tgt.attrs['description'] = (
+            'QP rotation data for transforming DFT wavefunctions to QP basis. '
+            'U_mnk[k,m,n] = <m_DFT|n_QP>. '
+            'To rotate: c_qp[n,G] = sum_m U[k,m,n] * c_dft[m,G] (i.e. c_qp = U^T @ c_dft)'
+        )
+        tgt.attrs['energy_units'] = 'E_qp_nk_hartree in Hartree, E_qp_nk_rydberg in Rydberg'
+        tgt.attrs['band_convention'] = '0-based indexing; bands [band_start, band_stop) were computed'
+        for name, value in provenance.items():
+            tgt.attrs[name] = value
+        for name, value in occupation_provenance.items():
+            tgt.attrs[name] = value
+        tgt.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR] = source_wfn_scheme
+        tgt.attrs[QP_ROT_WFN_FINGERPRINT_ATTR] = source_wfn_fingerprint
+        if kirr_to_kfull is not None:
+            tgt.attrs['mapping_description'] = (
+                'kirr_to_kfull[ik_red] gives the index into kpoints_crys/U_mnk/E_qp_nk '
+                'for the reduced k-point ik_red from WFN.h5'
             )
-            f.attrs['energy_units'] = 'E_qp_nk_hartree in Hartree, E_qp_nk_rydberg in Rydberg'
-            f.attrs['band_convention'] = '0-based indexing; bands [band_start, band_stop) were computed'
-            for name, value in provenance.items():
-                f.attrs[name] = value
-            for name, value in occupation_provenance.items():
-                f.attrs[name] = value
-            f.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR] = source_wfn_scheme
-            f.attrs[QP_ROT_WFN_FINGERPRINT_ATTR] = source_wfn_fingerprint
-            if kirr_to_kfull is not None:
-                f.attrs['mapping_description'] = (
-                    'kirr_to_kfull[ik_red] gives the index into kpoints_crys/U_mnk/E_qp_nk '
-                    'for the reduced k-point ik_red from WFN.h5'
-                )
+
+    if append_into_existing:
+        with open_scope(destination, STACK_H5PY, "a", where="write_qp_rotations_h5"), \
+                open_h5_settled(destination, "a") as f:
+            set_commit_state(f, False)
+            _populate_group(f)
             set_commit_state(f, True)
-        os.replace(staging, destination)
-        staging = None
-    finally:
-        if staging is not None:
-            _unlink_if_present(staging)
+    else:
+        staging = _reserve_staging_path(destination)
+        try:
+            prestripe_new_file(staging, expected_bytes=expected_bytes)
+            with open_scope(staging, STACK_H5PY, "w", where="write_qp_rotations_h5"), \
+                    open_h5_settled(staging, "w") as f:
+                set_commit_state(f, False)
+                _populate_group(f)
+                set_commit_state(f, True)
+            os.replace(staging, destination)
+            staging = None
+        finally:
+            if staging is not None:
+                _unlink_if_present(staging)
     return stored
 
 
@@ -995,9 +1075,10 @@ def qp_rotations_k_storage(h5_path: str, dataset: str = "U_mnk") -> str:
     """
     with open_h5_settled(h5_path, "r") as f:
         assert_committed(f, path=h5_path)
-        if dataset not in f:
+        grp, _ = resolve_qp_rotations_group(f)
+        if dataset not in grp:
             raise KeyError(f"Dataset {dataset!r} missing from {h5_path}")
-        stored = str(f[dataset].attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
+        stored = str(grp[dataset].attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
     if stored not in K_STORAGE_VALUES:
         raise ValueError(
             f"{os.path.basename(h5_path)}: {dataset}.{K_STORAGE_ATTR} is "
@@ -1081,6 +1162,7 @@ class QPRotationsSlabSource:
         kirr_to_kfull: np.ndarray,
     ) -> None:
         self.rot_file = os.fspath(rot_file)
+        self.group = str(header.get("qp_rotations_group") or "").strip("/")
         u_shape = tuple(int(s) for s in header["U_shape"])
         if len(u_shape) != 3 or u_shape[1] != u_shape[2]:
             raise ValueError(
@@ -2163,7 +2245,8 @@ def _write_rotated_active_coefficients(
             slice_u = None
             pad_u = None
             if is_slab_source:
-                rot_io = stack.enter_context(SlabIO(U_kmn.rot_file, mode="r", mesh=mesh))
+                rot_io = stack.enter_context(
+                    SlabIO(U_kmn.rot_file, mode="r", mesh=mesh, group=U_kmn.group))
                 pf_u = stack.enter_context(
                     rot_io.open_prefetch(
                         "U_mnk",
@@ -2334,7 +2417,8 @@ def _write_rotated_active_coefficients(
         rep_sh = NamedSharding(mesh, P())
         c_sh = NamedSharding(mesh, P(None, None, axes))
         rot_io = (
-            stack.enter_context(SlabIO(U_kmn.rot_file, mode="r", mesh=mesh))
+            stack.enter_context(
+                SlabIO(U_kmn.rot_file, mode="r", mesh=mesh, group=U_kmn.group))
             if is_slab_source else None
         )
 
