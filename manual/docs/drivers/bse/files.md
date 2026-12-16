@@ -5,33 +5,35 @@ page: files
 
 # Files
 
-`bse.bse_jax` Input and output file formats for the BSE driver.
+`lorrax bse` (`bse.bse_jax`) Input and output file formats for the BSE driver.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="files"></div>
 
 ## Inputs {: #inputs }
 
-Relative paths in the input deck resolve against the directory containing `-i`, while paths passed on the command line resolve against the current working directory. When `kgrid_fine` is set, band interpolation runs inside the driver and reads no external `htransform` files ([Theory](theory.md#grid-bands)).
+`lorrax bse` defaults to `-i lorrax.toml` in the current directory (`lorrax-bse` and `python -m bse.bse_jax` aliases remain supported). Relative paths in the deck resolve against the directory containing `-i`, while CLI paths resolve against the working directory. When `kgrid_fine` is set, band interpolation runs inside the driver and reads no external `htransform` outputs ([Theory](theory.md#grid-bands)).
 
 | File | Key | Producer | Role |
 |---|---|---|---|
-| `lorrax.toml` (or `bse.in`) | `-i` | user or downfold | Input deck; downfolding a `lorrax.toml` parent stages `<output>/lorrax.toml` (`bse.in` for legacy INI parents). Its directory locates the restart bundle. |
-| `tmp/isdf_tensors_<N_mu>.h5` | — | gw or downfold | Unique restart bundle (in `tmp/` or the deck directory), opened read-only. |
-| `WFN.h5` (or `WFN_qp.h5`) | `wfn_file` | nscf, pw2bgw, or QSGW | Occupied band count, cell volume, bundle consistency checks, and H-transform input under `kgrid_fine`. |
-| `centroids_frac_<N>.txt` | `centroids_file` | centroids or downfold | Auto-discovered if unique; hash checked against the bundle. Downfolded bundles use `tmp/centroids_frac_<N_S>_downfold.txt`. |
-| `eqp1.dat` or `qp_wfn_rotations.h5` | `eqp_corrections` | gw | Auto-discovered with `eqp_corrections = "auto"`. Diagonal QP energies (IBZ or full BZ) or QSGW basis rotations. |
-| `dipole.h5` (or `dipole_qsgw.h5`) | `dipole_file` | dipole or QSGW | Auto-discovered if `dipole.h5` is present; gives oscillator strengths, spectra, Haydock seed, and fallback head tensor $S$. `dipole_qsgw.h5` pairs only with `WFN_qp.h5`. |
-| `zeta_q.h5` | — | gw or downfold | Optional for default coarse and `kgrid_fine` BSE (even when GW ran with `write_zeta_file = false`); required only for an in-memory static $W(0)$ rebuild or when `head_minibz_average = true` under `kgrid_fine`. |
+| `lorrax.toml` (or `bse.in`) | `-i` | user or downfold | Input deck; `lorrax downfold` stages `<output>/lorrax.toml` (`bse.in` for legacy INI parents). Its directory locates `tmp/`. |
+| `tmp/interactions.h5` | — | `lorrax gw` or `lorrax downfold` | Unique restart bundle (legacy `tmp/isdf_tensors_<N_mu>.h5` also read transparently), opened read-only. |
+| `WFN.h5` (or `WFN_qp.h5`) | `wfn_file` | `lorrax qe2wfn`, `nscf`, `pw2bgw`, or `rotate-wfn` | Occupied band count, cell volume, bundle consistency checks, and H-transform input under `kgrid_fine`. |
+| `interp_points.dat` | `centroids_file` | `lorrax interp-points` or `downfold` | Auto-discovered if unique (legacy `centroids_frac_<N>.txt` still read); hash checked against the bundle. Downfolded bundles read `<output>/tmp/`. |
+| `eqp1.dat` or `sigma_mnk.h5` (`/qp_rotations`) | `eqp_corrections` | `lorrax gw` | Auto-discovered with `eqp_corrections = "auto"`. Diagonal QP energies (`eqp1.dat`) or QSGW basis rotations embedded in `sigma_mnk.h5` (no standalone `qp_wfn_rotations.h5` is written; legacy files still read). |
+| `onebody.h5` (`/dipole`) | `dipole_file` | `lorrax onebody` or GW `do_preprocessing` | Auto-discovered (legacy standalone `dipole.h5` still read); gives oscillator strengths, spectra, Haydock seed, and fallback head tensor $S$. `dipole_qsgw.h5` pairs only with `WFN_qp.h5`. |
+| `interp_basis_<N>.h5` | — | `lorrax bands` / H-transform | Optional immutable IBZ H-transform basis cache with embedded `/nodes` (zero `galerkin_nodes_*.txt` sidecars; legacy `galerkin_dft.h5` still read). |
+
+Neither coarse BSE nor fine-grid `kgrid_fine` BSE requires `tmp/zeta.h5` (which GW skips by default via `[gw] write_zeta = false`): `tmp/interactions.h5` carries static $W(0)$, `W0_lr/`, and the compact low-$\bG$ slab shells `zeta_vq_lr`. Both TDA and full BSE apply the bare exchange kernel directly in fused factorized form from `V_qmunu`, without materializing a hoisted pair-amplitude tensor.
 
 ## Restart bundle datasets {: #bundle }
 
-The complete schema of the GW restart bundle is documented on [GW files](../gw/files.md#restart). From `tmp/isdf_tensors_<N_mu>.h5`, `bse.bse_jax` reads four groups of data:
+The complete schema of the GW restart bundle is documented on [GW files](../gw/files.md#restart). From `tmp/interactions.h5` (or legacy `tmp/isdf_tensors_<N_mu>.h5`), `lorrax bse` reads four groups of data:
 
-- **Provenance and geometry:** commit flag, coarse `kgrid`, centroid count $N_\mu$, band-window and $\zeta$-fit-window bounds, wavefunction fingerprint, and centroid hash.
+- **Provenance and geometry:** commit flag, coarse `kgrid`, interpolation-point count $N_\mu$, band-window and $\zeta$-fit-window bounds, wavefunction fingerprint, and interpolation-point hash.
 - **Wavefunctions and band energies:** the active BSE band slice of the parent-wedge wavefunctions (unfolded to the full coarse grid on load) and the full-grid mean-field energies `enk_full`.
 - **Interactions and heads:** the $\bq = 0$ tile of `V_qmunu`, static `W0_qmunu` (or `W0_ladder_qmunu` and `whead_ladder` when `bse_screening_diagrams = "w_bse"`), irreducible-wedge interaction tables, the head vector `G0_mu_nu`, head scalars `vhead` and `whead`, and the macroscopic head tensor `S_cart_head`.
-- **Fine-grid and downfold metadata:** the long-range `W0_lr/` channels from GW or transported by [`gw.downfold_cli`](../../utilities/downfold.md#bundle), plus `downfold_provenance/` on compressed bundles.
+- **Fine-grid and downfold metadata:** the long-range `W0_lr/` channels and compact low-$\bG$ slab shells `zeta_vq_lr` written by GW or transported by [`lorrax downfold`](../../utilities/downfold.md#bundle), plus `downfold_provenance/` on compressed bundles.
 
 ## Outputs {: #outputs }
 
@@ -57,7 +59,7 @@ The complete schema of the GW restart bundle is documented on [GW files](../gw/f
 
 </div>
 
-The restart bundle is never modified and no cache files are written. Exact BerkeleyGW text and HDF5 conventions are documented in the [BerkeleyGW 4.0 manual](https://manual.berkeleygw.org/4.0/absorption-overview/).
+The restart bundle is never modified; under `kgrid_fine`, the shared H-transform nodal basis may be cached in `interp_basis_<N>.h5` (with embedded `/nodes`). Exact BerkeleyGW text and HDF5 conventions are documented in the [BerkeleyGW 4.0 manual](https://manual.berkeleygw.org/4.0/absorption-overview/).
 
 ## bse.out report {: #report }
 

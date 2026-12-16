@@ -91,6 +91,20 @@ Enables best-effort Linux `madvise(MADV_HUGEPAGE)` transparent-hugepage advice o
 Set to `0`, `false`, `no`, or `off` to disable; unset or any other value keeps it on (no-op on non-Linux hosts). Never changes numerical results.
 {: .kw-details }
 
+### Expert chunk, tile, and storage overrides
+
+Automatic memory planners size chunks, band tiles, and wedge-vs-full storage from live per-rank headroom. These former deck keys are environment-only expert knobs—leave them unset in normal production runs:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LORRAX_VQ_G_CHUNK_SIZE` | auto | $\bG$-vector panel width during $V_\bq$ assembly. |
+| `LORRAX_LADDER_PROBE_CHUNK` | auto | Probe columns processed per block in BSE ladder screening solves. |
+| `LORRAX_CD_KNOT_CHUNK` | auto | Streamed real-axis knot chunk size in contour-deformation $\Sigma$. |
+| `LORRAX_CD_BAND_TILE` | auto | Internal $l$-sum band tile in contour-deformation $\Sigma$. |
+| `LORRAX_WFN_FI_Q_CHUNK` | auto (coarse $N_k$) | Fine $\bk$-points batched per pass during BSE `kgrid_fine` band interpolation. |
+| `LORRAX_RESTART_Q_STORAGE` | auto (`ibz` when valid) | Override $\bq$-storage layout (`ibz` vs `full`) in `tmp/interactions.h5`. |
+| `LORRAX_QP_ROTATIONS_K_STORAGE` | auto (`ibz` when valid) | Override $\bk$-storage layout (`ibz` vs `full`) for `/qp_rotations` inside `sigma_mnk.h5`. |
+
 ### Wavefunction reads {: #io }
 
 ### `LORRAX_WFN_BACKEND` {: .kw data-type="env · enum" data-default="auto" }
@@ -158,7 +172,6 @@ These switches are intended for profiling, diagnostics, and porting—leave them
     | `LORRAX_PHDF5_STRIPE_COUNT` / `STRIPE_SIZE_FS` | `clamp(P,4,128)` / `1–4M` | Lustre stripe count (MPI-IO aggregators) and stripe size in `lfs setstripe -S` syntax, such as `4M`. |
     | `LORRAX_FORCE_DISTRIBUTED_LA` | `0` | Forces 2D distributed linear algebra (`cuSOLVERMp`/ELPA/ScaLAPACK) even on small matrices that would normally take the automatic local route (used by small-fixture multi-rank tests). |
     | `LORRAX_BANDS_GEMM_FFI` | `1` | On CPU meshes, setting `0` falls back from vendor-BLAS batched GEMM to XLA dots (1.6–1.9× slower); ignored on GPU. |
-    | `LORRAX_BSE_FACTORIZED_EXCHANGE` | auto (`> 2` GiB/rank) | `1` or `0` forces factorized versus hoisted TDA BSE exchange pair amplitudes. |
     | `LORRAX_KDFT_OUTER` / `LORRAX_KDFT_KBOX_ARM` | `measured` / auto | ROCm BSE outer-kernel (`measured`/`all`) and k-box arm (`single`/`split`/`split2`/`split3`) benchmark overrides. |
     | `LORRAX_GPU_DEVICE` | unset | Explicit comma-separated device ordinals per local rank for `select_gpu.sh`. |
 
