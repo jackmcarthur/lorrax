@@ -894,6 +894,46 @@ def _load_htransform_deck(args, input_dir: str) -> dict:
     return params
 
 
+def _resolve_centroid_and_basis_paths(
+    input_dir: str,
+    params: dict,
+    wfn,
+    n_return_bands: int,
+    guard_bands: int,
+    *,
+    mesh_xy,
+    output_path_fn,
+) -> tuple[str, str]:
+    """Resolve the interpolation-points path and expected ``interp_basis_<N>.h5`` path."""
+    from file_io.commit_state import agreed_path_exists
+
+    cent_raw = params.get("centroids_file")
+    if not cent_raw:
+        cent_raw = (
+            "interp_points.dat"
+            if agreed_path_exists(os.path.join(input_dir, "interp_points.dat"), is_file=True, mesh=mesh_xy)
+            else ("centroids_frac.txt"
+                  if agreed_path_exists(os.path.join(input_dir, "centroids_frac.txt"), is_file=True, mesh=mesh_xy)
+                  else "interp_points.dat")
+        )
+    centroid_path = output_path_fn(cent_raw)
+    band_start_0 = max(0, int(wfn.nelec) - int(params["nval"]))
+    fit_band_range = (band_start_0, band_start_0 + n_return_bands + int(guard_bands))
+    basis_cache = galerkin_basis_cache_path(input_dir, fit_band_range)
+    if not (basis_cache and agreed_path_exists(basis_cache, is_file=True, mesh=mesh_xy)):
+        n_nodes_est, _ = estimate_htransform_node_count(
+            wfn,
+            n_return_bands + int(guard_bands),
+            band_start=band_start_0,
+            centroid_path=centroid_path,
+            input_dir=input_dir,
+            params=params,
+            mesh_xy=mesh_xy,
+        )
+        basis_cache = galerkin_basis_cache_path(input_dir, fit_band_range, n_nodes=n_nodes_est)
+    return centroid_path, basis_cache
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     input_dir = os.path.dirname(os.path.abspath(args.input))
@@ -958,32 +998,9 @@ def main(argv=None):
 
         from common import sanity
         kpath_data = initialize_kpath(wfn, params)
-        from file_io.commit_state import agreed_path_exists
-        _cent_raw = params.get("centroids_file")
-        if not _cent_raw:
-            _cent_raw = (
-                "interp_points.dat"
-                if agreed_path_exists(os.path.join(input_dir, "interp_points.dat"), is_file=True, mesh=mesh_xy)
-                else ("centroids_frac.txt"
-                      if agreed_path_exists(os.path.join(input_dir, "centroids_frac.txt"), is_file=True, mesh=mesh_xy)
-                      else "interp_points.dat")
-            )
-        _centroid_path = _output_path(_cent_raw)
-        _band_start_0 = max(0, int(wfn.nelec) - int(params["nval"]))
-        _fit_band_range = (_band_start_0, _band_start_0 + n_return_bands + int(args.guard_bands))
-        _basis_cache = galerkin_basis_cache_path(input_dir, _fit_band_range)
-        if not (_basis_cache and agreed_path_exists(_basis_cache, is_file=True, mesh=mesh_xy)):
-            _n_nodes_est, _ = estimate_htransform_node_count(
-                wfn,
-                n_return_bands + int(args.guard_bands),
-                band_start=_band_start_0,
-                centroid_path=_centroid_path,
-                input_dir=input_dir,
-                params=params,
-                mesh_xy=mesh_xy,
-            )
-            _basis_cache = galerkin_basis_cache_path(
-                input_dir, _fit_band_range, n_nodes=_n_nodes_est)
+        _centroid_path, _basis_cache = _resolve_centroid_and_basis_paths(
+            input_dir, params, wfn, n_return_bands, int(args.guard_bands),
+            mesh_xy=mesh_xy, output_path_fn=_output_path)
         report.intro(
             input_file=args.input, args=args, params=params, wfn=wfn, sym=sym,
             wfn_path=_wfn_path, energy_source=_energy_source,
