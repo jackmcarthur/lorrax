@@ -461,8 +461,10 @@ def test_zeta_free_vq_interp_numerical_parity_full_and_ibz(tmp_path, monkeypatch
     from bse import vq_interp
     from ffi.fft import xla_reference
     import file_io.restart_bundle as _rb
+    from lxkit import memory as _lx_mem
 
     monkeypatch.setattr(_rb, "unfold_parent_faces", lambda faces, *a, **kw: tuple(faces))
+    monkeypatch.setattr(_lx_mem, "room", lambda **kw: 2 * 1024**3)
     mesh = _cpu_mesh_2x2()
     h5_10, h5_leg, zeta_leg = _build_synthetic_2d_slab_fixture(
         tmp_path, mesh, ibz_mode=ibz_mode,
