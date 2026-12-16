@@ -13,7 +13,7 @@ LORRAX's drivers are thin layers over seven independently installable **services
 | Read $\psi_{n\bk}$ from `WFN.h5`, sharded over the device mesh | [wfn_loader](wfn_loader.md) |
 | Map the irreducible wedge to the full Brillouin zone; rotate wavefunctions and ISDF operators | [symmetry_maps](symmetry_maps.md) |
 | Bare Coulomb $v(\bq+\bG)$ with 0D/2D/3D truncation and $\bq\to0$ cell averages | [vcoul](vcoul.md) |
-| Read the ISDF interpolating vectors $\zeta_{\bq\mu}(\bG)$ from `zeta_q.h5` | [zeta_loader](zeta_loader.md) |
+| Read the ISDF interpolating vectors $\zeta_{\bq\mu}(\bG)$ from `tmp/zeta.h5` | [zeta_loader](zeta_loader.md) |
 | Time and frequency quadrature nodes for $\chi^0$, $W$, and $\Sigma$ | [minimax](minimax.md) |
 | Centroid $G$ GEMMs, $\chi^0$/$\Sigma$ k-convolutions, BSE $W$ kernel, band projections, little-group projection | [Kernels](kernels.md) |
 | Distributed and local eigensolvers, polar factor, Cholesky, LU, and GEMM on the device mesh | [distrib_la](distrib_la.md) |

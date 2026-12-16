@@ -27,7 +27,7 @@ Used by
 | Quantity | Convention |
 |---|---|
 | `bvec`, $\mathbf{K} = \bq + \bG$ | `bvec (3, 3)` float64 **rows** are $\mathbf b_1,\mathbf b_2,\mathbf b_3$ in $\text{bohr}^{-1}$ with `blat` folded in; Cartesian $\mathbf{K} = n \mathbin{@} \texttt{bvec}$ (never `bvec.T`) |
-| `q_irr_frac`, `gvec_components` | `(n_q, 3)` fractional $\bq$; `(n_q, 3, ngkmax)` int Miller indices ([zeta_q.h5](../drivers/gw/files.md#zeta)) |
+| `q_irr_frac`, `gvec_components` | `(n_q, 3)` fractional $\bq$; `(n_q, 3, ngkmax)` int Miller indices ([`tmp/zeta.h5`](../drivers/gw/files.md#zeta)) |
 | Cutoffs (`vcoul_cutoff_ry`) | Ry: keep $\lvert\bq+\bG\rvert^2 \le$ cutoff ($\text{bohr}^{-2}$) |
 | Point kernels (`v_qG_table`, `v_qG`) | Ry with $1/\Omega$: $8\pi/(\lvert\mathbf{K}\rvert^2 \Omega)$; returns `0.0` at $\mathbf{K} = 0$ (bulk, slab) |
 | Cell averages & LR channels | **bare** $\text{Ry}\cdot\text{bohr}^3$ (no $1/\Omega$); exceptions with $1/\Omega$ applied: `Box0D.q0_average`, `build_v_head_miniBZ_fn_3d` |

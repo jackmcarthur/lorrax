@@ -181,7 +181,7 @@ Pass `trs_measured=bool(sym.trs_allowed)` (required, no default). When true, $\p
 
 ## q-wedge tensor storage {: #qirr }
 
-Wedge-stored centroid tensors ($V_\bq$, $W_0$ in `tmp/isdf_tensors_<N_mu>.h5`) store their unfold tables in `<name>__qirr` (`QIRR_FORMAT_VERSION = 1`, `QIRR_RANK_BY_VERSION`, `QIRR_VERSION_ATTR`, `QIRR_TABLE_SUFFIX`):
+Wedge-stored centroid tensors ($V_\bq$, $W_0$ in `tmp/interactions.h5`) store their unfold tables in `<name>__qirr` (`QIRR_FORMAT_VERSION = 1`, `QIRR_RANK_BY_VERSION`, `QIRR_VERSION_ATTR`, `QIRR_TABLE_SUFFIX`):
 
 | Name | Role |
 |---|---|

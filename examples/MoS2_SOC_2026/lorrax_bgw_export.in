@@ -1,0 +1,32 @@
+# Optional BerkeleyGW interoperability deck:
+# 1. Backfill tmp/zeta.h5 cheaply via restart=true + write_zeta=true + hf
+# 2. Export eps0mat.h5 + epsmat.h5 (lorrax epsmat)
+# 3. Export bsemat.h5 (lorrax bsemat)
+
+[system]
+coulomb_truncation = "slab"
+kgrid              = [6, 6, 1]
+
+[gw]
+calculation          = "g0w0"
+frequency_dependence = "hf"
+restart              = true
+write_zeta           = true
+number_bands         = 600
+nval                 = 14
+ncond                = 22
+sigma_omega_range    = [-8.5, 13.0]
+broadening           = 0.25
+
+[epsmat]
+mode           = "export"
+source_restart = "."
+output_dir     = "bgw_out"
+epsmat_ecut    = 20.0
+q0_vector      = [0.001, 0.0, 0.0]
+
+[bsemat]
+wfn_co = "WFN_co.h5"   # full-BZ QE NSCF (nosym = .true., noinv = .true.)
+nval   = 6
+ncond  = 8
+output = "bgw_out/bsemat.h5"

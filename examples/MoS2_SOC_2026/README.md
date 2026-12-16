@@ -1,17 +1,37 @@
-Hands-on Session: Spin-Orbit Coupling (SOC) with LORRAX
-=======================================================
+# Monolayer MoS₂ with spin–orbit coupling (LORRAX 1.0)
 
-This directory adds parallel fully relativistic LORRAX tracks (`lorrax.in` decks, parsed as TOML; scripts, and validation) to the 2026 BerkeleyGW workshop `6a-SOC` monolayer MoS₂ exercise.
+End-to-end two-component relativistic $G_0W_0$, H-transform band structure, BSE downfolding, $30 \times 30 \times 1$ optical absorption, finite-$\mathbf{Q}$ exciton bands, and optional BerkeleyGW export (`epsmat.h5`, `bsemat.h5`) from a single `lorrax.in` deck.
 
-The workshop grids (3 × 3 × 1 coarse → shifted 8 × 8 × 1 fine) are intentionally small for teaching, so fine-grid BSE onsets differ between codes (2.511 eV in LORRAX vs 1.592 eV in BerkeleyGW) due to coarse-to-fine kernel interpolation. On converged grids both agree closely; see the [MoS₂ SOC tutorial](https://jackmcarthur.github.io/lorrax/tutorials/mos2-soc/) for the 9 × 9 → 12 × 12 validation.
+## Quick start (Perlmutter)
 
-Quick start
------------
+1. Run the Quantum ESPRESSO mean field in `qe/` (`scf.in` on $12 \times 12 \times 1$, `nscf.in` on $6 \times 6 \times 1$ with 616 spinor bands) using fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`), producing `MoS2.save/`.
+2. Copy `lorrax.in`, `run_perlmutter.sbatch`, and the two `.upf` files into your `$PSCRATCH` run directory alongside `MoS2.save/`, then run:
 
-1. Follow [README-LORRAX.md](README-LORRAX.md) to download the checksum-pinned workshop archive into a fresh working tree and run all stages.
-2. See [perlmutter/README.md](perlmutter/README.md) for QE/BerkeleyGW modules and mean-field preparation.
-3. For stage-by-stage walkthroughs and checks, read:
-   - [GW (`2-gw/3-lorrax_fully_rel`)](2-gw/3-lorrax_fully_rel/README.md)
-   - [BSE (`3-bse/3-lorrax_fully_rel`)](3-bse/3-lorrax_fully_rel/README.md)
-   - [Exciton bands (`3-bse/3-lorrax_fully_rel/3-exciton-bands`)](3-bse/3-lorrax_fully_rel/3-exciton-bands/README.md) — 128 finite-Q levels along Γ–K on an 18 × 18 × 1 integration grid
-4. Compare outputs against [results/README.md](results/README.md).
+```bash
+module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
+module load lorrax/1.0
+
+lorrax qe2wfn               # login node: MoS2.save/ -> WFN.h5 + data-file-schema.xml (~1 s)
+sbatch run_perlmutter.sbatch # 1 node (4 x A100-80GB): gw -> bands -> downfold -> bse -> exciton-bands
+```
+
+3. Plot band structure, $30 \times 30 \times 1$ optical absorption, and finite-$\mathbf{Q}$ exciton bands:
+
+```bash
+python3 plot_results.py --run-dir . --bse-dir downfold --out-dir plots
+```
+
+## Optional BerkeleyGW export (`epsmat.h5` & `bsemat.h5`)
+
+`lorrax gw` skips `tmp/zeta.h5` by default (`write_zeta = false`). To export plane-wave screening (`eps0mat.h5`, `epsmat.h5`) and the coarse BSE kernel (`bsemat.h5`), use `lorrax_bgw_export.in` to backfill `tmp/zeta.h5` cheaply via a Hartree–Fock restart, then run `lorrax epsmat` and `lorrax bsemat` (the latter requires a full-BZ `WFN_co.h5` built with QE `nosym = .true., noinv = .true.`).
+
+## Files in this directory
+
+- `lorrax.in` — unified LORRAX 1.0 deck driving `gw`, `bands`, `downfold`, `bse`, and `exciton-bands`.
+- `lorrax_bgw_export.in` — optional Hartree–Fock `tmp/zeta.h5` backfill + `epsmat` / `bsemat` export deck.
+- `qe/scf.in`, `qe/nscf.in` — 50 Ry, 15 Å slab fully relativistic QE mean-field inputs.
+- `run_perlmutter.sbatch` — one-node (4×A100-80GB) end-to-end Slurm script.
+- `plot_results.py` — plots DFT vs. $G_0W_0$ bands, $30 \times 30 \times 1$ optical absorption, and $18 \times 18 \times 1$ exciton dispersion.
+- `2-gw/`, `3-bse/`, `perlmutter/`, `results/` — archived 2026 BerkeleyGW workshop `6a-SOC` parity overlay (3×3×1 → 8×8×1 comparison tracks and saved validation receipts; see [README-LORRAX.md](README-LORRAX.md)).
+
+Full walkthrough and measured Perlmutter timings: [MoS₂ with spin–orbit coupling](https://jackmcarthur.github.io/lorrax/tutorials/mos2-soc/).

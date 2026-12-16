@@ -1,9 +1,9 @@
 # zeta_loader
 
-`import zeta_loader` Reader for `zeta_q.h5`: ISDF interpolating vectors $\zeta_{\bq\mu}(\bG)$, per-$\bq$ G spheres, and headers, read collectively, locally, or header-only.
+`import zeta_loader` Reader for `tmp/zeta.h5`: ISDF interpolating vectors $\zeta_{\bq\mu}(\bG)$, per-$\bq$ G spheres, and headers, read collectively, locally, or header-only.
 {: .page-summary }
 
-`zeta_loader` reads `zeta_q.h5` (and bispinor siblings `zeta_q_mu{1,2,3}.h5`) produced by `gw.isdf_fitting` ([ISDF §1.1](../theory/isdf.md#isdf-ansatz), [files](../drivers/gw/files.md#zeta)): validating file completion and header/dataset agreement at open, serving collective sharded reads for $V_\bq$ and non-collective host reads for long-range channels, and providing a never-raising file probe. The separate ISDF tensor file (`tmp/isdf_tensors_<N_mu>.h5` holding $V_\bq$ and $W_0$) is read via [`symmetry_maps`](symmetry_maps.md#qirr), not here.
+`zeta_loader` reads `tmp/zeta.h5` (and legacy `zeta_q.h5` / bispinor siblings `zeta_q_mu{1,2,3}.h5`) produced by `gw.isdf_fitting` ([ISDF §1.1](../theory/isdf.md#isdf-ansatz), [files](../drivers/gw/files.md#zeta)): validating file completion and header/dataset agreement at open, serving collective sharded reads for $V_\bq$ and non-collective host reads for long-range channels, and providing a never-raising file probe. The separate ISDF interaction bundle (`tmp/interactions.h5` holding $V_\bq$ and $W_0$) is read via [`symmetry_maps`](symmetry_maps.md#qirr), not here.
 {: .lead }
 
 <div class="glance" markdown>
@@ -41,7 +41,7 @@ ZetaLoader(path, *, mesh=None, mode="r", centroid_lattice=None)
 
 | Argument | Meaning |
 |---|---|
-| `path` | `zeta_q.h5` or a bispinor sibling |
+| `path` | `tmp/zeta.h5` (or legacy `zeta_q.h5` / bispinor sibling) |
 | `mesh` | 2-D `('x', 'y')` mesh (`Px * Py == jax.process_count()`, or single-process emulated mesh); `None` opens **header-only** |
 | `mode` | collective handle mode (default `"r"`) |
 | `centroid_lattice` | expected centroid lattice in `file_io.isdf_header.off_box_lattice` form (`None` = FFT-box cells); mismatch raises `GATE isdf_centroid_lattice` |
