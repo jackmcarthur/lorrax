@@ -130,7 +130,7 @@ def test_do_preprocessing_runs_missing_artifacts_then_reuses_and_supports_4c(tmp
         comps = tuple(components or ())
         calls["onebody"].append((comps, bool(with_hall)))
         _write_committed_onebody(Path(out_path), groups=comps + (("hall",) if with_hall else ()))
-        return SimpleNamespace(out_path=str(out_path), components=comps, elapsed_s=0.2)
+        return SimpleNamespace(out_path=str(out_path), components_written=comps, elapsed_s=0.2)
 
     monkeypatch.setattr(kmeans_cli, "run_interp_points_in_process", _fake_interp)
     monkeypatch.setattr(onebody_mod, "run_onebody_in_process", _fake_onebody)

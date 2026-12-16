@@ -717,7 +717,7 @@ def _run_do_preprocessing_if_needed(
             elapsed_s=float(rec_ob.elapsed_s),
             details=(
                 ("written to", os.path.abspath(ob_path)),
-                ("groups", ", ".join(f"/{g}" for g in rec_ob.components)),
+                ("groups", ", ".join(f"/{g}" for g in rec_ob.components_written)),
             ),
         )
 
