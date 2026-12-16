@@ -549,7 +549,7 @@ def test_bug9_kmeans_cli_resolves_deck_before_report_path_and_validates_values(t
         "\n[interp_points]\n"
         'density_mode = "current"\n'
         'refine = "coulomb"\n'
-        "n_centroids = 64\n",
+        "n_points = 64\n",
         encoding="utf-8",
     )
 

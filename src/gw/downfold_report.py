@@ -30,18 +30,25 @@ _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
 
 #: Major timing table rows matching the five ``StageSequence(5)`` phases.
 DOWNFOLD_STAGES = (
-    ("1. Parent metadata & symmetry", "downfold.stage_meta"),
-    ("2. Fit-window wavefunctions", "downfold.stage_psi_win"),
-    ("3. Small ISDF basis selection", "downfold.stage_small_basis"),
-    ("4. 1-q Q_ibz overlap transfer", "downfold.stage_transfer"),
-    ("5. Child bundle & BSE deck", "downfold.stage_finalize"),
+    ("Parent metadata & symmetry", "downfold.stage_meta"),
+    ("Fit-window wavefunctions", "downfold.stage_psi_win"),
+    ("Small ISDF basis selection", "downfold.stage_small_basis"),
+    ("1-q Q_ibz overlap transfer", "downfold.stage_transfer"),
+    ("Child bundle & BSE deck", "downfold.stage_finalize"),
 )
 
 
 def run_dir_of(h5_path: str) -> str:
-    """``<run>/tmp/isdf_tensors_<mu>.h5`` -> ``<run>``; anything else -> its dir."""
+    """``<run>/tmp/interactions.h5`` (or legacy ``isdf_tensors_<mu>.h5``) -> ``<run>``; else its dir."""
     d = os.path.dirname(os.path.abspath(h5_path))
     return os.path.dirname(d) if os.path.basename(d) == "tmp" else d
+
+
+def _resolve_restart_file_host(path: str) -> str:
+    """Host-only locator delegating to :func:`gw.downfold_run.resolve_restart_file`."""
+    from gw.downfold_run import resolve_restart_file
+
+    return resolve_restart_file(path, local_only=True)
 
 
 def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
@@ -54,9 +61,8 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
     from file_io.centroids import count_centroid_rows
     from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.qp_wfn import QP_STATE_SOURCE_DATASET, _validate_qp_state_source
-    from gw.downfold_run import resolve_restart_file
 
-    src = resolve_restart_file(cfg.source_restart, local_only=True)
+    src = _resolve_restart_file_host(cfg.source_restart)
     with open_h5_settled(src, "r") as fh:
         assert_committed(fh, path=src)
         mu_large = (
@@ -221,7 +227,7 @@ class DownfoldProductionReport(ScientificProductionReport):
             ("tolerance", f"{cfg.downfold_tolerance_mev:g} meV (interior count-rule target)"),
             ("W0_lr source", _w0_lr_source_text(cfg, preflight, self.directory)),
             ("report_residual", res_desc),
-            ("write_bse_deck", "yes (stage bse.in)" if cfg.write_bse_deck else "no"),
+            ("write_bse_deck", "yes (stage lorrax.in)" if cfg.write_bse_deck else "no"),
         ]
         if cfg.centroids_file_small:
             rows.append(("small centroids", blocks.display_path(cfg.centroids_file_small, self.directory)))
@@ -297,13 +303,18 @@ class DownfoldProductionReport(ScientificProductionReport):
 
         parent_dir = blocks.display_path(run_dir_of(result.source_file), self.directory)
         child_dir = blocks.display_path(run_dir_of(result.output_file), self.directory)
-        deck_name = os.path.basename(result.bse_deck_file) if result.bse_deck_file else "bse.in"
+        deck_name = os.path.basename(result.bse_deck_file) if result.bse_deck_file else "lorrax.in"
+        bse_cmd = (
+            "lorrax bse (same bands in both dirs)"
+            if deck_name == "lorrax.in"
+            else f"lorrax bse -i {deck_name} (same bands in both dirs)"
+        )
         rows.append((
             "BSE validation",
             "Compare parent vs child BSE lowest exciton (target 1-2 meV, e.g. 3x3 -> 4x4):\n"
             f"parent: {parent_dir}\n"
             f"child:  {child_dir}\n"
-            f"cmd:    python -u -m bse.bse_jax -i {deck_name} (same bands in both dirs)",
+            f"cmd:    {bse_cmd}",
         ))
         self.results(rows)
 

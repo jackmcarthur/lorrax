@@ -3,8 +3,11 @@ the ``kmeans.out`` main log (SETTINGS rows and the RESULTS block)."""
 
 from __future__ import annotations
 
+import functools
 import math
 import os
+from pathlib import Path
+import re
 
 from common.preprocessing_output import kv_block_lines, results_lines
 from common.report_blocks import ParameterRow, Setting, heading
@@ -312,6 +315,74 @@ def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
             f"to measure the rank.")
 
 
+def _git_commondir(git_dir: Path) -> Path | None:
+    cd = git_dir / "commondir"
+    if not cd.is_file():
+        return None
+    raw = cd.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return (p if p.is_absolute() else (git_dir / p)).resolve()
+
+
+@functools.lru_cache(maxsize=1)
+def _lorrax_rev8() -> str | None:
+    """Short 8-char git revision without spawning subprocesses, or ``None``."""
+    try:
+        from runtime.source_closure import checkout_version
+        ver = checkout_version()
+        if isinstance(ver, str):
+            m = re.search(r"\b([0-9a-fA-F]{8,40})\b", ver)
+            if m:
+                return m.group(1)[:8].lower()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    try:
+        here = Path(__file__).resolve()
+        git_entry = None
+        for parent in tuple(here.parents)[:5]:
+            cand = parent / ".git"
+            if cand.exists():
+                git_entry = cand
+                break
+        if git_entry is None:
+            return None
+        if git_entry.is_file():
+            first = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if not first.startswith("gitdir:"):
+                return None
+            raw = first.split(":", 1)[1].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (git_entry.parent / git_dir).resolve()
+        else:
+            git_dir = git_entry
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if head.startswith("ref:"):
+            ref = head.split(":", 1)[1].strip()
+            for base in (git_dir, _git_commondir(git_dir)):
+                if base is None:
+                    continue
+                ref_file = base / ref
+                if ref_file.is_file():
+                    oid = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{8,40}", oid):
+                        return oid[:8].lower()
+                packed = base / "packed-refs"
+                if packed.is_file():
+                    for ln in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                        parts = ln.strip().split()
+                        if len(parts) >= 2 and parts[1] == ref and re.fullmatch(r"[0-9a-fA-F]{8,40}", parts[0]):
+                            return parts[0][:8].lower()
+            return None
+        if re.fullmatch(r"[0-9a-fA-F]{8,40}", head):
+            return head[:8].lower()
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def format_centroid_header(*, feature_fit: str, source_wfn: str,
                            weight_label: str, num_electrons: float,
                            occupied_boundary: int, fft_grid, kgrid, shift,
@@ -350,7 +421,11 @@ def format_centroid_header(*, feature_fit: str, source_wfn: str,
             f"material measured; can over-spend ~2.8x)")
     channel = ("gamma^0 (charge) ISDF" if density_mode == "scalar" else
                "gamma^{1,2,3} (current) ISDF")
+    rev = _lorrax_rev8()
+    tag = f"LORRAX 1.0 ({rev})" if rev else "LORRAX 1.0"
+    kind_tag = "charge" if density_mode == "scalar" else "current"
     return (
+        f"{tag} | interp-points | {kind_tag} | {int(written)} points\n"
         "LORRAX ISDF centroid coordinates (fractional crystal units)\n"
         f"feature fit: {feature_fit}\n"
         f"source wavefunctions: {os.path.abspath(source_wfn)}\n"

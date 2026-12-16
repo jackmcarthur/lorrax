@@ -11,7 +11,7 @@ ncond = 22
 sigma_omega_range = [-65.0, 14.0]    # eV rel. midgap; covers Mo 4s semicore (-61.7 eV) through band 48 (+10.9 eV)
 broadening = 0.25                    # eV; in real-axis GW, (omega_max - omega_min) / broadening governs minimax node count and Sigma runtime
 band_extrapolation = false
-centroids_file = "centroids.txt"
+interp_points_file = "centroids.txt"
 
 [bse]
 nval = 12                            # exported bsemat.h5 kernel window (read via 1-kernel/lorrax.in symlink)

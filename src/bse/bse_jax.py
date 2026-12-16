@@ -175,6 +175,95 @@ def _host_replica(array):
     return None
 
 
+#: Default lower floor (eV) and grid spacing (eV) when ``omega_range_ev`` is auto-sized.
+_AUTO_OMEGA_MIN_UPPER_EV = 15.0
+_AUTO_OMEGA_DEFAULT_STEP_EV = 0.01
+
+
+def _window_max_transition_ev(data, n_val: int, n_cond: int) -> float | None:
+    """Maximum independent-particle transition ``max(E_c - E_v)`` (eV) from replicated tables."""
+    import numpy as np
+    eps_v, eps_c = _host_replica(data["eps_v"]), _host_replica(data["eps_c"])
+    if eps_v is None or eps_c is None:
+        return None
+    ev = np.asarray(eps_v[:, :int(n_val)], dtype=np.float64).real
+    ec = np.asarray(eps_c[:, :int(n_cond)], dtype=np.float64).real
+    if ev.size == 0 or ec.size == 0:
+        return None
+    de_max_ry = float(np.max(np.max(ec, axis=1) - np.min(ev, axis=1)))
+    return de_max_ry * RYD_TO_EV if np.isfinite(de_max_ry) else None
+
+
+def auto_omega_max_ev(
+    energies_ev,
+    *,
+    broadening_ev: float = 0.1,
+    ip_transitions_ev=None,
+    omega_min_ev: float = 0.0,
+    min_upper_ev: float = _AUTO_OMEGA_MIN_UPPER_EV,
+) -> float:
+    """Auto-size the absorption upper energy bound (eV) when ``omega_range_ev`` is omitted.
+
+    Covers all solved exciton eigenvalues (and independent-particle transitions when
+    available) plus comfortable broadening padding ``max(2.0, 8 * broadening_ev)``,
+    floored at ``max(min_upper_ev, omega_min_ev + 1.0)`` and rounded up neatly to
+    whole eV so wide-gap insulators (LiF, MgO, hBN) are never truncated at 15 eV.
+    """
+    import math
+    import numpy as np
+
+    peaks: list[float] = []
+    for arr in (energies_ev, ip_transitions_ev):
+        if arr is None:
+            continue
+        vals = np.asarray(arr, dtype=np.float64).reshape(-1)
+        finite = vals[np.isfinite(vals)]
+        if finite.size:
+            peaks.append(float(np.max(finite)))
+    peak_ev = max(peaks) if peaks else 0.0
+    pad_ev = max(2.0, 8.0 * max(0.0, float(broadening_ev)))
+    raw_hi = max(float(min_upper_ev), float(omega_min_ev) + 1.0, peak_ev + pad_ev)
+    return float(math.ceil(raw_hi - 1e-9))
+
+
+def _resolve_auto_omega(
+    energies_ev,
+    *,
+    spectrum: dict | None = None,
+    haydock: dict | None = None,
+    ip_transitions_ev=None,
+) -> tuple[dict | None, dict | None]:
+    """Resolve auto-sized omega grids for ``spectrum`` / ``haydock`` while honoring explicit ranges verbatim."""
+    if haydock is not None and haydock.get("omega_max_auto"):
+        haydock = dict(haydock)
+        h_min = float(haydock["omega_min_ev"])
+        h_max = auto_omega_max_ev(
+            energies_ev,
+            broadening_ev=float(haydock["eta_ev"]),
+            ip_transitions_ev=ip_transitions_ev,
+            omega_min_ev=h_min,
+        )
+        h_step = float(haydock.get("delta_ev") or _AUTO_OMEGA_DEFAULT_STEP_EV)
+        haydock["omega_max_ev"] = h_max
+        haydock["n_omega"] = omega_count(h_min, h_max, h_step)
+    if spectrum is not None and (spectrum.get("omega_max_auto") or spectrum.get("omegas_ev") is None):
+        import numpy as np
+        spectrum = dict(spectrum)
+        s_min = float(spectrum.get("omega_min_ev", 0.0))
+        s_max = auto_omega_max_ev(
+            energies_ev,
+            broadening_ev=float(spectrum["width_ev"]),
+            ip_transitions_ev=ip_transitions_ev,
+            omega_min_ev=s_min,
+        )
+        s_step = float(spectrum.get("delta_ev") or _AUTO_OMEGA_DEFAULT_STEP_EV)
+        s_n = omega_count(s_min, s_max, s_step)
+        spectrum["omega_max_ev"] = s_max
+        spectrum["n_omega"] = s_n
+        spectrum["omegas_ev"] = np.linspace(s_min, s_max, s_n)
+    return spectrum, haydock
+
+
 def _window_gap(data, n_val: int, n_cond: int):
     """``(E_gap Ry, k 1-based)`` of the solved window, for RESULTS only."""
     _load_deps()
@@ -368,25 +457,10 @@ def _preview_lanczos(
     n_val_eff = int(data["n_val"])
     n_cond_eff = int(data["n_cond"])
     bse_dim = nc_pad * nv_pad * nk
-    log.info(f"BSE problem (sharded {grid_x}x{grid_y}): "
-             f"{nc_pad} cond × {nv_pad} val × {nk} k = {bse_dim} dim")
     if max_lanczos_iter is None:
         max_lanczos_iter = max(30, min(200, bse_dim // 2))
     # ``max_lanczos_iter`` is the iteration cap of the Davidson (either one).
     block_max_iter = max(1, max_lanczos_iter)
-    if full_davidson:
-        log.info(f"Full BSE: structure-preserving Davidson on the {bse_dim}-state window "
-                 f"(paired trial vectors over the pair applier A X + B conj(X), no dense "
-                 f"assembly): {int(n_eig)} roots + up to {int(davidson_margin)} margin, "
-                 f"≤ {block_max_iter} iterations, residual stop {float(davidson_tol_mev):g} meV, "
-                 f"{davidson_precond} diagonal preconditioner; an unstable reference state: "
-                 f"{full_bse_instability}")
-    elif not tda:
-        log.info(f"Full BSE: dense structure-preserving solve of the {bse_dim}-state "
-                 f"window (A and B assembled, host eigh of K z = omega Sigma z); "
-                 f"the Davidson settings are not read")
-    else:
-        log.info(f"Davidson: ≤ {block_max_iter} iterations")
     # ONE row for the eigensolve — compile + every iteration.  It
     # is the number worth comparing across decks, and the only honest way
     # to say "the BSE solve cost X" (the matvec itself runs many times
@@ -399,8 +473,35 @@ def _preview_lanczos(
     with manual_stage(2, n_stages, stage2_title,
                       name="bse.eigensolve") as _sec:
         n_phys_states = n_val_eff * n_cond_eff * nk
-        if not tda and not full_davidson:
-            stage_row("solver", f"dense structure-preserving full-BSE ({int(n_eig)} of {n_phys_states:,} eigenstates)")
+        stage_row(
+            "problem",
+            f"BSE problem (sharded {grid_x}x{grid_y}): "
+            f"{nc_pad} cond × {nv_pad} val × {nk} k = {bse_dim} dim",
+        )
+        if full_davidson:
+            stage_row(
+                "solver",
+                f"Full BSE: structure-preserving Davidson on the {bse_dim}-state window "
+                f"(paired trial vectors over the pair applier A X + B conj(X), no dense "
+                f"assembly): {int(n_eig)} roots + up to {int(davidson_margin)} margin, "
+                f"≤ {block_max_iter} iterations, residual stop {float(davidson_tol_mev):g} meV, "
+                f"{davidson_precond} diagonal preconditioner; an unstable reference state: "
+                f"{full_bse_instability}",
+            )
+        elif not tda:
+            stage_row(
+                "solver",
+                f"Full BSE: dense structure-preserving solve of the {bse_dim}-state "
+                f"window (A and B assembled, host eigh of K z = omega Sigma z); "
+                f"the Davidson settings are not read",
+            )
+        else:
+            stage_row(
+                "solver",
+                f"Davidson: {int(n_eig)} roots + up to {int(davidson_margin)} margin, "
+                f"≤ {block_max_iter} iterations, tol {float(davidson_tol_mev):g} meV "
+                f"({davidson_precond} precond)",
+            )
         eigenvalues, eigenvectors, _ = solve_bse_sharded(
             data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
             include_W=include_W, tda=tda,
@@ -541,6 +642,14 @@ def _preview_lanczos(
                 f"<0|r|S> for {int(dipoles.shape[0])} states"
             )
 
+    energies_ev = eigenvalues_host[:n_eig] * RYD_TO_EV
+    if ((haydock is not None and haydock.get("omega_max_auto"))
+            or (spectrum is not None and (spectrum.get("omega_max_auto") or spectrum.get("omegas_ev") is None))):
+        max_ip_ev = _window_max_transition_ev(data, n_val_eff, n_cond_eff)
+        spectrum, haydock = _resolve_auto_omega(
+            energies_ev, spectrum=spectrum, haydock=haydock, ip_transitions_ev=max_ip_ev,
+        )
+
     # Run Haydock BEFORE rank-0 root/spectrum file writes so peer ranks do not
     # sit idle waiting at Haydock's first collective while rank 0 writes .dat files.
     haydock_files = []
@@ -588,7 +697,6 @@ def _preview_lanczos(
     # ``write_noeh_transitions = true`` because on dense fine grids it can
     # write gigabytes of ASCII (the broadened ``absorption*_noeh.dat`` spectrum
     # is always written whenever ``dipole_file`` is provided).
-    energies_ev = eigenvalues_host[:n_eig] * RYD_TO_EV
     noeh = None
     if d_alpha is not None and bool(write_noeh_transitions):
         from .absorption_common import window_band_energies
@@ -870,7 +978,7 @@ def _settings_parser():
     parser.add_argument("--haydock-pol", default="xyz")
     parser.add_argument("--haydock-eta-ev", type=float, default=0.1)
     parser.add_argument("--haydock-omega-min-ev", type=float, default=0.0)
-    parser.add_argument("--haydock-omega-max-ev", type=float, default=15.0)
+    parser.add_argument("--haydock-omega-max-ev", type=float, default=None)
     parser.add_argument("--haydock-n-omega", type=int, default=1500)
     parser.add_argument("--haydock-n-spin", type=int, default=1)
     parser.add_argument("--haydock-no-eps1", action="store_true")
@@ -964,6 +1072,30 @@ _FULL_DAVIDSON_DESTS = frozenset({
     "davidson_tol_mev", "davidson_margin", "davidson_margin_tol_mev"})
 
 
+def _detect_eqp_auto(input_file: str, params: dict, named: set) -> bool:
+    """True when the deck uses automatic QP discovery (explicit ``auto``/``true`` or omitted in TOML ``[bse]``)."""
+    if params.get("_toml_source"):
+        try:
+            from common.deck_toml import load_toml_deck
+            raw = load_toml_deck(input_file)
+            bse_tbl = raw.get("bse", {})
+            exp_lower = {str(k).lower() for k in raw.get("expert", {})}
+            if "eqp_corrections" in bse_tbl:
+                val = bse_tbl["eqp_corrections"]
+                return val is True or str(val).strip().lower() == "auto"
+            if "bse" in raw and not (exp_lower & {"eqp_corrections", "eqp_co_corrections", "qp_rotations_file"}):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+    for key in ("eqp_corrections", "eqp_co_corrections"):
+        if key in named:
+            raw = str(params.get(key, "") or "").strip().lower()
+            if raw in ("", "true", "yes", "on", "1", ".true.", "t"):
+                return True
+    return False
+
+
 def _deck_settings(input_file, parser):
     """``(args, named)``: the settings the deck's BSE keys give, checked.
 
@@ -983,6 +1115,7 @@ def _deck_settings(input_file, parser):
         require_deck_keys(named, "band_request", "number_bands", "centroids_file",
                           error=DeckError)
         args.eqp = eqp_file(params, named, input_file)
+        args.eqp_auto = _detect_eqp_auto(input_file, params, named)
         if args.degeneracy_check_override:
             if "band_degeneracy" in named and args.band_degeneracy != "off":
                 raise DeckError("`degeneracy_check_override` is band_degeneracy = off; "
@@ -992,10 +1125,19 @@ def _deck_settings(input_file, parser):
         args.haydock_iter = (int(args.number_iterations)
                              if args.haydock and args.number_iterations else
                              _HAYDOCK_DEFAULT_ITER if args.haydock else 0)
-        if args.delta_frequency:
-            args.haydock_n_omega = omega_count(args.haydock_omega_min_ev,
-                                               args.haydock_omega_max_ev,
-                                               float(args.delta_frequency))
+        args.omega_max_auto = "omega_max_ev" not in named
+        if not args.omega_max_auto and float(args.haydock_omega_max_ev) <= float(args.haydock_omega_min_ev):
+            raise DeckError(
+                f"`omega_max_ev` ({args.haydock_omega_max_ev}) must exceed "
+                f"`omega_min_ev` ({args.haydock_omega_min_ev})"
+            )
+        if args.delta_frequency is not None:
+            if float(args.delta_frequency) <= 0.0:
+                raise DeckError(f"deck key `delta_frequency` must be > 0 eV, got {args.delta_frequency}")
+            if not args.omega_max_auto:
+                args.haydock_n_omega = omega_count(args.haydock_omega_min_ev,
+                                                   args.haydock_omega_max_ev,
+                                                   float(args.delta_frequency))
         _deck_dir = os.path.dirname(os.path.abspath(input_file))
         if args.dipole:
             from .bse_deck import resolve_dipole_path
@@ -1224,10 +1366,15 @@ def _haydock_settings(args) -> dict | None:
     """The Haydock deck keys as ``_preview_lanczos``'s ``haydock`` bundle (None: off)."""
     if args.haydock_iter <= 0:
         return None
+    auto_max = bool(getattr(args, "omega_max_auto", args.haydock_omega_max_ev is None))
+    delta_ev = (None if getattr(args, "delta_frequency", None) is None
+                else float(args.delta_frequency))
     return {"n_iter": int(args.haydock_iter), "polarization": args.polarization,
             "eta_ev": float(args.haydock_eta_ev),
             "omega_min_ev": float(args.haydock_omega_min_ev),
-            "omega_max_ev": float(args.haydock_omega_max_ev),
+            "omega_max_ev": None if auto_max else float(args.haydock_omega_max_ev),
+            "omega_max_auto": auto_max,
+            "delta_ev": delta_ev,
             "n_omega": int(args.haydock_n_omega), "n_spin": int(args.haydock_n_spin),
             "no_eps1": bool(args.haydock_no_eps1),
             "out_prefix": str(args.haydock_out_prefix)}
@@ -1238,12 +1385,22 @@ def _spectrum_settings(args) -> dict | None:
     if args.dipole is None:
         return None
     import numpy as np
+    auto_max = bool(getattr(args, "omega_max_auto", args.haydock_omega_max_ev is None))
+    omega_min = float(args.haydock_omega_min_ev)
+    delta_ev = (None if getattr(args, "delta_frequency", None) is None
+                else float(args.delta_frequency))
+    omega_max = None if auto_max else float(args.haydock_omega_max_ev)
+    omegas_ev = (None if auto_max
+                 else np.linspace(omega_min, omega_max, int(args.haydock_n_omega)))
     return {"polarization": args.polarization,
             "width_ev": float(args.haydock_eta_ev),
             "kind": "lorentzian" if args.lorentzian_broadening else "gaussian",
-            "omegas_ev": np.linspace(float(args.haydock_omega_min_ev),
-                                     float(args.haydock_omega_max_ev),
-                                     int(args.haydock_n_omega)),
+            "omega_min_ev": omega_min,
+            "omega_max_ev": omega_max,
+            "omega_max_auto": auto_max,
+            "delta_ev": delta_ev,
+            "n_omega": int(args.haydock_n_omega),
+            "omegas_ev": omegas_ev,
             "no_eps1": bool(args.haydock_no_eps1),
             "prefix": args.spectrum_prefix}
 
@@ -1583,7 +1740,7 @@ def main(argv=None) -> int:
         report = run.report
         report.begin(input_file=args.input)
         report.devices(mesh_role="BSE transition axes c x v")
-        report.flags(deck_flag_rows(args.input))
+        report.flags(deck_flag_rows(args.input) if report._verbose() else ())
         wfn_path, wfn, sym = _report_environment(report, args)
         result = _run_bse_with_wfn(report, args, use_tda, wfn, sym)
         run.complete(files=_file_rows(result, wfn_path, args))

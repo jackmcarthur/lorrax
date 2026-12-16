@@ -393,42 +393,35 @@ def resolve_band_window(
     if hi_new == nb and hi_new != hi and nb >= 2 and gaps[nb - 1] <= tol:
         unrepairable = True
         findings.append(
-            f"the conduction multiplet is still open at the TOP of the "
-            f"available {nb} bands — the input does not contain the whole "
-            f"multiplet.  Widen the input's nband; this window is still cut.")
+            f"the conduction multiplet is still open at the top of the "
+            f"available {nb} bands — increase WFN.h5 bands / [gw] number_bands "
+            f"in lorrax.in.")
 
     if not findings:
         return n_val, n_cond
 
     n_val_new, n_cond_new = n_occ - lo_new, hi_new - n_occ
-    head = (f"[band-window] {where}: requested n_val={n_val} n_cond={n_cond} "
-            f"(bands [{lo}, {hi}) of {nb}) is not multiplet-safe.")
+    head = (
+        f"[band-window] {where}: requested nval={n_val}, ncond={n_cond} "
+        f"(bands [{lo + 1}, {hi}] of {nb}, 0-based [{lo}, {hi})) splits a degenerate multiplet."
+    )
     body = "\n".join(f"  - {f}" for f in findings)
 
     if mode == "strict":
-        # The counts line is the whole point of refusing rather than snapping,
-        # so it has to be TRUE.  Two of the findings above are not repairable
-        # by widening at all — a gapless midline, and a multiplet still open
-        # at the top of the input — and on those a "Fix: set number_val_bands_fine = X" line
-        # is worse than no line: the user re-runs with the counts it names,
-        # gets the same refusal, and concludes the guard is broken.  So the
-        # fix line is only a counts line when the counts actually fix it.
         if not unrepairable:
-            fix = (f"  Fix: set number_val_bands_fine = {n_val_new} and number_cond_bands_fine = {n_cond_new}, or "
-                   f"set band_degeneracy = snap to widen to those counts "
-                   f"automatically, or band_degeneracy = off to proceed on a "
-                   f"cut multiplet deliberately.")
+            fix = (
+                f"  Fix: set nval = {n_val_new} and ncond = {n_cond_new} "
+                f"(or bands = [{lo_new + 1}, {hi_new}] / number_bands = {hi_new}) in lorrax.in, "
+                f'or set band_degeneracy = "snap" to widen automatically '
+                f'(or "off" to proceed on a cut multiplet deliberately).'
+            )
         else:
-            reach = (f"band_degeneracy = snap would reach n_val={n_val_new} "
-                     f"n_cond={n_cond_new} and the window would STILL be cut"
-                     if (n_val_new, n_cond_new) != (n_val, n_cond) else
-                     "band_degeneracy = snap would return the counts you "
-                     "asked for")
-            fix = (f"  Fix: widening cannot clear everything above "
-                   f"({reach}).  What has to change is the INPUT — more bands "
-                   f"(nband) above the window, or the right n_occ — not the "
-                   f"window counts.  band_degeneracy = off proceeds on a cut "
-                   f"multiplet deliberately.")
+            fix = (
+                f"  Fix: widening the window cannot close the open/midline degeneracy "
+                f"(reached nval={n_val_new}, ncond={n_cond_new} of {nb} available bands). "
+                f"Increase WFN.h5 bands / [gw] number_bands in lorrax.in (or verify n_occ={n_occ}), "
+                f'or set band_degeneracy = "off" deliberately.'
+            )
         raise BandWindowDegeneracyError(f"{head}\n{body}\n{fix}")
     if (n_val_new, n_cond_new) != (n_val, n_cond):
         _LOG.warning(
@@ -503,9 +496,30 @@ def check_band_window(
                        f"{g * 1e3 * _EV_PER_RY:.3f} meV at k={k})")
     if not bad:
         return
-    msg = (f"[band-window] {where}: window [{b_min}, {b_max}) cuts a "
-           f"degenerate multiplet — " + "; ".join(bad) +
-           f".  Tolerance {float(tol_ry) * 1e3 * _EV_PER_RY:.3f} meV.")
+    lo_clean, hi_clean = int(b_min), int(b_max)
+    while lo_clean > 0 and gaps[lo_clean] <= float(tol_ry):
+        lo_clean -= 1
+    while hi_clean < nb and gaps[hi_clean] <= float(tol_ry):
+        hi_clean += 1
+    still_open_top = (
+        hi_clean == nb and hi_clean != int(b_max) and nb >= 2 and gaps[nb - 1] <= float(tol_ry)
+    )
+    if still_open_top:
+        fix_txt = (
+            f"increase WFN.h5 bands / [gw] number_bands above {nb} in lorrax.in, "
+            'or set band_degeneracy = "off" deliberately.'
+        )
+    else:
+        fix_txt = (
+            f"use clean multiplet boundary bands = [{lo_clean + 1}, {hi_clean}] "
+            f"(number_bands = {hi_clean}) or adjust nval/ncond in lorrax.in, "
+            'or set band_degeneracy = "off" deliberately.'
+        )
+    msg = (
+        f"[band-window] {where}: window [{b_min}, {b_max}) cuts a "
+        f"degenerate multiplet — {'; '.join(bad)} "
+        f"(tol {float(tol_ry) * 1e3 * _EV_PER_RY:.3f} meV). Fix: {fix_txt}"
+    )
     if mode == "strict":
         raise BandWindowDegeneracyError(msg)
     _LOG.warning(
@@ -514,5 +528,4 @@ def check_band_window(
             "band_window_cuts_multiplet",
             found=("boundaries", "; ".join(bad)),
             needs=f"gaps above {float(tol_ry) * 1e3 * _EV_PER_RY:.3f} meV",
-            fix="let the caller's window resolution snap it, or widen the "
-                "input's band count"))
+            fix=fix_txt))

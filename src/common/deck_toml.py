@@ -4,10 +4,10 @@ Layer 1 (pure stdlib — no numpy, jax, h5py, or runtime imports) so it stays
 safe under login-node AST lints and isolated config tests.
 
 One ``lorrax.in`` (or ``lorrax.toml``) file serves every LORRAX driver through
-clear tables: ``[system]``, ``[gw]``, ``[bse]``, ``[bands]``, ``[interp_points]``
-(alias ``[centroids]``), ``[nscf]``, ``[downfold]``, ``[epsmat]``, ``[qe2wfn]``,
-``[bsemat]``, and ``[expert]``. Legacy ``[cohsex]`` / ``[nscf]`` / ``[downfold]``
-/ ``[epsmat]`` INI decks continue to parse unchanged.
+clear tables: ``[system]``, ``[gw]``, ``[bse]``, ``[bands]``, ``[interp_points]``,
+``[nscf]``, ``[downfold]``, ``[epsmat]``, ``[qe2wfn]``, ``[bsemat]``, and
+``[expert]``. Legacy ``[cohsex]`` / ``[nscf]`` / ``[downfold]`` / ``[epsmat]``
+INI decks continue to parse unchanged.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ _TOML_VALUE_SYNTAX_RE = re.compile(
 
 #: Top-level tables recognized in a ``lorrax.in`` / ``lorrax.toml`` deck.
 ALLOWED_TABLES = frozenset({
-    "system", "gw", "bse", "bands", "interp_points", "centroids",
+    "system", "gw", "bse", "bands", "interp_points",
     "nscf", "downfold", "epsmat", "qe2wfn", "bsemat", "expert",
 })
 
@@ -46,27 +46,79 @@ _TOML_EXCLUSIVE_TABLES = frozenset({
     "qe2wfn", "bsemat", "expert",
 })
 
-#: Keys accepted inside ``[gw]`` in TOML decks (used both for schema validation and
-#: to distinguish bare legacy ``[gw]`` INI decks such as ``sys_dim = 3``).
+#: Retired top-level TOML tables mapped to their canonical 1.0 replacement.
+_RETIRED_TABLES: dict[str, str] = {
+    "centroids": "interp_points",
+}
+
+_KNOWN_OR_RETIRED_TABLES = ALLOWED_TABLES | frozenset(_RETIRED_TABLES)
+
+#: Canonical keys accepted inside ``[gw]`` in TOML decks (used both for schema validation
+#: and to distinguish bare legacy ``[gw]`` INI decks such as ``sys_dim = 3``).
 _GW_TOML_KEYS = frozenset({
     "calculation", "frequency_dependence", "number_bands",
     "number_bands_chi", "number_bands_sigma",
-    "nval", "ncond", "number_bands_protected", "qp_window_ev",
-    "sigma_omega_range", "sigma_omega_min_ev", "sigma_omega_max_ev",
+    "nval", "ncond", "number_bands_protected",
+    "sigma_omega_range",
     "broadening", "band_extrapolation", "head_correction",
-    "smearing", "restart", "do_preprocessing",
+    "smearing", "restart",
     "screening", "relativity", "bispinor_route",
     "sc",
     "interp_points_file", "interp_points_file_current",
-    "centroids_file", "centroids_file_current",
     "p_tolerance",
     "onebody_file",
-    "write_zeta", "write_zeta_file",
-    "write_wfn", "write_wfn_h5",
+    "write_zeta", "write_wfn",
     "write_poles", "write_qsgw_datasets",
     "bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff",
     "hubbard_input", "hubbard_occupations",
 })
+
+_RETIRED_SYSTEM_KEYS: dict[str, str] = {
+    "sys_dim": 'use `coulomb_truncation = "none"` (3D), `"slab"` (2D), or `"box"` (0D) instead.',
+}
+
+_RETIRED_GW_KEYS: dict[str, str] = {
+    "centroids_file": "use `interp_points_file` instead.",
+    "centroids_file_current": "use `interp_points_file_current` instead.",
+    "write_zeta_file": "use `write_zeta` instead.",
+    "write_wfn_h5": "use `write_wfn` instead.",
+    "sigma_omega_min_ev": "use `sigma_omega_range = [min_ev, max_ev]` instead.",
+    "sigma_omega_max_ev": "use `sigma_omega_range = [min_ev, max_ev]` instead.",
+    "qp_window_ev": (
+        "use `sigma_omega_range = [min_ev, max_ev]` instead "
+        '(for [expert] sigma_w_accuracy = "optical", set `sigma_w_qp_window_ev` in [expert]).'
+    ),
+    "do_preprocessing": 'use `restart = "do_preprocessing"` instead.',
+}
+
+_RETIRED_INTERP_POINTS_KEYS: dict[str, str] = {
+    "n_centroids": "use `n_points` instead.",
+    "tolerance": "use `p_tolerance` instead.",
+}
+
+_RETIRED_BSE_KEYS: dict[str, str] = {
+    "number_val_bands": "use `nval` instead.",
+    "number_cond_bands": "use `ncond` instead.",
+    "exciton_q_shift": (
+        "use `exciton_q = [Qx, Qy, Qz]` instead "
+        "(or set raw 4-tuple `exciton_q_shift` in [expert])."
+    ),
+}
+
+_RETIRED_BSEMAT_KEYS: dict[str, str] = {
+    "number_val_bands": "use `nval` instead.",
+    "number_cond_bands": "use `ncond` instead.",
+}
+
+_RETIRED_QE2WFN_KEYS: dict[str, str] = {
+    "output": "use `out` instead.",
+    "nbnd": "use `number_bands` instead.",
+}
+
+_RETIRED_DOWNFOLD_KEYS: dict[str, str] = {
+    "tolerance_ev": "use `tolerance_mev` instead.",
+    "n_centroids": "use `n_points` instead.",
+}
 
 #: High-symmetry point coordinates for unambiguous standard labels (hexagonal/cubic Γ).
 #: Lattice-dependent letters beyond Γ/M/K/A/H/L require explicit ``coords``.
@@ -155,14 +207,14 @@ def is_toml_deck(path: str, text: str | None = None) -> bool:
         isinstance(parsed, dict)
         and bool(parsed)
         and all(isinstance(v, dict) for v in parsed.values())
-        and all(k in ALLOWED_TABLES for k in parsed)
+        and all(k in _KNOWN_OR_RETIRED_TABLES for k in parsed)
     ):
         return False
     # A bare [gw] file without TOML-exclusive tables/value syntax whose keys
     # include legacy INI-only names (e.g. sys_dim = 3) stays on the INI path.
     if set(parsed) == {"gw"}:
         gw_keys = set(parsed["gw"])
-        if gw_keys and not (gw_keys <= _GW_TOML_KEYS):
+        if gw_keys and not (gw_keys <= (_GW_TOML_KEYS | frozenset(_RETIRED_GW_KEYS))):
             return False
     return True
 
@@ -191,8 +243,31 @@ def explicit_cli_dests(parser: Any, argv: Sequence[str] | None) -> frozenset[str
     return frozenset(found)
 
 
+def _check_retired_tables(raw: Mapping[str, Any], path: str) -> None:
+    for old_tbl, new_tbl in _RETIRED_TABLES.items():
+        if old_tbl in raw:
+            raise ValueError(
+                f"GATE toml_retired_table: table [{old_tbl}] was renamed to [{new_tbl}] "
+                f"(in {path}); replace `[{old_tbl}]` with `[{new_tbl}]`."
+            )
+
+
+def _check_retired_keys(
+    tbl: Mapping[str, Any],
+    retired: Mapping[str, str],
+    section: str,
+    path: str,
+) -> None:
+    for old_key, guidance in retired.items():
+        if old_key in tbl:
+            raise ValueError(
+                f"GATE toml_retired_alias: [{section}] {old_key} in {path} was removed; "
+                f"{guidance}"
+            )
+
+
 def load_toml_deck(path: str) -> dict[str, Any]:
-    """Read and validate top-level structure of a ``lorrax.toml`` file."""
+    """Read and validate top-level structure of a ``lorrax.in`` / ``lorrax.toml`` file."""
     with open(path, "rb") as fh:
         raw = tomllib.load(fh)
     bad_top = [k for k, v in raw.items() if not isinstance(v, dict)]
@@ -201,6 +276,7 @@ def load_toml_deck(path: str) -> dict[str, Any]:
             f"GATE toml_top_level_key: {path} has top-level key(s) {bad_top} outside any table. "
             f"Place keys inside one of {sorted(ALLOWED_TABLES)}."
         )
+    _check_retired_tables(raw, path)
     unknown = sorted(set(raw) - ALLOWED_TABLES)
     if unknown:
         raise ValueError(
@@ -244,20 +320,151 @@ def _as_float_triplet(val: Any, key: str) -> tuple[float, float, float]:
         raise ValueError(f"{key} expects 3 numbers [dx, dy, dz], got {val!r}")
     if len(parts) != 3:
         raise ValueError(f"{key} expects 3 numbers [dx, dy, dz], got {val!r}")
-    return (float(parts[0]), float(parts[1]), float(parts[2]))
+    out: list[float] = []
+    for p in parts:
+        if isinstance(p, bool):
+            raise ValueError(f"GATE toml_invalid_value: {key} expects 3 finite numbers, got {val!r}")
+        fv = float(p)
+        if not math.isfinite(fv):
+            raise ValueError(f"GATE toml_invalid_value: {key} expects 3 finite numbers, got {val!r}")
+        out.append(fv)
+    return (out[0], out[1], out[2])
 
 
-def parse_toml_path(spec: Any, key: str) -> dict[str, list[dict[str, Any]]]:
-    """Convert a ``kpath`` / ``qpath`` TOML table into ``kpoints_crystal_b`` dict.
+def _exciton_q_to_shift(
+    val: Any,
+    key: str,
+    *,
+    kgrid: tuple[int, int, int] | None = None,
+    has_wfnq: bool = False,
+) -> list[float]:
+    """Convert physical exciton momentum ``[Qx, Qy, Qz]`` (crystal) to BGW ``[Qflag, -Qx, -Qy, -Qz]``.
+
+    BerkeleyGW ``kernel.x`` stores ``exciton_Q_shift = -Q`` (hole at ``k - Q``,
+    electron at ``k``), and ``bse.bsemat_cli`` negates it back to ``exciton_Q``.
+    ``Qflag`` is ``1`` at ``Q = 0``, ``0`` for off-grid ``Q`` (or when ``wfnq_co``
+    is provided), and ``2`` for on-grid finite ``Q``.
+    """
+    qx, qy, qz = _as_float_triplet(val, key)
+    if all(abs(q) < 1e-12 for q in (qx, qy, qz)):
+        return [1.0, 0.0, 0.0, 0.0]
+    sx, sy, sz = (-qx + 0.0), (-qy + 0.0), (-qz + 0.0)
+    if has_wfnq:
+        qflag = 0.0
+    elif kgrid is not None:
+        on_grid = all(
+            abs(q * g - round(q * g)) < 1e-6 for q, g in zip((qx, qy, qz), kgrid)
+        )
+        qflag = 2.0 if on_grid else 0.0
+    else:
+        qflag = 2.0
+    return [qflag, sx, sy, sz]
+
+
+def _as_positive_int(val: Any, key: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(
+            f"GATE toml_invalid_value: {key} expects a positive integer, got {val!r}"
+        )
+    if val < 1:
+        raise ValueError(
+            f"GATE toml_invalid_value: {key} must be >= 1, got {val!r}"
+        )
+    return int(val)
+
+
+def parse_toml_path(
+    spec: Any,
+    key: str,
+    *,
+    default_n_per_segment: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Convert a ``kpath`` / ``qpath`` TOML spec into ``kpoints_crystal_b`` dict.
 
     Accepted forms:
-      1. ``{ segments = [{ k = [0,0,0], n = 40, label = "G" }, ...] }``
-      2. ``{ coords = [[0,0,0], ...], labels = ["G", ...], n_per_segment = 16 }``
+      1. Compact label list: ``["G", "M", "K", "G"]`` (unambiguous labels only;
+         default 30 points/segment or sibling ``kpath_points`` / ``qpath_points``)
+      2. Compact coordinate(+label) list:
+         ``[[0.5, 0.5, 0.5, "L"], [0, 0, 0, "G"], [0.5, 0, 0.5, "X"]]``
+         where each vertex is ``[kx, ky, kz]``, ``[kx, ky, kz, "Label"]``,
+         ``[kx, ky, kz, n_pts]``, or ``[kx, ky, kz, "Label", n_pts]`` (labels
+         and coordinate vertices may also be mixed in one list)
+      3. ``{ segments = [{ k = [0,0,0], n = 40, label = "G" }, ...] }``
+      4. ``{ coords = [[0,0,0], ...], labels = ["G", ...], n_per_segment = 16 }``
          (or ``counts = [40, 15, 50, 1]``)
-      3. ``{ points = ["G", "M", "K", "G"], n_per_segment = 16 }``
+      5. ``{ points = ["G", "M", "K", "G"], n_per_segment = 16 }``
     """
+    if isinstance(spec, (list, tuple)):
+        if len(spec) < 2:
+            raise ValueError(f"{key} needs at least 2 path corners")
+        n_default = int(default_n_per_segment) if default_n_per_segment is not None else 30
+        segs: list[dict[str, Any]] = []
+        last_idx = len(spec) - 1
+        for i, item in enumerate(spec):
+            is_last = i == last_idx
+            if isinstance(item, str):
+                lbl = item.strip()
+                coord = _HEX_POINTS.get(lbl.upper()) or _HEX_POINTS.get(lbl)
+                if coord is None:
+                    raise ValueError(
+                        f"{key}[{i}]: high-symmetry label {lbl!r} depends on Bravais lattice "
+                        f"(unambiguous labels: G/Gamma/Γ, M, K, A, H, L); pass explicit inline "
+                        f'coordinates, e.g. [[0.5, 0.0, 0.5, "{lbl}"], [0, 0, 0, "G"]].'
+                    )
+                segs.append({"k": list(coord), "n": 1 if is_last else n_default, "label": lbl})
+            elif isinstance(item, (list, tuple)):
+                if len(item) not in (3, 4, 5):
+                    raise ValueError(
+                        f"{key}[{i}]: compact vertex must be [kx, ky, kz], "
+                        f'[kx, ky, kz, "Label"], or [kx, ky, kz, "Label", n_pts], got {item!r}'
+                    )
+                coords_raw = item[:3]
+                if not all(
+                    not isinstance(c, bool)
+                    and isinstance(c, (int, float))
+                    and math.isfinite(float(c))
+                    for c in coords_raw
+                ):
+                    raise ValueError(
+                        f"{key}[{i}]: first 3 entries must be finite numbers [kx, ky, kz], got {item!r}"
+                    )
+                k = [float(coords_raw[0]), float(coords_raw[1]), float(coords_raw[2])]
+                lbl_val: str | None = None
+                n_val = 1 if is_last else n_default
+                if len(item) == 4:
+                    extra = item[3]
+                    if isinstance(extra, str):
+                        s_lbl = extra.strip()
+                        lbl_val = s_lbl if s_lbl else None
+                    elif not isinstance(extra, bool) and isinstance(extra, int):
+                        n_val = _as_positive_int(extra, f"{key}[{i}][3]")
+                    else:
+                        raise ValueError(
+                            f"{key}[{i}]: 4th entry must be a label string or integer n_pts, got {extra!r}"
+                        )
+                elif len(item) == 5:
+                    if not isinstance(item[3], str):
+                        raise ValueError(
+                            f"{key}[{i}]: 4th entry must be a label string, got {item[3]!r}"
+                        )
+                    s_lbl = item[3].strip()
+                    lbl_val = s_lbl if s_lbl else None
+                    n_val = _as_positive_int(item[4], f"{key}[{i}][4]")
+                segs.append({"k": k, "n": n_val, "label": lbl_val})
+            else:
+                raise ValueError(
+                    f"{key}[{i}]: expected a high-symmetry label string or compact coordinate list "
+                    f'[kx, ky, kz, ...], got {item!r}'
+                )
+        return {"segments": segs}
+
     if not isinstance(spec, dict):
-        raise ValueError(f"{key} must be a TOML table (e.g. {{ coords = [...], labels = [...], n_per_segment = 16 }})")
+        raise ValueError(
+            f"{key} must be a compact list (e.g. [\"G\", \"M\", \"K\", \"G\"] or "
+            f'[[0.5, 0.5, 0.5, "L"], [0, 0, 0, "G"]]) or a TOML table '
+            f"({{ coords = [...], labels = [...], n_per_segment = 16 }})"
+        )
+    table_default = int(default_n_per_segment) if default_n_per_segment is not None else 16
     if "segments" in spec:
         segs = []
         raw_segs = spec["segments"]
@@ -267,12 +474,12 @@ def parse_toml_path(spec: Any, key: str) -> dict[str, list[dict[str, Any]]]:
             if not isinstance(row, dict) or "k" not in row:
                 raise ValueError(f"{key}.segments[{i}] must be a table with `k = [kx, ky, kz]`")
             k = _as_float_triplet(row["k"], f"{key}.segments[{i}].k")
-            n = int(row.get("n", 1 if i == len(raw_segs) - 1 else 16))
+            n = int(row.get("n", 1 if i == len(raw_segs) - 1 else table_default))
             lbl = row.get("label")
             segs.append({"k": list(k), "n": n, "label": str(lbl) if lbl is not None else None})
         return {"segments": segs}
 
-    n_default = int(spec.get("n_per_segment", 16))
+    n_default = int(spec.get("n_per_segment", table_default))
     counts = spec.get("counts")
     if "coords" in spec:
         coords = [_as_float_triplet(c, f"{key}.coords[{i}]") for i, c in enumerate(spec["coords"])]
@@ -289,7 +496,8 @@ def parse_toml_path(spec: Any, key: str) -> dict[str, list[dict[str, Any]]]:
             if coord is None:
                 raise ValueError(
                     f"{key}.points: high-symmetry label {lbl!r} depends on Bravais lattice; "
-                    f"pass explicit `coords = [[kx, ky, kz], ...]` with `labels = [...]`."
+                    f"pass explicit `coords = [[kx, ky, kz], ...]` with `labels = [...]` "
+                    f'or compact inline vertices [[0.5, 0.0, 0.5, "{lbl}"], [0, 0, 0, "G"]].'
                 )
             coords.append(coord)
             labels.append(lbl)
@@ -366,11 +574,13 @@ def discover_centroids_file(deck_dir: str, *, current: bool = False) -> str | No
 discover_interp_points_file = discover_centroids_file
 
 
-def _discover_auto_eqp(deck_dir: str, *, is_qsgw: bool) -> tuple[str | None, str]:
+def _discover_auto_eqp(
+    deck_dir: str, *, is_qsgw: bool, collective: bool = True,
+) -> tuple[str | None, str]:
     """Return ``(filename_or_None, kind)`` where kind is ``'rotations' | 'eqp' | 'dft'``."""
     def _scan():
         if is_qsgw:
-            for rot_cand in ("qp_wfn_rotations.h5", "sigma_mnk.h5"):
+            for rot_cand in ("sigma_mnk.h5", "qp_wfn_rotations.h5"):
                 if os.path.isfile(os.path.join(deck_dir, rot_cand)):
                     return [rot_cand, "rotations"]
         for cand in ("eqp1.dat", "eqp_co.dat", "eqp.dat"):
@@ -378,8 +588,15 @@ def _discover_auto_eqp(deck_dir: str, *, is_qsgw: bool) -> tuple[str | None, str
                 return [cand, "eqp"]
         return [None, "dft"]
 
-    found, kind = _rank0_fs_read(deck_dir, stage="deck_toml.discover_eqp", read=_scan)
+    if collective:
+        found, kind = _rank0_fs_read(deck_dir, stage="deck_toml.discover_eqp", read=_scan)
+    else:
+        found, kind = _scan()
     return found, kind
+
+
+#: Public LORRAX 1.0 alias for :func:`_discover_auto_eqp`.
+discover_auto_eqp = _discover_auto_eqp
 
 
 class DeckSectionView:
@@ -463,7 +680,9 @@ def _validate_p_tolerance(val: Any, src: str) -> float:
     return fval
 
 
-def _check_allowed_keys(tbl: dict[str, Any], allowed: set[str], section: str, path: str) -> None:
+def _check_allowed_keys(
+    tbl: dict[str, Any], allowed: set[str] | frozenset[str], section: str, path: str,
+) -> None:
     bad = sorted(set(tbl) - allowed)
     if bad:
         raise ValueError(
@@ -486,6 +705,9 @@ def flatten_gw_bse_toml(
     ``toml_bands``, ``toml_bse_qgrid``, ``expert_keys``, ``toml_source``.
     """
     deck_dir = os.path.dirname(os.path.abspath(path))
+    _check_retired_tables(raw, path)
+    exp_tbl = raw.get("expert", {})
+    exp_lower = {str(k).lower() for k in exp_tbl}
     flat: dict[str, Any] = {}
     origins: dict[str, str] = {}
     meta: dict[str, Any] = {
@@ -505,11 +727,7 @@ def flatten_gw_bse_toml(
 
     # ---- [system] -----------------------------------------------------------
     sys_tbl = raw.get("system", {})
-    if "sys_dim" in sys_tbl:
-        raise ValueError(
-            f"GATE toml_retired_alias: [system] sys_dim in {path} was removed; "
-            'use `coulomb_truncation = "none"` (3D), `"slab"` (2D), or `"box"` (0D) instead.'
-        )
+    _check_retired_keys(sys_tbl, _RETIRED_SYSTEM_KEYS, "system", path)
     _check_allowed_keys(
         sys_tbl,
         {"coulomb_truncation", "kgrid", "kshift", "wfn_file", "pseudo_dir", "verbose"},
@@ -537,6 +755,7 @@ def flatten_gw_bse_toml(
 
     # ---- [gw] ---------------------------------------------------------------
     gw_tbl = raw.get("gw", {})
+    _check_retired_keys(gw_tbl, _RETIRED_GW_KEYS, "gw", path)
     _check_allowed_keys(gw_tbl, _GW_TOML_KEYS, "gw", path)
     is_qsgw = False
     if "calculation" in gw_tbl:
@@ -580,16 +799,6 @@ def flatten_gw_bse_toml(
             raise ValueError("[gw] sigma_omega_range expects [min_ev, max_ev]")
         _set_unique(flat, "sigma_omega_min_ev", float(rng[0]), "[gw] sigma_omega_range", origins)
         _set_unique(flat, "sigma_omega_max_ev", float(rng[1]), "[gw] sigma_omega_range", origins)
-    for ok in ("sigma_omega_min_ev", "sigma_omega_max_ev"):
-        if ok in gw_tbl:
-            _set_unique(flat, ok, float(gw_tbl[ok]), f"[gw] {ok}", origins)
-
-    qp_window_pair: tuple[float, float] | None = None
-    if "qp_window_ev" in gw_tbl:
-        rng = gw_tbl["qp_window_ev"]
-        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
-            raise ValueError("[gw] qp_window_ev expects [min_ev, max_ev]")
-        qp_window_pair = (float(rng[0]), float(rng[1]))
 
     if "broadening" in gw_tbl:
         _set_unique(flat, "sigma_regularization_ev", float(gw_tbl["broadening"]), "[gw] broadening", origins)
@@ -663,8 +872,7 @@ def flatten_gw_bse_toml(
             hu = str(sc["head_update"]).strip().lower()
             _set_unique(flat, "sc_head_update", "parallel_transport" if hu == "berry" else hu, "[gw.sc] head_update", origins)
 
-    for fk in ("centroids_file", "centroids_file_current", "onebody_file",
-               "hubbard_input", "hubbard_occupations"):
+    for fk in ("onebody_file", "hubbard_input", "hubbard_occupations"):
         if fk in gw_tbl:
             _set_unique(flat, fk, str(gw_tbl[fk]), f"[gw] {fk}", origins)
     if "interp_points_file" in gw_tbl:
@@ -677,8 +885,7 @@ def flatten_gw_bse_toml(
     for ck in ("bare_coulomb_cutoff", "screened_coulomb_cutoff", "zeta_cutoff"):
         if ck in gw_tbl:
             _set_unique(flat, ck, float(gw_tbl[ck]), f"[gw] {ck}", origins)
-    for bk in ("do_preprocessing", "write_poles", "write_qsgw_datasets",
-               "write_wfn_h5", "write_zeta_file"):
+    for bk in ("write_poles", "write_qsgw_datasets"):
         if bk in gw_tbl:
             _set_unique(flat, bk, bool(gw_tbl[bk]), f"[gw] {bk}", origins)
     if "write_zeta" in gw_tbl:
@@ -724,79 +931,64 @@ def flatten_gw_bse_toml(
                     "want 'auto', 'do_preprocessing', 'fresh', true, or false."
                 )
 
-    # ---- [interp_points] / [centroids] --------------------------------------
-    if "interp_points" in raw and "centroids" in raw:
-        raise ValueError(
-            f"GATE toml_duplicate_table: {path} defines both [interp_points] and [centroids]; keep one."
-        )
-    ip_sec = "interp_points" if "interp_points" in raw else "centroids"
-    c_tbl = raw.get(ip_sec, {})
+    # ---- [interp_points] ----------------------------------------------------
+    c_tbl = raw.get("interp_points", {})
+    _check_retired_keys(c_tbl, _RETIRED_INTERP_POINTS_KEYS, "interp_points", path)
     _check_allowed_keys(
         c_tbl,
-        {"n_points", "n_centroids", "p_tolerance", "tolerance", "refine", "density_mode", "seed", "fit_window"},
-        ip_sec, path,
+        {"n_points", "p_tolerance", "refine", "density_mode", "seed", "fit_window"},
+        "interp_points", path,
     )
-    if "n_points" in c_tbl and "n_centroids" in c_tbl and c_tbl["n_points"] != c_tbl["n_centroids"]:
-        raise ValueError(f"[{ip_sec}] n_points and n_centroids disagree; keep one.")
-    for nc_key in ("n_points", "n_centroids"):
-        if nc_key in c_tbl:
-            raw_nc = c_tbl[nc_key]
-            if isinstance(raw_nc, bool):
+    if "n_points" in c_tbl:
+        raw_nc = c_tbl["n_points"]
+        if isinstance(raw_nc, bool):
+            raise ValueError(
+                f"GATE toml_invalid_value: [interp_points] n_points = {raw_nc!r}; "
+                "want 'auto' or a positive integer."
+            )
+        if isinstance(raw_nc, str):
+            if raw_nc.strip().lower() != "auto":
                 raise ValueError(
-                    f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                    f"GATE toml_invalid_value: [interp_points] n_points = {raw_nc!r}; "
                     "want 'auto' or a positive integer."
                 )
-            if isinstance(raw_nc, str):
-                if raw_nc.strip().lower() != "auto":
-                    raise ValueError(
-                        f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
-                        "want 'auto' or a positive integer."
-                    )
-            elif isinstance(raw_nc, int):
-                if raw_nc <= 0:
-                    raise ValueError(
-                        f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
-                        "want 'auto' or a positive integer."
-                    )
-            else:
+        elif isinstance(raw_nc, int):
+            if raw_nc <= 0:
                 raise ValueError(
-                    f"GATE toml_invalid_value: [{ip_sec}] {nc_key} = {raw_nc!r}; "
+                    f"GATE toml_invalid_value: [interp_points] n_points = {raw_nc!r}; "
                     "want 'auto' or a positive integer."
                 )
+        else:
+            raise ValueError(
+                f"GATE toml_invalid_value: [interp_points] n_points = {raw_nc!r}; "
+                "want 'auto' or a positive integer."
+            )
     if "refine" in c_tbl:
         raw_ref = c_tbl["refine"]
         if not isinstance(raw_ref, str) or raw_ref.strip().lower() not in ("auto", "coulomb", "none"):
             raise ValueError(
-                f"GATE toml_invalid_value: [{ip_sec}] refine = {raw_ref!r}; "
+                f"GATE toml_invalid_value: [interp_points] refine = {raw_ref!r}; "
                 "want 'auto', 'coulomb', or 'none'."
             )
     if "density_mode" in c_tbl:
         raw_dm = c_tbl["density_mode"]
         if not isinstance(raw_dm, str) or raw_dm.strip().lower() not in ("auto", "scalar", "current"):
             raise ValueError(
-                f"GATE toml_invalid_value: [{ip_sec}] density_mode = {raw_dm!r}; "
+                f"GATE toml_invalid_value: [interp_points] density_mode = {raw_dm!r}; "
                 "want 'auto', 'scalar', or 'current'."
             )
     ip_ptol: float | None = None
     if "p_tolerance" in c_tbl:
-        ip_ptol = _validate_p_tolerance(c_tbl["p_tolerance"], f"[{ip_sec}] p_tolerance")
-    if "tolerance" in c_tbl:
-        t_val = _validate_p_tolerance(c_tbl["tolerance"], f"[{ip_sec}] tolerance")
-        if ip_ptol is not None and abs(ip_ptol - t_val) > 1e-9 * max(abs(ip_ptol), abs(t_val)):
-            raise ValueError(
-                f"GATE toml_duplicate_key: `p_tolerance` set both by [{ip_sec}] p_tolerance ({ip_ptol:g}) "
-                f"and by [{ip_sec}] tolerance ({t_val:g}). Keep one."
-            )
-        ip_ptol = t_val
+        ip_ptol = _validate_p_tolerance(c_tbl["p_tolerance"], "[interp_points] p_tolerance")
     if gw_ptol is not None and ip_ptol is not None:
         if abs(gw_ptol - ip_ptol) > 1e-9 * max(abs(gw_ptol), abs(ip_ptol)):
             raise ValueError(
                 f"GATE toml_duplicate_key: `p_tolerance` set both by [gw] p_tolerance ({gw_ptol:g}) "
-                f"and by [{ip_sec}] p_tolerance ({ip_ptol:g}). Keep one."
+                f"and by [interp_points] p_tolerance ({ip_ptol:g}). Keep one."
             )
     resolved_ptol = ip_ptol if ip_ptol is not None else gw_ptol
     tc_norm = dict(c_tbl)
-    if "n_points" in tc_norm and "n_centroids" not in tc_norm:
+    if "n_points" in tc_norm:
         tc_norm["n_centroids"] = tc_norm["n_points"]
     if resolved_ptol is not None:
         tc_norm["p_tolerance"] = resolved_ptol
@@ -807,12 +999,21 @@ def flatten_gw_bse_toml(
     bd_tbl = raw.get("bands", {})
     _check_allowed_keys(
         bd_tbl,
-        {"kpath", "kgrid_fine", "kshift_fine", "eqp_corrections", "number_bands", "color"},
+        {"kpath", "kpath_points", "kgrid_fine", "kshift_fine", "eqp_corrections", "number_bands", "color"},
         "bands", path,
     )
     meta["toml_bands"] = dict(bd_tbl)
+    if "bands" in raw and "eqp_corrections" not in meta["toml_bands"]:
+        meta["toml_bands"]["eqp_corrections"] = "auto"
+    kpath_pts = (
+        _as_positive_int(bd_tbl["kpath_points"], "[bands] kpath_points")
+        if "kpath_points" in bd_tbl
+        else None
+    )
     if "kpath" in bd_tbl:
-        meta["kpoints_crystal_b"] = parse_toml_path(bd_tbl["kpath"], "[bands] kpath")
+        meta["kpoints_crystal_b"] = parse_toml_path(
+            bd_tbl["kpath"], "[bands] kpath", default_n_per_segment=kpath_pts
+        )
     bse_tbl = raw.get("bse", {})
     if "kgrid_fine" in bd_tbl and "kgrid_fine" not in bse_tbl:
         _set_unique(flat, "kgrid_fine", _format_seq(bd_tbl["kgrid_fine"], "[bands] kgrid_fine", length=3, cast=int), "[bands] kgrid_fine", origins)
@@ -821,13 +1022,7 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "kgrid_fine_shift", _format_seq(bd_tbl["kshift_fine"], "[bands] kshift_fine", length=3, cast=float), "[bands] kshift_fine", origins)
 
     # ---- [bse] --------------------------------------------------------------
-    for bad_bse in ("number_val_bands", "number_cond_bands"):
-        if bad_bse in bse_tbl:
-            repl_bse = "nval" if bad_bse == "number_val_bands" else "ncond"
-            raise ValueError(
-                f"GATE toml_retired_alias: [bse] {bad_bse} in {path} was removed; "
-                f"use `{repl_bse}` instead."
-            )
+    _check_retired_keys(bse_tbl, _RETIRED_BSE_KEYS, "bse", path)
     _check_allowed_keys(
         bse_tbl,
         {
@@ -837,8 +1032,8 @@ def flatten_gw_bse_toml(
             "eqp_corrections", "energy_resolution", "broadening_type",
             "omega_range_ev", "write_eigenvectors", "spin_channel",
             "polarization", "use_velocity", "dipoles", "dipole_file",
-            "qpath", "haydock", "number_iterations",
-            "exciton_q_shift", "extended_kernel",
+            "qpath", "qpath_points", "haydock", "number_iterations",
+            "exciton_q", "extended_kernel",
         },
         "bse", path,
     )
@@ -892,6 +1087,16 @@ def flatten_gw_bse_toml(
         else:
             target_k = "eqp_co_corrections" if has_fine else "eqp_corrections"
             _set_unique(flat, target_k, eqp_s, "[bse] eqp_corrections", origins)
+    elif "bse" in raw and not (exp_lower & {"eqp_corrections", "eqp_co_corrections", "qp_rotations_file"}):
+        # Default eqp_corrections = "auto" when [bse] omits eqp_corrections
+        found, kind = _discover_auto_eqp(deck_dir, is_qsgw=is_qsgw)
+        if kind == "rotations" and found:
+            flat["qp_rotations_file"] = found
+            origins["qp_rotations_file"] = "auto-discovered"
+        elif kind == "eqp" and found:
+            target_k = "eqp_co_corrections" if has_fine else "eqp_corrections"
+            flat[target_k] = found
+            origins[target_k] = "auto-discovered"
 
     if "energy_resolution" in bse_tbl:
         _set_unique(flat, "energy_resolution", float(bse_tbl["energy_resolution"]), "[bse] energy_resolution", origins)
@@ -906,12 +1111,17 @@ def flatten_gw_bse_toml(
 
     if "omega_range_ev" in bse_tbl:
         orng = bse_tbl["omega_range_ev"]
-        if not isinstance(orng, (list, tuple)) or len(orng) not in (2, 3):
-            raise ValueError("[bse] omega_range_ev expects [min_ev, max_ev] or [min_ev, max_ev, step_ev]")
-        _set_unique(flat, "omega_min_ev", float(orng[0]), "[bse] omega_range_ev", origins)
-        _set_unique(flat, "omega_max_ev", float(orng[1]), "[bse] omega_range_ev", origins)
-        if len(orng) == 3:
-            _set_unique(flat, "delta_frequency", float(orng[2]), "[bse] omega_range_ev", origins)
+        if isinstance(orng, str) and orng.strip().lower() == "auto":
+            pass
+        elif isinstance(orng, (list, tuple)) and len(orng) in (2, 3):
+            _set_unique(flat, "omega_min_ev", float(orng[0]), "[bse] omega_range_ev", origins)
+            _set_unique(flat, "omega_max_ev", float(orng[1]), "[bse] omega_range_ev", origins)
+            if len(orng) == 3:
+                _set_unique(flat, "delta_frequency", float(orng[2]), "[bse] omega_range_ev", origins)
+        else:
+            raise ValueError(
+                '[bse] omega_range_ev expects [min_ev, max_ev], [min_ev, max_ev, step_ev], or "auto"'
+            )
 
     if "write_eigenvectors" in bse_tbl:
         we = bse_tbl["write_eigenvectors"]
@@ -945,9 +1155,37 @@ def flatten_gw_bse_toml(
         uv = bool(bse_tbl["use_velocity"])
         meta["bse_use_velocity"] = uv
         _set_unique(flat, "use_velocity" if uv else "use_momentum", True, "[bse] use_velocity", origins)
+    dip_disabled = False
+    if "dipoles" in bse_tbl:
+        dip_val = bse_tbl["dipoles"]
+        if isinstance(dip_val, bool):
+            dip_disabled = not dip_val
+        elif isinstance(dip_val, str):
+            ds = dip_val.strip()
+            dl = ds.lower()
+            if not ds:
+                raise ValueError(
+                    "GATE toml_invalid_value: [bse] dipoles cannot be empty; "
+                    "want true, false, 'auto', or a dipole file path."
+                )
+            if dl in ("false", "none", "off"):
+                dip_disabled = True
+            elif dl in ("true", "auto"):
+                dip_disabled = False
+            else:
+                _set_unique(flat, "dipole_file", ds, "[bse] dipoles", origins)
+        else:
+            raise ValueError(
+                f"GATE toml_invalid_value: [bse] dipoles expects true, false, 'auto', "
+                f"or a dipole file path, got {dip_val!r}."
+            )
     if "dipole_file" in bse_tbl:
+        if dip_disabled:
+            raise ValueError(
+                "GATE toml_duplicate_key: [bse] sets both `dipoles = false` and `dipole_file`; keep one."
+            )
         _set_unique(flat, "dipole_file", str(bse_tbl["dipole_file"]), "[bse] dipole_file", origins)
-    elif bse_tbl and bse_tbl.get("dipoles", True) is not False and "dipole_file" not in flat:
+    elif bse_tbl and not dip_disabled and "dipole_file" not in flat and "dipole_file" not in exp_lower:
         def _scan_dipole():
             for dip_cand in ("onebody.h5", "dipole.h5"):
                 if os.path.isfile(os.path.join(deck_dir, dip_cand)):
@@ -959,8 +1197,13 @@ def flatten_gw_bse_toml(
             flat["dipole_file"] = dip_found
             origins["dipole_file"] = "auto-discovered"
 
+    qpath_pts = (
+        _as_positive_int(bse_tbl["qpath_points"], "[bse] qpath_points")
+        if "qpath_points" in bse_tbl
+        else None
+    )
     if "qpath" in bse_tbl:
-        qp = parse_toml_path(bse_tbl["qpath"], "[bse] qpath")
+        qp = parse_toml_path(bse_tbl["qpath"], "[bse] qpath", default_n_per_segment=qpath_pts)
         meta["bse_qpath"] = qp
         if meta["kpoints_crystal_b"] is None:
             meta["kpoints_crystal_b"] = qp
@@ -968,13 +1211,18 @@ def flatten_gw_bse_toml(
         _set_unique(flat, "haydock", bool(bse_tbl["haydock"]), "[bse] haydock", origins)
     if "number_iterations" in bse_tbl:
         _set_unique(flat, "number_iterations", int(bse_tbl["number_iterations"]), "[bse] number_iterations", origins)
-    if "exciton_q_shift" in bse_tbl:
-        _set_unique(flat, "exciton_q_shift", _format_seq(bse_tbl["exciton_q_shift"], "[bse] exciton_q_shift", length=4, cast=float), "[bse] exciton_q_shift", origins)
+    if "exciton_q" in bse_tbl:
+        has_wfnq = bool(raw.get("bsemat", {}).get("wfnq_co"))
+        qshift = _exciton_q_to_shift(
+            bse_tbl["exciton_q"], "[bse] exciton_q",
+            kgrid=meta["expected_kgrid"], has_wfnq=has_wfnq,
+        )
+        qshift_str = f"{int(qshift[0])} {qshift[1]} {qshift[2]} {qshift[3]}"
+        _set_unique(flat, "exciton_q_shift", qshift_str, "[bse] exciton_q", origins)
     if "extended_kernel" in bse_tbl:
         _set_unique(flat, "extended_kernel", bool(bse_tbl["extended_kernel"]), "[bse] extended_kernel", origins)
 
     # ---- [expert] pass-through ----------------------------------------------
-    exp_tbl = raw.get("expert", {})
     exp_keys = []
     for k, v in exp_tbl.items():
         kl = str(k).lower()
@@ -994,20 +1242,6 @@ def flatten_gw_bse_toml(
         # Explicit ncond without nval -> inherit full valence count from WFN.h5
         meta["toml_nval_auto"] = True
         _set_unique(flat, "nval", 0, "[gw] auto-nval", origins)
-
-    if qp_window_pair is not None:
-        lo, hi = qp_window_pair
-        if "sigma_omega_min_ev" not in flat:
-            _set_unique(flat, "sigma_omega_min_ev", lo, "[gw] qp_window_ev", origins)
-        if "sigma_omega_max_ev" not in flat:
-            _set_unique(flat, "sigma_omega_max_ev", hi, "[gw] qp_window_ev", origins)
-        exp_acc = str(flat.get("sigma_w_accuracy", "")).strip().lower()
-        if (
-            flat.get("compute_mode") == "tangential"
-            and exp_acc in ("optical", "ordered_optical")
-            and "sigma_w_qp_window_ev" not in flat
-        ):
-            _set_unique(flat, "sigma_w_qp_window_ev", f"{lo}:{hi}", "[gw] qp_window_ev", origins)
 
     return DeckSectionView(flat), meta
 
@@ -1058,33 +1292,35 @@ def extract_nscf_toml(path: str) -> dict[str, Any]:
 
 
 def extract_downfold_toml(path: str) -> dict[str, Any]:
-    """Read ``[downfold]`` (+ inherited ``[bse] nval/ncond`` and ``parent_input_file``) from ``lorrax.toml``."""
+    """Read ``[downfold]`` (+ inherited ``[bse] nval/ncond`` and ``parent_input_file``) from ``lorrax.in``."""
     raw = load_toml_deck(path)
     if "downfold" not in raw:
         raise ValueError(f"GATE downfold_missing_table: {path} has no [downfold] table.")
     df = dict(raw["downfold"])
+    _check_retired_keys(df, _RETIRED_DOWNFOLD_KEYS, "downfold", path)
     bse = raw.get("bse", {})
+    _check_retired_keys(bse, _RETIRED_BSE_KEYS, "bse", path)
     sys_tbl = raw.get("system", {})
     if "nval" in df and "bse_val_bands" not in df:
         df["bse_val_bands"] = df.pop("nval")
     if "ncond" in df and "bse_cond_bands" not in df:
         df["bse_cond_bands"] = df.pop("ncond")
-    if "bse_val_bands" not in df and ("nval" in bse or "number_val_bands" in bse):
-        df["bse_val_bands"] = bse.get("nval", bse.get("number_val_bands"))
-    if "bse_cond_bands" not in df and ("ncond" in bse or "number_cond_bands" in bse):
-        df["bse_cond_bands"] = bse.get("ncond", bse.get("number_cond_bands"))
-    if "n_centroids" in df and "mu_small" not in df:
-        df["mu_small"] = df.pop("n_centroids")
+    if "bse_val_bands" not in df and "nval" in bse:
+        df["bse_val_bands"] = bse["nval"]
+    if "bse_cond_bands" not in df and "ncond" in bse:
+        df["bse_cond_bands"] = bse["ncond"]
+    if "n_points" in df and "mu_small" not in df:
+        df["mu_small"] = df.pop("n_points")
     if "tolerance_mev" in df and "downfold_tolerance_mev" not in df:
         df["downfold_tolerance_mev"] = df.pop("tolerance_mev")
-    if "tolerance_ev" in df and "downfold_tolerance_mev" not in df:
-        df["downfold_tolerance_mev"] = float(df.pop("tolerance_ev")) * 1000.0
     if "verbose" not in df and "verbose" in sys_tbl:
         df["verbose"] = bool(sys_tbl["verbose"])
     if "parent_input_file" not in df and ("gw" in raw or "system" in raw):
         df["parent_input_file"] = os.path.basename(path)
     if "source_restart" not in df:
         df["source_restart"] = "."
+    if "output_restart" not in df:
+        df["output_restart"] = "downfold"
     return df
 
 
@@ -1116,15 +1352,16 @@ def _resolve_deck_rel(deck_dir: str, value: Any) -> str:
 
 
 def extract_qe2wfn_toml(path: str) -> dict[str, Any]:
-    """Read ``[qe2wfn]`` (+ inherited ``[system] wfn_file/kgrid/kshift``) from ``lorrax.toml``."""
+    """Read ``[qe2wfn]`` (+ inherited ``[system] wfn_file/kgrid/kshift``) from ``lorrax.in``."""
     raw = load_toml_deck(path)
     if "qe2wfn" not in raw:
         raise ValueError(f"GATE qe2wfn_missing_table: {path} has no [qe2wfn] table.")
     qt = dict(raw["qe2wfn"])
+    _check_retired_keys(qt, _RETIRED_QE2WFN_KEYS, "qe2wfn", path)
     _check_allowed_keys(
         qt,
         {
-            "save_dir", "out", "output", "kgrid", "kshift", "nbnd", "number_bands",
+            "save_dir", "out", "kgrid", "kshift", "number_bands",
             "real_or_complex", "symm_type", "workers", "chunk_mb", "verify_norm",
             "copy_schema", "log_file", "quiet", "backend",
         },
@@ -1132,9 +1369,7 @@ def extract_qe2wfn_toml(path: str) -> dict[str, Any]:
     )
     deck_dir = os.path.dirname(os.path.abspath(path))
     sys_tbl = raw.get("system", {})
-    if "output" in qt and "out" not in qt:
-        qt["out"] = qt.pop("output")
-    if "number_bands" in qt and "nbnd" not in qt:
+    if "number_bands" in qt:
         qt["nbnd"] = qt.pop("number_bands")
     if "out" not in qt:
         qt["out"] = str(sys_tbl.get("wfn_file", "WFN.h5"))
@@ -1181,13 +1416,14 @@ def extract_bsemat_toml(path: str) -> dict[str, Any]:
     if "bsemat" not in raw:
         return {}
     bm = dict(raw["bsemat"])
+    _check_retired_keys(bm, _RETIRED_BSEMAT_KEYS, "bsemat", path)
     _check_allowed_keys(
         bm,
         {
             "wfn_co", "bgw_eps", "gauge", "q0_body", "q0_vector", "mu_small",
             "downfold_rcond", "wfnq_co", "output", "out", "summary",
-            "nval", "ncond", "number_val_bands", "number_cond_bands",
-            "extended_kernel", "exciton_q_shift",
+            "nval", "ncond",
+            "extended_kernel", "exciton_q", "exciton_q_shift",
         },
         "bsemat", path,
     )
@@ -1214,15 +1450,24 @@ def extract_bsemat_toml(path: str) -> dict[str, Any]:
         out["q0_vector"] = list(_as_float_triplet(bm["q0_vector"], "[bsemat] q0_vector"))
     if "downfold_rcond" in bm and bm["downfold_rcond"] is not None:
         out["downfold_rcond"] = float(bm["downfold_rcond"])
-    nv = bm.get("nval", bm.get("number_val_bands"))
-    nc = bm.get("ncond", bm.get("number_cond_bands"))
-    if nv is not None:
-        out["n_val"] = int(nv)
-    if nc is not None:
-        out["n_cond"] = int(nc)
+    if "nval" in bm and bm["nval"] is not None:
+        out["n_val"] = int(bm["nval"])
+    if "ncond" in bm and bm["ncond"] is not None:
+        out["n_cond"] = int(bm["ncond"])
     if "extended_kernel" in bm:
         out["extended_kernel"] = bool(bm["extended_kernel"])
-    if "exciton_q_shift" in bm and bm["exciton_q_shift"] is not None:
+    if "exciton_q" in bm and bm["exciton_q"] is not None and "exciton_q_shift" in bm and bm["exciton_q_shift"] is not None:
+        raise ValueError(
+            f"GATE toml_duplicate_key: [bsemat] in {path} sets both `exciton_q` and `exciton_q_shift`; keep one."
+        )
+    if "exciton_q" in bm and bm["exciton_q"] is not None:
+        sys_tbl = raw.get("system", {})
+        kg = _as_int_triplet(sys_tbl["kgrid"], "[system] kgrid") if "kgrid" in sys_tbl else None
+        out["exciton_q_shift"] = _exciton_q_to_shift(
+            bm["exciton_q"], "[bsemat] exciton_q",
+            kgrid=kg, has_wfnq=bool(out.get("wfnq_co")),
+        )
+    elif "exciton_q_shift" in bm and bm["exciton_q_shift"] is not None:
         out["exciton_q_shift"] = [
             float(x) for x in _format_seq(bm["exciton_q_shift"], "[bsemat] exciton_q_shift", length=4, cast=float).split()
         ]
@@ -1279,9 +1524,7 @@ def stage_downfold_bse_toml(
         gw_tbl["interp_points_file"] = os.path.abspath(child_centroids_file)
     elif "interp_points_file" in gw_tbl and gw_tbl["interp_points_file"]:
         gw_tbl["interp_points_file"] = _resolve_deck_rel(parent_dir, gw_tbl["interp_points_file"])
-    elif "centroids_file" in gw_tbl and gw_tbl["centroids_file"]:
-        gw_tbl["centroids_file"] = _resolve_deck_rel(parent_dir, gw_tbl["centroids_file"])
-    for gk in ("interp_points_file_current", "centroids_file_current", "onebody_file",
+    for gk in ("interp_points_file_current", "onebody_file",
                "hubbard_input", "hubbard_occupations"):
         if gk in gw_tbl and gw_tbl[gk]:
             gw_tbl[gk] = _resolve_deck_rel(parent_dir, gw_tbl[gk])
@@ -1300,25 +1543,35 @@ def stage_downfold_bse_toml(
     elif "kin_ion_file" not in exp_tbl and present.get("kin_ion.h5", False):
         exp_tbl["kin_ion_file"] = os.path.abspath(os.path.join(parent_dir, "kin_ion.h5"))
 
+    dip_opt = bse_tbl.get("dipoles")
+    dip_off = (dip_opt is False) or (
+        isinstance(dip_opt, str) and dip_opt.strip().lower() in ("false", "none", "off")
+    )
     if "dipole_file" in bse_tbl and bse_tbl["dipole_file"]:
         bse_tbl["dipole_file"] = _resolve_deck_rel(parent_dir, bse_tbl["dipole_file"])
-    elif present.get("onebody.h5", False):
-        bse_tbl["dipole_file"] = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
-    elif present.get("dipole.h5", False):
-        bse_tbl["dipole_file"] = os.path.abspath(os.path.join(parent_dir, "dipole.h5"))
+    elif isinstance(dip_opt, str) and dip_opt.strip() and dip_opt.strip().lower() not in ("true", "auto", "false", "none", "off"):
+        bse_tbl["dipoles"] = _resolve_deck_rel(parent_dir, dip_opt)
+    elif not dip_off:
+        if present.get("onebody.h5", False):
+            target_p = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
+            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
+        elif present.get("dipole.h5", False):
+            target_p = os.path.abspath(os.path.join(parent_dir, "dipole.h5"))
+            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
 
+    exp_lower = {str(k).lower() for k in exp_tbl}
     if "eqp_corrections" in bse_tbl:
         eqp_v = bse_tbl["eqp_corrections"]
         if isinstance(eqp_v, str) and eqp_v.strip().lower() not in ("auto", "none", "off", "dft", "false"):
             bse_tbl["eqp_corrections"] = _resolve_deck_rel(parent_dir, eqp_v)
         elif eqp_v is True or (isinstance(eqp_v, str) and eqp_v.strip().lower() == "auto"):
             is_qsgw = str(gw_tbl.get("calculation", "")).strip().lower() in ("qsgw", "self_consistent")
-            found, _ = _discover_auto_eqp(parent_dir, is_qsgw=is_qsgw)
+            found, _ = _discover_auto_eqp(parent_dir, is_qsgw=is_qsgw, collective=False)
             if found:
                 bse_tbl["eqp_corrections"] = os.path.abspath(os.path.join(parent_dir, found))
-    else:
+    elif not (exp_lower & {"eqp_corrections", "eqp_co_corrections", "qp_rotations_file"}):
         is_qsgw = str(gw_tbl.get("calculation", "")).strip().lower() in ("qsgw", "self_consistent")
-        found, _ = _discover_auto_eqp(parent_dir, is_qsgw=is_qsgw)
+        found, _ = _discover_auto_eqp(parent_dir, is_qsgw=is_qsgw, collective=False)
         if found:
             bse_tbl["eqp_corrections"] = os.path.abspath(os.path.join(parent_dir, found))
 
@@ -1348,7 +1601,7 @@ def stage_downfold_bse_toml(
                 exp_tbl["number_cond_bands_coarse"] = min(int(exp_tbl["number_cond_bands_coarse"]), nc)
 
     lines = [
-        f"# Auto-staged BSE deck by gw.downfold_run from {parent_abs}",
+        f"# Auto-staged BSE deck by lorrax downfold from {parent_abs}",
         "# Run with: lorrax bse  (or python -m bse.bse_jax -i lorrax.in)",
     ]
     for sec_name, tbl in (
@@ -1448,10 +1701,10 @@ def migrate_ini_to_toml(in_path: str) -> str:
         gw_lines.append(
             f'sigma_omega_range    = [{float(params["sigma_omega_min_ev"]):g}, {float(params["sigma_omega_max_ev"]):g}]'
         )
-    elif "sigma_omega_min_ev" in named:
-        gw_lines.append(f'sigma_omega_min_ev   = {float(params["sigma_omega_min_ev"]):g}')
-    elif "sigma_omega_max_ev" in named:
-        gw_lines.append(f'sigma_omega_max_ev   = {float(params["sigma_omega_max_ev"]):g}')
+    elif "sigma_omega_min_ev" in named and params.get("sigma_omega_min_ev") is not None:
+        expert_lines.append(f'sigma_omega_min_ev = {float(params["sigma_omega_min_ev"]):g}')
+    elif "sigma_omega_max_ev" in named and params.get("sigma_omega_max_ev") is not None:
+        expert_lines.append(f'sigma_omega_max_ev = {float(params["sigma_omega_max_ev"]):g}')
     gw_lines.append(f'broadening           = {float(params.get("sigma_regularization_ev", 0.25)):g}')
     if "use_band_extrapolation" in named:
         gw_lines.append(f'band_extrapolation   = {"true" if params["use_band_extrapolation"] else "false"}')
@@ -1470,14 +1723,13 @@ def migrate_ini_to_toml(in_path: str) -> str:
         gw_lines.append('relativity           = "4c"')
     if "screening_diagrams" in named and params.get("screening_diagrams") == "w_bse":
         gw_lines.append('screening            = "bse_ladder"')
-    if "restart" in named:
-        rmode = str(params.get("_restart_mode") or ("on" if params["restart"] else "off")).lower()
-        if rmode in ("auto", "do_preprocessing"):
-            gw_lines.append(f'restart              = "{rmode}"')
-        else:
-            gw_lines.append(f'restart              = {"true" if params["restart"] else "false"}')
-    if "do_preprocessing" in named:
-        gw_lines.append(f'do_preprocessing     = {"true" if params["do_preprocessing"] else "false"}')
+    rmode = str(params.get("_restart_mode") or ("on" if params.get("restart") else "off")).lower()
+    if rmode in ("auto", "do_preprocessing"):
+        gw_lines.append(f'restart              = "{rmode}"')
+    elif "do_preprocessing" in named and params.get("do_preprocessing") and not params.get("restart"):
+        gw_lines.append('restart              = "do_preprocessing"')
+    elif "restart" in named:
+        gw_lines.append(f'restart              = {"true" if params["restart"] else "false"}')
     if "write_zeta_file" in named:
         gw_lines.append(f'write_zeta           = {"true" if params["write_zeta_file"] else "false"}')
     if "write_wfn_h5" in named:

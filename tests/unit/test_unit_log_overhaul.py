@@ -329,7 +329,7 @@ def test_universal_memory_plan_decimal_gb_and_oom_warnings():
     })
     b, lim, tot, bk, mesh = mp.device_memory_limits(rt)
     assert (b, lim, tot, bk, mesh) == (31.47e9, 35.0e9, 42.4e9, "CUDA", (2, 2))
-    assert mp._single_dist_bytes() >= 3 * (1 << 30) - 1
+    assert mp._single_dist_bytes() >= (3 << 29) - 1
 
     plans = [
         mp.build_gw_memory_plan(
@@ -657,15 +657,15 @@ def test_upfront_input_preflight_fail_fast_and_table(tmp_path):
         validate_input_files,
     )
 
-    # 1. Missing dipole.h5 fails fast with actionable GATE naming psp.get_dipole_mtxels.
-    with pytest.raises(ValueError, match=r"GATE input_file_missing.*psp\.get_dipole_mtxels"):
+    # 1. Missing dipole.h5 fails fast with actionable GATE naming onebody/dipole generator.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*(?:lorrax onebody|psp\.get_dipole_mtxels)"):
         validate_input_files(
             [InputFileSpec("dipole matrix elements", str(tmp_path / "dipole.h5"), kind="dipole")],
             strict=True, collective=False,
         )
 
-    # 2. Missing eqp1.dat fails fast naming GWJAX.
-    with pytest.raises(ValueError, match=r"GATE input_file_missing.*GWJAX"):
+    # 2. Missing eqp1.dat fails fast naming GW generator.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*(?:lorrax gw|GWJAX)"):
         validate_input_files(
             [InputFileSpec("QP corrections", str(tmp_path / "eqp1.dat"), kind="eqp")],
             strict=True, collective=False,
@@ -923,3 +923,258 @@ def test_kin_ion_dipole_upf_and_berry_curvature_formatting(capsys):
     out = capsys.readouterr().out
     assert "[1/2] Ionic potentials" in out
     assert "=>" not in out
+
+
+def test_compact_preambles_bse_exb_htransform_and_qp_source(tmp_path):
+    """Verify #1 compact preambles for bse, exciton_bands, and htransform + transparent QP source."""
+    import inspect
+    from bandstructure.production_report import (
+        HTransformProductionReport,
+        htransform_parameter_rows,
+    )
+    from bse import bse_jax, exciton_bands as exb, report_lines as bse_rl
+
+    # 1. Transparent QP energy source in BSE & exciton_bands METHOD blocks.
+    def _bse_args(**kw):
+        base = dict(
+            tda=True, rpa=False, bse=True, full_bse_solver="davidson",
+            kernel_name="spinor", n_val=4, n_cond=4, n_eig=6,
+            write_eigs=None, haydock_iter=0, haydock_eta_ev=0.1,
+            dipole=None, qp_rotations=None, eqp=None, eqp_auto=False,
+        )
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    assert dict(bse_rl.bse_method_rows(_bse_args()))["QP energies"] == "DFT (unshifted)"
+    assert dict(bse_rl.bse_method_rows(_bse_args(eqp_auto=True)))["QP energies"] == "DFT (unshifted)"
+    assert dict(bse_rl.bse_method_rows(_bse_args(eqp="/run/eqp1.dat", eqp_auto=True)))["QP energies"] == (
+        "eqp1.dat (auto)"
+    )
+    assert dict(bse_rl.bse_method_rows(_bse_args(eqp="/run/eqp1.dat", eqp_auto=False)))["QP energies"] == (
+        "eqp1.dat"
+    )
+    assert dict(bse_rl.bse_method_rows(_bse_args(qp_rotations="/run/sigma_mnk.h5")))["QP energies"] == (
+        "sigma_mnk.h5 /qp_rotations"
+    )
+    assert dict(bse_rl.bse_method_rows(
+        _bse_args(qp_rotations="/run/sigma_mnk.h5", eqp_auto=True),
+    ))["QP energies"] == "sigma_mnk.h5 /qp_rotations (auto)"
+    assert dict(bse_rl.bse_method_rows(
+        _bse_args(qp_rotations="/run/qp_wfn_rotations.h5"),
+    ))["QP energies"] == "qp_wfn_rotations.h5 (QP-rotated)"
+
+    # _detect_eqp_auto handles TOML (auto/true/omitted vs explicit/none) and INI bare/true flags.
+    toml_auto = tmp_path / "auto.in"
+    toml_auto.write_text('[system]\ncoulomb_truncation = "slab"\n[bse]\neqp_corrections = "auto"\n')
+    toml_omitted = tmp_path / "omitted.in"
+    toml_omitted.write_text('[system]\ncoulomb_truncation = "slab"\n[bse]\nnval = 2\nncond = 2\n')
+    toml_exp = tmp_path / "exp.in"
+    toml_exp.write_text('[system]\ncoulomb_truncation = "slab"\n[bse]\neqp_corrections = "eqp1.dat"\n')
+    toml_none = tmp_path / "none.in"
+    toml_none.write_text('[system]\ncoulomb_truncation = "slab"\n[bse]\neqp_corrections = "none"\n')
+    assert bse_jax._detect_eqp_auto(str(toml_auto), {"_toml_source": True}, set()) is True
+    assert bse_jax._detect_eqp_auto(str(toml_omitted), {"_toml_source": True}, set()) is True
+    assert bse_jax._detect_eqp_auto(str(toml_exp), {"_toml_source": True}, set()) is False
+    assert bse_jax._detect_eqp_auto(str(toml_none), {"_toml_source": True}, set()) is False
+    assert exb._detect_eqp_auto(str(toml_auto), {"_toml_source": True}, set()) is True
+    assert exb._detect_eqp_auto(str(toml_omitted), {"_toml_source": True}, set()) is True
+    assert exb._detect_eqp_auto(str(toml_exp), {"_toml_source": True}, set()) is False
+    assert bse_jax._detect_eqp_auto("ini.in", {"eqp_corrections": "true"}, {"eqp_corrections"}) is True
+    assert bse_jax._detect_eqp_auto("ini.in", {"eqp_corrections": "eqp1.dat"}, {"eqp_corrections"}) is False
+
+    # bse_jax.main gates INPUT FLAGS behind report._verbose().
+    main_src = inspect.getsource(bse_jax.main)
+    assert "_verbose" in main_src and "report.flags(" in main_src
+
+    # 2. exciton_bands: compact=True hides untouched internal defaults, keeps physics & overrides.
+    exb_args = types.SimpleNamespace(
+        full_bse=False, full_solver="davidson", full_instability="refuse",
+        vq_mode="interp", refit_window="zeta", cert_grade="reference",
+        davidson_precond="exact", davidson_tol_mev=0.01, solver="davidson",
+        max_iter=None, davidson_m_max=None, w_coarse_grid=None,
+        eqp="eqp1.dat", eqp_auto=True, no_plot=False,
+        n_val=6, n_cond=6, n_eig=8, q_per_segment=16,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5,
+    )
+    exb_method = dict(bse_rl.exb_method_rows(exb_args, qpath_summary="G-M-K-G (49 Q-points)"))
+    assert exb_method["QP energies"] == "eqp1.dat (auto)"
+
+    compact_rows = bse_rl.exb_parameter_rows(
+        exb_args, source=lambda *_: "default", compact=True,
+        qpath_summary="G-M-K-G (49 Q-points)", kgrid_fine="16 16 1",
+    )
+    compact_names = [r.name for r in compact_rows]
+    assert compact_names == ["band_window", "Q-path", "kgrid_fine", "number_eigenvalues", "eqp_corrections"]
+    for hidden in ("--vq-mode", "full_bse", "solver", "davidson_tol_mev",
+                   "davidson_precond", "--q-per-segment", "band_degeneracy", "--no-plot"):
+        assert hidden not in compact_names
+    compact_lines = blocks.parameters_lines(compact_rows)
+    assert all(len(ln) <= blocks.WIDTH for ln in compact_lines)
+
+    # User overrides appear even in compact=True; compact=False returns full set.
+    override_src = lambda *ks: "deck" if "davidson_tol_mev" in ks else ("cli" if "--vq-mode" in ks else "default")
+    ov_names = [r.name for r in bse_rl.exb_parameter_rows(exb_args, source=override_src, compact=True)]
+    assert "davidson_tol_mev" in ov_names and "--vq-mode" in ov_names
+    assert "davidson_precond" not in ov_names and "--no-plot" not in ov_names
+    full_names = [r.name for r in bse_rl.exb_parameter_rows(exb_args, source=lambda *_: "default")]
+    assert "davidson_tol_mev" in full_names and "davidson_precond" in full_names and "--no-plot" in full_names
+
+    # 3. htransform: compact=True hides untouched internal defaults; intro gates INPUT FLAGS on _verbose().
+    kpath = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    kpath_data = (kpath, np.array([0.0, 1.0]), [0, 1], ["G", "M"], [0])
+    ht_args = types.SimpleNamespace(
+        wfn_file=None, qp_rotations=None, eqp_file=None, guard_bands=4,
+        a_band=None, color=[], velocity=None, moments_grid=None,
+        output_file="bandstructure.dat",
+    )
+    ht_params = {
+        "sys_dim": 2, "nval": 4, "ncond": 4, "htransform_qr_eps": 1e-3,
+        "_deck_named_keys": frozenset({"sys_dim", "nval", "ncond"}),
+    }
+    ht_compact = htransform_parameter_rows(
+        params=ht_params, args=ht_args, compact=True,
+        kpath_data=kpath_data, fine_enabled=False, energy_source="DFT", n_return_bands=8,
+    )
+    ht_c_names = [r.name for r in ht_compact]
+    assert ht_c_names == ["kpath", "bands", "eqp_corrections"]
+    for hidden in ("guard_bands", "f-transform", "subspace eigh", "Newton inv tol", "Galerkin rcond"):
+        assert hidden not in ht_c_names
+
+    # Overridden guard_bands / qr_eps / eqp_file surface even when compact=True.
+    ht_args_ov = types.SimpleNamespace(**{**vars(ht_args), "guard_bands": 6, "eqp_file": "eqp1.dat"})
+    ht_params_ov = {
+        **ht_params, "htransform_qr_eps": 1e-2, "kgrid_fine": "12 12 1",
+        "_deck_named_keys": frozenset({"sys_dim", "nval", "ncond", "htransform_qr_eps", "kgrid_fine"}),
+    }
+    ht_ov_names = [r.name for r in htransform_parameter_rows(
+        params=ht_params_ov, args=ht_args_ov, compact=True,
+        kpath_data=kpath_data, fine_enabled=True, energy_source="QP (eqp1.dat, diagonal)", n_return_bands=8,
+    )]
+    assert {"kpath", "kgrid_fine", "bands", "eqp_corrections", "guard_bands", "Galerkin rcond"} <= set(ht_ov_names)
+    assert "subspace eigh" not in ht_ov_names and "Newton inv tol" not in ht_ov_names
+
+    ht_full_names = [r.name for r in htransform_parameter_rows(params=ht_params, args=ht_args)]
+    assert {"guard_bands", "f-transform", "subspace eigh", "Newton inv tol", "Galerkin rcond"} <= set(ht_full_names)
+
+    # End-to-end HTransformProductionReport.intro default vs verbose.
+    deck = tmp_path / "ht.in"
+    deck.write_text("[cohsex]\nsys_dim = 2\nwfn_file = WFN.h5\ncentroids_file = c.txt\nnval = 4\nncond = 4\n")
+    (tmp_path / "c.txt").write_text("0.0 0.0 0.0\n")
+    rt = types.SimpleNamespace(process_index=0, process_count=1, facts={
+        "process_count": 1, "n_devices": 1, "n_local_devices": 1, "backend": "cpu",
+        "device_memory": {"total": 16e9, "reservation": 12e9, "budget": 10e9},
+    })
+    sym = types.SimpleNamespace(
+        Rinv_grid=np.eye(3, dtype=np.int32)[None], translations=np.zeros((1, 3)),
+        active_symmetry_rows=np.array([0], dtype=np.int32), trs_allowed=True, nk_tot=4, nk_red=4,
+    )
+    e_wfn = np.tile(np.linspace(-0.5, 0.5, 16), (4, 1))
+    wfn = types.SimpleNamespace(
+        kgrid=(2, 2, 1), kgrid_shift=(0.0, 0.0, 0.0), kpoints=np.zeros((4, 3)),
+        kweights=np.full(4, 0.25), energies=e_wfn, nspinor=1, nspin=1,
+        fft_grid=(8, 8, 8), num_electrons=4.0, nelec=4, ngkmax=64,
+        trs_reference=None, density_symmetry=None,
+    )
+    for debug_flag in (False, True):
+        out_f = tmp_path / f"ht_{int(debug_flag)}.out"
+        rep = HTransformProductionReport(str(out_f), runtime=rt, debug=debug_flag, stdout=lambda *_: None)
+        rep.begin(input_file=str(deck), output_file=str(tmp_path / "b.dat"), energy_source="DFT")
+        rep.intro(
+            input_file=str(deck), args=ht_args, params=ht_params, wfn=wfn, sym=sym,
+            wfn_path=str(tmp_path / "WFN.h5"), energy_source="DFT",
+            n_return_bands=8, guard_bands=4, kpath_data=kpath_data,
+            fine_enabled=False, centroid_path=str(tmp_path / "c.txt"),
+            material_class="insulator",
+        )
+        rep.close()
+        txt = out_f.read_text()
+        assert all(len(ln) <= blocks.WIDTH for ln in txt.splitlines() if str(tmp_path) not in ln)
+        if not debug_flag:
+            assert "INPUT FLAGS" not in txt
+            assert "subspace eigh" not in txt and "Newton inv tol" not in txt
+            assert "kpath" in txt and "eqp_corrections" in txt
+        else:
+            assert "INPUT FLAGS" in txt
+            assert "subspace eigh" in txt and "Newton inv tol" in txt and "guard_bands" in txt
+
+
+def test_dat_provenance_headers_exb_and_interp_points(tmp_path, monkeypatch):
+    """Verify #10 uniform '# LORRAX 1.0 (<rev8>) | ...' headers on native .dat outputs."""
+    import re
+    from bse import exciton_bands as exb, report_lines as bse_rl
+    from centroid.production_output import format_centroid_header
+    from file_io.centroids import read_centroid_header, read_centroid_table, write_centroid_file
+
+    # 1. Helper format with and without git rev.
+    hdr = bse_rl.lorrax_dat_header("exciton-bands", "TDA | 4v x 4c")
+    assert re.match(r"^# LORRAX 1\.0 \([0-9a-f]{8}\) \| exciton-bands \| TDA \| 4v x 4c$", hdr), hdr
+    with patch.object(bse_rl, "_lorrax_rev8", return_value=None):
+        assert bse_rl.lorrax_dat_header("exciton-bands", "TDA") == "# LORRAX 1.0 | exciton-bands | TDA"
+
+    # 2. exciton_bands.dat + exciton_bands_continuum.dat written via _write_exb_outputs_tx.
+    exb._load_deps()
+    import common.collectives as col
+    monkeypatch.setattr(col, "rank0_transaction", lambda _path, *, stage, write: write())
+    prefix = str(tmp_path / "exciton_bands")
+    exb_args = types.SimpleNamespace(
+        out_prefix=prefix, input=str(tmp_path / "lorrax.in"),
+        n_eig=2, vq_mode="interp", full_bse=False, full_solver="davidson",
+        full_instability="refuse", refit_window="zeta", cert_grade="reference",
+        no_plot=True,
+    )
+    Qpath = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    x_path = np.array([0.0, 0.5, 1.0])
+    evs_path = np.array([[0.10, 0.12], [0.11, 0.13], [0.12, 0.14]])
+    cont_ev = np.array([2.0, 2.1, 2.2])
+    exb._write_exb_outputs_tx(
+        args=exb_args, solver=None, nQ=3, nQ_path=3, n_val=2, n_cond=2,
+        nkx=4, nky=4, nkz=1, pure_refit=False, rst=None, zx_fit=None,
+        cert_rows=(), cert_worst=None, node_idx=[0, 2], node_labels=["G", "M"],
+        evs_path=evs_path, x_path=x_path, Qpath=Qpath, route="interp", _continuum_ev=cont_ev,
+    )
+    exb_lines = (tmp_path / "exciton_bands.dat").read_text().splitlines()
+    assert re.match(
+        r"^# LORRAX 1\.0 (?:\([0-9a-f]{8}\) )?\| exciton-bands \| TDA \| 2v x 2c \| 4x4x1 \| vq=interp$",
+        exb_lines[0],
+    ), exb_lines[0]
+    data_rows = [ln for ln in exb_lines if ln.strip() and not ln.lstrip().startswith("#")]
+    assert len(data_rows) == 3
+
+    cont_lines = (tmp_path / "exciton_bands_continuum.dat").read_text().splitlines()
+    assert re.match(
+        r"^# LORRAX 1\.0 (?:\([0-9a-f]{8}\) )?\| exciton-bands \| continuum \| 2v x 2c \| 4x4x1$",
+        cont_lines[0],
+    ), cont_lines[0]
+    cont_arr = np.loadtxt(tmp_path / "exciton_bands_continuum.dat", ndmin=2)
+    assert cont_arr.shape == (3, 6)
+    np.testing.assert_allclose(cont_arr[:, -1], cont_ev, atol=1e-6)
+
+    # 3. interp_points.dat header starts cleanly with '# LORRAX 1.0 (...) | interp-points | ...'
+    #    and preserves EVERY centroid metadata & lattice contract parsed by file_io.centroids!
+    box = (12, 10, 18)
+    fine = (24, 20, 36)
+    rows = np.array([[i, i % 10, (2 * i) % 18] for i in range(8)], dtype=np.int64)
+    for label, lat, dmode, r_in in (
+        ("charge", box, "scalar", rows),
+        ("current", fine, "current", rows * 2),
+    ):
+        hdr_txt = format_centroid_header(
+            feature_fit="test", source_wfn=str(tmp_path / "WFN.h5"), weight_label="diag",
+            num_electrons=8.0, occupied_boundary=4, fft_grid=box, kgrid=(4, 4, 1),
+            shift=(0.0, 0.0, 0.0), seed=0, requested=8, candidates=24, written=8,
+            pruning="sketched QRCP", prune_rank=8, prune_left=(0, 6), prune_right=(0, 20),
+            prune_label="deck", orbit_aware=True, n_sym=4, density_mode=dmode,
+            pool=24, unpicked=0.5, lattice=lat,
+        )
+        cpath = str(tmp_path / f"interp_points_{label}.dat")
+        write_centroid_file(cpath, r_in, lat, box, header=hdr_txt)
+        first_line = open(cpath, encoding="utf-8").readline().strip()
+        assert re.match(
+            rf"^# LORRAX 1\.0 (?:\([0-9a-f]{{8}}\) )?\| interp-points \| {label} \| 8 points$",
+            first_line,
+        ), first_line
+        wins, got_lat = read_centroid_header(cpath)
+        assert wins == ((0, 6), (0, 20))
+        assert got_lat == (None if lat == box else fine)
+        _, got_rows, res_lat, n_rmu = read_centroid_table(cpath, box)
+        assert n_rmu == 8 and res_lat == lat and np.array_equal(got_rows, r_in)

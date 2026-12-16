@@ -474,18 +474,13 @@ def resolve_mesh(mesh=None, *, axis_names=("x", "y")):
     total = len(devices)
     s = math.isqrt(total)
     if s * s != total:
+        lo, hi = s * s, (s + 1) * (s + 1)
         raise RuntimeError(
-            f"resolve_mesh: this run has {total} devices over "
-            f"{process_count()} process(es), and {total} is not a perfect "
-            f"square.  Only square 2-D meshes are supported (repo "
-            f"docs/architecture/decisions.md, 2026-08-01) — request "
-            f"{s * s} processes (a {s}x{s} mesh) or {(s + 1) * (s + 1)} "
-            f"(a {s + 1}x{s + 1} mesh).  Idle-rank truncation to {s}x{s} is "
-            f"not implemented: under JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi, "
-            f"communicator creation is collective over MPI_COMM_WORLD, so "
-            f"the {total - s * s} out-of-mesh rank(s) would deadlock the "
-            f"in-mesh ranks at their first collective (see the resolve_mesh "
-            f"docstring for the full argument).")
+            f"LORRAX requires a square number of ranks/GPUs (P = 1, 4, 9, 16, 25, ...); "
+            f"got world_size={total} ({process_count()} process(es)). "
+            f"Fix: launch with -n {lo} ({s}x{s}) or -n {hi} ({s + 1}x{s + 1}) "
+            f"(e.g. -n 1, 4, 9, 16, ...)."
+        )
     built = _require_addressable(
         Mesh(np.asarray(devices).reshape(s, s), axis_names=key),
         origin="resolve_mesh")

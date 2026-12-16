@@ -235,9 +235,16 @@ def test_bse_exciton_bands_preflight_refusals_help_downfold_and_zeta_intro(tmp_p
     monkeypatch.setattr(mp, "device_memory_limits", lambda _rt: (8e9, 10e9, 12e9, "CPU", (1, 1)))
     monkeypatch.setattr(mp, "build_exciton_bands_memory_plan", lambda **_k: SimpleNamespace())
 
+    flags_calls = []
+    compact_calls = []
+    monkeypatch.setattr(exb, "exb_parameter_rows", lambda *_a, **kw: compact_calls.append(kw.get("compact")) or ())
+
     class _FakeReport:
         runtime = None
-        def flags(self, *_a, **_k): pass
+        def __init__(self, verbose: bool = False):
+            self._v = verbose
+        def _verbose(self): return self._v
+        def flags(self, *a, **k): flags_calls.append(a)
         def heading(self, *_a, **_k): pass
         def emit_lines(self, *_a, **_k): pass
         def parameters(self, *_a, **_k): pass
@@ -258,13 +265,21 @@ def test_bse_exciton_bands_preflight_refusals_help_downfold_and_zeta_intro(tmp_p
         deck_named=frozenset(),
     )
     exb._emit_exb_intro(
-        _FakeReport(), fake_args, {}, fake_wfn, fake_sym,
+        _FakeReport(verbose=False), fake_args, {}, fake_wfn, fake_sym,
         str(tmp_path / "WFN.h5"), str(tmp_dir / "restart.h5"),
         fake_plan, "G-X", 4, zeta_path=str(zeta_h5),
     )
+    assert flags_calls == [] and compact_calls == [True]
     zeta_specs = [s for s in captured_specs if getattr(s, "kind", None) == "zeta"]
     assert len(zeta_specs) == 1
     assert zeta_specs[0].path == str(zeta_h5)
+
+    exb._emit_exb_intro(
+        _FakeReport(verbose=True), fake_args, {}, fake_wfn, fake_sym,
+        str(tmp_path / "WFN.h5"), str(tmp_dir / "restart.h5"),
+        fake_plan, "G-X", 4, zeta_path=str(zeta_h5),
+    )
+    assert len(flags_calls) == 1 and compact_calls == [True, False]
 
 
 def test_bse_price_davidson_basis_and_w_plan_admit_against_remaining_room(monkeypatch):

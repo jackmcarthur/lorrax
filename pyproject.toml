@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lorrax"
-version = "0.1.0"
+version = "1.0.0"
 description = "LORRAX: Low-scaling Real-space Real-Axis eXcited state package"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -99,22 +99,6 @@ cuda13 = ["jax[cuda13]>=0.12.0,<0.13.0",
 
 [project.scripts]
 lorrax = "cli:main"
-lorrax-gw = "gw.gw_jax:cli_main"
-gw_jax = "gw.gw_jax:cli_main"
-lorrax-interp-points = "centroid.kmeans_cli:cli_main"
-lorrax-centroids = "centroid.kmeans_cli:cli_main"
-lorrax-onebody = "psp.get_onebody_mtxels:cli_main"
-lorrax-downfold = "gw.downfold_cli:cli_main"
-lorrax-bse = "bse.bse_jax:cli_main"
-lorrax-exciton-bands = "bse.exciton_bands:cli_main"
-lorrax-htransform = "bandstructure.htransform:cli_main"
-lorrax-qe2wfn = "file_io.qe2wfn:cli_main"
-lorrax-dipole = "psp.get_dipole_mtxels:cli_main"
-lorrax-kin-ion = "gw.kin_ion_io:cli_main"
-lorrax-rotate-wfn = "postprocess.rotate_wfn_to_qp:cli_main"
-lorrax-tdgw = "tdagw.tdgw_jax:cli_main"
-lorrax-epsmat = "gw.epsmat_cli:cli_main"
-lorrax-bsemat = "bse.bsemat_cli:cli_main"
 
 # The installed-form source-closure manifest.  Names are distributions and
 # values are their public import packages.  The bare-source form cross-checks this

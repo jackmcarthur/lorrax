@@ -116,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "(charge or current channel; a scalar or spinor GW input file "
                         "-i whose Coulomb settings it reproduces; an "
                         "insulator; the full uniform k grid; an estimate "
-                        "within 85%% of a card), else 'none'; kmeans.out "
+                        "within 85%% of a card), else 'none'; interp_points.out "
                         "says which and why. 'coulomb': after the selection, "
                         "move the orbit-closed "
                         "set downhill in the Coulomb-weighted fit residual "
@@ -191,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "10 eV of the gap, in meV, that the count rule aims "
                         "at: any value from 1 to 10 (default 5; calibrated at "
                         "1, 5 and 10). Sets the predicted N "
-                        "in kmeans.out and the N of 'auto'; an explicit count "
+                        "in interp_points.out and the N of 'auto'; an explicit count "
                         "is used as given.")
     p.add_argument("--start", choices=("auto", "density", "pool"),
                    default="auto",
@@ -1662,7 +1662,7 @@ def main(argv=None):
     args.stage_specs = list(KMEANS_STAGES) + ([REFINE_STAGE] if args.refine == "coulomb" else [])
     with RunSession(RUNTIME, "interp_points", ScientificProductionReport, report_path,
                     stages=args.stage_specs,
-                    driver="interp_points",
+                    driver="interp-points",
                     purpose="ISDF interpolation-point selection") as run, \
             StageSequence(_stage_total(args)) as stages:
         return _select_and_report(
@@ -1717,7 +1717,7 @@ def _publish_selection(path, sel, header):
 
 
 def _select_and_report(args, run, stages, *, resolved_deck=None):
-    """Select, write the centroid table, and close ``kmeans<suffix>.out``."""
+    """Select, write the centroid table, and close ``interp_points<suffix>.out``."""
     _load_deps()
     # (the compile cache was armed at import, by step 7 of
     # initialize_communicator_stack)
@@ -1796,11 +1796,6 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
             "centroids.header", file=out_file, lines=header.splitlines()))
     stages.end()
 
-    selection_wall = time.perf_counter() - selection_start
-    if process_rank() == 0 and debug_print_enabled():
-        timing.report(title="--- interp_points timing (s) ---",
-                      wall=selection_wall)
-
     counted = sel.counted
     refined = sel.refine is not None
     rule_extra: tuple[tuple[str, str], ...] = ()
@@ -1835,16 +1830,11 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
             plot_density_and_centroids(wfn, rho_plot, centroids_snapped)
 
         rank0_transaction("kmeans_centroids.png", stage="centroid.plot", write=_write_plot)
-    # The shared footer without ``RunSession.complete``: that closes with a
-    # barrier this driver never ran (print-only rule).
-    report.timings(run.stage_rows(), wall=run.wall)
-    report.warnings()
-    report.files(run.file_rows([
+    run.complete(files=[
         ("source wavefunctions", "read", wfn_path),
         *((("input deck", "read", args.input),) if args.input else ()),
         ("ISDF interpolation points", "written", os.path.abspath(out_file)),
-    ]))
-    report.finish(wall=run.wall)
+    ])
     return 0
 
 

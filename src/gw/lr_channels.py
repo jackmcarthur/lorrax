@@ -968,22 +968,24 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
         device_put_process_local_cached, is_host_spill, slice_host_spill,
     )
     from file_io.isdf_header import off_box_lattice
+    from file_io.paths import resolve_interactions_path, resolve_zeta_path
     from .restart_q_storage import deposit_bare_lr_channels, peek_bare_lr_channels
     from .v_q_g_flat import _resolve_ibz_q_list
 
     sys_dim = int(getattr(meta, "sys_dim", 0) or 0)
     if sys_dim not in (2, 3):
         return None
+    tmp_dir = os.path.join(getattr(config, "input_dir", "") or ".", "tmp")
     n_rmu_meta = getattr(meta, "n_rmu", None)
-    zeta_path = os.path.join(getattr(config, "input_dir", "") or ".", "tmp", "zeta_q.h5")
+    zeta_path = resolve_zeta_path(tmp_dir, mu_l=0, for_write=False)
     bare = peek_bare_lr_channels()
     if bare is None and (tensors_filename is not None or bool(getattr(config, "restart", False))):
         cand_restart = tensors_filename
-        if not cand_restart and n_rmu_meta is not None:
-            cand_restart = os.path.join(
-                getattr(config, "input_dir", "") or ".",
-                "tmp",
-                f"isdf_tensors_{int(n_rmu_meta)}.h5",
+        if not cand_restart:
+            cand_restart = resolve_interactions_path(
+                tmp_dir,
+                n_rmu=(int(n_rmu_meta) if n_rmu_meta is not None else None),
+                for_write=False,
             )
         if cand_restart:
             from file_io.restart_bundle import read_bare_lr_channels
@@ -1000,10 +1002,10 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 f"in the restart bundle nor {os.path.basename(zeta_path)} is present",
                 extra=_log_msg(
                     "w0_lr_skipped_no_bare_channels",
-                    found=("bare LR channels", "absent (no W0_lr_bare in restart bundle and no tmp/zeta_q.h5)"),
-                    needs="W0_lr_bare in isdf_tensors_*.h5 or tmp/zeta_q.h5 to build W0_lr for fine-grid BSE (srlr) and downfold",
-                    fix="re-run Stage 1 with write_restart_tensors = true (persists W0_lr_bare even with write_zeta_file = false), "
-                        "keep tmp/zeta_q.h5, or backfill via gw.downfold_run.reconstruct_w0_lr_sidecar",
+                    found=("bare LR channels", "absent (no W0_lr_bare in restart bundle and no tmp/zeta.h5)"),
+                    needs="W0_lr_bare in tmp/interactions.h5 or tmp/zeta.h5 to build W0_lr for fine-grid BSE (srlr) and downfold",
+                    fix="re-run `lorrax gw` in the GW directory (Stage 1 persists W0_lr_bare in tmp/interactions.h5 by default even with write_zeta = false), "
+                        "keep tmp/zeta.h5, or backfill via gw.downfold_run.reconstruct_w0_lr_sidecar",
                 ),
             )
         return None
@@ -1092,7 +1094,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 extra=_log_msg(
                     "w0_lr_skipped_bare_mismatch",
                     found=("bare LR channels", "geometry mismatch with static screening solve"),
-                    needs="W0_lr_bare matching this solve's q-wedge and n_rmu, or tmp/zeta_q.h5",
+                    needs="W0_lr_bare matching this solve's q-wedge and n_rmu, or tmp/zeta.h5",
                     fix="re-run Stage 1 with matching symmetry/centroids or backfill via gw.downfold_run.reconstruct_w0_lr_sidecar",
                 ),
             )

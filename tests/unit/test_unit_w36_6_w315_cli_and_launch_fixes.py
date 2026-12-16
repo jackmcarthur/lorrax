@@ -253,18 +253,17 @@ def test_is_toml_deck_refuses_broken_toml_and_preserves_legacy_ini(tmp_path):
     with pytest.raises(ValueError, match=r"GATE toml_unknown_table.*gww"):
         read_lorrax_input(str(typo_tbl))
 
-    # 4. [interp_points] / [centroids] invalid values refuse with GATE toml_invalid_value.
+    # 4. [interp_points] invalid values refuse with GATE toml_invalid_value.
     for sec, bad_line in (
         ("interp_points", 'refine = "coulmb"'),
         ("interp_points", "refine = true"),
-        ("centroids", 'density_mode = "charge"'),
+        ("interp_points", 'density_mode = "charge"'),
         ("interp_points", "density_mode = 42"),
         ("interp_points", 'n_points = "many"'),
         ("interp_points", "n_points = 0"),
         ("interp_points", "n_points = -10"),
         ("interp_points", "n_points = true"),
-        ("centroids", "n_centroids = 0"),
-        ("centroids", "n_centroids = 12.5"),
+        ("interp_points", "n_points = 12.5"),
     ):
         p = tmp_path / f"bad_{sec}_{abs(hash(bad_line))}.in"
         p.write_text(

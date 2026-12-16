@@ -521,7 +521,11 @@ def test_pyproject_packaging_and_renames_console_script_mapping(monkeypatch):
     assert doc["tool"]["setuptools"]["packages"]["find"] == {"where": ["src"]}
     assert "package-data" not in doc["tool"]["setuptools"]
 
-    expected_scripts = {
+    assert doc["project"]["version"] == "1.0.0"
+    assert doc["project"]["scripts"] == {"lorrax": "cli:main"}
+
+    # main_program() maps every console script basename (including legacy aliases) to its canonical driver module
+    legacy_script_map = {
         "lorrax": "cli:main",
         "lorrax-gw": "gw.gw_jax:cli_main",
         "gw_jax": "gw.gw_jax:cli_main",
@@ -540,11 +544,8 @@ def test_pyproject_packaging_and_renames_console_script_mapping(monkeypatch):
         "lorrax-epsmat": "gw.epsmat_cli:cli_main",
         "lorrax-bsemat": "bse.bsemat_cli:cli_main",
     }
-    assert doc["project"]["scripts"] == expected_scripts
-
-    # main_program() maps every installed console script basename to its canonical driver module
     monkeypatch.setattr(sys.modules["__main__"], "__spec__", None, raising=False)
-    for script_name, target in expected_scripts.items():
+    for script_name, target in legacy_script_map.items():
         mod_name = target.split(":", 1)[0]
         monkeypatch.setattr(sys, "argv", [f"/opt/venv/bin/{script_name}", "-i", "deck.in"])
         assert renames.main_program() == mod_name

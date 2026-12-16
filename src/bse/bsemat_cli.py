@@ -82,9 +82,11 @@ def build_parser():
                          "WFNq_co (the hole leg's coefficient gauge)")
     ap.add_argument("-o", "--output", default="bsemat.h5",
                     help="output file; with several combinations, the <stem><ext> of <stem>_<tag><ext>")
+    ap.add_argument("--report-file", default="bsemat.out",
+                    help="human-readable calculation report (default: bsemat.out; "
+                         "relative paths resolve beside --output)")
     ap.add_argument("--summary", default=None,
-                    help="JSON summary path of a one-file run (default: <output>.json); with several "
-                         "files each gets <file>.json and this path the list of them")
+                    help="optional JSON summary path (none written by default)")
     return ap
 
 
@@ -218,13 +220,28 @@ if __name__ == "__main__":
 from runtime import debug_print, initialize_communicator_stack  # noqa: E402
 
 import json  # noqa: E402
-import time  # noqa: E402
 
 import common.timing as timing  # noqa: E402
 from common.log import get_logger  # noqa: E402
-from runtime.run_session import _record_pre_main  # noqa: E402
+from runtime.run_session import RunSession  # noqa: E402
 
 log = get_logger(__name__)
+
+_BSEMAT_STAGES = (
+    ("Shared setup & head split", [
+        ("imports & restart load", "bsemat.deferred_imports", "bsemat.restart_load"),
+        ("WFN_co read", "bsemat.wfn_co_read"),
+        ("head columns & split", "bsemat.head_columns", "bsemat.head_split"),
+        ("gauge map", "bsemat.gauge_map"),
+    ]),
+    ("Write bsemat.h5 outputs", "bsemat.output", [
+        ("q0 body & psi map", "q0_body", "psi_map"),
+        ("downfold", "downfold"),
+        ("direct kernel rows", "rows"),
+        ("exchange kernel", "exchange"),
+        ("HDF5 write", "write"),
+    ]),
+)
 
 from typing import TYPE_CHECKING  # noqa: E402
 
@@ -263,61 +280,120 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _parameter_rows(a, files) -> list[tuple[str, str, str]]:
+    kernel = "extended" if getattr(a, "extended_kernel", False) else "tda"
+    rows = [
+        ("band window", f"nval={a.n_val}, ncond={a.n_cond}", "deck"),
+        ("kernel", kernel, "deck"),
+        ("exciton_Q", " ".join(f"{x:g}" for x in a.exciton_Q), "deck"),
+        ("outputs", f"{len(files)} file(s)", "CLI"),
+    ]
+    if a.bgw_eps:
+        rows.append(("bgw_eps", a.bgw_eps, "CLI"))
+    if a.wfnq_co:
+        rows.append(("wfnq_co", a.wfnq_co, "CLI"))
+    return rows
+
+
 def main(argv=None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
     kernel_settings(ap, a, argv)
     files = file_combinations(ap, a)
     _ensure_runtime()
-    _t_main = time.perf_counter()
-    _pre_main = timing.process_elapsed_s()
-    timing.reset()
-    _record_pre_main(RUNTIME, "bsemat", _pre_main)    # bsemat.runtime_stack.<phase>, bsemat.imports
+
+    out_dir = os.path.dirname(os.path.abspath(a.output)) or os.getcwd()
+    report_path = (
+        os.path.abspath(a.report_file)
+        if os.path.isabs(a.report_file)
+        else os.path.join(out_dir, a.report_file)
+    )
+
+    from common.preprocessing_output import ScientificProductionReport, StageSequence
     from .bse_ring_comm import create_mesh_2d
     from .bsemat_export import output_spec, run_bsemat_exports
+
     outputs = [output_spec(f["path"], extended=f["kernel"] == "extended",
                            use_gauge_map=f["gauge"] == "map",
                            q0_body=f["q0_body"].replace("-", "_"), q0_vector=a.q0_vector,
                            mu_small=mu_small_of(f["mu_small"], a.n_val + a.n_cond),
                            downfold_rcond=a.downfold_rcond)
                for f in files]
-    ss = run_bsemat_exports(input_file=a.input, wfn_co=a.wfn_co, n_val=a.n_val, n_cond=a.n_cond,
-                            bgw_eps=a.bgw_eps, outputs=outputs, exciton_Q=a.exciton_Q,
-                            wfnq_co=a.wfnq_co, mesh_xy=create_mesh_2d())
-    wall = time.perf_counter() - _t_main + (_pre_main or 0.0)
-    startup = {r["name"][len("bsemat."):]: float(r["inclusive"]) for r in timing.records()
-               if r["depth"] == 0 and (r["name"] == "bsemat.imports"
-                                       or r["name"].startswith("bsemat.runtime_stack."))}
-    from common.collectives import _reserve_staging_path, rank0_transaction
 
-    def _atomic_json(path: str, payload) -> None:
-        staging = _reserve_staging_path(path)
-        try:
-            with open(staging, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=1, default=str)
-            os.replace(staging, path)
-        except BaseException:
-            try:
-                os.unlink(staging)
-            except OSError:
-                pass
-            raise
+    with RunSession(
+        RUNTIME,
+        "bsemat",
+        ScientificProductionReport,
+        report_path,
+        stages=_BSEMAT_STAGES,
+        driver="bsemat",
+        purpose="BerkeleyGW bsemat.h5 export",
+    ) as run, StageSequence(1) as stages:
+        report = run.report
+        report.begin(input_file=a.input)
+        report.devices(mesh_role="basis axes X x Y")
+        report.parameters(_parameter_rows(a, files))
 
-    def _write_receipts():
-        timing.report(print_fn=log.info, title="--- bsemat timing (s) ---", max_depth=1, wall=wall)
+        stages.begin(1, "Export BerkeleyGW bsemat.h5", name="bsemat.run")
+        ss = run_bsemat_exports(input_file=a.input, wfn_co=a.wfn_co, n_val=a.n_val, n_cond=a.n_cond,
+                                bgw_eps=a.bgw_eps, outputs=outputs, exciton_Q=a.exciton_Q,
+                                wfnq_co=a.wfnq_co, mesh_xy=create_mesh_2d())
+        stages.result(f"Wrote {len(ss)} bsemat file(s)")
+        stages.end()
+
+        result_rows: list[tuple[str, str]] = []
+        file_rows: list[tuple[str, str, str]] = [
+            ("producer GW deck", "read", os.path.abspath(a.input)),
+            ("coarse WFN", "read", os.path.abspath(a.wfn_co)),
+        ]
+        if a.bgw_eps:
+            file_rows.append(("BerkeleyGW epsmat", "read", os.path.abspath(a.bgw_eps)))
+        if a.wfnq_co:
+            file_rows.append(("shifted coarse WFNq", "read", os.path.abspath(a.wfnq_co)))
         for s in ss:
-            s["stages"]["startup"] = startup
-            s["wall_process_s"] = wall
-            path = a.summary if a.summary and len(ss) == 1 else os.path.splitext(s["out_path"])[0] + ".json"
-            _atomic_json(path, s)
-            log.info(f"[bsemat] wrote {s['out_path']} in {s['wall_total_s']:.1f} s from the load "
-                     f"(own stages {sum(s['stages']['output'].values()):.1f} s, rows "
-                     f"{s['wall_rows_s']:.1f} s, peak device {s['peak_device_bytes'] / 2**30:.2f} GiB)")
-        if a.summary and len(ss) > 1:
-            _atomic_json(a.summary, ss)
+            own_s = sum(float(v) for v in (s.get("stages", {}).get("output") or {}).values())
+            rows_s = float(s.get("wall_rows_s", 0.0) or 0.0)
+            tot_s = float(s.get("wall_total_s", 0.0) or 0.0)
+            peak_gib = float(s.get("peak_device_bytes", 0) or 0) / (2**30)
+            out_path = str(s["out_path"])
+            result_rows.append((
+                os.path.basename(out_path),
+                f"{tot_s:.1f} s (own {own_s:.1f} s, rows {rows_s:.1f} s, peak {peak_gib:.2f} GiB)",
+            ))
+            file_rows.append(("BerkeleyGW bsemat", "written", os.path.abspath(out_path)))
+        if result_rows:
+            report.results(result_rows)
 
-    target_receipt = a.summary or (os.path.splitext(ss[0]["out_path"])[0] + ".json" if ss else a.output)
-    rank0_transaction(target_receipt, stage="bsemat.receipts", write=_write_receipts)
+        if a.summary:
+            from common.collectives import rank0_atomic_file_transaction
+
+            summary_path = os.path.abspath(a.summary)
+            wall = run.wall
+            startup = {r["name"][len("bsemat."):]: float(r["inclusive"]) for r in timing.records()
+                       if r["depth"] == 0 and (r["name"] == "bsemat.imports"
+                                               or r["name"].startswith("bsemat.runtime_stack."))}
+
+            def _write_summary(staging: str) -> None:
+                for s in ss:
+                    s.setdefault("stages", {})["startup"] = startup
+                    s["wall_process_s"] = wall
+                payload = ss[0] if len(ss) == 1 else ss
+                with open(staging, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=1, default=str)
+
+            def _validate_summary(staging: str) -> None:
+                with open(staging, "r", encoding="utf-8") as fh:
+                    json.load(fh)
+
+            rank0_atomic_file_transaction(
+                summary_path,
+                stage="bsemat.summary_written",
+                write=_write_summary,
+                validate_file=_validate_summary,
+            )
+            file_rows.append(("JSON summary", "written", summary_path))
+
+        run.complete(files=file_rows)
     return 0
 
 

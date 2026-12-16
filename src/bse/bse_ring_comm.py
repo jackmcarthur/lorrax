@@ -128,36 +128,24 @@ def create_mesh_xy(px: int, py: int, devices: Optional[list] = None) -> Mesh:
         raise ValueError(
             f"Requested px*py={px*py} devices, only {len(devices)} available")
     if px * py < len(devices):
-        # The fix field has to be a fix.  ``isqrt`` always returns something,
-        # so an unguarded "request --px s --py s" tells a user on 8 devices to
-        # type the 2x2 they just typed, and "or omit --px/--py" routes to
-        # :func:`create_mesh_2d`, which refuses in different words.  Only a
-        # perfect square has a square mesh to offer at all.
-        s = math.isqrt(len(devices))
-        if s * s == len(devices):
-            fix = (f"Request --px {s} --py {s}, or omit --px/--py and get "
-                   f"that mesh by default "
-                   f"(:func:`create_mesh_xy_from_flags`).")
+        n_dev = len(devices)
+        s = math.isqrt(n_dev)
+        if s * s == n_dev:
+            fix = (
+                f"Fix: pass --px {s} --py {s} (or omit --px/--py to use all "
+                f"{n_dev} ranks/GPUs)."
+            )
         else:
-            fix = (f"{len(devices)} is not a perfect square, so NO --px/--py "
-                   f"names a square mesh over this list and omitting them "
-                   f"refuses too: relaunch on {s * s} devices (a {s}x{s} "
-                   f"mesh) or {(s + 1) * (s + 1)} (a {s + 1}x{s + 1} mesh).  "
-                   f"That is :func:`create_mesh_2d`'s refusal, and it is the "
-                   f"one that applies here.")
+            lo, hi = s * s, (s + 1) * (s + 1)
+            fix = (
+                f"Fix: launch with -n {lo} ({s}x{s}) or -n {hi} ({s + 1}x{s + 1}) "
+                f"(valid counts: -n 1, 4, 9, 16, 25, ...)."
+            )
         raise ValueError(
-            f"create_mesh_xy: a {px}x{py} mesh was requested, but the device "
-            f"list in play has {len(devices)} device(s) over "
-            f"{jax.process_count()} process(es), so {len(devices) - px * py} "
-            f"of them would sit OUTSIDE the mesh.  Idle-rank truncation is "
-            f"not implemented on this stack, for the reason "
-            f"``common.collectives.resolve_mesh`` states: under the "
-            f"production transport JAX_CPU_COLLECTIVES_IMPLEMENTATION=mpi, "
-            f"communicator creation is MPI_Comm_split — collective over "
-            f"MPI_COMM_WORLD — so an out-of-mesh rank that never runs the "
-            f"warm-up jits leaves every in-mesh rank blocked in the split, "
-            f"and psum_replicate / the k-sweep gathers assume mesh size == "
-            f"process count.  " + fix)
+            f"LORRAX requires a square 2D mesh over all launched ranks/GPUs "
+            f"(P = 1, 4, 9, 16, 25, ...); requested {px}x{py}={px * py} "
+            f"with world_size={n_dev} ({jax.process_count()} process(es)). {fix}"
+        )
     # Reuse the run's canonical mesh when the request IS that mesh: since
     # the BSE drivers start with ``runtime.initialize_communicator_stack``
     # (2026-08-01), the canonical square ('x','y') mesh already exists — an
@@ -252,12 +240,13 @@ def create_mesh_2d(devices: Optional[list] = None) -> Mesh:
     n_devices = len(devices)
     s = math.isqrt(n_devices)
     if s * s != n_devices:
+        lo, hi = s * s, (s + 1) * (s + 1)
         raise RuntimeError(
-            f"create_mesh_2d: {n_devices} devices is not a perfect square, "
-            f"and only square 2-D meshes are supported (repo "
-            f"docs/architecture/decisions.md, 2026-08-01).  Request "
-            f"{s * s} (a {s}x{s} mesh) or {(s + 1) * (s + 1)} "
-            f"(a {s + 1}x{s + 1} mesh) processes.")
+            f"LORRAX requires a square number of ranks/GPUs (P = 1, 4, 9, 16, 25, ...); "
+            f"got world_size={n_devices}. "
+            f"Fix: launch with -n {lo} ({s}x{s}) or -n {hi} ({s + 1}x{s + 1}) "
+            f"(e.g. -n 1, 4, 9, 16, ...)."
+        )
 
     return create_mesh_xy(s, s, devices)
 

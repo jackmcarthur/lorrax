@@ -267,7 +267,7 @@ def method_rows(config) -> list[tuple[str, str]]:
 _VERBOSE_ONLY_PARAM_NAMES = frozenset({
     "G cutoffs (zeta / V)",
     "w_accuracy",
-    "head MPA poles",
+    "head rational poles",
     "Coulomb MC avg",
     "minimax_target",
     "Sigma quad eps",
@@ -371,7 +371,7 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
         rows.append(ParameterRow("w_accuracy", tier, src("w_accuracy", "w_qp_window_ev", "w_support_sites_ev")))
         if mpa is not None and getattr(mpa, "n_poles", None) is not None and (head is None or head.correction.value != "off"):
             rows.append(ParameterRow(
-                "head MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
+                "head rational poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
                 "default",
             ))
     elif mode == "cd" and sig is not None:
@@ -792,7 +792,7 @@ def format_head_dft_summary(
     """Format ONE crisp ``<= 92``-col ``[head_dft]`` summary line for insulators or metals."""
     if skipped_source is not None:
         base = os.path.basename(str(skipped_source))
-        prefix = "[head_dft] skipped (reusing certified MPA head from "
+        prefix = "[head_dft] skipped (reusing certified tangential head from "
         avail = WIDTH - len(prefix) - 1
         if len(base) > avail:
             base = base[:max(avail - 3, 1)] + "..."
@@ -1674,7 +1674,7 @@ def tr_odd_sigma_lines(sigma_c_odd_at_dft_ev, *, xc_diag_ev=None,
     kv = [
         ("TR-odd Sigma_c",
          f"max {max_odd:.4e} eV, mean {mean_odd:.4e} eV "
-         f"({'MPA/tangential' if is_pole_route else 'GN-PPM'} ordered residue)"),
+         f"({'tangential' if is_pole_route else 'GN-PPM'} ordered residue)"),
     ]
     if xc_diag_ev is not None:
         xc_abs = np.abs(np.asarray(xc_diag_ev))
@@ -1865,7 +1865,7 @@ _STAGE_OF = (
         "polarizability chi0(z)", "polarizability chi0(z) & W(q,z)",
         "polarizability chi0 (GN-PPM)", "polarizability chi0 (HL-PPM)",
         "static polarizability chi0(0)",
-        "W", "screened W(q, z) & MPA fit", "screened W (GN-PPM)", "screened W (HL-PPM)",
+        "W", "screened W (GN-PPM)", "screened W (HL-PPM)",
         "static screened W(q, 0)", "screened interaction W(q, z)",
         "import BerkeleyGW epsmat",
         "RPA static W(0) rung", "BSE ladder W(q, z) GMRES", "ladder head fit",
@@ -2846,8 +2846,6 @@ class GWProductionReport(ProductionReport):
                 if frac <= 0.0:
                     frac = 0.5 if w_acc == "relaxed" else 1.0
                 n_pole_est = max(1, int(round(frac * n_mu)))
-        elif mode_str == "mpa":
-            n_pole_est = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
         _host_node_tot = None
         _ranks_per_node = None
         if str(platform).upper() != "CPU":
@@ -3467,10 +3465,6 @@ class GWProductionReport(ProductionReport):
                 chi0_label = "polarizability chi0 (HL-PPM)"
                 dyson_label = ("screened W (HL-PPM)" if has_dyson else
                                "screening setup" if has_other_scr else "Screening")
-            elif mode_val == "mpa":
-                chi0_label = "polarizability chi0(z)"
-                dyson_label = ("screened W(q, z) & MPA fit" if has_dyson else
-                               "screening setup" if has_other_scr else "Screening")
             elif mode_val == "tangential":
                 chi0_label = ("chi0(z) quadrature" if float(chi0) < 0.005
                               else "polarizability chi0(z)")
@@ -3515,7 +3509,7 @@ class GWProductionReport(ProductionReport):
                 "Sigma_c HL-PPM freq integration" if mode_val == "hl_ppm" else
                 "Sigma_c full-freq integration"
             )
-            is_dyn_mode = mode_val in ("tangential", "mpa", "gn_ppm", "hl_ppm", None)
+            is_dyn_mode = mode_val in ("tangential", "gn_ppm", "hl_ppm", None)
             sig_rest_label = ("Sigma_c head, at-DFT & I/O"
                               if (is_dyn_mode and float(sig_tau_total + sig_cd) >= 0.005)
                               else "Sigma finalize & I/O")

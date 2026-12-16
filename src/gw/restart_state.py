@@ -13,8 +13,10 @@ Replaces scattered per-stage restart file probes with ONE rank-0 metadata pass
      ``restart = true`` NEVER silently skips generating a missing requested file
      (in particular ``restart = true``, ``write_zeta = true``, ``x_only``
      cleanly backfills ``tmp/zeta.h5`` without touching ``W0_qmunu``).
-  4. Resumable checkpoints (QSGW ``sc_seed/sc_checkpoint.h5``, tangential bank
-     resume, one-shot Sigma checkpoint, and CD chunk checkpoint).
+  4. Resumable checkpoints (QSGW ``tmp/sc_seed/sc_checkpoint.h5`` with legacy
+     ``sc_seed/`` read fallback, tangential bank resume under
+     ``tmp/screening/`` with legacy ``tmp/mpa/`` read fallback, one-shot Sigma
+     checkpoint, and CD chunk checkpoint).
 """
 from __future__ import annotations
 
@@ -75,6 +77,7 @@ class PreprocessingPlan:
     resolved_interp_points_charge: str | None
     resolved_interp_points_current: str | None
     resolved_onebody_path: str | None
+    existing_onebody_groups: tuple[str, ...] = ()
     required_onebody_groups: tuple[str, ...] = ()
 
 
@@ -122,6 +125,91 @@ def parse_restart_mode(raw: Any) -> tuple[RestartMode, bool]:
         f"GATE restart_invalid_value: invalid restart = {raw!r}; "
         "want false, true, 'auto', or 'do_preprocessing'."
     )
+
+
+def resolve_screening_dir(
+    tmp_dir: str | os.PathLike,
+    *,
+    for_write: bool = False,
+    mesh=None,
+) -> str:
+    """Return ``<tmp_dir>/screening`` (canonical 1.0) or legacy ``<tmp_dir>/mpa`` on resume."""
+    base = os.fspath(tmp_dir)
+    canon = os.path.join(base, "screening")
+    if for_write:
+        return canon
+    legacy = os.path.join(base, "mpa")
+
+    def _pick() -> tuple[str, bool]:
+        try:
+            if os.path.isdir(canon) and os.listdir(canon):
+                return canon, False
+        except OSError:
+            pass
+        try:
+            if os.path.isdir(legacy) and os.listdir(legacy):
+                return legacy, True
+        except OSError:
+            pass
+        return canon, False
+
+    if mesh is not None:
+        from file_io.commit_state import rank0_read_payload
+        chosen, is_legacy = rank0_read_payload(
+            base, stage="gw.resolve_screening_dir", read=_pick, mesh=mesh,
+        )
+    else:
+        chosen, is_legacy = _pick()
+    if is_legacy:
+        from file_io.paths import _note_legacy_file
+        _note_legacy_file("tmp/mpa", "tmp/screening")
+    return str(chosen)
+
+
+def resolve_sc_seed_dir(
+    run_dir: str | os.PathLike,
+    *,
+    for_write: bool = False,
+    mesh=None,
+) -> str:
+    """Return ``<run_dir>/tmp/sc_seed`` (canonical 1.0) or legacy ``<run_dir>/sc_seed`` on resume."""
+    base = os.fspath(run_dir)
+    canon = os.path.join(base, "tmp", "sc_seed")
+    if for_write:
+        return canon
+    legacy = os.path.join(base, "sc_seed")
+
+    def _has_seed(d: str) -> bool:
+        if not os.path.isdir(d):
+            return False
+        from file_io.paths import resolve_qp_rotations_path
+        if os.path.isfile(os.path.join(d, "sc_checkpoint.h5")):
+            return True
+        if os.path.isfile(resolve_qp_rotations_path(d)):
+            return True
+        try:
+            return bool(os.listdir(d))
+        except OSError:
+            return False
+
+    def _pick() -> tuple[str, bool]:
+        if _has_seed(canon):
+            return canon, False
+        if _has_seed(legacy):
+            return legacy, True
+        return canon, False
+
+    if mesh is not None:
+        from file_io.commit_state import rank0_read_payload
+        chosen, is_legacy = rank0_read_payload(
+            base, stage="gw.resolve_sc_seed_dir", read=_pick, mesh=mesh,
+        )
+    else:
+        chosen, is_legacy = _pick()
+    if is_legacy:
+        from file_io.paths import _note_legacy_file
+        _note_legacy_file("sc_seed", "tmp/sc_seed")
+    return str(chosen)
 
 
 def _short_path(path: str | None, base_dir: str) -> str:
@@ -236,7 +324,12 @@ def _probe_onebody_component_on_rank0(
                     if not has_pt:
                         continue
                     comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
-                    if not bool(int(comp_val)):
+                    conn_val = (
+                        grp["connection_complete"][()]
+                        if "connection_complete" in grp
+                        else grp.attrs.get("connection_complete", 1)
+                    )
+                    if not bool(int(comp_val)) or not bool(int(conn_val)):
                         return path, DiskStatus.PARTIAL, "incomplete Berry links", "parallel_transport complete=0"
                     b1 = grp["band_stop"][()] if "band_stop" in grp else grp.attrs.get("band_stop", None)
                     nb = int(b1) if b1 is not None else None
@@ -320,8 +413,20 @@ def probe_preprocessing_state(
     ).strip().lower() == "self_consistent"
     raw_hu = getattr(getattr(config, "sc", None), "head_update", "auto")
     head_update = str(getattr(raw_hu, "value", raw_hu) or "auto").strip().lower()
+    raw_keys = {str(k).strip().lower() for k in (getattr(config, "raw_input_keys", ()) or ())}
+    # Before _apply_input_envelope promotes an unnamed QSGW sc_head_update='off'
+    # to 'parallel_transport' (gw_config.py:2790), treat unnamed 'off' as needing PT
+    # on multi-k grids, while honoring explicit head_update = 'off'/'dft_velocity'/'none'.
+    hu_explicit = ("sc_head_update" in raw_keys) or (head_update not in ("off", "auto"))
+    nk_full_hint = int(getattr(sym, "nk_tot", 2) or 2)
     need_pt = bool(
-        is_qsgw and need_dipole and head_update not in ("dft_velocity", "off", "none")
+        is_qsgw
+        and need_dipole
+        and nk_full_hint > 1
+        and (
+            head_update not in ("dft_velocity", "off", "none")
+            or (head_update == "off" and not hu_explicit)
+        )
     )
 
     exact_int_occ = bool(getattr(wfn, "occupations_are_exact_integer", True))
@@ -436,6 +541,8 @@ def probe_preprocessing_state(
         # One-body components (kin_ion, dipole, parallel_transport, optional hall)
         need_ob: list[str] = []
         req_ob: list[str] = []
+        existing_ob_ok: set[str] = set()
+        stale_ob: set[str] = set()
         ob_resolved: str | None = explicit_ob
         default_ob_path = explicit_ob or os.path.join(run_dir, ONEBODY_FILENAME)
         for comp, label, exp_attr, leg_name, min_b, req in (
@@ -464,8 +571,11 @@ def probe_preprocessing_state(
                 act = PlannedAction.REUSE
                 if found_p and (explicit_ob or os.path.basename(found_p) == ONEBODY_FILENAME):
                     ob_resolved = found_p
+                    existing_ob_ok.add(comp)
             else:
                 need_ob.append(comp)
+                if st in (DiskStatus.STALE, DiskStatus.PARTIAL):
+                    stale_ob.add(comp)
                 act = PlannedAction.WILL_RUN if st is DiskStatus.MISSING else PlannedAction.REBUILD
             checks.append(dict(
                 key=f"onebody.{comp}", label=label,
@@ -474,11 +584,60 @@ def probe_preprocessing_state(
                 required=True, mismatch_reason=bad,
             ))
 
+        # Also inspect onebody.h5 for any other valid committed groups (e.g. /hall or
+        # optional groups already computed for the same WFN) so callers rebuilding or
+        # upgrading onebody.h5 know the complete valid group set and never truncate them.
+        ob_disk = default_ob_path
+        if os.path.isfile(ob_disk):
+            try:
+                import h5py
+                from file_io.commit_state import GUARD_SETTLE_S, open_h5_settled
+                with open_h5_settled(ob_disk, "r", settle_s=GUARD_SETTLE_S) as h5:
+                    root_fp = _decode_str(
+                        h5.attrs.get("wfn_fingerprint", h5.attrs.get("prov_wfn_sha256", ""))
+                    ).strip()
+                    fp_ok = (not wfn_fp) or (not root_fp) or (root_fp == wfn_fp)
+                    if _is_committed(h5) and fp_ok:
+                        for extra_c in ("kin_ion", "dipole", "parallel_transport", "hall"):
+                            if extra_c in existing_ob_ok or extra_c in stale_ob or extra_c in need_ob:
+                                continue
+                            if extra_c not in h5 or not isinstance(h5[extra_c], h5py.Group):
+                                continue
+                            grp = h5[extra_c]
+                            if extra_c == "kin_ion" and "kin_ion" in grp:
+                                existing_ob_ok.add(extra_c)
+                            elif extra_c == "dipole" and "dipole_cart" in grp:
+                                existing_ob_ok.add(extra_c)
+                            elif extra_c == "parallel_transport":
+                                has_pt = any(k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft"))
+                                comp_val = grp["complete"][()] if "complete" in grp else grp.attrs.get("complete", 1)
+                                conn_val = (
+                                    grp["connection_complete"][()]
+                                    if "connection_complete" in grp
+                                    else grp.attrs.get("connection_complete", 1)
+                                )
+                                if has_pt and bool(int(comp_val)) and bool(int(conn_val)):
+                                    existing_ob_ok.add(extra_c)
+                            elif extra_c == "hall" and "sigma_H_cart" in grp:
+                                existing_ob_ok.add(extra_c)
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                from common.log import get_logger
+                get_logger(__name__).debug(
+                    "probe_preprocessing_state: skipping extra-group scan of %s (%s)",
+                    ob_disk, exc,
+                )
+
+        existing_ob = [
+            c for c in ("kin_ion", "dipole", "parallel_transport", "hall")
+            if c in existing_ob_ok
+        ]
+
         return dict(
             checks=checks,
             need_c=need_c,
             need_cc=need_cc,
             need_ob=need_ob,
+            existing_ob=existing_ob,
             req_ob=req_ob,
             c_path=None if need_c else c_path,
             cc_path=None if (not bispinor or need_cc) else cc_path,
@@ -503,6 +662,7 @@ def probe_preprocessing_state(
         resolved_interp_points_charge=raw["c_path"],
         resolved_interp_points_current=raw["cc_path"],
         resolved_onebody_path=raw["ob_path"],
+        existing_onebody_groups=tuple(raw["existing_ob"]),
         required_onebody_groups=tuple(raw["req_ob"]),
     )
 
@@ -717,13 +877,13 @@ def probe_restart_state(
                 required=False, mismatch_reason=None,
             ))
 
-        # 4. Tangential screening & poles export
+        # 4. Tangential screening & poles export (tmp/screening/, legacy tmp/mpa/ fallback on resume)
         reuse_tang: str | None = None
         need_export_poles = False
         if is_tangential:
-            mpa_dir = os.path.join(tmp_dir, "mpa")
+            scr_dir = resolve_screening_dir(tmp_dir, for_write=(not want_reuse))
             lbl = "sc_iter0000" if is_qsgw else "oneshot"
-            t_dir = os.path.join(mpa_dir, f"{lbl}_tangential")
+            t_dir = os.path.join(scr_dir, f"{lbl}_tangential")
             model_h5 = os.path.join(t_dir, "model.h5")
             bank_rec = os.path.join(t_dir, "bank_receipt.json")
             if want_reuse and os.path.isfile(model_h5):
@@ -742,7 +902,7 @@ def probe_restart_state(
                 action=t_act.value, required=True, mismatch_reason=None,
             ))
             if write_poles:
-                poles_h5 = os.path.join(mpa_dir, f"{lbl}_poles.h5")
+                poles_h5 = os.path.join(scr_dir, f"{lbl}_poles.h5")
                 p_ok = os.path.isfile(poles_h5)
                 need_export_poles = (not p_ok) or (not want_reuse)
                 checks.append(dict(
@@ -753,10 +913,10 @@ def probe_restart_state(
                     required=True, mismatch_reason=None,
                 ))
 
-        # 5. Checkpoints: SC, one-shot sigma, CD
+        # 5. Checkpoints: SC (tmp/sc_seed/, legacy sc_seed/ fallback on resume), one-shot sigma, CD
         resume_sc: tuple[str, int] | None = None
         if is_qsgw:
-            sc_seed_dir = os.path.join(run_dir, "sc_seed")
+            sc_seed_dir = resolve_sc_seed_dir(run_dir, for_write=(not want_reuse))
             sc_ckpt = os.path.join(sc_seed_dir, "sc_checkpoint.h5")
             sc_seed_rot = resolve_qp_rotations_path(sc_seed_dir)
             if want_reuse and os.path.isfile(sc_ckpt) and os.path.isfile(sc_seed_rot):

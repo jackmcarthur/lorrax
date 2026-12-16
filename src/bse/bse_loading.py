@@ -260,6 +260,29 @@ def _pad_first_two_axes(x: jax.Array, target: int) -> jax.Array:
 
 
 
+def _validate_kgrid_fine_ge_coarse(
+    fine_grid: Optional[tuple[int, int, int]],
+    coarse_grid: tuple[int, int, int],
+) -> None:
+    """Fail fast when any axis of ``kgrid_fine`` is smaller than coarse ``kgrid``."""
+    if fine_grid is None:
+        return
+    coarse = (int(coarse_grid[0]), int(coarse_grid[1]), int(coarse_grid[2]))
+    fine = (int(fine_grid[0]), int(fine_grid[1]), int(fine_grid[2]))
+    smaller = [
+        f"{axis} ({f} < {c})"
+        for axis, f, c in zip(("kx", "ky", "kz"), fine, coarse)
+        if f < c
+    ]
+    if smaller:
+        raise ValueError(
+            f"kgrid_fine {list(fine)} is smaller than coarse kgrid {list(coarse)} "
+            f"along {', '.join(smaller)}. "
+            f"Fix: set kgrid_fine >= {list(coarse)} on every axis in lorrax.in "
+            f"(or remove kgrid_fine to run on the coarse grid)."
+        )
+
+
 def load_bse_data_from_restart_sharded(
     restart_file: str,
     n_val: Optional[int] = 4,
@@ -541,6 +564,7 @@ def load_bse_data_from_restart_sharded(
     fine_shift = (0., 0., 0.) if native_grid_only else _resolve_kgrid_fine_shift(input_file)
     if fine_grid is None and any(fine_shift):
         raise ValueError("kgrid_fine_shift shifts kgrid_fine, which the deck does not set")
+    _validate_kgrid_fine_ge_coarse(fine_grid, (nkx, nky, nkz))
     densify_pending = (fine_grid is not None
                        and (fine_grid != (nkx, nky, nkz) or any(fine_shift)))
     if densify_pending and w_series == "w_bse":

@@ -11,10 +11,10 @@ ncond = 22
 sigma_omega_range = [-65.0, 14.0]    # eV rel. midgap; covers Mo 4s semicore (-61.7 eV) through band 48 (+10.9 eV)
 broadening = 0.25                    # eV; in real-axis GW, (omega_max - omega_min) / broadening governs minimax node count and Sigma runtime
 band_extrapolation = false
-centroids_file = "centroids.txt"     # explicit because 01-run_epsilon.run symlinks centroids.txt -> centroids_frac_<N>.txt
+interp_points_file = "centroids.txt" # explicit because 01-run_epsilon.run symlinks centroids.txt -> interp_points.dat
 
-[centroids]
-n_centroids = 1000
+[interp_points]
+n_points = 1000
 seed = 42
 fit_window = "0:48,0:200"
 

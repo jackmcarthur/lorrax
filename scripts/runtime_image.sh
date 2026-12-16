@@ -158,13 +158,22 @@ cmd_restore() {
     tree=$(_meta "$archive" tree); bytes=$(_meta "$archive" bytes); id=$(_meta "$archive" id)
     parent=$(dirname "$tree"); base=$(basename "$tree"); uid=$(id -u)
     IMAGE_TREE=$tree
-    if [ ! -e "$parent" ]; then
-        mkdir -p "$parent" 2>/dev/null || true
-        [ -d "$parent" ] && chmod 1777 "$parent" 2>/dev/null || true
-    elif [ -d "$parent" ] && [ -O "$parent" ]; then
-        case "$parent" in
-            */lorrax-rt) chmod 1777 "$parent" 2>/dev/null || true ;;
-        esac
+    local shared_parent=0
+    case "$parent" in
+        */lorrax-"$(_user)") shared_parent=0 ;;
+        *) shared_parent=1 ;;
+    esac
+    if ((shared_parent)); then
+        if [ ! -e "$parent" ]; then
+            mkdir -p "$parent" 2>/dev/null || true
+            [ -d "$parent" ] && chmod 1777 "$parent" 2>/dev/null || true
+        elif [ -d "$parent" ] && [ -O "$parent" ]; then
+            case "$parent" in
+                */lorrax-rt) chmod 1777 "$parent" 2>/dev/null || true ;;
+            esac
+        fi
+    else
+        mkdir -p -m 700 "$parent" 2>/dev/null || true
     fi
     if [ ! -d "$parent" ]; then
         _die "cannot create $parent on $(hostname), the node-local path this image was built at; reinstall with install_deps.sh --node-dir <a directory every compute node has>"
@@ -249,24 +258,24 @@ cmd_restore() {
     rm -f "$local_copy"
     [ -d "$tmp/$base" ] || _die "$archive does not hold $base/"
     echo "$id" > "$tmp/$base/.lorrax-image"
-    # Pre-create libcudart.so launch shim inside the immutable image before
-    # chmod a+rX so other group members never need write access to $IMAGE_TREE.
+    # Pre-create launch/libcudart.so inside the extracted tree before chmod a+rX
+    # and publishing so read-only group users never need write permission to $IMAGE_TREE/launch.
     local _cudart
-    for _cudart in "$tmp/$base/lorrax/.venv"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
+    for _cudart in "$tmp/$base"/lorrax/.venv/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
         [ -e "$_cudart" ] || continue
         mkdir -p "$tmp/$base/launch"
-        ln -sfn "$tree/${_cudart#"$tmp/$base/"}" "$tmp/$base/launch/libcudart.so" 2>/dev/null || true
+        ln -sfn "../${_cudart#"$tmp/$base/"}" "$tmp/$base/launch/libcudart.so" 2>/dev/null || true
         break
     done
     chmod -R a+rX "$tmp/$base" 2>/dev/null || true
     [ "$dest" = "$parent" ] || rm -rf "$dest/$base" 2>/dev/null || true
-    if ! mv -T "$tmp/$base" "$dest/$base" 2>/dev/null; then
-        rm -rf "$tmp"
-        if [ "$(cat "$dest/$base/.lorrax-image" 2>/dev/null)" != "$id" ]; then
-            _die "failed to publish $dest/$base for image $id"
-        fi
-    else
+    if mv -T "$tmp/$base" "$dest/$base" 2>/dev/null; then
         rmdir "$tmp" 2>/dev/null || rm -rf "$tmp"
+    else
+        # Another user/rank published the same release id concurrently.
+        rm -rf "$tmp"
+        [ "$(cat "$dest/$base/.lorrax-image" 2>/dev/null)" = "$id" ] \
+            || _die "failed to publish $dest/$base for image $id"
     fi
     if [ "$dest" != "$parent" ]; then
         ln -sfn "$dest/$base" "$tree" 2>/dev/null || true

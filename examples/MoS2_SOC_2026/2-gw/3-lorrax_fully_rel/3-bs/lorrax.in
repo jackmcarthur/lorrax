@@ -5,10 +5,11 @@ kgrid = [3, 3, 1]
 [gw]
 nval = 26
 ncond = 14
-centroids_file = "centroids.txt"
+interp_points_file = "centroids.txt"
 
-# Leave [bands] eqp_corrections unset: 01-run_inteqp.run runs htransform twice,
-# once without --eqp-file (DFT bands) and once with --eqp-file eqp_co.dat (QP bands).
+# Explicit "dft" for pass 1 of 01-run_inteqp.run (pass 2 overrides via --eqp-file eqp_co.dat).
+[bands]
+eqp_corrections = "dft"
 [bands.kpath]
 coords = [
   [0.0, 0.0, 0.0],

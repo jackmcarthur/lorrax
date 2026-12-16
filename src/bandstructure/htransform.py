@@ -90,7 +90,10 @@ def _ensure_runtime():
 
 def _open_session(report_path):
     _ensure_runtime()
-    return RunSession(RUNTIME, "htransform", HTransformProductionReport, report_path)
+    return RunSession(
+        RUNTIME, "htransform", HTransformProductionReport, report_path,
+        driver="bands",
+    )
 
 
 def __getattr__(name: str):
@@ -500,7 +503,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
 def write_bands_to_file(output_path: str, energies_on_path, kpath_frac, x_path,
                         *, band_start: int = 0, nb_fit: int | None = None,
                         energy_reference_ry: float | None = None,
-                        energy_zero: str | None = None):
+                        energy_zero: str | None = None,
+                        energy_source: str | None = None):
     if energies_on_path is None or kpath_frac is None or x_path is None:
         return
     _load_deps()
@@ -516,7 +520,15 @@ def write_bands_to_file(output_path: str, energies_on_path, kpath_frac, x_path,
         if isinstance(kpath_frac, np.ndarray)
         else gather_to_host(kpath_frac)
     )
+    nq, nb = int(energies.shape[0]), int(energies.shape[1])
+    hdr_parts = ["LORRAX 1.0", "bands"]
+    if energy_source:
+        hdr_parts.append(str(energy_source).strip())
+    hdr_parts.append(f"{nb} bands x {nq} k-points")
+    if energy_zero:
+        hdr_parts.append(f"rel. {energy_zero}")
     with open(output_path, 'w', encoding='utf8') as fh:
+        fh.write('# ' + ' | '.join(hdr_parts) + '\n')
         fh.write('# idx_k idx_b kx ky kz s energy_eV\n')
         if energy_reference_ry is not None:
             fh.write(f'# energy_reference_eV={float(energy_reference_ry) * RYD_TO_EV:.17g}\n')
@@ -702,7 +714,8 @@ def _htransform_file_rows(*, args, wfn_path, centroid_path, input_dir,
     return rows + list(moment_files)
 
 
-def _write_path_bands_card(output_path, result, kpath_data, sanity_mod, log) -> bool:
+def _write_path_bands_card(output_path, result, kpath_data, sanity_mod, log,
+                           *, energy_source: str | None = None) -> bool:
     """Validate and write bandstructure.dat on rank 0, emitting a file-write card."""
     if result.get("energies_sorted") is None or kpath_data[0] is None:
         return False
@@ -732,6 +745,7 @@ def _write_path_bands_card(output_path, result, kpath_data, sanity_mod, log) -> 
             nb_fit=result["nb_fit"],
             energy_reference_ry=result["energy_reference_ry"],
             energy_zero=result.get("energy_zero"),
+            energy_source=energy_source,
         )
 
     with timing.section("ht.write_outputs"):
@@ -847,9 +861,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-o", "--output-file", default="bandstructure.dat",
                         help="Interpolated band table (relative paths are "
                              "resolved beside the input deck)")
-    parser.add_argument("--report-file", default="htransform.out",
-                        help="Human-readable calculation report (relative "
-                             "paths are resolved beside the input deck)")
+    parser.add_argument("--report-file", default="bands.out",
+                        help="Human-readable calculation report (default: bands.out; "
+                             "relative paths are resolved beside the input deck)")
     parser.add_argument("--a-band", type=int, default=None,
                         help="Band index (0-based) whose bandwidth sets 'a'. "
                              "E.g. nval+ncond_keep-1. Default: top band.")
@@ -870,10 +884,11 @@ def _enter_wfn_and_sym(stack, wfn_path: str, *, mesh_xy):
     return wfn, sym
 
 
-def _load_htransform_deck(args, input_dir: str) -> dict:
-    """Read input deck (INI or ``lorrax.toml``) and apply optional ``[bands]`` defaults."""
+def _load_htransform_deck(args, input_dir: str, log=None) -> dict:
+    """Read input deck (INI or ``lorrax.in`` / ``lorrax.toml``) and apply ``[bands]`` defaults."""
     from gw.gw_config import read_cohsex_input
     params = read_cohsex_input(args.input)
+    _emit = log if log is not None else logger.info
     tb = params.get("_toml_bands") or {}
     if tb:
         if not args.eqp_file and not args.qp_rotations and "eqp_corrections" in tb:
@@ -881,19 +896,26 @@ def _load_htransform_deck(args, input_dir: str) -> dict:
             eqp_s = ("auto" if raw_eqp is True else "none" if raw_eqp is False else str(raw_eqp).strip())
             eqp_l = eqp_s.lower()
             if eqp_l == "auto":
-                from common.deck_toml import _discover_auto_eqp
-                found, kind = _discover_auto_eqp(
-                    input_dir, is_qsgw=(str(params.get("qp_solver", "")).lower() == "self_consistent")
-                )
+                from common.deck_toml import discover_auto_eqp
+                is_qsgw = str(params.get("qp_solver", "")).lower() == "self_consistent"
+                found, kind = discover_auto_eqp(input_dir, is_qsgw=is_qsgw)
                 if kind == "rotations" and found:
                     args.qp_rotations = found
+                    _emit(f"[bands] eqp_corrections = auto -> using QP rotations from {found}")
                 elif kind == "eqp" and found:
                     args.eqp_file = found
-            elif eqp_l not in ("none", "off", "dft", "false"):
+                    _emit(f"[bands] eqp_corrections = auto -> using diagonal QP energies from {found}")
+                else:
+                    _emit("[bands] eqp_corrections = auto -> no QP artifact found; using DFT eigenvalues")
+            elif eqp_l in ("none", "off", "dft", "false"):
+                _emit(f"[bands] eqp_corrections = {eqp_l} -> using DFT eigenvalues")
+            else:
                 if eqp_l.endswith(".h5"):
                     args.qp_rotations = eqp_s
+                    _emit(f"[bands] eqp_corrections -> using QP rotations from {eqp_s}")
                 else:
                     args.eqp_file = eqp_s
+                    _emit(f"[bands] eqp_corrections -> using diagonal QP energies from {eqp_s}")
         if not args.color and "color" in tb:
             args.color = [str(c) for c in (tb["color"] if isinstance(tb["color"], list) else [tb["color"]])]
         if "orbital" in (args.color or []) and not args.velocity:
@@ -983,7 +1005,7 @@ def main(argv=None):
             contextlib.ExitStack() as _res_stack:
         report = run.report
         log = report.legacy_print
-        params = _load_htransform_deck(args, input_dir)
+        params = _load_htransform_deck(args, input_dir, log=log)
         from gw.gw_config import _DECK_NAMED_KEYS, missing_deck_keys
         _missing = missing_deck_keys(params[_DECK_NAMED_KEYS], "centroids_file",
                                      "band_request")
@@ -1147,7 +1169,9 @@ def main(argv=None):
         clear_node_tables()
         if args.plot:
             plot_bands(result)
-        _wrote_bands = _write_path_bands_card(output_path, result, kpath_data, sanity, log)
+        _wrote_bands = _write_path_bands_card(
+            output_path, result, kpath_data, sanity, log, energy_source=_energy_source,
+        )
         stages.result(
             (f"Wrote {os.path.basename(output_path)}" if _wrote_bands
              else f"Wrote {os.path.basename(fine_file)}" if fine_file

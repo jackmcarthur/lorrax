@@ -18,7 +18,7 @@ in this file, in execution order:
 
 Two orthogonal config axes pivot the flow: ``compute_mode`` — the
 self-energy ansatz (``x_only`` / ``cohsex`` / ``gn_ppm`` / ``hl_ppm`` /
-``mpa``) — and ``qp_solver`` — how QP energies are extracted
+``tangential`` / ``cd``) — and ``qp_solver`` — how QP energies are extracted
 from Σ (``one_shot_dft`` / ``self_consistent``).  The
 self-consistent path iterates the same ``compute_sigma_xc`` dispatch;
 iteration 1 reproduces the one-shot result exactly (gated by
@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
 	argp = argparse.ArgumentParser(
 		allow_abbrev=False,
 		description=(
-			"LORRAX GW driver — X-only / COHSEX / GN-PPM / HL-PPM / MPA "
+			"LORRAX GW driver — X-only / COHSEX / GN-PPM / HL-PPM / tangential / CD "
 			"self-energy, one-shot or self-consistent (see "
 			"gw_config.ComputeMode / QPSolver)."))
 	argp.add_argument(
@@ -671,6 +671,20 @@ def _run_do_preprocessing_if_needed(
             for c in pre_plan.checks
             if c.key.startswith("onebody.") and c.disk_status is not DiskStatus.NOT_NEEDED
         )
+        # Always pass the union of already-valid groups in onebody.h5 and all
+        # required/missing groups so atomic SlabIO(mode="w") rebuilds (e.g.
+        # upgrading a G0W0 onebody.h5 with /kin_ion+/dipole to QSGW by adding
+        # /parallel_transport) never silently truncate existing groups, while
+        # respecting need_hall gating (never forcing /hall on metals, DFT+U,
+        # or x_only).
+        _ob_order = ("kin_ion", "dipole", "parallel_transport", "hall")
+        _existing_valid = set(getattr(pre_plan, "existing_onebody_groups", ()) or ())
+        if not bool(config.bispinor):
+            _existing_valid.discard("hall")
+        _ob_union = tuple(
+            c for c in _ob_order
+            if c in _existing_valid or c in all_req_groups or c in pre_plan.need_onebody_groups
+        )
         ob_target = (
             pre_plan.resolved_onebody_path
             or os.path.join(config.input_dir, ONEBODY_FILENAME)
@@ -682,8 +696,8 @@ def _run_do_preprocessing_if_needed(
             wfn=wfn,
             sym=sym,
             mesh=mesh_xy,
-            components=all_req_groups,
-            with_hall=("hall" in all_req_groups),
+            components=_ob_union,
+            with_hall=("hall" in _ob_union),
             sys_dim=int(config.sys_dim),
             log_fn=print0,
         )
@@ -952,7 +966,8 @@ def _report_sampling_and_bands(
         wfn=wfn, sym=sym, centroids=centroid_basis,
         consequence=report.trs_consequence(
             config=config, sym=sym, material_class=material_class),
-        show_grid_header=False)
+        show_grid_header=False,
+        show_kpoints=bool(getattr(config, "verbose", False)))
     report.bands(
         config=config, wfn=wfn, band_slices=band_slices,
         zeta_ranges=_zeta_ranges, centroids=centroid_basis,
@@ -1315,7 +1330,19 @@ def _run_oneshot_screening(
         if qp_solver is QPSolver.SELF_CONSISTENT:
             W_by_role = {}
         else:
+            from .restart_state import RestartMode, resolve_screening_dir
             from .sc_iteration import invoke_screening_model
+
+            _rmode_scr = getattr(
+                config, "restart_mode",
+                RestartMode.ON if getattr(config, "restart", False) else RestartMode.OFF,
+            )
+            _want_scr_reuse = bool(getattr(config, "restart", False)) or _rmode_scr in (
+                RestartMode.ON, RestartMode.AUTO, RestartMode.DO_PREPROCESSING,
+            )
+            _screening_run_dir = resolve_screening_dir(
+                tmp_dir, for_write=(not _want_scr_reuse), mesh=mesh_xy,
+            )
 
             def _screen(**extra):
                 if host_staging_plan is not None and "host_staging_plan" not in extra:
@@ -1328,7 +1355,7 @@ def _run_oneshot_screening(
                     compute_screening_model, mode, wfns_screening, V_q,
                     quad=quad, e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
                     config=config, meta=meta, mesh_xy=mesh_xy,
-                    run_dir=os.path.join(tmp_dir, "mpa"), wfn=wfn,
+                    run_dir=_screening_run_dir, wfn=wfn,
                     wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
                     charge_zeta_identity=isdf.charge_zeta_identity,
                     wfns_transverse=wfns_transverse, mu_bases=isdf.mu_bases,
@@ -1451,7 +1478,7 @@ def _install_oneshot_head(
             oneshot_head_response, W_by_role, config=config, wfn=wfn, meta=meta,
             mesh_xy=mesh_xy, requests=oneshot_head_requests, mode=mode,
             on_reuse_msg=(
-                "  MPA screening reuse: consuming the certified stored "
+                "  Tangential screening reuse: consuming the certified stored "
                 "body/head; no second head fold performed."))
         if final_head is not None:
             head_resolver.install_samples(final_head.samples)

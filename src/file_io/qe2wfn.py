@@ -1648,8 +1648,8 @@ class _WfcStreamReader:
         for _, obj in self._handles.values():
             try:
                 obj.close()
-            except Exception:
-                pass
+            except OSError:
+                continue
         self._handles.clear()
 
     def __enter__(self) -> "_WfcStreamReader":

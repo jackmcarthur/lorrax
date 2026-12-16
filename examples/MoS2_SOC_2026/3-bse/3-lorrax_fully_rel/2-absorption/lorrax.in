@@ -11,7 +11,7 @@ ncond = 22
 sigma_omega_range = [-65.0, 14.0]
 broadening = 0.25
 band_extrapolation = false
-centroids_file = "centroids.txt"
+interp_points_file = "centroids.txt"
 
 [bse]
 nval = 6
