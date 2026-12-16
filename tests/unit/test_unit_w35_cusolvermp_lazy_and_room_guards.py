@@ -534,3 +534,108 @@ def test_w35_fh_interp_put_ws_code_chunked_uses_put_local_device_shards():
     for _dev, ix in idx_map.items():
         key = (ix[1].start, ix[2].start)
         np.testing.assert_array_equal(np.asarray(arr)[ix], payload[key])
+
+
+def test_w35_cct_fixed_floor_above_room_never_collapses_to_width_1(monkeypatch):
+    """When XLA's fixed CCT floor c_fixed already exceeds room (e.g. NiO T2 mem=4.5GB:
+    c_fixed=2.83 GB > room=2.42 GB), linear interpolation must NOT clamp w_star to 1
+    (1058 tiles / 90s cliff); it must stop at w_floor bounded by min(TILE_BYTES, 10% c_fixed)."""
+    from common.collectives import device_put_process_local
+    from common.grouped_layout import build_square_grouped_shard_layout
+    from distrib_la import gemm_plan
+    from ffi import fft as ffi_fft
+    from gw.centroid_k_unfold import CentroidKUnfoldPlan
+    from isdf import core as isdf_core
+    from lxkit import memory
+
+    mesh = _mesh2x2()
+    if int(mesh.size) < 4:
+        pytest.skip("requires 4 CPU devices for 2x2 mesh")
+    kgrid = (2, 2, 1)
+    nk, np_, nb, ns = 4, 2, 6, 1
+    rng = np.random.default_rng(3505)
+    # 64 centroids -> 32 columns per rank (y=2), enough room to distinguish w_floor from width=1.
+    labels = np.arange(64)
+    layout = build_square_grouped_shard_layout(labels, (2, 2))
+    mu = layout.axis.n_padded
+    sym_perm = layout.axis.pack_permutations_host(np.tile(np.arange(64), (2, 1)))
+    wraps = np.zeros((2, mu, 3), dtype=np.float64)
+    irr = np.array([0, 1, 0, 1], dtype=np.int32)
+    sym = np.array([0, 0, 1, 1], dtype=np.int32)
+    kp = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    u = np.ones((nk, 1, 1), dtype=np.complex128)
+    plan = CentroidKUnfoldPlan(mesh, layout, irr, sym, sym_perm, wraps, kp, u, 2, ns)
+
+    psi_np = rng.standard_normal((np_, ns, mu, nb)) + 1j * rng.standard_normal((np_, ns, mu, nb))
+    pm_l = device_put_process_local(psi_np, NamedSharding(mesh, P(None, None, "x", "y")))
+    pn_l = device_put_process_local(psi_np.transpose(0, 3, 1, 2), NamedSharding(mesh, P(None, "x", None, "y")))
+    wt = np.ones((nb,), dtype=np.float64)
+    gemm = gemm_plan(mesh, m=ns * mu, n=ns * mu, k=nb, nq=np_, dtype=np.complex128,
+                     layout="face", warmup=False)
+    rows = np.arange(nk, dtype=np.int32)
+
+    probed_widths: list[int] = []
+    # Model NiO T2 regime: room=2.42 GB, c_fixed=2.83 GB (> room!), c_col=30 MB/col.
+    # var_cap = min(256 MB, 0.10 * 2.83 GB) = 256 MB -> w_floor = int(256 / 30) = 8 (NEVER 1!).
+    c_fixed_sim = 2_830_000_000
+    c_col_sim = 30_000_000
+    room_sim = 2_420_000_000
+
+    class _FakeCompiled:
+        def __init__(self, w: int):
+            self.w = int(w)
+
+        def __call__(self, *_a, **_kw):
+            return self.w
+
+    class _FakeLowered:
+        def __init__(self, w: int):
+            self.w = int(w)
+
+        def compile(self):
+            return _FakeCompiled(self.w)
+
+    class _FakeRun:
+        def __init__(self, w: int):
+            self.w = int(w)
+
+        def lower(self, *_a, **_kw):
+            return _FakeLowered(self.w)
+
+    def _fake_program(_plan, _kg, _gemm, _ms, _dt, _nq, _hp, w, **_kw):
+        probed_widths.append(int(w))
+        nt, eff_w = plan.cct_column_shape(int(w))
+        meta = {
+            "tiles": int(nt),
+            "width": int(eff_w),
+            "requested_width": int(w),
+            "sharding": NamedSharding(mesh, P(None, "x", "y")),
+        }
+        return _FakeRun(int(eff_w)), None, meta
+
+    saved_cache = dict(isdf_core._isdf_pipeline_cache)
+    saved_futs = dict(isdf_core._isdf_ahead_futures)
+    try:
+        isdf_core._isdf_pipeline_cache.clear()
+        isdf_core._isdf_ahead_futures.clear()
+        monkeypatch.setattr(memory, "room", lambda **_kw: room_sim)
+        monkeypatch.setattr(memory, "admit", lambda *_a, **_kw: None)
+        monkeypatch.setattr(isdf_core, "_c_q_parent_program", _fake_program)
+        from runtime import aot_memory as _aot_mem
+        monkeypatch.setattr(
+            _aot_mem,
+            "compiled_new_bytes",
+            lambda exe: int(c_fixed_sim + c_col_sim * int(exe.w)),
+        )
+        with ffi_fft.xla_reference():
+            chosen_w = isdf_core.c_q_from_psi_sm(
+                pm_l, pn_l, wt, wt, k_unfold_plan=plan, kgrid=kgrid, mesh_xy=mesh, gemm=gemm,
+                q_rows=rows, return_q_host_spill=False,
+            )
+        assert int(chosen_w) >= 8, f"collapsed to width={chosen_w} (probed={probed_widths})"
+        assert 1 not in probed_widths, f"must never probe width=1 when c_fixed > room (probed={probed_widths})"
+    finally:
+        isdf_core._isdf_pipeline_cache.clear()
+        isdf_core._isdf_pipeline_cache.update(saved_cache)
+        isdf_core._isdf_ahead_futures.clear()
+        isdf_core._isdf_ahead_futures.update(saved_futs)

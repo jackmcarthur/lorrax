@@ -923,8 +923,11 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
                     poles_h = np.ones((hi-lo, kmax), dtype=np.float64)
                 poles_h = _live_poles_host(poles_h, np.asarray(header["K"][lo:hi], np.int64))
             with timing.section("write_slab"):
-                io.write_slab("poles2_ry2", poles_h, offset=(lo, 0))
-                io.write_slab("factor", factor, offset=(lo, 0, 0, 0), async_contig=True)
+                io.write_slab("poles2_ry2", poles_h, offset=(lo, 0), global_shape=(nq, kmax))
+                io.write_slab(
+                    "factor", factor, offset=(lo, 0, 0, 0),
+                    global_shape=(nq, nmu, components, kmax), async_contig=True,
+                )
             # Hash the just-written batch while SlabIO's async writer drains it.
             with timing.section("host_digest_hashing"):
                 staged_hashes[lo] = (

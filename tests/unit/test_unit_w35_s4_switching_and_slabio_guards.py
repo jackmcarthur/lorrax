@@ -73,6 +73,109 @@ def test_w35_ffi_backend_mode_a_skip_commit_check_never_unlinks_inode(tmp_path, 
     assert replace_calls == [(str(target), "w")]
 
 
+def test_w35_slab_io_contig_suspend_resume_preserves_geom_and_deferred_state(tmp_path, monkeypatch):
+    """P0 regression guard: _suspend_backend_for_contig -> _resume_backend_from_contig must preserve
+    dataset geometry, _deferred_slab_names, _deferred_slab_bytes, and _phdf5_written_names so
+    subsequent partial write_slab calls (e.g. poles2_ry2 in _finalize_model) never re-request
+    phdf5_ensure_dataset with the partial slab shape instead of the full dataset shape."""
+    import h5py
+    import jax
+    from jax.sharding import Mesh
+    import file_io._slab_io_ffi as sffi
+    import file_io._slab_io_serial as _slab_io_serial  # noqa: F401 (bind real _publish_metadata before patch)
+    import file_io.hdf5_owner as h5_owner
+    import file_io.slab_io as slab_io_mod
+    import ffi.common.ffi_loader as ffi_loader
+    import ffi.io as ffi_io
+
+    target = tmp_path / "model_resume.h5"
+    with h5py.File(str(target), "w"):
+        pass
+
+    ensure_calls: list[tuple[str, tuple[int, ...], str]] = []
+    monkeypatch.setattr(slab_io_mod, "mesh_is_emulated", lambda _m: False)
+    monkeypatch.setattr(sffi, "assert_available", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ffi_loader, "has_phdf5_timing", lambda: False)
+    monkeypatch.setattr(
+        ffi_loader,
+        "phdf5_ensure_dataset",
+        lambda _fh, name, shape, dtype: (ensure_calls.append((str(name), tuple(shape), str(dtype))) or 777),
+    )
+    monkeypatch.setattr(sffi, "_replace_inode_for_write", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sffi, "_assert_shared_directory", lambda _p: None)
+    monkeypatch.setattr(sffi, "_assert_mpi_world", lambda _m: None)
+    monkeypatch.setattr(sffi, "_resolve_striping", lambda: (0, 0))
+    monkeypatch.setattr(sffi, "_publish_metadata", lambda *_a, **_kw: None)
+    monkeypatch.setattr(slab_io_mod, "_publish_metadata", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ffi_io, "assert_writable_open_available", lambda _p: None)
+    monkeypatch.setattr(ffi_io, "open_file", lambda _p, *, mesh=None, mode="r": 12345)
+    monkeypatch.setattr(ffi_io, "close_file", lambda _fh, timing=False: None)
+    monkeypatch.setattr(h5_owner, "note_open", lambda *_a, **_kw: 99)
+    monkeypatch.setattr(h5_owner, "note_close", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sffi._LANE, "quiesce", lambda _s: None)
+    dispatched: list[tuple[str, int]] = []
+
+    class _DummyTok:
+        def block_until_ready(self):
+            return self
+
+    monkeypatch.setattr(sffi, "_get_write_sm", lambda *_a, **_kw: object())
+    monkeypatch.setattr(
+        sffi,
+        "_compiled_write",
+        lambda _sm, _arr: (lambda _a: dispatched.append(("write", 1)) or _DummyTok()),
+    )
+    monkeypatch.setattr(sffi, "_posted", lambda _plat, _addr, _kind, _ctrl, fn: fn())
+    monkeypatch.setattr(sffi, "_local_address", lambda _arr: 0)
+    monkeypatch.setattr(sffi._LANE, "submit", lambda _s, fn, *_a, **_kw: fn())
+    monkeypatch.setattr(sffi, "_write_route", lambda *_a, **_kw: None)
+    monkeypatch.setattr(slab_io_mod, "_barrier", lambda *_a, **_kw: None)
+    monkeypatch.setattr(slab_io_mod, "_agree_io_error", lambda *_a, **_kw: None)
+
+    fake_mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    io = slab_io_mod.SlabIO(str(target), mode="a", mesh=fake_mesh)
+    ensure_calls.clear()
+    dispatched.clear()
+    try:
+        io.create_dataset("poles2_ry2", shape=(5, 16), dtype=np.float64)
+        assert ensure_calls == [("poles2_ry2", (5, 16), "float64")]
+        ensure_calls.clear()
+
+        # Batch 0 deferred write at offset=(2, 0), shape=(2, 16).
+        io.write_slab("poles2_ry2", np.ones((2, 16), dtype=np.float64), offset=(2, 0))
+        assert "poles2_ry2" in io._backend._deferred_slab_names
+        assert io._backend._deferred_slab_bytes == 2 * 16 * 8
+
+        # Simulate async_contig transition suspend -> resume.
+        io._suspend_backend_for_contig()
+        assert not io._backend_open
+        io._resume_backend_from_contig()
+        assert io._backend_open
+        ensure_calls.clear()
+        dispatched.clear()
+
+        # Geometry and deferred tracking MUST be restored on the new _FfiBackend.
+        assert io._backend._known_shape("poles2_ry2") == (5, 16)
+        assert "poles2_ry2" in io._backend._deferred_slab_names
+        assert io._backend._deferred_slab_bytes == 2 * 16 * 8
+
+        # Batch 1 partial write at offset=(0, 0) WITHOUT global_shape must NOT re-ensure [2, 16].
+        io.write_slab("poles2_ry2", np.full((2, 16), 2.0, dtype=np.float64), offset=(0, 0))
+        assert ensure_calls == []
+        assert len(io._backend._deferred_slab_writes) == 2
+        assert io._backend._deferred_slab_bytes == 4 * 16 * 8
+
+        # Verify lazy ds_id recovery in _dispatch_write if a dataset needs PHDF5 after resume.
+        assert "poles2_ry2" not in io._backend._ds_ids
+        io._backend._flush_deferred_for("poles2_ry2")
+        assert ensure_calls == [("poles2_ry2", (5, 16), "float64")]
+        assert io._backend._ds_ids["poles2_ry2"] == 777
+        assert len(dispatched) == 2
+        assert "poles2_ry2" in io._backend._phdf5_written_names
+    finally:
+        io.close()
+
+
 def test_w35_ppm_tau_kernel_exact_micro_row_bytes_and_no_zero_room_cliff():
     from gw.ppm_tau_kernel import _tangential_micro_row_bytes, sigma_pass_bytes
 

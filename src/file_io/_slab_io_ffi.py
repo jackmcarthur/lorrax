@@ -3476,7 +3476,19 @@ class _FfiBackend(_DatasetGeometry):
                 f"independent={independent} local_shapes={local_shapes}")
 
 
-        ds_id = self._ds_ids[name]
+        ds_id = self._ds_ids.get(name)
+        if ds_id is None:
+            self._drain_pending()
+            _, ds_dtype = self._dataset_geom(name)
+            with _journal.op_scope("create", self.path, stack=_J_FFI,
+                                   ds=name,
+                                   cnt=tuple(int(s) for s in gshape),
+                                   mode=self.mode, handle=self.fh):
+                ds_id = self._loader.phdf5_ensure_dataset(
+                    self.fh, name, tuple(int(s) for s in gshape),
+                    str(jnp.dtype(ds_dtype).name),
+                )
+            self._ds_ids[name] = ds_id
         ctx_handle = self.fh
         in_specs = A.sharding.spec  # PartitionSpec
 

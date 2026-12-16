@@ -1508,8 +1508,19 @@ def c_q_from_psi_sm(
             c_fixed = float(need) - c_col * float(eff_w)
             best_valid = (width, eff_w, executable, zero, meta, need)
             if c_col > 0.0:
-                w_star = max(1, int(0.95 * (float(room) - c_fixed) / c_col))
-                next_w = min(max(1, width - 1), w_star) if w_star < width else max(1, width // 2)
+                if room_test(lambda r, floor=c_fixed: float(r) <= floor, room):
+                    # Fixed XLA floor already exceeds room: no column width >= 1 can fit room.
+                    # Never collapse to width=1 (O(N_mu) kernel launches / D2H syncs); cap
+                    # variable column scratch at <= min(TILE_BYTES, 10% of c_fixed).
+                    from runtime.tiles import TILE_BYTES
+                    var_cap = min(float(TILE_BYTES), 0.10 * max(1.0, c_fixed))
+                    w_floor = max(1, int(var_cap / c_col))
+                    if width <= w_floor or eff_w <= w_floor:
+                        return executable, zero, meta, need
+                    next_w = min(max(1, width - 1), w_floor)
+                else:
+                    w_star = max(1, int(0.95 * (float(room) - c_fixed) / c_col))
+                    next_w = min(max(1, width - 1), w_star) if w_star < width else max(1, width // 2)
             else:
                 next_w = max(1, width // 2)
             if column_plan.cct_column_shape(next_w) == shape:

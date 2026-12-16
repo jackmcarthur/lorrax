@@ -171,6 +171,8 @@ class SlabIO:
         self._contig_deferred_attrs: list[tuple[str, object]] = []
         self._contig_deferred_ds_attrs: list[tuple[str, dict]] = []
         self._contig_deferred_slab_writes: list = []
+        self._contig_ds_geom: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
+        self._contig_phdf5_written_names: set[str] = set()
         self._has_phdf5_prefetch: bool = False
         _journal.record("open", self.path, stack=self._stack, mode=mode,
                         handle=self._handle())
@@ -202,6 +204,10 @@ class SlabIO:
         self._contig_deferred_ds_attrs.extend(getattr(self._backend, "_deferred_ds_attrs", ()))
         self._contig_deferred_slab_writes.extend(
             getattr(self._backend, "_deferred_slab_writes", ())
+        )
+        self._contig_ds_geom.update(getattr(self._backend, "_ds_geom", {}))
+        self._contig_phdf5_written_names.update(
+            getattr(self._backend, "_phdf5_written_names", ())
         )
         self._backend._deferred_attrs = []
         self._backend._deferred_ds_attrs = []
@@ -255,10 +261,27 @@ class SlabIO:
                 self.path, mesh=self.mesh, mode=reopen_mode,
                 skip_commit_check=True,
             )
+        if hasattr(self._backend, "_remember_geom"):
+            for spec_map in (
+                self._contig_ds_geom,
+                self._created_specs,
+                self._early_alloc_specs,
+            ):
+                for nm, (sh, dt) in spec_map.items():
+                    self._backend._remember_geom(nm, sh, dt)
+        if hasattr(self._backend, "_phdf5_written_names"):
+            self._backend._phdf5_written_names.update(self._contig_phdf5_written_names)
         self._backend._deferred_attrs = list(self._contig_deferred_attrs)
         self._backend._deferred_ds_attrs = list(self._contig_deferred_ds_attrs)
         if hasattr(self._backend, "_deferred_slab_writes"):
             self._backend._deferred_slab_writes = list(self._contig_deferred_slab_writes)
+            self._backend._deferred_slab_names = {
+                str(entry[0]) for entry in self._contig_deferred_slab_writes
+            }
+            self._backend._deferred_slab_bytes = sum(
+                int(getattr(entry[3], "nbytes", 0))
+                for entry in self._contig_deferred_slab_writes
+            )
         self._contig_deferred_attrs.clear()
         self._contig_deferred_ds_attrs.clear()
         self._contig_deferred_slab_writes.clear()
@@ -608,13 +631,18 @@ class SlabIO:
                     return
 
         self._ensure_backend_open(op=f"write_slab({name!r})")
+        eff_global_shape = global_shape
+        if eff_global_shape is None:
+            spec = self._created_specs.get(str(name)) or self._early_alloc_specs.get(str(name))
+            if spec is not None:
+                eff_global_shape = spec[0]
         with _journal.op_scope("write", self.path, stack=self._stack, ds=name,
                                off=offset, cnt=tuple(A.shape) if hasattr(
                                    A, "shape") else None,
                                mode=self.mode, handle=self._handle()):
             self._backend.write_slab(
                 name, A,
-                offset=offset, global_shape=global_shape,
+                offset=offset, global_shape=eff_global_shape,
                 valid_shape=valid_shape,
                 dtype=dtype,
                 require_finite=require_finite,

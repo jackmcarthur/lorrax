@@ -19,7 +19,7 @@ def provider_contexts(plan, *, route_decision=None):
     from lxkit import memory
     if route_decision is not None and getattr(route_decision, "local_batch", False):
         return memory.Term()
-    if (getattr(plan, "batched_route", None) == ROUTE_BATCH_RESHARD
+    if (getattr(plan, "requested_batched_route", None) == ROUTE_BATCH_RESHARD
             or getattr(plan, "is_native", False)
             or getattr(plan, "backend", None) == ONE_DEVICE):
         return memory.Term()
