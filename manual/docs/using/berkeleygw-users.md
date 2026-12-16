@@ -1,46 +1,48 @@
 # For BerkeleyGW users
 
-`lorrax.in` Architectural shifts, keyword mappings, and code-to-code parity for BerkeleyGW veterans.
+How LORRAX maps onto BerkeleyGW, the differences that matter, and code-to-code benchmarks.
 {: .page-summary }
 
-BerkeleyGW separates GW and BSE across `epsilon.x`, `sigma.x`, `kernel.x`, `absorption.x`, and `inteqp.x`, each with its own deck and plane-wave wavefunction file. LORRAX collapses that chain into one TOML deck (`lorrax.in`) and unified `lorrax <subcommand>` drivers using ISDF real-space compression and real-axis self-energies. Both codes share `WFN.h5`, `eqp0.dat`/`eqp1.dat`, `eigenvectors.h5`, and `absorption*.dat` formats.
+LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel.x` and `absorption.x` into `lorrax bse`, and `inteqp.x` into `lorrax bands`—all driven by one `lorrax.in` file. Both codes share the `WFN.h5`, `eqp0.dat`/`eqp1.dat`, `eigenvectors.h5`, and `absorption*.dat` file formats.
 
-## Five shifts that matter {: #concepts }
+## Key differences {: #concepts }
 
-**One `WFN.h5`, no auxiliary wavefunctions.** Run [`lorrax qe2wfn`](../utilities/qe2wfn.md) once on QE's `prefix.save/` (or reuse `pw2bgw.x` + `wfn2hdf.x`), stage `data-file-schema.xml` and `*.upf`, and stop. No fine-grid (`WFN_fi`), shifted-grid (`WFNq`, `WFNq_fi`), or $\bk$-path (`WFN_inteqp`) wavefunctions are needed. Instead, `onebody.h5`—built inline via `restart = "do_preprocessing"`—supplies `/dipole` (optical dipoles and the analytic $\bq \to 0$ head, including the nonlocal commutator) plus `/kin_ion` ($T + V^{\mathrm{ion}}$) in place of `vxc.dat` and `kih.dat`, and LORRAX unfolds QE's automatic mesh directly without `kgrid.x`.
+- **Real-space basis instead of $\bG$-vectors.** LORRAX replaces the plane-wave $\bG$-vector basis for the dielectric matrix with a compact real-space [ISDF](../theory/isdf.md) basis built on selected real-space interpolation points.
 
-**Real-frequency-axis GW.** Rather than summing plane-wave $(v,c,\bk)$ transitions in $\bG$-space, LORRAX compresses pair densities onto $N_\mu$ orbit-closed real-space points (`eqp_tolerance = 5.0` meV default) and evaluates $\Sigma(\omega)$ directly on the real axis from real-time Green's functions. Insulators default to `frequency_dependence = "gn_ppm"`; choose `"tangential"` for full-frequency RPA on insulators or metals without analytic continuation. Unlike BerkeleyGW's truncated sums, `band_extrapolation = true` is on by default, screening uses the full bare Coulomb cutoff at no extra cost, and automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$.
+    LORRAX automatically chooses the basis size to target a 5 meV average error in $\Sigma^{GW}$ quasiparticle energies, which you can tighten or relax with `eqp_tolerance`. The two bases are not strictly equivalent, and using LORRAX is effectively equivalent to setting `epsilon_cutoff` / `screened_coulomb_cutoff` to the full wavefunction cutoff at no extra cost.
 
-**H-transform requires all valence bands plus protecting conduction bands.** Both [`lorrax bands`](../utilities/bands.md) (replacing `inteqp.x`) and fine-grid `lorrax bse` / `exciton-bands` interpolate eigenvalues and eigenvectors, propagating rotated QSGW orbitals directly from coarse `WFN.h5`. Because of the formalism, the H-transform imposes a stricter band window than `inteqp.x` or Wannier90: it requires **all valence bands** from band 1 so the occupied-subspace projector stays analytic in $\bk$ (skipping deep semicore only across a verified $\ge 3$ eV gap), together with at least **four protecting conduction bands** above the target window to absorb the smooth upper spectral cutoff where $f'(E) \to 0$. Standalone `lorrax bands` adds four guard bands automatically; in `[bse]`, keep `number_cond_bands_coarse` (defaulting to `[gw] ncond`) at least 4 above `[bse] ncond`.
+- **One `WFN.h5` instead of many DFT files.** BerkeleyGW requires `WFN`, shifted `WFNq`, `RHO`, `vxc.dat` (or `VXC`/`kih.dat`), and separate fine-grid wavefunctions (`WFN_fi`, `WFNq_fi`, `WFN_inteqp`).
 
-**Range-split $W$ interpolation and `lorrax downfold` in BSE.** Instead of dual-grid kernel interpolation, [`lorrax bse`](../drivers/bse/index.md) applies static $V$ and $W(0)$ matrix-free in real space, splitting $W(0) = W^{\mathrm{SR}} + W^{\mathrm{LR}}$ so long-range screening is evaluated analytically on `kgrid_fine` while only smooth $W^{\mathrm{SR}}$ is Fourier-interpolated ([range splitting](../theory/w-range-splitting.md)), avoiding coarse-grid overbinding. Because GW represents $W$ in a basis spanning hundreds of bands while BSE only spans a handful of valence and conduction bands, [`lorrax downfold`](../utilities/downfold.md) shrinks $V$ and $W(0)$ onto a much smaller BSE basis (`downfold/tmp/interactions.h5`, `downfold/lorrax.in`), keeping large fine-grid BSEs fast and low-memory.
+    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` and your `*.upf` files.
 
-**Optional BerkeleyGW export.** Every LORRAX driver reads `tmp/interactions.h5`, so `tmp/zeta.h5` is skipped by default (`write_zeta = false`). To exchange `epsmat.h5`/`eps0mat.h5` via [`lorrax epsmat`](../drivers/berkeleygw-export.md#epsmat) or export `bsemat.h5` via [`lorrax bsemat`](../drivers/berkeleygw-export.md#bsemat), set `[gw] write_zeta = true`—or backfill `tmp/zeta.h5` cheaply afterward with `restart = true`, `write_zeta = true`, and `frequency_dependence = "hf"`.
+- **Empty-band extrapolation.** To accelerate empty-band convergence in $\Sigma^c$, BerkeleyGW adds the static COHSEX remainder (`exact_static_ch`). LORRAX instead evaluates a few partial band sums in one pass and fits a tail function to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [band extrapolation](../theory/band-extrapolation.md)).
+
+- **Real-axis full frequency and plasmon-pole differences.** For full-frequency GW, LORRAX uses a different algorithm—a real-axis [tangential interpolation model](../theory/tangential-w.md) (`frequency_dependence = "tangential"`) that converges within ~5 meV on both insulators and metals. Note that Godby–Needs plasmon-pole runs (`"gn_ppm"`, the insulator default) can differ from BerkeleyGW's plasmon-pole results on the order of ~50 meV because the plasmon-pole fit is basis-dependent.
+
+- **In-memory interpolation and matrix-free BSE.** Both [`lorrax bands`](../utilities/bands.md) and fine-grid `lorrax bse` interpolate wavefunctions via the H-transform, which requires **all valence bands** (from band 1) plus at least **four protecting conduction bands** above the target window. `lorrax bse` applies static $V$ and $W(0)$ matrix-free in real space instead of forming `bsemat.h5`; for large systems, run [`lorrax downfold`](../utilities/downfold.md) first to compress $W$ onto the small BSE band window.
+
+- **Optional BerkeleyGW export.** To write `epsmat.h5`/`eps0mat.h5` or `bsemat.h5` for BerkeleyGW, set `[gw] write_zeta = true` and run [`lorrax epsmat` or `lorrax bsemat`](../drivers/berkeleygw-export.md).
 
 ## Keyword mapping {: #mapping }
 
 | BerkeleyGW (`.inp`) | LORRAX (`lorrax.in`) | Notes |
 |---|---|---|
 | `cell_slab_truncation` | `[system] coulomb_truncation` | `"none"`, `"slab"`, `"box"` |
-| `epsilon_cutoff`, `screened_coulomb_cutoff` | `[gw] screened_coulomb_cutoff` | Better left unset in LORRAX (uses bare cutoff at no extra cost) |
-| `number_bands` (`epsilon`/`sigma`) | `[gw] number_bands` | Or `number_bands_chi`/`_sigma`; extrapolated by default |
-| `frequency_dependence` (`0/1/3/2`) | `[gw] frequency_dependence` | `"gn_ppm"` (default), `"tangential"` (full freq); advanced: `"cohsex"`, `"cd"`, `"hl_ppm"` |
-| `band_index_min`/`max` | `[gw] nval`, `ncond` | QP window below/above VBM/$E_F$ (`nval` defaults to all valence) |
-| `broadening`, `init..max_frequency_eval` | `[gw] broadening`, `sigma_omega_range` | `0.25` eV default; `sigma_omega_range` optional (QP ± 2 eV) |
-| `occ_broadening` | `[gw] smearing` | Fermi–Dirac $k_B T$ (eV) for metals |
-| `eqp_corrections` (`sigma.inp`) | `[gw] calculation = "qsgw"` | Self-consistent QSGW ([QSGW](../theory/qsgw.md)) |
-| `number_val`/`cond_bands_fine` | `[bse] nval`, `ncond` | Guards via `number_cond_bands_coarse` |
-| `WFN_fi` grid / shift | `[bse] kgrid_fine`, `kshift_fine` | In-memory H-transform + `srlr` $W(0)$ |
-| `haydock`, `full_bse`, `energy_resolution` | `[bse]` same keys | `spin_channel` replaces `spin_singlet`/`triplet`/`spinor`; `write_eigenvectors = -1` |
-| `cell_average_cutoff` | `[expert] mc_average_vcoul_body` | Set `false` to match `1.0d-12` |
-
-Launch syntax follows [Quickstart](quickstart.md#launch).
+| `epsilon_cutoff` | `[gw] eqp_tolerance` | ISDF target error in meV (default `5.0`); `screened_coulomb_cutoff` optional for BGW matching |
+| `number_bands` | `[gw] number_bands` | Extrapolated by default via `band_extrapolation` |
+| `frequency_dependence` | `[gw] frequency_dependence` | `"gn_ppm"` (default), `"tangential"` (full frequency) |
+| `band_index_min`/`max` | `[gw] nval`, `ncond` | Bands below/above gap (`nval` defaults to all valence) |
+| `broadening`, `occ_broadening` | `[gw] broadening`, `smearing` | `0.25` eV default; Fermi–Dirac $k_B T$ (eV) for metals |
+| `number_val`/`cond_bands_fine` | `[bse] nval`, `ncond` | Keep `number_cond_bands_coarse >= ncond + 4` |
+| `WFN_fi` grid / shift | `[bse] kgrid_fine`, `kshift_fine` | Interpolated in memory via H-transform |
 
 ## Matching defaults and measured agreement {: #agreement }
 
-Three defaults differ from BerkeleyGW on identical `WFN.h5` inputs: `band_extrapolation = true`, mini-BZ bare-Coulomb averaging (`[expert] mc_average_vcoul_body = true`), and full-sphere screening when `screened_coulomb_cutoff` is unset. Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false` against `cell_average_cutoff 1.0d-12`, `screened_coulomb_cutoff = 25.0`) on 4×4×4 Si SOC (100 bands, 1,100 ISDF points) yields:
+LORRAX defaults are not identical to BerkeleyGW's—LORRAX enables `band_extrapolation = true`, mini-BZ bare-Coulomb averaging (`[expert] mc_average_vcoul_body = true`), and full wavefunction-cutoff screening (`screened_coulomb_cutoff` unset) by default—so out-of-the-box numbers will differ, though exact comparisons can be made carefully.
+
+Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false` against `cell_average_cutoff 1.0d-12`, and `screened_coulomb_cutoff = 25.0`) on 4×4×4 Si SOC (100 bands, 1,100 ISDF points) gives:
 
 - **Full-frequency $G_0W_0$ vs. BGW contour deformation:** indirect gap **+0.1 meV** (BGW 1.0798 eV), direct gap **+1.5 meV** (3.0706 eV), **0.6 meV std** within ±1 eV of midgap.
 - **Static COHSEX (60 bands, `exact_static_ch 0`, imposed head):** **0.34 meV MAE** (1.07 meV max) vs. `Sig'`.
 
-Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal and slab comparisons remain ongoing.
+Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal and slab benchmarks are ongoing.
