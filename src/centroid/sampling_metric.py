@@ -381,7 +381,7 @@ def build_feature_metric_diagonal(
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
-    With ``return_densities`` (charge mode only) the return value is
+    With ``return_densities`` (charge and transverse modes) the return value is
     ``(s, (rho_left, rho_right))``: the densities of the two band windows on
     the FFT grid, ``rho_W(r) = sum_k w_k tr_sigma D_Wk(r)``, from the same
     sweep (the count rule's inputs, :mod:`centroid.count_rule`).  When
@@ -413,7 +413,7 @@ def build_feature_metric_diagonal(
     distinct symmetry row accumulates its weighted parent fields, and the
     FFT-grid pullback of that row is applied once at the end.
 
-    ``band_sink`` (the refinement's face step, charge mode only; default ``None``: nothing of
+    ``band_sink`` (the refinement's face step, charge and transverse modes; default ``None``: nothing of
     it runs and the sweep is what it was).  The Coulomb refinement's face
     step needs random combinations of the same bands this sweep loads
     (:mod:`centroid.refine_sketch`), so it is shown every band chunk here
@@ -715,14 +715,19 @@ def build_feature_metric_diagonal(
                     occ_cur = np.zeros((len(chunk), nb_cur), dtype=np.float64)
                     occ_cur[:, :hi - lo] = 1.0
                     psi_metric = psi_g[:, :, :2, :] if (not m_slots_use and ns == 4) else psi_g
-                    part = rho_from_wfns_local(
-                        psi_metric, occ_cur, w_j,
-                        mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
-                        sphere_tx=sphere_tx, fft_grid=fft_grid,
-                        cell_volume=cell_volume, spin_degeneracy=1.0,
-                        return_spin_density_matrix=need_matrix,
-                        per_k=True, memory_budget_bytes=budget,
-                        room_bytes=room_arg)
+                    try:
+                        part = rho_from_wfns_local(
+                            psi_metric, occ_cur, w_j,
+                            mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                            sphere_tx=sphere_tx, fft_grid=fft_grid,
+                            cell_volume=cell_volume, spin_degeneracy=1.0,
+                            return_spin_density_matrix=need_matrix,
+                            per_k=True, memory_budget_bytes=budget,
+                            room_bytes=room_arg)
+                    finally:
+                        if psi_metric is not psi_g and isinstance(psi_metric, jax.Array) and not psi_metric.is_deleted():
+                            psi_metric.delete()
+                        del psi_metric
                     if m_slots_use:
                         _add_to_slots(metric_density, m_slots_use, part)
                         if s_slots_use:
@@ -761,14 +766,19 @@ def build_feature_metric_diagonal(
                 occ_sk = np.zeros((len(chunk), nb_sk), dtype=np.float64)
                 occ_sk[:, :r_e - r_s] = 1.0
                 psi_sk_use = psi_sk[:, :, :2, :] if (not m_sk and ns == 4) else psi_sk
-                part_sk = rho_from_wfns_local(
-                    psi_sk_use, occ_sk, w_j,
-                    mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
-                    sphere_tx=sphere_tx, fft_grid=fft_grid,
-                    cell_volume=cell_volume, spin_degeneracy=1.0,
-                    return_spin_density_matrix=need_matrix_sk,
-                    per_k=True, memory_budget_bytes=budget,
-                    room_bytes=room_arg)
+                try:
+                    part_sk = rho_from_wfns_local(
+                        psi_sk_use, occ_sk, w_j,
+                        mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                        sphere_tx=sphere_tx, fft_grid=fft_grid,
+                        cell_volume=cell_volume, spin_degeneracy=1.0,
+                        return_spin_density_matrix=need_matrix_sk,
+                        per_k=True, memory_budget_bytes=budget,
+                        room_bytes=room_arg)
+                finally:
+                    if psi_sk_use is not psi_sk and isinstance(psi_sk_use, jax.Array) and not psi_sk_use.is_deleted():
+                        psi_sk_use.delete()
+                    del psi_sk_use
                 if m_sk:
                     _add_to_slots(metric_density, m_sk, part_sk)
                     if s_sk:

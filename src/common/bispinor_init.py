@@ -181,12 +181,33 @@ def lift_to_4spinor_host(
     mode = str(representation).strip().lower()
     kinetic_balance_lift_provenance(mode)
     psi = np.asarray(psi_2, dtype=np.complex128)
+    if psi.ndim != 4 or int(psi.shape[2]) != 2:
+        raise ValueError(
+            "lift_to_4spinor_host requires explicit Psi_L with shape "
+            f"(n_k, nb, 2, ngkmax), got {tuple(psi.shape)}"
+        )
     if mode == LARGE_BLOCK_LIFT:
         out = np.zeros(psi.shape[:-2] + (4, psi.shape[-1]), dtype=np.complex128)
         out[..., :2, :] = psi
         return out
-    pkG = np.asarray(gvecs, dtype=np.float64) + np.asarray(kvecs, dtype=np.float64)[:, None, :]
-    p_cart = pkG @ np.asarray(bvec_cart_bohr, dtype=np.float64)  # (n_k, ngkmax, 3)
+    n_k, _, _, n_g = psi.shape
+    g_arr = np.asarray(gvecs, dtype=np.float64)
+    k_arr = np.asarray(kvecs, dtype=np.float64)
+    b_arr = np.asarray(bvec_cart_bohr, dtype=np.float64)
+    if g_arr.shape != (n_k, n_g, 3):
+        raise ValueError(
+            f"lift_to_4spinor_host requires gvecs shape {(n_k, n_g, 3)}, got {tuple(g_arr.shape)}"
+        )
+    if k_arr.shape != (n_k, 3):
+        raise ValueError(
+            f"lift_to_4spinor_host requires kvecs shape {(n_k, 3)}, got {tuple(k_arr.shape)}"
+        )
+    if b_arr.shape != (3, 3):
+        raise ValueError(
+            f"lift_to_4spinor_host requires bvec_cart_bohr shape (3, 3), got {tuple(b_arr.shape)}"
+        )
+    pkG = g_arr + k_arr[:, None, :]
+    p_cart = pkG @ b_arr  # (n_k, ngkmax, 3)
     px = p_cart[:, None, :, 0]
     py = p_cart[:, None, :, 1]
     pz = p_cart[:, None, :, 2]

@@ -124,19 +124,31 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 	# this guard can run before the fit that is about to overwrite the
 	# file.  ``probe.error`` is the ``f"{type(exc).__name__}: {exc}"`` this
 	# site used to format itself, so the print below is unchanged.
-	probe = probe_zeta_file(zeta_h5_path)
-	if not probe.readable:
+	def _read_probe():
+		p = probe_zeta_file(zeta_h5_path)
+		return {
+			"readable": bool(p.readable),
+			"error": p.error,
+			"mu_extent": p.mu_extent,
+			"zeta_done": p.zeta_done,
+			"r_mu_fft_idx": p.r_mu_fft_idx,
+			"centroid_lattice": p.centroid_lattice,
+		}
+	probe = rank0_read_payload(
+		zeta_h5_path, stage="zeta_guard.probe",
+		read=_read_probe, mesh=mesh)
+	if not probe["readable"]:
 		# Unreadable/partial file: say so, then let the writer deal with it.
 		# ``readable=False`` with the file present means exactly what the
 		# ``except Exception`` here used to catch.
 		log.info(f"  [zeta guard] could not read {zeta_h5_path} "
-		         f"({probe.error}); continuing.")
+		         f"({probe['error']}); continuing.")
 		return
-	existing = probe.mu_extent          # μ off the ζ BLOCK (dispatch: public API)
-	zeta_done = probe.zeta_done         # isdf_header/zeta_is_done
-	header_grid = probe.r_mu_fft_idx    # isdf_header/centroids/r_mu_fft_idx
+	existing = probe["mu_extent"]          # μ off the ζ BLOCK (dispatch: public API)
+	zeta_done = probe["zeta_done"]         # isdf_header/zeta_is_done
+	header_grid = probe["r_mu_fft_idx"]    # isdf_header/centroids/r_mu_fft_idx
 	from file_io.isdf_header import refuse_isdf_lattice
-	refuse_isdf_lattice(probe.centroid_lattice, off_box_lattice(lattice, fft_grid),
+	refuse_isdf_lattice(probe["centroid_lattice"], off_box_lattice(lattice, fft_grid),
 	                    zeta_h5_path)
 	if existing is not None and existing != int(n_rmu):
 		raise ValueError(
@@ -164,9 +176,9 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 		# for box cells); a row at or beyond it proves a different grid.
 		if bool(np.any(header_grid.max(axis=0) >= fg)):
 			raise ValueError(
-				f"{zeta_h5_path} was built on a different FFT grid: its "
+				f"{zeta_h5_path} was built on a different centroid lattice/FFT grid: its "
 				f"centroid indices reach {tuple(header_grid.max(axis=0))} "
-				f"but this run's grid is {tuple(int(v) for v in fg)}.  The "
+				f"but this run's lattice is {tuple(int(v) for v in fg)}.  The "
 				f"pair densities would be sampled at the wrong points.  "
 				f"Delete the stale ζ or use a separate run directory.")
 
@@ -3978,13 +3990,7 @@ def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
     from file_io.centroids import read_centroid_table as _read_cent_r
     _, cent_T_np, lattice_T_file, n_rmu_T = _read_cent_r(
         cfg.paths.centroids_file_current, meta.fft_grid)
-    if sym is not None and mesh_xy is not None:
-        from common.centroid_basis import PackedCentroidBasis
-        basis_T_chk = PackedCentroidBasis.build(
-            np.asarray(cent_T_np, dtype=np.int32), sym, lattice_T_file, mesh_xy)
-        lattice_T = basis_T_chk.lattice
-    else:
-        lattice_T = lattice_T_file
+    lattice_T = tuple(int(v) for v in np.asarray(lattice_T_file).reshape(3))
     return {
         "n_rmu": int(n_rmu_T),
         "centroids_md5": _centroid_table_md5(
@@ -4531,6 +4537,11 @@ def _prepare_restart_isdf(
         *, return_v_host_spill: bool | None = None):
     """Produce authenticated restarted Coulomb and wavefunction state."""
     head_channel = None
+    if bool(cfg.bispinor):
+        from symmetry_maps import select_current_basis
+        _basis_name, meta.current_basis_rows = select_current_basis(wfn.symmetry())
+        log.debug(f"  current fit basis: {_basis_name} (the physical group's current "
+                  f"action is monomial in it; symmetry_maps.select_current_basis)")
     if str(getattr(cfg.head, 'mc_average_placement', 'off')) != 'off':
     	raise RuntimeError(
     		"mc_average_placement = "
@@ -5074,6 +5085,10 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
     meta.coarse_class = coarse
     meta.bispinor = charge_bispinor
     if bool(config.bispinor):
+        from symmetry_maps import select_current_basis
+        _basis_name, meta.current_basis_rows = select_current_basis(wfn.symmetry())
+        log.debug(f"  current fit basis: {_basis_name} (the physical group's current "
+                  f"action is monomial in it; symmetry_maps.select_current_basis)")
         meta.transverse_exchange = bool(config.bispinor_transverse_exchange)
         meta.transverse_exchange_skip_bands = transverse_exchange_skip_bands(
             config, wfn, print0)

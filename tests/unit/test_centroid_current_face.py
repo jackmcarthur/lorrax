@@ -691,3 +691,362 @@ def test_lift_to_4spinor_host_matches_jax_lift_and_scan_q_gram():
     np.testing.assert_allclose(out_scan.j_x, ref_jx, rtol=1e-11, atol=1e-11)
     assert any(isinstance(k, tuple) and k[0] == "gram_owner_scan" for k in face_gram._PROGRAMS)
     refine_face.release()
+
+
+def test_gram_owner_tiled_runs_under_stream_and_tile_plan_budgeting(monkeypatch):
+    """gram_owner runs its tiled path even when legacy stream=True fires on ns=4, n_v=3, and _tile_plan accounts
+    for has_v (4*nk) and same_lr=False; refine_face invokes try_split on grad=True regardless of stream."""
+    syn = _make_synthetic_4spinor(kgrid=(2, 2, 1), fft_grid=(6, 6, 4), n_band=4, n_occ=2, seed=97, trs=False)
+    mesh2 = _mesh_2d()
+    nq_base = len(syn["q_all"])  # 4
+    qpts = syn["q_all"]
+    kq_base = syn["kq_all"]
+    w_base = np.ones(nq_base, dtype=np.float64)
+    pm = syn["miller"][0]
+    rng = np.random.default_rng(98)
+    xi = rng.standard_normal((nq_base, 2, len(pm))) + 1j * rng.standard_normal((nq_base, 2, len(pm)))
+    prob_base = RefineProblem(
+        read_psi_G=syn["read_psi"], miller=syn["miller"], live=syn["live"], kpts=syn["kpts"],
+        kq=kq_base, couplings=None, q_weight=w_base, left=(0, 4), right=(0, 4), n_occ=2, ridge_rel=1e-9,
+    )
+    c_all = np.asarray(
+        refine_probes.project_probes(prob_base, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh2, vertices=(1, 2, 3))
+    )
+    kq_slots = np.tile(kq_base, (3, 1))
+    w_slots = np.tile(w_base, 3)
+    qv_slots = np.repeat(np.array([1, 2, 3], dtype=np.int32), nq_base)
+    prob = prob_base._replace(kq=kq_slots, q_weight=w_slots, q_vertex=qv_slots, couplings=c_all)
+
+    # 1. _tile_plan budgets 4*nk when scan_q and has_v, and extra nk when not scan_q and not same_lr.
+    p_no_v = face_gram._tile_plan(128, 128, 8, 16, 24, 64, 4, 2.0e9, scan_q=True, has_v=False, same_lr=True)
+    p_v = face_gram._tile_plan(128, 128, 8, 16, 24, 64, 4, 2.0e9, scan_q=True, has_v=True, same_lr=True)
+    assert p_no_v is not None and p_v is not None and p_v[0] <= p_no_v[0]
+    # Pick a room right on the 3*nk vs 4*nk boundary to assert strict tightening (small face so 0.15*room binds).
+    a3 = 16 * ((2 * 8 + 3 * 16) * 16 + 2 * 24 + 4)
+    b_c = 16 * (4 * 8 * 64 * 4)
+    cap_64 = a3 * 64 * 64 + b_c * 64
+    room_edge = (cap_64 + 1024) / 0.15
+    assert face_gram._tile_plan(128, 128, 8, 16, 24, 64, 4, room_edge, scan_q=True, has_v=False)[0] == 64
+    assert face_gram._tile_plan(128, 128, 8, 16, 24, 64, 4, room_edge, scan_q=True, has_v=True)[0] < 64
+
+    a_same = 16 * ((8 + 2 * 16) * 16 + 2 * 6 + 4)
+    cap_same_64 = a_same * 64 * 64 + b_c * 64
+    room_same = (cap_same_64 + 1024) / 0.15
+    assert face_gram._tile_plan(128, 128, 8, 16, 6, 64, 4, room_same, scan_q=False, same_lr=True)[0] == 64
+    assert face_gram._tile_plan(128, 128, 8, 16, 6, 64, 4, room_same, scan_q=False, same_lr=False)[0] < 64
+
+    # 2. gram_owner runs tiled gram_owner_scan even when stream=True is passed!
+    lattice = (24, 24, 16)
+    rows = np.array([[1, 3, 2], [7, 5, 6], [13, 11, 10], [19, 17, 14], [4, 18, 5], [15, 2, 11], [9, 21, 3], [20, 8, 13]], dtype=np.int64)
+    refine_face.release()
+    src = refine_face._orbital_source(prob, mesh2, "direct", 24 << 20)
+    t_q = refine_face._q_tables(prob, mesh2, len(rows))
+    u_dev = jnp.asarray(rows / np.asarray(lattice, dtype=np.float64))
+    x_full, _ = refine_face._orbitals_at(src, u_dev, len(rows), mesh2, "direct", 24 << 20)
+    ridge_d = jnp.asarray(prob.ridge_rel, dtype=jnp.float64)
+
+    face_gram._PROGRAMS.clear()
+    g_tiled = face_gram.gram_owner(mesh2, prob.left, prob.right, len(rows), x_full, t_q, src,
+                                   ridge_d, room=8e9, stream=True)
+    assert any(isinstance(k, tuple) and k[0] == "gram_owner_scan" for k in face_gram._PROGRAMS)
+    assert not any(isinstance(k, tuple) and k[0] == "gram" for k in face_gram._PROGRAMS)
+
+    # Reference fallback when room=0.0 (_tile_plan returns None -> _gram_program(stream=True))
+    g_fallback = face_gram.gram_owner(mesh2, prob.left, prob.right, len(rows), x_full, t_q, src,
+                                      ridge_d, room=0.0, stream=False)
+    assert any(isinstance(k, tuple) and k[0] == "gram" and k[5] is True for k in face_gram._PROGRAMS)
+    np.testing.assert_allclose(np.asarray(g_tiled), np.asarray(g_fallback), rtol=1e-11, atol=1e-11)
+
+    # 3. refine_face invokes try_split on grad=True even when legacy stream heuristic is True.
+    split_calls = []
+    real_try_split = face_split.try_split
+
+    def _spy_split(*args, **kwargs):
+        split_calls.append(True)
+        return real_try_split(*args, **kwargs)
+
+    monkeypatch.setattr(face_split, "try_split", _spy_split)
+    # 3 q-slots on 2x2 mesh: gram_bytes=(4+2)*16*16*16=24576, 2*3*16*16=1536 -> 26112 > 0.6*40000=24000 -> stream=True,
+    # while owners route requires _owners_matrix_bytes(8, 3, 4) = 4*64*16 = 4096 <= 20000 (fits!).
+    sub_idx = np.array([0, nq_base, 2 * nq_base], dtype=np.int64)
+    prob_sub = prob._replace(
+        kq=kq_slots[sub_idx], q_weight=w_slots[sub_idx], q_vertex=qv_slots[sub_idx], couplings=c_all[sub_idx]
+    )
+    refine_face.release()
+    out_stream = refine_face.value_and_grad_face(prob_sub, rows, lattice, mesh=mesh2, orbitals="direct",
+                                                 route="owners", budget=40000.0)
+    assert refine_face._STATE["last_route"] == ("owners", True)
+    assert len(split_calls) == 1
+    assert np.isfinite(out_stream.value)
+    refine_face.release()
+
+
+@pytest.mark.parametrize("trs", [False, True])
+def test_project_probes_sharded_multi_v_parity_budget_and_validation(trs):
+    """project_probes_sharded with vertices=(1,2,3) matches project_probes on both hoisted and streamed paths,
+    uses _update_c_qv_mesh, scales _plan_sharded_probe_batches by n_v, and rejects ns != 4."""
+    syn = _make_synthetic_4spinor(kgrid=(3, 1, 1), fft_grid=(6, 6, 4), n_band=4, n_occ=2, seed=111 + int(trs), trs=trs)
+    mesh = _mesh_2d()
+    n_dev = int(mesh.devices.size)
+    psi = syn["psi"]
+    nk, nb, ns, ng = psi.shape
+    qpts = syn["q_all"][:2]
+    kq = syn["kq_all"][:2]
+    pm = syn["miller"][0]
+    rng = np.random.default_rng(115)
+    xi = rng.standard_normal((len(qpts), 4, len(pm))) + 1j * rng.standard_normal((len(qpts), 4, len(pm)))
+
+    # Build a real ShardedCarriedBands carrier (rows_per_dev = nb // n_dev on 4 devs, or nb on 1 dev).
+    rpd = max(1, nb // n_dev)
+    if trs:
+        parents = list(int(k) for k in syn["read_psi"].trs_k_indices)
+        slot_of_k = np.asarray(syn["read_psi"].trs_k_parent_pos, dtype=np.int64)
+        is_conj_of_k = np.asarray(syn["read_psi"].trs_k_is_conj, dtype=bool)
+        k_par_of_k = np.asarray([parents[int(p)] for p in slot_of_k], dtype=np.int64)
+        local_data = psi[parents].copy()
+    else:
+        slot_of_k = np.arange(nk, dtype=np.int64)
+        is_conj_of_k = np.zeros(nk, dtype=bool)
+        k_par_of_k = np.arange(nk, dtype=np.int64)
+        local_data = psi.copy()
+
+    carried = refine_sketch.ShardedCarriedBands(
+        local_data, n_rows=nb, rows_per_dev=rpd, mesh=mesh, local_ords=list(range(n_dev)),
+    )
+
+    def _read_sh(k):
+        return psi[int(k)]
+
+    _read_sh.psi_shape = (nb, ns, ng)
+    _read_sh.sharded_carrier = (carried, 0, nb, slot_of_k, is_conj_of_k, k_par_of_k)
+
+    prob_ref = RefineProblem(
+        read_psi_G=syn["read_psi"], miller=syn["miller"], live=syn["live"], kpts=syn["kpts"],
+        kq=kq, couplings=None, q_weight=np.ones(len(qpts)), left=(0, nb), right=(0, nb), n_occ=2, ridge_rel=1e-9,
+    )
+    prob_sh = prob_ref._replace(read_psi_G=_read_sh)
+
+    c_ref = np.asarray(
+        refine_probes.project_probes(prob_ref, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, vertices=(1, 2, 3))
+    )
+
+    # 1. Hoisted cr_all path + fused _update_c_qv_mesh
+    refine_probes.release_probe_caches()
+    c_hoist = refine_probes.project_probes_sharded(
+        prob_sh, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, card_bytes=8e9, vertices=(1, 2, 3),
+    )
+    np.testing.assert_allclose(np.asarray(c_hoist), c_ref, rtol=1e-11, atol=1e-11)
+    assert ("upd_c_qv_mesh", mesh) in refine_probes._SHARDED_PROBE_CACHE
+    c_hoist.delete()
+
+    # 2. Streaming cr fallback path (force hoist_cr_all=False via tiny card_bytes)
+    c_stream = refine_probes.project_probes_sharded(
+        prob_sh, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, card_bytes=1e3, vertices=(1, 2, 3),
+    )
+    np.testing.assert_allclose(np.asarray(c_stream), c_ref, rtol=1e-11, atol=1e-11)
+    c_stream.delete()
+
+    # 3. _plan_sharded_probe_batches scales lb_loc / pb with n_v
+    lb1, pb1, _, _ = refine_probes._plan_sharded_probe_batches(
+        nl=128, nr=256, n_p=8, n_s=4, m_r=32, ng_pad=32, ng_p=32, n_dev=4, budget=10e6, n_v=1,
+    )
+    lb3, pb3, _, _ = refine_probes._plan_sharded_probe_batches(
+        nl=128, nr=256, n_p=8, n_s=4, m_r=32, ng_pad=32, ng_p=32, n_dev=4, budget=10e6, n_v=3,
+    )
+    assert lb3 * pb3 < lb1 * pb1
+
+    # 4. Defensive validation: non-scalar vertices must raise ValueError on ns != 4!
+    psi2 = syn["psi_l"]
+    carried2 = refine_sketch.ShardedCarriedBands(
+        psi2.copy(), n_rows=nb, rows_per_dev=rpd, mesh=mesh, local_ords=list(range(n_dev)),
+    )
+
+    def _read_ns2(k):
+        return psi2[int(k)]
+
+    _read_ns2.psi_shape = (nb, 2, ng)
+    prob_ns2 = prob_ref._replace(read_psi_G=_read_ns2)
+    with pytest.raises(ValueError, match="n_s=4"):
+        refine_probes.project_probes(prob_ns2, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, vertices=(1, 2, 3))
+
+    _read_ns2.sharded_carrier = (
+        carried2, 0, nb, np.arange(nk, dtype=np.int64), np.zeros(nk, dtype=bool), np.arange(nk, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="n_s=4"):
+        refine_probes.project_probes_sharded(
+            prob_ns2, qpts, pm, xi, fft_grid=syn["fft_grid"], mesh=mesh, vertices=(1, 2, 3),
+        )
+
+    with pytest.raises(ValueError, match="size 4"):
+        face_grid._apply_vertex_right(jnp.zeros((2, 2, 3)), 1, axis=1)
+    with pytest.raises(ValueError, match="size 16"):
+        face_grid._apply_vertex_pair_flat(jnp.zeros((2, 4, 3)), 1, axis=1)
+
+
+def test_memory_plan_and_face_bytes_estimate_current_vertices():
+    """build_kmeans_memory_plan(..., n_vertices=3) scales n_q_eff by 3x and face_bytes_estimate respects n_k_stored."""
+    from common.memory_plan import build_kmeans_memory_plan
+    from centroid import refine_stage
+
+    common_kw = dict(
+        nk_tot=16, nb_window=64, nspinor=4, ngkmax=2048, fft_points=32768,
+        n_centroids=4000, oversample=1.0, refine=True, nk_ibz=9, n_occ=16,
+        n_judged=24, n_probes=4, mesh_shape=(2, 2),
+        budget_bytes=32e9, limit_bytes=40e9, total_bytes=40e9, backend="CUDA",
+    )
+    plan_v1 = build_kmeans_memory_plan(**common_kw, n_vertices=1)
+    plan_v3 = build_kmeans_memory_plan(**common_kw, n_vertices=3)
+
+    ref_v1 = [s for s in plan_v1.stages if "Coulomb refine" in s.name][0]
+    ref_v3 = [s for s in plan_v3.stages if "Coulomb refine" in s.name][0]
+    assert "9 q" in ref_v1.bottleneck and "x 3 v" not in ref_v1.bottleneck
+    assert "9 q x 3 v" in ref_v3.bottleneck
+    # At 4000 centroids on 2x2 CUDA (40 GB), 3x q-slots scales owners/host memory significantly!
+    assert (ref_v3.peak_bytes > ref_v1.peak_bytes) or (
+        (ref_v3.host_peak_bytes or 0.0) > (ref_v1.host_peak_bytes or 0.0)
+    )
+
+    # Force Cholesky mesh route (large n_centroids=16000) to verify host_peak_bytes (L_host) scales ~3x!
+    chol_kw = dict(common_kw, n_centroids=16000, budget_bytes=32e9, limit_bytes=40e9, total_bytes=40e9)
+    p_c1 = build_kmeans_memory_plan(**chol_kw, n_vertices=1)
+    p_c3 = build_kmeans_memory_plan(**chol_kw, n_vertices=3)
+    s_c1 = [s for s in p_c1.stages if "Coulomb refine" in s.name][0]
+    s_c3 = [s for s in p_c3.stages if "Coulomb refine" in s.name][0]
+    assert "1-q face Cholesky" in s_c3.bottleneck and "9 q x 3 v" in s_c3.bottleneck
+    assert s_c3.host_peak_bytes is not None and s_c1.host_peak_bytes is not None
+    assert s_c3.host_peak_bytes > 2.5 * s_c1.host_peak_bytes
+
+    # Verify face_bytes_estimate respects n_k_stored so n_q = 3 * n_k_stored > n_k does not saturate to n_k!
+    # Pass orbit_bytes > projection budgets so descent (which contains hoisted TRS gram panels) is the active peak.
+    est_stored = refine_stage.face_bytes_estimate(
+        n_k=16, n_s=4, n_g=64, n_points=8192, n_q=27, n_probes=4, n_validation=4,
+        sketch=(16, 16), n_sketch=256, n_judged=8, n_occ=8, mesh_shape=(2, 2),
+        orbit_bytes=25e9, limit_bytes=80e9, route="mesh", q_group=1,
+        solver_bytes=0.0, cholesky_mesh=True, provider_context_bytes=0.0,
+        n_k_stored=9,
+    )
+    est_sat = refine_stage.face_bytes_estimate(
+        n_k=16, n_s=4, n_g=64, n_points=8192, n_q=27, n_probes=4, n_validation=4,
+        sketch=(16, 16), n_sketch=256, n_judged=8, n_occ=8, mesh_shape=(2, 2),
+        orbit_bytes=25e9, limit_bytes=80e9, route="mesh", q_group=1,
+        solver_bytes=0.0, cholesky_mesh=True, provider_context_bytes=0.0,
+        n_k_stored=None,
+    )
+    assert est_stored < est_sat
+
+
+def test_bispinor_host_validation_and_wfn_as_numpy(monkeypatch):
+    """lift_to_4spinor_host validates shapes strictly; WfnLoader.load_process_local(as_numpy=True) avoids H2D."""
+    from pathlib import Path
+    from common.bispinor_init import LARGE_BLOCK_LIFT, RAW_KINETIC_BALANCE_LIFT, lift_to_4spinor_host
+    from centroid import refine_stage
+    from wfn_loader import WfnLoader
+
+    rng = np.random.default_rng(314)
+    psi_ok = rng.standard_normal((2, 3, 2, 5)) + 1j * rng.standard_normal((2, 3, 2, 5))
+    g_ok = np.zeros((2, 5, 3), dtype=np.float64)
+    k_ok = np.zeros((2, 3), dtype=np.float64)
+    b_ok = np.eye(3, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="shape"):
+        lift_to_4spinor_host(psi_ok[0], g_ok, k_ok, b_ok, representation=RAW_KINETIC_BALANCE_LIFT)
+    with pytest.raises(ValueError, match="shape"):
+        lift_to_4spinor_host(np.zeros((2, 3, 4, 5)), g_ok, k_ok, b_ok, representation=LARGE_BLOCK_LIFT)
+    with pytest.raises(ValueError, match="gvecs"):
+        lift_to_4spinor_host(psi_ok, np.zeros((2, 4, 3)), k_ok, b_ok, representation=RAW_KINETIC_BALANCE_LIFT)
+    with pytest.raises(ValueError, match="kvecs"):
+        lift_to_4spinor_host(psi_ok, g_ok, np.zeros((3, 3)), b_ok, representation=RAW_KINETIC_BALANCE_LIFT)
+    with pytest.raises(ValueError, match="bvec_cart_bohr"):
+        lift_to_4spinor_host(psi_ok, g_ok, k_ok, np.eye(2), representation=RAW_KINETIC_BALANCE_LIFT)
+
+    # Real WfnLoader.load_process_local(..., as_numpy=True) must return np.ndarray with ZERO jax.device_put!
+    fixture_wfn = Path(__file__).resolve().parents[1] / "hsuite" / "fixture" / "WFN.h5"
+    wfn = WfnLoader(str(fixture_wfn))
+    try:
+        ref_dev = wfn.load_process_local(bands=(0, 2), k=[0])
+        ref_np = np.asarray(ref_dev, dtype=np.complex128)
+        ref_dev.delete()
+
+        def _forbid_put(*args, **kwargs):
+            raise AssertionError("jax.device_put must not be called when as_numpy=True")
+
+        monkeypatch.setattr(jax, "device_put", _forbid_put)
+        got_np = wfn.load_process_local(bands=(0, 2), k=[0], as_numpy=True)
+        assert isinstance(got_np, np.ndarray) and not isinstance(got_np, jax.Array)
+        np.testing.assert_array_equal(got_np, ref_np)
+
+        # _load_host_free_dev uses as_numpy=True on real WfnLoader
+        got_helper = refine_stage._load_host_free_dev(wfn, bands=(0, 2), k=[0])
+        assert isinstance(got_helper, np.ndarray)
+        np.testing.assert_array_equal(got_helper, ref_np)
+    finally:
+        wfn.close()
+
+    # _load_host_free_dev preserves fallback for mock wfn objects that do not accept as_numpy
+    class _LegacyMockWfn:
+        def load_process_local(self, *, bands, k):
+            return np.ones((len(k), bands[1] - bands[0], 1, 4), dtype=np.complex128)
+
+    mock_out = refine_stage._load_host_free_dev(_LegacyMockWfn(), bands=(0, 2), k=[0])
+    assert isinstance(mock_out, np.ndarray) and mock_out.shape == (1, 2, 1, 4)
+
+
+def test_current_mode_reporting_fmt_mev_and_defensive_checks():
+    """Verify current-mode _exchange_text, consolidated _fmt_mev(0.0), receipt_line vertices, and q_vertex guards."""
+    from types import SimpleNamespace
+    from centroid import kmeans_cli, refine_stage
+
+    # Consolidated _fmt_mev formatting including 0.0
+    for val, expected in ((0.0, "0.00"), (3.21, "3.21"), (0.0198, "0.0198"), (3.1e-5, "3.10e-05")):
+        assert refine_stage._fmt_mev(val) == expected
+        assert kmeans_cli._fmt_mev(val) == expected
+
+    # Current-mode _exchange_text omits charge tolerance ('5 meV asked')
+    rec = dict(step="face", validation_probes=(7, 1), x_near=0.0198, x_near_max=0.0403, x_near_bands=12)
+    txt_cur = kmeans_cli._exchange_text(rec, 5.0, 1, 1, False, False, is_current=True)
+    assert "0.0198 meV rms (max 0.0403)" in txt_cur
+    assert "(transverse exchange)" in txt_cur
+    assert "5 meV asked" not in txt_cur
+    assert "not met" not in txt_cur
+
+    txt_cur_rms = kmeans_cli._exchange_text(rec, 5.0, 2, 3, True, False, rms_limit=0.05, is_current=True)
+    assert "RMS < 0.05 meV required. Start 2 met it." in txt_cur_rms
+    assert "5 meV asked" not in txt_cur_rms
+
+    # receipt_line appends x 3 vertices in current mode, leaves scalar mode unchanged
+    base_rc = dict(
+        j_start=1e-2, j_end=1e-3, evals=10, iterates=5, stop="rule", last_decrease=0.01,
+        probes=(3, 1), q_eval=5, n_q=9, sys_dim=2, seed=0,
+    )
+    assert "q stars 5/9, sys_dim" in refine_stage.receipt_line(dict(base_rc, n_vertices=1))
+    assert "q stars 5/9 x 3 vertices, sys_dim" in refine_stage.receipt_line(dict(base_rc, n_vertices=3))
+
+    # select_continuation_q_subset validates len(q_vertex)
+    with pytest.raises(ValueError, match="q_vertex"):
+        refine_face.select_continuation_q_subset(
+            np.array([[0, 1], [1, 0]]), np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+            np.array([1.0, 1.0]), q_vertex=np.array([1]),
+        )
+
+    # exchange_sums_face validates exact.q_vertex == problem.q_vertex
+    p1 = RefineProblem(
+        read_psi_G=None, miller=np.zeros((1, 1, 3)), live=np.ones((1, 1), bool),
+        kpts=np.zeros((1, 3)), kq=np.zeros((2, 1), np.int32),
+        couplings=np.zeros((2, 2, 1, 1, 1)), q_weight=np.ones(2), left=(0, 1), right=(0, 1),
+        n_occ=1, ridge_rel=1e-9, q_vertex=np.array([1, 2], dtype=np.int32),
+    )
+    p2 = p1._replace(q_vertex=np.array([1, 3], dtype=np.int32))
+    with pytest.raises(ValueError, match="Lorentz vertices"):
+        refine_face.exchange_sums_face(p1, p2, np.zeros((1, 3), np.int64), (4, 4, 4), mesh=_mesh_1d(1))
+
+    # kmeans_settings_rows formats CURRENT_COUNT_SCALE dynamically
+    args_s = SimpleNamespace(
+        n_centroids=count_rule.AUTO_COUNT, n_centroids_default=True, oversample=3.0,
+        density_mode="current", tolerance=5.0, start="auto", refine="auto",
+        seed=0, fit_window=None, input=None, no_symmetries=False,
+        weight_power=5.0 / 6.0, sketch_rows=0, sketch_block=0, sketch_gamma=0.7,
+        starts=0, semicore_bands=None,
+    )
+    s_rows = production_output.kmeans_settings_rows(args_s, source=lambda *f: "default")
+    assert any(f"{count_rule.CURRENT_COUNT_SCALE:g}x the charge count rule" in r.effect for r in s_rows)
+

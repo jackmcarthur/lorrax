@@ -861,6 +861,7 @@ def _plan_sharded_probe_batches(
     ng_p: int,
     n_dev: int,
     budget: float,
+    n_v: int = 1,
 ) -> tuple[int, int, int, int]:
     """Return ``(lb_loc, pb, nbt, xi_stage_p)`` for :func:`project_probes_sharded`.
 
@@ -873,11 +874,12 @@ def _plan_sharded_probe_batches(
     fft_budget = int(0.12 * bud)
     tg_budget = min(2 << 30, int(0.06 * bud))
     c_budget = min(1 << 30, int(0.03 * bud))
+    nr_eff = int(nr) * max(1, int(n_v))
 
     target_pb = min(int(n_p), 8)
     lb_by_grid = max(1, int(grid_budget // max(1, int(n_s) * int(m_r) * 16)))
     lb_by_g = max(1, int(tg_budget // max(1, int(n_s) * int(ng_pad) * 16)))
-    lb_by_c = max(1, int(c_budget // max(1, int(n_dev) * int(nr) * 16)))
+    lb_by_c = max(1, int(c_budget // max(1, int(n_dev) * nr_eff * 16)))
     while target_pb > 4 and int(fft_budget // max(1, target_pb * int(n_s) * int(m_r) * 16)) < 4:
         target_pb = max(4, target_pb // 2)
     lb_for_pb = max(1, int(fft_budget // max(1, target_pb * int(n_s) * int(m_r) * 16)))
@@ -886,7 +888,7 @@ def _plan_sharded_probe_batches(
 
     pb_by_tg = max(1, int(tg_budget // max(1, lb_loc * int(n_s) * int(ng_pad) * 16)))
     pb_by_fft = max(1, int(fft_budget // max(1, lb_loc * int(n_s) * int(m_r) * 16)))
-    pb_by_c = max(1, int(c_budget // max(1, lb_tot * int(nr) * 16)))
+    pb_by_c = max(1, int(c_budget // max(1, lb_tot * nr_eff * 16)))
     pb_cap = max(1, min(int(n_p), pb_by_tg, pb_by_fft, pb_by_c))
     nbt = -(-int(n_p) // pb_cap)
     pb = -(-int(n_p) // nbt)
@@ -1233,6 +1235,64 @@ def _update_c_q_mesh(mesh):
     return fn
 
 
+def _update_c_qv_mesh(mesh):
+    """Lockstep donated ``shard_map`` multi-vertex slice update into ``c_pad`` (zero ``c_blk[vi]`` slices).
+
+    Writes all ``n_v`` vertex slots ``vi * nq + q`` from ``c_blk (n_v, n_p, lb_tot, nr)`` in one
+    fused ``lax.scan`` pass, compiling once per ``(mesh, shape)`` with zero intermediate allocations.
+    """
+    key = ("upd_c_qv_mesh", mesh)
+    hit = _SHARDED_PROBE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if len(_SHARDED_PROBE_CACHE) >= 64:
+        _SHARDED_PROBE_CACHE.clear()
+    axes = tuple(mesh.axis_names)
+    by_q = PartitionSpec(axes)
+    rep_sp = PartitionSpec()
+
+    def _refine_update_c_qv_mesh(c_loc, c_blk, q_idx, nq_idx, k_idx, m0_idx, m_real_idx):
+        nq_loc = c_loc.shape[0]
+        nl_tot = int(c_loc.shape[3])
+        n_v_i = int(c_blk.shape[0])
+        lb_w = int(c_blk.shape[2])
+        w = min(lb_w, nl_tot)
+        rank = jnp.int32(0)
+        for ax in axes:
+            rank = rank * jnp.int32(int(mesh.shape[ax])) + lax.axis_index(ax)
+        q0 = rank * nq_loc
+        z0 = jnp.int32(0)
+        start = jnp.minimum(m0_idx, jnp.int32(nl_tot - w))
+        shift = m0_idx - start
+        pos = jnp.arange(w, dtype=jnp.int32)
+        src_idx = jnp.clip(pos - shift, 0, lb_w - 1)
+        valid = (pos >= shift) & (pos < shift + m_real_idx)
+
+        def one_v(carry_c, args):
+            vi, c_v = args
+            qv_idx = vi * nq_idx + q_idx
+            is_owner = (qv_idx >= q0) & (qv_idx < q0 + nq_loc)
+            qi = jnp.where(is_owner, qv_idx - q0, z0)
+            blk_shifted = jnp.take(c_v, src_idx, axis=1)[None, :, None, :, :]
+            cur = lax.dynamic_slice(carry_c, (qi, z0, k_idx, start, z0), (1, c_v.shape[0], 1, w, c_v.shape[2]))
+            upd = jnp.where(is_owner & valid[None, None, None, :, None], blk_shifted, cur)
+            return lax.dynamic_update_slice(carry_c, upd, (qi, z0, k_idx, start, z0)), None
+
+        c_out, _ = lax.scan(one_v, c_loc, (jnp.arange(n_v_i, dtype=jnp.int32), c_blk))
+        return c_out
+
+    fn = jax.jit(
+        shard_map(
+            _refine_update_c_qv_mesh, mesh=mesh,
+            in_specs=(by_q, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp, rep_sp),
+            out_specs=by_q, check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
+    _SHARDED_PROBE_CACHE[key] = fn
+    return fn
+
+
 def _zeros_c_pad_mesh(mesh, shape_c: tuple[int, int, int, int, int]):
     """Lockstep allocation of zero-initialized ``c_pad`` sharded ``P(axes, ...)``."""
     key = ("zeros_c_pad_mesh", mesh, shape_c)
@@ -1286,6 +1346,8 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     from jax.sharding import SingleDeviceSharding
 
     verts = tuple(int(v) for v in vertices)
+    if not verts or any(v < 0 or v > 3 for v in verts):
+        raise ValueError(f"project_probes_sharded: vertices must be nonempty with entries in 0..3; got {verts}")
     n_v = len(verts)
     multi_v = (verts != (0,))
     carrier = problem.read_psi_G.sharded_carrier
@@ -1307,6 +1369,11 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     n_k, n_g_sph = live.shape
     nq, n_p, ng_p = xi.shape
     n_s = int(carried.n_s)
+    if multi_v and n_s != 4:
+        raise ValueError(
+            f"project_probes_sharded: non-scalar vertices {verts} require 4-spinor wavefunctions (n_s=4); "
+            f"got n_s={n_s}"
+        )
     nq_tot = n_v * nq
     nq_pad = -(-nq_tot // n_dev) * n_dev
     shape_c = (nq_pad, n_p, n_k, nl, nr)
@@ -1330,7 +1397,7 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     ng_loc = ng_pad // n_dev
     # Size (lb_loc, pb) from live device budget; decouple compute pb from <= 256 MiB xi H2D staging.
     lb_loc, pb, nbt, xi_stage_p = _plan_sharded_probe_batches(
-        nl, nr, n_p, n_s, m_r, ng_pad, ng_p, n_dev, budget,
+        nl, nr, n_p, n_s, m_r, ng_pad, ng_p, n_dev, budget, n_v=n_v,
     )
     lb_tot = lb_loc * n_dev
 
@@ -1629,7 +1696,8 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
         for m0 in range(0, nl, lb_tot):
             m_blocks.append((m0, min(nl, m0 + lb_tot), False))
 
-    upd_fn = _update_c_q_mesh(mesh)
+    upd_fn = _update_c_qv_mesh(mesh) if multi_v else _update_c_q_mesh(mesh)
+    nq_d = device_put_process_local_cached(np.int32(nq), rep) if multi_v else None
     if hoist_cr_all:
         # Optimal order: outer k_l (nk iters) -> (m0, m1) -> active q:
         # stages each left band and computes plan_ul ONLY ONCE across active q!
@@ -1659,12 +1727,10 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                         c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
                         w_q.delete()
                     ir_qd.delete()
+                    q_d = device_put_process_local_cached(np.int32(q), rep)
                     if multi_v:
-                        for vi in range(n_v):
-                            qv_d = device_put_process_local_cached(np.int32(vi * nq + q), rep)
-                            c_pad = upd_fn(c_pad, c_blk[vi], qv_d, k_d, m0_d, m_real_d)
+                        c_pad = upd_fn(c_pad, c_blk, q_d, nq_d, k_d, m0_d, m_real_d)
                     else:
-                        q_d = device_put_process_local_cached(np.int32(q), rep)
                         c_pad = upd_fn(c_pad, c_blk, q_d, k_d, m0_d, m_real_d)
                     c_blk.delete()
                 u_l.delete()
@@ -1702,9 +1768,7 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                     m0_d = device_put_process_local_cached(np.int32(m0), rep)
                     m_real_d = device_put_process_local_cached(np.int32(m_real), rep)
                     if multi_v:
-                        for vi in range(n_v):
-                            qv_d = device_put_process_local_cached(np.int32(vi * nq + q), rep)
-                            c_pad = upd_fn(c_pad, c_blk[vi], qv_d, k_d, m0_d, m_real_d)
+                        c_pad = upd_fn(c_pad, c_blk, q_d, nq_d, k_d, m0_d, m_real_d)
                     else:
                         c_pad = upd_fn(c_pad, c_blk, q_d, k_d, m0_d, m_real_d)
                     c_blk.delete()
@@ -1766,6 +1830,8 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     the padded buffer immediately so two copies never coexist in HBM); never gathered to host.
     """
     verts = tuple(int(v) for v in vertices)
+    if not verts or any(v < 0 or v > 3 for v in verts):
+        raise ValueError(f"project_probes: vertices must be nonempty with entries in 0..3; got {verts}")
     if getattr(problem.read_psi_G, "sharded_carrier", None) is not None:
         return project_probes_sharded(
             problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh,
@@ -1780,6 +1846,10 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     n_v = len(verts)
     nq_tot = n_v * nq
     n_band, n_s = _psi_shape_cached(problem)[:2]
+    if verts != (0,) and int(n_s) != 4:
+        raise ValueError(
+            f"project_probes: non-scalar vertices {verts} require 4-spinor wavefunctions (n_s=4); got n_s={n_s}"
+        )
     nl = left[1] - left[0]
     nk_pad = -(-n_k // n_dev) * n_dev
     nq_pad = -(-nq_tot // n_dev) * n_dev
@@ -1856,21 +1926,9 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right,
                 nq, nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl,
                 hoist_ul_blk=hoist_ul_blk, supports=supports, vertices=verts)
-    c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
-    if nq_pad == nq_tot or keep_padded:
-        return c_pad
-    axes = tuple(mesh.axis_names)
-    if n_dev > 1 and n_k % n_dev == 0:
-        out_spec = PartitionSpec(None, None, axes)
-    elif n_dev > 1 and n_p % n_dev == 0:
-        out_spec = PartitionSpec(None, axes)
-    else:
-        out_spec = PartitionSpec()
-    slice_key = (mesh, int(nq_tot), out_spec)
-    if slice_key not in _SLICE_Q_CACHE:
-        if len(_SLICE_Q_CACHE) >= 8:
-            _SLICE_Q_CACHE.clear()
-        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq_tot], out_shardings=NamedSharding(mesh, out_spec))
-    c_out = _SLICE_Q_CACHE[slice_key](c_pad)
-    c_pad.delete()
-    return c_out
+    try:
+        c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
+    finally:
+        if not xi_d.is_deleted():
+            xi_d.delete()
+    return _trim_c_pad(c_pad, nq_tot, nq_pad, n_k, n_p, mesh, keep_padded=keep_padded)

@@ -5460,7 +5460,8 @@ class BispinorVqReader:
         """Bind the V tables to the run's centroid bases and q plans."""
         mu_bases = self._mu_bases
         if family_plans is not None:
-            from symmetry_maps import (bgw_integer_q_to_fractional,
+            from symmetry_maps import (CLOSURE_TOL_DEFAULT,
+                                       bgw_integer_q_to_fractional,
                                        verify_centroid_orbit_closure)
             from gw.qgrid_symmetry import qgrid_trs_policy_for
             if mu_bases is None:
@@ -5475,7 +5476,8 @@ class BispinorVqReader:
                 from file_io.centroids import rows_to_frac
                 closure = verify_centroid_orbit_closure(
                     rows_to_frac(basis.canonical_indices, basis.lattice),
-                    plan.spatial_ops, tnp=plan.translations)
+                    plan.spatial_ops, tnp=plan.translations,
+                    tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(basis.lattice))))
                 if self.q_headers[family].centroid_hash != closure.centroid_hash:
                     raise ValueError("Photon V centroid set differs from the run; rerun restart=false.")
                 table = self.q_tables[family]

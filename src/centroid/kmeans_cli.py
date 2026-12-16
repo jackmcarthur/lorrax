@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refine", choices=("auto", "coulomb", "none"),
                    default="auto",
                    help="'auto' (default): 'coulomb' when the run qualifies "
-                        "(charge channel; a scalar or spinor GW input file "
+                        "(charge or current channel; a scalar or spinor GW input file "
                         "-i whose Coulomb settings it reproduces; an "
                         "insulator; the full uniform k grid; an estimate "
                         "within 85%% of a card), else 'none'; kmeans.out "
@@ -196,8 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "pool and no prune; --refine coulomb then moves the "
                         "points with the full band windows. 'pool': k-means "
                         "on an oversampled pool, then the sketched QRCP prune. "
-                        "'auto' (default): density with --refine coulomb on "
-                        "the charge channel for 3D bulk, or unpruned full-window "
+                        "'auto' (default): density with --refine coulomb for "
+                        "3D bulk, or unpruned full-window "
                         "pool (oversample=1) on sys_dim < 3 vacuum cells when "
                         "the fit window includes unoccupied bands; pool otherwise.")
     p.add_argument("--starts", type=_starts_argument, default=0, metavar="K",
@@ -567,7 +567,7 @@ def _resolve_start_and_oversample(args, *, deck=None, windows=None, n_occ: int |
     """Resolve ``(--start, oversample)`` for this run.
 
     Explicit ``--start density`` or ``--start pool`` overrides are preserved verbatim.
-    Under ``--start auto`` with ``--refine coulomb`` on the charge channel:
+    Under ``--start auto`` with ``--refine coulomb``:
     * 3D bulk (``sys_dim == 3`` or unknown) uses ``('density', 1.0)``;
     * low-dimensional cells with vacuum (``sys_dim < 3``: 2D slab, 1D wire, 0D molecule) whose fit window
       extends into unoccupied bands above ``n_occ`` default to the full-window pair-density start
@@ -624,18 +624,6 @@ def _count_rule(args, wfn, densities=None):
         densities=pair, cell_volume=float(wfn.cell_volume),
         rho_occ=rho_occ, support=support,
         count_scale=scale)
-
-
-def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
-    """Fill ``out`` with the densities of the two pair-density windows when
-    the k-means weight was built on other windows (the density start)."""
-    _load_deps()
-    from .sampling_metric import build_feature_metric_diagonal
-    left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
-    _, pair = build_feature_metric_diagonal(
-        wfn, sym, left, right, gamma_mode="charge", dist_mesh=dist_mesh,
-        verbose=False, return_densities=True)
-    out["left"], out["right"] = pair
 
 
 def _sketched_unoccupied_spec(kept_bands) -> tuple[int, int, int, int] | None:
@@ -1133,7 +1121,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
             n_judged=int(prune_left_init[1]) - int(prune_left_init[0]),
             n_probes=int(probe_count(args)) if refine else 4,
             g_bounds=_g_bounds_plan,
-            n_windows=2 if args.density_mode == "scalar" else 3,
+            n_windows=(1 if density_start else (1 if prune_left_init == prune_right_init else 2)),
+            n_vertices=(3 if args.density_mode == "current" else 1),
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
             backend=backend,
@@ -1284,6 +1273,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
     # (orbits are never created or merged).  Seeds are placed lazily one by
     # one inside the refinement loop until the exchange estimate meets the
     # tolerance (or all K are tried for --starts K).
+    is_current = args.density_mode == "current"
     n_starts, starts_fixed = 1, False
     retry_pool = (
         refine and oversample <= 1.0
@@ -1291,8 +1281,10 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
     )
     if refine and (density_start or retry_pool):
         starts_fixed = int(getattr(args, "starts", 0)) > 0
-        n_starts = int(getattr(args, "starts", 0)) or (
-            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS)
+        if starts_fixed:
+            n_starts = int(getattr(args, "starts", 0))
+        elif (not is_current) or (rms_limit is not None):
+            n_starts = FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS
 
     stages.begin(2, "Weighted k-means", name="centroid.kmeans")
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
@@ -1441,7 +1433,6 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                         "invalid exchange estimate",
                         "check the Coulomb solve and validation probes",
                     )
-                stop_now = (not starts_fixed) and (x_near_cur <= asked)
                 if rms_limit is not None:
                     if np.any((scores < rms_limit) != (x_near_cur < rms_limit)):
                         _refuse(
@@ -1451,7 +1442,12 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                             "the validation verdict depends on rank",
                             "check the Coulomb solve and validation probes",
                         )
-                    stop_now = stop_now and (x_near_cur < rms_limit)
+                if is_current:
+                    stop_now = (not starts_fixed) and (rms_limit is not None) and (x_near_cur < rms_limit)
+                else:
+                    stop_now = (not starts_fixed) and (x_near_cur <= asked)
+                    if rms_limit is not None:
+                        stop_now = stop_now and (x_near_cur < rms_limit)
                 tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                               float(refined.receipt["j_start"]),
                               float(refined.receipt["j_end"]),
@@ -1493,7 +1489,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
             row("J", f"{receipt['j_start']:.4e} -> {receipt['j_end']:.4e} in "
                      f"{receipt['evals']} evaluations, lattice {lattice}")
             row("exchange error", _exchange_text(
-                receipt, asked, len(tried), n_starts, met, starts_fixed, rms_limit=rms_limit))
+                receipt, asked, len(tried), n_starts, met, starts_fixed,
+                rms_limit=rms_limit, is_current=is_current))
             stages.result(f"refined {n_unique} centroids (J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e})")
     finally:
         if psi_stash is not None:
@@ -1550,23 +1547,32 @@ def _estimate_source(receipt) -> str:
 
 
 def _fmt_mev(value: float) -> str:
-    """Format an exchange error in meV: ``0.42`` for charge scale, ``0.0042`` / ``3.1e-05`` for current scale."""
-    v = float(value)
-    av = abs(v)
-    if not np.isfinite(v) or av == 0.0 or av >= 0.05:
-        return f"{v:.2f}"
-    if av >= 1.0e-4:
-        return f"{v:.4f}"
-    return f"{v:.2e}"
+    """Format an exchange error in meV via :func:`centroid.refine_stage._fmt_mev`."""
+    from .refine_stage import _fmt_mev as _impl
+    return _impl(value)
 
 
-def _exchange_text(receipt, asked, n_tried, n_max, met, fixed, *, rms_limit=None) -> str:
+def _exchange_text(receipt, asked, n_tried, n_max, met, fixed, *, rms_limit=None, is_current: bool = False) -> str:
     """The ``exchange error`` row of the refinement stage: the estimate of the set written, against the
-    tolerance, and how many starts it took."""
+    tolerance (charge channel) or transverse-exchange validation probe RMS (current channel)."""
     del n_max
     source = ("estimated with " + _estimate_source(receipt) if receipt.get("step") == "face"
               else "estimated from the probes")
     rms = _fmt_mev(receipt["x_near"]) if rms_limit is None else repr(float(receipt["x_near"]))
+    if is_current:
+        text = (f"{rms} meV rms (max {_fmt_mev(receipt['x_near_max'])}) over k and the "
+                f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source} "
+                "(transverse exchange)")
+        if rms_limit is not None:
+            if fixed:
+                tail = f"; the lowest of {n_tried} starts" if n_tried > 1 else ""
+                return text + f"; RMS < {rms_limit!r} meV required{tail}"
+            if met:
+                return text + f"; RMS < {rms_limit!r} meV required. Start {n_tried} met it."
+            return text + f"; RMS < {rms_limit!r} meV required; none of {n_tried} starts met it"
+        if n_tried > 1:
+            return text + f"; the lowest of {n_tried} starts"
+        return text
     text = (f"{rms} meV rms (max {_fmt_mev(receipt['x_near_max'])}) over k and the "
             f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source}; "
             f"{asked:g} meV asked")

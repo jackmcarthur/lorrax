@@ -66,7 +66,6 @@ from .face_grid import (
     _allocator_room,
     _apply_vertex_pair_flat,
     _apply_vertex_right,
-    _apply_vertex_st_mat,
     _extract_trs_k_meta,
     _face_room_bytes,
     _kb_grid_layout,
@@ -1877,11 +1876,12 @@ def _gram_subtiled_program(mesh, left, right, n_log: int, n_pad: int, ns: int, r
                             ar = jnp.conj(xri[:, 0, :]).T @ xrj[:, 0, :]
                             delta = al * jnp.conj(ar)
                         else:
-                            al = jnp.einsum("msi,mtj->sitj", jnp.conj(xli), xlj)
-                            ar_c = jnp.conj(jnp.einsum("nsi,ntj->sitj", jnp.conj(xri), xrj))
+                            ns2 = int(ns) * int(ns)
+                            al = jnp.einsum("msi,mtj->stij", jnp.conj(xli), xlj).reshape(ns2, si, sj)
+                            ar_c = jnp.conj(jnp.einsum("nsi,ntj->stij", jnp.conj(xri), xrj)).reshape(ns2, si, sj)
                             if has_vertex:
-                                ar_c = _apply_vertex_st_mat(ar_c, v_q, s_axis=0, t_axis=2)
-                            delta = jnp.einsum("sitj,sitj->ij", al, ar_c)
+                                ar_c = _apply_vertex_pair_flat(ar_c, v_q, axis=0)
+                            delta = jnp.sum(al * ar_c, axis=0)
                         if real_sym:
                             delta = jnp.real(delta)
                         if transposed:
@@ -2135,7 +2135,11 @@ def _gram_subtile_allq_program(mesh, left, right, n_log: int, n_pad: int, ns: in
                     if ns_i == 1:
                         return al_k * ar_c
                     if qv_grp is not None:
-                        ar_c = _apply_vertex_st_mat(ar_c, v_q, s_axis=0, t_axis=2)
+                        ar_f = _apply_vertex_pair_flat(
+                            jnp.transpose(ar_c, (0, 2, 1, 3)).reshape(16, si_i, sj_i), v_q, axis=0
+                        )
+                        al_f = jnp.transpose(al_k, (0, 2, 1, 3)).reshape(16, si_i, sj_i)
+                        return jnp.sum(al_f * ar_f, axis=0)
                     return jnp.einsum("sitj,sitj->ij", al_k, ar_c)
                 q_in = (kq_grp, qv_grp) if qv_grp is not None else (kq_grp, jnp.zeros(kq_grp.shape[0], dtype=jnp.int32))
                 return lax.map(one_q, q_in)
@@ -3370,6 +3374,15 @@ def _join_q(mesh):
     return _PROGRAMS[key]
 
 
+def _stack_q(mesh, n: int):
+    """Cached JIT stack along axis 0 for ``n`` replicated q-slices (avoids eager ``jnp.stack``)."""
+    key = ("stack_q", mesh, int(n))
+    if key not in _PROGRAMS:
+        _PROGRAMS[key] = jax.jit(lambda *parts: jnp.stack(parts, axis=0),
+                                 out_shardings=NamedSharding(mesh, P()))
+    return _PROGRAMS[key]
+
+
 def _caps_program(mesh, left, occ, *, has_vertex: bool = False):
     """Per-band exchange sums ``(n_k, L, 3) float64`` on the owners route."""
     key = ("caps", mesh, tuple(left), tuple(occ), bool(has_vertex))
@@ -3767,15 +3780,25 @@ def _group_tables(t: dict, problem: RefineProblem, mesh, width: int) -> list:
     if width not in groups:
         rep = NamedSharding(mesh, P())
         put = lambda a: _put_q_array_chunked(np.ascontiguousarray(a), rep)
+
+        def put_b(a):
+            tmp = put(a)
+            b = batch_layout(tmp, mesh)
+            if b is not tmp:
+                _safe_delete_arr(tmp)
+            return b
+
         c = np.asarray(_on_this_process(problem.couplings, mesh), dtype=np.complex128)
         made = []
         for q0 in range(0, n_q, width):
             sl = slice(q0, min(q0 + width, n_q))
+            kq_d = put(t["kq_h"][sl])
+            qv_d = put(t["qv_h"][sl])
             made.append(dict(
-                n_q=sl.stop - sl.start, kq=put(t["kq_h"][sl]), qv=put(t["qv_h"][sl]),
-                kq_b=batch_layout(put(t["kq_h"][sl]), mesh), qv_b=batch_layout(put(t["qv_h"][sl]), mesh),
-                c_b=batch_layout(put(c[sl]), mesh),
-                wv_b=batch_layout(put(t["wv_h"][sl]), mesh), wx_b=batch_layout(put(t["wx_h"][sl]), mesh)))
+                n_q=sl.stop - sl.start, kq=kq_d, qv=qv_d,
+                kq_b=batch_layout(kq_d, mesh), qv_b=batch_layout(qv_d, mesh),
+                c_b=put_b(c[sl]),
+                wv_b=put_b(t["wv_h"][sl]), wx_b=put_b(t["wx_h"][sl])))
         _release_q_table_groups(groups)
         groups[width] = made
     return groups[width]
@@ -5353,22 +5376,48 @@ def _evaluate_on_mesh_lu(problem: RefineProblem, t: dict, x, mesh, n_log: int, c
             q_args = (tg["kq_b"], tg["c_b"], tg["wv_b"], tg["wx_b"], ridge_d)
             b_b = progs["rhs"](x, tg["kq_b"], tg["c_b"])
         if grad:
-            a_b = batch_layout(solve(_copy_face(mesh)(g_face), b_b), mesh)
+            g_copy = _copy_face(mesh)(g_face)
+            a_raw = solve(g_copy, b_b)
+            _safe_delete_arr(g_copy)
+            a_b = batch_layout(a_raw, mesh)
+            if a_b is not a_raw:
+                _safe_delete_arr(a_raw)
             j_parts, r2_b = progs["mid"](x, a_b, *q_args)
-            z_b = batch_layout(solve(g_face, r2_b), mesh)
+            z_raw = solve(g_face, r2_b)
+            z_b = batch_layout(z_raw, mesh)
+            if z_b is not z_raw:
+                _safe_delete_arr(z_raw)
             gx = progs["grad"](x, a_b, z_b, *q_args)
-            gx_total = gx_total + gx
-            del r2_b, z_b, gx
+            gx_next = gx_total + gx
+            if gx_next is not gx_total:
+                _safe_delete_arr(gx_total)
+            if gx_next is not gx:
+                _safe_delete_arr(gx)
+            gx_total = gx_next
+            _safe_delete_arr(r2_b)
+            _safe_delete_arr(z_b)
+            a_rep = None
         else:
             a_rep = solve(g_face, b_b)
             a_b = batch_layout(a_rep, mesh)
             j_parts = progs["caps"](x, a_b, *q_args)
             parts.append(a_rep)
         j_parts_h += np.asarray(j_parts.addressable_data(0), dtype=np.float64)
-        del g_face, b_b, a_b
+        _safe_delete_arr(j_parts)
+        _safe_delete_arr(g_face)
+        _safe_delete_arr(b_b)
+        if grad or (a_b is not a_rep):
+            _safe_delete_arr(a_b)
     a_all = None
     if not grad:
-        a_all = batch_layout(parts[0] if len(parts) == 1 else _join_q(mesh)(*parts), mesh)
+        joined = parts[0] if len(parts) == 1 else _join_q(mesh)(*parts)
+        a_all = batch_layout(joined, mesh)
+        if joined is not a_all and not any(joined is _p for _p in parts):
+            _safe_delete_arr(joined)
+        for _p in parts:
+            if _p is not a_all:
+                _safe_delete_arr(_p)
+        parts.clear()
     _STATE["last_route"] = ("mesh", bool(stream))
     _STATE["last_mesh"] = dict(provider=setup["provider"], algo="solve_lu", width=int(width),
                                groups=-(-n_q // int(width)), room=setup["room"], workspace=setup["workspace"])
@@ -5461,7 +5510,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
                 g_face = _as_face(mesh)(g_face)
             _STATE["last_route"] = (how, bool(stream))
             split_result = None
-            if grad and not stream:
+            if grad:
                 split_result = _face_split.try_split(
                     problem, mesh, x, g_face, t, ridge_d, card, n_log, real_trim_q=FACE_REAL_TRIM_Q)
             q_key = (mesh, left, right, int(problem.n_occ), n_log)
@@ -5567,6 +5616,10 @@ def exchange_sums_face(problem: RefineProblem, exact: RefineProblem, rows, latti
     if int(np.shape(exact.couplings)[1]) != int(np.shape(problem.couplings)[1]):
         raise ValueError(f"the exact pairs must carry the probes of the problem: {np.shape(exact.couplings)[1]} "
                          f"probes against {np.shape(problem.couplings)[1]}")
+    qv_ex, qv_pr = _q_vertex_host(exact), _q_vertex_host(problem)
+    if not np.array_equal(qv_ex, qv_pr):
+        raise ValueError(f"the exact pairs must use the Lorentz vertices of the problem: q_vertex {qv_ex.tolist()[:8]} "
+                         f"against {qv_pr.tolist()[:8]}")
     j_v, j_x, _, a_out, u, n_log, is_sharded_a, n_pad = _evaluate(
         problem, rows, lattice, mesh, orbitals, int(chunk_bytes), route, False, budget,
         stage_L="auto", check_residual=True, allow_trial_reject=False)
@@ -5603,6 +5656,10 @@ def select_continuation_q_subset(kq, kpts, q_weight, q_vertex=None) -> tuple[np.
     n_q = int(kq_arr.shape[0])
     if q_vertex is not None:
         qv = np.asarray(q_vertex, dtype=np.int32).reshape(-1)
+        if qv.shape != (n_q,) or np.any((qv < 0) | (qv > 3)):
+            raise ValueError(
+                f"q_vertex must have shape ({n_q},) with entries in 0..3; got {qv.shape}, {qv.tolist()[:8]}"
+            )
         uniq_v = list(dict.fromkeys(int(v) for v in qv.tolist()))
         if len(uniq_v) > 1:
             idx_parts, w_parts = [], []
@@ -5643,10 +5700,10 @@ def build_phase_a_problem(problem: RefineProblem, *, ridge_rel: float | None = N
             else np.ascontiguousarray(np.asarray(problem.q_vertex, dtype=np.int32)[idx_a]))
     ridge_a = max(float(problem.ridge_rel), float(FACE_PHASE_A_RIDGE if ridge_rel is None else ridge_rel))
     c_raw = problem.couplings
-    if isinstance(c_raw, jax.Array) and mesh is not None:
+    if isinstance(c_raw, jax.Array) and mesh is not None and len(idx_a) > 0:
         slices = [_q_slice_on_device(c_raw, int(q), mesh) for q in idx_a]
         try:
-            c_a = jnp.stack(slices, axis=0)
+            c_a = _stack_q(mesh, len(slices))(*slices)
         finally:
             for _s in slices:
                 _safe_delete_arr(_s)
@@ -5731,10 +5788,10 @@ def refine_face_two_phase(
     """
     from . import refine_descent as _descent
 
-    n_q = int(np.shape(problem.kq)[0])
-    qv = problem.q_vertex
-    n_v = len(set(int(v) for v in np.asarray(qv).reshape(-1))) if qv is not None else 1
-    n_q_phys = n_q // max(1, n_v)
+    qv_h = _q_vertex_host(problem)
+    n_q = int(len(qv_h))
+    _, v_counts = np.unique(qv_h, return_counts=True)
+    n_q_phys = int(np.min(v_counts)) if v_counts.size else 0
     if two_phase is None:
         use_2p = bool(FACE_TWO_PHASE) and n_q_phys >= 4 and int(max_iters) >= 8
     else:

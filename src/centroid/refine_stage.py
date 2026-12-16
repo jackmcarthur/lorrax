@@ -189,17 +189,17 @@ def exact_translations(tau) -> np.ndarray:
 
 
 def _fmt_mev(val: float) -> str:
-    """Format a meV magnitude: 2 decimals for normal charge scale, 4 sig figs for sub-0.05 meV current scale."""
-    if not np.isfinite(val):
-        return f"{val:.2f}"
-    return f"{val:.4g}" if abs(val) < 0.05 else f"{val:.2f}"
+    """Format an energy magnitude (meV or eV): ``0.42`` for charge scale, ``0.0042`` / ``3.10e-05`` for current scale."""
+    v = float(val)
+    av = abs(v)
+    if not math.isfinite(v) or av == 0.0 or av >= 0.05:
+        return f"{v:.2f}"
+    if av >= 1.0e-4:
+        return f"{v:.4f}"
+    return f"{v:.2e}"
 
 
-def _fmt_ev(val: float) -> str:
-    """Format an eV magnitude: 2 decimals for normal charge scale, 4 sig figs for sub-0.05 eV current scale."""
-    if not np.isfinite(val):
-        return f"{val:.2f}"
-    return f"{val:.4g}" if abs(val) < 0.05 else f"{val:.2f}"
+_fmt_ev = _fmt_mev
 
 
 def _channel_spec(args, wfn) -> tuple[bool, int, tuple[int, ...]]:
@@ -518,12 +518,6 @@ def _device_limit(deck):
     from common.collectives import all_gather_processes
     every = np.asarray(all_gather_processes(np.array([mine], dtype=np.float64)), dtype=np.float64).reshape(-1)
     return float(every.min()) if every.size and float(every.min()) > 0.0 else None
-
-
-def is_bispinor(deck) -> bool:
-    """The deck runs the four-current (bispinor) GW, whose every centroid set GW reads as FFT-box cells."""
-    value = (deck or {}).get("bispinor", False)
-    return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
 
 
 # ── the face step (sole supported refinement step): band sketch, intake, orbital interpolation ────────────────────
@@ -1395,7 +1389,7 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
                         sketch, n_sketch: int, n_judged: int, n_occ: int, mesh_shape, orbit_bytes: float,
                         limit_bytes: float, route: str = "owners", q_group: int = 0,
                         solver_bytes: float = 0.0, cholesky_mesh: bool = True,
-                        provider_context_bytes: float = 0.0) -> float:
+                        provider_context_bytes: float = 0.0, n_k_stored: int | None = None) -> float:
     """Estimated peak bytes per card of the face step (zero ``N x pairs``, zero ``dX/du``, subtiled 1-q Gram).
 
     * **Zero ``N x pairs``**: factored k-streamed GEMMs bound contraction scratch to ``<= _CONTRACTION_TILE_BYTES``
@@ -1438,7 +1432,7 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
     if use_chol:
         # Subtiled all-q TRS Gram (with hoisted panels <= panel_cap + 512 MiB all-q scratch)
         # and in-place 1-q potrf + 2*potrs
-        nk_trs_est = max(1, min(int(n_k), int(n_q)))
+        nk_trs_est = max(1, min(int(n_k), int(n_k_stored if n_k_stored is not None else n_q)))
         panels_raw = 2.0 * nk_trs_est * int(n_sketch) * n_s * max(li, lj) * c16
         panel_cap = float(_gram_panel_cap_bytes(lim))
         panels = panels_raw if panels_raw <= panel_cap else (2.0 * int(n_sketch) * n_s * max(li, lj) * c16)
@@ -1545,7 +1539,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
             orbit_bytes=face_orbit_bytes(orbitals, live_b, miller, n_sketch, n_s, int(n_points), n_dev,
                                          n_k_stored=n_k_stored, limit_bytes=limit, g_bounds=g_bounds),
             limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver,
-            cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes)
+            cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes, n_k_stored=n_k_stored)
 
     if asked is not None:
         return asked, False, None, estimate(asked)
@@ -1571,7 +1565,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
     """Whether the refinement runs: ``(True, None)``, or ``(False, reason)`` for ``--refine auto``.
 
     ``strict`` (``--refine coulomb``): a failed condition refuses by name instead.  The conditions, all decided
-    before the selection is spent: the charge channel; a GW input file that is not bispinor; the static refusals
+    before the selection is spent: the charge or current channel (current requires ``nspinor == 2``); the static refusals
     of :func:`preflight` (options, occupations, the deck's Coulomb settings); the full uniform k grid; a point
     lattice the group maps onto itself; and :func:`device_bytes_estimate` for ``n_points`` within
     ``DEVICE_FRACTION`` of a card (``--refine-step face``: :func:`face_bytes_estimate` at the band sketch of
@@ -1730,11 +1724,18 @@ class RefineContext:
 
 
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k, bispinor: bool = False, bispinor_lift=None) -> np.ndarray:
-    """Call ``wfn.load_process_local`` and immediately free its single-device JAX copy after host transfer."""
+    """Load process-local ``psi(G)`` onto host, using ``as_numpy=True`` when supported to avoid H2D+D2H."""
     kw = dict(bands=bands, k=k)
     if bispinor:
         kw.update(bispinor=True, bispinor_lift=bispinor_lift)
-    arr = wfn.load_process_local(**kw)
+    try:
+        arr = wfn.load_process_local(**kw, as_numpy=True)
+    except TypeError as exc:
+        if "as_numpy" not in str(exc):
+            raise
+        arr = wfn.load_process_local(**kw)
+    if isinstance(arr, np.ndarray):
+        return np.ascontiguousarray(arr, dtype=np.complex128)
     out = np.array(arr, dtype=np.complex128, copy=True)
     if hasattr(arr, "delete"):
         try:
@@ -1824,7 +1825,9 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         from .refine_face import _padded_extent
         n_pad_l = _padded_extent(int(n_points), mesh, for_mesh=(how == "mesh"))
         est_txt = f"{est_bytes / 1e9:.1f} GB/card" if est_bytes else "unbounded"
-        trs_txt = f", TRS k {nk_stored}/{len(kpts)} q {len(qs_trs)}/{len(q_all)}" if trs_q_reduced else ""
+        v_txt = f" x {n_v} vertices" if n_v > 1 else ""
+        trs_txt = (f", TRS k {nk_stored}/{len(kpts)} q {len(qs_trs)}/{len(q_all)}{v_txt}" if trs_q_reduced
+                   else (f", q {len(qs_trs)}{v_txt}" if n_v > 1 else ""))
         storage = "local derivatives when resident" if (how == "owners" and orbitals != "direct") else "zero-dX"
         log.info(f"  [refine] layout: route={how}, N={int(n_points)} (N_pad={n_pad_l}), "
                  f"K={face.sizes[0]} ({face.pairs_per_point:.1f} pairs/pt), zero-pairs/{storage}{trs_txt}, "
@@ -1981,7 +1984,14 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
         ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
 
     # --refine-stop-at F: end the descent at the first checked iterate whose estimate is at or below F x --tolerance
-    stop_at = float(getattr(args, "refine_stop_at", 0.0) or 0.0) * float(getattr(args, "tolerance", 5.0))
+    raw_stop_at = float(getattr(args, "refine_stop_at", 0.0) or 0.0)
+    if is_curr and raw_stop_at > 0.0:
+        if log is not None:
+            log.info("  [refine] --refine-stop-at is ignored in current mode "
+                     "(--tolerance is on the charge Sigma_x scale, not transverse exchange)")
+        stop_at = 0.0
+    else:
+        stop_at = raw_stop_at * float(getattr(args, "tolerance", 5.0))
     t_face = dict(seconds=0.0, evals=0, first=0.0, estimate=0.0, estimates=0)
     last_eval: dict[bytes, tuple] = {}
     estimated: dict[bytes, tuple] = {}
@@ -2185,7 +2195,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
 def receipt_line(receipt) -> str:
     """The provenance line the refined centroid file carries (one line, after the selection's header)."""
+    n_v = int(receipt.get("n_vertices", 1) or 1)
+    v_txt = f" x {n_v} vertices" if n_v > 1 else ""
     return (f"refine: coulomb J {receipt['j_start']:.6e} -> {receipt['j_end']:.6e}, {receipt['evals']} evaluations, "
             f"{receipt['iterates']} iterates, stopped by: {receipt['stop']}, last {STOP_RULE[0]}-iterate decrease "
             f"{receipt['last_decrease']:.3g} (rule < {STOP_RULE[1]:g}), probes {receipt['probes'][0]}+{receipt['probes'][1]}, "
-            f"q stars {receipt['q_eval']}/{receipt['n_q']}, sys_dim {receipt['sys_dim']}, seed {receipt['seed']}")
+            f"q stars {receipt['q_eval']}/{receipt['n_q']}{v_txt}, sys_dim {receipt['sys_dim']}, seed {receipt['seed']}")

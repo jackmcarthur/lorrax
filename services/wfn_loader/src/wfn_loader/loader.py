@@ -3035,13 +3035,15 @@ class WfnLoader:
         k: KSpec = "full_bz",
         bispinor: bool = False,
         bispinor_lift: str | None = None,
-    ) -> jax.Array:
-        """ψ(G) for THIS PROCESS ALONE — a **single-device** ``jax.Array``.
+        as_numpy: bool = False,
+    ) -> jax.Array | np.ndarray:
+        """ψ(G) for THIS PROCESS ALONE — a **single-device** ``jax.Array`` (or host ``np.ndarray``).
 
         Layout contract
         ---------------
         Returns ``(n_k, nb, nspinor_out, ngkmax)`` c128 committed to
-        ``jax.local_devices()[0]``.  ``nb = bands[1] - bands[0]``
+        ``jax.local_devices()[0]`` (or directly as a contiguous host ``np.ndarray``
+        when ``as_numpy=True``, skipping the H2D transfer).  ``nb = bands[1] - bands[0]``
         exactly: **no mesh-divisibility band padding**, because nothing
         about this array is global.
 
@@ -3104,6 +3106,8 @@ class WfnLoader:
             psi_np = lift_to_4spinor_host(
                 psi_np, gvecs, kvecs_np, bvec_cart_bohr,
                 representation=bispinor_lift)
+        if as_numpy:
+            return np.ascontiguousarray(psi_np, dtype=np.complex128)
         return jax.device_put(psi_np, jax.local_devices()[0])
 
     def _eager_build_process_local(

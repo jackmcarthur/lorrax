@@ -245,6 +245,7 @@ def tangential_identity(
     config=None,
     coulomb_sha256: str | None = None,
     v_bispinor_sha256: str | None = None,
+    mu_bases=None,
 ):
     """Bind logical current energies/occupations, Coulomb policy, and wavefunction source.
 
@@ -265,11 +266,31 @@ def tangential_identity(
         state = dict(wavefunctions=source, hamiltonian=hashlib.sha256(
             (source + census["energy_sha256"]).encode()).hexdigest())
     recipe = meta.tangential_recipe
+    cent_bytes = np.asarray(centroid_indices, np.int64).tobytes()
+    fft_grid = getattr(meta, "fft_grid", None)
+    fft_tuple = None if fft_grid is None else tuple(int(v) for v in fft_grid)
+    mu_basis = getattr(meta, "mu_basis", None)
+    if mu_basis is None and mu_bases is not None and len(mu_bases) > 0:
+        mu_basis = mu_bases[0]
+    lat_c = None if mu_basis is None else getattr(mu_basis, "lattice", None)
+    if lat_c is not None and fft_tuple is not None:
+        lat_c_tuple = tuple(int(v) for v in lat_c)
+        if lat_c_tuple != fft_tuple:
+            cent_bytes += np.asarray(lat_c_tuple, dtype="<i8").tobytes()
     identity = dict(iteration_id=str(label), hamiltonian=state["hamiltonian"],
         wavefunctions=state["wavefunctions"], energies=census["energy_sha256"],
         occupations=census["occupation_sha256"],
-        centroids=hashlib.sha256(np.asarray(centroid_indices, np.int64).tobytes()).hexdigest(),
+        centroids=hashlib.sha256(cent_bytes).hexdigest(),
         recipe_hash=recipe["recipe_hash"], gate_hash=recipe["gate_hash"])
+    if mu_bases is not None and len(mu_bases) > 1 and mu_bases[1] is not None:
+        basis_t = mu_bases[1]
+        if fft_tuple is not None and getattr(basis_t, "lattice", None) is not None:
+            from file_io.tangential_store import _basis_digest
+            identity["centroids_transverse"] = _basis_digest(basis_t, fft_tuple)
+        else:
+            identity["centroids_transverse"] = hashlib.sha256(
+                np.asarray(basis_t.canonical_indices, dtype="<i4").tobytes()
+            ).hexdigest()
     if config is not None or coulomb_sha256 is not None or v_bispinor_sha256 is not None:
         from file_io.tagged_arrays import coulomb_policy_digest
         cp_dig = coulomb_policy_digest(
@@ -699,21 +720,26 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         # coulomb_policy are unconditionally bound into `identity` (closes P0-3 & P0-4).
         coulomb = None if (photon or V_q is None) else _coulomb_resource(V_q, meta, sym, mesh_xy)
         v_bispinor_sha256 = None
-        if photon and bispinor_v_q_path:
-            from file_io.commit_state import rank0_read_payload as _r0_v_sha
-            from file_io.tagged_arrays import file_content_sha256 as _file_sha256
-            v_bispinor_sha256 = _r0_v_sha(
-                bispinor_v_q_path,
-                stage="tangential.v_bispinor_sha256",
-                read=lambda: _file_sha256(bispinor_v_q_path),
-                mesh=mesh_xy,
-            )
+        if photon and bispinor_v_q_path is not None:
+            from .v_q_bispinor import ResidentBispinorV
+            if isinstance(bispinor_v_q_path, ResidentBispinorV):
+                v_bispinor_sha256 = bispinor_v_q_path.digest()
+            elif bispinor_v_q_path:
+                from file_io.commit_state import rank0_read_payload as _r0_v_sha
+                from file_io.tagged_arrays import file_content_sha256 as _file_sha256
+                v_bispinor_sha256 = _r0_v_sha(
+                    bispinor_v_q_path,
+                    stage="tangential.v_bispinor_sha256",
+                    read=lambda: _file_sha256(bispinor_v_q_path),
+                    mesh=mesh_xy,
+                )
         identity = tangential_identity(
             wfns, meta, label=label, wfn=wfn,
             binding=wfn_fingerprint_binding, centroid_indices=centroid_indices,
             config=config,
             coulomb_sha256=(None if coulomb is None else coulomb["sha256"]),
             v_bispinor_sha256=v_bispinor_sha256,
+            mu_bases=(mu_bases if photon else None),
         )
         if bank_source is not None:
             identity.update(bank_source["identity"]())

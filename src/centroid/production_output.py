@@ -9,7 +9,7 @@ import os
 from common.preprocessing_output import kv_block_lines, results_lines
 from common.report_blocks import ParameterRow, Setting, heading
 
-from .count_rule import AUTO_COUNT
+from .count_rule import AUTO_COUNT, CURRENT_COUNT_SCALE
 from common.scientific_output import band_range
 
 #: The kmeans TIMING table: hierarchical ``(label, children | sections...)``.
@@ -396,7 +396,7 @@ def kmeans_settings_rows(args, *, source) -> list:
     resolved = (start if start != "auto" else
                 "auto" if refine == "auto" else
                 "density" if refined else "pool")
-    rule_desc = (f"0.5x the charge count rule at {tolerance:g} meV, set once the windows are read"
+    rule_desc = (f"{CURRENT_COUNT_SCALE:g}x the charge count rule at {tolerance:g} meV, set once the windows are read"
                  if (auto and current) else
                  f"the count rule's N at {tolerance:g} meV, set once the windows are read"
                  if auto else

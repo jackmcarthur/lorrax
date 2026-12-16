@@ -1,7 +1,7 @@
 """General tiled TRS + Hermitian k+q Gram contraction for the FACE owners route.
 
-Supports BOTH scalar (``ns=1``) and spinor (``ns=2``, Kramers TRS) systems,
-arbitrary ``(nk, nq, nb, P)`` with zero hardcoded benchmark specializations:
+Supports scalar (``ns=1``), spinor (``ns=2``, Kramers TRS), and bispinor (``ns=4``,
+Lorentz vertices) systems, arbitrary ``(nk, nq, nb, P)`` with zero hardcoded benchmark specializations:
   - Small-``nq`` regime (``nq <= 8`` and ``nk * nq <= 128``): unrolls ``q`` with
     ``lax.optimization_barrier`` per ``q`` output (prevents multi-q register spill
     for all ``nb``).
@@ -30,7 +30,6 @@ from .face_grid import (
     _TRS_ST_PERM_4,
     _TRS_ST_SIGN_4,
     _apply_vertex_pair_flat,
-    _apply_vertex_st_mat,
 )
 
 _MAX_TILE_BYTES = 512 << 20
@@ -166,34 +165,40 @@ def _gram_program(mesh, left, right, n_log: int, ridge_rel: float | None = None,
             xj = jnp.where(vj[None, None, None, :], x[..., jnp.minimum(idx_y, n_log - 1)], 0.0)
             eye = idx_x[:, None] == idx_y[None, :]
             diag = lambda lam_q: jnp.where(eye, jnp.where(vi, lam_q, 1.0)[:, None], 0.0).astype(x.dtype)
+            ns_i = int(x.shape[2])
+            si_i, sj_i = int(idx_x.shape[0]), int(idx_y.shape[0])
             if stream:
                 def one_k(g_acc, a):
                     xi_l, xj_l, kp = a
-                    al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
+                    al_k = jnp.einsum("msi,mtj->stij", jnp.conj(xi_l), xj_l).reshape(ns_i * ns_i, si_i, sj_i)
 
                     def one_q(q_args):
                         kp_q, v_q = q_args
-                        ar_c = jnp.conj(jnp.einsum("nsi,ntj->sitj", jnp.conj(xi[kp_q, r0:r1]), xj[kp_q, r0:r1]))
+                        ar_c = jnp.conj(
+                            jnp.einsum("nsi,ntj->stij", jnp.conj(xi[kp_q, r0:r1]), xj[kp_q, r0:r1])
+                        ).reshape(ns_i * ns_i, si_i, sj_i)
                         if qv is not None:
-                            ar_c = _apply_vertex_st_mat(ar_c, v_q, s_axis=0, t_axis=2)
-                        return jnp.einsum("sitj,sitj->ij", al_k, ar_c)
+                            ar_c = _apply_vertex_pair_flat(ar_c, v_q, axis=0)
+                        return jnp.sum(al_k * ar_c, axis=0)
                     q_in = (kp, qv) if qv is not None else (kp, jnp.zeros_like(kp))
                     return g_acc + lax.map(one_q, q_in), None
                 g, _ = lax.scan(one_k, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
                 return g
-            ar_c_all = jnp.conj(lax.map(lambda a: jnp.einsum("nsi,ntj->sitj", jnp.conj(a[0]), a[1]),
-                                        (xi[:, r0:r1], xj[:, r0:r1])))
+            ar_c_all = jnp.conj(lax.map(
+                lambda a: jnp.einsum("nsi,ntj->stij", jnp.conj(a[0]), a[1]).reshape(ns_i * ns_i, si_i, sj_i),
+                (xi[:, r0:r1], xj[:, r0:r1]),
+            ))
 
             def one_k_kept(g_acc, a):
                 xi_l, xj_l, kp = a
-                al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
+                al_k = jnp.einsum("msi,mtj->stij", jnp.conj(xi_l), xj_l).reshape(ns_i * ns_i, si_i, sj_i)
 
                 def one_q(q_args):
                     kp_q, v_q = q_args
                     ar_c = ar_c_all[kp_q]
                     if qv is not None:
-                        ar_c = _apply_vertex_st_mat(ar_c, v_q, s_axis=0, t_axis=2)
-                    return jnp.einsum("sitj,sitj->ij", al_k, ar_c)
+                        ar_c = _apply_vertex_pair_flat(ar_c, v_q, axis=0)
+                    return jnp.sum(al_k * ar_c, axis=0)
                 q_in = (kp, qv) if qv is not None else (kp, jnp.zeros_like(kp))
                 return g_acc + lax.map(one_q, q_in), None
             g, _ = lax.scan(one_k_kept, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
@@ -229,7 +234,7 @@ def _bucket_tile_limit(limit: int) -> int:
 
 
 def _tile_plan(li: int, lj: int, npk: int, nk: int, nq: int, nb: int, ns: int,
-               room: float, *, scan_q: bool) -> tuple[int, int] | None:
+               room: float, *, scan_q: bool, has_v: bool = False, same_lr: bool = True) -> tuple[int, int] | None:
     """Bound live panels and tile temporaries separately from the required output face.
 
     Returned ``(si, sj)`` depends ONLY on ``(li, lj)`` and a power-of-2 bucketed limit,
@@ -242,8 +247,11 @@ def _tile_plan(li: int, lj: int, npk: int, nk: int, nq: int, nb: int, ns: int,
     if cap <= 0:
         return None
     ns2 = ns * ns
-    # Projector buffers + tile outputs + transpose partner + scratch.
-    proj_mult = (2 * npk + 3 * nk) * ns2 if scan_q else (2 * npk) * ns2
+    # Projector buffers + vertex scratch (4*nk when scan_q and has_v) + tile outputs + transpose partner.
+    if scan_q:
+        proj_mult = (2 * npk + (4 if has_v else 3) * nk) * ns2
+    else:
+        proj_mult = (npk + (2 if same_lr else 3) * nk) * ns2
     a = 16 * (proj_mult + 2 * nq + 4)
     b = 16 * (4 * npk * nb * ns)
     raw_limit = (math.isqrt(b * b + 4 * a * cap) - b) // (2 * a)
@@ -267,7 +275,7 @@ def _tile_plan(li: int, lj: int, npk: int, nk: int, nq: int, nb: int, ns: int,
 def gram_owner(mesh, left, right, n_log: int, x, t: dict, src: dict, ridge_d, *, room: float, stream: bool):
     """Return the owner face ``G_q + lambda_q I`` (Eq. 7) at ``P(None, 'x', 'y')`` before ``batch_layout``.
 
-    ``x`` is replicated ``(nk, nb, ns, n_log)`` (scalar ``ns=1`` or spinor ``ns=2``).
+    ``x`` is replicated ``(nk, nb, ns, n_log)`` (scalar ``ns=1``, spinor ``ns=2``, or bispinor ``ns=4``).
     ``t`` and ``src`` are the existing q and orbital tables. ``ridge_d`` is the
     replicated relative ridge. ``room`` is the agreed live device room in bytes.
     """
@@ -282,27 +290,32 @@ def gram_owner(mesh, left, right, n_log: int, x, t: dict, src: dict, ridge_d, *,
     has_v = bool(t.get("has_vertex", False)) and ns == 4
     qv_h = np.asarray(t["qv_h"], dtype=np.int32) if has_v else np.zeros(nq, dtype=np.int32)
 
-    def original():
+    def original(*, force_stream: bool = False):
+        use_stream = bool(stream) or bool(force_stream)
         if has_v:
-            return _gram_program(mesh, left, right, n_log, stream=stream, has_vertex=True)(
+            return _gram_program(mesh, left, right, n_log, stream=use_stream, has_vertex=True)(
                 x, t["kq"], t["qv"], t["idx_x"], t["idx_y"], ridge_d)
-        return _gram_program(mesh, left, right, n_log, stream=stream)(
+        return _gram_program(mesh, left, right, n_log, stream=use_stream)(
             x, t["kq"], t["idx_x"], t["idx_y"], ridge_d)
 
-    if stream or ns not in (1, 2, 4) or nq < 1 or nk < 1:
+    if ns not in (1, 2, 4) or nq < 1 or nk < 1:
         return original()
 
     _, parent, is_conj, fwd, _, _ = _trs_gram_schedule(
         nk, src["k_indices"], src.get("trs_parent_h"), src.get("trs_is_conj_h"))
     npk = len(fwd)
+    same_lr = (left == right)
     scan_q = not (nq <= 8 and nk * nq <= 128)
-    plan = _tile_plan(li, lj, npk, nk, nq, nb, ns, float(room), scan_q=scan_q)
+    plan = _tile_plan(
+        li, lj, npk, nk, nq, nb, ns, float(room),
+        scan_q=scan_q, has_v=has_v, same_lr=same_lr,
+    )
     if plan is None:
-        return original()
+        return original(force_stream=True)
     si, sj = plan
     ni, nj = -(-li // si), -(-lj // sj)
     if ni * nj > 65536:
-        return original()
+        return original(force_stream=True)
 
     parents = tuple(map(int, parent))
     conj_k = tuple(map(bool, is_conj))

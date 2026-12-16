@@ -2779,6 +2779,7 @@ def build_kmeans_memory_plan(
     n_probes: int = 4,
     g_bounds: tuple[int, int, int] | None = None,
     n_windows: int = 1,
+    n_vertices: int = 1,
     mesh_shape: tuple[int, int] = (1, 1),
     budget_bytes: float = 0.0,
     limit_bytes: float = 0.0,
@@ -2798,6 +2799,7 @@ def build_kmeans_memory_plan(
     nc = max(1, int(n_centroids))
     m_cand = max(nc, int(math.ceil(float(oversample) * nc)))
     nw = max(1, int(n_windows))
+    n_v = max(1, int(n_vertices))
     tile = _tile_bytes_default()
     del refine_step
     lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
@@ -2826,9 +2828,10 @@ def build_kmeans_memory_plan(
         n_occ_eff = int(n_occ) if n_occ > 0 else min(nb, max(1, nb // 4))
         n_j_eff = int(n_judged) if n_judged > 0 else min(nb, max(1, n_occ_eff))
         # Determine route (owners vs 1-q mesh Cholesky) using exact multi-q owners peak
+        n_q_eff = n_v * nk_stored
         lcm = math.lcm(m_px, m_py)
         n_pad_own = -(-nc // lcm) * lcm
-        on_mesh = _owners_matrix_bytes(n_pad_own, nk_stored, nd) > (0.5 * lim_ref)
+        on_mesh = _owners_matrix_bytes(n_pad_own, n_q_eff, nd) > (0.5 * lim_ref)
         route = "mesh" if on_mesh else "owners"
         use_chol = on_mesh and (m_px == m_py) and (is_cuda or is_rocm)
         ws_b = 0.0
@@ -2867,22 +2870,23 @@ def build_kmeans_memory_plan(
             else:
                 orb_b = c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES))
             dev_est = face_bytes_estimate(
-                n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=nk_stored, n_probes=int(n_probes),
+                n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=n_q_eff, n_probes=int(n_probes),
                 n_validation=VALIDATION_PROBES, sketch=(min(n_j_eff, k_val), min(nb, 3 * k_val)),
                 n_sketch=n_sk, n_judged=n_j_eff, n_occ=n_occ_eff, mesh_shape=(m_px, m_py),
                 orbit_bytes=orb_b, limit_bytes=lim_ref, route=route, q_group=1,
                 solver_bytes=ws_b, cholesky_mesh=use_chol, provider_context_bytes=ctx_b,
+                n_k_stored=nk_stored,
             )
             # Host-RAM spill peak per rank: u_grid_spill + cached FP32 L_host + overflow all-q Gram spills
             host_est = u_grid_host_b
             if use_chol:
                 face_tile = c128 * (n_pad_m // m_px) * (n_pad_m // m_py)
                 l_per_q = (0.5 if FACE_L_HOST_FP32 else 1.0) * face_tile
-                l_host_b = nk_stored * l_per_q
-                # Overflow Gram spills only occur when nk_stored face tiles exceed remaining GPU HBM headroom
+                l_host_b = n_q_eff * l_per_q
+                # Overflow Gram spills only occur when n_q_eff face tiles exceed remaining GPU HBM headroom
                 gpu_res_headroom = max(0.0, 0.85 * lim_ref - dev_est)
-                n_gpu_fit = max(1, min(nk_stored, int(gpu_res_headroom // max(1.0, face_tile)) + 1))
-                g_spill_b = max(0, nk_stored - n_gpu_fit) * face_tile
+                n_gpu_fit = max(1, min(n_q_eff, int(gpu_res_headroom // max(1.0, face_tile)) + 1))
+                g_spill_b = max(0, n_q_eff - n_gpu_fit) * face_tile
                 host_est += max(l_host_b, g_spill_b)
             return dev_est, host_est
 
@@ -2891,8 +2895,9 @@ def build_kmeans_memory_plan(
         while k_use > k_floor and est > 0.85 * lim_ref:
             k_use -= 16
             est, host_est = _est_for_k(k_use)
-        note = (f"1-q face Cholesky (K={k_use}, {nk_stored} q)" if use_chol else
-                f"face {route} (K={k_use}, {nk_stored} q)")
+        q_desc = f"{nk_stored} q x {n_v} v" if n_v > 1 else f"{nk_stored} q"
+        note = (f"1-q face Cholesky (K={k_use}, {q_desc})" if use_chol else
+                f"face {route} (K={k_use}, {q_desc})")
         return est, host_est, "O(1)" if on_mesh else "O(P)", note
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:

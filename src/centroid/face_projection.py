@@ -2,7 +2,8 @@
 
 Distributes left bands across all ``P >= 2`` devices instead of padding ``k`` to a
 multiple of ``P``, while keeping the canonical alias-free FFT box, all ``k/q`` pairs,
-both scalar (``ns=1``) and spinor (``ns=2``, exact Kramers TRS) wavefunctions, and
+scalar (``ns=1``), spinor (``ns=2``), and bispinor (``ns=4``, Lorentz vertices,
+exact Kramers TRS) wavefunctions, and
 general output shardings across arbitrary ``P`` (including when ``n_probes % P != 0``).
 """
 from __future__ import annotations
@@ -264,8 +265,14 @@ def _program(mesh, grid, supports, plan, out_spec, *, cache: dict, vertices: tup
     """Compile Eq. 6 per FFT support and band/probe blocking for ``ns in (1, 2, 4)`` and ``vertices``."""
     nq_in, nq_out, nl_out, nr_out, _, _, ns, n_parents, pb = plan
     verts = tuple(int(v) for v in vertices)
+    if not verts or any(v < 0 or v > 3 for v in verts):
+        raise ValueError(f"face_projection._program: vertices must be nonempty with entries in 0..3; got {verts}")
     n_v = len(verts)
     multi_v = (verts != (0,))
+    if multi_v and int(ns) != 4:
+        raise ValueError(
+            f"face_projection._program: non-scalar vertices {verts} require 4-spinor wavefunctions (ns=4); got ns={ns}"
+        )
     sup_key = tuple(tuple(a.tobytes() for a in group) for group in supports)
     key = ("face_band_projection", mesh, grid, sup_key, plan, out_spec, verts)
     if key in cache:
@@ -517,6 +524,8 @@ def project_pair(problem, exact, qpts, probe_miller, xi_both, xi_val, *,
     if nd < 2:
         return None
     verts = tuple(int(v) for v in vertices)
+    if not verts or any(v < 0 or v > 3 for v in verts):
+        raise ValueError(f"face_projection.project_pair: vertices must be nonempty with entries in 0..3; got {verts}")
     axes = tuple(mesh.axis_names)
     if card_bytes is not None:
         budget = _face_room_bytes(mesh, float(card_bytes))

@@ -271,7 +271,7 @@ def _compute_photon_vq(
     )
     from file_io.centroids import read_centroid_table as _read_centroid_table
     _cents_curr_path = cfg.paths.centroids_file_current
-    _, _cent_T_idx_np, _lattice_T, _ = _read_centroid_table(
+    _, _cent_T_idx_np, _lattice_T, _n_rmu_T_table = _read_centroid_table(
         _cents_curr_path, meta.fft_grid)
     _cent_T_idx_for_orchestrator = np.asarray(
         _cent_T_idx_np, dtype=np.int32)
@@ -291,11 +291,7 @@ def _compute_photon_vq(
     zeta_C_path = getattr(zeta_h5_path, 'path', zeta_h5_path)
     _lat_C_off = off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)
     _lat_T_off = off_box_lattice(_lattice_T, meta.fft_grid)
-    if tt_tiles is not None:
-        n_rmu_T = int(fit_v.n_rmu_T)
-    else:
-        with ZetaLoader(zeta_T_paths[0], centroid_lattice=_lat_T_off) as _z_T0:
-            n_rmu_T = int(_z_T0.n_rmu_disk)
+    n_rmu_T = int(fit_v.n_rmu_T) if tt_tiles is not None else int(_n_rmu_T_table)
     n_rmu_C = int(meta.n_rmu)
     opened = lambda path, skip, lat_off: (
         nullcontext() if skip
@@ -307,6 +303,11 @@ def _compute_photon_vq(
              opened(zeta_T_paths[0], tt_tiles is not None, _lat_T_off) as zt1, \
              opened(zeta_T_paths[1], tt_tiles is not None, _lat_T_off) as zt2, \
              opened(zeta_T_paths[2], tt_tiles is not None, _lat_T_off) as zt3:
+            for _zt_path, _zt in zip(zeta_T_paths, (zt1, zt2, zt3)):
+                if _zt is not None and int(_zt.n_rmu_disk) != n_rmu_T:
+                    raise ValueError(
+                        f"{_zt_path} has n_rmu_disk={int(_zt.n_rmu_disk)}, "
+                        f"expected n_rmu_T={n_rmu_T} from {_cents_curr_path}.")
             bispinor_v, photon_g0_vectors = compute_V_q_bispinor_g_flat_to_h5(
                 zeta_C_loader=zc,
                 zeta_T_loaders=(zt1, zt2, zt3),

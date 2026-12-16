@@ -1603,6 +1603,7 @@ def run_downfold(
 ) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
+    from common.bispinor_init import LARGE_BLOCK_LIFT
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
@@ -1978,6 +1979,7 @@ def run_downfold(
                         centroid_lattice=lattice_S,
                         placement="none",
                         bispinor=(ns == 4),
+                        bispinor_lift=(LARGE_BLOCK_LIFT if ns == 4 else None),
                         k_domain=sym_use.parent_k_domain,
                         single_face=True,
                         print_fn=print_fn,

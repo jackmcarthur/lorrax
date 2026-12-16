@@ -230,19 +230,24 @@ def resolve_qgrid_symmetry_tables(
     from ffi import _services
     _services.ensure_on_path()
     from ffi.gate import announce_once
-    from symmetry_maps import resolve_qgrid_symmetry
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, resolve_qgrid_symmetry
 
     import jax
 
     n_tran = int(np.asarray(sym.sym_matrices).shape[0])
     tnp = (np.asarray(sym.translations) if translations is None
            else np.asarray(translations))
+    lat_arr = np.asarray(lattice, dtype=np.int32).reshape(3)
+    lat_max = int(np.max(lat_arr))
+    tol = (min(CLOSURE_TOL_DEFAULT, 0.25 / float(lat_max))
+           if lat_max > 0 else CLOSURE_TOL_DEFAULT)
     res = resolve_qgrid_symmetry(
         np.asarray(jax.device_get(centroid_indices), dtype=np.int32),
         np.asarray(sym.sym_matrices[:n_tran]),
         tnp=tnp[:n_tran],
-        fft_grid=np.asarray(lattice, dtype=np.int32),
+        fft_grid=lat_arr,
         extend_trs=True,
+        tol=tol,
         required_rows=np.asarray(sym.sym_idx_q),
         context=context,
     )

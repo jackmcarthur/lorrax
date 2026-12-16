@@ -1,7 +1,7 @@
 """General load-balanced multi-GPU owner Cholesky & probe split for FACE.
 
-Supports BOTH scalar (``ns=1``) and spinor (``ns=2``) systems, arbitrary
-``(nk, nb, left, right, n_probes)``, and arbitrary 2D processor grids
+Supports scalar (``ns=1``), spinor (``ns=2``), and bispinor (``ns=4``, Lorentz vertices)
+systems, arbitrary ``(nk, nb, left, right, n_probes)``, and arbitrary 2D processor grids
 ``P = px * py >= 2`` with ZERO hardcoded benchmark shapes:
 
   - **Schedule A (Remainder-1 Real-TRIM Split)**: whenever ``real_trim_q`` is

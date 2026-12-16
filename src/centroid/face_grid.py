@@ -76,12 +76,20 @@ def _q_vertex_host(problem) -> np.ndarray:
 def _apply_vertex_right(xr, v, *, axis: int = -2, conjugate: bool = False):
     """Apply monomial vertex ``Gamma^v`` (or ``conj(Gamma^v) = (Gamma^v)^T`` if ``conjugate``) along ``axis``.
 
-    Exact no-op whenever ``xr.shape[axis] != 4`` or Python int ``v == 0``.
+    Exact no-op for Python int ``v == 0``; raises ``ValueError`` if a non-zero (or traced) vertex is
+    requested on a non-4-spinor axis (``xr.shape[axis] != 4``) or if a static ``v`` is outside ``0..3``.
     """
+    if isinstance(v, (int, np.integer)):
+        vi = int(v)
+        if vi == 0:
+            return xr
+        if vi < 0 or vi > 3:
+            raise ValueError(f"_apply_vertex_right: vertex index must lie in 0..3; got {vi}")
     if int(xr.shape[axis]) != 4:
-        return xr
-    if isinstance(v, (int, np.integer)) and int(v) == 0:
-        return xr
+        raise ValueError(
+            f"_apply_vertex_right: vertex {v!r} requires 4-spinor axis (size 4) at axis={axis}; "
+            f"got shape {tuple(xr.shape)}"
+        )
     perm = jnp.asarray(_VERTEX_PERM, dtype=jnp.int32)[v]
     phase = jnp.asarray(_VERTEX_PHASE_CONJ if conjugate else _VERTEX_PHASE, dtype=xr.dtype)[v]
     sh = [1] * xr.ndim
@@ -91,31 +99,22 @@ def _apply_vertex_right(xr, v, *, axis: int = -2, conjugate: bool = False):
 
 def _apply_vertex_pair_flat(ar_c, v, *, axis: int = 1):
     """Apply vertex ``v`` to flattened 16-channel ``conj(A^R)`` (or ``conj(D^R)``) along ``axis``."""
+    if isinstance(v, (int, np.integer)):
+        vi = int(v)
+        if vi == 0:
+            return ar_c
+        if vi < 0 or vi > 3:
+            raise ValueError(f"_apply_vertex_pair_flat: vertex index must lie in 0..3; got {vi}")
     if int(ar_c.shape[axis]) != 16:
-        return ar_c
-    if isinstance(v, (int, np.integer)) and int(v) == 0:
-        return ar_c
+        raise ValueError(
+            f"_apply_vertex_pair_flat: vertex {v!r} requires flattened 4x4 spinor axis (size 16) at "
+            f"axis={axis}; got shape {tuple(ar_c.shape)}"
+        )
     perm = jnp.asarray(_VERTEX_ST_PERM, dtype=jnp.int32)[v]
     sign = jnp.asarray(_VERTEX_ST_SIGN, dtype=jnp.float64)[v]
     sh = [1] * ar_c.ndim
     sh[axis] = 16
     return jnp.take(ar_c, perm, axis=axis) * sign.reshape(sh)
-
-
-def _apply_vertex_st_mat(ar_c, v, *, s_axis: int = 0, t_axis: int = 2):
-    """Apply vertex ``v`` to ``conj(A^R)`` on explicit 4x4 spinor axes ``(s_axis, t_axis)``."""
-    if int(ar_c.shape[s_axis]) != 4 or int(ar_c.shape[t_axis]) != 4:
-        return ar_c
-    if isinstance(v, (int, np.integer)) and int(v) == 0:
-        return ar_c
-    perm = jnp.asarray(_VERTEX_PERM, dtype=jnp.int32)[v]
-    ph = jnp.asarray(_VERTEX_PHASE, dtype=ar_c.dtype)[v]
-    out = jnp.take(jnp.take(ar_c, perm, axis=s_axis), perm, axis=t_axis)
-    sh_s = [1] * ar_c.ndim
-    sh_s[s_axis] = 4
-    sh_t = [1] * ar_c.ndim
-    sh_t[t_axis] = 4
-    return out * ph.reshape(sh_s) * jnp.conj(ph).reshape(sh_t)
 
 
 def _safe_delete_arr(arr) -> None:
@@ -371,7 +370,7 @@ def sample(src: dict, u, n_q: int, mesh, orbitals, chunk_bytes: int, card: float
     """Sample at fractional points ``u (N, 3)`` for an owner gradient, or return ``None`` to use two passes.
 
     Works for arbitrary ``(nk, nb, ns, n_q, P)`` on resident ``u_grid`` sources
-    (both scalar ``ns=1`` and spinor ``ns=2``, with or without TRS k-reduction).
+    (scalar ``ns=1``, spinor ``ns=2``, and bispinor ``ns=4``, with or without TRS k-reduction).
     Admitted via agreed live room :func:`_face_room_bytes`.
 
     The replicated values have shape ``(nk, nb, ns, N)``. The derivative scratch
@@ -380,6 +379,8 @@ def sample(src: dict, u, n_q: int, mesh, orbitals, chunk_bytes: int, card: float
     """
     if orbitals == "direct" or "u_grid" not in src or "u_grid_spill" in src:
         return None
+    if int(src["ns"]) not in (1, 2, 4):
+        raise ValueError(f"face_grid.sample supports nspinor 1, 2, or 4; got {src['ns']}")
     grid = src["u_grid"]
     n = int(u.shape[0])
     ranks = int(mesh.devices.size)
