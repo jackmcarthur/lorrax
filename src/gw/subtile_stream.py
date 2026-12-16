@@ -2223,6 +2223,75 @@ def select_subtile_2d_grid(
     return None
 
 
+def select_finest_subtile_grid(
+    local_rows: int,
+    local_cols: int,
+    *,
+    max_slabs: int = 32,
+    max_row_slabs: int | None = None,
+    max_col_slabs: int | None = None,
+    row_cuts=None,
+    col_cuts=None,
+    ns: int = 1,
+    min_subtile_width: int = 128,
+    build_fn=None,
+):
+    """Select the finest valid 2D ``(n_row, n_col)`` sub-tile grid when room is exhausted.
+
+    Shared fallback for :func:`gw.chi0_kernels.choose_chi_subtile_2d` and
+    :func:`gw.ppm_tau_kernel.choose_sigma_subtile_plan` (both ``analytical=True``
+    and ``analytical=False``) so ``room <= 0`` (or an unachievable budget on a
+    mandatory sub-tile route) never disables 2D sub-tiling into a full ``1x1``
+    face OOM.
+
+    When ``build_fn`` is ``None`` (analytical route), returns
+    ``(n_row, n_col, s_mu, s_nu)`` matching :func:`select_subtile_2d_grid`.
+    When ``build_fn`` is provided, tries ``build_fn(n_row, n_col)`` in descending
+    area order (breaking ties toward balanced grids) and returns the first
+    non-``None`` orbit-aligned grid.  Returns ``None`` when neither axis can split.
+    """
+    L_r = max(1, int(local_rows))
+    L_c = max(1, int(local_cols))
+    cap = max(1, int(max_slabs))
+    r_caps = [cap, L_r]
+    c_caps = [cap, L_c]
+    if max_row_slabs is not None:
+        r_caps.append(max(1, int(max_row_slabs)))
+    if max_col_slabs is not None:
+        c_caps.append(max(1, int(max_col_slabs)))
+    if row_cuts is not None:
+        r_caps.append(len(row_cuts) + 1)
+    if col_cuts is not None:
+        c_caps.append(len(col_cuts) + 1)
+    max_r = min(r_caps)
+    max_c = min(c_caps)
+    if max_r <= 1 and max_c <= 1:
+        return None
+    ns_i = max(1, int(ns))
+    min_w = max(0, int(min_subtile_width))
+    lim_r = min(max_r, max(1, (L_r * ns_i) // min_w)) if (min_w > 0 and L_r * ns_i >= min_w) else max_r
+    lim_c = min(max_c, max(1, (L_c * ns_i) // min_w)) if (min_w > 0 and L_c * ns_i >= min_w) else max_c
+    if lim_r <= 1 and lim_c <= 1:
+        lim_r, lim_c = max_r, max_c
+    finest_pairs = sorted(
+        ((nr * nc, -abs(nr - nc), nr, nc)
+         for nr in range(1, lim_r + 1)
+         for nc in range(1, lim_c + 1)
+         if not (nr == 1 and nc == 1)),
+        reverse=True,
+    )
+    if not finest_pairs:
+        return None
+    if build_fn is None:
+        _area, _neg_diff, nr, nc = finest_pairs[0]
+        return (nr, nc, max(1, int(math.ceil(L_r / nr))), max(1, int(math.ceil(L_c / nc))))
+    for _area, _neg_diff, nr, nc in finest_pairs:
+        cand = build_fn(nr, nc)
+        if cand is not None:
+            return cand
+    return None
+
+
 def prepare_subtile_2d_gather_programs(
     wfns,
     mesh_xy,

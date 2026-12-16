@@ -567,7 +567,9 @@ def choose_sigma_subtile_plan(
     zero ``w_col`` bloat for tangential synthesis) and static quantized budget tiers
     (NEVER reads live unbucketed ``memory.room(bucketed=False)``).
     """
-    from gw.subtile_stream import face_pole_k_slabs, plan_windows, select_subtile_2d_grid
+    from gw.subtile_stream import (
+        face_pole_k_slabs, plan_windows, select_finest_subtile_grid, select_subtile_2d_grid,
+    )
     from runtime.tiles import TILE_BYTES as _TILE_BYTES
 
     del tangential_has_row_window
@@ -578,7 +580,7 @@ def choose_sigma_subtile_plan(
     if analytical:
         plat_u = str(platform or "CUDA").strip().upper()
         room_before_poles = float(budget_bytes) - float(base_no_poles)
-        if plat_u == "CPU" or room_before_poles <= 0.0:
+        if plat_u == "CPU":
             return None
         sizes_d = dict(sizes)
         local_rows = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["px"]))
@@ -848,38 +850,50 @@ def choose_sigma_subtile_plan(
             verify_need_fn=_verify_act, headroom_target_bytes=headroom_target,
             on_pass_target=_on_pass_target)
         if analytical:
+            # For mandatory sub-tile callers (tangential synth / static / extra W),
+            # never return None into a 1x1 face OOM when 1x1 does not fit the gate.
+            # Pole-batch (GN/HL-PPM) keeps returning None so callers enter the lower-memory
+            # face_pole_k_slabs fallback instead of duplicating axis banks.
+            if sel is None and (is_tangential_synth or static or has_w_extra):
+                gate_ana = min(0.90 * max(0.0, room_before_poles), headroom_target)
+                need_1x1_ana = _need_est(local_rows, local_cols)
+                if room_before_poles <= 0.0 or need_1x1_ana > gate_ana:
+                    cur_target[0] = 0.0
+                    sel = select_finest_subtile_grid(
+                        local_rows,
+                        local_cols,
+                        max_slabs=32,
+                        ns=int(sizes_d["ns"]),
+                    )
             if sel is None:
                 return None
             n_mu, n_nu, s_mu, s_nu = sel
-            r_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
+            if (s_mu, s_nu) not in est_cache:
+                _need_est(s_mu, s_nu)
+            if (s_mu, s_nu) in est_cache:
+                r_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
+            else:
+                r_est = 1
+                poles_sub, pass_new = _subtile_cost(r_est, max(1, int(s_mu)), s_mu, s_nu)
             return dict(subtile_2d=(n_mu, n_nu), s_mu=s_mu, s_nu=s_nu, R=r_est, poles_sub=poles_sub, pass_new=pass_new)
         if sel is not None:
             return sel
-        # P0-2: never fall back to full 1x1 face when room_before_poles <= 0 or
-        # when a static/tangential caller exceeded gate_1x1; select the finest
-        # valid (N_r, N_c) sub-tile grid available on the orbit cuts.
+        # Never fall back to full 1x1 face when room_before_poles <= 0 or when a
+        # static/tangential caller exceeded gate_1x1; select the finest valid
+        # (N_r, N_c) sub-tile grid available on the orbit cuts.
         if need_axis_1x1 > gate_1x1 and (room_before_poles <= 0.0 or is_tangential_synth or static):
-            ns_i = max(1, int(sizes_d["ns"]))
-            max_r = min(32, local_rows, len(row_cuts) + 1)
-            max_c = min(32, local_cols, len(col_cuts) + 1)
-            if max_r > 1 or max_c > 1:
-                min_w = 128
-                lim_r = min(max_r, max(1, (local_rows * ns_i) // min_w)) if local_rows * ns_i >= min_w else max_r
-                lim_c = min(max_c, max(1, (local_cols * ns_i) // min_w)) if local_cols * ns_i >= min_w else max_c
-                if lim_r <= 1 and lim_c <= 1:
-                    lim_r, lim_c = max_r, max_c
-                cur_target[0] = 0.0
-                finest_pairs = sorted(
-                    ((nr * nc, -abs(nr - nc), nr, nc)
-                     for nr in range(1, lim_r + 1)
-                     for nc in range(1, lim_c + 1)
-                     if not (nr == 1 and nc == 1)),
-                    reverse=True,
-                )
-                for _area, _neg_diff, nr, nc in finest_pairs:
-                    cand = _build_adaptive(nr, nc)
-                    if cand is not None:
-                        return cand
+            cur_target[0] = 0.0
+            cand = select_finest_subtile_grid(
+                local_rows,
+                local_cols,
+                max_slabs=32,
+                row_cuts=row_cuts,
+                col_cuts=col_cuts,
+                ns=int(sizes_d["ns"]),
+                build_fn=_build_adaptive,
+            )
+            if cand is not None:
+                return cand
 
     if analytical or (has_2d_tables and need_axis_1x1 <= room_before_poles) or is_tangential_synth or static:
         return None

@@ -232,12 +232,105 @@ def ordered_sum(x, axis=None, *, keepdims: bool = False, mesh=None, spec=None):
     return jnp.expand_dims(out, axes) if keepdims else out
 
 
-def ordered_norm(x, axis=None, *, keepdims: bool = False, mesh=None, spec=None):
-    """Frobenius / 2-norm ``sqrt(sum(re^2 + im^2))`` over ``axis`` through :func:`ordered_sum`
-    (``jnp.linalg.norm``'s default for a vector or an axis pair)."""
+_NORM_PROGRAMS: dict = {}
+
+
+def _scaled_norm_local(x, axes: tuple[int, ...], *, red: tuple = ()):
+    """Overflow/underflow-safe 2-norm over ``axes``, reducing across ``red`` if non-empty."""
     import jax.numpy as jnp
-    sq = jnp.real(x) ** 2 + jnp.imag(x) ** 2 if jnp.iscomplexobj(x) else x * x
-    return jnp.sqrt(ordered_sum(sq, axis, keepdims=keepdims, mesh=mesh, spec=spec))
+    from jax import lax
+
+    if not _inexact(x.dtype):
+        x = jnp.asarray(x, dtype=jnp.result_type(x, 0.0))
+    if jnp.iscomplexobj(x):
+        a_max = jnp.maximum(jnp.abs(jnp.real(x)), jnp.abs(jnp.imag(x)))
+    else:
+        a_max = jnp.abs(x)
+    if not axes:
+        max_abs = a_max
+    else:
+        max_abs = jnp.max(
+            a_max, axis=axes, keepdims=True, initial=jnp.zeros((), dtype=a_max.dtype)
+        )
+        if red:
+            max_abs = lax.pmax(max_abs, red)
+    safe = jnp.where(
+        (max_abs > 0) & jnp.isfinite(max_abs), max_abs, jnp.ones_like(max_abs)
+    )
+    if jnp.iscomplexobj(x):
+        re = jnp.real(x) / safe
+        im = jnp.imag(x) / safe
+        sq = re * re + im * im
+    else:
+        s = x / safe
+        sq = s * s
+    if not axes:
+        return max_abs * jnp.sqrt(sq)
+    sum_sq = jnp.sum(sq, axis=axes)
+    if red:
+        sum_sq = ordered_psum(sum_sq, red)
+    return jnp.squeeze(max_abs, axis=axes) * jnp.sqrt(sum_sq)
+
+
+def ordered_norm(x, axis=None, *, keepdims: bool = False, mesh=None, spec=None):
+    """Overflow/underflow-safe Frobenius / 2-norm over ``axis`` with max-abs scaling.
+
+    Scales by the global max-abs over ``axis`` before squaring so entries with
+    ``|x| < sqrt(tiny)`` (~1.5e-154 in FP64) never underflow to ``0.0`` and entries
+    with ``|x| > sqrt(max)`` (~1.3e154) never overflow to ``inf``.  Inside
+    ``shard_map`` (manual context) reduces locally; outside ``shard_map`` performs
+    ``lax.pmax`` + :func:`ordered_psum` over the mesh axes sharding ``axis``.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    tracer = isinstance(x, jax.core.Tracer)
+    if not tracer and not hasattr(x, "sharding"):
+        x = jnp.asarray(x)
+    nd = x.ndim
+    if axis is None:
+        axes = tuple(range(nd))
+    else:
+        axes = tuple(sorted(a % nd for a in (axis if isinstance(axis, (tuple, list)) else (axis,))))
+    if not axes or _in_manual_context():
+        out = _scaled_norm_local(x, axes)
+        return jnp.expand_dims(out, axes) if keepdims else out
+    if mesh is None or spec is None:
+        sh = getattr(x, "sharding", None) if not tracer else None
+        if tracer:
+            raise TypeError(
+                "ordered_norm inside a traced program needs mesh= and spec= (the operand's "
+                "layout); without them XLA would reduce the ranks' partials in topology order."
+            )
+        if not isinstance(sh, NamedSharding):
+            out = _scaled_norm_local(x, axes)
+            return jnp.expand_dims(out, axes) if keepdims else out
+        mesh, spec = sh.mesh, sh.spec
+    full = tuple(spec) + (None,) * (nd - len(tuple(spec)))
+    red_set = set()
+    for i in axes:
+        red_set.update(_spec_axes((full[i],)))
+    red = tuple(a for a in mesh.axis_names if a in red_set)
+    if not red and not tracer:
+        out = _scaled_norm_local(x, axes)
+        return jnp.expand_dims(out, axes) if keepdims else out
+    out_spec = P(*[full[i] for i in range(nd) if i not in axes])
+    key = (mesh, full, axes, nd)
+    progs = _NORM_PROGRAMS.get(key)
+    if progs is None:
+        if len(_NORM_PROGRAMS) > 256:
+            _NORM_PROGRAMS.clear()
+        body = jax.shard_map(
+            lambda xl: _scaled_norm_local(xl, axes, red=red),
+            mesh=mesh,
+            in_specs=P(*full),
+            out_specs=out_spec,
+            check_vma=False,
+        )
+        progs = _NORM_PROGRAMS[key] = (body, jax.jit(body))
+    out = progs[0](x) if tracer else progs[1](x)
+    return jnp.expand_dims(out, axes) if keepdims else out
 
 
 # -- the runtime guard ---------------------------------------------------------------

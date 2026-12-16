@@ -1352,10 +1352,8 @@ def choose_chi_subtile_2d(
         gate_1x1 = min(gate_1x1, headroom_target)
     if need_1x1 <= gate_1x1:
         return None
-    if room <= 0.0:
-        return None
 
-    from .subtile_stream import select_subtile_2d_grid
+    from .subtile_stream import select_finest_subtile_grid, select_subtile_2d_grid
 
     row_cuts = _get_row_cuts()
     col_cuts = sorted(orbit_cuts(g_rsrc, py, ns))
@@ -1397,6 +1395,18 @@ def choose_chi_subtile_2d(
         build_fn=_build_grid,
         verify_need_fn=lambda c: _pass_need(c.S_rows, c.S_cols, c.R),
     )
+    if cand is None:
+        # Line 1353 already returned None when 1x1 fits gate_1x1; never fall back
+        # to full 1x1 face OOM when room is exhausted or smaller than the finest split.
+        cand = select_finest_subtile_grid(
+            local_rows,
+            local_cols,
+            max_slabs=32,
+            max_row_slabs=max_row_slabs,
+            max_col_slabs=max_col_slabs,
+            ns=ns,
+            build_fn=_build_grid,
+        )
     if cand is not None:
         from dataclasses import replace as _dc_replace
         cand = _dc_replace(

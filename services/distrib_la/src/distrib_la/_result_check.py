@@ -125,25 +125,76 @@ def _probe_rows(probe, *, mesh, source, target):
     return local(probe)
 
 
+def safe_residual_ratio(num, denom_a, denom_b=1.0, *, scale=1.0, dtype=None):
+    """Compute ``num / max(scale * denom_a * denom_b, finfo(dt).tiny)`` without 0/0 NaN.
+
+    Prevents ``max(norm_a, tiny) * max(norm_b, tiny) == tiny**2 == 0.0`` FP64
+    underflow (which yielded ``0.0 / 0.0 == NaN`` on zero-padded batch slots).
+    """
+    dt = jnp.result_type(num, denom_a, denom_b) if dtype is None else jnp.dtype(dtype)
+    tiny = jnp.finfo(dt).tiny
+    return num / jnp.maximum(scale * denom_a * denom_b, tiny)
+
+
 def _norm(a, mesh=None, spec=None):
-    """Frobenius norm of the matrix axes.  With ``mesh`` the ranks' partials are added in
-    rank order on ``spec`` (lxkit.ordered_norm), not by an XLA all-reduce in topology order."""
-    if mesh is None:
-        return jnp.linalg.norm(a, axis=(-2, -1))
-    return ordered_norm(a, axis=(-2, -1), mesh=mesh, spec=spec)
+    """Overflow/underflow-safe Frobenius norm of the matrix axes.
+
+    Uses max-abs scaling before squaring so ``|x| < sqrt(tiny)`` never underflows
+    to ``0.0`` and ``|x| > sqrt(max)`` never overflows to ``inf``.  With ``mesh``,
+    reduces across ranks on ``spec`` via :func:`lxkit.ordered_norm`.
+    """
+    if mesh is not None:
+        return ordered_norm(a, axis=(-2, -1), mesh=mesh, spec=spec)
+    if jnp.iscomplexobj(a):
+        a_max = jnp.maximum(jnp.abs(jnp.real(a)), jnp.abs(jnp.imag(a)))
+    else:
+        a_max = jnp.abs(a)
+    max_abs = jnp.max(
+        a_max, axis=(-2, -1), keepdims=True, initial=jnp.zeros((), dtype=a_max.dtype)
+    )
+    safe = jnp.where(
+        (max_abs > 0) & jnp.isfinite(max_abs), max_abs, jnp.ones_like(max_abs)
+    )
+    if jnp.iscomplexobj(a):
+        re, im = jnp.real(a) / safe, jnp.imag(a) / safe
+        sq = re * re + im * im
+    else:
+        s = a / safe
+        sq = s * s
+    return jnp.squeeze(max_abs, axis=(-2, -1)) * jnp.sqrt(jnp.sum(sq, axis=(-2, -1)))
 
 
 def _live_norm(a, mesh=None):
-    """||A||_F without the rows that carry only a diagonal entry (sentinels, zero rows)."""
-    diagonal = jnp.diagonal(a, axis1=-2, axis2=-1)
+    """||A||_F without the rows that carry only a diagonal entry (sentinels, zero rows).
+
+    Masks decoupled rows to zero *before* taking the scaled Frobenius norm so huge
+    diagonal sentinels can never trigger ``inf - inf == NaN`` or catastrophic
+    cancellation, and tiny live blocks never underflow to ``0.0``.
+    """
+    if mesh is not None:
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        m, n = int(a.shape[-2]), int(a.shape[-1])
+        if m % px == 0 and n % py == 0:
+            rx, ry = m // px, n // py
+
+            @jax.shard_map(
+                mesh=mesh,
+                in_specs=_face(a.ndim),
+                out_specs=_face(a.ndim),
+                check_vma=False,
+            )
+            def _mask_decoupled(mat):
+                rows = jax.lax.axis_index("x") * rx + jnp.arange(rx, dtype=jnp.int32)
+                cols = jax.lax.axis_index("y") * ry + jnp.arange(ry, dtype=jnp.int32)
+                is_diag = rows[:, None] == cols[None, :]
+                local_ok = jnp.all((mat == 0) | is_diag, axis=-1)
+                decoupled = jax.lax.pmin(local_ok.astype(jnp.int32), "y") != 0
+                return jnp.where(decoupled[..., :, None], jnp.zeros_like(mat), mat)
+
+            return _norm(_mask_decoupled(a), mesh=mesh, spec=_face(a.ndim))
     decoupled = jnp.all((a == 0) | (_eye_like(a) != 0), axis=-1)
-    if mesh is None:
-        live = jnp.sum(jnp.abs(a) ** 2, axis=(-2, -1)) - jnp.sum(
-            jnp.where(decoupled, jnp.abs(diagonal) ** 2, 0), axis=-1)
-    else:   # rank order on the face; the diagonal is one-owner (exact), summed in rank order too
-        live = ordered_sum(jnp.abs(a) ** 2, axis=(-2, -1), mesh=mesh, spec=_face(a.ndim)) - ordered_sum(
-            jnp.where(decoupled, jnp.abs(diagonal) ** 2, 0), axis=-1, mesh=mesh, spec=P(*((None,) * (a.ndim - 1))))
-    return jnp.sqrt(jnp.maximum(live, 0))
+    live_a = jnp.where(decoupled[..., :, None], jnp.zeros_like(a), a)
+    return _norm(live_a, mesh=mesh, spec=_face(a.ndim) if mesh is not None else None)
 
 
 def _add_diagonal(a, diagonal, mesh=None):
@@ -409,8 +460,12 @@ def _probe_orthogonality_error(vectors, *, mesh=None):
     vx = _face_probe_product(vectors, x, mesh=mesh)
     gram = _face_probe_product(vectors, vx, mesh=mesh, adjoint=True) - x
     norm_probes = x if mesh is None else jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P()))
-    norm_x = jnp.maximum(_norm(norm_probes), jnp.finfo(vectors.real.dtype).tiny)
-    orth = _norm(gram, mesh, _rows(vectors.ndim, "y" if mesh is not None else "x")) / norm_x
+    norm_x = _norm(norm_probes)
+    orth = safe_residual_ratio(
+        _norm(gram, mesh, _rows(vectors.ndim, "y" if mesh is not None else "x")),
+        norm_x,
+        dtype=vectors.real.dtype,
+    )
     return jnp.max(orth)
 
 
@@ -505,12 +560,20 @@ def eigh_errors(a, values, vectors, *, mesh=None, cut=None):
     nd = a.ndim
     gram = _face_probe_product(vectors, vx, mesh=mesh, adjoint=True) - x
     norm_probes = x if mesh is None else jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P()))
-    norm_x = jnp.maximum(_norm(norm_probes), jnp.finfo(values.dtype).tiny)  # replicated, per matrix
+    norm_x = _norm(norm_probes)  # replicated, per matrix
     vx_y = _probe_rows(vx, mesh=mesh, source="x", target="y")
-    residual = _norm(_face_probe_product(a, vx_y, mesh=mesh) -
-                     _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh), mesh, _rows(nd)) / (
-        jnp.maximum(_norm(a, mesh, _face(nd)) * norm_x, jnp.finfo(values.dtype).tiny))
-    orthogonality = _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd, "y" if mesh is not None else "x")) / norm_x
+    residual = safe_residual_ratio(
+        _norm(_face_probe_product(a, vx_y, mesh=mesh) -
+              _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh), mesh, _rows(nd)),
+        _norm(a, mesh, _face(nd)),
+        norm_x,
+        dtype=values.dtype,
+    )
+    orthogonality = safe_residual_ratio(
+        _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd, "y" if mesh is not None else "x")),
+        norm_x,
+        dtype=values.dtype,
+    )
     finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
     return (jnp.where(finite, jnp.max(residual), jnp.inf),
             jnp.where(finite, jnp.max(orthogonality), jnp.inf))
@@ -1128,7 +1191,12 @@ def solve_errors(sketch, x, mesh=None):
     projected = ((jnp.conj(jnp.swapaxes(ahw, -1, -2)) @ x) if mesh is None else
                  jnp.conj(jnp.swapaxes(_face_probe_product(x, ahw_x, mesh=mesh, adjoint=True), -1, -2))) - whb
     nd = x.ndim
-    scale = np.sqrt(PROBES) * (norm_a * _norm(x, mesh, _face(nd)) + norm_b)
+    denom = norm_a * _norm(x, mesh, _face(nd)) + norm_b
     # W^H (A X - B): k probe rows, the right-hand-side columns on 'y' as in X
-    error = _norm(projected, mesh, P(*((None,) * (nd - 1)), "y")) / jnp.maximum(scale, jnp.finfo(scale.dtype).tiny)
+    error = safe_residual_ratio(
+        _norm(projected, mesh, P(*((None,) * (nd - 1)), "y")),
+        denom,
+        scale=np.sqrt(PROBES),
+        dtype=denom.dtype,
+    )
     return (jnp.where(jnp.all(jnp.isfinite(x)), jnp.max(error), jnp.inf),)

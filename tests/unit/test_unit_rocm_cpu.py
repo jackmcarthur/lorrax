@@ -313,6 +313,7 @@ def test_checked_workspace_prices_only_admitted_gathered_retry(monkeypatch):
     n = 2048
     # Distinguish the distributed and local CUDA query, including a primary
     # workspace larger than its retry: the two solves run sequentially.
+    monkeypatch.setattr(_cusolvermp, 'has_context', lambda _mesh: True)
     monkeypatch.setattr(_cusolvermp, 'get_or_init_context', lambda _mesh: 17)
     primary = [512]
     monkeypatch.setattr(workspace, '_vendor_query',
@@ -1597,6 +1598,7 @@ def test_lu_workspace_query_agrees_cap_and_restores_room(monkeypatch):
         vendor_calls.append((op, sizes, current_room[0]))
         return 4096 + current_room[0], 256
 
+    monkeypatch.setattr(_cusolvermp, "has_context", lambda *_a, **_kw: True)
     monkeypatch.setattr(_cusolvermp, "get_or_init_context", lambda mesh, col_major=False: 777)
     monkeypatch.setattr(_cusolvermp, "lu_layout", lambda n, px, py, room: (n, 32, 32))
     monkeypatch.setattr(_cusolvermp, "rhs_layout", lambda nrhs, py, cyclic: (nrhs, 32))
@@ -1675,6 +1677,7 @@ def test_lu_workspace_query_lockstep_post_room_asymmetric_ranks(monkeypatch):
         rank_rooms[tl.rank] = cap
         return True
 
+    monkeypatch.setattr(_cusolvermp, "has_context", lambda *_a, **_kw: True)
     monkeypatch.setattr(_cusolvermp, "get_or_init_context", lambda mesh, col_major=False: 999)
     monkeypatch.setattr(_cusolvermp, "lu_layout", lambda n, px, py, room: (n, 32, 32))
     monkeypatch.setattr(_cusolvermp, "rhs_layout", lambda nrhs, py, cyclic: (nrhs, 32))

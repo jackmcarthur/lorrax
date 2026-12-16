@@ -1566,6 +1566,7 @@ W22_REDUCED_STAGES = frozenset({
     "Sigma exchange",
     "Sigma Hartree",
     "Sigma tau sweep",
+    "Sigma tau sweep (tangential)",
     "Sigma other",
 })
 

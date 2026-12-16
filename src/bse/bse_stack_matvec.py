@@ -688,9 +688,10 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, room_bytes=None):
     if route == "fused":
         bm, bn = mu_loc, nu_loc
     else:
+        _explicit_tile = int(tiles.TILE_BYTES) != (1 << 30)
         cap_bytes = (
             int(tiles.TILE_BYTES)
-            if room_bytes is None
+            if (_explicit_tile or room_bytes is None)
             else int(tiles.scaled_tile_bytes(room_bytes))
         )
         cells = tiles.tile_units(16 * nk * (ns * ns + 1), mu_loc * nu_loc,
@@ -733,11 +734,13 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     if room_bytes is None:
         _rm = memory.room_or_none(bucketed=False) if hasattr(memory, "room_or_none") else None
         admit_room = gpu_utils.device_budget_bytes() if _rm is None else _rm
+        _static_budget = memory.run().get("budget") or gpu_utils.device_budget_bytes()
     else:
         admit_room = room_bytes
+        _static_budget = room_bytes
     plan = plan_w_blocks(
         name, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-        n_c=n_c, rank=rank, room_bytes=admit_room,
+        n_c=n_c, rank=rank, room_bytes=_static_budget,
     )
     (bm, nm), (bn, nn) = plan
     whole = nm * nn == 1
@@ -752,7 +755,11 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     scratch = ns * ns * cells // 16 if name == "fused" else 0
     price = resident + stored + layout + decoded + legs + scratch
     gb = lambda v: f"{v / 1e9:.3g} GB"
-    tile_cap = tiles.scaled_tile_bytes(admit_room)
+    tile_cap = (
+        int(tiles.TILE_BYTES)
+        if int(tiles.TILE_BYTES) != (1 << 30)
+        else tiles.scaled_tile_bytes(_static_budget)
+    )
     announce_once(("bse", "w_term_blocks", name, plan),
                   "[bse] W term blocks: " + (f"whole tile {mu_loc} x {nu_loc} (mu_loc x nu_loc)"
                                              if whole else

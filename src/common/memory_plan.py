@@ -1022,7 +1022,15 @@ def _evaluate_gw_stage_model(
                  or (coul_local_ok and coul_local_host))
         )
 
-        load_tmp = min(3.0 * PsiG, 2.0 * tile)
+        load_cap = 2.0 * tile
+        if budget > (psi_dev + F):
+            _load_room = (
+                (0.95 * budget - (psi_dev + F))
+                if (0.95 * budget > (psi_dev + F))
+                else (budget - (psi_dev + F))
+            )
+            load_cap = min(load_cap, max(0.5 * tile, _load_room))
+        load_tmp = min(3.0 * PsiG, load_cap)
         load_b = psi_dev + F + load_tmp
         load_lbl = (
             "ISDF psi(G) load (host stream)" if psi_dev == 0.0
@@ -1048,7 +1056,30 @@ def _evaluate_gw_stage_model(
         cct_core = (F + cct_ws) if c_host_stream else (F + QM + cct_ws)
         cct_lbl = "zeta C_q host-stream" if c_host_stream else "zeta C_q column-tiled"
         cct_b = cct_psi + cct_core
-        fac_loc_b = cct_psi + fac_core_loc
+        # Size local-batch round width against actual live Stage-1 base (including
+        # cct_psi and respecting c_host_stream) so MemoryPlan matches runtime!
+        _fac_base_live = cct_psi + F + (0.0 if c_host_stream else 2.0 * QM)
+        _fac_loc_host = bool(coul_local_host)
+        if c_host_stream and (not is_cpu) and (nq > 1):
+            _host_per_k = single_eigh_ws + 2.0 * n2
+            _avail_h = max(0.0, budget - (cct_psi + F))
+            _k_h = max(1, min(max(1, q_per_rank), int(_avail_h // max(_host_per_k, 1.0))))
+            fac_loc_b = cct_psi + F + float(_k_h) * _host_per_k
+            _fac_loc_host = True
+        elif single_eigh_ws > 0.0 and (budget - _fac_base_live) >= single_eigh_ws:
+            _k_res = max(
+                1, min(max(1, q_per_rank), int((budget - _fac_base_live) // single_eigh_ws))
+            )
+            fac_loc_b = _fac_base_live + float(_k_res) * single_eigh_ws
+        elif (not is_cpu) and (nq > 1) and (cct_psi + F + single_eigh_ws + 2.0 * n2 <= budget):
+            _host_per_k = single_eigh_ws + 2.0 * n2
+            _k_h = max(
+                1, min(max(1, q_per_rank), int((budget - cct_psi - F) // max(_host_per_k, 1.0)))
+            )
+            fac_loc_b = cct_psi + F + float(_k_h) * _host_per_k
+            _fac_loc_host = True
+        else:
+            fac_loc_b = cct_psi + fac_core_loc
         fac_dist_b = cct_psi + fac_core_dist
         psi_during_fac = (
             float(getattr(z_plan, "psi_host_bytes", 0.0))
@@ -1060,7 +1091,7 @@ def _evaluate_gw_stage_model(
             if (z_plan is not None and z_plan.source == "host_passes")
             else 0.0
         )
-        b_will_host = bool(_fac_needs_1q or b_host_staged or c_host_stream)
+        b_will_host = bool(_fac_needs_1q or b_host_staged or c_host_stream or (coul_local_ok and _fac_loc_host))
         eigh_host_live = (
             (psi_during_fac + c_q_host_live + t3_z_live) if b_will_host
             else (psi_dev if psi_cct_spill else 0.0)
@@ -1073,7 +1104,7 @@ def _evaluate_gw_stage_model(
             factor_b = fac_loc_b
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
             factor_lbl = (
-                "zeta B eigh (host local-batch)" if coul_local_host
+                "zeta B eigh (host local-batch)" if _fac_loc_host
                 else "zeta B eigh (local 5.5*n2)"
             )
         else:
@@ -1183,15 +1214,16 @@ def _evaluate_gw_stage_model(
                 if fac_dist_1q_host
                 else ((cct_psi + QM) if fac_vacate_f else (cct_psi + F + QM))
             )
+            _fac_loc_ops = (cct_psi + F) if _fac_loc_host else (cct_psi + F + QM)
             st_inv["zeta factor B"] = (
                 ("local", inv._p(
                     "zeta factor",
-                    (cct_psi + F) if coul_local_host else (cct_psi + F + QM),
-                    max(0.0, fac_core_loc - F) if coul_local_host else (coul_local_ws + QM),
-                    ("faces (C/B host local-batch)" if coul_local_host
+                    _fac_loc_ops,
+                    max(0.0, fac_loc_b - _fac_loc_ops),
+                    ("faces (C/B host local-batch)" if _fac_loc_host
                      else ("faces + C" if psi_cct_spill else "psi(G) slice + faces + C")),
                     (f"host-staged local-batch 5.5*n^2 (0 B ctx) [{trace}]"
-                     if coul_local_host
+                     if _fac_loc_host
                      else f"5.5 whole mu^2 per q owner + B [{trace}]"),
                     ranks)),
                 ("distributed", inv._p(

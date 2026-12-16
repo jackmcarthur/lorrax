@@ -175,12 +175,15 @@ def create_early_alloc_dataset_on_h5(
     dtype,
     attrs: dict | None = None,
     reuse_matching: bool = True,
+    overwrite_mismatch: bool = False,
 ) -> int:
     """Create (or reuse in place) a raw contiguous native-endian dataset with ``ALLOC_TIME_EARLY``.
 
-    Returns the dataset's raw byte offset inside the HDF5 file (``>= 0``).
-    Preserves P2-1 anti-bloat by reusing an already-allocated raw contiguous
-    dataset with identical shape/dtype instead of deleting and re-appending.
+    Returns the dataset's raw byte offset inside the HDF5 file (``>= 0``), or ``-1`` when
+    an existing dataset matches ``shape``/``dtype`` but uses chunked/filtered/non-contiguous
+    storage and ``overwrite_mismatch`` is ``False`` (preserving existing data intact so callers
+    can fall back to PHDF5).  Raises ``ValueError`` when an existing dataset has mismatched
+    shape or dtype and ``overwrite_mismatch`` is ``False``.
     """
     sh = tuple(int(s) for s in shape)
     dt = np.dtype(dtype)
@@ -191,34 +194,72 @@ def create_early_alloc_dataset_on_h5(
     attrs_dict = dict(attrs or {})
     if dataset_name in f:
         existing = f[dataset_name]
-        reused_off = -1
-        if reuse_matching and isinstance(existing, h5py.Dataset):
-            try:
-                ed_dcpl = existing.id.get_create_plist()
-                ed_layout = ed_dcpl.get_layout()
-                ed_nfilters = ed_dcpl.get_nfilters()
-                ed_dt = np.dtype(existing.dtype)
-                ed_sh = tuple(int(s) for s in existing.shape)
-                raw_ed_off = existing.id.get_offset()
-                ed_off = -1 if raw_ed_off is None else int(raw_ed_off)
-                if (
-                    ed_layout == h5py.h5d.CONTIGUOUS
-                    and ed_nfilters == 0
-                    and getattr(existing, "external", None) is None
-                    and _is_native_byteorder(ed_dt)
-                    and ed_dt == dt
-                    and ed_sh == sh
-                    and ed_off >= 0
-                ):
-                    reused_off = ed_off
-            except Exception:  # noqa: BLE001
+        if not isinstance(existing, h5py.Dataset):
+            if not overwrite_mismatch:
+                raise ValueError(
+                    f"create_early_alloc_dataset_on_h5({dataset_name!r}): existing HDF5 object "
+                    f"is {type(existing).__name__}, not a Dataset (refusing to delete)"
+                )
+            del f[dataset_name]
+        else:
+            ed_sh = tuple(int(s) for s in existing.shape)
+            ed_dt = np.dtype(existing.dtype)
+            if ed_sh != sh or ed_dt != dt:
+                if not overwrite_mismatch:
+                    raise ValueError(
+                        f"create_early_alloc_dataset_on_h5({dataset_name!r}): existing dataset has "
+                        f"shape/dtype {ed_sh}/{ed_dt.name}, asked for {sh}/{dt.name} "
+                        f"(refusing to delete existing data)"
+                    )
+                del f[dataset_name]
+            else:
                 reused_off = -1
-        if reused_off >= 0:
-            for k, v in attrs_dict.items():
-                existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
-            f.flush()
-            return reused_off
-        del f[dataset_name]
+                is_empty_late_contig = False
+                try:
+                    ed_dcpl = existing.id.get_create_plist()
+                    ed_layout = ed_dcpl.get_layout()
+                    ed_nfilters = ed_dcpl.get_nfilters()
+                    raw_ed_off = existing.id.get_offset()
+                    ed_off = -1 if raw_ed_off is None else int(raw_ed_off)
+                    is_raw_contig = (
+                        ed_layout == h5py.h5d.CONTIGUOUS
+                        and ed_nfilters == 0
+                        and getattr(existing, "external", None) is None
+                        and _is_native_byteorder(ed_dt)
+                    )
+                    if is_raw_contig and ed_off >= 0:
+                        reused_off = ed_off
+                    elif (
+                        is_raw_contig
+                        and ed_off < 0
+                        and int(existing.id.get_storage_size()) == 0
+                        and math.prod(sh) > 0
+                    ):
+                        is_empty_late_contig = True
+                except Exception:  # noqa: BLE001
+                    reused_off = -1
+                    is_empty_late_contig = False
+                if reused_off >= 0:
+                    if reuse_matching:
+                        for k, v in attrs_dict.items():
+                            existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+                        f.flush()
+                        return reused_off
+                    if not overwrite_mismatch:
+                        raise ValueError(
+                            f"create_early_alloc_dataset_on_h5({dataset_name!r}): dataset already "
+                            f"exists with reuse_matching=False and overwrite_mismatch=False"
+                        )
+                    del f[dataset_name]
+                elif is_empty_late_contig or overwrite_mismatch:
+                    del f[dataset_name]
+                else:
+                    # Matching shape/dtype but chunked/filtered/non-contiguous storage:
+                    # preserve existing data and signal caller to fall back to PHDF5.
+                    for k, v in attrs_dict.items():
+                        existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+                    f.flush()
+                    return -1
 
     # Ensure parent HDF5 groups exist when dataset_name is nested (e.g. 'grp/ds').
     if "/" in dataset_name:
@@ -541,6 +582,8 @@ def create_contiguous_datasets_early_alloc(
     mode: str = "w",
     reuse_matching: bool = True,
     require_committed: bool = True,
+    overwrite_mismatch: bool = False,
+    allow_non_contig: bool = False,
 ) -> dict[str, int]:
     """Rank-0 pre-allocate (or reuse in place) contiguous N-D HDF5 datasets with ``ALLOC_TIME_EARLY``."""
     from .hdf5_owner import STACK_H5PY, open_scope
@@ -595,13 +638,22 @@ def create_contiguous_datasets_early_alloc(
                     dtype=dt,
                     attrs=attrs_map.get(name),
                     reuse_matching=(reuse_matching and mode != "w"),
+                    overwrite_mismatch=overwrite_mismatch,
                 )
             f.flush()
         return offsets
 
-    return dict(rank0_read_payload(
+    result = dict(rank0_read_payload(
         path_s, stage="slab_io.contig_prealloc.multi", read=_create, mesh=mesh,
     ))
+    if not allow_non_contig:
+        non_contig = [nm for nm, off in result.items() if int(off) < 0]
+        if non_contig:
+            raise ValueError(
+                f"create_contiguous_datasets_early_alloc({non_contig!r}): existing dataset(s) "
+                f"use non-contiguous/filtered storage; refusing to delete existing data"
+            )
+    return result
 
 
 def create_contiguous_3d_dataset_early_alloc(
@@ -2604,7 +2656,14 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         if process_count() > 1 or fsync_err is not None:
             agree_io_error(fsync_err, path=self._path, stage=f"{stage}.fsync")
 
-    def can_write_3d_face(self, name: str, arr) -> bool:
+    def can_write_3d_face(
+        self,
+        name: str,
+        arr,
+        *,
+        offset: Sequence[int] | None = None,
+        valid_shape: Sequence[int] | None = None,
+    ) -> bool:
         info = self._infos.get(str(name))
         if info is None or not isinstance(arr, jax.Array):
             return False
@@ -2620,6 +2679,16 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             return False
         if tuple(sh.spec) != (None, "x", "y"):
             return False
+        if offset is not None:
+            off_t = tuple(int(o) for o in offset)
+            if len(off_t) != 3 or off_t[1] != 0 or off_t[2] != 0:
+                return False
+            if off_t[0] < 0 or off_t[0] >= int(ds_sh[0]):
+                return False
+        if valid_shape is not None:
+            v_t = tuple(int(s) for s in valid_shape)
+            if len(v_t) != 3 or v_t[0] != 1 or v_t[1] < int(ds_sh[1]) or v_t[2] < int(ds_sh[2]):
+                return False
         return _device_row_blocks(self._mesh, int(arr.shape[1])) is not None
 
     def can_write_4d_face(
@@ -3131,7 +3200,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                     "want: every value finite (write_slab require_finite=True); "
                     "nothing written"
                 )
-        if self.can_write_3d_face(name, value):
+        if self.can_write_3d_face(name, value, offset=offset, valid_shape=valid_shape):
             q_row = 0 if offset is None else int(offset[0])
             self.write_3d_face_1q(name, value, q_row=q_row, delete=delete, overlap=overlap)
             return

@@ -2482,7 +2482,7 @@ def compute_sigma_c_ppm_omega_grid(
 
     enk_full = wfns.enk[:, s.full]
     occ_full = wfns.occ[:, s.full]
-    b4_sig_i = int(getattr(s, "b4_sigma", 0) or s.b4)
+    b4_sig_i = int(getattr(s, "b4_sigma", 0) or getattr(s, "b4", 0) or enk_full.shape[-1])
     b4_log_i = int(getattr(s, "b4_logical", 0) or 0)
     nb_sig_log = (
         max(0, min(b4_sig_i, b4_log_i) - int(s.b0))

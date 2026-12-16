@@ -590,9 +590,9 @@ def _speed_prefers_distributed(
     L = float(n) * f_dt / p
     pn = _effective_per_node() if per_node is None else max(1, int(per_node))
     multi = ranks_i > max(1, pn)
-    # Single-node small-matrix work floor: keep n < 4096 on local-batch at P <= 4
+    # Single-node small-matrix work floor: keep n <= 4096 on local-batch at P <= 4
     # when it fits room, avoiding cold cuSOLVERMp init (~2 s + 1.65 GB) for ~1 ms solves.
-    if not multi and ranks_i <= 4 and int(n) < 4096:
+    if not multi and ranks_i <= 4 and int(n) <= 4096:
         return False, u_local, 0.0
     if op_k in ("eigh", "normal_eigh", "checked_eigh"):
         eta0 = 0.50
@@ -722,15 +722,34 @@ def decide_route(
             mesh=mesh, include_face=True, phase=phase, gathered=gathered,
         )
 
+    def _unopened_ctx_bytes() -> int:
+        if mesh is None or str(plat or "").strip().upper() != "CUDA":
+            return 0
+        if str(op or "").strip().lower() == "matmul":
+            return 0
+        if backend in (NATIVE, ONE_DEVICE, NATIVE2D):
+            return 0
+        from distrib_la import _cusolvermp
+        if _cusolvermp.has_context(mesh):
+            return 0
+        return int(_lx_memory.contexts().at(ranks_eff))
+
     def _choose_when_fits(rounds: int, tried: int, price: int, fit_why: str) -> RouteDecision:
         if not prefer_mesh:
             return _finish("local-batch", True, rounds, tried, price, fit_why)
+        ctx_extra = _unopened_ctx_bytes()
         if provider_bytes is None:
-            return _finish("distributed-face", False, 1, 0, price if workspace_bytes is not None else single_ws,
-                           speed_why)
+            dist_ws = price if workspace_bytes is not None else (single_ws // max(1, ranks_eff))
+            dist_total = int(dist_ws) + ctx_extra
+            if ctx_extra > 0 and room is not None and not room_test(lambda r, c=dist_total: c <= r, int(room)):
+                return _finish("local-batch", True, rounds, tried, price,
+                               "unopened distributed context exceeds room; local-batch fits")
+            return _finish("distributed-face", False, 1, 0, dist_total, speed_why)
         mp = _eval_provider()
-        if mp is not None and (room is None or room_test(lambda r, p=mp: p <= r, int(room))):
-            return _finish("distributed-face", False, 1, 0, mp, speed_why)
+        if mp is not None:
+            mp_total = int(mp) + ctx_extra
+            if room is None or room_test(lambda r, p=mp_total: p <= r, int(room)):
+                return _finish("distributed-face", False, 1, 0, mp_total, speed_why)
         return _finish("local-batch", True, rounds, tried, price,
                        "mesh provider exceeds room; local-batch fits")
 
@@ -922,17 +941,24 @@ def _local_eigh_errors(a, values, vectors, *, mesh=None, cut=None):
     the matrix the local solver diagonalizes (``jnp.linalg.eigh`` symmetrizes
     its input). a^H V X is read as (X^H V^H a)^H, so the face-tiled stack is
     never transposed."""
-    from distrib_la._result_check import _all_ranks, _norm, used_probes
+    from distrib_la._result_check import _all_ranks, _face, _norm, _rows, safe_residual_ratio, used_probes
     x, used = used_probes(values, vectors.dtype, cut)
     vx = vectors @ x
     left = jnp.conj(jnp.swapaxes(jnp.conj(jnp.swapaxes(vx, -1, -2)) @ a, -1, -2))
-    from distrib_la._result_check import _face, _rows
     nd = a.ndim
-    norm_x = jnp.maximum(_norm(x), jnp.finfo(values.dtype).tiny)
+    norm_x = _norm(x)
     gram = jnp.conj(jnp.swapaxes(vectors, -1, -2)) @ vx - x
-    residual = _norm(0.5 * (a @ vx + left) - vectors @ (values[..., :, None] * x), mesh, _rows(nd)) / (
-        jnp.maximum(_norm(a, mesh, _face(nd)) * norm_x, jnp.finfo(values.dtype).tiny))
-    orthogonality = _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd)) / norm_x
+    residual = safe_residual_ratio(
+        _norm(0.5 * (a @ vx + left) - vectors @ (values[..., :, None] * x), mesh, _rows(nd)),
+        _norm(a, mesh, _face(nd)),
+        norm_x,
+        dtype=values.dtype,
+    )
+    orthogonality = safe_residual_ratio(
+        _norm(gram if used is None else jnp.where(used, gram, 0), mesh, _rows(nd)),
+        norm_x,
+        dtype=values.dtype,
+    )
     finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
     return (jnp.where(finite, jnp.max(residual), jnp.inf),
             jnp.where(finite, jnp.max(orthogonality), jnp.inf))
@@ -1325,6 +1351,7 @@ def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
         _probe_rows,
         _rows,
         probes,
+        safe_residual_ratio,
         used_probes,
     )
 
@@ -1336,7 +1363,7 @@ def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
     vwx = _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh)
     gram = _face_probe_product(vectors, vx, mesh=mesh, adjoint=True) - x
     norm_probes = x if mesh is None else jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P()))
-    norm_x = jnp.maximum(_norm(norm_probes), jnp.finfo(values.dtype).tiny)
+    norm_x = _norm(norm_probes)
     w = probes(n, vectors.dtype, salt=1)
     if mesh is None:
         proj_lhs = jnp.conj(jnp.swapaxes(ahw, -1, -2)) @ vx
@@ -1358,14 +1385,22 @@ def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
 
         proj_lhs, proj_rhs = _proj(ahw_x, vx, vwx, w_x)
     diff = proj_lhs - proj_rhs
-    residual = jnp.linalg.norm(diff, axis=(-2, -1)) / jnp.maximum(
-        np.sqrt(PROBES) * norm_a * norm_x, jnp.finfo(values.dtype).tiny
+    residual = safe_residual_ratio(
+        _norm(diff),
+        norm_a,
+        norm_x,
+        scale=np.sqrt(PROBES),
+        dtype=values.dtype,
     )
-    orthogonality = _norm(
-        gram if used is None else jnp.where(used, gram, 0),
-        mesh,
-        _rows(nd, "y" if mesh is not None else "x"),
-    ) / norm_x
+    orthogonality = safe_residual_ratio(
+        _norm(
+            gram if used is None else jnp.where(used, gram, 0),
+            mesh,
+            _rows(nd, "y" if mesh is not None else "x"),
+        ),
+        norm_x,
+        dtype=values.dtype,
+    )
     finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
     return (
         jnp.where(finite, jnp.max(residual), jnp.inf),

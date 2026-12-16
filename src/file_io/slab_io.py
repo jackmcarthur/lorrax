@@ -15,6 +15,7 @@ sticky cross-rank error agreement, and transparent PHDF5 fallback.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
 from typing import Sequence
 
@@ -81,6 +82,87 @@ __all__ = [
     "quiesce_pending_io",
     "remove_stale_streamed_banks",
 ]
+
+
+@dataclass
+class _BackendStateSnapshot:
+    """Preserves PHDF5/serial backend geometry & deferred queues across contig transitions."""
+
+    ds_geom: dict[str, tuple[tuple[int, ...], np.dtype]] = field(default_factory=dict)
+    deferred_attrs: list[tuple[str, object]] = field(default_factory=list)
+    deferred_ds_attrs: list[tuple[str, dict]] = field(default_factory=list)
+    deferred_slab_writes: list = field(default_factory=list)
+    phdf5_written_names: set[str] = field(default_factory=set)
+    expected_bytes: int | None = None
+    stripe_layout: tuple[int, int] | None = None
+
+    def capture(self, backend) -> None:
+        """Merge live backend state into this snapshot and clear backend deferred queues."""
+        self.ds_geom.update(getattr(backend, "_ds_geom", {}))
+        self.deferred_attrs.extend(getattr(backend, "_deferred_attrs", ()))
+        self.deferred_ds_attrs.extend(getattr(backend, "_deferred_ds_attrs", ()))
+        self.deferred_slab_writes.extend(getattr(backend, "_deferred_slab_writes", ()))
+        self.phdf5_written_names.update(getattr(backend, "_phdf5_written_names", ()))
+        exp_b = getattr(backend, "_expected_bytes", None)
+        if exp_b is not None:
+            self.expected_bytes = exp_b
+        slay = getattr(backend, "_stripe_layout", None)
+        if slay is not None:
+            self.stripe_layout = slay
+        backend._deferred_attrs = []
+        backend._deferred_ds_attrs = []
+        if hasattr(backend, "_deferred_slab_writes"):
+            backend._deferred_slab_writes = []
+            backend._deferred_slab_bytes = 0
+        if hasattr(backend, "_deferred_slab_names"):
+            backend._deferred_slab_names.clear()
+
+    def restore(
+        self,
+        backend,
+        *,
+        extra_specs: Sequence[dict[str, tuple[tuple[int, ...], np.dtype]]] = (),
+        extra_written_names: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        """Restore captured geometry, written-name guards, and deferred queues onto ``backend``."""
+        if hasattr(backend, "_remember_geom"):
+            for spec_map in (self.ds_geom, *extra_specs):
+                for nm, (sh, dt) in spec_map.items():
+                    backend._remember_geom(nm, sh, dt)
+        if hasattr(backend, "_phdf5_written_names"):
+            backend._phdf5_written_names.update(self.phdf5_written_names)
+            backend._phdf5_written_names.update(extra_written_names)
+        if self.expected_bytes is not None and hasattr(backend, "_expected_bytes"):
+            backend._expected_bytes = self.expected_bytes
+        if self.stripe_layout is not None and hasattr(backend, "_stripe_layout"):
+            backend._stripe_layout = self.stripe_layout
+        backend._deferred_attrs = list(self.deferred_attrs)
+        backend._deferred_ds_attrs = list(self.deferred_ds_attrs)
+        if hasattr(backend, "_deferred_slab_writes"):
+            backend._deferred_slab_writes = list(self.deferred_slab_writes)
+            backend._deferred_slab_names = {
+                str(entry[0]) for entry in self.deferred_slab_writes
+            }
+            backend._deferred_slab_bytes = sum(
+                int(getattr(entry[3], "nbytes", 0))
+                for entry in self.deferred_slab_writes
+            )
+        self.deferred_attrs.clear()
+        self.deferred_ds_attrs.clear()
+        self.deferred_slab_writes.clear()
+
+    def has_deferred_slab(self, names: set[str]) -> bool:
+        return any(str(entry[0]) in names for entry in self.deferred_slab_writes)
+
+    def take_deferred(self) -> tuple[list[tuple[str, object]], list[tuple[str, dict]], list]:
+        """Pop and return ``(attrs, ds_attrs, slab_writes)`` for rank-0 publication at close."""
+        attrs = list(self.deferred_attrs)
+        ds_attrs = list(self.deferred_ds_attrs)
+        slabs = list(self.deferred_slab_writes)
+        self.deferred_attrs.clear()
+        self.deferred_ds_attrs.clear()
+        self.deferred_slab_writes.clear()
+        return attrs, ds_attrs, slabs
 
 
 class _OneShotPrefetch:
@@ -168,11 +250,8 @@ class SlabIO:
         self._early_alloc_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
         self._contig_writer: _ContigMultiDatasetWriter | None = None
         self._contig_prefetchers: set = set()
-        self._contig_deferred_attrs: list[tuple[str, object]] = []
-        self._contig_deferred_ds_attrs: list[tuple[str, dict]] = []
-        self._contig_deferred_slab_writes: list = []
-        self._contig_ds_geom: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
-        self._contig_phdf5_written_names: set[str] = set()
+        self._contig_written_names: set[str] = set()
+        self._backend_snapshot = _BackendStateSnapshot()
         self._has_phdf5_prefetch: bool = False
         _journal.record("open", self.path, stack=self._stack, mode=mode,
                         handle=self._handle())
@@ -196,26 +275,39 @@ class SlabIO:
     # Contiguous async POSIX mode transitions (same-file safety)
     # ------------------------------------------------------------------
 
-    def _suspend_backend_for_contig(self) -> None:
-        """Flush & close the underlying HDF5 handle cleanly, holding deferred metadata."""
+    def _flush_deferred_slab_names(self, names: Sequence[str]) -> None:
+        """Flush pending deferred slab writes for ``names`` before POSIX contig access."""
+        want = {str(n) for n in names}
+        if not want:
+            return
+        if self._backend_open:
+            pending = getattr(self._backend, "_deferred_slab_names", ())
+            flush_fn = getattr(self._backend, "_flush_deferred_for", None)
+            if flush_fn is not None:
+                for nm in sorted(want):
+                    if nm in pending:
+                        flush_fn(nm)
+            return
+        if self._backend_snapshot.has_deferred_slab(want):
+            self._ensure_backend_open(op=f"flush_deferred({sorted(want)!r})")
+            pending = getattr(self._backend, "_deferred_slab_names", ())
+            flush_fn = getattr(self._backend, "_flush_deferred_for", None)
+            if flush_fn is not None:
+                for nm in sorted(want):
+                    if nm in pending:
+                        flush_fn(nm)
+
+    def _suspend_backend_for_contig(
+        self,
+        *,
+        flush_names: Sequence[str] | None = None,
+    ) -> None:
+        """Flush colliding deferred slabs & close the HDF5 handle cleanly, snapshotting metadata."""
+        if flush_names:
+            self._flush_deferred_slab_names(flush_names)
         if not self._backend_open:
             return
-        self._contig_deferred_attrs.extend(getattr(self._backend, "_deferred_attrs", ()))
-        self._contig_deferred_ds_attrs.extend(getattr(self._backend, "_deferred_ds_attrs", ()))
-        self._contig_deferred_slab_writes.extend(
-            getattr(self._backend, "_deferred_slab_writes", ())
-        )
-        self._contig_ds_geom.update(getattr(self._backend, "_ds_geom", {}))
-        self._contig_phdf5_written_names.update(
-            getattr(self._backend, "_phdf5_written_names", ())
-        )
-        self._backend._deferred_attrs = []
-        self._backend._deferred_ds_attrs = []
-        if hasattr(self._backend, "_deferred_slab_writes"):
-            self._backend._deferred_slab_writes = []
-            self._backend._deferred_slab_bytes = 0
-        if hasattr(self._backend, "_deferred_slab_names"):
-            self._backend._deferred_slab_names.clear()
+        self._backend_snapshot.capture(self._backend)
         self._backend.close(publish_metadata=False)
         self._backend_open = False
 
@@ -251,40 +343,15 @@ class SlabIO:
             w.close(fsync=True, agree_errors=True)
             _barrier("slab_io.contig_resume_backend")
         reopen_mode = "r" if self.mode == "r" else "a"
-        if self._backend_cls is _FfiBackend:
-            self._backend = self._backend_cls(
-                self.path, mesh=self.mesh, mode=reopen_mode,
-                skip_commit_check=True,
-            )
-        else:
-            self._backend = self._backend_cls(
-                self.path, mesh=self.mesh, mode=reopen_mode,
-                skip_commit_check=True,
-            )
-        if hasattr(self._backend, "_remember_geom"):
-            for spec_map in (
-                self._contig_ds_geom,
-                self._created_specs,
-                self._early_alloc_specs,
-            ):
-                for nm, (sh, dt) in spec_map.items():
-                    self._backend._remember_geom(nm, sh, dt)
-        if hasattr(self._backend, "_phdf5_written_names"):
-            self._backend._phdf5_written_names.update(self._contig_phdf5_written_names)
-        self._backend._deferred_attrs = list(self._contig_deferred_attrs)
-        self._backend._deferred_ds_attrs = list(self._contig_deferred_ds_attrs)
-        if hasattr(self._backend, "_deferred_slab_writes"):
-            self._backend._deferred_slab_writes = list(self._contig_deferred_slab_writes)
-            self._backend._deferred_slab_names = {
-                str(entry[0]) for entry in self._contig_deferred_slab_writes
-            }
-            self._backend._deferred_slab_bytes = sum(
-                int(getattr(entry[3], "nbytes", 0))
-                for entry in self._contig_deferred_slab_writes
-            )
-        self._contig_deferred_attrs.clear()
-        self._contig_deferred_ds_attrs.clear()
-        self._contig_deferred_slab_writes.clear()
+        self._backend = self._backend_cls(
+            self.path, mesh=self.mesh, mode=reopen_mode,
+            skip_commit_check=True,
+        )
+        self._backend_snapshot.restore(
+            self._backend,
+            extra_specs=(self._created_specs, self._early_alloc_specs),
+            extra_written_names=self._contig_written_names,
+        )
         self._backend_open = True
 
     def prepare_contig_write(
@@ -325,6 +392,17 @@ class SlabIO:
                 return False
             target_specs[nm] = (sh, dt)
 
+        active_pfs = getattr(self, "_contig_prefetchers", None)
+        if active_pfs:
+            pf_names = {str(getattr(pf, "_name", "")) for pf in active_pfs}
+            colliding = [nm for nm in target_specs if nm in pf_names]
+            if colliding:
+                raise RuntimeError(
+                    f"GATE slab_io_active_contig_prefetcher: cannot prepare_contig_write for "
+                    f"{colliding!r} on {self.path!r} while an active contiguous prefetcher is "
+                    f"reading the same dataset; close active SlabPrefetcher(s) first."
+                )
+
         if self._contig_writer is not None and all(
             self._contig_writer.has_dataset(nm) for nm in target_specs
         ):
@@ -359,7 +437,9 @@ class SlabIO:
                 if nm not in target_specs:
                     target_specs[nm] = (sh, dt)
 
-        self._suspend_backend_for_contig()
+        was_open = self._backend_open
+        self._suspend_backend_for_contig(flush_names=tuple(target_specs.keys()))
+        suspended_here = was_open and not self._backend_open
         offsets = _create_contig_early_alloc(
             self.path,
             target_specs,
@@ -367,7 +447,12 @@ class SlabIO:
             mode="a",
             reuse_matching=True,
             require_committed=False,
+            allow_non_contig=True,
         )
+        if any(int(off) < 0 for off in offsets.values()):
+            if suspended_here and not getattr(self, "_contig_prefetchers", None):
+                self._resume_backend_from_contig()
+            return False
         ds_infos = {
             nm: (int(offsets[nm]), sh, dt)
             for nm, (sh, dt) in target_specs.items()
@@ -424,12 +509,7 @@ class SlabIO:
                             context_error=exc,
                         )
                     finally:
-                        attrs = list(self._contig_deferred_attrs)
-                        ds_attrs = list(self._contig_deferred_ds_attrs)
-                        slabs = list(self._contig_deferred_slab_writes)
-                        self._contig_deferred_attrs.clear()
-                        self._contig_deferred_ds_attrs.clear()
-                        self._contig_deferred_slab_writes.clear()
+                        attrs, ds_attrs, slabs = self._backend_snapshot.take_deferred()
                     if not has_err and agreed_err is None and self.mode != "r":
                         _barrier("slab_io.contig_commit")
                         _publish_metadata(self.path, attrs, ds_attrs, slabs)
@@ -440,12 +520,7 @@ class SlabIO:
                                            mode=self.mode, handle=self._handle()):
                         native = self._backend.close()
                 elif self.mode != "r":
-                    attrs = list(self._contig_deferred_attrs)
-                    ds_attrs = list(self._contig_deferred_ds_attrs)
-                    slabs = list(self._contig_deferred_slab_writes)
-                    self._contig_deferred_attrs.clear()
-                    self._contig_deferred_ds_attrs.clear()
-                    self._contig_deferred_slab_writes.clear()
+                    attrs, ds_attrs, slabs = self._backend_snapshot.take_deferred()
                     # Always agree on 1-rank errors across ranks before barrier/metadata publish.
                     try:
                         _agree_io_error(exc, path=self.path, stage="slab_io.contig_close")
@@ -500,7 +575,7 @@ class SlabIO:
                         f"GATE slab_io_active_contig_prefetcher: cannot create dataset {name!r} "
                         f"on {self.path!r} while an active contiguous prefetcher is reading it."
                     )
-                _create_contig_early_alloc(
+                offs = _create_contig_early_alloc(
                     self.path,
                     {str(name): (want_shape, want_dtype)},
                     attrs_by_name={str(name): dict(attrs)} if attrs else None,
@@ -508,10 +583,11 @@ class SlabIO:
                     mode="a",
                     reuse_matching=True,
                     require_committed=False,
+                    allow_non_contig=True,
                 )
                 if hasattr(self, "_created_specs"):
                     self._created_specs[str(name)] = (want_shape, want_dtype)
-                if hasattr(self, "_early_alloc_specs"):
+                if hasattr(self, "_early_alloc_specs") and int(offs.get(str(name), -1)) >= 0:
                     self._early_alloc_specs[str(name)] = (want_shape, want_dtype)
                 return
             self._ensure_backend_open(op=f"create_dataset({name!r})")
@@ -537,7 +613,7 @@ class SlabIO:
             if self._backend_open:
                 self._backend.write_attr(name, value)
             else:
-                self._contig_deferred_attrs.append((str(name), value))
+                self._backend_snapshot.deferred_attrs.append((str(name), value))
 
     @timed("attr_stamp_enqueue")
     def stamp_dataset_attrs(self, name: str, attrs: dict) -> None:
@@ -548,7 +624,7 @@ class SlabIO:
         if self._backend_open:
             self._backend._deferred_ds_attrs.append((str(name), dict(attrs)))
         else:
-            self._contig_deferred_ds_attrs.append((str(name), dict(attrs)))
+            self._backend_snapshot.deferred_ds_attrs.append((str(name), dict(attrs)))
 
     def flush_contig(self) -> None:
         """Wait for the single in-flight contig write without raising mid-loop."""
@@ -606,11 +682,14 @@ class SlabIO:
                             "want: every value finite (write_slab require_finite=True); "
                             "nothing written"
                         )
-                if self._contig_writer.can_write_3d_face(nm, A):
+                if self._contig_writer.can_write_3d_face(
+                    nm, A, offset=offset, valid_shape=valid_shape,
+                ):
                     q_row = 0 if offset is None else int(offset[0])
                     self._contig_writer.write_3d_face_1q(
                         nm, A, q_row=q_row, delete=bool(delete), overlap=bool(overlap),
                     )
+                    self._contig_written_names.add(nm)
                     return
                 if self._contig_writer.can_write_4d_face(
                     nm, A, offset=offset, valid_shape=valid_shape,
@@ -623,11 +702,13 @@ class SlabIO:
                         delete=bool(delete),
                         overlap=bool(overlap),
                     )
+                    self._contig_written_names.add(nm)
                     return
                 if self._contig_writer.write_nd_sharded(
                     nm, A, offset=offset, valid_shape=valid_shape,
                     delete=bool(delete), overlap=bool(overlap),
                 ):
+                    self._contig_written_names.add(nm)
                     return
 
         self._ensure_backend_open(op=f"write_slab({name!r})")
@@ -662,6 +743,8 @@ class SlabIO:
         if self._contig_writer is None:
             raise RuntimeError("SlabIO.write_contig_batch requires active prepare_contig_write()")
         self._contig_writer.submit_host_blocks(blocks, overlap=bool(overlap))
+        for blk in blocks:
+            self._contig_written_names.add(str(blk[0]))
 
     @property
     def retained_previous_write_inputs(self) -> int:
@@ -707,9 +790,13 @@ class SlabIO:
             )
         require_committed = self.mode == "r"
         suspended_here = False
-        if self.mode != "r" and allow_contig and self._backend_open:
-            self._suspend_backend_for_contig()
-            suspended_here = True
+        if self.mode != "r":
+            if self._contig_writer is not None and self._contig_writer.has_dataset(str(name)):
+                self._contig_writer.sync_writes()
+            if allow_contig:
+                was_open = self._backend_open
+                self._suspend_backend_for_contig(flush_names=(str(name),))
+                suspended_here = was_open and not self._backend_open
         pf = SlabPrefetcher(
             self,
             name,
@@ -729,9 +816,13 @@ class SlabIO:
         if pf.is_contig:
             self._contig_prefetchers.add(pf)
         elif self.mode != "r":
-            self._has_phdf5_prefetch = True
             if suspended_here or not self._backend_open:
-                self._ensure_backend_open(op=f"open_prefetch({name!r})")
+                try:
+                    self._ensure_backend_open(op=f"open_prefetch({name!r})")
+                except BaseException:
+                    pf.close(suppress_error=True)
+                    raise
+            self._has_phdf5_prefetch = True
         return pf
 
     def prefetch_slab(

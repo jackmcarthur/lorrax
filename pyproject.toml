@@ -148,9 +148,16 @@ members = ["services/*"]
 # The suite is tests/hsuite (the driver chain on the magnetic H2⁻ fixture)
 # plus a small unit layer beside it; the static AST lint suites live in
 # tools/lint (run by tools/release_check.sh); see tests/README.md.  `bench` holds
-# standalone benchmark drivers, not pytest suites.
+# standalone benchmark drivers, and `stress` holds the opt-in stress suite
+# (invoked explicitly as `pytest tests/stress`), adding zero overhead to
+# everyday pytest runs.
 testpaths = ["tests"]
-norecursedirs = ["bench"]
+norecursedirs = ["bench", "stress"]
+markers = [
+    "stress: opt-in LORRAX stress and performance/memory-workspace regression suite",
+    "stress_cpu: CPU-runnable stress tests under tests/stress/",
+    "stress_gpu: real multi-GPU (1N-40G) micro-stress tests under tests/stress/",
+]
 
 [dependency-groups]
 dev = [

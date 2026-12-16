@@ -2279,7 +2279,15 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                     receipt, "local", nq, kmax, whole_resident,
                     16 * nq * rows_w * cols_w / (px * py))
 
-    b, c = (nq, kmax) if sector else (1, multiple) if best is None else best[2:]
+    if sector:
+        b, c = nq, kmax
+    elif best is None:
+        # For "axis" layout (or "face" with explicit slab extents), c scales workspace
+        # linearly in c; for full-face ("face", extents=None), c only adds 64 * b * c
+        # bytes, so keep the full kmax pole width to avoid a ~200x pole-loop shatter.
+        b, c = (1, kmax) if (layout == "face" and extents is None) else (1, multiple)
+    else:
+        b, c = best[2:]
     footprint = _tangential_panel_cost(meta, header, b, c, mesh_xy=mesh_xy, layout=layout,
                                        extents=extents)
     resident = _tangential_resident_bytes(meta, header, mesh_xy=mesh_xy, layout=layout,

@@ -2006,7 +2006,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     from isdf import cplus
     from lxkit import memory
     from runtime.aot_memory import compiled_price
-    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, plan
+    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, plan, room_or_exhausted
     c_is_host_spill = is_q_spill(C_q)
     c_is_disk_spill = is_disk_spill(C_q)
     c_shape, c_dtype = tuple(map(int, C_q.shape)), jnp.dtype(C_q.dtype)
@@ -2130,7 +2130,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             chunk_shape = (int(try_bq), n, n)
             rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
             if rt_b.route != ROUTE_BATCH_RESHARD:
-                break
+                continue
             chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
             eig_c, prog_c, get_phase_c = _charge_factor_program(
                 chunk_abs, mesh_xy, n_log, float(rcond), eff_room_bytes, None,
@@ -2214,9 +2214,16 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                         memory.priced(net_need, f"{bq_h}-q host-spilled Cplus local-batch"),
                         whole=0,
                     )
-                # Did not fit eff_spill_room; report over-room so admit falls through to 'whole'.
+                # Did not fit eff_spill_room; report a genuine high sentinel so admit's
+                # min-excess tie-breaker never picks an empty batched spill over 'whole'/'1-q'.
+                over_sentinel = max(
+                    int(agreed_room) + int(qm_bytes) + (1 << 30),
+                    int(eff_spill_room) + (1 << 30),
+                    int(agreed_room) + int(memory.contexts().at(p_size)) + int(qm_bytes) + (1 << 30),
+                    max((int(p.bytes()) for p in prices.values()), default=0) + (1 << 30),
+                )
                 return replace(
-                    memory.priced(int(agreed_room) + 1, "batched host-spilled Cplus local-batch (over room)"),
+                    memory.priced(over_sentinel, "batched host-spilled Cplus local-batch (over room)"),
                     whole=0,
                 )
             admit_routes.append(('batched host spill', _price_batched_spill))
@@ -2231,6 +2238,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                     whole=0)
             admit_routes.append(('1-q host spill', _price_1q_spill))
         chosen = memory.admit("charge Cplus factor", admit_routes, agreed_room)
+        if chosen == 'batched host spill' and not batched_hit_box:
+            chosen = '1-q host spill' if can_1q_spill else 'whole'
         if chosen == 'batched host spill' and batched_hit_box:
             batch_q, batched_spill_prog, chosen_bytes = batched_hit_box[0]
             rounds = None
@@ -2296,6 +2305,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         from common.q_sweep import allocate_q_spill_output, staged_q_sweep
         from distrib_la import ensure_sharding
 
+        qm_bytes = nq * slice_bytes
+        eff_room_1q = agreed_room if c_is_host_spill else (agreed_room + qm_bytes)
         tail_runners: dict[int, object] = {}
         if batched_spill_prog is not None:
             eig, program, get_phase = batched_spill_prog
@@ -2308,9 +2319,15 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 fn_t = tail_runners.get(w_cur)
                 if fn_t is None:
                     t_abs = jax.ShapeDtypeStruct((w_cur, n, n), c_dtype, sharding=face)
+                    tail_room = room_or_exhausted(
+                        eff_room_1q,
+                        stage="isdf charge factor batched host spill tail",
+                        priced_bytes=int(chosen_bytes),
+                        available_bytes=max(0, int(eff_room_1q)),
+                    )
                     _, t_prog, t_get = _charge_factor_program(
-                        t_abs, mesh_xy, n_log, float(rcond), agreed_room, None,
-                        prefer_local_batch=False, force_distributed=False, donate=False,
+                        t_abs, mesh_xy, n_log, float(rcond), tail_room, None,
+                        prefer_local_batch=True, force_distributed=False, donate=False,
                         pad_mask=pad_mask_np,
                     )
                     fn_t = tail_runners[w_cur] = t_prog.runner(t_get('first'))
@@ -2327,8 +2344,6 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 pad_mask=pad_mask_np)
             step_fn = _make_eigh_step(eig, program, get_phase, use_whole=False)
 
-        qm_bytes = nq * slice_bytes
-        eff_room_1q = agreed_room if c_is_host_spill else (agreed_room + qm_bytes)
         overlap = bool(batch_q == 1 and eff_room_1q >= (chosen_bytes + slice_bytes))
         _disk_route = bool(c_is_disk_spill or use_disk_spill)
         _eff_spill_dir = _resolve_scratch_dir(disk_spill_dir, C_q)
@@ -2790,7 +2805,8 @@ def _transverse_inverse_kernels(mesh_xy: Mesh, n: int, n_log: int):
         x = jnp.einsum('qmn,qn->qm', X, b)
         r = jnp.einsum('qmn,qn->qm', Cl, x) - b
         norm = lambda v: jnp.sqrt(jnp.sum(jnp.abs(v) ** 2, axis=tuple(range(1, v.ndim))))
-        eta = norm(r) / (norm(Cl) * norm(x) + norm(b))
+        denom = norm(Cl) * norm(x) + norm(b)
+        eta = norm(r) / jnp.maximum(denom, jnp.finfo(denom.dtype).tiny)
         kappa = jax.vmap(lambda c, inv: _kappa_1_lower(c, lambda v: inv @ v, n_log))(Cl, X)
         return X, jnp.stack([eta.astype(jnp.float64), kappa], axis=-1)
 

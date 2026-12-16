@@ -395,14 +395,17 @@ def test_gate3_dyson_q_chunk_and_solve_dist_aliasing(mesh2x2):
         s_prep = compiled_peak_summary(ex_prep, name="dyson_prepare_ab")
         assert s_prep["alias_bytes"] == qm_bytes, f"_prepare_ab failed to alias chi: {s_prep}"
 
-        ex_cw = closure["_chunk_write"](2).lower(
+        from common import q_sweep
+        ex_cw = q_sweep._update_face_q_program(mesh2x2, False).lower(
             C_s, _sds(mesh2x2, (2, n_d, n_d), P(None, "x", "y")), q0_s
         ).compile()
         s_cw = compiled_peak_summary(ex_cw, name="dyson_chunk_write")
-        assert s_cw["alias_bytes"] == qm_bytes, f"_chunk_write failed to alias W_acc: {s_cw}"
+        assert s_cw["alias_bytes"] == qm_bytes, f"_update_face_q_program failed to alias W_acc: {s_cw}"
 
-        ex_c1 = closure["_chunk_prep"](1).lower(V_s, C_s, p_s, q0_s).compile()
-        ex_c4 = closure["_chunk_prep"](4).lower(V_s, C_s, p_s, q0_s).compile()
+        V1_s = _sds(mesh2x2, (1, n_d, n_d), P(None, "x", "y"))
+        C1_s = _sds(mesh2x2, (1, n_d, n_d), P(None, "x", "y"))
+        ex_c1 = closure["_chunk_prep"](1).lower(V1_s, C1_s, p_s).compile()
+        ex_c4 = closure["_chunk_prep"](4).lower(V_s, C_s, p_s).compile()
         s_c1 = compiled_peak_summary(ex_c1, name="dyson_chunk_prep_1")
         s_c4 = compiled_peak_summary(ex_c4, name="dyson_chunk_prep_4")
         # Exact 4x reduction in (A, B) array output bytes (allowing <= 64 B XLA tuple table overhead).

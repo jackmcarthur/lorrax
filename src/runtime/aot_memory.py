@@ -64,6 +64,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import ctypes
 import logging
+import math
 import threading
 import weakref
 import functools
@@ -1087,6 +1088,39 @@ def step_up(value: int, top: int, *, build, compiled, figure, room: float, stage
     return value, compiled
 
 
+def solve_bounded_chunk(
+    room: float,
+    fixed: float,
+    slope: float,
+    current: int,
+    minimum: int,
+) -> int | None:
+    """Solve the largest chunk below ``current`` fitting ``fixed + chunk * slope <= room``.
+
+    Returns ``None`` (keeping the caller's bounded proposal ``current``) when
+    ``current <= minimum``, ``room <= 0.0``, ``room <= fixed``, ``slope <= 0.0``,
+    or any bound is non-finite so fixed-overhead exceedances and degenerate
+    slopes never collapse a proposal to ``minimum`` or divide by zero.
+    """
+    cur_i, min_i = int(current), int(minimum)
+    if cur_i <= min_i:
+        return None
+    room_f, fixed_f, slope_f = float(room), float(fixed), float(slope)
+    if not (
+        math.isfinite(room_f)
+        and math.isfinite(fixed_f)
+        and math.isfinite(slope_f)
+        and room_f > 0.0
+        and room_f > fixed_f
+        and slope_f > 0.0
+    ):
+        return None
+    raw = (room_f - fixed_f) // slope_f
+    if not math.isfinite(raw):
+        return max(min_i, cur_i - 1)
+    return max(min_i, min(cur_i - 1, int(raw)))
+
+
 def check_chunk(chunk: int, *, build, fixed: float, per_unit: float, room: float,
                 extra=lambda c, compiled: 0, minimum: int = 1, compiled=None, stage: str = "",
                 platform: str | None = None) -> ChunkCheck:
@@ -1126,27 +1160,37 @@ def check_chunk(chunk: int, *, build, fixed: float, per_unit: float, room: float
     got = -agreed_chunk(-local_bytes)
     seconds = time.perf_counter() - started
     from lxkit import memory
-    if float(room) <= 0.0:
-        ctx_open = bool(memory.run().get("distributed_context_open", False))
-        ctx_note = (
-            " (distributed_context_open=True consumed device budget)"
-            if ctx_open else " (distributed_context_open=False)"
-        )
-        _warn_zero_room_once(
-            f"check-chunk-zero-room:{stage}:{chunk}",
-            f"WARNING {stage or 'check_chunk'}: room=0 ({float(room) / 1e9:.2f} GB){ctx_note}; "
-            f"keeping bounded proposal chunk={chunk} without shrinking to minimum={int(minimum)}",
-        )
-        return ChunkCheck(chunk, compiled, analytic, got, max(analytic, got),
-                          float(per_unit), False, seconds)
-    if got <= room or chunk <= minimum:
+    if float(room) > 0.0 and (got <= room or chunk <= minimum):
         if got > room:
             memory.admit(f"{stage or 'compiled chunk'} (chunk {chunk}, compiled)",
                          memory.priced(got, "compiled"), room)
         return ChunkCheck(chunk, compiled, analytic, got, max(analytic, got),
                           float(per_unit), False, seconds)
-    slope = max(float(per_unit), (got - float(fixed)) / chunk)
-    solved = max(int(minimum), min(chunk - 1, int((float(room) - float(fixed)) // slope)))
+    slope = max(float(per_unit), (got - float(fixed)) / chunk) if chunk > 0 else float(per_unit)
+    solved = solve_bounded_chunk(room, fixed, slope, chunk, minimum)
+    if solved is None:
+        if float(room) <= 0.0:
+            ctx_open = bool(memory.run().get("distributed_context_open", False))
+            ctx_note = (
+                " (distributed_context_open=True consumed device budget)"
+                if ctx_open else " (distributed_context_open=False)"
+            )
+            _warn_zero_room_once(
+                f"check-chunk-zero-room:{stage}:{chunk}",
+                f"WARNING {stage or 'check_chunk'}: room=0 ({float(room) / 1e9:.2f} GB){ctx_note}; "
+                f"keeping bounded proposal chunk={chunk} without shrinking to minimum={int(minimum)}",
+            )
+            return ChunkCheck(chunk, compiled, analytic, got, max(analytic, got),
+                              float(per_unit), False, seconds)
+        _warn_zero_room_once(
+            f"check-chunk-unbounded:{stage}:{chunk}",
+            f"WARNING {stage or 'check_chunk'}: compiled {got / 1e9:.2f} GB exceeds room "
+            f"{float(room) / 1e9:.2f} GB with fixed={float(fixed) / 1e9:.2f} GB, "
+            f"slope={slope / 1e6:.1f} MB/unit; keeping bounded proposal chunk={chunk} "
+            f"without shrinking to minimum={int(minimum)}",
+        )
+        return ChunkCheck(chunk, compiled, analytic, got, max(analytic, got),
+                          float(slope), False, seconds)
     announce_once(f"check-chunk:{stage}:{chunk}:{solved}",
                   f"{stage}: compiled {got / 1e9:.2f} GB (analytic "
                   f"{analytic / 1e9:.2f} GB) over the room {room / 1e9:.2f} GB at chunk "

@@ -38,13 +38,27 @@ def ordered_partners(full_indices, kgrid):
     return np.argsort(indices)[negative[indices]]
 
 
+def _ordered_eigh_room(stage: str):
+    """Resolve live device room for ordered-delivery eigh, returning ``RoomExhausted`` at 0."""
+    from distrib_la import room_or_exhausted
+    from lxkit import memory
+
+    raw_room = int(memory.room())
+    avail = int(memory.run().get("budget", raw_room) or raw_room)
+    return room_or_exhausted(
+        raw_room,
+        stage=stage,
+        priced_bytes=max(0, avail - raw_room),
+        available_bytes=max(0, avail),
+    )
+
+
 def project_ordered_round(
     model, counts, *, ids, spec, mesh, budget, ledger, column_extent, tolerance, backend
 ):
     """Project each parent while its carrier is live. Only delivered factors survive the round."""
     from gw.tangential_local import batch_to_face, face_rows
     from gw.tangential_execution import face_eigh, is_face, price_round
-    from lxkit import memory
 
     window = OrderedOpticalWindow(**spec["window"])
     rep = NamedSharding(mesh, P())
@@ -91,7 +105,11 @@ def project_ordered_round(
             int(count),
             window,
             mesh=mesh,
-            eigenplan=lambda n: face_eigh(mesh, n, room=memory.room(), backend=backend),
+            eigenplan=lambda n: face_eigh(
+                mesh, n,
+                room=_ordered_eigh_room("ordered_optical branch projection eigh"),
+                backend=backend,
+            ),
             column_extent=column_extent,
             admit_stage=admit,
             multiplet_tol=tolerance,
@@ -223,7 +241,6 @@ def check_ordered_delivery(
     from gw.tangential_local import BATCH, check_round, face_rows, parent_rounds
     from common.staged_reshard import face_to_batch_reshard
     from gw.w_isdf import response_coulomb_powers
-    from lxkit import memory
 
     held_ids = tuple(map(int, recipe["held_ids"]))
     nodes = [_sample_point(recipe, i) for i in held_ids]
@@ -314,7 +331,11 @@ def check_ordered_delivery(
                 plan = (
                     budget.eigenplan(n)
                     if local
-                    else face_eigh(mesh, n, room=memory.room(), backend=backend)
+                    else face_eigh(
+                        mesh, n,
+                        room=_ordered_eigh_room("ordered_optical delivery eigh"),
+                        backend=backend,
+                    )
                 )
                 qi, _ = infinity_directions(
                     kernels,

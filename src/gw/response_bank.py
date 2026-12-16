@@ -1049,7 +1049,7 @@ def _charge_moment_passes(wfns, meta, mesh_xy, ordered: bool):
     hit = _MOMENT_PASS_PLANS.get(key)
     if hit is not None:
         return hit
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    py = int(mesh_xy.shape["y"])
     nk, n_parent = int(np.prod(kgrid)), int(plan_obj.n_parent)
     nu = n_rmu // py
     # 2 live parent Greens (1 Gu + 1 streamed Gf, real weights -> conj_partner,
@@ -1623,9 +1623,9 @@ def _bank_context(wfns, meta, sym, bank_io, mesh_xy, *, census=None):
     authenticate_coulomb(bank_io, qids)
     if census is None:
         _, _, _, _, census = response_weights(wfns, meta)
-    for name, field in (("energies", "energy_sha256"),
-                        ("occupations", "occupation_sha256")):
-        if bank_io["identity"][name] != census[field]:
+    for name, census_key in (("energies", "energy_sha256"),
+                             ("occupations", "occupation_sha256")):
+        if bank_io["identity"][name] != census[census_key]:
             raise ValueError(f"GATE response_state_identity: stale {name}")
     return header, qids, census
 
@@ -2198,7 +2198,7 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
 
     return _LocalCoulombProgram(
         _local_sqrt_v,
-        lambda: _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, "distributed", None),
+        lambda: _coulomb_algebra(mesh_xy, n_packed, n_logical, "distributed"),
         dense_layout_name,
     )
 
@@ -2221,9 +2221,10 @@ def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout="auto", room=None, nb=
 def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=None):
     """Cached builder for H=V^(1/2) and V^(-1/2), keyed on bucketed room and parent count."""
     import dataclasses
-    from distrib_la import (ONE_DEVICE, ROUTE_BATCH_RESHARD, Plan, analytic_op_bytes,
-                            checked_program, cuda_lhs_compiler_options,
-                            decide_route, eigh_stack_proposal, matmul, mesh_platform, plan)
+    from distrib_la import (ONE_DEVICE, ROUTE_BATCH_RESHARD, Plan, RoomExhausted,
+                            analytic_op_bytes, checked_program, cuda_lhs_compiler_options,
+                            decide_route, eigh_stack_proposal, matmul, mesh_platform, plan,
+                            room_or_exhausted)
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
     lhs_opts = cuda_lhs_compiler_options(mesh_xy)
@@ -2278,7 +2279,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
             return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
         eig_loc = plan(
             "eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD,
-            n=n_packed, budget_bytes=room,
+            n=n_packed, budget_bytes=plan_room,
         )
         kernel_loc = _build_checked(eig_loc, "auto", gemm_route="auto")
         kernel_loc.eigh_plan = eig_loc
@@ -2290,28 +2291,26 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
             "quantized room resolved by caller _coulomb_algebra() outside @lru_cache."
         )
 
+    plan_room = (
+        room if isinstance(room, RoomExhausted)
+        else room_or_exhausted(
+            room,
+            stage="tangential bank Coulomb root eigh",
+            priced_bytes=int(ws_coul),
+            available_bytes=max(0, int(room)),
+        )
+    )
+
     if layout == "distributed":
-        if n_packed % px == 0 and n_packed % py == 0:
-            dec = decide_route(
-                "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
-                room=int(room), whole_mesh_available=(world > 1), record=False,
-            )
-            if not dec.local_batch and single_ws_coul <= int(room) and world > 1:
-                mesh_eig = _whole_mesh_eigh("auto")
-                if mesh_eig is not None:
-                    _record("distributed-face", dec.reason, room, dec.workspace_bytes)
-                    kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
-                    kernel.eigh_plan = mesh_eig
-                    return kernel
-        eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=room)
-        if eig.backend == ONE_DEVICE and n_packed % px == 0 and n_packed % py == 0:
-            admitted, reason = eig.admits_local_batch(
-                ws_coul, nb=eff_nb, n=n_packed, dtype=np.complex128, room=room)
-            _record("local-batch" if admitted else "distributed-face", reason, room)
-            if admitted:
-                prog = _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
-                prog.eigh_plan = eig
-                return prog
+        if world > 1:
+            mesh_eig = _whole_mesh_eigh("auto")
+            if mesh_eig is not None:
+                _record("distributed-face", "explicit distributed layout", room)
+                kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
+                kernel.eigh_plan = mesh_eig
+                return kernel
+        eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=plan_room)
+        _record("distributed-face", f"distributed layout fallback ({eig.backend})", room)
         kernel = _build_checked(eig, "distributed", gemm_route="auto")
         kernel.eigh_plan = eig
         return kernel
@@ -2335,7 +2334,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
         _record("local-batch", f"{dec.reason} (no whole-mesh library; local-batch fallback)", room)
         return _local_coulomb_kernel(dec.rounds)
     _record("distributed-face", dec.reason, room, dec.workspace_bytes)
-    eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=room)
+    eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=plan_room)
     kernel = _build_checked(eig, "distributed", gemm_route="auto")
     kernel.eigh_plan = eig
     return kernel
@@ -3231,7 +3230,8 @@ def _prewarm_response_imports() -> None:
             try:
                 import minimax
                 _ = minimax.response_group_rules
-                from . import response_pencil as _rp  # noqa: F401
+                from . import response_pencil as _rp
+                _ = _rp
             except Exception as exc:
                 log.debug("optional minimax/response_pencil pre-import skipped: %s", exc)
 

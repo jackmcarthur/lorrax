@@ -14,16 +14,30 @@ def provider_contexts(plan, *, route_decision=None):
 
     Pure-JAX, one-device, local-batch and panel routes reuse the ordinary leg context.
     Only stages routed to a distributed vendor library charge a vendor context.
+    When an explicit ``route_decision`` is supplied, its ``local_batch`` verdict takes
+    precedence over ``plan.requested_batched_route``.
     """
     from distrib_la.plan import ROUTE_BATCH_RESHARD
     from lxkit import memory
-    if route_decision is not None and getattr(route_decision, "local_batch", False):
-        return memory.Term()
+    if route_decision is not None:
+        if getattr(route_decision, "local_batch", False):
+            return memory.Term()
+        if getattr(plan, "is_native", False) or getattr(plan, "backend", None) == ONE_DEVICE:
+            return memory.Term()
+        return (
+            memory.contexts()
+            if getattr(plan, "backend", None) in ("cusolvermp", "scalapack", "elpa")
+            else memory.Term()
+        )
     if (getattr(plan, "requested_batched_route", None) == ROUTE_BATCH_RESHARD
             or getattr(plan, "is_native", False)
             or getattr(plan, "backend", None) == ONE_DEVICE):
         return memory.Term()
-    return memory.contexts() if plan.backend in ("cusolvermp", "scalapack", "elpa") else memory.Term()
+    return (
+        memory.contexts()
+        if getattr(plan, "backend", None) in ("cusolvermp", "scalapack", "elpa")
+        else memory.Term()
+    )
 
 
 def _shapes(shapes):
@@ -530,16 +544,27 @@ def local_lu_workspace(mesh, n, dtype) -> int:
     return int(size.value) * dtype.itemsize
 
 
-def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:
+def lu_workspace_query(
+    mesh, n, nrhs, dtype, cap, room=None, *, allow_init: bool = False
+) -> int:
     """Device bytes per rank the next cuSOLVERMp ``n x nrhs`` solve_lu allocates beside its
     operands with ``cap`` posted (``Plan.chunk_room``): the native size query
     (``lrx_lu_workspace_bytes``: getrf, the getrs chunk ``cap`` admits, pivots) on the solve's own
     context and descriptors (its layout in the solve plan's ``room``), which sizes and caches
     the plan the solve then runs; cached per grid-agreed cap so ranks never diverge on C++
-    ``agree()``.  Collective: every rank asks at the same point."""
+    ``agree()``.  Collective: every rank asks at the same point.
+
+    When ``allow_init`` is ``False`` (default) and no cuSOLVERMp context is open on ``mesh``
+    (or inside ``pricing_only()`` / ``record_traced_contexts()``), returns the analytic model
+    (:func:`lu_workspace_model`) without bootstrapping the permanent cuSOLVERMp context.
+    """
     from distrib_la import _cusolvermp
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    if _cusolvermp.is_pricing_only() or _cusolvermp.is_recording_traced_contexts():
+    if (
+        _cusolvermp.is_pricing_only()
+        or _cusolvermp.is_recording_traced_contexts()
+        or (not allow_init and not _cusolvermp.has_context(mesh))
+    ):
         return int(lu_workspace_model(n, px, py, np.dtype(dtype).itemsize, room).fixed)
     side, mb, nb = _cusolvermp.lu_layout(int(n), px, py, room)
     cols, nb_b = _cusolvermp.rhs_layout(int(nrhs), py, mb != side // px)
