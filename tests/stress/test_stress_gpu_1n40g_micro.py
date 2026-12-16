@@ -27,7 +27,7 @@ from tests.stress._telemetry import (  # noqa: E402
     gpu_hbm_stats,
     host_rss_mib,
     is_rank0,
-    open_fd_count,
+    open_fd_snapshot,
     reset_gpu_peak_marker,
     sample_gpu_interval_peak_mib,
 )
@@ -695,117 +695,127 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
     rng = np.random.default_rng(35004)
     sh3 = NamedSharding(stress_gpu_mesh, P(None, "x", "y"))
 
-    # One-time PHDF5/MPI-IO warmup so cold library init FDs & host RSS do not
-    # pollute the steady-state leak check below.
-    warm_path = stress_shared_dir / "gpu4_phdf5_warmup.h5"
-    with SlabIO(str(warm_path), mode="w", mesh=stress_gpu_mesh) as wio:
-        wio.create_dataset("warm", shape=(1, 8, 8), dtype=np.float64)
-        warr = collectives.device_put_process_local(np.zeros((1, 8, 8), dtype=np.float64), sh3)
-        wio.write_slab("warm", warr, offset=(0, 0, 0), delete=True)
-    collectives.barrier("stress_gpu4_warm_pre_unlink")
-    if is_rank0() and warm_path.exists():
-        warm_path.unlink()
-    collectives.barrier("stress_gpu4_warm_post_unlink")
-
-    gc.collect()
-    fd_before = open_fd_count()
-    rss0, _ = host_rss_mib()
-    reset_gpu_peak_marker(stress_gpu_mesh)
-
-    # 1. Exact _finalize_model torture sequence:
-    #    create_dataset("factor", early_alloc=True) + create_dataset("poles2_ry2")
-    #    -> batch 0 deferred write_slab("poles2_ry2", offset=(2, 0)) + write_slab("factor", async_contig=True)
-    #    -> read_slab resume
-    #    -> batch 1 write_slab("poles2_ry2", offset=(0, 0)) WITHOUT global_shape= + write_slab("factor", async_contig=True)
-    #    -> close() -> reopen mode='r' byte-exact readback.
     n_q, n_side = 4, 128
     factor_ref = (
         rng.standard_normal((n_q, n_side, n_side)) + 1j * rng.standard_normal((n_q, n_side, n_side))
     ).astype(np.complex128)
     poles_ref = rng.uniform(0.1, 12.0, size=(n_q, 32)).astype(np.float64)
-    torture_path = stress_shared_dir / "gpu4_finalize_torture.h5"
-
-    t0 = time.perf_counter()
-    with SlabIO(str(torture_path), mode="w", mesh=stress_gpu_mesh, expected_bytes=factor_ref.nbytes + poles_ref.nbytes) as io:
-        io.create_dataset("factor", shape=factor_ref.shape, dtype=np.complex128, early_alloc=True)
-        io.create_dataset("poles2_ry2", shape=poles_ref.shape, dtype=np.float64)
-
-        # Batch 0: deferred small write + async_contig writes for q=0, 1.
-        io.write_slab("poles2_ry2", poles_ref[2:4], offset=(2, 0), require_finite=True)
-        for q in (0, 1):
-            fq = collectives.device_put_process_local(factor_ref[q : q + 1], sh3)
-            io.write_slab(
-                "factor",
-                fq,
-                offset=(q, 0, 0),
-                async_contig=True,
-                overlap=True,
-                delete=True,
-                require_finite=True,
-            )
-
-        # Mid-stream read_slab forces suspend -> resume back to PHDF5 backend!
-        mid_read = io.read_slab(
-            "factor",
-            shape=(1, n_side, n_side),
-            dtype=np.complex128,
-            offset=(0, 0, 0),
-            partition_spec=P(None, "x", "y"),
-        )
-        np.testing.assert_array_equal(collectives.gather_to_host(mid_read), factor_ref[0:1])
-        mid_read.delete()
-
-        # Batch 1: partial write WITHOUT global_shape= + async_contig writes for q=2, 3.
-        io.write_slab("poles2_ry2", poles_ref[0:2], offset=(0, 0), require_finite=True)
-        for q in (2, 3):
-            fq = collectives.device_put_process_local(factor_ref[q : q + 1], sh3)
-            io.write_slab(
-                "factor",
-                fq,
-                offset=(q, 0, 0),
-                async_contig=True,
-                overlap=True,
-                delete=True,
-                require_finite=True,
-            )
-
-    with SlabIO(str(torture_path), mode="r", mesh=stress_gpu_mesh) as rio:
-        got_factor = rio.read_slab(
-            "factor", shape=factor_ref.shape, dtype=np.complex128, partition_spec=P(None, "x", "y"),
-        )
-        got_poles = rio.read_small("poles2_ry2")
-        np.testing.assert_array_equal(collectives.gather_to_host(got_factor), factor_ref)
-        np.testing.assert_array_equal(got_poles, poles_ref)
-        got_factor.delete()
-
-    # 2. read_multi on 20 sharded panels in ONE collective batch.
-    multi_path = stress_shared_dir / "gpu4_read_multi_20.h5"
     n_panels = 20
     panel_shape = (2, 64, 64)
     panels_ref = [
         (rng.standard_normal(panel_shape) + 1j * rng.standard_normal(panel_shape)).astype(np.complex128)
         for _ in range(n_panels)
     ]
-    with SlabIO(str(multi_path), mode="w", mesh=stress_gpu_mesh) as mio_w:
-        for i in range(n_panels):
-            nm = f"panel_{i:02d}"
-            mio_w.create_dataset(nm, shape=panel_shape, dtype=np.complex128)
-            arr_i = collectives.device_put_process_local(panels_ref[i], sh3)
-            mio_w.write_slab(nm, arr_i, offset=(0, 0, 0), delete=True, require_finite=True)
-
     reqs = [
         dict(name=f"panel_{i:02d}", shape=panel_shape, dtype=np.complex128, offset=(0, 0, 0))
         for i in range(n_panels)
     ]
-    with SlabIO(str(multi_path), mode="r", mesh=stress_gpu_mesh) as mio_r:
-        t_rm0 = time.perf_counter()
-        got_panels = mio_r.read_multi(reqs, partition_spec=P(None, "x", "y"))
-        jax.block_until_ready(got_panels)
-        warm_ms = (time.perf_counter() - t_rm0) * 1000.0
-        assert len(got_panels) == n_panels
-        for i, arr_g in enumerate(got_panels):
-            np.testing.assert_array_equal(collectives.gather_to_host(arr_g), panels_ref[i])
-            arr_g.delete()
+
+    def _run_phdf5_cycle(tag: str) -> float:
+        # 1. Exact _finalize_model torture sequence:
+        #    create_dataset("factor", early_alloc=True) + create_dataset("poles2_ry2")
+        #    -> batch 0 deferred write_slab("poles2_ry2", offset=(2, 0)) + write_slab("factor", async_contig=True)
+        #    -> read_slab resume
+        #    -> batch 1 write_slab("poles2_ry2", offset=(0, 0)) WITHOUT global_shape= + write_slab("factor", async_contig=True)
+        #    -> close() -> reopen mode='r' byte-exact readback.
+        torture_path = stress_shared_dir / f"gpu4_{tag}_finalize_torture.h5"
+        multi_path = stress_shared_dir / f"gpu4_{tag}_read_multi_20.h5"
+
+        with SlabIO(
+            str(torture_path), mode="w", mesh=stress_gpu_mesh, expected_bytes=factor_ref.nbytes + poles_ref.nbytes
+        ) as io:
+            io.create_dataset("factor", shape=factor_ref.shape, dtype=np.complex128, early_alloc=True)
+            io.create_dataset("poles2_ry2", shape=poles_ref.shape, dtype=np.float64)
+
+            # Batch 0: deferred small write + async_contig writes for q=0, 1.
+            io.write_slab("poles2_ry2", poles_ref[2:4], offset=(2, 0), require_finite=True)
+            for q in (0, 1):
+                fq = collectives.device_put_process_local(factor_ref[q : q + 1], sh3)
+                io.write_slab(
+                    "factor",
+                    fq,
+                    offset=(q, 0, 0),
+                    async_contig=True,
+                    overlap=True,
+                    delete=True,
+                    require_finite=True,
+                )
+
+            # Mid-stream read_slab forces suspend -> resume back to PHDF5 backend!
+            mid_read = io.read_slab(
+                "factor",
+                shape=(1, n_side, n_side),
+                dtype=np.complex128,
+                offset=(0, 0, 0),
+                partition_spec=P(None, "x", "y"),
+            )
+            np.testing.assert_array_equal(collectives.gather_to_host(mid_read), factor_ref[0:1])
+            mid_read.delete()
+
+            # Batch 1: partial write WITHOUT global_shape= + async_contig writes for q=2, 3.
+            io.write_slab("poles2_ry2", poles_ref[0:2], offset=(0, 0), require_finite=True)
+            for q in (2, 3):
+                fq = collectives.device_put_process_local(factor_ref[q : q + 1], sh3)
+                io.write_slab(
+                    "factor",
+                    fq,
+                    offset=(q, 0, 0),
+                    async_contig=True,
+                    overlap=True,
+                    delete=True,
+                    require_finite=True,
+                )
+
+        with SlabIO(str(torture_path), mode="r", mesh=stress_gpu_mesh) as rio:
+            got_factor = rio.read_slab(
+                "factor", shape=factor_ref.shape, dtype=np.complex128, partition_spec=P(None, "x", "y"),
+            )
+            got_poles = rio.read_small("poles2_ry2")
+            np.testing.assert_array_equal(collectives.gather_to_host(got_factor), factor_ref)
+            np.testing.assert_array_equal(got_poles, poles_ref)
+            got_factor.delete()
+
+        # 2. read_multi on 20 sharded panels in ONE collective batch.
+        with SlabIO(str(multi_path), mode="w", mesh=stress_gpu_mesh) as mio_w:
+            for i in range(n_panels):
+                nm = f"panel_{i:02d}"
+                mio_w.create_dataset(nm, shape=panel_shape, dtype=np.complex128)
+                arr_i = collectives.device_put_process_local(panels_ref[i], sh3)
+                mio_w.write_slab(nm, arr_i, offset=(0, 0, 0), delete=True, require_finite=True)
+
+        with SlabIO(str(multi_path), mode="r", mesh=stress_gpu_mesh) as mio_r:
+            t_rm0 = time.perf_counter()
+            got_panels = mio_r.read_multi(reqs, partition_spec=P(None, "x", "y"))
+            jax.block_until_ready(got_panels)
+            read_multi_ms = (time.perf_counter() - t_rm0) * 1000.0
+            assert len(got_panels) == n_panels
+            for i, arr_g in enumerate(got_panels):
+                np.testing.assert_array_equal(collectives.gather_to_host(arr_g), panels_ref[i])
+                arr_g.delete()
+
+        collectives.barrier(f"stress_gpu4_{tag}_pre_unlink")
+        if is_rank0():
+            for p_clean in (torture_path, multi_path):
+                if p_clean.exists():
+                    p_clean.unlink()
+        collectives.barrier(f"stress_gpu4_{tag}_post_unlink")
+        return read_multi_ms
+
+    # Round 0 warmup: initialize all one-time lazy PHDF5/h5py/contig/read_multi runtime state,
+    # then verify ZERO file descriptors remain open against stress_shared_dir.
+    _run_phdf5_cycle("warm")
+    gc.collect()
+    fds_warm = open_fd_snapshot()
+    dangling_warm = {fd: tgt for fd, tgt in fds_warm.items() if str(stress_shared_dir) in tgt}
+    (n_dangling_warm,) = _cross_rank_max_scalars(float(len(dangling_warm)))
+    assert n_dangling_warm == 0.0, f"Dangling SlabIO scratch FD after warm cycle: {dangling_warm}"
+
+    # Round 1 steady-state measurement: exact 0 FD delta, 0 pending controls, steady warm_ms & RSS.
+    fd_before = len(fds_warm)
+    rss0, _ = host_rss_mib()
+    reset_gpu_peak_marker(stress_gpu_mesh)
+    t0 = time.perf_counter()
+    warm_ms = _run_phdf5_cycle("steady")
 
     # Verify zero pending PHDF5 async controls and zero open fd leaks.
     plat = distrib_la.mesh_platform(stress_gpu_mesh)
@@ -813,23 +823,23 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         "PHDF5 pending async controls leaked after SlabIO close!"
     )
 
-    collectives.barrier("stress_gpu4_pre_unlink")
-    if is_rank0():
-        for p_clean in (torture_path, multi_path):
-            if p_clean.exists():
-                p_clean.unlink()
-    collectives.barrier("stress_gpu4_post_unlink")
-
     gc.collect()
-    fd_after = open_fd_count()
+    fds_after = open_fd_snapshot()
+    dangling_steady = {fd: tgt for fd, tgt in fds_after.items() if str(stress_shared_dir) in tgt}
+    new_fds = {fd: tgt for fd, tgt in fds_after.items() if fd not in fds_warm}
+    fd_after = len(fds_after)
     _, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
     rss1, _ = host_rss_mib()
     wall_s = time.perf_counter() - t0
-    warm_ms, rss_leak, fd_delta_f, wall_s = _cross_rank_max_scalars(
-        warm_ms, max(0.0, rss1 - rss0), float(fd_after - fd_before), wall_s
+    warm_ms, rss_leak, fd_delta_f, wall_s, n_dangling_f = _cross_rank_max_scalars(
+        warm_ms, max(0.0, rss1 - rss0), float(fd_after - fd_before), wall_s, float(len(dangling_steady))
     )
     fd_delta = int(fd_delta_f)
-    assert fd_delta <= 0, f"Open FD leak after PHDF5 stress: max delta={fd_delta} across ranks"
+    assert n_dangling_f == 0.0, f"Dangling SlabIO scratch FD after steady cycle: {dangling_steady}"
+    assert fd_delta <= 0, (
+        f"Open FD leak after steady PHDF5 stress: max delta={fd_delta} across ranks; "
+        f"local new FDs={new_fds}"
+    )
 
     stress_ledger.record(
         "gpu_4_slabio_phdf5_contig_suspend_resume",

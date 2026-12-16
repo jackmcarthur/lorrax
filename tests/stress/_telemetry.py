@@ -154,6 +154,24 @@ def open_fd_count() -> int:
         return 0
 
 
+def open_fd_snapshot() -> dict[int, str]:
+    """Return ``{fd: target}`` for currently open file descriptors (best-effort)."""
+    out: dict[int, str] = {}
+    try:
+        entries = os.listdir("/proc/self/fd")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        fd = int(name)
+        try:
+            out[fd] = os.readlink(f"/proc/self/fd/{name}")
+        except OSError:
+            continue
+    return out
+
+
 def compile_counts() -> dict[str, int]:
     """Snapshot compile counters combining ``common.jax_compile_cache`` and ``runtime.aot_memory``."""
     xla_compiles = 0
