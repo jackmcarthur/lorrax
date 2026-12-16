@@ -2624,9 +2624,10 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
         (EQP1_FILE_ROLE,
          "written" if os.path.exists(
             config.paths.eqp1_file) else "absent", config.paths.eqp1_file),
-        (QP_ROTATIONS_FILE_ROLE, "written" if os.path.exists(_rot_display) else "absent",
-         f"{_rot_display} (/qp_rotations)"
-         if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else _rot_display),
+        (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
+         if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE,
+         "written" if os.path.exists(_rot_display) else "absent",
+         _rot_display),
     ]
     if os.path.exists(config.paths.parallel_transport_file) and (
             os.path.realpath(str(config.paths.parallel_transport_file))
