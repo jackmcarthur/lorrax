@@ -1879,6 +1879,7 @@ _DECK_PATH_KEYS = frozenset({
 
 _DEFAULT_PARENT_FILES = (
     ("wfn_file", "WFN.h5"),
+    ("onebody_file", "onebody.h5"),
     ("dipole_file", "dipole.h5"),
     ("kin_ion_file", "kin_ion.h5"),
 )
@@ -1998,25 +1999,37 @@ def stage_bse_deck(
                     resolved[key] = cand_p
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
-        # to match the downfolded window (overriding wider parent BSE defaults and
-        # clamping any explicit coarse counts so staged bse.in never trips
-        # GATE bse_window_outside_zeta_fit).
+        # to match the downfolded window (overriding wider parent BSE defaults).
+        # Preserve number_cond_bands_coarse when kgrid_fine is set, since it sets
+        # the H-transform protecting conduction bands (from WFN.h5 + eqp1.dat);
+        # otherwise clamp explicit coarse counts to the downfolded window so staged
+        # decks never trip GATE bse_window_outside_zeta_fit.
         if window is not None and n_occ is not None and window.symmetric:
             nv = int(n_occ) - int(window.left[0])
             nc = int(window.left[1]) - int(n_occ)
             if nv > 0 and nc > 0:
                 resolved["number_val_bands_fine"] = str(nv)
                 resolved["number_cond_bands_fine"] = str(nc)
-                for c_key, limit in (
-                    ("number_val_bands_coarse", nv),
-                    ("number_cond_bands_coarse", nc),
-                ):
-                    if c_key in resolved and resolved[c_key]:
+                has_kgrid_fine = bool(str(resolved.get("kgrid_fine", "")).strip())
+                if "number_val_bands_coarse" in resolved and resolved["number_val_bands_coarse"]:
+                    try:
+                        cur_nv = int(str(resolved["number_val_bands_coarse"]).strip())
+                        resolved["number_val_bands_coarse"] = str(nv if (cur_nv <= 0 or cur_nv > nv) else cur_nv)
+                    except ValueError:
+                        resolved["number_val_bands_coarse"] = str(nv)
+                if "number_cond_bands_coarse" in resolved and resolved["number_cond_bands_coarse"]:
+                    if has_kgrid_fine:
                         try:
-                            cur = int(resolved[c_key])
-                            resolved[c_key] = str(limit if (cur <= 0 or cur > limit) else cur)
+                            cur_nc = int(str(resolved["number_cond_bands_coarse"]).strip())
+                            resolved["number_cond_bands_coarse"] = str(max(cur_nc, nc))
                         except ValueError:
-                            resolved[c_key] = str(limit)
+                            resolved["number_cond_bands_coarse"] = str(nc)
+                    else:
+                        try:
+                            cur_nc = int(str(resolved["number_cond_bands_coarse"]).strip())
+                            resolved["number_cond_bands_coarse"] = str(nc if (cur_nc <= 0 or cur_nc > nc) else cur_nc)
+                        except ValueError:
+                            resolved["number_cond_bands_coarse"] = str(nc)
 
         os.makedirs(os.path.dirname(out_deck), exist_ok=True)
         lines = [
@@ -2957,9 +2970,18 @@ def run_downfold(
                 )
                 _zfit_meta = geom.get("zeta_fit_metadata") or {}
                 if _zfit_meta.get("zeta_fit_provenance") is not None:
+                    _zfp = _zfit_meta["zeta_fit_provenance"]
+                    if isinstance(_zfp, dict):
+                        _zfp_bytes = _df_art_json.dumps(
+                            _zfp, sort_keys=True, separators=(",", ":")
+                        ).encode("utf-8")
+                    elif isinstance(_zfp, str):
+                        _zfp_bytes = _zfp.encode("utf-8")
+                    else:
+                        _zfp_bytes = bytes(_zfp)
                     dst_io.write_attr(
                         ZETA_FIT_PROVENANCE_DATASET,
-                        np.asarray(str(_zfit_meta["zeta_fit_provenance"]).encode("utf-8"), dtype="S"),
+                        np.asarray(_zfp_bytes, dtype="S"),
                     )
                 _child_zcut = _zfit_meta.get("zeta_cutoff_ry")
                 if _child_zcut is None and vq_lr_meta is not None:

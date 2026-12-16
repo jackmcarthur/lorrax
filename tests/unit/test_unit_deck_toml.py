@@ -485,7 +485,8 @@ epsmat_ecut = 20.0
     child_params = read_lorrax_input(str(child_deck))
     assert child_params["number_val_bands_fine"] == "4"
     assert child_params["number_cond_bands_fine"] == "4"
-    assert child_params["number_cond_bands_coarse"] == "4"
+    # kgrid_fine is set, so number_cond_bands_coarse preserves H-transform guard bands (12)
+    assert child_params["number_cond_bands_coarse"] == "12"
     assert child_params["centroids_file"].endswith("centroids_frac_128_downfold.txt")
 
     # 9. Refusals: head_correction="direct", [gw] dipole_file, [bse] downfold_file, and QSGW-hat gates

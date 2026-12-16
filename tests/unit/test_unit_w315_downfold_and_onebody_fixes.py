@@ -803,3 +803,129 @@ def test_write_cct_tile_to_q_host_spill_agrees_across_asymmetric_ranks(monkeypat
 
     # Both ranks executed the exact same full-width _dynamic_slice_1q calls (q=0,1 with width=4).
     assert slice_calls == [(0, width), (1, width), (0, width), (1, width)]
+
+
+def test_slab_io_replace_inode_refuses_append_and_contig_resume_preserves_state(tmp_path):
+    """P0 regression: mode='a' contig resume must never unlink existing staging HDF5 files."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from file_io._slab_io_ffi import _replace_inode_for_write
+    from file_io.slab_io import SlabIO
+
+    # 1. _replace_inode_for_write strictly refuses mode != "w" without touching the file.
+    sentinel = tmp_path / "keep_me.h5"
+    sentinel.write_bytes(b"sentinel-bytes")
+    with pytest.raises(RuntimeError, match="only mode='w'"):
+        _replace_inode_for_write(str(sentinel), mode="a")
+    assert sentinel.is_file() and sentinel.read_bytes() == b"sentinel-bytes"
+
+    # 2. Full SlabIO contig-write -> resume -> write_slab -> stamp_dataset_attrs round-trip
+    #    (exact pattern used by lorrax downfold staging downfold/tmp/interactions.h5).
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip("requires 4 emulated CPU JAX devices")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+    sh_xy = NamedSharding(mesh, P(None, "x", "y"))
+    h5_path = tmp_path / "interactions_downfold.h5"
+
+    with SlabIO(str(h5_path), mode="w", mesh=mesh) as io:
+        io.write_attr("n_rmu_logical", np.int64(4))
+        io.create_dataset("V_qmunu", shape=(2, 4, 4), dtype=np.complex128)
+        io.create_dataset("enk_full", shape=(6,), dtype=np.float64)
+        io.write_slab("enk_full", np.arange(6, dtype=np.float64), offset=(0,))
+        # Simulate downfold contig phase: suspend backend, write dataset on host, then resume.
+        io._suspend_backend_for_contig()
+        with h5py.File(h5_path, "a") as h5:
+            h5.create_dataset("W0_lr_bare", data=np.ones((2, 4, 4), dtype=np.complex128))
+        slab = jax.device_put(jnp.arange(16, dtype=jnp.complex128).reshape(1, 4, 4), sh_xy)
+        io.write_slab("V_qmunu", slab, offset=(0, 0, 0), valid_shape=(1, 4, 4))
+        io.write_slab("V_qmunu", slab * 2.0, offset=(1, 0, 0), valid_shape=(1, 4, 4))
+        io.stamp_dataset_attrs("enk_full", {"verified": True})
+        io.stamp_dataset_attrs("V_qmunu", {"V_ready": True})
+
+    with h5py.File(h5_path, "r") as h5:
+        assert int(h5["lorrax_io_committed"][0]) == 1
+        assert int(h5["n_rmu_logical"][()]) == 4
+        np.testing.assert_array_equal(h5["enk_full"][:], np.arange(6, dtype=np.float64))
+        assert bool(h5["enk_full"].attrs["verified"]) is True
+        assert bool(h5["V_qmunu"].attrs["V_ready"]) is True
+        np.testing.assert_array_equal(h5["W0_lr_bare"][:], np.ones((2, 4, 4), dtype=np.complex128))
+        np.testing.assert_array_equal(h5["V_qmunu"][0], np.arange(16, dtype=np.complex128).reshape(4, 4))
+        np.testing.assert_array_equal(h5["V_qmunu"][1], 2.0 * np.arange(16, dtype=np.complex128).reshape(4, 4))
+
+
+def test_downfold_stage_bse_deck_wires_parent_onebody_dipoles(tmp_path):
+    """stage_bse_deck must discover parent onebody.h5 and wire [gw] onebody_file + [bse] dipoles."""
+    from file_io.commit_state import set_commit_state
+    from gw.downfold_run import stage_bse_deck
+
+    with h5py.File(tmp_path / "onebody.h5", "w") as h5:
+        set_commit_state(h5, True)
+        h5.create_group("dipole").create_dataset("dipole_cart", data=np.zeros((1, 1, 1, 3)))
+    (tmp_path / "WFN.h5").write_bytes(b"")
+    (tmp_path / "eqp1.dat").write_bytes(b"")
+    deck = tmp_path / "lorrax.in"
+    deck.write_text(
+        '[system]\ncoulomb_truncation = "slab"\nkgrid = [6, 6, 1]\n'
+        '[gw]\ncalculation = "g0w0"\nfrequency_dependence = "tangential"\n'
+        "number_bands = 60\nnval = 6\nncond = 12\n"
+        "[bse]\nnval = 4\nncond = 4\nnumber_cond_bands_coarse = 12\n"
+        "kgrid_fine = [12, 12, 1]\nnumber_eigenvalues = 16\n",
+        encoding="utf-8",
+    )
+    out = stage_bse_deck(str(deck), str(tmp_path / "downfold"), str(tmp_path / "downfold" / "pts.dat"))
+    txt = Path(out).read_text(encoding="utf-8")
+    assert f'onebody_file = "{(tmp_path / "onebody.h5").resolve()}"' in txt
+    assert f'dipoles = "{(tmp_path / "onebody.h5").resolve()}"' in txt
+    assert f'eqp_corrections = "{(tmp_path / "eqp1.dat").resolve()}"' in txt
+    assert "number_cond_bands_coarse = 12" in txt
+
+    # Regression guard: downfold_run must serialize zeta_fit_provenance dicts with json.dumps (not str())
+    df_src = (Path(__file__).resolve().parents[2] / "src" / "gw" / "downfold_run.py").read_text(encoding="utf-8")
+    assert 'str(_zfit_meta["zeta_fit_provenance"])' not in df_src
+
+
+def test_read_coarse_interactions_respects_downfolded_populated_band_range(monkeypatch):
+    """read_coarse_interactions must read only psi_populated_band_range_rel on downfolded bundles."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import file_io.restart_bundle as rb
+
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip("requires 4 emulated CPU JAX devices")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+    seen_bands = []
+
+    def _fake_meta(_fn):
+        return {
+            "logical_band_count": 600,
+            "psi_populated_band_range_rel": (20, 34),
+            "energies": np.arange(36 * 600, dtype=np.float64).reshape(36, 600),
+            "band_window": np.array([0, 12, 26, 48, 600], dtype=np.int64),
+            "grid": np.array([6, 6, 1], dtype=np.int64),
+            "centroid_count": 4,
+            "screened_ready": False,
+        }
+
+    def _fake_read_wfns(_fn, _inp, _mesh, *, bands):
+        seen_bands.append(np.asarray(bands, dtype=np.int64))
+        sh = NamedSharding(_mesh, P(None, None, None, ("x", "y")))
+        return jax.device_put(np.zeros((36, len(bands), 2, 4), dtype=np.complex128), sh)
+
+    monkeypatch.setattr(rb, "read_metadata", _fake_meta)
+    monkeypatch.setattr(rb, "read_wavefunctions", _fake_read_wfns)
+    out = rb.read_coarse_interactions("fake.h5", "lorrax.in", mesh, include_interactions=False)
+    assert len(seen_bands) == 1
+    np.testing.assert_array_equal(seen_bands[0], np.arange(20, 34, dtype=np.int64))
+    assert out["psi"].shape == (36, 14, 2, 4)
+    assert out["enk"].shape == (36, 14)
+    np.testing.assert_array_equal(out["band_window"], np.array([20, 20, 26, 34, 34], dtype=np.int64))
+
+
+
+

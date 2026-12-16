@@ -970,30 +970,31 @@ def _write_cct_tile_to_q_host_spill(
     common_contig: tuple[int, int] | None = None
     can_use_subtile = True
     any_global_valid = False
+    by_yi: list[tuple[np.ndarray, np.ndarray, bool]] = []
     for yi_all in range(int(mu_tiles_arr.shape[0])):
-        gcols_all = mu_tiles_arr[yi_all]
-        src_all = np.flatnonzero(gcols_all >= 0)
-        if src_all.size > 0:
+        row_list = mu_tiles_arr[yi_all].tolist()
+        src_list = [idx for idx, val in enumerate(row_list) if val >= 0]
+        src_all = np.asarray(src_list, dtype=np.int64)
+        if src_list:
             any_global_valid = True
-        lcols_all = (gcols_all[src_all] - yi_all * nl).astype(np.int64, copy=False)
-        if lcols_all.size and (int(lcols_all.min()) < 0 or int(lcols_all.max()) >= nl):
+        lcols_list = [row_list[idx] - yi_all * nl for idx in src_list]
+        lcols_all = np.asarray(lcols_list, dtype=np.int64)
+        if lcols_list and (min(lcols_list) < 0 or max(lcols_list) >= nl):
             raise IndexError(
                 f"CCT host-stream local column indices out of bounds [0, {nl}): "
-                f"min={int(lcols_all.min())}, max={int(lcols_all.max())}"
+                f"min={min(lcols_list)}, max={max(lcols_list)}"
             )
         all_prefix_contig = bool(
-            src_all.size > 0
-            and int(src_all[0]) == 0
-            and int(src_all[-1]) == int(src_all.size) - 1
-            and np.array_equal(
-                lcols_all,
-                np.arange(int(lcols_all[0]), int(lcols_all[0]) + int(lcols_all.size), dtype=np.int64),
-            )
+            src_list
+            and src_list[0] == 0
+            and src_list[-1] == len(src_list) - 1
+            and lcols_list == list(range(lcols_list[0], lcols_list[0] + len(lcols_list)))
         )
+        by_yi.append((src_all, lcols_all, all_prefix_contig))
         if not all_prefix_contig:
             can_use_subtile = False
         else:
-            span = (int(lcols_all[0]), int(lcols_all.size))
+            span = (lcols_list[0], len(lcols_list))
             if common_contig is None:
                 common_contig = span
             elif common_contig != span:
@@ -1004,15 +1005,7 @@ def _write_cct_tile_to_q_host_spill(
     for shard in shards:
         dev = shard.device
         _, yi = dev_coords[dev]
-        gcols = mu_tiles_arr[yi]
-        src_cols = np.flatnonzero(gcols >= 0)
-        lcols = (gcols[src_cols] - yi * nl).astype(np.int64, copy=False)
-        is_prefix_contig = bool(
-            src_cols.size > 0
-            and int(src_cols[0]) == 0
-            and int(src_cols[-1]) == int(src_cols.size) - 1
-            and np.array_equal(lcols, np.arange(int(lcols[0]), int(lcols[0]) + int(lcols.size), dtype=np.int64))
-        )
+        src_cols, lcols, is_prefix_contig = by_yi[yi]
         per_dev.append((dev, shard.data, src_cols, lcols, is_prefix_contig))
 
     if can_use_subtile and common_contig is not None:

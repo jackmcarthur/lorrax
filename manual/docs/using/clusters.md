@@ -50,6 +50,7 @@ Measured $G_0W_0$ wall times and per-GPU HBM peaks on NERSC Perlmutter:
 
 | System | Grid, bands, $N_\mu$ | Method | Resources | Wall time | Peak HBM / GPU |
 |---|---|---|---|---:|---:|
+| Monolayer MoS₂ (3 at, SOC) | 6×6×1, 600 b, 1,145 pts (+ 30² BSE) | Tangential + downfolded BSE | 4×A100-80G | 109 s GW · 54 s BSE | 7.5 / 3.2 GB |
 | AFM2 NiO (4 at, SOC) | 4×4×4, 800 b, 2,116 pts | GN-PPM | 4×A100-40G | 73 s | 14.8 GB |
 | 4×4 MoS₂ (48 at) | 3×3×1, 1,264 b, 11,280 pts | GN-PPM | 16×A100-80G | 62 s warm | 16.2 GB |
 | 4×4 MoS₂ (48 at) | 3×3×1, 1,264 b, 11,280 pts | GN-PPM | 4×A100-80G | 171 s | 32.1 GB |

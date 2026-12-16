@@ -781,7 +781,8 @@ def test_p0_6_parent_gw_header_bse_coarse_clamp_head_attrs_and_magnetic_trs(tmp_
     cp.read(staged)
     sec_name = "gw" if "gw" in cp else "cohsex"
     assert int(cp[sec_name]["number_val_bands_coarse"]) == 3
-    assert int(cp[sec_name]["number_cond_bands_coarse"]) == 4
+    # kgrid_fine is set, so number_cond_bands_coarse preserves H-transform guard bands (30)
+    assert int(cp[sec_name]["number_cond_bands_coarse"]) == 30
     assert int(cp[sec_name]["number_val_bands_fine"]) == 3
     assert int(cp[sec_name]["number_cond_bands_fine"]) == 4
 

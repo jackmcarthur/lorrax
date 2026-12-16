@@ -1,0 +1,38 @@
+&control
+   prefix = 'MoS2'
+   pseudo_dir = './pseudos'
+   outdir = './'
+   calculation = 'scf'
+/
+&system
+   ecutwfc = 50.0
+   ibrav = 0
+   nat = 3
+   ntyp = 2
+   noncolin = .true.
+   lspinorb = .true.
+   assume_isolated = '2D'
+/
+&electrons
+   electron_maxstep = 100
+   conv_thr = 1.0d-10
+   mixing_mode = 'plain'
+   mixing_beta = 0.7
+   mixing_ndim = 8
+   diagonalization = 'david'
+   diago_david_ndim = 4
+   diago_full_acc = .true.
+/
+CELL_PARAMETERS angstrom
+   3.16429194   0.00000000   0.00000000
+  -1.58214597   2.74035720   0.00000000
+   0.00000000   0.00000000  15.00000000
+ATOMIC_SPECIES
+   S   32.065  'S_ONCV_PBE_FR-1.1.upf'
+   Mo  95.940  'Mo_ONCV_PBE_FR-1.0.upf'
+ATOMIC_POSITIONS crystal
+   Mo  -0.3333333333333334   0.3333333333333333   0.0000000000000000
+   S    0.3333333333333333  -0.3333333333333334   0.1055426116000000
+   S    0.3333333333333333  -0.3333333333333334  -0.1055426116000000
+K_POINTS automatic
+   12 12 1 0 0 0

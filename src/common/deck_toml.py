@@ -1480,7 +1480,7 @@ def _toml_literal(val: Any) -> str:
     if isinstance(val, int):
         return str(val)
     if isinstance(val, float):
-        return f"{val:g}"
+        return f"{val:.12g}"
     if isinstance(val, str):
         esc = val.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{esc}"'
@@ -1554,10 +1554,10 @@ def stage_downfold_bse_toml(
     elif not dip_off:
         if present.get("onebody.h5", False):
             target_p = os.path.abspath(os.path.join(parent_dir, "onebody.h5"))
-            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
+            bse_tbl["dipole_file" if "dipole_file" in bse_tbl else "dipoles"] = target_p
         elif present.get("dipole.h5", False):
             target_p = os.path.abspath(os.path.join(parent_dir, "dipole.h5"))
-            bse_tbl["dipoles" if "dipoles" in bse_tbl else "dipole_file"] = target_p
+            bse_tbl["dipole_file" if "dipole_file" in bse_tbl else "dipoles"] = target_p
 
     exp_lower = {str(k).lower() for k in exp_tbl}
     if "eqp_corrections" in bse_tbl:
@@ -1575,6 +1575,7 @@ def stage_downfold_bse_toml(
         if found:
             bse_tbl["eqp_corrections"] = os.path.abspath(os.path.join(parent_dir, found))
 
+    has_kgrid_fine = bool(bse_tbl.get("kgrid_fine"))
     if window is not None and n_occ is not None and window.symmetric:
         nv = int(n_occ) - int(window.left[0])
         nc = int(window.left[1]) - int(n_occ)
@@ -1583,8 +1584,15 @@ def stage_downfold_bse_toml(
             bse_tbl.pop("number_cond_bands", None)
             bse_tbl["nval"] = nv
             bse_tbl["ncond"] = nc
+            # When kgrid_fine is set, number_cond_bands_coarse sets the H-transform
+            # protecting conduction window (read from WFN.h5 + eqp1.dat, NOT from
+            # downfolded V/W); clamping it down to nc would strip all guard bands
+            # and trip the f-transform shoulder gate!
             if "number_cond_bands_coarse" in bse_tbl:
-                bse_tbl["number_cond_bands_coarse"] = min(int(bse_tbl["number_cond_bands_coarse"]), nc)
+                if has_kgrid_fine:
+                    bse_tbl["number_cond_bands_coarse"] = max(int(bse_tbl["number_cond_bands_coarse"]), nc)
+                else:
+                    bse_tbl["number_cond_bands_coarse"] = min(int(bse_tbl["number_cond_bands_coarse"]), nc)
 
     for ek in ("eqp_corrections", "eqp_co_corrections", "qp_rotations_file",
                "head_dense_file", "wfn_file", "dipole_file",
@@ -1598,7 +1606,10 @@ def stage_downfold_bse_toml(
             if "number_val_bands_coarse" in exp_tbl:
                 exp_tbl["number_val_bands_coarse"] = min(int(exp_tbl["number_val_bands_coarse"]), nv)
             if "number_cond_bands_coarse" in exp_tbl:
-                exp_tbl["number_cond_bands_coarse"] = min(int(exp_tbl["number_cond_bands_coarse"]), nc)
+                if has_kgrid_fine:
+                    exp_tbl["number_cond_bands_coarse"] = max(int(exp_tbl["number_cond_bands_coarse"]), nc)
+                else:
+                    exp_tbl["number_cond_bands_coarse"] = min(int(exp_tbl["number_cond_bands_coarse"]), nc)
 
     lines = [
         f"# Auto-staged BSE deck by lorrax downfold from {parent_abs}",
