@@ -189,8 +189,9 @@ def broadcast_star_wedge(A_irr, sym):
 	return broadcast_ibz_to_full_bz(A_irr, *symmetry_maps.star_wedge_tables(sym))
 
 
-def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs) -> None:
-	"""Write ``kin_ion.h5`` through SlabIO from the sweep's shards.
+def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs,
+                  io=None, group: str = "") -> None:
+	"""Write ``kin_ion.h5`` (or ``onebody.h5:/kin_ion``) through SlabIO from the sweep's shards.
 
 	COLLECTIVE over ``mesh``.  ``H_irr`` is the star-wedge slab
 	``(n_orbits, nb_pad, nb_pad)`` with its band axes on the mesh (or a
@@ -202,22 +203,31 @@ def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs) -> None:
 	:func:`star_wedge_kpoints` of the same ``SymMaps``: the stored and
 	full-BZ k lists filed beside the tables.  ``attrs`` are the dataset's
 	provenance attributes; every rank passes them and rank 0's copy lands.
+	When ``io`` is supplied, writes into ``io.scoped(group)`` (or ``io`` if
+	``group == ""``) without opening or closing a new file handle.
 	"""
+	from contextlib import nullcontext
 	from .slab_io import SlabIO
 	irr_idx_k, sym_idx_k, n_sym_spatial = star
 	n_rows = int(H_irr.shape[0])
-	expected_bytes = n_rows * int(nb) * int(nb) * 16
-	with SlabIO(str(path), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
-		io.write_attr(IRR_IDX_DATASET, np.asarray(irr_idx_k, dtype=np.int32))
-		io.write_attr(SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32))
-		queue_star_kpoints(io, kpoints, n_rows=n_rows,
+	grp = str(group or "").strip("/")
+	if io is not None:
+		cm = nullcontext(io.scoped(grp) if grp else io)
+	else:
+		expected_bytes = n_rows * int(nb) * int(nb) * 16
+		cm = SlabIO(str(path), mode="w", mesh=mesh,
+		            expected_bytes=expected_bytes, group=grp)
+	with cm as target:
+		target.write_attr(IRR_IDX_DATASET, np.asarray(irr_idx_k, dtype=np.int32))
+		target.write_attr(SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32))
+		queue_star_kpoints(target, kpoints, n_rows=n_rows,
 		                   nk_full=np.asarray(irr_idx_k).size, where="write_kin_ion")
-		io.create_dataset(
+		target.create_dataset(
 			"kin_ion", shape=(n_rows, int(nb), int(nb)), dtype=np.complex128,
 			attrs={K_STORAGE_ATTR: K_STORAGE_IBZ,
 			       K_STORAGE_VERSION_ATTR: K_STORAGE_VERSION,
 			       N_SYM_SPATIAL_ATTR: int(n_sym_spatial), **dict(attrs)})
-		io.write_slab("kin_ion", H_irr)
+		target.write_slab("kin_ion", H_irr)
 
 
 def _unfold_if_ibz(arr, star):

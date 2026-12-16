@@ -2621,16 +2621,25 @@ def _host_attr_value(value):
 
 
 def _apply_dataset_attrs(h5, pending) -> None:
-    """Stamp ``pending`` ``[(dataset_name, attrs_dict), ...]`` onto open ``h5``."""
-    for name, attrs in pending:
+    """Stamp ``pending`` ``[(dataset_name, attrs_dict[, create_group]), ...]`` onto open ``h5``."""
+    for item in pending:
+        if len(item) == 3:
+            name, attrs, create_group = item
+        else:
+            name, attrs = item
+            create_group = False
         if name not in h5:
-            raise KeyError(
-                f"SlabIO: {os.path.basename(h5.filename)} has no dataset "
-                f"{name!r} to stamp {sorted(attrs)} onto.  The attrs were "
-                f"handed to create_dataset({name!r}, ...), so the dataset "
-                f"should exist — refusing to drop them silently, which is "
-                f"the defect this path was written to close.")
-        ds = h5[name]
+            if create_group:
+                ds = h5.require_group(name)
+            else:
+                raise KeyError(
+                    f"SlabIO: {os.path.basename(h5.filename)} has no dataset "
+                    f"{name!r} to stamp {sorted(attrs)} onto.  The attrs were "
+                    f"handed to create_dataset({name!r}, ...), so the dataset "
+                    f"should exist — refusing to drop them silently, which is "
+                    f"the defect this path was written to close.")
+        else:
+            ds = h5[name]
         for key, value in attrs.items():
             ds.attrs[key] = _host_attr_value(value)
 
@@ -2671,9 +2680,20 @@ def _publish_metadata(path, attrs, ds_attrs, slab_writes=()) -> None:
             deferred_slab_hosts.append((name, off, vshape, piece))
         deferred_hosts.extend((name, np.asarray(jax.device_get(value)))
                               for name, value in attrs)
-        dataset_attr_hosts.extend((name, {
-            key: _host_attr_value(value) for key, value in values.items()})
-            for name, values in ds_attrs)
+        for item in ds_attrs:
+            if len(item) == 3:
+                name, values, create_grp = item
+                dataset_attr_hosts.append((
+                    name,
+                    {key: _host_attr_value(value) for key, value in values.items()},
+                    bool(create_grp),
+                ))
+            else:
+                name, values = item
+                dataset_attr_hosts.append((
+                    name,
+                    {key: _host_attr_value(value) for key, value in values.items()},
+                ))
 
     def publish():
         with open_scope(path, STACK_H5PY, "a", where="SlabIO metadata publication"), \
@@ -2985,7 +3005,7 @@ class _FfiBackend(_DatasetGeometry):
         # Deferred metadata and small replicated slabs landed by rank-0 h5py
         # reopen after collective H5Fclose (0 XLA compiles for replicated metadata).
         self._deferred_attrs: list[tuple[str, object]] = []
-        self._deferred_ds_attrs: list[tuple[str, dict]] = []
+        self._deferred_ds_attrs: list[tuple] = []
         self._deferred_slab_writes: list[tuple[str, tuple[int, ...], tuple[int, ...], object, bool]] = []
         self._deferred_slab_bytes: int = 0
         self._deferred_slab_names: set[str] = set()

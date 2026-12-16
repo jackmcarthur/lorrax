@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 	gamma_apply = gamma_perm_phase = Meta = _LAZY
 	BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
 	read_cohsex_input = resolve_four_current_representation = _LAZY
-	load_pseudopotentials = print_atomic_structure = _LAZY
+	load_pseudopotentials = load_pseudopotentials_agreed = print_atomic_structure = _LAZY
 	padded_gvectors = momentum_matrix_k = _LAZY
 	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
 	band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = _LAZY
@@ -95,7 +95,11 @@ def _load_deps():
 		read_lorrax_input as read_cohsex_input,
 	)
 	from common.four_current_model import resolve_four_current_representation
-	from psp.pseudos import load_pseudopotentials, print_atomic_structure
+	from psp.pseudos import (
+		load_pseudopotentials,
+		load_pseudopotentials_agreed,
+		print_atomic_structure,
+	)
 	from psp.dft_operators import padded_gvectors, momentum_matrix_k
 	import psp.vnl_ops as vnl_ops
 	from file_io.dipole import (
@@ -2119,13 +2123,17 @@ def main(argv=None):
 
 		log.debug("\nScanning for pseudopotential files...")
 		searched = [str(args.pseudo_dir or params.get("_pseudo_dir"))] if (args.pseudo_dir or params.get("_pseudo_dir")) else [str(input_path.parent)]
-		pseudos = load_pseudopotentials(searched[0])
+		pseudos, _ = load_pseudopotentials_agreed(
+			searched[0], mesh=RUNTIME.mesh, allow_fallback=False,
+			stage="dipole.load_pseudopotentials")
 		if not pseudos and not args.pseudo_dir:
 			# Also try the QE subdirectory (common sandbox layout)
 			for fallback in [str(input_path.parent / '..' / 'qe' / 'scf'),
 							 str(input_path.parent / '..' / 'qe' / 'nscf')]:
 				searched.append(fallback)
-				pseudos = load_pseudopotentials(fallback)
+				pseudos, _ = load_pseudopotentials_agreed(
+					fallback, mesh=RUNTIME.mesh, allow_fallback=False,
+					stage="dipole.load_pseudopotentials")
 				if pseudos:
 					log.debug(f"Found pseudopotentials in {fallback}")
 					break

@@ -961,6 +961,8 @@ def initialize_parallel_transport_artifact(
     collapsed_axis_centers=None,
     velocity_kinetic_kmajor=None,
     return_position_dir_major: bool = False,
+    io=None,
+    group: str = "",
 ):
     """Create the schema and write exact velocity before the WFN stream.
 
@@ -1025,8 +1027,18 @@ def initialize_parallel_transport_artifact(
 
     n_blocks = 1 + int(velocity_kinetic_kmajor is not None) + int(position is not None)
     expected_bytes = n_blocks * 3 * int(nk) * int(nb) * int(nb) * 16
-    with SlabIO(str(path), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
-        io.create_dataset(
+    grp = str(group or "").strip("/")
+    if io is not None:
+        io_cm = nullcontext(io.scoped(grp) if grp else io)
+    else:
+        open_mode = "a" if grp else "w"
+        io_cm = SlabIO(
+            str(path), mode=open_mode, mesh=mesh,
+            expected_bytes=(None if open_mode == "a" else expected_bytes),
+            group=grp,
+        )
+    with io_cm as active_io:
+        active_io.create_dataset(
             VELOCITY_DFT_DATASET, shape=(3, nk, nb, nb),
             dtype=np.complex128,
             attrs={
@@ -1037,7 +1049,7 @@ def initialize_parallel_transport_artifact(
                 "manifold": "bands [band_start, band_stop)",
             })
         if velocity_kinetic_kmajor is not None:
-            io.create_dataset(
+            active_io.create_dataset(
                 VELOCITY_KINETIC_DATASET, shape=(3, nk, nb, nb),
                 dtype=np.complex128,
                 attrs={
@@ -1048,7 +1060,7 @@ def initialize_parallel_transport_artifact(
                     "operator": "p alone (no V_NL, no V_U)",
                 })
         if position is not None:
-            io.create_dataset(
+            active_io.create_dataset(
                 COLLAPSED_POSITION_DATASET, shape=(3, nk, nb, nb),
                 dtype=np.complex128,
                 attrs={
@@ -1061,7 +1073,7 @@ def initialize_parallel_transport_artifact(
                     "branch_cut": ("centre of the largest vacuum gap "
                                    "(collapsed_axis_vacuum_gap)"),
                 })
-        io.create_dataset(
+        active_io.create_dataset(
             CONNECTION_REDUCED_DATASET, shape=(3, nk, nb, nb),
             dtype=np.complex128,
             attrs={
@@ -1073,7 +1085,7 @@ def initialize_parallel_transport_artifact(
                     "per link_stencil shell: 4 (>=5 points per line), 2 "
                     "(3-4); position operator on a collapsed axis"),
             })
-        io.create_dataset(
+        active_io.create_dataset(
             CONNECTION_CART_DATASET, shape=(3, nk, nb, nb),
             dtype=np.complex128,
             attrs={
@@ -1084,63 +1096,63 @@ def initialize_parallel_transport_artifact(
                 "conversion": "A_cart = B^{-T} A_reduced",
             })
         move_k_dir = _moveaxis_k_dir_fn(mesh)
-        io.write_slab(VELOCITY_DFT_DATASET, move_k_dir(velocity))
+        active_io.write_slab(VELOCITY_DFT_DATASET, move_k_dir(velocity))
         if velocity_kinetic_kmajor is not None:
-            io.write_slab(
+            active_io.write_slab(
                 VELOCITY_KINETIC_DATASET, move_k_dir(velocity_kinetic_kmajor))
         position_dir_major = None
         if position is not None:
             position_dir_major = move_k_dir(position)
-            io.write_slab(COLLAPSED_POSITION_DATASET, position_dir_major)
+            active_io.write_slab(COLLAPSED_POSITION_DATASET, position_dir_major)
         if orders is not None:
-            io.write_attr("link_stencil_orders",
-                          np.asarray(orders, dtype=np.int32))
+            active_io.write_attr("link_stencil_orders",
+                                 np.asarray(orders, dtype=np.int32))
         if stencil is not None:
-            io.write_attr("link_stencil_step_orders",
-                          np.asarray(stencil.orders, dtype=np.int32))
-            io.write_attr("link_stencil_coefficients", stencil.coefficients)
-        io.write_attr("collapsed_axis_flags",
-                      np.asarray([int(n == 1) for n in kgrid],
-                                 dtype=np.int32))
-        io.write_attr("collapsed_axis_center_frac", centers)
-        io.write_attr(ENERGIES_DATASET, energies)
-        io.write_attr(OCCUPATIONS_DATASET, occupations)
-        io.write_attr("schema_version", np.int32(SCHEMA_VERSION))
-        io.write_attr("band_start", np.int32(0))
-        io.write_attr("band_stop", np.int32(nb))
-        io.write_attr("spin_channel", np.int32(0))
-        io.write_attr("effective_nspinor", np.int32(effective_nspinor))
-        io.write_attr("bispinor", np.int32(bool(bispinor)))
-        io.write_attr("vnl_included", np.int32(bool(vnl_included)))
-        io.write_attr("kgrid", np.asarray(wfn.kgrid, dtype=np.int32))
-        io.write_attr("kgrid_shift", np.asarray(wfn.shift, dtype=np.float64))
-        io.write_attr("reduced_spacing",
-                      1.0 / np.asarray(wfn.kgrid, dtype=np.float64))
-        io.write_attr("reciprocal_lattice_cart", reciprocal)
-        io.write_attr("irr_idx_k", np.asarray(sym.irr_idx_k, dtype=np.int32))
-        io.write_attr("sym_idx_k", np.asarray(sym.sym_idx_k, dtype=np.int32))
-        io.write_attr(
+            active_io.write_attr("link_stencil_step_orders",
+                                 np.asarray(stencil.orders, dtype=np.int32))
+            active_io.write_attr("link_stencil_coefficients", stencil.coefficients)
+        active_io.write_attr("collapsed_axis_flags",
+                             np.asarray([int(n == 1) for n in kgrid],
+                                        dtype=np.int32))
+        active_io.write_attr("collapsed_axis_center_frac", centers)
+        active_io.write_attr(ENERGIES_DATASET, energies)
+        active_io.write_attr(OCCUPATIONS_DATASET, occupations)
+        active_io.write_attr("schema_version", np.int32(SCHEMA_VERSION))
+        active_io.write_attr("band_start", np.int32(0))
+        active_io.write_attr("band_stop", np.int32(nb))
+        active_io.write_attr("spin_channel", np.int32(0))
+        active_io.write_attr("effective_nspinor", np.int32(effective_nspinor))
+        active_io.write_attr("bispinor", np.int32(bool(bispinor)))
+        active_io.write_attr("vnl_included", np.int32(bool(vnl_included)))
+        active_io.write_attr("kgrid", np.asarray(wfn.kgrid, dtype=np.int32))
+        active_io.write_attr("kgrid_shift", np.asarray(wfn.shift, dtype=np.float64))
+        active_io.write_attr("reduced_spacing",
+                             1.0 / np.asarray(wfn.kgrid, dtype=np.float64))
+        active_io.write_attr("reciprocal_lattice_cart", reciprocal)
+        active_io.write_attr("irr_idx_k", np.asarray(sym.irr_idx_k, dtype=np.int32))
+        active_io.write_attr("sym_idx_k", np.asarray(sym.sym_idx_k, dtype=np.int32))
+        active_io.write_attr(
             "wfn_path_utf8",
             np.frombuffer(str(wfn_path).encode("utf-8"), dtype=np.uint8))
-        io.write_attr(
+        active_io.write_attr(
             "wfn_fingerprint_utf8",
             np.frombuffer(
                 str(wfn_fingerprint).encode("utf-8"), dtype=np.uint8).astype(np.int32))
-        io.write_attr("polar_rcond", np.float64(rcond))
+        active_io.write_attr("polar_rcond", np.float64(rcond))
         if hubbard_provenance is not None:
-            io.write_attr(
+            active_io.write_attr(
                 HUBBARD_PROVENANCE_ATTR,
                 np.frombuffer(str(hubbard_provenance).encode("utf-8"),
                               dtype=np.uint8).astype(np.int32))
-        io.write_attr("energy_units_ry", np.int32(1))
-        io.write_attr("velocity_units_ry_bohr", np.int32(1))
-        io.write_attr("velocity_frame_cartesian", np.int32(1))
-        io.write_attr("reciprocal_units_bohr_inverse", np.int32(1))
-        io.write_attr("links_symmetry_reduced", np.int32(bool(reduced)))
-        io.write_attr("links_minimal_orbits", np.int32(bool(reduced)))
-        io.write_attr("connection_complete", np.int32(0))
-        io.write_attr("velocity_validation_complete", np.int32(0))
-        io.write_attr("velocity_validation_passed", np.int32(0))
+        active_io.write_attr("energy_units_ry", np.int32(1))
+        active_io.write_attr("velocity_units_ry_bohr", np.int32(1))
+        active_io.write_attr("velocity_frame_cartesian", np.int32(1))
+        active_io.write_attr("reciprocal_units_bohr_inverse", np.int32(1))
+        active_io.write_attr("links_symmetry_reduced", np.int32(bool(reduced)))
+        active_io.write_attr("links_minimal_orbits", np.int32(bool(reduced)))
+        active_io.write_attr("connection_complete", np.int32(0))
+        active_io.write_attr("velocity_validation_complete", np.int32(0))
+        active_io.write_attr("velocity_validation_passed", np.int32(0))
     if return_position_dir_major and position_dir_major is not None:
         from common.gpu_utils import device_budget_bytes
         per_rank = float(position_dir_major.nbytes) / max(1, int(mesh.size))
@@ -1221,8 +1233,10 @@ def _write_link_stage(
     bispinor: bool,
     polar_plan,
     io=None,
+    group: str = "",
     return_source_links: bool = False,
     defer_attrs: bool = False,
+    preloaded_parent_psi=None,
     _force_full_bz: bool = False,
 ):
     """Stream IBZ parent wavefunctions and write minimal-orbit links (A5a + A5b)."""
@@ -1290,7 +1304,10 @@ def _write_link_stage(
     concat_centres = _concat_centres_fn(mesh, nd_store)
     sewing = None
 
-    io_cm = nullcontext(io) if io is not None else SlabIO(path, mode="a", mesh=mesh)
+    io_cm = (
+        nullcontext(io) if io is not None
+        else SlabIO(path, mode="a", mesh=mesh, group=group)
+    )
     with io_cm as active_io:
         links_created = [False]
 
@@ -1424,7 +1441,9 @@ def _write_link_stage(
                     path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb, bispinor=bispinor,
                     polar_plan=polar_plan, io=active_io,
                     return_source_links=return_source_links,
-                    defer_attrs=defer_attrs, _force_full_bz=True)
+                    defer_attrs=defer_attrs,
+                    preloaded_parent_psi=preloaded_parent_psi,
+                    _force_full_bz=True)
 
             if reduced and len(edge_tiles) > 1:
                 for e in range(n_edges):
@@ -1437,16 +1456,38 @@ def _write_link_stage(
                 if sewing is None:
                     return _fallback_full_bz()
 
+            preloaded_map = None
+            preloaded_arr = None
+            if preloaded_parent_psi is not None:
+                p_arr, p_labels = preloaded_parent_psi
+                if (p_labels is not None
+                        and int(p_arr.shape[2]) == ns
+                        and int(p_arr.shape[1]) >= nb):
+                    preloaded_arr = p_arr
+                    preloaded_map = {int(p): idx_p for idx_p, p in enumerate(p_labels)}
+
             scan_parent = _parent_edge_overlap_scan_fn(mesh, ns)
             zero3 = np.zeros(3, dtype=np.int32)
             for ti, (e0, e1, tile_parents) in enumerate(edge_tiles):
                 m_e = e1 - e0
                 parent_pos = {int(p): j for j, p in enumerate(tile_parents)}
-                parent_tile = wfn.load(
-                    bands=(0, nb),
-                    k=IBZRows(tuple(int(p) for p in tile_parents)),
-                    sharding=band_sphere_spec(),
-                    bispinor=bool(bispinor))
+                if (preloaded_map is not None
+                        and all(int(p) in preloaded_map for p in tile_parents)):
+                    from common.mtxel_sweep import slice_band_sphere
+                    src_rows = np.asarray(
+                        [preloaded_map[int(p)] for p in tile_parents], dtype=np.int32)
+                    p_sliced = slice_band_sphere(preloaded_arr, nb, mesh)
+                    if (int(src_rows.size) == int(p_sliced.shape[0])
+                            and np.array_equal(src_rows, np.arange(src_rows.size, dtype=np.int32))):
+                        parent_tile = p_sliced
+                    else:
+                        parent_tile = p_sliced[src_rows]
+                else:
+                    parent_tile = wfn.load(
+                        bands=(0, nb),
+                        k=IBZRows(tuple(int(p) for p in tile_parents)),
+                        sharding=band_sphere_spec(),
+                        bispinor=bool(bispinor))
 
                 p0_loc = np.empty((m_e,), dtype=np.int32)
                 p1_loc = np.empty((m_e,), dtype=np.int32)
@@ -1547,6 +1588,16 @@ def _write_link_stage(
                 sv_chunks.append(values[:, :nb])
                 overlaps.clear()
 
+            preloaded_full = None
+            if preloaded_parent_psi is not None:
+                p_arr, p_labels = preloaded_parent_psi
+                if (p_labels is None
+                        and int(p_arr.shape[0]) == nk
+                        and int(p_arr.shape[2]) == ns
+                        and int(p_arr.shape[1]) >= nb):
+                    from common.mtxel_sweep import slice_band_sphere
+                    preloaded_full = slice_band_sphere(p_arr, nb, mesh)
+
             tile, hold = _link_center_tile(
                 mesh, nbands=nb, nspinor=ns,
                 file_nspinor=int(wfn.nspinor), ngkmax=ngkmax, n_dir=nd,
@@ -1555,14 +1606,22 @@ def _write_link_stage(
             for t0 in range(0, nk, tile):
                 t1 = min(nk, t0 + tile)
                 n_c_tile = t1 - t0
-                center_tile = wfn.load(
-                    bands=(0, nb), k=[int(k) for k in source_full[t0:t1]],
-                    sharding=band_sphere_spec(), bispinor=bool(bispinor))
-                neighbor_rows = np.unique(full_plus[t0:t1])
-                neighbor_tile = (wfn.load(
-                    bands=(0, nb), k=[int(k) for k in neighbor_rows],
-                    sharding=band_sphere_spec(), bispinor=bool(bispinor))
-                    if hold else None)
+                if preloaded_full is not None:
+                    center_tile = preloaded_full[t0:t1]
+                    neighbor_rows = np.unique(full_plus[t0:t1])
+                    neighbor_tile = (
+                        preloaded_full[np.asarray(neighbor_rows, dtype=np.int32)]
+                        if hold else None
+                    )
+                else:
+                    center_tile = wfn.load(
+                        bands=(0, nb), k=[int(k) for k in source_full[t0:t1]],
+                        sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                    neighbor_rows = np.unique(full_plus[t0:t1])
+                    neighbor_tile = (wfn.load(
+                        bands=(0, nb), k=[int(k) for k in neighbor_rows],
+                        sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                        if hold else None)
                 neighbor_at = {int(k): j for j, k in enumerate(neighbor_rows)}
 
                 if hold and not small_dilation:
@@ -1627,9 +1686,12 @@ def _write_link_stage(
                                 g_center, wrap, ngk_center=ngk_center)
                             neighbor_xy = (
                                 row(neighbor_tile, np.int32(neighbor_at[neighbor_full]))
-                                if hold else wfn.load(
-                                    bands=(0, nb), k=[neighbor_full],
-                                    sharding=band_sphere_spec(), bispinor=bool(bispinor)))
+                                if hold else (
+                                    row(preloaded_full, np.int32(neighbor_full))
+                                    if preloaded_full is not None
+                                    else wfn.load(
+                                        bands=(0, nb), k=[neighbor_full],
+                                        sharding=band_sphere_spec(), bispinor=bool(bispinor))))
                             raw = overlap_kernel(center_x, neighbor_xy, g_index, g_valid)
                             if not hold:
                                 raw.block_until_ready()
@@ -1716,6 +1778,7 @@ def _write_connection_stage(
     preloaded_source_links=None,
     preloaded_collapsed_position=None,
     io=None,
+    group: str = "",
     deferred_link_attrs=None,
     edge_table=None,
     edge_sewing=None,
@@ -1737,7 +1800,10 @@ def _write_connection_stage(
     band_matmul, _ = _pt_face_matmuls(mesh, nb_storage)
     dag_fn = partial(_sharded_dagger, mesh=mesh)
 
-    io_cm = nullcontext(io) if io is not None else SlabIO(path, mode="a", mesh=mesh)
+    io_cm = (
+        nullcontext(io) if io is not None
+        else SlabIO(path, mode="a", mesh=mesh, group=group)
+    )
     with io_cm as active_io:
         nd = int(np.asarray(source_steps).shape[0])
         nd_store = 1 if reduced else nd
@@ -1889,6 +1955,8 @@ def write_parallel_transport_artifact(
     rcond: float = 1.0e-10,
     return_links_state: bool = False,
     preloaded_collapsed_position=None,
+    preloaded_parent_psi=None,
+    group: str = "",
 ):
     """Append streamed links and the full-BZ connection to an initialized file."""
     kgrid = tuple(int(n) for n in np.asarray(wfn.kgrid).reshape(3))
@@ -1925,12 +1993,13 @@ def write_parallel_transport_artifact(
         / max(1, int(mesh.size)))
     keep_links = links_per_rank <= 0.25 * float(device_budget_bytes())
     if keep_links:
-        with SlabIO(str(path), mode="a", mesh=mesh) as io:
+        with SlabIO(str(path), mode="a", mesh=mesh, group=group) as io:
             (full_plus, source_full, source_steps, source_links, link_attrs,
              tbl, sewing) = _write_link_stage(
                 str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
                 bispinor=bool(bispinor), polar_plan=polar_plan,
-                io=io, return_source_links=True, defer_attrs=True)
+                io=io, return_source_links=True, defer_attrs=True,
+                preloaded_parent_psi=preloaded_parent_psi)
             return _write_connection_stage(
                 str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
                 full_plus=full_plus, source_full=source_full,
@@ -1942,14 +2011,15 @@ def write_parallel_transport_artifact(
                 edge_table=tbl, edge_sewing=sewing)
     full_plus, source_full, source_steps, tbl, sewing = _write_link_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
-        bispinor=bool(bispinor), polar_plan=polar_plan)
+        bispinor=bool(bispinor), polar_plan=polar_plan, group=group,
+        preloaded_parent_psi=preloaded_parent_psi)
     return _write_connection_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
         full_plus=full_plus, source_full=source_full,
         source_steps=source_steps,
         return_links_state=return_links_state,
         preloaded_collapsed_position=preloaded_collapsed_position,
-        edge_table=tbl, edge_sewing=sewing)
+        edge_table=tbl, edge_sewing=sewing, group=group)
 
 
 def _dagger(matrices):
@@ -2454,6 +2524,7 @@ def complete_velocity_validation(
     scope_blocks=(),
     collapsed_position=None,
     head_nbands=None,
+    group: str = "",
 ) -> dict[str, object]:
     """Run and stamp the finite-link DFT head-velocity gate.
 
@@ -2644,7 +2715,7 @@ def complete_velocity_validation(
                       f"{row['max_abs_diagonal']:.4e}  "
                       f"{row['max_abs_offdiagonal']:.4e}  "
                       f"{str(row['passed']):>5s}")
-    write_velocity_validation(path, mesh=mesh, metrics=metrics)
+    write_velocity_validation(path, mesh=mesh, metrics=metrics, group=group)
     if not metrics["passed"]:
         # A warning, never a refusal or a drop: the link error is a
         # k-convergence measure.  The QSGW head serves D_k DeltaH from these
@@ -2696,6 +2767,13 @@ def _io_has_minimal_orbits(io) -> bool:
         return False
 
 
+def _scoped_pt_io(io, group: str):
+    grp = str(group or "").strip("/")
+    if not grp or getattr(io, "group", "") == grp:
+        return io
+    return io.scoped(grp)
+
+
 def load_parallel_transport_tensor(
     io,
     dataset_name: str,
@@ -2705,14 +2783,16 @@ def load_parallel_transport_tensor(
     nb_storage: int,
     nb_logical: int | None = None,
     sym=None,
+    group: str = "",
 ):
     """Read a ``(3, nk, nb_storage, nb_storage)`` full-BZ PT tensor through SlabIO."""
     del mesh, sym
+    eff_io = _scoped_pt_io(io, group)
     if nb_logical is not None:
-        io.create_dataset(
+        eff_io.create_dataset(
             dataset_name, shape=(3, int(nk), int(nb_logical), int(nb_logical)),
             dtype=np.complex128)
-    return io.read_slab(
+    return eff_io.read_slab(
         dataset_name,
         shape=(3, int(nk), int(nb_storage), int(nb_storage)),
         partition_spec=P(None, None, "x", "y"))
@@ -2726,12 +2806,14 @@ def load_full_bz_links(
     nb_storage: int,
     nb_logical: int,
     nd: int | None = None,
+    group: str = "",
 ):
     """Read the stored links and return them as ``(nd, nk, nb, nb)``.
 
     Supports minimal directed-edge orbits (``links_minimal_orbits == 1``, A5a)
     and full-BZ unreduced links (``n_source == nk``).
     """
+    io = _scoped_pt_io(io, group)
     block_spec = P(None, None, "x", "y")
     source_full = np.asarray(io.read_slab(
         "source_full_ids", partition_spec=P(None), as_numpy=True))
@@ -2805,8 +2887,9 @@ def load_full_bz_links(
     return links
 
 
-def load_link_singular_values(io, *, nb_logical: int) -> np.ndarray:
+def load_link_singular_values(io, *, nb_logical: int, group: str = "") -> np.ndarray:
     """Read the per-source-edge link overlap singular values."""
+    io = _scoped_pt_io(io, group)
     nb = int(nb_logical)
     source_full = np.asarray(io.read_slab(
         "source_full_ids", partition_spec=P(None), as_numpy=True))
@@ -2834,8 +2917,14 @@ def validate_parallel_transport_artifact(
     preloaded_energies=None,
     preloaded_occupations=None,
     preloaded_velocity=None,
+    group: str = "",
 ) -> dict[str, object]:
     """Read any non-preloaded artifact tensors through SlabIO and run the mandatory gate."""
+    from .onebody import detect_slab_group
+
+    eff_group = str(group or "").strip("/")
+    if not eff_group:
+        eff_group = detect_slab_group(path, "parallel_transport", mesh=mesh)
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
     grid = tuple(int(x) for x in kgrid)
@@ -2844,7 +2933,7 @@ def validate_parallel_transport_artifact(
     need_tables = (preloaded_energies is None or preloaded_occupations is None)
     need_links = preloaded_links_state is None
     if need_velocity or need_tables or need_links:
-        with SlabIO(str(path), mode="r", mesh=mesh) as io:
+        with SlabIO(str(path), mode="r", mesh=mesh, group=eff_group) as io:
             if need_velocity:
                 velocity = load_parallel_transport_tensor(
                     io, VELOCITY_DFT_DATASET, mesh=mesh, nk=nk,
@@ -2899,7 +2988,8 @@ def validate_parallel_transport_artifact(
         links_full=links,
         forward_neighbors=forward_neighbors,
         atol=float(atol), rtol=float(rtol), scope_blocks=scope_blocks,
-        collapsed_position=collapsed_position, head_nbands=head_nbands)
+        collapsed_position=collapsed_position, head_nbands=head_nbands,
+        group=eff_group)
 
 
 def _velocity_error_metrics(
@@ -3043,13 +3133,15 @@ def write_velocity_validation(
     *,
     mesh,
     metrics: dict[str, object],
+    group: str = "",
 ) -> None:
     """Stamp mandatory DFT reconstruction gate metrics through SlabIO."""
     required = set(_VELOCITY_GATE_KEYS) | {"passed"}
     missing = required.difference(metrics)
     if missing:
         raise ValueError(f"velocity validation metrics missing {sorted(missing)}")
-    with SlabIO(str(path), mode="a", mesh=mesh) as io:
+    grp = str(group or "").strip("/")
+    with SlabIO(str(path), mode="a", mesh=mesh, group=grp) as io:
         io.write_attr("velocity_validation_complete", np.int32(1))
         io.write_attr(
             "velocity_validation_passed", np.int32(bool(metrics["passed"])))
@@ -3063,6 +3155,8 @@ def write_velocity_validation(
             if name in metrics:
                 io.write_attr(
                     f"velocity_validation_{name}", np.float64(metrics[name]))
+        if grp:
+            io.stamp_dataset_attrs("/", {"complete": np.int32(1), "velocity_only": False})
 
 
 def collapsed_axis_position_operators(
@@ -3179,7 +3273,8 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
                          vnl_included, rcond, emit=print,
                          velocity_kinetic=None,
                          return_collapsed_position: bool = False,
-                         k_spec=None, wedge_labels=None):
+                         k_spec=None, wedge_labels=None,
+                         io=None, group: str = ""):
     """The artifact's velocity stage, from the producer's live sweep."""
     import common.timing as timing
     from common.parallel_transport import wfn_fingerprint
@@ -3200,7 +3295,8 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
             rcond=rcond, collapsed_position_kmajor=position,
             collapsed_axis_centers=centers,
             velocity_kinetic_kmajor=velocity_kinetic,
-            return_position_dir_major=bool(return_collapsed_position))
+            return_position_dir_major=bool(return_collapsed_position),
+            io=io, group=group)
     if return_collapsed_position:
         return position_dir_major
     return None
@@ -3211,7 +3307,9 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
                                 rcond, velocity_only, atol, rtol,
                                 report, head_nbands=None,
                                 preloaded_velocity_kmajor=None,
-                                preloaded_collapsed_position=None) -> None:
+                                preloaded_collapsed_position=None,
+                                preloaded_parent_psi=None,
+                                group: str = "") -> None:
     """The links, the fourth-order connection and the velocity-identity gate.
 
     ``velocity_only`` stops after the velocity stage: the link stream, the
@@ -3226,7 +3324,11 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
     """
     import common.timing as timing
 
+    grp = str(group or "").strip("/")
     if velocity_only:
+        if grp:
+            with SlabIO(str(path), mode="a", mesh=mesh, group=grp) as io:
+                io.stamp_dataset_attrs("/", {"complete": np.int32(1), "velocity_only": True})
         log.info("  DFT velocity-only parallel-transport artifact: no "
                  "links, no connection, no validation (--parallel-transport"
                  "-velocity-only).")
@@ -3238,7 +3340,9 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
             bispinor=bispinor, batched_route=batched_route,
             eigh_backend=eigh_backend, rcond=rcond,
             return_links_state=True,
-            preloaded_collapsed_position=preloaded_collapsed_position)
+            preloaded_collapsed_position=preloaded_collapsed_position,
+            preloaded_parent_psi=preloaded_parent_psi,
+            group=grp)
     with timing.section("parallel_transport_validation"):
         nb_int = int(nbands)
         nb_storage = band_storage_extent(mesh, nb_int)
@@ -3262,7 +3366,8 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
             preloaded_links_state=links_state,
             preloaded_energies=en_np,
             preloaded_occupations=occ_np,
-            preloaded_velocity=preloaded_velocity)
+            preloaded_velocity=preloaded_velocity,
+            group=grp)
         del preloaded_velocity
     del links_state
     verdict = "within rtol" if metrics["passed"] else "above rtol (diagnostic)"

@@ -82,7 +82,8 @@ _DEFERRED_EXPORTS = frozenset({
     "band_range", "pseudopotential_file_rows", "WfnLoader",
     "star_wedge_kpoints", "write_kin_ion", "dft_sys_dim",
     "BispinorGWMode", "LorraxConfig", "coerce_bispinor_gw_mode",
-    "read_cohsex_input", "load_pseudopotentials", "build_atom_pp_assignments",
+    "read_cohsex_input", "load_pseudopotentials", "load_pseudopotentials_agreed",
+    "build_atom_pp_assignments",
     "padded_gvectors", "build_local_ionic_potential_on_G_total",
     "validate_operator_inputs", "vnl_ops",
     "star_wedge_rows", "star_tables", "broadcast_ibz_to_full_bz",
@@ -103,7 +104,8 @@ if TYPE_CHECKING:
     band_range = pseudopotential_file_rows = WfnLoader = _LAZY
     star_wedge_kpoints = write_kin_ion = dft_sys_dim = _LAZY
     BispinorGWMode = LorraxConfig = coerce_bispinor_gw_mode = _LAZY
-    read_cohsex_input = load_pseudopotentials = build_atom_pp_assignments = _LAZY
+    read_cohsex_input = load_pseudopotentials = load_pseudopotentials_agreed = _LAZY
+    build_atom_pp_assignments = _LAZY
     padded_gvectors = build_local_ionic_potential_on_G_total = _LAZY
     validate_operator_inputs = vnl_ops = _LAZY
     star_wedge_rows = star_tables = broadcast_ibz_to_full_bz = _LAZY
@@ -157,7 +159,11 @@ def _load_deps():
         star_wedge_kspec as _wedge_sweep_kspec,
         wedge_density_occupations as _wedge_density_occupations,
     )
-    from psp.pseudos import load_pseudopotentials, build_atom_pp_assignments
+    from psp.pseudos import (
+        load_pseudopotentials,
+        load_pseudopotentials_agreed,
+        build_atom_pp_assignments,
+    )
     from psp.dft_operators import padded_gvectors
     from psp.radial.build_projectors_qe import build_local_ionic_potential_on_G_total
     from psp.operator_checks import validate_operator_inputs
@@ -423,26 +429,14 @@ def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
 
 def _load_pseudopotentials_agreed(pseudo_dir: str, input_dir: str, *, mesh):
     """Discover and parse ``*.upf`` on rank 0 once and broadcast to all ranks."""
-    import pickle
-    from file_io.commit_state import rank0_read_payload
-
-    def _read():
-        src = os.path.abspath(pseudo_dir)
-        ps = load_pseudopotentials(pseudo_dir)
-        if not ps:
-            for fallback in (os.path.join(input_dir, "..", "qe", "scf"),
-                             os.path.join(input_dir, "..", "qe", "nscf")):
-                ps = load_pseudopotentials(fallback)
-                if ps:
-                    src = os.path.abspath(fallback)
-                    log.debug(f"Found pseudopotentials in {fallback}")
-                    break
-        return pickle.dumps(ps), src
-
-    raw_ps, pseudo_source = rank0_read_payload(
-        pseudo_dir, stage="kin_ion.load_pseudopotentials", read=_read, mesh=mesh,
+    _load_deps()
+    return load_pseudopotentials_agreed(
+        pseudo_dir,
+        input_dir,
+        mesh=mesh,
+        allow_fallback=True,
+        stage="kin_ion.load_pseudopotentials",
     )
-    return pickle.loads(raw_ps), pseudo_source
 
 
 def _post_write_check_agreed(out_path: str, wfn, sym, nb_eff: int, *, mesh):

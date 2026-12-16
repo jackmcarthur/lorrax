@@ -168,12 +168,25 @@ class _SerialBackend(_DatasetGeometry):
         self.fh = 0
         self._geom_init()
         self._deferred_attrs: list[tuple[str, object]] = []
-        self._deferred_ds_attrs: list[tuple[str, dict]] = []
+        self._deferred_ds_attrs: list[tuple] = []
         self._closed = False
 
     def _drain_pending(self) -> int:
         """Synchronous backend: zero bytes in flight."""
         return 0
+
+    def stamp_dataset_attrs(
+        self,
+        name: str,
+        attrs: dict,
+        *,
+        create_group: bool = False,
+    ) -> None:
+        """Queue HDF5 attributes on ``name`` (auto-creating a group when requested)."""
+        if create_group:
+            self._deferred_ds_attrs.append((str(name), dict(attrs), True))
+        else:
+            self._deferred_ds_attrs.append((str(name), dict(attrs)))
 
     def _dataset_geom(self, name: str) -> tuple[tuple[int, ...], "np.dtype"]:
         got = self._ds_geom.get(str(name))

@@ -1341,11 +1341,13 @@ class SlabPrefetcher:
         allow_contig: bool = True,
         require_committed: bool = True,
         preprobed_info: dict | None = None,
+        read_name: str | None = None,
     ) -> None:
         self._slab_io = slab_io
         self._path = slab_io.path
         self._mesh = slab_io.mesh
         self._name = str(name)
+        self._read_name = self._name if read_name is None else str(read_name)
         self._partition_spec = partition_spec
         self._shard_shape = None if shard_shape is None else tuple(int(s) for s in shard_shape)
         self._req_dtype = None if dtype is None else np.dtype(dtype)
@@ -2054,7 +2056,7 @@ class SlabPrefetcher:
             dt = self._req_dtype if self._req_dtype is not None else np.complex128
             return _read_1q_face_strip_fallback(
                 self._slab_io,
-                self._name,
+                self._read_name,
                 int(req.offset[0]),
                 mu_l,
                 mu_p,
@@ -2063,7 +2065,7 @@ class SlabPrefetcher:
                 strip_bytes=self._strip_bytes,
             )
         return self._slab_io.read_slab(
-            self._name,
+            self._read_name,
             shape=req.shape,
             dtype=self._req_dtype,
             offset=req.offset,
@@ -2140,10 +2142,12 @@ class SlabContigHandle:
         mode: str,
         dataset_infos: dict[str, dict],
         mesh: Mesh,
+        group: str = "",
     ) -> None:
         self.path = os.fspath(path)
         self.mode = str(mode)
         self.mesh = mesh
+        self._group = str(group or "").strip("/")
         self._infos: dict[str, tuple[int, tuple[int, ...], np.dtype, tuple[int, ...]]] = {}
         for name, info in dataset_infos.items():
             sh = tuple(int(s) for s in info["shape"])
@@ -2161,11 +2165,19 @@ class SlabContigHandle:
     def offsets(self) -> dict[str, int]:
         return {k: v[0] for k, v in self._infos.items()}
 
+    def _resolve_name(self, name: str) -> str:
+        s = str(name)
+        if s in self._infos or not self._group:
+            return s
+        clean = s.strip("/")
+        cand = f"{self._group}/{clean}" if clean else self._group
+        return cand if cand in self._infos else s
+
     def read_block(self, name: str, offset: Sequence[int], shape: Sequence[int]) -> np.ndarray:
         """Read a contiguous/strided N-D block at ``offset`` of ``shape`` as a C-contiguous ndarray."""
         if self._fd is None:
             raise RuntimeError("SlabContigHandle is closed")
-        file_off, ds_sh, dt, strides = self._infos[str(name)]
+        file_off, ds_sh, dt, strides = self._infos[self._resolve_name(name)]
         req_sh = tuple(int(s) for s in shape)
         off_t = tuple(int(o) for o in offset)
         ndim = len(ds_sh)
@@ -2192,7 +2204,7 @@ class SlabContigHandle:
             raise RuntimeError("SlabContigHandle is closed")
         if self.mode == "r":
             raise RuntimeError("SlabContigHandle opened read-only")
-        file_off, ds_sh, dt, strides = self._infos[str(name)]
+        file_off, ds_sh, dt, strides = self._infos[self._resolve_name(name)]
         buf = np.ascontiguousarray(arr, dtype=dt)
         off_t = tuple(int(o) for o in offset)
         ndim = len(ds_sh)
@@ -2259,9 +2271,11 @@ class _ContigMultiDatasetWriter:
         strip_bytes: int = _DEFAULT_STRIP_BYTES,
         io_threads: int = 4,
         stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
+        group: str = "",
     ) -> None:
         self._path = os.fspath(path)
         self._mesh = mesh
+        self._group = str(group or "").strip("/")
         self._strip_bytes = int(strip_bytes)
         self._io_threads = max(1, int(io_threads))
         self._stripe_bytes = max(4096, int(stripe_bytes))
@@ -2316,8 +2330,16 @@ class _ContigMultiDatasetWriter:
     def offsets(self) -> dict[str, int]:
         return {k: v[0] for k, v in self._infos.items()}
 
+    def _resolve_name(self, name: str) -> str:
+        s = str(name)
+        if s in self._infos or not self._group:
+            return s
+        clean = s.strip("/")
+        cand = f"{self._group}/{clean}" if clean else self._group
+        return cand if cand in self._infos else s
+
     def has_dataset(self, name: str) -> bool:
-        return str(name) in self._infos
+        return self._resolve_name(name) in self._infos
 
     def _trailing_evict_range(self, fd: int, off: int, nbytes: int) -> None:
         if int(nbytes) <= 0:
@@ -2838,7 +2860,7 @@ class _ContigMultiDatasetWriter:
 
         work: list[tuple[int, tuple[int, ...], tuple[int, ...], int, tuple[int, ...], np.ndarray]] = []
         for name, off, arr in blocks:
-            file_off, ds_sh, dt, strides = self._infos[str(name)]
+            file_off, ds_sh, dt, strides = self._infos[self._resolve_name(name)]
             buf = np.ascontiguousarray(arr, dtype=dt)
             if buf.ndim < len(ds_sh):
                 buf = buf.reshape((1,) * (len(ds_sh) - buf.ndim) + buf.shape)
@@ -2903,7 +2925,8 @@ class _ContigMultiDatasetWriter:
         delete: bool = False,
     ) -> None:
         del global_shape, async_contig
-        if str(name) not in self._infos:
+        rname = self._resolve_name(name)
+        if rname not in self._infos:
             raise KeyError(f"SlabContigWriter: unknown dataset {name!r}")
         if require_finite and isinstance(value, jax.Array) and np.issubdtype(np.dtype(value.dtype), np.inexact):
             if not bool(jax.device_get(jnp.all(jnp.isfinite(value)))):
@@ -2914,13 +2937,13 @@ class _ContigMultiDatasetWriter:
                     "want: every value finite (write_slab require_finite=True); "
                     "nothing written"
                 )
-        if self.can_write_3d_face(name, value):
+        if self.can_write_3d_face(rname, value):
             q_row = 0 if offset is None else int(offset[0])
-            self.write_3d_face_1q(name, value, q_row=q_row, delete=delete, overlap=overlap)
+            self.write_3d_face_1q(rname, value, q_row=q_row, delete=delete, overlap=overlap)
             return
-        if self.can_write_4d_face(name, value, offset=offset, valid_shape=valid_shape):
+        if self.can_write_4d_face(rname, value, offset=offset, valid_shape=valid_shape):
             self.write_4d_face(
-                name,
+                rname,
                 value,
                 offset=offset,
                 valid_shape=valid_shape,
@@ -2929,7 +2952,7 @@ class _ContigMultiDatasetWriter:
             )
             return
         ok = self.write_nd_sharded(
-            name,
+            rname,
             value,
             offset=offset,
             valid_shape=valid_shape,

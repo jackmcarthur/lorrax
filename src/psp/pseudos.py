@@ -78,6 +78,57 @@ def load_pseudopotentials(work_dir: str = ".") -> dict:
     return pseudos
 
 
+def load_pseudopotentials_agreed(
+    pseudo_dir: str,
+    input_dir: str | None = None,
+    *,
+    mesh=None,
+    allow_fallback: bool = True,
+    return_searched: bool = False,
+    stage: str = "psp.load_pseudopotentials",
+):
+    """Discover and parse ``*.upf`` on rank 0 once and broadcast to all ranks.
+
+    Avoids P-way Lustre/CFS directory scans and repeated XML parsing across
+    MPI ranks.  When ``allow_fallback=True``, falls back to
+    ``<input_dir>/../qe/scf`` and ``<input_dir>/../qe/nscf`` if ``pseudo_dir``
+    contains no ``*.upf`` files.
+
+    Returns ``(pseudos, pseudo_source)`` by default, or
+    ``(pseudos, pseudo_source, searched)`` when ``return_searched=True``.
+    """
+    import pickle
+    from file_io.commit_state import rank0_read_payload
+
+    pdir = os.fspath(pseudo_dir)
+    idir = os.fspath(input_dir) if input_dir is not None else pdir
+
+    def _read():
+        searched = [pdir]
+        src = os.path.abspath(pdir)
+        ps = load_pseudopotentials(pdir)
+        if not ps and allow_fallback:
+            for fallback in (
+                os.path.join(idir, "..", "qe", "scf"),
+                os.path.join(idir, "..", "qe", "nscf"),
+            ):
+                searched.append(fallback)
+                ps = load_pseudopotentials(fallback)
+                if ps:
+                    src = os.path.abspath(fallback)
+                    log.debug(f"Found pseudopotentials in {fallback}")
+                    break
+        return pickle.dumps(ps), src, searched
+
+    raw_ps, pseudo_source, searched = rank0_read_payload(
+        pdir, stage=stage, read=_read, mesh=mesh,
+    )
+    ps = pickle.loads(raw_ps)
+    if return_searched:
+        return ps, pseudo_source, searched
+    return ps, pseudo_source
+
+
 # gaunt_pp (breit_salvage/gaunt_pp/build_correction.py) writes this line into
 # PP_INFO of every UPF whose PP_DIJ it changed.
 _GAUNT_STAMP = re.compile(r"Modified by gaunt_pp on (\S+): variant '([^']+)'")
