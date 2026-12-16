@@ -3403,7 +3403,12 @@ def write_results(
                 _sm.unfold_star_wedge_to_full_bz(sym, rotation_U))
             rotation_E = np.asarray(
                 _sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
-        _rot_path = os.path.join(input_dir, "qp_wfn_rotations.h5")
+        from file_io.paths import SIGMA_MNK_FILENAME
+        from file_io.qp_wfn import QP_ROTATIONS_GROUP
+        _rot_path = (
+            results.sigma_omega_h5_path
+            or os.path.join(input_dir, SIGMA_MNK_FILENAME)
+        )
         write_qp_rotations_h5(
             _rot_path,
             U_mnk=rotation_U,
@@ -3418,12 +3423,13 @@ def write_results(
             star_tables=_sm.star_tables_of(wfn.symmetry()),
             source_wfn=wfn,
             print_fn=print_fn,
+            group=QP_ROTATIONS_GROUP,
             **provenance,
         )
         _u_sh = " x ".join(str(int(d)) for d in np.shape(rotation_U))
         _e_sh = " x ".join(str(int(d)) for d in np.shape(rotation_E))
         emit_file_written(
-            "qp_wfn_rotations.h5",
+            "sigma_mnk.h5 (/qp_rotations)",
             os.path.abspath(_rot_path),
             elapsed_s=_time.perf_counter() - _t_rot,
             dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",

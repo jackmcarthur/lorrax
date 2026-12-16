@@ -1528,9 +1528,10 @@ def _resolve_zeta_fit_contract(
 		zeta_edge, logical_band_stop,
 		logical_left_stop=logical_left_stop, log=print_fn)
 
-	zeta_h5_path = os.path.join(tmp_dir, "zeta_q.h5")
+	from file_io.paths import resolve_zeta_path
+	zeta_read_path = resolve_zeta_path(tmp_dir, mu_l=0, for_write=False)
 	_check_zeta_h5_matches_basis(
-		zeta_h5_path, int(meta.n_rmu), print_fn,
+		zeta_read_path, int(meta.n_rmu), print_fn,
 		lattice=meta.mu_basis.lattice, fft_grid=meta.fft_grid)
 	band_norms = getattr(wfn, "band_norms", None)
 
@@ -1567,6 +1568,7 @@ def _resolve_zeta_fit_contract(
 	centroids_transverse = None
 	transverse_identity = None
 	write_ibz_only_transverse = False
+	transverse_read_paths = ()
 	transverse_paths = ()
 	if cfg.bispinor:
 		if not getattr(cfg.paths, "centroids_file_current", None):
@@ -1607,8 +1609,8 @@ def _resolve_zeta_fit_contract(
 			"solver_kind": str(solver_kind_T),
 		}
 		write_ibz_only_transverse = write_ibz_only_charge
-		transverse_paths = tuple(
-			os.path.join(tmp_dir, f"zeta_q_mu{mu_L}.h5")
+		transverse_read_paths = tuple(
+			resolve_zeta_path(tmp_dir, mu_l=mu_L, for_write=False)
 			for mu_L in (1, 2, 3))
 
 	representation = resolve_four_current_representation(
@@ -1641,12 +1643,16 @@ def _resolve_zeta_fit_contract(
 		for mu_L in ((1, 2, 3) if cfg.bispinor else ()))
 	q_irr_identity = bool(sym.q_irr_is_full_identity)
 	reuse_charge = _zeta_reuse_ok(
-		zeta_h5_path, provenance, centroid_indices,
+		zeta_read_path, provenance, centroid_indices,
 		print_fn=print_fn,
 		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
 		n_rmu_expected=int(meta.n_rmu),
 		q_irr_is_full_identity=q_irr_identity,
 		mesh=mesh_xy)
+	zeta_h5_path = (
+		zeta_read_path if reuse_charge
+		else resolve_zeta_path(tmp_dir, mu_l=0, for_write=True)
+	)
 	reuse_transverse = tuple(
 		bool(_zeta_reuse_ok(
 			path_T, provenance_T, centroids_transverse,
@@ -1657,7 +1663,12 @@ def _resolve_zeta_fit_contract(
 			q_irr_is_full_identity=q_irr_identity,
 			mesh=mesh_xy))
 		for path_T, provenance_T in
-		zip(transverse_paths, provenance_transverse))
+		zip(transverse_read_paths, provenance_transverse))
+	if cfg.bispinor:
+		transverse_paths = tuple(
+			(read_p if reused else resolve_zeta_path(tmp_dir, mu_l=mu_L, for_write=True))
+			for mu_L, read_p, reused in
+			zip((1, 2, 3), transverse_read_paths, reuse_transverse))
 
 	from common.wfn_layout import band_sphere_spec
 	from runtime.padding import spec_divisor
@@ -3831,6 +3842,11 @@ def _write_fresh_restart(
         sections=("wfn", "basis", "coulomb", "window"),
         extras=_art_id_extras,
     )
+    from file_io.paths import resolve_v_bispinor_path
+    _v_bispinor_receipt_path = (
+        resolve_v_bispinor_path(os.path.dirname(tensors_filename), for_write=False)
+        if wfns_transverse is not None else None
+    )
     session = open_restart_bundle_v3_session(
         tensors_filename,
         n_rmu_logical=int(meta.n_rmu),
@@ -3857,8 +3873,7 @@ def _write_fresh_restart(
         charge_zeta_identity=charge_zeta_identity_receipt,
         bispinor_v_receipt=(
             None if wfns_transverse is None else
-            read_bispinor_v_receipt(os.path.join(
-                os.path.dirname(tensors_filename), "v_q_bispinor.h5"))),
+            read_bispinor_v_receipt(_v_bispinor_receipt_path)),
         band_slices=band_slices,
         zeta_fit_windows=zeta_fit_band_ranges(
             band_slices,
@@ -4949,9 +4964,13 @@ def _prepare_restart_isdf(
                 ("dimensions", f"V_q ({' x '.join(str(d) for d in _v_sh)})"),
             ),
         )
-        _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
+        from file_io.paths import resolve_v_bispinor_path
+        _v_path = resolve_v_bispinor_path(tmp_dir, for_write=False)
+        _v_canon = resolve_v_bispinor_path(tmp_dir, for_write=True)
         from .v_q_bispinor import forget_resident_bispinor_v
         forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
+        if _v_canon != _v_path:
+            forget_resident_bispinor_v(_v_canon)
         from file_io.commit_state import rank0_read_payload
         if cfg.bispinor and rank0_read_payload(
             _v_path, stage="restart_bispinor_v.exists",
@@ -5165,8 +5184,9 @@ def prepare_isdf_and_wavefunctions(
 		if _is_ds_sel(_v_before_val) and _v_before_val is not getattr(V_qmunu, "values", V_qmunu):
 			_rel_hs_sel(_v_before_val)
 		del _v_before_select, _v_before_val
+		from file_io.paths import resolve_v_bispinor_path
 		from .v_q_bispinor import ResidentBispinorV, bispinor_v_source
-		_res_v = (bispinor_v_source(os.path.join(tmp_dir, "v_q_bispinor.h5"))
+		_res_v = (bispinor_v_source(resolve_v_bispinor_path(tmp_dir, for_write=False))
 		          if cfg.bispinor else None)
 		_v_consume = not (
 		    isinstance(_res_v, ResidentBispinorV)

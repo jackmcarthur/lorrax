@@ -6763,8 +6763,13 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
             if velocity is None:
                 velocity = cache.get("direct_photon_velocity")
             if velocity is None:
+                from file_io.onebody import resolve_onebody_path
+                _dip_path, _ = resolve_onebody_path(
+                    config.input_dir, None, component="dipole",
+                    legacy_name="dipole.h5", mesh=mesh_xy,
+                )
                 velocity = read_authenticated_dipole_velocity(
-                    os.path.join(config.input_dir, "dipole.h5"), wfn=wfn,
+                    _dip_path, wfn=wfn,
                     meta=meta, config=config, mesh=mesh_xy,
                     wfn_fingerprint_binding=wfn_fingerprint_binding,
                     require_square=True)

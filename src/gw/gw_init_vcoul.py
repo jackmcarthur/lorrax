@@ -503,9 +503,10 @@ def _vcoul_transverse_inputs(
         cfg, zeta_h5_path, *, mesh=None):
     """Produce the authenticated transverse zeta paths for Coulomb projection."""
     from file_io.commit_state import rank0_read_payload
+    from file_io.paths import resolve_zeta_path
     zeta_dir = os.path.dirname(getattr(zeta_h5_path, 'path', zeta_h5_path))
     zeta_T_paths = [
-        os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5") for mu_L in (1, 2, 3)
+        resolve_zeta_path(zeta_dir, mu_l=mu_L, for_write=False) for mu_L in (1, 2, 3)
     ]
     tt_from_fit = getattr(zeta_h5_path, 'tt', None) is not None
     if cfg.bispinor and not tt_from_fit:
@@ -583,7 +584,8 @@ def _compute_photon_vq(
         np.asarray(jax.device_get(centroid_indices),
                    dtype=np.int32)
         if centroid_indices is not None else None)
-    bispinor_h5_path = os.path.join(zeta_dir, "v_q_bispinor.h5")
+    from file_io.paths import resolve_v_bispinor_path
+    bispinor_h5_path = resolve_v_bispinor_path(zeta_dir, for_write=True)
     log.debug(f"\n  [bispinor] V_q^{{μ_L,ν_L}} → {bispinor_h5_path}")
     from contextlib import nullcontext
     from .v_q_bispinor import BispinorFitV
@@ -2270,9 +2272,10 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 		if os.path.exists(base_path):
 			found.append(os.fspath(base_path))
 		if cfg.bispinor:
+			from file_io.paths import resolve_zeta_path
 			zeta_dir = os.path.dirname(os.fspath(base_path))
 			for mu_L in (1, 2, 3):
-				p = os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5")
+				p = resolve_zeta_path(zeta_dir, mu_l=mu_L, for_write=False)
 				if os.path.exists(p):
 					found.append(p)
 		return found

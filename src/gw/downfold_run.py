@@ -267,20 +267,37 @@ def _safe_delete_written(arr) -> None:
 
 def resolve_restart_file(path: str) -> str:
     """A run directory or an ``.h5`` -> THE parent restart file."""
+    from file_io.paths import INTERACTIONS_FILENAME, _note_legacy_file
     if os.path.isfile(path):
         return os.path.abspath(path)
     if not os.path.isdir(path):
         raise FileNotFoundError(
             f"GATE downfold_source_missing: got: source_restart={path!r}; "
-            "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
+            f"want: an existing GW run directory or tmp/{INTERACTIONS_FILENAME}; "
             "why: source_restart is neither a file nor a directory; "
             "fix: point source_restart at the parent GW run directory or .h5 file."
+        )
+    canon_cands = [
+        p for p in (
+            os.path.join(path, "tmp", INTERACTIONS_FILENAME),
+            os.path.join(path, INTERACTIONS_FILENAME),
+        )
+        if os.path.isfile(p)
+    ]
+    if len(canon_cands) == 1:
+        return os.path.abspath(canon_cands[0])
+    if len(canon_cands) > 1:
+        raise ValueError(
+            f"GATE downfold_bundle_ambiguous: got: {len(canon_cands)} bundles under {path} "
+            f"({[os.path.basename(c) for c in canon_cands]}); want: a single restart file; "
+            "why: multiple bundles exist in one directory; "
+            "fix: set source_restart directly to the intended .h5 file."
         )
     cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
     cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
     if not cands:
         raise FileNotFoundError(
-            f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
+            f"GATE downfold_bundle_missing: got: no {INTERACTIONS_FILENAME} or isdf_tensors_*.h5 under {path}; "
             "want: a finished GW restart bundle; "
             "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
             "fix: run parent GW with write_restart_tensors = true."
@@ -292,6 +309,7 @@ def resolve_restart_file(path: str) -> str:
             "why: multiple centroid counts exist in one directory; "
             "fix: set source_restart directly to the intended .h5 file."
         )
+    _note_legacy_file(os.path.basename(cands[0]), INTERACTIONS_FILENAME)
     return os.path.abspath(cands[0])
 
 
@@ -1437,9 +1455,30 @@ def stage_bse_deck(
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
     # rank-0 transaction so agreed_path_exists never runs asymmetrically on rank 0.
     from file_io.commit_state import agreed_path_exists
+    from file_io.onebody import resolve_onebody_path
     default_parent_present = {
         fname: agreed_path_exists(os.path.join(parent_dir, fname), is_file=True)
         for _, fname in _DEFAULT_PARENT_FILES
+    }
+    _dip_parent, _ = resolve_onebody_path(
+        parent_dir, None, component="dipole", legacy_name="dipole.h5",
+    )
+    _kin_parent, _ = resolve_onebody_path(
+        parent_dir, None, component="kin_ion", legacy_name="kin_ion.h5",
+    )
+    default_parent_paths = {
+        "wfn_file": (
+            os.path.abspath(os.path.join(parent_dir, "WFN.h5"))
+            if default_parent_present.get("WFN.h5", False) else ""
+        ),
+        "dipole_file": (
+            os.path.abspath(_dip_parent)
+            if agreed_path_exists(_dip_parent, is_file=True) else ""
+        ),
+        "kin_ion_file": (
+            os.path.abspath(_kin_parent)
+            if agreed_path_exists(_kin_parent, is_file=True) else ""
+        ),
     }
 
     def _stage_deck_rank0() -> None:
@@ -1495,11 +1534,12 @@ def stage_bse_deck(
         if child_centroids_file:
             resolved["centroids_file"] = os.path.abspath(child_centroids_file)
 
-        # Materialize implicit parent defaults (WFN.h5, dipole.h5, kin_ion.h5) if present in parent_dir
-        for key, fname in _DEFAULT_PARENT_FILES:
+        # Materialize implicit parent defaults (WFN.h5, onebody.h5 / dipole.h5 / kin_ion.h5) if present in parent_dir
+        for key, _fname in _DEFAULT_PARENT_FILES:
             if key not in resolved or not resolved[key]:
-                if default_parent_present.get(fname, False):
-                    resolved[key] = os.path.abspath(os.path.join(parent_dir, fname))
+                cand_p = default_parent_paths.get(key, "")
+                if cand_p:
+                    resolved[key] = cand_p
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
         # to match the downfolded window (overriding wider parent BSE defaults,
@@ -2209,10 +2249,13 @@ def run_downfold(
                     f"({len(q_slots_set)}); want: every zeta_vq_lr q slot covered by parent Q wedge."
                 )
 
-        # Optional sibling zeta_q.h5 streaming (zero T_store!)
+        # Optional sibling zeta.h5 / legacy zeta_q.h5 streaming (zero T_store!)
         from file_io.commit_state import agreed_path_exists
+        from file_io.paths import resolve_interactions_path, resolve_zeta_path
 
-        src_zeta_path = os.path.join(os.path.dirname(os.path.abspath(src)), "zeta_q.h5")
+        src_zeta_path = resolve_zeta_path(
+            os.path.dirname(os.path.abspath(src)), mu_l=0, for_write=False
+        )
         out_zeta_path = ""
         out_zeta_staging = ""
         out_staging = ""
@@ -2267,7 +2310,7 @@ def run_downfold(
                         zl_src = None
                         zeta_slot_by_qfull.clear()
                     else:
-                        out_zeta_path = os.path.join(tmp_dir, "zeta_q.h5")
+                        out_zeta_path = resolve_zeta_path(tmp_dir, mu_l=0, for_write=True)
                         out_zeta_staging = rank0_transaction(
                             out_zeta_path,
                             stage="downfold.reserve_zeta",
@@ -2315,7 +2358,7 @@ def run_downfold(
                     )
 
             # ---- Stage 6: Pre-create staged child bundle & run 1-q Q_ibz stream -----
-            out_file = os.path.join(tmp_dir, f"isdf_tensors_{mu_S}.h5")
+            out_file = resolve_interactions_path(tmp_dir, n_rmu=mu_S, for_write=True)
             out_staging = rank0_transaction(
                 out_file,
                 stage="downfold.reserve_out",
@@ -3522,7 +3565,8 @@ def _zeta_q_to_restart_q(zl, kgrid, nq_disk, *, n_q=None, print_fn=print):
 
 def _isdf_fft_grid(src_restart):
     from file_io.mf_header import read_mf_header
-    zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
+    from file_io.paths import resolve_zeta_path
+    zeta = resolve_zeta_path(os.path.dirname(os.path.abspath(src_restart)), mu_l=0, for_write=False)
     if not os.path.isfile(zeta):
         return None
     try:
@@ -3591,7 +3635,8 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                 raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
             return ("found", named, _isdf_fft_grid(src_restart), None)
 
-        src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
+        from file_io.paths import resolve_zeta_path
+        src_zeta = resolve_zeta_path(os.path.dirname(os.path.abspath(src_restart)), mu_l=0, for_write=False)
         if os.path.isfile(src_zeta):
             try:
                 hdr = read_recorded_isdf_header(src_zeta)

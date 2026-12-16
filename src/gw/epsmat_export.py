@@ -618,18 +618,23 @@ def held_bundle(src, mesh):
 
 
 def _bundle_file(source_restart, *, mesh=None):
-    """The ``isdf_tensors_<mu>.h5`` of a run directory, or the file itself."""
+    """The ``tmp/interactions.h5`` (or legacy ``isdf_tensors_<mu>.h5``) of a run directory, or the file itself."""
     from file_io.commit_state import rank0_read_payload
+    from file_io.paths import INTERACTIONS_FILENAME, _note_legacy_file
 
     def _discover():
         if os.path.isfile(source_restart):
             return os.path.abspath(source_restart)
+        canon = os.path.join(source_restart, "tmp", INTERACTIONS_FILENAME)
+        if os.path.isfile(canon):
+            return os.path.abspath(canon)
         import glob
         hits = sorted(glob.glob(os.path.join(source_restart, "tmp", "isdf_tensors_*.h5")))
         if len(hits) != 1:
             _refuse("epsmat_source_restart", f"{len(hits)} bundles under {source_restart}/tmp",
-                    "exactly one isdf_tensors_<mu>.h5",
+                    f"exactly one {INTERACTIONS_FILENAME} (or legacy isdf_tensors_<mu>.h5)",
                     "the export reads one ISDF basis", "name the bundle file itself")
+        _note_legacy_file(os.path.basename(hits[0]), INTERACTIONS_FILENAME)
         return hits[0]
 
     if mesh is not None:
@@ -698,9 +703,12 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
     from .gw_config import LorraxConfig
 
     from file_io.commit_state import agreed_path_exists
+    from file_io.paths import resolve_zeta_path
 
     bundle = _bundle_file(cfg.source_restart, mesh=mesh)
-    zeta_path = cfg.zeta_file or os.path.join(os.path.dirname(bundle), "zeta_q.h5")
+    zeta_path = cfg.zeta_file or resolve_zeta_path(
+        os.path.dirname(bundle), mu_l=0, for_write=False
+    )
     if not agreed_path_exists(zeta_path, is_file=True, mesh=mesh):
         raise ValueError(
             f"GATE epsmat_missing_zeta: {zeta_path} was not written "
@@ -1970,11 +1978,12 @@ def _run_epsmat_projection(cfg, mesh, src):
 
     try:
         def _stage_bundle_copy():
+            from file_io.paths import resolve_zeta_path
             prestripe_new_file(
                 tmp_target, expected_bytes=os.path.getsize(src.bundle), nranks=int(mesh.devices.size)
             )
             shutil.copyfile(src.bundle, tmp_target)
-            link = os.path.join(out_tmp, "zeta_q.h5")
+            link = resolve_zeta_path(out_tmp, mu_l=0, for_write=True)
             if not os.path.lexists(link):
                 os.symlink(os.path.abspath(src.zeta._path), link)
 

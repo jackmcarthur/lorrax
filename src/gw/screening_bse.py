@@ -839,9 +839,13 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                         "head_pref": pref,
                     }
                 else:
+                    from file_io.onebody import resolve_onebody_path
+                    _dip_path, _ = resolve_onebody_path(
+                        config.input_dir, None, component="dipole",
+                        legacy_name="dipole.h5", mesh=mesh_xy,
+                    )
                     head_kwargs = {
-                        "head_dipole_path": os.path.join(
-                            config.input_dir, "dipole.h5"),
+                        "head_dipole_path": _dip_path,
                         "head_n_occ": int(meta.nelec),
                         "head_pref": pref,
                     }

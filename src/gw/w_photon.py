@@ -1,6 +1,7 @@
 """Static four-current / Dirac photon response and coupled charge-current screening."""
 from dataclasses import dataclass
 from functools import partial
+import os
 
 import jax
 import jax.numpy as jnp
@@ -328,6 +329,24 @@ def _load_static_photon_hall(
 ):
     """Load/authenticate the optional Hall artifact and gate its model; see docs/architecture/four_current_wiring.md (Stage 3b)."""
     hall_path = str(config.paths.static_gauge_hall_file).strip()
+    hall_group = ""
+    if hall_path:
+        from file_io.onebody import resolve_onebody_path
+        hall_path, hall_group = resolve_onebody_path(
+            config.input_dir,
+            hall_path,
+            component="hall",
+            legacy_name="static_gauge_hall.h5",
+            mesh=mesh_xy,
+        )
+    else:
+        from file_io.commit_state import agreed_path_exists
+        from file_io.onebody import ONEBODY_FILENAME, probe_onebody_components
+        _ob_path = os.path.join(config.input_dir, ONEBODY_FILENAME)
+        if agreed_path_exists(_ob_path, is_file=True, mesh=mesh_xy):
+            _hinfo = probe_onebody_components(_ob_path, mesh=mesh_xy).get("hall")
+            if _hinfo and _hinfo.get("present") and _hinfo.get("complete"):
+                hall_path, hall_group = _ob_path, "hall"
     if not hall_path:
         log.info(
             "  [photon head] Hall term: sigma_H = 0 (no "
@@ -348,6 +367,7 @@ def _load_static_photon_hall(
         expected_nk_tot=int(meta.nk_tot),
         expected_operator=head_hall_operator_stamps(config, meta=meta),
         wfn_fingerprint_binding=wfn_fingerprint_binding,
+        group=hall_group,
     )
     sigma_h = np.asarray(jax.device_get(hall.sigma_H), dtype=np.float64)
     if not bool(screen_current) and np.any(sigma_h != 0.0):

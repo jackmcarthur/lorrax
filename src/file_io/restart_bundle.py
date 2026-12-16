@@ -4936,6 +4936,7 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
     from .dipole import (BAND_ENERGIES_DATASET, DIPOLE_BAND_ROWS_ATTR,
                          LEGACY_DELTA_E_DATASET, require_dipole_bands,
                          require_dipole_basis, require_dipole_format)
+    from .onebody import open_onebody_group
     from .slab_io import SlabIO
 
     del sym
@@ -4946,10 +4947,11 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                 f"dipole file {path!s} not found; build it from the deck's WFN "
                 "with python -m psp.get_dipole_mtxels -i <deck>.in")
         with open_h5_settled(str(path), "r") as f:
-            at = dict(f.attrs)
+            grp, grp_prefix = open_onebody_group(f, "dipole")
+            at = dict(grp.attrs)
             require_dipole_format(at, dipole_path=path)
             require_dipole_basis(at, dipole_path=path, wfn_path=wfn_path)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
@@ -4976,16 +4978,16 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                         f"rows [0,{nb_rows_l}) x cols [0,{nb_l}); requested "
                         f"window rows={r_pair}, cols={c_pair} is not covered "
                         "directly or by Hermiticity.")
-            has_e = BAND_ENERGIES_DATASET in f
+            has_e = BAND_ENERGIES_DATASET in grp
             e_name = BAND_ENERGIES_DATASET if has_e else LEGACY_DELTA_E_DATASET
             expected = (nk_l, nb_l) if has_e else (nk_l, nb_l, nb_l)
-            if e_name not in f or tuple(f[e_name].shape) != expected:
+            if e_name not in grp or tuple(grp[e_name].shape) != expected:
                 raise ValueError(f"{path}: {e_name} must have shape {expected}")
             return (at, nk_l, nb_rows_l, nb_l, r_pair, c_pair,
-                    has_e, e_name, herm_transpose)
+                    has_e, e_name, herm_transpose, grp_prefix)
 
     (attrs, nk, nb_rows_file, nb, rows, cols,
-     has_energies, energy_name, herm_transpose) = rank0_read_payload(
+     has_energies, energy_name, herm_transpose, grp_prefix) = rank0_read_payload(
         str(path), stage="restart.load_dipole/meta",
         read=_read_dipole_meta, mesh=mesh_xy)
     nr, nc = rows[1] - rows[0], cols[1] - cols[0]
@@ -5001,7 +5003,7 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
         _dip_host_avail = float(host_bytes_per_process(0.9))
     except Exception:
         _dip_host_avail = None
-    with SlabIO(path, mode="r", mesh=mesh_xy) as io:
+    with SlabIO(path, mode="r", mesh=mesh_xy, group=grp_prefix) as io:
         if herm_transpose:
             dip_shape = (3, nk, cp, rp)
             dip_off = (0, 0, cols[0], rows[0])
@@ -5140,7 +5142,7 @@ def read_qp_state_source_provenance(path) -> dict | None:
 
 
 def read_qp_rotations_metadata(h5_path: str, *, mesh=None) -> dict:
-    """Read ONLY the small metadata datasets of ``qp_wfn_rotations.h5``.
+    """Read ONLY the small metadata datasets of ``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5``.
 
     Validates that the file is committed and carries ``U_mnk``,
     ``E_qp_nk_rydberg`` and the metadata tables without loading or unfolding
@@ -5148,27 +5150,32 @@ def read_qp_rotations_metadata(h5_path: str, *, mesh=None) -> dict:
     When ``mesh`` is supplied, reads on rank 0 alone via
     :func:`rank0_read_payload`.
     """
-    from .qp_wfn import QP_ROT_METADATA_DATASETS
+    from .qp_wfn import QP_ROT_METADATA_DATASETS, resolve_qp_rotations_group
 
     path = os.fspath(h5_path)
 
     def _read() -> dict:
         with open_h5_settled(path, "r") as h5:
             assert_committed(h5, path=path)
+            try:
+                grp, grp_prefix = resolve_qp_rotations_group(h5)
+            except KeyError:
+                grp, grp_prefix = h5, ""
             required = ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
-            missing = [name for name in required if name not in h5]
+            missing = [name for name in required if name not in grp]
             if missing:
                 raise ValueError(
                     f"{os.path.basename(path)} is not a complete QP rotation "
                     f"artifact; missing {sorted(set(missing))}.")
-            if "kirr_to_kfull" not in h5:
+            if "kirr_to_kfull" not in grp:
                 raise ValueError(_REGENERATE)
             return {
-                "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-                "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-                "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-                "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
-                "U_shape": tuple(int(s) for s in h5["U_mnk"].shape),
+                "band_range": np.asarray(grp["band_range"][()], dtype=np.int64),
+                "kpoints_crys": np.asarray(grp["kpoints_crys"][()], dtype=np.float64),
+                "kgrid": np.asarray(grp["kgrid"][()], dtype=np.int64),
+                "kirr_to_kfull": np.asarray(grp["kirr_to_kfull"][()], dtype=np.int64),
+                "U_shape": tuple(int(s) for s in grp["U_mnk"].shape),
+                "qp_rotations_group": grp_prefix,
             }
 
     if mesh is not None:
@@ -5205,25 +5212,33 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         _require_wfn_fingerprint,
         broadcast_ibz_to_full_bz,
         normalize_qp_sc_seed_policy,
+        resolve_qp_rotations_group,
     )
 
     assert_committed(h5, path=path)
+    try:
+        grp, grp_prefix = resolve_qp_rotations_group(h5)
+    except KeyError:
+        grp, grp_prefix = h5, ""
     missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") + tuple(QP_ROT_METADATA_DATASETS)
-               if name not in h5]
+               if name not in grp]
     if missing:
         raise ValueError(
             f"{os.path.basename(path)} is not a complete QP rotation "
             f"artifact; missing {sorted(set(missing))}.")
-    if "kirr_to_kfull" not in h5:
+    if "kirr_to_kfull" not in grp:
         raise ValueError(_REGENERATE)
 
-    star = _read_star_map_from_handle(h5, "U_mnk", path=path)
-    u_shape = tuple(int(s) for s in h5["U_mnk"].shape)
+    def _qual(ds_name: str) -> str:
+        return f"{grp_prefix}/{ds_name}" if grp_prefix else ds_name
+
+    star = _read_star_map_from_handle(h5, _qual("U_mnk"), path=path)
+    u_shape = tuple(int(s) for s in grp["U_mnk"].shape)
     nk_full = int(star[0].size) if star is not None else int(u_shape[0])
 
     def _read_small_full_bz(ds_name: str, dtype):
-        ds_star = _read_star_map_from_handle(h5, ds_name, path=path)
-        arr = np.asarray(h5[ds_name][()], dtype=dtype)
+        ds_star = _read_star_map_from_handle(h5, _qual(ds_name), path=path)
+        arr = np.asarray(grp[ds_name][()], dtype=dtype)
         return (arr if ds_star is None
                 else np.asarray(broadcast_ibz_to_full_bz(arr, *ds_star), dtype=dtype))
 
@@ -5232,15 +5247,16 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         "U_k_storage": K_STORAGE_IBZ if star is not None else K_STORAGE_FULL,
         "star_tables": star,
         "nk_full": nk_full,
+        "qp_rotations_group": grp_prefix,
         "E_qp_nk_rydberg": _read_small_full_bz("E_qp_nk_rydberg", np.float64),
-        "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-        "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-        "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-        "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+        "band_range": np.asarray(grp["band_range"][()], dtype=np.int64),
+        "kpoints_crys": np.asarray(grp["kpoints_crys"][()], dtype=np.float64),
+        "kgrid": np.asarray(grp["kgrid"][()], dtype=np.int64),
+        "kirr_to_kfull": np.asarray(grp["kirr_to_kfull"][()], dtype=np.int64),
     }
 
-    has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in h5
-    has_occupations = QP_ROT_OCCUPATIONS_DATASET in h5
+    has_full_energies = QP_ROT_FULL_ENERGIES_DATASET in grp
+    has_occupations = QP_ROT_OCCUPATIONS_DATASET in grp
     if has_full_energies:
         full_energies = _read_small_full_bz(QP_ROT_FULL_ENERGIES_DATASET, np.float64)
         band_start, band_stop = (int(x) for x in header["band_range"].tolist())
@@ -5271,7 +5287,7 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
         "n_electrons": QP_WFN_OCC_NELEC_ATTR,
     }
     occupation_present = {
-        key: name in h5.attrs for key, name in occupation_attrs.items()}
+        key: name in grp.attrs for key, name in occupation_attrs.items()}
     if has_occupations != all(occupation_present.values()) \
             or (any(occupation_present.values())
                 and not all(occupation_present.values())):
@@ -5293,11 +5309,11 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
                 f"table shape {occupations.shape} for nk_full={nk_full} "
                 f"and band_stop={band_stop}.")
         provenance = {
-            "occ_hash": _text(h5.attrs[QP_WFN_OCC_HASH_ATTR]),
-            "mu_ry": float(h5.attrs[QP_WFN_OCC_MU_RY_ATTR]),
-            "smearing_family": _text(h5.attrs[QP_WFN_OCC_FAMILY_ATTR]),
-            "smearing_width_ry": float(h5.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
-            "n_electrons": float(h5.attrs[QP_WFN_OCC_NELEC_ATTR]),
+            "occ_hash": _text(grp.attrs[QP_WFN_OCC_HASH_ATTR]),
+            "mu_ry": float(grp.attrs[QP_WFN_OCC_MU_RY_ATTR]),
+            "smearing_family": _text(grp.attrs[QP_WFN_OCC_FAMILY_ATTR]),
+            "smearing_width_ry": float(grp.attrs[QP_WFN_OCC_WIDTH_RY_ATTR]),
+            "n_electrons": float(grp.attrs[QP_WFN_OCC_NELEC_ATTR]),
         }
         if (not provenance["occ_hash"]
                 or provenance["smearing_family"] not in ("mp1", "fd", "fixed")
@@ -5311,8 +5327,8 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     else:
         header["occupation_provenance"] = None
 
-    if QP_ROT_SC_POLICY_GROUP in h5:
-        group = h5[QP_ROT_SC_POLICY_GROUP]
+    if QP_ROT_SC_POLICY_GROUP in grp:
+        group = grp[QP_ROT_SC_POLICY_GROUP]
         schema = group.attrs.get("schema", None)
         if isinstance(schema, bytes):
             schema = schema.decode("ascii")
@@ -5355,17 +5371,17 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     else:
         header["sc_seed_policy"] = None
 
-    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
-    has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
+    has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in grp.attrs
+    has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in grp.attrs
     if has_scheme != has_fingerprint:
         raise ValueError(
             f"{os.path.basename(path)} has an incomplete source-WFN "
             "identity: fingerprint and scheme attributes must appear "
             "together.")
     if has_fingerprint:
-        scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+        scheme = _text(grp.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
         fingerprint = _require_wfn_fingerprint(
-            _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
+            _text(grp.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
             where=f"{os.path.basename(path)} source-WFN fingerprint")
     else:
         scheme = fingerprint = None
@@ -5373,12 +5389,12 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
     header["source_wfn_fingerprint"] = fingerprint
 
     raw_method = {
-        "qp_solver": (_text(h5.attrs[QP_SOLVER_ATTR])
-                      if QP_SOLVER_ATTR in h5.attrs else None),
-        "qp_energy_definition": (_text(h5.attrs[QP_ENERGY_DEFINITION_ATTR])
-                                 if QP_ENERGY_DEFINITION_ATTR in h5.attrs else None),
-        "sigma_eval_provenance": (_text(h5.attrs[SIGMA_EVAL_PROVENANCE_ATTR])
-                                  if SIGMA_EVAL_PROVENANCE_ATTR in h5.attrs else None),
+        "qp_solver": (_text(grp.attrs[QP_SOLVER_ATTR])
+                      if QP_SOLVER_ATTR in grp.attrs else None),
+        "qp_energy_definition": (_text(grp.attrs[QP_ENERGY_DEFINITION_ATTR])
+                                 if QP_ENERGY_DEFINITION_ATTR in grp.attrs else None),
+        "sigma_eval_provenance": (_text(grp.attrs[SIGMA_EVAL_PROVENANCE_ATTR])
+                                  if SIGMA_EVAL_PROVENANCE_ATTR in grp.attrs else None),
     }
     _qp_provenance_attrs(**raw_method)
     header.update(raw_method)
@@ -5386,7 +5402,7 @@ def _read_qp_rotations_header_from_handle(h5, path: str) -> dict:
 
 
 def read_qp_rotations_header(h5_path: str, *, mesh=None) -> dict:
-    """Read ALL ``qp_wfn_rotations.h5`` metadata, small tables, and provenance without reading ``U_mnk``.
+    """Read ALL ``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5`` metadata, small tables, and provenance without reading ``U_mnk``.
 
     Performs ONE rank-0 ``open_h5_settled`` + ``assert_committed`` read and
     broadcasts via :func:`rank0_read_payload` so collective consumers such as
@@ -5406,7 +5422,7 @@ def read_qp_rotations_header(h5_path: str, *, mesh=None) -> dict:
 
 
 def read_qp_rotations_artifact(h5_path: str) -> dict:
-    """Read one complete ``qp_wfn_rotations.h5`` Hamiltonian artifact.
+    """Read one complete QP rotations Hamiltonian artifact (``sigma_mnk.h5`` ``/qp_rotations`` or legacy ``qp_wfn_rotations.h5``).
 
     The physics arrays are unfolded through
     :func:`read_qp_rotations_full_bz`, so wedge and full-BZ storage retain
@@ -5417,7 +5433,8 @@ def read_qp_rotations_artifact(h5_path: str) -> dict:
     with open_h5_settled(path, "r") as h5:
         arrays = _read_qp_rotations_header_from_handle(h5, path)
         star = arrays["star_tables"]
-        u_ds = h5["U_mnk"]
+        grp_prefix = arrays.get("qp_rotations_group") or ""
+        u_ds = h5[f"{grp_prefix}/U_mnk"] if grp_prefix else h5["U_mnk"]
         nk_stored = int(u_ds.shape[0])
         row_bytes = max(1, int(np.prod(u_ds.shape[1:])) * int(np.dtype(u_ds.dtype).itemsize))
         k_chunk = max(1, (256 << 20) // row_bytes)
@@ -5584,7 +5601,7 @@ def validate_qp_rotations_artifact(
 
 
 def read_qp_rotations_full_bz(h5_path: str, datasets=None) -> dict:
-    """``qp_wfn_rotations.h5``'s k-indexed arrays, ON THE FULL BZ.
+    """``sigma_mnk.h5`` (/qp_rotations) or legacy ``qp_wfn_rotations.h5`` k-indexed arrays, ON THE FULL BZ.
 
     THE unfolding option the wedge form owes its consumers, and the reason
     the wedge form is safe to write at all: anything that wants the array
@@ -5597,16 +5614,25 @@ def read_qp_rotations_full_bz(h5_path: str, datasets=None) -> dict:
     refusal have ONE definition across ``kin_ion.h5``, ``sigma_mnk.h5`` and
     this file.
     """
-    from .qp_wfn import (QP_ROT_K_DATASETS, broadcast_ibz_to_full_bz)
+    from .qp_wfn import (
+        QP_ROT_K_DATASETS,
+        broadcast_ibz_to_full_bz,
+        resolve_qp_rotations_group,
+    )
     names = tuple(datasets) if datasets is not None else QP_ROT_K_DATASETS
     out = {}
     with open_h5_settled(h5_path, "r") as f:
         assert_committed(f, path=h5_path)
-        star = _read_star_map_from_handle(f, names[0], path=h5_path)
+        try:
+            grp, grp_prefix = resolve_qp_rotations_group(f)
+        except KeyError:
+            grp, grp_prefix = f, ""
+        star_ds = f"{grp_prefix}/{names[0]}" if grp_prefix else names[0]
+        star = _read_star_map_from_handle(f, star_ds, path=h5_path)
         for name in names:
-            if name not in f:
+            if name not in grp:
                 continue
-            ds = f[name]
+            ds = grp[name]
             if ds.ndim >= 3 and int(ds.size) * int(np.dtype(ds.dtype).itemsize) > (16 << 20):
                 nk_stored = int(ds.shape[0])
                 row_bytes = max(1, int(np.prod(ds.shape[1:])) * int(np.dtype(ds.dtype).itemsize))
@@ -5700,9 +5726,14 @@ def _read_eval_energies_ev(
 	    k-set (the IBZ) and ALL bands, so it is sliced in bands and not
 	    in k.
 	"""
+	from .qp_wfn import resolve_qp_rotations_group
 	with open_h5_settled(path, "r") as f:
 		assert_committed(f, path=path)
-		has_rot = "E_qp_nk_rydberg" in f
+		try:
+			grp, _ = resolve_qp_rotations_group(f)
+		except KeyError:
+			grp = f
+		has_rot = "E_qp_nk_rydberg" in grp
 	if has_rot:
 		e = np.asarray(read_qp_rotations_full_bz(
 			path, datasets=("E_qp_nk_rydberg",))["E_qp_nk_rydberg"],
@@ -5987,8 +6018,9 @@ def read_photon_charge(filename, mesh_xy, *, retain_wedge=False):
 
 def read_photon_gamma(directory, mesh_xy, bases):
     """Return canonical Gamma one-leg factors, each sharded on μ_X."""
+    from .paths import resolve_v_bispinor_path
     from .slab_io import SlabIO
-    path = os.path.join(directory, "v_q_bispinor.h5")
+    path = resolve_v_bispinor_path(directory, for_write=False)
     names = tuple(f"photon_g0_vectors_{channel}" for channel in range(len(bases)))
 
     def _validate_photon():
@@ -6370,17 +6402,38 @@ def read_eval_energies(filepath):
 def _find_restart_file(input_file: str) -> str:
     """Locate the unique canonical ISDF restart beside the input deck.
 
-    Centroid counts name different ISDF bases. Neither filename ordering nor
-    modification time identifies the basis used for the run's Σ/eqp inputs;
-    choosing one can silently change the exciton spectrum.
+    Prefers canonical LORRAX 1.0 ``tmp/interactions.h5`` (or
+    ``interactions.h5``) and falls back transparently to legacy
+    ``isdf_tensors_*.h5``.  Multiple competing bundles are refused.
     """
+    from .paths import INTERACTIONS_FILENAME, _note_legacy_file
     input_dir = os.path.dirname(os.path.abspath(input_file))
+    canon_cands = [
+        p for p in (
+            os.path.join(input_dir, "tmp", INTERACTIONS_FILENAME),
+            os.path.join(input_dir, INTERACTIONS_FILENAME),
+        )
+        if os.path.isfile(p)
+    ]
+    if len(canon_cands) == 1:
+        return canon_cands[0]
+    if len(canon_cands) > 1:
+        raise ValueError(
+            f"GATE bse_restart_ambiguous: input_file={input_file!r}; "
+            f"got: {len(canon_cands)} canonical restart bundles: "
+            f"{sorted(canon_cands)}. "
+            f"want: exactly one canonical bundle in the run directory "
+            f"(including tmp/)."
+        )
     candidates = []
     candidates.extend(sorted(glob.glob(os.path.join(input_dir, "tmp", "isdf_tensors_*.h5"))))
     candidates.extend(sorted(glob.glob(os.path.join(input_dir, "isdf_tensors_*.h5"))))
     candidates = [p for p in candidates if os.path.exists(p)]
     if not candidates:
-        raise FileNotFoundError(f"Could not find canonical restart file isdf_tensors_*.h5 in {input_dir}")
+        raise FileNotFoundError(
+            f"Could not find canonical restart file tmp/{INTERACTIONS_FILENAME} "
+            f"(or legacy isdf_tensors_*.h5) in {input_dir}"
+        )
     if len(candidates) > 1:
         raise ValueError(
             f"GATE bse_restart_ambiguous: input_file={input_file!r}; "
@@ -6392,6 +6445,7 @@ def _find_restart_file(input_file: str) -> str:
             f"fix: leave exactly one canonical bundle in {input_dir}, matching "
             f"this run's Σ/eqp inputs; move the other isdf_tensors_*.h5 "
             f"bundles out of the run directory and its tmp/ subdirectory.")
+    _note_legacy_file(os.path.basename(candidates[0]), INTERACTIONS_FILENAME)
     return candidates[0]
 
 
@@ -6526,11 +6580,13 @@ def open_zeta(path, **kwargs):
 def read_dipole_metadata(path, *, mesh=None):
     """Return small dipole provenance and coverage attributes (rank-0 read when distributed)."""
     from .dipole import require_dipole_format
+    from .onebody import open_onebody_group
 
     def _read():
         with open_h5_settled(path, "r") as f:
-            attrs = dict(f.attrs)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            grp, _ = open_onebody_group(f, "dipole")
+            attrs = dict(grp.attrs)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             attrs["stored_band_rows"] = int(sh[-2])
             attrs["stored_bands"] = int(sh[-1])
         require_dipole_format(attrs, dipole_path=path)
@@ -6552,11 +6608,13 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
     operator/window provenance stays with the head's admission owner.
     """
     from .dipole import require_dipole_basis, require_dipole_format
+    from .onebody import open_onebody_group
 
     def _read_cv_meta():
         with open_h5_settled(path, "r") as f:
-            require_dipole_format(f.attrs, dipole_path=path)
-            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            grp, _ = open_onebody_group(f, "dipole")
+            require_dipole_format(grp.attrs, dipole_path=path)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
             if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
@@ -6564,7 +6622,7 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
             _, nk_l, nb_rows_l, nb_l = sh
             nv_l = max(0, min(int(nelec), int(nb_l)))
             if nv_l == 0 or nv_l == nb_l:
-                require_dipole_basis(f.attrs, dipole_path=path, wfn_path=wfn_path)
+                require_dipole_basis(grp.attrs, dipole_path=path, wfn_path=wfn_path)
             elif nb_rows_l < nv_l:
                 raise ValueError(
                     f"GATE dipole_band_window: {path!s} stores only {nb_rows_l} "
@@ -6648,6 +6706,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     """
     from runtime.padding import padded_axis
     from .dipole import DIPOLE_DATASET, require_dipole_format
+    from .onebody import detect_slab_group, open_onebody_group
     from .slab_io import SlabIO
 
     if _dipole_shape is not None:
@@ -6657,18 +6716,20 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
                 f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                 f"1 <= nb_rows <= nb, got {sh}")
         nk_file, nb_rows_file, nb_file = int(sh[1]), int(sh[2]), int(sh[3])
+        grp_prefix = detect_slab_group(path, "dipole", mesh=mesh)
     else:
         def _read_parent_window_meta():
             with open_h5_settled(path, "r") as f:
-                require_dipole_format(f.attrs, dipole_path=path)
-                sh = tuple(int(s) for s in f[DIPOLE_DATASET].shape)
+                grp, g_pfx = open_onebody_group(f, "dipole")
+                require_dipole_format(grp.attrs, dipole_path=path)
+                sh = tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
                 if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
                     raise ValueError(
                         f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                         f"1 <= nb_rows <= nb, got {sh}")
-                return int(sh[1]), int(sh[2]), int(sh[3])
+                return int(sh[1]), int(sh[2]), int(sh[3]), g_pfx
 
-        nk_file, nb_rows_file, nb_file = rank0_read_payload(
+        nk_file, nb_rows_file, nb_file, grp_prefix = rank0_read_payload(
             str(path), stage="restart.read_dipole_parent_window/meta",
             read=_read_parent_window_meta, mesh=mesh)
     if nk_file != int(nk_full):
@@ -6721,7 +6782,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
         if sorted_rows.size == 0:
             return jnp.zeros((3, 0, rc, cc), dtype=np.complex128,
                              device=NamedSharding(mesh, P(None, None, "x", "y")))
-        with SlabIO(path, mode="r", mesh=mesh) as io:
+        with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
             if (sorted_rows.size == int(nk_file)
                     and np.array_equal(sorted_rows, np.arange(nk_file, dtype=np.int64))
                     and np.array_equal(order, np.arange(nk_file, dtype=np.int64))):
@@ -6752,7 +6813,7 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     nbp = int(padded_axis(nb, mesh, name="dipole parent band rows").carrier)
     offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)
     valid = np.asarray([(3, 1, nb, nb)] * len(sorted_rows), np.int64)
-    with SlabIO(path, mode="r", mesh=mesh) as io:
+    with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
         v = io.read_slabs(DIPOLE_DATASET, shape=(3, 1, nbp, nb),
                           offsets=offsets, valid_shapes=valid,
                           partition_spec=P(None, None, xy, None),
@@ -6779,11 +6840,13 @@ def dipole_operator_mismatches(path, *, skip_vnl, vnl_mode, hubbard=None,
     the two-spinor one's.  Empty when all agree."""
     from .dipole import prov_ne as _prov_ne
     from .dipole import require_dipole_format
+    from .onebody import open_onebody_group
     want = {"prov_skip_vnl": skip_vnl, "prov_vnl_mode": vnl_mode}
     with open_h5_settled(str(path), "r") as h5:
-        require_dipole_format(h5.attrs, dipole_path=path)
-        attrs = {k: h5.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
-                 if k in h5.attrs}
+        grp, _ = open_onebody_group(h5, "dipole")
+        require_dipole_format(grp.attrs, dipole_path=path)
+        attrs = {k: grp.attrs[k] for k in (*want, "prov_hubbard", "prov_bispinor")
+                 if k in grp.attrs}
     bad = [(k, attrs.get(k, "<absent>"), v) for k, v in want.items()
            if k not in attrs or _prov_ne(attrs[k], v)]
     got_hub = attrs.get("prov_hubbard", "none")
@@ -6860,12 +6923,15 @@ def _kin_ion_stat_stamp(h5_path) -> tuple[str, tuple[int, int]]:
 
 def _read_kin_ion_provenance_from_handle(h5, *, h5_path) -> dict:
 	from file_io.kin_ion import (K_STORAGE_FULL, K_STORAGE_IBZ)
+	from file_io.onebody import open_onebody_group
 	raw_path = os.fspath(h5_path)
 	assert_committed(h5, path=raw_path)
-	if "kin_ion" not in h5:
+	grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+	if "kin_ion" not in grp or not isinstance(grp["kin_ion"], h5py.Dataset):
 		raise KeyError("Dataset 'kin_ion' missing from kin_ion file")
-	star = _read_star_map_from_handle(h5, "kin_ion", path=raw_path)
-	ds = h5["kin_ion"]
+	ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+	star = _read_star_map_from_handle(h5, ds_path, path=raw_path)
+	ds = grp["kin_ion"]
 	shape = tuple(int(s) for s in ds.shape)
 	out = {k: v for k, v in ds.attrs.items()}
 	out["_shape"] = shape
@@ -6875,7 +6941,7 @@ def _read_kin_ion_provenance_from_handle(h5, *, h5_path) -> dict:
 		real, stamp = _kin_ion_stat_stamp(raw_path)
 		if len(shape) == 3:
 			_KIN_ION_META_CACHE[(real, "kin_ion")] = (
-				stamp, (star, shape[0], shape[1], shape[2]))
+				stamp, (star, shape[0], shape[1], shape[2], grp_prefix))
 	except OSError:
 		pass
 	return out
@@ -7093,6 +7159,7 @@ def _load_matrix_submatrix(
 	mesh: Mesh | None,
 ) -> jax.Array:
 	"""Format-owned collective slab read plus authenticated star unfold."""
+	from file_io.onebody import open_onebody_group
 	from file_io.slab_io import prechecked_ro_open
 	from file_io.kin_ion import _unfold_if_ibz
 	from file_io.slab_io import SlabIO
@@ -7111,13 +7178,21 @@ def _load_matrix_submatrix(
 			return cached[1]
 		with open_h5_settled(raw_path, "r") as h5:
 			assert_committed(h5, path=raw_path)
-			st = _read_star_map_from_handle(h5, dataset, path=raw_path)
-			nk_s, nb_t, nb_t2 = (int(x) for x in h5[dataset].shape)
-		meta = (st, nk_s, nb_t, nb_t2)
+			grp_prefix = ""
+			if dataset == "kin_ion":
+				grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+				ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+				ds_obj = grp["kin_ion"]
+			else:
+				ds_path = dataset
+				ds_obj = h5[dataset]
+			st = _read_star_map_from_handle(h5, ds_path, path=raw_path)
+			nk_s, nb_t, nb_t2 = (int(x) for x in ds_obj.shape)
+		meta = (st, nk_s, nb_t, nb_t2, grp_prefix)
 		_KIN_ION_META_CACHE[(real, dataset)] = (stamp, meta)
 		return meta
 
-	star, nk_stored, nb_total, nb_total2 = rank0_read_payload(
+	star, nk_stored, nb_total, nb_total2, grp_prefix = rank0_read_payload(
 		raw_path, stage=f"restart.load_matrix_submatrix/{dataset}",
 		read=_read_submatrix_meta, mesh=mesh)
 	if nb_total != nb_total2:
@@ -7143,7 +7218,7 @@ def _load_matrix_submatrix(
 	else:
 		nb_pad_x = nb_pad_y = nb
 		read_spec = P(None, None, None)
-	with prechecked_ro_open(raw_path), SlabIO(raw_path, mode="r", mesh=mesh) as io:
+	with prechecked_ro_open(raw_path), SlabIO(raw_path, mode="r", mesh=mesh, group=grp_prefix) as io:
 		arr = io.read_slab(
 			dataset,
 			shape=(nk_stored, nb_pad_x, nb_pad_y),
@@ -7181,7 +7256,7 @@ def read_kin_ion_provenance(h5_path: str) -> dict:
 
 
 def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):
-	"""One dataset of ``kin_ion.h5``, on the FULL BZ, as a host array.
+	"""One dataset of ``onebody.h5`` (/kin_ion) or legacy ``kin_ion.h5``, on the FULL BZ, as a host array.
 
 	The serial-h5py twin of :func:`load_kin_ion_submatrix`, for the
 	host-side consumers that read this file with no device mesh to be
@@ -7197,15 +7272,32 @@ def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):
 	enough to be caught.
 	"""
 	from file_io.kin_ion import (_unfold_if_ibz)
+	from file_io.onebody import open_onebody_group
 	with open_h5_settled(h5_path, "r") as h5:
-		star = _read_star_map_from_handle(h5, dataset, path=h5_path)
-		arr = np.asarray(h5[dataset][()])
+		assert_committed(h5, path=h5_path)
+		if dataset == "kin_ion":
+			grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+			ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+			ds = grp["kin_ion"]
+		else:
+			ds_path = dataset
+			ds = h5[dataset]
+		star = _read_star_map_from_handle(h5, ds_path, path=h5_path)
+		arr = np.asarray(ds[()])
 	return np.asarray(_unfold_if_ibz(arr, star))
 
 
 def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
                                k_axis: int = 0, path: str = ""):
-	"""Validate and read a dataset's star unfold tables from an open handle."""
+	"""Validate and read a dataset's star unfold tables from an open handle.
+
+	When ``dataset`` lives inside an HDF5 subgroup (e.g. ``"qp_rotations/U_mnk"``
+	or ``"kin_ion/kin_ion"``), reads ``irr_idx_k`` / ``sym_idx_k`` from the
+	parent group FIRST (falling back to ``h5`` root only when absent in the
+	parent group) so distinct wedges inside one container (such as STAR wedge
+	at ``sigma_mnk.h5`` root vs FILE wedge under ``/qp_rotations``) never
+	cross-contaminate.
+	"""
 	from file_io.kin_ion import (
 		IRR_IDX_DATASET,
 		K_STORAGE_ATTR,
@@ -7219,9 +7311,20 @@ def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
 	)
 	label = path or getattr(h5, "filename", "<hdf5>")
 	base = os.path.basename(label)
-	if dataset not in h5:
+	norm_ds = str(dataset).lstrip("/")
+	if ("/" not in norm_ds
+			and norm_ds in h5
+			and isinstance(h5[norm_ds], h5py.Group)
+			and norm_ds in h5[norm_ds]):
+		norm_ds = f"{norm_ds}/{norm_ds}"
+	if norm_ds not in h5:
 		raise KeyError(f"Dataset {dataset!r} missing from {label}")
-	ds = h5[dataset]
+	ds = h5[norm_ds]
+	parent_grp = None
+	if "/" in norm_ds:
+		parent_path = norm_ds.rsplit("/", 1)[0]
+		if parent_path in h5 and isinstance(h5[parent_path], h5py.Group):
+			parent_grp = h5[parent_path]
 	stored = str(ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL))
 	if stored not in K_STORAGE_VALUES:
 		raise ValueError(
@@ -7243,16 +7346,27 @@ def _read_star_map_from_handle(h5, dataset: str = "kin_ion", *,
 			f"but carries no {N_SYM_SPATIAL_ATTR!r} attr, so the "
 			f"conjugation predicate has no threshold to test against.")
 	n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
-	missing = [n for n in (IRR_IDX_DATASET, SYM_IDX_DATASET)
-			   if n not in h5]
+
+	def _table_owner(tbl_name: str):
+		if parent_grp is not None and tbl_name in parent_grp:
+			return parent_grp
+		if tbl_name in h5:
+			return h5
+		return None
+
+	irr_owner = _table_owner(IRR_IDX_DATASET)
+	sym_owner = _table_owner(SYM_IDX_DATASET)
+	missing = [n for n, own in ((IRR_IDX_DATASET, irr_owner),
+	                            (SYM_IDX_DATASET, sym_owner))
+	           if own is None]
 	if missing:
 		raise ValueError(
 			f"{base}: {dataset} claims IBZ storage "
 			f"but the file carries no {missing} — the tensor cannot be "
 			f"unfolded at all.  A tensor whose reconstruction tables "
 			f"live elsewhere is a tensor that silently decays.")
-	irr = np.asarray(h5[IRR_IDX_DATASET][()], dtype=np.int32)
-	sidx = np.asarray(h5[SYM_IDX_DATASET][()], dtype=np.int32)
+	irr = np.asarray(irr_owner[IRR_IDX_DATASET][()], dtype=np.int32)
+	sidx = np.asarray(sym_owner[SYM_IDX_DATASET][()], dtype=np.int32)
 	if not (-ds.ndim <= k_axis < ds.ndim):
 		raise ValueError(
 			f"{base}: {dataset} has {ds.ndim} axes, "
@@ -7297,11 +7411,17 @@ def _check_kpoints_from_handle(h5, name, kpoints_crys, *, rows=None,
                                print_fn=print, tol=1e-6):
 	"""Check ``KPOINTS_FULL_DATASET`` on an already-open HDF5 file handle."""
 	from file_io.kin_ion import KPOINTS_FULL_DATASET
-	if KPOINTS_FULL_DATASET not in h5:
+	from file_io.onebody import open_onebody_group
+	grp = h5
+	if KPOINTS_FULL_DATASET not in grp:
+		cand, pfx = open_onebody_group(h5, "kin_ion")
+		if pfx and KPOINTS_FULL_DATASET in cand:
+			grp = cand
+	if KPOINTS_FULL_DATASET not in grp:
 		print_fn(f"  NOTE: {name} carries no {KPOINTS_FULL_DATASET} (written "
 		         f"before 2026-11-16); its k order is not checked.")
 		return False
-	full = np.asarray(h5[KPOINTS_FULL_DATASET][()], dtype=np.float64)
+	full = np.asarray(grp[KPOINTS_FULL_DATASET][()], dtype=np.float64)
 	want = np.asarray(kpoints_crys, dtype=np.float64)
 	got = full if rows is None else full[np.asarray(rows, dtype=np.int64)]
 	if got.shape != want.shape:
@@ -7756,23 +7876,25 @@ def check_dipole_provenance(
         wfn_fingerprint,
     )
     from .dipole import DIPOLE_DATASET, prov_ne as _prov_ne, require_dipole_format
+    from .onebody import open_onebody_group
     from common import sanity
     from common.parallel_transport import fingerprint_from_binding
 
     def _read_dipole_prov():
         try:
             with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
-                require_dipole_format(h5.attrs, dipole_path=path)
-                attrs_l = {k: h5.attrs[k] for k in _PROV_ATTRS if k in h5.attrs}
+                grp, _ = open_onebody_group(h5, "dipole")
+                require_dipole_format(grp.attrs, dipole_path=path)
+                attrs_l = {k: grp.attrs[k] for k in _PROV_ATTRS if k in grp.attrs}
                 ncond_mis = (
                     "prov_ncond" not in attrs_l
                     or _prov_ne(attrs_l["prov_ncond"], int(ncond)))
                 q0_ok, q0_detail = (False, "prov_ncond is absent")
                 if ncond_mis and "prov_ncond" in attrs_l:
                     q0_ok, q0_detail = _q0_ncond_coverage(
-                        h5, wfn=wfn, ncond=ncond, nband=nband)
-                dip_sh = (tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
-                          if DIPOLE_DATASET in h5 else None)
+                        grp, wfn=wfn, ncond=ncond, nband=nband)
+                dip_sh = (tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
+                          if DIPOLE_DATASET in grp else None)
                 return ("ok", attrs_l, bool(ncond_mis), bool(q0_ok), str(q0_detail), dip_sh)
         except OSError as exc:
             return ("oserror", type(exc).__name__, str(exc))
@@ -7893,9 +8015,11 @@ def check_dipole_provenance(
 
 def _q0_ncond_coverage(h5, *, wfn, ncond, nband) -> tuple[bool, str]:
     """Can an ``ncond``-mismatched file represent the identical q→0 matrix?"""
+    from .onebody import open_onebody_group
     from psp.get_dipole_mtxels import (
         _resolve_dipole_nb_written,
     )
+    h5, _ = open_onebody_group(h5, "dipole")
     expected = _resolve_dipole_nb_written(
         wfn, ncond=int(ncond), nband=int(nband))
     if "finite_q" in h5:
@@ -8496,6 +8620,7 @@ def read_kin_ion_diagonal(
     full ``O(nk * nb^2)`` matrix (307 GB at 10k bands).
     """
     from file_io.kin_ion import _unfold_if_ibz
+    from file_io.onebody import open_onebody_group
 
     b0, b1 = int(band_start), int(band_stop)
     if b1 <= b0 or b0 < 0:
@@ -8503,8 +8628,15 @@ def read_kin_ion_diagonal(
     nb = b1 - b0
     step = max(1, min(int(tile), nb))
     with open_h5_settled(h5_path, "r") as h5:
-        star = _read_star_map_from_handle(h5, dataset, path=h5_path)
-        ds = h5[dataset]
+        assert_committed(h5, path=h5_path)
+        if dataset == "kin_ion":
+            grp, grp_prefix = open_onebody_group(h5, "kin_ion")
+            ds_path = f"{grp_prefix}/kin_ion" if grp_prefix else "kin_ion"
+            ds = grp["kin_ion"]
+        else:
+            ds_path = dataset
+            ds = h5[dataset]
+        star = _read_star_map_from_handle(h5, ds_path, path=h5_path)
         if ds.ndim != 3:
             raise ValueError(f"{dataset} dataset must be (nk, nb, nb); got {ds.shape}")
         nk_stored, nb_total, nb_total2 = (int(s) for s in ds.shape)

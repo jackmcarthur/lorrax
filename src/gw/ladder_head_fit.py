@@ -274,7 +274,6 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     """
     import hashlib
     import json
-    from pathlib import Path
     from bse.bse_gmres import (RationalKrylovPredictor,
                              harvest_z_independent_deflation)
     from bse.w_ladder import (LADDER_DEFLATION_ARNOLDI, LADDER_DEFLATION_RANK,
@@ -294,11 +293,15 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     if any(getattr(config.head,name,None) is not None for name in ('vhead','whead_0freq','whead_imfreq')):
         raise ValueError('GATE ladder_head_override: physical response actions cannot fit constant overrides')
     wfn=wfn if wfn is not None else head_resolver.wfn
+    from file_io.onebody import resolve_onebody_path
+    _dip_path, _ = resolve_onebody_path(
+        config.input_dir, None, component="dipole", legacy_name="dipole.h5", mesh=mesh,
+    )
     if live_data is not None:
         head_dipole_kw = (
             dict(live_head_dipole=live_head_dipole)
             if live_head_dipole is not None else
-            dict(head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+            dict(head_dipole_path=str(_dip_path),
                  head_n_occ=int(meta.nelec))
         )
         operator,data,dipole,delta=prepare_ladder_head(None,mesh,
@@ -306,7 +309,7 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
             data=live_data,**head_dipole_kw)
     else:
         operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
-            input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+            input_file=config.input_file,head_dipole_path=str(_dip_path),
             head_n_occ=int(meta.nelec),include_w=True)
     rhs=build_head_rhs(dipole,operator.sh,physical_branches=True)
     nk=int(meta.nk_tot)

@@ -352,10 +352,14 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
             f"wcoul0_source={want_source!r} is invalid; expected 'epshead' "
             "or 's_tensor'. The head source never falls back silently.")
 
+    from file_io.onebody import resolve_onebody_path
     omega_val = complex(omega)
     eta = float(params.get("wcoul0_eta", 0.0) or 0.0)
     eps0_path = os.path.join(input_dir, "eps0mat.h5")
-    dipole_path = os.path.join(input_dir, "dipole.h5")
+    dipole_path, _ = resolve_onebody_path(
+        input_dir, None, component="dipole", legacy_name="dipole.h5",
+        mesh=params.get("_mesh"),
+    )
 
     def from_epshead() -> HeadSample:
         if not os.path.exists(eps0_path):
@@ -1387,8 +1391,14 @@ def resolve_head_S_cart(restart_file=None, *, input_file=None, wfn=None,
     if wfn is None or sym is None or meta is None or input_file is None:
         return None, ("no S_cart: the restart carries none and the caller "
                       "passed no wfn/sym/meta to rebuild one from dipole.h5")
-    dipole_path = os.path.join(os.path.dirname(os.path.abspath(input_file)),
-                               "dipole.h5")
+    from file_io.onebody import resolve_onebody_path
+    dipole_path, _ = resolve_onebody_path(
+        os.path.dirname(os.path.abspath(input_file)),
+        None,
+        component="dipole",
+        legacy_name="dipole.h5",
+        mesh=(params or {}).get("_mesh"),
+    )
     if not os.path.exists(dipole_path):
         return None, f"no S_cart: restart carries none and {dipole_path} is absent"
     try:
