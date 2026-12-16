@@ -722,6 +722,27 @@ def finite_q_legs(kpts, grid, exciton_Q):
     return qflag, (None if qflag == 0 else grid_index(kpts, grid)), v_rows
 
 
+def _require_bsemat_zeta_path(restart: str, *, mesh_xy=None) -> str:
+    """Resolve ``tmp/zeta.h5`` (or legacy ``tmp/zeta_q.h5``) and refuse clearly if absent."""
+    from file_io.commit_state import agreed_path_exists
+    from file_io.paths import resolve_zeta_path
+
+    tmp_dir = os.path.dirname(os.path.abspath(restart))
+    path = resolve_zeta_path(tmp_dir)
+    if not agreed_path_exists(path, is_file=True, mesh=mesh_xy):
+        raise FileNotFoundError(
+            f"GATE bsemat_missing_zeta: BerkeleyGW bsemat.h5 export requires plane-wave "
+            f"zeta vectors ({path}), which were not written by the GW run "
+            "(write_zeta defaults to false).\n"
+            "  fix: re-run GW in this directory with:\n"
+            "         restart = true\n"
+            "         write_zeta = true\n"
+            "         frequency_dependence = 'hf'   # or compute_mode = x_only (skips screening)\n"
+            "       to backfill tmp/zeta.h5 without recomputing W0_qmunu, then re-run bsemat export."
+        )
+    return path
+
+
 def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice, mesh_xy=None):
     """``GATE bsemat_finite_q_offgrid``: the off-grid route (qflag 0) runs only on a full-zone ζ.
 
@@ -731,16 +752,17 @@ def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice, mesh_xy=None):
     (docs/theory/bgw-bsemat-export.md#finite-q). Its exchange is the per-Q ζ refit,
     whose reader labels an IBZ-stored ζ by the first WFN k-points, and gw_init stores
     the IBZ by default (``write_ibz_only_charge``). Until the route is certified it
-    refuses unless the restart's ``zeta_q.h5`` holds every q of the grid
+    refuses unless the restart's ``zeta.h5`` holds every q of the grid
     (``zeta_loader.ZetaLoader.q_layout == 'full_bz'``). Returns the stored q count.
     """
+    from file_io.paths import resolve_zeta_path
     from zeta_loader import ZetaLoader
-    path = os.path.join(os.path.dirname(os.path.abspath(restart)), "zeta_q.h5")
+    path = resolve_zeta_path(os.path.dirname(os.path.abspath(restart)))
     Q = np.asarray(exciton_Q, dtype=np.float64).reshape(3).tolist()
     why = (f"exciton_Q {Q} is off the restart grid (qflag 0), a route not yet validated against "
            "kernel.x; it runs only on a full-zone zeta")
     fix = ("fix: put Q on the restart grid (every N_i Q_i an integer: qflag 2), or rerun GW with "
-           "full-zone zeta storage")
+           "restart = true, write_zeta = true, frequency_dependence = 'hf' (full-zone zeta storage)")
     from file_io.commit_state import agreed_path_exists
     if not agreed_path_exists(path, mesh=mesh_xy):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} is absent. {fix}")
@@ -840,7 +862,7 @@ def exchange_tile(Q, qflag, *, data, input_file, restart, grid, n_rmu, n_rmu_pad
         route, refit = "ongrid", None
     else:
         from . import vq_interp
-        zx = vq_interp.read_vq_payload(restart, os.path.join(os.path.dirname(restart), "zeta_q.h5"),
+        zx = vq_interp.read_vq_payload(restart, _require_bsemat_zeta_path(restart, mesh_xy=mesh_xy),
                                        mesh=mesh_xy, log_fn=_log, input_file=input_file,
                                        require_slab=False, require_full_bz_zeta=False,
                                        include_interactions=False)
@@ -2388,8 +2410,8 @@ def _export_context_body(
 
     _stage("wfn_co_read")
     # Single rank-0 metadata open for WFN_co, optional WFNq_co, restart W0 tables,
-    # optional bgw_eps, and sibling zeta_q.h5 provenance (zero P-rank Lustre MDS storms).
-    zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
+    # optional bgw_eps, and sibling zeta.h5 provenance (zero P-rank Lustre MDS storms).
+    zeta_path = _require_bsemat_zeta_path(restart, mesh_xy=mesh_xy)
 
     def _read_coarse_and_eps_meta():
         kpts_, kgrid_w_, bdot_, celvol_ = F.read_wfn_k_list(wfn_co)
