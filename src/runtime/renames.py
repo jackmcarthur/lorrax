@@ -257,6 +257,14 @@ DISK_NAMES: dict[str, str] = {
     "lorrax.shared-real-pole.receipt.v1": "lorrax.tangential.receipt.v1",
     # the per-map store directory, <run_dir>/<label>_tangential/:
     "_shared_pole": "_tangential",
+    # 2026-12-15: LORRAX 1.0 canonical file-family names (dual-read fallback).
+    "isdf_tensors": "interactions.h5",
+    "zeta_q.h5": "zeta.h5",
+    "v_q_bispinor.h5": "v_bispinor.h5",
+    "qp_wfn_rotations.h5": "sigma_mnk.h5",
+    "galerkin_dft.h5": "interp_basis",
+    "centroids_frac.txt": "interp_points.dat",
+    "gwjax.out": "gw.out",
 }
 
 #: Spellings kept ON PURPOSE: {spelling: why}.  Not renamed, by the sweep or by

@@ -1,5 +1,168 @@
-"""Path resolution utilities for input file processing."""
+"""Path resolution utilities and canonical 1.0 file-family resolvers."""
+from __future__ import annotations
+
 import os
+
+#: Canonical LORRAX 1.0 filenames (flat CWD + single ``tmp/``).
+ONEBODY_FILENAME = "onebody.h5"
+INTERP_POINTS_FILENAME = "interp_points.dat"
+INTERP_POINTS_CURRENT_FILENAME = "interp_points_current.dat"
+INTERACTIONS_FILENAME = "interactions.h5"
+ZETA_FILENAME = "zeta.h5"
+V_BISPINOR_FILENAME = "v_bispinor.h5"
+SIGMA_MNK_FILENAME = "sigma_mnk.h5"
+GW_REPORT_FILENAME = "gw.out"
+INTERP_POINTS_REPORT_FILENAME = "interp_points.out"
+INTERP_POINTS_CURRENT_REPORT_FILENAME = "interp_points_current.out"
+ONEBODY_REPORT_FILENAME = "onebody.out"
+
+
+def _note_legacy_file(old_name: str, new_name: str) -> None:
+	try:
+		from runtime.renames import _note
+		_note(old_name, new_name, "file on disk")
+	except Exception:
+		pass
+
+
+def zeta_channel_filename(mu_l: int = 0, *, legacy: bool = False) -> str:
+	"""Filename for charge (``mu_l=0``) or transverse (``mu_l=1,2,3``) zeta file."""
+	mu_i = int(mu_l)
+	if mu_i == 0:
+		return "zeta_q.h5" if legacy else ZETA_FILENAME
+	return f"zeta_q_mu{mu_i}.h5" if legacy else f"zeta_mu{mu_i}.h5"
+
+
+def resolve_interactions_path(
+	tmp_dir: str | os.PathLike,
+	*,
+	n_rmu: int | None = None,
+	for_write: bool = False,
+) -> str:
+	"""Return ``<tmp_dir>/interactions.h5`` or fall back to legacy ``isdf_tensors_*.h5`` on read."""
+	base = os.fspath(tmp_dir)
+	canon = os.path.join(base, INTERACTIONS_FILENAME)
+	if for_write or os.path.isfile(canon):
+		return canon
+	if n_rmu is not None:
+		leg_exact = os.path.join(base, f"isdf_tensors_{int(n_rmu)}.h5")
+		if os.path.isfile(leg_exact):
+			_note_legacy_file(os.path.basename(leg_exact), INTERACTIONS_FILENAME)
+			return leg_exact
+	try:
+		entries = sorted(
+			e for e in os.listdir(base)
+			if e.startswith("isdf_tensors_") and e.endswith(".h5")
+		)
+	except OSError:
+		entries = []
+	if len(entries) == 1:
+		_note_legacy_file(entries[0], INTERACTIONS_FILENAME)
+		return os.path.join(base, entries[0])
+	return canon
+
+
+def resolve_zeta_path(
+	tmp_dir: str | os.PathLike,
+	*,
+	mu_l: int = 0,
+	for_write: bool = False,
+) -> str:
+	"""Return ``<tmp_dir>/zeta[_mu{1,2,3}].h5`` or fall back to legacy ``zeta_q[_mu*].h5`` on read."""
+	base = os.fspath(tmp_dir)
+	canon_name = zeta_channel_filename(mu_l, legacy=False)
+	canon = os.path.join(base, canon_name)
+	if for_write or os.path.isfile(canon):
+		return canon
+	leg_name = zeta_channel_filename(mu_l, legacy=True)
+	leg = os.path.join(base, leg_name)
+	if os.path.isfile(leg):
+		_note_legacy_file(leg_name, canon_name)
+		return leg
+	return canon
+
+
+def resolve_v_bispinor_path(
+	tmp_dir: str | os.PathLike,
+	*,
+	for_write: bool = False,
+) -> str:
+	"""Return ``<tmp_dir>/v_bispinor.h5`` or fall back to legacy ``v_q_bispinor.h5`` on read."""
+	base = os.fspath(tmp_dir)
+	canon = os.path.join(base, V_BISPINOR_FILENAME)
+	if for_write or os.path.isfile(canon):
+		return canon
+	leg = os.path.join(base, "v_q_bispinor.h5")
+	if os.path.isfile(leg):
+		_note_legacy_file("v_q_bispinor.h5", V_BISPINOR_FILENAME)
+		return leg
+	return canon
+
+
+def resolve_interp_points_path(
+	run_dir: str | os.PathLike,
+	explicit_path: str | None = None,
+	*,
+	current: bool = False,
+	for_write: bool = False,
+) -> str:
+	"""Resolve interpolation-point table: canonical ``interp_points[_current].dat`` with legacy fallback."""
+	base = os.fspath(run_dir)
+	canon_name = INTERP_POINTS_CURRENT_FILENAME if current else INTERP_POINTS_FILENAME
+	canon = os.path.join(base, canon_name)
+	if explicit_path:
+		resolved = resolve_input_path(base, str(explicit_path))
+		default_names = {
+			"", "centroids_frac.txt", INTERP_POINTS_FILENAME, INTERP_POINTS_CURRENT_FILENAME,
+		}
+		if os.path.basename(resolved) not in default_names or os.path.isfile(resolved):
+			return resolved
+	if for_write or os.path.isfile(canon):
+		return canon
+	try:
+		entries = sorted(os.listdir(base))
+	except OSError:
+		entries = []
+	if current:
+		matches = [e for e in entries if e.startswith("centroids_frac_") and e.endswith("_current.txt")]
+	else:
+		matches = [
+			e for e in entries
+			if (e.startswith("centroids_frac_") and e.endswith(".txt") and not e.endswith("_current.txt"))
+			or e in ("centroids_frac.txt", "centroids.txt")
+		]
+	if len(matches) == 1:
+		_note_legacy_file(matches[0], canon_name)
+		return os.path.join(base, matches[0])
+	return canon
+
+
+def resolve_qp_rotations_path(
+	run_dir: str | os.PathLike,
+	explicit_path: str | None = None,
+	*,
+	sigma_mnk_file: str = SIGMA_MNK_FILENAME,
+) -> str:
+	"""Resolve QP rotations artifact: ``sigma_mnk.h5`` (/qp_rotations) with legacy ``qp_wfn_rotations.h5`` fallback."""
+	base = os.fspath(run_dir)
+	if explicit_path:
+		resolved = resolve_input_path(base, str(explicit_path))
+		if os.path.isfile(resolved):
+			return resolved
+		# Explicit legacy qp_wfn_rotations.h5 requested -> fall back to sibling sigma_mnk.h5 if present
+		if os.path.basename(resolved) == "qp_wfn_rotations.h5":
+			sib = os.path.join(os.path.dirname(resolved), sigma_mnk_file)
+			if os.path.isfile(sib):
+				return sib
+		return resolved
+	canon = os.path.join(base, sigma_mnk_file)
+	if os.path.isfile(canon):
+		return canon
+	leg = os.path.join(base, "qp_wfn_rotations.h5")
+	if os.path.isfile(leg):
+		_note_legacy_file("qp_wfn_rotations.h5", sigma_mnk_file)
+		return leg
+	return canon
 
 
 def resolve_input_paths(params: dict, input_dir: str) -> dict:
