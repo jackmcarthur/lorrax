@@ -18,23 +18,23 @@ page: deps
 
 #### Reads, produced by
 
-`tmp/interactions.h5`
-:   `lorrax gw` (`write_restart_tensors = true`) or [`lorrax downfold`](../../utilities/downfold.md) (legacy `tmp/isdf_tensors_<N_mu>.h5` also read)
+`tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)
+:   `lorrax gw` or [`lorrax downfold`](../../utilities/downfold.md)
 
 `WFN.h5` / `WFN_qp.h5`
-:   `lorrax qe2wfn`, `pw2bgw`, `psp.run_nscf`, or QSGW `lorrax gw` (`write_wfn = true`) / `lorrax rotate-wfn`
+:   `lorrax qe2wfn`, `pw2bgw`, `lorrax nscf`, or QSGW `lorrax gw` (`write_wfn = true`) / `lorrax rotate-wfn`
 
 `interp_points.dat`
-:   `lorrax interp-points`, GW `do_preprocessing`, or `lorrax downfold` (child table; legacy `centroids_frac_<N>.txt` also read)
+:   `lorrax interp-points`, GW `do_preprocessing`, or `lorrax downfold` (child table)
 
 `eqp1.dat` / `sigma_mnk.h5` (`/qp_rotations`)
-:   `lorrax gw` (optional; legacy `qp_wfn_rotations.h5` also read)
+:   `lorrax gw` (optional)
 
 `onebody.h5` (`/dipole`) / `dipole_qsgw.h5`
-:   `lorrax onebody`, GW `do_preprocessing`, or QSGW `lorrax gw` (optional; legacy `dipole.h5` also read)
+:   `lorrax onebody`, GW `do_preprocessing`, or QSGW `lorrax gw` (optional)
 
 `interp_basis_<N>.h5`
-:   Optional immutable IBZ H-transform basis cache with embedded `/nodes` (legacy `galerkin_dft*.h5` also read)
+:   Optional immutable IBZ H-transform basis cache with embedded `/nodes`
 
 </div>
 
@@ -46,13 +46,13 @@ BerkeleyGW-format readers
 :   `eigenvectors.h5` (with `exciton_header` and `mf_header` populated; no `eps_header` or `bse_header`)
 
 User and analysis scripts
-:   `eigenvalues*.dat`, `absorption*_eh.dat`, `absorption_haydock.h5`, `bse.out`
+:   `eigenvalues*.dat`, `absorption_eh.dat`, `absorption_noeh.dat`, `bse.out`
 
 </div>
 
 </div>
 
-The BSE is a terminal driver in the LORRAX workflow: no downstream LORRAX driver reads its output (except optional `tdagw` exciton projection on `eigenvectors.h5`). Neither coarse BSE nor fine-grid `kgrid_fine` BSE needs `tmp/zeta.h5` (which GW skips by default via `write_zeta = false`), because `tmp/interactions.h5` carries `V_qmunu`, static `W0_qmunu`, `W0_lr/`, and embedded 2D-slab `zeta_vq_lr`. Haydock absorption runs inside `lorrax bse` when `haydock = true` and never reads `eigenvectors.h5`, and fine-grid band interpolation under `kgrid_fine` runs in memory using the [htransform](../../utilities/htransform.md#how) method without needing separate band-structure output files. Full file formats are documented on [Files](files.md).
+The BSE is a terminal driver in the LORRAX workflow; no downstream driver reads its output except optional `tdagw` exciton projection on `eigenvectors.h5`. Neither coarse nor fine-grid (`kgrid_fine`) BSE needs `tmp/zeta.h5`, because `tmp/interactions.h5` already carries `V_qmunu`, static `W0_qmunu`, `W0_lr/`, and embedded 2D-slab `zeta_vq_lr`. When `haydock = true`, Lanczos absorption runs inside `lorrax bse` without reading `eigenvectors.h5`; under `kgrid_fine`, band interpolation runs in memory via [htransform](../../utilities/htransform.md#how) without separate band-structure files. File layouts are documented on [Files](files.md).
 
 ## Caches and runtime {: #caches }
 

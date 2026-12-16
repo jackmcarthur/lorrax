@@ -2,10 +2,10 @@
 // Agents: add a driver to DRIVERS once its pages exist under docs/drivers/<id>/.
 (function () {
   const DRIVERS = [
-    { id: 'nscf', stage: 'plane-wave bands' },
     { id: 'gw', stage: 'self-energy · QP' },
     { id: 'bse', stage: 'absorption' },
-    { id: 'exciton-bands', stage: 'finite-Q excitons' }
+    { id: 'exciton-bands', stage: 'finite-Q excitons' },
+    { id: 'nscf', stage: 'optional NSCF' }
   ];
   const PAGES = [
     { id: 'overview', path: '', label: 'Overview' },

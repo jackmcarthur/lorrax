@@ -745,3 +745,59 @@ def test_dead_mpa_strings_scrubbed_and_kpoints_gated_behind_verbose(tmp_path, mo
     assert "WAVEFUNCTIONS" in txt_verb
     assert "SYMMETRY" in txt_verb
     assert "K POINTS" in txt_verb
+
+
+def test_write_cct_tile_to_q_host_spill_agrees_across_asymmetric_ranks(monkeypatch):
+    """Multi-rank CCT host-stream must agree globally across all py columns on odd mu_S (e.g. 453)."""
+    import common.collectives as coll
+    import isdf.core as isdf_core
+
+    # Simulate py=2, nl=4 (mu_S=7 padded to 8 -> yi=0 has 4 valid cols, yi=1 has 3 valid + 1 pad=-1).
+    mu_tiles_beta = np.array([[0, 1, 2, 3], [4, 5, 6, -1]], dtype=np.int32)
+    nl = 4
+    nq, ml, width = 2, 3, 4
+
+    subtile_calls: list[int] = []
+    slice_calls: list[tuple[int, int]] = []
+
+    def _spy_write_subtile(*_a, **kw):
+        subtile_calls.append(int(kw["chi"]))
+
+    def _spy_slice_1q(data, q_t):
+        slice_calls.append((int(q_t), int(data.shape[2])))
+        return data[q_t : q_t + 1]
+
+    monkeypatch.setattr(coll, "write_q_host_subtile", _spy_write_subtile)
+    monkeypatch.setattr(coll, "_is_cpu_array", lambda _u: False)
+    monkeypatch.setattr(coll, "is_disk_spill", lambda _c: False)
+    monkeypatch.setattr(coll, "_dynamic_slice_1q", _spy_slice_1q)
+
+    # Run rank 0 (sees only yi=0) and rank 1 (sees only yi=1) independently as in multi-process GPU.
+    for rank_yi, expected_valid in ((0, 4), (1, 3)):
+        dev = f"gpu_{rank_yi}"
+        dev_coords = {dev: (0, rank_yi)}
+        data = np.arange(nq * ml * width, dtype=np.complex128).reshape(nq, ml, width) + 100 * rank_yi
+        u = SimpleNamespace(
+            shape=(nq, ml, width * 2),
+            addressable_shards=[SimpleNamespace(device=dev, data=data)],
+        )
+        C_host = SimpleNamespace(
+            dtype=np.complex128,
+            q_shards={q: {dev: np.zeros((1, ml, nl), dtype=np.complex128)} for q in range(nq)},
+        )
+        isdf_core._write_cct_tile_to_q_host_spill(
+            C_host, u, mu_tiles_beta, dev_coords, nl, delete=False,
+        )
+        # Neither rank took the divergent write_q_host_subtile path!
+        assert subtile_calls == []
+        # Valid columns copied identically; padding slot on yi=1 remains 0.
+        for q in range(nq):
+            np.testing.assert_array_equal(
+                C_host.q_shards[q][dev][0, :, :expected_valid],
+                data[q, :, :expected_valid],
+            )
+            if expected_valid < nl:
+                np.testing.assert_array_equal(C_host.q_shards[q][dev][0, :, expected_valid:], 0.0)
+
+    # Both ranks executed the exact same full-width _dynamic_slice_1q calls (q=0,1 with width=4).
+    assert slice_calls == [(0, width), (1, width), (0, width), (1, width)]
