@@ -383,7 +383,7 @@ pass count. On packed bispinor routes, static photon `V_packed`/`W_packed`
 | head wings | `n_ends` gathered endpoint blocks `16·N_k·n_s·block·N_b` | `head_wing_mu_block` (fixed tile, `>= 16`) | — |
 | exciton_bands `C_q` | `P_R` + update + one ψ chunk and `Pk` | `build_cq_q_chunk` (fixed tile) | — |
 | htransform `R` images | `f(H)_R`, `L_R`: `16·N_k·N_B·(N_B + N_T)/P`; int16 WS codes `2·N_k·N_B·(N_B + N_T)/P` | `fh_interp.build_fH_R`, `node_pair_table`, tie-mask compiled | warns and admits |
-| BSE coarse→fine W & `W_R` | real `f64` `W_R` (`8·N_k·μ²/P`), streamed `srlr` (`output='R'`), fused `factorized_v`, outer trial chunks when `2·B·V_X > TILE_BYTES` | `make_w_densifier` (`TILE_BYTES`), `densify_w`, `plan_w_blocks` | warns and admits |
+| BSE coarse→fine W & `W_R` | real `f64` `W_R` (`8·N_k·μ²/P`), streamed `srlr` (`output='R'`), always-on fused factorized exchange (TDA & full BSE, zero hoisted `M`), outer trial chunks when `2·B·V_X > TILE_BYTES` | `make_w_densifier` (`TILE_BYTES`), `densify_w`, `plan_w_blocks` | warns and admits |
 | downfold & restart I/O | hoisted parent Gram, `SlabIO.open_prefetch` for `V_q`/`W0`, G-chunked `zeta_q.h5`, `early_alloc` + `async_contig` restart writes | `build_downfold_memory_plan`, `SlabIO` | streams `<= 256 MiB` strips |
 
 **Secondary & metadata footprints:**

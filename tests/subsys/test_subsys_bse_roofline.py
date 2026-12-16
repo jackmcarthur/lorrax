@@ -66,11 +66,12 @@ def _place_bse(f: dict, mesh: Mesh) -> dict:
         psi_c_Y=wf.put(f["psi_c"], mesh, P(None, None, None, "y")),
         psi_v_X=wf.put(f["psi_v"], mesh, P(None, None, None, "x")),
         psi_v_Y=wf.put(f["psi_v"], mesh, P(None, None, None, "y")),
+        psi_c_Y_cX=wf.put(f["psi_c"], mesh, P(None, "x", None, "y")),
+        psi_v_X_vY=wf.put(f["psi_v"], mesh, P(None, "y", None, "x")),
         eps_c=wf.put_rep(f["eps_c"], mesh), eps_v=wf.put_rep(f["eps_v"], mesh),
         W_R=wf.put(f["W_R"], mesh, P("x", "y", None, None, None)),
         V_q0=wf.put(f["V_q0"], mesh, P("x", "y")),
         V_q_full=wf.put(f["V_q_full"], mesh, P("x", "y", None, None, None)),
-        M=wf.put(f["M"], mesh, P(None, "x", "y", None)),
     )
 
 
@@ -119,13 +120,14 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
         def _ref_V(x, xb=None, s=None):
             S = np.einsum("kcvN,bcvk->bN", f["M"].conj(), x) + (0.0 if xb is None else s[:, None] * np.einsum("kcvN,bcvk->bN", f["M"], xb))
             return np.einsum("kcvM,bM->bcvk", f["M"], (S * (wx / np.sqrt(f["nk"]))) @ f["V_q0"].T) / np.sqrt(f["nk"])
-        ops = (d["psi_c_X"], d["psi_c_Y"], d["psi_v_X"], d["psi_v_Y"], d["eps_c"], d["eps_v"], d["W_R"], d["V_q0"], d["M"])
+        ops_tda = (d["psi_c_X"], d["psi_v_Y"], d["psi_c_Y_cX"], d["psi_v_X_vY"], d["eps_c"], d["eps_v"], d["W_R"], d["V_q0"])
+        ops_pair = (d["psi_c_X"], d["psi_c_Y"], d["psi_v_X"], d["psi_v_Y"], d["eps_c"], d["eps_v"], d["W_R"], d["V_q0"])
         with F.xla_reference():
-            np.testing.assert_allclose(wf.gather(B.build_bse_stack_matvec(mesh2x2, *f["kgrid"], kernel="rpa")(X_dev, *ops)), de * X_np + _ref_V(X_np), atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(wf.gather(B.build_bse_stack_matvec(mesh2x2, *f["kgrid"], kernel="rpa")(X_dev, *ops_tda)), de * X_np + _ref_V(X_np), atol=1e-12, rtol=1e-12)
             Xw = w_np[None] * X_np
-            np.testing.assert_allclose(wf.gather(B.build_bse_stack_matvec(mesh2x2, *f["kgrid"], kernel="bse", occupations=True)(X_dev, *ops, w_dev)), de * X_np + w_np[None] * (_ref_V(Xw) - _w_ref_A(Xw, f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"])), atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(wf.gather(B.build_bse_stack_matvec(mesh2x2, *f["kgrid"], kernel="bse", occupations=True)(X_dev, *ops_tda, w_dev)), de * X_np + w_np[None] * (_ref_V(Xw) - _w_ref_A(Xw, f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"])), atol=1e-12, rtol=1e-12)
             s_np = np.array([1.0, -1.0, 1.0], np.complex128)
-            np.testing.assert_allclose(wf.gather(B.build_bse_stack_pair_matvec(mesh2x2, *f["kgrid"], kernel="bse", occupations=True)(X_dev, wf.put_rep(s_np, mesh2x2), *ops, w_dev)), de * X_np + w_np[None] * (_ref_V(Xw, Xw.conj(), s_np) - (_w_ref_A(Xw, f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"]) + s_np[:, None, None, None] * _w_ref_B(Xw.conj(), f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"]))), atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(wf.gather(B.build_bse_stack_pair_matvec(mesh2x2, *f["kgrid"], kernel="bse", occupations=True)(X_dev, wf.put_rep(s_np, mesh2x2), *ops_pair, w_dev)), de * X_np + w_np[None] * (_ref_V(Xw, Xw.conj(), s_np) - (_w_ref_A(Xw, f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"]) + s_np[:, None, None, None] * _w_ref_B(Xw.conj(), f["psi_c"], f["psi_v"], f["W_R"], f["kgrid"]))), atol=1e-12, rtol=1e-12)
 
     # 2. Real float64 W_R auto-detection + inverted multi-block parity across fused/outer/xla routes
     kg = (3, 2, 1); nk, nc, nv, ns, mu = 6, 4, 2, 2, 24
@@ -135,7 +137,9 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
     W_c_dev = wf.put(W_c, mesh2x2, P("x", "y", None, None, None))
     assert B.maybe_real_w_r(W_c_dev, mesh2x2).dtype == jnp.float64
     assert B.maybe_real_w_r(wf.put(W_real + 0.2j * W_real, mesh2x2, P("x", "y", None, None, None)), mesh2x2).dtype == jnp.complex128
-    ops_w = (wf.put(pc, mesh2x2, P(None, None, None, "x")), wf.put(pc, mesh2x2, P(None, None, None, "y")), wf.put(pv, mesh2x2, P(None, None, None, "x")), wf.put(pv, mesh2x2, P(None, None, None, "y")), wf.put_rep(np.zeros((nk, nc)), mesh2x2), wf.put_rep(np.zeros((nk, nv)), mesh2x2), W_c_dev, wf.put(np.zeros((mu, mu), np.complex128), mesh2x2, P("x", "y")), wf.put(np.zeros((nk, nc, nv, mu), np.complex128), mesh2x2, P(None, "x", "y", None)))
+    ec_z, ev_z, v_z = wf.put_rep(np.zeros((nk, nc)), mesh2x2), wf.put_rep(np.zeros((nk, nv)), mesh2x2), wf.put(np.zeros((mu, mu), np.complex128), mesh2x2, P("x", "y"))
+    ops_w_tda = (wf.put(pc, mesh2x2, P(None, None, None, "x")), wf.put(pv, mesh2x2, P(None, None, None, "y")), wf.put(pc, mesh2x2, P(None, "x", None, "y")), wf.put(pv, mesh2x2, P(None, "y", None, "x")), ec_z, ev_z, W_c_dev, v_z)
+    ops_w_pair = (wf.put(pc, mesh2x2, P(None, None, None, "x")), wf.put(pc, mesh2x2, P(None, None, None, "y")), wf.put(pv, mesh2x2, P(None, None, None, "x")), wf.put(pv, mesh2x2, P(None, None, None, "y")), ec_z, ev_z, W_c_dev, v_z)
     X3_d = wf.put(X3, mesh2x2, P(None, "x", "y", None))
     ref_tda = -_w_ref_A(X3, pc, pv, W_c, kg)
     forced = lambda *a, **k: "forced"
@@ -146,11 +150,11 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
     ):
         with F.xla_reference(), wf.patched(B, **rpatch, **mpatch), wf.patched(tiles, **tpatch):
             mv = B.build_bse_stack_matvec(mesh2x2, *kg, kernel="bse")
-            assert wf.rel_err(wf.gather(mv(X3_d, *ops_w)), ref_tda) <= 1e-13
+            assert wf.rel_err(wf.gather(mv(X3_d, *ops_w_tda)), ref_tda) <= 1e-13
             if route == "fused":
                 W_f64 = wf.put(W_real, mesh2x2, P("x", "y", None, None, None))
                 s_np = np.array([1.0, -1.0, 1.0], np.complex128)
-                gp = B.build_bse_stack_pair_matvec(mesh2x2, *kg, kernel="bse")(X3_d, wf.put_rep(s_np, mesh2x2), *(ops_w[:6] + (W_f64,) + ops_w[7:]))
+                gp = B.build_bse_stack_pair_matvec(mesh2x2, *kg, kernel="bse")(X3_d, wf.put_rep(s_np, mesh2x2), *(ops_w_pair[:6] + (W_f64,) + ops_w_pair[7:]))
                 assert wf.rel_err(wf.gather(gp), -(_w_ref_A(X3, pc, pv, W_real, kg) + s_np[:, None, None, None] * _w_ref_B(X3.conj(), pc, pv, W_real, kg))) <= 1e-13
 
     # 3. Sharded D_head parity & HLO + w_r_static_real zero-sync + CUDA active_devsize
@@ -158,7 +162,7 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
     d4 = _place_bse(f4, mesh2x2)
     X4 = wf.cgrand(rng, 3, 4, 4, 4); D_h = wf.cgrand(rng, 4, 4, 4, 3) * 0.1
     Mh = rng.standard_normal((3, 3)); Mh = Mh @ Mh.T + 0.3 * np.eye(3)
-    ops4 = (d4["psi_c_X"], d4["psi_c_Y"], d4["psi_v_X"], d4["psi_v_Y"], wf.put_rep(np.zeros((4, 4)), mesh2x2), wf.put_rep(np.zeros((4, 4)), mesh2x2), d4["W_R"], wf.put(np.zeros((8, 8), np.complex128), mesh2x2, P("x", "y")), wf.put(np.zeros((4, 4, 4, 8), np.complex128), mesh2x2, P(None, "x", "y", None)))
+    ops4 = (d4["psi_c_X"], d4["psi_v_Y"], d4["psi_c_Y_cX"], d4["psi_v_X_vY"], wf.put_rep(np.zeros((4, 4)), mesh2x2), wf.put_rep(np.zeros((4, 4)), mesh2x2), d4["W_R"], wf.put(np.zeros((8, 8), np.complex128), mesh2x2, P("x", "y")))
     D_sh, D_rep, M_dev, X4_d = wf.put(D_h, mesh2x2, P(None, "x", "y", None)), wf.put_rep(D_h, mesh2x2), wf.put_rep(Mh, mesh2x2), wf.put(X4, mesh2x2, P(None, "x", "y", None))
     wx2 = exchange_spin_weight(2, "singlet")
     ref_h = np.einsum("kcva,ba->bcvk", D_h, (np.einsum("kcva,bcvk->ba", D_h.conj(), X4) * (wx2 / 2.0)) @ Mh.T) / 2.0
@@ -187,7 +191,7 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
         f1 = _bse_fixture(314, ns=1, kgrid=(2, 1, 1), nc=4, nv=4, mu=4)
         d1 = _place_bse(f1, mesh2x2)
         mv1 = B.build_bse_stack_matvec(mesh2x2, 2, 1, 1)
-        jpr = jax.make_jaxpr(mv1)(wf.put(wf.cgrand(rng, 1, 4, 4, 2), mesh2x2, sh.X.spec), d1["psi_c_X"], d1["psi_c_Y"], d1["psi_v_X"], d1["psi_v_Y"], d1["eps_c"], d1["eps_v"], d1["W_R"], d1["V_q0"], d1["M"])
+        jpr = jax.make_jaxpr(mv1)(wf.put(wf.cgrand(rng, 1, 4, 4, 2), mesh2x2, sh.X.spec), d1["psi_c_X"], d1["psi_v_Y"], d1["psi_c_Y_cX"], d1["psi_v_X_vY"], d1["eps_c"], d1["eps_v"], d1["W_R"], d1["V_q0"])
         assert not any(eq.primitive.name == "scan" for eq in jpr.jaxpr.eqns)
     da = wf.cgrand(rng, 3, 8, 4, 4); da_d = wf.put(da, mesh2x2, P(None, None, "x", "y"))
     db0 = build_dipole_vector_bse(da_d, n_cond_pad=4, n_val_pad=4)
@@ -227,7 +231,7 @@ def test_bse_ring_comm_physical_rpa_snapshot_unified_outer_and_finite_q(mesh2x2)
 
     # 1. Folded RPA + density snapshot (plain & scatter)
     rpa = build_bse_ring_matvec_full(mesh2x2, *f["kgrid"], include_W=False, screening=True)
-    got_rpa = wf.gather(rpa(XY_dev, d["psi_c_X"], d["psi_c_Y"], d["psi_v_X"], d["psi_v_Y"], d["eps_c"], d["eps_v"], d["W_R"], d["V_q0"], d["M"]))
+    got_rpa = wf.gather(rpa(XY_dev, d["psi_c_X"], d["psi_c_Y"], d["psi_v_X"], d["psi_v_Y"], d["eps_c"], d["eps_v"], d["W_R"], d["V_q0"]))
     de = f["eps_c"].T[None, :, None, :] - f["eps_v"].T[None, None, :, :]
     V_xy = np.einsum("kcvM,bM->bcvk", f["M"], (np.einsum("kcvN,bcvk->bN", f["M"].conj(), X_np + Y_np) * (wx / np.sqrt(f["nk"]))) @ f["V_q0"].T) / np.sqrt(f["nk"])
     np.testing.assert_allclose(got_rpa, np.stack([de * X_np + V_xy, -de * Y_np - V_xy], 0), atol=1e-12)
@@ -260,13 +264,18 @@ def test_bse_ring_comm_physical_rpa_snapshot_unified_outer_and_finite_q(mesh2x2)
         dqp = WE.build_finite_q_data(d, q, mesh2x2, physical_branches=True)
         idx_p = WE._roll_k_index((-q[0], -q[1], -q[2]), *f["kgrid"])
         np.testing.assert_allclose(wf.gather(dqp["V_q0"]), f["V_q_full"][:, :, q[0], q[1], q[2]], atol=1e-14)
-        np.testing.assert_allclose(wf.gather(dqp["M"]), np.einsum("kcsm,kvsm->kcvm", f["psi_c"][idx_p].conj(), f["psi_v"]), atol=1e-13)
-        np.testing.assert_allclose(wf.gather(dqp["M_A"]), np.einsum("kcsm,kvsm->kcvm", f["psi_c"], f["psi_v"][idx_p].conj()), atol=1e-13)
+        assert "M" not in dqp and "M_A" not in dqp
+        if q == (0, 0, 0):
+            assert dqp["psi_c_X"] is d["psi_c_X"] and dqp["psi_v_A_X"] is d["psi_v_X"]
+        np.testing.assert_allclose(wf.gather(dqp["psi_c_X"]), f["psi_c"][idx_p], atol=1e-14)
+        np.testing.assert_allclose(wf.gather(dqp["psi_v_A_X"]), f["psi_v"][idx_p], atol=1e-14)
         dqf = WE.build_finite_q_data(d, q, mesh2x2, physical_branches=False)
         idx_f = WE._roll_k_index(q, *f["kgrid"])
+        assert "M" not in dqf
         np.testing.assert_allclose(wf.gather(dqf["psi_c_X"]), f["psi_c"][idx_f].conj(), atol=1e-14)
-        np.testing.assert_allclose(wf.gather(dqf["M"]), np.einsum("kcsm,kvsm->kcvm", f["psi_c"][idx_f], f["psi_v"].conj()), atol=1e-13)
-    assert WE._finite_q_physical_fn.cache_info().hits >= 3 and WE._finite_q_folded_fn.cache_info().hits >= 3
+        np.testing.assert_allclose(wf.gather(dqf["psi_v_X"]), f["psi_v"].conj(), atol=1e-14)
+    # q=(0,0,0) takes the zero-copy Gamma alias; the 3 shifted q-points hit the cached program (1 miss + 2 hits).
+    assert WE._finite_q_physical_fn.cache_info().hits >= 2 and WE._finite_q_folded_fn.cache_info().hits >= 3
 
 
 # ---------------------------------------------------------------------------
@@ -311,13 +320,13 @@ def test_bse_davidson_two_tier_auto_plan_exact_diag_occ_and_w12_warm_start(mesh2
     d = _place_bse(f, mesh2x2)
     dsh = NamedSharding(mesh2x2, P("x", "y", None))
     W0_d = wf.put(0.5 * (f["W_R"][:, :, 0, 0, 0] + f["W_R"][:, :, 0, 0, 0].conj().T), mesh2x2, P("x", "y"))
-    d_r = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["M"], d["V_q0"], f["nk"], sharding=dsh, memo=False, complex_out=False)
-    d_c = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["M"], d["V_q0"], f["nk"], sharding=dsh, memo=False, complex_out=True)
+    d_r = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["psi_c_Y_cX"], d["psi_v_X_vY"], d["V_q0"], f["nk"], sharding=dsh, memo=False, complex_out=False)
+    d_c = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["psi_c_Y_cX"], d["psi_v_X_vY"], d["V_q0"], f["nk"], sharding=dsh, memo=False, complex_out=True)
     np.testing.assert_allclose(wf.gather(d_r), np.real(wf.gather(d_c)), rtol=1e-13, atol=1e-13)
     assert H.bse_diagonal_precond(d["eps_c"], d["eps_v"], sharding=dsh, diag_H=d_r, olsen=True).apply.func is H.bse_diagonal_precond(d["eps_c"], d["eps_v"], sharding=dsh, diag_H=d_r, olsen=True).apply.func
     w_occ = np.full((4, 4, 4), 0.75); w_occ[0, 3, :] = 0.0; w_occ[1, 3, 0] = 0.0
     w_d = wf.put(w_occ, mesh2x2, P("x", "y", None))
-    d_fold = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["M"], d["V_q0"], f["nk"], sharding=dsh, memo=False, occupation_weights=w_d)
+    d_fold = H.build_bse_exact_diagonal(d["eps_c"], d["eps_v"], d["psi_c_X"], d["psi_v_Y"], W0_d, d["psi_c_Y_cX"], d["psi_v_X_vY"], d["V_q0"], f["nk"], sharding=dsh, memo=False, occupation_weights=w_d)
     d_ref = H.occupation_diagonal(d_r, d["eps_c"], d["eps_v"], w_d, sharding=dsh)
     np.testing.assert_allclose(wf.gather(d_fold), wf.gather(d_ref), rtol=1e-14, atol=1e-14)
     assert np.all(wf.gather(d_fold)[w_occ == 0.0] == BP.MASKED_PAIR_RY)
@@ -550,7 +559,7 @@ def test_bse_gmres_w_omega_chain_w_ladder_and_head_resolvent(mesh2x2):
     init_c, step_c = WOC._get_chain_step(rpa_s, sh, m=16, p=2, reorth_passes=2, x_shape=(2, 2, 2, 2), x_dtype=jnp.complex128)
     V0c, W0c, Q0c = init_c(wf.put(np.zeros((2, 2, 2, 2), np.complex128), mesh2x2, sh.X.spec))
     Tr0 = wf.put_rep(np.eye(2, dtype=np.complex128), mesh2x2)
-    hlo_st = step_c.lower(V0c, W0c, Tr0, Q0c, Tr0, np.int32(3), wf.put(np.ones((1, 2, 2, 2), np.complex128), mesh2x2, sh.X.spec), (ds["psi_c_X"], ds["psi_c_Y"], ds["psi_v_X"], ds["psi_v_Y"], ds["eps_c"], ds["eps_v"], ds["W_R"], ds["V_q0"], ds["M"])).compile().as_text()
+    hlo_st = step_c.lower(V0c, W0c, Tr0, Q0c, Tr0, np.int32(3), wf.put(np.ones((1, 2, 2, 2), np.complex128), mesh2x2, sh.X.spec), (ds["psi_c_X"], ds["psi_c_Y"], ds["psi_v_X"], ds["psi_v_Y"], ds["eps_c"], ds["eps_v"], ds["W_R"], ds["V_q0"])).compile().as_text()
     assert "while(" not in hlo_st
 
     # 3. w_ladder: dyson_close <= 2 ppermutes, traced c0 1 compile & 0 acc all-gather, multi-shift Krylov >= 2x matvec cut
@@ -795,8 +804,8 @@ def test_bse_absorption_noeh_bse_io_torus_unfold_and_w12_wfn_threading(mesh2x2, 
         mv_t = build_bse_stack_matvec(m1, 2, 2, 2, kernel="bse", exchange_channel="singlet")
         eye_t = wf.put(np.eye(32, dtype=np.complex128).reshape(32, 2, 2, 8), m1, P(None, "x", "y", None))
         for iq in range(3):
-            ev1 = np.linalg.eigvalsh(np.asarray(mv_t(eye_t, cX[iq], cY[iq], dt["psi_v_X"], dt["psi_v_Y"], ecQ[iq], dt["eps_v"], dt["W_R"], dt["V_q0"], wf.put(np.einsum("kcsm,kvsm->kcvm", np.asarray(cX[iq]).conj(), ft["psi_v"]), m1, P(None, "x", "y", None)))).reshape(32, 32).T) * RYD_TO_EV
-            ev2 = np.linalg.eigvalsh(np.asarray(mv_t(eye_t, cXr[iq], cYr[iq], dt["psi_v_X"], dt["psi_v_Y"], ecQr[iq], dt["eps_v"], dt["W_R"], dt["V_q0"], wf.put(np.einsum("kcsm,kvsm->kcvm", np.asarray(cXr[iq]).conj(), ft["psi_v"]), m1, P(None, "x", "y", None)))).reshape(32, 32).T) * RYD_TO_EV
+            ev1 = np.linalg.eigvalsh(np.asarray(mv_t(eye_t, cX[iq], dt["psi_v_Y"], wf.put(np.asarray(cY[iq]), m1, P(None, "x", None, "y")), dt["psi_v_X_vY"], ecQ[iq], dt["eps_v"], dt["W_R"], dt["V_q0"])).reshape(32, 32).T) * RYD_TO_EV
+            ev2 = np.linalg.eigvalsh(np.asarray(mv_t(eye_t, cXr[iq], dt["psi_v_Y"], wf.put(np.asarray(cYr[iq]), m1, P(None, "x", None, "y")), dt["psi_v_X_vY"], ecQr[iq], dt["eps_v"], dt["W_R"], dt["V_q0"])).reshape(32, 32).T) * RYD_TO_EV
             assert float(np.max(np.abs(ev1 - ev2))) <= 1e-12
     assert "fig.tight_layout()" not in (REPO / "src/bse/exciton_bands.py").read_text("utf-8")
     exb._MPL_STATE.update(thread=None, plt=None, err=None); exb._start_mpl_preimport()

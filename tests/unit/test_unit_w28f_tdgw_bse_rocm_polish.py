@@ -113,8 +113,6 @@ def test_w28f_2_bse_ring_comm_nontda_multitile_vma_and_parity(monkeypatch):
     sh_psi_y = NamedSharding(mesh, P(None, None, None, "y"))
     sh_rep = NamedSharding(mesh, P())
     sh_xf = NamedSharding(mesh, P(None, None, "x", "y", None))
-    M_r = np.einsum("kcsm,kvsm->kcvm", psi_c.conj(), psi_v)
-    M_a = np.einsum("kvsm,kcsm->kcvm", psi_v_A.conj(), psi_c_A)
 
     payload = {
         "psi_c_X": jax.device_put(psi_c, sh_psi_x),
@@ -125,8 +123,6 @@ def test_w28f_2_bse_ring_comm_nontda_multitile_vma_and_parity(monkeypatch):
         "psi_c_A_Y": jax.device_put(psi_c_A, sh_psi_y),
         "psi_v_A_X": jax.device_put(psi_v_A, sh_psi_x),
         "psi_v_A_Y": jax.device_put(psi_v_A, sh_psi_y),
-        "M": jax.device_put(M_r, sh.M),
-        "M_A": jax.device_put(M_a, sh.M),
         "eps_c": jax.device_put(eps_c, sh_rep),
         "eps_v": jax.device_put(eps_v, sh_rep),
         "eps_c_A": jax.device_put(eps_c, sh_rep),

@@ -628,14 +628,13 @@ def test_gate5_bse_blocked_w_term_real_f64_and_bounded_temp(mesh2x2):
                 args = (
                     _sds(mesh2x2, (n_trials, n_c, n_v, nk), P(None, "x", "y", None)),
                     _sds(mesh2x2, (nk, n_c, ns, n_mu), P(None, None, None, "x")),
-                    _sds(mesh2x2, (nk, n_c, ns, n_mu), P(None, None, None, "y")),
-                    _sds(mesh2x2, (nk, n_v, ns, n_mu), P(None, None, None, "x")),
                     _sds(mesh2x2, (nk, n_v, ns, n_mu), P(None, None, None, "y")),
+                    _sds(mesh2x2, (nk, n_c, ns, n_mu), P(None, "x", None, "y")),
+                    _sds(mesh2x2, (nk, n_v, ns, n_mu), P(None, "y", None, "x")),
                     _sds(mesh2x2, (nk, n_c), P(None, None), jnp.float64),
                     _sds(mesh2x2, (nk, n_v), P(None, None), jnp.float64),
                     _sds(mesh2x2, (n_mu, n_mu) + kg, P("x", "y", None, None, None), w_dtype),
                     _sds(mesh2x2, (n_mu, n_mu), P("x", "y")),
-                    _sds(mesh2x2, (nk, n_c, n_v, n_mu), P(None, "x", "y", None)),
                 )
                 mv = B.build_bse_stack_matvec(mesh2x2, *kg, kernel="bse")
                 return compiled_peak_summary(mv.lower(*args).compile(), name=f"bse_{n_mu}_{w_dtype}")

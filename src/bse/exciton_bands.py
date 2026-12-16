@@ -146,7 +146,7 @@ _DEFERRED_EXPORTS = frozenset({
     "load_bse_data_from_restart_sharded", "decimate_W_q_to_subgrid",
     "w_pair_embedding", "resolve_w_head_densify", "PAD_EPS_GUARD_RY",
     "_find_restart_file", "create_mesh_xy_from_flags", "make_bse_shardings",
-    "compute_pair_amplitude", "exchange_tiles", "exchange_tile_momentum",
+    "exchange_tiles", "exchange_tile_momentum",
     "path_routes", "apply_eqp_to_bse_window", "require_valence_pad_guard",
     "vq_interp", "deck_flag_rows", "exb_method_rows", "exb_parameter_rows",
     "exciton_band_results_lines", "galerkin_rows", "locality_rows",
@@ -166,7 +166,7 @@ if TYPE_CHECKING:
     load_bse_data_from_restart_sharded = decimate_W_q_to_subgrid = _LAZY
     w_pair_embedding = resolve_w_head_densify = PAD_EPS_GUARD_RY = _LAZY
     _find_restart_file = create_mesh_xy_from_flags = make_bse_shardings = _LAZY
-    compute_pair_amplitude = exchange_tiles = exchange_tile_momentum = _LAZY
+    exchange_tiles = exchange_tile_momentum = _LAZY
     path_routes = apply_eqp_to_bse_window = require_valence_pad_guard = _LAZY
     vq_interp = deck_flag_rows = exb_method_rows = exb_parameter_rows = _LAZY
     exciton_band_results_lines = galerkin_rows = locality_rows = _LAZY
@@ -199,7 +199,6 @@ def _load_deps():
     from .bse_io import (load_bse_data_from_restart_sharded, decimate_W_q_to_subgrid,
                          w_pair_embedding, resolve_w_head_densify, PAD_EPS_GUARD_RY)
     from .bse_ring_comm import create_mesh_xy_from_flags, make_bse_shardings
-    from .bse_preconditioner import compute_pair_amplitude
     from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
     from .bse_window import (apply_eqp_to_bse_window, require_valence_pad_guard)
     from . import vq_interp
@@ -450,30 +449,32 @@ def _periodic_dq_norm(q_curr, q_prev) -> float:
 
 
 def _q_row_payload_kernel(mesh_xy: Mesh, has_head: bool, has_partner: bool):
-    """Fused, cached per-Q slice + pair-amplitude kernel (replaces 5–8 jits/Q)."""
+    """Fused, cached per-Q slice + factorized conduction slice kernel."""
     _load_deps()
     key = ("q_row_payload", _mesh_key(mesh_xy), bool(has_head), bool(has_partner))
     if key in _EXB_KERNELS:
         return _EXB_KERNELS[key]
     sh = make_bse_shardings(mesh_xy)
-    out_sh = ((sh.psi_x, sh.psi_y, sh.eps, sh.V, sh.M)
+    sh_c_yx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    out_sh = ((sh.psi_x, sh.psi_y, sh_c_yx, sh.eps, sh.V)
               + ((NamedSharding(mesh_xy, P()),) if has_head else ())
               + ((sh.psi_x, sh.psi_y, sh.eps) if has_partner else ()))
 
     @partial(jax.jit, out_shardings=out_sh)
-    def _slice_and_pair(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra):
+    def _slice_row(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, i, *extra):
         c_X = lax.dynamic_index_in_dim(psi_cQ_X, i, 0, keepdims=False)
+        c_Y = lax.dynamic_index_in_dim(psi_cQ_Y, i, 0, keepdims=False)
         return (
             c_X,
-            lax.dynamic_index_in_dim(psi_cQ_Y, i, 0, keepdims=False),
+            c_Y,
+            lax.with_sharding_constraint(c_Y, sh_c_yx),
             lax.dynamic_index_in_dim(eps_cQ, i, 0, keepdims=False),
             lax.dynamic_index_in_dim(V_Q, i, 0, keepdims=False),
-            compute_pair_amplitude(c_X, psi_v_X),
             *(lax.dynamic_index_in_dim(a, i, 0, keepdims=False) for a in extra),
         )
 
-    _EXB_KERNELS[key] = _slice_and_pair
-    return _slice_and_pair
+    _EXB_KERNELS[key] = _slice_row
+    return _slice_row
 
 
 def _ongrid_q_torus_map(Qpath: np.ndarray, nkx: int, nky: int, nkz: int,
@@ -1169,6 +1170,14 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         has_head = D_head is not None
         has_partner = partner is not None
         row_kernel = _q_row_payload_kernel(mesh_xy, has_head, has_partner)
+        sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+        v_slice_key = ("v_x_vy_slice", _mesh_key(mesh_xy))
+        if v_slice_key not in _EXB_KERNELS:
+            _EXB_KERNELS[v_slice_key] = jax.jit(
+                lambda pv: lax.with_sharding_constraint(pv, sh_v_xy),
+                out_shardings=sh_v_xy,
+            )
+        psi_v_X_vY = None if has_partner else _EXB_KERNELS[v_slice_key](psi_v_X)
         extra_args = ((M_Q,) if has_head else ()) + (
             (partner["psi_vQ_X"], partner["psi_vQ_Y"], partner["eps_vQ"])
             if has_partner else ())
@@ -1210,11 +1219,13 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                 else:
                     row_warm = None
                 i = device_put_process_local(np.int32(iQ), rep)
-                sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
-                c_X, c_Y, eps_c, v_q, M = sliced[:5]
-                payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y, eps_c=eps_c, V_q0=v_q,
+                sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, i, *extra_args)
+                c_X, c_Y, c_Y_cX, eps_c, v_q = sliced[:5]
+                payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y,
+                               psi_c_Y_cX=c_Y_cX, psi_v_X_vY=psi_v_X_vY,
+                               eps_c=eps_c, V_q0=v_q,
                                psi_v_X=psi_v_X, psi_v_Y=psi_v_Y, eps_v=eps_v, W_R=W_R,
-                               W_q=None, M=M, _W_q0_for_precond=W_q0)
+                               W_q=None, _W_q0_for_precond=W_q0)
                 pos = 5
                 if has_head:
                     payload["head_tensor"] = (D_head, sliced[pos])

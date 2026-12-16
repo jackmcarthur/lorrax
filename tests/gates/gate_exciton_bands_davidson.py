@@ -67,11 +67,10 @@ def _dense_lowest(mesh, ops):
     X = put(np.eye(n, dtype=complex).reshape(n, NC, NV, nk), P(None, "x", "y", None))
     out = []
     for q in range(NQ):
-        M = np.einsum("kcsm,kvsm->kcvm", np.conj(ops["pc"][q]), ops["pv"])
-        HX = mv(X, put(ops["pc"][q], P(None, None, None, "x")), put(ops["pc"][q], P(None, None, None, "y")),
-                put(ops["pv"], P(None, None, None, "x")), put(ops["pv"], P(None, None, None, "y")),
+        HX = mv(X, put(ops["pc"][q], P(None, None, None, "x")), put(ops["pv"], P(None, None, None, "y")),
+                put(ops["pc"][q], P(None, "x", None, "y")), put(ops["pv"], P(None, "y", None, "x")),
                 put(ops["ec"][q], P()), put(ops["ev"], P()), put(ops["W_R"], P("x", "y", None, None, None)),
-                put(ops["V"][q], P("x", "y")), put(M, P(None, "x", "y", None)))
+                put(ops["V"][q], P("x", "y")))
         H = np.asarray(multihost_utils.process_allgather(HX, tiled=True)).reshape(n, n).T
         out.append(np.linalg.eigvalsh(0.5 * (H + H.conj().T))[:N_EIG])
     return np.stack(out)

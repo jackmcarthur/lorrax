@@ -260,8 +260,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 wfns, V_q, w0_src, meta=meta, mesh_xy=mesh_xy,
                 whead_rpa_0=prepared["whead_rpa_0"],
                 cell_volume=float(meta.cell_volume),
-                include_w=True, load_v_full=False, load_v_qirr=True,
-                hoist_m=False)
+                include_w=True, load_v_full=False, load_v_qirr=True)
             if w0_vals is not None and isinstance(w0_vals, jax.Array) and not w0_vals.is_deleted():
                 w0_vals.delete()
             del w0_vals, w0_src
@@ -277,7 +276,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 str(tensors_filename), n_val=None, n_cond=None, mesh_xy=mesh_xy,
                 input_file=config.input_file, inject_head=False, inject_w_head=True,
                 q0_head="diagonal", load_v_full=False, load_v_qirr=True,
-                native_grid_only=True, need_W=True, hoist_m=False,
+                native_grid_only=True, need_W=True,
                 exchange_channel="singlet", w_series="w_rpa")
             ensure_W_R(bse_data, True, mesh_xy, consume_W_q=True)
 
@@ -448,7 +447,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                         wfns, V_q, w0_src, meta=meta, mesh_xy=mesh_xy,
                         whead_rpa_0=prepared["whead_rpa_0"],
                         cell_volume=float(meta.cell_volume),
-                        include_w=True, load_v_full=False, hoist_m=False)
+                        include_w=True, load_v_full=False)
                     if w0_vals is not None and isinstance(w0_vals, jax.Array) and not w0_vals.is_deleted():
                         w0_vals.delete()
                 live_dipole = extract_live_head_dipole(

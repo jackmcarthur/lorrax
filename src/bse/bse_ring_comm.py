@@ -321,8 +321,8 @@ def make_bse_shardings(mesh_xy: Mesh) -> SimpleNamespace:
         X_full=NamedSharding(mesh_xy, P(None, None, "x", "y", None)),
         psi_x=NamedSharding(mesh_xy, P(None, None, None, "x")),
         psi_y=NamedSharding(mesh_xy, P(None, None, None, "y")),
-        # The exchange pair amplitude M (k, c, v, μ): transitions tiled like X
-        # (c on x, v on y), μ whole -- 1/P per rank, one copy for both legs.
+        # Transition-tiled auxiliary layout (k, c, v, a): c on x, v on y
+        # (used by D_head and tdagw).
         M=NamedSharding(mesh_xy, P(None, "x", "y", None)),
         V=NamedSharding(mesh_xy, P("x", "y")),
         W=NamedSharding(mesh_xy, P("x", "y", None, None, None)),
@@ -374,7 +374,8 @@ def _encode_V_density(
         )
         psi_c_slice = lax.dynamic_slice_in_dim(psi_c_Y, c_start_local, c_chunk, axis=1)
 
-    X_v = lax.all_gather(X, "y", axis=2, tiled=True) if py > 1 else X
+    X_v = (jnp.moveaxis(lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True), 0, 2)
+           if py > 1 else X)
     S_local = _factorized_v_encode_local(X_v, psi_v_Y, psi_c_slice, out_dtype)
     S_total = ordered_psum(S_local, axis_name="x") if px > 1 else S_local
     return (S_total / sqrt_nk) * exchange_spin_weight(nspinor, exchange_channel)
@@ -382,23 +383,38 @@ def _encode_V_density(
 
 def apply_V_ring(
     X: jax.Array,
+    psi_c_X: jax.Array,
     psi_c_Y: jax.Array,
+    psi_v_X: jax.Array,
     psi_v_Y: jax.Array,
-    M: jax.Array,
     V_q0: jax.Array,
     nk: int,
     px: int,
     py: int,
     exchange_channel: str = "singlet",
 ) -> jax.Array:
-    # ``M`` (nk, c_loc, v_loc, μ): hoisted decode-side exchange pair amplitude
-    # ``Σ_s conj(ψ_c^X) ψ_v^X`` in transition layout ``sh.M`` (c on x, v on y,
-    # μ whole), so the decode below is rank-local.
+    """Factorized ring Hartree-exchange operator without materializing ``M(k,c,v,mu)``."""
+    from .bse_stack_matvec import _factorized_v_decode_local
+
     S_total = _encode_V_density(X, psi_c_Y, psi_v_Y, nk, px, py, exchange_channel)
-    U = ordered_psum(jnp.einsum("MN,bN->bM", V_q0, S_total), axis_name="y")
-    U = lax.all_gather(U, "x", axis=1, tiled=True)  # (b, μ)
+    U_part = jnp.einsum("MN,bN->bM", V_q0, S_total)
+    U_x = ordered_psum(U_part, axis_name="y") if py > 1 else U_part
+    v_chunk = int(X.shape[2])
+    if py == 1:
+        psi_v_slice = psi_v_X
+    else:
+        v_start = jnp.asarray(lax.axis_index("y"), dtype=jnp.int32) * jnp.asarray(
+            v_chunk, dtype=jnp.int32
+        )
+        psi_v_slice = lax.dynamic_slice_in_dim(psi_v_X, v_start, v_chunk, axis=1)
+    out_dtype = jnp.result_type(U_x.dtype, psi_c_X.dtype, psi_v_slice.dtype)
+    out_part = _factorized_v_decode_local(U_x, psi_c_X, psi_v_slice, out_dtype)
+    out = (
+        ordered_psum_scatter(out_part, axis_name="x", scatter_dimension=1, tiled=True)
+        if px > 1 else out_part
+    )
     sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-    return jnp.einsum("kcvM,bM->bcvk", M, U) / sqrt_nk
+    return out / sqrt_nk
 
 
 def build_bse_ring_matvec_full(
@@ -541,27 +557,28 @@ def build_bse_ring_matvec_full(
 
         return jax.jit(physical, out_shardings=sh.X_full)
 
-    def _apply_V_ring_only(X, psi_c_Y, psi_v_Y, M, V_q0):
-        return apply_V_ring(X, psi_c_Y, psi_v_Y, M, V_q0, nk, px, py, exchange_channel)
+    def _apply_V_ring_only(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0):
+        return apply_V_ring(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0, nk, px, py, exchange_channel)
 
     apply_V_ring_only = _shard_map_fn(
         _apply_V_ring_only,
         mesh=mesh_xy,
-        in_specs=(P(None, "x", "y", None), P(None, None, None, "y"), P(None, None, None, "y"),
-                  P(None, "x", "y", None), P("x", "y")),
+        in_specs=(P(None, "x", "y", None), P(None, None, None, "x"), P(None, None, None, "y"),
+                  P(None, None, None, "x"), P(None, None, None, "y"), P("x", "y")),
         out_specs=P(None, "x", "y", None),
+        check_vma=False,
     )
 
     def rpa(X_full, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c,
-            eps_v, W_R, V_q0, M):
+            eps_v, W_R, V_q0):
         X, Y = X_full
-        vxy = apply_V_ring_only(X + Y, psi_c_Y, psi_v_Y, M, V_q0)
+        vxy = apply_V_ring_only(X + Y, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, V_q0)
         return jnp.stack((_apply_D_term(X, eps_c, eps_v) + vxy,
                           -_apply_D_term(Y, eps_c, eps_v) - vxy))
 
     return jax.jit(rpa,
         in_shardings=(sh.X_full, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y,
-                      sh.eps, sh.eps, sh.W, sh.V, sh.M),
+                      sh.eps, sh.eps, sh.W, sh.V),
         out_shardings=sh.X_full)
 
 

@@ -58,13 +58,11 @@ def _payload(mesh, ops):
     from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
     put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))
-    M = np.einsum("kcsm,kvsm->kcvm", np.conj(ops["pc"]), ops["pv"])
     return dict(
         psi_c_X=put(ops["pc"], P(None, None, None, "x")), psi_c_Y=put(ops["pc"], P(None, None, None, "y")),
         psi_v_X=put(ops["pv"], P(None, None, None, "x")), psi_v_Y=put(ops["pv"], P(None, None, None, "y")),
         eps_c=put(ops["ec"], P(None, None)), eps_v=put(ops["ev"], P(None, None)),
         W_q=put(ops["W_q"], P("x", "y", None, None, None)), V_q0=put(ops["V"], P("x", "y")),
-        M=put(M, P(None, "x", "y", None)),
         nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2], n_cond=NC, n_val=NV,
         n_cond_pad=NC, n_val_pad=NV, n_rmu=NMU, densified=False)
 
@@ -77,7 +75,7 @@ def _dense(mesh, ops):
     from lxkit import device_put_process_local
     from bse.bse_davidson_helpers import payload_w_r
     from bse.bse_ring_comm import make_bse_shardings
-    from bse.bse_stack_matvec import build_bse_stack_matvec
+    from bse.bse_stack_matvec import build_bse_stack_matvec, factorized_v_slices
     data = _payload(mesh, ops)
     W_R = payload_w_r(data, mesh, make_bse_shardings(mesh))
     nk = int(np.prod(KGRID))
@@ -85,8 +83,9 @@ def _dense(mesh, ops):
     eye = np.eye(n, dtype=complex).reshape(n, NC, NV, nk)
     mv = build_bse_stack_matvec(mesh, *KGRID, kernel="bse")
     X = device_put_process_local(eye, NamedSharding(mesh, P(None, "x", "y", None)))
-    HX = mv(X, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
-            data["eps_c"], data["eps_v"], W_R, data["V_q0"], data["M"])
+    pc_yx, pv_xy = factorized_v_slices(data, mesh)
+    HX = mv(X, data["psi_c_X"], data["psi_v_Y"], pc_yx, pv_xy,
+            data["eps_c"], data["eps_v"], W_R, data["V_q0"])
     return np.asarray(multihost_utils.process_allgather(HX, tiled=True)).reshape(n, n).T
 
 

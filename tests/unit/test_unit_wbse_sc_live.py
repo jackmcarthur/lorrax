@@ -642,15 +642,30 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
             # Static real W_R auto-compresses to float64 and releases complex128 copy.
             assert data["W_R"].dtype == jnp.float64 and data["W_q"] is None
 
-            # Compare omit_M=True vs omit_M=False for preconditioner diagonal & matvec (bt=1, 4).
-            dq_m = build_finite_q_data(data, (1, 0, 0), mesh, physical_branches=True, omit_M=False)
-            dq_nom = build_finite_q_data(data, (1, 0, 0), mesh, physical_branches=True, omit_M=True)
-            assert dq_nom["M"] is None and dq_nom["M_A"] is None
-            diag_m = np.asarray(gather_to_host(
-                build_preconditioner_diagonal_sharded(dq_m, mesh, include_W=True, use_tda=False)))
+            # Verify factorized build_finite_q_data & preconditioner diagonal against exact NumPy diagonal.
+            from bse.bse_preconditioner import exchange_spin_weight
+            from bse.bse_w_exact import _roll_k_index
+            dq_nom = build_finite_q_data(data, (1, 0, 0), mesh, physical_branches=True)
+            assert "M" not in dq_nom and "M_A" not in dq_nom
             diag_nom = np.asarray(gather_to_host(
                 build_preconditioner_diagonal_sharded(dq_nom, mesh, include_W=True, use_tda=False)))
-            np.testing.assert_allclose(diag_nom, diag_m, rtol=1e-13, atol=1e-13)
+            idx_q = _roll_k_index((-1, 0, 0), nkx, nky, nkz)
+            V_q1 = V_full[:, :, 1, 0, 0]
+            W_q0 = W_q_real[:, :, 0, 0, 0]
+            wx = exchange_spin_weight(ns, "singlet")
+
+            def _diag_ref(c_orb, v_orb, c_e, v_e):
+                M_ref = np.einsum("kcsm,kvsm->kcvm", c_orb.conj(), v_orb)
+                vx = wx * np.einsum("kcvM,MN,kcvN->cvk", M_ref, V_q1, M_ref.conj())
+                wd = np.einsum(
+                    "kcM,MN,kvN->cvk",
+                    np.sum(np.abs(c_orb) ** 2, axis=2), W_q0, np.sum(np.abs(v_orb) ** 2, axis=2),
+                )
+                return (c_e.T[:, None, :] - v_e.T[None, :, :]) + (vx - wd) / nk
+
+            dr_ref = _diag_ref(pc[idx_q], pv, ec[idx_q], ev)
+            da_ref = _diag_ref(pc.conj(), pv[idx_q].conj(), ec, ev[idx_q])
+            np.testing.assert_allclose(diag_nom, np.stack((dr_ref, -da_ref.conj()))[:, None], rtol=1e-13, atol=1e-13)
 
             ops = ladder_matvec_operands(dq_nom, include_W=True)
             mv_full = build_bse_ring_matvec_full(
@@ -714,8 +729,8 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
             d_irr = build_live_ladder_bse_data(
                 b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
                 whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
-                load_v_full=False, load_v_qirr=True, hoist_m=False)
-            assert d_irr["V_q_full"] is None and d_irr["M"] is None
+                load_v_full=False, load_v_qirr=True)
+            assert d_irr["V_q_full"] is None and "M" not in d_irr
             for q in ((0, 0, 0), (1, 0, 0)):
                 v_got = np.asarray(gather_to_host(_extract_v_q_tile(d_irr, q, mesh)))
                 v_ref = np.asarray(gather_to_host(_extract_v_q_tile(d_full, q, mesh)))
@@ -793,7 +808,7 @@ def test_step3_and_step4_fast_wbse_body_and_head_parity(monkeypatch):
         return build_live_ladder_bse_data(
             b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
             whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
-            load_v_full=False, load_v_qirr=True, hoist_m=False)
+            load_v_full=False, load_v_qirr=True)
 
     with xla_reference():
         w_ref = compute_wc_qwedge(
@@ -834,7 +849,7 @@ def test_step3_and_step4_fast_wbse_body_and_head_parity(monkeypatch):
 
         # 4. Distributed 2x2 fast Gamma head: 6 R/A dipole seeds + persistent predictor + fixed batch_size.
         d_head = build_finite_q_data(_psi_ring_view(_make_data()), (0, 0, 0), mesh,
-                                     physical_branches=True, omit_M=True)
+                                     physical_branches=True)
         head_op = build_head_operator(mesh, d_head, include_w=True)
         rng_h = np.random.default_rng(77)
         nk_h = int(d_head["nkx"]) * int(d_head["nky"]) * int(d_head["nkz"])
@@ -909,7 +924,7 @@ def test_direct_line_panel_probing_bilinear_slope_and_omit_held(monkeypatch):
                 b["wfns"], b["V_op"], b["W_op"],
                 meta=b["meta"], mesh_xy=mesh, whead_rpa_0=0.0,
                 cell_volume=100.0, include_w=True, load_v_full=False,
-                load_v_qirr=True, hoist_m=False)
+                load_v_qirr=True)
 
         # Full dense reference on all 5 frequencies.
         with xla_reference():

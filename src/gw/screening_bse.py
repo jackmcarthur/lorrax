@@ -1197,8 +1197,7 @@ def compute_screening_ladder(
             wfns, V_q, prepared_live["W0_rpa_full"], meta=meta, mesh_xy=mesh_xy,
             whead_rpa_0=prepared_live["whead_rpa_0"],
             cell_volume=float(meta.cell_volume),
-            include_w=include_w, load_v_full=False, load_v_qirr=True,
-            hoist_m=False)
+            include_w=include_w, load_v_full=False, load_v_qirr=True)
         # Drop unfolded full-BZ RPA W0 once live_data holds W_q; retain compact wedge.
         w0_full = prepared_live.pop("W0_rpa_full")
         if (w0_full is not prepared_live["W0_rpa_wedge"].values

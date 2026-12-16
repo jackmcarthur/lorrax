@@ -248,7 +248,6 @@ def test_payload_w_r_compresses_legacy_complex_w_r_p4():
 
 def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch):
     from bse import bse_densify as BD
-    from bse import bse_loading as BL
     from bse import bse_stack_matvec as bsm
     from bse.absorption_haydock import haydock_coefficients
     from bse.bse_davidson_helpers import build_bse_exact_diagonal
@@ -258,16 +257,8 @@ def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch)
     from ffi import fft as ffi_fft
 
     mesh = _mesh_2x2()
-    monkeypatch.delenv("LORRAX_BSE_FACTORIZED_EXCHANGE", raising=False)
-    assert BL._HOIST_M_MAX_BYTES_PER_RANK == (256 << 20)
-    # Exact 256 MiB boundary: 16 * 16 * 64 * 64 * 1024 / 4 = 256.0 MiB <= 256 MiB -> hoist M.
-    assert BL.should_hoist_pair_amplitude(16, 64, 64, 1024, mesh) is True
-    # Just above 256 MiB: 16 * 16 * 64 * 64 * 1028 / 4 = 257.0 MiB > 256 MiB -> factorized (M=None).
-    assert BL.should_hoist_pair_amplitude(16, 64, 64, 1028, mesh) is False
-    # coupling_legs=True always hoists M.
-    assert BL.should_hoist_pair_amplitude(16, 64, 64, 1028, mesh, coupling_legs=True) is True
 
-    # Test _interpolate_bse_data_to_grid(..., coupling_legs=False) with auto M=None vs with_M=True.
+    # Test _interpolate_bse_data_to_grid with coupling_legs=False (TDA 2D slices) vs coupling_legs=True (zero M).
     rng = np.random.default_rng(2320)
     coarse_grid, fine_grid = (2, 1, 1), (2, 2, 1)
     nk_f = 4
@@ -330,32 +321,30 @@ def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch)
         "exchange_channel": "singlet",
     }
 
-    # Build factorized (M=None) fine bundle via LORRAX_BSE_FACTORIZED_EXCHANGE=1.
-    monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "1")
-    out_fact = BD._interpolate_bse_data_to_grid(
+    # Build TDA fine bundle (coupling_legs=False): zero M, 2D factorized slices.
+    out_tda = BD._interpolate_bse_data_to_grid(
         dict(base_data), fine_grid, "rst.h5", "deck.in", mesh,
         coupling_legs=False, wfn=fake_wfn, sym=fake_sym,
     )
-    assert out_fact["M"] is None
-    assert out_fact["psi_v_X"] is None and out_fact["psi_c_Y"] is None
-    assert out_fact["psi_c_Y_cX"].sharding.spec == P(None, "x", None, "y")
-    assert out_fact["psi_v_X_vY"].sharding.spec == P(None, "y", None, "x")
+    assert "M" not in out_tda
+    assert out_tda["psi_v_X"] is None and out_tda["psi_c_Y"] is None
+    assert out_tda["psi_c_Y_cX"].sharding.spec == P(None, "x", None, "y")
+    assert out_tda["psi_v_X_vY"].sharding.spec == P(None, "y", None, "x")
 
-    # Build hoisted-M fine bundle via LORRAX_BSE_FACTORIZED_EXCHANGE=0.
-    monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "0")
-    out_hoist = BD._interpolate_bse_data_to_grid(
+    # Build full-BSE fine bundle (coupling_legs=True): zero M, 4 single-particle legs.
+    out_full = BD._interpolate_bse_data_to_grid(
         dict(base_data), fine_grid, "rst.h5", "deck.in", mesh,
-        coupling_legs=False, wfn=fake_wfn, sym=fake_sym,
+        coupling_legs=True, wfn=fake_wfn, sym=fake_sym,
     )
-    assert out_hoist["M"] is not None
-    assert out_hoist["psi_v_X"] is None and out_hoist["psi_c_Y"] is None
-    assert out_hoist["psi_c_Y_cX"] is None and out_hoist["psi_v_X_vY"] is None
+    assert "M" not in out_full
+    assert out_full["psi_v_X"] is not None and out_full["psi_c_Y"] is not None
+    assert out_full["psi_c_Y_cX"] is None and out_full["psi_v_X_vY"] is None
 
-    # Attach real float64 W_R + _W_q0_for_precond and verify full parity on
-    # matvec, exact_diag, Davidson, and Haydock (< 1e-12).
+    # Attach real float64 W_R + _W_q0_for_precond and verify full parity between
+    # TDA slices and coupling legs on matvec, exact_diag, Davidson, and Haydock (< 1e-12).
     W_R_dev = device_put_process_local(W_R_np, sh.W)
     W_q0_dev = device_put_process_local(W_q0_np, sh.V)
-    for d in (out_fact, out_hoist):
+    for d in (out_tda, out_full):
         d["W_R"] = W_R_dev
         d["_W_q0_for_precond"] = W_q0_dev
 
@@ -364,39 +353,40 @@ def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch)
     sh_diag = NamedSharding(mesh, P("x", "y", None))
 
     with ffi_fft.xla_reference():
-        # 1) Stack matvec parity
-        mv_h = bsm.build_bse_stack_matvec(mesh, *fine_grid, kernel="bse", factorized_v=False)
-        mv_f = bsm.build_bse_stack_matvec(mesh, *fine_grid, kernel="bse", factorized_v=True)
-        y_h = mv_h(X_dev, out_hoist["psi_c_X"], None, None, out_hoist["psi_v_Y"],
-                   out_hoist["eps_c"], out_hoist["eps_v"], W_R_dev, out_hoist["V_q0"], out_hoist["M"])
-        y_f = mv_f(X_dev, out_fact["psi_c_X"], None, None, out_fact["psi_v_Y"],
-                   out_fact["eps_c"], out_fact["eps_v"], W_R_dev, out_fact["V_q0"],
-                   (out_fact["psi_c_Y_cX"], out_fact["psi_v_X_vY"]))
-        np.testing.assert_allclose(np.asarray(gather_to_host(y_f)), np.asarray(gather_to_host(y_h)), atol=1e-12, rtol=1e-12)
+        # 1) Stack matvec parity (TDA 2D slices vs coupling legs via factorized_v_slices)
+        mv = bsm.build_bse_stack_matvec(mesh, *fine_grid, kernel="bse")
+        fc_pc, fc_pv = bsm.factorized_v_slices(out_full, mesh)
+        y_c = mv(X_dev, out_full["psi_c_X"], out_full["psi_v_Y"], fc_pc, fc_pv,
+                 out_full["eps_c"], out_full["eps_v"], W_R_dev, out_full["V_q0"])
+        y_t = mv(X_dev, out_tda["psi_c_X"], out_tda["psi_v_Y"],
+                 out_tda["psi_c_Y_cX"], out_tda["psi_v_X_vY"],
+                 out_tda["eps_c"], out_tda["eps_v"], W_R_dev, out_tda["V_q0"])
+        np.testing.assert_allclose(np.asarray(gather_to_host(y_t)), np.asarray(gather_to_host(y_c)), atol=1e-12, rtol=1e-12)
 
-        # 2) Exact diagonal parity
-        diag_h = build_bse_exact_diagonal(
-            out_hoist["eps_c"], out_hoist["eps_v"], out_hoist["psi_c_X"], out_hoist["psi_v_Y"],
-            W_q0_dev, out_hoist["M"], out_hoist["V_q0"], nk_f, sharding=sh_diag, memo=False,
+        # 2) Exact diagonal parity (2D slices vs coupling legs passed directly)
+        diag_c = build_bse_exact_diagonal(
+            out_full["eps_c"], out_full["eps_v"], out_full["psi_c_X"], out_full["psi_v_Y"],
+            W_q0_dev, out_full["psi_c_Y"], out_full["psi_v_X"], out_full["V_q0"], nk_f,
+            sharding=sh_diag, memo=False,
         )
-        diag_f = build_bse_exact_diagonal(
-            out_fact["eps_c"], out_fact["eps_v"], out_fact["psi_c_X"], out_fact["psi_v_Y"],
-            W_q0_dev, None, out_fact["V_q0"], nk_f, sharding=sh_diag, memo=False,
-            psi_c_Y_cX=out_fact["psi_c_Y_cX"], psi_v_X_vY=out_fact["psi_v_X_vY"],
+        diag_t = build_bse_exact_diagonal(
+            out_tda["eps_c"], out_tda["eps_v"], out_tda["psi_c_X"], out_tda["psi_v_Y"],
+            W_q0_dev, out_tda["psi_c_Y_cX"], out_tda["psi_v_X_vY"], out_tda["V_q0"], nk_f,
+            sharding=sh_diag, memo=False,
         )
-        np.testing.assert_allclose(np.asarray(gather_to_host(diag_f)), np.asarray(gather_to_host(diag_h)), atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(gather_to_host(diag_t)), np.asarray(gather_to_host(diag_c)), atol=1e-12, rtol=1e-12)
 
         # 3) Haydock parity at P = 4
         d_blk = rng.standard_normal((2, nc, nv, nk_f)) + 1j * rng.standard_normal((2, nc, nv, nk_f))
-        a_h, b_h, n_h = haydock_coefficients(out_hoist, mesh, d_blk, n_iter=4)
-        a_f, b_f, n_f = haydock_coefficients(out_fact, mesh, d_blk, n_iter=4)
-        np.testing.assert_allclose(a_f, a_h, atol=1e-12, rtol=1e-12)
-        np.testing.assert_allclose(b_f, b_h, atol=1e-12, rtol=1e-12)
-        np.testing.assert_allclose(n_f, n_h, atol=1e-13, rtol=1e-13)
+        a_c, b_c, n_c = haydock_coefficients(out_full, mesh, d_blk, n_iter=4)
+        a_t, b_t, n_t = haydock_coefficients(out_tda, mesh, d_blk, n_iter=4)
+        np.testing.assert_allclose(a_t, a_c, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(b_t, b_c, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(n_t, n_c, atol=1e-13, rtol=1e-13)
 
         # 4) Davidson eigensolve parity via solve_bse_sharded (1x1 mesh avoids
         #    GATE cpu_davidson_threads on low-core hosts while exercising the full
-        #    _interpolate_bse_data_to_grid -> solve_bse_sharded M=None pipeline).
+        #    _interpolate_bse_data_to_grid -> solve_bse_sharded factorized pipeline).
         m1 = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
         sh1 = make_bse_shardings(m1)
         fake_bundle_1 = SimpleNamespace(
@@ -406,31 +396,29 @@ def test_should_hoist_256mib_threshold_and_densify_m_none_parity_p4(monkeypatch)
         monkeypatch.setattr(ht_fh, "initialize_wfns", lambda *a, **k: (fake_wfn, fake_sym, fake_meta, m1, fake_basis, np.zeros((2, nv + nc + 4))))
         monkeypatch.setattr(ht_bs, "compute_wfns_fi", lambda *a, **k: fake_bundle_1)
         base_1 = dict(base_data, V_q0=device_put_process_local(V_np, sh1.V))
-        monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "1")
-        out_f1 = BD._interpolate_bse_data_to_grid(
+        out_t1 = BD._interpolate_bse_data_to_grid(
             dict(base_1), fine_grid, "rst.h5", "deck.in", m1,
             coupling_legs=False, wfn=fake_wfn, sym=fake_sym,
         )
-        monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "0")
-        out_h1 = BD._interpolate_bse_data_to_grid(
+        out_c1 = BD._interpolate_bse_data_to_grid(
             dict(base_1), fine_grid, "rst.h5", "deck.in", m1,
-            coupling_legs=False, wfn=fake_wfn, sym=fake_sym,
+            coupling_legs=True, wfn=fake_wfn, sym=fake_sym,
         )
-        assert out_f1["M"] is None and out_h1["M"] is not None
+        assert "M" not in out_t1 and "M" not in out_c1
         W_R_1 = device_put_process_local(W_R_np, sh1.W)
         W_q0_1 = device_put_process_local(W_q0_np, sh1.V)
-        for d1 in (out_f1, out_h1):
+        for d1 in (out_t1, out_c1):
             d1["W_R"] = W_R_1
             d1["_W_q0_for_precond"] = W_q0_1
-        eigs_h, _, _ = solve_bse_sharded(
-            out_h1, m1, n_eig=4, include_W=True, davidson_precond="exact",
+        eigs_c, _, _ = solve_bse_sharded(
+            out_c1, m1, n_eig=4, include_W=True, davidson_precond="exact",
             davidson_tol_Ry=1e-12, max_iter=80, keep_W_R=True,
         )
-        eigs_f, _, _ = solve_bse_sharded(
-            out_f1, m1, n_eig=4, include_W=True, davidson_precond="exact",
+        eigs_t, _, _ = solve_bse_sharded(
+            out_t1, m1, n_eig=4, include_W=True, davidson_precond="exact",
             davidson_tol_Ry=1e-12, max_iter=80, keep_W_R=True,
         )
-        np.testing.assert_allclose(np.asarray(eigs_f), np.asarray(eigs_h), atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(eigs_t), np.asarray(eigs_c), atol=1e-12, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

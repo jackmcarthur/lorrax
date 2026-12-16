@@ -50,7 +50,6 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from common.fft_helpers import make_kfft_kminor, make_local_kfft_kminor
 from common.ws_images import lattice_bohr, pair_ws_embed, pair_ws_images
 
-from .bse_preconditioner import compute_pair_amplitude_sharded
 from .bse_window import PAD_EPS_GUARD_RY
 from common.log import get_logger, message
 
@@ -2618,18 +2617,15 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
 @lru_cache(maxsize=16)
 def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
                       nv_pad: int, nc_pad: int, n_rmu_pad: int,
-                      with_M: bool = False, coupling_legs: bool = True):
+                      coupling_legs: bool = True):
     """Module-level cached JIT splitting fine ``(psi, enk)`` into BSE carriers."""
     x4 = NamedSharding(mesh_xy, P(None, None, None, "x"))
     y4 = NamedSharding(mesh_xy, P(None, None, None, "y"))
     rep = NamedSharding(mesh_xy, P())
-    sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
     sh_c_y_cx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
     sh_v_x_vy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
     if coupling_legs:
-        out_sh = (x4, y4, x4, y4, rep, rep, sh_m) if with_M else (x4, y4, x4, y4, rep, rep)
-    elif with_M:
-        out_sh = (x4, y4, rep, rep, sh_m)
+        out_sh = (x4, y4, x4, y4, rep, rep)
     else:
         out_sh = (x4, y4, sh_c_y_cx, sh_v_x_vy, rep, rep)
 
@@ -2654,15 +2650,9 @@ def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
             psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
             psi_c_x = jax.lax.with_sharding_constraint(psi_c, x4)
             psi_c_y = jax.lax.with_sharding_constraint(psi_c, y4)
-            if with_M:
-                M = compute_pair_amplitude_sharded(psi_c_x, psi_v_y, mesh_xy)
-                return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c, M
             return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c
         psi_c_x = jax.lax.with_sharding_constraint(psi_c, x4)
         psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
-        if with_M:
-            M = compute_pair_amplitude_sharded(psi_c_x, psi_v_y, mesh_xy)
-            return psi_c_x, psi_v_y, eps_v, eps_c, M
         psi_c_y_cx = jax.lax.with_sharding_constraint(psi_c, sh_c_y_cx)
         psi_v_x_vy = jax.lax.with_sharding_constraint(psi_v, sh_v_x_vy)
         return psi_c_x, psi_v_y, psi_c_y_cx, psi_v_x_vy, eps_v, eps_c
@@ -3146,35 +3136,18 @@ def _interpolate_bse_data_to_grid(
         del probe
         del bundle.coeffs_fi, velocity
 
-    from .bse_loading import should_hoist_pair_amplitude
-    hoist_m = should_hoist_pair_amplitude(
-        nk_f, int(nv_pad), int(nc_pad), int(n_rmu_pad), mesh_xy,
-        coupling_legs=bool(coupling_legs))
     split_fn = _split_pad_kernel(
         mesh_xy, int(n_val), int(n_cond), int(nv_pad), int(nc_pad), int(n_rmu_pad),
-        with_M=bool(hoist_m), coupling_legs=bool(coupling_legs))
+        coupling_legs=bool(coupling_legs))
     psi_c_Y_cX = psi_v_X_vY = None
     if coupling_legs:
-        psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c, M = split_fn(
+        psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c = split_fn(
             bundle.psi_rmu_Y, bundle.enk_full)
-    elif hoist_m:
-        psi_c_X, psi_v_Y, eps_v, eps_c, M = split_fn(
-            bundle.psi_rmu_Y, bundle.enk_full)
-        psi_v_X = psi_c_Y = None
     else:
         psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_v, eps_c = split_fn(
             bundle.psi_rmu_Y, bundle.enk_full)
-        psi_v_X = psi_c_Y = M = None
-        log.info(
-            "[kgrid_fine] factorized TDA exchange enabled "
-            "(hoisted M would be %.2f GB/rank; using %.3f GB/rank 2D slices)",
-            16.0 * nk_f * int(nv_pad) * int(nc_pad) * int(n_rmu_pad)
-            / max(1, int(mesh_xy.size)) / 1e9,
-            16.0 * nk_f * (int(nv_pad) + int(nc_pad))
-            * int(psi_c_X.shape[2]) * int(n_rmu_pad)
-            / max(1, int(mesh_xy.size)) / 1e9,
-        )
-    # Fine states, M and optional dipoles retain the interpolation results.
+        psi_v_X = psi_c_Y = None
+    # Fine states and optional dipoles retain the interpolation results.
     # Drop the fitted basis, unsplit bundle, and cached WS pair-code tables
     # before V/W interpolation and BSE Davidson/Haydock allocate HBM.
     del basis, ctilde, B_at_mu, enk_sigma, bundle
@@ -3337,10 +3310,10 @@ def _interpolate_bse_data_to_grid(
         w_updates = {"W_q": data["W_q"]}
 
     out = dict(data)
+    out.pop("M", None)
     out.update({
         "psi_c_X": psi_c_X, "psi_c_Y": psi_c_Y,
         "psi_v_X": psi_v_X, "psi_v_Y": psi_v_Y,
-        "M": M,
         "psi_c_Y_cX": psi_c_Y_cX, "psi_v_X_vY": psi_v_X_vY,
         "eps_c": eps_c, "eps_v": eps_v,
         **w_updates, "V_q0": V_q0, "q0_head_ry": q0_head_ry,

@@ -195,12 +195,6 @@ def w_q_reciprocity(W_q) -> float:
 
 
 @lru_cache(maxsize=16)
-def _pair_amplitude_jit(sharding):
-    from .bse_preconditioner import compute_pair_amplitude
-    return jax.jit(compute_pair_amplitude, out_shardings=sharding)
-
-
-@lru_cache(maxsize=16)
 def _conj_jit(sharding):
     return jax.jit(jnp.conj, out_shardings=sharding)
 
@@ -270,17 +264,17 @@ def operand_sets(data, mesh_xy, sh, W_R):
 
     A FINITE PAIR MOMENTUM.  The payload's own orbitals are the resonant pair
     ``(c at k+Q, v at k)``: ``psi_c_*``, ``eps_c`` at ``k+Q``, ``psi_v_*``,
-    ``eps_v`` at ``k``, ``V_q0 = V(Q)``, ``M``.  ``data["partner"]`` holds the
+    ``eps_v`` at ``k``, ``V_q0 = V(Q)``.  ``data["partner"]`` holds the
     antiresonant pair ``(v at k+Q, c at k)`` under the same keys: ``psi_c_X``,
     ``psi_c_Y``, ``eps_c`` at ``k`` and ``psi_v_X``, ``psi_v_Y``, ``eps_v`` at
-    ``k+Q`` (``M`` is built here when absent).  Both are labelled by ``k``, so
+    ``k+Q``.  Both are labelled by ``k``, so
     the antiresonant pair function ``psi_v(k+Q, r) conj(psi_c(k, r'))`` has
     the resonant one's Bloch structure and the two encodes add before ONE
     convolution.  With the orbital sets ``D`` (the payload) and ``P`` (the
     partner),
 
-        up  = (D.c on x, P.c on y, P.v on x, D.v on y, D.eps_c, D.eps_v, W_R, V,       D.M, P.M)
-        low = (P.c on x, D.c on y, D.v on x, P.v on y, P.eps_c, P.eps_v, W_R, conj(V), P.M, D.M)
+        up  = (D.c on x, P.c on y, P.v on x, D.v on y, D.eps_c, D.eps_v, W_R, V,       D.c on y, D.v on x, P.v on y)
+        low = (P.c on x, D.c on y, D.v on x, P.v on y, P.eps_c, P.eps_v, W_R, conj(V), P.c on y, P.v on x, D.v on y)
 
         (K z)_upper       = couple(X, Y, 1, *up)
         conj((K z)_lower) = couple(conj(Y), conj(X), 1, *low)
@@ -313,7 +307,7 @@ def operand_sets(data, mesh_xy, sh, W_R):
     w = data.get("occupation_weights")
     if partner is None:
         return (data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
-                eps_c, data["eps_v"], W_R, data["V_q0"], data["M"]) + head + (
+                eps_c, data["eps_v"], W_R, data["V_q0"]) + head + (
                     () if w is None else (w,)), None
     wb = partner.get("occupation_weights")
     if (w is None) != (wb is None):
@@ -326,15 +320,15 @@ def operand_sets(data, mesh_xy, sh, W_R):
             "antiresonant pairs' on the other.  Fix: set data['partner']['occupation_weights'] "
             "from the occupations at (v at k+Q, c at k).")
     occ_up, occ_low = (() if w is None else (w, wb)), (() if w is None else (wb, w))
-    if partner.get("M") is None:
-        partner["M"] = _pair_amplitude_jit(sh.M)(partner["psi_c_X"], partner["psi_v_X"])
     if partner.get("V_conj") is None:
         partner["V_conj"] = _conj_jit(sh.V)(data["V_q0"])
     eps_c_low = head_shifted_eps_c(partner["eps_c"], data)
     up = (data["psi_c_X"], partner["psi_c_Y"], partner["psi_v_X"], data["psi_v_Y"],
-          eps_c, data["eps_v"], W_R, data["V_q0"], data["M"], partner["M"]) + head + occ_up
+          eps_c, data["eps_v"], W_R, data["V_q0"],
+          data["psi_c_Y"], data["psi_v_X"], partner["psi_v_Y"]) + head + occ_up
     low = (partner["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], partner["psi_v_Y"],
-           eps_c_low, partner["eps_v"], W_R, partner["V_conj"], partner["M"], data["M"]) + head + occ_low
+           eps_c_low, partner["eps_v"], W_R, partner["V_conj"],
+           partner["psi_c_Y"], partner["psi_v_X"], data["psi_v_Y"]) + head + occ_low
     return up, low
 
 
@@ -912,12 +906,13 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
 
     LAST_DAVIDSON.clear()
     ry_mev = RYD_TO_EV * 1.0e3
-    psi_c_X, psi_v_Y, eps_c, eps_v, V_q0, M = (args[i] for i in (0, 3, 4, 5, 7, 8))
+    psi_c_X, psi_v_Y, eps_c, eps_v, V_q0 = (args[i] for i in (0, 3, 4, 5, 7))
     nk = int(data["nkx"]) * int(data["nky"]) * int(data["nkz"])
     nc, nv = int(data["n_cond_pad"]), int(data["n_val_pad"])
     n_cond, n_val = int(data["n_cond"]), int(data["n_val"])
     channel = data.get("exchange_channel", "singlet")
     paired = low is None
+    psi_c_A_Y, psi_v_A_X = (args[1], args[2]) if paired else (args[8], args[9])
 
     # The diagonal of H = [[A, B], [-B*, -A*]] is [D; -D], D the diagonal of A
     # (bse_davidson_helpers.bse_pair_diagonal_precond): the Tamm-Dancoff one.
@@ -928,13 +923,14 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
     weights_low = None if (paired or weights is None) else data["partner"]["occupation_weights"]
     diag = diag_low = None
     if route == "exact":
-        diag = build_bse_exact_diagonal(eps_c, eps_v, psi_c_X, psi_v_Y, w_q0, M, V_q0, nk,
-                                        sharding=diag_sh, exchange_channel=channel,
-                                        occupation_weights=weights)
+        diag = build_bse_exact_diagonal(
+            eps_c, eps_v, psi_c_X, psi_v_Y, w_q0, psi_c_A_Y, psi_v_A_X, V_q0, nk,
+            sharding=diag_sh, exchange_channel=channel, occupation_weights=weights)
         if not paired:
             diag_low = build_bse_exact_diagonal(
-                low[4], low[5], low[0], low[3], w_q0, low[8], low[7], nk, sharding=diag_sh,
-                exchange_channel=channel, memo=False, occupation_weights=weights_low)
+                low[4], low[5], low[0], low[3], w_q0, low[8], low[9], low[7], nk,
+                sharding=diag_sh, exchange_channel=channel, memo=False,
+                occupation_weights=weights_low)
     log.debug("full-BSE Davidson preconditioner: " + (
         f"exact diagonal of A, dE + (V_x{' - W_d' if include_W else ''})/nk" if route == "exact"
         else "bare dE") + (", paired as [D; -D]" if paired else

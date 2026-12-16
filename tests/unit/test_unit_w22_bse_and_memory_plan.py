@@ -1,10 +1,10 @@
-"""Unit tests for Wave 22 Builder 4: BSE factorized TDA exchange, tiled/factorized
-exact diagonal, hoisted real W_ij cast, GW cross-stage lifetime leak plugs, and
-calibrated GW/BSE stage inventory & MEMORY PLAN.
+"""Unit tests for Wave 22 Builder 4 & full-BSE factorized exchange: TDA + Full BSE
+(Q=0 and finite-Q) factorized exchange, tiled/factorized exact diagonal, hoisted
+real W_ij cast, GW cross-stage lifetime leak plugs, and calibrated GW/BSE stage
+inventory & MEMORY PLAN.
 """
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 # Import runtime before numpy/jax/h5py (tools/lint/test_runtime_first.py).
@@ -26,8 +26,7 @@ def _mesh_2x2() -> Mesh:
 
 
 def _make_synthetic_bse_fixture(mesh: Mesh, *, kgrid=(2, 2, 1), nc=4, nv=6, ns=1, nmu=8, seed=42):
-    """Build deterministic sharded BSE arrays (both hoisted M and factorized 2D slices)."""
-    from bse.bse_preconditioner import compute_pair_amplitude, compute_pair_amplitude_sharded
+    """Build deterministic sharded BSE arrays (coupling legs + factorized 2D slices; zero M)."""
     from bse.bse_ring_comm import make_bse_shardings
 
     nkx, nky, nkz = kgrid
@@ -52,6 +51,8 @@ def _make_synthetic_bse_fixture(mesh: Mesh, *, kgrid=(2, 2, 1), nc=4, nv=6, ns=1
     sh_v_xy = NamedSharding(mesh, P(None, "y", None, "x"))
 
     psi_c_X = jax.device_put(psi_c_np, sh.psi_x)
+    psi_c_Y = jax.device_put(psi_c_np, sh.psi_y)
+    psi_v_X = jax.device_put(psi_v_np, sh.psi_x)
     psi_v_Y = jax.device_put(psi_v_np, sh.psi_y)
     psi_c_Y_cX = jax.device_put(psi_c_np, sh_c_yx)
     psi_v_X_vY = jax.device_put(psi_v_np, sh_v_xy)
@@ -61,43 +62,60 @@ def _make_synthetic_bse_fixture(mesh: Mesh, *, kgrid=(2, 2, 1), nc=4, nv=6, ns=1
     W_q0 = jax.device_put(W_q0_np, sh.V)
     W_R_real = jax.device_put(W_R_real_np, sh.W)
     W_R_cplx = jax.device_put(W_R_cplx_np, sh.W)
-    M_sh = compute_pair_amplitude_sharded(psi_c_X, psi_v_Y, mesh)
-    M_np = np.asarray(compute_pair_amplitude(psi_c_np, psi_v_np))
+    M_np = np.einsum("kcsm,kvsm->kcvm", np.conj(psi_c_np), psi_v_np)
 
     return dict(
         kgrid=kgrid, nk=nk, nc=nc, nv=nv, ns=ns, nmu=nmu,
         eps_c_np=eps_c_np, eps_v_np=eps_v_np, psi_c_np=psi_c_np, psi_v_np=psi_v_np,
         V_np=V_np, W_q0_np=W_q0_np, W_R_real_np=W_R_real_np, M_np=M_np,
-        psi_c_X=psi_c_X, psi_v_Y=psi_v_Y, psi_c_Y_cX=psi_c_Y_cX, psi_v_X_vY=psi_v_X_vY,
+        psi_c_X=psi_c_X, psi_c_Y=psi_c_Y, psi_v_X=psi_v_X, psi_v_Y=psi_v_Y,
+        psi_c_Y_cX=psi_c_Y_cX, psi_v_X_vY=psi_v_X_vY,
         eps_c=eps_c, eps_v=eps_v, V_q0=V_q0, W_q0=W_q0,
-        W_R_real=W_R_real, W_R_cplx=W_R_cplx, M=M_sh, sh=sh,
+        W_R_real=W_R_real, W_R_cplx=W_R_cplx, sh=sh,
     )
 
 
+def _numpy_w_A(X_np, psi_c_np, psi_v_np, W_R_np, kgrid):
+    """Exact NumPy direct term W_A X (nk-convolved via orthogonal FFT)."""
+    nkx, nky, nkz = kgrid
+    nk = nkx * nky * nkz
+    b, nc, nv, _ = X_np.shape
+    ns, nmu = psi_c_np.shape[2], psi_c_np.shape[3]
+    T = np.einsum("kctM,kvsN,bcvk->btMsNk", psi_c_np, np.conj(psi_v_np), X_np)
+    T5 = T.reshape(b, ns, nmu, ns, nmu, nkx, nky, nkz)
+    T_R = np.fft.ifftn(T5, axes=(-3, -2, -1), norm="ortho")
+    U_R = T_R * W_R_np[None, None, :, None, :, :, :, :]
+    U = np.fft.fftn(U_R, axes=(-3, -2, -1), norm="ortho").reshape(b, ns, nmu, ns, nmu, nk)
+    return np.einsum("kctM,kvsN,btMsNk->bcvk", np.conj(psi_c_np), psi_v_np, U) / np.sqrt(nk)
+
+
+def _numpy_w_B(Xb_np, psi_c_A_np, psi_v_A_np, psi_c_B_np, psi_v_B_np, W_R_np, kgrid):
+    """Exact NumPy coupling direct term W_B Xb."""
+    nkx, nky, nkz = kgrid
+    nk = nkx * nky * nkz
+    b, nc, nv, _ = Xb_np.shape
+    ns, nmu = psi_c_A_np.shape[2], psi_c_A_np.shape[3]
+    T = np.einsum("kvtM,kcsN,bcvk->btMsNk", psi_v_B_np, np.conj(psi_c_B_np), Xb_np)
+    T5 = T.reshape(b, ns, nmu, ns, nmu, nkx, nky, nkz)
+    T_R = np.fft.ifftn(T5, axes=(-3, -2, -1), norm="ortho")
+    U_R = T_R * W_R_np[None, None, :, None, :, :, :, :]
+    U = np.fft.fftn(U_R, axes=(-3, -2, -1), norm="ortho").reshape(b, ns, nmu, ns, nmu, nk)
+    return np.einsum("kctM,kvsN,btMsNk->bcvk", np.conj(psi_c_A_np), psi_v_A_np, U) / np.sqrt(nk)
+
+
 # ---------------------------------------------------------------------------
-# 1. should_hoist_pair_amplitude & _post_load_prep_jit (hoist_m=False)
+# 1. _post_load_prep_jit & factorized_v_slices (zero hoisted M)
 # ---------------------------------------------------------------------------
 
 
-def test_should_hoist_pair_amplitude_and_factorized_prep_p4(monkeypatch):
-    from bse.bse_loading import _post_load_prep_jit, should_hoist_pair_amplitude
+def test_post_load_prep_factorized_and_coupling_p4():
+    from bse import bse_loading as BL
+    from bse.bse_stack_matvec import factorized_v_slices
+
+    assert not hasattr(BL, "should_hoist_pair_amplitude")
+    assert not hasattr(BL, "_HOIST_M_MAX_BYTES_PER_RANK")
 
     mesh = _mesh_2x2()
-    monkeypatch.delenv("LORRAX_BSE_FACTORIZED_EXCHANGE", raising=False)
-
-    # Small deck hoists M; MoS2 8x8 256x256 at P=16 uses factorized exchange.
-    assert should_hoist_pair_amplitude(9, 8, 8, 256, mesh) is True
-    assert should_hoist_pair_amplitude(9, 256, 256, 45120, SimpleNamespace(size=16)) is False
-    # coupling_legs=True always hoists M, even on huge decks or with env=1.
-    assert should_hoist_pair_amplitude(9, 256, 256, 45120, SimpleNamespace(size=16), coupling_legs=True) is True
-    monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "1")
-    assert should_hoist_pair_amplitude(9, 8, 8, 256, mesh) is False
-    assert should_hoist_pair_amplitude(9, 8, 8, 256, mesh, coupling_legs=True) is True
-    monkeypatch.setenv("LORRAX_BSE_FACTORIZED_EXCHANGE", "0")
-    assert should_hoist_pair_amplitude(9, 256, 256, 45120, SimpleNamespace(size=16)) is True
-    monkeypatch.delenv("LORRAX_BSE_FACTORIZED_EXCHANGE", raising=False)
-
-    # Verify _post_load_prep_jit(..., hoist_m=False) produces exact 2D slices and padding.
     rng = np.random.default_rng(7)
     pv_np = rng.normal(size=(3, 5, 2, 8)) + 1j * rng.normal(size=(3, 5, 2, 8))
     pc_np = rng.normal(size=(3, 3, 2, 8)) + 1j * rng.normal(size=(3, 3, 2, 8))
@@ -105,8 +123,9 @@ def test_should_hoist_pair_amplitude_and_factorized_prep_p4(monkeypatch):
     pv_dev = jax.device_put(pv_np, sh_x)
     pc_dev = jax.device_put(pc_np, sh_x)
 
-    prep = _post_load_prep_jit(mesh, pad_v=1, pad_c=1, coupling_legs=False, hoist_m=False)
-    pc_X, pv_Y, pc_Y_cX, pv_X_vY = prep(pv_dev, pc_dev)
+    # TDA prep: produces compact 2D slices and drops full coupling legs.
+    prep_tda = BL._post_load_prep_jit(mesh, pad_v=1, pad_c=1, coupling_legs=False)
+    pc_X, pv_Y, pc_Y_cX, pv_X_vY = prep_tda(pv_dev, pc_dev)
     assert pc_X.sharding.spec == P(None, None, None, "x")
     assert pv_Y.sharding.spec == P(None, None, None, "y")
     assert pc_Y_cX.sharding.spec == P(None, "x", None, "y")
@@ -116,6 +135,23 @@ def test_should_hoist_pair_amplitude_and_factorized_prep_p4(monkeypatch):
     pv_pad_ref = np.pad(pv_np, ((0, 0), (0, 1), (0, 0), (0, 0)))
     np.testing.assert_allclose(np.asarray(pc_Y_cX), pc_pad_ref, atol=1e-14, rtol=1e-14)
     np.testing.assert_allclose(np.asarray(pv_X_vY), pv_pad_ref, atol=1e-14, rtol=1e-14)
+
+    # Full-BSE prep: retains only the 4 single-particle psi legs (zero M, zero extra slices).
+    prep_full = BL._post_load_prep_jit(mesh, pad_v=1, pad_c=1, coupling_legs=True)
+    pv_X_f, pc_X_f, pv_Y_f, pc_Y_f = prep_full(pv_dev, pc_dev)
+    assert pv_X_f.sharding.spec == P(None, None, None, "x")
+    assert pc_X_f.sharding.spec == P(None, None, None, "x")
+    assert pv_Y_f.sharding.spec == P(None, None, None, "y")
+    assert pc_Y_f.sharding.spec == P(None, None, None, "y")
+
+    # factorized_v_slices returns pre-sliced arrays verbatim, or slices coupling legs locally.
+    s_pc, s_pv = factorized_v_slices({"psi_c_Y_cX": pc_Y_cX, "psi_v_X_vY": pv_X_vY}, mesh)
+    assert s_pc is pc_Y_cX and s_pv is pv_X_vY
+    s_pc2, s_pv2 = factorized_v_slices({"psi_c_Y": pc_Y_f, "psi_v_X": pv_X_f}, mesh)
+    assert s_pc2.sharding.spec == P(None, "x", None, "y")
+    assert s_pv2.sharding.spec == P(None, "y", None, "x")
+    np.testing.assert_allclose(np.asarray(s_pc2), pc_pad_ref, atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(np.asarray(s_pv2), pv_pad_ref, atol=1e-14, rtol=1e-14)
 
 
 # ---------------------------------------------------------------------------
@@ -134,35 +170,29 @@ def test_factorized_tda_exchange_matvec_parity_p4(ns, b, monkeypatch):
     X_np = rng.normal(size=(b, f["nc"], f["nv"], f["nk"])) + 1j * rng.normal(size=(b, f["nc"], f["nv"], f["nk"]))
     X_dev = jax.device_put(X_np, f["sh"].X)
 
-    # Dense NumPy reference for V term: (w_x / nk) M V_q0 M^H X
+    # Dense NumPy reference for V and W terms.
     w_x = 2.0 if ns == 1 else 1.0
     S_ref = np.einsum("kcvN,bcvk->bN", np.conj(f["M_np"]), X_np) * (w_x / np.sqrt(f["nk"]))
     U_ref = np.einsum("MN,bN->bM", f["V_np"], S_ref)
     V_ref = np.einsum("kcvM,bM->bcvk", f["M_np"], U_ref) / np.sqrt(f["nk"])
+    W_ref = _numpy_w_A(X_np, f["psi_c_np"], f["psi_v_np"], f["W_R_real_np"], f["kgrid"])
     dE_ref = f["eps_c_np"].T[None, :, None, :] - f["eps_v_np"].T[None, None, :, :]
     rpa_ref = dE_ref * X_np + V_ref
+    bse_ref = rpa_ref - W_ref
 
     # Test both single-block and forced multi-block lax.scan tiling (non-divisible bn/bm).
     from ffi import fft as ffi_fft
     with ffi_fft.xla_reference():
         for tile_cap in (bsm._FACTORIZED_V_TILE_BYTES, 16 * b * f["nk"] * ns * f["nc"] * 2):
             monkeypatch.setattr(bsm, "_FACTORIZED_V_TILE_BYTES", tile_cap)
-            for kernel in ("rpa", "bse"):
-                mv_hoist = bsm.build_bse_stack_matvec(mesh, *f["kgrid"], kernel=kernel, factorized_v=False)
-                mv_fact = bsm.build_bse_stack_matvec(mesh, *f["kgrid"], kernel=kernel, factorized_v=True)
-                out_hoist = mv_hoist(
-                    X_dev, f["psi_c_X"], None, None, f["psi_v_Y"],
-                    f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"], f["M"],
-                )
-                out_fact = mv_fact(
-                    X_dev, f["psi_c_X"], None, None, f["psi_v_Y"],
+            for kernel, ref in (("rpa", rpa_ref), ("bse", bse_ref)):
+                mv = bsm.build_bse_stack_matvec(mesh, *f["kgrid"], kernel=kernel)
+                out = mv(
+                    X_dev, f["psi_c_X"], f["psi_v_Y"], f["psi_c_Y_cX"], f["psi_v_X_vY"],
                     f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"],
-                    (f["psi_c_Y_cX"], f["psi_v_X_vY"]),
                 )
-                assert out_fact.sharding.spec == P(None, "x", "y", None)
-                np.testing.assert_allclose(np.asarray(out_fact), np.asarray(out_hoist), atol=1e-12, rtol=1e-12)
-                if kernel == "rpa":
-                    np.testing.assert_allclose(np.asarray(out_fact), rpa_ref, atol=1e-12, rtol=1e-12)
+                assert out.sharding.spec == P(None, "x", "y", None)
+                np.testing.assert_allclose(np.asarray(out), ref, atol=1e-12, rtol=1e-12)
 
 
 def test_haydock_factorized_exchange_parity_p4():
@@ -176,19 +206,290 @@ def test_haydock_factorized_exchange_parity_p4():
 
     base = dict(
         nkx=f["kgrid"][0], nky=f["kgrid"][1], nkz=f["kgrid"][2],
-        psi_c_X=f["psi_c_X"], psi_c_Y=None, psi_v_X=None, psi_v_Y=f["psi_v_Y"],
+        psi_c_X=f["psi_c_X"], psi_v_Y=f["psi_v_Y"],
         eps_c=f["eps_c"], eps_v=f["eps_v"], W_R=f["W_R_cplx"], V_q0=f["V_q0"],
         q0_head="rank1", q0_head_ry=0.0, exchange_channel="singlet",
     )
     with ffi_fft.xla_reference():
-        a_h, b_h, n_h = haydock_coefficients({**base, "M": f["M"]}, mesh, d_block, n_iter=4)
-        a_f, b_f, n_f = haydock_coefficients(
-            {**base, "M": None, "psi_c_Y_cX": f["psi_c_Y_cX"], "psi_v_X_vY": f["psi_v_X_vY"]},
+        # Pre-sliced TDA payload vs coupling-leg payload (sliced locally via factorized_v_slices).
+        a_s, b_s, n_s = haydock_coefficients(
+            {**base, "psi_c_Y_cX": f["psi_c_Y_cX"], "psi_v_X_vY": f["psi_v_X_vY"]},
             mesh, d_block, n_iter=4,
         )
-    np.testing.assert_allclose(a_f, a_h, atol=1e-12, rtol=1e-12)
-    np.testing.assert_allclose(b_f, b_h, atol=1e-12, rtol=1e-12)
-    np.testing.assert_allclose(n_f, n_h, atol=1e-14, rtol=1e-14)
+        a_c, b_c, n_c = haydock_coefficients(
+            {**base, "psi_c_Y": f["psi_c_Y"], "psi_v_X": f["psi_v_X"]},
+            mesh, d_block, n_iter=4,
+        )
+    np.testing.assert_allclose(a_s, a_c, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(b_s, b_c, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(n_s, n_c, atol=1e-14, rtol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# 2B. Comprehensive Full-BSE factorized exchange parity (Q=0, finite-Q,
+#     ns=1 singlet/triplet + ns=2 spinor, kernel=bse/rpa, route=xla/fused,
+#     blocked exact/inexact, occupations, head_tensor, outer chunking,
+#     build_bse_stack_matvec_full, and folded RPA apply_V_ring)
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_fused_route(kgrid):
+    """Pure-JAX reference fused outer-decode callback exercising route_name='fused' on CPU."""
+    nkx, nky, nkz = kgrid
+
+    def _prep(pc):
+        return pc
+
+    def _apply(L, R, W_kminor, pc_t, *, conj_r=False, r_tiled=False, l_tiled=False):
+        del r_tiled, l_tiled
+        R_eff = jnp.conj(R) if conj_r else R
+        if L.ndim == 5 and R_eff.ndim == 5:
+            T = jnp.einsum("bktMK,bkKsN->bktMsN", L, R_eff)
+        elif L.ndim == 5 and R_eff.ndim == 4:
+            T = jnp.einsum("bktMK,kKsN->bktMsN", L, R_eff)
+        else:
+            T = jnp.einsum("ktMK,bkKsN->bktMsN", L, R_eff)
+        bt, nk, ns, bm, _, bn = T.shape
+        T5 = T.reshape(bt, nkx, nky, nkz, ns, bm, ns, bn)
+        T_R = jnp.fft.ifftn(T5, axes=(1, 2, 3), norm="ortho")
+        W5 = jnp.moveaxis(W_kminor.reshape(bm, bn, nkx, nky, nkz), (0, 1), (3, 4))
+        U_R = T_R * W5[None, :, :, :, None, :, None, :]
+        U = jnp.fft.fftn(U_R, axes=(1, 2, 3), norm="ortho").reshape(bt, nk, ns, bm, ns, bn)
+        return jnp.einsum("kctM,bktMsN->bkcsN", jnp.conj(pc_t), U)
+
+    _apply.prep_r = lambda r: r
+    _apply.prep_l = lambda l: l
+    return (_prep, _apply)
+
+
+@pytest.mark.parametrize("partner", [False, True])
+@pytest.mark.parametrize("ns,channel", [(1, "singlet"), (1, "triplet"), (2, "singlet")])
+@pytest.mark.parametrize("kernel", ["bse", "rpa"])
+def test_full_bse_factorized_exchange_parity_matrix_p4(partner, ns, channel, kernel, monkeypatch):
+    from bse import bse_stack_matvec as bsm
+    from bse.bse_preconditioner import exchange_spin_weight
+    from ffi import fft as ffi_fft
+
+    mesh = _mesh_2x2()
+    kgrid = (2, 2, 1)
+    fA = _make_synthetic_bse_fixture(mesh, kgrid=kgrid, nc=4, nv=6, ns=ns, nmu=10, seed=500 + 17 * ns + int(partner))
+    fB = (
+        _make_synthetic_bse_fixture(mesh, kgrid=kgrid, nc=4, nv=6, ns=ns, nmu=10, seed=600 + 17 * ns)
+        if partner else fA
+    )
+    rng = np.random.default_rng(700 + 13 * ns + (1 if kernel == "rpa" else 0))
+    nk, nc, nv = fA["nk"], fA["nc"], fA["nv"]
+    w_x = exchange_spin_weight(ns, channel)
+
+    # Test bt=1 (bt1_fori) and bt=3 (ktMbsN for ns=1, bt1_fori for ns=2).
+    for b in (1, 3):
+        X_np = rng.normal(size=(b, nc, nv, nk)) + 1j * rng.normal(size=(b, nc, nv, nk))
+        Yc_np = (rng.normal(size=(b, nc, nv, nk)) + 1j * rng.normal(size=(b, nc, nv, nk))) if partner else np.conj(X_np)
+        s_np = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(b)], dtype=np.float64)
+
+        X_dev = jax.device_put(X_np, fA["sh"].X)
+        Yc_dev = jax.device_put(Yc_np, fA["sh"].X)
+        s_dev = jax.device_put(s_np, NamedSharding(mesh, P()))
+
+        # Exact dense NumPy reference.
+        dE = fA["eps_c_np"].T[None, :, None, :] - fA["eps_v_np"].T[None, None, :, :]
+        S_ref = (
+            np.einsum("kcvN,bcvk->bN", np.conj(fA["M_np"]), X_np)
+            + s_np[:, None] * np.einsum("kcvN,bcvk->bN", fB["M_np"], Yc_np)
+        ) * (w_x / np.sqrt(nk))
+        V_ref = np.einsum("kcvM,bM->bcvk", fA["M_np"], np.einsum("MN,bN->bM", fA["V_np"], S_ref)) / np.sqrt(nk)
+        if kernel == "bse":
+            W_A = _numpy_w_A(X_np, fA["psi_c_np"], fA["psi_v_np"], fA["W_R_real_np"], kgrid)
+            W_B = _numpy_w_B(Yc_np, fA["psi_c_np"], fA["psi_v_np"], fB["psi_c_np"], fB["psi_v_np"], fA["W_R_real_np"], kgrid)
+            ref = dE * X_np + V_ref - (W_A + s_np[:, None, None, None] * W_B)
+        else:
+            ref = dE * X_np + V_ref
+
+        with ffi_fft.xla_reference():
+            mv = bsm.build_bse_stack_pair_matvec(
+                mesh, *kgrid, kernel=kernel, exchange_channel=channel, partner=partner,
+            )
+            if partner:
+                got = mv(
+                    X_dev, Yc_dev, s_dev,
+                    fA["psi_c_X"], fB["psi_c_Y"], fB["psi_v_X"], fA["psi_v_Y"],
+                    fA["eps_c"], fA["eps_v"], fA["W_R_cplx"], fA["V_q0"],
+                    fA["psi_c_Y"], fA["psi_v_X"], fB["psi_v_Y"],
+                )
+            else:
+                got = mv(
+                    X_dev, s_dev,
+                    fA["psi_c_X"], fA["psi_c_Y"], fA["psi_v_X"], fA["psi_v_Y"],
+                    fA["eps_c"], fA["eps_v"], fA["W_R_cplx"], fA["V_q0"],
+                )
+            assert got.sharding.spec == P(None, "x", "y", None)
+            np.testing.assert_allclose(np.asarray(got), ref, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("partner", [False, True])
+@pytest.mark.parametrize("nmu,tile_cells", [
+    (32, 64),   # exact (nu_loc=16, bn=8, nn=2)
+    (38, 96),   # inexact ragged overlap (nu_loc=19, clamped tail)
+])
+def test_full_bse_blocked_exact_inexact_fused_occ_head_chunking_p4(
+    partner, nmu, tile_cells, monkeypatch,
+):
+    from bse import bse_stack_matvec as bsm
+    from ffi import fft as ffi_fft
+    from runtime import tiles
+
+    mesh = _mesh_2x2()
+    kgrid = (2, 2, 1)
+    nk, nc, nv, ns = 4, 4, 6, 1
+    fA = _make_synthetic_bse_fixture(mesh, kgrid=kgrid, nc=nc, nv=nv, ns=ns, nmu=nmu, seed=800 + nmu + int(partner))
+    fB = (
+        _make_synthetic_bse_fixture(mesh, kgrid=kgrid, nc=nc, nv=nv, ns=ns, nmu=nmu, seed=900 + nmu)
+        if partner else fA
+    )
+    rng = np.random.default_rng(950 + nmu + int(partner))
+    b = 5
+    X_np = rng.normal(size=(b, nc, nv, nk)) + 1j * rng.normal(size=(b, nc, nv, nk))
+    Yc_np = (rng.normal(size=(b, nc, nv, nk)) + 1j * rng.normal(size=(b, nc, nv, nk))) if partner else np.conj(X_np)
+    s_np = np.array([1.0, -1.0, 1.0, -1.0, 1.0], dtype=np.float64)
+    w_np = rng.uniform(0.0, 1.0, (nc, nv, nk))
+    w_np[0, 0, 0] = 0.0  # masked transition
+    wb_np = rng.uniform(0.0, 1.0, (nc, nv, nk)) if partner else w_np
+    D_head_np = rng.normal(size=(nk, nc, nv, 3)) + 1j * rng.normal(size=(nk, nc, nv, 3))
+    M_head_np = rng.normal(size=(3, 3))
+    M_head_np = 0.5 * (M_head_np + M_head_np.T)
+
+    X_dev = jax.device_put(X_np, fA["sh"].X)
+    Yc_dev = jax.device_put(Yc_np, fA["sh"].X)
+    s_dev = jax.device_put(s_np, NamedSharding(mesh, P()))
+    sh_w = NamedSharding(mesh, P("x", "y", None))
+    w_dev = jax.device_put(w_np, sh_w)
+    wb_dev = jax.device_put(wb_np, sh_w)
+    Dh_dev = jax.device_put(D_head_np, fA["sh"].M)
+    Mh_dev = jax.device_put(M_head_np, NamedSharding(mesh, P()))
+
+    # Exact dense NumPy reference with occupations + head_tensor.
+    from bse.bse_preconditioner import MASKED_PAIR_RY
+    dE = fA["eps_c_np"].T[None, :, None, :] - fA["eps_v_np"].T[None, None, :, :]
+    dE = np.where(w_np[None] > 0, dE, MASKED_PAIR_RY)
+    Xw = w_np[None] * X_np
+    Ycw = wb_np[None] * Yc_np
+    w_x = 2.0
+    S_ref = (
+        np.einsum("kcvN,bcvk->bN", np.conj(fA["M_np"]), Xw)
+        + s_np[:, None] * np.einsum("kcvN,bcvk->bN", fB["M_np"], Ycw)
+    ) * (w_x / np.sqrt(nk))
+    V_ref = np.einsum("kcvM,bM->bcvk", fA["M_np"], np.einsum("MN,bN->bM", fA["V_np"], S_ref)) / np.sqrt(nk)
+    Sh = (
+        np.einsum("kcva,bcvk->ba", np.conj(D_head_np), Xw)
+        + s_np[:, None] * np.einsum("kcva,bcvk->ba", D_head_np, Ycw)
+    ) * (w_x / np.sqrt(nk))
+    H_ref = np.einsum("kcva,ba->bcvk", D_head_np, Sh @ M_head_np.T) / np.sqrt(nk)
+    W_A = _numpy_w_A(Xw, fA["psi_c_np"], fA["psi_v_np"], fA["W_R_real_np"], kgrid)
+    W_B = _numpy_w_B(Ycw, fA["psi_c_np"], fA["psi_v_np"], fB["psi_c_np"], fB["psi_v_np"], fA["W_R_real_np"], kgrid)
+    ref_bse = dE * X_np + w_np[None] * (V_ref + H_ref - (W_A + s_np[:, None, None, None] * W_B))
+    ref_rpa = dE * X_np + w_np[None] * (V_ref + H_ref)
+
+    def _call_pair(mv):
+        if partner:
+            return mv(
+                X_dev, Yc_dev, s_dev,
+                fA["psi_c_X"], fB["psi_c_Y"], fB["psi_v_X"], fA["psi_v_Y"],
+                fA["eps_c"], fA["eps_v"], fA["W_R_cplx"], fA["V_q0"],
+                fA["psi_c_Y"], fA["psi_v_X"], fB["psi_v_Y"],
+                Dh_dev, Mh_dev, w_dev, wb_dev,
+            )
+        return mv(
+            X_dev, s_dev,
+            fA["psi_c_X"], fA["psi_c_Y"], fA["psi_v_X"], fA["psi_v_Y"],
+            fA["eps_c"], fA["eps_v"], fA["W_R_cplx"], fA["V_q0"],
+            Dh_dev, Mh_dev, w_dev,
+        )
+
+    with ffi_fft.xla_reference():
+        # 1) Blocked XLA route (exact/inexact) + small factorized tile cap + outer chunking.
+        monkeypatch.setattr(tiles, "TILE_BYTES", 16 * nk * (ns * ns + 1) * tile_cells)
+        monkeypatch.setattr(bsm, "_FACTORIZED_V_TILE_BYTES", 16 * 2 * nk * ns * nc * 2)
+        mv_xla = bsm.build_bse_stack_pair_matvec(
+            mesh, *kgrid, kernel="bse", head_tensor=True, occupations=True, partner=partner,
+        )
+        np.testing.assert_allclose(np.asarray(_call_pair(mv_xla)), ref_bse, atol=1e-12, rtol=1e-12)
+
+        # Force outer trial chunking (n_chunks > 1) on b=5.
+        v_x = nc * nv * nk * 16
+        monkeypatch.setattr(tiles, "TILE_BYTES", 2 * v_x)
+        assert bsm._outer_trial_chunk_width(b, nc, nv, nk, 16)[1] > 1
+        mv_chunk = bsm.build_bse_stack_pair_matvec(
+            mesh, *kgrid, kernel="bse", head_tensor=True, occupations=True, partner=partner,
+        )
+        np.testing.assert_allclose(np.asarray(_call_pair(mv_chunk)), ref_bse, atol=1e-12, rtol=1e-12)
+
+        # 2) Standalone RPA with head_tensor + occupations.
+        mv_rpa = bsm.build_bse_stack_pair_matvec(
+            mesh, *kgrid, kernel="rpa", head_tensor=True, occupations=True, partner=partner,
+        )
+        np.testing.assert_allclose(np.asarray(_call_pair(mv_rpa)), ref_rpa, atol=1e-12, rtol=1e-12)
+
+        # 3) Mocked route="fused" exercises _blocked_w_term's fused v_encode_ctx branch live!
+        monkeypatch.setattr(tiles, "TILE_BYTES", 1 << 30)
+        mock_fused = _make_mock_fused_route(kgrid)
+        monkeypatch.setattr(bsm, "_w_route", lambda *a, **kw: ("fused", None, mock_fused))
+        mv_fused = bsm.build_bse_stack_pair_matvec(
+            mesh, *kgrid, kernel="bse", head_tensor=True, occupations=True, partner=partner,
+        )
+        np.testing.assert_allclose(np.asarray(_call_pair(mv_fused)), ref_bse, atol=1e-12, rtol=1e-12)
+
+
+def test_full_matvec_and_folded_rpa_ring_factorized_parity_p4():
+    from bse import bse_ring_comm as brc
+    from bse import bse_stack_matvec as bsm
+    from ffi import fft as ffi_fft
+
+    mesh = _mesh_2x2()
+    kgrid = (2, 2, 1)
+    f = _make_synthetic_bse_fixture(mesh, kgrid=kgrid, nc=4, nv=6, ns=2, nmu=10, seed=991)
+    rng = np.random.default_rng(992)
+    b = 2
+    X_np = rng.normal(size=(b, f["nc"], f["nv"], f["nk"])) + 1j * rng.normal(size=(b, f["nc"], f["nv"], f["nk"]))
+    Y_np = rng.normal(size=(b, f["nc"], f["nv"], f["nk"])) + 1j * rng.normal(size=(b, f["nc"], f["nv"], f["nk"]))
+    XY_np = np.stack([X_np, Y_np], axis=0)
+    XY_dev = jax.device_put(XY_np, f["sh"].X_full)
+
+    nk = f["nk"]
+    dE = f["eps_c_np"].T[None, :, None, :] - f["eps_v_np"].T[None, None, :, :]
+    M = f["M_np"]
+    V = f["V_np"]
+    w_x = 1.0  # ns=2
+
+    def _ref_V(x, xb=None):
+        S = np.einsum("kcvN,bcvk->bN", np.conj(M), x)
+        if xb is not None:
+            S = S + np.einsum("kcvN,bcvk->bN", M, xb)
+        return np.einsum("kcvM,bM->bcvk", M, (S * (w_x / np.sqrt(nk))) @ V.T) / np.sqrt(nk)
+
+    AX = dE * X_np + _ref_V(X_np) - _numpy_w_A(X_np, f["psi_c_np"], f["psi_v_np"], f["W_R_real_np"], kgrid)
+    BY = _ref_V(np.zeros_like(X_np), Y_np) - _numpy_w_B(Y_np, f["psi_c_np"], f["psi_v_np"], f["psi_c_np"], f["psi_v_np"], f["W_R_real_np"], kgrid)
+    A_conj_Y = dE * np.conj(Y_np) + _ref_V(np.conj(Y_np)) - _numpy_w_A(np.conj(Y_np), f["psi_c_np"], f["psi_v_np"], f["W_R_real_np"], kgrid)
+    B_conj_X = _ref_V(np.zeros_like(X_np), np.conj(X_np)) - _numpy_w_B(np.conj(X_np), f["psi_c_np"], f["psi_v_np"], f["psi_c_np"], f["psi_v_np"], f["W_R_real_np"], kgrid)
+    full_ref = np.stack([AX + BY, -np.conj(B_conj_X + A_conj_Y)], axis=0)
+
+    # Folded RPA ring reference: [D X + V(X+Y); -D Y - V(X+Y)]
+    vxy_ref = _ref_V(X_np + Y_np)
+    rpa_ring_ref = np.stack([dE * X_np + vxy_ref, -dE * Y_np - vxy_ref], axis=0)
+
+    with ffi_fft.xla_reference():
+        full_mv = bsm.build_bse_stack_matvec_full(mesh, *kgrid, kernel="bse")
+        got_full = full_mv(
+            XY_dev, f["psi_c_X"], f["psi_c_Y"], f["psi_v_X"], f["psi_v_Y"],
+            f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"],
+        )
+        np.testing.assert_allclose(np.asarray(got_full), full_ref, atol=1e-12, rtol=1e-12)
+
+        rpa_ring = brc.build_bse_ring_matvec_full(mesh, *kgrid, include_W=False, screening=True)
+        got_ring = rpa_ring(
+            XY_dev, f["psi_c_X"], f["psi_c_Y"], f["psi_v_X"], f["psi_v_Y"],
+            f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"],
+        )
+        np.testing.assert_allclose(np.asarray(got_ring), rpa_ring_ref, atol=1e-12, rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +500,8 @@ def test_haydock_factorized_exchange_parity_p4():
 @pytest.mark.parametrize("ns", [1, 2])
 def test_tiled_and_factorized_exact_diagonal_parity_p4(ns, monkeypatch):
     from bse import bse_davidson_helpers as dh
+
+    assert not hasattr(dh, "_exchange_diagonal_face")
 
     mesh = _mesh_2x2()
     f = _make_synthetic_bse_fixture(mesh, kgrid=(3, 1, 1), nc=6, nv=6, ns=ns, nmu=8, seed=300 + ns)
@@ -218,55 +521,52 @@ def test_tiled_and_factorized_exact_diagonal_parity_p4(ns, monkeypatch):
     # Force multi-chunk tiling with non-divisible chunk counts (nc_loc=3, nv_loc=3, nk=3 -> n_tr=27).
     monkeypatch.setattr(dh, "_EXACT_DIAG_TILE_BYTES", 16 * 4 * 5)
 
-    # Direct face helper checks against exact dense V_x reference.
-    vx_tiled = dh._exchange_diagonal_face(f["M"], f["V_q0"], mesh)
+    # Direct face helper check against exact dense V_x reference.
     vx_fact = dh._exchange_diagonal_face_factorized(f["psi_c_Y_cX"], f["psi_v_X_vY"], f["V_q0"], mesh)
-    np.testing.assert_allclose(np.asarray(vx_tiled), Vx_ref, atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(np.asarray(vx_fact), Vx_ref, atol=1e-12, rtol=1e-12)
 
     dh.clear_exact_diagonal_memo()
     for complex_out in (False, True):
         for use_w in (True, False):
             for use_occ in (True, False):
-                d_hoist = dh.build_bse_exact_diagonal(
+                # Both 2D slices (TDA) and 1D coupling legs (full BSE) work with zero extra buffers.
+                d_slice = dh.build_bse_exact_diagonal(
                     f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
-                    f["W_q0"] if use_w else None, f["M"], f["V_q0"], f["nk"],
+                    f["W_q0"] if use_w else None, f["psi_c_Y_cX"], f["psi_v_X_vY"], f["V_q0"], f["nk"],
                     sharding=sh_diag, memo=False, complex_out=complex_out,
                     occupation_weights=occ_dev if use_occ else None,
                 )
-                d_fact = dh.build_bse_exact_diagonal(
+                d_full_legs = dh.build_bse_exact_diagonal(
                     f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
-                    f["W_q0"] if use_w else None, None, f["V_q0"], f["nk"],
+                    f["W_q0"] if use_w else None, f["psi_c_Y"], f["psi_v_X"], f["V_q0"], f["nk"],
                     sharding=sh_diag, memo=False, complex_out=complex_out,
                     occupation_weights=occ_dev if use_occ else None,
-                    psi_c_Y_cX=f["psi_c_Y_cX"], psi_v_X_vY=f["psi_v_X_vY"],
                 )
                 num = (w_x * Vx_ref - Wd_ref) if use_w else (w_x * Vx_ref)
                 if not complex_out:
                     num = np.real(num)
                 expected = dE_ref + (occ_np ** 2 if use_occ else 1.0) * (num / f["nk"])
-                np.testing.assert_allclose(np.asarray(d_hoist), expected, atol=1e-12, rtol=1e-12)
-                np.testing.assert_allclose(np.asarray(d_fact), expected, atol=1e-12, rtol=1e-12)
+                np.testing.assert_allclose(np.asarray(d_slice), expected, atol=1e-12, rtol=1e-12)
+                np.testing.assert_allclose(np.asarray(d_full_legs), expected, atol=1e-12, rtol=1e-12)
 
-    # Memo works for factorized M=None too, and HLO never replicates V_q0.
-    before = dh.exact_diagonal_memo_stats()["hits"]
-    d1 = dh.build_bse_exact_diagonal(
-        f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
-        f["W_q0"], None, f["V_q0"], f["nk"], sharding=sh_diag, memo=True,
-        psi_c_Y_cX=f["psi_c_Y_cX"], psi_v_X_vY=f["psi_v_X_vY"],
-    )
-    d2 = dh.build_bse_exact_diagonal(
-        f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
-        f["W_q0"], None, f["V_q0"], f["nk"], sharding=sh_diag, memo=True,
-        psi_c_Y_cX=f["psi_c_Y_cX"], psi_v_X_vY=f["psi_v_X_vY"],
-    )
-    assert d2 is d1
-    assert dh.exact_diagonal_memo_stats()["hits"] == before + 1
+    # Memo works for both TDA 2D slices and full-BSE coupling legs, and HLO never replicates V_q0.
+    for pc_arg, pv_arg in ((f["psi_c_Y_cX"], f["psi_v_X_vY"]), (f["psi_c_Y"], f["psi_v_X"])):
+        before = dh.exact_diagonal_memo_stats()["hits"]
+        d1 = dh.build_bse_exact_diagonal(
+            f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
+            f["W_q0"], pc_arg, pv_arg, f["V_q0"], f["nk"], sharding=sh_diag, memo=True,
+        )
+        d2 = dh.build_bse_exact_diagonal(
+            f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"],
+            f["W_q0"], pc_arg, pv_arg, f["V_q0"], f["nk"], sharding=sh_diag, memo=True,
+        )
+        assert d2 is d1
+        assert dh.exact_diagonal_memo_stats()["hits"] == before + 1
 
     exe = dh._exact_diagonal_kernel.lower(
-        f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"], f["W_q0"], None, f["V_q0"],
+        f["eps_c"], f["eps_v"], f["psi_c_X"], f["psi_v_Y"], f["W_q0"],
+        f["psi_c_Y_cX"], f["psi_v_X_vY"], f["V_q0"],
         nk=f["nk"], sharding=sh_diag, complex_out=False, exchange_channel="singlet",
-        psi_c_Y_cX=f["psi_c_Y_cX"], psi_v_X_vY=f["psi_v_X_vY"],
     ).compile()
     assert f"c128[{f['nmu']},{f['nmu']}]" not in exe.as_text()
 
@@ -293,12 +593,12 @@ def test_blocked_w_term_hoisted_real_w_cast_parity_p4(b, monkeypatch):
     with ffi_fft.xla_reference():
         mv = bsm.build_bse_stack_matvec(mesh, *f["kgrid"], kernel="bse")
         out_real = mv(
-            X_dev, f["psi_c_X"], None, None, f["psi_v_Y"],
-            f["eps_c"], f["eps_v"], f["W_R_real"], f["V_q0"], f["M"],
+            X_dev, f["psi_c_X"], f["psi_v_Y"], f["psi_c_Y_cX"], f["psi_v_X_vY"],
+            f["eps_c"], f["eps_v"], f["W_R_real"], f["V_q0"],
         )
         out_cplx = mv(
-            X_dev, f["psi_c_X"], None, None, f["psi_v_Y"],
-            f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"], f["M"],
+            X_dev, f["psi_c_X"], f["psi_v_Y"], f["psi_c_Y_cX"], f["psi_v_X_vY"],
+            f["eps_c"], f["eps_v"], f["W_R_cplx"], f["V_q0"],
         )
         np.testing.assert_allclose(np.asarray(out_real), np.asarray(out_cplx), atol=1e-12, rtol=1e-12)
 
@@ -467,21 +767,22 @@ def test_bse_memory_plan_mos2_8x8_256x256_and_always_min_square_p():
     # min_square_p is ALWAYS populated even when peak < 0.85 * budget.
     assert plan.min_square_p is not None and plan.min_square_p <= 16
 
-    # Non-TDA retains hoisted M + 2/sqrt(P) psi legs -> much larger peak.
+    # Non-TDA uses factorized exchange too (zero hoisted M, only extra 2/sqrt(P) psi legs).
     plan_full = mp.build_bse_memory_plan(
         nk_bse=9, n_val=256, n_cond=256, n_mu=45120, nspinor=1,
         tda=False, n_roots=20, max_subspace=200,
         mesh_shape=(4, 4), budget_bytes=66.36e9, backend="CUDA",
     )
-    assert plan_full.peak_bytes > plan.peak_bytes + 20e9
+    assert plan.peak_bytes < plan_full.peak_bytes < plan.peak_bytes + 2e9
+    assert "factorized" in plan_full.peak_stage.bottleneck
 
-    # Small deck uses hoisted M and STILL populates min_square_p=1.
+    # Small deck also uses always-on factorized exchange and STILL populates min_square_p=1.
     small = mp.build_bse_memory_plan(
         nk_bse=8, n_val=4, n_cond=4, n_mu=400, nspinor=1,
         tda=True, mesh_shape=(2, 2), budget_bytes=31.47e9, backend="CUDA",
     )
     assert small.min_square_p == 1
-    assert "factorized" not in small.stages[0].bottleneck
+    assert "factorized" in small.stages[0].bottleneck
     for p_check in (plan, small):
         for verbose in (False, True):
             lines = mp.memory_plan_lines(p_check, verbose=verbose)

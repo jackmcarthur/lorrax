@@ -28,7 +28,6 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from distrib_la import eigh_local, lstsq_hessenberg_local, lstsq_local
 from .bse_ring_comm import make_bse_shardings
 from .bse_head import head_shifted_eps_c
-from .bse_preconditioner import compute_pair_amplitude
 from .bse_davidson_helpers import build_bse_exact_diagonal
 from common.units import RYD_TO_EV
 from .bse_io import make_w_densifier
@@ -125,9 +124,9 @@ def ensure_W_R(data: dict, include_W: bool, mesh_xy: Mesh, *, consume_W_q=False)
 
 
 def matvec_operands(data: dict, *, include_W: bool = True) -> tuple:
-    """The 9 operand arrays the ring/stack matvec consumes after ``x``, in the
+    """The 8 operand arrays the ring/full-BSE matvec consumes after ``x``, in the
     matvec's positional order ``(psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v,
-    W_R, V_q0, M)``.
+    W_R, V_q0)``.
 
     Pulling these out of ``data`` and threading them as RUNTIME ARGUMENTS through
     the jitted solve (instead of closing over the ``data`` dict) is what lets ONE
@@ -140,7 +139,6 @@ def matvec_operands(data: dict, *, include_W: bool = True) -> tuple:
         (head_shifted_eps_c(data["eps_c"], data) if include_W else data["eps_c"]),
         data["eps_v"], data["W_R"],
         data["V_q0"],
-        data["M"],  # hoisted V-term pair amplitude (audit P3), transition layout
     )
 
 
@@ -178,15 +176,8 @@ def _apply_shifted_matvec(
     operands: tuple,
 ) -> jax.Array:
     """``(z I - H) x`` for the shifted linear solve.  ``operands`` is the
-    :func:`matvec_operands` 10-tuple (runtime args, NOT a closed-over dict)."""
+    :func:`matvec_operands` tuple (runtime args, NOT a closed-over dict)."""
     return z * x - matvec(x, *operands)
-
-
-@lru_cache(maxsize=16)
-def _reshard_2d_psi_slice(mesh_xy: Mesh, spec: P):
-    """Cached local relayout of ring ``psi`` to 2-D ``(band_axis, mu_axis)`` slice for factorized diag."""
-    out_sh = NamedSharding(mesh_xy, spec)
-    return jax.jit(lambda x: x, out_shardings=out_sh)
 
 
 def build_preconditioner_diagonal_sharded(
@@ -230,7 +221,7 @@ def build_preconditioner_diagonal_sharded(
         exchange_channel = data.get("exchange_channel", "singlet")
     if data.get("physical_branches", False) and not use_tda:
         anti = dict(
-            data, M=data.get("M_A"), psi_c_Y_cX=None, psi_v_X_vY=None,
+            data, psi_c_Y_cX=None, psi_v_X_vY=None,
             eps_c=data["eps_c_A"], eps_v=data["eps_v_A"],
         )
         for band in ("c", "v"):
@@ -246,23 +237,16 @@ def build_preconditioner_diagonal_sharded(
             NamedSharding(mesh_xy, P(None, None, "x", "y", None)))
     nk = int(data["nkx"] * data["nky"] * data["nkz"])
 
-    # Prefer hoisted M when present; otherwise use factorized 2-D psi slices
-    # so large W_BSE windows never materialize 4-D M(k, c, v, mu).
-    M = data.get("M")
     psi_c_Y_cX = data.get("psi_c_Y_cX")
     psi_v_X_vY = data.get("psi_v_X_vY")
-    if M is None and (psi_c_Y_cX is None or psi_v_X_vY is None):
-        psi_c_Y = data.get("psi_c_Y")
-        psi_v_X = data.get("psi_v_X")
-        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-        v_q0 = data["V_q0"]
-        if (psi_c_Y is not None and psi_v_X is not None
-                and int(psi_c_Y.shape[1]) % px == 0 and int(psi_v_X.shape[1]) % py == 0
-                and int(v_q0.shape[0]) % px == 0 and int(v_q0.shape[1]) % py == 0):
-            psi_c_Y_cX = _reshard_2d_psi_slice(mesh_xy, P(None, "x", None, "y"))(psi_c_Y)
-            psi_v_X_vY = _reshard_2d_psi_slice(mesh_xy, P(None, "y", None, "x"))(psi_v_X)
-        else:
-            M = compute_pair_amplitude(data["psi_c_X"], data["psi_v_X"])
+    if psi_c_Y_cX is None:
+        psi_c_Y_cX = data.get("psi_c_Y")
+        if psi_c_Y_cX is None:
+            psi_c_Y_cX = data["psi_c_X"]
+    if psi_v_X_vY is None:
+        psi_v_X_vY = data.get("psi_v_X")
+        if psi_v_X_vY is None:
+            psi_v_X_vY = data["psi_v_Y"]
 
     W_q0 = None
     if include_W:
@@ -284,10 +268,9 @@ def build_preconditioner_diagonal_sharded(
     diag_h = build_bse_exact_diagonal(
         (head_shifted_eps_c(data["eps_c"], data) if include_W else data["eps_c"]), data["eps_v"],
         data["psi_c_X"], data["psi_v_Y"],
-        W_q0, M, data["V_q0"], nk,
+        W_q0, psi_c_Y_cX, psi_v_X_vY, data["V_q0"], nk,
         sharding=tda_sharding, complex_out=True, memo=False,
         exchange_channel=exchange_channel,
-        psi_c_Y_cX=psi_c_Y_cX, psi_v_X_vY=psi_v_X_vY,
     )
     if use_tda:
         return diag_h

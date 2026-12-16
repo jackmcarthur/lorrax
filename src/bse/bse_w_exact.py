@@ -56,7 +56,6 @@ from .bse_ring_comm import (
     build_density_snapshot_operator,
     make_bse_shardings,
 )
-from .bse_preconditioner import compute_pair_amplitude
 from common.collectives import device_put_process_local
 from common.log import get_logger
 
@@ -215,12 +214,10 @@ def _extract_v_q_tile(data, q, mesh_xy: Mesh):
 
 
 @lru_cache(maxsize=None)
-def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool, omit_m: bool = False):
-    """Fused finite-q physical R/A roll + optional pair-amplitude program (1 compile per q wedge)."""
+def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
+    """Fused finite-q physical R/A roll program (1 compile per q wedge)."""
     sh = make_bse_shardings(mesh_xy)
     out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps)
-    if not omit_m:
-        out_sh = out_sh + (sh.M, sh.M)
     if has_v_full:
         out_sh = (sh.V,) + out_sh
 
@@ -232,12 +229,7 @@ def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool, omit_m: bool = False)
         psi_v_Y_r = jnp.take(psi_v_Y, idx, axis=0)
         eps_c_r = jnp.take(eps_c, idx, axis=0)
         eps_v_r = jnp.take(eps_v, idx, axis=0)
-        if omit_m:
-            res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r)
-        else:
-            M = compute_pair_amplitude(psi_c_X_r, psi_v_X)
-            M_A = compute_pair_amplitude(jnp.conj(psi_c_X), jnp.conj(psi_v_X_r))
-            res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r, M, M_A)
+        res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r)
         if has_v_full:
             z = jnp.int32(0)
             V_q0 = jax.lax.dynamic_slice(
@@ -254,7 +246,7 @@ def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool, omit_m: bool = False)
 def _finite_q_folded_fn(mesh_xy: Mesh, has_v_full: bool = True):
     """Fused finite-q folded-RPA roll + vertex-flip program (1 compile per q wedge)."""
     sh = make_bse_shardings(mesh_xy)
-    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.M)
+    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps)
     if has_v_full:
         out_sh = (sh.V,) + out_sh
 
@@ -267,9 +259,8 @@ def _finite_q_folded_fn(mesh_xy: Mesh, has_v_full: bool = True):
         psi_v_X_c = jnp.conj(psi_v_X)
         psi_v_Y_c = jnp.conj(psi_v_Y)
         eps_c_r = jnp.take(eps_c, idx, axis=0)
-        M = compute_pair_amplitude(psi_c_X_c, psi_v_X_c)
         res = (psi_c_X_c, psi_c_Y_c, psi_v_X_c, psi_v_Y_c,
-               psi_c_X_q, psi_c_Y_q, eps_c_r, M)
+               psi_c_X_q, psi_c_Y_q, eps_c_r)
         if has_v_full:
             z = jnp.int32(0)
             V_q0 = jax.lax.dynamic_slice(
@@ -282,7 +273,7 @@ def _finite_q_folded_fn(mesh_xy: Mesh, has_v_full: bool = True):
     return _build
 
 
-def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False, omit_M: bool = False):
+def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
     """Finite-momentum screening data for the W_q resolvent — the q generalization.
 
     The RPA density response at momentum ``q`` lives in the on-grid pair basis
@@ -338,6 +329,10 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False, omit_M: bo
     qx, qy, qz = int(q[0]), int(q[1]), int(q[2])
     rep = NamedSharding(mesh_xy, P())
     dq = dict(data)
+    dq.pop("M", None)
+    dq.pop("M_A", None)
+    dq["psi_c_Y_cX"] = None
+    dq["psi_v_X_vY"] = None
     q_idx = (device_put_process_local(
         np.asarray([qx % nkx, qy % nky, qz % nkz], dtype=np.int32), rep)
         if has_v_full else None)
@@ -345,72 +340,58 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False, omit_M: bo
         # Physical transition vertices at the producer's +q: unlike the
         # historical folded RPA representation, neither leg is conjugated.
         # _roll_k_index(q) addresses k-q, hence the minus here.
-        if omit_M and (qx % nkx == 0 and qy % nky == 0 and qz % nkz == 0):
+        if qx % nkx == 0 and qy % nky == 0 and qz % nkz == 0:
             # At Gamma, rolled and unrolled wavefunctions coincide: zero-copy alias.
-            if data.get("V_q0") is not None:
+            if has_v_full:
+                dq["V_q0"] = data["V_q_full"][:, :, 0, 0, 0]
+            elif data.get("V_q0") is not None:
                 dq["V_q0"] = data["V_q0"]
             elif has_v_irr:
                 dq["V_q0"] = _extract_v_q_tile(data, q, mesh_xy)
-            elif has_v_full:
-                dq["V_q0"] = data["V_q_full"][:, :, 0, 0, 0]
             dq["psi_c_A_X"] = data["psi_c_X"]
             dq["psi_c_A_Y"] = data["psi_c_Y"]
             dq["psi_v_A_X"] = data["psi_v_X"]
             dq["psi_v_A_Y"] = data["psi_v_Y"]
             dq["eps_c_A"] = data["eps_c"]
             dq["eps_v_A"] = data["eps_v"]
-            dq["M"] = None
-            dq["M_A"] = None
             dq["physical_branches"] = True
             return dq
         idx = device_put_process_local(
             _roll_k_index((-qx, -qy, -qz), nkx, nky, nkz), rep)
-        fn = _finite_q_physical_fn(mesh_xy, has_v_full, omit_m=bool(omit_M))
+        fn = _finite_q_physical_fn(mesh_xy, has_v_full)
         if has_v_full:
-            out = fn(
+            (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+             dq["eps_c"], dq["eps_v_A"]) = fn(
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
                 data["eps_c"], data["eps_v"], idx, data["V_q_full"], q_idx)
-            if omit_M:
-                (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-                 dq["eps_c"], dq["eps_v_A"]) = out
-                dq["M"] = dq["M_A"] = None
-            else:
-                (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-                 dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = out
         else:
             dq["V_q0"] = (_extract_v_q_tile(data, q, mesh_xy)
                           if has_v_irr else data["V_q0"])
-            out = fn(
+            (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+             dq["eps_c"], dq["eps_v_A"]) = fn(
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
                 data["eps_c"], data["eps_v"], idx)
-            if omit_M:
-                (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-                 dq["eps_c"], dq["eps_v_A"]) = out
-                dq["M"] = dq["M_A"] = None
-            else:
-                (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-                 dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = out
         dq["psi_c_A_X"] = data["psi_c_X"]
         dq["psi_c_A_Y"] = data["psi_c_Y"]
         dq["eps_c_A"] = data["eps_c"]
         dq["physical_branches"] = True
         return dq
     # THE ROLL IS A DEVICE GATHER THROUGH A RUNTIME INDEX (see _roll_k_index),
-    # fused with the vertex conjugation, dynamic V_q_full slice (or single-q
-    # QirrOperator unfold), and M rebuild into ONE jitted program compiled once
-    # per q wedge (no per-q slice recompile and no host round trip).
+    # fused with the vertex conjugation and dynamic V_q_full slice (or single-q
+    # QirrOperator unfold) into ONE jitted program compiled once per q wedge
+    # (no per-q slice recompile and no host round trip).
     idx = device_put_process_local(_roll_k_index((qx, qy, qz), nkx, nky, nkz), rep)
     psi_c_Y_src = data.get("psi_c_Y", data["psi_c_X"])
     if has_v_full:
         (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
-         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(
+         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"]) = _finite_q_folded_fn(
             mesh_xy, True)(
             data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
             data["eps_c"], idx, data["V_q_full"], q_idx)
     else:
         dq["V_q0"] = _extract_v_q_tile(data, q, mesh_xy)
         (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_X"], dq["psi_v_Y"],
-         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"], dq["M"]) = _finite_q_folded_fn(
+         dq["psi_c_W_X"], dq["psi_c_W_Y"], dq["eps_c"]) = _finite_q_folded_fn(
             mesh_xy, False)(
             data["psi_c_X"], psi_c_Y_src, data["psi_v_X"], data["psi_v_Y"],
             data["eps_c"], idx)

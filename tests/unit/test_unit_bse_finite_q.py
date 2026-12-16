@@ -79,13 +79,12 @@ def _payload(mesh, ops, *, head_tensor=False, partner=True, swap_partner=False):
     from lxkit import device_put_process_local
     put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))  # noqa: E731
     x, y = P(None, None, None, "x"), P(None, None, None, "y")
-    M = np.einsum("kcsm,kvsm->kcvm", np.conj(ops["c_plus"]), ops["v"])
     data = dict(
         psi_c_X=put(ops["c_plus"], x), psi_c_Y=put(ops["c_plus"], y),
         psi_v_X=put(ops["v"], x), psi_v_Y=put(ops["v"], y),
         eps_c=put(ops["ec_plus"], P(None, None)), eps_v=put(ops["ev"], P(None, None)),
         W_q=put(ops["W_q"], P("x", "y", None, None, None)), V_q0=put(ops["V"], P("x", "y")),
-        M=put(M, P(None, "x", "y", None)), q0_head="diagonal", q0_head_ry=HEAD_RY,
+        q0_head="diagonal", q0_head_ry=HEAD_RY,
         nkx=KGRID[0], nky=KGRID[1], nkz=KGRID[2], n_cond=NC, n_val=NV,
         n_cond_pad=NC, n_val_pad=NV, n_rmu=NMU, densified=False)
     if head_tensor:
@@ -186,11 +185,11 @@ def test_red_twins_miss_the_definition():
     ref = reference_K(ops)
     mesh = _mesh(1)
     assert _rel(_production_K(mesh, ops, swap_partner=True), ref) > 1e-2
-    # an applier that reads M where the antiresonant vertex belongs (the Q = 0 rule)
+    # an applier that reads the resonant psi_v where the antiresonant exchange vertex belongs
     sh = make_bse_shardings(mesh)
     data = _payload(mesh, ops)
     pair, up, low = bse_nontda._operator(data, mesh, sh, include_W=True)
-    up_bad = up[:9] + (up[8],) + up[10:]
+    up_bad = up[:10] + (up[3],) + up[11:]
     A, B, B_low, A_low = bse_nontda._materialize_K(pair, up_bad, low, sh, NC, NV, NK)
     assert _rel(np.block([[A, B], [B_low, A_low]]), ref) > 1e-3
     with pytest.raises(ValueError, match="GATE nontda_lower_row"):
@@ -398,7 +397,7 @@ def test_weighted_blocks_at_finite_q(side, head_tensor):
 
 def test_weighted_blocks_at_q0_and_tamm_dancoff():
     from lxkit import device_put_process_local
-    from bse.bse_stack_matvec import build_bse_stack_matvec
+    from bse.bse_stack_matvec import build_bse_stack_matvec, factorized_v_slices
     ops = fq._operands(q0=True)
     w, _ = _weights(q0=True)
     ref, _ = _reference(ops, w, w)
@@ -414,8 +413,9 @@ def test_weighted_blocks_at_q0_and_tamm_dancoff():
     mv = build_bse_stack_matvec(mesh, *fq.KGRID, kernel="bse", occupations=True)
     from bse.bse_head import head_shifted_eps_c
     eye = device_put_process_local(np.eye(N__bse_occupations, dtype=complex).reshape(N__bse_occupations, NC__bse_occupations, NV__bse_occupations, NK__bse_occupations), sh.X)
-    out = mv(eye, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
-             head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R, data["V_q0"], data["M"],
+    pc_yx, pv_xy = factorized_v_slices(data, mesh)
+    out = mv(eye, data["psi_c_X"], data["psi_v_Y"], pc_yx, pv_xy,
+             head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R, data["V_q0"],
              data["occupation_weights"])
     A_tda = np.asarray(out).reshape(N__bse_occupations, N__bse_occupations).T
     assert fq._rel(A_tda, ref[:N__bse_occupations, :N__bse_occupations]) <= 1e-12
@@ -545,7 +545,10 @@ def test_outer_dtype_owner_and_c64_production_stage(monkeypatch):
     rand=lambda shape:(rng.normal(size=shape)+1j*rng.normal(size=shape)).astype(np.complex64)/np.float32(4)
     pc,pv=rand((nk,nc,ns,mu)),rand((nk,nv,ns,mu));x=rand((3,nc,nv,nk));w=rand((mu,mu)+grid)
     put=lambda a,s:jax.device_put(np.asarray(a),NamedSharding(mesh,s))
-    op=(put(pc,P(None,None,None,'x')),put(pc,P(None,None,None,'y')),put(pv,P(None,None,None,'x')),put(pv,P(None,None,None,'y')),put(np.zeros((nk,nc),np.float32),P()),put(np.zeros((nk,nv),np.float32),P()),put(w,P('x','y',None,None,None)),put(np.zeros((mu,mu),np.complex64),P('x','y')),put(np.zeros((nk,nc,nv,mu),np.complex64),P(None,'x','y',None)))
+    ec0,ev0=put(np.zeros((nk,nc),np.float32),P()),put(np.zeros((nk,nv),np.float32),P())
+    wdev,v0=put(w,P('x','y',None,None,None)),put(np.zeros((mu,mu),np.complex64),P('x','y'))
+    op_tda=(put(pc,P(None,None,None,'x')),put(pv,P(None,None,None,'y')),put(pc,P(None,'x',None,'y')),put(pv,P(None,'y',None,'x')),ec0,ev0,wdev,v0)
+    op_pair=(put(pc,P(None,None,None,'x')),put(pc,P(None,None,None,'y')),put(pv,P(None,None,None,'x')),put(pv,P(None,None,None,'y')),ec0,ev0,wdev,v0)
     xdev=put(x,P(None,'x','y',None))
     def forbidden(rank):raise AssertionError('C64 production stage queried unsupported native outer')
     monkeypatch.setattr(B,'_make_outer_router',lambda *a:forbidden)
@@ -555,11 +558,11 @@ def test_outer_dtype_owner_and_c64_production_stage(monkeypatch):
     assert np.max(abs(a))>1e-5
     with F.xla_reference():
         tda=B.build_bse_stack_matvec(mesh,*grid)
-        got=tda(xdev,*op)
+        got=tda(xdev,*op_tda)
         assert got.dtype==jnp.complex64
         np.testing.assert_allclose(gather_to_host(got),-a,rtol=3e-5,atol=3e-6)
         pair=B.build_bse_stack_pair_matvec(mesh,*grid)
-        got=pair(xdev,put(np.asarray(1,np.complex64),P()),*op)
+        got=pair(xdev,put(np.asarray(1,np.complex64),P()),*op_pair)
         assert got.dtype==jnp.complex64
         np.testing.assert_allclose(gather_to_host(got),-a-b,rtol=3e-5,atol=3e-6)
 
@@ -936,7 +939,7 @@ def _check(p):
     from jax.sharding import Mesh,NamedSharding,PartitionSpec as P
     from ffi.fft import xla_reference
     from bse.bse_ring_comm import build_bse_ring_matvec_full
-    from bse.bse_stack_matvec import build_bse_stack_matvec,build_bse_stack_matvec_full
+    from bse.bse_stack_matvec import build_bse_stack_matvec,build_bse_stack_matvec_full,factorized_v_slices
     from bse.bse_davidson_helpers import build_bse_exact_diagonal
     from bse.bse_gmres import matvec_operands
     from bse.head_resolvent import build_head_operator
@@ -976,11 +979,13 @@ def _check(p):
         trial[tuple([np.arange(n),*cvk])]=1
         unit=jax.device_put(jnp.asarray(trial),sh.X)
         args=matvec_operands(data);w0=data['W_q'][:,:,0,0,0]
-        diag_args=(data['eps_c'],data['eps_v'],data['psi_c_X'],data['psi_v_Y'],w0,data['M'],data['V_q0'],f['nk'])
+        pc_yx,pv_xy=factorized_v_slices(data,mesh)
+        tda_args=(data['psi_c_X'],data['psi_v_Y'],pc_yx,pv_xy,data['eps_c'],data['eps_v'],data['W_R'],data['V_q0'])
+        diag_args=(data['eps_c'],data['eps_v'],data['psi_c_X'],data['psi_v_Y'],w0,data['psi_c_Y'],data['psi_v_X'],data['V_q0'],f['nk'])
         matrices={};diagonals={}
         for channel in ('singlet','triplet','singlet'):
             apply=build_bse_stack_matvec(mesh,f['nk'],1,1,exchange_channel=channel)
-            out=np.asarray(apply(unit,*args))[:,:f['nc'],:f['nv']].reshape(n,n).T
+            out=np.asarray(apply(unit,*tda_args))[:,:f['nc'],:f['nv']].reshape(n,n).T
             diag=build_bse_exact_diagonal(*diag_args,sharding=NamedSharding(mesh,P('x','y',None)),
                                           exchange_channel=channel)
             logical=np.asarray(diag)[:f['nc'],:f['nv']].reshape(-1)

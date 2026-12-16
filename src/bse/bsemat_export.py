@@ -2341,7 +2341,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     # ── 1. wavefunctions + V_q0 only (W_q and V_q_full streamed 1-q at a time) ─
     data = load_bse_data_from_restart_sharded(
         restart, n_val, n_cond, mesh_xy=mesh_xy, pad_bands=False, inject_head=False,
-        load_v_full=False, need_W=False, coupling_legs=True, hoist_m=False,
+        load_v_full=False, need_W=False, coupling_legs=True,
         input_file=input_file, w_series="w_rpa")
     data["psi_v_Y"] = data["psi_c_Y"] = None
     n_val, n_cond = int(data["n_val"]), int(data["n_cond"])
