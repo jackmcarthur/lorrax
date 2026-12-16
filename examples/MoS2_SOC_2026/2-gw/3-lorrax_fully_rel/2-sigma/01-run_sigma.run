@@ -2,5 +2,5 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ../lorrax_env.sh
-lorrax_run gw.gw_jax -i lorrax.toml > sigma.out 2>&1
-lorrax_run gw.epsmat_cli -i lorrax.toml >> ../1-epsilon/epsilon.out 2>&1
+lorrax_run gw.gw_jax -i lorrax.in > sigma.out 2>&1
+lorrax_run gw.epsmat_cli -i lorrax.in >> ../1-epsilon/epsilon.out 2>&1

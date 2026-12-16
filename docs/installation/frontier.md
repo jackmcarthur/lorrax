@@ -143,14 +143,15 @@ device leg uses that same MPI/HDF5 with its OpenBLAS/ELPA stack.
 Login-node utilities (`lorrax qe2wfn`, `lorrax doctor`, `lorrax migrate`,
 `lorrax --help`) run directly on a login node after sourcing
 `config/frontier/gpu_env.sh`. Inside an active GPU allocation, launch from your
-run directory containing `lorrax.toml`:
+run directory containing `lorrax.in` (parsed as TOML; `lorrax.toml` is also
+accepted):
 
 ```bash
 source /path/to/lorrax/config/frontier/gpu_env.sh
 srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax gw
 ```
 
-`lorrax` defaults to `-i lorrax.toml` and automatically handles line-buffered
+`lorrax` auto-discovers `-i lorrax.in` and automatically handles line-buffered
 output and per-rank thread/environment setup. `--threads-per-core=1` selects
 one hardware thread per CPU core for each rank's seven cores. The
 `--gpus-per-task=1` request supplies Slurm's `per_task:1` GPU binding,

@@ -3,7 +3,7 @@
 `LORRAX_*` User-facing runtime variables, machine profiles, and developer switches.
 {: .page-summary }
 
-Environment variables describe the machine and runtime setup: where the native libraries are stored, which site profile applies, how much memory a collective may take, where the compile cache is placed, and how strict runtime checks are. Physics and algorithmic choices belong in `lorrax.toml`, where they are validated, echoed, and recorded with the run; set an input key before reaching for an environment variable. What a run resolved is printed in the rank-0 startup report, since several variables are read once before the JAX backend starts.
+Environment variables describe the machine and runtime setup: where the native libraries are stored, which site profile applies, how much memory a collective may take, where the compile cache is placed, and how strict runtime checks are. Physics and algorithmic choices belong in `lorrax.in` (parsed as TOML; `lorrax.toml` also accepted), where they are validated, echoed, and recorded with the run; set an input key before reaching for an environment variable. What a run resolved is printed in the rank-0 startup report, since several variables are read once before the JAX backend starts.
 {: .lead }
 
 Boolean variables follow one consistent syntax: leaving a variable unset or blank keeps the default, `1`, `true`, `yes`, or `on` in any case turns the option on, and `0`, `false`, `no`, or `off` turns it off. Unrecognized tokens default to off with a `*** LORRAX SANITY` warning. For the complete CI-checked variable registry including internal build and launcher switches, see [`docs/reference/env_vars.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/reference/env_vars.md).
@@ -147,7 +147,7 @@ These variables are read by `config/frontera/templates/gw_dev.sbatch` rather tha
 |---|---|---|
 | `LORRAX_ROOT` | required | Path to the LORRAX checkout (also set by the Perlmutter module). |
 | `LORRAX_RUN_DIR` | required | Working directory containing the input deck and DFT files. |
-| `LORRAX_INPUT` | `gw.in` | Input filename passed to `-i`; accepts `lorrax.toml`. |
+| `LORRAX_INPUT` | `lorrax.in` | Input filename passed to `-i` (accepts TOML `.in`/`.toml` and legacy INI). |
 
 ## Developer variables {: #developer }
 

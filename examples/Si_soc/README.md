@@ -16,7 +16,7 @@ Si_soc/
   pseudo/          Si_FR.UPF (download separately, see below)
   qe/              00-kgrid, 01-scf, 02-wfn ... 06-wfnq_fi
   berkeleygw/      07-epsilon, 08-sigma, 09-inteqp, 10-kernel, 11-absorption
-  lorrax/          lorrax.toml (unified GW, BSE, and band-path deck)
+  lorrax/          lorrax.in (unified GW, BSE, and band-path deck, TOML syntax)
 ```
 
 Download `Si_FR.UPF` (fully relativistic LDA PZ Troullier–Martins) from [BerkeleyGW-examples](https://raw.githubusercontent.com/BerkeleyGW/BerkeleyGW-examples/master/DFT/pseudo/ld1/Si_FR.UPF) into `pseudo/`.
@@ -58,21 +58,20 @@ wfn2hdf.x BIN ../qe/02-wfn/WFN WFN.h5
 cp ../qe/02-wfn/silicon.save/data-file-schema.xml .
 sed 's/&/\&amp;/g' ../pseudo/Si_FR.UPF > Si_FR.UPF   # ld1.x writes unescaped &INPUT in <PP_INFO>
 
-source $LORRAX/config/perlmutter/gpu_env.sh
-RUN="srun -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 --gpus-per-node=4 $LORRAX/src/ffi/cpp/select_gpu.sh $LORRAX/.venv/bin/python -u -m"
-$RUN centroid.kmeans_cli 1000 -i lorrax.toml         # 1. writes centroids_frac_996.txt (auto-discovered by later steps)
-$RUN psp.get_dipole_mtxels -i lorrax.toml            # 2. dipole.h5
-$RUN gw.kin_ion_io -i lorrax.toml                    # 3. kin_ion.h5
-$RUN gw.gw_jax -i lorrax.toml                        # 4. eqp0.dat, eqp1.dat, qp_wfn_rotations.h5, tmp/
-$RUN bse.bse_jax -i lorrax.toml                      # 5. BSE on shifted 10x10x10
-$RUN bandstructure.htransform -i lorrax.toml --eqp-file eqp1.dat   # 6. bandstructure.dat
+module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
+$RUN interp-points 1000 -i lorrax.in         # 1. writes interp_points.dat (auto-discovered)
+$RUN onebody -i lorrax.in                    # 2. onebody.h5 (kin_ion + dipole)
+$RUN gw -i lorrax.in                         # 3. eqp0.dat, eqp1.dat, sigma_mnk.h5, tmp/interactions.h5
+$RUN bse -i lorrax.in                        # 4. BSE on shifted 10x10x10
+$RUN bands -i lorrax.in --eqp-file eqp1.dat  # 5. bandstructure.dat
 ```
 
 `centroid.kmeans_cli` preserves full spatial symmetry orbits, so 1,000 requested points produces 996 (`centroids_frac_996.txt`); omitting `centroids_file` in `[gw]` lets subsequent drivers auto-discover the unique `centroids_frac_*.txt` file. The `sed` escapes `&INPUT` in `<PP_INFO>` so LORRAX's strict XML parser accepts `Si_FR.UPF`.
 
-### `lorrax.toml` key mapping
+### `lorrax.in` key mapping
 
-| `lorrax.toml` key | BerkeleyGW counterpart / note |
+| `lorrax.in` key | BerkeleyGW counterpart / note |
 |---|---|
 | `[system]` `coulomb_truncation = "none"`, `kgrid = [6, 6, 6]` | 3D bulk, 6×6×6 coarse grid check |
 | `[gw]` `nval = 8`, `ncond = 20`, `number_bands = 60` | `sigma.inp` bands 1–28; 60-band χ₀/Σ sums (for heavy-element cells with semicore, pick a frontier `nval` subset) |
@@ -99,7 +98,7 @@ Perlmutter (1 node, 4 A100 GPUs), BerkeleyGW 4.0, QE 7.5; 6×6×6 `eqp1` energie
 
 Along L–Γ–X–U|K–Γ (aligned to VBM), top valence bands match within +10–14 meV and lowest conduction bands within −44 to −67 meV (bottom valence Γ₆ at −12 eV is +0.18 eV in LORRAX). Remaining Σc differences come from construction: BerkeleyGW's HL first moment uses the density f-sum rule with a 10 Ry ε⁻¹ cutoff, whereas LORRAX fits the 60-band χ₀ at `ppm_omega_p` in the 996-point ISDF basis (25 Ry bare Coulomb).
 
-Lowest TDA excitons (eV, unshifted 10³ benchmark vs upstream shifted `absorption.x`; `lorrax.toml` now sets `kshift_fine = [0.47, 0.37, 0.31]` for an apples-to-apples rerun):
+Lowest TDA excitons (eV, unshifted 10³ benchmark vs upstream shifted `absorption.x`; `lorrax.in` now sets `kshift_fine = [0.47, 0.37, 0.31]` for an apples-to-apples rerun):
 
 | | BerkeleyGW (shifted) | LORRAX (own eqp1, unshifted) | LORRAX (BGW eqp1, unshifted) |
 |---|---:|---:|---:|

@@ -27,7 +27,7 @@ except ModuleNotFoundError:
 
 root = Path(sys.argv[1])
 bgw = root / '2-gw/2-fully_rel/2-sigma/sigma.inp'
-native = root / '2-gw/3-lorrax_fully_rel/2-sigma/lorrax.toml'
+native = root / '2-gw/3-lorrax_fully_rel/2-sigma/lorrax.in'
 
 def bgw_settings(path):
     rows = {}

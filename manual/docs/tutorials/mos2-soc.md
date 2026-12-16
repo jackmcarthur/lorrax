@@ -5,13 +5,13 @@
 
 ## Overview {: #overview }
 
-In this exercise, we will compute the quasiparticle band structure, optical absorption, and finite-momentum exciton dispersion of monolayer MoS₂ with spin–orbit coupling (SOC). We use the fully relativistic Quantum ESPRESSO mean field from the [2026 BerkeleyGW workshop](https://workshop.berkeleygw.org/home) and add parallel LORRAX directories (`2-gw/3-lorrax_fully_rel` and `3-bse/3-lorrax_fully_rel`) alongside its plane-wave calculations, driven by unified `lorrax.toml` decks and the `lorrax <subcommand>` CLI. The link scripts, numbered stages, and output filenames follow the original workshop exercise.
+In this exercise, we will compute the quasiparticle band structure, optical absorption, and finite-momentum exciton dispersion of monolayer MoS₂ with spin–orbit coupling (SOC). We use the fully relativistic Quantum ESPRESSO mean field from the [2026 BerkeleyGW workshop](https://workshop.berkeleygw.org/home) and add parallel LORRAX directories (`2-gw/3-lorrax_fully_rel` and `3-bse/3-lorrax_fully_rel`) alongside its plane-wave calculations, driven by unified `lorrax.in` decks (parsed as TOML; `lorrax.toml` also accepted) and the `lorrax <subcommand>` CLI. The link scripts, numbered stages, and output filenames follow the original workshop exercise.
 
 Both tracks interpolate from a 3 × 3 × 1 coarse grid to a shifted 8 × 8 × 1 fine grid. This comparison is underconverged, which leads to some differences in the final results between the plane-wave code and LORRAX. However, the [figures below](#interpolation-validation) show that at converged $\bk$-grid sizes the two are very similar. See the [example directory](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026) for stage-by-stage notes comparing both tracks.
 
 ### Goals {: #goals }
 
-1. Follow fully relativistic, two-component DFT wavefunctions through LORRAX GW and BSE with `lorrax.toml`.
+1. Follow fully relativistic, two-component DFT wavefunctions through LORRAX GW and BSE with `lorrax.in`.
 2. Export the screening files `eps0mat.h5` and `epsmat.h5` and the BSE kernel `bsemat.h5` in BerkeleyGW format.
 3. Compare quasiparticle band structures and optical absorption spectra against the plane-wave workshop track.
 4. Follow the finite-momentum exciton bands from $\Gamma$ to $\mathrm{K}$.
@@ -53,7 +53,7 @@ Run parts 3 and 4 together with all comparison plots on a four-GPU allocation, w
 bash 00-run-lorrax.sh
 ```
 
-Each stage reads a minimal `lorrax.toml` (see [For BerkeleyGW users](../using/berkeleygw-users.md) for the `.inp` to `lorrax.toml` mapping). For example, `2-sigma/lorrax.toml` configures GW, kernel export, and `epsmat` export in one file:
+Each stage reads a minimal `lorrax.in` (see [For BerkeleyGW users](../using/berkeleygw-users.md) for the `.inp` to `lorrax.in` mapping). For example, `2-sigma/lorrax.in` configures GW, kernel export, and `epsmat` export in one file:
 
 ```toml
 [system]
@@ -88,7 +88,7 @@ q0_vector = [0.001, 0.0, 0.0]
 Downstream drivers auto-discover `interp_points.dat` (and still read legacy `centroids.txt` transparently). Because `write_zeta` defaults to `false` in LORRAX 1.0, `write_zeta = true` is set above strictly so `lorrax epsmat` and `lorrax bsemat` have `tmp/zeta.h5`. If you skip `tmp/zeta.h5` during GW and later decide to export to BerkeleyGW, backfill it cheaply in the same directory with `restart = true`, `write_zeta = true`, and `frequency_dependence = "hf"` ([BerkeleyGW export](../drivers/berkeleygw-export.md)).
 
 !!! tip "Standalone LORRAX 1.0 production workflow (outside the workshop)"
-    For your own monolayer MoS₂ calculation without BerkeleyGW export, you do not need separate workshop directories, all 26 valence bands down to Mo 4s at −61.7 eV, or `tmp/zeta.h5`. Put a single `lorrax.toml` in the run directory with full-frequency tangential GW, a frontier valence subset, and `restart = "do_preprocessing"` so `lorrax gw` builds missing `interp_points.dat` and `onebody.h5` automatically before Stage 1:
+    For your own monolayer MoS₂ calculation without BerkeleyGW export, you do not need separate workshop directories, all 26 valence bands down to Mo 4s at −61.7 eV, or `tmp/zeta.h5`. Put a single `lorrax.in` in the run directory with full-frequency tangential GW, a frontier valence subset, and `restart = "do_preprocessing"` so `lorrax gw` builds missing `interp_points.dat` and `onebody.h5` automatically before Stage 1:
 
     ```toml
     [gw]
@@ -110,12 +110,12 @@ To run the finite-momentum exciton stage on its own after GW and `3-bse/3-lorrax
 
 ```bash
 cd 3-bse/3-lorrax_fully_rel/3-exciton-bands
-bash 01-run_exciton_bands.run        # invokes lorrax exciton-bands -i lorrax.toml
+bash 01-run_exciton_bands.run        # invokes lorrax exciton-bands -i lorrax.in
 source ../../../2-gw/3-lorrax_fully_rel/lorrax_env.sh
 lorrax_python 02-plot_exciton_bands.py
 ```
 
-`3-exciton-bands/lorrax.toml` retains six valence and eight conduction bands on a $\Gamma$-centered 18 × 18 × 1 integration grid. H-transform supplies the electron states at $\bk + \bQ$ while the hole remains at $\bk$, reading `tmp/interactions.h5` and `eqp1.dat` from the same 3 × 3 × 1 coarse GW run with no `tmp/zeta.h5` required (in any `--vq-mode`: `refit`, `interp`, or `ongrid`).
+`3-exciton-bands/lorrax.in` retains six valence and eight conduction bands on a $\Gamma$-centered 18 × 18 × 1 integration grid. H-transform supplies the electron states at $\bk + \bQ$ while the hole remains at $\bk$, reading `tmp/interactions.h5` and `eqp1.dat` from the same 3 × 3 × 1 coarse GW run with no `tmp/zeta.h5` required (in any `--vq-mode`: `refit`, `interp`, or `ongrid`).
 
 The 37-point path takes 8 steps from $\Gamma$ to `(0.003, 0.003, 0)` and then 28 steps to `K = (1/3, 1/3, 0)` in fractional reciprocal coordinates. At each momentum, LORRAX solves for 128 finite-$\bQ$ roots to a 0.25 meV Davidson tolerance, using arbitrary-$\bQ$ exchange refits (`--vq-mode refit`) verified against the 1 meV `visualization` exchange certificate. On four Perlmutter A100 80 GB GPUs, the full scan takes 24 min 11 s with a peak device memory of 9.23 GB per rank.
 

@@ -184,7 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "near-gap exchange RMS is strictly below MEV. Enables automatic "
                         "retries on unpruned pools as well as density starts. Use --starts 1 "
                         "for a single attempt. Leaves the count rule and descent unchanged.")
-    p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
+    p.add_argument("--tolerance", "--p-tolerance", dest="tolerance",
+                   type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
                         "10 eV of the gap, in meV, that the count rule aims "
@@ -464,9 +465,17 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
                 return dest not in explicit
             return getattr(args, dest, default_val) == default_val
 
-        if _unset("n_centroids", None) and "n_centroids" in tc:
+        nc_unset = (
+            (args.n_centroids is None or bool(getattr(args, "n_centroids_default", False)))
+            and _unset("n_centroids", None)
+        )
+        if nc_unset and "n_centroids" in tc:
             raw_nc = tc["n_centroids"]
             args.n_centroids = AUTO_COUNT if str(raw_nc).strip().lower() == "auto" else int(raw_nc)
+            args.n_centroids_default = False
+        if _unset("tolerance", 5.0) and ("p_tolerance" in tc or "tolerance" in tc):
+            raw_tol = tc["p_tolerance"] if "p_tolerance" in tc else tc["tolerance"]
+            args.tolerance = tolerance_argument(str(raw_tol))
         if _unset("refine", "auto") and "refine" in tc:
             args.refine = str(tc["refine"]).strip().lower()
         if _unset("density_mode", "scalar") and "density_mode" in tc:
@@ -1871,10 +1880,11 @@ def run_interp_points_in_process(
     wfn=None,
     mesh=None,
     density_mode: str = "scalar",
-    n_centroids: str | int = "auto",
-    refine: str = "auto",
-    seed: int = 42,
+    n_centroids: str | int | None = None,
+    refine: str | None = None,
+    seed: int | None = None,
     fit_window: str | None = None,
+    p_tolerance: float | None = None,
     out_path: str | None = None,
 ) -> dict:
     """In-process interpolation-point selection for ``gw.gw_jax`` ``do_preprocessing``.
@@ -1887,20 +1897,31 @@ def run_interp_points_in_process(
     _load_deps()
     t0 = time.perf_counter()
     cli_argv = [
-        str(n_centroids),
         "-i", str(input_file),
         "--density-mode", str(density_mode),
-        "--refine", str(refine),
-        "--seed", str(int(seed)),
     ]
+    explicit = {"input", "density_mode"}
+    if n_centroids is not None:
+        cli_argv.insert(0, str(n_centroids))
+        explicit.add("n_centroids")
+    if refine is not None:
+        cli_argv.extend(["--refine", str(refine)])
+        explicit.add("refine")
+    if seed is not None:
+        cli_argv.extend(["--seed", str(int(seed))])
+        explicit.add("seed")
     if fit_window:
         cli_argv.extend(["--fit-window", str(fit_window)])
+        explicit.add("fit_window")
+    if p_tolerance is not None:
+        cli_argv.extend(["--p-tolerance", str(float(p_tolerance))])
+        explicit.add("tolerance")
     parser = build_parser()
     args = parser.parse_args(cli_argv)
-    args._explicit_cli_dests = frozenset({"input", "density_mode", "refine", "seed"})
-    validate_mode_policy(args)
+    args._explicit_cli_dests = frozenset(explicit)
     args.sigma_ncond = None
     args.sigma_deck, wfn_path = _resolve_deck(args)
+    validate_mode_policy(args)
 
     from runtime import release_stage_caches
     own_wfn = wfn is None

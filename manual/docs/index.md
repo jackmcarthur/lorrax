@@ -5,7 +5,7 @@
 
 <div class="workflow-map" data-driver="gw" data-page="deps"></div>
 
-LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ in the GW approximation and neutral excitations from the Bethe–Salpeter equation, starting from a Quantum ESPRESSO calculation in BerkeleyGW's `WFN.h5` format. Every two-particle object is compressed by interpolative separable density fitting (ISDF) onto $N_\mu$ real-space points $\br_\mu$, and $\Sigma$ is evaluated on the real frequency axis from real-time Green's functions. One `lorrax.toml` file drives the entire workflow via the unified `lorrax <subcommand>` CLI, running through JAX with one MPI process per GPU or CPU device.
+LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ in the GW approximation and neutral excitations from the Bethe–Salpeter equation, starting from a Quantum ESPRESSO calculation in BerkeleyGW's `WFN.h5` format. Every two-particle object is compressed by interpolative separable density fitting (ISDF) onto $N_\mu$ real-space points $\br_\mu$, and $\Sigma$ is evaluated on the real frequency axis from real-time Green's functions. One `lorrax.in` file (TOML syntax; `lorrax.toml` is also accepted as an alias) drives the entire workflow via the unified `lorrax <subcommand>` CLI, running through JAX with one MPI process per GPU or CPU device.
 {: .lead }
 
 ## Workflow {: #chain }
@@ -15,7 +15,7 @@ LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ in the GW approx
 1. **Quantum ESPRESSO**
    Quantum ESPRESSO `pw.x` SCF and NSCF calculations, converted directly to `WFN.h5` (and `data-file-schema.xml`) with [`lorrax qe2wfn`](utilities/qe2wfn.md)—or via `pw2bgw.x` + `wfn2hdf.x`, or generated directly with the [`nscf`](drivers/nscf/index.md) driver for PBE insulators.
 2. **GW preprocessing**
-   Run automatically inside `lorrax gw` via `[gw] restart = "do_preprocessing"`, or explicitly from the same `lorrax.toml`: [`lorrax interp-points`](utilities/centroids.md) selects orbit-closed ISDF interpolation points $\br_\mu$ (`interp_points.dat`) by weighted k-means and off-grid Coulomb refinement, and [`lorrax onebody`](utilities/kin-ion.md) writes `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, and optional `/hall`) in a single pass. Standalone `lorrax kin-ion` and `lorrax dipole` wrappers remain supported.
+   Run automatically inside `lorrax gw` via `[gw] restart = "do_preprocessing"`, or explicitly from the same `lorrax.in`: [`lorrax interp-points`](utilities/centroids.md) selects orbit-closed ISDF interpolation points $\br_\mu$ (`interp_points.dat`) by weighted k-means and off-grid Coulomb refinement, and [`lorrax onebody`](utilities/kin-ion.md) writes `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, and optional `/hall`) in a single pass. Standalone `lorrax kin-ion` and `lorrax dipole` wrappers remain supported.
 3. **GW**
    [`lorrax gw`](drivers/gw/index.md) builds $V_\bq$ and $W_\bq(z)$ in the ISDF basis, evaluates self-energy matrix elements $\Sigma^{xc}(\omega)$ and quasiparticle energies (one-shot $G_0W_0$, self-consistent QSGW, and BSE-ladder vertex corrections `screening = "bse_ladder"`), and writes `gw.out`, `eqp0.dat`, `eqp1.dat`, `sigma_diag.dat`, `sigma_mnk.h5` (with embedded `/qp_rotations`), and `tmp/interactions.h5`. By default `[gw] write_zeta = false` skips `tmp/zeta.h5`.
 4. **Excitons and bands**
@@ -44,12 +44,12 @@ LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ in the GW approx
 | [`downfold`](utilities/downfold.md) | `lorrax downfold` (`gw.downfold_cli`) | Compresses static $V_\bq$, $W_\bq(0)$, `W0_lr`, and `zeta_vq_lr` onto a compact BSE-window basis |
 | [`berkeleygw-export`](drivers/berkeleygw-export.md) | `lorrax epsmat` · `lorrax bsemat` (`gw.epsmat_cli` · `bse.bsemat_cli`) | Exports or imports BerkeleyGW `epsmat.h5`, `eps0mat.h5`, and `bsemat.h5` |
 
-Installing LORRAX provides the unified `lorrax <subcommand>` dispatcher (`qe2wfn`, `interp-points`, `onebody`, `gw`, `downfold`, `bse`, `bands`, `exciton-bands`, `kin-ion`, `dipole`, `epsmat`, `bsemat`, `rotate-wfn`, `tdgw`, `chain`, `doctor`, and `migrate`, defaulting to `-i lorrax.toml` in the working directory), alongside legacy `lorrax-*` console scripts and `python -m <module>` entry points.
+Installing LORRAX provides the unified `lorrax <subcommand>` dispatcher (`qe2wfn`, `interp-points`, `onebody`, `gw`, `downfold`, `bse`, `bands`, `exciton-bands`, `kin-ion`, `dipole`, `epsmat`, `bsemat`, `rotate-wfn`, `tdgw`, `chain`, `doctor`, and `migrate`, auto-discovering `-i lorrax.in` in the working directory), alongside legacy `lorrax-*` console scripts and `python -m <module>` entry points.
 
 ## Where to start {: #start }
 
-- New to LORRAX: start with [Installation](using/installation.md), then walk through [Quickstart](using/quickstart.md) from `pw.x` to an absorption spectrum with one `lorrax.toml`.
+- New to LORRAX: start with [Installation](using/installation.md), then walk through [Quickstart](using/quickstart.md) from `pw.x` to an absorption spectrum with one `lorrax.in`.
 - Following a worked example: [MoS₂ with spin–orbit coupling](tutorials/mos2-soc.md) runs a full relativistic GW, BSE, and exciton-band workflow alongside the 2026 BerkeleyGW workshop.
 - Preparing a material: [Required DFT inputs](using/inputs-from-dft.md) explains what `WFN.h5` needs and which Quantum ESPRESSO settings to use.
-- Coming from BerkeleyGW: [For BerkeleyGW users](using/berkeleygw-users.md) maps `epsilon.inp`, `sigma.inp`, `kernel.inp`, and `absorption.inp` keywords to `lorrax.toml`.
+- Coming from BerkeleyGW: [For BerkeleyGW users](using/berkeleygw-users.md) maps `epsilon.inp`, `sigma.inp`, `kernel.inp`, and `absorption.inp` keywords to `lorrax.in`.
 - Looking up physics or keywords: see [Physics overview](theory/physics.md), the Input keywords page of each driver, or [Environment variables](using/environment.md).

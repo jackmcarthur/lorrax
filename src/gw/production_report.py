@@ -262,9 +262,27 @@ def method_rows(config) -> list[tuple[str, str]]:
     return rows
 
 
-def parameter_rows(config) -> list[ParameterRow]:
+_VERBOSE_ONLY_PARAM_NAMES = frozenset({
+    "G cutoffs (zeta / V)",
+    "w_accuracy",
+    "head MPA poles",
+    "Coulomb MC avg",
+    "minimax_target",
+    "Sigma quad eps",
+    "degeneracy avg",
+    "zeta_rcond",
+    "artifact store",
+})
+
+
+def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
     """Compact 3-column PARAMETERS table (``parameter | value | source``),
-    ordered from most physically important to numerical/backend details."""
+    ordered from most physically important to numerical/backend details.
+
+    When ``compact=True`` (default non-verbose ``gw.out``), internal numerical
+    defaults that the user did not override in the deck are omitted so the
+    preamble stays short and focused on physics.
+    """
     raw_keys = {str(k).strip().lower() for k in (getattr(config, "raw_input_keys", ()) or ())}
 
     def src(*keys: str) -> str:
@@ -432,6 +450,11 @@ def parameter_rows(config) -> list[ParameterRow]:
             "artifact store", ", ".join(st_parts),
             src("write_wfn_h5"),
         ))
+    if compact:
+        rows = [
+            r for r in rows
+            if r.source == "deck" or r.name not in _VERBOSE_ONLY_PARAM_NAMES
+        ]
     return rows
 
 
@@ -1915,16 +1938,18 @@ class GWProductionReport(ProductionReport):
 
     def settings_block(self, *, config, n_mu: int, n_q_irr: int, processes: int,
                        resolved=(), tensors_file=None) -> None:
-        """INPUT FLAGS (deck echo), METHOD (physics + ISDF basis), and 3-col PARAMETERS."""
+        """METHOD + compact PARAMETERS (full INPUT FLAGS & internal defaults in verbose)."""
         from common.log import block, get_logger
         log = get_logger(__name__)
         self._config = config
-        self.flags(deck_flags(getattr(config, "input_file", "") or ""))
+        verbose = self._verbose()
+        if verbose:
+            self.flags(deck_flags(getattr(config, "input_file", "") or ""))
         self.heading("Method")
         for label, value in list(method_rows(config)) + [("ISDF basis", restart_line(config, tensors_file))]:
             wrapped = wrap_value(value, first_col=LABEL + 2)
             self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
-        self.parameters(parameter_rows(config))
+        self.parameters(parameter_rows(config, compact=not verbose))
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
         for line in resolved:

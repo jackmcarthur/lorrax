@@ -10,19 +10,19 @@ The standalone [H-transform utility](htransform.md) evaluates band energies and 
 
 === "Local"
     ```bash
-    lorrax bands -i lorrax.toml
+    lorrax bands
     ```
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax bands -i lorrax.toml
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax bands
     ```
 === "Frontera"
     ```bash
-    $LORRAX_PY -u -m bandstructure.htransform -i lorrax.toml
+    $LORRAX_PY -u -m bandstructure.htransform -i lorrax.in
     ```
 
-When `lorrax.toml` sits in the current directory, `-i lorrax.toml` can be omitted (`lorrax bands`). Add a `[bands]` section to your existing `lorrax.toml`; interpolation-point tables (`interp_points.dat` or legacy `centroids_frac_*.txt`) and quasiparticle files are discovered automatically from the deck directory, and legacy `[cohsex]` INI decks with `K_POINTS {crystal_b}` blocks remain supported:
+When `lorrax.in` sits in the current directory, `-i lorrax.in` can be omitted (`lorrax bands`). Add a `[bands]` section to your existing `lorrax.in` (parsed as TOML; `lorrax.toml` also accepted); interpolation-point tables (`interp_points.dat` or legacy `centroids_frac_*.txt`) and quasiparticle files are discovered automatically from the deck directory, and legacy `[cohsex]` INI decks with `K_POINTS {crystal_b}` blocks remain supported:
 
 ```toml
 [system]
@@ -56,7 +56,7 @@ Set `[bands] color = [...]` or repeat `--color` on a two-component spinor wavefu
 
 ### `kpath` / `K_POINTS {crystal_b}` {: .kw data-type="table | block" data-default="required for path" #k-points }
 
-In `lorrax.toml`, `[bands] kpath` accepts three forms (with `n_per_segment = 16` by default). Hexagonal cells can use shorthand point names via `{ points = ["G", "M", "K", "G"], n_per_segment = 20 }`, recognizing `G`/`GAMMA`/`Γ`, `M`, `K`, `A`, `H`, and `L`. General crystals specify explicit fractional coordinates through `{ coords = [[...]], labels = [...], n_per_segment = 20 }` (or per-segment `counts = [...]`) or `{ segments = [{ k = [...], n = 20, label = "G" }, ...] }`.
+In `lorrax.in`, `[bands] kpath` accepts three forms (with `n_per_segment = 16` by default). Hexagonal cells can use shorthand point names via `{ points = ["G", "M", "K", "G"], n_per_segment = 20 }`, recognizing `G`/`GAMMA`/`Γ`, `M`, `K`, `A`, `H`, and `L`. General crystals specify explicit fractional coordinates through `{ coords = [[...]], labels = [...], n_per_segment = 20 }` (or per-segment `counts = [...]`) or `{ segments = [{ k = [...], n = 20, label = "G" }, ...] }`.
 
 Legacy INI decks use Quantum ESPRESSO's `K_POINTS {crystal_b}` block, where each corner's integer count gives the number of steps along the segment starting at that corner, yielding $1 + \sum_{i<N} n_i$ points in total. Along any path, LORRAX returns the `nval + ncond` eigenstates with the largest weight in the interpolated returned-window projector, sorted by energy.
 

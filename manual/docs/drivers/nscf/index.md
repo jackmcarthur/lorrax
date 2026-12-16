@@ -16,10 +16,10 @@ Rebuilds the plane-wave Kohn–Sham Hamiltonian $H_\bk = T_\bk + V^{\mathrm{loc}
 <div class="glance" markdown>
 
 Invoke
-:   `python -u -m psp.run_nscf -i lorrax.toml`
+:   `lorrax nscf` (auto-discovers `-i lorrax.in`; or `python -u -m psp.run_nscf -i lorrax.in`)
 
 Reads
-:   `lorrax.toml` (or INI), `<prefix>.save/{data-file-schema.xml,charge-density.hdf5}`, `*.upf`
+:   `lorrax.in` (TOML; `lorrax.toml` or INI also accepted), `<prefix>.save/{data-file-schema.xml,charge-density.hdf5}`, `*.upf`
 
 Writes
 :   `WFN.h5`, `nscf.out` (and `<stem>_pseudobands.h5` if `pseudobands = true`)
@@ -56,19 +56,19 @@ High bands
 
 === "Local"
     ```bash
-    uv run python -u -m psp.run_nscf -i lorrax.toml
+    uv run lorrax nscf
     ```
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m psp.run_nscf -i lorrax.toml
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax nscf
     ```
 === "Frontera"
     ```bash
-    $LORRAX_PY -u -m psp.run_nscf -i lorrax.toml
+    $LORRAX_PY -u -m psp.run_nscf -i lorrax.in
     ```
 
-Irreducible $\bk$-points are distributed round-robin across MPI ranks, and rank 0 writes `WFN.h5`. A minimal `lorrax.toml` inherits `kgrid` from `[system]` (legacy `[nscf]` INI decks also work):
+Irreducible $\bk$-points are distributed round-robin across MPI ranks, and rank 0 writes `WFN.h5`. A minimal `lorrax.in` inherits `kgrid` from `[system]` (legacy `[nscf]` INI decks also work):
 
 ```toml
 [system]
@@ -115,6 +115,6 @@ Under `--eigh-backend auto`, ranks solve whole $\bk$-points in parallel and swit
 ## Input checks and errors {: #refusals }
 
 !!! warning "When the driver stops"
-    - **Missing or invalid inputs:** The driver stops if neither `-i` nor `--save` is given, if `save_dir`, `number_bands`/`nbnd`, or `kgrid` is omitted, if `lorrax.toml` lacks an `[nscf]` section or sets `[nscf] kshift`, or if `data-file-schema.xml` or `charge-density.hdf5` is missing.
+    - **Missing or invalid inputs:** The driver stops if neither `-i` nor `--save` is given, if `save_dir`, `number_bands`/`nbnd`, or `kgrid` is omitted, if `lorrax.in` lacks an `[nscf]` section or sets `[nscf] kshift`, or if `data-file-schema.xml` or `charge-density.hdf5` is missing.
     - **Unsupported QE runs:** Validated upfront before any heavy work begins, stopping on missing UPFs, non-PBE or mismatched UPF functionals, hybrid, vdW, or DFT+U terms, USPP/PAW pseudopotentials, collinear `nspin = 2`, magnetic `do_magnetization` runs, metals with fractional occupations, or `assume_isolated` values other than `none` or `2D`.
     - **Solver and pseudobands:** The run stops if Davidson reaches 100 iterations, stalls for 20 iterations, or produces non-finite values. It also stops if `pb_version != 2` (v1 is retired), or if `--no-davidson` is passed without `pseudobands` or with a mismatched deterministic `WFN.h5`. If one folder holds two UPF files for the same element, the last file in sorted order silently wins.

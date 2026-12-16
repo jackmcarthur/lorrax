@@ -10,8 +10,10 @@ page does not restate them.
 
 ## Fixed rules for every metal
 
-- **Occupations are Fermi–Dirac, always.** `occ_smearing_width_ry` is $k_BT$
-  and must equal the DFT smearing (`smearing = 'fd'`, `degauss` = $k_BT$ in
+- **Occupations are Fermi–Dirac, always.** In `lorrax.in` (TOML), set `[gw] smearing`
+  in eV (Fermi–Dirac $k_BT$, e.g. `0.1` eV ≈ 1160 K; typical literature range
+  0.05–0.1 eV ≈ 580–1160 K), mapped internally to `occ_smearing_width_ry` (Ry),
+  which must equal the DFT smearing (`smearing = 'fd'`, `degauss` = $k_BT$ in
   QE). Every other smearing family refuses (`GATE metal_occupations_fermi_dirac`).
   The code classifies the material from the `WFN.h5` occupations; no key sets
   it.
@@ -41,7 +43,7 @@ the band energies from the NSCF output; a one-shot's `eqp0.dat` and the
 
 | choice | how to set it | why |
 |---|---|---|
-| $k_BT$ | `occ_smearing_width_ry` = the DFT `degauss`. Use 0.01 Ry at $N\ge 8$ and 0.02 Ry at $N=4$–6 (the Na 8³ and Fe 4³/8³ production decks) | the grid must resolve the Fermi surface: $k_BT$ of order the band dispersion across one k spacing. Halve it when you double $N$ |
+| $k_BT$ | `[gw] smearing` in eV (e.g. `0.1` eV ≈ 1160 K; typical literature range `0.05`–`0.1` eV ≈ 580–1160 K; legacy INI `occ_smearing_width_ry` in Ry = the DFT `degauss`, e.g. 0.01 Ry at $N\ge 8$ and 0.02 Ry at $N=4$–6) | the grid must resolve the Fermi surface: $k_BT$ of order the band dispersion across one k spacing. Halve it when you double $N$ |
 | QP window top | `ncond` = (highest band whose minimum over k lies below $E_F+E_{\rm win}$) − `nelec`, where `nelec` is the WFN's occupied-band boundary (`max(ifmax)`; `kmeans.out` prints it as `occupied-band boundary`) | Σ diagonals are computed for bands $[0,$ `nelec + ncond`$)$. The edge may not split a degenerate multiplet at any k (1 meV tolerance; `BandWindowDegeneracyError` refuses), so raise `ncond` to the top of the multiplet. States above the window are a rigid tail ([self-consistency §2](../self_consistency.md#2-band-treatment)) |
 | pair window | `nval` = the occupied bands whose maximum over k lies above $E_F-E_{\rm win}$ | it sets the lower edge of the ISDF pair-density window, not the bottom of the QP window. Do not freeze deep bands with `sc_frozen_core_bands`: on Fe 3s/3p the frozen law is off by hundreds of meV (CLAIMS 2859) |
 | band sums | `number_bands`: the bands the NSCF has, at least 2·`nelec` while band extrapolation is on (the default) | one count for the χ0 and Σ sums; Σ's is extrapolated, χ0's is not ([production QSGW](production-qsgw.md#error-budget)). Below 2·`nelec` the run refuses at startup; set `use_band_extrapolation = false` there |

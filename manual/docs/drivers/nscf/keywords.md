@@ -5,12 +5,12 @@ page: keywords
 
 # Input keywords
 
-`psp.run_nscf` All `lorrax.toml` keys and CLI flags accepted by the NSCF driver.
+`psp.run_nscf` All `lorrax.in` keys and CLI flags accepted by the NSCF driver.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="nscf" data-page="keywords"></div>
 
-`psp.run_nscf` reads `[nscf]` from `lorrax.toml` (inheriting `kgrid` from `[system]`) or from a legacy `[nscf]` INI deck, resolving relative paths from the input file's directory. Command-line flags override deck values, and you can omit `-i` by passing `--save`, `--nbnd`, and `--nk`. Because NSCF always generates an unshifted $\Gamma$-centered grid, setting `kshift` inside `[nscf]` stops at parse time (`GATE toml_unsupported_key`), while `[system] kshift` and `[system] pseudo_dir` are not used here (pass `--pseudo_dir` to override UPF lookup).
+`psp.run_nscf` reads `[nscf]` from `lorrax.in` (parsed as TOML; `lorrax.toml` also accepted; inheriting `kgrid` from `[system]`) or from a legacy `[nscf]` INI deck, resolving relative paths from the input file's directory. Command-line flags override deck values, and you can omit `-i` by passing `--save`, `--nbnd`, and `--nk`. Because NSCF always generates an unshifted $\Gamma$-centered grid, setting `kshift` inside `[nscf]` stops at parse time (`GATE toml_unsupported_key`), while `[system] kshift` and `[system] pseudo_dir` are not used here (pass `--pseudo_dir` to override UPF lookup).
 
 Every Hamiltonian parameter outside `[nscf]` comes from the QE `.save` directory and cannot be changed here: the cutoffs `ecutwfc` and `ecutrho`, the FFT grid, the crystal structure and symmetry, `nelec`, the spinor mode (`noncolin`, `lspinorb`), and `assume_isolated`.
 
@@ -46,7 +46,7 @@ Command-line flags
 
 | Flag | Type | Default | Meaning |
 |---|---|---|---|
-| `-i`, `--input` | path | — | Input file (`lorrax.toml` or `[nscf]` INI) |
+| `-i`, `--input` | path | `./lorrax.in` | Input file (`lorrax.in` or `[nscf]` INI) |
 | `--pseudo_dir` | path | `save_dir` | Directory searched for `*.upf` (then `*.UPF`), keyed by element |
 | `--ref_wfn` | path | — | Copy $\bk$-points and weights from an existing `WFN.h5` instead of generating `kgrid` |
 

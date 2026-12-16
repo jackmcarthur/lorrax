@@ -17,10 +17,10 @@ LORRAX recomputes $V^{\mathrm H}$ live because it changes whenever orbitals upda
 <div class="glance" markdown>
 
 Invoke
-:   `lorrax onebody -i lorrax.toml` (`lorrax-onebody` / `python -m psp.get_onebody_mtxels`; single-group wrapper: `lorrax kin-ion -i lorrax.toml`)
+:   `lorrax onebody` (`lorrax-onebody` / `python -m psp.get_onebody_mtxels -i lorrax.in`; single-group wrapper: `lorrax kin-ion`)
 
 Reads
-:   `lorrax.toml` (`[system]` and `[gw]`; defaults to `./lorrax.toml`), `WFN.h5`, `*.upf` pseudopotentials
+:   `lorrax.in` (`[system]` and `[gw]`, TOML; `lorrax.toml` also accepted; auto-discovered from `./lorrax.in`), `WFN.h5`, `*.upf` pseudopotentials
 
 Writes
 :   `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, optional `/hall`), `onebody.out` (wrapper: `kin_ion.h5`, `kin_ion.out`)
@@ -45,21 +45,21 @@ When run through `lorrax onebody`, the star-wedge wavefunctions and UPF projecto
 
 === "Local"
     ```bash
-    lorrax onebody -i lorrax.toml
+    lorrax onebody
     # or single-group wrapper:
-    lorrax kin-ion -i lorrax.toml
+    lorrax kin-ion
     ```
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody -i lorrax.toml
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody
     ```
 === "Frontera"
     ```bash
-    $LORRAX_PY -u -m psp.get_onebody_mtxels -i lorrax.toml
+    $LORRAX_PY -u -m psp.get_onebody_mtxels -i lorrax.in
     ```
 
-When `lorrax.toml` sits in the current directory, `-i lorrax.toml` may be omitted (`lorrax onebody` or `lorrax kin-ion`). Both commands inherit `[system]` and `[gw]` directly from your GW deck without a separate section:
+When `lorrax.in` sits in the current directory, `-i lorrax.in` may be omitted (`lorrax onebody` or `lorrax kin-ion`). Both commands inherit `[system]` and `[gw]` directly from your GW deck without a separate section:
 
 ```toml
 [system]
@@ -81,7 +81,7 @@ broadening           = 0.25
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-i`, `--input` | `./lorrax.toml` via `lorrax` | Path to `lorrax.toml` or a legacy `[cohsex]` INI deck. |
+| `-i`, `--input` | `./lorrax.in` via `lorrax` | Path to `lorrax.in` or a legacy `[cohsex]` INI deck. |
 | `-o`, `--output`, `--out` | `<input_dir>/onebody.h5` (wrapper: `kin_ion.h5`) | Output HDF5 path. |
 | `--components` | `kin_ion,dipole,parallel_transport` | `lorrax onebody` only: comma-separated subset of `{kin_ion,dipole,parallel_transport,hall}`. Pass `--components kin_ion` to write only `/kin_ion` into `onebody.h5`. |
 | `--report-file` | `<out_dir>/onebody.out` (wrapper: `kin_ion.out`) | Production report path. |
@@ -89,7 +89,7 @@ broadening           = 0.25
 | `--sys-dim`, `--sys_dim` | inherited | Optional consistency check (`0`, `2`, or `3`) against the QE XML boundary condition and `[system] coulomb_truncation`; contradictions stop with an error. |
 | `--verbose` | off | Adds detailed kernel, routing, and memory-model sections to the report (same as `[system] verbose = true`). |
 
-All physical parameters come from `[system]` and `[gw]` in `lorrax.toml`. The active QP band window $[0, n_{\mathrm{occ}} + n_{\mathrm{cond}})$ is taken from `nval` and `ncond`, or from the legacy single count <span id="number_bands_protected"></span>`number_bands_protected`. Setting `ncond` without `nval` includes every occupied band in `WFN.h5`. Under `lorrax kin-ion`, `number_bands` is optional and recorded only as metadata (default `100`); `lorrax onebody` uses `number_bands` whenever `/dipole` is included. `kgrid` and `kshift` are verified against `WFN.h5`, while `coulomb_truncation`, `wfn_file`, and `relativity` are stored as provenance and validated by `lorrax gw`.
+All physical parameters come from `[system]` and `[gw]` in `lorrax.in`. The active QP band window $[0, n_{\mathrm{occ}} + n_{\mathrm{cond}})$ is taken from `nval` and `ncond`, or from the legacy single count <span id="number_bands_protected"></span>`number_bands_protected`. Setting `ncond` without `nval` includes every occupied band in `WFN.h5`. Under `lorrax kin-ion`, `number_bands` is optional and recorded only as metadata (default `100`); `lorrax onebody` uses `number_bands` whenever `/dipole` is included. `kgrid` and `kshift` are verified against `WFN.h5`, while `coulomb_truncation`, `wfn_file`, and `relativity` are stored as provenance and validated by `lorrax gw`.
 
 ## Outputs {: #output }
 
@@ -102,4 +102,4 @@ All physical parameters come from `[system]` and `[gw]` in `lorrax.toml`. The ac
 
 ## Common startup checks {: #refusals }
 
-Startup stops if `coulomb_truncation` or `sys_dim` is omitted, if no band window (`nval`/`ncond` or `number_bands_protected`) is set, or if `kgrid` or `kshift` disagrees with `WFN.h5`. When `WFN.h5` binds a Quantum ESPRESSO XML schema, any contradiction between the XML boundary condition, `lorrax.toml`, and `--sys-dim` halts the run. Startup also refuses if `WFN.h5` has fewer than $n_{\mathrm{occ}} + n_{\mathrm{cond}}$ bands, if its density `grid_rho` differs from the wavefunction FFT box, if any atomic species is missing a `*.upf` file, or if a UPF `<spinorbit>` record disagrees with `nspinor`.
+Startup stops if `coulomb_truncation` or `sys_dim` is omitted, if no band window (`nval`/`ncond` or `number_bands_protected`) is set, or if `kgrid` or `kshift` disagrees with `WFN.h5`. When `WFN.h5` binds a Quantum ESPRESSO XML schema, any contradiction between the XML boundary condition, `lorrax.in`, and `--sys-dim` halts the run. Startup also refuses if `WFN.h5` has fewer than $n_{\mathrm{occ}} + n_{\mathrm{cond}}$ bands, if its density `grid_rho` differs from the wavefunction FFT box, if any atomic species is missing a `*.upf` file, or if a UPF `<spinorbit>` record disagrees with `nspinor`.

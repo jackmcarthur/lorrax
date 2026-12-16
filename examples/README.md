@@ -1,6 +1,6 @@
 # Examples
 
-Worked calculations from DFT through GW and BSE alongside the matching BerkeleyGW inputs. Each example uses unified `lorrax.toml` decks recording the key physics parameters while relying on LORRAX defaults for the rest (see [GW keywords](../manual/docs/drivers/gw/keywords.md) and the [legacy INI reference](../docs/input_reference.md)).
+Worked calculations from DFT through GW and BSE alongside the matching BerkeleyGW inputs. Each example uses unified `lorrax.in` decks (TOML syntax; `lorrax.toml` is also accepted as an alias) recording the key physics parameters while relying on LORRAX defaults for the rest (see [GW keywords](../manual/docs/drivers/gw/keywords.md) and the [input reference](../docs/input_reference.md)).
 
 | Example | System | Highlights |
 |---|---|---|

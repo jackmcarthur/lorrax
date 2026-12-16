@@ -46,6 +46,7 @@ class DiskStatus(str, enum.Enum):
 
 class PlannedAction(str, enum.Enum):
     REUSE = "reuse"
+    BUILT = "built"
     RESUME = "resume"
     WILL_RUN = "will run"
     BACKFILL = "will backfill"
@@ -318,7 +319,7 @@ def probe_preprocessing_state(
                 need_c = True
                 c_status, c_det, c_act = DiskStatus.STALE, "unreadable", PlannedAction.REBUILD
         else:
-            c_status, c_det, c_act = DiskStatus.MISSING, "k-means + Coulomb refine", PlannedAction.WILL_RUN
+            c_status, c_det, c_act = DiskStatus.MISSING, "not found", PlannedAction.WILL_RUN
         checks.append(dict(
             key="interp_points", label="Interpolation points",
             path=(c_path if not need_c else os.path.join(run_dir, INTERP_POINTS_FILENAME)),
@@ -341,7 +342,7 @@ def probe_preprocessing_state(
                 cc_det = f"{n_cc} points (4c)" if n_cc > 0 else "0 rows"
                 cc_act = PlannedAction.REUSE if not need_cc else PlannedAction.REBUILD
             else:
-                cc_status, cc_det, cc_act = DiskStatus.MISSING, "current k-means + Coulomb refine", PlannedAction.WILL_RUN
+                cc_status, cc_det, cc_act = DiskStatus.MISSING, "not found", PlannedAction.WILL_RUN
             checks.append(dict(
                 key="interp_points_current", label="Current interp points",
                 path=(cc_path if not need_cc else os.path.join(run_dir, INTERP_POINTS_CURRENT_FILENAME)),
@@ -542,7 +543,7 @@ def probe_restart_state(
             else:
                 w_st = DiskStatus.DONE if w0_ready else DiskStatus.MISSING
                 w_act = PlannedAction.WILL_RUN
-                w_det = "will build static W0"
+                w_det = "not present"
             checks.append(dict(
                 key="interactions.W0_q", label="ISDF W0_q & W0_lr",
                 path=bundle_path, disk_status=w_st.value, detail=w_det,
@@ -639,7 +640,7 @@ def probe_restart_state(
             else:
                 t_st = DiskStatus.DONE if os.path.isfile(model_h5) else DiskStatus.MISSING
                 t_act = PlannedAction.WILL_RUN
-                t_det = "build tangential screening poles"
+                t_det = "not present"
             checks.append(dict(
                 key="screening.tangential", label="Tangential screening",
                 path=t_dir, disk_status=t_st.value, detail=t_det,
@@ -793,11 +794,100 @@ def _render_checklist(title: str, checks: tuple[ArtifactCheck, ...], *, base_dir
     return heading(title) + table_lines(headers, rows, widths=widths, align="lllll")
 
 
-def format_restart_checklist(plan: RestartPlan, *, base_dir: str = ".") -> list[str]:
-    """Render a crisp aligned ``RESTART CHECKLIST`` table for ``gw.out``."""
+def preprocessing_summary_checks(
+    pre_plan: PreprocessingPlan,
+    *,
+    charge_rec: dict[str, Any] | None = None,
+    current_rec: dict[str, Any] | None = None,
+    onebody_rec: Any = None,
+) -> tuple[ArtifactCheck, ...]:
+    """Build concise post-preprocessing rows to fold into the single ``RESTART CHECKLIST``."""
+    out: list[ArtifactCheck] = []
+    by_key = {c.key: c for c in pre_plan.checks}
+
+    c_chk = by_key.get("interp_points")
+    if charge_rec is not None:
+        dt = float(charge_rec.get("elapsed_s", 0.0))
+        out.append(ArtifactCheck(
+            key="interp_points",
+            label="Interpolation points",
+            path=str(charge_rec.get("path") or (c_chk.path if c_chk else None)),
+            disk_status=DiskStatus.DONE,
+            action=PlannedAction.BUILT,
+            detail=f"{int(charge_rec['n_points'])} points ({dt:.1f} s)",
+        ))
+    elif c_chk is not None:
+        out.append(c_chk)
+
+    cc_chk = by_key.get("interp_points_current")
+    if current_rec is not None:
+        dt = float(current_rec.get("elapsed_s", 0.0))
+        out.append(ArtifactCheck(
+            key="interp_points_current",
+            label="Current interp points",
+            path=str(current_rec.get("path") or (cc_chk.path if cc_chk else None)),
+            disk_status=DiskStatus.DONE,
+            action=PlannedAction.BUILT,
+            detail=f"{int(current_rec['n_points'])} points ({dt:.1f} s)",
+        ))
+    elif cc_chk is not None:
+        out.append(cc_chk)
+
+    # Collapse kin_ion / dipole / parallel_transport into one tight One-body row.
+    ob_chks = [
+        c for c in pre_plan.checks
+        if c.key.startswith("onebody.") and c.disk_status is not DiskStatus.NOT_NEEDED
+    ]
+    if onebody_rec is not None:
+        comps = list(getattr(onebody_rec, "components_written", ()) or ())
+        reused = [
+            c.key.split(".", 1)[1]
+            for c in ob_chks
+            if c.disk_status is DiskStatus.DONE and c.key.split(".", 1)[1] not in comps
+        ]
+        all_comps = reused + comps
+        dt = float(getattr(onebody_rec, "elapsed_s", 0.0))
+        out.append(ArtifactCheck(
+            key="onebody",
+            label="One-body operators",
+            path=str(getattr(onebody_rec, "out_path", None) or (ob_chks[0].path if ob_chks else None)),
+            disk_status=DiskStatus.DONE,
+            action=PlannedAction.BUILT,
+            detail=f"{', '.join(all_comps)} ({dt:.1f} s)" if all_comps else f"{dt:.1f} s",
+        ))
+    elif ob_chks:
+        comps = [c.key.split(".", 1)[1] for c in ob_chks]
+        all_done = all(c.disk_status is DiskStatus.DONE for c in ob_chks)
+        ob_path = pre_plan.resolved_onebody_path or ob_chks[0].path
+        out.append(ArtifactCheck(
+            key="onebody",
+            label="One-body operators",
+            path=ob_path,
+            disk_status=(DiskStatus.DONE if all_done else DiskStatus.MISSING),
+            action=(PlannedAction.REUSE if all_done else PlannedAction.WILL_RUN),
+            detail=", ".join(comps),
+        ))
+    return tuple(out)
+
+
+def format_restart_checklist(
+    plan: RestartPlan,
+    *,
+    base_dir: str = ".",
+    preprocessing_checks: tuple[ArtifactCheck, ...] = (),
+    include_skipped: bool = False,
+) -> list[str]:
+    """Render one crisp aligned ``RESTART CHECKLIST`` table for ``gw.out``."""
+    combined = list(preprocessing_checks) + [
+        c for c in plan.checks
+        if include_skipped or (
+            c.disk_status is not DiskStatus.NOT_NEEDED
+            and c.action is not PlannedAction.SKIP
+        )
+    ]
     return _render_checklist(
         f"RESTART CHECKLIST (mode = {plan.mode.value})",
-        plan.checks,
+        tuple(combined),
         base_dir=base_dir,
     )
 

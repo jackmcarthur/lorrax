@@ -3,12 +3,12 @@
 Convert finished LORRAX ISDF interactions into BerkeleyGW 4.0 HDF5 files (`eps0mat.h5`, `epsmat.h5`, `bsemat.h5`), or project BerkeleyGW screening into LORRAX for $\Sigma$ and the BSE.
 {: .page-summary }
 
-LORRAX stores its interactions in the ISDF basis—$V_\bq(\mu,\nu)$ and static $W_\bq(\mu,\nu;0)$ in `tmp/interactions.h5` (legacy `tmp/isdf_tensors_<N>.h5`), paired with the plane-wave interpolation vectors $\zeta_{\bq\mu}(\bG)$ in `tmp/zeta.h5` (legacy `tmp/zeta_q.h5`)—whereas BerkeleyGW works directly in plane waves. Two subcommands (`lorrax epsmat` and `lorrax bsemat`, with aliases `lorrax-epsmat`/`lorrax-bsemat` and `python -m`) bridge the two representations on a shared `WFN.h5`. Both default to `-i lorrax.toml` in the working directory, validate CLI flags before initializing JAX or MPI, stream strictly one irreducible $\bq$ at a time with $N_q^0$ device and host memory scaling, and write atomic JSON receipts alongside their logs.
+LORRAX stores its interactions in the ISDF basis—$V_\bq(\mu,\nu)$ and static $W_\bq(\mu,\nu;0)$ in `tmp/interactions.h5` (legacy `tmp/isdf_tensors_<N>.h5`), paired with the plane-wave interpolation vectors $\zeta_{\bq\mu}(\bG)$ in `tmp/zeta.h5` (legacy `tmp/zeta_q.h5`)—whereas BerkeleyGW works directly in plane waves. Two subcommands (`lorrax epsmat` and `lorrax bsemat`, with aliases `lorrax-epsmat`/`lorrax-bsemat` and `python -m`) bridge the two representations on a shared `WFN.h5`. Both auto-discover `-i lorrax.in` (parsed as TOML; `lorrax.toml` also accepted) in the working directory, validate CLI flags before initializing JAX or MPI, stream strictly one irreducible $\bq$ at a time with $N_q^0$ device and host memory scaling, and write atomic JSON receipts alongside their logs.
 
 | Command (`python -m`) | Writes | Read by |
 |---|---|---|
-| `lorrax epsmat -i lorrax.toml` (`gw.epsmat_cli`) | `eps0mat.h5`, `epsmat.h5` (or a projected bundle in `mode = "project"`) and an atomic JSON receipt with stage timings | `sigma.x`, `kernel.x` (or LORRAX GW and BSE) |
-| `lorrax bsemat -i lorrax.toml` (`bse.bsemat_cli`) | `bsemat.h5` and an atomic `<stem>.json` receipt with stage timings | `absorption.x` |
+| `lorrax epsmat` (`gw.epsmat_cli -i lorrax.in`) | `eps0mat.h5`, `epsmat.h5` (or a projected bundle in `mode = "project"`) and an atomic JSON receipt with stage timings | `sigma.x`, `kernel.x` (or LORRAX GW and BSE) |
+| `lorrax bsemat` (`bse.bsemat_cli -i lorrax.in`) | `bsemat.h5` and an atomic `<stem>.json` receipt with stage timings | `absorption.x` |
 
 !!! important "Plane-wave exports require `tmp/zeta.h5` (cheap backfill if skipped)"
     In LORRAX 1.0, `tmp/zeta.h5` is **not written by default** (`[gw] write_zeta = false`), because neither GW restarts, BSE (including `kgrid_fine` and `lorrax exciton-bands` `--vq-mode interp|refit|ongrid`), downfolding, nor TD-aGW needs it (`tmp/interactions.h5` embeds the compact low-$\bG$ slab shells `zeta_vq_lr` and fit metadata). **Only** plane-wave BerkeleyGW exports (`lorrax epsmat` and `lorrax bsemat`) require `tmp/zeta.h5`.
@@ -24,7 +24,7 @@ LORRAX stores its interactions in the ISDF basis—$V_\bq(\mu,\nu)$ and static $
 
 ## Inverse dielectric matrix {: #epsmat }
 
-To export LORRAX's static screening into BerkeleyGW's `eps0mat.h5` and `epsmat.h5`, add an `[epsmat]` table to `lorrax.toml` (standalone `[epsmat]` INI files are also accepted). Inside a unified `lorrax.toml` alongside `[system]` or `[gw]`, both `parent_input_file` and `source_restart` default automatically (`source_restart = "."`), so only `output_dir` is required in the GW run directory:
+To export LORRAX's static screening into BerkeleyGW's `eps0mat.h5` and `epsmat.h5`, add an `[epsmat]` table to `lorrax.in` (standalone `[epsmat]` INI files are also accepted). Inside a unified `lorrax.in` alongside `[system]` or `[gw]`, both `parent_input_file` and `source_restart` default automatically (`source_restart = "."`), so only `output_dir` is required in the GW run directory:
 
 ```toml
 [epsmat]
@@ -33,8 +33,7 @@ output_dir = "eps"                # inherits source_restart = "." and parent_inp
 ```
 
 ```bash
-lorrax epsmat -i lorrax.toml
-# or simply `lorrax epsmat` in the directory containing lorrax.toml
+lorrax epsmat                     # auto-discovers ./lorrax.in
 ```
 
 The tool streams static, complex BerkeleyGW 4.0 matrices strictly one irreducible $\bq$ at a time ($N_q^0$ device and host memory), grouping symmetry-equivalent rows by parent so eigensolves run once per parent and checking the 1-$\bq$ working set against available device memory before writing. On completion, rank 0 atomically writes `<output_dir>/epsmat_export.json`—including a `stages` dictionary of per-stage wall times—and prints `--- epsmat timing (s) ---`. Writing $Z_{\bG\mu} = \tilde\zeta_{\bq\mu}(\bG)$ and $v_\bq(\bG) = v(\bq + \bG)/\Omega_{\mathrm{cell}}$, the exported matrix is
@@ -71,10 +70,10 @@ bgw_reference  = "../bgw/epsilon"    # directory containing eps0mat.h5 and epsma
 ```
 
 ```bash
-lorrax gw -i lorrax.toml       # in ../lorrax_x: frequency_dependence = "hf", write_zeta = true
-lorrax epsmat -i lorrax.toml   # here: projects BerkeleyGW W into tmp/
-lorrax gw -i lorrax.toml       # here: restart = true, [expert] screening_source = "bgw_epsmat"
-lorrax bse -i lorrax.toml      # optional: BSE on BerkeleyGW static W(0)
+lorrax gw                      # in ../lorrax_x: frequency_dependence = "hf", write_zeta = true
+lorrax epsmat                  # here: projects BerkeleyGW W into tmp/
+lorrax gw                      # here: restart = true, [expert] screening_source = "bgw_epsmat"
+lorrax bse                     # optional: BSE on BerkeleyGW static W(0)
 ```
 
 In the third step, restarting GW with `restart = true` and `[expert] screening_source = "bgw_epsmat"` evaluates $\Sigma$ directly on BerkeleyGW's screening. With `frequency_dependence = "gn_ppm"`, LORRAX fits its plasmon pole to BerkeleyGW's $W(0)$ and $W(i\omega_p)$ from `frequency_dependence 3`. With `frequency_dependence = "cohsex"` or in the BSE, it uses static $W(0)$ from either `frequency_dependence 0` or `3`; full-frequency BerkeleyGW files (`frequency_dependence 2`) are not supported.
@@ -108,7 +107,7 @@ The projection halts with an error if `eps0mat.h5` is missing or incomplete, if 
 
 ## BSE kernel {: #bsemat }
 
-Configure the kernel export directly in a `[bsemat]` table of `lorrax.toml`, or pass the equivalent flags on the command line (requires `tmp/zeta.h5`; see the backfill recipe above if it was not written during GW):
+Configure the kernel export directly in a `[bsemat]` table of `lorrax.in`, or pass the equivalent flags on the command line (requires `tmp/zeta.h5`; see the backfill recipe above if it was not written during GW):
 
 ```toml
 [bsemat]
@@ -120,8 +119,8 @@ output   = "bsemat.h5"            # alias: out
 ```
 
 ```bash
-lorrax bsemat -i lorrax.toml
-# or with CLI overrides: lorrax bsemat -i lorrax.toml --wfn-co WFN_co.h5 -o bsemat.h5
+lorrax bsemat
+# or with CLI overrides: lorrax bsemat --wfn-co WFN_co.h5 -o bsemat.h5
 ```
 
 This utility exports the coarse-grid static RPA direct and exchange kernels in BerkeleyGW 4.0 `bsemat.h5` layout, ready to be read by `absorption.x` in place of `kernel.x`. Like `lorrax epsmat`, it streams `V_qmunu` and `W0_qmunu` strictly one irreducible $\bq$ at a time ($N_q^0$ device and host memory scaling) across the head split, optional `--mu-small` downfolding (spilling compressed $W_S$ to rank-local scratch when large), and direct-kernel row assembly, then atomically writes `<stem>.json` (or `--summary`) with per-stage timings.

@@ -129,7 +129,7 @@ A converged QSGW run writes its terminal outputs from the accepted map (along wi
 
 </div>
 
-A typical production QSGW section in `lorrax.toml` looks like this:
+A typical production QSGW section in `lorrax.in` looks like this:
 
 ```toml
 [gw]

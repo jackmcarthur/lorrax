@@ -542,3 +542,263 @@ epsmat_ecut = 20.0
     assert str(mig_p["lorentzian_broadening"]).lower() == "true"
     assert str(mig_p["use_momentum"]).lower() == "true"
     assert mig_p["dipole_file"] == "my_dipole.h5"
+
+
+def test_lorrax_in_toml_detection_p_tolerance_and_metal_smearing_message(tmp_path, monkeypatch):
+    """1.0 contract: lorrax.in parses as TOML everywhere, p_tolerance validates & forwards, metal smearing guides eV/K."""
+    from bse import bse_deck, bse_window, bsemat_cli
+    from centroid import kmeans_cli
+    from common.deck_toml import explicit_cli_dests
+    from file_io import qe2wfn
+    from gw.downfold_config import DownfoldConfig
+    from gw.epsmat_config import EpsmatConfig
+    from gw.gw_config import (
+        ComputeMode,
+        HeadCorrection,
+        ScreeningDiagrams,
+        validate_material_inputs,
+    )
+    from gw.production_report import deck_flags
+    from psp.nscf_input import read_nscf_input
+
+    # 1. lorrax.in (TOML syntax in a .in file) works seamlessly across all drivers
+    (tmp_path / "WFN.h5").write_bytes(b"stub")
+    (tmp_path / "WFN_co.h5").write_bytes(b"stub")
+    (tmp_path / "interp_points.dat").write_text("0 0 0\n", encoding="utf-8")
+    (tmp_path / "si.save").mkdir()
+
+    deck_in = tmp_path / "lorrax.in"
+    deck_in.write_text(
+        """
+[system]
+coulomb_truncation = "none"
+kgrid = [4, 4, 4]
+
+[qe2wfn]
+save_dir = "si.save"
+workers = 4
+
+[gw]
+calculation = "g0w0"
+frequency_dependence = "tangential"
+number_bands = 80
+nval = 4
+ncond = 4
+p_tolerance = 2.5
+
+[interp_points]
+n_points = "auto"
+refine = "coulomb"
+seed = 11
+
+[bse]
+nval = 4
+ncond = 4
+
+[bsemat]
+wfn_co = "WFN_co.h5"
+
+[nscf]
+save_dir = "si.save"
+number_bands = 80
+
+[downfold]
+output_restart = "df_out"
+n_centroids = "auto"
+
+[epsmat]
+output_dir = "eps_out"
+epsmat_ecut = 20.0
+""",
+        encoding="utf-8",
+    )
+
+    assert is_toml_deck(str(deck_in)) is True
+    cfg = LorraxConfig.from_input_file(str(deck_in), resolve_hardware=False, print_fn=lambda *a: None)
+    assert cfg.sys_dim == 3 and cfg.nband == 80
+    b_params, _ = bse_deck.deck_params(str(deck_in))
+    assert b_params["number_val_bands_fine"] == "4"
+    assert bse_window.deck_raw_values(str(deck_in))["sys_dim"] == "3"
+    assert read_nscf_input(str(deck_in)).nbnd == 80
+    assert DownfoldConfig.from_input_file(str(deck_in)).bse_val_bands == 4
+    assert EpsmatConfig.from_input_file(str(deck_in)).epsmat_ecut == 20.0
+    q_args = qe2wfn.resolve_qe2wfn_args(qe2wfn.build_parser(), ["-i", str(deck_in)])
+    assert q_args.save_dir == str(tmp_path / "si.save") and q_args.workers == 4
+    bp = bsemat_cli.build_parser()
+    ba = bp.parse_args(["-i", str(deck_in)])
+    bsemat_cli.kernel_settings(bp, ba, ["-i", str(deck_in)])
+    assert ba.wfn_co == str(tmp_path / "WFN_co.h5")
+    assert ("coulomb_truncation", "none") in deck_flags(str(deck_in))
+
+    # 2. Pure numeric/boolean TOML in .in (no quoted strings, no lists) still detects as TOML
+    no_quotes = tmp_path / "numeric_only.in"
+    no_quotes.write_text("[gw]\nnumber_bands = 64\nnval = 4\nncond = 4\np_tolerance = 3.25\n", encoding="utf-8")
+    assert is_toml_deck(str(no_quotes)) is True
+    assert is_toml_deck(str(no_quotes), no_quotes.read_text(encoding="utf-8")) is True
+
+    # 3. Legacy [cohsex] INI (even all-numeric valid TOML) & unquoted INI sections still detect as INI
+    for fname, body in (
+        ("legacy_cohsex.in", "[cohsex]\nsys_dim = 3\nnumber_bands = 100\n"),
+        ("legacy_upper.in", "  [COHSEX]  \nsys_dim = 3\n"),
+        ("legacy_gw.in", "[gw]\nwfn_file = WFN.h5\n"),
+        ("legacy_nscf.in", "[nscf]\nsave_dir = si.save\nkgrid = 4 4 4\nnbnd = 80\n"),
+        ("legacy_df.in", "[downfold]\nsource_restart = .\noutput_restart = out\n"),
+        ("legacy_eps.in", "[epsmat]\nsource_restart = .\nparent_input_file = gw.in\noutput_dir = out\n"),
+    ):
+        p = tmp_path / fname
+        p.write_text(body, encoding="utf-8")
+        assert is_toml_deck(str(p)) is False, f"{fname} should parse as legacy INI"
+    assert is_toml_deck(str(tmp_path / "does_not_exist.in")) is False
+    assert read_lorrax_input(str(tmp_path / "legacy_cohsex.in"))["sys_dim"] == 3
+
+    # 4. p_tolerance accepted in [gw], [interp_points], [centroids] for continuous floats in [1.0, 10.0]
+    for sec, val in (
+        ("gw", 1.0),
+        ("gw", 2.75),
+        ("gw", 10.0),
+        ("interp_points", 1.5),
+        ("centroids", 8.25),
+    ):
+        p = tmp_path / f"ptol_{sec}_{val}.in"
+        extra = f"\n[{sec}]\np_tolerance = {val}\n" if sec != "gw" else ""
+        gw_extra = f"p_tolerance = {val}\n" if sec == "gw" else ""
+        p.write_text(
+            f'[system]\ncoulomb_truncation = "none"\n[gw]\nnumber_bands = 40\nncond = 4\n{gw_extra}{extra}',
+            encoding="utf-8",
+        )
+        parsed = read_lorrax_input(str(p))
+        assert parsed["_toml_centroids"]["p_tolerance"] == pytest.approx(val)
+        assert parsed["_toml_centroids"]["tolerance"] == pytest.approx(val)
+
+    # Matching [gw] and [interp_points] p_tolerance passes; conflicting values refuse with GATE toml_duplicate_key
+    match_p = tmp_path / "ptol_match.in"
+    match_p.write_text(
+        '[system]\ncoulomb_truncation = "none"\n[gw]\nnumber_bands = 40\nncond = 4\np_tolerance = 2.0\n'
+        '[interp_points]\np_tolerance = 2.0\n',
+        encoding="utf-8",
+    )
+    assert read_lorrax_input(str(match_p))["_toml_centroids"]["p_tolerance"] == pytest.approx(2.0)
+
+    conflict_p = tmp_path / "ptol_conflict.in"
+    conflict_p.write_text(
+        '[system]\ncoulomb_truncation = "none"\n[gw]\nnumber_bands = 40\nncond = 4\np_tolerance = 2.0\n'
+        '[interp_points]\np_tolerance = 4.0\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="GATE toml_duplicate_key"):
+        read_lorrax_input(str(conflict_p))
+
+    # Out-of-range (< 1.0 or > 10.0) and non-numeric values reject immediately in deck_toml
+    for sec, bad_lit in (
+        ("gw", "0.5"),
+        ("gw", "0.0"),
+        ("gw", "-2.0"),
+        ("gw", "10.1"),
+        ("gw", "20.0"),
+        ("gw", "true"),
+        ("interp_points", "0.99"),
+        ("interp_points", "15.0"),
+    ):
+        p = tmp_path / f"bad_ptol_{sec}_{bad_lit}.in"
+        extra = f"\n[{sec}]\np_tolerance = {bad_lit}\n" if sec != "gw" else ""
+        gw_extra = f"p_tolerance = {bad_lit}\n" if sec == "gw" else ""
+        p.write_text(
+            f'[system]\ncoulomb_truncation = "none"\n[gw]\nnumber_bands = 40\nncond = 4\n{gw_extra}{extra}',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=r"GATE toml_invalid_value.*1 to 10 meV"):
+            read_lorrax_input(str(p))
+
+    # 5. kmeans_cli parser defaults (--refine auto, --refine-step face), --p-tolerance alias, and deck forwarding
+    kp = kmeans_cli.build_parser()
+    base_args = kp.parse_args([])
+    assert base_args.refine == "auto"
+    assert base_args.refine_step == "face"
+    assert base_args.tolerance == pytest.approx(5.0)
+    assert kp.parse_args(["--p-tolerance", "2.25"]).tolerance == pytest.approx(2.25)
+
+    # _resolve_deck reads p_tolerance from [gw] / [interp_points], while explicit CLI --p-tolerance beats deck
+    ka = kp.parse_args(["-i", str(deck_in)])
+    ka._explicit_cli_dests = explicit_cli_dests(kp, ["-i", str(deck_in)])
+    kmeans_cli._resolve_deck(ka)
+    assert ka.tolerance == pytest.approx(2.5)
+    assert ka.refine == "coulomb"
+    assert ka.seed == 11
+
+    k_cli = ["-i", str(deck_in), "--p-tolerance", "5.0"]
+    ka_cli = kp.parse_args(k_cli)
+    ka_cli._explicit_cli_dests = explicit_cli_dests(kp, k_cli)
+    kmeans_cli._resolve_deck(ka_cli)
+    assert ka_cli.tolerance == pytest.approx(5.0)
+
+    # run_interp_points_in_process forwards [gw] p_tolerance + [interp_points] refine/seed/n_points without clobbering
+    captured_args: list[object] = []
+
+    def _fake_select_with_wfn(args, wfn, wfn_path, **kw):
+        captured_args.append(args)
+        return types.SimpleNamespace(
+            wfn=wfn, n_unique=4, lattice=(4, 4, 4), fft_grid=(4, 4, 4),
+            orbit_aware=False, refine=None, refine_reason="stub", starts=(),
+        )
+
+    monkeypatch.setattr(kmeans_cli, "_select_points_with_wfn", _fake_select_with_wfn)
+    monkeypatch.setattr(kmeans_cli, "_build_selection_header", lambda *a, **k: ("# hdr", None, None, None, None, None))
+    monkeypatch.setattr(kmeans_cli, "_publish_selection", lambda *a, **k: None)
+
+    kmeans_cli.run_interp_points_in_process(
+        input_file=str(deck_in), output_dir=str(tmp_path), wfn=object(), mesh=None,
+    )
+    assert captured_args[-1].tolerance == pytest.approx(2.5)
+    assert captured_args[-1].refine == "coulomb"
+    assert captured_args[-1].seed == 11
+    assert captured_args[-1].n_centroids == "auto"
+
+    # Explicit [interp_points] n_points and fit_window are also honored during do_preprocessing
+    custom_ip = tmp_path / "custom_ip.in"
+    custom_ip.write_text(
+        '[system]\ncoulomb_truncation = "none"\n'
+        '[gw]\nnumber_bands = 80\nnval = 4\nncond = 4\n'
+        '[interp_points]\nn_points = 300\np_tolerance = 3.5\nrefine = "none"\nseed = 19\nfit_window = "0:8,0:40"\n',
+        encoding="utf-8",
+    )
+    kmeans_cli.run_interp_points_in_process(
+        input_file=str(custom_ip), output_dir=str(tmp_path), wfn=object(), mesh=None,
+    )
+    assert captured_args[-1].n_centroids == 300
+    assert captured_args[-1].tolerance == pytest.approx(3.5)
+    assert captured_args[-1].refine == "none"
+    assert captured_args[-1].seed == 19
+    assert captured_args[-1].fit_window == "0:8,0:40"
+
+    kmeans_cli.run_interp_points_in_process(
+        input_file=str(deck_in), output_dir=str(tmp_path), wfn=object(), mesh=None, p_tolerance=1.5,
+    )
+    assert captured_args[-1].tolerance == pytest.approx(1.5)
+
+    # 6. Metal smearing refusal message guides eV, Kelvin (1160 K), smearing, and legacy occ_smearing_width_ry
+    metal_cfg_missing_smearing = types.SimpleNamespace(
+        sys_dim=3,
+        compute_mode=ComputeMode.TANGENTIAL,
+        compute_mode_raw="tangential",
+        head=types.SimpleNamespace(correction=HeadCorrection.FULL),
+        ppm=types.SimpleNamespace(head_omega_h_ry=None),
+        sc=types.SimpleNamespace(head_update="off"),
+        sigma=types.SimpleNamespace(w_model="tangential"),
+        screening=types.SimpleNamespace(diagrams=ScreeningDiagrams.W_RPA),
+        bispinor=False,
+        bispinor_gw="off",
+        occ_smearing_family=None,
+        occ_smearing_width_ry=None,
+        mpa=types.SimpleNamespace(metal_origin_shift_ry=None),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        validate_material_inputs(metal_cfg_missing_smearing, "metal")
+    msg = str(exc_info.value)
+    assert "metallic WFN occupations require" in msg
+    assert "WFN.h5 does not store" in msg
+    assert "Fermi-Dirac" in msg
+    assert "smearing = 0.1" in msg
+    assert "eV" in msg
+    assert "1160 K" in msg
+    assert "occ_smearing_width_ry" in msg
+

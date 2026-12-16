@@ -29,7 +29,7 @@ CPU_JOB_ID=<active-allocation> CPU_NODE=<allocated-node> \
 
 - `all` runs SCF, the five workshop NSCF stages, and both extra stages, keeping `WFN` and `WFN.h5` side by side (32 MPI ranks × 4 OpenMP threads, 4 k-pools for `pw.x`; 4 MPI ranks / 4 k-pools for `pw2bgw.x`; serial `kgrid.x`/`wfn2hdf.x`; 15-minute step limit).
 - Completed stages are skipped on rerun; pass a single stage name (e.g., `2d-Wfn_guarded`) or `extras` to run subsets.
-- **Do not run the upstream top-level `01-link_files.sh` over completed NSCF directories**—it overwrites their NSCF `data-file-schema.xml` with the SCF XML. Use `03-run-reference-cpu.sh` for the BerkeleyGW track (it links WFN/RHO/vxc directly, checks that inputs exist, will not overwrite regular files, and writes `perlmutter/bgw_sigma_policy.json` from `sigma.inp` and `2-sigma/lorrax.toml` verifying `[expert] ppm_invalid_mode = "static_limit"` matches BerkeleyGW 4's default `invalid_gpp_mode 3`).
+- **Do not run the upstream top-level `01-link_files.sh` over completed NSCF directories**—it overwrites their NSCF `data-file-schema.xml` with the SCF XML. Use `03-run-reference-cpu.sh` for the BerkeleyGW track (it links WFN/RHO/vxc directly, checks that inputs exist, will not overwrite regular files, and writes `perlmutter/bgw_sigma_policy.json` from `sigma.inp` and `2-sigma/lorrax.in` verifying `[expert] ppm_invalid_mode = "static_limit"` matches BerkeleyGW 4's default `invalid_gpp_mode 3`).
 - On other clusters, adapt the module loads and `srun` launcher in `01-run-meanfield.sh` while keeping MPI rank counts divisible by the 4 k-pools.
 
 The two extra WFN stages

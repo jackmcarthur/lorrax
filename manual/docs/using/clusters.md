@@ -99,7 +99,7 @@ plus provider workspace and active arrays. When local solves fit in the budget, 
 
 These $G_0W_0$ benchmarks come from an **immutable historical snapshot from 23 October 2026**, pinned to commit [`2d2ca2f104`](https://github.com/jackmcarthur/lorrax/commit/2d2ca2f104a085876a573e8b1278a7874c479b98). Every run uses native full head corrections, default accuracy, and A100-80GB GPUs with the automatic local budget of 66.35 GB. Wall time is the GW `total run` time, which includes compilation but excludes preprocessing and queue wait. These rows document completed workloads rather than converged physical parameters or minimum GPU counts.
 
-The downloadable archive preserves the legacy `[cohsex]` INI decks from that snapshot. To run those decks on LORRAX 1.0, replace any retired legacy aliases (such as `fermi_reference`, `nband`, or `do_G0` — see [retired keys](../drivers/gw/keywords.md#retired)) or convert them to TOML with `lorrax migrate gw.in -o lorrax.toml`.
+The downloadable archive preserves the legacy `[cohsex]` INI decks from that snapshot. To run those decks on LORRAX 1.0, replace any retired legacy aliases (such as `fermi_reference`, `nband`, or `do_G0` — see [retired keys](../drivers/gw/keywords.md#retired)) or convert them to TOML with `lorrax migrate gw.in -o lorrax.in`.
 
 | System | Full $\bk$-grid / parents | Occ. bands | Sum bands | Physical $N_\mu$ | $n_s$ | Method | Resources | GW wall | Pool peak/rank |
 |---|---|---:|---:|---:|---:|---|---|---:|---:|

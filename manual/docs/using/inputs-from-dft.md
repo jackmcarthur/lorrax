@@ -46,7 +46,7 @@ Because SCF only needs to converge the charge density, it is fastest to run SCF 
 
 === "LORRAX nscf"
     ```bash
-    lorrax nscf -i lorrax.toml         # or: python -u -m psp.run_nscf -i lorrax.toml
+    lorrax nscf                        # auto-discovers ./lorrax.in (or: python -u -m psp.run_nscf -i lorrax.in)
     ```
 
     [`lorrax nscf`](../drivers/nscf/index.md) (`psp.run_nscf`) rebuilds $H_\bk$ from the QE SCF `.save` using `[nscf]` (`save_dir`, `number_bands`, and the inherited `[system] kgrid`) and writes `WFN.h5` and `nscf.out` directly. It validates the `.save` directory upfront and supports only **nonmagnetic, norm-conserving PBE insulators**, in 3D or with `assume_isolated = '2D'`. Because it writes no XML schema, spinor runs with fully relativistic UPFs require the SCF to share the GW $\bk$-grid so its schema matches ([nscf dependencies](../drivers/nscf/dependencies.md)).
@@ -58,18 +58,19 @@ Because SCF only needs to converge the charge density, it is fastest to run SCF 
 ## Exporting `WFN.h5` {: #pw2bgw }
 
 === "lorrax qe2wfn (recommended)"
-    [`lorrax qe2wfn`](../utilities/qe2wfn.md) (aliases `lorrax-qe2wfn`, `python -m file_io.qe2wfn`) converts `<prefix>.save/` directly to BerkeleyGW's complex `WFN.h5` in one parallel streaming pass, with zero JAX, GPU, or parallel-HDF5 dependencies. It reads both modern QE HDF5 (`wfc*.hdf5`) and legacy Fortran binary (`wfc*.dat`) saves and atomically copies `data-file-schema.xml` beside `WFN.h5`:
+    [`lorrax qe2wfn`](../utilities/qe2wfn.md) (aliases `lorrax-qe2wfn`, `python -m file_io.qe2wfn`) converts `<prefix>.save/` directly to BerkeleyGW's complex `WFN.h5` in one parallel streaming pass, with zero JAX, GPU, or parallel-HDF5 dependencies. With zero flags it auto-detects a single `*.save/` directory in the current directory, defaults `--out` to `WFN.h5`, auto-selects `min(16, cpus)` parallel workers, reads both modern QE HDF5 (`wfc*.hdf5`) and legacy Fortran binary (`wfc*.dat`) saves, and atomically copies `data-file-schema.xml` beside `WFN.h5`:
 
     ```bash
-    lorrax qe2wfn --save-dir Si.save --out WFN.h5 --workers 32
-    # or drive it from [qe2wfn] in lorrax.toml (inherits [system] wfn_file, kgrid, kshift):
-    lorrax qe2wfn -i lorrax.toml
+    lorrax qe2wfn                      # auto-detects *.save/ -> WFN.h5, auto workers
+    # or name the save directory explicitly if multiple *.save/ exist:
+    lorrax qe2wfn --save-dir Si.save
+    # or drive it from an optional [qe2wfn] table in lorrax.in:
+    lorrax qe2wfn -i lorrax.in
     ```
 
     ```toml
     [qe2wfn]
     save_dir    = "Si.save"
-    workers     = 32
     verify_norm = true   # optional unit-norm check on every state before commit
     ```
 
@@ -101,7 +102,7 @@ Because SCF only needs to converge the charge density, it is fastest to run SCF 
 
 `WFN.h5` holds the wavefunctions and band energies, but not the Hamiltonian that produced them. LORRAX therefore computes the one-body operators directly from the exact norm-conserving UPF v2 files (`PP_BETA`, `PP_DIJ`, and optional `PP_NLCC`) used in Quantum ESPRESSO: [`lorrax onebody`](../utilities/kin-ion.md) (or automatically inside `lorrax gw` when `[gw] restart = "do_preprocessing"`) evaluates `/kin_ion` ($\langle m\bk|T+V^{\mathrm{ion}}|n\bk\rangle$), `/dipole` (including the nonlocal commutator $i[V^{\mathrm{NL}}, \hat{\mathbf r}]$), and `/parallel_transport` in a single pass into `onebody.h5`. Standalone [`lorrax kin-ion`](../utilities/kin-ion.md) and [`lorrax dipole`](../utilities/dipole.md) wrappers remain available.
 
-When searching for UPF files, `onebody`, `kin-ion`, and `dipole` check `--pseudo-dir` / `--pseudo_dir` first, then `[system] pseudo_dir` in `lorrax.toml`, then `*.upf` or `*.UPF` in the input directory, and finally `../qe/scf` and `../qe/nscf`. The `nscf` driver reads UPFs directly from `save_dir`. Files are matched to atoms by their element header and `WFN.h5`'s `atyp`; if two files match the same element, the last one in sorted order wins.
+When searching for UPF files, `onebody`, `kin-ion`, and `dipole` check `--pseudo-dir` / `--pseudo_dir` first, then `[system] pseudo_dir` in `lorrax.in`, then `*.upf` or `*.UPF` in the input directory, and finally `../qe/scf` and `../qe/nscf`. The `nscf` driver reads UPFs directly from `save_dir`. Files are matched to atoms by their element header and `WFN.h5`'s `atyp`; if two files match the same element, the last one in sorted order wins.
 
 | Condition | `onebody` (`kin-ion`, `dipole`) | `nscf` | `psp.run_dense_h` |
 |---|---|---|---|

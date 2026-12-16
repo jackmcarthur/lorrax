@@ -1,9 +1,9 @@
 # For BerkeleyGW users
 
-`WFN.h5` Mapping BerkeleyGW's executables, files, and input keys onto LORRAX 1.0 `lorrax.toml`.
+`WFN.h5` Mapping BerkeleyGW's executables, files, and input keys onto LORRAX 1.0 `lorrax.in`.
 {: .page-summary }
 
-BerkeleyGW's plane-wave implementation runs across `epsilon.x` and `sigma.x` for GW and `kernel.x` and `absorption.x` for the BSE. LORRAX instead runs unified `lorrax <subcommand>` drivers (`lorrax gw`, `lorrax bse`, `lorrax bands`, `lorrax exciton-bands`) in an ISDF real-space basis with real-axis self-energies—all defaulting to `-i lorrax.toml` in the current directory (with `lorrax-<cmd>` and `python -m <module>` aliases supported). Both codes share BerkeleyGW's file formats: [`lorrax qe2wfn`](../utilities/qe2wfn.md) writes the exact same BerkeleyGW `WFN.h5` directly from Quantum ESPRESSO (and stock `pw2bgw.x` + `wfn2hdf.x` files work identically), quasiparticle energies interchange as `eqp0.dat` and `eqp1.dat`, `eigenvectors.h5` and absorption tables use the same layouts, and [`lorrax epsmat` and `lorrax bsemat`](../drivers/berkeleygw-export.md) convert `epsmat.h5`, `eps0mat.h5`, and `bsemat.h5` in both directions. Legacy `[cohsex]` INI decks still parse and convert with `lorrax migrate gw.in -o lorrax.toml`.
+BerkeleyGW's plane-wave implementation runs across `epsilon.x` and `sigma.x` for GW and `kernel.x` and `absorption.x` for the BSE. LORRAX instead runs unified `lorrax <subcommand>` drivers (`lorrax gw`, `lorrax bse`, `lorrax bands`, `lorrax exciton-bands`) in an ISDF real-space basis with real-axis self-energies—all auto-discovering `-i lorrax.in` (parsed as TOML; `lorrax.toml` is also accepted as an alias) in the current directory (with `lorrax-<cmd>` and `python -m <module>` aliases supported). Both codes share BerkeleyGW's file formats: [`lorrax qe2wfn`](../utilities/qe2wfn.md) writes the exact same BerkeleyGW `WFN.h5` directly from Quantum ESPRESSO (and stock `pw2bgw.x` + `wfn2hdf.x` files work identically), quasiparticle energies interchange as `eqp0.dat` and `eqp1.dat`, `eigenvectors.h5` and absorption tables use the same layouts, and [`lorrax epsmat` and `lorrax bsemat`](../drivers/berkeleygw-export.md) convert `epsmat.h5`, `eps0mat.h5`, and `bsemat.h5` in both directions. Legacy `[cohsex]` INI decks still parse and convert with `lorrax migrate gw.in -o lorrax.in`.
 
 ## How the work divides {: #division }
 
@@ -53,11 +53,11 @@ With this shared-pole representation, LORRAX evaluates $\Sigma^c(\omega)$ direct
 
 <span id="memory"></span>**Memory trade-off.** Keeping $G_{\bk_{\mathrm{irr}}}(\br_\mu,\br_\nu)$ resident across the irreducible $\bk$-grid enables fast FFT convolutions over $\bk$ and $\bq$, but means memory scales as $N_k N_\mu^2 / P$ rather than treating one $\bk$ and $\bq$ at a time ([Running on clusters](clusters.md)).
 
-## Mapping input files to `lorrax.toml`
+## Mapping input files to `lorrax.in`
 
 ### `epsilon.inp` {: #epsilon }
 
-| BerkeleyGW (`epsilon.inp`) | LORRAX (`lorrax.toml`) | Note |
+| BerkeleyGW (`epsilon.inp`) | LORRAX (`lorrax.in`) | Note |
 |---|---|---|
 | `epsilon_cutoff` | `[gw]` [`screened_coulomb_cutoff`](../drivers/gw/keywords.md#screened_coulomb_cutoff) | Directly truncates RPA screening in Ry (unset = `bare_coulomb_cutoff`). Pair with `[centroids] n_centroids = "auto"` for the ISDF real-space basis ([Interpolation points](../utilities/centroids.md)). |
 | `number_bands` | `[gw]` [`number_bands_chi`](../drivers/gw/keywords.md#number_bands_chi) | `[gw]` [`number_bands`](../drivers/gw/keywords.md#number_bands) sets both $\chi^0$ and $\Sigma$ sums. |
@@ -65,14 +65,14 @@ With this shared-pole representation, LORRAX evaluates $\Sigma^c(\omega)$ direct
 | `imaginary_frequency` (eV) | `[expert]` [`ppm_omega_p`](../drivers/gw/keywords.md#ppm_omega_p) (Ry) | Default `2.0` Ry for `gn_ppm`, `200` Ry for `hl_ppm`. |
 | `broadening` | `[gw]` [`broadening`](../drivers/gw/keywords.md#broadening) | Enters $\Sigma$ only (default `0.25` eV); $\chi^0$ runs at complex $z$. |
 | `cell_slab_truncation` | `[system]` [`coulomb_truncation`](../drivers/gw/keywords.md#coulomb_truncation) `= "slab"` | `"none"` for 3D bulk, `"slab"` for 2D, and `"box"` for 0D preprocessors. |
-| `occ_broadening` | `[gw]` [`smearing`](../drivers/gw/keywords.md#smearing) (eV) | Fermi–Dirac $k_B T$ for metals. Note that `[expert]` [`occ_broadening`](../drivers/gw/keywords.md#occ_broadening) is a separate key for the MP1 width of QSGW insulator heads. |
+| `occ_broadening` | `[gw]` [`smearing`](../drivers/gw/keywords.md#smearing) (eV) | Fermi–Dirac $k_B T$ for metals (e.g. `0.1` eV ≈ 1160 K; typical range `0.05`–`0.1` eV). Note that `[expert]` [`occ_broadening`](../drivers/gw/keywords.md#occ_broadening) is a separate key for the MP1 width of QSGW insulator heads. |
 | `number_valence_pools`, `nfreq_group`, `accel_*` | `[expert]` [`memory_per_device_gb`](../drivers/gw/keywords.md#memory_per_device_gb) | Layout and memory controls only (linear algebra routing is automatic); physics is unchanged. |
 
 Frequency-grid controls such as `init_frequency`, `delta_frequency`, and `plasma_freq`, along with explicit `qpoints` or `qgrid` blocks, Fermi-level overrides, subspace keys, and `use_wfn_hdf5`, are handled automatically in LORRAX. Wire and spherical truncations, `degeneracy_check_override`, `number_core_excluded`, and one-shot `eqp_corrections` inside $\chi^0$ (use QSGW instead) have no counterpart.
 
 ### `sigma.inp` {: #sigma }
 
-| BerkeleyGW (`sigma.inp`) | LORRAX (`lorrax.toml`) | Note |
+| BerkeleyGW (`sigma.inp`) | LORRAX (`lorrax.in`) | Note |
 |---|---|---|
 | `frequency_dependence -1 / 0 / 1 / 3 / 2` | `[gw]` [`frequency_dependence`](../drivers/gw/keywords.md#frequency_dependence) `= "hf" / "cohsex" / "hl_ppm" / "gn_ppm" / "tangential"` | Use `"cd"` for exact contour deformation ([Frequency treatments](../theory/frequency-treatments.md#compare-table)). |
 | `number_bands` | `[gw]` [`number_bands_sigma`](../drivers/gw/keywords.md#number_bands_sigma) | Extrapolated by default via [`band_extrapolation`](../drivers/gw/keywords.md#band_extrapolation) `= true`. |
@@ -93,7 +93,7 @@ Keys with no LORRAX counterpart include `exact_static_ch`, `use_epsilon_remainde
 
 <span id="absorption"></span>There is no separate kernel step for `lorrax bse`, which applies $V$ and $W(0)$ matrix-free from `tmp/interactions.h5` (without needing `tmp/zeta.h5`). When exporting BerkeleyGW's `bsemat.h5`, [`lorrax bsemat`](../drivers/berkeleygw-export.md#bsemat) reads `[bsemat]` (`wfn_co`, `bgw_eps`, `gauge`, `q0_body`, `mu_small`, `output`) alongside `[bse]` `nval`, `ncond`, `extended_kernel`, and `exciton_q_shift`, with CLI flags overriding `[bsemat]` (and requires `tmp/zeta.h5`; see the backfill recipe above if GW used the default `write_zeta = false`).
 
-| BerkeleyGW (`absorption.inp`) | LORRAX (`[bse]` in `lorrax.toml`) | Note |
+| BerkeleyGW (`absorption.inp`) | LORRAX (`[bse]` in `lorrax.in`) | Note |
 |---|---|---|
 | `number_val_bands_fine`, `number_cond_bands_fine` | [`nval`](../drivers/bse/keywords.md#number_val_bands_fine), [`ncond`](../drivers/bse/keywords.md#number_cond_bands_fine) | BerkeleyGW aliases `number_val_bands` and `number_cond_bands` are also accepted. |
 | `number_cond_bands_coarse` | [`number_cond_bands_coarse`](../drivers/bse/keywords.md#number_cond_bands_coarse) | Default `[gw] ncond`; keep at least 4 above `[bse] ncond`. |
@@ -139,7 +139,7 @@ Each row below is a place where the two codes, given the same `WFN.h5`, compute 
 
 ## Worked translation {: #translate }
 
-Consider a full-frequency Si calculation with spin–orbit coupling on a 4 × 4 × 4 grid (8 occupied spinor bands). In BerkeleyGW, that workflow spans four input files: `epsilon.inp` sets `epsilon_cutoff 25`, `number_bands 100`, and `frequency_dependence 2`, while `sigma.inp` evaluates bands 1–24 with `cell_average_cutoff 1.0d-12`. On the BSE side, `kernel.inp` requests 4 valence and 4 conduction bands and `absorption.inp` runs 200 Haydock iterations with `use_momentum` and 0.1 eV broadening. In LORRAX 1.0, all four collapse into one `lorrax.toml`:
+Consider a full-frequency Si calculation with spin–orbit coupling on a 4 × 4 × 4 grid (8 occupied spinor bands). In BerkeleyGW, that workflow spans four input files: `epsilon.inp` sets `epsilon_cutoff 25`, `number_bands 100`, and `frequency_dependence 2`, while `sigma.inp` evaluates bands 1–24 with `cell_average_cutoff 1.0d-12`. On the BSE side, `kernel.inp` requests 4 valence and 4 conduction bands and `absorption.inp` runs 200 Haydock iterations with `use_momentum` and 0.1 eV broadening. In LORRAX 1.0, all four collapse into one `lorrax.in`:
 
 ```toml
 [system]
@@ -158,8 +158,9 @@ broadening              = 0.25               # eV; (w_max - w_min)/eta sets mini
 screened_coulomb_cutoff = 25.0               # matches BGW epsilon_cutoff 25 (omit in production)
 band_extrapolation      = false              # omit in production; only to match truncated BGW
 
-[centroids]
-n_centroids = "auto"                  # off-grid Coulomb refinement enabled by default
+[interp_points]
+n_points    = "auto"                  # off-grid Coulomb refinement enabled by default
+p_tolerance = 5.0                     # meV bare-exchange RMS (calibrated range 1.0–10.0)
 refine      = "auto"
 
 [bse]
@@ -181,12 +182,12 @@ energy_resolution  = 0.1
 mc_average_vcoul_body = false         # matches cell_average_cutoff 1.0d-12
 ```
 
-Run the pipeline with `$RUN` from [Quickstart](quickstart.md#launch) (convert `Si.save` first with `lorrax qe2wfn --save-dir Si.save --out WFN.h5 --workers 32` if not reusing a `pw2bgw.x` file):
+Run the pipeline with `$RUN` from [Quickstart](quickstart.md#launch) (convert `Si.save` first with `lorrax qe2wfn` if not reusing a `pw2bgw.x` file):
 
 ```bash
-$RUN gw -i lorrax.toml                                         # auto-builds interp_points.dat & onebody.h5, then epsilon + sigma
-$RUN dipole -i lorrax.toml --skip-vnl --out dipole_p_only.h5   # momentum-only dipole matching BGW use_momentum
-$RUN bse -i lorrax.toml                                        # replaces kernel.x + absorption.x
+$RUN gw                                                        # auto-builds interp_points.dat & onebody.h5, then epsilon + sigma
+$RUN dipole --skip-vnl --out dipole_p_only.h5                  # momentum-only dipole matching BGW use_momentum
+$RUN bse                                                       # replaces kernel.x + absorption.x
 ```
 
 If you prefer explicit preprocessing steps instead of `restart = "do_preprocessing"`, run `$RUN interp-points` and `$RUN onebody` before `$RUN gw`. For BSE kernel comparisons, pass both codes the same `eqp1.dat`—a BerkeleyGW `eqp1.dat` is accepted when its $\bk$-points match `WFN.h5` order—and compare $\varepsilon_2(\omega)$.

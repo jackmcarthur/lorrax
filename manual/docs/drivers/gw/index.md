@@ -16,10 +16,10 @@ Computes one-shot $G_0W_0$ or quasiparticle self-consistent QSGW energies and ro
 <div class="glance" markdown>
 
 Invoke
-:   `lorrax gw` (defaults to `-i lorrax.toml`; aliases `lorrax-gw`, `python -m gw.gw_jax -i lorrax.toml`)
+:   `lorrax gw` (auto-discovers `-i lorrax.in`; aliases `lorrax-gw`, `python -m gw.gw_jax -i lorrax.in`)
 
 Reads
-:   `lorrax.toml`, `WFN.h5`, `interp_points.dat`, `onebody.h5` (`/kin_ion`, `/dipole`, and `/parallel_transport` under QSGW; legacy standalone files also read)
+:   `lorrax.in` (TOML; `lorrax.toml` also accepted), `WFN.h5`, `interp_points.dat`, `onebody.h5` (`/kin_ion`, `/dipole`, and `/parallel_transport` under QSGW; legacy standalone files also read)
 
 Writes
 :   `gw.out`, `eqp0.dat`, `eqp1.dat`, `sigma_diag.dat`, `sigma_mnk.h5` (with embedded `/qp_rotations`), `tmp/interactions.h5`
@@ -62,12 +62,12 @@ Writes
     ```
 === "Frontera"
     ```bash
-    LORRAX_ROOT=$LORRAX LORRAX_RUN_DIR=$PWD LORRAX_INPUT=lorrax.toml sbatch $LORRAX/config/frontera/templates/gw_dev.sbatch
+    LORRAX_ROOT=$LORRAX LORRAX_RUN_DIR=$PWD LORRAX_INPUT=lorrax.in sbatch $LORRAX/config/frontera/templates/gw_dev.sbatch
     ```
 
-Run on a compute node with one MPI rank per GPU on a square $X \times Y$ device grid ($P = 1, 4, 9, 16, \dots$). `lorrax gw` defaults to `-i lorrax.toml` in the working directory; `lorrax-gw` and `python -u -m gw.gw_jax -i lorrax.toml` remain supported. Site builds and environment setup are covered on [Installation](../../using/installation.md#routes).
+Run on a compute node with one MPI rank per GPU on a square $X \times Y$ device grid ($P = 1, 4, 9, 16, \dots$). `lorrax gw` auto-discovers `-i lorrax.in` in the working directory; `lorrax-gw` and `python -u -m gw.gw_jax -i lorrax.in` remain supported. Site builds and environment setup are covered on [Installation](../../using/installation.md#routes).
 
-A minimal production `lorrax.toml` shared by preprocessing, GW, bands, and BSE:
+A minimal production `lorrax.in` shared by preprocessing, GW, bands, and BSE:
 
 ```toml
 [system]
@@ -76,7 +76,7 @@ kgrid              = [4, 4, 4]           # verified against WFN.h5 at startup
 
 [gw]
 calculation          = "qsgw"            # "g0w0" or "qsgw"
-frequency_dependence = "tangential"      # full-frequency real-axis minimax (recommended)
+frequency_dependence = "tangential"      # full-frequency real-axis minimax (default: "gn_ppm" on insulators)
 restart              = "do_preprocessing" # builds missing interp_points.dat and onebody.h5 inline
 number_bands         = 200               # total bands in chi0 and Sigma sums
 nval                 = 8                 # valence subset near VBM/E_F (skip deep semicore!)
@@ -90,7 +90,7 @@ Every other keyword takes its default ([Input keywords](keywords.md)). Choose `n
 
 The frequency window `sigma_omega_range` is given in eV relative to $E_F$, or the DFT VBM/midgap on insulators. When omitted, it defaults to the requested QP band energy span padded by 2 eV on each side. The retarded broadening `broadening` ($\eta$, default `0.25` eV) governs both spectral smoothing and cost. On crossing product windows, the minimax real-time quadrature node count scales proportionally to $(\omega_{\max} - \omega_{\min}) / \eta$, so widening `sigma_omega_range` or lowering `broadening` directly increases the runtime of the $\Sigma$ stage.
 
-With `restart = "do_preprocessing"`, `lorrax gw` probes preprocessing and restart state in one collective pass, prints `PREPROCESSING CHECKLIST` and `RESTART CHECKLIST` in `gw.out`, and runs any missing `interp_points.dat` or `onebody.h5` groups automatically before Stage 1. Existing `interp_points.dat` (or a single legacy `centroids_frac_*.txt`) and `onebody.h5` (or legacy `kin_ion.h5`, `dipole.h5`, `parallel_transport.h5`) files are discovered automatically. Metals additionally require `[gw] smearing` in eV to define their Fermi–Dirac occupations ([Metals](../../theory/metals.md)). Legacy `[cohsex]` INI decks still parse directly and convert to TOML with `lorrax migrate gw.in -o lorrax.toml`.
+With `restart = "do_preprocessing"`, `lorrax gw` probes preprocessing and restart state in one collective pass, prints `PREPROCESSING CHECKLIST` and `RESTART CHECKLIST` in `gw.out`, and runs any missing `interp_points.dat` (calibrated by `[interp_points]` / `[gw]` `p_tolerance`, default `5.0` meV in `[1.0, 10.0]` meV) or `onebody.h5` groups automatically before Stage 1. Existing `interp_points.dat` (or a single legacy `centroids_frac_*.txt`) and `onebody.h5` (or legacy `kin_ion.h5`, `dipole.h5`, `parallel_transport.h5`) files are discovered automatically. Metals additionally require `[gw] smearing` in eV to define their Fermi–Dirac occupations (e.g. `0.1` eV ≈ 1160 K; typical literature range `0.05`–`0.1` eV ≈ 580–1160 K; [Metals](../../theory/metals.md)). Legacy `[cohsex]` INI decks still parse directly and convert to TOML with `lorrax migrate gw.in -o lorrax.in`.
 
 ## Choosing a Σ treatment {: #treatment }
 
@@ -99,7 +99,7 @@ Two treatments are meant for production runs: the full-frequency tangential mode
 | `frequency_dependence` | Model for $W^c(z)$ | $W$ sampled at | Metals / Broken TR / QSGW |
 |---|---|---|---|
 | `"tangential"` *(recommended)* | Shared real poles per $\bq$ | Line, imaginary ladders, and high-$\omega$ moments | Yes / Yes / Yes |
-| `"gn_ppm"` | Godby–Needs one pole per $(\mu,\nu)$ | $W(0)$ and $W(i\omega_p)$ at $\omega_p = 2$ Ry | No / Yes / Yes |
+| `"gn_ppm"` *(default on insulators)* | Godby–Needs one pole per $(\mu,\nu)$ | $W(0)$ and $W(i\omega_p)$ at $\omega_p = 2$ Ry | No / Yes / Yes |
 | `"hl_ppm"` | Hybertsen–Louie one pole per $(\mu,\nu)$ | $W(0)$ and real $W(\omega_p)$ at $\omega_p = 200$ Ry | No / No / Yes |
 | `"cd"` | Exact contour deformation without a pole fit | Imaginary axis and real-axis knots | Yes / Yes / One-shot only (no head or band extrap.) |
 | `"cohsex"` | Static screened exchange plus Coulomb hole | $W(0)$ | No / Yes / Yes |
@@ -115,7 +115,7 @@ The numerical controls—`sigma_quadrature_eps`, the ISDF interpolation-point co
 | $\Sigma^c$ band sum | `band_extrapolation` | Enabled by default; measured accuracy is tabulated in [band extrapolation](../../theory/band-extrapolation.md#ex-measured). | Keep enabled (`true`). |
 | QP matrix top $b_3$ | `ncond` | On Si $4^3$ SOC QSGW with 100 bands, direct-gap error against $b_3 = N$: −107 meV at $b_3 = 16$, −59 meV at 40, and −39 meV at 64. | Raise `ncond` toward `number_bands` ([QSGW](../../theory/qsgw.md#bands-qp)). |
 | $\bk$-grid and Berry curvature | `kgrid` (`WFN.h5`) | Link error $\epsilon_{\mathrm{link}}$ printed by `onebody` and QSGW: 9% on MoS₂ $3\times 3$, 4.6% on Fe $4^3$, and 3.4% on Si $4^3$. On MoS₂ $3\times 3$, the QSGW gap is 5.167 eV without the Berry-curvature link term and 4.483 eV with it. | Refine the $\bk$-grid ([velocity operator](../../theory/velocity-operator.md#berry-valid)). |
-| ISDF interpolation points | `interp_points_file` | Bare-exchange RMS stays at or below 1 meV once $N_\mu \approx 0.5\,r$ ([ISDF](../../theory/isdf.md#isdf-accuracy)). | Generate points with `lorrax interp-points -i lorrax.toml` (or `restart = "do_preprocessing"`). |
+| ISDF interpolation points | `p_tolerance`, `interp_points_file` | Bare-exchange RMS stays at or below 1 meV once $N_\mu \approx 0.5\,r$ ([ISDF](../../theory/isdf.md#isdf-accuracy)). | Tune `p_tolerance` (default `5.0`, range `1.0`–`10.0` meV) or run `lorrax interp-points` (or `restart = "do_preprocessing"`). |
 | $\Sigma$ quadrature | `[expert]` `sigma_quadrature_eps` | Default `1e-4` agrees within 0.89 meV of `1e-6` on Fe $4^3$ QSGW across $E_F \pm 15$ eV. | Lower `sigma_quadrature_eps`. |
 | Tangential poles | `[expert]` `sigma_w_accuracy` | 0.80 meV QP RMS against contour deformation on bulk Si ([Tangential W](../../theory/tangential-w.md#ritz-count)). | Keep `"production"`. |
 | Deep semicore in QSGW | `sc.semicore` | Default `"auto"` pins semicore blocks to DFT. Setting `"qp"` evaluates them at $\eta = 5$ eV, shifting states within $E_F \pm 1$ eV by 3.6 / 15.9 meV on Fe $4^3$ and 2.9 / 20.0 meV on MoS₂ $3\times 3$. | Keep `"auto"`, or add `[expert]` `sigma_omega_patches_ev` windows at smaller $\eta$. |
@@ -131,7 +131,7 @@ Before Stage 1 begins, `lorrax gw` checks the deck, `WFN.h5`, all auxiliary HDF5
 |---|---|---|
 | `kgrid` or `kshift` mismatch | `[system] kgrid` or `kshift` disagrees with `WFN.h5`. | Match `WFN.h5` or regenerate the NSCF wavefunction. |
 | Ambiguous interpolation points | No `interp_points.dat` exists and multiple legacy point tables sit in the run directory. | Set `[gw] interp_points_file` explicitly or remove stale files. |
-| Missing or stale `onebody.h5` | Required `/kin_ion`, `/dipole`, or `/parallel_transport` group (or legacy standalone file) is missing, has too few bands, or mismatches `WFN.h5`. | Set `restart = "do_preprocessing"` or rerun `lorrax onebody -i lorrax.toml`. |
+| Missing or stale `onebody.h5` | Required `/kin_ion`, `/dipole`, or `/parallel_transport` group (or legacy standalone file) is missing, has too few bands, or mismatches `WFN.h5`. | Set `restart = "do_preprocessing"` or rerun `lorrax onebody`. |
 | Split multiplet or no spare band | `ncond` or `number_bands*` cuts a degenerate multiplet or reaches the top of `WFN.h5`. | Pick a legal edge printed in the error message and keep at least one spare band in `WFN.h5`. |
 | Metal setup | Fractional occupations without `[gw] smearing`, or paired with `cohsex`, `gn_ppm`, or `hl_ppm`. | Set `frequency_dependence = "tangential"` (or `"cd"` / `"hf"`) and provide `smearing` in eV. |
 | `tmp/` on unstriped CFS/DVS | `<run>/tmp` points to a filesystem that cannot safely host collective HDF5 writes. | Symlink `<run>/tmp` to a striped directory on `$PSCRATCH`. |

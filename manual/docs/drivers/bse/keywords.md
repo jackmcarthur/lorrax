@@ -5,12 +5,12 @@ page: keywords
 
 # Input keywords
 
-`lorrax bse` (`bse.bse_jax`) Input keys in `[bse]` and `[expert]` of `lorrax.toml`, plus command-line flags.
+`lorrax bse` (`bse.bse_jax`) Input keys in `[bse]` and `[expert]` of `lorrax.in`, plus command-line flags.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="keywords"></div>
 
-All physics settings for the BSE go in the `[bse]` table of `lorrax.toml`, alongside `[system]` and `[gw]`. Legacy `[cohsex]` INI decks with BerkeleyGW `absorption.inp` spellings remain supported, and you can convert an existing INI deck with `lorrax migrate gw.in -o lorrax.toml`. The handful of keys most runs set are summarized on the [Overview](index.md#keys).
+All physics settings for the BSE go in the `[bse]` table of `lorrax.in` (TOML syntax; `lorrax.toml` also accepted), alongside `[system]` and `[gw]`. Legacy `[cohsex]` INI decks with BerkeleyGW `absorption.inp` spellings remain supported, and you can convert an existing INI deck with `lorrax migrate gw.in -o lorrax.in`. The handful of keys most runs set are summarized on the [Overview](index.md#keys).
 
 ## Bands and energies {: #bands }
 
@@ -23,7 +23,7 @@ Number of valence bands included in the BSE, counted down from the highest occup
 ### `ncond` {: #number_cond_bands_fine .kw data-type="int" data-default="required" }
 Number of conduction bands included in the BSE, counted up from the lowest empty band.
 
-Both counts must lie inside the band windows of the parent GW (or downfolded) $\zeta$-fit; asking for more bands than are available stops the run. In `lorrax.toml`, the older `[bse]` aliases `number_val_bands` and `number_cond_bands` are retired and refused (`GATE toml_retired_alias`); legacy `[cohsex]` INI decks continue to accept `number_val_bands_fine` and `number_cond_bands_fine`.
+Both counts must lie inside the band windows of the parent GW (or downfolded) $\zeta$-fit; asking for more bands than are available stops the run. In `lorrax.in`, the older `[bse]` aliases `number_val_bands` and `number_cond_bands` are retired and refused (`GATE toml_retired_alias`); legacy `[cohsex]` INI decks continue to accept `number_val_bands_fine` and `number_cond_bands_fine`.
 {: .kw-details }
 
 Optional
@@ -114,7 +114,7 @@ The BSE driver also reads `coulomb_truncation`, `kgrid`, `kshift`, and `wfn_file
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-i`, `--input` | `./lorrax.toml` via `lorrax bse` | Path to `lorrax.toml` (or legacy INI deck; required when invoking `python -m bse.bse_jax` directly). |
+| `-i`, `--input` | `./lorrax.in` via `lorrax bse` | Path to `lorrax.in` (or legacy INI deck; required when invoking `python -m bse.bse_jax` directly). |
 | `--px`, `--py` | startup mesh | Assert square 2D processor-grid dimensions (`px == py`, `px * py == ranks`). |
 | `--report-file` | `bse.out` | Path for the human-readable run report. |
 | `--out-prefix` | `absorption` | Prefix for output spectra `<prefix>*_{eh,noeh}.dat` and Haydock files `<prefix>_haydock.h5` and `<prefix>_haydock*_eh.dat`. |
@@ -122,7 +122,7 @@ The BSE driver also reads `coulomb_truncation`, `kgrid`, `kshift`, and `wfn_file
 
 ## Expert and numerical controls {: #numerics }
 
-The defaults serve standard production runs cleanly; place low-level overrides in `[expert]` of `lorrax.toml`. Fine-grid interpolation batching is automatic (override only via [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory)).
+The defaults serve standard production runs cleanly; place low-level overrides in `[expert]` of `lorrax.in`. Fine-grid interpolation batching is automatic (override only via [`LORRAX_WFN_FI_Q_CHUNK`](../../using/environment.md#memory)).
 
 ??? treatment "All `[expert]` numerical and compatibility keys"
     | Key | Default | Meaning |
@@ -147,4 +147,4 @@ The defaults serve standard production runs cleanly; place low-level overrides i
     | `vhead`, `whead_0freq` | none | Override the stored $\bq \to 0$ bare and static screened heads (in Ry·bohr³) for comparisons with another code. |
     | `extended_kernel` | `false` | Also accepted in `[bse]`; ignored with a note by `lorrax bse` (use `full_bse = true`) and read by [`lorrax bsemat`](../berkeleygw-export.md#bsemat). |
 
-Retired keys (`[bse] number_val_bands`, `[bse] number_cond_bands`, `wfn_fi_q_chunk`, `w_head_densify`, `linalg`, `feast*`, `gmres_*`, `kpm_*`, `trlan_*`, `lanczos_*`, and `block_size`) stop the run with a message pointing to their supported `lorrax.toml` or environment-variable replacements.
+Retired keys (`[bse] number_val_bands`, `[bse] number_cond_bands`, `wfn_fi_q_chunk`, `w_head_densify`, `linalg`, `feast*`, `gmres_*`, `kpm_*`, `trlan_*`, `lanczos_*`, and `block_size`) stop the run with a message pointing to their supported `lorrax.in` or environment-variable replacements.
