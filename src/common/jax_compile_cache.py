@@ -1712,23 +1712,71 @@ def _install_compile_counter() -> None:
     _compiler._lorrax_compile_counter_installed = True
 
 
-#: Helper threads per process for :func:`compile_ahead`, at most.  Past eight
-#: the node's cores are full with four ranks compiling, each compile stretches
-#: and a live call waiting for ITS program pays that stretch; eight keeps the
-#: scaling and half the host memory of sixteen concurrent XLA compiles
-#: (sandbox claim 4178).
-COMPILE_THREADS_MAX = 8
+#: Helper threads per process for :func:`compile_ahead`, at most.  Capped at 4
+#: and further divided by the local rank count per node so a 4-rank GPU node
+#: stays within <= 16 concurrent LLVM compiles (<= 4/rank) instead of launching
+#: 32 simultaneous compiles and blowing host RSS to 4.3-5.7 GB/rank.
+COMPILE_THREADS_MAX = 4
+
+_LOCAL_RANK_ENV_VARS = (
+    "SLURM_NTASKS_PER_NODE",
+    "SLURM_TASKS_PER_NODE",
+    "OMPI_COMM_WORLD_LOCAL_SIZE",
+    "PMI_LOCAL_SIZE",
+    "MPI_LOCALNRANKS",
+    "PALS_LOCAL_SIZE",
+)
+
+
+def _parse_positive_leading_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+)", str(raw))
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val >= 1 else None
+
+
+def _local_ranks_for_compile_pool(cores: int) -> int:
+    """Best-effort local rank count sharing this node for compile-pool sizing."""
+    for key in _LOCAL_RANK_ENV_VARS:
+        val = _parse_positive_leading_int(os.environ.get(key))
+        if val is not None:
+            return val
+    n_proc = max(1, int(_STATE.n_proc))
+    if n_proc <= 1:
+        return 1
+    if _is_single_node_job(n_proc):
+        return n_proc
+    try:
+        aff = len(os.sched_getaffinity(0))
+        total = os.cpu_count() or 0
+        if aff > 0 and total > aff:
+            return max(1, min(n_proc, total // aff))
+    except Exception:                                      # noqa: BLE001
+        pass
+    return max(1, min(n_proc, max(1, int(cores))))
+
+
+def _compile_pool_workers() -> int:
+    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``."""
+    try:
+        from runtime import _physical_cores_in_affinity
+        cores = _physical_cores_in_affinity() or 1
+    except Exception:                                      # noqa: BLE001
+        try:
+            cores = max(1, len(os.sched_getaffinity(0)) // 2)
+        except Exception:                                  # noqa: BLE001
+            cores = max(1, (os.cpu_count() or 2) // 2)
+    local_ranks = _local_ranks_for_compile_pool(cores)
+    return max(1, min(int(COMPILE_THREADS_MAX), int(cores) // int(local_ranks)))
 
 
 def _pool() -> ThreadPoolExecutor:
     s = _STATE
     if s._pool is None:
-        try:
-            from runtime import _physical_cores_in_affinity
-            cores = _physical_cores_in_affinity() or 1
-        except Exception:                                  # noqa: BLE001
-            cores = max(1, len(os.sched_getaffinity(0)) // 2)
-        s._pool = ThreadPoolExecutor(max_workers=max(1, min(COMPILE_THREADS_MAX, cores)),
+        s._pool = ThreadPoolExecutor(max_workers=_compile_pool_workers(),
                                      thread_name_prefix="lorrax-compile")
     return s._pool
 

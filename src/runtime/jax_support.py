@@ -520,6 +520,17 @@ def _resolve_gpu_package_versions(names: tuple[str, ...]) -> dict[str, str | Non
     return {name: _pkg_version_cached(name) for name in names}
 
 
+def _in_memory_pkg_version(name: str) -> str | None:
+    """Return ``__version__`` from an already-imported module without disk/metadata I/O."""
+    mod = sys.modules.get(name.replace("-", "_"))
+    if mod is None:
+        return None
+    ver = getattr(mod, "__version__", None)
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
+    return None
+
+
 def check_gpu_packages(jaxlib_version: str, plugin_prefix: str, plugin_names) -> list[str]:
     """Check the selected leg's plugin/PJRT wheel releases without importing them.
 
@@ -545,7 +556,19 @@ def check_gpu_packages(jaxlib_version: str, plugin_prefix: str, plugin_names) ->
         for family in families
         for component in ("plugin", "pjrt")
     )
-    versions = _resolve_gpu_package_versions(pkg_names)
+    versions: dict[str, str | None] = {}
+    if _monkeypatched_metadata_version() is None:
+        missing: list[str] = []
+        for name in pkg_names:
+            ver = _in_memory_pkg_version(name)
+            if ver is not None:
+                versions[name] = ver
+            else:
+                missing.append(name)
+        if missing:
+            versions.update(_resolve_gpu_package_versions(tuple(missing)))
+    else:
+        versions = _resolve_gpu_package_versions(pkg_names)
     for name in pkg_names:
         version = versions.get(name)
         if version is None:

@@ -995,22 +995,50 @@ def _gather_xb_chunk_from_face(
     px: int,
     py: int,
     zero_small_spinors: bool = False,
-    band_offset: int = 0,
+    band_offset: int | jax.Array = 0,
+    face_layout: str = "nmu",
 ) -> jax.Array:
-    """Band-chunked O(width) gather of ``xb (n_pc, width, ns, b)`` from ``psi_nmu_parent``.
+    """Band-chunked O(width) gather of ``xb (n_pc, width, ns, b)`` from resident face.
 
-    Restores strict ``O(1)`` Stage-0 HBM in ``nb_face``: directly gathers ONLY
-    the ``width`` bands of the active band chunk and ``b`` centroid slots into
-    ``(n_pc, width, ns, b)`` without ever materializing an ``O(nb_face / px)``
-    full-band ``xb_p_x`` buffer.
+    Supports both finished ``PSI_NMU_SPEC = P(None, 'x', None, 'y')``
+    (``face_layout='nmu'``) and live Tier-3 streaming accumulators
+    ``PSI_NMU_ACC_SPEC = P(None, None, None, ('y', 'x'))``
+    (``face_layout='acc_yx'``), avoiding all Stage-0 3D FFTs / ES-NUFFTs while
+    maintaining strict ``O(width)`` HBM.
     """
-    nb_loc_f = int(psi_face.shape[1])
-    mu_loc = int(psi_face.shape[3])
     psi_p = jax.lax.dynamic_slice_in_dim(psi_face, p0, n_pc, axis=0)
     if ns < int(psi_p.shape[2]):
         psi_p = psi_p[:, :, :ns, :]
     if zero_small_spinors and int(psi_p.shape[2]) == 4:
         psi_p = psi_p.at[:, :, 2:, :].set(0.0)
+    if face_layout == "acc_yx":
+        nb_face = int(psi_face.shape[1])
+        mu_loc = int(psi_face.shape[3])
+        b_glob = b0 + jnp.int32(band_offset) + jnp.arange(width, dtype=jnp.int32)
+        in_b = (b_glob >= jnp.int32(0)) & (b_glob < jnp.int32(nb_face))
+        local_b = jnp.where(in_b, b_glob, jnp.int32(0))
+        lo_mu = (
+            jax.lax.axis_index('y') * jnp.int32(px) + jax.lax.axis_index('x')
+        ) * jnp.int32(mu_loc)
+        in_mu = (slots >= lo_mu) & (slots < lo_mu + jnp.int32(mu_loc)) & (live > 0.0)
+        local_mu = jnp.where(in_mu, slots - lo_mu, jnp.int32(0))
+        gathered = jnp.transpose(
+            psi_p[:, local_b[:, None], :, local_mu[None, :]],
+            (2, 0, 3, 1),
+        )
+        w_mu = jnp.where(in_mu, live, jnp.zeros((), dtype=live.dtype)).astype(gathered.real.dtype)
+        gathered = jnp.where(
+            in_b[None, :, None, None],
+            gathered * w_mu[None, None, None, :],
+            jnp.zeros((), dtype=gathered.dtype),
+        )
+        if px * py > 1:
+            gathered = jax.lax.psum(gathered, _XY)  # exact-reduce: disjoint one-hot centroid shard select along ('x','y')
+        return gathered
+    if face_layout != "nmu":
+        raise ValueError(f"_gather_xb_chunk_from_face: unknown face_layout={face_layout!r}")
+    nb_loc_f = int(psi_face.shape[1])
+    mu_loc = int(psi_face.shape[3])
     lo_x = jax.lax.axis_index('x') * jnp.int32(nb_loc_f)
     b_glob = b0 + jnp.int32(band_offset) + jnp.arange(width, dtype=jnp.int32)
     in_x = (b_glob >= lo_x) & (b_glob < lo_x + jnp.int32(nb_loc_f))
@@ -1076,17 +1104,24 @@ def _route_g_stage0_step_kernel(
     n_pc: int | None = None,
     ns: int | None = None,
     zero_small_spinors: bool = False,
+    face_layout: str = "nmu",
+    dynamic_band_offset: bool = False,
 ):
-    """Cached donated Stage-0 band-chunk update (reuses ``psi_nmu_parent`` or SphereBoxPlan FFT)."""
+    """Cached donated Stage-0 band-chunk update (reuses ``psi_nmu_parent`` / live ``accs_y`` or SphereBoxPlan)."""
     from isdf.pair_kernels import pair_projectors_lr
     grid_i = tuple(int(v) for v in fft_grid)
     face_direct_b = bool(use_psi_face and face_direct)
     n_pc_i = None if (not face_direct_b or n_pc is None) else int(n_pc)
     ns_i = None if (not face_direct_b or ns is None) else int(ns)
     z_small_b = bool(face_direct_b and zero_small_spinors)
+    face_layout_s = str(face_layout) if face_direct_b else "nmu"
+    if face_layout_s not in ("nmu", "acc_yx"):
+        raise ValueError(f"_route_g_stage0_step_kernel: unknown face_layout={face_layout!r}")
+    dyn_off_b = bool(face_direct_b and dynamic_band_offset)
+    b_off_key = 0 if dyn_off_b else int(band_offset)
     key = ('route_g_s0_step', _mesh_id(mesh), grid_i, int(width), bool(both),
-           bool(use_psi_face), bool(on_grid), int(band_offset),
-           face_direct_b, n_pc_i, ns_i, z_small_b)
+           bool(use_psi_face), bool(on_grid), b_off_key,
+           face_direct_b, n_pc_i, ns_i, z_small_b, face_layout_s, dyn_off_b)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1097,13 +1132,49 @@ def _route_g_stage0_step_kernel(
     D_LOC = P(None, None, None, None, _XY)
     G_ = P(None, None, None, _XY)
     XB_X = P(None, 'x', None, None)
-    FACE_ = P(None, 'x', None, 'y')
+    FACE_ = P(None, None, None, ('y', 'x')) if face_layout_s == "acc_yx" else P(None, 'x', None, 'y')
     G3_ = P(None, _XY, None)
 
     if face_direct_b:
         if n_pc_i is None or ns_i is None:
             raise ValueError("_route_g_stage0_step_kernel(face_direct=True) requires n_pc and ns")
-        if both:
+        if dyn_off_b:
+            if both:
+                @partial(shard_map, mesh=mesh,
+                         in_specs=((D_LOC, D_LOC), G_, FACE_, P(), P(), P(), P(), P(), P(), P(), P(), P()),
+                         out_specs=((D_LOC, D_LOC), P()), check_vma=False)
+                def _step(acc, psi_c, psi_face, slots, live, p0, w_l, w_r, b0, off, hi, face_b0):
+                    b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                    mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
+                    wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
+                    wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
+                    xb = _gather_xb_chunk_from_face(
+                        psi_face, slots, live, p0, b0, w_i,
+                        n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
+                        zero_small_spinors=z_small_b, band_offset=face_b0,
+                        face_layout=face_layout_s)
+                    dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
+                    dl_new = acc[0] + dl_c
+                    dr_new = acc[1] + dr_c
+                    return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+            else:
+                @partial(shard_map, mesh=mesh,
+                         in_specs=(D_LOC, G_, FACE_, P(), P(), P(), P(), P(), P(), P(), P()),
+                         out_specs=(D_LOC, P()), check_vma=False)
+                def _step(acc, psi_c, psi_face, slots, live, p0, w_a, b0, off, hi, face_b0):
+                    b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                    mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
+                    wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
+                    xb = _gather_xb_chunk_from_face(
+                        psi_face, slots, live, p0, b0, w_i,
+                        n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
+                        zero_small_spinors=z_small_b, band_offset=face_b0,
+                        face_layout=face_layout_s)
+                    x_t = jnp.transpose(xb, (0, 2, 3, 1))
+                    d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
+                    d_new = acc + d_c
+                    return d_new, jnp.real(d_new.reshape(-1)[0])
+        elif both:
             @partial(shard_map, mesh=mesh,
                      in_specs=((D_LOC, D_LOC), G_, FACE_, P(), P(), P(), P(), P(), P(), P(), P()),
                      out_specs=((D_LOC, D_LOC), P()), check_vma=False)
@@ -1115,7 +1186,8 @@ def _route_g_stage0_step_kernel(
                 xb = _gather_xb_chunk_from_face(
                     psi_face, slots, live, p0, b0, w_i,
                     n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
-                    zero_small_spinors=z_small_b, band_offset=b_off_i)
+                    zero_small_spinors=z_small_b, band_offset=b_off_i,
+                    face_layout=face_layout_s)
                 dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
                 dl_new = acc[0] + dl_c
                 dr_new = acc[1] + dr_c
@@ -1131,7 +1203,8 @@ def _route_g_stage0_step_kernel(
                 xb = _gather_xb_chunk_from_face(
                     psi_face, slots, live, p0, b0, w_i,
                     n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
-                    zero_small_spinors=z_small_b, band_offset=b_off_i)
+                    zero_small_spinors=z_small_b, band_offset=b_off_i,
+                    face_layout=face_layout_s)
                 x_t = jnp.transpose(xb, (0, 2, 3, 1))
                 d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
                 d_new = acc + d_c
@@ -1310,10 +1383,12 @@ class RouteGHostPipeline(CollectiveIOGuard):
         nb_chunk: int | None = None,
         use_psi_face: bool = False,
         psi_face_shape: tuple[int, int, int, int] | None = None,
+        face_layout: str = "nmu",
         on_grid: bool = False,
         zero_small_spinors: bool = False,
         band_offset: int = 0,
         room_bytes: float | int | None = None,
+        allow_stage0_fft_fallback: bool = False,
     ):
         from common.collectives import device_put_process_local_cached
 
@@ -1342,6 +1417,18 @@ class RouteGHostPipeline(CollectiveIOGuard):
         self.N = int(np.prod(self.fft_grid))
         self.planes_ex = planes_ex
         self.use_psi_face = bool(use_psi_face)
+        if (not self.use_psi_face) and (not allow_stage0_fft_fallback) and self.N >= 32**3:
+            raise RuntimeError(
+                f"GATE route_g_stage0_fft_fallback: got use_psi_face=False on production "
+                f"FFT grid {self.fft_grid} (N={self.N:,}); want live psi_nmu_parent/accs_y "
+                "face reuse (use_psi_face=True); why Stage-0 3D FFT/ES-NUFFT recomputes "
+                "O(nb * n_batch) transforms (19x slowdown on refined off-grid centroids); "
+                "fix pass psi_face / use_psi_face=True (or allow_stage0_fft_fallback=True "
+                "for explicit diagnostics)."
+            )
+        self.face_layout = str(face_layout)
+        if self.face_layout not in ("nmu", "acc_yx"):
+            raise ValueError(f"RouteGHostPipeline: unknown face_layout={face_layout!r}")
         self.psi_face_shape = (
             None if psi_face_shape is None else tuple(int(v) for v in psi_face_shape)
         )
@@ -1375,7 +1462,10 @@ class RouteGHostPipeline(CollectiveIOGuard):
         self.rep = NamedSharding(mesh, P())
         self.psi_sharding = NamedSharding(mesh, P(None, None, None, _XY))
         self._g3_sharding = NamedSharding(mesh, P(None, _XY, None))
-        self._face_sharding = NamedSharding(mesh, P(None, 'x', None, 'y'))
+        self._face_sharding = NamedSharding(
+            mesh,
+            P(None, None, None, ('y', 'x')) if self.face_layout == "acc_yx" else P(None, 'x', None, 'y'),
+        )
         self._xb_x_sharding = NamedSharding(mesh, P(None, 'x', None, None))
         self._d_loc_sharding = NamedSharding(mesh, P(None, None, None, None, _XY))
         self._d_own_sharding = NamedSharding(mesh, P(None, None, _XY, None, None))
@@ -1463,7 +1553,9 @@ class RouteGHostPipeline(CollectiveIOGuard):
                 band_offset=self.band_offset,
                 face_direct=self.use_psi_face,
                 n_pc=self.n_pc, ns=self.ns,
-                zero_small_spinors=self.zero_small_spinors)
+                zero_small_spinors=self.zero_small_spinors,
+                face_layout=self.face_layout,
+                dynamic_band_offset=self.use_psi_face)
             if self.use_psi_face:
                 face_abs = S(self.psi_face_shape, jnp.complex128, sharding=self._face_sharding)
                 slots_abs = S((self.b,), jnp.int32, sharding=self.rep)
@@ -1471,11 +1563,11 @@ class RouteGHostPipeline(CollectiveIOGuard):
                 if both:
                     ex, _ = _compile_phase(
                         fn, (d_loc_abs, d_loc_abs), psi_abs, face_abs, slots_abs,
-                        live_abs, i32_abs, w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+                        live_abs, i32_abs, w_abs, w_abs, i32_abs, i32_abs, i32_abs, i32_abs)
                 else:
                     ex, _ = _compile_phase(
                         fn, d_loc_abs, psi_abs, face_abs, slots_abs,
-                        live_abs, i32_abs, w_abs, i32_abs, i32_abs, i32_abs)
+                        live_abs, i32_abs, w_abs, i32_abs, i32_abs, i32_abs, i32_abs)
             else:
                 kvecs_abs = S((self.n_src, 3), jnp.float64, sharding=self.rep)
                 g3_abs = S((self.n_src, self.ngk_g, 3), jnp.int32, sharding=self._g3_sharding)
@@ -1593,6 +1685,8 @@ class RouteGHostPipeline(CollectiveIOGuard):
         zero_small_spinors: bool = False,
         psi_nmu_parent=None,
         slots=None,
+        face_b0_l: int | None = None,
+        face_b0_r: int | None = None,
     ):
         """Run Stage 0 (1-thread double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
         from common.collectives import device_put_process_local_cached
@@ -1708,7 +1802,16 @@ class RouteGHostPipeline(CollectiveIOGuard):
                         prev_chunk.delete()
                     prev_chunk = None
 
-            def _consume_segment(acc, seg_desc, xb_p_cur, p0_dev_cur):
+            seg1_fb0_dev = self._cached_i32(
+                self.band_offset if face_b0_l is None else int(face_b0_l)
+            )
+            seg2_fb0_dev = (
+                self._cached_i32(int(face_b0_r))
+                if (self.split_lr_psi and face_b0_r is not None)
+                else seg1_fb0_dev
+            )
+
+            def _consume_segment(acc, seg_desc, xb_p_cur, p0_dev_cur, face_b0_dev):
                 nonlocal prev_tok, prev_chunk, cur_chunk, nxt_fut
                 lo_g, abs_b0s, b_offs, eff_end, width, w_a, w_b, both = seg_desc
                 if not abs_b0s:
@@ -1737,11 +1840,11 @@ class RouteGHostPipeline(CollectiveIOGuard):
                         if both:
                             acc, tok = step_ex(
                                 acc, cur_chunk, psi_nmu_parent, slots, live, p0_dev_cur,
-                                w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k])
+                                w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k], face_b0_dev)
                         else:
                             acc, tok = step_ex(
                                 acc, cur_chunk, psi_nmu_parent, slots, live, p0_dev_cur,
-                                w_a, b0_devs[k], off_devs[k], hi_devs[k])
+                                w_a, b0_devs[k], off_devs[k], hi_devs[k], face_b0_dev)
                     else:
                         if both:
                             acc, tok = step_ex(
@@ -1773,7 +1876,7 @@ class RouteGHostPipeline(CollectiveIOGuard):
                     D_l = None
                     D_r = None
                     if self.split_lr_psi:
-                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev, seg1_fb0_dev)
                         inc_val = float(include_l_in_r)
                         if inc_val != 0.0:
                             inc_dev = (
@@ -1784,16 +1887,16 @@ class RouteGHostPipeline(CollectiveIOGuard):
                         else:
                             D_r = self._zeros_d_loc_ex()
                         if seg2 is not None:
-                            D_r = _consume_segment(D_r, seg2, ph, p0_dev)
+                            D_r = _consume_segment(D_r, seg2, ph, p0_dev, seg2_fb0_dev)
                     elif self.equal_windows:
-                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev, seg1_fb0_dev)
                     elif seg2 is not None:
                         D_l, D_r = _consume_segment(
-                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev)
-                        D_r = _consume_segment(D_r, seg2, ph, p0_dev)
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev, seg1_fb0_dev)
+                        D_r = _consume_segment(D_r, seg2, ph, p0_dev, seg2_fb0_dev)
                     else:
                         D_l, D_r = _consume_segment(
-                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev)
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev, seg1_fb0_dev)
                     # Drain the final step_ex (and release prev_chunk) BEFORE freeing any
                     # Stage-0 operand or launching scatter.
                     _evict_prev()
@@ -1875,10 +1978,13 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         nb_l_split: int | None = None,
                         split_lr_psi: bool = False,
                         use_psi_face: bool = False,
+                        face_layout: str = "nmu",
+                        dynamic_band_offset: bool = False,
                         on_grid: bool = False,
                         zero_small_spinors: bool = False,
                         band_offset: int = 0,
-                        room_bytes: float | int | None = None):
+                        room_bytes: float | int | None = None,
+                        allow_stage0_fft_fallback: bool = False):
     """Compile-once executable for one μ batch on route G.
 
     Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
@@ -1962,16 +2068,27 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
     nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
     use_psi_face = bool(use_psi_face)
+    fft_grid_i = tuple(int(v) for v in fft_grid)
+    if (not use_psi_face) and (not allow_stage0_fft_fallback) and int(np.prod(fft_grid_i)) >= 32**3:
+        raise RuntimeError(
+            f"GATE route_g_stage0_fft_fallback: got use_psi_face=False on production "
+            f"FFT grid {fft_grid_i} (N={int(np.prod(fft_grid_i)):,}); want live "
+            "psi_nmu_parent/accs_y face reuse (use_psi_face=True); why Stage-0 3D FFT/"
+            "ES-NUFFT recomputes O(nb * n_batch) transforms; fix pass use_psi_face=True."
+        )
+    face_layout_s = str(face_layout) if use_psi_face else "nmu"
+    if face_layout_s not in ("nmu", "acc_yx"):
+        raise ValueError(f"make_route_g_kernel: unknown face_layout={face_layout!r}")
+    dyn_off_b = bool(use_psi_face and dynamic_band_offset)
     on_grid = bool(on_grid)
     zero_small_spinors = bool(zero_small_spinors)
-    band_offset_i = int(band_offset)
-    fft_grid_i = tuple(int(v) for v in fft_grid)
+    band_offset_i = 0 if dyn_off_b else int(band_offset)
     px_i = int(mesh.shape['x'])
     py_i = int(mesh.shape['y'])
     caps_key = None if room_bytes is None else _route_g_caps('resident', room_bytes)
     key = ('route_g', *spec['spec_key'], int(n_pc), nb_chunk_i,
            nb_l_split_i, split_lr_psi, use_psi_face, on_grid,
-           zero_small_spinors, band_offset_i, caps_key)
+           zero_small_spinors, band_offset_i, caps_key, face_layout_s, dyn_off_b)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1980,8 +2097,12 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     G_ = P(None, None, None, _XY)
     R_ = P(_XY)
     psi_in_spec = (G_, G_) if split_lr_psi else G_
-    src5_spec = P(None, 'x', None, 'y') if use_psi_face else P(None, _XY, None)
-    base_in_specs = (psi_in_spec, P(), P(), P(), src5_spec, P(), P(), P(), P(),
+    if use_psi_face:
+        src5_spec = P(None, None, None, ('y', 'x')) if face_layout_s == "acc_yx" else P(None, 'x', None, 'y')
+    else:
+        src5_spec = P(None, _XY, None)
+    xmu_spec = ((P(), P(), P()) if split_lr_psi else (P(), P())) if dyn_off_b else P()
+    base_in_specs = (psi_in_spec, P(), P(), P(), src5_spec, xmu_spec, P(), P(), P(),
                      P(), (R_, R_))
     in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
 
@@ -2029,28 +2150,30 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     return src
                 return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
 
-            def _eval_xb(psi_c, b0, width):
+            def _eval_xb(psi_c, b0, width, face_b0=band_offset_i):
                 if use_psi_face:
                     # Fast O(width) path: band-chunked gather directly from resident
-                    # psi_nmu_parent (g3 arg = psi_face, xmu arg = slots).
+                    # psi_nmu_parent or live Tier-3 accs_y (g3 arg = psi_face, xmu arg = slots).
                     # Zero FFTs, zero direct-DFT phase GEMMs, zero O(nb_face) xb_p_x!
+                    slots_arg = xmu[0] if dyn_off_b else xmu
                     return _gather_xb_chunk_from_face(
-                        g3, xmu, live, p0, b0, width,
+                        g3, slots_arg, live, p0, b0, width,
                         n_pc=n_pc_eff, ns=ns, px=px_i, py=py_i,
                         zero_small_spinors=zero_small_spinors,
-                        band_offset=band_offset_i)
+                        band_offset=face_b0,
+                        face_layout=face_layout_s)
                 return _eval_xb_via_sphere_fft(
                     psi_c, g3_p, kvecs_p, xmu, live,
                     fft_grid=fft_grid_i, mesh=mesh, on_grid=on_grid)
 
-            def _x_and_gemm_one(psi_c, w_c, b0, width):
-                x_t = jnp.transpose(_eval_xb(psi_c, b0, width), (0, 2, 3, 1))
+            def _x_and_gemm_one(psi_c, w_c, b0, width, face_b0=band_offset_i):
+                x_t = jnp.transpose(_eval_xb(psi_c, b0, width, face_b0=face_b0), (0, 2, 3, 1))
                 return jnp.einsum('kamn,kndr->kamdr', x_t * w_c, psi_c)
 
-            def _x_and_gemm_lr(psi_c, wl_c, wr_c, b0, width):
-                return pair_projectors_lr(_eval_xb(psi_c, b0, width), psi_c, wl_c, wr_c)
+            def _x_and_gemm_lr(psi_c, wl_c, wr_c, b0, width, face_b0=band_offset_i):
+                return pair_projectors_lr(_eval_xb(psi_c, b0, width, face_b0=face_b0), psi_c, wl_c, wr_c)
 
-            def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool):
+            def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool, face_b0=band_offset_i):
                 if b_len <= width:
                     b0 = jnp.int32(b_start)
                     psi_c = _fetch_psi(src, b0, b_len)
@@ -2059,10 +2182,10 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     if both:
                         wb_c = (w_b if (b_start == 0 and int(w_b.shape[0]) == b_len)
                                 else jax.lax.dynamic_slice_in_dim(w_b, b0, b_len, axis=0))
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, b_len)
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, b_len, face_b0=face_b0)
                         return ((dl_c, dr_c) if d_init is None
                                 else (d_init[0] + dl_c, d_init[1] + dr_c))
-                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, b_len)
+                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, b_len, face_b0=face_b0)
                     return d_c if d_init is None else d_init + d_c
                 # Band-chunk X_B and psi_c so both stay O(1) in nb at 10,000+ bands.
                 n_bch = -(-b_len // width)
@@ -2079,9 +2202,9 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, width, axis=0) * mask
                     if both:
                         wb_c = jax.lax.dynamic_slice_in_dim(w_b, b0, width, axis=0) * mask
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, width)
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, width, face_b0=face_b0)
                         return (acc[0] + dl_c, acc[1] + dr_c), None
-                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, width)
+                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, width, face_b0=face_b0)
                     return acc + d_c, None
 
                 if d_init is None:
@@ -2094,32 +2217,34 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     (jnp.asarray(abs_b0s), jnp.asarray(b_offs)), unroll=1)
                 return out_d
 
+            fb0_l = xmu[1] if dyn_off_b else band_offset_i
+            fb0_r = xmu[2] if (dyn_off_b and split_lr_psi) else fb0_l
             if split_lr_psi:
                 # Tier 3 2-phase scan: Scan 1 over psi_L -> D_l; D_r starts from
                 # include_l_in_r * D_l, then Scan 2 over psi_R_slab updates D_r ONLY.
                 src_l = sl(psi_bar[0])
                 src_r = sl(psi_bar[1])
-                D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False)
+                D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False, face_b0=fb0_l)
                 d_zero = jnp.zeros_like(D_l)
                 inc = jnp.asarray(include_l_in_r, dtype=jnp.float64)
                 D_r0 = jnp.where(inc != 0.0, inc * D_l, d_zero)
-                D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False)
+                D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False, face_b0=fb0_r)
                 Ds = (D_l, D_r)
             elif equal_windows:
                 src = sl(psi_bar)
-                Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False),)
+                Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False, face_b0=fb0_l),)
             elif nb_l_split_i is not None and 0 < nb_l_split_i < nb_l_tot:
                 # 2-phase Stage-0 scan: Scan 1 over [0, nb_l_split) updates (D_l, D_r);
                 # Scan 2 over [nb_l_split, nb_tot) updates D_r ONLY (skips zero w_l GEMM).
                 src = sl(psi_bar)
                 D_l, D_r = _scan_band_range(
-                    src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True)
+                    src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True, face_b0=fb0_l)
                 D_r = _scan_band_range(
-                    src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False)
+                    src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False, face_b0=fb0_l)
                 Ds = (D_l, D_r)
             else:
                 src = sl(psi_bar)
-                Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True)
+                Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True, face_b0=fb0_l)
 
             # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
             if equal_windows:

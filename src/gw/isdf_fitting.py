@@ -2080,6 +2080,8 @@ class _Tier3ChannelRunner:
         zstore_placement: str | None = None,
         symmetric_mode: bool = False,
         host_budget_cap: float | None = None,
+        acc_face_shape: tuple[int, int, int, int] | None = None,
+        fin_face_shape: tuple[int, int, int, int] | None = None,
     ):
         from isdf import zeta_mubatch as zmb
         from common.wfn_transforms import psi_cylinder_tables
@@ -2131,11 +2133,36 @@ class _Tier3ChannelRunner:
         if not np.array_equal(np.ravel_multi_index(kin.T, kgrid), np.arange(nk)):
             raise ValueError("Tier-3 runner: full-BZ rows are not in C-order k-grid layout")
         kpar = np.asarray(k_unfold_plan.k_parent_frac, dtype=np.float64)
-        g3, x_cent = route_g_sample_operands(
-            sidx_np, fft_grid, centroid_indices, k_unfold_plan.lattice)
-        self.g3 = _device_put_process_local(
-            g3, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)))
-        self.x_cent = x_cent
+        self.use_psi_face = (
+            acc_face_shape is not None
+            and int(acc_face_shape[0]) == n_par
+            and int(acc_face_shape[2]) >= self.ns_out
+            and int(acc_face_shape[3]) == mu_pad
+        )
+        self._face_is_packed = (getattr(meta, "mu_basis", None) is not None)
+        self._acc_face_shape = tuple(int(v) for v in acc_face_shape) if self.use_psi_face else None
+        self._fin_face_shape = (
+            tuple(int(v) for v in (fin_face_shape if fin_face_shape is not None else acc_face_shape))
+            if self.use_psi_face else None
+        )
+        self._main_face_layout = "nmu" if self.symmetric_mode else "acc_yx"
+        self._main_face_shape = (
+            self._fin_face_shape if self.symmetric_mode else self._acc_face_shape
+        )
+        self._diag_face_layout = "acc_yx"
+        self._diag_face_shape = self._acc_face_shape
+        self._active_psi_face = None
+        self._active_face_b0_l: int = 0
+        self._active_face_b0_r: int = 0
+        if self.use_psi_face:
+            self.g3 = None
+            self.x_cent = None
+        else:
+            g3, x_cent = route_g_sample_operands(
+                sidx_np, fft_grid, centroid_indices, k_unfold_plan.lattice)
+            self.g3 = _device_put_process_local(
+                g3, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)))
+            self.x_cent = x_cent
         self.canon = np.asarray(k_unfold_plan.layout.axis.packed_to_canonical)
         self.kpar_dev = _device_put_process_local(kpar, self.rep)
 
@@ -2182,8 +2209,23 @@ class _Tier3ChannelRunner:
                     (n_par, self.ns_out, P_ * n_lr_loc * int(mb_loc.c), self.ns_out, int(ngk_c) + 1),
                     jnp.complex128, sharding=d_own_sh)
                 return (d_abs, self.kpar_dev, *self.tabs, self.unf, lt_abs)
-            xmu_abs = S((int(mb_loc.b), 3), jnp.float64, sharding=self.rep)
             live_abs = S((int(mb_loc.b),), jnp.float64, sharding=self.rep)
+            if self.use_psi_face:
+                face_lay = self._diag_face_layout if diag else self._main_face_layout
+                face_sh_shape = self._diag_face_shape if diag else self._main_face_shape
+                face_spec = (
+                    P(None, None, None, ('y', 'x')) if face_lay == "acc_yx"
+                    else P(None, 'x', None, 'y')
+                )
+                face_abs = S(face_sh_shape, jnp.complex128, sharding=NamedSharding(mesh_xy, face_spec))
+                slots_abs = S((int(mb_loc.b),), jnp.int32, sharding=self.rep)
+                i32_abs = S((), jnp.int32, sharding=self.rep)
+                if diag:
+                    return (psi_abs_diag, wl_abs, wl_abs, self.kpar_dev, face_abs,
+                            (slots_abs, i32_abs), live_abs, *self.tabs, self.unf, lt_abs)
+                return (psi_abs_lr, wl_abs, wr_abs, self.kpar_dev, face_abs,
+                        (slots_abs, i32_abs, i32_abs), live_abs, *self.tabs, self.unf, lt_abs, inc_abs)
+            xmu_abs = S((int(mb_loc.b), 3), jnp.float64, sharding=self.rep)
             if diag:
                 return (psi_abs_diag, wl_abs, wl_abs, self.kpar_dev, self.g3,
                         xmu_abs, live_abs, *self.tabs, self.unf, lt_abs)
@@ -2213,6 +2255,10 @@ class _Tier3ChannelRunner:
                 pa,
                 n_pc=int(plan.p_chunk(int(mb_loc.b))),
                 split_lr_psi=(not diag),
+                use_psi_face=self.use_psi_face,
+                face_layout=(self._diag_face_layout if diag else self._main_face_layout),
+                dynamic_band_offset=self.use_psi_face,
+                zero_small_spinors=self.zero_small_spinors,
                 on_grid=self.on_grid,
             )
             return ka
@@ -2252,7 +2298,7 @@ class _Tier3ChannelRunner:
                 n_src=n_par, n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), c=int(mb_c.c),
                 ngk_l=ngk_l, P=P_, nb_c_max=max(nb_c_1_c, nb_c_2_c),
                 equal_windows=False, rows_bytes=rows_bytes,
-                fft_box_vol=int(np.prod(fft_grid)))
+                fft_box_vol=(0 if self.use_psi_face else int(np.prod(fft_grid))))
             return max(d_bytes_c + rows_bytes, s0_peak_c - compiled_new_bytes(compiled))
 
         n_pg_plan = int(plan.r_sub)
@@ -2305,6 +2351,10 @@ class _Tier3ChannelRunner:
                 n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
                 nb_l_tot=self.nb_l_car, planes_ex=batch_ex,
                 equal_windows=False, split_lr_psi=True, nb_r_tot=self.nb_r_car,
+                use_psi_face=self.use_psi_face,
+                psi_face_shape=self._main_face_shape,
+                face_layout=self._main_face_layout,
+                zero_small_spinors=self.zero_small_spinors,
                 on_grid=self.on_grid,
                 room_bytes=pipe_room_t3,
             )
@@ -2322,6 +2372,10 @@ class _Tier3ChannelRunner:
                     n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
                     nb_l_tot=self.nb_l_car, planes_ex=self.diag_executable,
                     equal_windows=True, split_lr_psi=False,
+                    use_psi_face=self.use_psi_face,
+                    psi_face_shape=self._diag_face_shape,
+                    face_layout=self._diag_face_layout,
+                    zero_small_spinors=self.zero_small_spinors,
                     on_grid=self.on_grid,
                     room_bytes=pipe_room_t3,
                 )
@@ -2376,14 +2430,27 @@ class _Tier3ChannelRunner:
         from .gw_init import _zero_small_spinors_copy
         return _zero_small_spinors_copy(self.mesh_xy)(arr)
 
+    def set_live_face(self, psi_face, *, face_b0_l: int = 0, face_b0_r: int = 0) -> None:
+        """Bind the active Stage-0 centroid face accumulator/array for the next ``run_pass``."""
+        self._active_psi_face = psi_face
+        self._active_face_b0_l = int(face_b0_l)
+        self._active_face_b0_r = int(face_b0_r)
+
     def _batch_operands(self, beta: int):
-        slots = self.mb.mu[beta]
+        slots = self.mb.mu[beta].astype(np.int32)
         live = (slots >= 0).astype(np.float64)
-        xmu = self.x_cent[self.canon[np.clip(slots, 0, None)]] * live[:, None]
         lt = tuple(
             jax.make_array_from_callback(a.shape, self.rank_sh, lambda i, a=a: a[i])
             for a in (self.mb.left_perm[beta], self.mb.left_L[beta])
         )
+        if self.use_psi_face:
+            face_slots = (
+                slots if self._face_is_packed
+                else np.where(slots >= 0, self.canon[np.clip(slots, 0, None)], -1).astype(np.int32)
+            )
+            return (_device_put_process_local(face_slots, self.rep),
+                    _device_put_process_local(live, self.rep), lt)
+        xmu = self.x_cent[self.canon[np.clip(slots, 0, None)]] * live[:, None]
         return (_device_put_process_local(xmu, self.rep),
                 _device_put_process_local(live, self.rep), lt)
 
@@ -2466,6 +2533,14 @@ class _Tier3ChannelRunner:
         pending = None
         rows = None
         _pass_failed = False
+        active_face = self._active_psi_face
+        fb0_l = int(self._active_face_b0_l)
+        fb0_r = int(self._active_face_b0_r)
+        if self.use_psi_face and active_face is None:
+            raise RuntimeError(
+                "_Tier3ChannelRunner.run_pass: use_psi_face=True requires set_live_face() "
+                "before calling run_pass"
+            )
         _st0_rank_local_lookahead = (
             len(self._store_list) == 1
             and bool(getattr(self._store_list[0], "_is_rank_local_disk", False))
@@ -2482,52 +2557,98 @@ class _Tier3ChannelRunner:
             with timing.section("zeta_fit.tier3.pass"):
                 if diag:
                     if self.is_host_passes:
-                        def launch(beta):
-                            xmu_d, live_d, lt = self._batch_operands(beta)
-                            return self.diag_host_pipeline.run_batch(
-                                psi_l, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
-                                xmu_d, live_d, *self.tabs, self.unf, lt,
-                                l_len=int(l_len),
-                                zero_small_spinors=self.zero_small_spinors,
-                            )
+                        if self.use_psi_face:
+                            def launch(beta):
+                                slots_d, live_d, lt = self._batch_operands(beta)
+                                return self.diag_host_pipeline.run_batch(
+                                    psi_l, w_l_dev, w_l_dev, self.kpar_dev, None,
+                                    None, live_d, *self.tabs, self.unf, lt,
+                                    l_len=int(l_len),
+                                    zero_small_spinors=self.zero_small_spinors,
+                                    psi_nmu_parent=active_face,
+                                    slots=slots_d,
+                                    face_b0_l=fb0_l,
+                                )
+                        else:
+                            def launch(beta):
+                                xmu_d, live_d, lt = self._batch_operands(beta)
+                                return self.diag_host_pipeline.run_batch(
+                                    psi_l, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                                    xmu_d, live_d, *self.tabs, self.unf, lt,
+                                    l_len=int(l_len),
+                                    zero_small_spinors=self.zero_small_spinors,
+                                )
                     else:
                         psi_op = self._prepare_device_psi(psi_l)
+                        if self.use_psi_face:
+                            fb0_l_dev = _device_put_process_local(np.int32(fb0_l), self.rep)
 
-                        def launch(beta):
-                            xmu_d, live_d, lt = self._batch_operands(beta)
-                            return self.diag_executable(
-                                psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
-                                xmu_d, live_d, *self.tabs, self.unf, lt)
+                            def launch(beta):
+                                slots_d, live_d, lt = self._batch_operands(beta)
+                                return self.diag_executable(
+                                    psi_op, w_l_dev, w_l_dev, self.kpar_dev, active_face,
+                                    (slots_d, fb0_l_dev), live_d, *self.tabs, self.unf, lt)
+                        else:
+                            def launch(beta):
+                                xmu_d, live_d, lt = self._batch_operands(beta)
+                                return self.diag_executable(
+                                    psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                                    xmu_d, live_d, *self.tabs, self.unf, lt)
                 else:
                     w_r = np.zeros((self.nb_r_car,), dtype=np.float64)
                     w_r[:int(r_len)] = 1.0
                     w_r_dev = _device_put_process_local(w_r, self.rep)
                     if self.is_host_passes:
                         inc_f = float(include_l_in_r)
-
-                        def launch(beta):
-                            xmu_d, live_d, lt = self._batch_operands(beta)
-                            return self.host_pipeline.run_batch(
-                                psi_l, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
-                                xmu_d, live_d, *self.tabs, self.unf, lt,
-                                host_tiles_r=psi_r,
-                                include_l_in_r=inc_f,
-                                l_len=int(l_len),
-                                r_len=int(r_len),
-                                zero_small_spinors=self.zero_small_spinors,
-                            )
+                        if self.use_psi_face:
+                            def launch(beta):
+                                slots_d, live_d, lt = self._batch_operands(beta)
+                                return self.host_pipeline.run_batch(
+                                    psi_l, w_l_dev, w_r_dev, self.kpar_dev, None,
+                                    None, live_d, *self.tabs, self.unf, lt,
+                                    host_tiles_r=psi_r,
+                                    include_l_in_r=inc_f,
+                                    l_len=int(l_len),
+                                    r_len=int(r_len),
+                                    zero_small_spinors=self.zero_small_spinors,
+                                    psi_nmu_parent=active_face,
+                                    slots=slots_d,
+                                    face_b0_l=fb0_l,
+                                    face_b0_r=fb0_r,
+                                )
+                        else:
+                            def launch(beta):
+                                xmu_d, live_d, lt = self._batch_operands(beta)
+                                return self.host_pipeline.run_batch(
+                                    psi_l, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                                    xmu_d, live_d, *self.tabs, self.unf, lt,
+                                    host_tiles_r=psi_r,
+                                    include_l_in_r=inc_f,
+                                    l_len=int(l_len),
+                                    r_len=int(r_len),
+                                    zero_small_spinors=self.zero_small_spinors,
+                                )
                     else:
                         inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
                         psi_op = (
                             self._prepare_device_psi(psi_l),
                             self._prepare_device_psi(psi_r),
                         )
+                        if self.use_psi_face:
+                            fb0_l_dev = _device_put_process_local(np.int32(fb0_l), self.rep)
+                            fb0_r_dev = _device_put_process_local(np.int32(fb0_r), self.rep)
 
-                        def launch(beta):
-                            xmu_d, live_d, lt = self._batch_operands(beta)
-                            return self.batch_executable(
-                                psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
-                                xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
+                            def launch(beta):
+                                slots_d, live_d, lt = self._batch_operands(beta)
+                                return self.batch_executable(
+                                    psi_op, w_l_dev, w_r_dev, self.kpar_dev, active_face,
+                                    (slots_d, fb0_l_dev, fb0_r_dev), live_d, *self.tabs, self.unf, lt, inc_dev)
+                        else:
+                            def launch(beta):
+                                xmu_d, live_d, lt = self._batch_operands(beta)
+                                return self.batch_executable(
+                                    psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                                    xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
 
                 _pass_prog.start()
                 if _single_async_pass:
@@ -2653,6 +2774,7 @@ class _Tier3ChannelRunner:
             _pass_failed = True
             raise
         finally:
+            self._active_psi_face = None
             for _st in self._store_list:
                 if hasattr(_st, "_wait_async"):
                     _st._wait_async(suppress_error=_pass_failed)
@@ -2828,6 +2950,48 @@ def stream_parent_psi_and_zstores(
     )
     import contextlib
     from common.collectives import _parallel_copy_2d
+    from runtime.padding import padded_mu_extent as _padded_mu_extent
+
+    _nb_read_len = b1_read - b0_read
+    _nb_c_read = int(padded_axis(_nb_read_len, P_, name="ψ(G) read band carrier").carrier)
+    _px_mesh = int(mesh_xy.shape["x"])
+    _nb_fin_read = (
+        _nb_read_len if (_px_mesh <= 1 or _nb_read_len % _px_mesh == 0)
+        else -(-_nb_read_len // _px_mesh) * _px_mesh
+    )
+    _fam_metas = (
+        ([_load_meta] if _load_cent is not None else [])
+        + [fam["meta"] for fam in extra_centroid_families]
+    )
+
+    def _runner_face_info(r_meta):
+        f_idx = None
+        for idx_m, fm in enumerate(_fam_metas):
+            if fm is r_meta:
+                f_idx = idx_m
+                break
+        if f_idx is None:
+            r_mu_p = int(r_meta.n_rmu_padded)
+            r_ns_m = int(r_meta.nspinor)
+            for idx_m, fm in enumerate(_fam_metas):
+                if int(fm.n_rmu_padded) == r_mu_p and int(fm.nspinor) == r_ns_m:
+                    f_idx = idx_m
+                    break
+        if f_idx is None:
+            return None, None, None
+        m_f = _fam_metas[f_idx]
+        mb_f = getattr(m_f, "mu_basis", None)
+        mu_f = int(mb_f.n_packed) if mb_f is not None else int(_padded_mu_extent(int(m_f.n_rmu), mesh_xy))
+        if mu_f != int(r_meta.n_rmu_padded):
+            return None, None, None
+        ns_f = int(m_f.nspinor)
+        return (
+            f_idx,
+            (n_par, _nb_c_read, ns_f, mu_f),
+            (n_par, _nb_fin_read, ns_f, mu_f),
+        )
+
+    _primary_fam_idx, _primary_acc_sh, _primary_fin_sh = _runner_face_info(meta)
 
     with contextlib.ExitStack() as _runner_stack:
         primary_runner = _Tier3ChannelRunner(
@@ -2841,12 +3005,16 @@ def stream_parent_psi_and_zstores(
             is_host_passes=is_host_passes, ns_out=int(meta.nspinor),
             zero_small_spinors=primary_zero_small,
             zstore_placement=zstore_placement, symmetric_mode=symmetric_mode,
-            host_budget_cap=_rem_host_budget)
+            host_budget_cap=_rem_host_budget,
+            acc_face_shape=_primary_acc_sh,
+            fin_face_shape=_primary_fin_sh)
         _runner_stack.callback(primary_runner.close)
         if primary_runner.resolved_plan.placement == "host":
             _rem_host_budget = max(0.0, _rem_host_budget - float(primary_runner.resolved_plan.store_bytes))
         extra_runners = []
+        extra_fam_indices = []
         for grp in extra_channel_groups:
+            _ef_idx, _ef_acc_sh, _ef_fin_sh = _runner_face_info(grp["meta"])
             _rnr = _Tier3ChannelRunner(
                 wfn=wfn, meta=grp["meta"], centroid_indices=grp["centroid_indices"],
                 mesh_xy=mesh_xy, plan=grp["plan"], k_unfold_plan=grp["k_unfold_plan"],
@@ -2861,12 +3029,16 @@ def stream_parent_psi_and_zstores(
                 zero_small_spinors=bool(grp.get("zero_small_spinors", False)),
                 zstore_placement=grp.get("zstore_placement", zstore_placement),
                 symmetric_mode=symmetric_mode,
-                host_budget_cap=_rem_host_budget)
+                host_budget_cap=_rem_host_budget,
+                acc_face_shape=_ef_acc_sh,
+                fin_face_shape=_ef_fin_sh)
             _runner_stack.callback(_rnr.close)
             if _rnr.resolved_plan.placement == "host":
                 _rem_host_budget = max(0.0, _rem_host_budget - float(_rnr.resolved_plan.store_bytes))
             extra_runners.append(_rnr)
+            extra_fam_indices.append(_ef_idx)
         all_runners = [primary_runner, *extra_runners]
+        all_runner_fam_indices = [_primary_fam_idx, *extra_fam_indices]
         _runner_stack.callback(wfn.release_read_staging)
 
         coords = _mesh_device_coords(mesh_xy)
@@ -2983,11 +3155,25 @@ def stream_parent_psi_and_zstores(
             if is_host_passes and isinstance(buf, dict):
                 buf.clear()
 
+        def _bind_live_faces(face_tuple, *, face_b0_l: int, face_b0_r: int = 0) -> None:
+            if face_tuple is None:
+                return
+            for rnr, f_idx in zip(all_runners, all_runner_fam_indices):
+                if f_idx is not None and f_idx < len(face_tuple) and hasattr(rnr, "set_live_face"):
+                    rnr.set_live_face(
+                        face_tuple[f_idx],
+                        face_b0_l=face_b0_l,
+                        face_b0_r=face_b0_r,
+                    )
+
         if symmetric_mode:
             # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
             n_sym_passes = len(sym_blocks) * (len(sym_blocks) + 1) // 2
             slab_cur = _alloc_slab(nb_l_car)
-            state = {"slab": slab_cur, "blk_idx": 0, "pending_g": None}
+            state = {"slab": slab_cur, "blk_idx": 0, "pending_g": None, "face_accs": None}
+
+            def _on_face_accs_sym(acc_ys):
+                state["face_accs"] = acc_ys
 
             def _apply_sym_chunk(lo_p: int, wc_p: int, conj_dev_p, d2h_started_p: bool = True):
                 src_data = _finish_conj_chunk(conj_dev_p, d2h_started_p)
@@ -3005,6 +3191,11 @@ def stream_parent_psi_and_zstores(
                             state["slab"] = _copy_into_slab(
                                 state["slab"], src_data, f0 - lo_p, f0 - s0, l0 - f0)
                         if lo_p + wc_p >= s1:
+                            _bind_live_faces(
+                                state["face_accs"],
+                                face_b0_l=(s0 - b0_read),
+                                face_b0_r=(s0 - b0_read),
+                            )
                             for rnr in all_runners:
                                 rnr.run_pass(
                                     l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
@@ -3047,6 +3238,7 @@ def stream_parent_psi_and_zstores(
                     extra_centroid_families=extra_centroid_families,
                     on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
                     on_g_chunk_observe=on_g_chunk_observe,
+                    on_face_accs=_on_face_accs_sym,
                     placement="none", bispinor=bool(bispinor or ns_load == 4),
                     bispinor_lift=bispinor_lift, k_domain=k_domain,
                     mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
@@ -3058,6 +3250,10 @@ def stream_parent_psi_and_zstores(
                 _release_slab(state["slab"])
                 state["slab"] = None
                 # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
+                _fin_faces_sym = (
+                    ([loaded.faces[0]] if (_load_cent is not None and isinstance(loaded.faces, tuple)) else [])
+                    + [ef[0] for ef in (getattr(loaded, "extra_faces", None) or ()) if isinstance(ef, tuple)]
+                )
                 load_place = "host" if is_host_passes else "device"
                 off_pass_idx = len(sym_blocks)
                 for a_idx, (a0, a1) in enumerate(sym_blocks):
@@ -3125,6 +3321,11 @@ def stream_parent_psi_and_zstores(
                             psi_b = _copy_into_slab(
                                 psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
                         del pb
+                        _bind_live_faces(
+                            _fin_faces_sym if _fin_faces_sym else None,
+                            face_b0_l=(a0 - b0_read),
+                            face_b0_r=(b0_ - b0_read),
+                        )
                         for rnr in all_runners:
                             rnr.run_pass(
                                 l_len=a1 - a0, r_len=b1_ - b0_,
@@ -3159,7 +3360,10 @@ def stream_parent_psi_and_zstores(
         if is_host_passes:
             psi_l_buf = _zero_slab(psi_l_buf, nb_l_car, valid_len=nb_l_log)
         psi_r_buf = _alloc_slab(nb_r_car)
-        state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0, "pending_g": None}
+        state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0, "pending_g": None, "face_accs": None}
+
+        def _on_face_accs_asym(acc_ys):
+            state["face_accs"] = acc_ys
 
         def _apply_asym_chunk(lo_p: int, wc_p: int, conj_dev_p, d2h_started_p: bool = True):
             src_data = _finish_conj_chunk(conj_dev_p, d2h_started_p)
@@ -3179,6 +3383,11 @@ def stream_parent_psi_and_zstores(
                         if lo_p + wc_p < b1_l_log:
                             break
                         state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car, valid_len=0)
+                        _bind_live_faces(
+                            state["face_accs"],
+                            face_b0_l=(b0_l - b0_read),
+                            face_b0_r=(r0 - b0_read),
+                        )
                         for rnr in all_runners:
                             rnr.run_pass(
                                 l_len=nb_l_log, r_len=0,
@@ -3198,6 +3407,11 @@ def stream_parent_psi_and_zstores(
                         state["psi_r"] = _copy_into_slab(
                             state["psi_r"], src_data, f_r - lo_p, f_r - r0, l_r - f_r)
                     if lo_p + wc_p >= r1:
+                        _bind_live_faces(
+                            state["face_accs"],
+                            face_b0_l=(b0_l - b0_read),
+                            face_b0_r=(r0 - b0_read),
+                        )
                         for rnr in all_runners:
                             rnr.run_pass(
                                 l_len=nb_l_log, r_len=r1 - r0,
@@ -3247,6 +3461,7 @@ def stream_parent_psi_and_zstores(
                 extra_centroid_families=extra_centroid_families,
                 on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
                 on_g_chunk_observe=on_g_chunk_observe,
+                on_face_accs=_on_face_accs_asym,
                 placement="none", bispinor=bool(bispinor or ns_load == 4),
                 bispinor_lift=bispinor_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),

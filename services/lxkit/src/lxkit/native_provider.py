@@ -1799,11 +1799,13 @@ class _Enforced:
     strict_unstamped: bool = False
     watched_sigs: tuple[tuple[Path, tuple], ...] | None = None
     reverified: bool = False
+    maps_checked: bool = False
 
 
 _ENFORCED: dict[Path, _Enforced] = {}          # resolved leg -> enforcement
 _PLATFORM_LEG: dict[str, Path] = {}            # platform -> resolved leg
 _REVERIFIED: list[bool] = [False]
+_REVERIFY_KEY: list[tuple[tuple[Path, str, str], ...] | None] = [None]
 #: Every leg in the order its ``dlopen`` succeeded, appended at that moment by
 #: :func:`open_and_attest`, whichever loader (``ffi.common.ffi_loader``,
 #: ``distrib_la.loader``) asked.  The SONAME a library answers for belongs to
@@ -1978,6 +1980,14 @@ def check_launch_libraries(names: Sequence[str], ld_library_path: str, *,
                     remedy or "put the recorded file under that name first on LD_LIBRARY_PATH")
 
 
+def _closure_key_locked() -> tuple[tuple[Path, str, str], ...]:
+    """Canonical snapshot of the enforced ``(leg, platform, record.digest)`` closure set."""
+    return tuple(sorted(
+        (leg, enf.record.platform, enf.record.digest)
+        for leg, enf in _ENFORCED.items()
+    ))
+
+
 def _reverify_locked() -> dict[str, tuple[Path, str]]:
     """Re-run closure verification against live ``/proc/self/maps`` (caller holds ``_STATE_LOCK``)."""
     if not _ENFORCED:
@@ -1996,6 +2006,7 @@ def _reverify_locked() -> dict[str, tuple[Path, str]]:
         if updated != prior_verified:
             enf.verified = updated
             enf.identity = _record_identity(enf.record, updated)
+        enf.maps_checked = True
         enf.reverified = all(e.family in updated for e in enf.record.entries)
         if not enf.reverified:
             all_reverified = False
@@ -2004,37 +2015,56 @@ def _reverify_locked() -> dict[str, tuple[Path, str]]:
                   + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),
                   file=sys.stderr, flush=True)
     _REVERIFIED[0] = all_reverified
+    _REVERIFY_KEY[0] = _closure_key_locked()
     return verified
 
 
-def reverify_closures() -> dict[str, tuple[Path, str]]:
+def reverify_closures(*, force: bool = True) -> dict[str, tuple[Path, str]]:
     """Re-verify every enforced leg's dependency closure against live ``/proc/self/maps``.
 
     Safe to call after collectives / mesh warm-up (Step 7 ``prepare_mesh``) so
     libraries dlopened by NCCL/RCCL/OFI (``aws-ofi-nccl``, ``librccl.so``,
-    ``libcudart.so``) are attested before physics runs.  Fast (~1-2 ms thanks
-    to :data:`_SONAME_CACHE`).
+    ``libcudart.so``) are attested before physics runs.  With ``force=False``,
+    returns the cached verification when the exact closure set is already fully
+    verified in-process (avoiding redundant ``/proc/self/maps`` + CFS
+    ``realpath`` scans).
     """
     with _STATE_LOCK:
+        if (not force and _ENFORCED and _REVERIFIED[0]
+                and all(e.reverified and e.maps_checked for e in _ENFORCED.values())
+                and _REVERIFY_KEY[0] == _closure_key_locked()):
+            merged: dict[str, tuple[Path, str]] = {}
+            for enf in _ENFORCED.values():
+                if enf.verified:
+                    merged.update(enf.verified)
+            return merged
         return _reverify_locked()
 
 
-def native_closure_identity(platform: str | None = None) -> str:
+def native_closure_identity(platform: str | None = None, *, force: bool = False) -> str:
     """Stable SHA-256 over the enforced leg's recorded closure (paths and
     content hashes) and the files verified mapped for it.
 
-    Computed when the leg's enforcement passes and cached; the first call
-    re-runs the gate on the live maps once (and continues re-checking while
-    any ``role="attest"`` library remains unmapped), so a library mapped after
-    the leg opened (and before any cache is keyed) is still refused.
+    Computed when the leg's enforcement passes and cached; skips redundant
+    ``/proc/self/maps`` + CFS ``realpath`` scans when the exact
+    ``(leg, platform, digest)`` closure set was already verified in-process
+    (e.g. by Step 5e :func:`open_and_attest` or an earlier verify), while still
+    running full live verification on first verify, on ``force=True``, when a
+    new/changed closure is added, or when :data:`_REVERIFIED` is externally
+    reset.  Step 7 :func:`reverify_closures` (default ``force=True``) always
+    re-checks live maps after collectives warm-up.
     ``platform`` is a :data:`lxkit.legs.LEGS` key; ``None`` combines every
     enforced leg.  Raises :class:`ClosureNotEnforced` when the leg has not been
     opened.
     """
     with _STATE_LOCK:
-        if _ENFORCED and (not _REVERIFIED[0]
-                          or any(not e.reverified for e in _ENFORCED.values())):
-            _reverify_locked()
+        if _ENFORCED:
+            closure_key = _closure_key_locked()
+            all_checked = all(e.maps_checked for e in _ENFORCED.values())
+            all_reverified = all(e.reverified for e in _ENFORCED.values())
+            external_reset = (not _REVERIFIED[0]) and all_reverified
+            if force or not all_checked or _REVERIFY_KEY[0] != closure_key or external_reset:
+                _reverify_locked()
         if platform is None:
             if not _ENFORCED:
                 raise ClosureNotEnforced("no native leg has been opened and enforced")
@@ -2379,11 +2409,17 @@ def _open_and_attest_locked(
     enforced.strict_unstamped = strict_unstamped or att is not None
     # Leave enforced.reverified = False and _REVERIFIED[0] = False so post-Step-5e
     # and post-Step-7 libraries (e.g. aws-ofi-nccl, librccl.so, libcudart.so
-    # dlopened during nccl_warmup) are ALWAYS attested by reverify_closures() /
-    # native_closure_identity().
+    # dlopened during nccl_warmup) are ALWAYS attested by Step 7 reverify_closures(),
+    # while marking maps_checked = True for the exact enforced set just verified
+    # against live_sonames so Step 6 native_closure_identity skips a redundant
+    # /proc/self/maps + CFS realpath scan.
+    enforced.maps_checked = True
     _ENFORCED[selected] = enforced
     _PLATFORM_LEG[platform] = selected
+    for e in _ENFORCED.values():
+        e.maps_checked = True
     _REVERIFIED[0] = False
+    _REVERIFY_KEY[0] = _closure_key_locked()
     _announce_loaded(selected, origin, att)
     _announce_closure(enforced)
     return lib, origin

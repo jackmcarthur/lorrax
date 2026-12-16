@@ -38,21 +38,15 @@ def parent_rounds(parents, width):
 
 
 @lru_cache(maxsize=None)
-def batch_to_face(mesh_xy, real=None, width=None):
-    """[B, m, r] at P(('x','y'), None, None) -> the face P(None, 'x', 'y'): y then x all_to_all.
-
-    Optional ``width`` trims columns BEFORE the all_to_all (avoiding wasted
-    NCCL traffic on inactive tail columns), and optional ``real`` slices the
-    leading parent rows after the exchange.
-    """
+def _batch_to_face_full(mesh_xy, width=None):
+    """[B, m, r] at P(('x','y'), None, None) -> full [B, m_X, r_Y] face via y then x all_to_all."""
     import jax
     import jax.numpy as jnp
-    from jax.sharding import NamedSharding, PartitionSpec as P
+    from jax.sharding import PartitionSpec as P
     from jax import shard_map
     from runtime.padding import padded_axis
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
     cut_w = None if width is None else int(width)
-    cut_r = None if real is None else int(real)
 
     def restore(a):
         if cut_w is not None:
@@ -70,12 +64,57 @@ def batch_to_face(mesh_xy, real=None, width=None):
 
     mapped = shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, 'x', 'y'),
                        check_vma=False)
-    if cut_r is None:
-        return jax.jit(mapped)
+    return jax.jit(mapped)
+
+
+@lru_cache(maxsize=None)
+def _slice_face_axis0(mesh_xy, cut_r: int):
+    """Zero-comm leading-row slice ``a[:cut_r]`` on a 3D face stack ``P(None, 'x', 'y')``."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    r = int(cut_r)
+
+    def slice_face_rows(a):
+        return a[:r]
+    return jax.jit(slice_face_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+
+
+@lru_cache(maxsize=None)
+def _batch_to_face_sliced(mesh_xy, width, cut_r: int):
+    full = _batch_to_face_full(mesh_xy, width)
+    slicer = _slice_face_axis0(mesh_xy, cut_r)
 
     def restore_rows(a):
-        return mapped(a)[:cut_r]
-    return jax.jit(restore_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+        out = full(a)
+        if int(out.shape[0]) == cut_r:
+            return out
+        return slicer(out)
+    return restore_rows
+
+
+def batch_to_face(mesh_xy, real=None, width=None):
+    """[B, m, r] at P(('x','y'), None, None) -> the face P(None, 'x', 'y'): y then x all_to_all.
+
+    Optional ``width`` trims columns BEFORE the all_to_all (avoiding wasted
+    NCCL traffic on inactive tail columns), and optional ``real`` slices the
+    leading parent rows after the exchange without recompiling the all_to_all
+    program per ``real`` count.
+    """
+    cut_w = None if width is None else int(width)
+    cut_r = None if real is None else int(real)
+    if cut_r is None:
+        return _batch_to_face_full(mesh_xy, cut_w)
+    return _batch_to_face_sliced(mesh_xy, cut_w, cut_r)
+
+
+def _clear_batch_to_face_caches():
+    _batch_to_face_full.cache_clear()
+    _slice_face_axis0.cache_clear()
+    _batch_to_face_sliced.cache_clear()
+
+
+batch_to_face.cache_clear = _clear_batch_to_face_caches
+batch_to_face.cache_info = _batch_to_face_full.cache_info
 
 
 @lru_cache(maxsize=None)
@@ -114,44 +153,100 @@ def batch_stack_to_face(mesh_xy, nq):
 
 
 @lru_cache(maxsize=None)
+def _face_rows_kernel(mesh_xy, width=None):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    cut_w = None if width is None else int(width)
+
+    def select_face_rows(index, *parts):
+        a = parts[0] if len(parts) == 1 else jnp.concatenate(parts)
+        a = a[index]
+        if cut_w is not None:
+            a = a[..., :cut_w]
+            if a.shape[-1] < cut_w:
+                a = jnp.pad(a, ((0, 0),) * (a.ndim - 1) + ((0, cut_w - a.shape[-1]),))
+        return a
+    return jax.jit(select_face_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+
+
 def face_rows(mesh_xy, rows, width=None):
     """Select parent rows of face stacks [B, m_X, r_Y] on their replicated leading axis.
 
     Several stacks are joined along that axis first; ``width`` keeps the leading
     columns, and a ``width`` past the stacks' own carrier (a held writer
-    carrier) appends zero columns. Rows move nothing between ranks.
+    carrier) appends zero columns. Rows move nothing between ranks, and ``rows``
+    enters as a dynamic traced index array so all permutations/slots of the same
+    length share ONE compiled XLA executable.
     """
-    import jax
-    import jax.numpy as jnp
+    import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    index = tuple(int(r) for r in rows)
+    from common.collectives import device_put_process_local_cached
 
-    def select(*parts):
-        a = jnp.concatenate(parts)[jnp.asarray(index)][..., :width]
-        if width is not None and a.shape[-1] < width:
-            a = jnp.pad(a, ((0, 0),) * (a.ndim - 1) + ((0, width - a.shape[-1]),))
-        return a
-    return jax.jit(select, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+    cut_w = None if width is None else int(width)
+    index = tuple(int(r) for r in rows)
+    kernel = _face_rows_kernel(mesh_xy, cut_w)
+    idx_np = np.asarray(index, dtype=np.int32)
+    rep = NamedSharding(mesh_xy, P())
+
+    def _select(*parts):
+        if (len(parts) == 1
+                and index == tuple(range(int(parts[0].shape[0])))
+                and (cut_w is None or int(parts[0].shape[-1]) == cut_w)):
+            return parts[0]
+        return kernel(device_put_process_local_cached(idx_np, rep), *parts)
+    return _select
+
+
+face_rows.cache_clear = _face_rows_kernel.cache_clear
+face_rows.cache_info = _face_rows_kernel.cache_info
 
 
 @lru_cache(maxsize=None)
+def _canonical_factors_kernel(mesh_xy, components=1):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    comp = int(components)
+
+    def stack_canonical(index, *parts):
+        width = max(part.shape[-1] for part in parts)
+        if len(parts) == 1:
+            whole = parts[0]
+        else:
+            whole = jnp.concatenate([
+                part if part.shape[-1] == width
+                else jnp.pad(part, ((0, 0), (0, 0), (0, width - part.shape[-1])))
+                for part in parts
+            ])
+        whole = whole[index]
+        return whole.reshape(whole.shape[0], whole.shape[1] // comp, comp, width)
+    return jax.jit(stack_canonical, out_shardings=NamedSharding(mesh_xy, P(None, 'x', None, 'y')))
+
+
 def canonical_factors(mesh_xy, order, components=1):
     """Store handoff [nq, mu_X, component, K_Y] from flattened endpoint rows.
 
     Blocks are padded with zero columns to the widest, joined in round order and
     placed in canonical parent order (``order[i]`` is the joined row of parent i).
+    ``order`` enters as a dynamic traced index array so all permutations of the
+    same length share ONE compiled executable.
     """
-    import jax
-    import jax.numpy as jnp
+    import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    index = tuple(int(i) for i in order)
+    from common.collectives import device_put_process_local_cached
 
-    def stack(*parts):
-        width = max(part.shape[-1] for part in parts)
-        whole = jnp.concatenate([jnp.pad(part, ((0, 0), (0, 0), (0, width - part.shape[-1]))) for part in parts])
-        whole = whole[jnp.asarray(index)]
-        return whole.reshape(whole.shape[0], whole.shape[1] // components, components, width)
-    return jax.jit(stack, out_shardings=NamedSharding(mesh_xy, P(None, 'x', None, 'y')))
+    idx_np = np.asarray(tuple(int(i) for i in order), dtype=np.int32)
+    kernel = _canonical_factors_kernel(mesh_xy, int(components))
+    rep = NamedSharding(mesh_xy, P())
+
+    def _stack(*parts):
+        return kernel(device_put_process_local_cached(idx_np, rep), *parts)
+    return _stack
+
+
+canonical_factors.cache_clear = _canonical_factors_kernel.cache_clear
+canonical_factors.cache_info = _canonical_factors_kernel.cache_info
 
 
 def carrier_history(meta):
@@ -217,14 +312,25 @@ def held_round_width(
 
 
 @lru_cache(maxsize=None)
-def _pad_columns(sharding, shape, width):
+def _pad_columns_by_delta(sharding, ndim: int, pad_right: int):
     import jax
     import jax.numpy as jnp
-    pad = ((0, 0),) * (len(shape) - 1) + ((0, width - shape[-1]),)
+    pad = ((0, 0),) * (int(ndim) - 1) + ((0, int(pad_right)),)
 
     def pad_cols(a):
         return jnp.pad(a, pad)
     return jax.jit(pad_cols, out_shardings=sharding)
+
+
+def _pad_columns(sharding, shape, width):
+    pad_right = int(width) - int(shape[-1])
+    if pad_right == 0:
+        return lambda a: a
+    return _pad_columns_by_delta(sharding, len(shape), pad_right)
+
+
+_pad_columns.cache_clear = _pad_columns_by_delta.cache_clear
+_pad_columns.cache_info = _pad_columns_by_delta.cache_info
 
 
 def recipe_panel_widths(roles, states, recipe, *, column_extent, logical_n):
@@ -452,12 +558,12 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
 def _pack_bucket_width(width: int) -> int:
     """Bucket panel width for ``_pack_round_place`` to prevent per-multiplet compile storms.
 
-    Small test widths (< 32) stay exact; production widths (>= 32) snap up to the
-    next power of 2 so all line panels and all imaginary panels each share ONE
-    compiled ``_pack_round_place`` executable across every round.
+    Tiny unit-test widths (<= 8) stay exact; widths > 8 snap up to the next
+    power of 2 so line and imaginary panels share ONE compiled
+    ``_pack_round_place`` executable per power-of-2 rung across every round.
     """
     w = int(width)
-    if w < 32:
+    if w <= 8:
         return w
     return 1 << (w - 1).bit_length()
 
@@ -1225,34 +1331,63 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
 
 
 @lru_cache(maxsize=None)
+def _store_pole_rows_kernel(mesh_xy, blocks, width: int):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    w = int(width)
+    blks = tuple((int(r), int(k)) for r, k in blocks)
+
+    def join_pole_rows(permutation, poles, active):
+        # A local reciprocal factor can be narrower than its mesh-aligned
+        # writer block. Pad from the actual pole row, as face_rows does for b.
+        rows = [p[:r, :k] for p, (r, k) in zip(poles, blks)]
+        rows = [
+            row if row.shape[-1] == w
+            else jnp.pad(row, ((0, 0), (0, w - row.shape[-1])), constant_values=1.0)
+            for row in rows
+        ]
+        counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blks)]
+        return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
+    rep = NamedSharding(mesh_xy, P())
+    return jax.jit(join_pole_rows, out_shardings=(rep, rep))
+
+
 def store_pole_rows(mesh_xy, blocks, width, order):
     """The model store's poles [nq, width] and counts [nq] int64, replicated, joined on the
     device from each round's sorted pole rows and active flags: round i keeps
     ``blocks[i] = (real, keep)`` rows and columns, padded to ``width`` with 1.0 (the store's
     inert pole), its counts the active flags summed per row, then the parents are put in
-    canonical ``order`` (a static permutation): the host join of the same rows and the host
+    canonical ``order`` (a dynamic traced permutation so every ordering of the same length
+    shares ONE compiled executable): the host join of the same rows and the host
     ``active.sum(axis=-1)``, value for value."""
-    import jax
-    import jax.numpy as jnp
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
-    permutation = np.asarray(order, np.int64)
+    from common.collectives import device_put_process_local_cached
 
-    def join(poles, active):
-        # A local reciprocal factor can be narrower than its mesh-aligned
-        # writer block. Pad from the actual pole row, as face_rows does for b.
-        rows = [p[:r, :k] for p, (r, k) in zip(poles, blocks)]
-        rows = [jnp.pad(row, ((0, 0), (0, width - row.shape[-1])), constant_values=1.0)
-                for row in rows]
-        counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blocks)]
-        return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
+    blks = tuple((int(r), int(k)) for r, k in blocks)
+    kernel = _store_pole_rows_kernel(mesh_xy, blks, int(width))
+    perm_np = np.asarray(tuple(int(i) for i in order), dtype=np.int32)
     rep = NamedSharding(mesh_xy, P())
-    return jax.jit(join, out_shardings=(rep, rep))
+
+    def _join(poles, active):
+        return kernel(device_put_process_local_cached(perm_np, rep), poles, active)
+    return _join
+
+
+store_pole_rows.cache_clear = _store_pole_rows_kernel.cache_clear
+store_pole_rows.cache_info = _store_pole_rows_kernel.cache_info
 
 
 def _leading_row(array, *, slot):
     """Parent ``slot`` of a stack whose leading parent axis is unsharded."""
-    return _leading_row_program(array.sharding)(array, slot)
+    from jax.sharding import NamedSharding
+    sh = array.sharding
+    idx = slot
+    if isinstance(sh, NamedSharding):
+        from common.device_index import device_index
+        idx = device_index(sh.mesh, slot)
+    return _leading_row_program(sh)(array, idx)
 
 
 @lru_cache(maxsize=None)

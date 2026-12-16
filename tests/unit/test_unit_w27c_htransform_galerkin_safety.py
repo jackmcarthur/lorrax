@@ -721,7 +721,15 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     eye_sh = jax.make_array_from_callback(
         eye.shape, NamedSharding(mesh2x2, P(None, "x", "y")), lambda idx: eye[idx]
     )
+    # Small nb <= 64 routes locally (zero distributed eigh) unless LORRAX_FORCE_DISTRIBUTED_LA=1.
     galerkin._loewdin(eye_sh, mesh_xy=mesh2x2, n_bands=4)
+    assert not recorded
+    # Above _LOEWDIN_LOCAL_MAX_N (64), _loewdin routes through distrib_la.plan(backend="distributed").
+    eye_big = np.broadcast_to(np.eye(68, dtype=np.complex128), (1, 68, 68)).copy()
+    eye_big_sh = jax.make_array_from_callback(
+        eye_big.shape, NamedSharding(mesh2x2, P(None, "x", "y")), lambda idx: eye_big[idx]
+    )
+    galerkin._loewdin(eye_big_sh, mesh_xy=mesh2x2, n_bands=68)
     assert recorded[-1]["backend"] == "distributed"
     assert recorded[-1]["batched_route"] == "auto"
 
@@ -755,6 +763,7 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     loader, sym, meta, centroids, _, _, _, _ = _make_synthetic_system(
         mesh2x2, nb=4, ns=1, kgrid=(1, 1, 1), seed=61
     )
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
     basis = galerkin.fit_galerkin_basis(
         loader, sym, meta, centroids, mesh2x2, (0, 4),
     )
@@ -767,6 +776,7 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     assert recorded[-1]["op"] == "eigh"
     assert recorded[-1]["backend"] == "distributed"
     assert recorded[-1]["batched_route"] == "auto"
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
     op_cart = jax.make_array_from_callback(
         (1, 1, 4, 4),
         NamedSharding(mesh2x2, P(None, None, "x", "y")),

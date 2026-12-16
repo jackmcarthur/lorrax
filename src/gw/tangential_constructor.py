@@ -24,6 +24,25 @@ from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
 
 
+@lru_cache(maxsize=16)
+def _expand_sample_axis_program(sharding):
+    """Cached ``a[:, None]`` adding a unit sample axis without eager ops."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    out_sh = (
+        NamedSharding(sharding.mesh, P(sharding.spec[0], None, *sharding.spec[1:]))
+        if isinstance(sharding, NamedSharding) and len(sharding.spec) >= 1
+        else None
+    )
+
+    def expand_sample_axis(a):
+        return a[:, None]
+
+    if out_sh is None:
+        return jax.jit(expand_sample_axis)
+    return jax.jit(expand_sample_axis, out_shardings=out_sh)
+
+
 @lru_cache(maxsize=32)
 def _round_pole_rows_program(mesh_xy, real: int, width: int, slots: tuple[int, ...]):
     """Cached single-round pole/count row extraction for round-by-round model writes."""
@@ -863,7 +882,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     exact, _ = read_round_samples(moment_io, meta=meta, header=moment_header, q_ids=ids,
                                                   partition_spec=read_spec, fields=("M1", "M3"))
                 if held_omitted:
-                    m1_dummy = exact["M1"][:, None]
+                    m1_dummy = _expand_sample_axis_program(exact["M1"].sharding)(exact["M1"])
                     held = (m1_dummy, m1_dummy)
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held,
                              *exact.values()))
@@ -929,7 +948,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             b_moments = (distrib_la.batch_layout(exact["M1"], mesh_xy),
                                          distrib_la.batch_layout(exact["M3"], mesh_xy))
                             if held_omitted:
-                                b_held = (b_moments[0][:, None], b_moments[0][:, None])
+                                m1_b_dummy = _expand_sample_axis_program(b_moments[0].sharding)(b_moments[0])
+                                b_held = (m1_b_dummy, m1_b_dummy)
                             else:
                                 f4b = face4_to_batch(mesh_xy)
                                 b_held = tuple(f4b(h) for h in held)
@@ -1112,8 +1132,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     width = live_width
                 if common_tail:
                     # Keep this round in its solver layout until every physical q has voted.
-                    factors.append(round_model[0][..., :width])
-                    pair = tuple(a[..., :width] for a in round_model[1:])
+                    from gw.tangential_directions import _cut_columns
+                    factors.append(_cut_columns(round_model[0].sharding, int(width))(round_model[0]))
+                    pair = tuple(_cut_columns(a.sharding, int(width))(a) for a in round_model[1:])
                     store_poles.append((pair, (int(real), int(width))))
                     del pair
                 elif stream_to_file:

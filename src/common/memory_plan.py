@@ -1886,9 +1886,11 @@ def _evaluate_gw_stage_model(
             if float(budget) > 0.0
             else 4.0 * float(TILE_BYTES)
         )
-        d_chunk = nb_loc if h_unchunked else density_band_chunk(
-            n_loc=nb_loc, k_tile=1, ns=ns, n_grid=n_r,
-            room_bytes=hartree_room)
+        d_chunk = nb_loc if h_unchunked else (
+            1 if hartree_room <= 0.0 else density_band_chunk(
+                n_loc=nb_loc, k_tile=1, ns=ns, n_grid=n_r,
+                room_bytes=hartree_room)
+        )
         density_b = (2 if h_unchunked else DENSITY_BOX_COPIES) * c128 * d_chunk * ns * n_r
         per_band = 4.0 * c128 * ns * n_r
         sw_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))

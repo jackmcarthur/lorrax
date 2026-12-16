@@ -1001,8 +1001,8 @@ def _wfn_path_from_deck(input_file: str, params=None) -> str:
     return wfn_file if os.path.isabs(wfn_file) else os.path.join(input_dir, wfn_file)
 
 
-def _parse_args_with_runtime(argv=None):
-    """Parse CLI flags first (JAX-free ``--help``), start runtime, then read deck/HDF5."""
+def _cli_bootstrap(argv=None):
+    """Parse CLI flags (zero HDF5/deck reads) and start runtime before ``RunSession``."""
     import sys
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -1010,6 +1010,19 @@ def _parse_args_with_runtime(argv=None):
     if cli.input is None:
         parser.error("Default run requires -i/--input.")
     _ensure_runtime()
+    return raw, os.path.abspath(cli.report_file or "bse.out")
+
+
+def _parse_args_timed(raw):
+    """Parse deck settings + HDF5 spin-kernel check inside ``RunSession`` under ``bse.load`` timing."""
+    import common.timing as _timing
+    with _timing.timed("bse.load"):
+        return parse_args(raw)
+
+
+def _parse_args_with_runtime(argv=None):
+    """Parse CLI flags first (JAX-free ``--help``), start runtime, then read deck/HDF5."""
+    raw, _ = _cli_bootstrap(argv)
     return parse_args(raw)
 
 
@@ -1320,9 +1333,17 @@ def _estimate_bse_htransform_dims(
 def _report_environment(report, args):
     """Open the wavefunction and emit METHOD, INPUT FILES, WAVEFUNCTIONS, MEMORY PLAN."""
     _ensure_runtime()
+    import common.timing as _timing
     import numpy as np
     from common.memory_plan import build_bse_memory_plan, device_memory_limits
     from wfn_loader import WfnLoader
+    with _timing.timed("bse.load"):
+        return _report_environment_body(report, args, np, build_bse_memory_plan,
+                                        device_memory_limits, WfnLoader)
+
+
+def _report_environment_body(report, args, np, build_bse_memory_plan,
+                             device_memory_limits, WfnLoader):
     wfn_path = _wfn_path_from_deck(args.input)
     wfn = WfnLoader(wfn_path, mesh=RUNTIME.mesh)
     try:
@@ -1348,9 +1369,12 @@ def _report_environment(report, args):
                     _fine_pw = tuple(_kf_toks)
                     if _fine_pw != _coarse_pw:
                         _pw_grids.append(_fine_pw)
+            _need_w_pw = not (bool(args.rpa) or not bool(args.bse))
             for _pw_kgrid in _pw_grids:
                 _ffi_fft.prewarm_bse_kgrid(
                     RUNTIME.mesh, _pw_kgrid, ns=_ns_pw, leader_partition=True,
+                    n_val=int(args.n_val), n_cond=int(args.n_cond), tda=bool(args.tda),
+                    include_outer_decode=(_need_w_pw and _pw_kgrid == _pw_grids[-1]),
                 )
         except Exception as _pw_exc:  # noqa: BLE001
             log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")
@@ -1518,29 +1542,28 @@ def _run_bse_with_wfn(report, args, use_tda, wfn, sym):
 
 
 def main(argv=None) -> int:
-    _, args = _parse_args_with_runtime(argv)
-
-    # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
-    # that is not the job's refuses here, above the solve.
-    mesh_xy = _resolve_mesh(args.px, args.py)
-    args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
-    use_tda = args.tda
+    raw, report_path = _cli_bootstrap(argv)
 
     # Non-TDA (full BSE) now flows through the same preview via the
     # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-
     # preserving definite-pencil / product solve).  TDA stays the default.
-    report_path = os.path.abspath(args.report_file or "bse.out")
     with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
-                    stages=_bse_stages(args), driver="bse",
+                    stages=_STAGES, driver="bse",
                     purpose="Bethe-Salpeter eigensolve") as run:
+        _, args = _parse_args_timed(raw)
+        # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
+        # that is not the job's refuses here, above the solve.
+        mesh_xy = _resolve_mesh(args.px, args.py)
+        args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
+        use_tda = args.tda
+        run._stages = _bse_stages(args)
         report = run.report
         report.begin(input_file=args.input)
         report.devices(mesh_role="BSE transition axes c x v")
         report.flags(deck_flag_rows(args.input))
         wfn_path, wfn, sym = _report_environment(report, args)
         result = _run_bse_with_wfn(report, args, use_tda, wfn, sym)
-        files = _file_rows(result, wfn_path, args)
-        run.complete(files=files)
+        run.complete(files=_file_rows(result, wfn_path, args))
     return 0
 
 

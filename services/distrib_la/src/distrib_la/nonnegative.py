@@ -8,9 +8,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from lxkit import device_put_process_local_cached, memory
-from distrib_la._result_check import checked_program
-from distrib_la.plan import plan, _exchange
+from lxkit import (device_put_process_local, device_put_process_local_cached,
+                   memory, ordered_psum)
+from distrib_la._result_check import _DeferredContextJit, checked_program
+from distrib_la.local_lu import solve_local
+from distrib_la.plan import plan, _exchange, ensure_sharding
 from distrib_la.resolve import resolve_backend, mesh_platform
 from distrib_la.workspace import local_lu_workspace, lu_workspace_query, provider_contexts
 
@@ -178,6 +180,333 @@ def _principal(mesh, n, n_logical, linear, operands, programs):
     return run, *bundle[2:]
 
 
+def _raw_batched_solve_lu(linear, mesh, n: int, one_tile: bool):
+    """Trace-safe single-system LU solve for ``lax.while_loop`` (zero host callbacks).
+
+    The active-set loop itself certifies exact KKT residual ``||H z - c||_inf``
+    and finiteness on every pivot, so inner solves avoid per-iteration host
+    callbacks and redundant random-probe sketches.
+    """
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    if getattr(linear, "batched_route", None) == "batch_reshard" or getattr(linear, "is_native", False):
+        def _solve_reshard(a3, b3):
+            return linear._batch_reshard((a3, b3), {})
+        return _solve_reshard
+    entry_fn = getattr(linear, "_entry", None)
+    if entry_fn is not None:
+        many, post = entry_fn("many", rounds=1)
+        raw_call = getattr(many, "_raw_call", None)
+        if raw_call is not None:
+            extra = {"one_tile": bool(one_tile)} if getattr(linear, "backend", None) == "cusolvermp" else {}
+
+            def _solve_raw(a3, b3):
+                out = raw_call(ensure_sharding(a3, face3), ensure_sharding(b3, face3),
+                               mesh=mesh, **extra)
+                return post(linear.backend, *out) if post is not None else out
+
+            return _solve_raw
+    return lambda a3, b3: linear.batched(a3, b3)
+
+
+@lru_cache(maxsize=8)
+def _fused_program(mesh, n, n_logical, linear, one_tile=False):
+    """Single cached active-set NNLS executable (``normalize -> while_loop -> finish``).
+
+    Zero per-pivot host syncs and one compiled program across all active-set
+    pivots and ``maxiter`` values (``maxiter`` is a traced ``int32`` scalar).
+    When ``linear.backend == 'one_device'``, gathers the fitting matrix once,
+    runs the entire principal-pivot ``lax.while_loop`` locally on rank-(0,0)
+    via ``solve_local`` (zero collectives inside the loop), and broadcasts the
+    final vector and status once via ``ordered_psum`` for bit-identical cross-rank
+    consensus. Distributed backends keep ``H`` strictly sharded on ``P('x','y')``
+    and wrap the executable with ``_DeferredContextJit`` so pricing never opens
+    vendor contexts prematurely.
+    """
+    face = NamedSharding(mesh, P("x", "y"))
+    rows = NamedSharding(mesh, P("x"))
+    replicated = NamedSharding(mesh, P())
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nrhs = py
+
+    if getattr(linear, "backend", None) == "one_device":
+        def _local_fused(a_loc, b_loc, maxiter_i32):
+            a_full = a_loc
+            if px > 1:
+                a_full = jax.lax.all_gather(a_full, "x", axis=0, tiled=True)
+            if py > 1:
+                a_full = jnp.swapaxes(
+                    jax.lax.all_gather(jnp.swapaxes(a_full, 0, 1), "y", axis=0, tiled=True),
+                    0, 1,
+                )
+            b_full = jax.lax.all_gather(b_loc, "x", axis=0, tiled=True) if px > 1 else b_loc
+
+            def _run_r0(ops):
+                a_m, b_v, max_it = ops
+                idx_n = jnp.arange(n, dtype=jnp.int32)
+                logical = idx_n < n_logical
+                diagonal = jnp.diag(a_m)
+                diag_ok = jnp.all(jnp.where(logical, (diagonal > 0.0) & jnp.isfinite(diagonal), True))
+                safe_diag = jnp.where(
+                    logical & (diagonal > 0.0) & jnp.isfinite(diagonal), diagonal, 1.0
+                )
+                scale = jnp.sqrt(safe_diag)
+                h = a_m / scale[:, None] / scale[None, :]
+                h = jnp.where(logical[:, None] & logical[None, :], h, 0.0)
+                eye_mask = idx_n[:, None] == idx_n[None, :]
+                h = jnp.where(eye_mask & (~logical[:, None]), jnp.ones((), a_m.dtype), h)
+                c = jnp.where(logical, b_v / scale, 0.0)
+                valid = diag_ok & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(c))
+                free0 = logical & (c > 0.0)
+                eps = jnp.finfo(h.dtype).eps
+                tiny = jnp.finfo(h.dtype).tiny
+
+                def cond_fn(carry):
+                    it, _free, _z, _best, _pat, done, failed, _cnt, _res = carry
+                    return valid & (~done) & (~failed) & (it < max_it)
+
+                def body_fn(carry):
+                    it, free, _z, best, pat, _done, _failed, _cnt, _res = carry
+                    system = jnp.where(free[:, None] & free[None, :], h, 0.0)
+                    system = jnp.where(eye_mask & (~free[:, None]), jnp.ones((), h.dtype), system)
+                    rhs = jnp.where(free, c, 0.0)
+                    z_new = solve_local(system, rhs)
+                    hz = h @ z_new
+                    gradient = hz - c
+                    xtol = 64 * n_logical * eps * jnp.maximum(tiny, jnp.max(jnp.abs(z_new)))
+                    gtol = 64 * n_logical * eps * jnp.maximum(
+                        tiny, jnp.maximum(jnp.max(jnp.abs(c)), jnp.max(jnp.abs(hz)))
+                    )
+                    bad = logical & jnp.where(free, z_new < -xtol, gradient < -gtol)
+                    residual = jnp.max(jnp.where(free, jnp.abs(gradient), 0.0))
+                    finite = jnp.all(jnp.isfinite(z_new)) & jnp.all(jnp.isfinite(gradient))
+                    res_ratio = (residual / jnp.maximum(gtol, tiny)).astype(h.dtype)
+                    count = jnp.sum(bad).astype(jnp.int32)
+                    step_failed = (~finite) | (~jnp.isfinite(res_ratio)) | (res_ratio > 32.0)
+                    step_done = (~step_failed) & (count == 0)
+
+                    improved = count < best
+                    has_pat = pat > 0
+                    best_next = jnp.where(improved, count, best)
+                    pat_next = jnp.where(
+                        improved,
+                        jnp.int32(3),
+                        jnp.where(has_pat, pat - jnp.int32(1), jnp.int32(0)),
+                    )
+                    use_block = improved | has_pat
+                    last_idx = jnp.max(jnp.where(bad, idx_n, jnp.int32(-1)))
+                    flip = jnp.where(use_block, bad, idx_n == last_idx)
+                    free_next = jnp.where(step_done | step_failed, free, logical & (free ^ flip))
+                    return (
+                        it + jnp.int32(1),
+                        free_next,
+                        z_new,
+                        best_next,
+                        pat_next,
+                        step_done,
+                        step_failed,
+                        count,
+                        res_ratio,
+                    )
+
+                init = (
+                    jnp.int32(0),
+                    free0,
+                    jnp.zeros((n,), dtype=c.dtype),
+                    jnp.int32(n_logical + 1),
+                    jnp.int32(3),
+                    jnp.bool_(False),
+                    jnp.bool_(False),
+                    jnp.int32(n_logical),
+                    jnp.asarray(0.0, dtype=h.dtype),
+                )
+                _it, free_fin, z_fin, _best, _pat, done, failed, count, res_ratio = jax.lax.while_loop(
+                    cond_fn, body_fn, init
+                )
+                x_full = jnp.where(logical & done & free_fin, jnp.maximum(z_fin, 0.0) / scale, 0.0)
+                status = jnp.stack([
+                    valid.astype(jnp.float64),
+                    done.astype(jnp.float64),
+                    failed.astype(jnp.float64),
+                    count.astype(jnp.float64),
+                    res_ratio.astype(jnp.float64),
+                ])
+                return x_full, status
+
+            if px * py == 1:
+                return _run_r0((a_full, b_full, maxiter_i32))
+
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+
+            def _skip_other(_ops):
+                return jnp.zeros((n,), dtype=b_full.dtype), jnp.zeros((5,), dtype=jnp.float64)
+
+            x_r0, st_r0 = jax.lax.cond(is_r0, _run_r0, _skip_other, (a_full, b_full, maxiter_i32))
+            x_full, status = ordered_psum((x_r0, st_r0), ("x", "y"))
+            if px > 1:
+                m_loc = n // px
+                x_loc = jax.lax.dynamic_slice_in_dim(
+                    x_full, jax.lax.axis_index("x") * m_loc, m_loc, axis=0
+                )
+            else:
+                x_loc = x_full
+            return x_loc, status
+
+        mapped = jax.shard_map(
+            _local_fused,
+            mesh=mesh,
+            in_specs=(P("x", "y"), P("x"), P()),
+            out_specs=(P("x"), P()),
+            check_vma=False,
+        )
+        return jax.jit(
+            mapped,
+            in_shardings=(face, rows, replicated),
+            out_shardings=(rows, replicated),
+        )
+
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    raw_solve = _raw_batched_solve_lu(linear, mesh, n, bool(one_tile))
+
+    def _dist_fused(a, b, maxiter_i32):
+        idx_n = jnp.arange(n, dtype=jnp.int32)
+        logical = jax.lax.with_sharding_constraint(idx_n < n_logical, rows)
+        diagonal = jax.lax.with_sharding_constraint(jnp.diag(a), rows)
+        diag_ok = jnp.all(jnp.where(logical, (diagonal > 0.0) & jnp.isfinite(diagonal), True))
+        safe_diag = jnp.where(
+            logical & (diagonal > 0.0) & jnp.isfinite(diagonal), diagonal, 1.0
+        )
+        scale = jax.lax.with_sharding_constraint(jnp.sqrt(safe_diag), rows)
+        h = a / scale[:, None] / scale[None, :]
+        h = jnp.where(logical[:, None] & logical[None, :], h, 0.0)
+        h = h + jnp.diag((~logical).astype(a.dtype))
+        h = jax.lax.with_sharding_constraint(h, face)
+        c = jax.lax.with_sharding_constraint(jnp.where(logical, b / scale, 0.0), rows)
+        valid = diag_ok & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(c))
+        valid = jax.lax.with_sharding_constraint(valid, replicated)
+        free0 = jax.lax.with_sharding_constraint(logical & (c > 0.0), rows)
+        eps = jnp.finfo(h.dtype).eps
+        tiny = jnp.finfo(h.dtype).tiny
+
+        def cond_fn(carry):
+            it, _free, _z, _best, _pat, done, failed, _cnt, _res = carry
+            return valid & (~done) & (~failed) & (it < maxiter_i32)
+
+        def body_fn(carry):
+            it, free, _z, best, pat, _done, _failed, _cnt, _res = carry
+            system = jnp.where(free[:, None] & free[None, :], h, 0.0)
+            system = system + jnp.diag((~free).astype(h.dtype))
+            system = jax.lax.with_sharding_constraint(system, face)
+            rhs = jnp.broadcast_to(jnp.where(free, c, 0.0)[:, None], (n, nrhs))
+            rhs = jax.lax.with_sharding_constraint(rhs, face)
+            z_new = raw_solve(
+                jax.lax.with_sharding_constraint(system[None], face3),
+                jax.lax.with_sharding_constraint(rhs[None], face3),
+            )[0, :, 0]
+            z_new = jax.lax.with_sharding_constraint(z_new, rows)
+            hz = jax.lax.with_sharding_constraint(h @ z_new, rows)
+            gradient = hz - c
+            xtol = 64 * n_logical * eps * jnp.maximum(tiny, jnp.max(jnp.abs(z_new)))
+            gtol = 64 * n_logical * eps * jnp.maximum(
+                tiny, jnp.maximum(jnp.max(jnp.abs(c)), jnp.max(jnp.abs(hz)))
+            )
+            bad = logical & jnp.where(free, z_new < -xtol, gradient < -gtol)
+            residual = jnp.max(jnp.where(free, jnp.abs(gradient), 0.0))
+            finite = jnp.all(jnp.isfinite(z_new)) & jnp.all(jnp.isfinite(gradient))
+            res_ratio = (residual / jnp.maximum(gtol, tiny)).astype(h.dtype)
+            count = jnp.sum(bad).astype(jnp.int32)
+            step_failed = (~finite) | (~jnp.isfinite(res_ratio)) | (res_ratio > 32.0)
+            step_done = (~step_failed) & (count == 0)
+
+            improved = count < best
+            has_pat = pat > 0
+            best_next = jnp.where(improved, count, best)
+            pat_next = jnp.where(
+                improved,
+                jnp.int32(3),
+                jnp.where(has_pat, pat - jnp.int32(1), jnp.int32(0)),
+            )
+            use_block = improved | has_pat
+            last_idx = jnp.max(jnp.where(bad, idx_n, jnp.int32(-1)))
+            flip = jnp.where(use_block, bad, idx_n == last_idx)
+            free_next = jax.lax.with_sharding_constraint(
+                jnp.where(step_done | step_failed, free, logical & (free ^ flip)),
+                rows,
+            )
+            return (
+                jax.lax.with_sharding_constraint(it + jnp.int32(1), replicated),
+                free_next,
+                z_new,
+                jax.lax.with_sharding_constraint(best_next, replicated),
+                jax.lax.with_sharding_constraint(pat_next, replicated),
+                jax.lax.with_sharding_constraint(step_done, replicated),
+                jax.lax.with_sharding_constraint(step_failed, replicated),
+                jax.lax.with_sharding_constraint(count, replicated),
+                jax.lax.with_sharding_constraint(res_ratio, replicated),
+            )
+
+        init = (
+            jax.lax.with_sharding_constraint(jnp.int32(0), replicated),
+            free0,
+            jax.lax.with_sharding_constraint(jnp.zeros((n,), dtype=c.dtype), rows),
+            jax.lax.with_sharding_constraint(jnp.int32(n_logical + 1), replicated),
+            jax.lax.with_sharding_constraint(jnp.int32(3), replicated),
+            jax.lax.with_sharding_constraint(jnp.bool_(False), replicated),
+            jax.lax.with_sharding_constraint(jnp.bool_(False), replicated),
+            jax.lax.with_sharding_constraint(jnp.int32(n_logical), replicated),
+            jax.lax.with_sharding_constraint(jnp.asarray(0.0, dtype=h.dtype), replicated),
+        )
+        _it, free_fin, z_fin, _best, _pat, done, failed, count, res_ratio = jax.lax.while_loop(
+            cond_fn, body_fn, init
+        )
+        x_out = jnp.where(logical & done & free_fin, jnp.maximum(z_fin, 0.0) / scale, 0.0)
+        status = jnp.stack([
+            valid.astype(jnp.float64),
+            done.astype(jnp.float64),
+            failed.astype(jnp.float64),
+            count.astype(jnp.float64),
+            res_ratio.astype(jnp.float64),
+        ])
+        return x_out, status
+
+    jitted = jax.jit(
+        _dist_fused,
+        in_shardings=(face, rows, replicated),
+        out_shardings=(rows, replicated),
+    )
+    return _DeferredContextJit(jitted)
+
+
+def _admit_fused(mesh, n, n_logical, linear, operands):
+    """Admit the fused active-set program with a real, lazily priced mesh backup."""
+    label = "nonnegative quadratic principal solve"
+    one_tile = bool(linear.lu_one_tile(n)) if getattr(linear, "backend", None) == "cusolvermp" else False
+    fn = _fused_program(mesh, n, n_logical, linear, one_tile)
+    run, price = _lower(fn, operands, mesh, label, linear=linear,
+                        agree=linear.backend == "one_device")
+    held = {linear.backend: run}
+
+    def backup():
+        backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
+        other = plan("solve_lu", mesh, backend=backend, n=n, batched_route="auto")
+        other_one_tile = (
+            bool(other.lu_one_tile(n)) if getattr(other, "backend", None) == "cusolvermp" else False
+        )
+        other_fn = _fused_program(mesh, n, n_logical, other, other_one_tile)
+        other_run, other_price = _lower(other_fn, operands, mesh, label, linear=other, agree=True)
+        held["distributed face"] = other_run
+        return other_price
+
+    routes = [(linear.backend, price)]
+    if linear.backend == "one_device":
+        routes.append(("distributed face", backup))
+    room = memory.room()
+    if linear.backend == "one_device" and price.bytes() > room:
+        # A whole matrix is eligible only within the planning room.
+        routes = [("distributed face", backup())]
+    chosen = memory.admit(label, routes, room)
+    return held[chosen]
+
+
 def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     """Minimize ``0.5*x.T@a@x - b.T@x`` with ``x >= 0``.
 
@@ -185,11 +514,10 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     ----------
     a : jax.Array
         Real float64 SPD ``(n_pad, n_pad)`` on ``P('x','y')``. Units are
-        objective / x**2. Any regularization belongs to the caller. Consumed
-        by donation while normalizing the problem; do not reuse afterwards.
+        objective / x**2. Any regularization belongs to the caller.
     b : jax.Array
         Real float64 ``(n_pad,)`` on ``P('x')``, replicated along y. Units
-        are objective / x. Consumed by donation, as ``a`` is.
+        are objective / x.
     mesh : jax.sharding.Mesh
         The named x/y device mesh. Accelerator legs use their existing local
         capacity route where the complete program and native scratch fit;
@@ -212,10 +540,9 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     Positive diagonal scaling preserves the quadratic and its active set.
     Block principal pivots exchange variables with negative primal or dual
     values. Three unsuccessful block pivots switch to one variable per
-    pivot until the violation count decreases. Only scalar convergence
-    information leaves the mesh. Every masked principal matrix returns to
-    the original face; inactive rows/columns are identity, so the physical
-    active submatrix has its exact SPD solution without dynamic gathering.
+    pivot until the violation count decreases. The entire active-set loop
+    runs on device inside one fused ``lax.while_loop`` executable with zero
+    per-pivot host syncs; only the final 5-scalar status leaves the mesh.
     """
     n, n_logical = int(a.shape[0]), int(n_logical)
     if (a.ndim != 2 or a.shape != (n, n) or b.shape != (n,)
@@ -228,41 +555,28 @@ def solve_nonnegative_quadratic(a, b, *, mesh, n_logical, maxiter=None):
     maxiter = 20 * n_logical if maxiter is None else int(maxiter)
     if maxiter < 1:
         raise ValueError("nonnegative quadratic maxiter must be positive")
+    face = NamedSharding(mesh, P("x", "y"))
+    rows = NamedSharding(mesh, P("x"))
+    rep = NamedSharding(mesh, P())
+    if not isinstance(a, jax.Array):
+        a = device_put_process_local(np.asarray(a, dtype=np.float64), face)
+    if not isinstance(b, jax.Array):
+        b = device_put_process_local(np.asarray(b, dtype=np.float64), rows)
+    maxiter_dev = device_put_process_local_cached(np.int32(maxiter), rep)
     room = memory.room()
     backend = (resolve_backend("solve_lu", "distributed", mesh, n=n, room=room)
-               if mesh_platform(mesh) == 'CUDA' else 'distributed')
+               if mesh_platform(mesh) == "CUDA" else "distributed")
     linear = plan("solve_lu", mesh, backend=backend, n=n,
                   batched_route="auto", budget_bytes=room)
-    normalize, solve, inspect, pivot, finish = _programs(mesh, n, n_logical, linear)
-    normalize = _compile(normalize, (a, b), mesh, "nonnegative quadratic scaling")
-    h, c, scale, free, valid = normalize(a, b)
-    if not bool(np.asarray(valid)):
+    run = _admit_fused(mesh, n, n_logical, linear, (a, b, maxiter_dev))
+    x_out, status = run(a, b, maxiter_dev)
+    valid_s, done_s, failed_s, count_s, res_s = np.asarray(status.addressable_data(0))
+    if not bool(valid_s):
         raise ValueError("nonnegative quadratic requires finite data and positive diagonal")
-    solve, inspect, pivot, finish = _principal(
-        mesh, n, n_logical, linear, (h, c, free), (normalize, solve, inspect, pivot, finish))
-    # Shape-only dummy outputs avoid executing a solve merely to price checks.
-    z = jax.ShapeDtypeStruct(c.shape, c.dtype, sharding=c.format)
-    inspect = _compile(inspect, (h, c, z, free), mesh, "nonnegative quadratic KKT check")
-    finish = _compile(finish, (z, scale), mesh, "nonnegative quadratic result")
-    rep = NamedSharding(mesh, P())
-    best, patience = n_logical + 1, 3
-    for _ in range(maxiter):
-        z = solve(h, c, free)
-        bad, stats = inspect(h, c, z, free)
-        count, finite, residual = np.asarray(stats)
-        if not finite or residual > 32:
-            raise RuntimeError("GATE nonnegative_quadratic: principal solve failed "
-                               f"the KKT residual check ({residual:g} tolerance units)")
-        count = int(count)
-        if count == 0:
-            return finish(z, scale)
-        if count < best:
-            best, patience, use_block = count, 3, True
-        elif patience:
-            patience, use_block = patience - 1, True
-        else:
-            use_block = False
-        block = device_put_process_local_cached(np.array(use_block), rep)
-        free = pivot(free, bad, block)
-    raise RuntimeError("GATE nonnegative_quadratic: principal pivots did not "
-                       f"converge after {maxiter} solves ({count} KKT violations)")
+    if bool(failed_s):
+        raise RuntimeError("GATE nonnegative_quadratic: principal solve failed "
+                           f"the KKT residual check ({float(res_s):g} tolerance units)")
+    if not bool(done_s):
+        raise RuntimeError("GATE nonnegative_quadratic: principal pivots did not "
+                           f"converge after {maxiter} solves ({int(count_s)} KKT violations)")
+    return x_out

@@ -131,6 +131,10 @@ _BASIS_FORMAT = 6
 _BASIS_ARRAYS = ("galerkin_ctilde", "galerkin_nodal", "galerkin_loewdin",
                  "galerkin_target")
 _BASIS_META = "galerkin_"
+#: Maximum padded band extent routed to the local replicated ``eigh_local``
+#: Loewdin fast path (avoids distributed ``eigh`` + SUMMA HLO bloat on tiny
+#: band windows such as 8x8 / 22x22 in ``bse_fine``, ``exciton-bands``, ``bands``).
+_LOEWDIN_LOCAL_MAX_N = 64
 
 
 class GalerkinBasisMismatch(ValueError):
@@ -1165,7 +1169,14 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
     elif (k_storage == "ibz" and ibz_unfold is not None
           and int(basis.ctilde.shape[0]) == int(ibz_unfold.nk_tot)):
         kirr = device_put_process_local(ibz_unfold.kirr_fullids, NamedSharding(mesh_xy, P()))
-        _take0 = lambda a: None if a is None else jnp.take(a, kirr, axis=0)
+
+        def _take0(a):
+            if a is None:
+                return None
+            sh = getattr(a, "sharding", None)
+            spec = sh.spec if isinstance(sh, NamedSharding) else P()
+            return _take_axis0_kernel(mesh_xy, spec)(a, kirr)
+
         nodes = basis.basis_at_nodes
         basis = GalerkinBasis(
             ctilde=_take0(basis.ctilde),
@@ -1250,6 +1261,160 @@ def _run_priced(label, fn, operands, mesh):
         xla=memory.Term(0.0, new * int(mesh.size), label),
         ranks=int(mesh.size), label=label)),), memory.room())
     return executable(*operands)
+
+
+@lru_cache(maxsize=32)
+def _take_axis0_kernel(mesh: Mesh, spec: P):
+    """Cached JIT ``jnp.take(a, idx, axis=0)`` preserving ``spec``."""
+    out_sh = NamedSharding(mesh, spec)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _take(a, idx):
+        return jnp.take(a, idx, axis=0)
+
+    return _take
+
+
+@lru_cache(maxsize=16)
+def _norm2_band_prefix_kernel(mesh: Mesh):
+    """Cached JIT ``sum(|psi[:, :n_valid]|^2)`` with traced ``n_valid`` (1 compile)."""
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.jit, out_shardings=rep)
+    def _norm2(psi_bc, n_valid):
+        mask = jnp.arange(int(psi_bc.shape[1]), dtype=jnp.int32) < n_valid
+        masked = jnp.where(mask[None, :, None, None], psi_bc, jnp.zeros((), psi_bc.dtype))
+        return jnp.sum(jnp.real(masked * jnp.conj(masked)))
+
+    return _norm2
+
+
+@lru_cache(maxsize=32)
+def _mask_and_transpose_kernel(mesh: Mesh, yspec: P, xspec: P):
+    """Fused mask on last axis + transpose-partner exchange for orbit normal packing."""
+    from common.collectives import to_transpose_partner
+    p = int(mesh.shape['x'])
+    ysh = NamedSharding(mesh, yspec)
+    xsh = NamedSharding(mesh, xspec)
+    xchange = shard_map(partial(to_transpose_partner, p=p), mesh=mesh,
+                        in_specs=yspec, out_specs=xspec, check_vma=False)
+
+    @partial(jax.jit, out_shardings=(ysh, xsh))
+    def _run(packed, mask):
+        masked = jax.lax.with_sharding_constraint(jnp.multiply(packed, mask), ysh)
+        return masked, xchange(masked)
+
+    return _run
+
+
+@lru_cache(maxsize=32)
+def _weighted_gram_kernel(mesh: Mesh, nb: int):
+    """Fused weighted-nodal band Gram: ``raw * weights -> panel_matmul(C) -> physical Gram``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=P(None, 'x', 'y'), check_vma=False)
+    def _phys_local(g_loc):
+        g_loc = jnp.conj(g_loc)
+        ix = jax.lax.axis_index('x')
+        iy = jax.lax.axis_index('y')
+        lm, ln = g_loc.shape[1], g_loc.shape[2]
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            g = ix * lm + idx
+            add = jnp.where(ix == iy, (g >= nb).astype(g_loc.dtype),
+                            jnp.zeros((), g_loc.dtype))
+            return g_loc.at[:, idx, idx].add(add[None, :])
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb)
+        return g_loc + is_pad_diag.astype(g_loc.dtype)[None, :, :]
+
+    @cuda_lhs_jit(mesh, out_shardings=face)
+    def _gram(raw, weights):
+        weighted = jax.lax.with_sharding_constraint(raw * weights, face)
+        gram = panel_matmul(weighted, weighted, mesh=mesh,
+                            panel_bytes=TILE_BYTES, transb='C')
+        return _phys_local(gram)
+
+    return _gram
+
+
+@lru_cache(maxsize=32)
+def _coeff_matmul_kernel(mesh: Mesh):
+    """Fused weighted-nodal coefficient transform ``inv_half^T @ (raw * weights)``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @cuda_lhs_jit(mesh, out_shardings=face)
+    def _coeff(inv_half, raw, weights):
+        weighted = jax.lax.with_sharding_constraint(raw * weights, face)
+        return panel_matmul(inv_half, weighted, mesh=mesh,
+                            panel_bytes=TILE_BYTES, transa='T')
+
+    return _coeff
+
+
+@lru_cache(maxsize=32)
+def _loewdin_local_kernel(mesh: Mesh):
+    """Fused rank-consistent local ``G^{-1/2}`` for small ``(nk, n, n)`` Grams (``n <= 64``).
+
+    Gathers the tiny face-sharded Gram, symmetrizes, diagonalizes via
+    ``distrib_la.eigh_local``, broadcasts rank-(0,0)'s eigenvalues and inverse
+    square root via ``lxkit.ordered_psum`` for bit-identical cross-rank
+    consensus, and slices back onto ``P(None, 'x', 'y')`` in one tiny HLO.
+    """
+    from distrib_la import eigh_local
+    from lxkit import ordered_psum
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    rep = NamedSharding(mesh, P())
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=(P(None, 'x', 'y'), P()), check_vma=False)
+    def _body(g_loc):
+        g_full = g_loc
+        if px > 1:
+            g_full = jnp.swapaxes(
+                jax.lax.all_gather(jnp.swapaxes(g_full, 0, 1), 'x', axis=0, tiled=True),
+                0, 1,
+            )
+        if py > 1:
+            g_full = jnp.swapaxes(
+                jax.lax.all_gather(jnp.swapaxes(g_full, 0, 2), 'y', axis=0, tiled=True),
+                0, 2,
+            )
+        g_full = 0.5 * (g_full + jnp.conj(jnp.swapaxes(g_full, 1, 2)))
+        vals, vecs = eigh_local(g_full)
+        vec_fin = jnp.all(jnp.isfinite(vecs), axis=(1, 2))
+        vals = jnp.where(vec_fin[:, None], vals, jnp.nan)
+        safe_vals = jnp.where(vals > 0.0, vals, jnp.ones_like(vals))
+        inv_sqrt = jnp.where(vals > 0.0, safe_vals ** -0.5, jnp.zeros_like(vals))
+        scaled = vecs * inv_sqrt[:, None, :]
+        inv_full = jnp.matmul(scaled, jnp.conj(jnp.swapaxes(vecs, 1, 2)))
+        if px * py > 1:
+            is_r0 = (jax.lax.axis_index('x') == 0) & (jax.lax.axis_index('y') == 0)
+            vals, inv_full = ordered_psum(
+                (jnp.where(is_r0, vals, jnp.zeros_like(vals)),
+                 jnp.where(is_r0, inv_full, jnp.zeros_like(inv_full))),
+                ('x', 'y'),
+            )
+        inv_loc = inv_full
+        if px > 1:
+            lm = g_loc.shape[1]
+            inv_loc = jax.lax.dynamic_slice_in_dim(
+                inv_loc, jax.lax.axis_index('x') * lm, lm, axis=1)
+        if py > 1:
+            ln = g_loc.shape[2]
+            inv_loc = jax.lax.dynamic_slice_in_dim(
+                inv_loc, jax.lax.axis_index('y') * ln, ln, axis=2)
+        return inv_loc, vals
+
+    return jax.jit(_body, in_shardings=face, out_shardings=(face, rep))
 
 
 @lru_cache(maxsize=None)
@@ -1505,7 +1670,11 @@ def _part_residual_kernel(mesh: Mesh, nspinor: int):
 
 @lru_cache(maxsize=None)
 def _quadrature_normal_kernel(mesh: Mesh, width: int, rows: int, padded: int,
-                              q: int, nk: int):
+                              q: int, nk: int, n_orb: int | None = None):
+    from common.collectives import transpose_xy
+    from lxkit import ordered_psum
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+
     @partial(shard_map, mesh=mesh,
              in_specs=(P(None, None, None, 'x'), P(None, None, None, 'y'),
                        P('x'), P('y'), P()),
@@ -1530,8 +1699,46 @@ def _quadrature_normal_kernel(mesh: Mesh, width: int, rows: int, padded: int,
             k_weights[:, None, None, None] * jnp.real(left * jnp.conj(left)),
             axis=(0, 1, 2))
         return a, jax.ops.segment_sum(norm, oi, q)
-    return jax.jit(normal, out_shardings=(NamedSharding(mesh, P('x', 'y')),
-                                          NamedSharding(mesh, P('x'))))
+
+    if n_orb is None:
+        return jax.jit(normal, out_shardings=(NamedSharding(mesh, P('x', 'y')),
+                                              NamedSharding(mesh, P('x'))))
+
+    @partial(shard_map, mesh=mesh, in_specs=P('x', 'y'),
+             out_specs=P('x', 'y'), check_vma=False)
+    def _add_ridge_local(a_loc):
+        ix = jax.lax.axis_index('x')
+        iy = jax.lax.axis_index('y')
+        lm, ln = a_loc.shape
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            diag_loc = jnp.where(ix == iy, a_loc[idx, idx],
+                                 jnp.zeros((lm,), a_loc.dtype))
+            tr = ordered_psum(jnp.sum(diag_loc), ('x', 'y'))
+            ridge = (1e-14 * tr / n_orb).astype(a_loc.dtype)
+            g = ix * lm + idx
+            add = jnp.where(ix == iy,
+                            jnp.where(g < n_orb, ridge, jnp.ones((), a_loc.dtype)),
+                            jnp.zeros((), a_loc.dtype))
+            return a_loc.at[idx, idx].add(add)
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_diag = r[:, None] == c[None, :]
+        tr = ordered_psum(
+            jnp.sum(jnp.where(is_diag, a_loc, jnp.zeros((), a_loc.dtype))),
+            ('x', 'y'))
+        ridge = (1e-14 * tr / n_orb).astype(a_loc.dtype)
+        diag_val = jnp.where(r[:, None] < n_orb, ridge, jnp.ones((), a_loc.dtype))
+        return a_loc + jnp.where(is_diag, diag_val, jnp.zeros((), a_loc.dtype))
+
+    @partial(jax.jit, out_shardings=(NamedSharding(mesh, P('x', 'y')),
+                                     NamedSharding(mesh, P('x'))))
+    def _normal_regularized(left, right, oi, oj, k_weights):
+        a, b = normal(left, right, oi, oj, k_weights)
+        a = 0.5 * (a + transpose_xy(a, mesh))
+        return _add_ridge_local(a), b
+
+    return _normal_regularized
 
 
 def _orbit_pack(labels, p):
@@ -1583,22 +1790,23 @@ def _quadrature_normal(phi, labels, mesh, block_bytes, *, k_weights=None):
     width = len(source) // p
     yspec, xspec = P(None, None, None, 'y'), P(None, None, None, 'x')
     packed = permute_sharded_axis(phi, 3, source, mesh, yspec)
-    packed = _mul_last_axis(mesh, yspec)(packed, jnp.asarray(point_orbit < q))
-    partner = _transpose_partner_kernel(mesh, yspec, xspec)(packed)
+    rep = NamedSharding(mesh, P())
+    packed, partner = _mask_and_transpose_kernel(mesh, yspec, xspec)(
+        packed, device_put_process_local(point_orbit < q, rep))
     rows = max(1, min(width, int(block_bytes) //
                        max(1, 32 * ns * ns * width)))
     padded = -(-width // rows) * rows
 
-    fn = _quadrature_normal_kernel(mesh, width, rows, padded, q, nk)
+    n_orb = int(np.max(labels)) + 1
+    fn = _quadrature_normal_kernel(mesh, width, rows, padded, q, nk, n_orb)
     oi = device_put_process_local(point_orbit, NamedSharding(mesh, P('x')))
     oj = device_put_process_local(point_orbit, NamedSharding(mesh, P('y')))
     kw_np = (np.ones((nk,), dtype=np.float64) if k_weights is None
              else np.asarray(k_weights, dtype=np.float64).reshape(nk))
-    kw_dev = device_put_process_local(kw_np, NamedSharding(mesh, P()))
+    kw_dev = device_put_process_local(kw_np, rep)
     a, b = _run_priced('nodal orbit normal equations', fn,
                         (partner, packed, oi, oj, kw_dev), mesh)
-    n_orb = int(np.max(labels)) + 1
-    return _regularize_normal_kernel(mesh, n_orb)(a), b, order
+    return a, b, order
 
 
 def _nodal_face(phi, indices, mesh, extra_rank_pad=0):
@@ -1634,11 +1842,10 @@ def _weighted_gram(phi, w, mesh):
     ns = int(phi.shape[2])
     weights = np.pad(np.tile(np.sqrt(w), ns),
                      (0, int(raw.shape[2]) - ns * nnode))
-    weighted = _mul_last_axis(mesh, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
-    gram = _run_priced('nodal weighted band Gram',
-                       _panel_matmul_kernel(mesh, transb='C'),
-                       (weighted, weighted), mesh)
-    return _physical_gram_kernel(mesh, int(phi.shape[1]))(gram)
+    weights_dev = device_put_process_local(weights, NamedSharding(mesh, P()))
+    return _run_priced('nodal weighted band Gram',
+                       _weighted_gram_kernel(mesh, int(phi.shape[1])),
+                       (raw, weights_dev), mesh)
 
 
 def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES,
@@ -1680,22 +1887,41 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
 
     A Gram whose smallest eigenvalue is within ``nb`` ulp of its largest
     is singular to roundoff and is refused. Dummy band pads have G=1.
+    For small ``gram.shape[-1] <= _LOEWDIN_LOCAL_MAX_N`` (when
+    ``LORRAX_FORCE_DISTRIBUTED_LA`` is not set), routes to the cached
+    rank-consistent local ``eigh_local`` kernel instead of distributed
+    ``eigh`` + SUMMA.
     """
     from common.collectives import single_device_mesh
     from common.gpu_utils import shared_device_room
     from distrib_la import plan as linalg_plan
+    from lxkit import memory as lx_memory
     mesh_xy = mesh_xy or getattr(getattr(gram, 'sharding', None), 'mesh', None)
     mesh_xy = mesh_xy if mesh_xy is not None else single_device_mesh()
-    nb = int(gram.shape[-1]) if n_bands is None else int(n_bands)
+    n_pad = int(gram.shape[-1])
+    nb = n_pad if n_bands is None else int(n_bands)
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if not isinstance(gram, jax.Array):
         gram = device_put_process_local(gram, face)
+    use_local = (n_pad <= _LOEWDIN_LOCAL_MAX_N
+                 and not lx_memory.force_distributed_la())
+    if use_local:
+        inv_half, vals = _loewdin_local_kernel(mesh_xy)(gram)
+        vals_host = np.asarray(gather_to_host(vals))
+        floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
+        if not (np.all(np.isfinite(vals_host)) and np.all(vals_host > floor[:, None])):
+            raise ValueError(
+                "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
+                f"not positive definite (min eigenvalue {float(vals_host.min()):.3e}, "
+                f"roundoff floor {float(floor.max()):.3e}); "
+                "the centroid set does not resolve the fitted window")
+        return inv_half, float(np.max(np.abs(vals_host - 1.0)))
     vals, vecs = linalg_plan('eigh', mesh_xy, backend='distributed',
-        n=int(gram.shape[-1]), batched_route='auto',
+        n=n_pad, batched_route='auto',
         budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram)
     vals_host = np.asarray(gather_to_host(vals))
     floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
-    if not np.all(vals_host > floor[:, None]):
+    if not (np.all(np.isfinite(vals_host)) and np.all(vals_host > floor[:, None])):
         raise ValueError(
             "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
             f"not positive definite (min eigenvalue {float(vals_host.min()):.3e}, "
@@ -2375,13 +2601,13 @@ def fit_galerkin_basis(
         rank_phys = nspinor * n_mu
         carrier = int(raw.shape[2])
         weights = np.pad(np.tile(np.sqrt(w), nspinor), (0, carrier - rank_phys))
-        weighted = _mul_last_axis(mesh_xy, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
+        weights_dev = device_put_process_local(weights, NamedSharding(mesh_xy, P()))
         coeff = _run_priced('nodal orthonormal coefficients',
-                            _panel_matmul_kernel(mesh_xy, transa='T'),
-                            (inv_half, weighted), mesh_xy)
+                            _coeff_matmul_kernel(mesh_xy),
+                            (inv_half, raw, weights_dev), mesh_xy)
         ctilde = _compact_rows(coeff, nb, mesh_xy)
         nodal = _compact_rows(raw, nb, mesh_xy)
-        del coeff, raw, weighted
+        del coeff, raw, weights_dev
     from_centroids = (node_lat == cent_lat
                       and requested.shape == centroids.shape
                       and np.array_equal(requested, centroids))
@@ -2496,20 +2722,28 @@ def _coefficient_matrix(ctilde, *, n_nodes, nspinor, mesh, band_range=None,
     return _contract_axis_kernel(mesh, int(nspinor), nodes)(flat)
 
 
-def _psi_matrix(psi, mesh, bands):
-    """Product-r samples to a contracted-state/r face, preserving volume."""
+@lru_cache(maxsize=16)
+def _psi_matrix_shard_map(mesh: Mesh):
+    """Cached ``shard_map`` turning product-r samples into a contracted-state/r face."""
     p = int(mesh.shape['x'])
     spec = P(None, None, None, ('y', 'x'))
-    if int(psi.shape[1]) < bands:
-        psi = jnp.pad(psi, ((0, 0), (0, bands - int(psi.shape[1])),
-                            (0, 0), (0, 0)))
+
     def body(a):
         if p > 1:
             a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=3,
                                    tiled=True)
         return a.reshape(1, -1, a.shape[-1])
+
     return shard_map(body, mesh=mesh, in_specs=spec,
-        out_specs=P(None, 'x', 'y'), check_vma=False)(psi)
+                     out_specs=P(None, 'x', 'y'), check_vma=False)
+
+
+def _psi_matrix(psi, mesh, bands):
+    """Product-r samples to a contracted-state/r face, preserving volume."""
+    if int(psi.shape[1]) < bands:
+        psi = jnp.pad(psi, ((0, 0), (0, bands - int(psi.shape[1])),
+                            (0, 0), (0, 0)))
+    return _psi_matrix_shard_map(mesh)(psi)
 
 
 def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
@@ -2627,6 +2861,8 @@ def iter_galerkin_rchunks(
     _rows = _rows_kernel(mesh_xy, n_nodes, rank, nspinor)
     _part_residual = _part_residual_kernel(mesh_xy, nspinor)
     _zeta = _zeta_kernel(mesh_xy, nspinor)
+    _norm2_prefix = _norm2_band_prefix_kernel(mesh_xy)
+    rep = NamedSharding(mesh_xy, P())
 
     scalar = lambda x: float(np.asarray(x.addressable_data(0)))
     # |psi|^2 and fitted part over the basis window; residual and |psi|^2
@@ -2652,7 +2888,8 @@ def iter_galerkin_rchunks(
                               (psi_bc, phis[bc_idx], acc), mesh_xy)
             if receipt is not None:
                 n_valid = int(bc_range[1]) - int(bc_range[0])
-                totals[0] += scalar(jnp.sum(jnp.abs(psi_bc[:, :n_valid]) ** 2))
+                totals[0] += scalar(_norm2_prefix(
+                    psi_bc, device_put_process_local(np.int32(n_valid), rep)))
             lo = max(int(bc_range[0]), keep_start)
             hi = min(int(bc_range[1]), keep_end)
             if lo < hi:

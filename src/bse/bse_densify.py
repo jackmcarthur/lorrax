@@ -618,6 +618,17 @@ make_w_densifier.cache_info = _build_w_densifier.cache_info
 make_w_densifier.cache_clear = _build_w_densifier.cache_clear
 
 
+@lru_cache(maxsize=16)
+def _compile_w_densifier(densifier, shape: tuple[int, ...], dtype, sharding):
+    """Cache AOT-compiled W densifier executables keyed only on static metadata (no ``jax.Array``)."""
+    aval = (
+        jax.ShapeDtypeStruct(shape, dtype, sharding=sharding)
+        if sharding is not None
+        else jax.ShapeDtypeStruct(shape, dtype)
+    )
+    return densifier.lower(aval).compile()
+
+
 def densify_w(W_q_coarse, *, mesh_xy, densifier):
     """Admit and execute one coarse-to-fine W interpolation.
 
@@ -644,7 +655,13 @@ def densify_w(W_q_coarse, *, mesh_xy, densifier):
     from common.gpu_utils import shared_device_room
     from lxkit import memory
 
-    compiled = densifier.lower(W_q_coarse).compile()
+    shape = tuple(int(s) for s in W_q_coarse.shape)
+    dtype = jnp.dtype(W_q_coarse.dtype)
+    sharding = getattr(W_q_coarse, "sharding", None)
+    try:
+        compiled = _compile_w_densifier(densifier, shape, dtype, sharding)
+    except TypeError:
+        compiled = densifier.lower(W_q_coarse).compile()
     new_bytes = -agreed_chunk(-compiled_new_bytes(compiled))
     output_bytes = int(compiled.memory_analysis().output_size_in_bytes)
     scratch_bytes = max(0, new_bytes - output_bytes)
@@ -656,6 +673,10 @@ def densify_w(W_q_coarse, *, mesh_xy, densifier):
         ranks=int(mesh_xy.size), label=stage)),),
         int(room) if isinstance(room, (int, np.integer)) else 0)
     return compiled(W_q_coarse)
+
+
+densify_w.cache_info = _compile_w_densifier.cache_info
+densify_w.cache_clear = _compile_w_densifier.cache_clear
 
 
 def decimate_W_q_to_subgrid(W_q: jax.Array,
@@ -1239,6 +1260,82 @@ def _srlr_terms_kernel(mesh_xy: Mesh, n: int, n_L: int, has_on: bool, has_g: boo
         out_shardings=mu_sh)
 
 
+class _HashableUnfoldSpec:
+    """Content-hashed wrapper for ``(sym, tp)`` host tables so LR unfold caches cleanly."""
+    __slots__ = ("sym", "tp", "_key", "_hash")
+
+    def __init__(self, sym, tp):
+        self.sym = sym
+        self.tp = tp
+        parts = []
+        for label, val in (
+            ("sym_idx_q", getattr(tp, "sym_idx_q", None)),
+            ("irr_idx_q", getattr(tp, "irr_idx_q", None)),
+            ("sym_perm", getattr(tp, "sym_perm", None)),
+            ("L_table", getattr(tp, "L_table", None)),
+            ("q_irr_frac", getattr(tp, "q_irr_frac", None)),
+            ("kvecs_asints", getattr(sym, "kvecs_asints", None)),
+            ("q_irr_kgrid_int", getattr(sym, "q_irr_kgrid_int", None)),
+            ("sym_irr_idx_q", getattr(sym, "irr_idx_q", None)),
+            ("sym_mats_k", getattr(sym, "sym_mats_k", None)),
+            ("sym_matrices", getattr(sym, "sym_matrices", None)),
+            ("translations", getattr(sym, "translations", None)),
+        ):
+            if val is None:
+                parts.append((label, None))
+            else:
+                arr = np.ascontiguousarray(val)
+                digest = hashlib.blake2b(arr.view(np.uint8), digest_size=16).digest()
+                parts.append((label, arr.shape, str(arr.dtype), digest))
+        self._key = tuple(parts)
+        self._hash = hash(self._key)
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        return isinstance(other, _HashableUnfoldSpec) and self._key == other._key
+
+
+@lru_cache(maxsize=16)
+def _build_unfold_lr_channels_kernel(
+    mesh_xy: Mesh,
+    coarse_grid: tuple[int, int, int],
+    n_qi: int,
+    carrier: int,
+    spec: _HashableUnfoldSpec,
+):
+    """Cached ``lax.scan`` LR-channel unfold kernel (O(1) compile size independent of ``n_L``)."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import unfold_isdf_one_leg
+
+    mu3 = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+    col_sh = NamedSharding(mesh_xy, P(None, "x"))
+    sym, tp = spec.sym, spec.tp
+    zero_gvec = np.zeros((int(n_qi), 3), dtype=np.int32)
+
+    @partial(jax.jit, out_shardings=mu3)
+    def _unfold_all_channels(ft_in, g_tau_phase):
+        ft_l = jnp.swapaxes(ft_in, 0, 1)  # (n_L, n_qi, carrier)
+
+        def _one_channel(_, ft_a):
+            row = unfold_isdf_one_leg(
+                jax.lax.with_sharding_constraint(ft_a, col_sh),
+                source_gvec_components=zero_gvec,
+                sym=sym, sym_idx=tp.sym_idx_q, sym_perm=tp.sym_perm,
+                L_table=tp.L_table, q_irr_frac=tp.q_irr_frac,
+                kgrid=coarse_grid, mesh_xy=mesh_xy,
+                component_action="scalar",
+            )
+            return None, row
+
+        _, unfolded_l = jax.lax.scan(_one_channel, None, ft_l)
+        return jnp.swapaxes(unfolded_l, 0, 1) * g_tau_phase[:, :, None]
+
+    return _unfold_all_channels
+
+
 def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
     """W0_lr's F̃ and P from the q wedge onto the full coarse zone (flat fft order).
 
@@ -1257,8 +1354,7 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
     """
     from ffi import _services
     _services.ensure_on_path()
-    from symmetry_maps import (bgw_integer_q_to_fractional, tau_phase_row,
-                               unfold_isdf_one_leg)
+    from symmetry_maps import bgw_integer_q_to_fractional, tau_phase_row
     from common.collectives import device_put_process_local
 
     t = lr["tables"]
@@ -1274,29 +1370,33 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
         nq = int(n_qi)
     else:
         tp = t.padded(carrier)
-        col_sh = NamedSharding(mesh_xy, P(None, "x"))
         ft_arr = lr["Ft"]
         ft_dev = (ft_arr if isinstance(ft_arr, jax.Array)
                   else device_put_process_local(ft_arr, mu3))
         gvecs_all = np.asarray(lr["gvec"], dtype=np.int32)
-
-        @partial(jax.jit, out_shardings=mu3)
-        def _unfold_all_channels(ft_in):
-            # Fuse all n_L channels into ONE XLA compile so the common q·L
-            # phases and output reshard are shared across channels.
-            rows = [
-                unfold_isdf_one_leg(
-                    jax.lax.with_sharding_constraint(ft_in[:, a], col_sh),
-                    source_gvec_components=gvecs_all[:, a],
-                    sym=sym, sym_idx=tp.sym_idx_q, sym_perm=tp.sym_perm,
-                    L_table=tp.L_table, q_irr_frac=tp.q_irr_frac,
-                    kgrid=tuple(coarse_grid), mesh_xy=mesh_xy,
-                    component_action="scalar")
-                for a in range(n_L)
-            ]
-            return jnp.stack(rows, axis=1)
-
-        Ft = _unfold_all_channels(ft_dev)                                   # (nq, n_L, μ_pad)
+        S_all_u = np.asarray(sym.sym_mats_k, dtype=np.int64)
+        n_sp_u = int(np.asarray(sym.sym_matrices).shape[0])
+        tau_u = np.asarray(sym.translations, dtype=np.float64)
+        idx_u = np.asarray(sym.irr_idx_q, dtype=np.int32)
+        rows_u = np.asarray(tp.sym_idx_q, dtype=np.int32)
+        nq_u = int(idx_u.shape[0])
+        s_sp_u = rows_u % n_sp_u
+        tau_rows_u = tau_u[s_sp_u]
+        has_tau_u = np.any(np.abs(tau_rows_u) > 1e-12, axis=1)
+        g_tau_phase = np.ones((nq_u, n_L), dtype=np.complex128)
+        if np.any(has_tau_u):
+            G_parent = gvecs_all[idx_u[has_tau_u]].astype(np.float64)
+            S_sub = S_all_u[s_sp_u[has_tau_u]].astype(np.float64)
+            rot_G = np.einsum("qij,qaj->qai", S_sub, G_parent)
+            ph = np.exp(-1j * np.einsum("qai,qi->qa", rot_G, tau_rows_u[has_tau_u]))
+            trs_sub = rows_u[has_tau_u] >= n_sp_u
+            g_tau_phase[has_tau_u] = np.where(trs_sub[:, None], np.conj(ph), ph)
+        g_tau_dev = device_put_process_local(g_tau_phase, NamedSharding(mesh_xy, P()))
+        unfold_fn = _build_unfold_lr_channels_kernel(
+            mesh_xy, tuple(int(x) for x in coarse_grid), int(n_qi), int(carrier),
+            _HashableUnfoldSpec(sym, tp),
+        )
+        Ft = unfold_fn(ft_dev, g_tau_dev)                                   # (nq, n_L, μ_pad)
         nq = Ft.shape[0]
         q_src = tp.q_irr_frac
 
@@ -1353,6 +1453,10 @@ def _unfold_lr_channels(lr, sym, *, coarse_grid, n_rmu, n_rmu_pad, mesh_xy):
         vf[iq] = np.asarray(lr["v"][p])[order]
     Ft = _sjit(_reorder_lr_op, mu3)(Ft, device_put_process_local(orders, NamedSharding(mesh_xy, P())))
     return Ft, Pf, vf, K_full, q_full
+
+
+_unfold_lr_channels.cache_info = _build_unfold_lr_channels_kernel.cache_info
+_unfold_lr_channels.cache_clear = _build_unfold_lr_channels_kernel.cache_clear
 
 
 def _lr_row_faces(A, n_mu: int, mesh_xy):

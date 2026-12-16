@@ -3279,7 +3279,6 @@ def _build_checked_head_dipole_operand(args, data, nk, nc_pad, nv_pad, n_val, n_
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
-    check_solver_flags(_deck_settings_with_runtime(ap, args), args)
 
     report_path = os.path.abspath(
         args.report_file if args.report_file else args.out_prefix + ".out")
@@ -3329,6 +3328,10 @@ def main(argv=None):
             timers["imports_and_runtime"] = _pre_main
             t_wall -= _pre_main
         t_prologue = time.time()
+        # Parse deck settings & WFN spin header INSIDE RunSession/prologue so
+        # HDF5 open latency is billed to input-read/prologue rather than
+        # imports_and_runtime.
+        check_solver_flags(deck_settings(ap, args), args)
 
         # Rank-0 I/O guard.  In a multi-node run (one process per GPU) the file
         # writes (.dat / .png) and progress prints must run on process 0 ONLY —

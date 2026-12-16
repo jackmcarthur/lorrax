@@ -731,16 +731,21 @@ def _algebra(n_block, capacity, vector_shape, sharding, paired=True):
     sign = None if paired else jnp.asarray([1.0, -1.0]).reshape((1, 2) + (1,) * (len(vector_shape) - 1))
 
     def extend(W, MW, Pb, MPb, m, rank):
-        """Store ``rank`` new rows at ``m`` and return the new panels
-        ``W[:m+rank]^H MP``, ``W[:m+rank]^H P`` (capacity, 2 n_block) and, a
-        third time, the second.  Unpaired: ``W^H K P``, ``W^H Sigma P`` and
-        ``W^H P``."""
+        """Store ``rank`` new rows at ``m`` and return the new panels packed
+        into one replicated ``(2|3, capacity, 2 n_block)`` array:
+        ``[W[:m+rank]^H MP, W[:m+rank]^H P]`` (unpaired:
+        ``[W^H K P, W^H Sigma P, W^H P]``)."""
         m, rank = jnp.asarray(m, jnp.int32), jnp.asarray(rank, jnp.int32)
         W, MW = basis.store(W, MW, Pb, MPb, m, rank)
         W, MW = basis.constrain(W), basis.constrain(MW)
         overlap = basis.gram(W, Pb, m + rank)
-        metric = overlap if paired else basis.gram(W, blockp.constrain(Pb * sign), m + rank)
-        return W, MW, basis.gram(W, MPb, m + rank), metric, overlap
+        pm = basis.gram(W, MPb, m + rank)
+        if paired:
+            panels = jnp.stack([pm, overlap], axis=0)
+        else:
+            metric = basis.gram(W, blockp.constrain(Pb * sign), m + rank)
+            panels = jnp.stack([pm, metric, overlap], axis=0)
+        return W, MW, panels
 
     def restart(W, MW, Qc, m, r, template):
         """Rows ``[0, r)`` of the buffers become ``Q^T W`` and ``Q^T M W``, Eq. (7)."""
@@ -764,7 +769,7 @@ def _algebra(n_block, capacity, vector_shape, sharding, paired=True):
         buffers=jit(buffers, (sharding, sharding)),
         first=jit(first, (sharding, rep)),
         ortho=jit(ortho, (sharding, rep), donate=(1,)),
-        extend=jit(extend, (sharding, sharding, rep, rep, rep), donate=(0, 1)),
+        extend=jit(extend, (sharding, sharding, rep), donate=(0, 1)),
         restart=jit(restart, (sharding, sharding), donate=(0, 1)),
         sigma_gram=jit(sigma_gram, rep),
         jit=jit)
@@ -798,41 +803,55 @@ def _operator_kernels(alg, apply_pair, precondition, n_block, vector_shape, shar
     tail = (1,) * len(half_shape)
     x_sharding = sharding if paired else x_sharding
 
-    def ritz_pencil(data, W, KW, Cc, omega, m, template):
+    def ritz_pencil(data, W, KW, Cc_om, m, template):
         """Eq. (8): ``z = sum_j c_j v_j``, ``H z = Sigma K z``, the residual
         and ONE correction row per root, the pair ``[t_X; t_Y]``."""
         m = jnp.asarray(m, jnp.int32)
+        Cc, omega = Cc_om[:-1], Cc_om[-1, :nb]
         comb, kcomb = basis.reconstruct(W, KW, Cc, m, template)
         X, Y = comb[:nb, 0], comb[:nb, 1]
         HX, HY = kcomb[:nb, 0], -kcomb[:nb, 1]
         om = omega.reshape((nb,) + tail)
         RX, RY = HX - om * X, HY - om * Y
-        r2 = jnp.sum(jnp.abs(RX) ** 2, axis=axes) + jnp.sum(jnp.abs(RY) ** 2, axis=axes)
-        z2 = jnp.sum(jnp.abs(X) ** 2, axis=axes) + jnp.sum(jnp.abs(Y) ** 2, axis=axes)
+        # Pack r2 and z2 into one complex128 reduction (1 all-reduce instead of 4;
+        # lax.complex avoids 1j*inf -> NaN cross-channel pollution).
+        r2_loc = RX.real * RX.real + RX.imag * RX.imag + RY.real * RY.real + RY.imag * RY.imag
+        z2_loc = X.real * X.real + X.imag * X.imag + Y.real * Y.real + Y.imag * Y.imag
+        rz = jnp.sum(jax.lax.complex(r2_loc, z2_loc), axis=axes)
+        r2, z2 = rz.real, rz.imag
         resid = jnp.where(z2 > 0, jnp.sqrt(r2 / jnp.where(z2 > 0, z2, 1.0)), jnp.inf)
         tX, tY = correct(data, RX, RY, omega, X, Y)
-        n2 = jnp.sum(jnp.abs(tX) ** 2, axis=axes) + jnp.sum(jnp.abs(tY) ** 2, axis=axes)
+        n2 = jnp.sum(
+            tX.real * tX.real + tX.imag * tX.imag + tY.real * tY.real + tY.imag * tY.imag,
+            axis=axes,
+        )
         scale = (1.0 / jnp.sqrt(jnp.maximum(n2, 1e-300))).reshape((nb,) + tail)
         t = jnp.stack([tX * scale, tY * scale], axis=1)
         Pc = blockp.constrain(jnp.concatenate([t, jnp.zeros_like(t)], axis=0))
         return X, Y, Pc, resid
 
-    def ritz(data, W, MW, Cc, omega, m, template):
+    def ritz(data, W, MW, Cc_om, m, template):
         m = jnp.asarray(m, jnp.int32)
+        Cc, omega = Cc_om[:-1], Cc_om[-1, :nb]
         comb, hcomb = basis.reconstruct(W, MW, Cc, m, template)
         X, Y = comb[:nb], jnp.conj(comb[nb:])                    # Eq. (4)
         HX, HY = hcomb[:nb], -jnp.conj(hcomb[nb:])               # H z = sum_j c_j [M w_j; -conj(M w_j)]
         om = omega.reshape((nb,) + tail)
         RX, RY = HX - om * X, HY - om * Y                        # Eq. (5)
-        r2 = jnp.sum(jnp.abs(RX) ** 2, axis=axes) + jnp.sum(jnp.abs(RY) ** 2, axis=axes)
-        z2 = jnp.sum(jnp.abs(X) ** 2, axis=axes) + jnp.sum(jnp.abs(Y) ** 2, axis=axes)
+        r2_loc = RX.real * RX.real + RX.imag * RX.imag + RY.real * RY.real + RY.imag * RY.imag
+        z2_loc = X.real * X.real + X.imag * X.imag + Y.real * Y.real + Y.imag * Y.imag
+        rz = jnp.sum(jax.lax.complex(r2_loc, z2_loc), axis=axes)
+        r2, z2 = rz.real, rz.imag
         resid = jnp.where(z2 > 0, jnp.sqrt(r2 / jnp.where(z2 > 0, z2, 1.0)), jnp.inf)
         tX, tY = correct(data, RX, RY, omega, X, Y)
         # Eq. (6): the two real-form components of [t_X; t_Y].  One real scale
         # per root: the relative size of t_X and t_Y is information.
         a = tX + jnp.conj(tY)
         b = -1j * (tX - jnp.conj(tY))
-        n2 = jnp.sum(jnp.abs(tX) ** 2, axis=axes) + jnp.sum(jnp.abs(tY) ** 2, axis=axes)
+        n2 = jnp.sum(
+            tX.real * tX.real + tX.imag * tX.imag + tY.real * tY.real + tY.imag * tY.imag,
+            axis=axes,
+        )
         scale = (1.0 / jnp.sqrt(jnp.maximum(n2, 1e-300))).reshape((nb,) + tail)
         Pc = blockp.constrain(jnp.concatenate([a * scale, b * scale], axis=0))
         return X, Y, Pc, resid
@@ -1197,20 +1216,19 @@ def sp_davidson(
     Mr, S = np.zeros((cap, cap), kind), np.zeros((cap, cap), kind)
     track = dict(metric_asym=0.0, orth_err=0.0)
 
-    def add_panels(pm, ps, po, m, rank):
+    def add_panels(panels, m, rank):
         """The new rows and columns of ``M_r = Re(W^H M W)`` and ``S = Im(W^H W)``
         (unpaired: of ``G = V^H K V`` and ``St = V^H Sigma V``); returns False
-        on a non-finite panel."""
+        on a non-finite panel (single contiguous D2H transfer)."""
+        panels_h = np.asarray(_gather_replicated_tree(panels))
         if paired:
-            pm_h, po_h = _gather_replicated_tree((pm, po))
-            pm = np.asarray(pm_h)[:m + rank, :rank]
-            po = np.asarray(po_h)[:m + rank, :rank]
+            pm = panels_h[0, :m + rank, :rank]
+            po = panels_h[1, :m + rank, :rank]
             ps = po
         else:
-            pm_h, ps_h, po_h = _gather_replicated_tree((pm, ps, po))
-            pm = np.asarray(pm_h)[:m + rank, :rank]
-            ps = np.asarray(ps_h)[:m + rank, :rank]
-            po = np.asarray(po_h)[:m + rank, :rank]
+            pm = panels_h[0, :m + rank, :rank]
+            ps = panels_h[1, :m + rank, :rank]
+            po = panels_h[2, :m + rank, :rank]
         if not (np.all(np.isfinite(pm)) and np.all(np.isfinite(ps))):
             return False
         if paired:
@@ -1245,8 +1263,8 @@ def sp_davidson(
     else:
         MPb = apply_rows(Pb, MPb, rank)
         calls = calls_start = call_weight * rank
-        W, MW, pm, ps, po = alg.extend(W, MW, Pb, MPb, np.int32(0), np.int32(rank))
-        if add_panels(pm, ps, po, 0, rank):
+        W, MW, panels = alg.extend(W, MW, Pb, MPb, np.int32(0), np.int32(rank))
+        if add_panels(panels, 0, rank):
             m = rank
         else:
             status = NONFINITE
@@ -1321,10 +1339,14 @@ def sp_davidson(
             n_tested = min(nb, n_special + n_test)
 
             # ── Ritz vectors, residuals, the gate, Eqs. (4)-(5) ──────────────
-            # (capacity, 2 n_block): [C, conj C] combine the paired form's rows;
-            # the unpaired Ritz pairs are the first n_block combinations.
-            Cc = np.concatenate([C, np.conj(C) if paired else np.zeros_like(C)], axis=1)
-            X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc), device(om), np.int32(m), Pb)
+            # (capacity + 1, 2 n_block): pack [C, conj C] and omega into ONE H2D
+            # transfer per iteration (unpaired: [C, 0] + omega).
+            Cc_om = np.empty((cap + 1, nb2), dtype=np.complex128)
+            Cc_om[:cap, :nb] = C
+            Cc_om[:cap, nb:] = np.conj(C) if paired else 0.0
+            Cc_om[cap, :nb] = om
+            Cc_om[cap, nb:] = 0.0
+            X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc_om), np.int32(m), Pb)
             resid = host(res)
             omega = np.where(present, om, np.inf)
             if not np.all(np.isfinite(resid[present])):
@@ -1380,8 +1402,8 @@ def sp_davidson(
                 break
             MPb = apply_rows(Pb, MPb, rank)
             calls += call_weight * rank
-            W, MW, pm, ps, po = alg.extend(W, MW, Pb, MPb, np.int32(m), np.int32(rank))
-            if not add_panels(pm, ps, po, m, rank):
+            W, MW, panels = alg.extend(W, MW, Pb, MPb, np.int32(m), np.int32(rank))
+            if not add_panels(panels, m, rank):
                 status = NONFINITE
                 break
             m += rank

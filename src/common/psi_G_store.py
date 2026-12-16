@@ -1497,6 +1497,7 @@ def load_parent_psi_G(
     on_chunk=None,
     on_g_chunk=None,
     on_g_chunk_observe=None,
+    on_face_accs=None,
     placement: str = "device",
     store_conj: bool = False,
     bispinor: bool = False,
@@ -2012,8 +2013,17 @@ def load_parent_psi_G(
                 if on_g_chunk is not None:
                     g_box = [g_chunk]
                     del g_chunk
-                    on_g_chunk(lo, wc, g_box)
-                    g_box.clear()
+                    if on_face_accs is not None and with_faces:
+                        on_face_accs(tuple(
+                            accs[i] if single_face else accs[2 * i]
+                            for i in range(len(fam_specs))
+                        ))
+                    try:
+                        on_g_chunk(lo, wc, g_box)
+                    finally:
+                        if on_face_accs is not None and with_faces:
+                            on_face_accs(None)
+                        g_box.clear()
                     g_chunk = None
                     if with_faces:
                         pending = accs

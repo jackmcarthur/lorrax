@@ -37,7 +37,19 @@ def _unfenced(name, *, sync_ranks=True):
 _band_fence = _unfenced
 
 
-@jax.jit
+@lru_cache(maxsize=1)
+def _tangential_weights_jit():
+    def _eval_tangential_weights(poles2, intervals, E_ref_B, t_node):
+        columns = jnp.arange(poles2.shape[1])[None, :]
+        selected = ((columns >= intervals[:, :1])
+                    & (columns < intervals[:, 1:]))
+        omega = jnp.sqrt(jnp.where(selected, poles2, 1.0))
+        phase = jnp.where(selected, omega - E_ref_B, 0.0)
+        return jnp.where(
+            selected, jnp.exp(-1j * phase * t_node) / (2.0 * omega), 0.0j)
+    return jax.jit(_eval_tangential_weights)
+
+
 def _tangential_weights(poles2, intervals, E_ref_B, t_node):
     """Causal residue weights exp[-i(Ω-Eref)τ]/(2Ω), DESIGN §3.4.
 
@@ -46,16 +58,21 @@ def _tangential_weights(poles2, intervals, E_ref_B, t_node):
     Ry^-1. Padding is made harmless before exponentiation, including at
     complex Laplace nodes. Evaluation η belongs to the existing rule only.
     """
-    columns = jnp.arange(poles2.shape[1])[None, :]
-    selected = ((columns >= intervals[:, :1])
-                & (columns < intervals[:, 1:]))
-    omega = jnp.sqrt(jnp.where(selected, poles2, 1.0))
-    phase = jnp.where(selected, omega - E_ref_B, 0.0)
-    return jnp.where(
-        selected, jnp.exp(-1j * phase * t_node) / (2.0 * omega), 0.0j)
+    return _tangential_weights_jit()(poles2, intervals, E_ref_B, t_node)
 
 
-@jax.jit
+@lru_cache(maxsize=1)
+def _tangential_omega0_weights_jit():
+    def _eval_tangential_omega0_weights(poles2, intervals, E_ref_B, t_node):
+        del E_ref_B, t_node
+        columns = jnp.arange(poles2.shape[1])[None, :]
+        selected = ((columns >= intervals[:, :1])
+                    & (columns < intervals[:, 1:]))
+        return jnp.where(selected, -0.5 / jnp.where(selected, poles2, 1.0),
+                         0.0).astype(jnp.complex128)
+    return jax.jit(_eval_tangential_omega0_weights)
+
+
 def _tangential_omega0_weights(poles2, intervals, E_ref_B, t_node):
     """The causal branch at omega = 0: 1/(2 Omega (0 - Omega)) = -1/(2 Lambda).
 
@@ -64,12 +81,7 @@ def _tangential_omega0_weights(poles2, intervals, E_ref_B, t_node):
     evaluated at the one frequency the static restart W0 needs. Same
     signature, so the synthesis binds either; Eref and tau are unused.
     """
-    del E_ref_B, t_node
-    columns = jnp.arange(poles2.shape[1])[None, :]
-    selected = ((columns >= intervals[:, :1])
-                & (columns < intervals[:, 1:]))
-    return jnp.where(selected, -0.5 / jnp.where(selected, poles2, 1.0),
-                     0.0).astype(jnp.complex128)
+    return _tangential_omega0_weights_jit()(poles2, intervals, E_ref_B, t_node)
 
 
 # Kernel lessons: the W(tau) synthesis b d(tau) b^dagger and its transposes (numbers: sandbox
@@ -485,6 +497,31 @@ def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
     )
 
 
+def _pack_xla_segments(segments: tuple) -> tuple[tuple[tuple[int, int], ...], tuple]:
+    """Group ``(seg_lo, seg_hi, members)`` segments by ``len(members)`` into traced tables.
+
+    Returns ``(seg_shapes, seg_tables)`` where ``seg_shapes`` carries only
+    structural ``(q_seg, n_grp)`` tuples (never concrete ``seg_lo``/``seg_hi``
+    or member indices) so identical-shape segments fold into one ``lax.fori_loop``
+    and distinct panels with matching segment widths share ONE compiled kernel.
+    """
+    groups: dict[int, list[tuple[int, int, tuple[int, ...]]]] = {}
+    for seg_lo, seg_hi, members in segments:
+        mems = tuple(int(p) for p in members)
+        groups.setdefault(len(mems), []).append((int(seg_lo), int(seg_hi), mems))
+    seg_shapes = tuple((int(q_seg), len(items)) for q_seg, items in groups.items())
+    seg_tables: list[np.ndarray] = []
+    for _q_seg, items in groups.items():
+        bounds_np = np.ascontiguousarray(
+            [(lo, hi) for lo, hi, _ in items], dtype=np.int32
+        )
+        sels_np = np.ascontiguousarray(
+            [mems for _, _, mems in items], dtype=np.int32
+        )
+        seg_tables.extend((bounds_np, sels_np))
+    return seg_shapes, tuple(seg_tables)
+
+
 def _make_lg_local_fn(
     R_i: int,
     S_nu_i: int,
@@ -495,7 +532,7 @@ def _make_lg_local_fn(
     has_fixed: bool,
     nsp: int,
     b_eff: int,
-    segments: tuple,
+    seg_shapes: tuple,
 ):
     """Build the shard-local LG projection body shared by traced and closed realizers."""
     from ffi import lg_project as _lg_ffi
@@ -587,7 +624,7 @@ def _make_lg_local_fn(
     # "xla": test reference under ffi.lg_project.xla_reference() (or FFI-less CPU)
     def _local(*args):
         plus, partner, s, lo, hi, cs, clo, chi = _unpack(args[:-1])
-        wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = args[-1]
+        wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d, *seg_tbls = args[-1]
         if partner_is_untransposed:
             on_diag = jax.lax.axis_index("x") == jax.lax.axis_index("y")
             partner = jnp.where(on_diag, plus, partner).swapaxes(-1, -2)
@@ -606,50 +643,65 @@ def _make_lg_local_fn(
         ml, nl_cur = int(plus.shape[1]), int(plus.shape[2])
         cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
         totals = (jnp.zeros_like(plus),) * 2
-        for seg_lo, seg_hi, members in segments:
-            whole = len(members) == b_eff
-            sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
-            sub_plus = plus if whole else plus[sel]
-            sub_partner = partner if whole else partner[sel]
-            seg_ops_a = ops_d[seg_lo:seg_hi] if whole else ops_d[seg_lo:seg_hi, sel]
-            seg_valid_a = (valid_d[seg_lo:seg_hi] if whole else valid_d[seg_lo:seg_hi, sel]).astype(rdtype)
-            seg_q_a = qfrac_d if whole else qfrac_d[sel]
-            seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
-            seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
-            seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
-            q_seg = int(sub_plus.shape[0])
+        for g_idx, (q_seg, n_grp) in enumerate(seg_shapes):
+            bounds_g = seg_tbls[2 * g_idx]
+            sels_g = seg_tbls[2 * g_idx + 1]
+            whole = (q_seg == b_eff)
 
-            def step(step_idx, accs, sub_plus=sub_plus, sub_partner=sub_partner,
-                     seg_ops_a=seg_ops_a, seg_valid_a=seg_valid_a,
-                     seg_phx=seg_phx, seg_phy=seg_phy, q_seg=q_seg):
-                rows_op, weight = seg_ops_a[step_idx], seg_valid_a[step_idx]
-                anti = rows_op >= nsp
-                phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
-                p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
-                p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
-                src_x = lx_use[rows_op]
-                src_y = ly_use[rows_op]
-                flat_src = (src_x[:, :, None] * nl_cur + src_y[:, None, :]).reshape(q_seg, -1)
-                out = []
-                for transposed, acc in zip((False, True), accs):
-                    source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
-                              else jnp.where(anti[:, None, None], sub_partner, sub_plus))
-                    transformed = jnp.take_along_axis(
-                        source.reshape(q_seg, -1), flat_src, axis=1,
-                        mode="promise_in_bounds").reshape(q_seg, ml, nl_cur)
-                    if transposed:
-                        transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
-                    else:
-                        transformed = (p_x[:, :, None] * transformed) * p_y[:, None, :]
-                    out.append(acc + weight[:, None, None] * transformed)
-                return tuple(out)
+            def _run_seg(s_i, cur_totals, bounds_g=bounds_g, sels_g=sels_g,
+                         whole=whole, q_seg=q_seg):
+                seg_lo, seg_hi = bounds_g[s_i, 0], bounds_g[s_i, 1]
+                sel = None if whole else sels_g[s_i]
+                sub_plus = plus if whole else plus[sel]
+                sub_partner = partner if whole else partner[sel]
+                seg_q_a = qfrac_d if whole else qfrac_d[sel]
 
-            if whole:
-                totals = jax.lax.fori_loop(0, seg_hi - seg_lo, step, totals, unroll=1)
+                def step(step_idx, accs):
+                    rows_op = ops_d[step_idx] if whole else ops_d[step_idx, sel]
+                    weight = (valid_d[step_idx] if whole else valid_d[step_idx, sel]).astype(rdtype)
+                    anti = rows_op >= nsp
+                    phase_x = jnp.exp(
+                        2j * jnp.pi * jnp.einsum("qi,qmi->qm", seg_q_a, wx_all[rows_op])
+                    ).astype(cdtype)
+                    phase_y = jnp.exp(
+                        2j * jnp.pi * jnp.einsum("qi,qni->qn", seg_q_a, wy_all[rows_op])
+                    ).astype(cdtype)
+                    phase_x, phase_y = jax.lax.optimization_barrier((phase_x, phase_y))
+                    p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
+                    p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
+                    src_x = lx_use[rows_op]
+                    src_y = ly_use[rows_op]
+                    flat_src = (src_x[:, :, None] * nl_cur + src_y[:, None, :]).reshape(q_seg, -1)
+                    out = []
+                    for transposed, acc in zip((False, True), accs):
+                        source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
+                                  else jnp.where(anti[:, None, None], sub_partner, sub_plus))
+                        transformed = jnp.take_along_axis(
+                            source.reshape(q_seg, -1), flat_src, axis=1,
+                            mode="promise_in_bounds").reshape(q_seg, ml, nl_cur)
+                        if transposed:
+                            transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
+                        else:
+                            transformed = (p_x[:, :, None] * transformed) * p_y[:, None, :]
+                        out.append(acc + weight[:, None, None] * transformed)
+                    return tuple(out)
+
+                if whole:
+                    return jax.lax.fori_loop(seg_lo, seg_hi, step, cur_totals, unroll=1)
+                parts = jax.lax.fori_loop(
+                    seg_lo, seg_hi, step, tuple(t[sel] for t in cur_totals), unroll=1
+                )
+                return tuple(
+                    t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
+                    for t, v in zip(cur_totals, parts)
+                )
+
+            if n_grp == 1:
+                totals = _run_seg(jnp.int32(0), totals)
             else:
-                parts = jax.lax.fori_loop(0, seg_hi - seg_lo, step, tuple(t[sel] for t in totals), unroll=1)
-                totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
-                               for t, v in zip(totals, parts))
+                totals = jax.lax.fori_loop(
+                    jnp.int32(0), jnp.int32(n_grp), _run_seg, totals, unroll=1
+                )
         if has_fixed:
             w_out, wt_out = totals
             avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
@@ -671,14 +723,15 @@ def _compiled_traced_lg_kernel(
     has_fixed: bool,
     nsp: int,
     b_eff: int,
-    segments: tuple,
+    seg_shapes: tuple,
     tbl_specs: tuple,
 ):
     """Cached ``jax.jit(shard_map(...))`` LG realizer kernel for traced-table execution.
 
-    Closes over structural shapes/modes ONLY (zero host table arrays), so all
-    panels and SC maps sharing ``(mesh_xy, R_i, S_nu_i, mode, ...)`` reuse ONE
-    compiled XLA executable with zero re-tracing.
+    Closes over structural shapes/modes ONLY (zero host table arrays, zero
+    per-panel concrete segment bounds/indices), so all panels and SC maps
+    sharing ``(mesh_xy, R_i, S_nu_i, mode, ...)`` reuse ONE compiled XLA
+    executable with zero re-tracing.
     """
     from jax import shard_map
 
@@ -689,7 +742,7 @@ def _compiled_traced_lg_kernel(
     )
     _local = _make_lg_local_fn(
         R_i, S_nu_i, is_window, col_args, mode,
-        partner_is_untransposed, has_fixed, nsp, b_eff, segments)
+        partner_is_untransposed, has_fixed, nsp, b_eff, seg_shapes)
     return jax.jit(shard_map(
         _local, mesh=mesh_xy, in_specs=(*base_in, tbl_specs),
         out_specs=(spec, spec), check_vma=False))
@@ -749,13 +802,13 @@ def _build_tangential_lg_realizer(
     )
 
     def _wrap(mode, tbl_host, tbl_specs, *, is_id: bool = False, raw_partner: bool = False,
-              uses_ffi: bool = False, nsp: int = 0, segments: tuple = ()):
+              uses_ffi: bool = False, nsp: int = 0, seg_shapes: tuple = ()):
         has_fixed_k = False if mode in ("identity", "ffi_full", "ffi_win") else has_fixed
         if traced_tables:
             kfn = _compiled_traced_lg_kernel(
                 mesh_xy, R_i, S_nu_i, is_window, col_args, mode,
-                raw_partner, has_fixed_k, nsp, b_eff, segments, tbl_specs)
-            kkey = (mode, R_i, S_nu_i, is_window, col_args, raw_partner, has_fixed_k, nsp, b_eff, segments, tbl_specs)
+                raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs)
+            kkey = (mode, R_i, S_nu_i, is_window, col_args, raw_partner, has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs)
 
             def _bound(*args):
                 return kfn(*args)
@@ -771,13 +824,13 @@ def _build_tangential_lg_realizer(
             return _bound
 
         ckey = (mesh_xy, m, R_i, S_nu_i, is_window, col_args, mode, raw_partner,
-                has_fixed_k, nsp, b_eff, segments, tbl_specs, _static_key(tbl_host))
+                has_fixed_k, nsp, b_eff, seg_shapes, tbl_specs, _static_key(tbl_host))
         cached = _CLOSED_LG_REALIZER_CACHE.get(ckey)
         if cached is not None:
             return cached
         local_fn = _make_lg_local_fn(
             R_i, S_nu_i, is_window, col_args, mode,
-            raw_partner, has_fixed_k, nsp, b_eff, segments)
+            raw_partner, has_fixed_k, nsp, b_eff, seg_shapes)
 
         def _closed(*args):
             x_idx, y_idx = jax.lax.axis_index("x"), jax.lax.axis_index("y")
@@ -917,14 +970,16 @@ def _build_tangential_lg_realizer(
     if b > 0:
         qfrac_pad[:b] = qfrac_f64
     segments = _lg_segments(counts_eff, tile_bytes=max(16, 16 * R_i * S_nu_i))
-    xla_host = (wraps_dev, wraps_dev, local_x_np, local_y_np, ops, valid, qfrac_pad, fm_arr)
+    seg_shapes, seg_tables = _pack_xla_segments(segments)
+    xla_host = (wraps_dev, wraps_dev, local_x_np, local_y_np, ops, valid, qfrac_pad, fm_arr, *seg_tables)
     xla_specs = (
         P(None, "x", None), P(None, "y", None),
         P(None, "x"), P(None, "y"),
         P(), P(), P(), P(),
+        *((P(),) * len(seg_tables)),
     )
     return _wrap("xla", xla_host, xla_specs, raw_partner=partner_is_untransposed,
-                 nsp=nsp, segments=segments)
+                 nsp=nsp, seg_shapes=seg_shapes)
 
 
 def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
@@ -993,19 +1048,20 @@ def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None, axis="x")
 @lru_cache(maxsize=32)
 def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int):
     """Cached rank-local Y-axis slicer for outer ``c``-slab tangential column factors ``b_Y``."""
+    from jax import shard_map
     sc = int(S_cols)
     ax = int(axis)
 
-    @jax.jit
-    def _slice(arr, cs):
-        def _local(a, c0):
-            return jax.lax.dynamic_slice_in_dim(a, c0, sc, axis=ax)
-        return jax.shard_map(
-            _local, mesh=mesh_xy, in_specs=(spec, P()), out_specs=spec,
-            check_vma=False,
-        )(arr, cs)
+    def _local_slice_col_factor(a, c0):
+        return jax.lax.dynamic_slice_in_dim(a, c0, sc, axis=ax)
 
-    return _slice
+    return jax.jit(
+        shard_map(
+            _local_slice_col_factor, mesh=mesh_xy,
+            in_specs=(spec, P()), out_specs=spec, check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
 
 
 def synthesize_tangential_slab(

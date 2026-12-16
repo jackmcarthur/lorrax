@@ -93,8 +93,8 @@ def test_response_pencils_buckets_coulomb_stats_algebra_and_reciprocity(mesh2x2,
     from symmetry_maps import QirrOperator, QirrTables
     import inspect
 
-    # W18 tuned constants & power-of-2 buckets
-    assert _SUBSPACE_EIGH_MIN_N == 512
+    # W18/W36 tuned constants & power-of-2 buckets
+    assert _SUBSPACE_EIGH_MIN_N == 1024
     assert "len(_CHARGE_KCONV) >= 4" in inspect.getsource(w_isdf._charge_window_kconv)
     assert _HOST_PENCIL_MAX_SIZE == 256
     assert (_bucket_extent(200), _bucket_extent(400), _bucket_extent(800), _bucket_extent(1460), _bucket_extent(2000)) == (256, 512, 1024, 2048, 2048)

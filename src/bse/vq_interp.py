@@ -2992,6 +2992,152 @@ def refit_ongrid_null(zx, rst, V_stored, kgrid_vq, mesh_xy, log_fn=log.debug,
     return out
 
 
+def _bucket_refit_ng(n_g: int, *, align: int = 256) -> int:
+    """Round ``n_g`` up to a coarse bucket so varying-``nG`` Q points share compiled executables."""
+    n = max(1, int(n_g))
+    if n <= 64:
+        return 1 << (n - 1).bit_length()
+    return ((n + align - 1) // align) * align
+
+
+@lru_cache(maxsize=32)
+def _refit_sphere_plan_cached(
+    fft_grid: tuple[int, int, int],
+    nmax: tuple[int, int, int],
+):
+    """Universal ``q``-independent ``SphereBoxPlan`` covering every fit sphere at ``zeta_cutoff``."""
+    from common.sphere_fft import SphereBoxPlan
+
+    if all(2 * n + 1 >= g for n, g in zip(nmax, fft_grid)):
+        return SphereBoxPlan.full(fft_grid)
+    supports = tuple(np.arange(-n, n + 1, dtype=np.int32) for n in nmax)
+    return SphereBoxPlan(fft_grid, supports)
+
+
+def _refit_sphere_plan(zx):
+    """Return the universal ``q``-independent ``SphereBoxPlan`` for ``zx``."""
+    Kmax = float(np.sqrt(zx["zeta_cutoff"]))
+    nmax = tuple(
+        int(np.ceil(Kmax / np.linalg.norm(zx["bvec"][i]))) + 1
+        for i in range(3)
+    )
+    fft_grid = (int(zx["nx"]), int(zx["ny"]), int(zx["nz"]))
+    return _refit_sphere_plan_cached(fft_grid, nmax)
+
+
+def _pad_refit_sphere_idx(sphere_idx_1d: np.ndarray, ng_pad: int, plan_3d) -> tuple[np.ndarray, np.ndarray]:
+    """Pad 1-D full-box ``sphere_idx`` to ``ng_pad`` and map to compact ``plan_3d`` indices + valid mask."""
+    raw = np.asarray(sphere_idx_1d, dtype=np.int32).reshape(-1)
+    ng = int(raw.size)
+    if ng > ng_pad:
+        raise ValueError(f"_pad_refit_sphere_idx: ng={ng} exceeds ng_pad={ng_pad}")
+    padded = np.full((ng_pad,), -1, dtype=np.int32)
+    padded[:ng] = raw
+    n_rtot = int(plan_3d.full_size)
+    valid = (padded >= 0) & (padded < n_rtot)
+    compact = plan_3d.compact_box_index_np(padded)
+    out_vol = int(plan_3d.bbox_size if not plan_3d.is_full else n_rtot)
+    valid = valid & (compact >= 0) & (compact < out_vol)
+    c_sph = np.where(valid, compact, 0).astype(np.int32)
+    return c_sph, valid
+
+
+def _pad_refit_v(v_j, ng_pad: int) -> np.ndarray:
+    """Zero-pad Coulomb weights ``v_j`` to ``ng_pad`` so padded G-columns contribute exact ``0.0``."""
+    arr = np.asarray(v_j).reshape(-1)
+    ng = int(arr.size)
+    if ng == ng_pad:
+        return arr
+    if ng > ng_pad:
+        raise ValueError(f"_pad_refit_v: ng={ng} exceeds ng_pad={ng_pad}")
+    out = np.zeros((ng_pad,), dtype=arr.dtype)
+    out[:ng] = arr
+    return out
+
+
+@lru_cache(maxsize=32)
+def _refit_gflat_accum_kernel(
+    mesh_xy: Mesh,
+    fft_grid: tuple[int, int, int],
+    n_mu_padded: int,
+    r_len: int,
+    ng_pad: int,
+    plan_3d,
+    tile_bytes: int,
+):
+    """Cached, shape-bucketed r-chunk -> G-flat accumulator with traced ``q`` & ``sphere_idx``.
+
+    Keeps ``qvec_frac``, compact sphere indices, and padded valid mask as traced
+    operands so every Q-point in the same ``ng_pad`` bucket shares one compiled
+    executable with zero per-Q / per-``nG`` XLA recompiles.
+    """
+    from jax import shard_map
+    from runtime.tiles import tile_units
+
+    nx, ny, nz = fft_grid
+    n_rtot = nx * ny * nz
+    out_vol = int(plan_3d.bbox_size if not plan_3d.is_full else n_rtot)
+    p_prod = int(mesh_xy.shape["x"]) * int(mesh_xy.shape["y"])
+    n_mu_local = int(n_mu_padded) // p_prod
+    cs = max(1, min(int(tile_units(n_rtot * 16, n_mu_local, cap_bytes=tile_bytes)), n_mu_local))
+    n_chunks = (n_mu_local + cs - 1) // cs
+    pad_n = n_chunks * cs - n_mu_local
+    gflat_spec = P(None, ("x", "y"), None)
+
+    @partial(
+        shard_map,
+        mesh=mesh_xy,
+        in_specs=(gflat_spec, gflat_spec, P(), P(), P(), P()),
+        out_specs=gflat_spec,
+        check_vma=False,
+    )
+    def _kernel(rchunk, gflat_acc, r0, c_sph, valid, qw):
+        rch = rchunk[0]      # (n_mu_local, r_len)
+        acc = gflat_acc[0]   # (n_mu_local, ng_pad)
+        r_idx = r0 + jnp.arange(r_len, dtype=jnp.int32)
+        ny_nz = jnp.int32(ny * nz)
+        rx = r_idx // ny_nz
+        ry = (r_idx // jnp.int32(nz)) % jnp.int32(ny)
+        rz = r_idx % jnp.int32(nz)
+        phx = jnp.exp(-2j * jnp.pi * qw[0] * (jnp.arange(nx, dtype=jnp.float64) / nx))
+        phy = jnp.exp(-2j * jnp.pi * qw[1] * (jnp.arange(ny, dtype=jnp.float64) / ny))
+        phz = jnp.exp(-2j * jnp.pi * qw[2] * (jnp.arange(nz, dtype=jnp.float64) / nz))
+        phase = (phx[rx] * phy[ry] * phz[rz])[None, :]
+
+        def _eval_chunk(sub_rch):
+            sub = sub_rch * phase
+            buf = jnp.zeros((sub.shape[0], n_rtot), dtype=sub.dtype)
+            buf = lax.dynamic_update_slice_in_dim(buf, sub, r0, axis=-1)
+            G = plan_3d.rbox_to_compact(
+                buf.reshape(sub.shape[0], nx, ny, nz),
+                norm="backward",
+                mesh=mesh_xy,
+            ).reshape(sub.shape[0], out_vol)
+            contrib = jnp.take(G, c_sph, axis=-1, mode="clip")
+            return jnp.where(valid[None, :], contrib, 0)
+
+        if n_chunks == 1:
+            return (acc + _eval_chunk(rch))[None, :, :]
+
+        if pad_n:
+            rch = jnp.pad(rch, ((0, pad_n), (0, 0)))
+            acc = jnp.pad(acc, ((0, pad_n), (0, 0)))
+
+        def _body(carry, i):
+            i0 = i * cs
+            sub_rch = lax.dynamic_slice_in_dim(rch, i0, cs, axis=0)
+            sub_acc = lax.dynamic_slice_in_dim(carry, i0, cs, axis=0)
+            return lax.dynamic_update_slice_in_dim(
+                carry, sub_acc + _eval_chunk(sub_rch), i0, axis=0), None
+
+        acc, _ = lax.scan(_body, acc, jnp.arange(n_chunks, dtype=jnp.int32), unroll=1)
+        if pad_n:
+            acc = acc[:n_mu_local]
+        return acc[None, :, :]
+
+    return jax.jit(_kernel, donate_argnums=(1,))
+
+
 def _sphere_millers(zx, qw):
     """All Miller G with |bᵀ(qw+G)|² ≤ zeta_cutoff (the fit sphere at qw)."""
     Kmax = np.sqrt(zx["zeta_cutoff"])
@@ -3383,10 +3529,10 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     n_star = int(qw_star.shape[0])
 
     x_face, gram, apply_zeta = _refit_kernels(nk, nb, ns, n_mu, mesh_xy)
-    from common.wfn_transforms import accumulate_rchunk_to_gflat
     from gw.v_q_g_flat import coulomb_gram_gflat
     from isdf.core import _factor_c_q_face
     from isdf.galerkin import iter_galerkin_rchunks
+    from runtime import tiles as _rt_tiles
     from runtime.padding import padded_mu_extent
 
     n_mu_padded = padded_mu_extent(n_mu, mesh_xy)
@@ -3395,10 +3541,14 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     rep = NamedSharding(mesh_xy, P())
     gflat_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
     v_kernel = rst.get("v_on_set", None)
+    fft_grid_t = (int(zx["nx"]), int(zx["ny"]), int(zx["nz"]))
+    plan_3d = _refit_sphere_plan(zx)
+    tile_bytes = int(_rt_tiles.TILE_BYTES)
 
     GS_all = [_sphere_millers(zx, qw_star[i]) for i in range(n_star)]
     max_ng = max(int(g.shape[1]) for g in GS_all)
-    q_bs = _refit_q_batch_size(n_star, nk, nb, n_mu, rank, max_ng, mesh_xy)
+    ng_pad = _bucket_refit_ng(max_ng)
+    q_bs = _refit_q_batch_size(n_star, nk, nb, n_mu, rank, ng_pad, mesh_xy)
 
     from common.progress import LoopProgress
     V_star = [None] * n_star
@@ -3439,7 +3589,7 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 del bundle, psi_u, c_u, psi_m_all, qm_inv_dev
                 kqs_stack_dev = None
 
-            X4_batch, B_batch, sphere_idx_batch, gflat_batch = [], [], [], []
+            X4_batch, B_batch, sph_dev_batch, qw_dev_batch, gflat_batch = [], [], [], [], []
             for j in range(b_q):
                 Xf = x_face(psi_m_batch[j], psi_dev)
                 X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
@@ -3447,9 +3597,16 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond)))
                 del Xf
                 GS_j = GS_all[b0 + j]
-                sphere_idx_batch.append(flat_idx(zx, GS_j)[None, :])
+                c_sph_j, valid_j = _pad_refit_sphere_idx(flat_idx(zx, GS_j), ng_pad, plan_3d)
+                sph_dev_batch.append((
+                    device_put_process_local(c_sph_j, rep),
+                    device_put_process_local(valid_j, rep),
+                ))
+                qw_dev_batch.append(
+                    device_put_process_local(np.asarray(qw_batch[j], dtype=np.float64), rep)
+                )
                 gflat_batch.append(jnp.zeros(
-                    (1, n_mu_padded, int(GS_j.shape[1])), jnp.complex128,
+                    (1, n_mu_padded, ng_pad), jnp.complex128,
                     device=gflat_sh))
             del psi_m_batch
             X4_stack = jnp.stack(X4_batch, axis=0)
@@ -3483,15 +3640,19 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     Z_acc_stack = contrib if Z_acc_stack is None else Z_acc_stack + contrib
                 if Z_acc_stack is None:
                     raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
+                accum_fn = _refit_gflat_accum_kernel(
+                    mesh_xy, fft_grid_t, n_mu_padded, logical_r, ng_pad, plan_3d, tile_bytes,
+                )
+                r0_dev = device_put_process_local(np.int32(int(r0)), rep)
                 for j in range(b_q):
                     zeta_chunk = apply_zeta(B_batch[j], Z_acc_stack[j])[0, :, :logical_r]
                     zeta_chunk = _pad_refit_zeta_for_gflat(
                         zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
-                    gflat_batch[j] = accumulate_rchunk_to_gflat(
-                        rchunk=zeta_chunk, gflat_acc=gflat_batch[j], mesh=mesh_xy,
-                        fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
-                        sphere_idx=sphere_idx_batch[j], qvec_frac=qw_batch[j:j + 1],
-                        norm="backward")
+                    c_sph_dev, valid_dev = sph_dev_batch[j]
+                    gflat_batch[j] = accum_fn(
+                        zeta_chunk, gflat_batch[j], r0_dev,
+                        c_sph_dev, valid_dev, qw_dev_batch[j],
+                    )
                     del zeta_chunk
                 del basis_chunk, psi_parts, psi_zeta_stored, Z_acc_stack
 
@@ -3506,10 +3667,11 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 GS_j = GS_all[b0 + j]
                 v_j = (v_kernel(qw_j, GS_j) if v_kernel is not None
                        else v_slab_on_set(zx, qw_j, GS_j))
+                v_pad = _pad_refit_v(v_j, ng_pad)
                 V_star[b0 + j] = coulomb_gram_gflat(
-                    gflat_batch[j], v_j, mesh_xy=mesh_xy,
+                    gflat_batch[j], v_pad, mesh_xy=mesh_xy,
                     n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
-            del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch
+            del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch, sph_dev_batch, qw_dev_batch
             refit_prog.step(count=b_q)
 
     if star_plan is not None:
