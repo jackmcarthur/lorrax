@@ -171,7 +171,8 @@ def _parse(argv):
         "Run TDGW with its self-energy update from the LORRAX TD-aGW model"))
     p.add_argument("config", help="TDGW toml")
     p.add_argument("--input", required=True, help="GW deck of the restart bundle")
-    p.add_argument("--zeta", default=None, help="zeta_q.h5 (default: beside the restart)")
+    p.add_argument("--zeta", default=None,
+                   help="(deprecated, ignored) Hartree reads V_bar directly from restart V_qmunu[q=0]")
     p.add_argument("--terms", choices=("both", "sex", "hartree"), default="both")
     p.add_argument("--receipt", default=None, help="JSON receipt (default: <outdir>/lorrax_model.json)")
     p.add_argument("--tda", action="store_true",

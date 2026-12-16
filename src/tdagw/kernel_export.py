@@ -136,7 +136,8 @@ def _parse(argv):
     p.add_argument("--ibndmin", type=int, required=True, help="1-based first band (TDGW)")
     p.add_argument("--ibndmax", type=int, required=True, help="1-based last band (TDGW)")
     p.add_argument("--ivbm", type=int, required=True, help="1-based valence-band maximum")
-    p.add_argument("--zeta", default=None, help="zeta_q.h5 (default: beside the restart)")
+    p.add_argument("--zeta", default=None,
+                   help="(deprecated, ignored) Hartree reads V_bar directly from restart V_qmunu[q=0]")
     p.add_argument("--terms", choices=("both", "sex", "hartree"), default="both")
     p.add_argument("--out", required=True, help="kernel.h5 to write")
     p.add_argument("--receipt", default=None, help="JSON receipt (default: <out>.json)")

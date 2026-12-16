@@ -6,8 +6,10 @@
 
 with K^W the screened direct term of the TDA BSE matvec
 (``bse_stack_matvec.make_w_term``) on both orbital legs = the TD band window,
-and K^H the Hartree term in G space through the q = 0 interpolation vectors,
-G = 0 excluded (``docs/theory/td_agw.md``).
+and K^H the Hartree term through the restart's head-less bare Coulomb matrix
+``V_bar = V_qmunu[q=0]`` (G = 0 excluded for both Bulk3D and Slab2D;
+``docs/theory/td_agw.md``), evaluated factorized directly on ``psi_X`` and
+``psi_Y`` with neither hoisted ``M`` nor ``zeta_q.h5``.
 
 The model bundle
 ----------------
@@ -17,14 +19,11 @@ bundle, a synthetic test).  ``assemble_td_model`` is its one constructor.
 ``psi_X``  (nk, nb_pad, ns, nmu_pad) c128, ``P(None,None,None,'x')`` —
            ψ_{nk,s}(r_μ) of the window, k in flat C order of ``kgrid``.
 ``psi_Y``  the same values at ``P(None,None,None,'y')``.
-``M``      (nk, nb_pad, nb_pad, nmu_pad) c128, ``P(None,'x','y',None)`` —
-           M_{k,nm}(μ) = Σ_s ψ*_{nk,s}(μ) ψ_{mk,s}(μ).
 ``W_R``    (nmu_pad, nmu_pad, nkx, nky, nkz) c128, ``P('x','y',None,None,None)``
            — static W(q) with its q = 0 head, inverse-FFT'd to R
            (``bse_gmres.ensure_W_R``), Ry.
-``zeta_G`` (nmu_pad, nG_pad) c128, ``P(None,('x','y'))`` — ζ̃_{0μ}(G).
-``v_G``    (nG_pad,) f64, ``P(('x','y'))`` — v(G) at q = 0, Ry, zero at G = 0
-           and on pad slots.
+``V_bar``  (nmu_pad, nmu_pad) c128, ``P('x','y')`` — head-less bare Coulomb
+           matrix ``V_qmunu[q=0]`` (Ry), zero on pad slots.
 ``kgrid``, ``nspinor``, ``n_bands`` (logical window), ``band_lo`` (absolute
 0-based first band), ``n_rmu`` (logical centroids), ``k_frac`` (nk, 3) — the
 k of each row as sampled, ``receipts`` — provenance and checks.
@@ -34,12 +33,13 @@ The state ``drho`` / ``dsigma`` is (b, nk, nb_pad, nb_pad) c128 at
 'x', column band on 'y'.  Pad rows and columns are inert (ψ = 0 there).
 
 Per-rank memory (P ranks, √P × √P mesh; see the theory page's cost table):
-``16·[2·nk·nb·ns·Nμ/√P + nk·nb²·Nμ/P + nk·Nμ²/P + Nμ·N_G/P + b·nk·nb²]`` B,
+``16·[2·nk·nb·ns·Nμ/√P + (nk + 1)·Nμ²/P + b·nk·nb²]`` B,
 plus ``16·nk·ns²·Nμ²/P`` for one trial's T on the routes that store it.
 """
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import numpy as np
@@ -48,23 +48,24 @@ import jax.numpy as jnp
 from jax import lax
 from jax import shard_map as _shard_map_fn
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from lxkit import ordered_psum
+from lxkit import mark_varying, ordered_psum, ordered_psum_scatter
 
-from bse.bse_preconditioner import compute_pair_amplitude, exchange_spin_weight
+from bse.bse_preconditioner import exchange_spin_weight
 from bse.bse_ring_comm import make_bse_shardings
-from bse.bse_stack_matvec import exchange_decode, exchange_encode, make_w_term
-from runtime.padding import pad_axis, padded_mu_extent, round_up
+from bse.bse_stack_matvec import make_w_term
+from runtime.padding import pad_axis, padded_mu_extent
 
 __all__ = [
-    "TD_STATE_SPEC", "assemble_td_model", "build_td_agw_apply",
-    "dense_td_kernel", "flat_k_rows", "hartree_operator_from_zeta",
-    "load_td_model", "pad_td_state", "sample_window_psi", "strip_td_state",
-    "td_state_sharding",
+    "TD_STATE_SPEC", "V_BAR_SPEC", "assemble_td_model", "build_td_agw_apply",
+    "dense_td_kernel", "flat_k_rows", "load_td_model", "pad_td_state",
+    "sample_window_psi", "strip_td_state", "td_state_sharding",
 ]
 
 #: (b, k, n, m): trials and k whole, row band on 'x', column band on 'y'.
 TD_STATE_SPEC = P(None, None, "x", "y")
-#: ζ̃_0(μ, G): G over every rank.
+#: Head-less bare Coulomb matrix V̄_μν = V_qmunu[q=0] on the 2D mesh.
+V_BAR_SPEC = P("x", "y")
+#: Deprecated sharding aliases retained for legacy synthetic gate scripts only.
 ZETA_G_SPEC = P(None, ("x", "y"))
 V_G_SPEC = P(("x", "y"))
 
@@ -82,7 +83,6 @@ _WHY = {
     "td_k_full_grid": "the k-convolution's FFT needs every grid point exactly once",
     "td_wfn_full_grid": "psi is sampled at every grid k, and an IBZ WFN would need an unfolding "
                         "this path does not do",
-    "td_zeta_q0_row": "the Hartree term drops exactly the G = 0 slot of the q = 0 sphere",
     "td_band_origin": "bands are absolute indices, and a stored window that starts elsewhere "
                       "would offset psi against W",
     "td_window_gap": "rho_eq = diag(f) needs occupied and empty bands in the window",
@@ -90,7 +90,7 @@ _WHY = {
                           "psi would not be the requested bands",
     "td_wfn_densified": "the densified psi come from the htransform, and TDGW's coarse WFN is "
                         "another basis",
-    "td_centroids_md5": "psi sampled at other centroids does not match the restart's W and zeta",
+    "td_centroids_md5": "psi sampled at other centroids does not match the restart's W and V_bar",
     "td_wfn_geometry": "psi(r_mu) from another FFT grid or cell falls on other points than the "
                        "restart's centroids",
     "td_velocity_full_window": "a full-window velocity is read from a velocity file",
@@ -105,12 +105,8 @@ _WHY = {
                                 "request would be ignored",
     "td_eqp_n_occ": "psi hold the DFT window, and a QP spectrum with another n_occ changes which "
                     "bands are occupied",
-    "td_coulomb_policy": "the Hartree term must use the Coulomb kernel that V and W were built "
-                         "with, which the stamp names",
-    "td_coulomb_bgw_vcoul": "compute_v_q_per_G does not reproduce BerkeleyGW's vcoul overlay, so "
-                            "Vbar would differ from the stored V",
-    "td_zeta_gamma_row": "the Hartree term reads the q = 0 row, and another row is a finite-q "
-                         "operator",
+    "td_coulomb_policy": "the restart's Coulomb policy stamp records the system dimensionality "
+                         "(sys_dim) needed by provenance and kernel export",
 }
 
 
@@ -128,38 +124,146 @@ def td_state_sharding(mesh_xy: Mesh) -> NamedSharding:
 # The operator
 # ===========================================================================
 
-def _make_hartree_term(mesh_xy: Mesh):
-    """Hartree term through ζ̃_0(G), one ``shard_map`` over ('x','y').
+_HARTREE_TILE_BYTES = 128 << 20
 
-    ``h(X, M, zeta_G, v_G, enc, dec) -> (w_s/N_k) Σ_μ M[k,n,m,μ] U[b,μ]`` with
 
-        δn_ν = Σ_{knm} M*[k,n,m,ν] X[b,n,m,k]                     (encode)
-        U_μ  = Σ_{G≠0} ζ̃*_μ(G) v(G) Σ_ν ζ̃_ν(G) δn_ν              (G space)
+def _hartree_tile_width(extent: int, per_elem_bytes: int, tile_bytes: int) -> int:
+    """Tile width along a local centroid axis so transient contraction stays <= ``tile_bytes``."""
+    b = max(1, min(int(extent), max(1, int(tile_bytes)) // max(1, int(per_elem_bytes))))
+    if b < int(extent) and b >= 8:
+        b = (b // 8) * 8
+    return b
 
-    ``X`` and ``M`` on the transition layout ``P(None,'x','y',None)``;
-    ``zeta_G`` (Nμ, G) and ``v_G`` (G,) with G over every rank, so δn(G) is
-    local per G slab.  Two psums of a (b, Nμ) vector; no Nμ² object exists.
-    ``enc`` carries w_s/√N_k and ``dec`` 1/√N_k (the BSE exchange split).
+
+def _hartree_encode_local(X_m, psi_Y, psi_n_Y, out_dtype, *, tile_bytes: int | None = None):
+    """Rank-local factorized Hartree encode ``S_part_y[b, nu_loc]`` without materializing ``M``.
+
+    Computes ``S_part_y[b, nu] = Σ_{k, n_loc, m, s} ψ_{k,n,s}(ν) ψ*_{k,m,s}(ν) X[b,n,m,k]``
+    with ``nu_loc`` tiled so transients stay bounded by ``tile_bytes``.
     """
-    xspec = P(None, "x", "y", None)
+    b = int(X_m.shape[0])
+    n_loc = int(X_m.shape[1])
+    nk = int(X_m.shape[3])
+    ns = int(psi_Y.shape[2])
+    nu_loc = int(psi_Y.shape[3])
+    elem_bytes = int(jnp.dtype(out_dtype).itemsize)
+    cap = int(_HARTREE_TILE_BYTES if tile_bytes is None else tile_bytes)
+    bn = _hartree_tile_width(nu_loc, elem_bytes * b * nk * ns * n_loc, cap)
+    if bn >= nu_loc:
+        T = jnp.einsum("bnmk,kmsN->bksnN", X_m, jnp.conj(psi_Y))
+        return jnp.einsum("bksnN,knsN->bN", T, psi_n_Y).astype(out_dtype)
 
-    def _h(X, M, zeta_G, v_G, enc, dec):
-        S = ordered_psum(exchange_encode(X, M) * enc, ("x", "y"))   # (b, μ)
-        dn = jnp.einsum("NG,bN->bG", zeta_G, S)                     # this rank's G slab
-        U = ordered_psum(jnp.einsum("MG,bG->bM", jnp.conj(zeta_G),
-                                    dn * v_G[None, :]), ("x", "y"))  # (b, μ)
-        return exchange_decode(M, U) * dec
+    n_nu_blk = (nu_loc + bn - 1) // bn
+
+    def _enc_step(S_acc, blk_idx):
+        n0 = jnp.minimum(blk_idx * jnp.int32(bn), jnp.int32(nu_loc - bn))
+        pm_blk = lax.dynamic_slice_in_dim(psi_Y, n0, bn, axis=3)
+        pn_blk = lax.dynamic_slice_in_dim(psi_n_Y, n0, bn, axis=3)
+        T_blk = jnp.einsum("bnmk,kmsN->bksnN", X_m, jnp.conj(pm_blk))
+        S_blk = jnp.einsum("bksnN,knsN->bN", T_blk, pn_blk).astype(out_dtype)
+        return lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1), None
+
+    S_init = mark_varying(jnp.zeros((b, nu_loc), dtype=out_dtype), ("x", "y"))
+    S_part_y, _ = lax.scan(_enc_step, S_init, jnp.arange(n_nu_blk, dtype=jnp.int32), unroll=1)
+    return S_part_y
+
+
+def _hartree_decode_local(U_x, psi_X, psi_m_X, out_dtype, *, tile_bytes: int | None = None):
+    """Rank-local factorized Hartree decode ``out_part[b, n_full, m_loc, nk]`` without ``M``.
+
+    Computes ``out_part[b, n, m_loc, k] = Σ_{mu_loc, s} ψ*_{k,n,s}(μ) ψ_{k,m,s}(μ) U[b,μ]``
+    with ``mu_loc`` tiled so transients stay bounded by ``tile_bytes``.
+    """
+    b = int(U_x.shape[0])
+    nk = int(psi_X.shape[0])
+    n_full = int(psi_X.shape[1])
+    ns = int(psi_X.shape[2])
+    mu_loc = int(psi_X.shape[3])
+    m_loc = int(psi_m_X.shape[1])
+    elem_bytes = int(jnp.dtype(out_dtype).itemsize)
+    cap = int(_HARTREE_TILE_BYTES if tile_bytes is None else tile_bytes)
+    bm = _hartree_tile_width(mu_loc, elem_bytes * b * nk * m_loc * ns, cap)
+    if bm >= mu_loc:
+        W_m = jnp.einsum("bM,kmsM->bkmsM", U_x, psi_m_X)
+        return jnp.einsum("knsM,bkmsM->bnmk", jnp.conj(psi_X), W_m).astype(out_dtype)
+
+    n_mu_blk = (mu_loc + bm - 1) // bm
+    exact_mu = (mu_loc % bm == 0)
+
+    def _dec_step(out_acc, blk_idx):
+        m0 = jnp.minimum(blk_idx * jnp.int32(bm), jnp.int32(mu_loc - bm))
+        u_blk = lax.dynamic_slice_in_dim(U_x, m0, bm, axis=1)
+        if not exact_mu:
+            keep = jnp.arange(bm, dtype=jnp.int32) >= (blk_idx * jnp.int32(bm) - m0)
+            u_blk = jnp.where(keep[None, :], u_blk, jnp.zeros((), dtype=u_blk.dtype))
+        pn_blk = lax.dynamic_slice_in_dim(psi_X, m0, bm, axis=3)
+        pm_blk = lax.dynamic_slice_in_dim(psi_m_X, m0, bm, axis=3)
+        W_m = jnp.einsum("bM,kmsM->bkmsM", u_blk, pm_blk)
+        blk = jnp.einsum("knsM,bkmsM->bnmk", jnp.conj(pn_blk), W_m).astype(out_dtype)
+        return out_acc + blk, None
+
+    out_init = mark_varying(jnp.zeros((b, n_full, m_loc, nk), dtype=out_dtype), ("x", "y"))
+    out_part, _ = lax.scan(_dec_step, out_init, jnp.arange(n_mu_blk, dtype=jnp.int32), unroll=1)
+    return out_part
+
+
+def _make_hartree_term(mesh_xy: Mesh):
+    """Factorized Hartree term through ``V_bar = V_qmunu[q=0]``, one ``shard_map`` over ('x','y').
+
+    ``h(X, psi_X, psi_Y, V_bar, enc, dec) -> (w_s/N_k) Σ_{μ,ν} M[k,n,m,μ] V_bar[μ,ν] (Σ M* X)``
+    with ``M[k,n,m,μ] = Σ_s ψ*_{nk,s}(μ) ψ_{mk,s}(μ)`` evaluated factorized directly
+    from ``psi_X`` (``P(None,None,None,'x')``) and ``psi_Y`` (``P(None,None,None,'y')``),
+    never materializing ``M`` and never reading ``zeta_q.h5``.
+
+    ``X`` is ``(b, n_loc, m_loc, nk)`` at ``P(None,'x','y',None)``, ``V_bar`` is
+    ``(mu_loc, nu_loc)`` at ``P('x','y')``; ``enc`` carries ``w_s/√N_k`` and ``dec``
+    ``1/√N_k``.
+    """
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    xspec = P(None, "x", "y", None)
+    psi_x = P(None, None, None, "x")
+    psi_y = P(None, None, None, "y")
+
+    def _h(X, psi_X, psi_Y, V_bar, enc, dec):
+        out_dtype = jnp.result_type(X.dtype, psi_X.dtype, psi_Y.dtype, V_bar.dtype)
+        n_loc = int(X.shape[1])
+        m_loc = int(X.shape[2])
+
+        # Encode on 'y': gather X along 'y' via leading axis 0 (Rule 5.2B).
+        X_m = (
+            jnp.moveaxis(lax.all_gather(jnp.moveaxis(X, 2, 0), "y", axis=0, tiled=True), 0, 2)
+            if py > 1 else X
+        )
+        psi_n_Y = (
+            lax.dynamic_slice_in_dim(psi_Y, lax.axis_index("x") * jnp.int32(n_loc), n_loc, axis=1)
+            if px > 1 else psi_Y
+        )
+        S_part_y = _hartree_encode_local(X_m, psi_Y, psi_n_Y, out_dtype)
+        S_y = (ordered_psum(S_part_y, "x") if px > 1 else S_part_y) * enc
+
+        # Middle: U_x[b, mu_x] = Σ_nu V_bar[mu_x, nu_y] S_y[b, nu_y]
+        U_part = jnp.einsum("MN,bN->bM", V_bar, S_y)
+        U_x = ordered_psum(U_part, "y") if py > 1 else U_part
+
+        # Decode on 'x': reduce over mu_x while scattering n across 'x'.
+        psi_m_X = (
+            lax.dynamic_slice_in_dim(psi_X, lax.axis_index("y") * jnp.int32(m_loc), m_loc, axis=1)
+            if py > 1 else psi_X
+        )
+        out_part = _hartree_decode_local(U_x, psi_X, psi_m_X, out_dtype)
+        out = ordered_psum_scatter(out_part, "x", scatter_dimension=1, tiled=True) if px > 1 else out_part
+        return out * dec
 
     return _shard_map_fn(
         _h, mesh=mesh_xy,
-        in_specs=(xspec, xspec, ZETA_G_SPEC, V_G_SPEC, P(), P()),
+        in_specs=(xspec, psi_x, psi_y, V_BAR_SPEC, P(), P()),
         out_specs=xspec, check_vma=False)
 
 
 @functools.lru_cache(maxsize=None)
 def _td_program(mesh_xy: Mesh, kgrid: tuple, nspinor: int, sex: bool, hartree: bool,
                 backend: str):
-    """The jitted ``(drho, psi_X, psi_Y, M, W_R, zeta_G, v_G) -> dsigma``, one per static signature.
+    """The jitted ``(drho, psi_X, psi_Y, W_R, V_bar) -> dsigma``, one per static signature.
 
     ``backend`` is the k-convolution router's choice when the program is
     built (``ffi.fft.kconv_backend``): it is part of the key so a program
@@ -176,20 +280,18 @@ def _td_program(mesh_xy: Mesh, kgrid: tuple, nspinor: int, sex: bool, hartree: b
     h_term = _make_hartree_term(mesh_xy) if hartree else None
     w_s = exchange_spin_weight(nspinor, "singlet")
 
-    def _apply(drho, psi_X, psi_Y, M, W_R, zeta_G, v_G):
+    def _apply(drho, psi_X, psi_Y, W_R, V_bar):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=drho.real.dtype))
         X = lax.with_sharding_constraint(jnp.moveaxis(drho, 1, -1), sh.X)   # (b, n, m, k)
         out = jnp.zeros_like(X)
         if hartree:
-            out = out + h_term(X, M, zeta_G, v_G, w_s / sqrt_nk, 1.0 / sqrt_nk)
+            out = out + h_term(X, psi_X, psi_Y, V_bar, w_s / sqrt_nk, 1.0 / sqrt_nk)
         if sex:
             out = out - w_term(X, psi_X, psi_Y, W_R)
         return jnp.moveaxis(out, -1, 1)
 
-    zsh = NamedSharding(mesh_xy, ZETA_G_SPEC)
-    vsh = NamedSharding(mesh_xy, V_G_SPEC)
     return jax.jit(_apply,
-                   in_shardings=(st, sh.psi_x, sh.psi_y, sh.M, sh.W, zsh, vsh),
+                   in_shardings=(st, sh.psi_x, sh.psi_y, sh.W, sh.V),
                    out_shardings=st)
 
 
@@ -221,8 +323,7 @@ def build_td_agw_apply(mesh_xy: Mesh, model: dict, *, sex: bool = True,
     from ffi.fft import kconv_backend
     prog = _td_program(mesh_xy, tuple(int(n) for n in model["kgrid"]),
                        int(model["nspinor"]), bool(sex), bool(hartree), kconv_backend(mesh_xy))
-    ops = (model["psi_X"], model["psi_Y"], model["M"], model["W_R"],
-           model["zeta_G"], model["v_G"])
+    ops = (model["psi_X"], model["psi_Y"], model["W_R"], model["V_bar"])
 
     def apply(drho):
         return prog(drho, *ops)
@@ -233,9 +334,9 @@ def build_td_agw_apply(mesh_xy: Mesh, model: dict, *, sex: bool = True,
 # The bundle
 # ===========================================================================
 
-def assemble_td_model(psi, W_R, zeta_G, v_G, *, mesh_xy: Mesh, kgrid, k_frac,
+def assemble_td_model(psi, W_R, V_bar, _deprecated_v_G=None, *, mesh_xy: Mesh, kgrid, k_frac,
                       band_lo: int, n_bands: int, n_rmu: int, receipts=None) -> dict:
-    """The model bundle from its four physical operands.
+    """The model bundle from its three physical operands ``(psi, W_R, V_bar)``.
 
     Parameters
     ----------
@@ -246,10 +347,11 @@ def assemble_td_model(psi, W_R, zeta_G, v_G, *, mesh_xy: Mesh, kgrid, k_frac,
         ``n_bands`` are dropped, then the band axis is zero-padded to the mesh.
     W_R : jax.Array
         (nmu_pad, nmu_pad, nkx, nky, nkz) at ``P('x','y',None,None,None)``, Ry.
-    zeta_G, v_G : jax.Array
-        (nmu_pad, nG_pad) at ``P(None,('x','y'))`` and (nG_pad,) at
-        ``P(('x','y'))``, v in Ry with v(G=0) = 0
-        (:func:`hartree_operator_from_zeta`).
+    V_bar : jax.Array
+        (nmu_pad, nmu_pad) at ``P('x','y')`` — head-less bare Coulomb matrix
+        ``V_qmunu[q=0]`` in Ry, zero on pad slots.  (Deprecated legacy 4-arg
+        callers passing ``(zeta_G, v_G)`` are contracted into ``V_bar`` here;
+        neither ``zeta_G``, ``v_G`` nor ``M`` is stored in the bundle.)
     kgrid : (3,) ints;  k_frac : (nk, 3) float — k of each psi row.
     band_lo, n_bands, n_rmu : int — absolute first band (0-based), window
         width and logical centroid count.
@@ -260,7 +362,19 @@ def assemble_td_model(psi, W_R, zeta_G, v_G, *, mesh_xy: Mesh, kgrid, k_frac,
         _refuse("td_model_k_axis", f"psi k extent {psi.shape[0]}",
                 f"prod(kgrid) = {nk}", "sample ψ on the full k grid")
     nmu_pad = padded_mu_extent(int(n_rmu), mesh_xy)
-    for name, a, ax in (("psi", psi, 3), ("W_R", W_R, 0), ("zeta_G", zeta_G, 0)):
+    sh = make_bse_shardings(mesh_xy)
+    if _deprecated_v_G is not None:
+        zeta_G, v_G = V_bar, _deprecated_v_G
+        if int(zeta_G.shape[0]) != nmu_pad:
+            _refuse("td_model_mu_axis", f"zeta_G μ extent {zeta_G.shape[0]}",
+                    f"{nmu_pad} (n_rmu={n_rmu} padded to the mesh)",
+                    "pad μ with zeros to padded_mu_extent before assembly")
+        V_bar = jax.jit(
+            lambda z, v: jnp.einsum("uG,G,vG->uv", jnp.conj(z), v, z),
+            out_shardings=sh.V,
+        )(zeta_G, v_G)
+    for name, a, ax in (("psi", psi, 3), ("W_R", W_R, 0), ("W_R", W_R, 1),
+                        ("V_bar", V_bar, 0), ("V_bar", V_bar, 1)):
         if int(a.shape[ax]) != nmu_pad:
             _refuse("td_model_mu_axis", f"{name} μ extent {a.shape[ax]}",
                     f"{nmu_pad} (n_rmu={n_rmu} padded to the mesh)",
@@ -268,13 +382,15 @@ def assemble_td_model(psi, W_R, zeta_G, v_G, *, mesh_xy: Mesh, kgrid, k_frac,
     if tuple(int(n) for n in W_R.shape[2:]) != kgrid:
         _refuse("td_model_w_grid", f"W_R k grid {tuple(W_R.shape[2:])}",
                 f"{kgrid}", "densify W to the model's k grid first")
-    sh = make_bse_shardings(mesh_xy)
-    px = int(mesh_xy.shape["x"])
-    psi_X = jax.jit(lambda a: pad_axis(a[:, :int(n_bands)], px, axis=1).array,
+    band_mult = math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+    psi_X = jax.jit(lambda a: pad_axis(a[:, :int(n_bands)], band_mult, axis=1).array,
                     out_shardings=sh.psi_x)(psi)
     psi_Y = jax.jit(lambda a: a, out_shardings=sh.psi_y)(psi_X)
-    M = jax.jit(compute_pair_amplitude, out_shardings=sh.M)(psi_X, psi_X)
-    return dict(psi_X=psi_X, psi_Y=psi_Y, M=M, W_R=W_R, zeta_G=zeta_G, v_G=v_G,
+    V_bar_sh = (
+        V_bar if getattr(V_bar, "sharding", None) == sh.V
+        else jax.jit(lambda a: a, out_shardings=sh.V)(V_bar)
+    )
+    return dict(psi_X=psi_X, psi_Y=psi_Y, W_R=W_R, V_bar=V_bar_sh,
                 kgrid=kgrid, nspinor=int(psi.shape[2]), n_bands=int(n_bands),
                 nb_pad=int(psi_X.shape[1]), band_lo=int(band_lo),
                 n_rmu=int(n_rmu), k_frac=np.asarray(k_frac, dtype=np.float64),
@@ -418,61 +534,6 @@ def sample_window_psi(wfn_file: str, centroid_indices, bands, mesh_xy: Mesh, *,
         wfn.close()
 
 
-def hartree_operator_from_zeta(zeta_file: str, mesh_xy: Mesh, n_rmu_pad: int, *,
-                               coulomb: dict):
-    """ζ̃_0(μ, G) and v(G) for the Hartree term, G = 0 excluded.
-
-    ζ̃ is the q = 0 row of ``zeta_q.h5`` (``ZetaLoader.read_zeta_G_slab``);
-    v is the V_q producer's own kernel, ``gw.compute_vcoul.compute_v_q_per_G``
-    with the restart's Coulomb policy (``coulomb``: sys_dim, bvec,
-    cell_volume, bdot, bare_coulomb_cutoff_ry), at the q = 0 sphere of the
-    file, with the G = 0 slot and the sphere's pad slots set to zero.
-
-    Returns
-    -------
-    zeta_G : (n_rmu_pad, nG_pad) c128 at ``P(None,('x','y'))``.
-    v_G : (nG_pad,) f64 at ``P(('x','y'))``, Ry.
-    receipt : dict — q = 0 row, sphere size, the zeroed slot, v range.
-    """
-    from file_io.restart_bundle import open_zeta
-    from gw.compute_vcoul import compute_v_q_per_G
-    q0 = 0                                     # Γ: proven by the caller (``_gamma_row``)
-    with open_zeta(zeta_file, mesh=mesh_xy) as zl:
-        n_q_disk = int(zl.n_q_on_disk)
-        comps = np.asarray(zl.gvec_components, dtype=np.int32)          # (n_q, 3, ngkmax)
-        ngk = np.asarray(zl.ngk_per_q, dtype=np.int64)
-        g0 = comps[q0, :, :int(ngk[q0])]
-        zero = np.flatnonzero(np.all(g0 == 0, axis=0))
-        if zero.size != 1:
-            _refuse("td_zeta_q0_row", f"{zero.size} G=0 slots in on-disk q row {q0}",
-                    "exactly one", "check the ζ file's G list")
-        zeta = zl.read_zeta_G_slab(q_offset=q0, q_count=1, mu_offset=0,
-                                   mu_count=int(n_rmu_pad), mesh=mesh_xy)
-        ngkmax = int(zeta.shape[-1])
-    v = np.real(np.asarray(compute_v_q_per_G(
-        np.zeros((1, 3)), comps[q0:q0 + 1], bvec=coulomb["bvec"],
-        cell_volume=coulomb["cell_volume"], sys_dim=int(coulomb["sys_dim"]),
-        vcoul_cutoff_ry=coulomb.get("bare_coulomb_cutoff_ry"),
-        bdot=coulomb.get("bdot"), v_head_fn=None))[0])
-    v_raw_g0 = float(v[int(zero[0])])
-    v[int(zero[0])] = 0.0
-    v[int(ngk[q0]):] = 0.0
-    p = int(np.prod(mesh_xy.devices.shape))
-    nG_pad = round_up(ngkmax, p)
-    v_pad = np.zeros(nG_pad)
-    v_pad[:ngkmax] = v
-
-    @functools.partial(jax.jit, out_shardings=NamedSharding(mesh_xy, ZETA_G_SPEC))
-    def _zeta(z):
-        return jnp.pad(z[0], ((0, 0), (0, nG_pad - ngkmax)))
-    from common.collectives import device_put_process_local
-    v_G = device_put_process_local(v_pad, NamedSharding(mesh_xy, V_G_SPEC))
-    return _zeta(zeta), v_G, dict(
-        zeta_file=os.path.abspath(zeta_file), q_row=q0, n_G=int(ngk[q0]),
-        g0_slot=int(zero[0]), v_g0_raw=v_raw_g0, v_max=float(v.max()),
-        sys_dim=int(coulomb["sys_dim"]), q_rows_on_disk=n_q_disk)
-
-
 def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None = None,
                   zeta_file: str | None = None, n_occ: int | None = None,
                   degeneracy_mode: str | None = None, eqp_file: str | None = None,
@@ -480,13 +541,15 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
                   velocity_position_fix: bool = False,
                   keep_window: bool = False,
                   keep_exchange_crosscheck: bool = False) -> dict:
-    """The model bundle from a GW restart: W from the BSE loader, ψ from TDGW's WFN.
+    """The model bundle from a GW restart: W and V̄ from the restart, ψ from TDGW's WFN.
 
     W(q) (with its q = 0 head) comes from the BSE restart loader
     (``bse_loading.load_bse_data_from_restart_sharded``, so a deck with
     ``kgrid_fine`` delivers the densified W and ψ), ψ from ``wfn_file`` when
     given (:func:`sample_window_psi`, TDGW's gauge) and from the restart
-    otherwise, and the Hartree operator from the restart's ``zeta_q.h5``.
+    otherwise, and the head-less Hartree matrix ``V_bar`` directly from the
+    restart's stored ``V_qmunu[q=0]`` (``read_interaction_gamma(restart_file,
+    "bare", mesh_xy)`` — zero ``zeta_q.h5`` read).
 
     Parameters
     ----------
@@ -494,7 +557,8 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
     bands : (b_lo, b_hi) — the TD window, absolute 0-based, half open; it
         must straddle n_occ and close degenerate multiplets at both edges.
     wfn_file : str, optional — TDGW's full-grid WFN.h5.
-    zeta_file : str, optional — default ``<restart dir>/zeta_q.h5``.
+    zeta_file : str, optional — deprecated and ignored (Hartree now reads
+        ``V_bar`` directly from the restart's ``V_qmunu[q=0]``).
     eqp_file : str, optional — BerkeleyGW ``eqp.dat``, the BSE run's ``eqp_corrections``.
         On a ``kgrid_fine`` deck it enters the loader's htransform, so the
         fine ψ are the quasiparticle f(H) states (the states of a
@@ -615,16 +679,23 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
                                        restart_file)
     finally:
         deck_wfn.close()
-    zeta_file = zeta_file or os.path.join(os.path.dirname(restart_file), "zeta_q.h5")
-    _gamma_row(restart_file, kgrid)
-    zeta_G, v_G, zr = hartree_operator_from_zeta(zeta_file, mesh_xy, n_rmu_pad, coulomb=coulomb)
-    receipts["hartree"] = zr
+    V_bar = read_interaction_gamma(restart_file, "bare", mesh_xy)
+    hr = dict(
+        source="restart V_qmunu[q=0]",
+        restart_file=os.path.abspath(restart_file),
+        n_rmu=int(n_rmu),
+        n_rmu_pad=int(n_rmu_pad),
+        sys_dim=int(coulomb["sys_dim"]),
+    )
+    if zeta_file is not None:
+        hr["deprecated_zeta_file_ignored"] = os.path.abspath(zeta_file)
+    receipts["hartree"] = hr
     receipts["coulomb"] = {k: v for k, v in coulomb.items() if np.isscalar(v) or v is None}
-    model = assemble_td_model(psi, data["W_R"], zeta_G, v_G, mesh_xy=mesh_xy, kgrid=kgrid,
+    model = assemble_td_model(psi, data["W_R"], V_bar, mesh_xy=mesh_xy, kgrid=kgrid,
                               k_frac=k_frac, band_lo=b_lo, n_bands=b_hi - b_lo,
                               n_rmu=n_rmu, receipts=receipts)
     if keep_exchange_crosscheck:
-        model["V_q0_stored"] = read_interaction_gamma(restart_file, "bare", mesh_xy)
+        model["V_q0_stored"] = model["V_bar"]
         model["V_q0_bse"] = data["V_q0"]
         model["g0_X"] = data["g0_X"]
     else:
@@ -748,45 +819,23 @@ def _c_order_k(kgrid) -> np.ndarray:
 
 
 def _coulomb_from_policy(policy, wfn, restart_file) -> dict:
-    """The V_q producer's Coulomb geometry from the restart's ``coulomb_policy`` stamp.
+    """The restart's Coulomb metadata from its ``coulomb_policy`` stamp.
 
-    The Hartree term must use the kernel the stored V and W were built with,
-    so an unstamped restart or one whose V carries BerkeleyGW's vcoul overlay
-    (which ``compute_v_q_per_G`` does not reproduce) refuses.
+    ``V_bar`` is read directly from the restart's stored ``V_qmunu[q=0]`` so it
+    automatically matches whatever Coulomb kernel (including ``use_bgw_vcoul``)
+    built V and W.
     """
     if not policy or not str(policy.get("sys_dim", "")).strip():
         _refuse("td_coulomb_policy", f"{restart_file}: no coulomb_policy sys_dim stamp",
                 "a stamped restart", "regenerate the restart with a current GW run")
-    if str(policy.get("use_bgw_vcoul", "")).strip().lower() in ("true", "1", "yes"):
-        _refuse("td_coulomb_bgw_vcoul", "use_bgw_vcoul = true", "the native v(q+G)",
-                "run the GW with the native Coulomb kernel")
     from vcoul import CoulombGeometry
     geo = CoulombGeometry.from_wfn(wfn)          # the V_q writer's geometry (gw_init)
     cut = str(policy.get("bare_coulomb_cutoff", "")).strip()
+    bgw = str(policy.get("use_bgw_vcoul", "")).strip().lower() in ("true", "1", "yes")
     return dict(sys_dim=int(policy["sys_dim"]), bvec=np.asarray(geo.bvec, dtype=np.float64),
                 cell_volume=float(geo.cell_volume), bdot=None,
-                bare_coulomb_cutoff_ry=float(cut) if cut else None)
-
-
-def _gamma_row(restart_file: str, kgrid) -> int:
-    """On-disk q row of Γ in the restart's q layout; refuses when it is not row 0.
-
-    An IBZ-stored restart carries its q list (``V_qmunu__qirr/q_irr_frac``);
-    full storage is the flat C-order grid, whose row 0 is Γ.  ``zeta_q.h5``
-    shares that row order.  (A G-sphere at q ≠ 0 also holds Miller index 0,
-    so the G list alone cannot identify Γ.)
-    """
-    from file_io.commit_state import open_h5_settled
-    import h5py
-    with open_h5_settled(restart_file, "r") as f:
-        if "V_qmunu__qirr" in f and "q_irr_frac" in f["V_qmunu__qirr"]:
-            q = np.asarray(f["V_qmunu__qirr/q_irr_frac"][()], dtype=np.float64).reshape(-1, 3)
-        else:
-            q = np.zeros((1, 3))
-    if np.max(np.abs(q[0] - np.rint(q[0]))) > 1e-12:
-        _refuse("td_zeta_gamma_row", f"q row 0 = {q[0].tolist()}", "Γ at row 0",
-                "read the Γ row of this restart's q list")
-    return 0
+                bare_coulomb_cutoff_ry=float(cut) if cut else None,
+                use_bgw_vcoul=bgw)
 
 
 def _gauge_receipt(psi_a, psi_b, mesh_xy) -> dict:

@@ -41,7 +41,6 @@ Covers every Blocker, High, Medium, and Hygiene item in the R4 scope:
 """
 from __future__ import annotations
 
-import ast
 import inspect
 import logging
 import os
@@ -261,7 +260,7 @@ def test_bse_exciton_bands_preflight_refusals_help_downfold_and_zeta_intro(tmp_p
     exb._emit_exb_intro(
         _FakeReport(), fake_args, {}, fake_wfn, fake_sym,
         str(tmp_path / "WFN.h5"), str(tmp_dir / "restart.h5"),
-        fake_plan, "G-X", 4, "local", zeta_path=str(zeta_h5),
+        fake_plan, "G-X", 4, zeta_path=str(zeta_h5),
     )
     zeta_specs = [s for s in captured_specs if getattr(s, "kind", None) == "zeta"]
     assert len(zeta_specs) == 1
@@ -525,7 +524,7 @@ def test_tdagw_snapshot_runtime_streams_without_all_q_cache_and_deletes_tdev(mon
 
 
 def test_tdagw_copy_gw_deck_rewrites_relative_paths_and_tangential_strings(tmp_path):
-    from tdagw import dynsig, td_config
+    from tdagw import dynsig
 
     src_dir = tmp_path / "src_gw"
     src_dir.mkdir()
@@ -582,7 +581,8 @@ def test_tdagw_model_skips_unused_exchange_crosscheck_and_sample_psi_replicates(
     sh_w = NamedSharding(mesh, P("x", "y", None, None, None))
     sh_2d = NamedSharding(mesh, P("x", "y"))
 
-    # 1) load_td_model avoids read_interaction_gamma and deletes unused V_q0/g0_X by default.
+    # 1) load_td_model reads V_bar = V_qmunu[q=0] once (ZERO zeta_q.h5 read, ZERO hoisted M),
+    #    accepts use_bgw_vcoul=true & deprecated zeta_file, and deletes unused V_q0/g0_X by default.
     read_gamma_calls = []
     import bse.bse_gmres as bgm
     import bse.bse_loading as bl
@@ -605,22 +605,19 @@ def test_tdagw_model_skips_unused_exchange_crosscheck_and_sample_psi_replicates(
     monkeypatch.setattr(rb, "_find_restart_file", lambda _p: str(tmp_path / "restart.h5"))
     monkeypatch.setattr(rb, "read_metadata", lambda _p: {"energies": np.zeros((1, 4)), "centroid_hashes": {}})
     monkeypatch.setattr(rb, "read_coulomb_policy_from_h5", lambda _p: {
-        "sys_dim": 3, "bare_coulomb_cutoff_ry": None,
+        "sys_dim": 3, "bare_coulomb_cutoff_ry": None, "use_bgw_vcoul": "true",
     })
     monkeypatch.setattr(rb, "read_interaction_gamma", lambda *_a, **_k: (
         read_gamma_calls.append(1) or jax.device_put(jnp.zeros((2, 2), jnp.complex128), sh_2d)
+    ))
+    monkeypatch.setattr(rb, "open_zeta", lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("load_td_model must never open zeta_q.h5")
     ))
     monkeypatch.setattr(bw, "resolve_n_occ", lambda *_a, **_k: 2)
     monkeypatch.setattr(bgm, "ensure_W_R", lambda *_a, **_k: None)
     monkeypatch.setattr(gwc.LorraxConfig, "from_input_file", lambda _p: SimpleNamespace(
         paths=SimpleNamespace(wfn_file="WFN.h5", centroids_file="c.txt")))
     monkeypatch.setattr(wfn_loader, "WfnLoader", _FakeWfn)
-    monkeypatch.setattr(tm, "_gamma_row", lambda *_a, **_k: 0)
-    monkeypatch.setattr(tm, "hartree_operator_from_zeta", lambda *_a, **_k: (
-        jax.device_put(jnp.zeros((2, 2), jnp.complex128), NamedSharding(mesh, tm.ZETA_G_SPEC)),
-        jax.device_put(jnp.zeros((2,), jnp.float64), NamedSharding(mesh, tm.V_G_SPEC)),
-        {"q_row": 0},
-    ))
 
     def _make_bse_data():
         return {
@@ -642,21 +639,165 @@ def test_tdagw_model_skips_unused_exchange_crosscheck_and_sample_psi_replicates(
 
     monkeypatch.setattr(bl, "load_bse_data_from_restart_sharded", _fake_load)
 
+    # No zeta_q.h5 on disk at all!
+    assert not (tmp_path / "zeta_q.h5").exists()
     m_default = tm.load_td_model(str(tmp_path / "cohsex.in"), mesh, bands=(1, 3))
-    assert read_gamma_calls == []
+    assert len(read_gamma_calls) == 1
+    assert "V_bar" in m_default
+    assert "M" not in m_default and "zeta_G" not in m_default and "v_G" not in m_default
     assert "V_q0_stored" not in m_default
     assert "V_q0_bse" not in m_default
     assert "g0_X" not in m_default
+    assert m_default["receipts"]["coulomb"]["sys_dim"] == 3
+    assert m_default["receipts"]["coulomb"]["use_bgw_vcoul"] is True
     assert all(arr.is_deleted() for arr in created[-1])
 
-    m_diag = tm.load_td_model(str(tmp_path / "cohsex.in"), mesh, bands=(1, 3), keep_exchange_crosscheck=True)
+    # Passing a nonexistent deprecated zeta_file is accepted & ignored cleanly.
+    read_gamma_calls.clear()
+    m_diag = tm.load_td_model(
+        str(tmp_path / "cohsex.in"), mesh, bands=(1, 3),
+        zeta_file=str(tmp_path / "nonexistent_zeta_q.h5"),
+        keep_exchange_crosscheck=True,
+    )
     assert len(read_gamma_calls) == 1
     assert "V_q0_stored" in m_diag and "V_q0_bse" in m_diag and "g0_X" in m_diag
+    assert m_diag["V_q0_stored"] is m_diag["V_bar"]
+    assert "deprecated_zeta_file_ignored" in m_diag["receipts"]["hartree"]
 
     # 2) sample_window_psi uses device_put_process_local onto NamedSharding(mesh_xy, P()).
     src_sample = inspect.getsource(tm.sample_window_psi)
     assert "device_put_process_local" in src_sample
     assert "NamedSharding(mesh_xy, P())" in src_sample
+
+
+def test_tdagw_vbar_factorized_hartree_matches_dense_reference_p4(monkeypatch):
+    """Factorized V_bar Hartree (zero hoisted M, zero zeta_q.h5) matches dense NumPy to < 1e-12
+    on both n_s=1 (w_s=2) and n_s=2 (w_s=1) on a 4-device (2, 2) mesh, both untiled and tiled."""
+    devs = jax.local_devices()
+    if len(devs) < 4:
+        pytest.skip(f"needs 4 host devices (XLA_FLAGS=--xla_force_host_platform_device_count=4), got {len(devs)}")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+    from ffi import fft as F
+    from runtime.padding import padded_mu_extent
+    from tdagw import model as tm
+    from tdagw.self_energy import _ISDF_OPERANDS, isdf_model
+    from tdagw import td_config
+
+    assert _ISDF_OPERANDS == ("psi_X", "psi_Y", "W_R", "V_bar")
+    assert not hasattr(tm, "hartree_operator_from_zeta")
+
+    kgrid = (3, 2, 1)
+    nk = int(np.prod(kgrid))
+    nb, nmu, ng, batch = 3, 7, 13, 3   # nb=3 -> nb_pad=4, nmu=7 -> nmu_pad=8 (tests padding!)
+    nmu_pad = padded_mu_extent(nmu, mesh)
+    rng = np.random.default_rng(20261216)
+
+    def _rc(*shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+    # Inversion-closed q=0 G sphere with v(G=0) = 0 -> exact real Hermitian V_bar.
+    half = (ng - 1) // 2
+    zeta = _rc(nmu, ng)
+    zeta[:, 0] = zeta[:, 0].real
+    zeta[:, 1 + half:] = np.conj(zeta[:, 1:1 + half])
+    v_g = rng.random(ng) + 0.1
+    v_g[1 + half:] = v_g[1:1 + half]
+    v_g[0] = 0.0
+    v_bar = np.einsum("uG,G,vG->uv", np.conj(zeta), v_g, zeta)
+
+    A = _rc(nmu, nmu, *kgrid)
+    W_q = 0.5 * (A + np.conj(np.swapaxes(A, 0, 1)))
+    W_p = np.zeros((nmu_pad, nmu_pad) + kgrid, dtype=np.complex128)
+    W_p[:nmu, :nmu] = W_q
+    W_R_h = np.fft.ifftn(W_p, axes=(2, 3, 4), norm="ortho")
+    V_bar_p = np.zeros((nmu_pad, nmu_pad), dtype=np.complex128)
+    V_bar_p[:nmu, :nmu] = v_bar
+
+    ijk = np.stack(np.unravel_index(np.arange(nk), kgrid), axis=1)
+    dq = (ijk[:, None, :] - ijk[None, :, :]) % np.asarray(kgrid)
+    qflat = np.ravel_multi_index((dq[..., 0], dq[..., 1], dq[..., 2]), kgrid)
+    Wkk = W_q.reshape(nmu, nmu, -1)[:, :, qflat]
+    kf = ijk / np.asarray(kgrid, dtype=np.float64)
+
+    put = lambda a, spec: jax.device_put(np.asarray(a), NamedSharding(mesh, spec))
+    W_R_dev = put(W_R_h, P("x", "y", None, None, None))
+    V_bar_dev = put(V_bar_p, tm.V_BAR_SPEC)
+
+    for ns in (1, 2):
+        w_s = 2.0 if ns == 1 else 1.0
+        psi = _rc(nk, nb, ns, nmu)
+        psi_p = np.zeros((nk, nb, ns, nmu_pad), dtype=np.complex128)
+        psi_p[..., :nmu] = psi
+        x = _rc(batch, nk, nb, nb)
+
+        # Independent dense NumPy references (Hartree and full Hartree - SEX).
+        M_ref = np.einsum("knsu,kmsu->knmu", np.conj(psi), psi)
+        K_h = (w_s / nk) * np.einsum("knmu,uv,KNMv->knmKNM", M_ref, v_bar, np.conj(M_ref))
+        A_w = np.einsum("kntu,KNtu->knKNu", np.conj(psi), psi)
+        B_w = np.einsum("kmsv,KMsv->kmKMv", psi, np.conj(psi))
+        K_w = np.einsum("knKNu,uvkK,kmKMv->knmKNM", A_w, Wkk, B_w) / nk
+        ref_h = np.einsum("knmKNM,bKNM->bknm", K_h, x)
+        ref_both = np.einsum("knmKNM,bKNM->bknm", K_h - K_w, x)
+
+        model = tm.assemble_td_model(
+            put(psi_p, P(None, None, None, "x")), W_R_dev, V_bar_dev,
+            mesh_xy=mesh, kgrid=kgrid, k_frac=kf, band_lo=0, n_bands=nb, n_rmu=nmu,
+        )
+        assert "M" not in model and "zeta_G" not in model and "v_G" not in model
+        assert "V_bar" in model
+
+        x_dev = put(tm.pad_td_state(x, model), tm.TD_STATE_SPEC)
+        # Test both unblocked (default tile cap) and multi-block non-divisible scan tiling (bm=3 on loc=4).
+        per_elem = 16 * batch * nk * ns * (int(model["nb_pad"]) // 2)
+        for tile_cap in (128 << 20, per_elem * 3):
+            monkeypatch.setattr(tm, "_HARTREE_TILE_BYTES", tile_cap)
+            tm._td_program.cache_clear()
+            with F.xla_reference():
+                y_h = tm.strip_td_state(np.asarray(tm.build_td_agw_apply(mesh, model, sex=False, hartree=True)(x_dev)), model)
+                y_both = tm.strip_td_state(np.asarray(tm.build_td_agw_apply(mesh, model, sex=True, hartree=True)(x_dev)), model)
+            rel_h = float(np.max(np.abs(y_h - ref_h)) / np.max(np.abs(ref_h)))
+            rel_both = float(np.max(np.abs(y_both - ref_both)) / np.max(np.abs(ref_both)))
+            assert rel_h < 1e-12, f"ns={ns} tile_cap={tile_cap}: hartree rel err {rel_h:.3e}"
+            assert rel_both < 1e-12, f"ns={ns} tile_cap={tile_cap}: both rel err {rel_both:.3e}"
+
+        # Also verify Hermitian drho -> Hermitian Hartree dSigma.
+        xh = 0.5 * (x + np.conj(np.swapaxes(x, -1, -2)))
+        xh_dev = put(tm.pad_td_state(xh, model), tm.TD_STATE_SPEC)
+        with F.xla_reference():
+            yh = tm.strip_td_state(np.asarray(tm.build_td_agw_apply(mesh, model, sex=False, hartree=True)(xh_dev)), model)
+        herm_err = float(np.max(np.abs(yh - np.conj(np.swapaxes(yh, -1, -2)))) / np.max(np.abs(yh)))
+        assert herm_err < 1e-12, f"ns={ns}: non-Hermitian Hartree output {herm_err:.3e}"
+
+        # Verify self_energy.isdf_model wires the 4-operand bundle cleanly.
+        from tdagw import propagate as tp
+        nk_pad = 8  # divisible by 4
+        rho_eq_h = np.zeros((nk_pad, nb, nb), dtype=np.complex128)
+        rho_eq_h[:nk, 0, 0] = 1.0
+        rho_eq_dev = tp._place(rho_eq_h, mesh, 0)
+        se = isdf_model(model, mesh, k_frac=kf, rho_eq=rho_eq_dev, sex=False, hartree=True)
+        assert len(se.params[0]) == 4
+        rho_h = np.zeros((batch, nk_pad, nb, nb), dtype=np.complex128)
+        rho_h[:, :nk] = rho_eq_h[None, :nk] + x
+        rho_dev = tp.place_state(rho_h, mesh)
+        with F.xla_reference():
+            dsig_ha = np.asarray(jax.jit(lambda p, r: se.apply(p, r, 0.0))(se.params, rho_dev))[:, :nk]
+        rel_se = float(np.max(np.abs(2.0 * dsig_ha - ref_h)) / np.max(np.abs(ref_h)))
+        assert rel_se < 1e-12, f"ns={ns}: isdf_model Hartree rel err {rel_se:.3e}"
+
+    # Verify td_config accepts lorrax.isdf_zeta and flags it as deprecated/ignored in inactive_keys.
+    deck = td_config.parse_td_deck({
+        "control": {
+            "calc_type": "COHSEX",
+            "timesteps": {"t0": 0.0, "dt_measure": 1.0, "tf": 10.0},
+            "files": {"indir": "/tmp/in", "outdir": "/tmp/out", "load_header_from": "/tmp/hdr"},
+        },
+        "system": {"ibndmin": 1, "ibndmax": 4, "ivbm": 2, "geometry": "bulk"},
+        "measurements": {"types": ["Efield"]},
+        "lorrax": {"model": "isdf", "isdf_input": "/tmp/gw.in", "isdf_zeta": "/tmp/old_zeta.h5"},
+    })
+    inact = td_config.inactive_keys(deck)
+    assert "lorrax.isdf_zeta" in inact and "deprecated" in inact["lorrax.isdf_zeta"]
 
 
 def test_tdagw_config_validates_timesteps_and_tdgw_jax_cli_main(tmp_path, monkeypatch):
