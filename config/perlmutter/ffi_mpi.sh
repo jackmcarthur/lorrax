@@ -1,8 +1,7 @@
 # shellcheck shell=bash
 # ============================================================================
 # The ONE MPI every Perlmutter FFI build links, with the LibSci and HDF5 built
-# against it, and the directories a run resolves them from: sourced by BOTH legs
-# and the module recipe (module/stack.sh).
+# against it, and the directories a run resolves them from: sourced by BOTH legs:
 #   host leg: config/perlmutter/build_ffi_host.sh
 #   CUDA leg: config/perlmutter/build_ffi_cuda.sh
 #
@@ -36,8 +35,8 @@ LORRAX_PM_HDF5_ROOT="/opt/cray/pe/hdf5-parallel/1.14.3.7/gnu/12.3"
 
 # The legs' only search path is $ORIGIN (a RUNPATH), so the run environment
 # names these directories, ahead of /opt/cray/pe/lib64, whose links point at
-# the site-default HDF5, LibSci and cray-mpich.  The module's LD_LIBRARY_PATH
-# (module/install_module.sh) and both legs' verify steps take this list.
+# the site-default HDF5, LibSci and cray-mpich.  The runtime LD_LIBRARY_PATH
+# and both legs' verify steps take this list.
 LORRAX_PM_RUNTIME_LIB_DIRS="$LORRAX_PM_HDF5_ROOT/lib:$LORRAX_PM_MPICH_ROOT/lib:$LORRAX_PM_LIBSCI_ROOT/lib"
 
 # Load the pinned MPI and unload darshan.  The Cray CC wrapper links the

@@ -49,7 +49,7 @@ Off-grid refined tables work across **both** the charge channel and the four-com
 === "Perlmutter"
     ```bash
     source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax interp-points -i lorrax.toml
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax interp-points -i lorrax.toml
     ```
 === "Frontera"
     ```bash

@@ -75,7 +75,7 @@ tolerance_mev  = 1.0
 === "Perlmutter"
     ```bash
     srun --kill-on-bad-exit=1 -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 \
-      --gpus-per-node=4 lorrax-run lorrax downfold -i lorrax.toml
+      --gpus-per-node=4 lorrax downfold -i lorrax.toml
     ```
 === "Frontera"
     ```bash

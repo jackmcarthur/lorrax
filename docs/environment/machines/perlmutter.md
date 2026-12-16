@@ -3,9 +3,9 @@
 This page states the Perlmutter facts a run depends on: how ranks map to
 GPUs, which node mixes and network settings refuse, why Cray MPICH's GPU
 support is off, and how a CPU-only multi-process run is launched. Install
-LORRAX first ([Perlmutter installation](../../installation/perlmutter.md),
-which also gives the `srun` lines for a clone and a module); JAX and the GPU
-memory pool are in the [environment overview](../overview.md#gpu-pool).
+LORRAX first ([Perlmutter installation](../../installation/perlmutter.md)); JAX
+and the GPU memory pool are in the
+[environment overview](../overview.md#gpu-pool).
 
 Perlmutter's GPU nodes carry four A100 40 GB or 80 GB cards. The 2026-10-24
 JAX/JAXLIB 0.12.0.1 qualification covers the full GW/BSE hsuite at P = 4 on
@@ -34,27 +34,36 @@ P = 144, including the former compiler/VMA limit, remains uncertified.
 
 ## GPU task geometry {#required-gpu-task-geometry}
 
-Run one rank per GPU: `-N n -n 4n --gpus-per-node=4`, with
-`src/ffi/cpp/select_gpu.sh` as the rank wrapper.
+Run one rank per GPU with `--gpus-per-node=4` (after `module load lorrax` or
+`source $SCRATCH/lorrax/lorrax-env.sh`):
 
 ```bash
-srun -N 1 -n 4 --gpus-per-node=4 src/ffi/cpp/select_gpu.sh python -u -m gw.gw_jax -i deck.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```
 
-For a single-GPU run (`P = 1`), pass `-N 1 -n 1 --gpus-per-node=1`; for an odd square mesh (`P = s²`, e.g., `P = 9` on 3 nodes or `P = 25` on 7 nodes), request `ceil(P / 4)` nodes with `-n P --gpus-per-node=4` (e.g., `srun -N 3 -n 9 --gpus-per-node=4 ...` or `srun -N 7 -n 25 --gpus-per-node=4 ...`).
+For a single-GPU run (`P = 1`), pass `-N 1 -n 1 --gpus-per-node=1`; for an odd square mesh (`P = s²`, e.g., `P = 9` on 3 nodes or `P = 25` on 7 nodes), request `ceil(P / 4)` nodes with `-n P --gpus-per-node=4` (e.g., `srun -N 3 -n 9 --gpus-per-node=4 lorrax gw` or `srun -N 7 -n 25 --gpus-per-node=4 lorrax gw`).
 
-`select_gpu.sh` sets each rank's `CUDA_VISIBLE_DEVICES` to one GPU, the
-rank's entry in the list Slurm assigned the step (`LORRAX_GPU_DEVICE`
-overrides the list). The runtime passes `local_device_ids` accordingly, so
-each rank sees `jax.local_devices() == [cuda:0]` and `len(jax.devices())`
-equals the rank count. The step itself keeps all four GPUs
-(`--gpus-per-node=4`), which the intra-node collectives need:
-`--gpus-per-task=1` confines each rank to its own device, and the first
-collective fails with `invalid device ordinal`. `-n 1 --gpus-per-node=4` is
-one process over four devices, which is not a P = 4 run: centroid selection
-runs that way, and every driver that opens SlabIO refuses it there. Several
-processes that each address several GPUs refuse at startup
-(`GATE one_gpu_per_process`).
+`lorrax` (via `runtime.launch_env`) automatically handles per-rank setup inside
+each rank—no rank wrapper script is needed:
+
+- **1 GPU per rank:** sets `CUDA_VISIBLE_DEVICES` to the rank's entry in the
+  list Slurm assigned the step (`LORRAX_GPU_DEVICE` overrides the list), so
+  each rank sees `jax.local_devices() == [cuda:0]` and `len(jax.devices())`
+  equals the rank count.
+- **Physical-core affinity & threads:** restricts each rank's CPU mask to one
+  hardware thread per physical core and sets `OMP_NUM_THREADS` = cores − 2
+  (keeping any value exported by the caller) with `OPENBLAS_NUM_THREADS=1` and
+  `MKL_NUM_THREADS=1`.
+- **Line-buffered output & site defaults:** flushes stdout/stderr line by line,
+  sets `MPICH_GPU_SUPPORT_ENABLED=0` and `CUDA_CACHE_PATH`, and links the
+  node-local `libcudart.so` shim for multi-node libfabric.
+
+The step itself keeps all four GPUs (`--gpus-per-node=4`), which intra-node
+collectives need: `--gpus-per-task=1` confines each rank to its own device, and
+the first collective fails with `invalid device ordinal`. `-n 1
+--gpus-per-node=4` is one process over four devices, which is not a P = 4 run:
+every driver that opens SlabIO refuses it there. Several processes that each
+address several GPUs refuse at startup (`GATE one_gpu_per_process`).
 
 A job uses one GPU model and memory class. A multi-node allocation requests
 `-C 'gpu&hbm40g'` or `-C 'gpu&hbm80g'`; the runtime refuses a mixed 40/80 GB
@@ -85,16 +94,19 @@ network option a step needs (`step_network`), the site NCCL module's settings
 | `NCCL_NET=Socket` on several nodes | **refuses** |
 | explicit `NCCL_NET` or `NCCL_NET_PLUGIN` | preserves the caller's transport choice; the site launch requirements still apply |
 
-Source `config/perlmutter/gpu_env.sh` or load the LORRAX module before `srun`.
-Both default an unset `SLURM_NETWORK` to `no_vni` in a launch shell, so ordinary
-`srun` needs no network flag. An explicit value, including empty, is kept;
-`--network=...` on `srun` still chooses the step's network. Setup does not add
-this default inside an active numeric `SLURM_STEP_ID` (or legacy
-`SLURM_STEPID`), because the setting cannot repair a step already created.
-The Python runtime validates the actual step and names the relaunch if needed. `FI_CXI_RDZV_THRESHOLD=0` prevents a
-cross-node send/receive deadlock (in XLA's `all_to_all` and
-`collective_permute`) in which libfabric's NCCL proxy thread synchronizes the
-device while the NCCL kernel waits on that thread.
+Load the LORRAX module (`module load lorrax`) or source
+`$SCRATCH/lorrax/lorrax-env.sh` (or `config/perlmutter/gpu_env.sh` in a clone)
+before `srun`. All three default an unset `SLURM_NETWORK` to `no_vni` in a
+launch shell—the one setting that must exist before Slurm creates a multi-node
+step—so ordinary `srun` needs no `--network` flag. An explicit value, including
+empty, is kept; `--network=...` on `srun` still chooses the step's network.
+Setup does not add this default inside an active numeric `SLURM_STEP_ID` (or
+legacy `SLURM_STEPID`), because the setting cannot repair a step already
+created. The Python runtime validates the actual step and names the relaunch if
+needed. `FI_CXI_RDZV_THRESHOLD=0` prevents a cross-node send/receive deadlock
+(in XLA's `all_to_all` and `collective_permute`) in which libfabric's NCCL
+proxy thread synchronizes the device while the NCCL kernel waits on that
+thread.
 
 Another Slingshot machine (a node with `/sys/class/cxi`) without a profile
 gets only `FI_CXI_DISABLE_HOST_REGISTER=1` and `FI_CXI_RDZV_THRESHOLD=0` and
@@ -106,13 +118,14 @@ tables.
 
 ## Cray MPICH GPU support is off {#mpich-gpu-support}
 
-Every GPU run sets `MPICH_GPU_SUPPORT_ENABLED=0` (the module sets it; a
-clone's GPU steps source `config/perlmutter/gpu_env.sh`). The site's default
-`craype-accel-nvidia80` module exports `1`, and then `MPI_Init` in either FFI
-leg aborts with "GTL library is not linked": neither leg links Cray's GTL,
-which is built for CUDA 12. Nothing is lost, because no LORRAX path hands a
-device buffer to MPI: parallel HDF5 moves host buffers, and cuSOLVERMp and
-cuBLASMp communicate through NCCL ([transports](../transports.md#ffi-mpi)).
+Every GPU run sets `MPICH_GPU_SUPPORT_ENABLED=0` automatically via `lorrax`
+(`runtime.launch_env`), `module load lorrax`, `lorrax-env.sh`, or
+`config/perlmutter/gpu_env.sh`—users never need to export it manually. The
+site's default `craype-accel-nvidia80` module exports `1`, and then `MPI_Init`
+in either FFI leg aborts with "GTL library is not linked": neither leg links
+Cray's GTL, which is built for CUDA 12. Nothing is lost, because no LORRAX path
+hands a device buffer to MPI: parallel HDF5 moves host buffers, and cuSOLVERMp
+and cuBLASMp communicate through NCCL ([transports](../transports.md#ffi-mpi)).
 
 ## CPU multi-process runs (Milan) {#cpu}
 
@@ -135,14 +148,14 @@ checkout explicitly: the tracked lock and standard module use stable
 
 ```bash
 export LORRAX_CHECKOUT=/path/to/checkout
-export CPU_PYTHON=/path/to/cpu-only-venv/bin/python
+export CPU_VENV=/path/to/cpu-only-venv
 srun --jobid=$JOBID -N 2 -n 4 -c 16 --threads-per-core=1 --cpu-bind=threads bash -c '
   set -euo pipefail
+  export PATH="$CPU_VENV/bin:$PATH"
   export OMP_NUM_THREADS=14
   export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS" MKL_NUM_THREADS=1
   . "$LORRAX_CHECKOUT/config/perlmutter/cpu_mpi_env.sh"
-  "$CPU_PYTHON" -u "$LORRAX_CHECKOUT/tools/require_jax.py"
-  "$CPU_PYTHON" -u -m gw.gw_jax -i gw.in'
+  lorrax gw'
 ```
 
 `cpu_mpi_env.sh` checks the adapter's source pin, MPI ABI and SHA-256

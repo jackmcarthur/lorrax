@@ -52,7 +52,7 @@ When run through `lorrax onebody`, the star-wedge wavefunctions and UPF projecto
 === "Perlmutter"
     ```bash
     source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax onebody -i lorrax.toml
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody -i lorrax.toml
     ```
 === "Frontera"
     ```bash

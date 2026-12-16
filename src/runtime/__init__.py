@@ -191,6 +191,7 @@ __all__ = [
     "format_startup_report",
     "format_production_startup_report",
     "install_verification_stamp",
+    "shared_install_verification_stamp",
     "bootstrap",
     "set_default_env",
     "set_default_xla_gpu_autotune",
@@ -273,6 +274,10 @@ def bootstrap(*, platform: str = "gpu") -> None:
     # The verbose switch (--verbose, the deck's ``verbose = true``) before
     # anything reads it and before any parser sees --verbose.
     read_verbose_switches()
+    # Self-sufficient per-rank launch environment (line buffering, MPICH GPU
+    # support, CUDA_CACHE_PATH, cudart shim, 1-GPU binding, CPU core affinity).
+    from .launch_env import prepare_launch_environment
+    prepare_launch_environment(platform=platform)
     # Source/package sealing is stdlib-only and MUST precede every existing
     # bootstrap step: it puts this checkout's declared service packages ahead of
     # stale installed copies and refuses a LORRAX_CHECKOUT/runtime mismatch
@@ -2763,13 +2768,29 @@ def install_verification_stamp(device_kind: str):
     return user_cache_dir("perfcheck") / f"verified_{install}_{model}.json"
 
 
+def shared_install_verification_stamp(device_kind: str):
+    """Read-only shared verification stamp under ``$LORRAX_PREFIX/share/lorrax/perfcheck/``,
+    or ``None`` when ``LORRAX_PREFIX`` is unset."""
+    prefix = os.environ.get("LORRAX_PREFIX", "").strip()
+    if not prefix:
+        return None
+    from pathlib import Path
+    stamp = install_verification_stamp(device_kind)
+    return Path(prefix) / "share" / "lorrax" / "perfcheck" / stamp.name
+
+
 def _install_verification_facts(backend: str, device_kind: str) -> dict:
     """``{"applicable", "verified", "stamp"}`` for the startup block: GPU runs only."""
     if str(backend).lower() not in ("gpu", "cuda", "rocm"):
         return {"applicable": False}
     try:
         stamp = install_verification_stamp(device_kind)
-        return {"applicable": True, "verified": stamp.is_file(), "stamp": str(stamp)}
+        if stamp.is_file():
+            return {"applicable": True, "verified": True, "stamp": str(stamp)}
+        shared = shared_install_verification_stamp(device_kind)
+        if shared is not None and shared.is_file():
+            return {"applicable": True, "verified": True, "stamp": str(shared)}
+        return {"applicable": True, "verified": False, "stamp": str(stamp)}
     except Exception as exc:                                  # noqa: BLE001
         return {"applicable": True, "verified": False, "stamp": None,
                 "error": f"{type(exc).__name__}: {exc}"}

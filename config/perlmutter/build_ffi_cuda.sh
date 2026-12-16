@@ -29,13 +29,12 @@ BUILD="$SRC/build"
 PY="$LORRAX_ROOT/.venv/bin/python"
 
 # --- site pins: asserted against the venv, which uv.lock fills --------------
-CUSOLVERMP_VERSION="0.9.1.9318.post1"   # also module/stack.sh, pyproject.toml
-CUBLASMP_VERSION="0.10.0.3695"          # also module/stack.sh, pyproject.toml
+CUSOLVERMP_VERSION="0.9.1.9318.post1"   # matches pyproject.toml
+CUBLASMP_VERSION="0.10.0.3695"          # matches pyproject.toml
 # NCCL: the pip wheel nvidia-nccl-cu13, on every route (owner decision
-# 2026-10-17): the uv.lock pin a clone's JAX maps, also installed in the module
-# venv (module/stack.sh).  The leg compiles and links against the wheel and its
-# closure records it; a run that maps any other libnccl refuses.  Never the HPC
-# SDK's comm_libs NCCL.
+# 2026-10-17): the uv.lock pin JAX maps at run time.  The leg compiles and links
+# against the wheel and its closure records it; a run that maps any other
+# libnccl refuses.  Never the HPC SDK's comm_libs NCCL.
 NCCL_WHEEL="nvidia-nccl-cu13"
 NCCL_VERSION="2.32.3"
 # shellcheck disable=SC1091
@@ -50,7 +49,7 @@ SITE="$("$PY" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 NCCL="$SITE/nvidia/nccl"
 have() { ls -d "$SITE/$1"-*.dist-info 2>/dev/null | sed "s/.*$1-\(.*\)\.dist-info/\1/"; }
 [[ "$(have nvidia_nccl_cu13)" == "$NCCL_VERSION" ]] \
-    || die "the venv's $NCCL_WHEEL is '$(have nvidia_nccl_cu13)', the pin is $NCCL_VERSION (uv.lock; module/stack.sh)"
+    || die "the venv's $NCCL_WHEEL is '$(have nvidia_nccl_cu13)', the pin is $NCCL_VERSION (uv.lock)"
 [[ "$(have nvidia_cusolvermp_cu13)" == "$CUSOLVERMP_VERSION" && "$(have nvidia_cublasmp_cu13)" == "$CUBLASMP_VERSION" ]] \
     || die "the venv's cuSOLVERMp/cuBLASMp are '$(have nvidia_cusolvermp_cu13)'/'$(have nvidia_cublasmp_cu13)', the pins are $CUSOLVERMP_VERSION/$CUBLASMP_VERSION; run 'uv sync --extra cuda13'"
 

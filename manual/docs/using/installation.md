@@ -3,7 +3,7 @@
 Python environment, native FFI libraries, and verified setup routes for Perlmutter, Frontier, Frontera, and local machines.
 {: .page-summary }
 
-A LORRAX installation has three parts: a Python 3.12 environment on the JAX 0.12 series (or validated JAX 0.9.1 on AMD ROCm), a pair of native FFI libraries built from `src/ffi/cpp/`, and a launcher that assigns one MPI process per device. All three are required at every process count, one process included.
+A LORRAX installation has three parts: a Python 3.12 environment on the JAX 0.12 series (or validated JAX 0.9.1 on AMD ROCm), a pair of native FFI libraries built from `src/ffi/cpp/`, and a job launch that places one MPI rank on each device (`lorrax` handles per-rank GPU and core binding automatically). All three are required at every process count, one process included.
 
 ## Requirements {: #requirements }
 
@@ -45,7 +45,7 @@ A CPU run loads the host leg alone, whereas a GPU run loads both the host leg an
 
 | Machine | Route | Directory |
 |---|---|---|
-| NERSC Perlmutter (A100) | `install_deps.sh` builds a node-local runtime image restored per job | `config/perlmutter/` |
+| NERSC Perlmutter (A100) | Shared `module load lorrax` or `install_deps.sh` runtime image, launched via `srun ... lorrax` | `config/perlmutter/` |
 | OLCF Frontier (MI250X, ROCm) | Validated JAX 0.9.1 + `rocm-sdk 7.14.1` venv and bare-metal host/ROCm FFI pair | `config/frontier/` |
 | TACC Frontera (Cascade Lake CPU) | Host leg only, launched inside apptainer `py312.sif` | `config/frontera/` |
 | Single Ubuntu / WSL2 NVIDIA box | Pip wheels + distro OpenMPI/ScaLAPACK + source parallel HDF5 (driver ≥ 580) | `config/local/` |
@@ -53,7 +53,15 @@ A CPU run loads the host leg alone, whereas a GPU run loads both the host leg an
 
 ### Perlmutter (NERSC) {: #perlmutter }
 
-<span id="perlmutter-script"></span>Installing on Perlmutter takes three steps: build once on a login node, precompile and verify once on a GPU node, and launch every run through `lorrax-run`.
+<span id="perlmutter-module"></span>**Group members (shared module).** If your project provides a shared LORRAX module, no build and no `lorrax-postinstall` are needed once the module has been verified once—every user shares its node-local runtime image, prebuilt NVRTC cubin store, and verification stamp under `$LORRAX_PREFIX`:
+
+```bash
+module load lorrax
+lorrax qe2wfn --save-dir Si.save --out WFN.h5   # login node (also: lorrax doctor, lorrax migrate, lorrax --help)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw      # compute node (always --gpus-per-node=4 on Perlmutter)
+```
+
+<span id="perlmutter-script"></span>**Installing yourself.** Build once on a login node, precompile and verify once on a GPU node, then source `lorrax-env.sh` before `srun`:
 
 ```bash
 # 1. Login node (1.5–3 min, no allocation)
@@ -63,9 +71,9 @@ bash install_deps.sh $SCRATCH/lorrax
 # 2. Once per install, on one GPU node (~6 min)
 salloc -N 1 -C gpu -G 4 -q interactive -t 0:30:00 -A <project>_g $SCRATCH/lorrax/bin/lorrax-postinstall
 
-# 3. Every run (always --gpus-per-node=4 + lorrax-run on Perlmutter)
+# 3. Every run (always --gpus-per-node=4 on Perlmutter)
 source $SCRATCH/lorrax/lorrax-env.sh
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i lorrax.toml
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```
 
 Step 1 prints the exact `salloc` command for step 2 with your `_g` project account filled in. Step 2 prints `INSTALL VERIFIED`; until you run it, GPU jobs warn `INSTALL NOT VERIFIED`. You can inspect the full installer script at [`config/perlmutter/install_deps.sh`](https://github.com/jackmcarthur/lorrax/blob/main/config/perlmutter/install_deps.sh).
@@ -82,7 +90,7 @@ Step 1 prints the exact `salloc` command for step 2 with your `_g` project accou
 
 To avoid DVS latency, `install_deps.sh` builds Python 3.12, the CUDA 13 environment, both FFI legs, and precompiled `.pyc` bytecode at `/tmp/lorrax-$USER`, then packs them into a single ~2.6 GB `tar.zst` archive under `PREFIX/images/`. Every job unpacks that archive once per node in about 7 s and runs locally from `/tmp`. Across all four Perlmutter filesystems, a cold 4-GPU `tests/hsuite` run takes the same **302–330 s** with the runtime image (about 302 s with Triton GEMM disabled on A100), compared with more than 600 s in place on CFS, where Python imports alone take roughly 238 s.
 
-<span id="perlmutter-options"></span>**Installer options and `lorrax-run`.** The installer accepts the following flags:
+<span id="perlmutter-options"></span>**Installer options and `lorrax`.** The installer accepts the following flags:
 
 ```text
 bash install_deps.sh [PREFIX] [--ref REF] [--with-xc] [--node-dir DIR]
@@ -96,12 +104,12 @@ bash install_deps.sh [PREFIX] [--ref REF] [--with-xc] [--node-dir DIR]
 | `--with-xc` | Also install patched `jax_xc 0.0.11`, needed only for `psp.run_nscf` |
 | `--node-dir DIR` | Node-local build and restore path (default `/tmp/lorrax-$USER`; needs ~7 GB to build) |
 | `--rebuild` | Force rebuilding the image even if `PREFIX` already holds this revision |
-| `--in-place` | Developer layout (~5 GB clone and venv launched via `select_gpu.sh`; fast only on `$SCRATCH`) |
+| `--in-place` | Developer layout (~5 GB clone and venv; fast only on `$SCRATCH`) |
 | `--no-ffi`, `--no-space-check` | Skip FFI compilation, or skip the upfront free-space and quota check |
 
-<span id="lorrax-run"></span>When a job runs `lorrax-run <command>`, the first rank on each node unpacks the archive under a file lock (~9.2 GB peak in `/tmp`, 5.1 GB resident in tmpfs RAM) and removes stale images; other ranks and later jobs reuse the unpacked tree. If `/tmp` is short on space, `lorrax-run` falls back to `/dev/shm`, `$TMPDIR`, or a shared copy under `PREFIX`.
+<span id="lorrax-run"></span>When a compute step runs `lorrax <subcommand>`, the first rank on each node unpacks the archive under a file lock (~9.2 GB peak in `/tmp`, 5.1 GB resident in tmpfs RAM) and removes stale images; other ranks and later jobs reuse the unpacked tree. If `/tmp` is short on space, `lorrax` falls back to `/dev/shm`, `$TMPDIR`, or a shared copy under `PREFIX`.
 
-`lorrax-run` then invokes `select_gpu.sh` to assign one GPU per rank, bind one hardware thread per physical core, and set `OMP_NUM_THREADS` to cores minus 2 with `OPENBLAS_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Any `OMP_NUM_THREADS` value you export beforehand is kept. Pass `lorrax-run --all-gpus` when a single process should drive all four GPUs on the node.
+Inside each rank, `lorrax` automatically enables line-buffered output, binds one GPU per rank from `--gpus-per-node=4`, restricts CPU affinity to one hardware thread per physical core, sets `OMP_NUM_THREADS` to cores minus 2 (keeping any value you exported beforehand) with `OPENBLAS_NUM_THREADS=1` and `MKL_NUM_THREADS=1`, sets `MPICH_GPU_SUPPORT_ENABLED=0` and `CUDA_CACHE_PATH`, and links the node-local `libcudart.so` shim for multi-node runs. You never need a rank wrapper script; only `SLURM_NETWORK=no_vni` (exported automatically by `module load lorrax` or `lorrax-env.sh`) is required before multi-node `srun`.
 
 Treat the unpacked runtime image as read-only: edits under `/tmp/lorrax-$USER` vanish on the next restore, so develop in an `--in-place` install or a git clone instead. Keep `$HOME` directories out of the front of `PATH` because missed lookups on compute nodes cost milliseconds, and set `UV_CACHE_DIR` (which needs 4.5 GB when empty) to another fast filesystem if your `$SCRATCH` quota is tight.
 
@@ -109,21 +117,16 @@ Treat the unpacked runtime image as read-only: edits under `/tmp/lorrax-$USER` v
 
 | Component | Fails when | Fix |
 |---|---|---|
-| Filesystem | Median `open()` ≥ 1.0 ms, slow tree walk, slow `LD_LIBRARY_PATH`, or missing `.pyc` | Use `lorrax-run`, free `/tmp`, or reinstall |
+| Filesystem | Median `open()` ≥ 1.0 ms, slow tree walk, slow `LD_LIBRARY_PATH`, or missing `.pyc` | Run through the runtime-image `lorrax`, free `/tmp`, or reinstall |
 | Caches | Slow or unwritable compile or kernel cache, or fewer than 10 NVRTC images | Export `LORRAX_CACHE_ROOT=<fast fs>` and rerun `lorrax-postinstall` |
 | Kernels | CUDA leg missing arch code, or `CUDA_FORCE_PTX_JIT` / `JAX_DISABLE_JIT` set | Rebuild or unset the debug variable |
-| Binding | Ranks share CPUs or thread team exceeds physical cores | Launch via `lorrax-run` or `select_gpu.sh`; leave `OMP_NUM_THREADS` unset |
+| Binding | Ranks share CPUs or thread team exceeds physical cores | Launch via `lorrax` and leave `OMP_NUM_THREADS` unset |
 | Libraries | Native leg fails to load, closure mismatch, or duplicate CUDA library | Rebuild or clear `LD_LIBRARY_PATH` |
 | Benchmark | Cold compile, GEMM, or FFT >15% slow, or NVRTC build >2.5× slow | Apply the fixes above |
 
-Rerun the check manually after any module or launch change. It exits 0 on pass, 1 on failure, 2 on check error, and 3 on a login node where only static checks run:
+Rerun `lorrax-postinstall` after any module or launch change—it skips the cubin store once complete and reruns the 4-rank self-check. It exits 0 on pass, 1 on failure, 2 on check error, and 3 outside a GPU allocation.
 
-```bash
-source $SCRATCH/lorrax/lorrax-env.sh
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run bash -c 'exec python $LORRAX_ROOT/scripts/perf_check.py'
-```
-
-Compiled XLA programs, NVRTC images, and CUDA JIT caches are stored under `LORRAX_CACHE_ROOT`, which defaults to `$SCRATCH/.cache/lorrax` or `${XDG_CACHE_HOME:-~/.cache}/lorrax`. Keep those caches off `$HOME` and `/global/common`.
+Compiled XLA programs, NVRTC images, and CUDA JIT caches are stored under `LORRAX_CACHE_ROOT`, which defaults to `$SCRATCH/.cache/lorrax` or `${XDG_CACHE_HOME:-~/.cache}/lorrax` (shared modules read their prebuilt NVRTC cubin store and verification stamp from `$LORRAX_PREFIX`). Keep caches off `$HOME` and `/global/common`.
 
 <span id="perlmutter-settings"></span>**Pinned modules and launch settings.** Perlmutter software versions are centralized in `config/perlmutter/ffi_mpi.sh` and `uv.lock`:
 
@@ -134,27 +137,20 @@ Compiled XLA programs, NVRTC images, and CUDA JIT caches are stored under `LORRA
 
 The Perlmutter build deliberately avoids the `cudatoolkit` module, which pulls in an older HPC SDK cuSOLVERMp 0.8, and skips Cray compiler wrappers so they cannot link `libmpi_gtl_cuda` or a mismatched LibSci. It likewise does not use site Python or conda, CUDA-aware MPI/GTL, `mpi4py`/`mpi4jax`, or ELPA.
 
-The key build and launch settings below are applied automatically by `lorrax-env.sh`, `lorrax-run`, and `config/perlmutter/site.toml`:
+The key build and launch settings below are applied automatically by `lorrax`, `lorrax-env.sh` / `module load lorrax`, and `config/perlmutter/site.toml`:
 
 | Setting | Why it is required |
 |---|---|
-| `--gpus-per-node=4` with `select_gpu.sh` | Per-task GPU isolation in Slurm breaks intra-node NCCL collectives on Perlmutter with `invalid device ordinal`; let `lorrax-run` and `select_gpu.sh` assign one GPU per rank |
-| `MPICH_GPU_SUPPORT_ENABLED=0`, `SLURM_NETWORK=no_vni` | Prevents Cray GTL aborts in `MPI_Init` and `ENOSPC` errors when MPI-IO and NCCL start over Slingshot |
-| Wheel `libcudart.so` symlink on `LD_LIBRARY_PATH` | Keeps libfabric from loading a second CUDA runtime under the unversioned `libcudart.so` name |
+| `--gpus-per-node=4` with `lorrax` | Per-task GPU isolation in Slurm (`--gpus-per-task=1`) breaks intra-node NCCL collectives on Perlmutter with `invalid device ordinal`; `lorrax` assigns one GPU per rank automatically |
+| `MPICH_GPU_SUPPORT_ENABLED=0`, `SLURM_NETWORK=no_vni` | Prevents Cray GTL aborts in `MPI_Init` and `ENOSPC` errors when MPI-IO and NCCL start over Slingshot (`SLURM_NETWORK=no_vni` is exported before `srun` by `module load lorrax` or `lorrax-env.sh`) |
+| Wheel `libcudart.so` symlink on `LD_LIBRARY_PATH` | Keeps libfabric from loading a second CUDA runtime under the unversioned `libcudart.so` name on multi-node runs |
 | `NCCL_NET="AWS Libfabric"`, `NCCL_NET_GDR_LEVEL=PHB`, `NCCL_SOCKET_IFNAME=hsn`, `FI_CXI_DISABLE_HOST_REGISTER=1`, `FI_CXI_RDZV_THRESHOLD=0`, `FI_MR_CACHE_MONITOR=kdreg2` | Set by `site.toml` to avoid cross-node send/recv deadlocks and memory-registration deadlocks inside cuSOLVERMp |
 | `LORRAX_FFI_HAVE_CAL=OFF`, `CMAKE_CUDA_ARCHITECTURES=80`, `-march=znver3` | Targets Perlmutter A100 GPUs and Milan CPUs directly; cuSOLVERMp uses NCCL without CAL |
 | `--xla_gpu_autotune_level=0`, `--xla_gpu_enable_triton_gemm=false`, rematerialization off | Prevents XLA from lowering float64 dots to an untuned Triton GEMM (~5× slower on A100); do not override XLA allocator or memory-fraction variables manually |
 
 Multi-process CPU runs on Perlmutter also source `config/perlmutter/cpu_mpi_env.sh`, which uses an MPIwrapper built once on a CPU node with `config/perlmutter/build_mpiwrapper.sh`, together with `LD_PRELOAD=/opt/cray/pe/lib64/libpmi.so.0` and `MPICH_ASYNC_PROGRESS=1`.
 
-<span id="perlmutter-module"></span>**Published module.** A site module is also available:
-
-```bash
-module use <prefix>/modulefiles && module load lorrax
-srun -N 1 -n 4 --gpus-per-node=4 $LORRAX_ROOT/src/ffi/cpp/select_gpu.sh python -u -m gw.gw_jax -i lorrax.toml
-```
-
-Because the module runs directly from `/global/common`, cold runs are 2.2–2.6× slower than an `install_deps.sh` runtime image, so prefer `install_deps.sh` for regular work. Do not mix a separate checkout into `PYTHONPATH` when using a sealed module.
+Maintainers publishing a shared group module wrap an `install_deps.sh` prefix with `config/perlmutter/module/install_image_module.sh <prefix> <modulefile.lua>` after verifying it with `lorrax-postinstall`. Do not mix a separate checkout into `PYTHONPATH` when using a shared module.
 
 ### Frontier (OLCF) {: #frontier }
 
@@ -170,12 +166,11 @@ bash config/frontier/build_ffi_rocm.sh           # builds or reuses content-keye
 bash config/frontier/verify.sh                   # inside an allocation with >= 4 free GCDs
 ```
 
-Unlike Perlmutter CUDA, Frontier ROCm binds one GCD per MPI rank through Slurm's `--gpus-per-node=4 --gpu-bind=per_task:1` without `--gpu-bind=closest`, `lorrax-run`, or NVIDIA's `select_gpu.sh`. Four GCDs form a 2 × 2 mesh on one node; sixteen GCDs form a 4 × 4 mesh on two full nodes using `-N 2 -n 16 --gpus-per-node=8 --gpu-bind=per_task:1`. Inside an allocation, launch a four-GCD run as:
+Unlike Perlmutter CUDA, Frontier ROCm binds one GCD per MPI rank through Slurm's `--gpus-per-task=1` (do not pass `--gpu-bind=closest`). Four GCDs form a 2 × 2 mesh on one node; sixteen GCDs form a 4 × 4 mesh on two full nodes using `-N 2 -n 16 -c 7 --threads-per-core=1 --gpus-per-task=1`. Inside an allocation, launch a four-GCD run from your run directory as:
 
 ```bash
 source config/frontier/gpu_env.sh
-srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-node=4 --gpu-bind=per_task:1 \
-  python -u -m gw.gw_jax -i /path/to/run/lorrax.toml
+srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax gw
 ```
 
 `gpu_env.sh` and `config/frontier/site.toml` configure RCCL, OFI, and `$SCRATCH` automatically. You can inspect closures with `python -m lxkit.closure verify <leg.so>`, and find full build pins and reuse rules in [`docs/installation/frontier.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/installation/frontier.md).
@@ -205,10 +200,11 @@ sudo apt-get install -y build-essential gfortran git curl pkg-config python3.12-
 git clone --filter=blob:none https://github.com/jackmcarthur/lorrax && cd lorrax
 bash config/local/setup_env.sh
 bash config/local/build_ffi.sh && bash config/local/build_ffi_host.sh
-bash config/local/launch.sh -n 1 python -u -m gw.gw_jax -i lorrax.toml
+lorrax gw                                      # single GPU or CPU
+# bash config/local/launch.sh -n 4 lorrax gw   # four-GPU workstation
 ```
 
-Use `-n 4` instead on a four-GPU workstation. Because LORRAX drivers exit directly after writing their outputs, `mpirun` may print a status warning at shutdown, so always check the closing `COMPLETED` line in the `.out` report.
+On a multi-GPU workstation, `config/local/launch.sh -n 4 lorrax gw` starts four MPI ranks with one GPU each. Because LORRAX drivers exit directly after writing their outputs, `mpirun` may print a status warning at shutdown, so always check the closing `COMPLETED` line in the `.out` report.
 
 <span id="porting"></span>**Porting to another cluster.** Install the Python stack with `uv sync --extra cuda13` (or `--extra cuda12`, or plain `uv sync` for CPU-only), then copy `config/perlmutter/`—or `config/local/` on a non-Cray Linux cluster—and replace the site-specific pieces:
 
@@ -223,15 +219,16 @@ Before choosing where to store the runtime and caches, measure the file-open lat
 
 ## Checking an installation {: #check }
 
-Run the bundled magnetic H₂⁻ end-to-end test suite (`tests/hsuite`), which takes about 8 min cold or 2.5 min warm on four A100 GPUs and ends with `1 passed`:
+On a login node, `lorrax doctor` checks your environment (and `lorrax doctor -i lorrax.toml` validates a deck). On a Perlmutter runtime-image install, `lorrax-postinstall` runs the 4-GPU performance self-check (`INSTALL VERIFIED`).
+
+From a developer clone (or `--in-place` install), run the bundled magnetic H₂⁻ end-to-end test suite (`tests/hsuite`), which takes about 5 min cold or 2.5 min warm on four A100 GPUs and ends with `1 passed`:
 
 ```bash
-source $SCRATCH/lorrax/lorrax-env.sh
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run bash -c \
-  'cd $LORRAX_ROOT && exec python -m pytest tests/hsuite -q -p no:cacheprovider'
+source config/perlmutter/gpu_env.sh
+srun -N 1 -n 4 --gpus-per-node=4 .venv/bin/python -m pytest tests/hsuite -q -p no:cacheprovider
 ```
 
-To run outside pytest and inspect every generated input and report in `<dir>/run/`, invoke `python -m tests.hsuite.chain --out <dir>`. <span id="sizing"></span>Once the test suite passes, see [Running on clusters](clusters.md) for device-count rules, per-GPU memory budgets, and reference Perlmutter runs.
+To run outside pytest and inspect every generated input and report in `<dir>/run/`, invoke `.venv/bin/python -m tests.hsuite.chain --out <dir>`. <span id="sizing"></span>Once the test suite passes, see [Running on clusters](clusters.md) for device-count rules, per-GPU memory budgets, and reference Perlmutter runs.
 
 ## Startup errors {: #refusals }
 

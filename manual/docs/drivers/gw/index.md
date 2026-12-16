@@ -57,8 +57,8 @@ Writes
     ```
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax gw
+    module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
     ```
 === "Frontera"
     ```bash

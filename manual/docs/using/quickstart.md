@@ -24,17 +24,22 @@ Each step reads outputs from the steps before it:
 
 ### The launch prefix {: #launch }
 
-Run every LORRAX step on a compute node, never on a login node, with one MPI rank per device on a square processor mesh ($P = 1, 4, 9, 16, \dots$), and define `$RUN` once per shell:
+Run login-node utilities (`lorrax qe2wfn`, `lorrax doctor`, `lorrax migrate`, `lorrax --help`) directly on a login node without an allocation. Run compute steps (`interp-points`, `onebody`, `gw`, `bands`, `bse`, `exciton-bands`, `downfold`) on a compute node with one MPI rank per device on a square processor mesh ($P = 1, 4, 9, 16, \dots$), defining `$RUN` once per shell:
 
 === "Perlmutter"
     ```bash
-    source $SCRATCH/lorrax/lorrax-env.sh
-    RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax"
+    module load lorrax                               # or: source $SCRATCH/lorrax/lorrax-env.sh
+    RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
+    ```
+=== "Frontier"
+    ```bash
+    source config/frontier/gpu_env.sh
+    RUN="srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax"
     ```
 === "Local"
     ```bash
-    RUN="uv run lorrax"                              # CPU or configured venv
-    # RUN="bash config/local/launch.sh -n 1 lorrax"  # single-node NVIDIA GPU
+    RUN="lorrax"                                     # single GPU or CPU
+    # RUN="bash config/local/launch.sh -n 4 lorrax"  # multi-GPU workstation
     ```
 === "Frontera"
     ```bash
@@ -42,7 +47,7 @@ Run every LORRAX step on a compute node, never on a login node, with one MPI ran
       sbatch $LORRAX/config/frontera/templates/gw_dev.sbatch
     ```
 
-For Frontier AMD ROCm launch flags and Frontera batch module substitution, see [Installation](installation.md#routes) and [Frontera](installation.md#frontera). Every `lorrax <subcommand>` (`qe2wfn`, `interp-points`, `onebody`, `gw`, `bands`, `bse`, `exciton-bands`, `downfold`, `epsmat`, `bsemat`, `rotate-wfn`, `nscf`) defaults to `-i lorrax.toml` when run in a directory containing `lorrax.toml`. Legacy `lorrax-<cmd>` scripts and `python -u -m <module>` commands remain supported.
+For machine-specific setup see [Installation](installation.md#routes) and [Frontera](installation.md#frontera). Compute commands (`onebody`, `gw`, `bands`, `bse`, `exciton-bands`, `downfold`, `epsmat`, `bsemat`) default to `-i lorrax.toml` when run in a directory containing `lorrax.toml`; `qe2wfn` and `interp-points` also accept `-i lorrax.toml` or explicit flags.
 
 ## 1. Mean field {: #mean-field }
 
@@ -76,10 +81,7 @@ pw.x -in nscf.in > nscf.out                                    # empty bands on 
 lorrax qe2wfn --save-dir Si.save --out WFN.h5 --workers 32     # WFN.h5 + data-file-schema.xml
 ```
 
-`lorrax qe2wfn` needs no GPU, JAX, or MPI, reads both QE HDF5 and legacy `.dat` saves, and atomically copies `data-file-schema.xml` beside `WFN.h5`. With the `[qe2wfn]` table in `lorrax.toml` below, `lorrax qe2wfn` reads its settings straight from the deck. Full Quantum ESPRESSO requirements—including the `pw2bgw.x` + `wfn2hdf.x` fallback—are covered on [Required DFT inputs](inputs-from-dft.md).
-
-!!! note "LORRAX `nscf` shortcut"
-    For nonmagnetic, norm-conserving PBE insulators, [`lorrax nscf`](../drivers/nscf/index.md) (`psp.run_nscf`) can replace QE `nscf` and `lorrax qe2wfn` through an `[nscf]` table setting `save_dir` and `number_bands = 80` while inheriting `[system] kgrid`. Because it writes no XML schema, spin–orbit runs still require the SCF to share the GW $\bk$-grid; stick with QE `nscf` here, where the 8 × 8 × 8 SCF and 4 × 4 × 4 spin–orbit NSCF grids differ.
+`lorrax qe2wfn` needs no GPU, JAX, or MPI, reads both QE HDF5 and legacy `.dat` saves, and atomically copies `data-file-schema.xml` beside `WFN.h5`. With the `[qe2wfn]` table in `lorrax.toml` below, `lorrax qe2wfn -i lorrax.toml` reads its settings straight from the deck. Full Quantum ESPRESSO requirements—including the `pw2bgw.x` + `wfn2hdf.x` fallback—are covered on [Required DFT inputs](inputs-from-dft.md).
 
 ## 2. Input file (`lorrax.toml`) {: #deck }
 
@@ -123,7 +125,7 @@ write_eigenvectors = -1             # write all computed states
 # n_centroids    = "auto"
 ```
 
-One `lorrax.toml` drives every step, and `lorrax onebody` inherits its settings from `[system]` and `[gw]` with no extra table. Legacy `[cohsex]` INI decks still parse directly and convert to TOML with `lorrax migrate gw.in -o lorrax.toml`.
+One `lorrax.toml` drives every step, and `lorrax onebody` inherits its settings from `[system]` and `[gw]` with no extra table. Older INI decks convert to TOML on a login node with `lorrax migrate <old.in> -o lorrax.toml`.
 
 Choose a targeted frontier subset with `nval` and `ncond` near the band edges instead of including all valence bands, so deep semicore levels do not waste compute. Leave at least one spare band in `WFN.h5` above `number_bands` on a clean multiplet boundary ([Band counts](inputs-from-dft.md#bands)). On dynamic runs, the minimax real-time node count scales as $(\omega_{\max} - \omega_{\min}) / \eta$, which directly sets $\Sigma$ runtime; keeping `sigma_omega_range` focused on the states you care about and leaving `broadening = 0.25` eV keeps that cost modest unless you need finer spectral resolution.
 
@@ -133,7 +135,7 @@ With `restart = "do_preprocessing"` in `[gw]`, you can skip directly to `$RUN gw
 
 ```bash
 $RUN interp-points -i lorrax.toml     # writes interp_points.dat and interp_points.out
-$RUN onebody -i lorrax.toml           # writes onebody.h5 and onebody.out
+$RUN onebody                          # writes onebody.h5 and onebody.out
 ```
 
 [`lorrax interp-points`](../utilities/centroids.md) defaults to `n_centroids = "auto"` and `refine = "auto"`, choosing the point count from the wavefunction densities and refining whole symmetry orbits off the FFT grid into `interp_points.dat` (downstream drivers auto-discover it, and legacy `centroids_frac_*.txt` files still work).
@@ -143,7 +145,7 @@ $RUN onebody -i lorrax.toml           # writes onebody.h5 and onebody.out
 ## 4. GW {: #gw }
 
 ```bash
-$RUN gw -i lorrax.toml                # or simply: $RUN gw
+$RUN gw
 ```
 
 [`lorrax gw`](../drivers/gw/index.md) runs any missing preprocessing (when `restart = "do_preprocessing"`), fits the ISDF basis, evaluates $W_\bq$ and $\Sigma^{xc}$, and writes the main outputs ([GW files](../drivers/gw/files.md)):
@@ -163,8 +165,8 @@ Every finished step ends its report with `LORRAX <driver> COMPLETED <clock> · <
 ## 5. Bands, excitons, and next steps {: #bse }
 
 ```bash
-$RUN bands -i lorrax.toml             # QP band structure -> bandstructure.dat, htransform.out, interp_basis_<N>.h5
-$RUN bse -i lorrax.toml               # optical BSE -> bse.out, eigenvalues*.dat, absorption*.dat, eigenvectors.h5
+$RUN bands      # QP band structure -> bandstructure.dat, htransform.out, interp_basis_<N>.h5
+$RUN bse        # optical BSE -> bse.out, eigenvalues*.dat, absorption*.dat, eigenvectors.h5
 ```
 
 [`lorrax bands`](../utilities/htransform.md) interpolates the quasiparticle band structure along `[bands] kpath` onto `bandstructure.dat` and caches the IBZ nodal basis (with embedded `/nodes`) in `interp_basis_<N>.h5`.
@@ -174,9 +176,9 @@ $RUN bse -i lorrax.toml               # optical BSE -> bse.out, eigenvalues*.dat
 Spinor bands count singly, so bulk Si with spin–orbit coupling has 8 occupied bands rather than 4. If a band window cuts a degenerate multiplet, add `[expert] band_degeneracy = "snap"` to widen it cleanly. On large supercells, uncomment `[downfold]` in `lorrax.toml` to compress $V$, $W(0)$, and `W0_lr` onto a compact BSE-window basis before running BSE ([downfold](../utilities/downfold.md)):
 
 ```bash
-$RUN downfold -i lorrax.toml && cd bse_small && $RUN bse -i lorrax.toml
+$RUN downfold && cd bse_small && $RUN bse
 ```
 
 ### Where to go next {: #next }
 
-For self-consistent GW, set `calculation = "qsgw"` and `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]` ([QSGW](../theory/qsgw.md)); for metals, use `frequency_dependence = "tangential"` with `smearing = 0.1` eV ([Metals](../theory/metals.md)). To compute finite-momentum exciton dispersion $\Omega_S(\bQ)$, add `[bse] qpath` to the same `lorrax.toml` and run `$RUN exciton-bands -i lorrax.toml` ([Exciton bands](../drivers/exciton-bands/index.md))—it reads `tmp/interactions.h5` directly without `tmp/zeta.h5`.
+For self-consistent GW, set `calculation = "qsgw"` and `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]` ([QSGW](../theory/qsgw.md)); for metals, use `frequency_dependence = "tangential"` with `smearing = 0.1` eV ([Metals](../theory/metals.md)). To compute finite-momentum exciton dispersion $\Omega_S(\bQ)$, add `[bse] qpath` to the same `lorrax.toml` and run `$RUN exciton-bands` ([Exciton bands](../drivers/exciton-bands/index.md))—it reads `tmp/interactions.h5` directly without `tmp/zeta.h5`.

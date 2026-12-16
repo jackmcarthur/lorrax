@@ -1756,8 +1756,12 @@ def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k:
 
 def cubin_cache_dir() -> str:
     """Per-user content-addressed disk cache directory for compiled RTC kernels."""
+    import os
     from lxkit import user_cache_dir
     d = str(user_cache_dir("kconv_mathdx") / "images")
+    prefix = os.environ.get("LORRAX_PREFIX", "").strip()
+    if prefix:
+        seed_cubin_cache(str(Path(prefix) / "share" / "lorrax" / "cubin_store"), d)
     seed_cubin_cache(str(CUBIN_STORE), d)
     return d
 

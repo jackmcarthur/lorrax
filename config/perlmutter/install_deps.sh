@@ -29,10 +29,9 @@
 #   --rebuild  build a new image even when PREFIX already holds one of this
 #              revision.
 #   --in-place the developer layout instead of an image: the clone and its venv
-#              under PREFIX (about 5 GB), run from there (the tree's
-#              src/ffi/cpp/select_gpu.sh in the srun line).  Fast only when
-#              PREFIX is on a fast filesystem (Lustre $SCRATCH); the self-check
-#              says when it is not.
+#              under PREFIX (about 5 GB), run from there via bin/lorrax.  Fast
+#              only when PREFIX is on a fast filesystem (Lustre $SCRATCH); the
+#              self-check says when it is not.
 #   --no-ffi   skip building the two native libraries.
 #   --no-space-check  skip the free-space and quota check.
 #
@@ -58,12 +57,13 @@
 #
 # Installed under PREFIX:
 #   images/rt-<id>.tar.zst(.meta)  the runtime image (current -> the one in use)
-#   bin/lorrax-run         the srun command: restore once per node, then run
-#                          through select_gpu.sh with the image's venv
+#   bin/lorrax             the single command everywhere: login node
+#                          (lorrax qe2wfn / doctor / migrate) and compute node
+#                          (srun -N 1 -n 4 --gpus-per-node=4 lorrax gw)
 #   bin/lorrax-postinstall the compute-node step (kernel store + self-check)
 #   bin/uv                 uv, the Python package manager (build time only)
-#   share/lorrax/          gpu_env.sh and postinstall.sh, copied from the image
-#   lorrax-env.sh          source this before srun
+#   share/lorrax/          gpu_env.sh, postinstall.sh, and shared cubin/perfcheck cache
+#   lorrax-env.sh          source this before multi-node srun (sets SLURM_NETWORK=no_vni and PATH)
 # Outside PREFIX: uv's download cache (4.5 GB when empty) and ccache's in
 # $SCRATCH/.cache/{uv,ccache} (in <node-dir>/cache without a writable SCRATCH),
 # never in $HOME; the build tree in <node-dir> on this login node.
@@ -289,22 +289,49 @@ if [[ "$MODE" == image ]]; then
     fi
     {
         echo "# LORRAX on Perlmutter, written by install_deps.sh: the runtime image $ID."
-        echo "# Source before srun; every srun command starts with lorrax-run."
+        echo "# Source before multi-node srun (sets SLURM_NETWORK=no_vni and puts lorrax on PATH)."
         echo "export LORRAX_PREFIX=\"$PREFIX\" LORRAX_RUNTIME=image"
         echo "export PATH=\"$PREFIX/bin:\$PATH\""
         echo "source \"$PREFIX/share/lorrax/gpu_env.sh\""
     } > "$ENVF"
-    RUNLINE="srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i input.in"
+    RUNLINE="srun -N 1 -n 4 --gpus-per-node=4 lorrax gw"
 else
     cp "$ROOT/config/perlmutter/gpu_env.sh" "$ROOT/config/perlmutter/postinstall.sh" "$PREFIX/share/lorrax/"
+    # Write PREFIX/bin/lorrax so --in-place uses the exact same single command as image mode.
     {
-        echo "# LORRAX on Perlmutter, written by install_deps.sh --in-place. Source before srun."
+        echo "#!/usr/bin/env bash"
+        echo "# Written by install_deps.sh --in-place: unified lorrax entrypoint."
+        echo "set -euo pipefail"
+        echo "ROOT=\"$ROOT\""
+        echo "VENV=\"\$ROOT/.venv\""
+        echo "export LORRAX_PREFIX=\"\${LORRAX_PREFIX:-$PREFIX}\" LORRAX_RUNTIME=\"\${LORRAX_RUNTIME:-in-place}\" LORRAX_ROOT=\"\$ROOT\" VIRTUAL_ENV=\"\$VENV\""
+        ((WITH_XC)) && echo "case \":\${PYTHONPATH:-}:\" in *\":$PREFIX/xc-site:\"*) ;; *) export PYTHONPATH=\"$PREFIX/xc-site\${PYTHONPATH:+:\$PYTHONPATH}\" ;; esac"
+        echo "export MPICH_GPU_SUPPORT_ENABLED=0"
+        echo 'if [ -z "${CUDA_CACHE_PATH:-}" ]; then'
+        echo '    if [ -n "${LORRAX_CACHE_ROOT:-}" ]; then _c="$LORRAX_CACHE_ROOT"'
+        echo '    elif [ -n "${SCRATCH:-}" ] && [ -d "$SCRATCH" ] && [ -w "$SCRATCH" ]; then _c="$SCRATCH/.cache/lorrax"'
+        echo '    else _c="${XDG_CACHE_HOME:-$HOME/.cache}/lorrax"; fi'
+        echo '    export CUDA_CACHE_PATH="$_c/cuda_jit"'
+        echo 'fi'
+        echo 'if [ -n "${SLURM_STEP_ID:-}${SLURM_LOCALID:-}${OMPI_COMM_WORLD_RANK:-}" ] && [ "${JAX_PLATFORMS:-}" != cpu ] && [ "${JAX_PLATFORMS:-}" != CPU ]; then'
+        echo '    case "${1:-}" in'
+        echo '        ""|-h|--help|-V|--version|help|qe2wfn|migrate|doctor) ;;'
+        echo '        *) exec "$ROOT/src/ffi/cpp/select_gpu.sh" "$VENV/bin/python" -u -m cli "$@" ;;'
+        echo '    esac'
+        echo 'fi'
+        echo 'exec "$VENV/bin/python" -u -m cli "$@"'
+    } > "$PREFIX/bin/lorrax.tmp"
+    chmod 755 "$PREFIX/bin/lorrax.tmp"
+    mv -f "$PREFIX/bin/lorrax.tmp" "$PREFIX/bin/lorrax"
+    {
+        echo "# LORRAX on Perlmutter, written by install_deps.sh --in-place."
+        echo "# Source before multi-node srun (sets SLURM_NETWORK=no_vni and puts lorrax on PATH)."
         echo "export LORRAX_PREFIX=\"$PREFIX\" LORRAX_RUNTIME=in-place LORRAX_ROOT=\"$ROOT\""
         echo "export PATH=\"$PREFIX/bin:$ROOT/.venv/bin:\$PATH\""
         ((WITH_XC)) && echo "export PYTHONPATH=\"$PREFIX/xc-site\${PYTHONPATH:+:\$PYTHONPATH}\""
         echo "source \"$ROOT/config/perlmutter/gpu_env.sh\""
     } > "$ENVF"
-    RUNLINE="srun -N 1 -n 4 --gpus-per-node=4 \$LORRAX_ROOT/src/ffi/cpp/select_gpu.sh python -u -m gw.gw_jax -i input.in"
+    RUNLINE="srun -N 1 -n 4 --gpus-per-node=4 lorrax gw"
 fi
 POST="$PREFIX/bin/lorrax-postinstall"
 {

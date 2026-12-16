@@ -1282,10 +1282,6 @@ def test_cuda12_staging_uses_the_declared_released_pair():
     redist = (ROOT / 'src/ffi/cpp/stage/cusolvermp_stage_cublasmp_redist.sh').read_text()
     assert f'CUBLASMP_VERSION:={blas}' in redist
     assert 'LORRAX_CUSOLVERMP_STAGE:=0.9.1_cuda12.9' in redist
-    site = (ROOT / 'config/perlmutter/site_config.sh').read_text()
-    assert re.search(r'^LORRAX_NVHPC_SUBPATH="0\.9\.1_cuda12\.9/', site, re.MULTILINE)
-    launcher = (ROOT / 'src/ffi/cpp/run_shifter.sh').read_text()
-    assert 'LORRAX_NVHPC_SUBPATH:=0.9.1_cuda12.9/' in launcher
 
 
 # ==========================================================================

@@ -889,7 +889,7 @@ def _fixture(tmp_path):
     checkout = tmp_path/'checkout with spaces'
     config = checkout/'config/perlmutter'
     config.mkdir(parents=True)
-    for name in (*CPU_FILES, 'site_config.sh'):
+    for name in CPU_FILES:
         shutil.copy2(ROOT/'config/perlmutter'/name, config/name)
     gate = checkout/'src/ffi/cpp/gate_one_mpi.sh'
     gate.parent.mkdir(parents=True)
@@ -935,27 +935,26 @@ def test_install_and_cpu_recipe_share_unchanged_defaults():
                 '966f4231c96153a08295fc7d0bcbd65e916a73fd', '2.10.0',
                 'PrgEnv-gnu/8.6.0', 'cray-mpich/9.0.1', 'cmake/3.30.2')
     body = '. "$1"; printf "%s\\n" ' + ' '.join(f'"${{{name}}}"' for name in DEFAULTS)
-    for name in ('site_config.sh', 'cpu_mpi_config.sh'):
-        result = subprocess.run(['bash', '--noprofile', '--norc', '-c', body, 'bash',
-                                 str(ROOT/'config/perlmutter'/name)],
-                                env=_clean_env(), text=True, capture_output=True, check=True)
-        assert tuple(result.stdout.splitlines()) == expected
+    result = subprocess.run(['bash', '--noprofile', '--norc', '-c', body, 'bash',
+                             str(ROOT/'config/perlmutter/cpu_mpi_config.sh')],
+                            env=_clean_env(), text=True, capture_output=True, check=True)
+    assert tuple(result.stdout.splitlines()) == expected
 
 
 def test_gpu_only_site_edits_do_not_change_cpu_provenance_or_builder_input(tmp_path):
     checkout, config, gate, so, manifest, env = _fixture(tmp_path)
     _passed_provenance(_prelude(config, env))
-    site = config/'site_config.sh'
-    site.write_text(site.read_text().replace('0.9.1_cuda12.9/math_libs/12.9/lib64',
-                                           '0.9.2_cuda12.9/math_libs/12.9/lib64')
-                    + '\necho UNRELATED_SITE_CONFIG_SOURCED >&2\nreturn 93\n')
+    gpu_env = config/'gpu_env.sh'
+    shutil.copy2(ROOT/'config/perlmutter/gpu_env.sh', gpu_env)
+    gpu_env.write_text(gpu_env.read_text()
+                       + '\necho UNRELATED_GPU_ENV_SOURCED >&2\nreturn 93\n')
     _passed_provenance(_prelude(config, env))
     # The real builder rejects this argument before any candidate/root write;
-    # a site-source dependency would instead execute the poison above.
+    # a GPU-env dependency would instead execute the poison above.
     result = subprocess.run(['bash', str(config/'build_mpiwrapper.sh'), '--not-an-option'],
                             env=_clean_env(), text=True, capture_output=True)
     assert result.returncode == 2 and 'unknown argument' in result.stderr, result.stderr
-    assert 'UNRELATED_SITE_CONFIG_SOURCED' not in result.stderr
+    assert 'UNRELATED_GPU_ENV_SOURCED' not in result.stderr
 
 
 def test_relevant_changes_and_untracked_manifests_still_refuse(tmp_path):
@@ -1056,8 +1055,7 @@ def test_gpu_setup_before_srun(tmp_path, label, step_env, active, network):
 @pytest.mark.parametrize('label,step_env,active', STEPS, ids=[x[0] for x in STEPS])
 @pytest.mark.parametrize('network', [None, '', 'job_vni', 'no_vni,tcs=LOW_LATENCY'])
 @pytest.mark.parametrize('module_path', [
-    'config/modulefiles/lorrax/0.1.0.lua',
-    'config/perlmutter/module/module.lua.in'])
+    'config/perlmutter/module/image_module.lua.in'])
 def test_module_setup_before_srun(label, step_env, active, network, module_path):
     lua = shutil.which('lua')
     if not lua:
@@ -1089,10 +1087,17 @@ io.write(value == nil and "" or "x", "\n", value or "", "\n")
 
 @pytest.mark.parametrize('step', [None, 'batch', '0'])
 @pytest.mark.parametrize('network', [None, '', 'job_vni'])
-def test_lmod_unload_restores_network_choice(step, network):
+def test_lmod_unload_restores_network_choice(tmp_path, step, network):
     lmod = os.environ.get('LMOD_CMD')
     if not lmod or not os.access(lmod, os.X_OK):
         pytest.skip('Lmod is unavailable')
+    mod_dir = tmp_path / 'modulefiles' / 'lorrax'
+    mod_dir.mkdir(parents=True)
+    src = (ROOT__perlmutter_launch_environment / 'config/perlmutter/module/image_module.lua.in').read_text()
+    (mod_dir / 'test.lua').write_text(
+        src.replace('@PREFIX@', str(tmp_path / 'prefix'))
+           .replace('@REF8@', '00000000')
+    )
     env = launch_env({} if step is None else {'SLURM_STEP_ID': step}, network)
     # A fresh module state in the child avoids inheriting a loaded installation.
     for name in list(env):
@@ -1100,14 +1105,14 @@ def test_lmod_unload_restores_network_choice(step, network):
                 'LOADEDMODULES', '_LMFILES_', 'LMOD_FAMILY_LORRAX'):
             env.pop(name)
     program = r'''
-eval "$("$2" bash use "$1/config/modulefiles")"
-eval "$("$2" bash load lorrax/0.1.0)"
+eval "$("$2" bash use "$1")"
+eval "$("$2" bash load lorrax/test)"
 printf '%s\n' "${SLURM_NETWORK+x}" "${SLURM_NETWORK-}"
-eval "$("$2" bash unload lorrax/0.1.0)"
+eval "$("$2" bash unload lorrax/test)"
 printf '%s\n' "${SLURM_NETWORK+x}" "${SLURM_NETWORK-}"
 '''
     result = subprocess.run(['bash', '--noprofile', '--norc', '-c', program,
-        'bash', str(ROOT__perlmutter_launch_environment), lmod], env=env, text=True, capture_output=True, check=True)
+        'bash', str(tmp_path / 'modulefiles'), lmod], env=env, text=True, capture_output=True, check=True)
     loaded = network if network is not None or step == '0' else 'no_vni'
     def record(value):
         return '\n\n' if value is None else 'x\n'+value+'\n'

@@ -55,7 +55,7 @@ For the DFT Hamiltonian, LORRAX evaluates `/dipole` analytically on the WFN wedg
 === "Perlmutter"
     ```bash
     source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax onebody -i lorrax.toml
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax onebody -i lorrax.toml
     ```
 === "Frontera"
     ```bash

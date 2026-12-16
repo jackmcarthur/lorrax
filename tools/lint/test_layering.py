@@ -158,6 +158,10 @@ _L3_MODULES = frozenset({
     # the ordered process end every P > 1 entry point gets (threading shutdown
     # hook + sys.monitoring exit status); stdlib-only, consumed only by ``runtime``
     "runtime.ordered_exit",
+    # stdlib-only per-rank launch environment (line buffering, GPU/core binding,
+    # MPICH_GPU_SUPPORT_ENABLED=0, CUDA_CACHE_PATH, cudart shim); consumed by
+    # ``cli`` and ``runtime.bootstrap`` before any JAX/MPI/GPU init
+    "runtime.launch_env",
     # the cross-process service and its one policy client
     "common.collectives", "centroid.distribution",
     # movement primitives.  Named, owned patterns — NOT generic ``shard_map``

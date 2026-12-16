@@ -829,7 +829,7 @@ elif [[ "$_stamp_abi" != "$EXPECT_ABI" ]]; then
       off that path is green until then.
       fix: rebuild this leg from this tree.
         host:  bash config/perlmutter/build_ffi_host.sh --fresh
-        cuda:  src/ffi/cpp/run_shifter.sh bash src/ffi/cpp/build.sh --fresh"
+        cuda:  bash config/perlmutter/build_ffi_cuda.sh --fresh"
 else
     say "GATE 11 PASSED: abi=$_stamp_abi matches this source tree"
 fi

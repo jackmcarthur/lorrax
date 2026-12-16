@@ -1,113 +1,120 @@
 # Quickstart
 
-This page runs LORRAX on the bundled test fixture, `tests/hsuite/fixture`: a
-tiny magnetic H2⁻ crystal (three electrons, noncollinear with spin-orbit, 9
-bands, 5×5×1 k). §2 is a first GW calculation, one step at a time. §3 runs
-every driver in one command and checks the answers. §4 is the same chain on
-your own crystal. LORRAX must be installed first
+This page runs LORRAX 1.0 on the bundled test fixture, `tests/hsuite/fixture`:
+a tiny magnetic H2⁻ crystal (three electrons, noncollinear with spin–orbit, 9
+bands, 5×5×1 k). §2 is a first GW calculation from one `lorrax.toml` deck. §3
+runs every driver in one command and checks the answers. §4 adapts the same
+workflow to your own crystal. LORRAX must be installed first
 ([Installation](installation/index.md)).
 
 ## 1. The launch line {#launch}
 
-Every command on this page runs on a GPU compute node, never on a login node.
-Get one node and work in the shell it opens:
+Login-node utilities (`lorrax qe2wfn`, `lorrax doctor`, `lorrax migrate`,
+`lorrax --help`) run directly on a login node without an allocation. Every
+compute step runs on a compute node with one MPI rank per device on a square
+mesh ($P = 1, 4, 9, 16, \dots$).
+
+On **Perlmutter**, get an interactive GPU node and define `RUN` once per shell:
 
 ```bash
 salloc -N 1 -C gpu -G 4 -q interactive -t 1:00:00 -A <account>
+module load lorrax                              # or: source $SCRATCH/lorrax/lorrax-env.sh
+RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
 ```
 
-Then set two shell variables. `LORRAX` is the source tree, which holds the
-fixture. `RUN` is the launch prefix: 4 processes, one GPU each.
+`lorrax` restores the node-local runtime image automatically (once per node),
+enables line-buffered output, binds one GPU and one hardware thread per
+physical core per rank, and sets `MPICH_GPU_SUPPORT_ENABLED=0` and
+`CUDA_CACHE_PATH`. `module load lorrax` (or `lorrax-env.sh`) sets
+`SLURM_NETWORK=no_vni` before multi-node `srun`. See
+[Perlmutter installation](installation/perlmutter.md#image) for self-install
+and [using the module](installation/perlmutter.md#using-the-module) for shared
+group modules.
 
-With the module stack (the Perlmutter default;
-[using the module](installation/perlmutter.md#using-the-module)), where
-`<prefix>` is the path the module was published to:
+On **Frontier**:
 
 ```bash
-module use <prefix>/modulefiles && module load lorrax
-LORRAX=$LORRAX_ROOT
-RUN="srun -N 1 -n 4 --gpus-per-node=4 $LORRAX/src/ffi/cpp/select_gpu.sh python -u -m"
+source config/frontier/gpu_env.sh
+RUN="srun -N 1 -n 4 -c 7 --threads-per-core=1 --gpus-per-task=1 lorrax"
 ```
 
-With a clone ([Perlmutter §1](installation/perlmutter.md#clone), steps 1.1–1.2):
+On a **local workstation**:
 
 ```bash
-LORRAX=/path/to/lorrax
-source $LORRAX/config/perlmutter/gpu_env.sh
-RUN="srun -N 1 -n 4 --gpus-per-node=4 $LORRAX/src/ffi/cpp/select_gpu.sh $LORRAX/.venv/bin/python -u -m"
+RUN="lorrax"                                    # single GPU or CPU
+# RUN="bash config/local/launch.sh -n 4 lorrax" # four-GPU workstation
 ```
 
-On Frontera, build the host leg with `config/frontera/build_ffi_host.sh` and
-launch as [Frontera](environment/machines/frontera.md) describes.
+On **Frontera**, build the host leg with `config/frontera/build_ffi_host.sh`
+and launch as [Frontera](environment/machines/frontera.md) describes.
 
 ## 2. A first GW calculation {#first-calculation}
 
-Start in an empty directory and copy the three input files:
+Start in an empty directory on `$SCRATCH` and copy the three input files from a
+checkout (`LORRAX=/path/to/lorrax`):
 
 ```bash
-mkdir $SCRATCH/lorrax_first && cd $SCRATCH/lorrax_first
+mkdir -p $SCRATCH/lorrax_first && cd $SCRATCH/lorrax_first
 cp $LORRAX/tests/hsuite/fixture/{WFN.h5,H.upf,data-file-schema.xml} .
 ```
 
 | file | what it is |
 |---|---|
-| `WFN.h5` | the DFT wavefunctions, in BerkeleyGW format |
-| `H.upf` | the pseudopotentials of the DFT run, one `*.upf` per species |
-| `data-file-schema.xml` | Quantum ESPRESSO's record of the run, from its `.save` directory. It says which symmetry operations include time reversal. A magnetic WFN needs it. |
+| `WFN.h5` | DFT wavefunctions in BerkeleyGW format |
+| `H.upf` | pseudopotentials of the DFT run, one `*.upf` per species |
+| `data-file-schema.xml` | Quantum ESPRESSO's run record from its `.save` directory (required for magnetic WFNs to record time-reversal symmetry) |
 
-Write the deck, `gw.in`. This is a complete static (COHSEX) one-shot; every
-key it omits takes its default.
+Write one `lorrax.toml` deck. This runs a quick static COHSEX one-shot and
+automatically generates any missing preprocessing files:
 
-```ini
-[cohsex]
-wfn_file = WFN.h5
-centroids_file = centroids_frac_70.txt   # written by step 1
-sys_dim = 3           # 3 bulk, 2 slab (truncated Coulomb); required
-nval = 1              # valence bands in the output window
-ncond = 2             # conduction bands in the output window
-number_bands = 7      # top of the chi0 and Sigma band sums
-compute_mode = cohsex
+```toml
+[system]
+coulomb_truncation = "none"         # "none" (3D bulk), "slab" (2D), "box" (0D)
+kgrid              = [5, 5, 1]      # checked against WFN.h5 at startup
+
+[gw]
+calculation          = "g0w0"             # "g0w0" or "qsgw"
+frequency_dependence = "cohsex"           # use "tangential" for full-frequency GW/QSGW
+restart              = "do_preprocessing" # auto-builds interp_points.dat and onebody.h5
+number_bands         = 7                  # top of chi0 and Sigma band sums
+nval                 = 1                  # valence bands in the output window
+ncond                = 2                  # conduction bands in the output window
 ```
 
-A comment starts with `#`. `number_bands` must leave at least one band of the
-WFN above it and must not cut a degenerate multiplet; a deck that does either
-refuses and names the fix.
+`number_bands` must leave at least one spare band in `WFN.h5` above it and must
+not cut a degenerate multiplet; a deck that does either refuses and names the
+fix. Check a deck on the login node before submitting with `lorrax doctor -i lorrax.toml`.
 
-Run three preprocessing steps and GW, all with the same deck:
+Run GW (it defaults to `-i lorrax.toml` in the current directory):
 
 ```bash
-$RUN centroid.kmeans_cli 70 --seed 42 -i gw.in   # 1. centroids
-$RUN psp.get_dipole_mtxels -i gw.in              # 2. dipoles
-$RUN gw.kin_ion_io -i gw.in                      # 3. kinetic + ionic
-$RUN gw.gw_jax -i gw.in                          # 4. GW
+$RUN gw
 ```
 
-| step | writes | time |
-|---|---|---|
-| 1 | `centroids_frac_<n>.txt`, `kmeans.out` | 17 s |
-| 2 | `dipole.h5`, `dipole.out` | 17 s |
-| 3 | `kin_ion.h5`, `kin_ion.out` | 17 s |
-| 4 | `eqp0.dat`, `eqp1.dat`, `sigma_diag.dat`, `gwjax.out`, `qp_wfn_rotations.h5`, `tmp/` | 40 s |
+With `restart = "do_preprocessing"`, `lorrax gw` builds missing
+`interp_points.dat` and `onebody.h5` in process before Stage 1. To run
+preprocessing explicitly—for instance to inspect `interp_points.out` or set an
+explicit point count—invoke the utilities separately:
 
-The times are on 4 A100 GPUs with warm caches. The first run on a new
-install is slower, because the GPU kernels compile once.
+```bash
+$RUN interp-points -i lorrax.toml   # writes interp_points.dat, interp_points.out
+$RUN onebody                        # writes onebody.h5, onebody.out
+$RUN gw                             # writes eqp*.dat, sigma_mnk.h5, gw.out, tmp/interactions.h5
+```
 
-- **Step 1** takes the requested centroid count `N` (here 70). It reads
-  `WFN.h5` from the working directory; there is no flag for another name.
-  `n` is the count that survives deduplication and pruning, and it can be
-  below `N`. Read the file name from the `Centroids :` line of the output
-  (or `ls centroids_frac_*.txt`) and set `centroids_file` to it before step
-  2. Here it is `centroids_frac_70.txt`.
-- **Every file** is written to the working directory. Each `*.out` file is
-  that step's report; the terminal shows the same report.
-- **A step has finished** when its report ends with `LORRAX … completed.`
-  A failed step prints a `REFUSED (…)` or `FAIL-FAST` line with the reason.
+| output | content |
+|---|---|
+| `interp_points.dat` | orbit-closed, Coulomb-refined ISDF interpolation points |
+| `onebody.h5` | packed `/kin_ion`, `/dipole`, and `/parallel_transport` matrix elements |
+| `eqp0.dat`, `eqp1.dat` | QP energies on the irreducible wedge (BerkeleyGW format, eV) |
+| `sigma_diag.dat`, `sigma_mnk.h5` | diagonal and band-matrix $\Sigma$ plus embedded `/qp_rotations` |
+| `tmp/interactions.h5` | ISDF $V_q$, $W_q(0)$, `W0_lr`, and head tensors for BSE and downfolding |
+| `gw.out` | structured run report |
 
-The quasiparticle energies are in `eqp0.dat` and `eqp1.dat` (BerkeleyGW
-format, eV, irreducible wedge). Each k-point block has a header line (the
-k-point in crystal coordinates and the band count), then one line per band:
-spin, band, the DFT energy, the quasiparticle energy. The first block of
-`eqp0.dat` from this run, which two runs reproduce to every digit:
+Every finished step ends its report with `LORRAX <driver> COMPLETED …`; a
+failed step prints an `ERROR` block with `found`, `this run needs`, and `fix:`.
+The first k-point block of `eqp0.dat` has the standard BerkeleyGW layout
+(crystal k-point and band count, then spin, band, DFT energy, QP energy in eV):
 
 ```text
   0.000000000  0.000000000  0.000000000       5
@@ -118,79 +125,76 @@ spin, band, the DFT energy, the quasiparticle energy. The first block of
        1       5    0.663657572    2.662949929
 ```
 
-Every output file is listed in [drivers](drivers.md#gw-gwgw_jax).
-
-The fixture is magnetic, so each report lists `TIME-REVERSAL SYMMETRY IS
-BROKEN` notices under `WARNINGS`. Step 2 prints `Berry curvature:
-parallel_transport.h5 not written`: the cell has too little vacuum for that optional artifact.
+Every output file is listed in [drivers](drivers.md#gw-gwgw_jax). Because the
+fixture is magnetic, each report notes `TIME-REVERSAL SYMMETRY IS BROKEN` under
+`WARNINGS`.
 
 ## 3. Every driver, checked {#chain}
 
-The chain copies the fixture into a new directory and runs every driver there
-(GW one-shot and 2-map QSGW, BSE, htransform, exciton bands; the stages are
-listed in [Contributing](contributing.md#the-test-suite)). It writes each
-driver's deck beside its outputs. Run it from the source tree:
+From a developer clone ([Perlmutter §3](installation/perlmutter.md#clone)),
+`tests.hsuite.chain` copies the fixture into a new directory and runs every
+driver in sequence (GW one-shot and 2-map QSGW, BSE, band interpolation,
+exciton bands; stages are listed in
+[Contributing](contributing.md#the-test-suite)):
 
 ```bash
-cd $LORRAX
-$RUN tests.hsuite.chain --out "$SCRATCH/lorrax_quickstart_$(date +%s)"
+cd /path/to/lorrax
+source config/perlmutter/gpu_env.sh
+srun -N 1 -n 4 --gpus-per-node=4 .venv/bin/python -m tests.hsuite.chain \
+  --out "$SCRATCH/lorrax_quickstart_$(date +%s)"
 ```
 
-It takes about 6 min at one process on cold caches. The chain writes nothing
-in the source tree, so it also runs from the module's read-only tree: its
-files go to `--out` and to `$SCRATCH/.cache/lorrax/hsuite`.
-
-Each stage is compared with the stored outputs in `tests/hsuite/reference/`.
-The run ends with one line per stage and its wall time, then `hsuite PASS`, or
-an `hsuite FAIL` line naming the stage, the quantity and its deviation. The
-decks, reports and outputs of every driver are in `<out>/run/`.
-
-The test suite is the same chain under pytest.
-[Contributing](contributing.md#the-test-suite) owns the command.
+Each stage is compared against `tests/hsuite/reference/`. The run ends with
+`hsuite PASS` (or `hsuite FAIL` naming the stage and deviation); all decks,
+reports, and outputs land in `<out>/run/`. The pytest test suite runs the same
+chain ([Contributing](contributing.md#the-test-suite)).
 
 ## 4. Your own crystal {#your-first-real-calculation}
 
-1. Make `WFN.h5` from a DFT run ([Preparing inputs from DFT](preprocessing.md);
-   use `python -m file_io.qe2wfn --save-dir <prefix>.save --out WFN.h5 --workers 32`
-   as the fast parallel alternative to `pw2bgw.x + wfn2hdf.x`).
-2. In a new directory, put `WFN.h5`, the `*.upf` files of the DFT run, and
-   `data-file-schema.xml` from the `.save` directory of the run that wrote
-   the WFN.
-3. Copy the deck of §2 and change four keys: `sys_dim`, `nval`, `ncond` and
-   `number_bands`.
-4. Run the four steps of §2. Start the centroid count at N = 10 ×
-   `number_bands` ([how many](theory/isdf-exchange-accuracy.md)).
+1. Convert your Quantum ESPRESSO `.save` directory to `WFN.h5` directly on a
+   login node ([Preparing inputs from DFT](preprocessing.md)):
 
-A `dipole.h5`, `kin_ion.h5` or restart bundle that does not match the deck or
-the WFN refuses by name; rerun the step that wrote it.
+   ```bash
+   lorrax qe2wfn --save-dir <prefix>.save --out WFN.h5 --workers 32
+   ```
 
-From here:
+   This reads both QE HDF5 and legacy `.dat` saves and copies
+   `data-file-schema.xml` beside `WFN.h5`.
+2. In your run directory, stage `WFN.h5`, the DFT `*.upf` pseudopotentials,
+   `data-file-schema.xml`, and `lorrax.toml` (setting `coulomb_truncation`,
+   `kgrid`, `nval`, `ncond`, and `number_bands`). Older INI decks convert on
+   the login node with `lorrax migrate <old.in> -o lorrax.toml`.
+3. Validate on the login node with `lorrax doctor -i lorrax.toml`, then run on
+   a compute node with `$RUN gw`. By default, `lorrax interp-points` chooses
+   the point count automatically (`n_centroids = "auto"`, calibrated to 5 meV
+   RMS bare exchange; [how many](theory/isdf-exchange-accuracy.md)).
 
-- **Production QSGW.** Change the deck to the keys of
-  [production QSGW](how-to/production-qsgw.md) (`compute_mode = tangential`,
-  `qp_solver = self_consistent`) and rerun
-  step 4. A metal also needs [the metal keys](how-to/metals.md).
-- **Bands.** `$RUN bandstructure.htransform -i ht.in --qp-rotations
-  qp_wfn_rotations.h5` interpolates the QP bands along the deck's
-  `K_POINTS {crystal_b}` path. Its window rules (`nval` equal to the electron
-  count, guard bands) are in
-  [drivers](drivers.md#htransform-bandstructurehtransform).
-- **Excitons.** `$RUN bse.bse_jax -i gw.in`, with `number_val_bands_fine`,
-  `number_cond_bands_fine`, `dipole_file = dipole.h5`, and
-  `eqp_corrections = eqp1.dat` in `gw.in`, in
-  the GW run directory. It reads the restart bundle the GW run wrote ([drivers](drivers.md#bse-bsebse_jax),
-  [BSE](architecture/bse.md)).
+Any `onebody.h5` or `tmp/interactions.h5` that does not match the deck or WFN
+refuses by name; rerun the step that wrote it.
+
+From here, add tables to the same `lorrax.toml`:
+
+- **Production QSGW.** Set `calculation = "qsgw"`,
+  `frequency_dependence = "tangential"`, and
+  `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]`
+  ([production QSGW](how-to/production-qsgw.md)); a metal also sets
+  `smearing = 0.1` ([metals](how-to/metals.md)).
+- **Bands.** Add a `[bands]` table with `kpath` and `eqp_corrections = "auto"`,
+  then run `$RUN bands` ([drivers](drivers.md#htransform-bandstructurehtransform)).
+- **Excitons.** Add a `[bse]` table (`nval`, `ncond`, `number_eigenvalues`,
+  `kgrid_fine`, `eqp_corrections = "auto"`), then run `$RUN bse` in the GW run
+  directory ([drivers](drivers.md#bse-bsebse_jax), [BSE](architecture/bse.md)).
+  Add `qpath` to `[bse]` and run `$RUN exciton-bands` for finite-Q exciton
+  dispersion.
 
 Take key defaults from the [input reference](input_reference.md#system) and do
-not copy routing or layout keys from older decks: the driver prints every
-automatic choice as `[config provenance]`. For bispinor decks, the
-[four-current physics scope](theory/four-current-head-corrections.md) and the
-[wiring record](architecture/four_current_wiring.md) say which conditional
-artifacts a material needs.
+not copy routing or layout keys from older decks. For bispinor decks, see
+[four-current heads](theory/four-current-head-corrections.md) and
+[four-current wiring](architecture/four_current_wiring.md).
 
 ## Where to next
 
-- [Preparing inputs from DFT](preprocessing.md): QE → `pw2bgw.x` → `WFN.h5`
+- [Preparing inputs from DFT](preprocessing.md): QE → `lorrax qe2wfn` → `WFN.h5`
 - [Installation](installation/index.md) and
   [Building the FFI libraries](installation/ffi-build.md)
 - [Theory overview](theory/overview.md) and [physics](theory/physics.md)

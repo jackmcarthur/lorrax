@@ -115,6 +115,9 @@ def _run_migrate(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Dispatch ``lorrax <command> [args ...]``."""
+    from runtime.launch_env import configure_line_buffering, prepare_launch_environment
+
+    configure_line_buffering()
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help", "help"):
         if len(args) >= 2 and args[0] == "help":
@@ -147,12 +150,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     prev_prog = renames_mod.set_active_program(mod_name)
     sys.argv = [f"lorrax-{canonical}", *sub_argv]
     try:
+        if canonical not in ("qe2wfn", "migrate", "doctor"):
+            prepare_launch_environment()
         mod = importlib.import_module(mod_name)
         fn = getattr(mod, attr)
-        if attr == "cli_main":
-            rc = fn(sub_argv)
-        else:
-            rc = fn(sub_argv)
+        rc = fn(sub_argv)
         return 0 if rc is None else int(rc)
     finally:
         renames_mod.set_active_program(prev_prog)

@@ -417,7 +417,7 @@ endif()
 #  eigh-only cuSOLVERMp build) can skip the whole probe.
 # ----------------------------------------------------------------------------
 if(LORRAX_FFI_HAVE_PHDF5)
-# Default stage dir (bind-mounted by run_shifter.sh).  Callers can
+# Default stage dir (when present).  Callers can
 # override with -DHDF5_ROOT=... or $HDF5_ROOT / $HDF5_DIR env vars,
 # which CMake's find_package(HDF5) honours natively.
 if(NOT DEFINED HDF5_ROOT AND NOT DEFINED ENV{HDF5_ROOT} AND NOT DEFINED ENV{HDF5_DIR})
@@ -439,12 +439,12 @@ if(NOT HDF5_IS_PARALLEL)
 endif()
 message(STATUS "HDF5: ${HDF5_VERSION} at ${HDF5_INCLUDE_DIRS} (parallel)")
 
-# MPI — we do NOT use find_package(MPI) because the NVIDIA JAX
-# container ships HPC-X OpenMPI at /opt/hpcx/ompi, so mpicc would be
+# MPI — we do NOT use find_package(MPI) blindly because some host/container
+# environments ship HPC-X OpenMPI at /opt/hpcx/ompi, so mpicc would be
 # OpenMPI regardless of which MPI ABI the staged HDF5 was built
-# against.  run_shifter.sh picks a stack (LORRAX_PHDF5_MPI_STACK =
-# openmpi | mpich) and exports LORRAX_MPI_INCLUDE_DIR + LORRAX_MPICH_LIB_DIR
-# pointing at the right paths inside the container.  Either env var
+# against.  Site build drivers (e.g. config/perlmutter/build_ffi_cuda.sh,
+# config/local/build_ffi.sh) export LORRAX_MPI_INCLUDE_DIR +
+# LORRAX_MPICH_LIB_DIR pointing at the right paths.  Either env var
 # can also be set directly (-DLORRAX_MPI_INCLUDE_DIR=, etc.).
 if(NOT DEFINED LORRAX_MPI_INCLUDE_DIR AND DEFINED ENV{LORRAX_MPI_INCLUDE_DIR})
     set(LORRAX_MPI_INCLUDE_DIR "$ENV{LORRAX_MPI_INCLUDE_DIR}" CACHE PATH "MPI header dir")
@@ -457,27 +457,25 @@ if(NOT DEFINED LORRAX_MPI_INCLUDE_DIR)
 endif()
 if(NOT LORRAX_MPI_INCLUDE_DIR OR NOT EXISTS "${LORRAX_MPI_INCLUDE_DIR}/mpi.h")
     message(FATAL_ERROR
-        "mpi.h not found.  Set LORRAX_MPI_INCLUDE_DIR (run_shifter.sh "
-        "does this automatically via LORRAX_PHDF5_MPI_STACK).")
+        "mpi.h not found.  Set LORRAX_MPI_INCLUDE_DIR (or use a site build "
+        "driver such as config/perlmutter/build_ffi_cuda.sh or config/local/build_ffi.sh).")
 endif()
 
 if(NOT DEFINED LORRAX_MPICH_LIB_DIR AND DEFINED ENV{LORRAX_MPICH_LIB_DIR})
     set(LORRAX_MPICH_LIB_DIR "$ENV{LORRAX_MPICH_LIB_DIR}" CACHE PATH "MPI runtime lib dir")
 endif()
 if(NOT DEFINED LORRAX_MPICH_LIB_DIR)
-    # Default chases the OpenMPI path (verified default) so bare cmake
-    # runs inside a shifter-gpu container still find something.  This is
-    # ONLY appropriate for the LORRAX_PHDF5_MPI_STACK=openmpi build path;
-    # on Cray/MPICH sites it produces DT_NEEDED libmpi.so.40 which can't
-    # be resolved at runtime under --module=mpich (see KNOWN_SANDBOX_ERRORS
-    # 2026-05-10).  build.sh refuses to run if LORRAX_MPICH_LIB_DIR is
-    # unset; cmake-by-hand callers should pass -DLORRAX_MPICH_LIB_DIR=...
-    # explicitly.
+    # Default chases /opt/hpcx/ompi/lib so bare cmake runs in an OpenMPI
+    # environment still find something.  This is ONLY appropriate for an
+    # OpenMPI build path; on Cray/MPICH sites it produces DT_NEEDED
+    # libmpi.so.40 which does not match Cray MPICH.  build.sh refuses to run
+    # if LORRAX_MPICH_LIB_DIR is unset; cmake-by-hand callers should pass
+    # -DLORRAX_MPICH_LIB_DIR=... explicitly.
     message(WARNING
         "LORRAX_MPICH_LIB_DIR not set — falling back to /opt/hpcx/ompi/lib "
         "(HPC-X OpenMPI).  This is correct only for the OpenMPI build "
-        "path; on Cray/MPICH sites invoke build.sh via run_shifter.sh so "
-        "LORRAX_MPICH_LIB_DIR=/opt/udiImage/modules/mpich is exported.")
+        "path; on Cray/MPICH sites use config/perlmutter/build_ffi_cuda.sh "
+        "or pass -DLORRAX_MPICH_LIB_DIR=... explicitly.")
     set(LORRAX_MPICH_LIB_DIR "/opt/hpcx/ompi/lib" CACHE PATH "MPI runtime lib dir")
 endif()
 # NOTE on SONAME resolution: cmake's find_library follows the libmpi.so

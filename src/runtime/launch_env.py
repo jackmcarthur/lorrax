@@ -1,0 +1,484 @@
+"""Self-sufficient per-rank launch environment setup (pure Python stdlib).
+
+Replaces the external wrapper boilerplate previously required before invoking
+LORRAX under ``srun`` (``select_gpu.sh``, ``python -u``,
+``MPICH_GPU_SUPPORT_ENABLED=0``, ``CUDA_CACHE_PATH``, and ``LORRAX_CUDART_SHIM``
+symlink materialization).
+
+All operations are idempotent and pure stdlib so they can run both from the
+``lorrax <subcommand>`` CLI dispatcher and at the top of ``runtime.bootstrap()``
+before any JAX, NumPy, MPI, CUDA, or ROCm library initializes.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
+import os
+import sys
+
+__all__ = [
+    "configure_line_buffering",
+    "ensure_cudart_shim",
+    "parse_cpu_list",
+    "deduplicate_smt_siblings",
+    "prepare_launch_environment",
+]
+
+_LOCAL_RANK_ENVS = (
+    "SLURM_LOCALID",
+    "OMPI_COMM_WORLD_LOCAL_RANK",
+    "PMI_LOCAL_RANK",
+)
+_STEP_ENVS = (
+    "SLURM_STEP_ID",
+    "SLURM_LOCALID",
+    "OMPI_COMM_WORLD_RANK",
+)
+_VISIBLE_DEVICE_ENVS = (
+    "CUDA_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+)
+_SLURM_GPU_ENVS = (
+    "SLURM_STEP_GPUS",
+    "SLURM_JOB_GPUS",
+)
+_ROCM_VENDOR_TOKENS = frozenset({"rocm", "amd", "hip"})
+_CUDA_VENDOR_TOKENS = frozenset({"cuda", "nvidia"})
+
+
+def configure_line_buffering() -> None:
+    """Enable line buffering on ``sys.stdout`` and ``sys.stderr`` when supported.
+
+    Equivalent to ``python -u`` for line-oriented rank logs so Slurm file
+    redirection flushes every line without external flags.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(line_buffering=True)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
+def _parse_csv_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def _first_jax_platform(env: Mapping[str, str]) -> str:
+    raw = env.get("JAX_PLATFORMS", "")
+    if not raw:
+        return ""
+    return raw.split(",", 1)[0].strip().lower()
+
+
+def _parse_local_rank(env: Mapping[str, str]) -> tuple[int, str | None]:
+    """Return ``(local_rank, source_var)`` from Slurm/MPI local-rank env vars."""
+    for var in _LOCAL_RANK_ENVS:
+        raw = env.get(var, "").strip()
+        if not raw:
+            continue
+        try:
+            rank = int(raw)
+        except ValueError:
+            continue
+        if rank >= 0:
+            return rank, var
+    return 0, None
+
+
+def _is_rocm(
+    env: Mapping[str, str],
+    *,
+    source_var: str = "",
+    has_kfd: bool | None = None,
+    has_nvidiactl: bool | None = None,
+) -> bool:
+    """Detect ROCm vs CUDA identically to ``src/ffi/cpp/select_gpu.sh``."""
+    if source_var in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        return True
+    if env.get("ROCR_VISIBLE_DEVICES", "").strip() or env.get("HIP_VISIBLE_DEVICES", "").strip():
+        return True
+    vendor = env.get("LORRAX_GPU_VENDOR", "").strip().lower()
+    if vendor in _ROCM_VENDOR_TOKENS:
+        return True
+    if "rocm" in env.get("JAX_PLATFORMS", "").lower():
+        return True
+    kfd = os.path.exists("/dev/kfd") if has_kfd is None else bool(has_kfd)
+    nvidiactl = os.path.exists("/dev/nvidiactl") if has_nvidiactl is None else bool(has_nvidiactl)
+    return kfd and not nvidiactl
+
+
+def _resolve_cache_root(env: Mapping[str, str]) -> str:
+    """Resolve LORRAX's per-user cache root identically to ``lxkit.user_cache_root``."""
+    explicit = env.get("LORRAX_CACHE_ROOT", "").strip()
+    if explicit:
+        return explicit
+    scratch = env.get("SCRATCH", "").strip()
+    if scratch and os.path.isdir(scratch) and os.access(scratch, os.W_OK | os.X_OK):
+        return os.path.join(scratch, ".cache", "lorrax")
+    xdg = env.get("XDG_CACHE_HOME", "").strip()
+    base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "lorrax")
+
+
+def ensure_cudart_shim(spec: str) -> bool:
+    """Idempotently create the ``<link>=<target>`` symlink for libfabric CUDA HMEM.
+
+    Matches ``src/ffi/cpp/select_gpu.sh`` semantics and uses a per-PID temporary
+    symlink + ``os.replace`` so concurrent ranks on the same node never race.
+    """
+    spec = (spec or "").strip()
+    if "=" not in spec:
+        return False
+    link, target = spec.split("=", 1)
+    link, target = link.strip(), target.strip()
+    if not link or not target:
+        return False
+    try:
+        try:
+            if os.readlink(link) == target:
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(link)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{link}.tmp.{os.getpid()}"
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(target, tmp)
+            os.replace(tmp, link)
+        except OSError:
+            try:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            try:
+                return os.readlink(link) == target
+            except OSError:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def parse_cpu_list(text: str) -> set[int]:
+    """Parse Linux sysfs cpulist syntax (e.g. ``'0-3,8,10-11'``) into CPU indices."""
+    out: set[int] = set()
+    for part in str(text).strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo_s, sep, hi_s = part.partition("-")
+        lo = int(lo_s)
+        hi = int(hi_s) if sep else lo
+        if hi < lo:
+            lo, hi = hi, lo
+        out.update(range(lo, hi + 1))
+    return out
+
+
+def _read_sysfs_thread_siblings(cpu: int) -> str | None:
+    path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def deduplicate_smt_siblings(
+    affinity: Iterable[int],
+    siblings_by_cpu: Mapping[int, Iterable[int]] | None = None,
+    *,
+    read_siblings: Callable[[int], str | None] | None = None,
+) -> tuple[set[int], bool]:
+    """Keep the lowest hardware thread in ``affinity`` per physical core.
+
+    Returns ``(selected_cpus, topology_complete)``. When sysfs topology is
+    incomplete for any CPU in ``affinity``, returns ``(set(affinity), False)``
+    so callers leave the affinity mask untouched.
+    """
+    mask = {int(c) for c in affinity}
+    if not mask:
+        return set(), False
+
+    reader = _read_sysfs_thread_siblings if read_siblings is None else read_siblings
+    keep: set[int] = set()
+    topo_ok = True
+
+    for cpu in sorted(mask):
+        if siblings_by_cpu is not None:
+            raw_sibs = siblings_by_cpu.get(cpu)
+            if raw_sibs is None:
+                topo_ok = False
+                sibs = {cpu}
+            else:
+                sibs = {int(s) for s in raw_sibs}
+        else:
+            raw_text = reader(cpu)
+            if not raw_text:
+                topo_ok = False
+                sibs = {cpu}
+            else:
+                try:
+                    sibs = parse_cpu_list(raw_text)
+                except ValueError:
+                    topo_ok = False
+                    sibs = {cpu}
+        has_lower_sibling = any(c < cpu and c in mask for c in sibs)
+        if not has_lower_sibling:
+            keep.add(cpu)
+
+    if not topo_ok:
+        return set(mask), False
+    return keep, True
+
+
+def _compute_omp_threads(n_cores: int) -> int:
+    return max(1, n_cores - 2) if n_cores > 3 else 1
+
+
+def _bind_rank_gpu(
+    env: MutableMapping[str, str],
+    *,
+    has_gpu: bool | None,
+    has_kfd: bool,
+    has_nvidiactl: bool,
+) -> tuple[str | None, str]:
+    """Bind this rank to one GPU device when inside a multi-rank/Slurm/MPI step."""
+    local_id, local_rank_var = _parse_local_rank(env)
+    explicit_raw = env.get("LORRAX_GPU_DEVICE", "").strip()
+    if local_rank_var is None and not explicit_raw:
+        return None, "skipped (single-process)"
+
+    selected: str | None = None
+    source_var = ""
+
+    if explicit_raw:
+        entries = _parse_csv_list(explicit_raw)
+        if local_id < 0 or local_id >= len(entries):
+            raise RuntimeError(
+                f"LORRAX_GPU_DEVICE={explicit_raw!r} has no entry for local rank "
+                f"{local_id}; it must list one device per rank on this node."
+            )
+        selected = entries[local_id]
+        source_var = "LORRAX_GPU_DEVICE"
+    else:
+        found_visible = False
+        for var in _VISIBLE_DEVICE_ENVS:
+            entries = _parse_csv_list(env.get(var))
+            if not entries:
+                continue
+            found_visible = True
+            if len(entries) == 1:
+                return entries[0], f"untouched ({var}={entries[0]})"
+            if 0 <= local_id < len(entries):
+                selected = entries[local_id]
+                source_var = var
+            else:
+                return None, f"unchanged ({var} has {len(entries)} entries < local_id {local_id})"
+            break
+
+        if not found_visible:
+            # Respect an explicit empty mask (e.g. CUDA_VISIBLE_DEVICES="").
+            if any(var in env for var in _VISIBLE_DEVICE_ENVS):
+                return None, "untouched (explicit empty device mask)"
+            for var in _SLURM_GPU_ENVS:
+                entries = _parse_csv_list(env.get(var))
+                if not entries:
+                    continue
+                if len(entries) == 1:
+                    selected = entries[0]
+                    source_var = var
+                elif 0 <= local_id < len(entries):
+                    selected = entries[local_id]
+                    source_var = var
+                break
+            if selected is None:
+                gpu_present = bool(has_gpu) if has_gpu is not None else (has_nvidiactl or has_kfd)
+                if gpu_present:
+                    selected = str(local_id)
+                    source_var = local_rank_var or "local_id"
+
+    if selected is None:
+        return None, "unchanged (no GPU assignment found)"
+
+    rocm = _is_rocm(env, source_var=source_var, has_kfd=has_kfd, has_nvidiactl=has_nvidiactl)
+    if rocm:
+        if source_var == "HIP_VISIBLE_DEVICES" and not env.get("ROCR_VISIBLE_DEVICES", "").strip():
+            if env.get("HIP_VISIBLE_DEVICES") != selected:
+                env["HIP_VISIBLE_DEVICES"] = selected
+            exported = f"HIP_VISIBLE_DEVICES={selected}"
+        else:
+            if env.get("ROCR_VISIBLE_DEVICES") != selected:
+                env["ROCR_VISIBLE_DEVICES"] = selected
+            env.pop("HIP_VISIBLE_DEVICES", None)
+            exported = f"ROCR_VISIBLE_DEVICES={selected}"
+    else:
+        if env.get("CUDA_VISIBLE_DEVICES") != selected:
+            env["CUDA_VISIBLE_DEVICES"] = selected
+        exported = f"CUDA_VISIBLE_DEVICES={selected}"
+    return selected, f"{exported} (from {source_var})"
+
+
+def _tune_rank_threads(env: MutableMapping[str, str], *, live: bool) -> str:
+    """Apply physical-core affinity and OpenMP/BLAS thread hygiene in Slurm/MPI steps."""
+    if not any(env.get(v, "").strip() for v in _STEP_ENVS):
+        return "skipped (outside Slurm/MPI step)"
+    existing = env.get("LORRAX_RANK_THREADS", "").strip()
+    if existing:
+        return f"unchanged ({existing})"
+    caller_omp = env.get("OMP_NUM_THREADS", "").strip()
+    if caller_omp:
+        msg = (
+            f"runtime: OMP_NUM_THREADS={caller_omp} exported by the caller; "
+            "mask and threads unchanged"
+        )
+        env["LORRAX_RANK_THREADS"] = msg
+        return msg
+    if not live:
+        return "skipped (non-live env mapping)"
+
+    try:
+        mask = set(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        msg = "runtime: no affinity mask readable; threads unchanged"
+        env["LORRAX_RANK_THREADS"] = msg
+        return msg
+    if not mask:
+        msg = "runtime: empty affinity mask; threads unchanged"
+        env["LORRAX_RANK_THREADS"] = msg
+        return msg
+
+    total = len(mask)
+    keep, topo_ok = deduplicate_smt_siblings(mask)
+    if not topo_ok:
+        n_cores = total
+        how = f"mask of {total} CPUs left alone (no sysfs core topology)"
+    elif len(keep) == total:
+        n_cores = total
+        how = f"{total} CPUs, one per core already"
+    else:
+        try:
+            os.sched_setaffinity(0, keep)
+            n_cores = len(keep)
+            how = f"mask cut from {total} CPUs to {n_cores}, one per physical core"
+        except (AttributeError, OSError):
+            n_cores = total
+            how = f"mask of {total} CPUs left alone (sched_setaffinity refused)"
+
+    omp = _compute_omp_threads(n_cores)
+    env["OMP_NUM_THREADS"] = str(omp)
+    if not env.get("OPENBLAS_NUM_THREADS", "").strip():
+        env["OPENBLAS_NUM_THREADS"] = "1"
+    if not env.get("MKL_NUM_THREADS", "").strip():
+        env["MKL_NUM_THREADS"] = "1"
+    msg = (
+        f"runtime: {how}; OMP {env['OMP_NUM_THREADS']}, "
+        f"OpenBLAS {env['OPENBLAS_NUM_THREADS']}, MKL {env['MKL_NUM_THREADS']}"
+    )
+    env["LORRAX_RANK_THREADS"] = msg
+    return msg
+
+
+def prepare_launch_environment(
+    *,
+    bind_gpu: bool = True,
+    tune_threads: bool = True,
+    platform: str = "gpu",
+    env: MutableMapping[str, str] | None = None,
+    has_gpu: bool | None = None,
+    has_kfd: bool | None = None,
+    has_nvidiactl: bool | None = None,
+) -> dict[str, object]:
+    """Configure per-rank launch environment in-process before JAX/MPI/GPU init.
+
+    Idempotent: safe to invoke from both ``cli.main()`` and ``runtime.bootstrap()``.
+    When ``env`` is provided, only that mapping is mutated (no stdout/stderr
+    reconfiguration, no filesystem symlink creation, and no OS affinity calls).
+    """
+    live = env is None
+    target_env: MutableMapping[str, str] = os.environ if env is None else env
+
+    if live:
+        configure_line_buffering()
+
+    plat = str(platform or "gpu").strip().lower()
+    first_jax = _first_jax_platform(target_env)
+    is_cpu = (plat == "cpu") or (first_jax == "cpu")
+
+    kfd_exists = os.path.exists("/dev/kfd") if has_kfd is None else bool(has_kfd)
+    nvidia_exists = os.path.exists("/dev/nvidiactl") if has_nvidiactl is None else bool(has_nvidiactl)
+    is_rocm_env = _is_rocm(
+        target_env,
+        source_var="",
+        has_kfd=kfd_exists,
+        has_nvidiactl=nvidia_exists,
+    )
+    is_frontier = target_env.get("LMOD_SYSTEM_NAME", "").strip().lower() == "frontier"
+    is_explicit_cuda = (
+        "cuda" in target_env.get("JAX_PLATFORMS", "").lower()
+        or target_env.get("LORRAX_GPU_VENDOR", "").strip().lower() in _CUDA_VENDOR_TOKENS
+        or bool(target_env.get("CUDA_VISIBLE_DEVICES", "").strip())
+    )
+    skip_cuda_defaults = is_rocm_env or (is_frontier and not is_explicit_cuda)
+
+    # 1. MPICH GPU support: on NVIDIA/CUDA/CPU systems (e.g. Perlmutter where
+    # craype-accel-nvidia80 exports 1), force 0 because neither FFI leg links
+    # Cray GTL. Leave ROCm/Frontier GPU untouched.
+    mpich_action = "unchanged"
+    if is_cpu or not skip_cuda_defaults:
+        if target_env.get("MPICH_GPU_SUPPORT_ENABLED") != "0":
+            target_env["MPICH_GPU_SUPPORT_ENABLED"] = "0"
+            mpich_action = "set MPICH_GPU_SUPPORT_ENABLED=0"
+        else:
+            mpich_action = "already 0"
+
+    # 2. CUDA JIT cache path: keep ~/.nv/ComputeCache off small home quotas.
+    cuda_cache_path = target_env.get("CUDA_CACHE_PATH", "").strip() or None
+    if not is_cpu and not skip_cuda_defaults and not cuda_cache_path:
+        cuda_cache_path = os.path.join(_resolve_cache_root(target_env), "cuda_jit")
+        target_env["CUDA_CACHE_PATH"] = cuda_cache_path
+
+    # 3. Node-local libcudart.so HMEM shim for multi-node libfabric.
+    cudart_shim_applied = False
+    if live:
+        shim_spec = target_env.get("LORRAX_CUDART_SHIM", "").strip()
+        if shim_spec:
+            cudart_shim_applied = ensure_cudart_shim(shim_spec)
+
+    # 4. Per-rank 1-GPU binding inside multi-rank/Slurm/MPI steps.
+    gpu_device: str | None = None
+    if bind_gpu and not is_cpu:
+        gpu_device, gpu_action = _bind_rank_gpu(
+            target_env,
+            has_gpu=has_gpu,
+            has_kfd=kfd_exists,
+            has_nvidiactl=nvidia_exists,
+        )
+    else:
+        gpu_action = "skipped (cpu or bind_gpu=False)"
+
+    # 5. Per-rank physical-core affinity + OpenMP/BLAS thread hygiene.
+    if tune_threads:
+        thread_action = _tune_rank_threads(target_env, live=live)
+    else:
+        thread_action = "skipped (tune_threads=False)"
+
+    return {
+        "platform": "cpu" if is_cpu else ("rocm" if is_rocm_env else "cuda"),
+        "mpich_gpu_support": target_env.get("MPICH_GPU_SUPPORT_ENABLED"),
+        "mpich_action": mpich_action,
+        "cuda_cache_path": cuda_cache_path,
+        "cudart_shim_applied": cudart_shim_applied,
+        "gpu_device": gpu_device,
+        "gpu_action": gpu_action,
+        "rank_threads": target_env.get("LORRAX_RANK_THREADS"),
+        "thread_action": thread_action,
+    }

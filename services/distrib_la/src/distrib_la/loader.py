@@ -185,9 +185,9 @@ _ROCM_TARGET_SYMBOLS: dict = {**{t: s for t, s in _CUDA_TARGET_SYMBOLS.items()
 _TARGETS = {"CUDA": _CUDA_TARGET_SYMBOLS, "ROCM": _ROCM_TARGET_SYMBOLS,
             "cpu": _HOST_TARGET_SYMBOLS}
 _BUILD_HINTS = {
-    "CUDA": 'src/ffi/cpp/run_shifter.sh bash src/ffi/cpp/build.sh',
+    "CUDA": "bash config/perlmutter/build_ffi_cuda.sh",
     "ROCM": "bash config/frontier/build_ffi_rocm.sh",
-    "cpu": 'bash config/perlmutter/build_ffi_host.sh --fresh',
+    "cpu": "bash config/perlmutter/build_ffi_host.sh --fresh",
 }
 #: Per-target overrides of the leg's not-found build command.  A target whose handler needs a
 #: library the leg's command does not name gets that library's script first: ROCM's ELPA eigh

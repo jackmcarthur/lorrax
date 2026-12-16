@@ -82,6 +82,6 @@ Launch `lorrax gw` on a square 2D GPU grid with one MPI rank per device ($P = 1,
 Both the native FFI libraries and collective parallel HDF5 initialize before `WFN.h5` is read ([Installation](../../using/installation.md#ffi)). Keep `<run>/tmp` on a striped scratch filesystem, for instance by symlinking `tmp` to `$PSCRATCH`, because writing collective HDF5 files onto unstriped CFS or DVS stops with an error at startup. On one Perlmutter GPU node, launch as:
 
 ```bash
-source $SCRATCH/lorrax/lorrax-env.sh
-srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax gw
+module load lorrax    # or: source $SCRATCH/lorrax/lorrax-env.sh
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```

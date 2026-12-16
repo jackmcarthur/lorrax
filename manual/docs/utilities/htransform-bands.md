@@ -15,7 +15,7 @@ The standalone [H-transform utility](htransform.md) evaluates band energies and 
 === "Perlmutter"
     ```bash
     source $SCRATCH/lorrax/lorrax-env.sh
-    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run lorrax bands -i lorrax.toml
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax bands -i lorrax.toml
     ```
 === "Frontera"
     ```bash

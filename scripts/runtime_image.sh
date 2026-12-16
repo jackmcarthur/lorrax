@@ -2,9 +2,10 @@
 # ============================================================================
 # Node-local runtime image: run LORRAX without reading the install filesystem.
 #
-#   <prefix>/bin/lorrax-run [--all-gpus] <command...>        (srun's command)
+#   <prefix>/bin/lorrax <subcommand> [args...]               (unified CLI; srun or login)
+#   <prefix>/bin/lorrax-run [--all-gpus] <command...>        (internal command runner)
 #   runtime_image.sh install <tree> <prefix>                 (install_deps.sh: pack into
-#                    <prefix>/images, point <prefix>/current at it, write <prefix>/bin/lorrax-run)
+#                    <prefix>/images, point <prefix>/current at it, write bin/lorrax & lorrax-run)
 #   runtime_image.sh pack    <tree> <archive.tar.zst|.tar>
 #   runtime_image.sh restore <archive>                       (each node, idempotent)
 #   runtime_image.sh run     <archive> [--all-gpus] [--] <command...>
@@ -223,6 +224,68 @@ cmd_clean() {
     done
 }
 
+_enter_image() {
+    local archive=${1:?archive}
+    cmd_restore "$archive"
+    IMAGE_SRC="$IMAGE_TREE/lorrax"
+    IMAGE_VENV="$IMAGE_SRC/.venv"
+    export LORRAX_IMAGE_ROOT="$IMAGE_TREE" LORRAX_ROOT="$IMAGE_SRC" VIRTUAL_ENV="$IMAGE_VENV"
+    # The install's bin directory (on the install filesystem) leaves PATH: every
+    # bare command name a rank's shell or tools look up would probe it first.
+    if [ -n "${_LORRAX_RUN_BIN:-}" ]; then
+        if [ -z "${LORRAX_PREFIX:-}" ]; then
+            if [ -e "$_LORRAX_RUN_BIN/../current" ]; then
+                export LORRAX_PREFIX="$(cd "$_LORRAX_RUN_BIN/.." && pwd)"
+            else
+                export LORRAX_PREFIX="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+            fi
+        fi
+        export LORRAX_RUNTIME="${LORRAX_RUNTIME:-image}"
+        local p=":$PATH:"
+        p=${p//":$_LORRAX_RUN_BIN:"/:}; p=${p#:}; PATH=${p%:}
+    fi
+    export PATH="$IMAGE_VENV/bin:$PATH"
+    # Safe runtime defaults even if the caller did not source lorrax-env.sh on a 1-node job.
+    export MPICH_GPU_SUPPORT_ENABLED=0
+    if [ -z "${CUDA_CACHE_PATH:-}" ]; then
+        local _cache_root
+        if [ -n "${LORRAX_CACHE_ROOT:-}" ]; then
+            _cache_root="$LORRAX_CACHE_ROOT"
+        elif [ -n "${SCRATCH:-}" ] && [ -d "$SCRATCH" ] && [ -w "$SCRATCH" ]; then
+            _cache_root="$SCRATCH/.cache/lorrax"
+        else
+            _cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/lorrax"
+        fi
+        export CUDA_CACHE_PATH="$_cache_root/cuda_jit"
+    fi
+    # libfabric dlopens the unversioned libcudart.so (gpu_env.sh); point it at the
+    # venv's runtime from inside the image instead of a link under $HOME.
+    local cudart
+    for cudart in "$IMAGE_VENV"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
+        [ -e "$cudart" ] || continue
+        [ -e "$IMAGE_TREE/launch/libcudart.so" ] || { mkdir -p "$IMAGE_TREE/launch"; ln -sfn "$cudart" "$IMAGE_TREE/launch/libcudart.so" 2>/dev/null || true; }
+        export LD_LIBRARY_PATH="$IMAGE_TREE/launch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        break
+    done
+}
+
+cmd_lorrax() {
+    local archive=${1:?archive}; shift
+    _enter_image "$archive"
+    local use_select=0
+    if [ -n "${SLURM_STEP_ID:-}${SLURM_LOCALID:-}${OMPI_COMM_WORLD_RANK:-}" ] \
+       && [ "${JAX_PLATFORMS:-}" != cpu ] && [ "${JAX_PLATFORMS:-}" != CPU ]; then
+        case "${1:-}" in
+            ""|-h|--help|-V|--version|help|qe2wfn|migrate|doctor) use_select=0 ;;
+            *) use_select=1 ;;
+        esac
+    fi
+    if ((use_select)); then
+        exec "$IMAGE_SRC/src/ffi/cpp/select_gpu.sh" "$IMAGE_VENV/bin/python" -u -m cli "$@"
+    fi
+    exec "$IMAGE_VENV/bin/python" -u -m cli "$@"
+}
+
 cmd_run() {
     local archive=${1:?archive}; shift
     local select=1
@@ -234,34 +297,17 @@ cmd_run() {
         esac
     done
     [ $# -gt 0 ] || _die "run: no command"
-    cmd_restore "$archive"
-    local tree=$IMAGE_TREE src venv cudart
-    src="$tree/lorrax"; venv="$src/.venv"
-    export LORRAX_IMAGE_ROOT="$tree" LORRAX_ROOT="$src" VIRTUAL_ENV="$venv"
-    # The install's bin directory (on the install filesystem) leaves PATH: every
-    # bare command name a rank's shell or tools look up would probe it first.
-    if [ -n "${_LORRAX_RUN_BIN:-}" ]; then
-        local p=":$PATH:"
-        p=${p//":$_LORRAX_RUN_BIN:"/:}; p=${p#:}; PATH=${p%:}
-    fi
-    export PATH="$venv/bin:$PATH"
-    # libfabric dlopens the unversioned libcudart.so (gpu_env.sh); point it at the
-    # venv's runtime from inside the image instead of a link under $HOME.
-    for cudart in "$venv"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
-        [ -e "$cudart" ] || continue
-        [ -e "$tree/launch/libcudart.so" ] || { mkdir -p "$tree/launch"; ln -sfn "$cudart" "$tree/launch/libcudart.so" 2>/dev/null || true; }
-        export LD_LIBRARY_PATH="$tree/launch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        break
-    done
-    [ "${LORRAX_IMAGE_CHDIR:-}" = source ] && cd "$src"
+    _enter_image "$archive"
+    [ "${LORRAX_IMAGE_CHDIR:-}" = source ] && cd "$IMAGE_SRC"
     ((select)) || exec "$@"
-    exec "$src/src/ffi/cpp/select_gpu.sh" "$@"
+    exec "$IMAGE_SRC/src/ffi/cpp/select_gpu.sh" "$@"
 }
 
 # <prefix>/images/<id>.tar.zst(.meta), <prefix>/current -> images/<id>.tar.zst,
-# <prefix>/bin/lorrax-run (this script); other images of the prefix (and their
-# shared extracted copies) are removed: a job reads the archive only while it
-# restores, and the image of a running job lives on its nodes.
+# <prefix>/bin/lorrax-run (this script) and <prefix>/bin/lorrax -> lorrax-run;
+# other images of the prefix (and their shared extracted copies) are removed: a
+# job reads the archive only while it restores, and the image of a running job
+# lives on its nodes.
 cmd_install() {
     local tree=${1:?tree} install=${2:?install dir} base old ext=tar.zst
     base=$(basename "$tree")
@@ -270,6 +316,7 @@ cmd_install() {
     cmd_pack "$tree" "$install/images/$base.$ext"
     cp "${BASH_SOURCE[0]}" "$install/bin/lorrax-run.tmp" && chmod 755 "$install/bin/lorrax-run.tmp"
     mv "$install/bin/lorrax-run.tmp" "$install/bin/lorrax-run"
+    ln -sfn lorrax-run "$install/bin/lorrax.tmp" && mv -T "$install/bin/lorrax.tmp" "$install/bin/lorrax"
     ln -sfn "images/$base.$ext" "$install/current.tmp" && mv -T "$install/current.tmp" "$install/current"
     for old in "$install"/images/*.tar.zst "$install"/images/*.tar "$install"/unpacked/*; do
         [ -e "$old" ] || continue
@@ -277,18 +324,39 @@ cmd_install() {
         rm -rf "$old" "$old.meta"
         _say "removed the previous image $old"
     done
-    _say "installed: srun ... $install/bin/lorrax-run <command>"
+    _say "installed: srun -N 1 -n 4 --gpus-per-node=4 $install/bin/lorrax gw"
 }
 
-if [ "$(basename "$0")" = lorrax-run ]; then
-    _LORRAX_RUN_BIN=$(cd "$(dirname "$0")" && pwd)
-    cmd_run "${LORRAX_IMAGE:-$(readlink -f "$_LORRAX_RUN_BIN/../current")}" "$@"
-fi
+_default_image() {
+    if [ -n "${LORRAX_IMAGE:-}" ]; then
+        printf '%s\n' "$LORRAX_IMAGE"
+        return 0
+    fi
+    local p
+    p=$(readlink -f "$_LORRAX_RUN_BIN/../current" 2>/dev/null || true)
+    if [ -f "$p" ]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    readlink -f "$(dirname "$(readlink -f "$0")")/../current"
+}
+
+case "$(basename "$0")" in
+    lorrax)
+        _LORRAX_RUN_BIN=$(cd "$(dirname "$0")" && pwd)
+        cmd_lorrax "$(_default_image)" "$@"
+        ;;
+    lorrax-run)
+        _LORRAX_RUN_BIN=$(cd "$(dirname "$0")" && pwd)
+        cmd_run "$(_default_image)" "$@"
+        ;;
+esac
 case "${1:-}" in
     pack)    shift; cmd_pack "$@" ;;
     install) shift; cmd_install "$@" ;;
     restore) shift; cmd_restore "$@"; echo "$IMAGE_TREE" ;;
     run)     shift; cmd_run "$@" ;;
+    lorrax)  shift; cmd_lorrax "$@" ;;
     clean)   shift; cmd_clean "$@" ;;
-    *) sed -n '3,12p' "$0" >&2; exit 2 ;;
+    *) sed -n '3,13p' "$0" >&2; exit 2 ;;
 esac
