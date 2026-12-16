@@ -85,6 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "'_current') and a header comment naming the "
                         "density, so a downstream gw_jax run can read both "
                         "files unambiguously.")
+    p.add_argument("-o", "--output", default=None,
+                   help="Output interpolation-point table path (default: "
+                        "interp_points.dat or interp_points_current.dat).")
     p.add_argument("--out-suffix", type=str, default=None,
                    help="Suffix appended to the output filename.  Default "
                         "is '' for --density-mode scalar and '_current' "
@@ -1617,14 +1620,14 @@ def main(argv=None):
     # destroyed the first one's record -- its band window, seed, candidate
     # pool and achieved rank.
     from common.preprocessing_output import ScientificProductionReport, StageSequence
-    report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
+    report_path = os.path.abspath(f"interp_points{_out_suffix(args)}.out")
     # the TIMING rows: a list read when the report closes, which _select_and_report extends by the refinement
     # stage once select_points has decided that it runs (--refine auto)
     args.stage_specs = list(KMEANS_STAGES) + ([REFINE_STAGE] if args.refine == "coulomb" else [])
-    with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
+    with RunSession(RUNTIME, "interp_points", ScientificProductionReport, report_path,
                     stages=args.stage_specs,
-                    driver="centroids",
-                    purpose="ISDF centroid selection") as run, \
+                    driver="interp_points",
+                    purpose="ISDF interpolation-point selection") as run, \
             StageSequence(_stage_total(args)) as stages:
         return _select_and_report(args, run, stages)
 
@@ -1704,45 +1707,28 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
     if specs is not None and sel.band_sink and KMEANS_STAGES[0] in specs:
         at = specs.index(KMEANS_STAGES[0])          # the sweep mixed the face step's bands: show its two parts
         specs[at:at + 1] = list(BAND_SINK_STAGES)
-    (wfn, centroids_snapped, n_unique, n_pool, pruned,
-     prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
+    (wfn, centroids_snapped, n_unique, n_pool,
+     prune_rank, unpicked, weight, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
-        sel.wfn, sel.snapped, sel.n_unique, sel.pool, sel.pruned,
-        sel.prune_rank, sel.unpicked, sel.weight, sel.weight_label,
-        sel.weight_band_ranges, sel.M_cand, sel.orbit_aware, sel.n_sym,
+        sel.wfn, sel.snapped, sel.n_unique, sel.pool,
+        sel.prune_rank, sel.unpicked, sel.weight,
+        sel.M_cand, sel.orbit_aware, sel.n_sym,
         sel.fft_grid, sel.N_c)
 
-    out_file = f"centroids_frac_{n_unique}{_out_suffix(args)}.txt"
-    n_val_header, n_cond_header = _resolve_sigma_window(args, wfn)
-    prune_left, prune_right, prune_label = prune_band_ranges(
-        args, n_val_header, n_cond_header)
-    if args.density_mode == "current":
-        feature_fit = (
-            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
-            "sqrt(sum_k w_k sum_i,m,n "
-            "|Psi_mk^dag alpha_i Psi_nk/alpha_fs|^2); unit band weights")
-    else:
-        feature_fit = (
-            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
-            "sqrt(sum_k w_k sum_m,n |psi_mk^dag psi_nk|^2); "
-            "unit band weights")
-    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-    shift = tuple(float(v) for v in np.asarray(wfn.shift).reshape(-1)[:3])
-    prune_state = sketch_pruning_label(args) if pruned else "not applied"
-    budget = (None if args.density_mode == "current" else
-              centroid_budget(left=prune_left, right=prune_right,
-                              nspinor=wfn.nspinor))
-    counted = sel.counted
-    refined = sel.refine is not None
-    rank_warning = pool_rank_warning(
-        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
-        rule=None if counted is None else counted[0], refined=refined)
+    out_file = (
+        str(args.output)
+        if getattr(args, "output", None)
+        else f"interp_points{_out_suffix(args)}.dat"
+    )
+    header, budget, prune_left, prune_right, prune_label, rank_warning = _build_selection_header(
+        args, wfn, wfn_path, sel,
+    )
     if rank_warning is not None:
         # Graded: a WARNING only when the budget stop leaves the set below the
         # count rule (written below the predicted count without its buffer);
         # at or above it, or in current mode (no rule), a NOTE.
         log.warning(
-            f"pair-space rank not established: {n_unique} centroids are not a "
+            f"pair-space rank not established: {n_unique} interpolation points are not a "
             "complete ISDF basis",
             extra=message(
                 id="centroid_rank_not_established",
@@ -1751,50 +1737,31 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
                 lines=(rank_warning,),
                 fix="raise n_centroids or --oversample until the rank reads "
                     "'pool spent'",
-                kind=(None if counted is not None and below_count_rule(
-                    written=n_unique, rule=counted[0], refined=refined)
+                kind=(None if sel.counted is not None and below_count_rule(
+                    written=n_unique, rule=sel.counted[0], refined=sel.refine is not None)
                     else "NOTE")))
-    header = format_centroid_header(
-        feature_fit=feature_fit, source_wfn=wfn_path,
-        weight_label=weight_label,
-        num_electrons=float(getattr(wfn, "num_electrons", np.nan)),
-        occupied_boundary=int(wfn.nelec), fft_grid=fft_grid,
-        kgrid=kgrid, shift=shift,
-        seed=sel.refine["kmeans_seed"] if (refined and "kmeans_seed" in sel.refine) else args.seed,
-        requested=N_c, candidates=M_cand, written=n_unique,
-        pruning=prune_state, prune_rank=prune_rank,
-        prune_left=prune_left, prune_right=prune_right,
-        prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
-        density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
-        budget=budget, lattice=sel.lattice)
-    if sel.refine is not None:
-        from .refine_stage import receipt_line
-        header += "\n" + receipt_line(sel.refine)
-        if getattr(args, "require_probe_rms", None) is not None:
-            header += (
-                f"\nnear-gap exchange RMS: {sel.refine['x_near']!r} < {args.require_probe_rms!r} meV "
-                f"({_estimate_source(sel.refine)}, {len(sel.starts)} starts tried)"
-            )
     _publish_selection(out_file, sel, header)
     if process_rank() == 0:
-        log.debug(f"Saved centroids to {out_file}")
+        log.debug(f"Saved interpolation points to {out_file}")
         emit_file_written(
             os.path.basename(out_file),
             os.path.abspath(out_file),
             size_bytes=os.path.getsize(out_file) if os.path.exists(out_file) else None,
-            dims=f"{n_unique} centroids on {tuple(int(m) for m in sel.lattice)}",
+            dims=f"{n_unique} interpolation points on {tuple(int(m) for m in sel.lattice)}",
             note="orbit-closed" if orbit_aware else "literal points",
         )
         # The table's own header is the selection's full record.
-        log.debug("centroid table header", extra=record(
+        log.debug("interpolation-point table header", extra=record(
             "centroids.header", file=out_file, lines=header.splitlines()))
     stages.end()
 
     selection_wall = time.perf_counter() - selection_start
     if process_rank() == 0 and debug_print_enabled():
-        timing.report(title="--- kmeans_cli timing (s) ---",
+        timing.report(title="--- interp_points timing (s) ---",
                       wall=selection_wall)
 
+    counted = sel.counted
+    refined = sel.refine is not None
     rule_extra: tuple[tuple[str, str], ...] = ()
     if counted is not None:
         if report._verbose():
@@ -1834,10 +1801,153 @@ def _report_and_write_selection(args, run, stages, report, wfn_path, selection_s
     report.files(run.file_rows([
         ("source wavefunctions", "read", wfn_path),
         *((("input deck", "read", args.input),) if args.input else ()),
-        ("ISDF centroids", "written", os.path.abspath(out_file)),
+        ("ISDF interpolation points", "written", os.path.abspath(out_file)),
     ]))
     report.finish(wall=run.wall)
     return 0
+
+
+def _build_selection_header(args, wfn, wfn_path, sel):
+    """Build the provenance header + rank-warning metadata for a completed :class:`Selection`."""
+    n_unique, n_pool, pruned, prune_rank, unpicked = (
+        sel.n_unique, sel.pool, sel.pruned, sel.prune_rank, sel.unpicked,
+    )
+    weight_label, weight_band_ranges, M_cand = (
+        sel.weight_label, sel.weight_band_ranges, sel.M_cand,
+    )
+    orbit_aware, n_sym, fft_grid, N_c = sel.orbit_aware, sel.n_sym, sel.fft_grid, sel.N_c
+    n_val_header, n_cond_header = _resolve_sigma_window(args, wfn)
+    prune_left, prune_right, prune_label = prune_band_ranges(
+        args, n_val_header, n_cond_header)
+    if args.density_mode == "current":
+        feature_fit = (
+            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
+            "sqrt(sum_k w_k sum_i,m,n "
+            "|Psi_mk^dag alpha_i Psi_nk/alpha_fs|^2); unit band weights")
+    else:
+        feature_fit = (
+            f"left={weight_band_ranges[0]}, right={weight_band_ranges[1]}: "
+            "sqrt(sum_k w_k sum_m,n |psi_mk^dag psi_nk|^2); "
+            "unit band weights")
+    kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    shift = tuple(float(v) for v in np.asarray(wfn.shift).reshape(-1)[:3])
+    prune_state = sketch_pruning_label(args) if pruned else "not applied"
+    budget = (None if args.density_mode == "current" else
+              centroid_budget(left=prune_left, right=prune_right,
+                              nspinor=wfn.nspinor))
+    counted = sel.counted
+    refined = sel.refine is not None
+    rank_warning = pool_rank_warning(
+        pool=n_pool, written=n_unique, unpicked=unpicked, budget=budget,
+        rule=None if counted is None else counted[0], refined=refined)
+    header = format_centroid_header(
+        feature_fit=feature_fit, source_wfn=wfn_path,
+        weight_label=weight_label,
+        num_electrons=float(getattr(wfn, "num_electrons", np.nan)),
+        occupied_boundary=int(wfn.nelec), fft_grid=fft_grid,
+        kgrid=kgrid, shift=shift,
+        seed=sel.refine["kmeans_seed"] if (refined and "kmeans_seed" in sel.refine) else args.seed,
+        requested=N_c, candidates=M_cand, written=n_unique,
+        pruning=prune_state, prune_rank=prune_rank,
+        prune_left=prune_left, prune_right=prune_right,
+        prune_label=prune_label, orbit_aware=orbit_aware, n_sym=n_sym,
+        density_mode=args.density_mode, pool=n_pool, unpicked=unpicked,
+        budget=budget, lattice=sel.lattice)
+    if sel.refine is not None:
+        from .refine_stage import receipt_line
+        header += "\n" + receipt_line(sel.refine)
+        if getattr(args, "require_probe_rms", None) is not None:
+            header += (
+                f"\nnear-gap exchange RMS: {sel.refine['x_near']!r} < {args.require_probe_rms!r} meV "
+                f"({_estimate_source(sel.refine)}, {len(sel.starts)} starts tried)"
+            )
+    return header, budget, prune_left, prune_right, prune_label, rank_warning
+
+
+def run_interp_points_in_process(
+    *,
+    input_file: str,
+    output_dir: str,
+    wfn=None,
+    mesh=None,
+    density_mode: str = "scalar",
+    n_centroids: str | int = "auto",
+    refine: str = "auto",
+    seed: int = 42,
+    fit_window: str | None = None,
+    out_path: str | None = None,
+) -> dict:
+    """In-process interpolation-point selection for ``gw.gw_jax`` ``do_preprocessing``.
+
+    Reuses the caller's initialized runtime, mesh, and ``WfnLoader`` without
+    opening a second :class:`RunSession` or resetting global timers. Publishes
+    ``<output_dir>/interp_points[_current].dat`` atomically and returns a
+    compact receipt dict for the parent report.
+    """
+    _load_deps()
+    t0 = time.perf_counter()
+    cli_argv = [
+        str(n_centroids),
+        "-i", str(input_file),
+        "--density-mode", str(density_mode),
+        "--refine", str(refine),
+        "--seed", str(int(seed)),
+    ]
+    if fit_window:
+        cli_argv.extend(["--fit-window", str(fit_window)])
+    parser = build_parser()
+    args = parser.parse_args(cli_argv)
+    args._explicit_cli_dests = frozenset({"input", "density_mode", "refine", "seed"})
+    validate_mode_policy(args)
+    args.sigma_ncond = None
+    args.sigma_deck, wfn_path = _resolve_deck(args)
+
+    from runtime import release_stage_caches
+    own_wfn = wfn is None
+    if own_wfn:
+        sel = select_points(args, wfn_path, keep_weight=False)
+    else:
+        from .refine_stage import resolve_refine_mode
+        mode = str(getattr(args, "refine", "none"))
+        args.refine_mode = mode
+        if mode == "auto":
+            mode_resolved, reason = resolve_refine_mode(args, wfn, deck=args.sigma_deck)
+            args.refine = mode_resolved
+            args.refine_reason = reason
+        else:
+            args.refine_reason = None
+        sel = _select_points_with_wfn(
+            args, wfn, wfn_path, mode=mode, init_mesh=mesh, keep_weight=False,
+        )
+    try:
+        suffix = _out_suffix(args)
+        target = (
+            os.path.abspath(out_path)
+            if out_path
+            else os.path.abspath(os.path.join(output_dir, f"interp_points{suffix}.dat"))
+        )
+        header, _, _, _, _, _ = _build_selection_header(args, sel.wfn, wfn_path, sel)
+        _publish_selection(target, sel, header)
+        rec = {
+            "path": target,
+            "n_points": int(sel.n_unique),
+            "lattice": tuple(int(v) for v in sel.lattice),
+            "fft_grid": tuple(int(v) for v in sel.fft_grid),
+            "orbit_aware": bool(sel.orbit_aware),
+            "density_mode": str(args.density_mode),
+            "refined": sel.refine is not None,
+            "refine_reason": getattr(args, "refine_reason", None),
+            "j_start": (None if sel.refine is None else float(sel.refine["j_start"])),
+            "j_end": (None if sel.refine is None else float(sel.refine["j_end"])),
+            "x_near": (None if sel.refine is None else float(sel.refine["x_near"])),
+            "elapsed_s": time.perf_counter() - t0,
+        }
+    finally:
+        if own_wfn and hasattr(sel.wfn, "close"):
+            sel.wfn.close()
+        release_stage_caches()
+        gc.collect()
+    return rec
 
 
 def cli_main(argv=None) -> int:

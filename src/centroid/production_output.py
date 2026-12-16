@@ -544,7 +544,7 @@ def kmeans_parameter_rows(
         else source("--oversample")
     )
     rows: list[ParameterRow] = [
-        ParameterRow("n_centroids", nc_val, nc_src),
+        ParameterRow("n_points", nc_val, nc_src),
         ParameterRow("density_mode", "current (gamma^i)" if current else "charge (gamma^0)",
                      source("--density-mode")),
         ParameterRow("start", start_val, source("--start")),
@@ -593,12 +593,12 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
     lattice in the ``symmetries`` row instead of the FFT grid."""
     placed = ("snapped to the FFT grid"
               if lattice is None or tuple(lattice) == tuple(fft_grid) else
-              f"rows on the centroid lattice {tuple(int(m) for m in lattice)}")
+              f"rows on the interpolation lattice {tuple(int(m) for m in lattice)}")
     left, right = windows
     metric = ("transverse current" if density_mode == "current" else "charge")
     rows = [
-        ("centroids", f"{int(written)} written to {os.path.basename(str(out_file))} "
-                      f"({int(requested)} requested)"),
+        ("interp points", f"{int(written)} written to {os.path.basename(str(out_file))} "
+                          f"({int(requested)} requested)"),
         ("selection", f"{int(requested)} requested -> {int(candidates)} k-means "
                       f"candidates -> {int(pool)}-point pool -> {int(written)} written"),
         ("symmetries", f"closed under {int(n_sym)} spatial operations "
