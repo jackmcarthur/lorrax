@@ -858,11 +858,7 @@ class MixedBasisPairConvolution:
         # ---- backend ---------------------------------------------------------
         if backend is None:
             from common.fft_helpers import kconv_backend
-            try:
-                kconv_backend(mesh)
-                backend = "router"
-            except RuntimeError:
-                backend = "xla"
+            backend = "xla" if kconv_backend(mesh) == "xla" else "router"
         self.backend = backend
 
         # ---- schedule --------------------------------------------------------

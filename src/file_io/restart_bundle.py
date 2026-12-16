@@ -1833,7 +1833,7 @@ def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
         raise ValueError("BSE parent restart requires input_file for its typed symmetry action")
     from gw.gw_config import LorraxConfig
     cfg = LorraxConfig.from_input_file(input_file)
-    wfn = WfnLoader(cfg.paths.wfn_file)
+    wfn = WfnLoader(cfg.paths.wfn_file, mesh=mesh_xy)
     try:
         # The band request resolves against the WFN as gw resolves it
         # (number_bands_protected -> nval/ncond), before any band window is built.
@@ -8077,6 +8077,7 @@ def apply_eqp_corrections(
     ry_to_ev: float = 13.6056980659,
     *,
     state_artifact_path: str | None = None,
+    mesh=None,
 ) -> np.ndarray:
     """Apply BGW ``eqp{0,1}.dat`` corrections to full-BZ DFT eigenvalues.
 
@@ -8127,20 +8128,20 @@ def apply_eqp_corrections(
     from wfn_loader import WfnLoader
 
     nk_full, nb_full = enk_full.shape
-    wfn = WfnLoader(_parse_wfn_path(input_file))
-    sym = wfn.symmetry()
-    if sym.nk_tot != nk_full:
-        raise ValueError(
-            f"apply_eqp_corrections: enk_full has {nk_full} k-points but the "
-            f"deck's symmetry maps describe {sym.nk_tot} — the eigenvalues "
-            f"and the WFN in {os.path.basename(input_file)} are not the same "
-            f"k-grid.")
+    with WfnLoader(_parse_wfn_path(input_file), mesh=mesh) as wfn:
+        sym = wfn.symmetry()
+        if sym.nk_tot != nk_full:
+            raise ValueError(
+                f"apply_eqp_corrections: enk_full has {nk_full} k-points but the "
+                f"deck's symmetry maps describe {sym.nk_tot} — the eigenvalues "
+                f"and the WFN in {os.path.basename(input_file)} are not the same "
+                f"k-grid.")
 
-    try:
-        from common.parallel_transport import wfn_fingerprint as _wfn_fp
-        _eqp_wfn_fp = _wfn_fp(wfn)
-    except Exception:
-        _eqp_wfn_fp = None
+        try:
+            from common.parallel_transport import wfn_fingerprint as _wfn_fp
+            _eqp_wfn_fp = _wfn_fp(wfn)
+        except Exception:
+            _eqp_wfn_fp = None
     e_qp_full_ev = _eqp_on_full_bz(
         sym, eqp_file, enk_full * ry_to_ev, wfn_fingerprint=_eqp_wfn_fp)
 

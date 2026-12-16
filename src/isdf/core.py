@@ -24,6 +24,7 @@ from ffi import _services      # noqa: F401  (path bootstrap; dies with the
 _services.ensure_on_path()
 
 log = get_logger(__name__)
+_WARNED_CHARGE_FACTOR_PROBE_FALLBACK: set[tuple[str, str]] = set()
 
 # The distributed-linalg PUBLIC API: the q-local batch layout, mesh probing
 # and the STABLE mesh cache key.
@@ -1927,7 +1928,16 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
                     )
                 else:
                     prefer_local_batch = True
-        except (ValueError, RuntimeError, TypeError, AttributeError):
+        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            if "GATE " in str(exc):
+                raise
+            _warn_key = (type(exc).__name__, str(exc))
+            if _warn_key not in _WARNED_CHARGE_FACTOR_PROBE_FALLBACK:
+                _WARNED_CHARGE_FACTOR_PROBE_FALLBACK.add(_warn_key)
+                log.warning(
+                    "isdf charge-factor local-batch route probe fell back (%s: %s)",
+                    type(exc).__name__, exc,
+                )
             prefer_local_batch = False
     if prefer_local_batch:
         return room, int(room), True

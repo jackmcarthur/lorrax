@@ -76,9 +76,13 @@ tile comes back.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import math
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
+_WARNED_LG_CPU_FALLBACK: set[tuple[str, str]] = set()
 
 __all__ = [
     "QgridTrsPolicy",
@@ -780,7 +784,19 @@ def project_little_group_operator(
     fixed_q_trs = bool(fixed_q_trs)
     partner_is_untransposed = bool(partner_is_untransposed)
     lg_mod = _lg_project_ffi_mod()
-    use_ffi = bool(lg_mod is not None and lg_mod.is_lg_project_available(mesh))
+    in_xla_ref = bool(lg_mod is not None and lg_mod._XLA_REFERENCE)
+    if lg_mod is not None:
+        if lg_mod.is_lg_project_available is not lg_mod._DEFAULT_IS_AVAILABLE:
+            use_ffi = bool(lg_mod.is_lg_project_available(mesh))
+            if use_ffi:
+                lg_why = "ok"
+            else:
+                p_ok, p_why = lg_mod.probe_lg_project(mesh)
+                lg_why = p_why if not p_ok else "is_lg_project_available returned False"
+        else:
+            use_ffi, lg_why = lg_mod.probe_lg_project(mesh)
+    else:
+        use_ffi, lg_why = False, "ffi.lg_project import unavailable"
     # Fast O(1) lookup when the caller supplies immutable owned host tables
     # (e.g. gw.qgrid_symmetry.tangential_operator_realizer), avoiding per-call
     # .tobytes() hashing and stabilizer re-derivation on hot tau loops.
@@ -792,7 +808,7 @@ def project_little_group_operator(
     if can_fast:
         fast_key = (shape, np.dtype(operator.dtype).str, mesh, int(n_sym_spatial),
                     tuple(int(v) for v in kgrid), fixed_q_trs,
-                    partner_is_untransposed, use_ffi,
+                    partner_is_untransposed, use_ffi, in_xla_ref,
                     tuple(id(a) for a in meta_args))
         hit = _LITTLE_GROUP_FAST_CACHE.get(fast_key)
         if hit is not None and all(a is b for a, b in zip(meta_args, hit[0])):
@@ -836,7 +852,7 @@ def project_little_group_operator(
         raise ValueError("little-group active_mask must address the centroid carrier")
     # Content and placement key. No JAX value enters a process-global cache.
     key = (shape, np.dtype(operator.dtype).str, mesh, nsp, tuple(kgrid), fixed_q_trs,
-           partner_is_untransposed, use_ffi,
+           partner_is_untransposed, use_ffi, in_xla_ref,
            tuple((x.shape, x.dtype.str, x.tobytes()) for x in
                  (qids, qfrac, rotations, perm, wraps, active, mask)))
     compiled = _LITTLE_GROUP_PROJECTORS.get(key)
@@ -857,12 +873,37 @@ def project_little_group_operator(
         has_fixed = bool(np.any(fixed_mask))
         identity_set = set(identity)
         wraps_fit_i32 = (wraps.size == 0 or int(np.max(np.abs(wraps))) < (1 << 30))
-        can_ffi = (
-            use_ffi and is_local and wraps_fit_i32
+        ffi_shape_ok = (
+            is_local and wraps_fit_i32
             and m % px == 0 and m % py == 0
+        )
+        can_ffi = (
+            use_ffi and ffi_shape_ok
             and b <= 65535 and ((m // px) + 31) // 32 <= 65535
             and (not partner_is_untransposed or px == py)
         )
+        if ffi_shape_ok and not use_ffi and not in_xla_ref and lg_why != "xla_reference":
+            plat_lg = lg_mod._mesh_platform(mesh) if lg_mod is not None else None
+            if plat_lg is None:
+                devs = getattr(mesh, "devices", None)
+                d0 = devs.flat[0] if (devs is not None and len(devs.flat)) else None
+                plat_s = str(getattr(d0, "platform", "")).lower()
+                if plat_s in ("gpu", "cuda", "rocm"):
+                    plat_lg = plat_s.upper()
+            if plat_lg in ("CUDA", "ROCM", "GPU"):
+                raise RuntimeError(
+                    f"GATE lg_project_ffi_unavailable: {lg_why} "
+                    f"(lorrax_lg_project FFI is unavailable on {plat_lg}; production never falls "
+                    "back to XLA little-group projection — use ffi.lg_project.xla_reference() "
+                    "for test reference only)."
+                )
+            warn_key = (str(plat_lg or "cpu"), str(lg_why))
+            if warn_key not in _WARNED_LG_CPU_FALLBACK:
+                _WARNED_LG_CPU_FALLBACK.add(warn_key)
+                _LOG.warning(
+                    "lorrax_lg_project FFI unavailable on %s (%s); falling back to XLA.",
+                    warn_key[0], lg_why,
+                )
         if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
             if not has_fixed and not partner_is_untransposed:
                 def identity_pair(plus, partner):

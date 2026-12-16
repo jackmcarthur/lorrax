@@ -248,7 +248,7 @@ def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
 
 
 def broadcast_bytes(buf: np.ndarray, *, key: str,
-                    timeout_ms: int = 60_000) -> np.ndarray:
+                    timeout_ms: int = 0) -> np.ndarray:
     """Broadcast a ``uint8`` numpy buffer from rank 0 to all JAX processes.
 
     Rank 0's contents of ``buf`` are replicated into every rank's returned
@@ -264,7 +264,9 @@ def broadcast_bytes(buf: np.ndarray, *, key: str,
         Unique KV-store key.  Each call site should use a distinct key
         to avoid collisions.
     timeout_ms
-        Max milliseconds to wait for rank 0's `set` before giving up.
+        Max milliseconds to wait for rank 0's ``set`` before giving up.
+        ``<= 0`` (the default) waits without a deadline while emitting 60 s
+        heartbeats via :func:`wait_for_key`.
 
     Returns
     -------
@@ -278,12 +280,16 @@ def broadcast_bytes(buf: np.ndarray, *, key: str,
 
     from jax._src.distributed import global_state
     client = global_state.client
+    if client is None:
+        raise RuntimeError(
+            "broadcast_bytes: JAX distributed coordination client is absent "
+            f"at process_count={jax.process_count()}")
     if int(jax.process_index()) == 0:
-        client.key_value_set(key, buf.tobytes().hex())
-    payload_hex = client.blocking_key_value_get(key, timeout_ms)
-    payload = bytes.fromhex(payload_hex)
+        client.key_value_set_bytes(key, buf.tobytes())
+    payload = wait_for_key(
+        client, key, int(timeout_ms), what=f"broadcast_bytes({key})")
     if len(payload) != buf.size:
         raise RuntimeError(
             f"broadcast_bytes: received {len(payload)} bytes, "
             f"expected {buf.size}")
-    return np.frombuffer(payload, dtype=np.uint8).copy()
+    return np.frombuffer(payload, dtype=np.uint8).copy().reshape(buf.shape)

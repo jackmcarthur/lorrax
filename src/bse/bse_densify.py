@@ -724,25 +724,21 @@ def _parse_grid_spec(spec) -> Optional[tuple[int, int, int]]:
 
 
 def _read_lorrax_input_quietly(input_file: Optional[str]) -> dict:
-    """The deck as a dict, or ``{}`` — a config read must never crash a load.
+    """The deck as a dict, or ``{}`` when no deck file exists on disk.
 
-    Same tolerance as :func:`_resolve_kgrid_fine`'s own read: the loader has
-    to work on a restart with no deck beside it, and a malformed key is a
-    reason to fall back to defaults loudly, not to lose the tensors.
+    Missing decks return ``{}`` so callers can operate on a restart with no
+    deck beside it; an existing deck that fails to parse fails closed with
+    ``GATE bse_deck_parse`` rather than silently falling back to defaults.
     """
-    if input_file is None or not os.path.isfile(input_file):
+    if input_file is None or not os.path.isfile(str(input_file)):
         return {}
     try:
         from gw.gw_config import read_lorrax_input
         return read_lorrax_input(input_file) or {}
     except Exception as exc:
-        log.warning(f"BSE: deck read failed ({exc}); using defaults",
-                    extra=message(
-                        id="bse_deck_read_failed",
-                        found=("deck read", f"failed ({exc})"),
-                        needs="a readable deck for the BSE settings",
-                        fix="check the deck syntax; the BSE settings fall back to defaults"))
-        return {}
+        raise ValueError(
+            f"GATE bse_deck_parse: failed to parse {input_file}: {exc}"
+        ) from exc
 
 
 def _resolve_kgrid_fine(kgrid_fine, input_file: Optional[str]):
@@ -752,17 +748,14 @@ def _resolve_kgrid_fine(kgrid_fine, input_file: Optional[str]):
     fine = _parse_grid_spec(kgrid_fine)
     if fine is not None:
         return fine
-    if input_file is not None and os.path.isfile(input_file):
+    if input_file is not None and os.path.isfile(str(input_file)):
         try:
             from gw.gw_config import read_lorrax_input
             return _parse_grid_spec(read_lorrax_input(input_file).get("kgrid_fine"))
-        except Exception as exc:               # config parse must never crash load
-            log.warning(f"BSE: kgrid_fine config read failed ({exc}); feature off",
-                        extra=message(
-                            id="kgrid_fine_config_read_failed",
-                            found=("kgrid_fine config read", f"failed ({exc})"),
-                            needs="a readable deck with a valid kgrid_fine",
-                            fix="check the deck syntax; kgrid_fine densification is off"))
+        except Exception as exc:
+            raise ValueError(
+                f"GATE bse_deck_parse: failed to parse {input_file}: {exc}"
+            ) from exc
     return None
 
 

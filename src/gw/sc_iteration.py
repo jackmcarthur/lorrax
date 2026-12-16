@@ -1636,6 +1636,36 @@ def _is_sharded_array(arr) -> bool:
     return spec is not None and any(p is not None for p in spec)
 
 
+def _guard_replicated_band_gather(
+    arr,
+    mesh_xy,
+    *,
+    where: str,
+    limit_bytes: int = 256 << 20,
+) -> None:
+    """Refuse unsharded host gather of large ``O(nk * nb^2)`` tensors on ``mesh.size > 1``."""
+    if not isinstance(arr, jax.Array):
+        return
+    eff_mesh = mesh_xy
+    if eff_mesh is None:
+        eff_mesh = getattr(getattr(arr, "sharding", None), "mesh", None)
+    mesh_size = int(getattr(eff_mesh, "size", 1) or 1)
+    if mesh_size <= 1:
+        return
+    nbytes = int(arr.nbytes)
+    if nbytes > int(limit_bytes):
+        raise RuntimeError(
+            f"GATE sc_replicated_u_fallback_oom: {where} attempted an unsharded "
+            f"replicated host gather of {nbytes / (1 << 20):.1f} MiB "
+            f"(shape={tuple(int(s) for s in arr.shape)}, dtype={arr.dtype}, "
+            f"limit={int(limit_bytes) / (1 << 20):.1f} MiB, mesh.size={mesh_size}); "
+            "why: materializing a full (nk, nb, nb) eigenvector matrix on every rank "
+            "causes O(P) host OOM at production band counts; "
+            "fix: keep U 2D band-sharded P(None, 'x', 'y') (pad nb to mesh divisor "
+            "and pass keep_sharded=True)."
+        )
+
+
 def _band_rotation_spec() -> P:
     """``gw.qsgw_density.band_rotation_spec()``, resolved lazily.
 
@@ -3249,6 +3279,7 @@ def _classify_sc_partition(
                 idx_ch, _ = assign_qp_identity_from_overlaps(ov_ch, cols_all, mask_all)
                 indices_loop[k0:k1] = idx_ch
     else:
+        _guard_replicated_band_gather(U_qp, mesh_xy, where="_classify_sc_partition")
         u_host = np.asarray(gather_to_host(U_qp) if isinstance(U_qp, jax.Array) else U_qp)
         indices_loop, _ = assign_qp_identity(
             None, u_host[:, :nb_identity, :nb_identity], np.ones(nb_identity, dtype=bool))
@@ -5162,6 +5193,9 @@ def _sc_identity_for_call(inputs, state_out, e_input_ev, e_output_ev,
         in_index, weight = assign_qp_identity_from_overlaps(
             ov, history['cols_tracked'], history['labels'])
     else:
+        mesh_xy = getattr(inputs, "mesh_xy", None)
+        _guard_replicated_band_gather(u_out, mesh_xy, where="_sc_identity_for_call(u_out)")
+        _guard_replicated_band_gather(u_in_raw, mesh_xy, where="_sc_identity_for_call(u_in)")
         u_out = np.asarray(gather_to_host(u_out) if isinstance(u_out, jax.Array) else u_out)
         u_in = np.asarray(gather_to_host(u_in_raw))
         u_in = u_in[:, :nb, :nb]
@@ -7676,6 +7710,7 @@ def final_qp_eigenstates(
         dtype=np.float64)
     if can_shard:
         return E_host, U, float(efermi_ry)
+    _guard_replicated_band_gather(U, mesh_xy, where="final_qp_eigenstates")
     U_host = np.asarray(
         gather_to_host(U) if isinstance(U, jax.Array) else U,
         dtype=np.complex128)

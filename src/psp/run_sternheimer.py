@@ -1011,6 +1011,13 @@ def run_sternheimer(
     # ── Load WFN + SymMaps + Meta ──────────────────────────────────────
     t_setup = time.perf_counter()
     wfn = WfnLoader(wfn_path)
+    if not getattr(wfn, "occupations_are_exact_integer", True):
+        if hasattr(wfn, "close"):
+            wfn.close()
+        raise ValueError(
+            "GATE run_sternheimer_metal_unsupported: run_sternheimer requires "
+            "an insulating WFN with exact integer occupations; got a metallic WFN."
+        )
     sym = wfn.symmetry()
     nspinor = int(wfn.nspinor)
 

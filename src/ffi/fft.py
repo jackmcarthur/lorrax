@@ -1829,8 +1829,19 @@ def _register_prewarm_coordination(
     return kv_key
 
 
+def _agreement_timeout_ms(override_ms: int | None = None) -> int:
+    """KV wait deadline in ms for prewarm/seed agreement (``0`` = unbounded heartbeat wait)."""
+    if override_ms is not None:
+        return int(override_ms)
+    try:
+        from common.jax_compile_cache import _STATE, _timeout_ms
+        return int(_timeout_ms(float(getattr(_STATE, "compile_agreement_timeout_s", 0.0))))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def wait_prewarm_ready(
-    *, timeout_ms: int = 120_000, drain_fn=None, platform: str | None = None,
+    *, timeout_ms: int | None = None, drain_fn=None, platform: str | None = None,
 ) -> int:
     """Wait on KV-store completion for any pending P > 1 RTC prewarm leaders.
 
@@ -1868,11 +1879,12 @@ def wait_prewarm_ready(
         except Exception:  # noqa: BLE001
             pass
     from ffi.common.broadcast import wait_for_key
+    eff_timeout_ms = _agreement_timeout_ms(timeout_ms)
     waited = 0
     for kv_key, _leaders_and_rank in pending:
         try:
             wait_for_key(
-                client, f"{kv_key}/complete", int(timeout_ms),
+                client, f"{kv_key}/complete", eff_timeout_ms,
                 what=f"NVRTC prewarm ({kv_key})",
             )
             waited += 1
@@ -2398,9 +2410,16 @@ def seed_cubin_cache(store: str, cache: str) -> int:
             if client is not None:
                 try:
                     from ffi.common.broadcast import wait_for_key
-                    wait_for_key(client, seed_key, 30_000, what="kconv cubin cache seed")
-                except Exception:  # noqa: BLE001
-                    pass
+                    wait_for_key(
+                        client, seed_key, _agreement_timeout_ms(),
+                        what="kconv cubin cache seed",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "[ffi.fft] seed_cubin_cache(%s) KV wait failed: %s",
+                        seed_key, exc,
+                    )
             return 0
 
     n = 0

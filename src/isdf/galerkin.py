@@ -1991,7 +1991,8 @@ def _canonicalize_on_box_lattice(indices, lattice, fft_grid):
 
 def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
             band_chunk_size, *, k_domain: str = "full_bz", on_chunk=None,
-            extra_indices=None, extra_lattice=None):
+            extra_indices=None, extra_lattice=None,
+            bispinor_lift: str | None = None):
     """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather.
 
     ``psi_{nk,s}(rows / lattice)`` at either IBZ parent k (``k_domain="ibz"``)
@@ -2029,13 +2030,21 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
             "centroid_indices": ext_idx,
             "centroid_lattice": ext_lat,
         },)
+    eff_lift = None
+    if bool(bispinor):
+        from common.four_current_model import resolve_four_current_representation
+        eff_lift = (
+            bispinor_lift if bispinor_lift is not None
+            else resolve_four_current_representation(True, None).charge_lift
+        )
     loaded = load_parent_psi_G(
         wfn=wfn, mesh_xy=mesh_xy, meta=meta,
         band_range=(b0, b1_req),
         band_chunk=int(band_chunk_size),
         centroid_indices=c_idx,
         centroid_lattice=c_lat, placement="none",
-        bispinor=bool(bispinor), k_domain=str(k_domain),
+        bispinor=bool(bispinor), bispinor_lift=eff_lift,
+        k_domain=str(k_domain),
         on_chunk=on_chunk, extra_centroid_families=extra_families,
         single_face=True,
         print_fn=log.debug)
@@ -2746,6 +2755,59 @@ def _psi_matrix(psi, mesh, bands):
     return _psi_matrix_shard_map(mesh)(psi)
 
 
+@lru_cache(maxsize=32)
+def _eigh_local_face_kernel(mesh: Mesh):
+    """Fused rank-consistent local ``eigh`` for small ``(b, n, n)`` faces (``n <= 64``).
+
+    Gathers the tiny face-sharded Hermitian matrix via leading-axis ``all_gather``
+    (Rule 5.2B compliant), symmetrizes, diagonalizes with ``distrib_la.eigh_local``,
+    broadcasts rank-(0,0)'s eigenvalues and eigenvectors via ``lxkit.ordered_psum``
+    for bit-identical cross-rank consensus, and slices eigenvectors back onto
+    ``P(None, 'x', 'y')``.
+    """
+    from distrib_la import eigh_local
+    from lxkit import ordered_psum
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    rep = NamedSharding(mesh, P())
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=(P(), P(None, 'x', 'y')), check_vma=False)
+    def _body(a_loc):
+        a_full = a_loc
+        if px > 1:
+            a_full = jnp.swapaxes(
+                jax.lax.all_gather(jnp.swapaxes(a_full, 0, 1), 'x', axis=0, tiled=True),
+                0, 1,
+            )
+        if py > 1:
+            a_full = jnp.swapaxes(
+                jax.lax.all_gather(jnp.swapaxes(a_full, 0, 2), 'y', axis=0, tiled=True),
+                0, 2,
+            )
+        a_full = 0.5 * (a_full + jnp.conj(jnp.swapaxes(a_full, 1, 2)))
+        vals, vecs = eigh_local(a_full)
+        if px * py > 1:
+            is_r0 = (jax.lax.axis_index('x') == 0) & (jax.lax.axis_index('y') == 0)
+            vals, vecs = ordered_psum(
+                (jnp.where(is_r0, vals, jnp.zeros_like(vals)),
+                 jnp.where(is_r0, vecs, jnp.zeros_like(vecs))),
+                ('x', 'y'),
+            )
+        vec_loc = vecs
+        if px > 1:
+            lm = a_loc.shape[1]
+            vec_loc = jax.lax.dynamic_slice_in_dim(
+                vec_loc, jax.lax.axis_index('x') * lm, lm, axis=1)
+        if py > 1:
+            ln = a_loc.shape[2]
+            vec_loc = jax.lax.dynamic_slice_in_dim(
+                vec_loc, jax.lax.axis_index('y') * ln, ln, axis=2)
+        return vals, vec_loc
+
+    return jax.jit(_body, in_shardings=face, out_shardings=(rep, face))
+
+
 def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
                       coefficient_blocks=None):
     """Face factor ``B B^H = G^+`` of the coefficient node Gram.
@@ -2756,6 +2818,7 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
     """
     from common.gpu_utils import shared_device_room
     from distrib_la import plan as linalg_plan
+    from lxkit import memory as lx_memory
     n_nodes = int(basis.basis_at_nodes.n_nodes)
     n = -(-n_nodes // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
@@ -2768,9 +2831,12 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
         gram = _run_priced('Galerkin refit node Gram', add_gram,
                            (block, gram), mesh_xy)
     unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
-    lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
-                           batched_route='auto',
-                           budget_bytes=shared_device_room('Galerkin node Gram eigh')).batched(unit)
+    if n <= _LOEWDIN_LOCAL_MAX_N and not lx_memory.force_distributed_la():
+        lam, vec = _eigh_local_face_kernel(mesh_xy)(unit)
+    else:
+        lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
+                               batched_route='auto',
+                               budget_bytes=shared_device_room('Galerkin node Gram eigh')).batched(unit)
     cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
     return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 

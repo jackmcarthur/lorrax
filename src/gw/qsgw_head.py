@@ -254,9 +254,12 @@ def head_wing_mu_block(*, mu_local, nk, ns, nb_full, n_ends, room_bytes=None):
     block = tile_units(per_mu, n_units, floor=_HEAD_WING_MU_MIN)
     agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     if agreed_room is not None:
-        cap = _lx_mem.room_cap_bytes(
-            0.20, floor=1, ceil=int(TILE_BYTES), room_bytes=agreed_room,
-        )
+        if agreed_room <= 0:
+            cap = 1
+        else:
+            cap = _lx_mem.room_cap_bytes(
+                0.20, floor=1, ceil=int(TILE_BYTES), room_bytes=agreed_room,
+            )
         if cap < int(TILE_BYTES):
             fit = int(cap // max(per_mu, 1.0))
             block = min(block, max(min(_HEAD_WING_MU_MIN, n_units), min(n_units, fit)))

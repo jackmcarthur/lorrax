@@ -258,6 +258,16 @@ class PsiGStore:
         # device once — they're shared across every cache-builder callback.
         self._g_index_dev: jax.Array | None = None
         self._kvecs_frac_dev: jax.Array | None = None
+        self._sphere_tx = None
+        if ngkmax > 0:
+            try:
+                from common.sphere_fft import SphereBoxPlan
+                self._sphere_tx = SphereBoxPlan.from_box_index(
+                    self.loader.box_index(k=self.k_domain),
+                    tuple(int(s) for s in self.meta.fft_grid),
+                )
+            except (AttributeError, NotImplementedError, TypeError, ValueError):
+                self._sphere_tx = None
         self._rchunk_kernel_cache: dict[int, object] = {}
         self._closed = False
 
@@ -477,6 +487,8 @@ class PsiGStore:
 
         store = self
         fft_grid = tuple(int(s) for s in self.meta.fft_grid)
+        sphere_tx = self._sphere_tx
+        mesh = self.mesh
         out_sds = jax.ShapeDtypeStruct(
             self.local_band_chunk_shape, jnp.complex128)
 
@@ -498,7 +510,8 @@ class PsiGStore:
             return to_rchunk_inner(
                 psi_G_bc, g_index_dev, fft_grid,
                 r_start, n_r_carrier, norm="ortho",
-                kvecs_frac=kvecs_frac_dev)
+                kvecs_frac=kvecs_frac_dev,
+                sphere_tx=sphere_tx, mesh=mesh)
 
         def _call(g_index_dev, kvecs_frac_dev, r_start, bc_idx):
             return _local(g_index_dev, kvecs_frac_dev, r_start, bc_idx)
@@ -682,6 +695,8 @@ class PsiGStore:
                 f"split into whole {fft_rows}-row transform tiles")
         fft_grid = tuple(int(s) for s in self.meta.fft_grid)
         n_rtot = int(self.meta.n_rtot)
+        sphere_tx = self._sphere_tx
+        mesh = self.mesh
         _, _, ns, ngkmax = self._per_rank_shape
 
         @partial(
@@ -694,7 +709,8 @@ class PsiGStore:
                 psi_t, k_t = args
                 return to_rchunk_inner(
                     psi_t[:, None], g_index[k_t], fft_grid, 0, n_rtot,
-                    norm="ortho", kvecs_frac=kvecs_frac[k_t])[:, 0]
+                    norm="ortho", kvecs_frac=kvecs_frac[k_t],
+                    sphere_tx=sphere_tx, mesh=mesh)[:, 0]
             out = jax.lax.map(_tile, (rows.reshape(n_loc // t, t, ns, ngkmax),
                                       row_k.reshape(n_loc // t, t)))
             return out.reshape(1, n_loc, ns, n_rtot)
@@ -728,6 +744,8 @@ class PsiGStore:
                 f"_bandchunk_fullr_kernel: k_tile={kt} must divide nk={nk}")
         fft_grid = tuple(int(s) for s in self.meta.fft_grid)
         n_rtot = int(self.meta.n_rtot)
+        sphere_tx = self._sphere_tx
+        mesh = self.mesh
         out_sds = jax.ShapeDtypeStruct((nk, bpd, ns, ngkmax), jnp.complex128)
 
         def _read_host(x_idx, y_idx, bc_idx):
@@ -746,7 +764,7 @@ class PsiGStore:
                 psi_t, g_t, kv_t = args
                 return to_rchunk_inner(
                     psi_t, g_t, fft_grid, 0, n_rtot, norm="ortho",
-                    kvecs_frac=kv_t)
+                    kvecs_frac=kv_t, sphere_tx=sphere_tx, mesh=mesh)
             split = lambda a: a.reshape(nk // kt, kt, *a.shape[1:])
             out = jax.lax.map(
                 _tile, (split(psi_G), split(g_index), split(kvecs_frac)))

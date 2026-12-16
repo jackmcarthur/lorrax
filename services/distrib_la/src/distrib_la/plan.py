@@ -82,10 +82,13 @@ from typing import Any, Callable, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import logging
 import math
 import threading
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+_LOG = logging.getLogger("lorrax.distrib_la")
 
 from distrib_la._result_check import (_flag, _notices, deflate_zero_rows, in_checked_retry, native_eigh,
                                       traced_phase)
@@ -1196,7 +1199,16 @@ def _measured_rounds(p, A, args, single: bool = False):
             lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room):
         try:
             p._library_plan()
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as exc:
+            if "GATE " in str(exc):
+                raise
+            note = (f"  [distrib_la.plan] {p.op} distributed library plan probe fell back "
+                    f"({type(exc).__name__}: {exc})")
+            if _resolve.announce_once(
+                ("distrib_la.plan", "lib_probe_fallback", p.op, type(exc).__name__, str(exc)),
+                note, scope="rank0",
+            ):
+                _LOG.warning("%s", note.strip())
             return decide_route(
                 p.op, nb=nb, n=n, dtype=dtypes[0], mesh=p.mesh, room=room,
                 width=width_eff, whole_mesh_available=False, platform=platform,
@@ -1236,7 +1248,16 @@ def _measured_rounds(p, A, args, single: bool = False):
         return chosen
     try:
         p._library_plan()
-    except (RuntimeError, ValueError):
+    except (RuntimeError, ValueError) as exc:
+        if "GATE " in str(exc):
+            raise
+        note = (f"  [distrib_la.plan] {p.op} distributed library plan fallback "
+                f"({type(exc).__name__}: {exc})")
+        if _resolve.announce_once(
+            ("distrib_la.plan", "lib_fallback", p.op, type(exc).__name__, str(exc)),
+            note, scope="rank0",
+        ):
+            _LOG.warning("%s", note.strip())
         return None
     record_routing_decision(
         stage=f"distrib_la.{p.op}", op=p.op,

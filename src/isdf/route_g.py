@@ -1106,10 +1106,19 @@ def _route_g_stage0_step_kernel(
     zero_small_spinors: bool = False,
     face_layout: str = "nmu",
     dynamic_band_offset: bool = False,
+    allow_stage0_fft_fallback: bool = False,
 ):
     """Cached donated Stage-0 band-chunk update (reuses ``psi_nmu_parent`` / live ``accs_y`` or SphereBoxPlan)."""
     from isdf.pair_kernels import pair_projectors_lr
     grid_i = tuple(int(v) for v in fft_grid)
+    if (not use_psi_face) and (not allow_stage0_fft_fallback) and int(np.prod(grid_i)) >= 32**3:
+        raise RuntimeError(
+            f"GATE route_g_stage0_fft_fallback: got use_psi_face=False on production "
+            f"FFT grid {grid_i} (N={int(np.prod(grid_i)):,}); want live "
+            "psi_nmu_parent/accs_y face reuse (use_psi_face=True); why Stage-0 3D FFT/"
+            "ES-NUFFT recomputes O(nb * n_batch) transforms; fix pass use_psi_face=True "
+            "(or allow_stage0_fft_fallback=True for explicit diagnostics)."
+        )
     face_direct_b = bool(use_psi_face and face_direct)
     n_pc_i = None if (not face_direct_b or n_pc is None) else int(n_pc)
     ns_i = None if (not face_direct_b or ns is None) else int(ns)
@@ -1417,7 +1426,8 @@ class RouteGHostPipeline(CollectiveIOGuard):
         self.N = int(np.prod(self.fft_grid))
         self.planes_ex = planes_ex
         self.use_psi_face = bool(use_psi_face)
-        if (not self.use_psi_face) and (not allow_stage0_fft_fallback) and self.N >= 32**3:
+        self._allow_stage0_fft_fallback = bool(allow_stage0_fft_fallback)
+        if (not self.use_psi_face) and (not self._allow_stage0_fft_fallback) and self.N >= 32**3:
             raise RuntimeError(
                 f"GATE route_g_stage0_fft_fallback: got use_psi_face=False on production "
                 f"FFT grid {self.fft_grid} (N={self.N:,}); want live psi_nmu_parent/accs_y "
@@ -1555,7 +1565,8 @@ class RouteGHostPipeline(CollectiveIOGuard):
                 n_pc=self.n_pc, ns=self.ns,
                 zero_small_spinors=self.zero_small_spinors,
                 face_layout=self.face_layout,
-                dynamic_band_offset=self.use_psi_face)
+                dynamic_band_offset=self.use_psi_face,
+                allow_stage0_fft_fallback=self._allow_stage0_fft_fallback)
             if self.use_psi_face:
                 face_abs = S(self.psi_face_shape, jnp.complex128, sharding=self._face_sharding)
                 slots_abs = S((self.b,), jnp.int32, sharding=self.rep)

@@ -1580,7 +1580,7 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     # velocity operator (skip_vnl=False) unconditionally via authenticate_dipole_h5.
     from file_io.dipole import authenticate_dipole_h5
     from wfn_loader import WfnLoader as _DipWfnLoader
-    with _DipWfnLoader(wfn_path) as _dip_wfn:
+    with _DipWfnLoader(wfn_path, mesh=mesh_xy) as _dip_wfn:
         authenticate_dipole_h5(
             path,
             wfn=_dip_wfn,
@@ -1650,29 +1650,43 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
 
     from file_io.centroids import (count_centroid_rows, read_centroid_header,
                                    read_centroid_table)
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
     from file_io.wfn_basis import centroid_table_md5
 
-    receipt = None
-    try:
-        with open_h5_settled(restart_file, "r") as fh:
-            raw_r = fh.attrs.get("centroids_charge_md5")
-        if raw_r is not None:
-            receipt = raw_r.decode("utf-8") if isinstance(raw_r, bytes) else str(raw_r)
-    except (OSError, KeyError):
-        receipt = None
+    def _probe_restart_receipt():
+        try:
+            with open_h5_settled(restart_file, "r") as fh:
+                raw_r = fh.attrs.get("centroids_charge_md5")
+            if raw_r is not None:
+                return raw_r.decode("utf-8") if isinstance(raw_r, bytes) else str(raw_r)
+        except (OSError, KeyError):
+            return None
+        return None
+
+    receipt = rank0_read_payload(
+        restart_file, stage="exciton_bands.resolve_isdf_basis.receipt",
+        read=_probe_restart_receipt,
+    )
 
     grid = tuple(int(x) for x in fft_grid) if fft_grid is not None else None
     if grid is None and receipt is not None:
         wfn_raw = params.get("wfn_file")
         if wfn_raw:
             wfn_p = _resolve(str(wfn_raw))
-            if os.path.isfile(wfn_p):
+
+            def _probe_wfn_fft_grid():
+                if not os.path.isfile(wfn_p):
+                    return None
                 try:
                     from file_io.mf_header import read_mf_header
-                    grid = tuple(int(x) for x in read_mf_header(wfn_p).fft_grid)
+                    return tuple(int(x) for x in read_mf_header(wfn_p).fft_grid)
                 except Exception:  # noqa: BLE001
-                    grid = None
+                    return None
+
+            grid = rank0_read_payload(
+                wfn_p, stage="exciton_bands.resolve_isdf_basis.wfn_fft_grid",
+                read=_probe_wfn_fft_grid,
+            )
 
     if prov is None:
         if not os.path.isfile(deck_path):
@@ -2040,21 +2054,27 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
             raise SystemExit(
                 f"exciton_bands: ζ has {storage['n_q']} rows for a {full}-q grid: {path}")
         if vq_mode == 'interp' and storage['n_q'] != full:
-            ibz_v_ok = False
-            if rank0_read_payload(
-                restart_file, stage="exciton_bands.restart.isfile",
-                read=lambda: os.path.isfile(restart_file),
-            ):
+            def _probe_restart_ibz_v():
+                if not os.path.isfile(restart_file):
+                    return False
                 try:
                     from file_io.commit_state import open_h5_settled
                     from symmetry_maps import dataset_q_storage
                     with open_h5_settled(restart_file, "r") as fh:
                         if "V_qmunu" in fh:
                             st = dataset_q_storage(fh["V_qmunu"])
-                            ibz_v_ok = (st == "ibz"
-                                        and int(fh["V_qmunu"].shape[0]) == int(storage['n_q']))
+                            return bool(
+                                st == "ibz"
+                                and int(fh["V_qmunu"].shape[0]) == int(storage['n_q'])
+                            )
                 except Exception:                                  # noqa: BLE001
-                    ibz_v_ok = False
+                    return False
+                return False
+
+            ibz_v_ok = bool(rank0_read_payload(
+                restart_file, stage="exciton_bands.restart.ibz_v_ok",
+                read=_probe_restart_ibz_v,
+            ))
             if not ibz_v_ok:
                 raise SystemExit(
                     f"exciton_bands: --vq-mode={vq_mode} requires full-BZ ζ "
@@ -3129,9 +3149,21 @@ _exciton_stage_rows = _exb_timing_rows
 
 def _enter_exb_wfn(stack, ht_mod, wfn_name: str, *, mesh_xy):
     """Open ``WfnLoader`` + symmetry context and register collective close on ``stack``."""
+    from .bse_window import refuse_metallic_bse_wfn
     wfn, sym = ht_mod.setup_wfn_and_sym(wfn_name, mesh_xy=mesh_xy)
     stack.enter_context(wfn)
+    refuse_metallic_bse_wfn(wfn, where="exciton_bands")
     return wfn, sym
+
+
+def _log_cert_stamp(args, cert_rows, cert_worst, *, log):
+    """Emit the refit certification stamp on rank 0 only (avoids per-rank version/git probes)."""
+    _load_deps()
+    if int(jax.process_index()) == 0:
+        log(f"  [certificate] LORRAX {lorrax_version()}: "
+            f"{cert_grade_stamp(args.cert_grade, cert_worst)}; "
+            f"refit window={args.refit_window}, {len(cert_rows)} on-grid "
+            f"certification Q, out-prefix {args.out_prefix}")
 
 
 def _write_exb_outputs_tx(*, args, solver, nQ, nQ_path, n_val, n_cond, nkx, nky, nkz,
@@ -3952,10 +3984,7 @@ def main(argv=None):
             # CERTIFICATE.  The run's own rank-0 block states the grade and the
             # certified number before the first byte of output is written,
             # matching the .dat and the .png headers.
-            log(f"  [certificate] LORRAX {lorrax_version()}: "
-                f"{cert_grade_stamp(args.cert_grade, cert_worst)}; "
-                f"refit window={args.refit_window}, {len(cert_rows)} on-grid "
-                f"certification Q, out-prefix {args.out_prefix}")
+            _log_cert_stamp(args, cert_rows, cert_worst, log=log)
             emit_milestone(
                 "Certified refit exchange",
                 details=(

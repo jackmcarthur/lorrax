@@ -1924,15 +1924,27 @@ def congruence(mesh_xy, *, axes=("x", "y")):
     face_project = _face_congruence_kernel(mesh_xy, tuple(axes))
     rep_project = _replicated_congruence_kernel(mesh_xy)
 
+    def _guard_replicated_oom(mu_L: int, mu_S: int) -> None:
+        if int(mesh_xy.size) > 1 and 16 * max(int(mu_L), int(mu_S)) ** 2 > (256 << 20):
+            raise RuntimeError(
+                f"GATE downfold_replicated_fallback_oom: congruence refused "
+                f"replicated O(mu^2) fallback on {px}x{py} mesh "
+                f"(mu_L={int(mu_L)}, mu_S={int(mu_S)}, "
+                f"single matrix {16 * max(int(mu_L), int(mu_S)) ** 2 / (1 << 20):.1f} MiB > 256 MiB); "
+                "use a square mesh with mu_L and mu_S divisible by px."
+            )
+
     def _operands(a, b):
         if (ax_x == "x" and ax_y == "y" and px == py
                 and int(a.shape[-2]) % px == 0 and int(a.shape[-1]) % py == 0):
             return (ensure_sharding(a, face),)
+        _guard_replicated_oom(int(a.shape[-1]), int(a.shape[-2]))
         return (ensure_sharding(a, rep3), None)
 
     def _project(A_L, *ops):
         if len(ops) == 1:
             return face_project(ensure_sharding(A_L, face), ops[0])
+        _guard_replicated_oom(max(int(ops[0].shape[-1]), int(A_L.shape[-1])), int(ops[0].shape[-2]))
         return rep_project(ensure_sharding(A_L, rep3), ops[0])
 
     return _operands, _project

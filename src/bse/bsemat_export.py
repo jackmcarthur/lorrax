@@ -2343,7 +2343,9 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     wfn_path = params["wfn_file"] if os.path.isabs(params["wfn_file"]) else os.path.join(
         os.path.dirname(os.path.abspath(input_file)), params["wfn_file"])
     from vcoul import CoulombGeometry
+    from .bse_window import refuse_metallic_bse_wfn
     with WfnLoader(wfn_path, mesh=mesh_xy) as wfn:
+        refuse_metallic_bse_wfn(wfn, where="bsemat_export")
         sym = wfn.symmetry()
         wfn_fft_grid = tuple(int(x) for x in wfn.fft_grid)
         bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
@@ -2424,7 +2426,7 @@ def _export_context_body(
     from symmetry_maps import read_tables
     from file_io import bgw_bsemat as F
     from gw.lr_channels import slab_shells
-    from .bse_window import resolve_n_occ
+    from .bse_window import refuse_metallic_bse_wfn, resolve_n_occ
     rep = _j(mesh_xy, (), _id_op)
     psi_v = data["psi_v_X"]                         # (nk, nv, ns, μ_pad), bands ascending
     psi_c = data["psi_c_X"]
@@ -2443,6 +2445,8 @@ def _export_context_body(
         with open_h5_settled(wfn_co, "r") as w:
             mnb = int(w["mf_header/kpoints/mnband"][()])
             el_raw = np.asarray(w["mf_header/kpoints/el"][()])
+            occ_raw = np.asarray(w["mf_header/kpoints/occ"][()]) if "mf_header/kpoints/occ" in w else None
+            ifmax_raw = np.asarray(w["mf_header/kpoints/ifmax"][()]) if "mf_header/kpoints/ifmax" in w else None
             ecutwfc_ = float(w["mf_header/kpoints/ecutwfc"][()])
             mtrx_ = np.asarray(w["mf_header/symmetry/mtrx"][()])[:int(w["mf_header/symmetry/ntran"][()])]
         kv_q = F.read_wfn_k_list(wfnq_co)[0] if wfnq_co else None
@@ -2490,7 +2494,8 @@ def _export_context_body(
                 )
         return {
             "kpts": kpts_, "kgrid_w": kgrid_w_, "bdot": bdot_, "celvol": celvol_,
-            "mnb": mnb, "el_raw": el_raw, "ecutwfc": ecutwfc_, "mtrx": mtrx_,
+            "mnb": mnb, "el_raw": el_raw, "occ_raw": occ_raw, "ifmax_raw": ifmax_raw,
+            "ecutwfc": ecutwfc_, "mtrx": mtrx_,
             "kv_q": kv_q, "tbl_packed": tbl_packed, "q_wedge_bgw": q_wedge_bgw,
         }
 
@@ -2638,6 +2643,14 @@ def _export_context_body(
             z_keys[q0], data["g0_X"], float(np.sqrt(omega)), n_rmu))
         _log(f"[bsemat] q=0 column vs bundle G0 vector: rel. diff {dz:.2e}")
 
+    from types import SimpleNamespace
+    _bm_wfn = (
+        wfn if wfn is not None else (
+            SimpleNamespace(occs=cmeta.get("occ_raw"), ifmax=cmeta.get("ifmax_raw"))
+            if cmeta.get("occ_raw") is not None else None
+        )
+    )
+    refuse_metallic_bse_wfn(_bm_wfn, where="bsemat_export")
     nocc_abs = int(bands_abs[n_val])
     efermi = 0.5 * (el_all[:, :nocc_abs].max() + el_all[:, nocc_abs:].min()) * 13.605693122994
     # The exchange tile: head-less Γ at Q = 0, V at wrap(+Q) with every G otherwise (E12).

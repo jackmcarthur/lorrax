@@ -128,6 +128,9 @@ def _gamma_body(mesh, route, ordered=False):
     return evaluate
 
 
+_REALIZED_GAMMA_BODY_COMPILED: dict = {}
+
+
 @lru_cache(maxsize=None)
 def _realized_gamma_body(mesh, realize, route, ordered=False):
     """One admitted all-P executable for V + Pi_G Wc at complex z.
@@ -559,8 +562,22 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                                       ledger.room_bytes_per_rank(ambient) - resident)
             evaluate = _realized_gamma_body(mesh_xy, realize, route, ordered)
             args = (b, poles, counts, v_gamma_3d)
-            evaluate_compiled = evaluate.lower(
-                device_put_process_local_cached(np.complex128(1j), rep_sh), *args).compile()
+            z_probe = device_put_process_local_cached(np.complex128(1j), rep_sh)
+            all_args = (z_probe, *args)
+            ckey = (
+                evaluate,
+                jax.tree.structure(all_args),
+                tuple(
+                    (tuple(x.shape), str(x.dtype), getattr(x, "sharding", None))
+                    if hasattr(x, "shape") and hasattr(x, "dtype")
+                    else (type(x), x)
+                    for x in jax.tree.leaves(all_args)
+                ),
+            )
+            evaluate_compiled = _REALIZED_GAMMA_BODY_COMPILED.get(ckey)
+            if evaluate_compiled is None:
+                evaluate_compiled = evaluate.lower(*all_args).compile()
+                _REALIZED_GAMMA_BODY_COMPILED[ckey] = evaluate_compiled
             stats = evaluate_compiled.memory_analysis()
             if stats is None:
                 raise ValueError("GATE tangential_head: matrix evaluation memory unavailable")

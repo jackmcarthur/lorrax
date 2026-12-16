@@ -279,8 +279,8 @@ def build_local_ionic_potential_on_G_total(
                 else:
                     alphaZ = 0.0
                 V_sr_on_grid[0, 0, 0] = sqrtN * alphaZ
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"GATE vloc_alphaz_failed: {exc}") from exc
 
         Vloc_G_sr += V_sr_on_grid * _structure_factor(positions, fx, fy, fz)
 

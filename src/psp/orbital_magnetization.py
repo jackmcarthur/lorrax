@@ -375,6 +375,14 @@ def main(argv=None):
     wfn_path = Path(args.wfn).resolve()
     log.info(f"\n[orbmag] WFN: {wfn_path}")
     wfn = WfnLoader(str(wfn_path), mesh=runtime.mesh)
+    if not getattr(wfn, "occupations_are_exact_integer", True):
+        if hasattr(wfn, "close"):
+            wfn.close()
+        raise ValueError(
+            "GATE orbital_magnetization_metal_unsupported: orbital_magnetization "
+            "requires an insulating WFN with exact integer occupations; got a "
+            "metallic WFN."
+        )
     sym = wfn.symmetry()
 
     from file_io.dipole import wfn_psi_basis

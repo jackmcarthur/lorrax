@@ -465,6 +465,27 @@ def _gamma_sample_stream(geometry, kgrid, chunk_size):
     return held
 
 
+_DIRECT_GAMMA_COMPILED: dict = {}
+
+
+def _compile_direct_gamma(prog, *args):
+    """Compile and cache ``_direct_gamma_program`` by static operand signature."""
+    ckey = (
+        prog,
+        jax.tree.structure(args),
+        tuple(
+            (tuple(x.shape), str(x.dtype), getattr(x, "sharding", None))
+            if hasattr(x, "shape") and hasattr(x, "dtype")
+            else (type(x), x)
+            for x in jax.tree.leaves(args)
+        ),
+    )
+    compiled = _DIRECT_GAMMA_COMPILED.get(ckey)
+    if compiled is None:
+        compiled = _DIRECT_GAMMA_COMPILED[ckey] = prog.lower(*args).compile()
+    return compiled
+
+
 def direct_gamma_chunk_plan(mesh, operands, *, nsamples):
     """(chunk, sharding) of the direct-Γ cubature calls.
 
@@ -481,10 +502,13 @@ def direct_gamma_chunk_plan(mesh, operands, *, nsamples):
     split = NamedSharding(mesh, P(tuple(mesh.axis_names)))
     probe = n_dev * _GAMMA_MIN_LOCAL
     sds = jax.ShapeDtypeStruct
-    compiled = _direct_gamma_program(mesh).lower(
+    compiled = _compile_direct_gamma(
+        _direct_gamma_program(mesh),
         sds((probe, 3), jnp.float64, sharding=split),
         sds((probe, 4, 4), jnp.float64, sharding=split),
-        sds((probe,), jnp.float64, sharding=split), *operands).compile()
+        sds((probe,), jnp.float64, sharding=split),
+        *operands,
+    )
     analysis = compiled.memory_analysis()
     # Per global sample, per rank: the compiled temporaries plus the sample's own
     # q, D and weight rows (the fixed operands and the 4x4 outputs do not scale).
@@ -583,10 +607,13 @@ def _slab_gamma_cell_average(geometry, kgrid, operands, mesh, cell_volume):
     padded = int(receipt.padded_counts[-1])
     rows = -(-padded // n_dev) * n_dev
     sds = jax.ShapeDtypeStruct
-    compiled = _direct_gamma_program(mesh).lower(
+    compiled = _compile_direct_gamma(
+        _direct_gamma_program(mesh),
         sds((rows, 3), jnp.float64, sharding=split),
         sds((rows, 4, 4), jnp.float64, sharding=split),
-        sds((rows,), jnp.float64, sharding=split), *operands).compile()
+        sds((rows,), jnp.float64, sharding=split),
+        *operands,
+    )
     temp = float(getattr(compiled.memory_analysis(), "temp_size_in_bytes", 0))
     ladder = []
     for chunk in receipt.chunks:

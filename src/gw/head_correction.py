@@ -522,6 +522,12 @@ def compute_q0_averages_screened(
 def build_S_cart_omega(wfn, sym, meta, params, dipole_path, omega,
                        *, eta: float = 0.0, print_fn=print) -> np.ndarray:
     """``S(ω)``, the Cartesian q²-coefficient tensor, from ``dipole.h5``; see docs/theory/bispinor-gw.md#head."""
+    if not getattr(wfn, "occupations_are_exact_integer", True):
+        raise ValueError(
+            "GATE head_s_tensor_metal_unsupported: build_S_cart_omega uses an "
+            "integer ifmax v/c step and is invalid on metallic WFNs; use the "
+            "weighted metallic/PT head path."
+        )
     from common.chi_from_dipole import compute_S_omega_cv
     from common import timing as _tmg
     from file_io.restart_bundle import read_dipole_cv_block, read_dipole_metadata

@@ -504,6 +504,7 @@ def to_rchunk_inner(
     kvecs_frac: jax.Array | None = None,
     sphere_tx: SphereBoxPlan | None = None,
     mesh: Mesh | None = None,
+    allow_unpruned_fallback: bool = False,
 ) -> jax.Array:
     """Per-rank-local body: G-flat → compact G-bbox → pruned IFFT → r-slice → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
@@ -512,7 +513,20 @@ def to_rchunk_inner(
     r_len_i = int(r_len)
     plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
     if plan is None:
-        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t) or SphereBoxPlan.full(fft_grid_t)
+        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t)
+    if plan is None:
+        if (isinstance(g_index, jax.core.Tracer)
+                and not allow_unpruned_fallback
+                and int(np.prod(fft_grid_t)) >= 32**3):
+            raise RuntimeError(
+                f"GATE wfn_unpruned_traced_fft: to_rchunk_inner received traced g_index "
+                f"with no SphereBoxPlan on production fft_grid={fft_grid_t} (N_r={n_rtot} >= 32^3); "
+                "why: SphereBoxPlan.from_box_index returns None on JAX tracers, silently falling "
+                "back to an unpruned full-box 3D IFFT; "
+                "fix: precompute SphereBoxPlan outside jit and pass sphere_tx=... "
+                "(or allow_unpruned_fallback=True for explicit diagnostics)."
+            )
+        plan = SphereBoxPlan.full(fft_grid_t)
     rb = plan.to_rbox(psi, g_index, norm=norm, mesh=mesh)
     rb_flat = rb.reshape(*rb.shape[:3], n_rtot)
     slab = take_rchunk_padded(rb_flat, r0, r_len_i)
@@ -566,12 +580,27 @@ def to_rmu_inner(
     kvecs_frac: jax.Array | None = None,
     sphere_tx: SphereBoxPlan | None = None,
     mesh: Mesh | None = None,
+    allow_unpruned_fallback: bool = False,
 ) -> jax.Array:
     """Per-rank-local G-flat → compact G-bbox → pruned IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
     if plan is None:
-        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t) or SphereBoxPlan.full(fft_grid_t)
+        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t)
+    if plan is None:
+        n_rtot = int(np.prod(fft_grid_t))
+        if (isinstance(g_index, jax.core.Tracer)
+                and not allow_unpruned_fallback
+                and n_rtot >= 32**3):
+            raise RuntimeError(
+                f"GATE wfn_unpruned_traced_fft: to_rmu_inner received traced g_index "
+                f"with no SphereBoxPlan on production fft_grid={fft_grid_t} (N_r={n_rtot} >= 32^3); "
+                "why: SphereBoxPlan.from_box_index returns None on JAX tracers, silently falling "
+                "back to an unpruned full-box 3D IFFT; "
+                "fix: precompute SphereBoxPlan outside jit and pass sphere_tx=... "
+                "(or allow_unpruned_fallback=True for explicit diagnostics)."
+            )
+        plan = SphereBoxPlan.full(fft_grid_t)
     return plan.to_points(
         psi, g_index, r_mu=r_mu, norm=norm, mesh=mesh, kvecs_frac=kvecs_frac)
 

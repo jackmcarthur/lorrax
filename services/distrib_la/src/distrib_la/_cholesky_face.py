@@ -63,9 +63,17 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if req in ("auto", "distributed"):
         if (mesh_platform(mesh) == "CUDA" and px == py and px >= 2
-                and px * py == jax.process_count()
-                and has_target(_POTRF_TARGET, "CUDA")
-                and has_target(_POTRS_TARGET, "CUDA")):
+                and px * py == jax.process_count()):
+            from distrib_la.loader import probe_target
+            for target in (_POTRF_TARGET, _POTRS_TARGET):
+                usable, why = probe_target(target, "CUDA")
+                if not usable:
+                    raise RuntimeError(
+                        f"GATE cholesky_face_cusolvermp_unavailable: cuSOLVERMp FFI handler "
+                        f"{target!r} is not usable on {px}x{py} CUDA mesh ({why}); "
+                        "production never silently falls back to native2d "
+                        "(pass backend='native2d' explicitly for diagnostics/tests)."
+                    )
             return "cusolvermp"
         return "native2d"
     if req in ("cusolvermp", "native2d"):

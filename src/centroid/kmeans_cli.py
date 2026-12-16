@@ -727,8 +727,17 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                 rho_val, R, tau, Rinv=Rinv)
         from .count_rule import material_support_weight
         per = 1.0 if int(wfn.nspinor) >= 2 else 2.0
+        n_val_electrons = per * float(n_val)
+        if not getattr(wfn, "occupations_are_exact_integer", True):
+            _ne = getattr(wfn, "num_electrons", None)
+            if _ne is not None:
+                n_val_electrons = float(_ne)
+            log.info(
+                f"Metallic WFN vacuum support mask: using num_electrons="
+                f"{n_val_electrons:g} (integer-band nominal {per * float(n_val):g})"
+            )
         support, vac_frac = material_support_weight(
-            rho_val, float(wfn.cell_volume), n_val_electrons=per * float(n_val))
+            rho_val, float(wfn.cell_volume), n_val_electrons=n_val_electrons)
         apply_mask = (
             (sys_dim is not None and sys_dim < 3)
             or (sys_dim is None and left_range[1] > int(n_val) and vac_frac >= 0.25)

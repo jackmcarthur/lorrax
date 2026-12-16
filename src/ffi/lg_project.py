@@ -12,6 +12,7 @@ device (analogous to :func:`ffi.fft.xla_reference`).
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 import threading
 
 import jax
@@ -21,6 +22,7 @@ from ffi.common import ffi_loader
 from lxkit import FFI_PLATFORM_MAP, device_vendor
 
 LG_PROJECT_TARGET = "lorrax_lg_project"
+log = logging.getLogger(__name__)
 
 
 class _ThreadLocalFlag(threading.local):
@@ -32,8 +34,10 @@ class _ThreadLocalFlag(threading.local):
 
 #: Explicit scoped XLA-reference toggle for gating tests (thread-local, no environment dial).
 _XLA_REFERENCE = _ThreadLocalFlag()
-#: platform -> usability cache (checked after _XLA_REFERENCE).
-_PROBE_CACHE: dict[str, bool] = {}
+#: platform -> (usable, reason) cache (checked after _XLA_REFERENCE).
+_PROBE_CACHE: dict[str, tuple[bool, str]] = {}
+#: One-shot CPU fallback warning deduplication keys.
+_WARNED_CPU_FALLBACK: set[tuple[str, str]] = set()
 
 
 @contextmanager
@@ -61,20 +65,61 @@ def _mesh_platform(mesh) -> str | None:
     return FFI_PLATFORM_MAP.get(device_vendor(devs[0]))
 
 
-def is_lg_project_available(mesh) -> bool:
-    """Return True iff ``lorrax_lg_project`` is usable on ``mesh``'s platform."""
+def probe_lg_project(mesh) -> tuple[bool, str]:
+    """Return ``(usable, reason)`` for ``lorrax_lg_project`` on ``mesh``'s platform."""
     if _XLA_REFERENCE:
-        return False
+        return False, "xla_reference"
     platform = _mesh_platform(mesh)
     if platform is None:
-        return False
+        return False, "mesh has no devices or unsupported platform"
     cached = _PROBE_CACHE.get(platform)
     if cached is not None:
         return cached
-    usable, _reason = ffi_loader.probe_target(LG_PROJECT_TARGET, platform)
+    usable, reason = ffi_loader.probe_target(LG_PROJECT_TARGET, platform)
     ok = bool(usable)
-    _PROBE_CACHE[platform] = ok
-    return ok
+    why = "ok" if ok else (str(reason) if reason else "probe_target returned False")
+    res = (ok, why)
+    _PROBE_CACHE[platform] = res
+    return res
+
+
+def is_lg_project_available(mesh) -> bool:
+    """Return True iff ``lorrax_lg_project`` is usable on ``mesh``'s platform."""
+    return probe_lg_project(mesh)[0]
+
+
+_DEFAULT_IS_AVAILABLE = is_lg_project_available
+
+
+def require_lg_project(mesh) -> bool:
+    """Return True iff ``lorrax_lg_project`` is usable; fail closed on GPU outside ``xla_reference()``."""
+    if _XLA_REFERENCE:
+        return False
+    if is_lg_project_available is _DEFAULT_IS_AVAILABLE:
+        ok, why = probe_lg_project(mesh)
+    else:
+        ok = bool(is_lg_project_available(mesh))
+        if ok:
+            return True
+        p_ok, p_why = probe_lg_project(mesh)
+        why = p_why if not p_ok else "is_lg_project_available returned False"
+    if ok:
+        return True
+    platform = _mesh_platform(mesh)
+    if platform in ("CUDA", "ROCM"):
+        raise RuntimeError(
+            f"GATE lg_project_ffi_unavailable: {why} "
+            f"(lorrax_lg_project FFI is unavailable on {platform}; production never falls back "
+            "to _xla_local — use ffi.lg_project.xla_reference() for test reference only)."
+        )
+    warn_key = (str(platform or "cpu"), str(why))
+    if warn_key not in _WARNED_CPU_FALLBACK:
+        _WARNED_CPU_FALLBACK.add(warn_key)
+        log.warning(
+            "lorrax_lg_project FFI unavailable on %s (%s); falling back to XLA.",
+            warn_key[0], why,
+        )
+    return False
 
 
 def lg_project_local(
@@ -129,6 +174,8 @@ def lg_project_local(
 
 __all__ = [
     "LG_PROJECT_TARGET",
+    "probe_lg_project",
+    "require_lg_project",
     "is_lg_project_available",
     "lg_project_local",
     "xla_reference",

@@ -292,6 +292,19 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     nelec = float(wfn.num_electrons) - (2 // int(wfn.nspinor)) * band_start
     width = params.get("occ_smearing_width_ry")
     if width is None:   # QE's float count: 1e-5 noise picks the gap edge E_F sits at
+        _occs = getattr(wfn, "occs", None)
+        _is_metal = (
+            (not getattr(wfn, "occupations_are_exact_integer", True))
+            or (_occs is not None and infer_material_class(_occs) == "metal")
+        )
+        if _is_metal:
+            raise ValueError(
+                "GATE htransform_metal_smearing: got a metallic WFN without "
+                "occ_smearing_width_ry; want an explicit smearing width in Ry; "
+                "why: omitting occ_smearing_width_ry would round nelec and use "
+                "the 1e-4 Ry insulator step, corrupting metallic E_F and moments; "
+                "fix: set occ_smearing_width_ry in the input deck."
+            )
         nelec = float(round(nelec))
     kT, kT_note = ((float(width), "occ_smearing_width_ry") if width is not None
                    else (1.0e-4, "no occ_smearing_width_ry: insulator step at"))
@@ -976,6 +989,7 @@ def main(argv=None):
             qp_rotations_path=_qp_rotations_path, eqp_path=_eqp_path,
             velocity_path=_velocity_path, basis_cache_path=_basis_cache,
             material_class=infer_material_class(wfn.occs),
+            metal_efermi_ry=(_metal_ef := metal_dft_efermi_ry(wfn)),
             strict_inputs=True)
         stages.begin(1, "Galerkin basis", name="htransform.setup")
         _centroid_records = []
@@ -1046,7 +1060,7 @@ def main(argv=None):
                                  quality_record_fn=_quality_records.append,
                                  sym=sym, return_coeffs=bool(args.color),
                                  B_at_mu=B_at_mu,
-                                 metal_efermi_ry=metal_dft_efermi_ry(wfn),
+                                 metal_efermi_ry=_metal_ef,
                                  on_fH_built=report.emit_fH_card)
         if len(_quality_records) != 1:
             raise RuntimeError(

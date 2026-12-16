@@ -97,9 +97,10 @@ def _json(value):
 def _record_receipt(root, stage, receipt):
     """Publish a current stage receipt with the shared all-rank I/O verdict."""
     from common.collectives import rank0_transaction
+    from file_io.tangential_store import atomic_write_text
     path = Path(root) / (stage + "_receipt.json")
     rank0_transaction(path, stage=f"tangential.receipt.{stage}",
-                      write=lambda: path.write_text(_json(receipt) + "\n"))
+                      write=lambda: atomic_write_text(path, _json(receipt) + "\n"))
     log.debug(f"tangential {stage}: completion={receipt.get('completion', receipt.get('status'))}; "
               f"seconds={receipt.get('seconds', {})}")
 
@@ -1134,6 +1135,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         log.info(w_model_row(poles, _bank_samples(receipts.get("bank")),
                              receipts["seconds"], reused=resume_constructor),
                  extra=block("w_model", label="W model"))
+        from file_io.tangential_store import atomic_write_text
         summary = root / "construction_receipt.json"
         # A recorded stage is already in its own ``<stage>_receipt.json``; the
         # summary names that file instead of encoding the stage a second time.
@@ -1141,7 +1143,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                    for key, value in receipts.items()}
         rank0_transaction(
             summary, stage="tangential.construction_receipt",
-            write=lambda: summary.write_text(_json(compact) + "\n"))
+            write=lambda: atomic_write_text(summary, _json(compact) + "\n"))
         if bank_source is not None and "rpa_artifacts" in bank_source:
             rpa_w, rpa_head = bank_source["rpa_artifacts"]()
             if rpa_w is not None:

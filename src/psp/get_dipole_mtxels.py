@@ -506,6 +506,17 @@ def _contiguous_k_runs(full_rows: np.ndarray) -> list[tuple[int, int, int]]:
     return [(int(s), int(e), int(rows[s])) for s, e in zip(starts, stops)]
 
 
+def _resolve_dipole_bispinor_lift(
+    bispinor: bool, bispinor_lift: str | None = None,
+) -> str | None:
+    """Resolve the canonical bispinor kinetic-balance lift for dipole WFN loads."""
+    if not bispinor:
+        return None
+    if bispinor_lift is not None:
+        return bispinor_lift
+    return resolve_four_current_representation(True, None).current_lift
+
+
 def stream_q0_dipole_to_h5(
     out_path,
     *,
@@ -515,6 +526,7 @@ def stream_q0_dipole_to_h5(
     mesh,
     nb: int,
     bispinor: bool,
+    bispinor_lift: str | None = None,
     vnl_setup,
     hubbard_setup,
     skip_vnl: bool,
@@ -567,10 +579,12 @@ def stream_q0_dipole_to_h5(
             else:
                 k_spec = list(range(k0, k1))
                 g_sel = slice(k0, k1)
+            eff_lift = _resolve_dipole_bispinor_lift(bool(bispinor), bispinor_lift)
             with timing.section("load_psi_sphere") as load_sec:
                 psi_tile = wfn.load(
                     bands=(0, nb), k=k_spec,
-                    sharding=band_sphere_spec(), bispinor=bispinor)
+                    sharding=band_sphere_spec(), bispinor=bispinor,
+                    bispinor_lift=eff_lift)
                 load_sec.watch(psi_tile)
             geom_tile = SweepGeometry(
                 mesh=mesh, fft_grid=meta.fft_grid,
@@ -697,6 +711,11 @@ def compute_finite_q_mtxels(
     from runtime.tiles import tile_units
 
     nk_full = int(sym.nk_tot)
+    if not getattr(wfn, "occupations_are_exact_integer", True):
+        raise ValueError(
+            "GATE dipole_finite_q_metal_unsupported: compute_finite_q_mtxels "
+            "uses an integer ifmax v/c window and is invalid on metallic WFNs."
+        )
     bvec_blat_np = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
     bvec_blat = jnp.asarray(bvec_blat_np, dtype=jnp.float64)
     n_occ = int(wfn.nelec)
@@ -842,7 +861,7 @@ def compute_finite_q_mtxels(
         if star is not None:
             irr = np.asarray(sym.irr_idx_k, dtype=np.int32)
             sidx = np.asarray(sym.sym_idx_k, dtype=np.int32)
-            nss = int(wfn.ntran)
+            nss = int(np.asarray(sym.sym_matrices).shape[0])
             Smk = np.asarray(sym.sym_mats_k, dtype=np.int64)
             Smk_inv = np.rint(np.linalg.inv(Smk)).astype(np.int64)
             tnp = np.asarray(sym.translations, dtype=np.float64)
@@ -1747,14 +1766,16 @@ def _report_results(report, stages, *, args, out_path, pt_path=None, bands, nk,
 def _run_capped_pt_velocity(
     args, *, wfn, sym, meta, mesh, pt_sweep_bands, bispinor, vnl_setup,
     hubbard_setup, hubbard_stamp, wfn_path, gtab_file,
-    k_spec="ibz", star=None, wedge_labels=None,
+    k_spec="ibz", star=None, wedge_labels=None, bispinor_lift: str | None = None,
 ):
     """Run the small protected-band sweep and publish parallel-transport DFT velocity."""
     n_wedge = int(len(gtab_file.kvecs))
+    eff_lift = _resolve_dipole_bispinor_lift(bool(bispinor), bispinor_lift)
     with timing.section("load_psi_sphere") as load_sec:
         psi_pt = wfn.load(
             bands=(0, pt_sweep_bands), k=k_spec,
-            sharding=band_sphere_spec(), bispinor=bispinor)
+            sharding=band_sphere_spec(), bispinor=bispinor,
+            bispinor_lift=eff_lift)
         load_sec.watch(psi_pt)
     geom_pt = SweepGeometry(
         mesh=mesh, fft_grid=meta.fft_grid,
@@ -1793,10 +1814,12 @@ def _run_analytic_q0_stage(
     args, *, out_path, wfn, sym, meta, mesh, nb, head_nbands, dipole_nb_rows,
     pt_sweep_bands, pt_head_bands, bispinor, vnl_setup, hubbard_setup,
     hubbard_stamp, wfn_path, band_energies, dipole_attrs, params, pt_capture,
+    bispinor_lift: str | None = None,
 ):
     """Execute the analytic q=0 velocity stage (streamed or monolithic) + optional PT."""
     from common.gpu_utils import device_budget_bytes
 
+    eff_lift = _resolve_dipole_bispinor_lift(bool(bispinor), bispinor_lift)
     nk = int(sym.nk_tot)
     k_spec_wedge, star, wedge_labels = _dipole_wedge_spec(wfn, sym)
     gtab_wedge = padded_gvectors(wfn, k=k_spec_wedge)
@@ -1818,7 +1841,8 @@ def _run_analytic_q0_stage(
     if can_stream:
         stream_q0_dipole_to_h5(
             out_path, wfn=wfn, sym=sym, meta=meta, mesh=mesh,
-            nb=head_nbands, bispinor=bispinor, vnl_setup=vnl_setup,
+            nb=head_nbands, bispinor=bispinor, bispinor_lift=eff_lift,
+            vnl_setup=vnl_setup,
             hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
             gtab_file=gtab_wedge, band_energies=band_energies,
             attrs=dipole_attrs, finite_q=None,
@@ -1827,7 +1851,8 @@ def _run_analytic_q0_stage(
     else:
         with timing.section("load_psi_sphere") as load_sec:
             psi_G = wfn.load(bands=(0, nb), k=k_spec_wedge,
-                             sharding=band_sphere_spec(), bispinor=bispinor)
+                             sharding=band_sphere_spec(), bispinor=bispinor,
+                             bispinor_lift=eff_lift)
             load_sec.watch(psi_G)
         geom = SweepGeometry(mesh=mesh, fft_grid=meta.fft_grid,
                              ngkmax=int(psi_G.shape[3]), nb=nb,
@@ -1868,6 +1893,7 @@ def _run_analytic_q0_stage(
         pt_path, pt_velocity, pt_collapsed_pos = _run_capped_pt_velocity(
             args, wfn=wfn, sym=sym, meta=meta, mesh=mesh,
             pt_sweep_bands=pt_sweep_bands, bispinor=bispinor,
+            bispinor_lift=eff_lift,
             vnl_setup=vnl_setup, hubbard_setup=hubbard_setup,
             hubbard_stamp=hubbard_stamp, wfn_path=wfn_path,
             gtab_file=gtab_wedge, k_spec=k_spec_wedge,
@@ -2073,14 +2099,17 @@ def main(argv=None):
 			resolve_hardware=False).with_band_request(wfn)
 		nval, ncond = int(bands.nval), int(bands.ncond)
 		# Choose target band count: at least nelec+ncond, clipped to file bands; honor user nband if larger
-		try:
-			nband_param = params.get("nband", None)
-			if nband_param is None:
-				nband = max(int(wfn.nbands), int(wfn.nelec) + int(ncond))
-			else:
-				nband = int(nband_param)
-		except Exception:
+		nband_param = params.get("nband", None)
+		if nband_param is None:
 			nband = max(int(wfn.nbands), int(wfn.nelec) + int(ncond))
+		else:
+			try:
+				nband = int(nband_param)
+			except (TypeError, ValueError) as exc:
+				raise ValueError(
+					f"GATE dipole_nband_invalid: invalid nband={nband_param!r}; "
+					"expected an integer band count."
+				) from exc
 		four_current_bispinor = bool(params.get("bispinor", False))
 		bispinor_gw_mode = coerce_bispinor_gw_mode(
 			params.get("bispinor_gw", "bare_transverse"))

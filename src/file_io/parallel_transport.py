@@ -526,6 +526,39 @@ def _nbands_cuts_stabilizer_multiplet(wfn, sym, nbands: int | None,
     return False
 
 
+def _multiplet_clean_nbands_below(wfn, sym, nb: int,
+                                  deg_tol: float = 1.0e-4) -> int:
+    """Largest band count ``<= nb`` dropping any truncated top stabilizer multiplet."""
+    nb = int(nb)
+    energies = np.asarray(getattr(wfn, "energies", ()), dtype=np.float64)
+    if energies.ndim == 3:
+        energies = energies[0]
+    if energies.ndim != 2 or nb <= 1 or energies.shape[1] < nb:
+        return max(0, nb - 1)
+    irr = np.asarray(sym.irr_idx_k, dtype=np.int64)
+    counts = np.bincount(irr, minlength=int(energies.shape[0]))
+    active = np.asarray(
+        getattr(sym, "active_symmetry_rows",
+                np.arange(np.asarray(sym.sym_mats_k).shape[0], dtype=np.int32)),
+        dtype=np.int32)
+    n_act = int(active.size)
+    stab_p = [p for p in range(int(energies.shape[0])) if 0 < int(counts[p]) < n_act]
+    if not stab_p:
+        return max(0, nb - 1)
+    cand = min(
+        int(_energy_multiplet_slices_1d(energies[p, :nb], deg_tol=deg_tol)[-1][0])
+        for p in stab_p
+    )
+    while cand > 0 and _nbands_cuts_stabilizer_multiplet(wfn, sym, cand, deg_tol=deg_tol):
+        cand = min(
+            int(_energy_multiplet_slices_1d(energies[p, :cand], deg_tol=deg_tol)[-1][0])
+            if abs(float(energies[p, cand]) - float(energies[p, cand - 1])) <= deg_tol
+            else cand
+            for p in stab_p
+        )
+    return int(cand)
+
+
 def _minimal_edge_orbit_table(sym, wfn, source_steps):
     """Build the minimal directed-edge orbit table under ``sym.active_symmetry_rows``."""
     from symmetry_maps import directed_edge_orbit_table
@@ -541,10 +574,23 @@ def _minimal_edge_orbit_table(sym, wfn, source_steps):
         source_full_ids=np.asarray(sym.kirr_fullids, dtype=np.int32),
         source_steps=np.asarray(source_steps, dtype=np.int32),
         target_steps=np.asarray(source_steps, dtype=np.int32),
-        n_sym_spatial=int(wfn.ntran),
+        n_sym_spatial=int(np.asarray(sym.sym_matrices).shape[0]),
         active_symmetry_rows=active,
         minimal_orbits=True,
     )
+
+
+def _resolve_pt_bispinor_lift(
+    bispinor: bool,
+    bispinor_lift: str | None,
+) -> str | None:
+    """Resolve the canonical current bispinor lift when ``bispinor=True``."""
+    if not bool(bispinor):
+        return None
+    if bispinor_lift is not None:
+        return bispinor_lift
+    from common.four_current_model import resolve_four_current_representation
+    return resolve_four_current_representation(True, None).current_lift
 
 
 def _compute_minimal_edge_sewing_tables(
@@ -555,7 +601,8 @@ def _compute_minimal_edge_sewing_tables(
     table: dict,
     orb_wraps: np.ndarray,
     nb: int,
-    bispinor: bool,
+    bispinor: bool = False,
+    bispinor_lift: str | None = None,
     parent_tile=None,
     parent_pos_map: dict | None = None,
 ) -> dict[str, np.ndarray]:
@@ -573,10 +620,11 @@ def _compute_minimal_edge_sewing_tables(
     nd = int(table["target_steps"].shape[0])
     irr = np.asarray(sym.irr_idx_k, dtype=np.int32)
     sidx = np.asarray(sym.sym_idx_k, dtype=np.int32)
-    nss = int(wfn.ntran)
+    nss = int(np.asarray(sym.sym_matrices).shape[0])
     Smk = np.asarray(sym.sym_mats_k, dtype=np.int64)
     tnp = np.asarray(sym.translations, dtype=np.float64)
     kpts = np.asarray(sym.unfolded_kpts, dtype=np.float64)
+    eff_lift = _resolve_pt_bispinor_lift(bispinor, bispinor_lift)
     ns = 4 if bispinor else int(wfn.nspinor)
     U_all = np.asarray(
         sym.spinor_action(np.arange(2 * nss, dtype=np.int32), nspinor=ns),
@@ -694,7 +742,8 @@ def _compute_minimal_edge_sewing_tables(
             else:
                 parent_one = wfn.load(
                     bands=(0, nb), k=IBZRows((p,)),
-                    sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                    sharding=band_sphere_spec(), bispinor=bool(bispinor),
+                    bispinor_lift=eff_lift)
             raw_blocks = np.asarray(jax.device_get(
                 _parent_stabilizer_overlap_fn(mesh, ns, nb, d_max_p)(
                     parent_one,
@@ -1215,12 +1264,14 @@ def _write_link_stage(
     sym,
     mesh,
     nbands: int,
-    bispinor: bool,
+    bispinor: bool = False,
+    bispinor_lift: str | None = None,
     polar_plan,
     io=None,
     return_source_links: bool = False,
     defer_attrs: bool = False,
     _force_full_bz: bool = False,
+    allow_full_bz_fallback: bool = False,
 ):
     """Stream IBZ parent wavefunctions and write minimal-orbit links (A5a + A5b)."""
     from common.collectives import device_put_process_local
@@ -1273,6 +1324,7 @@ def _write_link_stage(
               "raw overlaps and links at P(None,x,y)")
 
     use_parent_overlap = (getattr(sym, "parent_k_domain", "ibz") != "full_bz")
+    eff_lift = _resolve_pt_bispinor_lift(bispinor, bispinor_lift)
     ns = 4 if bispinor else int(wfn.nspinor)
     ngkmax = int(wfn.ngkmax)
     rep_sharding = NamedSharding(mesh, P())
@@ -1359,7 +1411,7 @@ def _write_link_stage(
             # full-BZ neighbor WFN unfolding!
             irr = np.asarray(sym.irr_idx_k, dtype=np.int32)
             sidx = np.asarray(sym.sym_idx_k, dtype=np.int32)
-            nss = int(wfn.ntran)
+            nss = int(np.asarray(sym.sym_matrices).shape[0])
             Smk = np.asarray(sym.sym_mats_k, dtype=np.int64)
             Smk_inv = np.rint(np.linalg.inv(Smk)).astype(np.int64)
             tnp = np.asarray(sym.translations, dtype=np.float64)
@@ -1414,14 +1466,30 @@ def _write_link_stage(
                 solved_chunks.clear()
                 solved_edges[0] = 0
                 sv_chunks.clear()
-                log.debug(
-                    "  parallel-transport links: top stabilizer multiplet truncated by WFN "
-                    f"nbands={nb}; falling back to full-BZ direct IBZ-parent links.")
+                nk_full = int(sym.nk_tot)
+                nk_ibz = int(getattr(sym, "nk_red", int(np.unique(sym.irr_idx_k).size)))
+                clean_nb = _multiplet_clean_nbands_below(wfn, sym, nb)
+                msg = (
+                    f"parallel-transport links: top stabilizer multiplet truncated by WFN "
+                    f"nb={nb} (nk_ibz={nk_ibz}, nk_full={nk_full}, "
+                    f"~{nk_full / max(1, nk_ibz):.1f}x full-BZ expansion); "
+                    f"nearest multiplet-clean band count is nb={clean_nb}."
+                )
+                if (nk_full >= 512 and nk_full >= 4 * max(1, nk_ibz)
+                        and not bool(allow_full_bz_fallback)):
+                    raise RuntimeError(
+                        f"GATE pt_full_bz_fallback: {msg} Refusing dense full-BZ fallback "
+                        f"without allow_full_bz_fallback=True; fix: use multiplet-clean "
+                        f"nbands={clean_nb} or opt in explicitly with allow_full_bz_fallback=True."
+                    )
+                log.warning(f"  {msg} Falling back to full-BZ direct IBZ-parent links.")
                 return _write_link_stage(
-                    path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb, bispinor=bispinor,
+                    path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
+                    bispinor=bool(bispinor), bispinor_lift=eff_lift,
                     polar_plan=polar_plan, io=active_io,
                     return_source_links=return_source_links,
-                    defer_attrs=defer_attrs, _force_full_bz=True)
+                    defer_attrs=defer_attrs, _force_full_bz=True,
+                    allow_full_bz_fallback=allow_full_bz_fallback)
 
             if reduced and len(edge_tiles) > 1:
                 for e in range(n_edges):
@@ -1430,7 +1498,8 @@ def _write_link_stage(
                         edge_step[e], wfn.kgrid)
                 sewing = _compute_minimal_edge_sewing_tables(
                     wfn=wfn, sym=sym, mesh=mesh, table=table,
-                    orb_wraps=wraps, nb=nb, bispinor=bool(bispinor))
+                    orb_wraps=wraps, nb=nb, bispinor=bool(bispinor),
+                    bispinor_lift=eff_lift)
                 if sewing is None:
                     return _fallback_full_bz()
 
@@ -1443,7 +1512,8 @@ def _write_link_stage(
                     bands=(0, nb),
                     k=IBZRows(tuple(int(p) for p in tile_parents)),
                     sharding=band_sphere_spec(),
-                    bispinor=bool(bispinor))
+                    bispinor=bool(bispinor),
+                    bispinor_lift=eff_lift)
 
                 p0_loc = np.empty((m_e,), dtype=np.int32)
                 p1_loc = np.empty((m_e,), dtype=np.int32)
@@ -1512,6 +1582,7 @@ def _write_link_stage(
                     sewing = _compute_minimal_edge_sewing_tables(
                         wfn=wfn, sym=sym, mesh=mesh, table=table,
                         orb_wraps=wraps, nb=nb, bispinor=bool(bispinor),
+                        bispinor_lift=eff_lift,
                         parent_tile=parent_tile, parent_pos_map=parent_pos)
                     if sewing is None:
                         del parent_tile
@@ -1554,11 +1625,13 @@ def _write_link_stage(
                 n_c_tile = t1 - t0
                 center_tile = wfn.load(
                     bands=(0, nb), k=[int(k) for k in source_full[t0:t1]],
-                    sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                    sharding=band_sphere_spec(), bispinor=bool(bispinor),
+                    bispinor_lift=eff_lift)
                 neighbor_rows = np.unique(full_plus[t0:t1])
                 neighbor_tile = (wfn.load(
                     bands=(0, nb), k=[int(k) for k in neighbor_rows],
-                    sharding=band_sphere_spec(), bispinor=bool(bispinor))
+                    sharding=band_sphere_spec(), bispinor=bool(bispinor),
+                    bispinor_lift=eff_lift)
                     if hold else None)
                 neighbor_at = {int(k): j for j, k in enumerate(neighbor_rows)}
 
@@ -1626,7 +1699,9 @@ def _write_link_stage(
                                 row(neighbor_tile, np.int32(neighbor_at[neighbor_full]))
                                 if hold else wfn.load(
                                     bands=(0, nb), k=[neighbor_full],
-                                    sharding=band_sphere_spec(), bispinor=bool(bispinor)))
+                                    sharding=band_sphere_spec(),
+                                    bispinor=bool(bispinor),
+                                    bispinor_lift=eff_lift))
                             raw = overlap_kernel(center_x, neighbor_xy, g_index, g_valid)
                             if not hold:
                                 raw.block_until_ready()
@@ -1706,6 +1781,8 @@ def _write_connection_stage(
     sym,
     mesh,
     nbands: int,
+    bispinor: bool = False,
+    bispinor_lift: str | None = None,
     full_plus: np.ndarray,
     source_full: np.ndarray,
     source_steps: np.ndarray,
@@ -1721,6 +1798,7 @@ def _write_connection_stage(
     from distrib_la import cuda_lhs_jit
 
     nb = int(nbands)
+    eff_lift = _resolve_pt_bispinor_lift(bispinor, bispinor_lift)
     nb_storage = band_storage_extent(mesh, nb)
     table = edge_table
     sewing = edge_sewing
@@ -1764,7 +1842,8 @@ def _write_connection_stage(
                         table["orbit_rep_step"][o], wfn.kgrid)
                 sewing = _compute_minimal_edge_sewing_tables(
                     wfn=wfn, sym=sym, mesh=mesh, table=table,
-                    orb_wraps=orb_wraps, nb=nb, bispinor=False)
+                    orb_wraps=orb_wraps, nb=nb,
+                    bispinor=bool(bispinor), bispinor_lift=eff_lift)
                 if sewing is None:
                     raise RuntimeError(
                         "parallel-transport connection stage received a reduced "
@@ -1880,12 +1959,14 @@ def write_parallel_transport_artifact(
     sym,
     mesh,
     nbands: int,
-    bispinor: bool,
+    bispinor: bool = False,
+    bispinor_lift: str | None = None,
     batched_route: str = "auto",
     eigh_backend: str = "auto",
     rcond: float = 1.0e-10,
     return_links_state: bool = False,
     preloaded_collapsed_position=None,
+    allow_full_bz_fallback: bool = False,
 ):
     """Append streamed links and the full-BZ connection to an initialized file."""
     kgrid = tuple(int(n) for n in np.asarray(wfn.kgrid).reshape(3))
@@ -1920,16 +2001,20 @@ def write_parallel_transport_artifact(
     links_per_rank = (
         float(n_stored_edges) * float(nb_padded) * float(nb_padded) * 16.0
         / max(1, int(mesh.size)))
+    eff_lift = _resolve_pt_bispinor_lift(bispinor, bispinor_lift)
     keep_links = links_per_rank <= 0.25 * float(device_budget_bytes())
     if keep_links:
         with SlabIO(str(path), mode="a", mesh=mesh) as io:
             (full_plus, source_full, source_steps, source_links, link_attrs,
              tbl, sewing) = _write_link_stage(
                 str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
-                bispinor=bool(bispinor), polar_plan=polar_plan,
-                io=io, return_source_links=True, defer_attrs=True)
+                bispinor=bool(bispinor), bispinor_lift=eff_lift,
+                polar_plan=polar_plan,
+                io=io, return_source_links=True, defer_attrs=True,
+                allow_full_bz_fallback=allow_full_bz_fallback)
             return _write_connection_stage(
                 str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
+                bispinor=bool(bispinor), bispinor_lift=eff_lift,
                 full_plus=full_plus, source_full=source_full,
                 source_steps=source_steps,
                 return_links_state=return_links_state,
@@ -1939,9 +2024,12 @@ def write_parallel_transport_artifact(
                 edge_table=tbl, edge_sewing=sewing)
     full_plus, source_full, source_steps, tbl, sewing = _write_link_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
-        bispinor=bool(bispinor), polar_plan=polar_plan)
+        bispinor=bool(bispinor), bispinor_lift=eff_lift,
+        polar_plan=polar_plan,
+        allow_full_bz_fallback=allow_full_bz_fallback)
     return _write_connection_stage(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
+        bispinor=bool(bispinor), bispinor_lift=eff_lift,
         full_plus=full_plus, source_full=source_full,
         source_steps=source_steps,
         return_links_state=return_links_state,
@@ -2988,12 +3076,15 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
     return None
 
 
-def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
+def complete_parallel_transport(path, *, wfn, sym, mesh, nbands,
+                                bispinor: bool = False,
+                                bispinor_lift: str | None = None,
                                 batched_route="auto", eigh_backend="auto",
                                 rcond, velocity_only, atol, rtol,
                                 report, head_nbands=None,
                                 preloaded_velocity_kmajor=None,
-                                preloaded_collapsed_position=None) -> None:
+                                preloaded_collapsed_position=None,
+                                allow_full_bz_fallback: bool = False) -> None:
     """The links, the fourth-order connection and the velocity-identity gate.
 
     ``velocity_only`` stops after the velocity stage: the link stream, the
@@ -3017,10 +3108,12 @@ def complete_parallel_transport(path, *, wfn, sym, mesh, nbands, bispinor,
     with timing.section("parallel_transport_links"):
         links_state = write_parallel_transport_artifact(
             path, wfn=wfn, sym=sym, mesh=mesh, nbands=nbands,
-            bispinor=bispinor, batched_route=batched_route,
+            bispinor=bool(bispinor), bispinor_lift=bispinor_lift,
+            batched_route=batched_route,
             eigh_backend=eigh_backend, rcond=rcond,
             return_links_state=True,
-            preloaded_collapsed_position=preloaded_collapsed_position)
+            preloaded_collapsed_position=preloaded_collapsed_position,
+            allow_full_bz_fallback=allow_full_bz_fallback)
     with timing.section("parallel_transport_validation"):
         nb_int = int(nbands)
         nb_storage = band_storage_extent(mesh, nb_int)

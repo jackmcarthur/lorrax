@@ -116,13 +116,31 @@ _STAGES = (
 )
 
 
+def _read_deck_params_or_empty(
+    input_file: str, *, where: str, strict_existing: bool = False,
+) -> dict:
+    """Read deck parameters via ``deck_params`` without swallowing parse/gate errors."""
+    try:
+        params, _ = deck_params(input_file)
+        return params
+    except (DeckError, ValueError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if "GATE " in str(exc):
+            raise
+        if strict_existing and input_file and os.path.exists(str(input_file)):
+            raise
+        log.warning(
+            "  [%s] could not read deck %s (%s); using empty deck defaults.",
+            where, input_file, exc,
+        )
+        return {}
+
+
 def _bse_stages(args, *, has_kgrid_fine: bool | None = None):
     """Stage labels for the TIMING table matching the actual BSE run path."""
     if has_kgrid_fine is None:
-        try:
-            _dk_params, _ = deck_params(args.input)
-        except Exception:  # noqa: BLE001
-            _dk_params = {}
+        _dk_params = _read_deck_params_or_empty(args.input, where="_bse_stages")
         has_kgrid_fine = bool(_dk_params.get("kgrid_fine"))
     load_lbl = ("inputs, H-transform & matvec" if has_kgrid_fine
                 else "read inputs & assemble matvec")
@@ -655,14 +673,11 @@ def _preview_lanczos(
         _emit_results(report, results(True), results(False))
 
     _centroids_file = None
-    try:
-        _p, _ = deck_params(input_file)
-        _cf = _p.get("centroids_file")
-        if _cf:
-            _centroids_file = (_cf if os.path.isabs(str(_cf))
-                               else os.path.join(os.path.dirname(os.path.abspath(input_file)), str(_cf)))
-    except Exception:  # noqa: BLE001
-        _centroids_file = None
+    _p = _read_deck_params_or_empty(input_file, where="_preview_lanczos")
+    _cf = _p.get("centroids_file")
+    if _cf:
+        _centroids_file = (_cf if os.path.isabs(str(_cf))
+                           else os.path.join(os.path.dirname(os.path.abspath(input_file)), str(_cf)))
 
     return {
         "n_val": int(n_val_eff),
@@ -1347,11 +1362,12 @@ def _report_environment_body(report, args, np, build_bse_memory_plan,
     wfn_path = _wfn_path_from_deck(args.input)
     wfn = WfnLoader(wfn_path, mesh=RUNTIME.mesh)
     try:
+        from .bse_window import refuse_metallic_bse_wfn
+        refuse_metallic_bse_wfn(wfn, where="bse_jax")
         sym = wfn.symmetry()
-        try:
-            params, _ = deck_params(args.input)
-        except Exception:  # noqa: BLE001
-            params = {}
+        params = _read_deck_params_or_empty(
+            args.input, where="_report_environment_body", strict_existing=True,
+        )
         deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
         from common.gpu_utils import resolve_device_budget_gb
         resolve_device_budget_gb(deck_mem_gb)

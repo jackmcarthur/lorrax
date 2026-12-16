@@ -405,7 +405,52 @@ def _collect_sha_misses(
     return misses
 
 
-def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 15_000) -> bool:
+_KV_WAIT_HEARTBEAT_MS = 60_000
+
+
+def _is_kv_wait_timeout(exc: BaseException) -> bool:
+    text = str(exc).upper()
+    return (isinstance(exc, TimeoutError) or "DEADLINE" in text
+            or "TIMED OUT" in text or "TIMEOUT" in text)
+
+
+def _kv_wait_bytes(
+    client,
+    key: str,
+    timeout_ms: int = 0,
+    *,
+    what: str,
+    rank: int | str = "?",
+    heartbeat_ms: int = _KV_WAIT_HEARTBEAT_MS,
+) -> bytes:
+    """Wait for a KV bytes key in heartbeat chunks (``timeout_ms <= 0`` = unbounded)."""
+    started = time.monotonic()
+    chunk_cap = max(1, int(heartbeat_ms))
+    while True:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        chunk_ms = chunk_cap
+        if timeout_ms > 0:
+            chunk_ms = min(chunk_ms, int(timeout_ms) - elapsed_ms)
+            if chunk_ms <= 0:
+                raise TimeoutError(
+                    f"{what}: not within {timeout_ms / 1000:g} seconds")
+        try:
+            return client.blocking_key_value_get_bytes(key, max(1, chunk_ms))
+        except Exception as exc:                              # noqa: BLE001
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if not _is_kv_wait_timeout(exc):
+                raise
+            if timeout_ms > 0 and elapsed_ms >= timeout_ms:
+                raise TimeoutError(
+                    f"{what}: not within {timeout_ms / 1000:g} seconds") from exc
+            print(
+                f"  [host control] [rank={rank} key={key}] still waiting for {what} "
+                f"({elapsed_ms / 1000:.0f} s elapsed)",
+                file=sys.stderr, flush=True,
+            )
+
+
+def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 0) -> bool:
     """Hash ``paths`` once on rank 0 and broadcast ``realpath -> (size, mtime_ns, sha256)`` via JAX KV.
 
     Peers verify each path's local ``(size, mtime_ns)`` stat signature before accepting
@@ -462,7 +507,11 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 15_0
                     pass
 
     try:
-        raw = client.blocking_key_value_get_bytes(kv_key, int(timeout_ms))
+        raw = _kv_wait_bytes(
+            client, kv_key, int(timeout_ms),
+            what=f"native closure sha256 sync ({scope})",
+            rank=proc_idx,
+        )
     except Exception:                                         # noqa: BLE001
         return False
     if not raw or raw == b"ERR":

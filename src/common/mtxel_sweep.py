@@ -1245,6 +1245,8 @@ def _tile_cap_bytes(agreed_room: int | None) -> int:
     from runtime.tiles import TILE_BYTES
     if agreed_room is None:
         return int(TILE_BYTES)
+    if agreed_room <= 0:
+        return 1
     from lxkit import memory
     return memory.room_cap_bytes(0.25, floor=1, ceil=TILE_BYTES, room_bytes=agreed_room, snap=False)
 
@@ -2007,6 +2009,14 @@ def sweep_matrix_elements(
         sphere_tx = SphereBoxPlan.union(tx_b, tx_g)
     elif not band:
         sphere_tx = None
+    if band and sphere_tx is None and int(geom.ngrid) >= 32**3:
+        raise RuntimeError(
+            f"GATE mtxel_sweep_unpruned_fft: sweep_matrix_elements could not build a "
+            f"SphereBoxPlan on production fft_grid={geom.fft_grid} "
+            f"(ngrid={int(geom.ngrid)} >= 32^3); "
+            "why: entering sphere_plan_context(None) silently falls back to unpruned "
+            "full-box 3D FFTs; fix: pass concrete box_index/gvecs or explicit sphere_tx."
+        )
     sphere_key = (sphere_tx.cache_key
                   if (sphere_tx is not None and not sphere_tx.is_full) else None)
     # The operator's runtime operands.  They are jit ARGUMENTS, so one

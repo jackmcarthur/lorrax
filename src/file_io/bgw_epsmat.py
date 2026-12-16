@@ -180,6 +180,15 @@ def midgap_ry(wfn_file, nband):
     with open_h5_settled(wfn_file, "r") as w:
         el = np.asarray(w["mf_header/kpoints/el"][()], dtype=np.float64)
         ifmax = np.asarray(w["mf_header/kpoints/ifmax"][()], dtype=np.int64)
+        occ_h5 = (np.asarray(w["mf_header/kpoints/occ"][()], dtype=np.float64)
+                  if "mf_header/kpoints/occ" in w else None)
+    if occ_h5 is not None:
+        from gw.gw_config import infer_material_class
+        if infer_material_class(occ_h5, ifmax=ifmax) == "metal":
+            raise ValueError(
+                f"GATE bgw_epsmat_midgap_metal: {wfn_file} has metallic "
+                "occupations; insulating midgap_ry is invalid on metals."
+            )
     nb = min(int(nband), el.shape[-1])
     cells = list(np.ndindex(ifmax.shape))
     occ = [float(el[s, k, : min(int(ifmax[s, k]), nb)].max()) for s, k in cells if ifmax[s, k] > 0 and nb > 0]

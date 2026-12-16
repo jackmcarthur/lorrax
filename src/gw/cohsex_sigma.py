@@ -21,6 +21,23 @@ from .wavefunction_bundle import project as _project
 from .wavefunction_bundle import (SIGMA_CONV_G7D_SPEC, V_FFT5D_SPEC,
                                   sigma_conv_operand)
 
+#: Compiled executables for the 1-q host-spill static COHSEX path (keyed only by
+#: ``(prog, static arg shapes/dtypes/shardings)`` — zero device arrays stored).
+_STATIC_1Q_COMPILED: dict = {}
+
+
+def _compile_arg_sig(args):
+    """Static pytree signature (shapes/dtypes/shardings) for executable cache keys."""
+    return (
+        jax.tree.structure(args),
+        tuple(
+            (tuple(x.shape), str(x.dtype), getattr(x, "format", getattr(x, "sharding", None)))
+            if hasattr(x, "shape") and hasattr(x, "dtype")
+            else (type(x), x)
+            for x in jax.tree.leaves(args)
+        ),
+    )
+
 
 # ---------------------------------------------------------------------------
 # Gij — occupation projector in band space.  Static COHSEX uses the
@@ -994,9 +1011,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         w_abs = jax.ShapeDtypeStruct(
                             (1, _face_shape[2], _face_shape[2]), jnp.complex128, sharding=w_sh)
                         w_dev0 = entries[0][0]
-                        compiled_1q = nd.lower(
-                            prepared_ops, w_dev0, w_abs, interaction.load, g_load,
-                        ).compile()
+                        args_1q = (prepared_ops, w_dev0, w_abs, interaction.load, g_load)
+                        ckey_1q = (nd, _compile_arg_sig(args_1q))
+                        compiled_1q = _STATIC_1Q_COMPILED.get(ckey_1q)
+                        if compiled_1q is None:
+                            compiled_1q = _STATIC_1Q_COMPILED[ckey_1q] = nd.lower(*args_1q).compile()
                         return compiled_1q, [compiled_1q], int(sigma_pass_price(kern)["scratch"])
 
                     prepared_1q = ()

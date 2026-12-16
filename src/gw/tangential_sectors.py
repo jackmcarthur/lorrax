@@ -184,7 +184,7 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
     from common import timing
     from common.collectives import (device_put_process_local, gather_to_host,
                                     rank0_transaction)
-    from file_io.tangential_store import (validate_tangential_bank, _metadata, RoundReader,
+    from file_io.tangential_store import (atomic_write_text, validate_tangential_bank, _metadata, RoundReader,
         read_line_panel_round,write_tangential_model,write_tangential_sector_manifest)
     from gw.tangential_local import batch_to_face,canonical_factors,carrier_history,face_rows,parent_rounds
     from gw.tangential_screening import _json
@@ -302,7 +302,7 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
                     del samples,cm,line_cross,retained
             path=Path(output).with_name('sector_diagonal_receipt.json')
             rank0_transaction(path,stage='sector.diagonal_receipt',
-                write=lambda:path.write_text(_json(dict(identity=bank['identity'],
+                write=lambda:atomic_write_text(path,_json(dict(identity=bank['identity'],
                     status='DIAGONAL_SPANS_ONLY',rounds=receipts))+'\n'))
             models=(sectors[0]['model'],sectors[1]['model'],*cross['models'])
             treatment_policy=recipe.get('sector_pole_treatment')

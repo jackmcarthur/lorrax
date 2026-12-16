@@ -4019,6 +4019,45 @@ def resolve_qp_hamiltonian_state(
                 wfn=wfn, panel_bytes=panel_bytes))
         u_nk = int(U_dev_2d.shape[0])
     else:
+        if int(mesh_xy.size) > 1:
+            import file_io.restart_bundle as _rb
+            _hdr_fn = getattr(_rb, "read_qp_rotations_header", None)
+            u_bytes = None
+            if callable(_hdr_fn) and (
+                _path_nonempty
+                or getattr(_hdr_fn, "__module__", "") != "file_io.restart_bundle"
+            ):
+                try:
+                    hdr = _hdr_fn(path, mesh=mesh_xy)
+                except (OSError, ValueError, KeyError):
+                    hdr = None
+                if isinstance(hdr, dict):
+                    u_shape = hdr.get("U_shape") or hdr.get("u_shape")
+                    if u_shape is not None and len(u_shape) == 3:
+                        nk_full_hdr = int(hdr.get("nk_full") or u_shape[0])
+                        u_bytes = max(
+                            16 * int(math.prod(int(s) for s in u_shape)),
+                            16 * nk_full_hdr * int(u_shape[1]) * int(u_shape[2]),
+                        )
+            mesh_shape_desc = getattr(mesh_xy, "shape", None)
+            if u_bytes is not None and u_bytes > (256 << 20):
+                raise RuntimeError(
+                    "GATE htransform_qp_u_replicated_fallback_oom: "
+                    "resolve_qp_hamiltonian_state non-square mesh fallback "
+                    f"(mesh={dict(mesh_shape_desc) if mesh_shape_desc is not None else None}, "
+                    f"size={int(mesh_xy.size)}) would replicate U_mnk "
+                    f"({u_bytes / (1 << 20):.1f} MiB > 256.0 MiB) on every rank via "
+                    "read_qp_rotations_artifact; "
+                    "fix: run on a square 2D mesh (P = side^2) so U_mnk streams via SlabIO."
+                )
+            logger.warning(
+                "resolve_qp_hamiltonian_state: falling back to replicated "
+                "read_qp_rotations_artifact on multi-device mesh %s (size=%d%s); "
+                "use a square 2D mesh to stream U_mnk via SlabIO.",
+                dict(mesh_shape_desc) if mesh_shape_desc is not None else None,
+                int(mesh_xy.size),
+                (f", U_mnk={u_bytes / (1 << 20):.1f} MiB" if u_bytes is not None else ""),
+            )
         artifact = read_qp_rotations_artifact(path)
         authenticate_qp_rotations_source_wfn(
             artifact, wfn, artifact_path=path)

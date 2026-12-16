@@ -25,6 +25,7 @@ import dataclasses
 import functools
 import hashlib
 import logging
+import warnings
 
 import numpy as np
 import jax
@@ -450,7 +451,16 @@ def filter_lattice_invariant_group(
             [(ri.astype(np.int64), tk) for ri, tk in zip(Rinv_k, tau_k)],
             tol=max(float(tau_snap_tol), 1.0e-6),
         )
-    except RuntimeError:
+    except RuntimeError as exc:
+        if "GATE " in str(exc):
+            raise
+        warnings.warn(
+            "filter_lattice_invariant_group: lattice-invariant Seitz subset failed "
+            f"group validation ({exc}); falling back to trivial P1 on "
+            f"lattice={tuple(int(v) for v in lat)}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         eye = np.eye(3, dtype=np.int32)[None]
         id_mask = np.zeros(len(ok), dtype=bool)
         return eye, eye.copy(), np.zeros((1, 3), dtype=np.float64), id_mask

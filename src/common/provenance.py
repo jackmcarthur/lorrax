@@ -7,6 +7,7 @@ from now still tells you which LORRAX version produced it.
 from __future__ import annotations
 
 import datetime
+import functools
 import os
 
 #: Run-level identities a driver declares once (``set_run_provenance``) and
@@ -32,6 +33,7 @@ def run_provenance() -> dict[str, str]:
     return dict(_RUN_PROVENANCE)
 
 
+@functools.lru_cache(maxsize=1)
 def lorrax_version() -> str:
     """Return the installed lorrax package version, or ``"unknown"``."""
     try:

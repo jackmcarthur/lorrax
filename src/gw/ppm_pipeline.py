@@ -368,6 +368,7 @@ def _compute_analytic_head_diag(
     wfn, sym, meta,
     print_fn,
     iteration_head=None,
+    occupation_state=None,
     body_efermi_ry=None,
 ) -> np.ndarray:
     """Compute the analytic q→0, G=G'=0 PPM head diagonal.
@@ -388,8 +389,24 @@ def _compute_analytic_head_diag(
             wfn, sym, band_slices.sigma_range, band_slices.sigma_range,
             nspinor=meta.nspinor)
         enk_full_np = np.asarray(enk_full, dtype=np.float64)
-        # Canonical DFT mid-gap E_F for the one-shot path.
-        efermi_ry = float(wfn.efermi)
+        if occupation_state is not None:
+            efermi_ry = float(occupation_state.mu_ry)
+            f_occ = np.asarray(occupation_state.f_kn, dtype=np.float64)
+            if (f_occ.ndim == 2
+                    and f_occ.shape[0] == enk_full_np.shape[0]
+                    and f_occ.shape[1] >= enk_full_np.shape[1]):
+                occupations = f_occ[:, :enk_full_np.shape[1]]
+            else:
+                occupations = f_occ
+        else:
+            if not getattr(wfn, "occupations_are_exact_integer", True):
+                raise ValueError(
+                    "GATE ppm_head_metal_needs_occupations: analytic PPM head "
+                    "cannot use an integer ifmax occupation step on a metallic "
+                    "WFN without an explicit occupation_state."
+                )
+            # Canonical DFT mid-gap E_F for the one-shot path.
+            efermi_ry = float(wfn.efermi)
     else:
         # The velocity, transition denominators, occupations, and analytic
         # head Sigma must describe ONE iteration.  Re-loading DFT energies
@@ -406,7 +423,6 @@ def _compute_analytic_head_diag(
             iteration_head.sigma_occupations, dtype=np.float64)
     if body_efermi_ry is not None:
         efermi_ry = float(body_efermi_ry)
-    n_occ = min(meta.nelec, enk_full_np.shape[1])
 
     # The head is band-diagonal and kept as its closed form, the one MPA's
     # head is (``HeadSigmaDiag``): the grid finalize evaluates its rows where
@@ -415,6 +431,7 @@ def _compute_analytic_head_diag(
     # arithmetic (one real pole Omega_h - i*eta, residue R_h, the same
     # occupation step), so the grid numbers are unchanged.
     if occupations is None:
+        n_occ = min(meta.nelec, enk_full_np.shape[1])
         occupations = np.zeros((enk_full_np.shape[1],), dtype=np.float64)
         occupations[: max(0, min(int(n_occ), enk_full_np.shape[1]))] = 1.0
     live = abs(head_gn.R_h) >= 1.0e-30 and abs(head_gn.omega_h) >= 1.0e-30
@@ -1407,6 +1424,7 @@ def compute_ppm_sigma_pipeline(
             config=config, band_slices=band_slices,
             wfn=wfn, sym=sym, meta=meta,
             iteration_head=iteration_head,
+            occupation_state=occupation_state,
             body_efermi_ry=sigma_omega.efermi_ry,
             print_fn=print_fn,
         )

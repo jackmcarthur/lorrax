@@ -321,6 +321,39 @@ def assert_bse_window_in_zeta_training(header, band_lo, band_hi):
             f"densities were never fitted.  Narrow the BSE window, or rerun "
             f"the GW with nval/ncond covering it.")
 
+def refuse_metallic_bse_wfn(
+    wfn,
+    *,
+    where: str = "BSE",
+    allow_metallic: bool = False,
+) -> None:
+    """Fail closed when a BSE or downfold consumer receives a metallic WFN.
+
+    Stub/mock ``wfn`` objects that omit both ``occupations_are_exact_integer``
+    and ``occs`` pass untouched so minimal unit-test stubs keep working.
+    """
+    if allow_metallic or wfn is None:
+        return
+    occ_int = getattr(wfn, "occupations_are_exact_integer", None)
+    is_metal = False
+    if occ_int is False:
+        is_metal = True
+    elif occ_int is None:
+        occs = getattr(wfn, "occs", None)
+        if occs is not None:
+            from gw.gw_config import infer_material_class
+            ifmax = getattr(wfn, "ifmax", None)
+            is_metal = (infer_material_class(occs, ifmax=ifmax) == "metal")
+    if is_metal:
+        raise ValueError(
+            f"GATE bse_metal_unsupported: {where} received a metallic WFN "
+            "(fractional or k-varying integer occupations); want an insulating "
+            "WFN with exact integer occupations across all k-points; "
+            "why: integer-band BSE/downfold windows and insulating midgap E_F "
+            "are invalid on metals."
+        )
+
+
 def resolve_n_occ(
     enk_full: np.ndarray,
     *,
@@ -355,6 +388,18 @@ def resolve_n_occ(
         ``wfn_file`` entry is followed to a WFN.h5 to read ``ifmax``.
     fermi_energy : float, optional (Ry) — explicit Fermi-level hint.
     """
+    if wfn is not None:
+        refuse_metallic_bse_wfn(wfn, where="resolve_n_occ")
+    elif n_occ is not None and input_file is not None:
+        from file_io.commit_state import agreed_path_exists
+        if agreed_path_exists(input_file, is_file=True, mesh=mesh):
+            wfn_path = _parse_wfn_path(input_file)
+            if agreed_path_exists(wfn_path, is_file=True, mesh=mesh):
+                from ffi import _services
+                _services.ensure_on_path()
+                from wfn_loader import WfnLoader
+                with WfnLoader(wfn_path, mesh=mesh) as w:
+                    refuse_metallic_bse_wfn(w, where="resolve_n_occ")
     if n_occ is not None:
         return int(n_occ)
     if wfn is not None:
@@ -368,6 +413,7 @@ def resolve_n_occ(
         wfn_path = _parse_wfn_path(input_file)
         if agreed_path_exists(wfn_path, mesh=mesh):
             with WfnLoader(wfn_path, mesh=mesh) as w:
+                refuse_metallic_bse_wfn(w, where="resolve_n_occ")
                 return int(w.nelec)
         log.warning(f"  [resolve_n_occ] WFN.h5 not found at {wfn_path}; "
                     "trying fermi_energy hint next.",

@@ -1652,6 +1652,9 @@ def stream_cd_chunks(*, imag_chunks, real_chunks, chi_real, join, tail_of, imag_
     return accs, info
 
 
+_CD_CHECKPOINT_REPLICATED_LIMIT_BYTES = 256 << 20
+
+
 class CdCheckpoint:
     """Per-chunk checkpoint of the replicated CD accumulators (``file_io.sigma_checkpoint``, ``CD_SCHEMA``).
 
@@ -1702,6 +1705,19 @@ class CdCheckpoint:
         from common.collectives import gather_to_host
         from file_io.sigma_checkpoint import CD_SCHEMA, write_state_checkpoint
         t0 = time.monotonic()
+        sharded_bytes = sum(
+            int(v.nbytes) for v in accs.values()
+            if isinstance(v, jax.Array) and not v.sharding.is_fully_replicated
+        )
+        if int(self.mesh.size) > 1 and sharded_bytes > _CD_CHECKPOINT_REPLICATED_LIMIT_BYTES:
+            raise RuntimeError(
+                "GATE cd_checkpoint_replicated_oom: CdCheckpoint.write would gather "
+                f"{sharded_bytes / (1 << 20):.1f} MiB of sharded accumulators onto every "
+                f"rank (limit {_CD_CHECKPOINT_REPLICATED_LIMIT_BYTES / (1 << 20):.1f} MiB, "
+                f"mesh.size={int(self.mesh.size)}); why: serial h5py state checkpointing "
+                "cannot replicate large 2D-sharded CD accumulators on host RAM without OOM; "
+                "fix: disable cd_checkpoint or reduce the active band/frequency window."
+            )
         # Gather any sharded accumulators collectively before entering rank-0 write.
         gathered = {
             k: (np.asarray(v.addressable_shards[0].data)

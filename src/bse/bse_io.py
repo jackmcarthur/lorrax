@@ -520,6 +520,21 @@ def write_eigenvectors_stream(
     use_parallel, mesh = _can_use_slab_io(eigenvectors, mesh_xy)
 
     if not use_parallel:
+        if process_count() > 1:
+            per_state_bytes = 16 * nk * n_cond * n_val * (1 if use_tda else 2)
+            if per_state_bytes > (256 << 20):
+                raise RuntimeError(
+                    "GATE bse_eigenvectors_serial_fallback_oom: serial fallback "
+                    f"on process_count()={process_count()} would gather "
+                    f"{per_state_bytes / (1 << 20):.1f} MiB per state (> 256 MiB) "
+                    f"for (nk={nk}, n_cond={n_cond}, n_val={n_val}, use_tda={bool(use_tda)}); "
+                    "use parallel PHDF5 SlabIO or reduce the BSE window."
+                )
+            log.warning(
+                "write_eigenvectors_stream: SlabIO unavailable on process_count()=%d; "
+                "falling back to serial rank-0 gather (%.1f MiB/state).",
+                process_count(), per_state_bytes / (1 << 20),
+            )
         return _write_eigenvectors_serial(
             output_file, eigenvalues, eigenvectors, n_val, n_cond, nkx, nky, nkz, n_write,
             use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,

@@ -273,7 +273,8 @@ def htransform_wavefunction_lines(*, wfn, sym, sys_dim=None,
 
 def htransform_band_window_lines(*, wfn, params, n_return_bands: int,
                                  guard_bands: int, fine_enabled: bool = False,
-                                 material_class: str | None = None) -> list[str]:
+                                 material_class: str | None = None,
+                                 metal_efermi_ry: float | None = None) -> list[str]:
     """BANDS: crisp table showing only interpolated and guard bands (plus fine-k if active)."""
     energies = np.asarray(wfn.energies, dtype=np.float64) * RYD_TO_EV
     occ_bands = int(getattr(wfn, "nelec", 0) or 0)
@@ -285,7 +286,9 @@ def htransform_band_window_lines(*, wfn, params, n_return_bands: int,
     is_metal = (material_class == "metal")
 
     if is_metal:
-        ref_ev = float(getattr(wfn, "efermi", 0.0) or 0.0) * RYD_TO_EV
+        ef_ry = (float(metal_efermi_ry) if metal_efermi_ry is not None
+                 else float(getattr(wfn, "efermi", 0.0) or 0.0))
+        ref_ev = ef_ry * RYD_TO_EV
         ref_label = "E_F"
     elif energies.ndim >= 2 and 0 < occ_bands <= energies.shape[-1]:
         ref_ev = float(np.max(energies[..., occ_bands - 1]))
@@ -540,6 +543,7 @@ class HTransformProductionReport(ProductionReport):
               eqp_path: str | None = None, velocity_path: str | None = None,
               basis_cache_path: str | None = None,
               material_class: str | None = None,
+              metal_efermi_ry: float | None = None,
               strict_inputs: bool = False) -> None:
         """Emit concise intro narrative: INPUT FLAGS, METHOD, 3-col PARAMETERS,
         ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (no coarse IBZ K POINTS in
@@ -644,7 +648,8 @@ class HTransformProductionReport(ProductionReport):
         self.emit_lines(htransform_band_window_lines(
             wfn=wfn, params=params, n_return_bands=n_return_bands,
             guard_bands=guard_bands, fine_enabled=fine_enabled,
-            material_class=material_class))
+            material_class=material_class,
+            metal_efermi_ry=metal_efermi_ry))
 
     def environment(self, *, params, wfn, fine_plan,
                     fine_enabled: bool) -> None:

@@ -384,6 +384,7 @@ def _fit_mubatch(
             and int(psi_nmu_parent.shape[1]) >= _band_offset + nb
             and int(psi_nmu_parent.shape[2]) >= ns
         )
+        _face_is_packed = (getattr(meta, "mu_basis", None) is not None)
         if _use_psi_face:
             psi_nmu_parent = _ensure_sharding(
                 psi_nmu_parent, NamedSharding(mesh_xy, PSI_NMU_SPEC))
@@ -449,7 +450,11 @@ def _fit_mubatch(
         lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                    for a in (mb.left_perm[beta], mb.left_L[beta]))
         if _use_psi_face:
-            return (cbar, *ops, psi_nmu_parent, _device_put_process_local(slots, rep),
+            face_slots = (
+                slots if _face_is_packed
+                else np.where(slots >= 0, canon[np.clip(slots, 0, None)], -1).astype(np.int32)
+            )
+            return (cbar, *ops, psi_nmu_parent, _device_put_process_local(face_slots, rep),
                     _device_put_process_local(live, rep), *tabs, unf, lt)
         xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
         return (cbar, *ops, g3, _device_put_process_local(xmu, rep),
@@ -691,13 +696,17 @@ def _fit_mubatch(
                 lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                            for a in (mb.left_perm[beta], mb.left_L[beta]))
                 if _use_psi_face:
+                    face_slots = (
+                        slots if _face_is_packed
+                        else np.where(slots >= 0, canon[np.clip(slots, 0, None)], -1).astype(np.int32)
+                    )
                     return host_pipeline.run_batch(
                         host_tiles, ops[0], ops[1], ops[2], None, None,
                         _device_put_process_local(live, rep),
                         *tabs, unf, lt,
-                        zero_small_spinors=zero_small_spinors,
+                        zero_small_spinors=(_zero_small_face if _use_psi_face else zero_small_spinors),
                         psi_nmu_parent=psi_nmu_parent,
-                        slots=_device_put_process_local(slots, rep),
+                        slots=_device_put_process_local(face_slots, rep),
                     )
                 xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
                 return host_pipeline.run_batch(
@@ -2867,6 +2876,15 @@ def stream_parent_psi_and_zstores(
     ns_load = int(_load_meta.nspinor) if bispinor else int(wfn.nspinor)
     for grp in extra_channel_groups:
         ns_load = max(ns_load, int(grp.get("ns_out", ns_load)))
+    eff_bispinor = bool(bispinor or ns_load == 4)
+    if eff_bispinor:
+        if bispinor_lift is not None:
+            eff_lift = bispinor_lift
+        else:
+            from common.four_current_model import resolve_four_current_representation
+            eff_lift = resolve_four_current_representation(True, None).charge_lift
+    else:
+        eff_lift = None
 
     b0_read, b1_read = (int(v) for v in band_range_read)
     b0_l, b1_l = (int(v) for v in band_range_left)
@@ -2928,7 +2946,7 @@ def stream_parent_psi_and_zstores(
         bool(primary_zero_small_spinors)
         if primary_zero_small_spinors is not None else
         bool(ns_load == 4 and int(meta.nspinor) == 4 and tuple(vertices) == (0,)
-             and bispinor_lift == LARGE_BLOCK_LIFT)
+             and eff_lift == LARGE_BLOCK_LIFT)
     )
     # Coordinate per-device host RAM budget across live Tier-3 psi slabs + ALL
     # channel runners (charge + transverse) so demand-paged ZStores never jointly
@@ -3239,8 +3257,8 @@ def stream_parent_psi_and_zstores(
                     on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
                     on_g_chunk_observe=on_g_chunk_observe,
                     on_face_accs=_on_face_accs_sym,
-                    placement="none", bispinor=bool(bispinor or ns_load == 4),
-                    bispinor_lift=bispinor_lift, k_domain=k_domain,
+                    placement="none", bispinor=eff_bispinor,
+                    bispinor_lift=eff_lift, k_domain=k_domain,
                     mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
                     print_fn=print_fn)
                 if state["pending_g"] is not None:
@@ -3264,8 +3282,8 @@ def stream_parent_psi_and_zstores(
                         band_range=(a0, a1), band_chunk=w_chunk,
                         centroid_indices=None, placement=load_place,
                         store_conj=is_host_passes,
-                        bispinor=bool(bispinor or ns_load == 4),
-                        bispinor_lift=bispinor_lift, k_domain=k_domain,
+                        bispinor=eff_bispinor,
+                        bispinor_lift=eff_lift, k_domain=k_domain,
                         show_progress=False,
                         print_fn=lambda *_a, **_k: None)
                     if is_host_passes:
@@ -3296,8 +3314,8 @@ def stream_parent_psi_and_zstores(
                             band_range=(b0_, b1_), band_chunk=w_chunk,
                             centroid_indices=None, placement=load_place,
                             store_conj=is_host_passes,
-                            bispinor=bool(bispinor or ns_load == 4),
-                            bispinor_lift=bispinor_lift, k_domain=k_domain,
+                            bispinor=eff_bispinor,
+                            bispinor_lift=eff_lift, k_domain=k_domain,
                             show_progress=False,
                             print_fn=lambda *_a, **_k: None)
                         if is_host_passes:
@@ -3462,8 +3480,8 @@ def stream_parent_psi_and_zstores(
                 on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
                 on_g_chunk_observe=on_g_chunk_observe,
                 on_face_accs=_on_face_accs_asym,
-                placement="none", bispinor=bool(bispinor or ns_load == 4),
-                bispinor_lift=bispinor_lift, k_domain=k_domain,
+                placement="none", bispinor=eff_bispinor,
+                bispinor_lift=eff_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
                 print_fn=print_fn)
             if state["pending_g"] is not None:

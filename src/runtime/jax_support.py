@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from typing import Any
 
 __all__ = [
@@ -453,7 +454,56 @@ def _pkg_version_cached(name: str) -> str | None:
     return ver
 
 
-def _resolve_gpu_package_versions(names: tuple[str, ...]) -> dict[str, str | None]:
+_KV_WAIT_HEARTBEAT_MS = 60_000
+
+
+def _is_kv_wait_timeout(exc: BaseException) -> bool:
+    text = str(exc).upper()
+    return (isinstance(exc, TimeoutError) or "DEADLINE" in text
+            or "TIMED OUT" in text or "TIMEOUT" in text)
+
+
+def _kv_wait_bytes(
+    client,
+    key: str,
+    timeout_ms: int = 0,
+    *,
+    what: str,
+    rank: int | str = "?",
+    heartbeat_ms: int = _KV_WAIT_HEARTBEAT_MS,
+) -> bytes:
+    """Wait for a KV bytes key in heartbeat chunks (``timeout_ms <= 0`` = unbounded)."""
+    started = time.monotonic()
+    chunk_cap = max(1, int(heartbeat_ms))
+    while True:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        chunk_ms = chunk_cap
+        if timeout_ms > 0:
+            chunk_ms = min(chunk_ms, int(timeout_ms) - elapsed_ms)
+            if chunk_ms <= 0:
+                raise TimeoutError(
+                    f"{what}: not within {timeout_ms / 1000:g} seconds")
+        try:
+            return client.blocking_key_value_get_bytes(key, max(1, chunk_ms))
+        except Exception as exc:                              # noqa: BLE001
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if not _is_kv_wait_timeout(exc):
+                raise
+            if timeout_ms > 0 and elapsed_ms >= timeout_ms:
+                raise TimeoutError(
+                    f"{what}: not within {timeout_ms / 1000:g} seconds") from exc
+            print(
+                f"  [host control] [rank={rank} key={key}] still waiting for {what} "
+                f"({elapsed_ms / 1000:.0f} s elapsed)",
+                file=sys.stderr, flush=True,
+            )
+
+
+def _resolve_gpu_package_versions(
+    names: tuple[str, ...],
+    *,
+    timeout_ms: int = 0,
+) -> dict[str, str | None]:
     """Resolve versions for ``names`` via rank-0 KV broadcast (when distributed) or cached dist-info."""
     patched = _monkeypatched_metadata_version()
     if patched is not None:
@@ -499,7 +549,11 @@ def _resolve_gpu_package_versions(names: tuple[str, ...]) -> dict[str, str | Non
                         except Exception:                     # noqa: BLE001
                             pass
                 else:
-                    raw = client.blocking_key_value_get_bytes(kv_key, 30_000)
+                    raw = _kv_wait_bytes(
+                        client, kv_key, int(timeout_ms),
+                        what="gpu package versions broadcast",
+                        rank=proc_idx,
+                    )
                     if raw and raw != b"ERR":
                         doc = json.loads(raw.decode("utf-8"))
                         if (

@@ -1147,6 +1147,13 @@ def dress_w0_lr_q_slice(F_q, chi0_q, W0_q, v_q, pref: float, mesh_xy):
         return Ft_xy, P_host
 
     # Non-square or non-divisible fallback (small toy grids)
+    if int(mesh_xy.size) > 1 and 16 * int(mu_pad) * int(mu_pad) > (256 << 20):
+        raise RuntimeError(
+            f"GATE downfold_replicated_fallback_oom: dress_w0_lr_q_slice refused "
+            f"replicated O(mu^2) gather on {px}x{py} mesh (mu_pad={mu_pad}, "
+            f"single matrix {16 * int(mu_pad) * int(mu_pad) / (1 << 20):.1f} MiB > 256 MiB); "
+            "use a square mesh with mu_pad divisible by px*py."
+        )
     from gw.lr_channels import dress as _dress
     F_h = np.asarray(gather_to_host(F_q), dtype=np.complex128)
     chi_h = np.asarray(gather_to_host(chi0_q), dtype=np.complex128)
@@ -2049,11 +2056,13 @@ def _resolve_parent_centroid_path(
 
 
 def run_downfold(
-    cfg, mesh_xy, *, print_fn=print, stages=None
+    cfg, mesh_xy, *, print_fn=print, stages=None, allow_metallic: bool = False
 ) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
+    from bse.bse_window import refuse_metallic_bse_wfn
     from common.centroid_basis import PackedCentroidBasis
+    from common.four_current_model import resolve_four_current_representation
     from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
     from file_io.centroids import rows_to_frac, write_centroid_file
@@ -2230,6 +2239,11 @@ def run_downfold(
             sym_use = sym_wfn
 
         # Determine b0_parent, n_occ & resolve fit window consistently in absolute WFN band indices
+        refuse_metallic_bse_wfn(
+            wfn,
+            where="downfold",
+            allow_metallic=bool(allow_metallic or getattr(cfg, "allow_metallic", False)),
+        )
         b0_parent = int(geom["band_window"][0]) if geom.get("band_window") is not None else 0
         nb_abs_hi = b0_parent + nb_parent
         if geom.get("band_window") is not None and len(geom["band_window"]) >= 3:
@@ -2427,6 +2441,10 @@ def run_downfold(
                         centroid_lattice=lattice_S,
                         placement="none",
                         bispinor=(ns == 4),
+                        bispinor_lift=(
+                            resolve_four_current_representation(True, None).charge_lift
+                            if ns == 4 else None
+                        ),
                         k_domain=sym_use.parent_k_domain,
                         single_face=True,
                         print_fn=print_fn,
@@ -4427,6 +4445,8 @@ def reconstruct_w0_lr_sidecar(
     parent_gw_cfg = LorraxConfig.from_input_file(parent_input_file)
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     try:
+        from bse.bse_window import refuse_metallic_bse_wfn
+        refuse_metallic_bse_wfn(wfn, where="reconstruct_w0_lr_from_restart")
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
         bvec = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
         cell_volume = float(wfn.cell_volume)

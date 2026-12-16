@@ -912,13 +912,13 @@ def _build_tangential_lg_realizer(
         wraps_raw.dtype.kind in "iu"
         and (wraps_raw.size == 0 or int(np.max(np.abs(wraps_raw))) < (1 << 30))
     )
-    can_ffi = (
-        _lg_ffi.is_lg_project_available(mesh_xy)
-        and wraps_fit_i32
+    ffi_eligible = (
+        wraps_fit_i32
         and m % px == 0 and m % py == 0
         and b_eff <= 65535 and ((R_i + 15) // 16) <= 65535
         and (not partner_is_untransposed or px == py)
     )
+    can_ffi = bool(ffi_eligible and _lg_ffi.require_lg_project(mesh_xy))
     if can_ffi and (not all_id or partner_is_untransposed or force_csr):
         csr = _lg_project_csr_tables(
             stabilizers, qfrac_f64, nsp=nsp, identity_set=identity_set,
@@ -951,8 +951,9 @@ def _build_tangential_lg_realizer(
             and _lg_ffi._mesh_platform(mesh_xy) in ("CUDA", "ROCM")
             and wraps_fit_i32 and b_eff <= 65535 and ((R_i + 15) // 16) <= 65535):
         raise RuntimeError(
-            "lorrax_lg_project FFI is unavailable on GPU; production never falls back "
-            "to _xla_local (use ffi.lg_project.xla_reference() for test reference only)."
+            "GATE lg_project_ffi_unavailable: lorrax_lg_project FFI is unavailable on GPU; "
+            "production never falls back to _xla_local (use ffi.lg_project.xla_reference() "
+            "for test reference only)."
         )
 
     id_op = identity[0] if identity else int(active[0])
@@ -1515,9 +1516,10 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         from distrib_la import matmul_workspace_bytes_per_rank
         from ffi import ffi_dial_key, lg_project as _lg_ffi
         px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        lg_ffi_ok = _lg_ffi.require_lg_project(mesh_xy)
         can_fuse_raw_partner = (
             layout != "face" and px_m == py_m
-            and _lg_ffi.is_lg_project_available(mesh_xy)
+            and lg_ffi_ok
         )
         def _make_panel_program(pad_count, realize_pair, raw_p, orientation="pair"):
             from distrib_la import gemm_plan
@@ -1560,7 +1562,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             all_used_ops = tuple(used_set) if used_set else (0,)
             max_op_entries = max(
                 1, max(sum(int(rows.size) for rows in stabs_all[lo:hi]) for lo, hi in spans_list))
-            use_uniform_csr = _lg_ffi.is_lg_project_available(mesh_xy)
+            use_uniform_csr = lg_ffi_ok
 
         native_workspace = 0
         panels = []

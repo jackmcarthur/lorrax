@@ -251,8 +251,11 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
 # tile loop in gw.v_q_bispinor)
 # ---------------------------------------------------------------------------
 
+_GFLAT_GRAM_COMPILED: dict = {}
+
+
 @lru_cache(maxsize=None)
-def _gflat_gram_program(mesh_xy, n_mu, n_g, n_logical, n_out, g_chunk):
+def _gflat_gram_program_impl(mesh_xy, n_mu, n_g, n_logical, n_out, g_chunk):
     """The producer's one-q Coulomb Gram, including new carries and padding."""
     z_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
     v_sh = NamedSharding(mesh_xy, P())
@@ -279,6 +282,21 @@ def _gflat_gram_program(mesh_xy, n_mu, n_g, n_logical, n_out, g_chunk):
             value = jnp.pad(value, ((0, n_out-n_mu), (0, n_out-n_mu)))
         return jax.lax.with_sharding_constraint(value, out_sh)
     return gram
+
+
+def _gflat_gram_program(mesh_xy, n_mu, n_g, n_logical, n_out, g_chunk):
+    """The producer's one-q Coulomb Gram, including new carries and padding."""
+    return _gflat_gram_program_impl(mesh_xy, n_mu, n_g, n_logical, n_out, g_chunk)
+
+
+def _clear_gflat_gram_program_cache():
+    _gflat_gram_program_impl.cache_clear()
+    _GFLAT_GRAM_COMPILED.clear()
+
+
+_gflat_gram_program.cache_clear = _clear_gflat_gram_program_cache
+_gflat_gram_program.cache_info = _gflat_gram_program_impl.cache_info
+_gflat_gram_program.__wrapped__ = _gflat_gram_program_impl.__wrapped__
 
 
 def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
@@ -336,10 +354,24 @@ def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
         ngkmax=n_g, same_zeta=True, n_sub=0, mesh_xy=mesh_xy,
         g_chunk=g_chunk, budget_bytes=None)
     program = _gflat_gram_program(mesh_xy, n_mu, n_g, logical, out, panel)
-    executable = program.lower(zeta_G, weights).compile()
-    # Carries are created inside gram, so the compiled figure includes them.
-    # The panel GEMM is XLA-managed; there is no external native scratch here.
-    needed = -agreed_chunk(-compiled_new_bytes(executable))
+    ckey = (
+        program,
+        tuple(zeta_G.shape),
+        str(zeta_G.dtype),
+        getattr(zeta_G, "sharding", None),
+        tuple(weights.shape),
+        str(weights.dtype),
+        getattr(weights, "sharding", None),
+    )
+    cached = _GFLAT_GRAM_COMPILED.get(ckey)
+    if cached is None:
+        executable = program.lower(zeta_G, weights).compile()
+        # Carries are created inside gram, so the compiled figure includes them.
+        # The panel GEMM is XLA-managed; there is no external native scratch here.
+        needed = int(-agreed_chunk(-compiled_new_bytes(executable)))
+        _GFLAT_GRAM_COMPILED[ckey] = (executable, needed)
+    else:
+        executable, needed = cached
     memory.admit('Coulomb G-flat Gram', (('producer G panels', memory.priced(
         0, 'compiled producer G-flat Gram', spread=needed*int(mesh_xy.size),
         ranks=int(mesh_xy.size))),), memory.room(bucketed=False))

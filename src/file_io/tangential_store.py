@@ -52,6 +52,41 @@ def _refuse(message):
                      "current-map canonical scalar model; fix: rebuild the artifact")
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Publish UTF-8 text atomically via a sibling temp file, fsync, and ``os.replace``."""
+    import secrets
+    import socket
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(
+        f".{target.name}.{socket.gethostname()}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
+    fd = None
+    created = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        created = True
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
 def charge_representation(meta):
     """True when the bank operator is the spin-traced charge response.
 
@@ -1470,7 +1505,7 @@ def write_tangential_sector_manifest(path, *, models, bank, identity, receipts, 
     def publish():
         if path.exists():
             _refuse('finalized sector manifests are immutable')
-        path.write_text(_json(header)+'\n')
+        atomic_write_text(path, _json(header)+'\n')
     rank0_transaction(path,stage='tangential.sector_manifest',write=publish)
     return dict(path=str(path.resolve()),identity=identity,digest=digest,
                 representation=header['representation'],sectors=handles,constant=content['constant'])
@@ -1487,7 +1522,11 @@ def validate_tangential_sector_manifest(path, *, expected_identity, mesh_xy, cap
     header=None
     error=None
     try:
-        header=json.loads(Path(path).read_text())
+        header=rank0_read_payload(
+            path, stage='tangential.sector_manifest.read',
+            read=lambda: json.loads(Path(path).read_text()),
+            mesh=mesh_xy,
+        )
     except Exception as exc:
         error=exc
     agree_io_refusal(error,path=path,stage='tangential.sector_manifest.read')

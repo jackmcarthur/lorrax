@@ -609,10 +609,13 @@ class _quiet:
     """The planners' banners and warnings off without disturbing a live run's memory state."""
 
     def __enter__(self):
+        import logging
         import warnings
         self._w = warnings.catch_warnings()
         self._w.__enter__()
         warnings.simplefilter("ignore")
+        self._log_level = memory._LOG.level
+        memory._LOG.setLevel(max(int(self._log_level), logging.ERROR))
         self._sink = memory._HOOK.get("sink")
         self._saved = (
             dict(memory._PENDING),
@@ -621,6 +624,7 @@ class _quiet:
             dict(memory._DOOMED),
             dict(memory._WARNED),
             list(memory._FINDINGS),
+            set(memory._ROOM_CAP_ZERO_WARNED),
         )
         memory.set_sink(lambda *a, **k: None)
 
@@ -634,6 +638,9 @@ class _quiet:
             table.clear()
             table.update(prev)
         memory._FINDINGS[:] = self._saved[5]
+        memory._ROOM_CAP_ZERO_WARNED.clear()
+        memory._ROOM_CAP_ZERO_WARNED.update(self._saved[6])
+        memory._LOG.setLevel(self._log_level)
         self._w.__exit__(*exc)
 
 
