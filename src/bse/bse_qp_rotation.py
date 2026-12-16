@@ -754,56 +754,150 @@ def _qp_dipole_program(mesh_xy, split, logical, nc, nv):
     return jax.jit(compute, out_shardings=(NamedSharding(mesh_xy, P(None, None, "x", "y")), face))
 
 
+def _read_star_map_from_qp_group(grp, h5, ds_name: str, *, path: str):
+    """Read IBZ star-unfold tables for ``grp[ds_name]`` (``/qp_rotations`` or root)."""
+    from file_io.qp_wfn import (
+        IRR_IDX_DATASET,
+        K_STORAGE_ATTR,
+        K_STORAGE_FULL,
+        K_STORAGE_VALUES,
+        K_STORAGE_VERSION,
+        K_STORAGE_VERSION_ATTR,
+        N_SYM_SPATIAL_ATTR,
+        SYM_IDX_DATASET,
+    )
+
+    if ds_name not in grp:
+        return None
+    ds = grp[ds_name]
+    raw_st = ds.attrs.get(K_STORAGE_ATTR, K_STORAGE_FULL)
+    storage = raw_st.decode("ascii") if isinstance(raw_st, (bytes, np.bytes_)) else str(raw_st)
+    if storage not in K_STORAGE_VALUES:
+        raise ValueError(
+            f"{os.path.basename(path)}:{ds_name} has unknown {K_STORAGE_ATTR}={storage!r}."
+        )
+    if storage == K_STORAGE_FULL:
+        return None
+    ver = int(ds.attrs.get(K_STORAGE_VERSION_ATTR, -1))
+    if ver != K_STORAGE_VERSION:
+        raise ValueError(
+            f"{os.path.basename(path)}:{ds_name} has {K_STORAGE_VERSION_ATTR}={ver}, "
+            f"expected {K_STORAGE_VERSION}."
+        )
+    if N_SYM_SPATIAL_ATTR not in ds.attrs:
+        raise ValueError(
+            f"{os.path.basename(path)}:{ds_name} missing {N_SYM_SPATIAL_ATTR}."
+        )
+    n_sym_spatial = int(ds.attrs[N_SYM_SPATIAL_ATTR])
+    holder = grp if (IRR_IDX_DATASET in grp and SYM_IDX_DATASET in grp) else h5
+    if IRR_IDX_DATASET not in holder or SYM_IDX_DATASET not in holder:
+        raise ValueError(
+            f"{os.path.basename(path)}:{ds_name} is IBZ-stored but missing "
+            f"{IRR_IDX_DATASET}/{SYM_IDX_DATASET}."
+        )
+    irr = np.asarray(holder[IRR_IDX_DATASET][()], dtype=np.int32)
+    sidx = np.asarray(holder[SYM_IDX_DATASET][()], dtype=np.int32)
+    return irr, sidx, n_sym_spatial
+
+
 def _read_qp_rotations_metadata(h5_path: str) -> dict:
-    """Read small metadata and ``E_qp_nk_rydberg`` from ``qp_wfn_rotations.h5`` without loading ``U_mnk``."""
+    """Read small metadata and ``E_qp_nk_rydberg`` from ``sigma_mnk.h5`` (``/qp_rotations``) or legacy ``qp_wfn_rotations.h5``."""
+    from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.qp_wfn import (
         QP_ROT_METADATA_DATASETS,
         QP_ROT_WFN_FINGERPRINT_ATTR,
         QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
         _require_wfn_fingerprint,
+        broadcast_ibz_to_full_bz,
+        resolve_qp_rotations_group,
     )
-    from file_io.restart_bundle import open_h5_settled, read_qp_rotations_full_bz
 
     path = os.fspath(h5_path)
-    arrays = read_qp_rotations_full_bz(path, datasets=("E_qp_nk_rydberg",))
     with open_h5_settled(path, "r") as h5:
-        missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") if name not in h5]
-        missing.extend(name for name in QP_ROT_METADATA_DATASETS if name not in h5)
+        assert_committed(h5, path=path)
+        grp, grp_prefix = resolve_qp_rotations_group(h5)
+        missing = [name for name in ("U_mnk", "E_qp_nk_rydberg") if name not in grp]
+        missing.extend(name for name in QP_ROT_METADATA_DATASETS if name not in grp)
         if missing:
             raise ValueError(
                 f"{os.path.basename(path)} is not a complete QP rotation "
                 f"artifact; missing {sorted(set(missing))}.")
-        if "kirr_to_kfull" not in h5:
+        if "kirr_to_kfull" not in grp:
             raise ValueError(
                 f"{os.path.basename(path)} is missing kirr_to_kfull; regenerate "
                 "the QP rotation artifact.")
 
         def _text(value):
-            return value.decode("ascii") if isinstance(value, bytes) else str(value)
+            return value.decode("ascii") if isinstance(value, (bytes, np.bytes_)) else str(value)
 
-        has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in h5.attrs
-        has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in h5.attrs
+        attr_src = grp.attrs if QP_ROT_WFN_FINGERPRINT_ATTR in grp.attrs else h5.attrs
+        has_scheme = QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR in attr_src
+        has_fingerprint = QP_ROT_WFN_FINGERPRINT_ATTR in attr_src
         if has_scheme != has_fingerprint:
             raise ValueError(
                 f"{os.path.basename(path)} has an incomplete source-WFN "
                 "identity: fingerprint and scheme attributes must appear together.")
         if has_fingerprint:
-            scheme = _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
+            scheme = _text(attr_src[QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR])
             fingerprint = _require_wfn_fingerprint(
-                _text(h5.attrs[QP_ROT_WFN_FINGERPRINT_ATTR]),
+                _text(attr_src[QP_ROT_WFN_FINGERPRINT_ATTR]),
                 where=f"{os.path.basename(path)} source-WFN fingerprint")
         else:
             scheme = fingerprint = None
-        arrays.update({
-            "u_shape": tuple(int(s) for s in h5["U_mnk"].shape),
-            "band_range": np.asarray(h5["band_range"][()], dtype=np.int64),
-            "kpoints_crys": np.asarray(h5["kpoints_crys"][()], dtype=np.float64),
-            "kgrid": np.asarray(h5["kgrid"][()], dtype=np.int64),
-            "kirr_to_kfull": np.asarray(h5["kirr_to_kfull"][()], dtype=np.int64),
+
+        u_star = _read_star_map_from_qp_group(grp, h5, "U_mnk", path=path)
+        e_star = _read_star_map_from_qp_group(grp, h5, "E_qp_nk_rydberg", path=path)
+        e_raw = np.asarray(grp["E_qp_nk_rydberg"][()], dtype=np.float64)
+        e_full = (
+            e_raw if e_star is None
+            else np.asarray(broadcast_ibz_to_full_bz(e_raw, *e_star), dtype=np.float64)
+        )
+        return {
+            "E_qp_nk_rydberg": e_full,
+            "u_shape": tuple(int(s) for s in grp["U_mnk"].shape),
+            "band_range": np.asarray(grp["band_range"][()], dtype=np.int64),
+            "kpoints_crys": np.asarray(grp["kpoints_crys"][()], dtype=np.float64),
+            "kgrid": np.asarray(grp["kgrid"][()], dtype=np.int64),
+            "kirr_to_kfull": np.asarray(grp["kirr_to_kfull"][()], dtype=np.int64),
             "source_wfn_fingerprint_scheme": scheme,
             "source_wfn_fingerprint": fingerprint,
-        })
-    return arrays
+            "_group_prefix": grp_prefix,
+            "_u_star": u_star,
+        }
+
+
+def _read_qp_rotations_artifact_compat(h5_path: str) -> tuple[dict, object]:
+    """Read full QP artifact + U star map from ``sigma_mnk.h5`` (``/qp_rotations``) or legacy root."""
+    from file_io.commit_state import assert_committed, open_h5_settled
+    from file_io.qp_wfn import broadcast_ibz_to_full_bz, resolve_qp_rotations_group
+    from file_io.restart_bundle import read_qp_rotations_artifact
+
+    path = os.fspath(h5_path)
+    meta = _read_qp_rotations_metadata(path)
+    grp_prefix = str(meta.get("_group_prefix") or "")
+    u_star = meta.get("_u_star")
+    if not grp_prefix:
+        return read_qp_rotations_artifact(path), u_star
+    with open_h5_settled(path, "r") as h5:
+        assert_committed(h5, path=path)
+        grp, _ = resolve_qp_rotations_group(h5)
+        u_ds = grp["U_mnk"]
+        nk_stored = int(u_ds.shape[0])
+        row_bytes = max(
+            1,
+            int(np.prod(u_ds.shape[1:])) * int(np.dtype(u_ds.dtype).itemsize),
+        )
+        k_chunk = max(1, (256 << 20) // row_bytes)
+        u_stored = np.empty(u_ds.shape, dtype=u_ds.dtype)
+        for k0 in range(0, nk_stored, k_chunk):
+            k1 = min(nk_stored, k0 + k_chunk)
+            u_stored[k0:k1] = u_ds[k0:k1]
+    artifact = dict(meta)
+    artifact["U_mnk"] = (
+        u_stored if u_star is None
+        else np.asarray(broadcast_ibz_to_full_bz(u_stored, *u_star))
+    )
+    return artifact, u_star
 
 
 def _load_u_sharded_and_window(
@@ -890,7 +984,8 @@ def _load_u_sharded_and_window(
 
     nbp = int(padded_axis(nb, mesh_xy, name="qp rotation bands").carrier)
     nk_stored = int(u_shape[0])
-    with SlabIO(path, mode="r", mesh=mesh_xy) as io:
+    grp_prefix = str(meta_artifact.get("_group_prefix") or "")
+    with SlabIO(path, mode="r", mesh=mesh_xy, group=grp_prefix) as io:
         U_stored = io.read_slab(
             "U_mnk",
             shape=(nk_stored, nbp, nbp),
@@ -1020,9 +1115,7 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
     from wfn_loader import WfnLoader
     from file_io.qp_wfn import (authenticate_qp_rotations_source_wfn,
                                 refuse_conflicting_qp_state_sources)
-    from file_io.restart_bundle import (read_qp_rotations_artifact,
-                                        read_star_map,
-                                        validate_qp_rotations_frame)
+    from file_io.restart_bundle import validate_qp_rotations_frame
     from .bse_window import (BseWindowOutsideZetaTrainingError,
                              _generate_kpts_grid, _parse_wfn_path,
                              assert_bse_window_in_zeta_training)
@@ -1051,11 +1144,11 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
 
         irr, sidx, nss = symmetry_maps.star_tables_of(sym)
         kirr = np.asarray(sym.kirr_fullids, dtype=np.int64)
-        stored = read_star_map(path, "U_mnk")
         parent, anti = star_parents(irr, sidx, nss, kirr)
 
         if mesh_xy is not None:
             meta_artifact = _read_qp_rotations_metadata(path)
+            stored = meta_artifact.get("_u_star")
             authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
             q0, q1 = (int(v) for v in np.asarray(meta_artifact["band_range"], dtype=np.int64))
             try:
@@ -1087,7 +1180,7 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
                 degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
                 mesh_xy=mesh_xy, log=log)
         else:
-            artifact = read_qp_rotations_artifact(path)
+            artifact, stored = _read_qp_rotations_artifact_compat(path)
             authenticate_qp_rotations_source_wfn(artifact, wfn, artifact_path=path)
             U, E, (q0, q1) = validate_qp_rotations_frame(
                 artifact, kgrid=header["grid"], kpoints_crys=grid_k,

@@ -58,7 +58,7 @@ def _load_deps():
     from common.scientific_output import policy
     from .bse_preconditioner import bgw_spin_kernel
     from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
-    from file_io.restart_bundle import _find_restart_file
+    from .bse_deck import find_restart_file as _find_restart_file
     from .report_lines import (bse_method_rows, bse_results_lines, deck_flag_rows,
                                emit_bse_htransform_card, spectrum_rows,
                                window_direct_gap)
@@ -971,6 +971,13 @@ def _deck_settings(input_file, parser):
             args.haydock_n_omega = omega_count(args.haydock_omega_min_ev,
                                                args.haydock_omega_max_ev,
                                                float(args.delta_frequency))
+        _deck_dir = os.path.dirname(os.path.abspath(input_file))
+        if args.dipole:
+            from .bse_deck import resolve_dipole_path
+            args.dipole, _ = resolve_dipole_path(_deck_dir, args.dipole)
+        if args.qp_rotations:
+            from .bse_deck import resolve_qp_rotations_file
+            args.qp_rotations = resolve_qp_rotations_file(_deck_dir, args.qp_rotations)
         check_dipole_operator(params, named, args.dipole)
         check_fine_grid_keys(params, named)
         kernel = spin_kernel(params, named, _wfn_path_from_deck(input_file, params))
@@ -1238,7 +1245,7 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
     rst = restart_file
     if rst is None:
         try:
-            from file_io.restart_bundle import _find_restart_file as _find_rst
+            from .bse_deck import find_restart_file as _find_rst
             rst = _find_rst(args.input)
         except Exception:  # noqa: BLE001
             rst = None

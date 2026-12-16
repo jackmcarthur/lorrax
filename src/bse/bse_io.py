@@ -44,6 +44,7 @@ from common.collectives import (all_gather_processes, gather_to_host,
                                 process_count, process_rank)
 from common.log import get_logger
 
+from .bse_deck import find_restart_file
 from .bse_densify import (W_HEAD_DENSIFY_MODES, _interpolate_bse_data_to_grid,
                           _parse_grid_spec, _read_lorrax_input_quietly,
                           _resolve_kgrid_fine, build_w_head_channel,
@@ -643,6 +644,7 @@ __all__ = [
     "build_w_head_channel",
     "check_band_window",
     "decimate_W_q_to_subgrid",
+    "find_restart_file",
     "load_bse_data_from_restart_sharded",
     "make_w_densifier",
     "n_pad_transitions",

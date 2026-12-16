@@ -141,7 +141,7 @@ from common.sharding_fit import fit_sharding as _ns              # noqa: E402
 # The ζ file's PUBLIC API.  TOP-LEVEL name only: ``zeta_loader.loader`` would be
 # a past-the-API edge and ``tools/lint/test_layering.py`` fails on those.  The
 # ``ensure_on_path()`` above is what makes it resolvable in a bare launch.
-from file_io.restart_bundle import read_vq_payload
+from file_io.restart_bundle import read_vq_payload as _legacy_read_vq_payload
 from common.log import get_logger, message
 
 log = get_logger(__name__)
@@ -149,8 +149,504 @@ _LOGGER = log     # the module logger, where a local ``log`` shadows it
 
 
 # ===========================================================================
-# ζ transport — ONE reader for zeta_q.h5, TWO plans over it
+# ζ transport — embedded ``zeta_vq_lr`` + fit metadata, legacy ``zeta_q.h5`` fallback
 # ===========================================================================
+class _BundleZetaVqLrTiles:
+    """Lazy ``(nq_stored, mu_carrier, nG_lr)`` adapter over ``zeta_vq_lr/zeta`` in ``interactions.h5``.
+
+    Matches the ``.shape`` / ``.read_q_slab(...)`` / ``__getitem__`` surface of
+    ``file_io.restart_bundle._ZetaGTiles`` without opening ``zeta.h5`` / ``zeta_q.h5``.
+    """
+
+    def __init__(self, restart_file: str, meta: dict, *, mu_carrier: int, mesh: Mesh):
+        self.path = os.fspath(restart_file)
+        self._meta = dict(meta)
+        self._mesh = mesh
+        self.n_rmu_logical = int(meta["n_rmu_logical"])
+        self.mu_carrier = int(mu_carrier)
+        self.shape = (int(meta["n_q"]), int(mu_carrier), int(meta["nG_lr"]))
+        self.dtype = np.dtype(meta["zeta_dtype"])
+
+    def read_q_slab(self, q0: int, nq_slab: int, *, sharding):
+        """Collectively read ``[q0 : q0 + nq_slab]`` onto ``P(None, ('x','y'), None)``."""
+        from file_io.restart_bundle import read_zeta_vq_lr_q_slice
+        from file_io.slab_io import SlabIO
+
+        q0_i, nb_i = int(q0), int(nq_slab)
+        if nb_i <= 0 or q0_i < 0 or q0_i + nb_i > self.shape[0]:
+            raise IndexError(
+                f"_BundleZetaVqLrTiles.read_q_slab: [{q0_i}:{q0_i + nb_i}] out of bounds "
+                f"for n_q={self.shape[0]}"
+            )
+        if nb_i == 1:
+            arr = read_zeta_vq_lr_q_slice(
+                self.path, q0_i, mesh=self._mesh, meta=self._meta,
+            )
+        else:
+            with SlabIO(self.path, mode="r", mesh=self._mesh) as io:
+                arr = io.read_slab(
+                    "zeta_vq_lr/zeta",
+                    shape=(nb_i, self.mu_carrier, self.shape[2]),
+                    dtype=self.dtype,
+                    offset=(q0_i, 0, 0),
+                    mesh=self._mesh,
+                    partition_spec=sharding.spec,
+                )
+        return arr
+
+    def __getitem__(self, idx):
+        """Host diagnostic slice (used only by bounded ``run_gates`` / ``run_nulls``)."""
+        sh = NamedSharding(self._mesh, P(None, ("x", "y"), None))
+        if isinstance(idx, (int, np.integer)):
+            q_i = int(idx)
+            if q_i < 0:
+                q_i += self.shape[0]
+            return _to_host(self.read_q_slab(q_i, 1, sharding=sh))[0]
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self.shape[0])
+            if step == 1:
+                if stop <= start:
+                    return np.zeros((0, self.mu_carrier, self.shape[2]), dtype=self.dtype)
+                return _to_host(self.read_q_slab(start, stop - start, sharding=sh))
+            rows = list(range(start, stop, step))
+            if not rows:
+                return np.zeros((0, self.mu_carrier, self.shape[2]), dtype=self.dtype)
+            return np.concatenate(
+                [_to_host(self.read_q_slab(r, 1, sharding=sh)) for r in rows],
+                axis=0,
+            )
+        raise TypeError(f"_BundleZetaVqLrTiles unsupported index: {type(idx).__name__}")
+
+
+def _read_restart_qirr_tables_local(restart_file: str, nk_full: int, *, mesh=None):
+    """Read paired ``V_qmunu`` IBZ ``QirrTables`` from ``restart_file``, or ``None``."""
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.restart_bundle import _pack_qirr_tables, _unpack_qirr_tables
+
+    def _read():
+        if not os.path.isfile(restart_file):
+            return None
+        from symmetry_maps import dataset_q_storage, read_tables
+        with open_h5_settled(restart_file, "r") as rf:
+            if "V_qmunu" not in rf or dataset_q_storage(rf["V_qmunu"]) != "ibz":
+                return None
+            try:
+                vtbl = read_tables(rf, "V_qmunu")
+            except (KeyError, ValueError):
+                return None
+            if int(vtbl.n_q_full) == int(nk_full) and int(vtbl.n_q_ibz) < int(nk_full):
+                return _pack_qirr_tables(vtbl)
+        return None
+
+    packed = rank0_read_payload(
+        restart_file, stage="vq_interp.read_qirr_tables", read=_read, mesh=mesh,
+    )
+    return None if packed is None else _unpack_qirr_tables(packed)
+
+
+def _read_restart_stamps_local(restart_file: str, *, mesh=None):
+    """Read ``(centroids_charge_md5, wfn_fingerprint)`` stamps from ``restart_file``."""
+    import json
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.qp_wfn import QP_STATE_SOURCE_DATASET
+
+    def _read():
+        if not os.path.isfile(restart_file):
+            return None, None
+        with open_h5_settled(restart_file, "r") as rf:
+            raw_cm = rf.attrs.get("centroids_charge_md5")
+            if raw_cm is None:
+                cm = None
+            elif isinstance(raw_cm, (bytes, np.bytes_)):
+                cm = bytes(raw_cm).decode("utf-8", "replace").strip() or None
+            else:
+                cm = str(raw_cm).strip() or None
+            rfp = None
+            if QP_STATE_SOURCE_DATASET in rf:
+                try:
+                    raw = rf[QP_STATE_SOURCE_DATASET][()]
+                    b = raw if isinstance(raw, bytes) else np.asarray(raw).tobytes()
+                    obj = json.loads(b.decode("utf-8", "strict").rstrip("\x00"))
+                    if isinstance(obj, dict):
+                        rfp = obj.get("wfn_fingerprint")
+                except Exception:  # noqa: BLE001
+                    rfp = None
+            return cm, rfp
+
+    return rank0_read_payload(
+        restart_file, stage="vq_interp.read_restart_stamps", read=_read, mesh=mesh,
+    )
+
+
+def _read_wfn_mf_header_for_vq(input_file: str | None, *, mesh=None) -> dict | None:
+    """Read small ``mf_header`` crystal/grid/symmetry fields from deck ``WFN.h5`` on rank 0."""
+    if not input_file:
+        return None
+    from file_io.commit_state import rank0_read_payload
+
+    def _read():
+        from .bse_window import _parse_wfn_path
+        from file_io.mf_header import read_mf_header
+        wfn_path = _parse_wfn_path(input_file)
+        if not wfn_path or not os.path.isfile(wfn_path):
+            return None
+        mf = read_mf_header(wfn_path)
+        blat = float(np.real(mf.blat))
+        return {
+            "bvec": np.ascontiguousarray(np.asarray(mf.bvec, dtype=np.float64) * blat),
+            "adot": np.ascontiguousarray(np.asarray(mf.adot, dtype=np.float64)),
+            "cell_volume": float(np.real(mf.cell_volume)),
+            "fft_grid": tuple(int(v) for v in np.asarray(mf.fft_grid).reshape(-1)),
+            "sym_matrices": np.ascontiguousarray(np.asarray(mf.sym_matrices, dtype=np.int64)),
+            "ntran": int(mf.ntran),
+            "ecutwfc": float(mf.ecutwfc),
+            "ifmax": np.asarray(mf.ifmax, dtype=np.int64),
+        }
+
+    return rank0_read_payload(
+        str(input_file), stage="vq_interp.read_wfn_mf_header", read=_read, mesh=mesh,
+    )
+
+
+def _resolve_embedded_centroid_lattice(
+    meta_fit: dict,
+    fft_grid: tuple[int, int, int] | None,
+    input_file: str | None,
+):
+    """Resolve the lattice divisor for ``r_mu_fft_idx`` from embedded attrs or deck centroids."""
+    attrs = meta_fit.get("r_mu_fft_idx_attrs") or {}
+    lat = attrs.get("centroid_lattice")
+    if isinstance(lat, (tuple, list)) and len(lat) == 3:
+        return tuple(int(v) for v in lat)
+    if isinstance(lat, str) and lat.strip():
+        toks = lat.replace(",", " ").split()
+        if len(toks) == 3 and all(t.lstrip("-").isdigit() for t in toks):
+            return tuple(int(t) for t in toks)
+    if input_file is not None and fft_grid is not None:
+        from file_io.isdf_header import table_lattice
+        from gw.gw_config import LorraxConfig
+        cpath = LorraxConfig.from_input_file(input_file).paths.centroids_file
+        if cpath and os.path.isfile(cpath):
+            return table_lattice(cpath, fft_grid)
+    return fft_grid
+
+
+def _build_canonical_q_full(kgrid) -> np.ndarray:
+    """BGW-wrapped C-order fractional q grid matching ``restart_bundle``."""
+    kg_i = tuple(int(v) for v in kgrid)
+    kg_f = np.asarray(kg_i, dtype=np.float64)
+    idx_f = np.stack(
+        np.unravel_index(np.arange(int(np.prod(kg_i))), kg_i), axis=-1
+    ).astype(np.float64)
+    return np.where(idx_f > kg_f[None, :] / 2.0, idx_f - kg_f[None, :], idx_f) / kg_f[None, :]
+
+
+def _build_embedded_vq_payload(
+    restart_file: str,
+    *,
+    meta_fit: dict,
+    vq_lr_meta: dict | None,
+    mesh: Mesh,
+    log_fn,
+    input_file: str | None,
+    require_slab: bool,
+    require_full_bz_zeta: bool,
+    include_interactions: bool,
+) -> dict:
+    """Assemble ``zx`` directly from ``tmp/interactions.h5`` with ZERO ``zeta.h5`` on disk."""
+    from file_io import read_coulomb_policy_from_h5
+    from file_io.centroids import rows_to_frac
+    from file_io.commit_state import rank0_read_payload
+    from file_io.restart_bundle import read_coarse_interactions
+    from file_io.wfn_basis import centroid_table_md5
+
+    is_vq_lr = vq_lr_meta is not None
+    zx: dict = {
+        "restart_file": restart_file,
+        "zeta_file": None,
+        "zeta_source": ("bundle_vq_lr" if is_vq_lr else "bundle_refit_meta"),
+        "zeta_fit_provenance": meta_fit.get("zeta_fit_provenance"),
+    }
+    zx.update(
+        read_coarse_interactions(
+            restart_file, input_file, mesh, include_interactions=include_interactions,
+        )
+    )
+    zx["nk"], zx["nb"], zx["ns"], zx["n_mu"] = zx["psi"].shape
+    n_mu_logical = int(zx["n_mu_logical"])
+
+    rmu_attrs = meta_fit.get("r_mu_fft_idx_attrs") or {}
+    fft_grid = rmu_attrs.get("fft_grid")
+    if fft_grid is not None:
+        fft_grid = tuple(int(v) for v in fft_grid)
+
+    need_wfn_mf = (not is_vq_lr) or (fft_grid is None) or (meta_fit.get("sym_matrices") is None)
+    wfn_mf = _read_wfn_mf_header_for_vq(input_file, mesh=mesh) if need_wfn_mf else None
+    if fft_grid is None and wfn_mf is not None:
+        fft_grid = tuple(int(v) for v in wfn_mf["fft_grid"])
+
+    if is_vq_lr:
+        if int(vq_lr_meta["n_rmu_logical"]) != n_mu_logical:
+            raise ValueError(
+                f"VQ restart zeta_vq_lr n_rmu_logical={int(vq_lr_meta['n_rmu_logical'])} "
+                f"disagrees with bundle n_mu_logical={n_mu_logical}"
+            )
+        zx["bvec"] = np.ascontiguousarray(vq_lr_meta["bvec"], dtype=np.float64)
+        zx["adot"] = np.ascontiguousarray(vq_lr_meta["adot"], dtype=np.float64)
+        zx["celvol"] = float(vq_lr_meta["cell_volume"])
+        zx["zeta_cutoff"] = float(
+            vq_lr_meta["zeta_cutoff_ry"]
+            if vq_lr_meta.get("zeta_cutoff_ry") is not None
+            else (meta_fit.get("zeta_cutoff_ry") or 0.0)
+        )
+        zx["vq_lr_meta"] = dict(vq_lr_meta)
+        zx["vq_lr_e_cut_fit"] = float(vq_lr_meta["e_cut_fit"])
+        g_lr = np.ascontiguousarray(vq_lr_meta["gvec"], dtype=np.int64)
+        nq_stored = int(vq_lr_meta["n_q"])
+        ng_lr = int(vq_lr_meta["nG_lr"])
+        zx["gvec_lr"] = g_lr
+        zx["gvec"] = np.broadcast_to(g_lr[None, :, :], (nq_stored, 3, ng_lr))
+        zx["ngk"] = np.full(nq_stored, ng_lr, dtype=int)
+        zx["ngkmax"] = ng_lr
+        zx["nq"] = nq_stored
+        zx["ZG"] = _BundleZetaVqLrTiles(
+            restart_file, vq_lr_meta, mu_carrier=int(zx["n_mu"]), mesh=mesh,
+        )
+    else:
+        if wfn_mf is None:
+            raise ValueError(
+                f"read_vq_payload(refit): {restart_file} has no embedded zeta_vq_lr and "
+                "requires input_file pointing to WFN.h5 for lattice/FFT metadata."
+            )
+        zx["bvec"] = np.ascontiguousarray(wfn_mf["bvec"], dtype=np.float64)
+        zx["adot"] = np.ascontiguousarray(wfn_mf["adot"], dtype=np.float64)
+        zx["celvol"] = float(wfn_mf["cell_volume"])
+        zcut = meta_fit.get("zeta_cutoff_ry")
+        if zcut is None:
+            prov_d = meta_fit.get("zeta_fit_provenance") or {}
+            zcut = prov_d.get("zeta_cutoff_ry", wfn_mf["ecutwfc"])
+        zx["zeta_cutoff"] = float(zcut)
+        zx["ZG"] = None
+        zx["gvec"] = None
+        zx["ngk"] = None
+        zx["ngkmax"] = 0
+        zx["nq"] = int(zx["nk"])
+
+    if fft_grid is not None:
+        zx["nx"], zx["ny"], zx["nz"] = (int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2]))
+        zx["n_rtot"] = int(zx["nx"] * zx["ny"] * zx["nz"])
+    else:
+        zx["nx"] = zx["ny"] = zx["nz"] = zx["n_rtot"] = 0
+
+    rmu_idx = meta_fit.get("r_mu_fft_idx")
+    if rmu_idx is None:
+        raise ValueError(
+            f"read_vq_payload: {restart_file} carries no embedded r_mu_fft_idx dataset; "
+            "provide zeta.h5 / zeta_q.h5 or regenerate the restart bundle."
+        )
+    rmu_idx = np.asarray(rmu_idx, dtype=int)
+    if int(rmu_idx.shape[0]) != n_mu_logical:
+        raise ValueError(
+            f"VQ restart r_mu_fft_idx has {int(rmu_idx.shape[0])} rows; "
+            f"expected n_mu_logical={n_mu_logical}"
+        )
+    lattice = _resolve_embedded_centroid_lattice(meta_fit, fft_grid, input_file)
+    if lattice is None:
+        raise ValueError(
+            f"read_vq_payload: {restart_file} r_mu_fft_idx lacks centroid_lattice/fft_grid attrs "
+            "and no WFN/centroids input_file was supplied."
+        )
+    stamped_c_md5, r_fp = _read_restart_stamps_local(restart_file, mesh=mesh)
+    if stamped_c_md5 and fft_grid is not None:
+        emb_md5 = centroid_table_md5(rmu_idx, lattice, fft_grid)
+        if str(emb_md5) != str(stamped_c_md5):
+            raise ValueError(
+                f"GATE vq_zeta_centroids_mismatch: {restart_file} embedded r_mu_fft_idx md5="
+                f"{emb_md5!r} disagrees with centroids_charge_md5={stamped_c_md5!r}."
+            )
+    prov_d = meta_fit.get("zeta_fit_provenance")
+    z_fp = prov_d.get("wfn_fingerprint") if isinstance(prov_d, dict) else None
+    if r_fp and z_fp and str(r_fp) != str(z_fp):
+        raise ValueError(
+            f"GATE vq_zeta_wfn_mismatch: {restart_file} zeta_fit_provenance wfn_fingerprint="
+            f"{z_fp!r} disagrees with restart wfn_fingerprint={r_fp!r}."
+        )
+    rmu_idx_pad = np.pad(rmu_idx, ((0, int(zx["n_mu"]) - rmu_idx.shape[0]), (0, 0)))
+    zx["rmu_frac"] = rows_to_frac(rmu_idx_pad, lattice)
+
+    sym_mats = meta_fit.get("sym_matrices")
+    if sym_mats is None and wfn_mf is not None:
+        sym_mats = wfn_mf.get("sym_matrices")
+    if sym_mats is not None:
+        zx["sym_matrices"] = np.ascontiguousarray(sym_mats, dtype=np.int64)
+        zx["ntran"] = int(zx["sym_matrices"].shape[0])
+
+    if wfn_mf is not None and wfn_mf.get("ifmax") is not None and wfn_mf["ifmax"].size:
+        zx["nv"] = int(wfn_mf["ifmax"].ravel()[0])
+
+    qirr_tables = _read_restart_qirr_tables_local(restart_file, int(zx["nk"]), mesh=mesh)
+    zx["qirr_tables"] = qirr_tables
+    zx["q_storage"] = "ibz" if int(zx["nq"]) != int(zx["nk"]) else "full_bz"
+
+    if is_vq_lr:
+        if require_full_bz_zeta and int(zx["nq"]) != int(zx["nk"]):
+            raise ValueError(
+                f"vq_interp needs FULL-BZ zeta storage: embedded zeta_vq_lr has "
+                f"nq={zx['nq']} but k-grid has nk={zx['nk']}."
+            )
+        qraw = np.ascontiguousarray(vq_lr_meta["q_frac"], dtype=np.float64)
+        if int(zx["nq"]) != int(zx["nk"]):
+            if qirr_tables is None:
+                raise ValueError(
+                    f"read_vq_payload: embedded IBZ zeta_vq_lr (nq={zx['nq']}, nk={zx['nk']}) "
+                    "requires authenticated paired V_qmunu qirr_tables."
+                )
+            if int(qirr_tables.n_q_ibz) != int(zx["nq"]):
+                raise ValueError(
+                    f"read_vq_payload: embedded zeta_vq_lr nq={zx['nq']} != "
+                    f"V_qmunu n_q_ibz={int(qirr_tables.n_q_ibz)}."
+                )
+            dq_irr = qraw - np.asarray(qirr_tables.q_irr_frac, dtype=np.float64)
+            if dq_irr.size and float(np.max(np.abs(dq_irr - np.rint(dq_irr)))) > 1e-10:
+                raise ValueError(
+                    "read_vq_payload: embedded zeta_vq_lr q_frac disagrees with "
+                    "V_qmunu qirr_tables.q_irr_frac."
+                )
+            log_fn(
+                f"  [vq_interp] embedded IBZ zeta_vq_lr loaded from {os.path.basename(restart_file)}: "
+                f"nq={zx['nq']}, full-BZ nk={zx['nk']}, nG_lr={zx['ngkmax']} "
+                f"(n_sym_spatial={int(qirr_tables.n_sym_spatial)}; zero zeta.h5 I/O)."
+            )
+        else:
+            log_fn(
+                f"  [vq_interp] embedded full-BZ zeta_vq_lr loaded from {os.path.basename(restart_file)}: "
+                f"nq={zx['nq']}, nG_lr={zx['ngkmax']} (zero zeta.h5 I/O)."
+            )
+        zx["qfr_raw"] = qraw
+        zx["qfr"] = qraw
+    else:
+        qfull = _build_canonical_q_full(zx["kgrid"])
+        zx["qfr_raw"] = qfull
+        zx["qfr"] = qfull
+        log_fn(
+            f"  [vq_interp] embedded zeta fit metadata loaded from {os.path.basename(restart_file)} "
+            f"(refit mode; nk={zx['nk']}, n_mu={n_mu_logical}; zero zeta.h5 I/O)."
+        )
+
+    kg = np.asarray(zx["kgrid"], dtype=int)
+    zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
+    zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
+    assert len(zx["k_lookup"]) == int(zx["nq"]), "duplicate k labels in embedded q list"
+
+    if int(zx["nq"]) != int(zx["nk"]):
+        qfull = _build_canonical_q_full(zx["kgrid"])
+        if qirr_tables is not None:
+            irr_a = np.asarray(qirr_tables.irr_idx_q, dtype=np.int64)
+            sym_a = np.asarray(qirr_tables.sym_idx_q, dtype=np.int64)
+            for p in range(int(zx["nq"])):
+                hits = np.flatnonzero((irr_a == p) & (sym_a == 0))
+                if hits.size == 1:
+                    qfull[int(hits[0])] = zx["qfr"][p]
+        zx["qfr_full"] = qfull
+    else:
+        zx["qfr_full"] = zx["qfr"]
+
+    zx["policy"] = rank0_read_payload(
+        restart_file, stage="vq_interp.read_coulomb_policy",
+        read=lambda: read_coulomb_policy_from_h5(restart_file), mesh=mesh,
+    )
+    if require_slab:
+        assert_slab_scope(zx["bvec"], qfr=zx["qfr"], policy=zx["policy"], source=restart_file)
+    return zx
+
+
+def read_vq_payload(
+    restart_file: str,
+    zeta_file: str | None = None,
+    *,
+    mesh: Mesh | None = None,
+    log_fn=print,
+    input_file=None,
+    require_slab: bool = True,
+    require_full_bz_zeta: bool = True,
+    include_interactions: bool = True,
+) -> dict:
+    """Load the coarse-grid V(q) payload, preferring embedded ``interactions.h5`` data.
+
+    1. **2D slab ``interp`` path**: when ``restart_file`` embeds ``zeta_vq_lr``
+       (plus ``r_mu_fft_idx``), loads the low-G shell directly from
+       ``restart_file`` without touching ``zeta.h5`` / ``zeta_q.h5``.
+    2. **``refit`` path** (``include_interactions=False`` and
+       ``require_slab=False``): when ``zeta_file`` is ``None`` or absent on disk
+       and ``restart_file`` embeds ``r_mu_fft_idx`` + fit metadata, loads
+       directly from ``restart_file`` + ``WFN.h5`` on both 2D slabs and 3D bulk
+       crystals with zero ``zeta.h5`` on disk.
+    3. **Pre-1.0 legacy fallback**: when ``restart_file`` lacks embedded
+       ``zeta_vq_lr`` / fit metadata, resolves ``zeta_file`` (or sibling
+       ``zeta.h5`` / ``zeta_q.h5`` via :func:`file_io.paths.resolve_zeta_path`)
+       and delegates to ``file_io.restart_bundle.read_vq_payload``.
+    """
+    from common.collectives import resolve_mesh
+    from file_io.commit_state import agreed_path_exists
+    from file_io.paths import resolve_zeta_path
+    from file_io.restart_bundle import (
+        read_zeta_fit_metadata_from_bundle,
+        read_zeta_vq_lr_meta,
+    )
+
+    mesh_use = resolve_mesh() if mesh is None else mesh
+    z_arg = (str(zeta_file).strip() or None) if zeta_file is not None else None
+    meta_fit = read_zeta_fit_metadata_from_bundle(restart_file, mesh=mesh_use)
+    vq_lr_meta = read_zeta_vq_lr_meta(restart_file, mesh=mesh_use)
+
+    if vq_lr_meta is not None and meta_fit.get("r_mu_fft_idx") is not None:
+        return _build_embedded_vq_payload(
+            restart_file,
+            meta_fit=meta_fit,
+            vq_lr_meta=vq_lr_meta,
+            mesh=mesh_use,
+            log_fn=log_fn,
+            input_file=input_file,
+            require_slab=require_slab,
+            require_full_bz_zeta=require_full_bz_zeta,
+            include_interactions=include_interactions,
+        )
+
+    has_disk_zeta = bool(
+        z_arg and agreed_path_exists(z_arg, is_file=True, mesh=mesh_use)
+    )
+    if (
+        (not include_interactions)
+        and (not require_slab)
+        and (not has_disk_zeta)
+        and meta_fit.get("r_mu_fft_idx") is not None
+    ):
+        return _build_embedded_vq_payload(
+            restart_file,
+            meta_fit=meta_fit,
+            vq_lr_meta=None,
+            mesh=mesh_use,
+            log_fn=log_fn,
+            input_file=input_file,
+            require_slab=False,
+            require_full_bz_zeta=require_full_bz_zeta,
+            include_interactions=False,
+        )
+
+    if z_arg is None:
+        z_arg = resolve_zeta_path(os.path.dirname(os.path.abspath(restart_file)))
+    zx = _legacy_read_vq_payload(
+        restart_file,
+        z_arg,
+        mesh=mesh_use,
+        log_fn=log_fn,
+        input_file=input_file,
+        require_slab=require_slab,
+        require_full_bz_zeta=require_full_bz_zeta,
+        include_interactions=include_interactions,
+    )
+    zx.setdefault("zeta_source", "zeta_file")
+    return zx
 
 
 
@@ -750,24 +1246,33 @@ def run_gates(zx, C_q):
         _LOGGER.debug(f"    [gate] {k:<44s} {v:.3e}{flag}")
 
     _LOGGER.debug("  [gates] vq_interp coarse data:")
+    is_bundle_vq_lr = (zx.get("zeta_source") == "bundle_vq_lr")
     n0 = int(zx["ngk"][0])
-    zt = to_sphere(zx, recon(zx, 0), 0)
-    log("recon_roundtrip_sphere_Gamma",
-        relF(zt[:, :n0], zx["ZG"][0][:, :n0]), 1e-13)
+    if int(zx.get("nx", 0)) > 0 and int(zx.get("n_rtot", 0)) > 0:
+        zt = to_sphere(zx, recon(zx, 0), 0)
+        log("recon_roundtrip_sphere_Gamma",
+            relF(zt[:, :n0], zx["ZG"][0][:, :n0]), 1e-13)
     k2max = max(np.max(np.sum((zx["bvec"].T @ (zx["qfr"][q][:, None]
                                + zx["gvec"][q][:, :int(zx["ngk"][q])]
                                .astype(np.float64))) ** 2, axis=0))
                 for q in range(zx["nq"]))
-    log("sphere_max|q+G|^2_minus_cutoff", max(0.0, k2max - zx["zeta_cutoff"]),
-        1e-9)
-    vd_ref = zx["Vqmunu"]
-    if int(zx["nq"]) < int(zx["nk"]) and int(vd_ref.shape[0]) == int(zx["nk"]):
-        kg_g = np.asarray(zx["kgrid"], dtype=np.int64)
-        ki_g = np.rint(zx["qfr"] * kg_g[None, :]).astype(np.int64) % kg_g[None, :]
-        rows_g = (ki_g[:, 0] * kg_g[1] + ki_g[:, 1]) * kg_g[2] + ki_g[:, 2]
-        vd_ref = vd_ref[rows_g]
-    vd = _batched_vq_relF(zx["ZG"], v_sphere_padded(zx), vd_ref)
-    log("makeVq_vs_disk_Vqmunu_allq_max", float(np.max(vd)), 5e-6)
+    if float(zx.get("zeta_cutoff", 0.0)) > 0.0:
+        log("sphere_max|q+G|^2_minus_cutoff", max(0.0, k2max - zx["zeta_cutoff"]),
+            1e-9)
+    if not is_bundle_vq_lr:
+        vd_ref = zx["Vqmunu"]
+        if int(zx["nq"]) < int(zx["nk"]) and int(vd_ref.shape[0]) == int(zx["nk"]):
+            kg_g = np.asarray(zx["kgrid"], dtype=np.int64)
+            ki_g = np.rint(zx["qfr"] * kg_g[None, :]).astype(np.int64) % kg_g[None, :]
+            rows_g = (ki_g[:, 0] * kg_g[1] + ki_g[:, 1]) * kg_g[2] + ki_g[:, 2]
+            vd_ref = vd_ref[rows_g]
+        vd = _batched_vq_relF(zx["ZG"], v_sphere_padded(zx), vd_ref)
+        log("makeVq_vs_disk_Vqmunu_allq_max", float(np.max(vd)), 5e-6)
+    else:
+        _LOGGER.debug(
+            "    [gate] makeVq_vs_disk_Vqmunu_allq_max            "
+            "skipped (embedded low-G zeta_vq_lr shell; exact V_qmunu used directly)"
+        )
     # X^H X == C_q (torus convention) at q=0 — device Gram, k-CHUNK
     # accumulated (the host loop + serial-BLAS zgemm cost 13.7 s at 12×12;
     # the un-chunked X tensor would be nk·nb²·n_μ·16 B ≈ 14.7 GB at the
@@ -1222,6 +1727,9 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         _diagnostic_host_bound('prepare_coarse host mirrors',
                                32 * int(zx["nq"]) * n_mu * n_mu)
     assert np.max(np.abs(zx["qfr"][:, 2])) < 1e-12, "slab pipeline needs q_z=0"
+    use_bundle_vq_lr = (zx.get("zeta_source") == "bundle_vq_lr")
+    if fit_ecut is None and use_bundle_vq_lr and zx.get("vq_lr_e_cut_fit") is not None:
+        fit_ecut = float(zx["vq_lr_e_cut_fit"])
     degrees = lr_fit_degrees(zx, e_cut=fit_ecut) if degrees is None else degrees
     GS = lr_gset(zx, alpha)
     nG = int(GS.shape[1])
@@ -1250,10 +1758,11 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     # multiply the (possibly junk) stored ZG columns beyond ngk[q] to exact
     # zeros.  Superset slots outside the sphere map to the appended zero
     # column (slot ngkmax).
-    v_ref_all = v_sphere_padded(zx)
+    v_ref_all = None if use_bundle_vq_lr else v_sphere_padded(zx)
     v_lr_all = v_sphere_padded(zx, kind="slab_lr", alpha=alpha)
-    if ibz_plan is not None and int(v_ref_all.shape[0]) != nq_work:
-        v_ref_all = v_ref_all[src_rows]
+    if ibz_plan is not None and int(v_lr_all.shape[0]) != nq_work:
+        if v_ref_all is not None:
+            v_ref_all = v_ref_all[src_rows]
         v_lr_all = v_lr_all[src_rows]
     idx_all = np.empty((nq_work, int(GS_work.shape[1])), dtype=np.int64)
     n_out = 0
@@ -1289,7 +1798,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     def _chunk_parts(nb):
         rooms = (shared_device_room("BSE V(q) coarse eigh"),
                  int(shared_device_room("BSE V(q) coarse GEMM")))
-        key = (nb, *map(memory.bucket, rooms))
+        key = (nb, use_bundle_vq_lr, *map(memory.bucket, rooms))
         if key not in _chunk_programs:
             fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu,
                                 batched_route=distrib_la_batched_route,
@@ -1300,30 +1809,61 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu),
                       "prepare_coarse.face_S")
 
-            @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
-            def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b):
-                if gpad > ngkmax:
-                    ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
-                    v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
-                    v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
-                ZG = jax.lax.with_sharding_constraint(ZGq, face3)
-                ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
-                # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-                lam_max = lam.max(axis=1, keepdims=True)
-                denom = lam ** 2 + (eps_tik * lam_max) ** 2
-                g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
-                S = mm(R * g[:, None, :], R, transb="C")
-                Sc = jnp.conj(S)
-                # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
-                V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
-                V_SRc = mm(mm(Sc, V_delta), Sc)
-                zt = mm(S, ZG)
-                zt_ext = jnp.concatenate(
-                    [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
-                ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
-                qG = qfr_b[:, None, :] + GS_f[None, :, :]
-                ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
-                return S, V_SRc, ph * ztg
+            if use_bundle_vq_lr:
+                @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
+                def split(lam, R, ZGq, V_ref_b, v_lr, idx, qfr_b):
+                    if gpad > ngkmax:
+                        ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
+                        v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
+                    ZG = jax.lax.with_sharding_constraint(ZGq, face3)
+                    live_mu = jnp.arange(n_mu) < n_mu_logical
+                    ZG = jnp.where(live_mu[None, :, None], ZG, 0)
+                    V_ref_b = jnp.where(
+                        live_mu[None, :, None] & live_mu[None, None, :],
+                        V_ref_b.astype(ZG.dtype), 0,
+                    )
+                    # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
+                    lam_max = lam.max(axis=1, keepdims=True)
+                    denom = lam ** 2 + (eps_tik * lam_max) ** 2
+                    g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
+                    S = mm(R * g[:, None, :], R, transb="C")
+                    Sc = jnp.conj(S)
+                    # Exact bare V_qmunu minus low-G slab shell V_LR (q=0 G=0 already 0 in both).
+                    V_lr = mm(jnp.conj(ZG) * v_lr[:, None, :], ZG, transb="T")
+                    V_delta = V_ref_b - V_lr
+                    V_SRc = mm(mm(Sc, V_delta), Sc)
+                    zt = mm(S, ZG)
+                    zt_ext = jnp.concatenate(
+                        [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
+                    ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
+                    qG = qfr_b[:, None, :] + GS_f[None, :, :]
+                    ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+                    return S, V_SRc, ph * ztg
+            else:
+                @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
+                def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b):
+                    if gpad > ngkmax:
+                        ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
+                        v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
+                        v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
+                    ZG = jax.lax.with_sharding_constraint(ZGq, face3)
+                    ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
+                    # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
+                    lam_max = lam.max(axis=1, keepdims=True)
+                    denom = lam ** 2 + (eps_tik * lam_max) ** 2
+                    g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
+                    S = mm(R * g[:, None, :], R, transb="C")
+                    Sc = jnp.conj(S)
+                    # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
+                    V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
+                    V_SRc = mm(mm(Sc, V_delta), Sc)
+                    zt = mm(S, ZG)
+                    zt_ext = jnp.concatenate(
+                        [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
+                    ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
+                    qG = qfr_b[:, None, :] + GS_f[None, :, :]
+                    ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+                    return S, V_SRc, ph * ztg
 
             _chunk_programs[key] = (fplan, herm, split)
         return _chunk_programs[key]
@@ -1385,31 +1925,125 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     else:
         C_q_work = C_q
 
-    for q0 in range(0, nq_work, q_chunk_work):
-        sl = slice(q0, min(q0 + q_chunk_work, nq_work))
-        nb_lead = sl.stop - sl.start
-        fplan, herm, split = _chunk_parts(nb_lead)
-        c_in = C_q_work[sl]
-        if not isinstance(c_in, jax.Array):
-            c_in = device_put_process_local(np.asarray(c_in), face3)
-        lam, R = fplan.batched(herm(c_in))
-        S_b, V_b, F_b = split(
-            lam, R, _read_zg_rows(zx["ZG"], src_rows[sl], zg_sh, mesh_xy),
-            device_put_process_local(v_ref_all[sl], rep),
-            device_put_process_local(v_lr_all[sl], rep),
-            device_put_process_local(idx_all[sl], rep),
-            device_put_process_local(qfr_work[sl], rep))
-        if ibz_plan is not None:
-            V_dev_chunks.append(V_b)
-            F_irr_chunks.append(F_b)
-            if keep_host_mirrors:
-                S_dev_chunks.append(S_b)
-        else:
-            if keep_host_mirrors:
-                S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
+    import contextlib
+    with contextlib.ExitStack() as _v_stack:
+        _v_mem = None
+        _v_rows = None
+        _v_io = None
+        _v_ds_dtype = None
+        if use_bundle_vq_lr:
+            kg_v = np.asarray(zx["kgrid"], dtype=np.int64)
+            ki_v = np.rint(qfr_work * kg_v[None, :]).astype(np.int64) % kg_v[None, :]
+            v_full_rows = (
+                (ki_v[:, 0] * kg_v[1] + ki_v[:, 1]) * kg_v[2] + ki_v[:, 2]
+            ).astype(np.int32)
+            if zx.get("Vqmunu") is not None:
+                _v_mem = zx["Vqmunu"]
+                if int(_v_mem.shape[0]) == nq_work and nq_work < nq_full:
+                    _v_rows = np.arange(nq_work, dtype=np.int32)
+                else:
+                    _v_rows = v_full_rows
             else:
+                from file_io.commit_state import open_h5_settled, rank0_read_payload
+                from file_io.restart_bundle import read_interaction
+                from file_io.slab_io import SlabIO
+
+                rst_path = str(zx["restart_file"])
+
+                def _probe_v():
+                    from symmetry_maps import dataset_q_storage, read_tables
+                    with open_h5_settled(rst_path, "r") as fh:
+                        if "V_qmunu" not in fh:
+                            raise ValueError(
+                                f"prepare_coarse: {rst_path} lacks V_qmunu required "
+                                "for zeta-free V_delta = V_qmunu - V_LR."
+                            )
+                        ds = fh["V_qmunu"]
+                        st = str(dataset_q_storage(ds))
+                        q_irr_v = None
+                        if st == "ibz":
+                            q_irr_v = np.asarray(read_tables(fh, "V_qmunu").q_irr_frac, dtype=np.float64)
+                        return tuple(int(s) for s in ds.shape), np.dtype(ds.dtype), st, q_irr_v
+
+                v_shape, v_dtype, v_storage, v_q_irr = rank0_read_payload(
+                    rst_path, stage="vq_interp.prepare_coarse.probe_v",
+                    read=_probe_v, mesh=mesh_xy,
+                )
+                ibz_direct = (
+                    v_storage == "ibz"
+                    and len(v_shape) == 3
+                    and int(v_shape[0]) == nq_work
+                    and v_q_irr is not None
+                    and v_q_irr.shape == qfr_work.shape
+                    and float(np.max(np.abs((v_q_irr - qfr_work) - np.rint(v_q_irr - qfr_work)))) < 1e-10
+                )
+                if ibz_direct:
+                    _v_io = _v_stack.enter_context(SlabIO(rst_path, mode="r", mesh=mesh_xy))
+                    _v_ds_dtype = v_dtype
+                    _v_rows = np.arange(nq_work, dtype=np.int32)
+                elif v_storage != "ibz" and len(v_shape) == 3 and int(v_shape[0]) == nq_full:
+                    _v_io = _v_stack.enter_context(SlabIO(rst_path, mode="r", mesh=mesh_xy))
+                    _v_ds_dtype = v_dtype
+                    _v_rows = v_full_rows
+                else:
+                    _v_mem = read_interaction(rst_path, "bare", mesh_xy)
+                    _v_rows = v_full_rows
+
+        def _get_v_ref_chunk(sl_q):
+            if _v_mem is not None:
+                rows_q = _v_rows[sl_q]
+                if isinstance(_v_mem, jax.Array):
+                    return _take_axis0_sharded_fn(mesh_xy, P(None, "x", "y"))(
+                        _v_mem, device_put_process_local(rows_q, rep))
+                return device_put_process_local(np.asarray(_v_mem[rows_q], dtype=np.complex128), face3)
+            rows_q = np.asarray(_v_rows[sl_q], dtype=np.int64).ravel()
+            nb_q = int(rows_q.size)
+            if np.array_equal(rows_q, np.arange(int(rows_q[0]), int(rows_q[0]) + nb_q)):
+                return _v_io.read_slab(
+                    "V_qmunu", shape=(nb_q, n_mu, n_mu), dtype=_v_ds_dtype,
+                    offset=(int(rows_q[0]), 0, 0), mesh=mesh_xy,
+                    partition_spec=P(None, "x", "y"),
+                )
+            parts = [
+                _v_io.read_slab(
+                    "V_qmunu", shape=(1, n_mu, n_mu), dtype=_v_ds_dtype,
+                    offset=(int(r), 0, 0), mesh=mesh_xy,
+                    partition_spec=P(None, "x", "y"),
+                )
+                for r in rows_q
+            ]
+            return _concat_axis0_fn(face3)(*parts)
+
+        for q0 in range(0, nq_work, q_chunk_work):
+            sl = slice(q0, min(q0 + q_chunk_work, nq_work))
+            nb_lead = sl.stop - sl.start
+            fplan, herm, split = _chunk_parts(nb_lead)
+            c_in = C_q_work[sl]
+            if not isinstance(c_in, jax.Array):
+                c_in = device_put_process_local(np.asarray(c_in), face3)
+            lam, R = fplan.batched(herm(c_in))
+            v_ref_arg = (
+                _get_v_ref_chunk(sl)
+                if use_bundle_vq_lr
+                else device_put_process_local(v_ref_all[sl], rep)
+            )
+            S_b, V_b, F_b = split(
+                lam, R, _read_zg_rows(zx["ZG"], src_rows[sl], zg_sh, mesh_xy),
+                v_ref_arg,
+                device_put_process_local(v_lr_all[sl], rep),
+                device_put_process_local(idx_all[sl], rep),
+                device_put_process_local(qfr_work[sl], rep))
+            if ibz_plan is not None:
                 V_dev_chunks.append(V_b)
-            save_fit_columns(sl, F_b)
+                F_irr_chunks.append(F_b)
+                if keep_host_mirrors:
+                    S_dev_chunks.append(S_b)
+            else:
+                if keep_host_mirrors:
+                    S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
+                else:
+                    V_dev_chunks.append(V_b)
+                save_fit_columns(sl, F_b)
 
     stencil_sh = _ns(mesh_xy, P(None, "x", "y"), (nq_full, n_mu, n_mu),
                      "prepare_coarse.V_SRc")
@@ -2069,11 +2703,11 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
     # counts (MoS2 8v+8c: a 56.58 GiB XHX; 1496 centroids on 16 GPU: 58 GB).
     # Off, the coarse fit still runs and the driver's physical on-grid
     # htransform gate still validates.
-    if zeta_file is None:
-        zeta_file = os.path.join(os.path.dirname(restart_file), "zeta_q.h5")
     # ``mesh_xy`` reaches the ζ reader so ``prepare_coarse``'s q-chunk
     # read is a per-rank SlabIO hyperslab rather than a whole-chunk host
-    # read on every rank. An unavailable sharded transport refuses.
+    # read on every rank.  Passing ``zeta_file=None`` prefers embedded
+    # ``zeta_vq_lr`` in ``restart_file`` and falls back to sibling ``zeta.h5``
+    # / ``zeta_q.h5`` only for pre-1.0 bundles.
     zx = read_vq_payload(restart_file, zeta_file, mesh=mesh_xy,
                           log_fn=log_fn, input_file=input_file, require_slab=False,
                           require_full_bz_zeta=False,
@@ -2220,36 +2854,36 @@ def run_nulls(zx, prep, des, coeffs):
 # The only all-r result is already compressed to the physical G sphere and
 # μ-sharded over all P.
 
-def read_zeta_fit_provenance(zeta_file: str) -> dict | None:
-    """The producer's ζ-fit stamp off ``zeta_q.h5``; ``None`` if absent.
+def read_zeta_fit_provenance(zeta_file: str | None) -> dict | None:
+    """The producer's ζ-fit stamp off ``zeta.h5``/``zeta_q.h5`` or ``interactions.h5``; ``None`` if absent.
 
-    ``isdf_header/fit_provenance`` is a JSON string written by
-    ``gw.gw_init._zeta_fit_provenance`` AFTER ``mark_zeta_done``, so its
-    presence means the ζ on disk is both complete and described.  THE BUNDLE
-    IS THE TRUTH: it records the conditioning knobs and the EXACT band windows the fit ran on, which is
-    what a refit reproducing that fit needs — the deck beside it may have
-    moved, and on a decoupled ``zeta_nband`` run the deck's band window is
-    not the ζ-fit window at all.
-
-    Scalar metadata through serial h5py
-    (:func:`file_io.restart_bundle.read_recorded_isdf_header`: the stamp does
-    not depend on the lattice the centroid rows lie on), safe on every rank
-    before any tensor moves — same contract as ``read_coulomb_policy_from_h5``.
+    Checks ``isdf_header/fit_provenance`` (legacy/standalone zeta file) first,
+    then ``zeta_fit_provenance`` embedded in ``tmp/interactions.h5``.
     """
     import json
 
-    from file_io.restart_bundle import read_recorded_isdf_header
+    if not zeta_file:
+        return None
+    from file_io.restart_bundle import (
+        read_recorded_isdf_header,
+        read_zeta_fit_provenance_from_bundle,
+    )
     try:
         prov = read_recorded_isdf_header(zeta_file).fit_provenance
     except (OSError, KeyError, ValueError):
-        return None
-    if not prov:
-        return None
+        prov = None
+    if prov:
+        try:
+            out = json.loads(prov)
+        except ValueError:
+            out = None
+        if isinstance(out, dict):
+            return out
     try:
-        out = json.loads(prov)
-    except ValueError:
+        out_b = read_zeta_fit_provenance_from_bundle(zeta_file)
+    except (OSError, KeyError, ValueError):
         return None
-    return out if isinstance(out, dict) else None
+    return out_b if isinstance(out_b, dict) else None
 
 
 def _zeta_solve_of(prov: dict, zeta_file: str) -> tuple[str, float]:
@@ -2532,11 +3166,21 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
     # tests/known_failures/2026-08-11-narrowed-zeta-window-clears-fh-and-the-\
     # tile-null-still-refuses.md), so the fit stamp is read first and the run
     # refuses here rather than after the htransform.
-    _prov = read_zeta_fit_provenance(zx["zeta_file"])
+    from file_io.restart_bundle import read_zeta_fit_provenance_from_bundle
+
+    _prov = zx.get("zeta_fit_provenance")
+    _prov_src = zx.get("restart_file") or zx.get("zeta_file") or "<restart_bundle>"
+    if _prov is None and zx.get("restart_file"):
+        _prov = read_zeta_fit_provenance_from_bundle(zx["restart_file"], mesh=mesh_xy)
+        if _prov is not None:
+            _prov_src = zx["restart_file"]
+    if _prov is None and zx.get("zeta_file"):
+        _prov = read_zeta_fit_provenance(zx["zeta_file"])
+        _prov_src = zx["zeta_file"]
     if _prov is None:
         raise SystemExit(
-            f"exciton_bands --vq-mode=refit: {zx['zeta_file']} carries no "
-            f"``isdf_header/fit_provenance``, so the ζ solve it was fitted "
+            f"exciton_bands --vq-mode=refit: {_prov_src} carries no "
+            f"``zeta_fit_provenance`` / ``isdf_header/fit_provenance``, so the ζ solve it was fitted "
             f"with — charge_zeta_solve, zeta_rcond — is unknown. "
             f"The refit re-solves the SAME system at the target Q and must "
             f"use the SAME solve: a plain ridged Cholesky keeps the near-null "
@@ -2544,11 +3188,11 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             f"quadratic in them.  The stamp is written by gw.gw_init after "
             f"the fit completes; re-run the ζ fit to get a stamped file, or "
             f"use --vq-mode=ongrid, which needs no refit.")
-    _zeta_solve = _zeta_solve_of(_prov, zx["zeta_file"])
+    _zeta_solve = _zeta_solve_of(_prov, _prov_src)
     log_fn(f"  [refit] ζ solve = THE PRODUCER'S: {_zeta_solve[0]} at "
            f"zeta_rcond={_zeta_solve[1]:.3e} "
-           f"(read from {os.path.basename(zx['zeta_file'])} "
-           f"isdf_header/fit_provenance, not from the deck)")
+           f"(read from {os.path.basename(str(_prov_src))} "
+           f"fit_provenance, not from the deck)")
     params = read_lorrax_input(input_file)
     (wfn, sym, meta, _, basis, enk_sigma) = initialize_wfns(
         input_file, params, log_fn, mesh_xy=mesh_xy,
@@ -2614,7 +3258,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
                 f"exciton_bands --refit-window=zeta: the deck's band window "
                 f"[{band_range[0]}, {band_range[1]}) (nelec−nval, nelec+ncond) "
                 f"is not the window the producer fitted ζ on, which "
-                f"{os.path.basename(zx['zeta_file'])}'s fit_provenance records "
+                f"{os.path.basename(str(_prov_src))}'s fit_provenance records "
                 f"as [{_zw[0]}, {_zw[1]}).  The refit reproduces the "
                 f"producer's ζ from the pair densities of the producer's "
                 f"window, so it has to BE that window.  Set the deck's "

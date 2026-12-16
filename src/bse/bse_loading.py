@@ -16,6 +16,10 @@ from runtime.padding import padded_mu_extent
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     resolve_band_window)
 
+from .bse_deck import (
+    resolve_dipole_path,
+    resolve_qp_rotations_file,
+)
 from .bse_densify import (_interpolate_bse_data_to_grid,
                           _read_lorrax_input_quietly, _resolve_kgrid_fine,
                           _resolve_kgrid_fine_shift,
@@ -389,12 +393,28 @@ def load_bse_data_from_restart_sharded(
     ):
         raise FileNotFoundError(
             f"GATE bse_missing_eqp: eqp_corrections file not found: {eqp_file}")
-    if qp_rotations_file is not None and not rank0_read_payload(
-        qp_rotations_file, stage="bse_loading.qp_rot.isfile",
-        read=lambda: os.path.isfile(qp_rotations_file), mesh=mesh_xy,
-    ):
-        raise FileNotFoundError(
-            f"GATE bse_missing_qp_rotations: qp_rotations_file not found: {qp_rotations_file}")
+    if qp_rotations_file is not None:
+        _qp_dir = (
+            os.path.dirname(os.path.abspath(input_file))
+            if input_file is not None
+            else os.path.dirname(os.path.abspath(qp_rotations_file))
+        )
+        qp_rotations_file = resolve_qp_rotations_file(
+            _qp_dir, qp_rotations_file, mesh=mesh_xy,
+        )
+        if not rank0_read_payload(
+            qp_rotations_file, stage="bse_loading.qp_rot.isfile",
+            read=lambda: os.path.isfile(qp_rotations_file), mesh=mesh_xy,
+        ):
+            raise FileNotFoundError(
+                f"GATE bse_missing_qp_rotations: qp_rotations_file not found: {qp_rotations_file}")
+    if velocity_file is not None:
+        _dip_dir = (
+            os.path.dirname(os.path.abspath(input_file))
+            if input_file is not None
+            else os.path.dirname(os.path.abspath(velocity_file))
+        )
+        velocity_file, _ = resolve_dipole_path(_dip_dir, velocity_file, mesh=mesh_xy)
     if exchange_channel is None:
         exchange_channel = "singlet"
         if input_file is not None and rank0_read_payload(

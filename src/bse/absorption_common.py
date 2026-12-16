@@ -993,6 +993,214 @@ def _deck_wfn_fingerprint(wfn_path, *, wfn=None):
         return wfn_fingerprint(_wfn)
 
 
+@lru_cache(maxsize=16)
+def _onebody_dipole_delta_program(mesh_xy, nr: int, nc: int, from_energies: bool):
+    """Selected E_row - E_col with inert carrier slots for ``onebody.h5`` ``/dipole``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    def _delta(a, b):
+        d = a[:, :, None] - b[:, None, :] if from_energies else a
+        live = ((jnp.arange(d.shape[1])[None, :, None] < nr)
+                & (jnp.arange(d.shape[2])[None, None, :] < nc))
+        return jnp.where(live, d, jnp.inf)
+
+    return jax.jit(_delta, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+
+
+@lru_cache(maxsize=16)
+def _onebody_conj_transpose_yx_to_xy_program(mesh_xy):
+    """Zero-collective Hermitian transpose ``P(None, None, 'y', 'x') -> P(None, None, 'x', 'y')``."""
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def _local(v_yx):
+        return jnp.conj(jnp.swapaxes(v_yx, -1, -2))
+
+    return jax.jit(shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=P(None, None, "y", "x"),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False,
+    ))
+
+
+def _dipole_pair_ints(value) -> tuple[int, int]:
+    arr = np.asarray(value)
+    if arr.shape != (2,) or not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError("dipole band ranges and carriers must be pairs of integers")
+    return (int(arr[0]), int(arr[1]))
+
+
+def read_dipole_metadata_compat(path, *, mesh=None) -> dict:
+    """Read dipole provenance and coverage attrs from ``onebody.h5`` (``/dipole``) or legacy ``dipole.h5``."""
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.dipole import require_dipole_format
+    from file_io.onebody import open_onebody_group
+
+    def _read():
+        with open_h5_settled(str(path), "r") as f:
+            grp, _ = open_onebody_group(f, "dipole")
+            attrs = dict(grp.attrs)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
+            attrs["stored_band_rows"] = int(sh[-2])
+            attrs["stored_bands"] = int(sh[-1])
+        require_dipole_format(attrs, dipole_path=path)
+        return attrs
+
+    return rank0_read_payload(
+        str(path), stage="bse.read_dipole_metadata", read=_read, mesh=mesh,
+    )
+
+
+def load_dipole_h5_compat(
+    path: str | Path,
+    *,
+    wfn_path,
+    mesh_xy,
+    band_rows=None,
+    band_cols=None,
+    band_shape=None,
+    sym=None,
+):
+    """Load a selected dipole window from ``onebody.h5`` (``/dipole``) or legacy ``dipole.h5``."""
+    from file_io.onebody import detect_slab_group, open_onebody_group
+
+    slab_grp = detect_slab_group(path, "dipole", mesh=mesh_xy)
+    if not slab_grp:
+        from file_io.restart_bundle import load_dipole_h5
+        return load_dipole_h5(
+            path, wfn_path=wfn_path, mesh_xy=mesh_xy,
+            band_rows=band_rows, band_cols=band_cols, band_shape=band_shape, sym=sym,
+        )
+
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.dipole import (
+        BAND_ENERGIES_DATASET,
+        DIPOLE_BAND_ROWS_ATTR,
+        LEGACY_DELTA_E_DATASET,
+        require_dipole_bands,
+        require_dipole_basis,
+        require_dipole_format,
+    )
+    from file_io.slab_io import SlabIO
+    from runtime.padding import padded_axis
+
+    del sym
+
+    def _read_meta():
+        if not Path(path).is_file():
+            raise FileNotFoundError(
+                f"dipole file {path!s} not found; build onebody.h5 or dipole.h5 from the deck's WFN"
+            )
+        with open_h5_settled(str(path), "r") as f:
+            grp, _ = open_onebody_group(f, "dipole")
+            at = dict(grp.attrs)
+            require_dipole_format(at, dipole_path=path)
+            require_dipole_basis(at, dipole_path=path, wfn_path=wfn_path)
+            sh = tuple(int(s) for s in grp["dipole_cart"].shape)
+            if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+                raise ValueError(
+                    f"{path}: /dipole/dipole_cart must be (3, nk, nb_rows, nb) with "
+                    f"1 <= nb_rows <= nb, got {sh}"
+                )
+            _, nk_l, nb_rows_l, nb_l = sh
+            if DIPOLE_BAND_ROWS_ATTR in at:
+                attr_rows = int(np.asarray(at[DIPOLE_BAND_ROWS_ATTR]).reshape(-1)[0])
+                if attr_rows != nb_rows_l:
+                    raise ValueError(
+                        f"{path}: {DIPOLE_BAND_ROWS_ATTR} attr ({attr_rows}) disagrees "
+                        f"with /dipole/dipole_cart row axis ({nb_rows_l})"
+                    )
+            r_pair = _dipole_pair_ints((0, nb_rows_l) if band_rows is None else band_rows)
+            c_pair = _dipole_pair_ints((0, nb_l) if band_cols is None else band_cols)
+            for window in (r_pair, c_pair):
+                require_dipole_bands(at, nb_l, *window, dipole_path=path,
+                                     where="selected dipole window")
+            herm_transpose = False
+            if r_pair[1] > nb_rows_l:
+                if c_pair[1] <= nb_rows_l:
+                    herm_transpose = True
+                else:
+                    raise ValueError(
+                        f"GATE dipole_band_window: {path!s} stores rectangular "
+                        f"rows [0,{nb_rows_l}) x cols [0,{nb_l}); requested "
+                        f"window rows={r_pair}, cols={c_pair} is not covered "
+                        "directly or by Hermiticity."
+                    )
+            has_e = BAND_ENERGIES_DATASET in grp
+            e_name = BAND_ENERGIES_DATASET if has_e else LEGACY_DELTA_E_DATASET
+            expected = (nk_l, nb_l) if has_e else (nk_l, nb_l, nb_l)
+            if e_name not in grp or tuple(grp[e_name].shape) != expected:
+                raise ValueError(f"{path}: /dipole/{e_name} must have shape {expected}")
+            return (at, nk_l, nb_rows_l, nb_l, r_pair, c_pair, has_e, e_name, herm_transpose)
+
+    (attrs, nk, nb_rows_file, nb, rows, cols,
+     has_energies, energy_name, herm_transpose) = rank0_read_payload(
+        str(path), stage="bse.load_dipole_onebody/meta", read=_read_meta, mesh=mesh_xy,
+    )
+    nr, nc = rows[1] - rows[0], cols[1] - cols[0]
+    spec = P(None, None, "x", "y")
+    carriers = tuple(
+        int(padded_axis(n, mesh_xy, name="dipole band window", spec=spec, axis=i + 2).carrier)
+        for i, n in enumerate((nr, nc))
+    )
+    rp, cp = carriers if band_shape is None else _dipole_pair_ints(band_shape)
+    if rp < nr or cp < nc or rp % int(mesh_xy.shape["x"]) or cp % int(mesh_xy.shape["y"]):
+        raise ValueError("dipole band_shape must cover the selected window and tile its X/Y axes")
+    with SlabIO(path, mode="r", mesh=mesh_xy, group=slab_grp) as io:
+        if herm_transpose:
+            dip_raw = io.read_slab(
+                "dipole_cart",
+                shape=(3, nk, cp, rp),
+                offset=(0, 0, cols[0], rows[0]),
+                valid_shape=(3, nk, nc, nr),
+                dtype=np.complex128,
+                partition_spec=P(None, None, "y", "x"),
+            )
+            velocity = _onebody_conj_transpose_yx_to_xy_program(mesh_xy)(dip_raw)
+            if isinstance(dip_raw, jax.Array) and not dip_raw.is_deleted():
+                dip_raw.delete()
+            del dip_raw
+        else:
+            velocity = io.read_slab(
+                "dipole_cart",
+                shape=(3, nk, rp, cp),
+                offset=(0, 0, rows[0], cols[0]),
+                valid_shape=(3, nk, nr, nc),
+                dtype=np.complex128,
+                partition_spec=spec,
+            )
+        if has_energies:
+            er = io.read_slab(
+                energy_name, shape=(nk, rp), offset=(0, rows[0]),
+                valid_shape=(nk, nr), dtype=np.float64, partition_spec=P(None, "x"),
+            )
+            ec = io.read_slab(
+                energy_name, shape=(nk, cp), offset=(0, cols[0]),
+                valid_shape=(nk, nc), dtype=np.float64, partition_spec=P(None, "y"),
+            )
+            delta = _onebody_dipole_delta_program(mesh_xy, nr, nc, True)(er, ec)
+        else:
+            delta = io.read_slab(
+                energy_name, shape=(nk, rp, cp), offset=(0, rows[0], cols[0]),
+                valid_shape=(nk, nr, nc), dtype=np.float64, partition_spec=P(None, "x", "y"),
+            )
+            delta = _onebody_dipole_delta_program(mesh_xy, nr, nc, False)(delta, None)
+    attrs.update(
+        nbands=int(attrs["nbands"]), nk=int(nk),
+        band_rows=rows, band_cols=cols, stored_bands=int(nb),
+        stored_band_rows=int(nb_rows_file),
+    )
+    return velocity, delta, attrs
+
+
 def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):
     """``(d_alpha, de_cv)`` of the BSE window ``data`` solves: THE dipole source.
 
@@ -1047,21 +1255,20 @@ def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):
         return d, de
     from file_io.dipole import (require_dipole_k_grid,
                                 require_dipole_wfn_fingerprint)
-    from file_io.restart_bundle import load_dipole_h5, read_dipole_metadata
-    attrs = read_dipole_metadata(dipole_file)
+    mesh = data["psi_c_X"].sharding.mesh
+    attrs = read_dipole_metadata_compat(dipole_file, mesh=mesh)
     require_dipole_k_grid(
         attrs, int(data["nkx"]) * int(data["nky"]) * int(data["nkz"]),
         dipole_path=dipole_file)
     require_dipole_wfn_fingerprint(attrs, dipole_path=dipole_file,
                                    wfn_path=wfn_path,
                                    want=_deck_wfn_fingerprint(wfn_path, wfn=wfn))
-    mesh = data["psi_c_X"].sharding.mesh
     nc, nv = int(data["n_cond"]), int(data["n_val"])
     output_shape = int(data["n_cond_pad"]), int(data["n_val_pad"])
     qp = data.get("qp_rotation")
     rows = (n_occ, n_occ + nc) if qp is None else qp["band_range"]
     cols = (n_occ - nv, n_occ) if qp is None else qp["band_range"]
-    velocity, delta, attrs = load_dipole_h5(
+    velocity, delta, attrs = load_dipole_h5_compat(
         dipole_file, wfn_path=wfn_path, mesh_xy=mesh,
         band_rows=rows, band_cols=cols,
         band_shape=output_shape if qp is None else None)

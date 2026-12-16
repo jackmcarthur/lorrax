@@ -192,7 +192,7 @@ def _load_deps():
     from common.report_blocks import Setting
     from common.scientific_output import abs_path, band_range, policy
     from distrib_la import eigh_local, mesh_key as _mesh_key
-    from file_io.restart_bundle import _find_restart_file
+    from .bse_deck import find_restart_file as _find_restart_file
     from .bse_davidson_helpers import payload_w_r
     from .bse_stack_matvec import maybe_real_w_r
     from .bse_head import head_shifted_eps_c
@@ -1173,10 +1173,10 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         sh_v_xy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
         v_slice_key = ("v_x_vy_slice", _mesh_key(mesh_xy))
         if v_slice_key not in _EXB_KERNELS:
-            _EXB_KERNELS[v_slice_key] = jax.jit(
-                lambda pv: lax.with_sharding_constraint(pv, sh_v_xy),
-                out_shardings=sh_v_xy,
-            )
+            def _reshard_v_xy(pv):
+                return lax.with_sharding_constraint(pv, sh_v_xy)
+
+            _EXB_KERNELS[v_slice_key] = jax.jit(_reshard_v_xy, out_shardings=sh_v_xy)
         psi_v_X_vY = None if has_partner else _EXB_KERNELS[v_slice_key](psi_v_X)
         extra_args = ((M_Q,) if has_head else ()) + (
             (partner["psi_vQ_X"], partner["psi_vQ_Y"], partner["eps_vQ"])
@@ -1577,18 +1577,21 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     quadratic in ``d``, so an older operator would enter at full strength.
     """
     _load_deps()
-    from .absorption_common import build_dipole_vector_bse
+    from .absorption_common import build_dipole_vector_bse, load_dipole_h5_compat
+    from .bse_deck import resolve_dipole_path
     from common.collectives import gather_to_host
-    from file_io.restart_bundle import (load_dipole_h5)
     from .bse_io import resolve_n_occ
     from .bse_window import _parse_wfn_path
 
-    path = args.dipole if getattr(args, "dipole", None) else \
-        os.path.join(os.path.dirname(os.path.abspath(args.input)), "dipole.h5")
+    path, _ = resolve_dipole_path(
+        os.path.dirname(os.path.abspath(args.input)),
+        getattr(args, "dipole", None),
+        mesh=mesh_xy,
+    )
     n_occ = resolve_n_occ(None, input_file=args.input)
     wfn_path = _parse_wfn_path(args.input)
-    # P0-10b: Authenticate dipole.h5 WFN fingerprint, k-grid, band window, and
-    # velocity operator (skip_vnl=False) unconditionally via authenticate_dipole_h5.
+    # P0-10b: Authenticate onebody.h5 (/dipole) or dipole.h5 WFN fingerprint,
+    # k-grid, band window, and velocity operator (skip_vnl=False) unconditionally.
     from file_io.dipole import authenticate_dipole_h5
     from wfn_loader import WfnLoader as _DipWfnLoader
     with _DipWfnLoader(wfn_path) as _dip_wfn:
@@ -1604,7 +1607,7 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
             mesh=mesh_xy,
             where="bse.exciton_bands head dipoles",
         )
-    velocity, deltaE, attrs = load_dipole_h5(
+    velocity, deltaE, attrs = load_dipole_h5_compat(
         path, wfn_path=wfn_path, mesh_xy=mesh_xy,
         band_rows=(n_occ, n_occ + n_cond), band_cols=(n_occ - n_val, n_occ),
         band_shape=(nc_pad, nv_pad))
@@ -2019,17 +2022,33 @@ def apply_q_per_segment(params, q_per_segment, log=log.debug) -> int:
 def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     """Check exchange storage before constructing the path wavefunctions.
 
-    Interpolation consumes full-BZ ζ rows; refit uses the stored fit metadata
-    and permits IBZ rows. Inspect only scalar/header counts here, leaving the
-    existing payload and fit-identity gates with their owners.
+    LORRAX 1.0 embeds ``zeta_vq_lr`` (for 2D-slab ``interp``) and lightweight
+    zeta-fit metadata ``r_mu_fft_idx`` / ``zeta_fit_provenance`` (for ``refit``)
+    directly in ``tmp/interactions.h5``, requiring ZERO ``zeta.h5`` on disk
+    (returning ``""``).  Pre-1.0 legacy bundles lacking embedded metadata fall
+    back to ``resolve_zeta_path(tmp_dir)`` (``zeta.h5`` or legacy ``zeta_q.h5``).
     """
     if "_load_deps" in globals():
         _load_deps()
     if vq_mode == "ongrid":
         return ""
     from file_io.commit_state import rank0_read_payload
-    path = os.path.join(os.path.dirname(os.path.abspath(restart_file)),
-                        "zeta_q.h5")
+    from file_io.paths import resolve_zeta_path
+    from file_io.restart_bundle import (
+        read_zeta_fit_metadata_from_bundle,
+        read_zeta_vq_lr_meta,
+    )
+
+    restart_str = os.fspath(restart_file)
+    if vq_mode == "interp":
+        if read_zeta_vq_lr_meta(restart_str) is not None:
+            return ""
+    elif vq_mode == "refit":
+        meta_fit = read_zeta_fit_metadata_from_bundle(restart_str)
+        if meta_fit.get("r_mu_fft_idx") is not None:
+            return ""
+
+    path = resolve_zeta_path(os.path.dirname(os.path.abspath(restart_str)))
     if rank0_read_payload(
         path, stage="exciton_bands.zeta.isfile",
         read=lambda: os.path.isfile(path),
@@ -2053,13 +2072,13 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
         if vq_mode == 'interp' and storage['n_q'] != full:
             ibz_v_ok = False
             if rank0_read_payload(
-                restart_file, stage="exciton_bands.restart.isfile",
-                read=lambda: os.path.isfile(restart_file),
+                restart_str, stage="exciton_bands.restart.isfile",
+                read=lambda: os.path.isfile(restart_str),
             ):
                 try:
                     from file_io.commit_state import open_h5_settled
                     from symmetry_maps import dataset_q_storage
-                    with open_h5_settled(restart_file, "r") as fh:
+                    with open_h5_settled(restart_str, "r") as fh:
                         if "V_qmunu" in fh:
                             st = dataset_q_storage(fh["V_qmunu"])
                             ibz_v_ok = (st == "ibz"
@@ -2078,22 +2097,25 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     prov = None
     try:
         from file_io import read_downfold_provenance
-        prov = read_downfold_provenance(restart_file)
+        prov = read_downfold_provenance(restart_str)
     except Exception as exc:                                   # noqa: BLE001
-        _LOGGER.debug("downfold provenance probe skipped: %s", exc)
+        if "_LOGGER" in globals():
+            _LOGGER.debug("downfold provenance probe skipped: %s", exc)
     nx, ny, nz = (int(v) for v in kgrid)
     raise SystemExit(
         f"exciton_bands: --vq-mode={vq_mode} builds the exchange tile at "
-        f"arbitrary Q using the stored zeta fit, and there is no "
-        f"{path}.\n"
+        f"arbitrary Q, but {os.path.basename(restart_str)} lacks embedded "
+        f"{'zeta_vq_lr' if vq_mode == 'interp' else 'r_mu_fft_idx / zeta_fit_provenance'} "
+        f"metadata and there is no {path}.\n"
         + ("  This bundle is a DOWNFOLD.  gw.downfold_cli transports zeta "
            "into the small basis (zeta_S = conj(T[q]) zeta_L) and writes it "
            "beside the bundle, so a bundle without one was either written "
            "before that existed or lacks its parent's zeta fit. Use "
            "--vq-mode=ongrid for the retained grid.\n"
            if prov is not None else
-           "  The GW run that wrote this bundle left no zeta_q.h5 beside it "
-           "(a moved tmp/, or a restart written without the fit).\n")
+           "  The GW run that wrote this legacy bundle left no zeta.h5 / zeta_q.h5 beside it "
+           "(re-run GW to embed zeta_vq_lr + fit metadata in tmp/interactions.h5, or backfill "
+           "zeta via restart=true + x_only).\n")
         + f"  --vq-mode=ongrid needs no zeta at all and is EXACT at every Q "
           f"that lands on the {nx}x{ny}x{nz} BSE grid.")
 
@@ -3058,18 +3080,16 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     if _cent_raw:
         _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
         _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
-    _zeta_p = str(zeta_path) if zeta_path else (
-        os.path.join(_in_dir, "zeta_q.h5")
-        if str(getattr(args, "vq_mode", "interp")) == "interp"
-        else ""
-    )
+    _zeta_p = str(zeta_path) if zeta_path else ""
     if _zeta_p and os.path.exists(_zeta_p):
         _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
     if getattr(args, "eqp", None):
         _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
                                     min_bands=_min_b, expected_nk=int(sym.nk_tot)))
     if getattr(args, "dipole", None):
-        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
+        from .bse_deck import resolve_dipole_path
+        _dip_p, _ = resolve_dipole_path(_in_dir, getattr(args, "dipole", None))
+        _specs.append(InputFileSpec("dipole matrix elements", str(_dip_p), kind="dipole",
                                     required=True, min_bands=_min_b,
                                     expected_nk=int(sym.nk_tot),
                                     expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
@@ -3147,9 +3167,10 @@ def _build_exb_file_rows(args, *, restart_file: str, wfn_name: str,
     if args.eqp:
         rows.append(("QP corrections", "read", args.eqp))
     if head_mbz:
-        dipole_path = (args.dipole if args.dipole else
-                       os.path.join(os.path.dirname(os.path.abspath(args.input)),
-                                    "dipole.h5"))
+        from .bse_deck import resolve_dipole_path
+        dipole_path, _ = resolve_dipole_path(
+            os.path.dirname(os.path.abspath(args.input)), args.dipole,
+        )
         rows.append(("dipole head tensor", "read", dipole_path))
     rows.append(("input deck", "read", args.input))
     return rows
@@ -3667,7 +3688,7 @@ def main(argv=None):
                 # is the slab-only half of vq_interp; the refit path fits ζ at the
                 # target Q from the htransform ψ and contracts it with the
                 # producer's own Coulomb entry point.  So this branch loads ζ and stops.
-                zx = vq_interp.read_vq_payload(restart_file, zeta_path,
+                zx = vq_interp.read_vq_payload(restart_file, zeta_path or None,
                                                 mesh=mesh_xy, log_fn=log, input_file=args.input,
                                                 require_slab=False,
                                                 require_full_bz_zeta=False,
@@ -3682,7 +3703,8 @@ def main(argv=None):
                         "which is the pointwise head this key would replace.")
             else:
                 vqm = vq_interp.build_vq_evaluator(
-                    restart_file, mesh_xy, n_rmu_pad, input_file=args.input, alpha=args.alpha,
+                    restart_file, mesh_xy, n_rmu_pad, zeta_file=(zeta_path or None),
+                    input_file=args.input, alpha=args.alpha,
                     eps_tik=args.eps_tik,
                     head_minibz_average=head_mbz, log_fn=log)
                 zx, prep = vqm.zx, vqm.prep
