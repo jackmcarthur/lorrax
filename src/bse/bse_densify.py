@@ -1025,10 +1025,11 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
 
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
-    is_downfolded = bool(downfolded) or (read_downfold_provenance(restart_file) is not None)
+    def _is_downfolded() -> bool:
+        return bool(downfolded) or (read_downfold_provenance(restart_file) is not None)
     lr = read_lr_channels(restart_file, mesh=mesh_xy)
     if lr is None:
-        if is_downfolded:
+        if _is_downfolded():
             raise ValueError(
                 f"GATE srlr_downfold: {restart_file} is a downfolded bundle with "
                 f"no W0_lr group; want: transported W0_lr matching N_mu_S={n_rmu}; "
@@ -1052,7 +1053,7 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         raise ValueError("srlr: the W0_lr rows are not W0's q wedge")
     _, n_L, n_file = lr["Ft"].shape
     if int(lr["n_mu_logical"]) != n_rmu:
-        if is_downfolded:
+        if _is_downfolded():
             raise ValueError(
                 f"GATE srlr_downfold: {restart_file} is a downfolded bundle whose "
                 f"W0_lr carries {lr['n_mu_logical']} centroids, but the bundle has "

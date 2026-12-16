@@ -1487,3 +1487,64 @@ def test_centroid_refine_zero_inline_jit_lambdas_and_helper_parity():
     rp.release_refine_caches()
     assert rp._jit_zeros.cache_info().currsize == 0
     assert rp._jit_slice_4d_k_b.cache_info().currsize == 0
+
+
+def test_w36_1_compile_cache_arm_and_writer_detect_no_60s_skew_cliff(tmp_path, monkeypatch):
+    """Wave 36.1 P0: _agree_cache_arm_ok and _detect_cache_writer_info must inherit
+    _STATE.compile_agreement_timeout_s (default 0 = unbounded heartbeat wait) instead
+    of a hardcoded 60 s deadline, and an explicit finite timeout on _agree_cache_arm_ok
+    must raise CompileAgreementError rather than silently split-braining arming."""
+    import ffi.common.broadcast as _bcast
+    from common import jax_compile_cache as jcc
+
+    seen_timeouts: list[tuple[str, int]] = []
+    orig_wait = _bcast.wait_for_key
+    orig_collect = _bcast.collect_rank_records
+
+    def _spy_wait(client, key, timeout_ms, *, what, pending=None):
+        seen_timeouts.append((f"wait:{what}", int(timeout_ms)))
+        return orig_wait(client, key, timeout_ms, what=what, pending=pending)
+
+    def _spy_collect(client, directory, n_proc, timeout_ms, *, what):
+        seen_timeouts.append((f"collect:{what}", int(timeout_ms)))
+        return orig_collect(client, directory, n_proc, timeout_ms, what=what)
+
+    monkeypatch.setattr(_bcast, "wait_for_key", _spy_wait)
+    monkeypatch.setattr(_bcast, "collect_rank_records", _spy_collect)
+    monkeypatch.setattr(jcc._STATE, "compile_agreement_timeout_s", 0.0)
+    monkeypatch.setattr(jcc, "_is_single_node_job", lambda _n: False)
+
+    # 1. Both _agree_cache_arm_ok and _detect_cache_writer_info pass timeout_ms=0 by default.
+    kv_arm = _FakeKV(n_ranks=2)
+    arm_res: dict[int, bool] = {}
+    t0 = threading.Thread(
+        target=lambda: arm_res.__setitem__(0, jcc._agree_cache_arm_ok(True, 0, 2, kv_arm)),
+    )
+    t1 = threading.Thread(
+        target=lambda: arm_res.__setitem__(1, jcc._agree_cache_arm_ok(True, 1, 2, kv_arm)),
+    )
+    t0.start(); t1.start()
+    t0.join(timeout=5.0); t1.join(timeout=5.0)
+    assert arm_res == {0: True, 1: True}
+
+    probe_dir = tmp_path / "probe_skew"
+    probe_dir.mkdir()
+    kv_scope = _FakeKV(n_ranks=2)
+    scope_res: dict[int, tuple] = {}
+    s0 = threading.Thread(
+        target=lambda: scope_res.__setitem__(0, jcc._detect_cache_writer_info(probe_dir, 0, 2, kv_scope)),
+    )
+    s1 = threading.Thread(
+        target=lambda: scope_res.__setitem__(1, jcc._detect_cache_writer_info(probe_dir, 1, 2, kv_scope)),
+    )
+    s0.start(); s1.start()
+    s0.join(timeout=5.0); s1.join(timeout=5.0)
+    assert scope_res[0] == (True, False, 0) and scope_res[1] == (False, False, 0)
+
+    assert len(seen_timeouts) >= 4
+    assert all(ms == 0 for _, ms in seen_timeouts), f"Hardcoded finite timeout leaked: {seen_timeouts}"
+
+    # 2. Explicit finite timeout on a stalled peer raises CompileAgreementError (never silent split-brain).
+    kv_stall = _FakeKV(n_ranks=2)
+    with pytest.raises(jcc.CompileAgreementError, match="refusing to disarm asymmetrically"):
+        jcc._agree_cache_arm_ok(True, 1, 2, kv_stall, kv_prefix="test/stall/v1", timeout_ms=30)

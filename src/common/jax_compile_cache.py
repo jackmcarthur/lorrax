@@ -802,7 +802,8 @@ _CACHE_ARM_KV = "lorrax/compile_cache/arm_ok/v1"
 
 
 def _agree_cache_arm_ok(local_ok: bool, proc_idx: int, n_proc: int,
-                        client, *, kv_prefix: str = _CACHE_ARM_KV) -> bool:
+                        client, *, kv_prefix: str = _CACHE_ARM_KV,
+                        timeout_ms: int | None = None) -> bool:
     """Exchange a 1-byte arming verdict across ranks before early return or probe.
 
     If ANY single rank failed to resolve/mkdir its cache directory, EVERY rank
@@ -811,8 +812,13 @@ def _agree_cache_arm_ok(local_ok: bool, proc_idx: int, n_proc: int,
     """
     if n_proc <= 1 or client is None:
         return bool(local_ok)
-    from ffi.common.broadcast import publish_rank_record, rank_records, wait_for_key
-    timeout_ms = 60_000
+    from ffi.common.broadcast import (
+        collect_rank_records, publish_rank_record, wait_for_key,
+    )
+    wait_ms = (
+        _timeout_ms(_STATE.compile_agreement_timeout_s)
+        if timeout_ms is None else int(timeout_ms)
+    )
     try:
         publish_rank_record(
             client, kv_prefix, proc_idx, n_proc,
@@ -820,18 +826,23 @@ def _agree_cache_arm_ok(local_ok: bool, proc_idx: int, n_proc: int,
         )
         verdict_key = f"{kv_prefix}/all_ok"
         if proc_idx == 0:
-            wait_for_key(
-                client, f"{kv_prefix}/complete", timeout_ms,
+            recs = collect_rank_records(
+                client, kv_prefix, n_proc, wait_ms,
                 what="compile-cache local arming status",
             )
-            recs = rank_records(client, kv_prefix, n_proc)
             all_ok = all(r == b"1" for r in recs)
             client.key_value_set_bytes(verdict_key, b"1" if all_ok else b"0")
             return all_ok
         return wait_for_key(
-            client, verdict_key, timeout_ms,
+            client, verdict_key, wait_ms,
             what="compile-cache arming agreement verdict",
         ) == b"1"
+    except TimeoutError as exc:
+        raise CompileAgreementError(
+            f"GATE cross_rank_compile_agreement: rank {proc_idx} timed out "
+            f"waiting for persistent compile-cache arming agreement ({exc}); "
+            "refusing to disarm asymmetrically while peers may still arm."
+        ) from exc
     except Exception:                                      # noqa: BLE001
         return False
 
@@ -857,7 +868,8 @@ def _is_single_node_job(n_proc: int) -> bool:
 
 
 def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
-                              client) -> tuple[bool, bool, int]:
+                              client, *,
+                              timeout_ms: int | None = None) -> tuple[bool, bool, int]:
     """Detect whether ``cache_path`` is shared across nodes or node-local in ONE KV exchange.
 
     Returns ``(is_cache_writer, is_node_local, node_writer_rank)`` where
@@ -873,9 +885,12 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
     if n_proc <= 1 or client is None or _is_single_node_job(n_proc):
         return (proc_idx == 0), False, 0
     from ffi.common.broadcast import (
-        publish_rank_record, rank_records, wait_for_key,
+        collect_rank_records, publish_rank_record, wait_for_key,
     )
-    timeout_ms = 60_000
+    wait_ms = (
+        _timeout_ms(_STATE.compile_agreement_timeout_s)
+        if timeout_ms is None else int(timeout_ms)
+    )
     probe_file = None
     try:
         if proc_idx == 0:
@@ -898,7 +913,7 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
                 f"{_CACHE_SCOPE_KV}/nonce", nonce.encode("ascii"))
         else:
             nonce_bytes = wait_for_key(
-                client, f"{_CACHE_SCOPE_KV}/nonce", timeout_ms,
+                client, f"{_CACHE_SCOPE_KV}/nonce", wait_ms,
                 what="compile-cache visibility probe nonce")
             if nonce_bytes == b"ERR":
                 return False, False, -1
@@ -926,11 +941,11 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             separators=(",", ":"),
         ).encode("utf-8")
         publish_rank_record(client, vis_dir, proc_idx, n_proc, rec_bytes)
-        wait_for_key(
-            client, f"{vis_dir}/complete", timeout_ms,
+        raw_recs = collect_rank_records(
+            client, vis_dir, n_proc, wait_ms,
             what="compile-cache visibility probe arrivals")
 
-        parsed = [json.loads(r.decode("utf-8")) for r in rank_records(client, vis_dir, n_proc)]
+        parsed = [json.loads(r.decode("utf-8")) for r in raw_recs]
         node_local = any(not item["s"] for item in parsed)
         if not node_local:
             is_writer = (proc_idx == 0)
