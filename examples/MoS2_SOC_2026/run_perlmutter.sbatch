@@ -23,8 +23,6 @@ set -euo pipefail
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
 
-RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
-
 # 1. Convert QE MoS2.save/ -> WFN.h5 + data-file-schema.xml (single WFN for everything)
 if [[ ! -f WFN.h5 ]]; then
     lorrax qe2wfn
@@ -33,22 +31,22 @@ fi
 # 2. Optional GN-PPM G0W0 run in gw_gnppm/
 (
     cd gw_gnppm
-    $RUN gw -i lorrax_gnppm.in
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax gw -i lorrax_gnppm.in
 )
 
 # 3. Full-frequency tangential G0W0 in gw_ff/ (feeds bands, downfold, and BSE)
 cd gw_ff
-$RUN gw -i lorrax_ff.in
-$RUN bands -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bands -i lorrax_ff.in
 cp bandstructure.dat bandstructure_qp.dat
-$RUN downfold -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax downfold -i lorrax_ff.in
 
 # 4. Optical BSE on 30x30x1 inside gw_ff/downfold/
 cd downfold
-$RUN bse
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bse
 
 # 5. Finite-Q exciton dispersion along G-K on 18x18x1
 cp lorrax.in lorrax_exb.in
 sed -i 's/kgrid_fine.*/kgrid_fine = [18, 18, 1]/' lorrax_exb.in
 sed -i 's/number_eigenvalues.*/number_eigenvalues = 16/' lorrax_exb.in
-$RUN exciton-bands -i lorrax_exb.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands -i lorrax_exb.in

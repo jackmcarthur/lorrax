@@ -76,24 +76,22 @@ With these defaults, `lorrax gw` includes the analytic $\bq\to 0$ head correctio
 On one 4×A100-80GB node (see `examples/MoS2_SOC_2026/run_perlmutter.sbatch`):
 
 ```bash
-RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"
-
 # Optional GN-PPM comparison:
-(cd gw_gnppm && $RUN gw -i lorrax_gnppm.in)
+(cd gw_gnppm && srun -N 1 -n 4 --gpus-per-node=4 lorrax gw -i lorrax_gnppm.in)
 
 # Full-frequency GW -> bands -> downfold -> BSE -> exciton bands:
 cd gw_ff
-$RUN gw -i lorrax_ff.in
-$RUN bands -i lorrax_ff.in
-$RUN downfold -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bands -i lorrax_ff.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax downfold -i lorrax_ff.in
 
 cd downfold
-$RUN bse
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bse
 
 cp lorrax.in lorrax_exb.in
 sed -i 's/kgrid_fine.*/kgrid_fine = [18, 18, 1]/' lorrax_exb.in
 sed -i 's/number_eigenvalues.*/number_eigenvalues = 16/' lorrax_exb.in
-$RUN exciton-bands -i lorrax_exb.in
+srun -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands -i lorrax_exb.in
 ```
 
 ## 4. Bands, downfolded BSE, and exciton dispersion {: #results }
@@ -142,9 +140,9 @@ Lowest 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ (top) and near-$\Gamm
 Because `lorrax gw` skips `tmp/zeta.h5` by default, backfill it inside `gw_ff/` using `lorrax_bgw_export.in` (`restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`), then export:
 
 ```bash
-$RUN gw     -i lorrax_bgw_export.in   # backfills tmp/zeta.h5 (682 MB)
-$RUN epsmat -i lorrax_bgw_export.in   # writes bgw_out/eps0mat.h5 + epsmat.h5
-$RUN bsemat -i lorrax_bgw_export.in   # writes bgw_out/bsemat.h5 (needs full-BZ ../WFN_co.h5)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw     -i lorrax_bgw_export.in   # backfills tmp/zeta.h5 (682 MB)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax epsmat -i lorrax_bgw_export.in   # writes bgw_out/eps0mat.h5 + epsmat.h5
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bsemat -i lorrax_bgw_export.in   # writes bgw_out/bsemat.h5 (needs full-BZ ../WFN_co.h5)
 ```
 
 ## 6. Measured Perlmutter timings {: #timings }

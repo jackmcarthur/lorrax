@@ -63,17 +63,17 @@ With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`p_tolerance =
 
 ## 3. Run the workflow {: #workflow }
 
-Convert `*.save/` on a login node, then set `RUN="srun -N 1 -n 4 --gpus-per-node=4 lorrax"` in your allocation:
+Convert `*.save/` on a login node, then run inside your GPU allocation:
 
 ```bash
-lorrax qe2wfn          # login node -> WFN.h5 + data-file-schema.xml
-$RUN gw                # -> eqp0.dat, eqp1.dat, sigma_mnk.h5, tmp/interactions.h5
-$RUN bands             # -> bandstructure.dat
-$RUN bse               # -> eigenvalues_b*.dat, absorption_b*_eh.dat
-$RUN exciton-bands     # finite-Q dispersion (after adding [bse] qpath)
+lorrax qe2wfn                                             # login node -> WFN.h5 + data-file-schema.xml
+srun -N 1 -n 4 --gpus-per-node=4 lorrax gw                # -> eqp0.dat, eqp1.dat, sigma_mnk.h5, tmp/interactions.h5
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bands             # -> bandstructure.dat
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bse               # -> eigenvalues_b*.dat, absorption_b*_eh.dat
+srun -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands     # finite-Q dispersion (after adding [bse] qpath)
 ```
 
-Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Because GW represents $W$ for hundreds of bands while BSE only spans a handful of valence and conduction bands, run `$RUN downfold` before large fine-grid BSEs (writing `downfold/tmp/interactions.h5` and `downfold/lorrax.in`), then run `$RUN bse` inside `downfold/`. For BerkeleyGW export (`lorrax epsmat`, `lorrax bsemat`), set `[gw] write_zeta = true`.
+Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Because GW represents $W$ for hundreds of bands while BSE only spans a handful of valence and conduction bands, run `srun -N 1 -n 4 --gpus-per-node=4 lorrax downfold` before large fine-grid BSEs (writing `downfold/tmp/interactions.h5` and `downfold/lorrax.in`), then run `srun -N 1 -n 4 --gpus-per-node=4 lorrax bse` inside `downfold/`. For BerkeleyGW export (`lorrax epsmat`, `lorrax bsemat`), set `[gw] write_zeta = true`.
 
 ## 4. Sizing GPU memory {: #memory }
 
