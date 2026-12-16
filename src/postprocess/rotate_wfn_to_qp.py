@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
         description='Rotate DFT wavefunctions to QP basis using GW/COHSEX rotation matrices.',
     )
     parser.add_argument('wfn_file', help='Input WFN.h5 file')
-    parser.add_argument('rotation_file', help='QP rotation file (qp_wfn_rotations.h5)')
+    parser.add_argument('rotation_file', help='QP rotation file (sigma_mnk.h5 with /qp_rotations, or legacy qp_wfn_rotations.h5)')
     parser.add_argument('--output', '-o', default=None,
                         help='Output file (default: WFN_qp.h5 in same directory as WFN.h5)')
     parser.add_argument('--quiet', '-q', action='store_true',
