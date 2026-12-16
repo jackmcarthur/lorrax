@@ -730,3 +730,45 @@ def test_bug12_file_io_paths_no_jax_import_and_rank0_broadcast_when_distributed(
     assert Path(paths_mod.resolve_v_bispinor_path(tdir, for_write=True)).name == "v_bispinor.h5"
     assert Path(paths_mod.resolve_interp_points_path(tmp_path, for_write=True)).name == "interp_points.dat"
     assert stages_called == []
+
+
+def test_input_preflight_reads_dipole_format_version_from_onebody_group(tmp_path):
+    """Canonical onebody.h5 stores dipole format_version=2 on /dipole (not root /); preflight must read grp.attrs."""
+    import h5py
+    from common.input_preflight import InputFileSpec, validate_input_files
+    from file_io.dipole import DIPOLE_FORMAT_ATTR, DIPOLE_FORMAT_VERSION
+
+    # 1. Canonical onebody.h5: /dipole has format_version=2, root / has only onebody_format_version=1.
+    ob_path = tmp_path / "onebody.h5"
+    with h5py.File(ob_path, "w") as h5:
+        h5.attrs["onebody_format_version"] = 1
+        h5.attrs["wfn_fingerprint"] = "deadbeef" * 8
+        grp = h5.create_group("dipole")
+        grp.attrs[DIPOLE_FORMAT_ATTR] = DIPOLE_FORMAT_VERSION
+        grp.attrs["prov_wfn_sha256"] = "deadbeef" * 8
+        grp.create_dataset("dipole_cart", data=np.zeros((3, 4, 8, 8), dtype=np.complex128))
+
+    rows = validate_input_files(
+        [
+            InputFileSpec(
+                role="dipoles",
+                path=str(ob_path),
+                kind="dipole",
+                expected_wfn_fingerprint="deadbeef" * 8,
+                min_bands=8,
+            )
+        ],
+        collective=False,
+    )
+    assert len(rows) == 1
+    assert "WFN ok" in rows[0].details
+
+    # 2. Legacy v1 dipole.h5 (no format_version stamp) is still refused.
+    old_dip = tmp_path / "dipole_v1.h5"
+    with h5py.File(old_dip, "w") as h5:
+        h5.create_dataset("dipole_cart", data=np.zeros((3, 4, 8, 8), dtype=np.complex128))
+    with pytest.raises(ValueError, match="GATE dipole_format_version"):
+        validate_input_files(
+            [InputFileSpec(role="dipoles", path=str(old_dip), kind="dipole")],
+            collective=False,
+        )

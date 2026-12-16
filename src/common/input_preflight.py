@@ -178,7 +178,7 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} has {nb} bands; want >= {sp.min_bands}", sp)
                 from file_io.dipole import DIPOLE_FORMAT_ATTR, DIPOLE_FORMAT_VERSION
-                _raw_fv = h5.attrs.get(DIPOLE_FORMAT_ATTR, 1)
+                _raw_fv = grp.attrs.get(DIPOLE_FORMAT_ATTR, h5.attrs.get(DIPOLE_FORMAT_ATTR, 1))
                 _fv = int(np.asarray(_raw_fv).reshape(-1)[0])
                 if _fv != DIPOLE_FORMAT_VERSION:
                     return f"format v{_fv} (want v{DIPOLE_FORMAT_VERSION})", _gate(
