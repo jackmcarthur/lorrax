@@ -275,10 +275,13 @@ def probe_preprocessing_state(
     run_dir = str(getattr(config, "input_dir", ".") or ".")
     wfn_path = str(getattr(config.paths, "wfn_file", os.path.join(run_dir, "WFN.h5")))
     bispinor = bool(getattr(config, "bispinor", False))
-    need_dipole = str(getattr(getattr(config, "head", None), "head_correction", "full")) != "off"
+    head_cfg = getattr(config, "head", None)
+    raw_hc = getattr(head_cfg, "correction", getattr(head_cfg, "head_correction", "full"))
+    need_dipole = str(getattr(raw_hc, "value", raw_hc)).strip().lower() != "off"
     is_qsgw = str(getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))).lower() == "self_consistent"
     nb_kin = min(int(wfn.nbands), int(wfn.nelec) + int(getattr(config, "ncond", 0) or 0))
-    nb_head = min(int(wfn.nbands), max(nb_kin, int(getattr(config, "number_bands", nb_kin) or nb_kin)))
+    nb_cfg = getattr(config, "nband", getattr(config, "number_bands", nb_kin))
+    nb_head = min(int(wfn.nbands), max(nb_kin, int(nb_cfg or nb_kin)))
     wfn_fp = None
     try:
         from common.parallel_transport import wfn_fingerprint_collective
@@ -290,10 +293,11 @@ def probe_preprocessing_state(
     def _probe_r0() -> dict[str, Any]:
         checks: list[dict[str, Any]] = []
         kgrid_t = tuple(int(v) for v in list(wfn.kgrid)[:3])
+        nk_ibz = int(getattr(sym, "nk_red", getattr(sym, "nk_ibz", 0)))
         checks.append(dict(
             key="wfn", label="Wavefunctions", path=wfn_path,
             disk_status=DiskStatus.DONE.value,
-            detail=f"{kgrid_t[0]}x{kgrid_t[1]}x{kgrid_t[2]} ({int(sym.nk_ibz)} IBZ), {int(wfn.nbands)} bands",
+            detail=f"{kgrid_t[0]}x{kgrid_t[1]}x{kgrid_t[2]} ({nk_ibz} IBZ), {int(wfn.nbands)} bands",
             action=PlannedAction.REUSE.value, required=True, mismatch_reason=None,
         ))
 

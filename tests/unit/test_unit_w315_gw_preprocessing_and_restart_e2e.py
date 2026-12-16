@@ -22,7 +22,6 @@ def _make_stub_wfn_and_sym(nbands: int = 8, nelec: int = 4, nk: int = 4, nk_ibz:
         energies=np.linspace(-1.0, 1.0, nk * nbands).reshape(1, nk, nbands),
     )
     sym = SimpleNamespace(
-        nk_ibz=nk_ibz,
         nk_red=nk_ibz,
         nk_tot=nk,
         trs_allowed=True,
