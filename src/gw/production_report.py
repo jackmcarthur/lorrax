@@ -2664,7 +2664,7 @@ class GWProductionReport(ProductionReport):
         need_eps0 = bool(head_on and not head_overridden and wcoul0_src == "epshead" and scr_src != "bgw_epsmat")
         dipole_exp = getattr(config.paths, "dipole_file", None)
         dipole_path, _ = _pick_onebody("dipole", dipole_exp, "dipole.h5")
-        if need_dipole or dipole_path:
+        if need_dipole or ("dipole_file" in raw_keys and dipole_exp):
             specs.append(InputFileSpec(
                 "dipole matrix elements", str(dipole_path), kind="dipole",
                 required=need_dipole, min_bands=b_prot,

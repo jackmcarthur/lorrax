@@ -1785,15 +1785,17 @@ def _resolve_downfold_qp_rotations_path(
     is_parent_qp_rotated: bool,
     wfn_is_matched_qp: bool,
     mesh_xy,
+    parent_is_qsgw: bool = False,
 ) -> str:
     """Resolve an authenticated ``sigma_mnk.h5`` (/qp_rotations) or legacy rotations file.
 
     * Explicit ``cfg.qp_rotations_file`` is always honoured (and refuses if lacking
       ``/qp_rotations``).
-    * When the parent bundle itself carries ``qp_wfn_stamp`` and the open WFN is
-      DFT (not ``WFN_qp.h5``), probes the parent run directory via
+    * When the parent bundle carries ``qp_wfn_stamp`` OR comes from a QSGW run
+      (``calculation = "qsgw"``) and the open WFN is DFT (not ``WFN_qp.h5``),
+      probes the parent run directory via
       :func:`file_io.paths.resolve_qp_rotations_path` + :func:`file_io.qp_wfn.has_qp_rotations`.
-    * Never silently auto-loads rotations for a plain DFT parent bundle.
+    * Never silently auto-loads rotations for a plain G0W0 DFT parent bundle.
     """
     from file_io.paths import resolve_qp_rotations_path
     from file_io.qp_wfn import has_qp_rotations
@@ -1811,7 +1813,7 @@ def _resolve_downfold_qp_rotations_path(
             )
         return abs_p
 
-    if is_parent_qp_rotated and not wfn_is_matched_qp:
+    if (is_parent_qp_rotated or parent_is_qsgw) and not wfn_is_matched_qp:
         src_dir = os.path.dirname(os.path.abspath(src))
         parent_run_dir = (
             os.path.dirname(src_dir) if os.path.basename(src_dir) == "tmp" else src_dir
@@ -2762,12 +2764,17 @@ def run_downfold(
             and int(wfn_qp_stamp.get("band_start", -1)) == int(parent_qp_stamp.get("band_start", -2))
             and int(wfn_qp_stamp.get("band_stop", -1)) == int(parent_qp_stamp.get("band_stop", -2))
         )
+        parent_is_qsgw = (
+            str(getattr(getattr(parent_gw_cfg, "qp_solver", None), "value", "")).strip().lower()
+            == "self_consistent"
+        )
         qp_rot_path = _resolve_downfold_qp_rotations_path(
             cfg,
             src,
             is_parent_qp_rotated=is_qp_rotated,
             wfn_is_matched_qp=wfn_is_matched_qp,
             mesh_xy=mesh_xy,
+            parent_is_qsgw=parent_is_qsgw,
         )
         can_overlap = (not is_qp_rotated) or wfn_is_matched_qp or bool(qp_rot_path)
         if req_mode == "auto":

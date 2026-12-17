@@ -575,6 +575,7 @@ def load_bse_data_from_restart_sharded(
             "and its head tensor, and the ladder W(0) stores neither.  fix: run the "
             "native grid, or set bse_screening_diagrams = w_rpa.")
     qp_rotation = None
+    psi_already_qp_rotated = False
     if qp_rotations_file is None:
         n_val, n_cond = resolve_band_window(enk_full, n_occ, n_val, n_cond,
             tol_ry=degeneracy_tol_ry, mode=degeneracy_mode,
@@ -593,6 +594,18 @@ def load_bse_data_from_restart_sharded(
                 f"vv'/cc' velocity and position of the QP f(H) fine states "
                 f"are not validated on this route.  fix: run TD-aGW on the "
                 f"native grid, or on a restart built from WFN_qp.h5.")
+        from file_io.restart_bundle import read_downfold_provenance
+        def _read_df_qp_flags():
+            prov = read_downfold_provenance(restart_file)
+            if prov is None:
+                return False, False
+            return True, bool(prov.get("qp_rotated_in_downfold", False))
+        _is_df_bundle, psi_already_qp_rotated = rank0_read_payload(
+            str(restart_file),
+            stage="bse_loading.downfold_prov",
+            read=_read_df_qp_flags,
+            mesh=mesh_xy,
+        )
         # Under kgrid_fine the artifact is read here for its window only: the
         # window counts QP states, and the densifier rotates the htransform's
         # compact states (f(H_QP), bse_densify).  ψ is not read on that route.
@@ -602,10 +615,21 @@ def load_bse_data_from_restart_sharded(
             n_occ=n_occ, n_val=n_val, n_cond=n_cond,
             degeneracy_mode=degeneracy_mode,
             degeneracy_tol_ry=degeneracy_tol_ry, log=_log0,
-            mesh_xy=mesh_xy, sym=sym, wfn=wfn)
+            mesh_xy=mesh_xy, sym=sym, wfn=wfn,
+            check_zeta_block=not (psi_already_qp_rotated or (densify_pending and _is_df_bundle)))
         n_val, n_cond = qp_rotation["n_val"], qp_rotation["n_cond"]
-        q0, q1 = qp_rotation["band_range"]
-        read_val, read_cond = np.arange(q0, n_occ), np.arange(n_occ, q1)
+        if psi_already_qp_rotated and not densify_pending:
+            assert_bse_window_in_zeta_training(header, n_occ - n_val, n_occ + n_cond)
+            read_val = np.arange(n_occ - n_val, n_occ)
+            read_cond = np.arange(n_occ, n_occ + n_cond)
+            _log0(
+                f"  [qp-rotations] downfolded restart already carries QP-rotated psi on "
+                f"[{n_occ - n_val}, {n_occ + n_cond}); skipping psi re-rotation and using "
+                f"U_mnk for QP energies & optical dipoles."
+            )
+        else:
+            q0, q1 = qp_rotation["band_range"]
+            read_val, read_cond = np.arange(q0, n_occ), np.arange(n_occ, q1)
         eps_v_host = np.asarray(qp_rotation["eps_v"])
         eps_c_host = np.asarray(qp_rotation["eps_c"])
     grid_x, grid_y = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -628,6 +652,7 @@ def load_bse_data_from_restart_sharded(
     rotate_before_unfold = (
         qp_rotation is not None
         and not densify_pending
+        and not psi_already_qp_rotated
         and bool(qp_rotation.get("u_is_ibz", False))
         and header.get("parent_k_rows") is not None
         and int(np.size(header["parent_k_rows"])) < int(nkx * nky * nkz)
@@ -653,7 +678,7 @@ def load_bse_data_from_restart_sharded(
     screened_w = None                # relaid out as W_q: one W layout survives
     if not need_W:
         W_q = no_w_operand(mesh_xy)
-    if qp_rotation is not None and not densify_pending:
+    if qp_rotation is not None and not densify_pending and not psi_already_qp_rotated:
         from .bse_qp_rotation import rotate_window_psi
         psi_v_X, psi_c_X = rotate_window_psi(
             psi_v_X, psi_c_X, qp_rotation, mesh_xy, log=_log0)

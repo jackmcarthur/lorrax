@@ -899,8 +899,10 @@ def _full_davidson_report():
 
 
 def _files_text(paths) -> str:
-    """``eigenvalues.dat`` or ``eigenvalues_b1.dat .. _b3.dat``."""
+    """``eigenvalues.dat`` or ``eigenvalues_b1.dat .. _b3.dat`` (empty if none)."""
     names = [os.path.basename(str(p)) for p in paths]
+    if not names:
+        return ""
     return names[0] if len(names) == 1 else f"{names[0]} .. {names[-1]}"
 
 

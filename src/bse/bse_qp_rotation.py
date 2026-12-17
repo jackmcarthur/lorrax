@@ -1100,7 +1100,8 @@ def _load_u_sharded_and_window(
 
 def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
                      n_occ, n_val, n_cond, degeneracy_mode, degeneracy_tol_ry,
-                     mesh_xy=None, sym=None, wfn=None, log=log.info):
+                     mesh_xy=None, sym=None, wfn=None, log=log.info,
+                     check_zeta_block: bool = True):
     """Read, authenticate and window one ``qp_wfn_rotations.h5`` for the BSE.
 
     When ``mesh_xy`` is provided, reads ``U_mnk`` via collective ``SlabIO`` at
@@ -1151,20 +1152,21 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
             stored = meta_artifact.get("_u_star")
             authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
             q0, q1 = (int(v) for v in np.asarray(meta_artifact["band_range"], dtype=np.int64))
-            try:
-                assert_bse_window_in_zeta_training(header, q0, q1)
-            except BseWindowOutsideZetaTrainingError as exc:
-                raise ValueError(
-                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
-                    f"{os.path.basename(path)}; want it inside the restart's ζ "
-                    f"training.  why: eq. (2) needs every DFT band of the block, and a "
-                    f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
-                    f"with nval/ncond covering the block.  ({exc})") from exc
-            if int(header["logical_band_count"]) < q1:
-                raise ValueError(
-                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
-                    f"restart stores psi for {int(header['logical_band_count'])} "
-                    f"bands only.")
+            if check_zeta_block:
+                try:
+                    assert_bse_window_in_zeta_training(header, q0, q1)
+                except BseWindowOutsideZetaTrainingError as exc:
+                    raise ValueError(
+                        f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                        f"{os.path.basename(path)}; want it inside the restart's ζ "
+                        f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                        f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                        f"with nval/ncond covering the block.  ({exc})") from exc
+                if int(header["logical_band_count"]) < q1:
+                    raise ValueError(
+                        f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                        f"restart stores psi for {int(header['logical_band_count'])} "
+                        f"bands only.")
             if stored is not None and not (
                     np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
                     and int(stored[2]) == int(nss)
@@ -1185,20 +1187,21 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
             U, E, (q0, q1) = validate_qp_rotations_frame(
                 artifact, kgrid=header["grid"], kpoints_crys=grid_k,
                 artifact_path=path)
-            try:
-                assert_bse_window_in_zeta_training(header, q0, q1)
-            except BseWindowOutsideZetaTrainingError as exc:
-                raise ValueError(
-                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
-                    f"{os.path.basename(path)}; want it inside the restart's ζ "
-                    f"training.  why: eq. (2) needs every DFT band of the block, and a "
-                    f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
-                    f"with nval/ncond covering the block.  ({exc})") from exc
-            if int(header["logical_band_count"]) < q1:
-                raise ValueError(
-                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
-                    f"restart stores psi for {int(header['logical_band_count'])} "
-                    f"bands only.")
+            if check_zeta_block:
+                try:
+                    assert_bse_window_in_zeta_training(header, q0, q1)
+                except BseWindowOutsideZetaTrainingError as exc:
+                    raise ValueError(
+                        f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                        f"{os.path.basename(path)}; want it inside the restart's ζ "
+                        f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                        f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                        f"with nval/ncond covering the block.  ({exc})") from exc
+                if int(header["logical_band_count"]) < q1:
+                    raise ValueError(
+                        f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                        f"restart stores psi for {int(header['logical_band_count'])} "
+                        f"bands only.")
             if stored is not None and not (
                     np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
                     and int(stored[2]) == int(nss)
