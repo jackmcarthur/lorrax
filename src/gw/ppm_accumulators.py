@@ -136,7 +136,7 @@ def _zeros_program(sharding, shapes):
     return jax.jit(_zeros, out_shardings=(sharding,) * len(shapes))
 
 
-def _run_priced(program, *args, mesh, label):
+def _run_priced(program, *args, mesh, label, room_bytes: int | None = None):
     """Admit an eager Sigma program beside its live operands, then run that executable."""
     from dataclasses import replace
     from common.gpu_utils import device_budget_bytes
@@ -149,16 +149,17 @@ def _run_priced(program, *args, mesh, label):
     face = all(isinstance(s, NamedSharding) and set(jax.tree.leaves(tuple(s.spec)))
                == set(s.mesh.axis_names) for s in jax.tree.leaves(executable.output_shardings))
     price = compiled_price(compiled=executable, ranks=mesh.size, face=face, source=label)
-    memory.admit(label, price, memory.room(bucketed=False))
+    admit_room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
+    memory.admit(label, price, admit_room)
     memory.book(replace(price, increment=True))
     # The next eager phase must see these outputs in its actual resident floor.
     return jax.block_until_ready(executable(*args))
 
 
-def _allocate_totals(sharding, shapes):
+def _allocate_totals(sharding, shapes, *, room_bytes: int | None = None):
     """Admit the exact output program beside current residents before allocating it."""
     return _run_priced(_zeros_program(sharding, shapes), mesh=sharding.mesh,
-                       label="Sigma accumulator outputs")
+                       label="Sigma accumulator outputs", room_bytes=room_bytes)
 
 
 class _WindowCompiledCache(MutableMapping):
@@ -755,7 +756,8 @@ class DeviceOmegaAccumulator:
     two large factors whose product is well conditioned.
     """
 
-    def __init__(self, request, *, carrier, shape, sharding, reduce, deferred_reduce=None):
+    def __init__(self, request, *, carrier, shape, sharding, reduce, deferred_reduce=None,
+                 room_bytes: int | None = None):
         """``request`` (``gw.ppm_sigma.OnShellRequest``): its parent-row tables
         and frequency list (the windows' ``omega_indices`` index it), padded
         here to the band ``carrier``.  ``reduce`` returns the kept matrices
@@ -787,7 +789,7 @@ class DeviceOmegaAccumulator:
                 f"diagonals {request.n_slot}; got {shapes}")
         # Each rank stores every slot and parent-k point for its assigned
         # block of the two band axes.
-        totals = _allocate_totals(sharding, shapes)
+        totals = _allocate_totals(sharding, shapes, room_bytes=room_bytes)
         self._total = (totals[:len(shape[0])], totals[len(shape[0]):])
         self._slab_amortized = False
         self._slab_reg_acc = None
@@ -797,7 +799,7 @@ class DeviceOmegaAccumulator:
         self._slab_finish_collectives = 0
 
     @classmethod
-    def grid(cls, omega_vec, *, shape, sharding, omega_axis, reduce=None):
+    def grid(cls, omega_vec, *, shape, sharding, omega_axis, reduce=None, room_bytes: int | None = None):
         """The omega-grid evaluation (``sigma_omega_grid_debug``).
 
         Each window folds ``sigma(t)`` into every output frequency of
@@ -828,7 +830,7 @@ class DeviceOmegaAccumulator:
                     "n_omega")
         # Each rank stores every output frequency and parent-k point for its
         # assigned block of the two band axes.
-        totals = _allocate_totals(sharding, shapes)
+        totals = _allocate_totals(sharding, shapes, room_bytes=room_bytes)
         n_matrix = 1 if reduce is None else len(shape[0])
         self._total = (totals[0] if reduce is None else
                        (totals[:n_matrix], totals[n_matrix:]))

@@ -2830,19 +2830,19 @@ def _report_refused_run(report, _pre_main, _t_main, exc):
 
 
 def _materialize_v_to_device(V_q, isdf):
-    """Restore a ``DiskVStaticSource`` or host/disk ``QSpill`` ``V_q`` onto device once."""
+    """Restore a ``DiskVStaticSource`` or host/disk ``QSpill``/``QStore`` ``V_q`` onto device once."""
     _v_cur = getattr(V_q, "values", V_q)
     if _v_cur is None:
         return V_q
     import dataclasses as _dc
-    from common import collectives as _coll
-    from file_io.restart_bundle import is_disk_v_source as _is_disk_v
-    if _is_disk_v(_v_cur):
-        _v_dev = _v_cur.materialize_device()
-    elif _coll.is_host_spill(_v_cur):
-        _v_dev = _coll.restore_any_host_spill(_v_cur, consume=True)
-    else:
+    from common.q_store import wrap_q_store as _wrap_q_store
+    try:
+        _v_store = _wrap_q_store(_v_cur)
+    except TypeError:
         return V_q
+    if _v_store.is_resident:
+        return V_q
+    _v_dev = _v_store.materialize_device(consume=True)
     V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
     if hasattr(isdf, "V_qmunu"):
         isdf.V_qmunu = V_q
@@ -2922,13 +2922,12 @@ def _prepare_oneshot_host_staging(
                 release_w0 = not will_persist_w0
                 import dataclasses as _dc
                 from common import collectives as _coll
-                from file_io.restart_bundle import (
-                    DiskVStaticSource as _DiskVStaticSource,
-                    is_disk_v_source as _is_disk_v,
-                )
+                from common.q_store import wrap_q_store as _wrap_q_store
+                from file_io.restart_bundle import DiskVStaticSource as _DiskVStaticSource
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
-                _v_already_disk = _is_disk_v(v_op.values)
+                v_store = _wrap_q_store(v_op.values, mesh_xy=mesh_xy)
+                _v_already_disk = (v_store.tier == "disk" and not v_store.writable)
                 _disk_v_spec = (
                     _probe_disk_v(tensors_filename, v_op, meta, mesh_xy)
                     if (release_v
@@ -2939,12 +2938,12 @@ def _prepare_oneshot_host_staging(
                 )
                 _can_drop_v_for_disk = _disk_v_spec is not None
                 if _can_drop_v_for_disk:
-                    v_shape_in = tuple(int(s) for s in v_op.values.shape)
-                    v_dtype_in = np.dtype(v_op.values.dtype)
-                    v_sh_in = v_op.values.sharding
-                    _was_spill = _coll.is_host_spill(v_op.values)
+                    v_shape_in = tuple(int(s) for s in v_store.shape)
+                    v_dtype_in = np.dtype(v_store.dtype)
+                    v_sh_in = v_store.sharding
+                    _was_spill = (not v_store.is_resident) and v_store.writable
                     if not _v_already_disk:
-                        _coll.release_host_spill(v_op.values)
+                        v_store.release()
                     if mode in (ComputeMode.TANGENTIAL, ComputeMode.HL_PPM):
                         if _v_already_disk:
                             V_q = v_op
@@ -2965,7 +2964,7 @@ def _prepare_oneshot_host_staging(
                             )
                     else:
                         V_q = (
-                            v_op if isinstance(v_op.values, _coll.QHostSpill)
+                            v_op if (v_store.tier == "host" and v_store.writable and _coll.is_q_spill(v_op.values))
                             else _dc.replace(
                                 v_op,
                                 values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
@@ -2983,13 +2982,13 @@ def _prepare_oneshot_host_staging(
                         v_op if mode in (ComputeMode.TANGENTIAL, ComputeMode.HL_PPM)
                         else _dc.replace(
                             v_op,
-                            values=v_op.values.materialize_q_host_spill(),
+                            values=v_store.raw.materialize_q_host_spill(),
                         )
                     )
-                elif not _coll.is_host_spill(v_op.values):
+                elif v_store.is_resident:
                     V_q = _dc.replace(
                         v_op,
-                        values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),
+                        values=_coll.ensure_q_host_spill(v_store.raw, consume=bool(release_v)),
                     )
                 if release_v and hasattr(isdf, "V_qmunu"):
                     isdf.V_qmunu = None
@@ -3000,16 +2999,17 @@ def _prepare_oneshot_host_staging(
                 _close_isdf_restart_sessions(isdf)
                 import dataclasses as _dc
                 from common import collectives as _coll
-                from file_io.restart_bundle import is_disk_v_source as _is_disk_v
+                from common.q_store import wrap_q_store as _wrap_q_store
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
-                if _is_disk_v(v_op.values):
-                    V_q = _dc.replace(v_op, values=v_op.values.materialize_q_host_spill())
+                v_store = _wrap_q_store(v_op.values, mesh_xy=mesh_xy)
+                if v_store.tier == "disk" and not v_store.writable:
+                    V_q = _dc.replace(v_op, values=v_store.raw.materialize_q_host_spill())
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
-                elif not _coll.is_host_spill(v_op.values):
+                elif v_store.is_resident:
                     V_q = _dc.replace(
-                        v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
+                        v_op, values=_coll.ensure_q_host_spill(v_store.raw, consume=True))
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
                 # Leave V_q in QHostSpill (cohsex_sigma streams V_q 2D sub-tiles directly

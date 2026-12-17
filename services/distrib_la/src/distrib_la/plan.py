@@ -2532,16 +2532,23 @@ class Plan:
             values_vectors, failed = program(traced_phase())(A)
             raise_if_failed(failed, "eigh", shape[-1], A.dtype, site)
             return values_vectors
-        rounds, first = self._admitted(program, A, int(rounds))
+        from lxkit import memory as _plan_mem
+        _admit_room = (
+            int(self.budget_bytes)
+            if isinstance(self.budget_bytes, (int, np.integer))
+            else (_plan_mem.room(bucketed=False) if "budget" in _plan_mem.run() else None)
+        )
+        rounds, first = self._admitted(program, A, int(rounds), room_bytes=_admit_room)
         values_vectors, failed = first(A)
         if _flag(failed, shape[-1], A.dtype):
             _notices(failed, "eigh", shape[-1], A.dtype, site, final=False)
             del values_vectors
-            values_vectors, failed = self._admitted(program, A, rounds, "retry")[1](A)
+            values_vectors, failed = self._admitted(
+                program, A, rounds, "retry", room_bytes=_admit_room)[1](A)
             raise_if_failed(failed, "eigh", shape[-1], A.dtype, site)
         return values_vectors
 
-    def _admitted(self, program, A, rounds, phase="first"):
+    def _admitted(self, program, A, rounds, phase="first", *, room_bytes: int | None = None):
         """``(rounds, executable)`` of an eager route-(c) attempt (``phase``), admitted at the
         executable that runs: its ``memory_analysis`` plus the solver workspace outside it
         (``local_eigh_workspace``) against the agreed room (``lxkit.memory.room``, every rank
@@ -2564,9 +2571,10 @@ class Plan:
         def price(r):
             return memory.priced((_analysis_bytes(run(r)) or 0) + local_eigh_workspace(
                 self.mesh, shares[r], n, A.dtype, batched=True), f"distrib_la route (c) {phase} program, {r} round(s) (compiled)")
+        admit_room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
         chosen = memory.admit(f"distrib_la route (c) stack {nb} x {n}^2",
                               tuple((f"{r} round(s)", lambda r=r: price(r)) for r in tries),
-                              memory.room(bucketed=False), device=False)
+                              admit_room, device=False)
         idx = [f"{t} round(s)" for t in tries].index(chosen)
         hi = len(tries) - 1
         i = hi - int(round(memory._agree(float(hi - idx))))

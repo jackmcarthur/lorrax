@@ -1812,7 +1812,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                    eigh_backend: str = "auto", q_chunk: int = 48,
                    distrib_la_batched_route: str = "auto",
                    keep_host_mirrors: bool = True, degrees=None,
-                   fit_ecut=None):
+                   fit_ecut=None, room_bytes: int | None = None):
     """STAGE 1.  Returns the coarse-side bundle ``prep``:
       S        (nq, n_μ, n_μ)  Tikhonov cleaning operators S_q (host copy,
                                nulls only) — ``None`` without host mirrors
@@ -1900,23 +1900,42 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     GS_f = jnp.asarray(GS_work.T.astype(np.float64))     # (nG_work, 3) trace const
 
     from lxkit import memory
-    from distrib_la import cuda_lhs_jit, matmul as _face_mm
-    from common.gpu_utils import shared_device_room
+    from distrib_la import cuda_lhs_jit, matmul as _face_mm, room_or_exhausted
+    from common.gpu_utils import device_budget_bytes
     from runtime.padding import padded_axis
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
     zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
     gpad = int(padded_axis(ngkmax, mesh_xy, spec=P(None, "x", "y"), axis=2,
                            name="VQ interpolation sphere G").carrier)
+    _coarse_budget = int(device_budget_bytes())
+    _coarse_room_raw = (
+        max(0, int(room_bytes)) if room_bytes is not None else int(memory.room(bucketed=False))
+    )
+    _coarse_room_bucket = int(memory.bucket(_coarse_room_raw))
+    _coarse_room_chunk = room_or_exhausted(
+        _coarse_room_bucket, stage="BSE V(q) coarse chunk",
+        priced_bytes=max(0, _coarse_budget - _coarse_room_bucket),
+        available_bytes=_coarse_budget,
+    )
+    _coarse_room_eigh = room_or_exhausted(
+        _coarse_room_bucket, stage="BSE V(q) coarse eigh",
+        priced_bytes=max(0, _coarse_budget - _coarse_room_bucket),
+        available_bytes=_coarse_budget,
+    )
+    _coarse_room_gemm = int(room_or_exhausted(
+        _coarse_room_bucket, stage="BSE V(q) coarse GEMM",
+        priced_bytes=max(0, _coarse_budget - _coarse_room_bucket),
+        available_bytes=_coarse_budget,
+    ))
     q_chunk_work = _prepare_coarse_q_chunk_work(
         q_chunk, nq_work, n_mu, gpad, ndev,
-        shared_device_room("BSE V(q) coarse chunk"),
+        _coarse_room_chunk,
     )
     _chunk_programs: dict = {}
 
     def _chunk_parts(nb):
-        rooms = (shared_device_room("BSE V(q) coarse eigh"),
-                 int(shared_device_room("BSE V(q) coarse GEMM")))
+        rooms = (_coarse_room_eigh, _coarse_room_gemm)
         key = (nb, use_bundle_vq_lr, *map(memory.bucket, rooms))
         if key not in _chunk_programs:
             fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu,
@@ -2021,7 +2040,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         else:
             executable, price = hit
         memory.admit('BSE V(q) fit columns', (('centroid shards', price),),
-                     memory.room(bucketed=False))
+                     _coarse_room_raw)
         local = executable(f)
         error = None
         try:
@@ -3974,7 +3993,8 @@ def _dedup_frac_mod1(q_arr: np.ndarray, tol: float = 1e-11):
 
 
 def _refit_q_batch_size(n_u: int, nk: int, nb: int, n_mu: int, rank: int,
-                        max_ng: int, mesh_xy: Mesh) -> int:
+                        max_ng: int, mesh_xy: Mesh, *,
+                        room_bytes: int | None = None) -> int:
     """Byte-driven Q-batch size for loop-inverted ``refit_vq_batch``."""
     if n_u <= 1:
         return max(1, int(n_u))
@@ -3987,7 +4007,7 @@ def _refit_q_batch_size(n_u: int, nk: int, nb: int, n_mu: int, rank: int,
          + int(n_mu) * int(n_mu) * 16
          + int(n_mu) * int(max_ng) * 16) // ndev
         + int(nk) * int(nb) * int(rank) * 16)
-    room = shared_device_room("vq_interp.refit_vq_batch")
+    room = int(room_bytes) if room_bytes is not None else shared_device_room("vq_interp.refit_vq_batch")
     if isinstance(room, (int, np.integer)) and int(room) > 0:
         from lxkit import memory
         cap = memory.room_cap_bytes(0.25, floor=1, ceil=1 << 60, room_bytes=int(room))
@@ -4123,7 +4143,8 @@ def _dedup_refit_q_stars(qw_uniq: np.ndarray, zx, rst):
 
 
 def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
-                   m_leg: str = "htransform", *, n_mu_out=None):
+                   m_leg: str = "htransform", *, n_mu_out=None,
+                   room_bytes: int | None = None):
     """Loop-inverted batched ζ refit for a sequence of tile momenta ``q_tile_list``.
 
     Eliminates redundant ``build_fH_R`` and ``iter_galerkin_rchunks`` WFN FFTs
@@ -4192,7 +4213,14 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     GS_all = [_sphere_millers(zx, qw_star[i]) for i in range(n_star)]
     max_ng = max(int(g.shape[1]) for g in GS_all)
     ng_pad = _bucket_refit_ng(max_ng)
-    q_bs = _refit_q_batch_size(n_star, nk, nb, n_mu, rank, ng_pad, mesh_xy)
+    from common.gpu_utils import device_budget_bytes as _refit_dev_budget
+    from lxkit import memory as _refit_mem
+    _refit_dev_budget()
+    _refit_room_bytes = (
+        max(0, int(room_bytes)) if room_bytes is not None else int(_refit_mem.room(bucketed=False))
+    )
+    q_bs = _refit_q_batch_size(
+        n_star, nk, nb, n_mu, rank, ng_pad, mesh_xy, room_bytes=_refit_room_bytes)
 
     from common.progress import LoopProgress
     V_star = [None] * n_star
@@ -4222,7 +4250,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
                     enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
                     band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
-                    return_coeffs=True, n_mu_out=n_mu)
+                    return_coeffs=True, n_mu_out=n_mu,
+                    room_bytes=_refit_room_bytes)
                 psi_u = jnp.asarray(bundle.psi_rmu_Y)
                 c_u = jnp.asarray(bundle.coeffs_fi)
                 qm_inv_dev = device_put_process_local(
@@ -4238,7 +4267,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 Xf = x_face(psi_m_batch[j], psi_dev)
                 X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
                 B_batch.append(_factor_c_q_face(
-                    gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond)))
+                    gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond),
+                    room_bytes=_refit_room_bytes))
                 del Xf
                 GS_j = GS_all[b0 + j]
                 c_sph_j, valid_j = _pad_refit_sphere_idx(flat_idx(zx, GS_j), ng_pad, plan_3d)
@@ -4261,7 +4291,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
             for r0, r1, basis_chunk, psi_parts in iter_galerkin_rchunks(
                     rst["psi_source"], rst["basis"], rst["meta"], mesh_xy,
                     r_chunk_ranges=rst["r_chunk_ranges"],
-                    retained_band_range=rst["window_abs"], receipt=receipt):
+                    retained_band_range=rst["window_abs"], receipt=receipt,
+                    room_bytes=_refit_room_bytes):
                 r_carrier = int(basis_chunk.shape[-1])
                 logical_r = int(r1) - int(r0)
                 psi_zeta_stored = (
@@ -4314,7 +4345,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 v_pad = _pad_refit_v(v_j, ng_pad)
                 V_star[b0 + j] = coulomb_gram_gflat(
                     gflat_batch[j], v_pad, mesh_xy=mesh_xy,
-                    n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
+                    n_mu_logical=n_mu_logical, n_mu_out=n_mu_out,
+                    room_bytes=_refit_room_bytes)
             del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch, sph_dev_batch, qw_dev_batch
             refit_prog.step(count=b_q)
 

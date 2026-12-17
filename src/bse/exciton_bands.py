@@ -1198,6 +1198,13 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         warm_prev = None
         q_prev = None
         from common.progress import LoopProgress
+        from lxkit import memory as _exb_mem
+        _exb_run = _exb_mem.run() if hasattr(_exb_mem, "run") else None
+        _exb_room_bytes = (
+            int(_exb_mem.room(bucketed=False))
+            if (hasattr(_exb_mem, "room") and (_exb_run is None or "budget" in _exb_run))
+            else None
+        )
         with LoopProgress(len(solve_indices), title="Q-path BSE eigensolve",
                           item_name="Q-point", quiet_single=True) as q_prog:
             for iQ in solve_indices:
@@ -1272,6 +1279,7 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                         return_raw_eigenvectors=True,
                         davidson_margin_lock_default=10.0,
                         davidson_m_max_use_n_solve=True,
+                        room_bytes=_exb_room_bytes,
                         **tuning)
                     davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
                                        cap="the cap is solver_max_iter", where=f" at Q row {iQ}",

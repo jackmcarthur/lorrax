@@ -279,7 +279,7 @@ def _retry_batch_normal(mesh):
     kernel = jax.jit(jax.shard_map(local, mesh=mesh, in_specs=(batch, P(), batch),
                                    out_specs=(P(), batch), check_vma=False), donate_argnums=(2,))
 
-    def run(w, s, v):
+    def run(w, s, v, *, room_bytes: int | None = None):
         from lxkit import memory
         from distrib_la.plan import _analysis_bytes, _executable
         from distrib_la.workspace import local_eigh_workspace
@@ -289,7 +289,11 @@ def _retry_batch_normal(mesh):
             price = memory.priced((_analysis_bytes(executable) or 0) +
                                   local_eigh_workspace(mesh, 1, w.shape[-1], w.dtype),
                                   f"{name} (compiled + scalar solver)", increment=True)
-            memory.admit(name, price, memory.room(bucketed=False), device=False)
+            admit_room = (
+                max(0, int(room_bytes)) if room_bytes is not None
+                else memory.room(bucketed=False)
+            )
+            memory.admit(name, price, admit_room, device=False)
             memory.book(price)
         return executable(w, s, v)
     return run
@@ -802,7 +806,12 @@ def right_singular_vectors(W, tau, *, eigh_plan, column_extent,
     device_counts, word = cut_word(agreed)
     word = np.asarray(word)
     if word[-1] and layout == 'batch':
-        agreed, v = _retry_batch_normal(eigh_plan.mesh)(W, agreed, v)
+        _retry_room = (
+            int(eigh_plan.budget_bytes)
+            if isinstance(getattr(eigh_plan, "budget_bytes", None), (int, np.integer))
+            else None
+        )
+        agreed, v = _retry_batch_normal(eigh_plan.mesh)(W, agreed, v, room_bytes=_retry_room)
         device_counts, word = cut_word(agreed)
         word = np.asarray(word)
     if word[-1]:

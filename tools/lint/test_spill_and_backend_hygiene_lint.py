@@ -72,10 +72,6 @@ _CONCRETE_QSPILL_TYPES = frozenset({
 #: closed ``QDiskSpill``). Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
     "src/centroid/refine_face.py": 1,        # L3289 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
-    "src/gw/gw_jax.py": 1,                   # L2577 (empty QHostSpill shell reuse)
-    "src/gw/mpa/sigma_pole_source.py": 3,    # L877-878 (read-only QDiskSpillRowView in-place write guard)
-    "src/gw/ppm_sigma.py": 1,                # L2775 (read-only QDiskSpillRowView in-place write guard)
-    "src/gw/screening.py": 2,                # _resident_host_spill_bytes_per_rank + empty shell reuse
 }
 
 #: Audited RAM-only ``.q_shards`` access inside verified fast paths / local-only QHostSpills.
@@ -83,8 +79,6 @@ _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
 _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
     "src/centroid/refine_face.py": 1,        # _stage_L_from_host (local FP32 L_q cache)
     "src/gw/minimax_screening.py": 15,       # local RAM-only QHostSpill scratch buffers
-    "src/gw/screening.py": 1,                # _resident_host_spill_bytes_per_rank (after is_disk_spill)
-    "src/isdf/core.py": 1,                   # local RAM-only QHostSpill unvisited-column mask
 }
 
 #: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**``).

@@ -211,7 +211,8 @@ def _basis_width(m_b: int, chunk: int | None = None,
 _EXECUTABLES: dict = {}
 
 
-def _admitted(kernel, args, stage: str, mesh: Mesh, *, face: bool):
+def _admitted(kernel, args, stage: str, mesh: Mesh, *, face: bool,
+              room_bytes: int | None = None):
     """Compile ``kernel`` at ``args`` once, admit its new bytes, book them.
 
     The price is the program that runs, compiled at its operands
@@ -231,7 +232,8 @@ def _admitted(kernel, args, stage: str, mesh: Mesh, *, face: bool):
         device_budget_bytes()
         price = replace(compiled_price(compiled=compiled, ranks=int(mesh.size),
                                        face=face, source=stage), increment=True)
-        memory.admit(stage, price, memory.room(bucketed=False))
+        admit_room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
+        memory.admit(stage, price, admit_room)
         memory.book(price)
     return _EXECUTABLES[key]
 
@@ -387,7 +389,8 @@ def _sketch_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: int,
 def sketch_from_faces(Y, psi_r, psi_l, mesh: Mesh, *, n_rows: int, sqrt_w,
                       k_ids, k_pos, key_data, left_slice,
                       factors: str = "gaussian", gamma_mode: str = "charge",
-                      n_k: int | None = None):
+                      n_k: int | None = None,
+                      room_bytes: int | None = None):
     """Add one k batch's sketch rows to ``Y`` (donated) from its WFN faces.
 
     Implements ``Y_j(a) += r'^(-1/2) sum_k sqrt(w_k) sum_v sum_s
@@ -453,7 +456,7 @@ def sketch_from_faces(Y, psi_r, psi_l, mesh: Mesh, *, n_rows: int, sqrt_w,
             put(k_pos, np.int32), put(key_data, np.uint32),
             put(starts, np.int32), put(valid_from, np.int32))
     exe = _admitted(kernel, args, "kmeans candidate sketch build (one k batch)",
-                    mesh, face=True)
+                    mesh, face=True, room_bytes=room_bytes)
     return exe(*args)
 
 
@@ -728,6 +731,7 @@ def sketch_from_parent_faces(
     factors: str = "gaussian",
     gamma_mode: str = "charge",
     n_k: int = 1,
+    room_bytes: int | None = None,
 ):
     """Add one star-wedge parent batch's contribution to ``Y`` (donated).
 
@@ -774,7 +778,7 @@ def sketch_from_parent_faces(
         put(starts, np.int32), put(valid_from, np.int32),
     )
     exe = _admitted(kernel, args, "kmeans candidate star-wedge sketch build (one parent batch)",
-                    mesh, face=True)
+                    mesh, face=True, room_bytes=room_bytes)
     return exe(*args)
 
 
@@ -824,6 +828,7 @@ def build_sketch_q0_via_loadwfns(
     memory_per_device_gb: float | None = None,
     factors: str = "gaussian",
     verbose: bool = False,
+    room_bytes: int | None = None,
 ):
     """The q=0 candidate sketch over fixed-tile full-BZ k batches.
 
@@ -872,6 +877,13 @@ def build_sketch_q0_via_loadwfns(
     n_v = len(sketch_vertices(gamma_mode))
     key_data = np.asarray(jax.random.key_data(jax.random.key(int(seed))))
     Y = _zero_kernel(mesh_xy, sketch_row_carrier(n_rows, mesh_xy), int(m_pad))()
+    from common.gpu_utils import device_budget_bytes as _sk_build_budget
+    from lxkit import memory as _sk_build_mem
+    _sk_build_budget()
+    _sk_build_room = (
+        max(0, int(room_bytes)) if room_bytes is not None
+        else int(_sk_build_mem.room(bucketed=False))
+    )
 
     star_plan = candidate_star_wedge_plan(wfn, sym, cand_idx, k_weights, per_k)
     if star_plan is not None:
@@ -908,7 +920,8 @@ def build_sketch_q0_via_loadwfns(
                     star_k_ids=star_plan.star_k_ids[p0:p1],
                     star_k_pos=star_plan.star_k_pos[p0:p1],
                     key_data=key_data, left_slice=left_slice,
-                    factors=factors, gamma_mode=gamma_mode, n_k=star_plan.nk)
+                    factors=factors, gamma_mode=gamma_mode, n_k=star_plan.nk,
+                    room_bytes=_sk_build_room)
                 Y.block_until_ready()
             for face in (psi_l, psi_r):
                 if face is not None and not face.is_deleted():
@@ -942,7 +955,7 @@ def build_sketch_q0_via_loadwfns(
                 sqrt_w=np.sqrt(weights[k0:k1]), k_ids=rows_sel[k0:k1],
                 k_pos=np.arange(k0, k1), key_data=key_data,
                 left_slice=left_slice, factors=factors, gamma_mode=gamma_mode,
-                n_k=nk)
+                n_k=nk, room_bytes=_sk_build_room)
             Y.block_until_ready()
         for face in (psi_l, psi_r):
             if face is not None and not face.is_deleted():
@@ -1276,7 +1289,8 @@ def _deflate_kernel(mesh: Mesh, chunk: int):
 def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
                         point_budget: int, n_slots: int, gamma: float,
                         n_rows: int | None = None, tol_rel: float | None = None,
-                        verbose: bool = False):
+                        verbose: bool = False,
+                        room_bytes: int | None = None):
     """Orbit-blocked near-greedy QRCP on the sketch under a point budget.
 
     The semantics of a greedy group-block pivoted Cholesky on
@@ -1369,11 +1383,19 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     n_blocks = 0
     t_done = 0
     wall = {"block": 0.0, "deflate": 0.0}
+    from common.gpu_utils import device_budget_bytes as _sk_sel_budget
+    from lxkit import memory as _sk_sel_mem
+    _sk_sel_budget()
+    _sk_sel_room = (
+        max(0, int(room_bytes)) if room_bytes is not None
+        else int(_sk_sel_mem.room(bucketed=False))
+    )
     started = time.perf_counter()
     while True:
         args = (Y, d, active, gid_dev, members_dev, sizes_dev, chosen, remaining,
                 floor0, put(t_done, np.int32))
-        exe = _admitted(select, args, "kmeans sketch select block", mesh, face=False)
+        exe = _admitted(select, args, "kmeans sketch select block", mesh,
+                        face=False, room_bytes=_sk_sel_room)
         t_b = time.perf_counter()
         (Q, piv_b, dtk_b, n_acc, n_pts, n_dir_dev, s0, active, chosen,
          remaining, finite_ok) = exe(*args)
@@ -1391,7 +1413,7 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
         if n_dir > 0:
             dargs = (Y, Q, n_dir_dev, active)
             dexe = _admitted(deflate, dargs, "kmeans sketch deflation (one pass)",
-                             mesh, face=True)
+                             mesh, face=True, room_bytes=_sk_sel_room)
             t_b = time.perf_counter()
             Y, d, trace, d_finite = dexe(*dargs)
             jax.block_until_ready(d)
@@ -1560,7 +1582,8 @@ def prune_candidates_by_sketch(
     from lxkit import memory
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
-    live_room = memory.room(bucketed=True) if "budget" in memory.run() else None
+    raw_room = int(memory.room(bucketed=False))
+    live_room = memory.bucket(raw_room) if "budget" in memory.run() else None
     n_slots = (int(sketch_block) if int(sketch_block) > 0
                else sketch_block_default(s_max, n_rows_pad, room_bytes=live_room))
     n_slots = max(1, min(n_slots, n_groups))
@@ -1576,8 +1599,7 @@ def prune_candidates_by_sketch(
     proposal = _memory_proposal(mesh, n_rows_pad=n_rows_pad, m_pad=m_pad, ns=ns,
                                 nb_r=right[1] - right[0],
                                 faces_per_rank=per_k * k_batch, m_b=m_b)
-    memory.admit("kmeans candidate sketch (proposal)", proposal,
-                 memory.room(bucketed=False))
+    memory.admit("kmeans candidate sketch (proposal)", proposal, raw_room)
     terms = proposal.terms()
     log.debug(f"[centroid-sketch] state=start candidates={M} groups={n_groups} "
               f"point_budget={budget} rows={n_rows} row_carrier={n_rows_pad} "
@@ -1594,7 +1616,7 @@ def prune_candidates_by_sketch(
             wfn, sym, cand_idx, mesh, n_rows=n_rows, seed=int(seed),
             band_range_left=left, band_range_right=right, band_norms=band_norms,
             k_weights=k_weights, bispinor=bispinor, gamma_mode=mode,
-            verbose=verbose)
+            verbose=verbose, room_bytes=raw_room)
     t1 = time.perf_counter()
     log.debug(f"[centroid-sketch] phase=build state=done rows={n_rows} "
               f"candidates={M} carrier={m_pad} wall_s={t1 - t0:.3f}")
@@ -1603,7 +1625,7 @@ def prune_candidates_by_sketch(
          d0max) = sketch_block_select(
             Y, mesh, group_id=dense_id, n_groups=n_groups, point_budget=budget,
             n_slots=n_slots, gamma=float(sketch_gamma), n_rows=n_rows,
-            tol_rel=tol_rel, verbose=verbose)
+            tol_rel=tol_rel, verbose=verbose, room_bytes=raw_room)
     t2 = time.perf_counter()
     if piv.size == 0:
         raise RuntimeError(

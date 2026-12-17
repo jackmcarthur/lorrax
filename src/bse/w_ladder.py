@@ -525,7 +525,8 @@ def _probe_scaling_bytes(data, mesh):
 
 
 def _choose_gmres_batch_size(dq: dict, mesh_xy: Mesh, chunk: int,
-                             *, m_restart: int = 48, cap: int = 96) -> int:
+                             *, m_restart: int = 48, cap: int = 96,
+                             room_bytes: int | None = None) -> int:
     """Choose batched-GMRES trial width ``B in [1, cap]`` from agreed GPU room.
 
     Keeps the Z-free restarted Krylov workspace ``(m_restart + 5) * B`` pair
@@ -543,7 +544,9 @@ def _choose_gmres_batch_size(dq: dict, mesh_xy: Mesh, chunk: int,
     nk = int(dq["nkx"]) * int(dq["nky"]) * int(dq["nkz"])
     pair_vec_bytes = max(1, (32 * nc * nv * nk) // p)
     per_b_bytes = (int(m_restart) + 5) * pair_vec_bytes
-    if _lx_memory.run():
+    if room_bytes is not None:
+        budget_b = min(4 << 30, max(per_b_bytes, int(room_bytes) // 5))
+    elif _lx_memory.run():
         from runtime.aot_memory import agreed_chunk
         room_b = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
         budget_b = min(4 << 30, max(per_b_bytes, room_b // 5))
@@ -1408,6 +1411,7 @@ def sweep_q_wedge(
     dyson_close_fn: Optional[Callable] = None,
     on_line_even: Optional[Callable] = None,
     get_m1_q: Optional[Callable] = None,
+    room_bytes: int | None = None,
 ):
     """Walk the q-wedge x probe-chunk x z-list with ONE compiled engine.
 
@@ -1555,6 +1559,14 @@ def sweep_q_wedge(
     tel.setdefault("r_keep_by_q", {})
     tel["deflation_rank"] = int(deflation_rank)
     tel["w_r_dtype"] = str(data["W_R"].dtype)
+    from lxkit import memory as _lx_mem_sweep
+    if room_bytes is not None:
+        _sweep_room_bytes: int | None = int(room_bytes)
+    elif _lx_mem_sweep.run():
+        from runtime.aot_memory import agreed_chunk as _agreed_sweep
+        _sweep_room_bytes = int(_agreed_sweep(int(_lx_mem_sweep.room(bucketed=False))))
+    else:
+        _sweep_room_bytes = None
 
     def _q_payload(iq, qv):
         q = (int(qv[0]), int(qv[1]), int(qv[2]))
@@ -1649,7 +1661,8 @@ def sweep_q_wedge(
             rhs = build_probe_rhs(G, dq, gen, sh)
             block_w = int(G.shape[0])
             if locked_b_size is None:
-                locked_b_size = _choose_gmres_batch_size(dq, mesh_xy, block_w)
+                locked_b_size = _choose_gmres_batch_size(
+                    dq, mesh_xy, block_w, room_bytes=_sweep_room_bytes)
             b_size = int(locked_b_size)
             tel["batch_size"] = b_size
             if with_moments and moment_actions is None:
@@ -1731,12 +1744,9 @@ def sweep_q_wedge(
             rk_pred = None
             if use_rational_x0 and not z_outer and len(z_walk) > 1 and physical:
                 if locked_rk_max_anchors is None:
-                    from lxkit import memory as _lx_memory
                     rhs_bytes = max(1, (32 * block_w * nc_q * nv_q * nk_q) // p_tot)
-                    if _lx_memory.run():
-                        from runtime.aot_memory import agreed_chunk
-                        room_rk = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
-                        budget_rk = min(1 << 30, max(0, room_rk // 6))
+                    if _sweep_room_bytes is not None:
+                        budget_rk = min(1 << 30, max(0, int(_sweep_room_bytes) // 6))
                     else:
                         budget_rk = 1 << 30
                     locked_rk_max_anchors = int(min(6, budget_rk // rhs_bytes))
@@ -2553,8 +2563,13 @@ def compute_wc_qwedge(
         return max(1, nq * (n_blk * len(dense_z_indices) + len(line_set)))
 
     import time as _time
+    from functools import partial as _partial
     from common import timing as _timing
+    from common.gpu_utils import device_budget_bytes as _wlad_budget_b
     from common.progress import LoopProgress
+    from lxkit import memory as _wlad_mem
+    _wlad_budget_b()
+    _wlad_room_bytes = int(_wlad_mem.room(bucketed=False))
 
     tel = {"times": {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
                      "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0},
@@ -2667,20 +2682,29 @@ def compute_wc_qwedge(
                     for iq in range(nq):
                         s_in = response_tiles["dWc_ds"][iz][iq]
                         if z0_bilin:
-                            wq, sq = dyson_close_tile(row[iq], v_by_q[iq], v_dT_ds=s_in)
+                            wq, sq = dyson_close_tile(
+                                row[iq], v_by_q[iq], v_dT_ds=s_in,
+                                room_bytes=_wlad_room_bytes)
                         else:
-                            wq, sq = dyson_close_tile(row[iq], v_by_q[iq], dT_ds=s_in)
+                            wq, sq = dyson_close_tile(
+                                row[iq], v_by_q[iq], dT_ds=s_in,
+                                room_bytes=_wlad_room_bytes)
                         closed_w.append(wq)
                         closed_s.append(sq)
                     row = closed_w
                     response_tiles["dWc_ds"][iz] = closed_s
                     if "Wc_minus_z" in response_tiles:
                         response_tiles["Wc_minus_z"][iz] = [
-                            dyson_close_tile(response_tiles["Wc_minus_z"][iz][iq], v_by_q[iq])
+                            dyson_close_tile(
+                                response_tiles["Wc_minus_z"][iz][iq], v_by_q[iq],
+                                room_bytes=_wlad_room_bytes)
                             for iq in range(nq)
                         ]
                 else:
-                    row = [dyson_close_tile(row[iq], v_by_q[iq]) for iq in range(nq)]
+                    row = [
+                        dyson_close_tile(row[iq], v_by_q[iq], room_bytes=_wlad_room_bytes)
+                        for iq in range(nq)
+                    ]
             tel["times"]["dyson"] += _time.perf_counter() - _tdy0
         return row
 
@@ -2755,7 +2779,9 @@ def compute_wc_qwedge(
                             NamedSharding(mesh_xy, P(None, "x", "y")))
                         del s_rows
                         v_mask = np.asarray([_is_z0_bilinear(z_list_ry[iz]) for iz in d_ids], dtype=bool)
-                        wc_q, ds_q = dyson_close_q(t_q, v_q, slope_q=s_in, v_dT_mask=v_mask)
+                        wc_q, ds_q = dyson_close_q(
+                            t_q, v_q, slope_q=s_in, v_dT_mask=v_mask,
+                            room_bytes=_wlad_room_bytes)
                         del s_in
                         slope_q["dWc_ds"] = ds_q
                         if "Wc_minus_z" in response_tiles:
@@ -2766,10 +2792,11 @@ def compute_wc_qwedge(
                                 jnp.stack(wn_rows, axis=0).astype(jnp.complex128),
                                 NamedSharding(mesh_xy, P(None, "x", "y")))
                             del wn_rows
-                            slope_q["Wc_minus_z"] = dyson_close_q(wn_in, v_q)
+                            slope_q["Wc_minus_z"] = dyson_close_q(
+                                wn_in, v_q, room_bytes=_wlad_room_bytes)
                             del wn_in
                     else:
-                        wc_q = dyson_close_q(t_q, v_q)
+                        wc_q = dyson_close_q(t_q, v_q, room_bytes=_wlad_room_bytes)
                 tel["times"]["dyson"] += _time.perf_counter() - _tdy0
                 del t_q
             else:
@@ -2847,10 +2874,14 @@ def compute_wc_qwedge(
         dense_z_indices=(dense_z_indices if (line_set or skip_set) else None),
         line_panel_spec=line_panel_spec,
         on_line_panel=(_on_line_panel if line_panel_spec is not None else None),
-        dyson_close_fn=(dyson_close_q if (line_panel_spec is not None and route == "lift") else None),
+        dyson_close_fn=(
+            _partial(dyson_close_q, room_bytes=_wlad_room_bytes)
+            if (line_panel_spec is not None and route == "lift") else None
+        ),
         on_line_even=(_on_line_even if (line_panel_spec is not None and not with_reflection) else None),
         get_m1_q=((lambda iq: moment_tiles["M1"][iq])
                   if (line_panel_spec is not None and with_moments) else None),
+        room_bytes=_wlad_room_bytes,
     )
     if not with_reflection:
         sweep_kwargs["with_reflection"] = False
@@ -3041,6 +3072,7 @@ def dyson_close_q(
     *,
     slope_q: Optional[jax.Array] = None,
     v_dT_mask=None,
+    room_bytes: int | None = None,
 ):
     """Batched right-Dyson ``Wc[iz] = V T[iz] (I - T[iz])^-1`` (and optional slope) over ``nz``.
 
@@ -3069,7 +3101,7 @@ def dyson_close_q(
         mesh = single_device_mesh()
     stack = NamedSharding(mesh, P(None, "x", "y"))
     budget = int(device_budget_bytes())
-    room = memory.room(bucketed=False)
+    room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
     available = room_or_exhausted(room, stage="BSE batched ring-lift close",
                                  priced_bytes=max(0, budget - room), available_bytes=budget)
     p_tot = max(1, int(mesh.size))
@@ -3122,6 +3154,7 @@ def dyson_close_tile(
     *,
     dT_ds: Optional[jax.Array] = None,
     v_dT_ds: Optional[jax.Array] = None,
+    room_bytes: int | None = None,
 ):
     """Close ``Wc = v T (I-T)^-1`` (and optional exact zero-extra-LU ``dWc/ds``) on the input face.
 
@@ -3155,7 +3188,7 @@ def dyson_close_tile(
     face = NamedSharding(mesh, P("x", "y"))
     n = int(T.shape[0])
     budget = int(device_budget_bytes())
-    room = memory.room(bucketed=False)
+    room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
     available = room_or_exhausted(room, stage="BSE ring-lift close",
                                  priced_bytes=max(0, budget-room), available_bytes=budget)
     try:

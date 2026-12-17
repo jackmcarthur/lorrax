@@ -2107,9 +2107,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         if pad_mask_np is not None else int(n_rmu_logical)
     )
     rcond = float(zeta_rcond)
-    room, plan_room, prefer_local_batch = _charge_factor_room_plan(
-        mesh_xy, c_shape, c_dtype, room_bytes=room_bytes, stage_plan=stage_plan,
-    )
+    if room_bytes is None and stage_plan is None:
+        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
+            mesh_xy, c_shape, c_dtype,
+        )
+    else:
+        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
+            mesh_xy, c_shape, c_dtype, room_bytes=room_bytes, stage_plan=stage_plan,
+        )
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     one_q_abs = jax.ShapeDtypeStruct((1, n, n), c_dtype, sharding=face)
     slice_bytes = n * n * int(c_dtype.itemsize) // int(mesh_xy.size)
@@ -2731,9 +2736,14 @@ def precompile_charge_factor_ahead(
     if return_q_host_spill and nq > 1:
         eff_nq = _choose_host_spill_eigh_batch(nq, n_pad, dtype, mesh_xy, agreed_room)
     shape = (eff_nq, n_pad, n_pad)
-    room, plan_room, prefer_local_batch = _charge_factor_room_plan(
-        mesh_xy, shape, dtype, room_bytes=agreed_room,
-    )
+    if room_bytes is None and stage_plan is None:
+        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
+            mesh_xy, shape, dtype,
+        )
+    else:
+        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
+            mesh_xy, shape, dtype, room_bytes=agreed_room,
+        )
     stream_1q = False
     if eff_nq > 1 and not prefer_local_batch:
         eig0 = plan("eigh", mesh_xy, n=n_pad, budget_bytes=plan_room)
