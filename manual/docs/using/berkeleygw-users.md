@@ -1,29 +1,42 @@
 # For BerkeleyGW users
 
-How LORRAX maps onto BerkeleyGW, the differences that matter, and code-to-code benchmarks.
+How LORRAX maps onto BerkeleyGW, practical workflow differences, interoperability, and measured code-to-code agreement.
 {: .page-summary }
 
-LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel.x` and `absorption.x` into `lorrax bse`, and `inteqp.x` into `lorrax bands`—all driven by one `lorrax.in` file. Both codes share the `WFN.h5`, `eqp0.dat`/`eqp1.dat`, `eigenvectors.h5`, and `absorption*.dat` file formats.
+LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel.x` and `absorption.x` into `lorrax bse`, and `inteqp.x` into `lorrax bands`—all driven by one `lorrax.in` file. Both codes share the `WFN.h5`, `eqp0.dat`/`eqp1.dat`, `eigenvectors.h5`, and `absorption*.dat` formats.
 
 ## Key differences {: #concepts }
 
-- **Real-space basis instead of $\bG$-vectors.** LORRAX replaces the plane-wave $\bG$-vector basis for the dielectric matrix with a compact real-space [ISDF](../theory/isdf.md) basis built on selected real-space interpolation points.
+- **Real-space ISDF basis instead of $\bG$-vectors.** LORRAX replaces the plane-wave $\bG$-vector basis for the dielectric matrix with a compact real-space [ISDF](../theory/isdf.md) basis. It automatically sizes the basis to target a 5 meV average error in $\Sigma^{GW}$ quasiparticle energies (`eqp_tolerance`), and is effectively equivalent to setting `epsilon_cutoff` / `screened_coulomb_cutoff` to the full wavefunction cutoff at no extra cost.
 
-    LORRAX automatically chooses the basis size to target a 5 meV average error in $\Sigma^{GW}$ quasiparticle energies, which you can tighten or relax with `eqp_tolerance`. The two bases are not strictly equivalent, and using LORRAX is effectively equivalent to setting `epsilon_cutoff` / `screened_coulomb_cutoff` to the full wavefunction cutoff at no extra cost.
+- **Standard QE `K_POINTS automatic` (no `kgrid.x`, `nosym`, or `noinv`).** BerkeleyGW does not use time-reversal symmetry to fold $\bk$-grids, so it requires custom `K_POINTS crystal` lists from `kgrid.x`. LORRAX uses full spatial and time-reversal symmetry natively—run QE with an unshifted `K_POINTS automatic` mesh and keep symmetries on (never set `nosym`, `noinv`, or `no_t_rev`).
 
-- **Standard QE `K_POINTS automatic` (no `kgrid.x`, `nosym`, or `noinv`).** BerkeleyGW does not use time-reversal symmetry to fold $\bk$-grids, so it requires generating custom `K_POINTS crystal` lists with `kgrid.x`. LORRAX uses full spatial and time-reversal symmetry natively—just run Quantum ESPRESSO with an unshifted `K_POINTS automatic` mesh and keep symmetries on (never set `nosym`, `noinv`, or `no_t_rev`).
+- **One coarse `WFN.h5` + UPFs + `data-file-schema.xml` (no `WFNq`, `vxc.dat`, `WFN_fi`, or 2D NNS).** You do not need shifted wavefunctions (`WFNq`, `WFNq_fi`), `RHO`, `vxc.dat`/`kih.dat`, fine-grid wavefunctions (`WFN_fi`, `WFN_inteqp`), or 2D NNS `subsampling` setups. Provide one coarse `WFN.h5` (via [`lorrax qe2wfn`](../utilities/qe2wfn.md) or an existing BerkeleyGW `WFN.h5`) together with:
+    - your **norm-conserving `*.upf` pseudopotentials** (no USPP or PAW): LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm{H}} + \Sigma^{xc}$ directly from `onebody.h5`—automatically matching BerkeleyGW's `use_kihdat` (`kih.dat`) for NLCC and HSE06 hybrids—and computes the exact velocity operator $\mathbf{p} + i[\mathbf{r}, V_{\mathrm{NL}}]$ analytically (`use_velocity` is always exact with zero shifted grids);
+    - QE's `data-file-schema.xml` (copied automatically by `lorrax qe2wfn`), which is **required** to certify spin–orbit, hybrid metadata, and magnetic symmetry when time-reversal symmetry is broken ([QE requirements](../utilities/qe2wfn.md#dft-requirements)).
 
-- **One `WFN.h5` instead of many DFT files.** BerkeleyGW requires `WFN`, shifted `WFNq`, `RHO`, `vxc.dat` (or `VXC`/`kih.dat`), and separate fine-grid wavefunctions (`WFN_fi`, `WFNq_fi`, `WFN_inteqp`).
+- **Spinors and metals are auto-detected (no `spinor` or `screening_metal` flags).** LORRAX infers insulators vs. metals and scalar vs. spinor wavefunctions directly from `WFN.h5` (on metals, simply set `[gw] smearing` and `frequency_dependence = "tangential"`). Note that **collinear spin-polarized `nspin = 2` is not yet supported**—run magnetic systems with `noncolin = .true.` spinors in QE.
 
-    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` (for symmetry, time-reversal, and spin–orbit metadata) and your **norm-conserving `*.upf` pseudopotentials only** (no USPP or PAW; needed for kinetic, ionic, and dipole matrix elements; see [QE requirements](../utilities/qe2wfn.md#dft-requirements)).
+- **GW frequency models and accuracy vs. BerkeleyGW:**
+    - **`"gn_ppm"` (LORRAX insulator default; 2D/3D and QSGW):** native-ISDF Godby–Needs plasmon-pole model; fast, but differs from BerkeleyGW plasmon-pole results by **~50 meV** because the PPM fit is basis-dependent.
+    - **`"hl_ppm"` (BerkeleyGW default `frequency_dependence 1`; one-shot 3D $G_0W_0$ only):** evaluates the true plane-wave $\bG$-space $f$-sum rule and projects onto $K = 24$ shared real poles + exact static remainder in ISDF, matching BerkeleyGW $\Sigma^c$ within **~4–10 meV** ([theory](../theory/frequency-treatments.md#hl-ppm); 2D slabs refused by `hl_head_3d_only`, QSGW refused by `hl_ppm_one_shot_only`).
+    - **`"tangential"` (full frequency; 2D/3D, metals, magnets, QSGW):** real-axis [tangential interpolation](../theory/tangential-w.md); **close to exact** vs. BerkeleyGW contour deformation (~1–5 meV).
 
-- **Empty-band extrapolation.** To accelerate empty-band convergence in $\Sigma^c$, BerkeleyGW adds the static COHSEX remainder (`exact_static_ch`). LORRAX instead evaluates a few partial band sums in one pass and fits a tail function to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [band extrapolation](../theory/band-extrapolation.md)).
+- **Empty-band extrapolation and multiplet checks.** Instead of BerkeleyGW's static COHSEX remainder (`exact_static_ch`), LORRAX fits partial band sums to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [theory](../theory/band-extrapolation.md)). Like BerkeleyGW, LORRAX checks that `number_bands` does not split a degenerate multiplet—keep $\ge 1$ spare band in `WFN.h5` above `number_bands` (`degeneracy_check_override` is available quietly under `[expert]` if needed).
 
-- **Real-axis full frequency and plasmon-pole models (`"hl_ppm"`, `"gn_ppm"`, `"tangential"`).** BerkeleyGW's default Hybertsen–Louie generalized plasmon-pole model (`frequency_dependence 1`) is directly available at the top level as `[gw] frequency_dependence = "hl_ppm"` for **one-shot $G_0W_0$ on 3D bulk insulators**: LORRAX evaluates the true plane-wave $\bG$-space $f$-sum rule from static screening and valence $\rho(\bG - \bG')$ (streaming from live $\zeta$, no `write_zeta = true` required) and projects onto $K = 24$ shared real poles plus the exact static remainder in ISDF, matching BerkeleyGW $\Sigma^c$ within ~4–10 meV ([Hybertsen–Louie PPM theory](../theory/frequency-treatments.md#hl-ppm)). Because that $\bG$-space operation is implemented strictly for one-shot $G_0W_0$ (`hl_ppm_one_shot_only` refuses QSGW; `hl_head_3d_only` refuses 2D slabs), LORRAX defaults on insulators to native-ISDF Godby–Needs (`"gn_ppm"`, which works in 2D/3D and QSGW but can differ from BerkeleyGW's plasmon-pole results by ~50 meV due to basis dependence) and provides real-axis full-frequency [tangential interpolation](../theory/tangential-w.md) (`"tangential"`, ~5 meV accuracy) for insulators, metals, magnets, and QSGW.
+- **Off-diagonal $\Sigma_{mn\bk}$ and QSGW.** While `eqp0.dat` and `eqp1.dat` follow BerkeleyGW's exact diagonal formats, LORRAX also writes off-diagonal self-energy matrices to `sigma_mnk.h5` (both on-shell pair slots $\Sigma_{mn}(E_m), \Sigma_{mn}(E_n)$ and, with `write_qsgw_datasets = true`, the Hermitianized static QSGW form $\frac{1}{2}[\Sigma_{mn}(E_m) + \Sigma_{nm}^*(E_n)]$ in `sigma_xc_qsgw_kij_ev`, alongside `/qp_rotations`).
 
-- **In-memory interpolation and matrix-free BSE.** Both [`lorrax bands`](../utilities/bands.md) and fine-grid `lorrax bse` interpolate wavefunctions via the H-transform, which requires **all valence bands** (from band 1) plus a couple eV of **protecting conduction bands** (at least 4 bands above the target window) for accurate interpolation. `lorrax bse` applies static $V$ and $W(0)$ matrix-free in real space instead of forming `bsemat.h5`; for large systems, run [`lorrax downfold`](../utilities/downfold.md) first to compress $W$ onto the small BSE band window.
+- **Matrix-free BSE: Haydock vs. Davidson, and H-transform interpolation.** `lorrax bse` never forms `bsemat.h5`; it applies $V$ and $W(0)$ matrix-free in real space (use [`lorrax downfold`](../utilities/downfold.md) first on large cells), evaluates all three Cartesian polarizations (`B1`/`B2`/`B3`) in one pass, and interpolates fine grids via the H-transform (which needs **all valence bands** plus $\ge 4$ protecting conduction bands). Distinguish the two BSE solvers clearly:
+    - **Haydock (`haydock = true`)** computes the full TDA absorption spectrum directly via matrix-free Lanczos recursion (fast for huge grids/windows; writes no eigenstates). Set `number_eigenvalues = 0` for Haydock-only.
+    - **Davidson (`number_eigenvalues > 0`)** solves explicitly for the lowest-lying exciton energies and wavefunctions (`eigenvalues*.dat`, `eigenvectors.h5`, and the partial spectrum from those states); both can run together in one job.
+    - Finite-$\bQ$ exciton bands (`lorrax exciton-bands`) sweep an entire $\bQ$-path in one job without generating separate `WFNq_co` files per `exciton_Q_shift`.
 
-- **Optional BerkeleyGW export.** To write `epsmat.h5`/`eps0mat.h5` or `bsemat.h5` for BerkeleyGW, set `[gw] write_zeta = true` and run [`lorrax epsmat` or `lorrax bsemat`](../drivers/berkeleygw-export.md).
+## Interoperability (mix and match) {: #interop }
+
+You can combine BerkeleyGW and LORRAX in either direction on a shared `WFN.h5` (full recipes in [BerkeleyGW export and import](../drivers/berkeleygw-export.md)):
+
+- **BerkeleyGW GW → LORRAX BSE (no `WFN_fi` or `bsemat.h5` needed):** Already finished `epsilon.x` + `sigma.x`? Run a fast HF setup (`frequency_dependence = "hf"`, `write_zeta = true`) plus `lorrax onebody -i lorrax.in --components kin_ion,dipole`, import your BGW `eps0mat.h5`/`epsmat.h5` (static, HL-PPM, GN-PPM, full-frequency, or 2D NNS `subsampled`) with `lorrax epsmat` (`mode = "project"`), and run coarse or fine-grid (`kgrid_fine`) `lorrax bse` pointing directly at your BerkeleyGW `eqp1.dat` (including files starting at `band_index_min > 1`).
+- **LORRAX GW → BerkeleyGW (`sigma.x`, `kernel.x`, `absorption.x`, `plotxct.x`):** Set `[gw] write_zeta = true` (or backfill `tmp/zeta.h5` afterward via `restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`) and run `lorrax epsmat` (`mode = "export"`) for `eps0mat.h5`/`epsmat.h5` or `lorrax bsemat` for `bsemat.h5`. LORRAX's `eqp0.dat`/`eqp1.dat` and `eigenvectors.h5` are already BerkeleyGW-compatible.
 
 ## Keyword mapping {: #mapping }
 
@@ -31,23 +44,23 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 |---|---|---|
 | `cell_slab_truncation` | `[system] coulomb_truncation` | `"none"`, `"slab"` (`"box"` is preprocessor-only, refused by GW/BSE) |
 | `epsilon_cutoff` | `[gw] eqp_tolerance` | ISDF target error in meV (default `5.0`); `screened_coulomb_cutoff` optional for BGW matching |
-| `number_bands` | `[gw] number_bands` | Extrapolated by default via `band_extrapolation` |
-| `frequency_dependence` | `[gw] frequency_dependence` | `"gn_ppm"` (LORRAX default), `"hl_ppm"` (BerkeleyGW default, one-shot 3D $G_0W_0$), `"tangential"` (full frequency) |
+| `number_bands` | `[gw] number_bands` | Extrapolated by default via `band_extrapolation`; keep $\ge 1$ spare band in `WFN.h5` |
+| `frequency_dependence` | `[gw] frequency_dependence` | `"gn_ppm"` (LORRAX default), `"hl_ppm"` (BGW default, one-shot 3D $G_0W_0$), `"tangential"` (full frequency) |
 | `band_index_min`/`max` | `[gw] nval`, `ncond` | Bands below/above gap (`nval` defaults to all valence) |
-| `broadening`, `occ_broadening` | `[gw] broadening`, `smearing` | `0.25` eV default; Fermi–Dirac $k_B T$ (eV) for metals |
+| `broadening`, `occ_broadening` | `[gw] broadening`, `smearing` | `0.25` eV default; Fermi–Dirac $k_B T$ (eV) for metals (`screening_metal` auto-detected) |
 | `number_val`/`cond_bands_fine` | `[bse] nval`, `ncond` | Keep `number_cond_bands_coarse >= ncond + 4` |
-| `WFN_fi` grid / shift | `[bse] kgrid_fine`, `kshift_fine` | Interpolated in memory via H-transform |
-| `use_haydock` (`absorption.x`) | `[bse] haydock = true` | Matrix-free TDA Lanczos continued fraction (no eigenvectors) |
+| `WFN_fi` grid / shift | `[bse] kgrid_fine`, `kshift_fine` | Interpolated in memory via H-transform (`use_velocity` exact from UPFs) |
+| `use_haydock` (`absorption.x`) | `[bse] haydock = true` | Matrix-free TDA Lanczos spectrum; set `number_eigenvalues = 0` to skip Davidson |
 
 ## Matching defaults and measured agreement {: #agreement }
 
 LORRAX defaults are not identical to BerkeleyGW's—LORRAX enables `band_extrapolation = true`, mini-BZ bare-Coulomb averaging (`[expert] mc_average_vcoul_body = true`), and full wavefunction-cutoff screening (`screened_coulomb_cutoff` unset) by default—so out-of-the-box numbers will differ, though exact comparisons can be made carefully.
 
-Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false` against `cell_average_cutoff 1.0d-12`, and `screened_coulomb_cutoff = 25.0`) on 4×4×4 Si SOC (100 bands, 1,100 ISDF points) gives:
+Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false` against `cell_average_cutoff 1.0d-12`, and `screened_coulomb_cutoff` set to BGW's `epsilon_cutoff`) gives:
 
-- **Full-frequency $G_0W_0$ vs. BGW contour deformation:** indirect gap **+0.1 meV** (BGW 1.0798 eV), direct gap **+1.5 meV** (3.0706 eV), **0.6 meV std** within ±1 eV of midgap.
+- **Full-frequency $G_0W_0$ vs. BGW contour deformation (4×4×4 Si SOC, 100 bands, 25 Ry):** indirect gap **+0.1 meV** (BGW 1.0798 eV), direct gap **+1.5 meV** (3.0706 eV), **0.6 meV std** within ±1 eV of midgap.
 - **Static COHSEX (60 bands, `exact_static_ch 0`, imposed head):** **0.34 meV MAE** (1.07 meV max) vs. `Sig'`.
-- **3D $\bG$-space HL-PPM (`frequency_dependence = "hl_ppm"` vs. BGW `frequency_dependence 1`, 4×4×4 Si SOC, 80 bands, 15 Ry):** $\Sigma^c$ within **4–10 meV** at VBM/CBM (`-4.0` / `+10.1` meV; note use `kih.dat` in BGW when comparing NLCC pseudopotentials).
-- **BGW `epsmat` import (`mode = "project"`) → `lorrax bse` vs. BGW 4.0 `absorption.x`:** **+0.67 meV** on 4×4×4 bulk Si SOC (both DFT and HL-PPM QP ladders) and **+1.9 meV** (bright–dark and A–B SOC splittings within **0.04 meV**) on 2D 3×3×1 MoS₂ SOC.
+- **3D $\bG$-space HL-PPM (`frequency_dependence = "hl_ppm"` vs. BGW `frequency_dependence 1`, 4×4×4 Si SOC, 80 bands, 15 Ry):** $\Sigma^c$ within **4–10 meV** at VBM/CBM (`-4.0` / `+10.1` meV; use `kih.dat` in BGW when comparing NLCC pseudopotentials).
+- **BGW `epsmat` import (`mode = "project"`) → `lorrax bse` vs. BGW 4.0 `absorption.x`:** **+0.67 meV** on 4×4×4 bulk Si SOC (both DFT and HL-PPM QP ladders) and **+3.7 meV** (bright–dark split **+0.04 meV**, A–B SOC split **+0.15 meV**) on 2D 3×3×1 MoS₂ SOC.
 
 Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal benchmarks are ongoing.
