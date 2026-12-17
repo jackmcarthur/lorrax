@@ -1,9 +1,9 @@
-# Metals, HSE06, and QSGW recipes
+# Metals, HSE06, and QSGW examples
 
-Short, copy-ready Quantum ESPRESSO and `lorrax.in` recipes for metals, hybrid-functional starting points, self-consistent QSGW, and vertex-corrected `bse_ladder` screening.
+Short, copy-ready Quantum ESPRESSO and `lorrax.in` setups for metals, hybrid-functional starting points, self-consistent QSGW, and vertex-corrected `bse_ladder` screening.
 {: .page-summary }
 
-Each recipe assumes you have skimmed the [MoS₂ + SOC tutorial](mos2-soc.md) and highlights only the flags, environment variables, and pitfalls that change. In every QE input below, use standard unshifted `K_POINTS automatic` with full symmetries on (never `nosym` or `noinv`—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively and does not need `kgrid.x`). Jump to: [Metal (bcc Fe)](#metal) · [HSE06 starting point (NiO)](#hse06) · [QSGW + rotated-orbital BSE (CrI₃)](#qsgw) · [Vertex-corrected `bse_ladder` (MoS₂)](#ladder).
+Each example assumes you have skimmed the [MoS₂ + SOC tutorial](mos2-soc.md) and highlights only the flags, environment variables, and pitfalls that change. In every QE input below, use standard unshifted `K_POINTS automatic` with full symmetries on (never `nosym` or `noinv`—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively and does not need `kgrid.x`). Jump to: [Metal (bcc Fe)](#metal) · [HSE06 starting point (NiO)](#hse06) · [QSGW + rotated-orbital BSE (CrI₃)](#qsgw) · [Vertex-corrected `bse_ladder` (MoS₂)](#ladder).
 
 ---
 

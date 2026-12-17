@@ -90,7 +90,7 @@ nav:
       - For BerkeleyGW users: using/berkeleygw-users.md
   - Tutorials:
       - "MoS₂ with spin–orbit coupling": tutorials/mos2-soc.md
-      - "Metals, HSE06, and QSGW recipes": tutorials/recipes.md
+      - "Metals, HSE06, and QSGW examples": tutorials/recipes.md
   - Drivers:
       - gw:
           - Overview: drivers/gw/index.md

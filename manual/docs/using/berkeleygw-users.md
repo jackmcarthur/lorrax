@@ -33,7 +33,7 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
 ## Interoperability (mix and match) {: #interop }
 
-You can combine BerkeleyGW and LORRAX in either direction on a shared `WFN.h5` (full recipes in [BerkeleyGW export and import](../drivers/berkeleygw-export.md)):
+You can combine BerkeleyGW and LORRAX in either direction on a shared `WFN.h5` (full setups in [BerkeleyGW export and import](../drivers/berkeleygw-export.md)):
 
 - **BerkeleyGW GW → LORRAX BSE (no `WFN_fi` or `bsemat.h5` needed):** Already finished `epsilon.x` + `sigma.x`? Run a fast HF setup (`frequency_dependence = "hf"`, `write_zeta = true`) plus `lorrax onebody -i lorrax.in --components kin_ion,dipole`, import your BGW `eps0mat.h5`/`epsmat.h5` (static, HL-PPM, GN-PPM, full-frequency, or 2D NNS `subsampled`) with `lorrax epsmat` (`mode = "project"`), and run coarse or fine-grid (`kgrid_fine`) `lorrax bse` pointing directly at your BerkeleyGW `eqp1.dat` (including files starting at `band_index_min > 1`).
 - **LORRAX GW → BerkeleyGW (`sigma.x`, `kernel.x`, `absorption.x`, `plotxct.x`):** Set `[gw] write_zeta = true` (or backfill `tmp/zeta.h5` afterward via `restart = true`, `write_zeta = true`, `frequency_dependence = "hf"`) and run `lorrax epsmat` (`mode = "export"`) for `eps0mat.h5`/`epsmat.h5` or `lorrax bsemat` for `bsemat.h5`. LORRAX's `eqp0.dat`/`eqp1.dat` and `eigenvectors.h5` are already BerkeleyGW-compatible.

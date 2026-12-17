@@ -73,7 +73,7 @@ With `QE_STREAM_WFC_HDF5=1`, each completed $\bk$-point is streamed straight to 
 
 ## Exact exchange / Hybrid DFT (HSE06, PBE0) {: #exx }
 
-**When to use:** Any GPU hybrid SCF or high-band hybrid NSCF (see also the [HSE06 → LORRAX GW recipe](../tutorials/recipes.md#hse06)).
+**When to use:** Any GPU hybrid SCF or high-band hybrid NSCF (see also the [HSE06 → LORRAX GW example](../tutorials/recipes.md#hse06)).
 
 Keep `diagonalization = 'david'` (do not use `'paro'` or `'cg'` for GPU ACE), match `K_POINTS` and `nqx*` between SCF and NSCF so ACE projectors stay aligned, keep the cell compact (avoid excess vacuum), and lower `ecutfock` to `1.5–2× ecutwfc` once converged:
 

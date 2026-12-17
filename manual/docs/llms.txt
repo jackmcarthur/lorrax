@@ -33,7 +33,7 @@
 - [Running on clusters](https://jackmcarthur.github.io/lorrax/using/clusters/): manual/docs/using/clusters.md
 - [For BerkeleyGW users](https://jackmcarthur.github.io/lorrax/using/berkeleygw-users/): manual/docs/using/berkeleygw-users.md
 - [MoS₂ with spin–orbit coupling](https://jackmcarthur.github.io/lorrax/tutorials/mos2-soc/): manual/docs/tutorials/mos2-soc.md
-- [Metals, HSE06, and QSGW recipes](https://jackmcarthur.github.io/lorrax/tutorials/recipes/): manual/docs/tutorials/recipes.md
+- [Metals, HSE06, and QSGW examples](https://jackmcarthur.github.io/lorrax/tutorials/recipes/): manual/docs/tutorials/recipes.md
 - [GW driver](https://jackmcarthur.github.io/lorrax/drivers/gw/): manual/docs/drivers/gw/index.md
 - [GW Input keywords](https://jackmcarthur.github.io/lorrax/drivers/gw/keywords/): manual/docs/drivers/gw/keywords.md
 - [GW Theory](https://jackmcarthur.github.io/lorrax/drivers/gw/theory/): manual/docs/drivers/gw/theory.md
