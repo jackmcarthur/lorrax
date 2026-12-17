@@ -1,17 +1,18 @@
-# Band structures and fine grids (`bands`)
+# Band Structure and Fine-Grid Interpolation
 
-`lorrax bands` H-transform interpolation of DFT, $G_0W_0$, and QSGW band structures, band character, and standalone fine grids via Wu *et al.* ([1](#refs)).
+`lorrax bands` H-transform interpolation of DFT, $G_0W_0$, and QSGW band structures, wavefunctions, and fine grids using the method of Wu *et al.* (2025) ([1](#refs)).
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bands" data-page="files"></div>
 
-`lorrax bands` interpolates eigenvalues and rotated QSGW wavefunctions directly from a coarse `WFN.h5`—no `WFN_fi`, initial projections, or Wannier disentanglement. `lorrax bse` and `lorrax exciton-bands` call the same engine in process for fine-grid orbitals, dipoles, and shifted states $\psi_{c,\bk+\bQ}$.
+LORRAX uses the **H-transform** method of Wu *et al.* (2025) ([1](#refs); see that paper for the full theory) to interpolate eigenvalues and wavefunctions by interpolating the **lowest-energy subspace of a Hamiltonian** from its minimum eigenvalue up to a smooth upper cutoff. Starting from quasiparticle energies and self-energy matrices ($\Sigma_{n\bk}$ / rotated QSGW orbitals) on a somewhat coarse GW grid, it yields wavefunctions and energies at **any $\bk$-point in the Brillouin zone**—driving both band-structure $\bk$-paths (`lorrax bands`) and fine-grid meshes in `lorrax bse` and `lorrax exciton-bands` without running fine-grid DFT (`WFN_fi`). It serves as an alternative to Wannier interpolation that requires **no disentanglement procedure** or initial projections and is far less sensitive to user parameters than Wannier90.
 {: .lead }
 
 <span id="window"></span>
 
-!!! warning "Mandatory band window: band 1 + protecting conduction bands"
-    Unlike `inteqp.x` or Wannier90, the H-transform **requires starting at band 1 (all valence bands, `nval` $= n_{\mathrm{occ}}$)** so the occupied projector stays analytic across $\bk$ (drop deep semicore states only across a verified $\ge 3.0\;\text{eV}$ gap). At the top of the window, the smooth filter $f(H)$ rolls off to zero over an upper shoulder, so **pad by a couple eV above your highest target band** (at least **4 protecting conduction guard bands**, more when conduction bands are closely spaced) to get clean interpolation. `lorrax bands` adds 4 automatically ([`--guard-bands`](#-guard-bands)); fine-grid BSE adds none, so keep `[bse] number_cond_bands_coarse` $\ge$ `[bse] ncond + 4` (and $\le$ `[bse] ncond + 16` in `exciton-bands`).
+!!! warning "Band window and coarse $\bk$-grid guidelines"
+    - **Start at band 1 + protecting conduction bands:** Unlike `inteqp.x` or Wannier90, the H-transform **requires starting at band 1 (all valence bands, `nval` $= n_{\mathrm{occ}}$)** so the occupied projector stays analytic across $\bk$ (drop deep semicore states only across a verified $\ge 3.0\;\text{eV}$ gap). Because the smooth filter $f(H)$ rolls off to zero over an upper shoulder, **pad by a couple eV above your highest target band** (at least **4 protecting conduction guard bands**, more when conduction bands are closely spaced). `lorrax bands` adds 4 automatically ([`--guard-bands`](#-guard-bands)); fine-grid BSE adds none, so keep `[bse] number_cond_bands_coarse` $\ge$ `[bse] ncond + 4` (and $\le$ `[bse] ncond + 16` in `exciton-bands`).
+    - **Coarse $\bk$-grid density:** H-transform interpolation can develop artifacts if the coarse GW $\bk$-grid is too sparse, whereas **$4\times 4\times 4$ or denser on 3D materials** and **$6\times 6\times 1$ or denser on 2D materials** generally suppress artifacts cleanly (see Wu *et al.* [1] for details).
 
 ## How it works {: #how }
 

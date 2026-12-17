@@ -13,7 +13,7 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
 - **One `WFN.h5` instead of many DFT files.** BerkeleyGW requires `WFN`, shifted `WFNq`, `RHO`, `vxc.dat` (or `VXC`/`kih.dat`), and separate fine-grid wavefunctions (`WFN_fi`, `WFNq_fi`, `WFN_inteqp`).
 
-    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` (for symmetry, time-reversal, and spin–orbit metadata) and your norm-conserving `*.upf` pseudopotentials (needed for kinetic, ionic, and dipole matrix elements; see [QE requirements](../utilities/qe2wfn.md#dft-requirements)).
+    In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` (for symmetry, time-reversal, and spin–orbit metadata) and your **norm-conserving `*.upf` pseudopotentials only** (no USPP or PAW; needed for kinetic, ionic, and dipole matrix elements; see [QE requirements](../utilities/qe2wfn.md#dft-requirements)).
 
 - **Empty-band extrapolation.** To accelerate empty-band convergence in $\Sigma^c$, BerkeleyGW adds the static COHSEX remainder (`exact_static_ch`). LORRAX instead evaluates a few partial band sums in one pass and fits a tail function to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [band extrapolation](../theory/band-extrapolation.md)).
 
@@ -35,6 +35,7 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 | `broadening`, `occ_broadening` | `[gw] broadening`, `smearing` | `0.25` eV default; Fermi–Dirac $k_B T$ (eV) for metals |
 | `number_val`/`cond_bands_fine` | `[bse] nval`, `ncond` | Keep `number_cond_bands_coarse >= ncond + 4` |
 | `WFN_fi` grid / shift | `[bse] kgrid_fine`, `kshift_fine` | Interpolated in memory via H-transform |
+| `use_haydock` (`absorption.x`) | `[bse] haydock = true` | Matrix-free TDA Lanczos continued fraction (no eigenvectors) |
 
 ## Matching defaults and measured agreement {: #agreement }
 

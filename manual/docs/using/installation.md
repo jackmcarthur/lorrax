@@ -31,12 +31,7 @@ salloc -N 1 -C gpu -G 4 -q interactive -t 0:30:00 -A <project>_g \
   $SCRATCH/lorrax/bin/lorrax-postinstall
 ```
 
-Source `$SCRATCH/lorrax/lorrax-env.sh` in your batch scripts before `srun`. Maintainers publishing a shared group module wrap a verified image prefix with:
-
-```bash
-bash config/perlmutter/module/install_image_module.sh \
-  <prefix> /global/cfs/cdirs/<project>/modulefiles/lorrax/1.0.lua
-```
+Source `$SCRATCH/lorrax/lorrax-env.sh` in your batch scripts before `srun`.
 
 ### Frontier (OLCF) {: #frontier }
 
@@ -73,13 +68,21 @@ For CPU-only machines, run `uv sync` and compile `liblorrax_ffi_host.so` against
 ??? note "Runtime stack and native FFI libraries"
     Every LORRAX installation combines Python 3.12, JAX 0.12 (or validated JAX 0.9.1 with `rocm-sdk 7.14.1` on AMD ROCm), and a site-built pair of native FFI libraries from `src/ffi/cpp/`. All runs load `liblorrax_ffi_host.so` (ScaLAPACK, CBLAS, FFTW3-ABI, parallel HDF5 ≥ 1.12), while GPU runs add `liblorrax_ffi.so` (CUDA) or `liblorrax_ffi_rocm.so` (ROCm). NVIDIA GPU builds require an A100 (`sm_80`) or newer GPU, driver ≥ 580 for CUDA 13, and `uv.lock`-pinned cuSOLVERMp ≥ 0.9.1, cuBLASMp ≥ 0.10.0, and `nvidia-mathdx`. Each library ships a `<leg>.closure.json` manifest checked at startup so mismatched MPI, HDF5, or CUDA binaries halt cleanly instead of corrupting collectives.
 
-## Verifying an installation {: #check }
+<span id="check"></span>
 
-Run `lorrax doctor` on a login node to check the environment (`lorrax doctor -i lorrax.in` validates a deck). On developer checkouts, run the 4-GPU magnetic H₂⁻ regression suite (~2.5 min warm):
+??? note "Maintainer module wrapping & developer regression suite"
+    Maintainers publishing a shared Perlmutter module wrap a verified image prefix with:
 
-```bash
-source config/perlmutter/gpu_env.sh
-srun -N 1 -n 4 --gpus-per-node=4 .venv/bin/python -m pytest tests/hsuite -q -p no:cacheprovider
-```
+    ```bash
+    bash config/perlmutter/module/install_image_module.sh \
+      <prefix> /global/cfs/cdirs/<project>/modulefiles/lorrax/1.0.lua
+    ```
+
+    On developer checkouts, run the 4-GPU magnetic H₂⁻ regression suite (~2.5 min warm):
+
+    ```bash
+    source config/perlmutter/gpu_env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 .venv/bin/python -m pytest tests/hsuite -q -p no:cacheprovider
+    ```
 
 For Slurm templates, GPU memory sizing, and measured runtimes, see [Running on clusters](clusters.md).

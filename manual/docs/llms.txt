@@ -46,8 +46,8 @@
 - [Exciton bands Theory](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/theory/): manual/docs/drivers/exciton-bands/theory.md
 - [Exciton bands Files](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/files/): manual/docs/drivers/exciton-bands/files.md
 - [BerkeleyGW export and import](https://jackmcarthur.github.io/lorrax/drivers/berkeleygw-export/): manual/docs/drivers/berkeleygw-export.md
+- [Band Structure and Fine-Grid Interpolation](https://jackmcarthur.github.io/lorrax/utilities/bands/): manual/docs/utilities/bands.md
 - [qe2wfn utility](https://jackmcarthur.github.io/lorrax/utilities/qe2wfn/): manual/docs/utilities/qe2wfn.md
-- [Bands / H-transform utility](https://jackmcarthur.github.io/lorrax/utilities/bands/): manual/docs/utilities/bands.md
 - [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
 - [Physics overview](https://jackmcarthur.github.io/lorrax/theory/physics/): manual/docs/theory/physics.md
 - [ISDF and V(q)](https://jackmcarthur.github.io/lorrax/theory/isdf/): manual/docs/theory/isdf.md

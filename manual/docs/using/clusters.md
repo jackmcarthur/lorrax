@@ -25,13 +25,20 @@ Launch one MPI rank per GPU on a **square number of GPUs** ($P = 1, 4, 9, 16, 25
 
 ## How many GPUs do I need? {: #workspace-heuristics }
 
-Inverting $\varepsilon_{\bq}$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each, or $16 N_\mu^2 / P$ per GPU) across all $P$ GPUs. At the default `eqp_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (spinor SOC).
+`lorrax gw` is the most memory-intensive step in LORRAX—any GPU allocation that fits your GW calculation can generally run the rest of the workflow (`bands`, `downfold`, `bse`, `exciton-bands`) as well.
 
-<span id="linalg"></span>The solve requires roughly 4–5 copies of a single $\varepsilon_{\bq}$ matrix in aggregate GPU memory for GN-PPM (3–4 copies for the distributed inversion plus workspace; full-frequency `"tangential"` pole fitting peaks higher at ~20 copies), with dense linear algebra routed automatically from live device headroom.
+The calculation memory bottleneck is inverting $\varepsilon_{\bq}(\omega) = I - V_{\bq}\chi^0_{\bq}(\omega)$ for a single $(\bq, \omega)$, which distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each, or $16 N_\mu^2 / P$ per GPU) across all $P$ GPUs. At the default `eqp_tolerance = 5.0` meV, expect $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (spinor SOC).
 
-Because workspace memory scales as $N_q^0$, you can run as many $\bq$-points as you want once a single $\varepsilon_{\bq}$ solve fits on your GPUs.
+<span id="linalg"></span>The solve requires roughly 4–5 copies of a single $\varepsilon_{\bq}(\omega)$ matrix in aggregate GPU memory for GN-PPM (3–4 copies for the distributed inversion plus workspace; full-frequency `"tangential"` pole fitting peaks higher at ~20 copies), with dense linear algebra routed automatically from live device headroom.
 
-On a single Perlmutter GPU node (4 GPUs), a 40 GB node handles roughly ~10,000 spinor bands (~7,000 scalar) in GN-PPM or ~6,000 spinor bands in full-frequency tangential GW; an 80 GB node handles roughly ~15,000 spinor bands (~11,000 scalar) in GN-PPM or ~9,000 spinor bands in full-frequency tangential GW.
+Because workspace memory scales as $N_q^0$, you can run as many $\bq$-points as you want once a single $\varepsilon_{\bq}(\omega)$ solve fits on your GPUs.
+
+Approximate single-node (4-GPU) maximum band counts at `eqp_tolerance = 5.0` meV:
+
+| Perlmutter node (4 GPUs) | GN-PPM max bands | Full-frequency `"tangential"` max bands |
+|---|---:|---:|
+| **40 GB / GPU** (160 GB total) | **~10,000** spinor (~7,000 scalar) | **~6,000** spinor (~4,000 scalar) |
+| **80 GB / GPU** (320 GB total) | **~15,000** spinor (~11,000 scalar) | **~9,000** spinor (~6,000 scalar) |
 
 Depending on memory pressure, LORRAX automatically selects among three pathways to distribute intermediates with bit-exact energies ($\max |\Delta E_{\mathrm{QP}}| = 0.0\;\text{eV}$):
 
@@ -47,9 +54,9 @@ Measured warm GN-PPM scaling across forced tiers on Perlmutter (1N × 4 × A100-
 | Tier 2 (Host-staged, capped 4.5 GB) | 107.7 s | 5.1 GB | 1.48× |
 | Tier 3 (Disk-spilled, capped 4.5 GB) | 178.9 s | 5.1 GB | 2.45× |
 
-### BSE memory {: #bse-memory }
+### BSE memory and downfolding {: #bse-memory }
 
-Unlike GW ($N_q^0$ streaming), `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the full BSE mesh at **$8 N_k N_\mu^2 / P$ bytes/GPU** (coarse BSE IFFT peaks at $5\times$; `kgrid_fine` builds $W_\bR$ via a $\le 1\;\text{GiB}$ tiled scan at $1\times$ fine + $2\times$ coarse), plus Davidson subspace vectors ($32\, m_{\max}\, n_v n_c N_k s / P$). Running [`lorrax downfold`](../utilities/downfold.md) cuts $W_\bR$ memory and matvec cost by **$(N_\mu / N_{\mu_S})^2$** (typically $10\text{–}50\times$). See [BSE memory sizing](../drivers/bse/index.md#memory) for full formulas and a concrete example.
+Unlike GW ($N_q^0$ streaming), `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the full BSE mesh at **$8 N_k N_\mu^2 / P$ bytes/GPU** (coarse BSE IFFT peaks at $5\times$; `kgrid_fine` builds $W_\bR$ via a $\le 1\;\text{GiB}$ tiled scan at $1\times$ fine + $2\times$ coarse), plus Davidson subspace vectors ($32\, m_{\max}\, n_v n_c N_k s / P$). Running [`lorrax downfold`](../utilities/downfold.md) is **not required, but is strongly recommended** to save BSE memory—especially on very dense fine $\bk$-grids—cutting $W_\bR$ memory and matvec cost by **$(N_\mu / N_{\mu_S})^2$** (typically $10\text{–}50\times$). See [BSE memory sizing](../drivers/bse/index.md#memory) for full formulas and a concrete example.
 
 ## Perlmutter production runtimes {: #examples }
 

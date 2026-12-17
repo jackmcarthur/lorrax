@@ -3,7 +3,7 @@
 `MoS2` `lorrax/1.0` calculation of monolayer MoS₂ with SOC.
 {: .page-summary }
 
-All input files sit in [`examples/MoS2_SOC_2026/`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026). Everything below runs from a **single coarse `WFN.h5`**—no fine-grid, shifted-grid, or $\bk$-path wavefunctions are needed. We provide two GW subdirectories, `gw_gnppm/` (Godby–Needs plasmon-pole) and `gw_ff/` (full-frequency tangential); the full-frequency run feeds the downstream bands, downfold, BSE, and exciton-bands steps.
+This tutorial walks through a complete relativistic calculation of monolayer MoS₂ with spin–orbit coupling—from a **single SCF and single NSCF Quantum ESPRESSO run** (`WFN.h5`, with no fine-grid, shifted-grid, or $\bk$-path wavefunctions) through GW quasiparticle energies, band structures, downfolded $30\times 30$ optical BSE absorption, and finite-$\bQ$ exciton bands. Ready-to-run input decks sit in [`examples/MoS2_SOC_2026/`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026), with two GW subdirectories: `gw_gnppm/` (Godby–Needs plasmon-pole) and `gw_ff/` (full-frequency tangential, feeding the downstream bands, downfold, BSE, and exciton-bands steps).
 
 ## 1. Mean field and `lorrax qe2wfn` {: #mean-field }
 
@@ -59,8 +59,7 @@ kgrid_fine               = [30, 30, 1]
 number_eigenvalues       = 64
 write_eigenvectors       = -1               # write all converged states (omit or 0 to skip)
 energy_resolution        = 0.05             # broadening in eV
-polarization             = [1, 1, 0]
-haydock                  = true             # full-window TDA absorption spectrum
+haydock                  = true             # full-window TDA absorption spectrum (writes _b1, _b2, _b3)
 number_iterations        = 200
 omega_range_ev           = [0.0, 4.5, 0.005]
 qpath                    = [                # for exciton-bands
@@ -125,16 +124,29 @@ For fine grids, LORRAX splits $W(0)$ into an analytical long-range $\bq \to 0$ p
 
 [![SR/LR coarse-to-fine BSE interpolation validation on MoS2 and Si.](../assets/figures/bse-interp-comparison.png)](../assets/figures/bse-interp-comparison.png)
 
-Running `lorrax exciton-bands` inside `gw_ff/downfold/` evaluates 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ on $18\times 18\times 1$ without needing `tmp/zeta.h5`:
+Running `lorrax exciton-bands` inside `gw_ff/downfold/` evaluates 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ on $18\times 18\times 1$ (29 $\bQ$-points, ~104 s) without needing `tmp/zeta.h5`. Below we show the quick tutorial output alongside a densely sampled $24\times 24\times 1$ reference across the full $\Gamma\text{–}\mathrm{M}\text{–}\mathrm{K}\text{–}\Gamma$ path and near-$\Gamma$ longitudinal–transverse splitting:
 
-<figure style="width:3.2in; max-width:100%; margin:1em 0;" markdown="1">
+<div style="display:flex; flex-wrap:wrap; gap:24px; align-items:flex-start; margin:1em 0;" markdown="1">
 
-[![MoS2 finite-Q exciton bands along Gamma to K on an 18x18x1 grid.](../assets/figures/tutorial-mos2-exciton-bands.png){ width="310" }](../assets/figures/tutorial-mos2-exciton-bands.png)
+<figure style="width:3.0in; max-width:100%; margin:0;" markdown="1">
+
+[![MoS2 finite-Q exciton bands along Gamma to K on an 18x18x1 grid.](../assets/figures/tutorial-mos2-exciton-bands.png){ width="290" }](../assets/figures/tutorial-mos2-exciton-bands.png)
 
 <figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
-Lowest 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ (top) and near-$\Gamma$ longitudinal–transverse splitting (bottom). [Download PDF](../assets/figures/tutorial-mos2-exciton-bands.pdf).
+**Tutorial run ($18\times 18\times 1$, 29 $\bQ$):** lowest 16 exciton bands along $\Gamma\text{–}\mathrm{K}$ and near-$\Gamma$ LT splitting. [PDF](../assets/figures/tutorial-mos2-exciton-bands.pdf).
 </figcaption>
 </figure>
+
+<figure style="width:4.4in; max-width:100%; margin:0;" markdown="1">
+
+[![Converged MoS2 SOC exciton dispersion along G-M-K-G and near-Gamma splitting on a 24x24x1 grid.](../assets/figures/tutorial-mos2-exciton-bands-ref.png){ width="420" }](../assets/figures/tutorial-mos2-exciton-bands-ref.png)
+
+<figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
+**Densely sampled reference ($24\times 24\times 1$):** lowest 20 exciton bands across $\Gamma\text{–}\mathrm{M}\text{–}\mathrm{K}\text{–}\Gamma$ (left) and lowest 8 levels near $\Gamma$ (right), computed with `lorrax exciton-bands` from a coarse GW grid with no fine-grid DFT.
+</figcaption>
+</figure>
+
+</div>
 
 ## 5. Optional BerkeleyGW export (`epsmat.h5` & `bsemat.h5`) {: #bgw-export }
 

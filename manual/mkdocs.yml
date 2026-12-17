@@ -106,9 +106,9 @@ nav:
           - Theory: drivers/exciton-bands/theory.md
           - Files: drivers/exciton-bands/files.md
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
+  - Band Structure and Fine-Grid Interpolation: utilities/bands.md
   - Utilities:
       - qe2wfn: utilities/qe2wfn.md
-      - bands (H-transform): utilities/bands.md
       - downfold: utilities/downfold.md
   - Theory:
       - Core theory:
