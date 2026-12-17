@@ -8422,7 +8422,9 @@ def _eqp_on_full_bz(
     *,
     wfn_fingerprint: str | None = None,
     dft_match_tol_ev: float | None = None,
-) -> np.ndarray:
+    band_base: int = 0,
+    return_band_offset: bool = False,
+):
     """A BerkeleyGW eqp file's QP energies on the full BZ, ``(nk_tot, nb)`` eV.
 
     The file is read in one of two forms, decided by its block count:
@@ -8518,15 +8520,28 @@ def _eqp_on_full_bz(
             f"either the wedge LORRAX's GW writes or exactly one block for "
             f"every full-BZ k.")
 
+    # Align file bands [band_offset, band_offset + nb_file) against caller's
+    # e_dft_full_ev [band_base, band_base + nb_run) (e.g. BGW eqp1.dat starting
+    # at band_index_min = 13 -> band_offset = 12 against full WFN band_base = 0).
+    rel_offset = (int(band_offset) - int(band_base)) if caller_supplied_e_dft else 0
+    file_lo = max(0, -rel_offset)
+    run_lo = max(0, rel_offset)
+
     # ---- GATE eqp_dft_energy_match: verify E_DFT column against deck WFN ----
     if caller_supplied_e_dft:
-        n_cmp = min(int(e_dft_from_file_full.shape[1]), int(np.shape(e_dft_full_ev)[1]))
+        n_cmp = max(
+            0,
+            min(
+                int(e_dft_from_file_full.shape[1]) - file_lo,
+                int(np.shape(e_dft_full_ev)[1]) - run_lo,
+            ),
+        )
         if n_cmp > 0:
             tol_dft_ev = (
                 EQP_DFT_MATCH_TOL_EV if dft_match_tol_ev is None else float(dft_match_tol_ev)
             )
-            e_file_cmp = e_dft_from_file_full[:, :n_cmp]
-            e_run_cmp = np.asarray(e_dft_full_ev, dtype=np.float64)[:, :n_cmp]
+            e_file_cmp = e_dft_from_file_full[:, file_lo : file_lo + n_cmp]
+            e_run_cmp = np.asarray(e_dft_full_ev, dtype=np.float64)[:, run_lo : run_lo + n_cmp]
             valid = ~np.isnan(e_file_cmp) & ~np.isnan(e_run_cmp)
             if np.any(valid):
                 diffs = np.where(valid, np.abs(e_file_cmp - e_run_cmp), 0.0)
@@ -8539,17 +8554,23 @@ def _eqp_on_full_bz(
                         f"disagrees with the running WFN's eigenvalues by "
                         f"{max_diff:.6f} eV (> tolerance {tol_dft_ev:.6f} eV) at "
                         f"full-BZ k {int(k_bad)} {k_full[int(k_bad)].tolist()}, "
-                        f"band {band_offset + int(b_bad) + 1}: "
+                        f"band {band_offset + file_lo + int(b_bad) + 1}: "
                         f"eqp E_DFT={float(e_file_cmp[k_bad, b_bad]):+.6f} eV vs "
                         f"WFN E_DFT={float(e_run_cmp[k_bad, b_bad]):+.6f} eV.  "
                         f"This eqp file was generated from a different WFN / XC / "
                         f"pseudopotential; regenerate eqp from this WFN.")
 
     # ---- the applied shifts must be star-symmetric ---------------------
-    n = min(int(e_qp_full.shape[1]), int(np.shape(e_dft_full_ev)[1]))
+    n = max(
+        0,
+        min(
+            int(e_qp_full.shape[1]) - file_lo,
+            int(np.shape(e_dft_full_ev)[1]) - run_lo,
+        ),
+    )
     if n:
-        qp = e_qp_full[:, :n]
-        dft_all = np.asarray(e_dft_full_ev, dtype=np.float64)
+        qp = e_qp_full[:, file_lo : file_lo + n]
+        dft_all = np.asarray(e_dft_full_ev, dtype=np.float64)[:, run_lo:]
         dft = dft_all[:, :n]
         shift = np.where(np.isnan(qp) | np.isnan(dft), 0.0, qp - dft)
         nk = shift.shape[0]
@@ -8620,6 +8641,8 @@ def _eqp_on_full_bz(
                 f" meV, is reported and not gated.",
                 extra=log_message("eqp_band_cuts_multiplet",
                                   found=("k points cutting a multiplet", f"{int(cut.sum())}")))
+    if return_band_offset:
+        return e_qp_full, int(band_offset)
     return e_qp_full
 
 
@@ -8695,20 +8718,33 @@ def apply_eqp_corrections(
             _eqp_wfn_fp = _wfn_fp(wfn)
         except Exception:
             _eqp_wfn_fp = None
-    e_qp_full_ev = _eqp_on_full_bz(
-        sym, eqp_file, enk_full * ry_to_ev, wfn_fingerprint=_eqp_wfn_fp)
+    band_base = 0
+    if state_artifact_path and os.path.isfile(state_artifact_path):
+        try:
+            band_base = int(read_metadata(state_artifact_path).get("b_id_0", 0) or 0)
+        except Exception:
+            band_base = 0
+    e_qp_full_ev, band_offset = _eqp_on_full_bz(
+        sym, eqp_file, enk_full * ry_to_ev,
+        wfn_fingerprint=_eqp_wfn_fp, band_base=band_base, return_band_offset=True,
+    )
 
-    # This consumer's band axis is already LOCAL to the deck's ``b0``
-    # (``enk_full`` spans [b0, b4) and the eqp window starts at b0), so
-    # column 0 lines up by construction and the file's absolute band offset
-    # is not needed here.
+    # Align file bands [band_offset, band_offset + nb_file) against enk_full
+    # [band_base, band_base + nb_full): supports both LORRAX eqp1.dat (band 1)
+    # and BerkeleyGW eqp1.dat with band_index_min > 1 (e.g. excluding semicore).
     enk_qp = enk_full.copy()
-    n_take = min(int(e_qp_full_ev.shape[1]), nb_full)
-    block = np.asarray(e_qp_full_ev)[:, :n_take]
-    have = ~np.isnan(block)
-    # A band absent from the eqp file keeps its mean-field value; a band
-    # present replaces it.  Ry in, Ry out.
-    enk_qp[:, :n_take] = np.where(have, block / ry_to_ev, enk_qp[:, :n_take])
+    rel_offset = int(band_offset) - int(band_base)
+    file_lo = max(0, -rel_offset)
+    run_lo = max(0, rel_offset)
+    n_take = max(0, min(int(e_qp_full_ev.shape[1]) - file_lo, nb_full - run_lo))
+    if n_take > 0:
+        block = np.asarray(e_qp_full_ev)[:, file_lo : file_lo + n_take]
+        have = ~np.isnan(block)
+        # A band absent from the eqp file keeps its mean-field value; a band
+        # present replaces it.  Ry in, Ry out.
+        enk_qp[:, run_lo : run_lo + n_take] = np.where(
+            have, block / ry_to_ev, enk_qp[:, run_lo : run_lo + n_take]
+        )
     return enk_qp
 
 

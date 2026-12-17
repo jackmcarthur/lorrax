@@ -812,13 +812,20 @@ def _block_minus_one(mesh, n_pad, drop_head):
     return jax.jit(run, in_shardings=(bsh, rep), out_shardings=_face(mesh))
 
 
-def project_block(block, Zf, v_eps, *, mesh, n_valid, drop_head):
-    """W_c(q) = Z_εᴴ [(ε⁻¹ − 1) diag(v)] Z_ε (E7) from one block in file orientation.
+def project_block(block, Zf, v_eps, *, mesh, n_valid, drop_head, scale_left=None):
+    """W_c(q) = Z_εᴴ [diag(s_L) (ε⁻¹ − 1) diag(v_R)] Z_ε (E7) from one block in file orientation.
 
     ``block`` ``(1, 1, 1, n_pad, n_pad, 2)`` at ``P(None,None,None,'x','y',None)``,
     ``Zf`` the ζ̃ face on the same G list.  Returns ``(1, μ_pad, μ_pad)``
     complex128 on the face, Ry.  With ``T − 1 = (ε⁻¹ − 1)ᵀ``:
-    ``W_c = conj(Z_f) [(Z_f diag v)(T − 1)]ᵀ``.
+    ``W_c = conj(Z_f diag s_L) [(Z_f diag v_R)(T − 1)]ᵀ``.
+
+    When ``scale_left`` is ``None``, ``s_L = 1`` and ``v_R = v_eps``.
+    At Γ (``eps0mat``), setting ``v_R = v_Γ`` and ``s_L = v_Γ / v(q0)`` (zero
+    where ``v_Γ == 0``, including 2D slab even-``G_z`` modes) maps BGW's
+    ``(ε⁻¹ − 1)_{GG'} = v(q0)_G χ_{GG'}`` cleanly to ``v_Γ(G) χ_{GG'} v_Γ(G')``,
+    matching LORRAX's ``V(Γ)`` support exactly and preserving Hermiticity and
+    ``-1 ≼ K ≼ 0`` passivity.
     """
     p = _square_side(mesh)
     n_pad = int(block.shape[3])
@@ -833,8 +840,15 @@ def project_block(block, Zf, v_eps, *, mesh, n_valid, drop_head):
     z_scaled = scale(Zf, jnp.asarray(vv))
     S = _pm(z_scaled, tm1, mesh)
     del tm1, z_scaled
-    # conj(Zf) @ S^T == conj(Zf @ S^H), avoiding an extra (1, μ, n) copy of conj(Zf).
-    out = jnp.conj(_pm(Zf, S, mesh, transb="C"))
+    if scale_left is not None:
+        sl = np.zeros(n_pad, dtype=np.float64)
+        sl[: len(scale_left)] = np.asarray(scale_left, dtype=np.float64)
+        z_left = scale(Zf, jnp.asarray(sl))
+        out = jnp.conj(_pm(z_left, S, mesh, transb="C"))
+        del z_left
+    else:
+        # conj(Zf) @ S^T == conj(Zf @ S^H), avoiding an extra (1, μ, n) copy of conj(Zf).
+        out = jnp.conj(_pm(Zf, S, mesh, transb="C"))
     del S
     return out
 
@@ -2821,6 +2835,7 @@ def _run_epsmat_projection(cfg, mesh, src):
                         v0_metal = float(head_state["metal_v0_ry"])
                         v_eps = np.array(lorrax_v(src, q_file, g_file), dtype=np.float64)
                         v_eps[0] = v0_metal
+                        scale_left = None
                         slot0_dev = device_put_process_local(np.int32(slots[0]), rep)
                         z0_dev = _extract_z0_program(mesh, src.mu_pad, src.n_mu)(Z, slot0_dev)
                         V_eff = _add_outer(mesh)(
@@ -2829,9 +2844,24 @@ def _run_epsmat_projection(cfg, mesh, src):
                         )
                         del z0_dev
                         B_eff, _ = coulomb_whitener(V_eff, rcond=cfg.rcond, plan=src.eigh)
+                    elif is_g:
+                        # Map BGW's finite-q0 (epsinv - I) = v(q0) chi cleanly to exact
+                        # Gamma bare Coulomb v_Gamma chi v_Gamma so V(Gamma) nullspace modes
+                        # (G=0 and 2D slab G_par=0, G_z^even where v_Gamma == 0) cannot leak
+                        # into B_eff = V(Gamma)^{-1/2} and break -1 <= K <= 0 passivity.
+                        v_q0_body = _file_q_v(src, q_file, g_file, True)
+                        v_gamma = np.array(lorrax_v(src, src.q_stored[iq], g_s), dtype=np.float64)
+                        pos_g = (v_gamma > 0.0) & (v_q0_body > 0.0)
+                        if drop_head:
+                            pos_g[0] = False
+                        v_eps = np.where(pos_g, v_gamma, 0.0)
+                        scale_left = np.zeros_like(v_gamma)
+                        scale_left[pos_g] = v_gamma[pos_g] / v_q0_body[pos_g]
+                        V_eff = V
+                        B_eff, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
                     else:
-                        v_eps = (_file_q_v(src, q_file, g_file, True) if is_g
-                                 else lorrax_v(src, src.q_stored[iq], g_s))
+                        v_eps = lorrax_v(src, src.q_stored[iq], g_s)
+                        scale_left = None
                         V_eff = V
                         B_eff, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
                 n_pad = _pad_to(n, p * p)
@@ -2847,10 +2877,15 @@ def _run_epsmat_projection(cfg, mesh, src):
                     if project_wings else 0.0
                 )
                 v_eps_pad_dev = None
+                scale_left_pad_dev = None
                 if project_wings:
                     vv_p = np.zeros(n_pad, dtype=np.float64)
                     vv_p[: len(v_eps)] = v_eps
                     v_eps_pad_dev = device_put_process_local(vv_p, rep)
+                    if scale_left is not None:
+                        sl_p = np.zeros(n_pad, dtype=np.float64)
+                        sl_p[: len(scale_left)] = scale_left
+                        scale_left_pad_dev = device_put_process_local(sl_p, rep)
                 freq_index = {fr.ifreq: i for i, fr in enumerate(freqs)}
                 for fr, blk in _frequency_blocks(readers[row.name], row.iq_file, freqs, n_pad,
                                                  f_tile, mesh):
@@ -2860,7 +2895,10 @@ def _run_epsmat_projection(cfg, mesh, src):
                             blk, device_put_process_local(np.int32(n), rep),
                         )
                     with timing.section("project_block"):
-                        Wc = project_block(blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=drop_head)
+                        Wc = project_block(
+                            blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=drop_head,
+                            scale_left=scale_left,
+                        )
                         del blk
                         if anti:
                             Wc = jnp.conj(Wc)
@@ -2869,8 +2907,9 @@ def _run_epsmat_projection(cfg, mesh, src):
                     if project_wings:
                         hb = complex(heads_bgw[freq_index[fr.ifreq]])
                         if abs(hb) > 1.0e-12 and v0_q0 > 0.0:
+                            w0b_eff = w0b_dev * scale_left_pad_dev if scale_left_pad_dev is not None else w0b_dev
                             pr_raw, pl_raw = _project_q0_wings_program(mesh)(
-                                Zf, w0b_dev, wa0_dev * v_eps_pad_dev,
+                                Zf, w0b_eff, wa0_dev * v_eps_pad_dev,
                             )
                             pr_h, pl_h = jax.device_get((pr_raw, pl_raw))
                             del pr_raw, pl_raw
@@ -2909,13 +2948,17 @@ def _run_epsmat_projection(cfg, mesh, src):
                         herm = float(herm_h)
                         ev = np.asarray(ev_h, dtype=np.float64)
                         rel = None if rel_h is None else float(rel_h)
-                        if not np.all(np.isfinite(ev)) or ev[-1] > PASSIVITY_TOL * max(abs(ev[0]), 1e-300):
+                        lower_tol = max(PASSIVITY_TOL, 1.0e-3)
+                        if (not np.all(np.isfinite(ev))
+                                or ev[-1] > PASSIVITY_TOL * max(abs(ev[0]), 1e-300)
+                                or ev[0] < -1.0 - lower_tol):
                             _refuse("epsmat_project_passivity",
                                     f"K = Bᴴ W_c B in [{ev[0]:.4e}, {ev[-1]:.4e}] at stored q {iq}, "
                                     f"{fr.role} ω = {fr.omega_ry:.4f} Ry",
-                                    f"K_max <= {PASSIVITY_TOL:.0e} |K_min| (−1 ≼ K ≼ 0)",
-                                    "a passive ε⁻¹ projects to a non-positive correlation; a positive "
-                                    "eigenvalue is a sign, orientation or basis defect",
+                                    f"−1 − {lower_tol:.0e} ≼ K ≼ {PASSIVITY_TOL:.0e} |K_min| (−1 ≼ K ≼ 0)",
+                                    "a passive ε⁻¹ projects to −1 ≼ K ≼ 0 (W = V + W_c ≽ 0); "
+                                    "eigenvalues outside this range indicate a sign, orientation, "
+                                    "bare-Coulomb mismatch, or basis defect",
                                     "report the files and the bundle; do not consume the output")
                     if project_wings and fr.role == "static" and p_sym_static is not None:
                         if float(np.linalg.norm(p_sym_static)) > 0.0:

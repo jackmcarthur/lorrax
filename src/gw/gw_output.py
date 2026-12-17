@@ -1716,16 +1716,14 @@ def _persist_w0_and_head_body(
         with _tmg.section("persist_w0.head_static"):
             head_static = head_source.at(0.0 + 0.0j)
     ppm_model = config.compute_mode.ppm_model
-    if static_head_only:
+    if static_head_only or ppm_model == "hl":
+        # G-space f-sum-rule HL-PPM only evaluates static omega=0 screening
+        # (never an omega=200 Ry real-axis probe), so only static whead is stored.
         whead_arr = np.array([head_static.wcoul0], dtype=np.complex128)
         omega_grid = np.array([0.0], dtype=np.float64)
     elif ppm_model is not None:
-        if ppm_model == "hl":
-            omega_imp = complex(float(config.ppm.omega_p), 0.0)
-            _omega_grid_entry = float(omega_imp.real)
-        else:
-            omega_imp = 1j * float(config.ppm.omega_p)
-            _omega_grid_entry = float(omega_imp.imag)
+        omega_imp = 1j * float(config.ppm.omega_p)
+        _omega_grid_entry = float(omega_imp.imag)
         with _tmg.section("persist_w0.head_imag"):
             head_imag = head_source.at(omega_imp)
         whead_arr = np.array(

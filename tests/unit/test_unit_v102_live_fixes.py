@@ -198,3 +198,92 @@ def test_band_extrapolation_sc_tolerance_warning_suppressed_for_one_shot_g0w0(ca
             assert mock_sc_tol.call_count == expected_calls
             has_warn = any("SC convergence tolerance" in r.getMessage() for r in caplog.records)
             assert has_warn is (expected_calls == 1)
+
+
+def test_eqp_on_full_bz_honors_bgw_band_offset_above_one(tmp_path):
+    """BGW eqp1.dat starting at band_index_min=13 (band_offset=12) must align to WFN bands 13.."""
+    from file_io.restart_bundle import _eqp_on_full_bz
+
+    nk, nb_wfn = 2, 20
+    band_offset = 12  # bands 13..18 (6 bands)
+    nb_file = 6
+    kpts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    e_dft_wfn = np.linspace(-60.0, 10.0, nb_wfn)[None, :].repeat(nk, axis=0)
+    e_dft_wfn[1] += 0.25
+
+    lines = []
+    for ik in range(nk):
+        lines.append(f"{kpts[ik, 0]:13.9f}{kpts[ik, 1]:13.9f}{kpts[ik, 2]:13.9f}{nb_file:8d}")
+        for b in range(nb_file):
+            b1 = band_offset + b + 1
+            ed = e_dft_wfn[ik, band_offset + b]
+            eq = ed + (0.4 if b >= 3 else -0.3)
+            lines.append(f"{1:8d}{b1:8d}{ed:15.9f}{eq:15.9f}")
+    eqp_path = tmp_path / "eqp1_bgw.dat"
+    eqp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    sym = SimpleNamespace(
+        unfolded_kpts=kpts,
+        nk_red=nk,
+        irr_idx_k=np.array([0, 1], dtype=np.int64),
+    )
+    e_qp, out_offset = _eqp_on_full_bz(
+        sym, str(eqp_path), e_dft_wfn, band_base=0, return_band_offset=True,
+    )
+    assert out_offset == band_offset
+    assert e_qp.shape == (nk, nb_file)
+    # Matching WFN bands [12..18) shifts cleanly without tripping GATE eqp_dft_energy_match
+    expected_shifts = np.broadcast_to(np.array([-0.3, -0.3, -0.3, 0.4, 0.4, 0.4])[None, :], (nk, nb_file))
+    np.testing.assert_allclose(e_qp - e_dft_wfn[:, band_offset : band_offset + nb_file],
+                               expected_shifts, atol=1e-6)
+
+
+def test_project_block_scale_left_maps_q0_to_exact_gamma_bare_coulomb():
+    """project_block(..., scale_left=v_gamma/v_q0) zeroes v_gamma==0 modes and preserves Hermiticity."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw.epsmat_export import project_block
+
+    devs = jax.devices()
+    mesh = Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))
+    n_valid = 6
+    n_mu = 4
+    rng = np.random.default_rng(7)
+    # Construct Hermitian passive chi on G=1..5 (mode 0 = head, mode 2 = 2D even G_z with v_gamma=0)
+    A = rng.standard_normal((n_valid, n_valid)) + 1j * rng.standard_normal((n_valid, n_valid))
+    chi = -0.1 * (A @ A.conj().T)
+    v_q0 = np.array([300.0, 1.15, 2.5e-3, 0.5, 0.25, 0.12], dtype=np.float64)
+    v_gamma = np.array([0.0, 1.17, 0.0, 0.5, 0.25, 0.12], dtype=np.float64)
+    epsinv = np.eye(n_valid, dtype=np.complex128) + v_q0[:, None] * chi
+    T = epsinv.T  # BGW file orientation T[a, b] = epsinv(b, a)
+    blk = np.zeros((1, 1, 1, n_valid, n_valid, 2), dtype=np.float64)
+    blk[0, 0, 0, :, :, 0] = T.real
+    blk[0, 0, 0, :, :, 1] = T.imag
+    Z = (rng.standard_normal((1, n_mu, n_valid)) + 1j * rng.standard_normal((1, n_mu, n_valid)))
+
+    pos = (v_gamma > 0.0) & (v_q0 > 0.0)
+    v_eps = np.where(pos, v_gamma, 0.0)
+    scale_left = np.zeros_like(v_gamma)
+    scale_left[pos] = v_gamma[pos] / v_q0[pos]
+
+    bsh = NamedSharding(mesh, P(None, None, None, "x", "y", None))
+    fsh = NamedSharding(mesh, P(None, "x", "y"))
+    Wc = np.asarray(jax.device_get(project_block(
+        jax.device_put(blk, bsh), jax.device_put(Z, fsh), v_eps,
+        mesh=mesh, n_valid=n_valid, drop_head=True, scale_left=scale_left,
+    )))[0]
+    # Exact analytical target: Z^H (diag(v_gamma) chi diag(v_gamma)) Z
+    expected = Z[0].conj() @ (v_gamma[:, None] * chi * v_gamma[None, :]) @ Z[0].T
+    np.testing.assert_allclose(Wc, expected, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(Wc, Wc.conj().T, atol=1e-12)
+
+
+def test_persist_w0_hl_ppm_is_static_head_only():
+    """G-space HL-PPM must only request omega=0 head in persist_w0_and_head (never 200+0j)."""
+    import inspect
+    from gw.gw_output import _persist_w0_and_head_body
+
+    src = inspect.getsource(_persist_w0_and_head_body)
+    assert 'if static_head_only or ppm_model == "hl":' in src
+    assert "config.ppm.omega_p), 0.0" not in src
