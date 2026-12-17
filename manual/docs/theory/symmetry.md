@@ -23,7 +23,7 @@ $$
 \frac{\|D_{\bk'}-\Theta D_\bk\Theta^{-1}\|_F}{(\|D_{\bk'}\|_F^2+\|D_\bk\|_F^2)^{1/2}}\le 10^{-6}.
 $$
 
-Without a matching schema beside a spinor WFN, LORRAX warns and assumes broken TRS. <span id="sym-trs-consumers"></span>Under TRS, $\pm\bq$ share one parent and $W^c(z)$ is even in frequency. When magnetism breaks TRS, $\pm\bq$ stay independent and screening uses non-TRS tangential $W^c(z)$ pairing $+\bq$ and $-\bq$ (or odd-residue GN-PPM); TRS-only modes (`hl_ppm`, `screening = "bse_ladder"`) halt.
+Without a matching schema beside a spinor WFN, LORRAX warns and assumes broken TRS. <span id="sym-trs-consumers"></span>Under TRS, $\pm\bq$ share one parent and $W^c(z)$ is even in frequency. When magnetism breaks TRS, $\pm\bq$ stay independent and screening uses non-TRS tangential $W^c(z)$ pairing $+\bq$ and $-\bq$ (or odd-residue GN-PPM); TRS-only `screening = "bse_ladder"` halts.
 
 ## Wavefunction and operator transport {: #sym-psi-pw }
 

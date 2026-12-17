@@ -22,7 +22,7 @@ page: overview
 
 - **Step 0 — Preprocessing (automatic with `restart = "do_preprocessing"`):** selects orbit-closed ISDF interpolation points (`interp_points.dat`) via weighted k-means + **Coulomb refinement**, and builds `onebody.h5` ($T + V^{\mathrm{ion}}$, analytic velocity dipoles, Berry links).
 - **Stage 1 — ISDF basis and $V_\bq$:** fits $\zeta_{\bq\mu}(\bG)$ in $\bG$ space and contracts it into `tmp/interactions.h5`, skipping `tmp/zeta.h5` by default.
-- **Stage 2 — Screening $W_\bq(z)$:** evaluates real-time $\chi^0=-iGG$, solves Dyson on the irreducible $\bq$ wedge, and condenses $W^c$ into **shared real-axis poles** (`"tangential"`) or a **plasmon-pole model** (`"gn_ppm"`).
+- **Stage 2 — Screening $W_\bq(z)$:** evaluates real-time $\chi^0=-iGG$, solves Dyson on the irreducible $\bq$ wedge, and condenses $W^c$ into **shared real-axis poles** (`"tangential"`) or a **plasmon-pole model** (`"gn_ppm"`, or one-shot 3D `"hl_ppm"`).
 - **Stage 3 — Self-energy $\Sigma$:** integrates $\Sigma^x$ and real-axis $\Sigma^c(\omega)$ on shell with the analytic $\bq\to 0$ head and band extrapolation.
 - **Stage 4 — QP Hamiltonian:** diagonalizes static Hermitian $H=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}}$ once (`"g0w0"`) or under Anderson mixing (`"qsgw"`), writing `eqp0.dat`, `eqp1.dat`, and `sigma_mnk.h5` (full off-diagonal $\Sigma_{mn\bk}$ matrices and `/qp_rotations`).
 
@@ -42,7 +42,7 @@ kgrid              = [4, 4, 4]
 
 [gw]
 calculation          = "g0w0"       # or "qsgw" (with sc = { max_iter = 6, tol_ev = 0.005 })
-frequency_dependence = "tangential" # "gn_ppm" default on insulators
+frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 3D), "tangential" (full-freq)
 restart              = "do_preprocessing"   # auto-builds interp_points.dat and onebody.h5
 number_bands         = 200
 nval                 = 8
@@ -57,14 +57,15 @@ broadening           = 0.25         # eV
 | `frequency_dependence` | $W^c(z)$ model | Scope |
 |---|---|---|
 | `"tangential"` | Shared real poles | Production full-frequency (insulators, metals, magnets, QSGW) |
-| `"gn_ppm"` *(default)* | Godby–Needs pole | Fast insulators (broken TRS, QSGW) |
+| `"gn_ppm"` *(default)* | Godby–Needs pole (native ISDF) | Fast insulators (2D/3D, broken TRS, QSGW) |
+| `"hl_ppm"` | Hybertsen–Louie $\bG$-space $f$-sum $\to$ $K = 24$ poles | One-shot $G_0W_0$ on 3D bulk insulators (BerkeleyGW default; `hl_ppm_one_shot_only`) |
 
-??? note "Advanced Σ treatments (`cohsex`, `cd`, `hl_ppm`)"
+??? note "Advanced Σ treatments (`cohsex`, `cd`, `hf`)"
     - `"cohsex"` — static $W(0)$ COHSEX reference on insulators.
     - `"cd"` — one-shot contour deformation benchmark (requires `head_correction = "off"` and `band_extrapolation = false`).
-    - `"hl_ppm"` — Hybertsen–Louie plasmon-pole probe ($200$ Ry) on TRS insulators; prefer `"gn_ppm"` or `"tangential"` for production.
+    - `"hf"` — bare exchange $\Sigma^x$ only, very fast (useful for `tmp/zeta.h5` backfill or [BerkeleyGW projection](../berkeleygw-export.md#import)).
 
-See [Theory](theory.md#sig-treat) and [Frequency treatments](../../theory/frequency-treatments.md).
+See [Theory](theory.md#sig-treat) and [Frequency treatments](../../theory/frequency-treatments.md) (including [Hybertsen–Louie PPM](../../theory/frequency-treatments.md#hl-ppm)).
 
 ## Memory, accuracy, and preflight {: #accuracy }
 
