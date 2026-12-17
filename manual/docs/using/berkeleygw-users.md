@@ -11,6 +11,8 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
     LORRAX automatically chooses the basis size to target a 5 meV average error in $\Sigma^{GW}$ quasiparticle energies, which you can tighten or relax with `eqp_tolerance`. The two bases are not strictly equivalent, and using LORRAX is effectively equivalent to setting `epsilon_cutoff` / `screened_coulomb_cutoff` to the full wavefunction cutoff at no extra cost.
 
+- **Standard QE `K_POINTS automatic` (no `kgrid.x`, `nosym`, or `noinv`).** BerkeleyGW does not use time-reversal symmetry to fold $\bk$-grids, so it requires generating custom `K_POINTS crystal` lists with `kgrid.x`. LORRAX uses full spatial and time-reversal symmetry natively—just run Quantum ESPRESSO with an unshifted `K_POINTS automatic` mesh and keep symmetries on (never set `nosym`, `noinv`, or `no_t_rev`).
+
 - **One `WFN.h5` instead of many DFT files.** BerkeleyGW requires `WFN`, shifted `WFNq`, `RHO`, `vxc.dat` (or `VXC`/`kih.dat`), and separate fine-grid wavefunctions (`WFN_fi`, `WFNq_fi`, `WFN_inteqp`).
 
     In LORRAX you only need a single coarse `WFN.h5`—generated with [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x` (or an existing BerkeleyGW `WFN.h5`)—together with `data-file-schema.xml` (for symmetry, time-reversal, and spin–orbit metadata) and your **norm-conserving `*.upf` pseudopotentials only** (no USPP or PAW; needed for kinetic, ionic, and dipole matrix elements; see [QE requirements](../utilities/qe2wfn.md#dft-requirements)).

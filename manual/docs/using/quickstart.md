@@ -3,7 +3,7 @@
 `lorrax.in` End-to-end GW, bands, and BSE on Perlmutter from a single `WFN.h5`.
 {: .page-summary }
 
-Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (unshifted coarse GW $\bk$-grid with full symmetries and spare empty bands) and the exact **norm-conserving `*.upf` pseudopotentials**. Running `lorrax qe2wfn` writes the single `WFN.h5` and copies `data-file-schema.xml` beside it—no `WFNq`, `WFN_fi`, `vxc.dat`, or $\bk$-path wavefunctions are needed (see [QE requirements](../utilities/qe2wfn.md#dft-requirements) for symmetries, UPFs, magnets, and metals, or [For BerkeleyGW users](berkeleygw-users.md) if migrating from BerkeleyGW).
+Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (standard unshifted `K_POINTS automatic` coarse GW $\bk$-grid with full symmetries—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so never use `kgrid.x`, `nosym`, or `noinv`—and spare empty bands) and the exact **norm-conserving `*.upf` pseudopotentials**. Running `lorrax qe2wfn` writes the single `WFN.h5` and copies `data-file-schema.xml` beside it—no `WFNq`, `WFN_fi`, `vxc.dat`, or $\bk$-path wavefunctions are needed (see [QE requirements](../utilities/qe2wfn.md#dft-requirements) for symmetries, UPFs, magnets, and metals, or [For BerkeleyGW users](berkeleygw-users.md) if migrating from BerkeleyGW).
 
 ## 1. Load and launch {: #launch }
 

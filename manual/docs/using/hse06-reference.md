@@ -36,7 +36,7 @@ srun -N1 -n4 -c32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=single:1 pw.x -n
 module load lorrax && lorrax qe2wfn
 ```
 
-Use `--gpu-bind=single:1` for `pw.x` only; `lorrax gw` binds GPUs automatically. Budget **~10% extra bands** above your GW cutoff, because QE's pass-2 ACE projector omits higher states and pushes the top ~10% upward (up to 50 meV on 400-band NiO). Keep QE symmetries on—QE drops time reversal automatically on magnetic noncollinear HSE06—and convert `<prefix>.save/` to `WFN.h5` and `data-file-schema.xml` with [`lorrax qe2wfn`](../utilities/qe2wfn.md).
+Use `--gpu-bind=single:1` for `pw.x` only; `lorrax gw` binds GPUs automatically. Budget **~10% extra bands** above your GW cutoff, because QE's pass-2 ACE projector omits higher states and pushes the top ~10% upward (up to 50 meV on 400-band NiO). Use standard unshifted `K_POINTS automatic` and keep QE symmetries on (never `nosym`, `noinv`, or `kgrid.x`—LORRAX uses time-reversal symmetry natively, while QE drops TRS automatically on magnetic noncollinear HSE06), then convert `<prefix>.save/` to `WFN.h5` and `data-file-schema.xml` with [`lorrax qe2wfn`](../utilities/qe2wfn.md).
 
 ## Using HSE06 wavefunctions in LORRAX {: #lorrax }
 

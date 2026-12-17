@@ -7,7 +7,7 @@ This tutorial walks through a complete relativistic calculation of monolayer MoS
 
 ## 1. Mean field and `lorrax qe2wfn` {: #mean-field }
 
-In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`—copied, not symlinked; needed by LORRAX for kinetic, ionic, and dipole matrix elements) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` ($6\times 6\times 1$, full symmetries kept, `nbnd = 616` for 600 GW bands with spare states). Then convert `MoS2.save/` on a login node (`lorrax qe2wfn` automatically copies `data-file-schema.xml` beside `WFN.h5`, carrying symmetry and spin–orbit metadata):
+In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`—copied, not symlinked; needed by LORRAX for kinetic, ionic, and dipole matrix elements) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` using standard QE `K_POINTS automatic` ($6\times 6\times 1$, full symmetries kept, `nbnd = 616` for 600 GW bands with spare states—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so no `kgrid.x`, `nosym`, or `noinv` is needed). Then convert `MoS2.save/` on a login node (`lorrax qe2wfn` automatically copies `data-file-schema.xml` beside `WFN.h5`, carrying symmetry and spin–orbit metadata):
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles

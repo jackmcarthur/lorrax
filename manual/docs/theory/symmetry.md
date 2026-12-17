@@ -3,7 +3,7 @@
 `WFN.h5` + `data-file-schema.xml` Space-group and time-reversal unfolding, spinor/magnetic handling, and orbit-closed points.
 {: .page-summary }
 
-LORRAX stores wavefunctions on Quantum ESPRESSO's irreducible $\bk$-wedge and unfolds full-zone operators on the fly, ingesting QE's `K_POINTS automatic` mesh directly without `kgrid.x` ([QE requirements](../utilities/qe2wfn.md#dft-requirements)).
+LORRAX stores wavefunctions on Quantum ESPRESSO's irreducible $\bk$-wedge and unfolds full-zone operators on the fly. Unlike BerkeleyGW—which does not use time-reversal symmetry for $\bk$-grid reduction and therefore requires `kgrid.x`—LORRAX uses full spatial and time-reversal symmetry natively, ingesting QE's unshifted `K_POINTS automatic` mesh directly without `kgrid.x` ([QE requirements](../utilities/qe2wfn.md#dft-requirements)).
 
 ## Space-group operations and QE hygiene {: #sym-used }
 
