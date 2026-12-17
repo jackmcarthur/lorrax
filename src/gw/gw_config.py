@@ -2798,15 +2798,57 @@ def _apply_input_envelope(
             and (resolved.sigma.w_model == "tangential"
                  or resolved.screening.diagrams is ScreeningDiagrams.W_BSE)
             and resolved.head.correction is HeadCorrection.FULL):
-        links = resolved.paths.parallel_transport_file
-        dipole = os.path.join(resolved.input_dir or ".", "dipole.h5")
-        if links and os.path.isfile(links):
-            mode, why = "parallel_transport", f"{links} exists"
-        elif os.path.isfile(dipole):
+        from file_io.onebody import (
+            probe_onebody_components as _probe_ob,
+            resolve_onebody_path as _resolve_ob,
+        )
+        _in_dir = resolved.input_dir or "."
+        _explicit_ob = str(getattr(resolved.paths, "onebody_file", "") or "").strip() or None
+        _raw_links = str(getattr(resolved.paths, "parallel_transport_file", "") or "").strip() or None
+        _raw_dip = str(getattr(resolved.paths, "dipole_file", "") or "").strip() or None
+        links, links_grp = _resolve_ob(
+            _in_dir,
+            _raw_links if "parallel_transport_file" in _named_keys else _explicit_ob,
+            component="parallel_transport",
+            legacy_name="parallel_transport.h5",
+            mesh=None,
+        )
+        dipole, dip_grp = _resolve_ob(
+            _in_dir,
+            _raw_dip if "dipole_file" in _named_keys else _explicit_ob,
+            component="dipole",
+            legacy_name="dipole.h5",
+            mesh=None,
+        )
+        _has_links = bool(
+            links
+            and os.path.isfile(links)
+            and (
+                not links_grp
+                or _probe_ob(links, mesh=None).get("parallel_transport", {}).get("complete", False)
+            )
+        )
+        _has_dipole = bool(
+            dipole
+            and os.path.isfile(dipole)
+            and (
+                not dip_grp
+                or _probe_ob(dipole, mesh=None).get("dipole", {}).get("complete", False)
+            )
+        )
+        _links_label = f"{links}:/{links_grp}" if links_grp else links
+        _dipole_label = f"{dipole}:/{dip_grp}" if dip_grp else dipole
+        _will_preproc = bool(getattr(resolved.restart, "do_preprocessing", False))
+        if _has_links:
+            mode, why = "parallel_transport", f"{_links_label} exists"
+        elif _has_dipole:
             mode, why = "dft_velocity", (
-                f"no link artifact {links}; {dipole} exists")
+                f"no link artifact {_links_label}; {_dipole_label} exists")
+        elif _will_preproc:
+            mode, why = "parallel_transport", (
+                "restart = do_preprocessing will build onebody.h5:/parallel_transport")
         else:
-            mode, why = "off", "no link artifact and no dipole.h5"
+            mode, why = "off", "no link artifact and no dipole.h5/onebody.h5"
         # A bare_transverse METAL (the deck's Fermi-Dirac width marks it; the
         # width is required on a metal and refused on an insulator) takes
         # dft_velocity unnamed: its parallel_transport head is admitted only
@@ -2815,15 +2857,15 @@ def _apply_input_envelope(
         if (mode == "parallel_transport"
                 and uses_bare_transverse_tangential(resolved)
                 and resolved.occ_smearing_width_ry is not None):
-            if os.path.isfile(dipole):
+            if _has_dipole or _will_preproc:
                 mode, why = "dft_velocity", (
-                    f"{links} exists, but a bare_transverse metal takes "
+                    f"{_links_label} exists, but a bare_transverse metal takes "
                     "parallel_transport only when named; using dft_velocity "
-                    f"from {dipole}")
+                    f"from {_dipole_label}")
             else:
                 mode, why = "off", (
-                    f"{links} exists, but a bare_transverse metal takes "
-                    "parallel_transport only when named and no dipole.h5 exists")
+                    f"{_links_label} exists, but a bare_transverse metal takes "
+                    "parallel_transport only when named and no dipole.h5/onebody.h5 exists")
         if mode != "off":
             resolved = _dc_replace(resolved, sc=_dc_replace(
                 resolved.sc, head_update=mode))
