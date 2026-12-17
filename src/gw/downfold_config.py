@@ -4,12 +4,15 @@ The downfold reads a finished GW calculation's restart bundle off disk and write
 a smaller, natively wedge-stored restart bundle on the retained BSE window.
 
 Three modes are supported:
-- ``auto`` (default): selects ``cur`` automatically on QP-rotated parent bundles
-  (whose orbitals differ from ``WFN.h5``) and ``overlap`` on DFT-orbital parents.
+- ``auto`` (default): selects ``overlap`` whenever matched orbitals are available
+  (DFT parents, QP-rotated parents whose ``WFN_qp.h5`` matches, or QSGW parents
+  with ``/qp_rotations`` in ``sigma_mnk.h5`` / ``qp_rotations_file``), and falls
+  back to accuracy-sized ``cur`` otherwise.
 - ``overlap``: fresh-centroid overlap projection onto a precomputed small centroid
   table (``centroids_file_small``) or fresh orbit-closed BSE-window centroids
   generated on the fly using the interior count rule / ``mu_small``.
-- ``cur``: orbit-closed CUR subset selection from the parent's centroids.
+- ``cur``: orbit-closed CUR subset selection from the parent's centroids (with
+  observable-accuracy sizing when ``mu_small = auto``).
 
 FORMAT.  One ``[downfold]`` section, ``key = value``, ``#`` comments.
 UNKNOWN KEYS ARE REFUSED, not ignored.
@@ -45,6 +48,7 @@ DOWNFOLD_DEFAULTS = {
     "parent_input_file": "",
     "centroids_file_small": "",
     "w0_lr_file": "",
+    "qp_rotations_file": "",
 
     # ---- the retained band window ------------------------------------
     # Preferred BSE spellings:
@@ -462,6 +466,7 @@ class DownfoldConfig:
     parent_input_file: str = ""
     centroids_file_small: str = ""
     w0_lr_file: str = ""
+    qp_rotations_file: str = ""
     bse_val_bands: int | None = None
     bse_cond_bands: int | None = None
     memory_per_device_gb: float = 0.0
@@ -525,6 +530,7 @@ class DownfoldConfig:
         centroids = _path("parent_centroids_file", required=False)
         centroids_small = _path("centroids_file_small", required=False)
         w0_lr_file = _path("w0_lr_file", required=False)
+        qp_rotations_file = _path("qp_rotations_file", required=False)
 
         parent_input = _path("parent_input_file", required=False)
         if not parent_input:
@@ -750,6 +756,14 @@ class DownfoldConfig:
                 why="non-finite or negative device memory budgets are unphysical",
                 fix="set memory_per_device_gb to a finite float >= 0.0",
             )
+        if qp_rotations_file and not _is_file(qp_rotations_file):
+            raise _gate(
+                "qp_rotations_file_missing",
+                got=f"qp_rotations_file={qp_rotations_file!r} does not exist",
+                want="an existing sigma_mnk.h5 (/qp_rotations) or legacy qp_wfn_rotations.h5 file",
+                why="qp_rotations_file supplies U_mnk to rotate BSE-window orbitals into the QSGW eigenbasis",
+                fix="point qp_rotations_file at the parent QSGW sigma_mnk.h5, or leave unset",
+            )
         if w0_lr_file and not _is_file(w0_lr_file):
             raise _gate(
                 "w0_lr_file_missing",
@@ -794,6 +808,7 @@ class DownfoldConfig:
             parent_input_file=parent_input,
             centroids_file_small=centroids_small,
             w0_lr_file=w0_lr_file,
+            qp_rotations_file=qp_rotations_file,
             bse_val_bands=bse_nv,
             bse_cond_bands=bse_nc,
             memory_per_device_gb=mem_gb,
@@ -835,6 +850,8 @@ class DownfoldConfig:
             lines.append(f"  parent centroids  {self.parent_centroids_file}")
         if self.w0_lr_file:
             lines.append(f"  w0_lr_file        {self.w0_lr_file}")
+        if self.qp_rotations_file:
+            lines.append(f"  qp_rotations_file {self.qp_rotations_file}")
         if self.memory_per_device_gb > 0.0:
             lines.append(f"  memory_per_device {self.memory_per_device_gb:g} GB")
         if self.residual_refuse_above is not None:

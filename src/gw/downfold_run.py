@@ -52,6 +52,7 @@ _DEFERRED_EXPORTS = frozenset({
     "BandWindow", "R19_ANCHOR", "SelectionReport", "announce_ranks",
     "build_transfer", "congruence", "negate_q_index", "observable_norm2",
     "pair_density_gram_parent", "record_kept_rank", "select_cur_centroids",
+    "select_cur_centroids_by_accuracy",
     "slice_psi_chunk_y", "transform_head_vector", "transform_head_wings",
     "transform_lr_q_slice", "writer_d2h_done_on_submit",
 })
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     BandWindow = R19_ANCHOR = SelectionReport = announce_ranks = _LAZY
     build_transfer = congruence = negate_q_index = observable_norm2 = _LAZY
     pair_density_gram_parent = record_kept_rank = select_cur_centroids = _LAZY
+    select_cur_centroids_by_accuracy = _LAZY
     slice_psi_chunk_y = transform_head_vector = transform_head_wings = _LAZY
     transform_lr_q_slice = writer_d2h_done_on_submit = _LAZY
 
@@ -127,6 +129,7 @@ def _load_deps() -> None:
         pair_density_gram_parent,
         record_kept_rank,
         select_cur_centroids,
+        select_cur_centroids_by_accuracy,
         slice_psi_chunk_y,
         transform_head_vector,
         transform_head_wings,
@@ -1684,6 +1687,508 @@ def _cached_wfn_window(
 
 
 # ---------------------------------------------------------------------------
+# QSGW rotated-orbital support for mode = "overlap" (and rotated-parent CUR)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def _rotate_psi_g_chunk_program(mesh_xy, nb_out_pad: int):
+    """Accumulate ``acc += sum_m c_chunk[:, m] U_chunk[:, m, :]`` at ``P(None, ('x','y'), None, None)``."""
+    _load_deps()
+    from jax import shard_map
+
+    p_world = int(mesh_xy.size)
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+
+    def _local(acc_loc, c_loc, u_loc):
+        from lxkit import ordered_psum_scatter
+        part = jnp.einsum("kmsg,kmn->knsg", c_loc, u_loc, optimize=True)
+        if p_world > 1:
+            delta = ordered_psum_scatter(part, ("x", "y"), scatter_dimension=1, tiled=True)
+        else:
+            delta = part
+        return acc_loc + delta
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(
+            P(None, ("x", "y"), None, None),
+            P(None, ("x", "y"), None, None),
+            P(None, ("x", "y"), None),
+        ),
+        out_specs=P(None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=out_sh, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=16)
+def _rotate_psi_nmu_chunk_program(mesh_xy, nb_win_pad: int):
+    """Accumulate ``acc += sum_m psi_chunk[:, m] U_chunk[:, m, :]`` at ``P(None, 'x', None, 'y')``."""
+    _load_deps()
+    from jax import shard_map
+
+    px = int(mesh_xy.shape["x"])
+    out_sh = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+
+    def _local(acc_loc, psi_loc, u_loc):
+        from lxkit import ordered_psum_scatter
+        part = jnp.einsum("kmsu,kmn->knsu", psi_loc, u_loc, optimize=True)
+        if px > 1:
+            delta = ordered_psum_scatter(part, "x", scatter_dimension=1, tiled=True)
+        else:
+            delta = part
+        return acc_loc + delta
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(
+            P(None, "x", None, "y"),
+            P(None, "x", None, "y"),
+            P(None, "x", None),
+        ),
+        out_specs=P(None, "x", None, "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=out_sh, donate_argnums=(0,))
+
+
+@lru_cache(maxsize=16)
+def _zeros_psi_nmu_program(mesh_xy, nk: int, nb_pad: int, ns: int, mu_pad: int):
+    _load_deps()
+    out_sh = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _zeros():
+        return jnp.zeros((int(nk), int(nb_pad), int(ns), int(mu_pad)), dtype=jnp.complex128)
+
+    return _zeros
+
+
+@lru_cache(maxsize=16)
+def _reshard_4d_program(mesh_xy, spec: P):
+    _load_deps()
+    out_sh = NamedSharding(mesh_xy, spec)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _go(x):
+        return jax.lax.with_sharding_constraint(x, out_sh)
+
+    return _go
+
+
+def _resolve_downfold_qp_rotations_path(
+    cfg,
+    src: str,
+    *,
+    is_parent_qp_rotated: bool,
+    wfn_is_matched_qp: bool,
+    mesh_xy,
+) -> str:
+    """Resolve an authenticated ``sigma_mnk.h5`` (/qp_rotations) or legacy rotations file.
+
+    * Explicit ``cfg.qp_rotations_file`` is always honoured (and refuses if lacking
+      ``/qp_rotations``).
+    * When the parent bundle itself carries ``qp_wfn_stamp`` and the open WFN is
+      DFT (not ``WFN_qp.h5``), probes the parent run directory via
+      :func:`file_io.paths.resolve_qp_rotations_path` + :func:`file_io.qp_wfn.has_qp_rotations`.
+    * Never silently auto-loads rotations for a plain DFT parent bundle.
+    """
+    from file_io.paths import resolve_qp_rotations_path
+    from file_io.qp_wfn import has_qp_rotations
+
+    explicit = str(getattr(cfg, "qp_rotations_file", "") or "").strip()
+    if explicit:
+        abs_p = os.path.abspath(explicit)
+        if not has_qp_rotations(abs_p, mesh=mesh_xy):
+            raise ValueError(
+                f"GATE downfold_qp_rotations_missing: got: qp_rotations_file={abs_p!r} "
+                "does not contain a committed /qp_rotations/U_mnk (or legacy /U_mnk) dataset; "
+                "want: a committed QSGW sigma_mnk.h5 or qp_wfn_rotations.h5 file; "
+                "why: rotated-orbital downfolding requires unitary U_mnk matrices; "
+                "fix: point qp_rotations_file at the parent QSGW sigma_mnk.h5."
+            )
+        return abs_p
+
+    if is_parent_qp_rotated and not wfn_is_matched_qp:
+        src_dir = os.path.dirname(os.path.abspath(src))
+        parent_run_dir = (
+            os.path.dirname(src_dir) if os.path.basename(src_dir) == "tmp" else src_dir
+        )
+        cand = str(resolve_qp_rotations_path(parent_run_dir))
+        if has_qp_rotations(cand, mesh=mesh_xy):
+            return os.path.abspath(cand)
+    return ""
+
+
+def _load_downfold_qp_rotation(
+    rot_path: str,
+    *,
+    wfn,
+    parent_k_rows: np.ndarray,
+    parent_k_frac: np.ndarray,
+    full_k_frac: np.ndarray,
+    kgrid: tuple[int, int, int],
+    b_lo: int,
+    b_hi: int,
+    qp_wfn_stamp: dict | None,
+    mesh_xy,
+) -> dict:
+    """Authenticate and load ``U_mnk`` columns for ``[b_lo, b_hi)`` on WFN and parent k-rows."""
+    _load_deps()
+    from file_io.qp_wfn import (
+        QP_WFN_UNITARITY_TOL,
+        QPRotationsSlabSource,
+        authenticate_qp_rotations_source_wfn,
+    )
+    from file_io.restart_bundle import read_kirr_to_kfull, read_qp_rotations_header
+
+    header = read_qp_rotations_header(rot_path, mesh=mesh_xy)
+    authenticate_qp_rotations_source_wfn(header, wfn, artifact_path=rot_path, mesh=mesh_xy)
+
+    rot_kgrid = tuple(int(v) for v in np.asarray(header["kgrid"], dtype=np.int64).tolist())
+    if rot_kgrid != tuple(int(v) for v in kgrid):
+        raise ValueError(
+            f"GATE downfold_qp_rotations_kgrid: got: {rot_path} kgrid={rot_kgrid} "
+            f"!= parent kgrid={tuple(int(v) for v in kgrid)}; want: matching k-grid; "
+            "why: U_mnk k-rows must align with the parent bundle; "
+            "fix: point qp_rotations_file at the sigma_mnk.h5 from this parent run."
+        )
+    q0, q1 = (int(x) for x in np.asarray(header["band_range"]).tolist())
+    nb_rot = q1 - q0
+    if not (q0 <= int(b_lo) < int(b_hi) <= q1):
+        raise ValueError(
+            f"GATE downfold_qp_window_outside_block: got: downfold window [{b_lo}, {b_hi}) "
+            f"outside QP rotation block [{q0}, {q1}) in {rot_path}; "
+            f"want: {q0} <= b_lo < b_hi <= {q1}; "
+            "why: outside the rotated Σ block there are no QP states; "
+            "fix: narrow the downfold band window inside [{q0}, {q1})."
+        )
+    if isinstance(qp_wfn_stamp, dict):
+        st_lo = qp_wfn_stamp.get("band_start")
+        st_hi = qp_wfn_stamp.get("band_stop")
+        if st_lo is not None and st_hi is not None and (int(st_lo), int(st_hi)) != (q0, q1):
+            raise ValueError(
+                f"GATE downfold_qp_stamp_mismatch: got: parent qp_wfn_stamp band range "
+                f"[{(int(st_lo))}, {int(st_hi)}) != {rot_path} band_range [{q0}, {q1}); "
+                "want: matching rotated band block; "
+                "why: mismatched U_mnk would rotate psi_S into a different eigenbasis than psi_L; "
+                "fix: supply the exact sigma_mnk.h5 that generated the parent bundle."
+            )
+
+    kirr_wfn = np.asarray(
+        read_kirr_to_kfull(rot_path, wfn.kpoints, header["kpoints_crys"], artifact=header),
+        dtype=np.int64,
+    )
+    rot_kpts = np.asarray(header["kpoints_crys"], dtype=np.float64)
+    parent_k_arr = np.asarray(parent_k_rows, dtype=np.int64)
+    if parent_k_arr.size:
+        dk_par = np.asarray(parent_k_frac, dtype=np.float64) - rot_kpts[parent_k_arr]
+        dk_par -= np.rint(dk_par)
+        if float(np.max(np.abs(dk_par))) > 1.0e-6:
+            raise ValueError(
+                f"GATE downfold_qp_rotations_kcoords: got: {rot_path} kpoints_crys[parent_k_rows] "
+                f"disagrees with WFN parent k-points (max|dk|={float(np.max(np.abs(dk_par))):.3e}); "
+                "want: matching full-BZ k-point ordering; "
+                "fix: supply the sigma_mnk.h5 produced on this exact parent WFN."
+            )
+    full_k_arr = np.asarray(full_k_frac, dtype=np.float64)
+    if rot_kpts.shape != full_k_arr.shape:
+        raise ValueError(
+            f"GATE downfold_qp_rotations_kcoords: got: {rot_path} kpoints_crys shape "
+            f"{rot_kpts.shape} != WFN full-BZ shape {full_k_arr.shape}."
+        )
+    dk_full = full_k_arr - rot_kpts
+    dk_full -= np.rint(dk_full)
+    if dk_full.size and float(np.max(np.abs(dk_full))) > 1.0e-6:
+        raise ValueError(
+            f"GATE downfold_qp_rotations_kcoords: got: {rot_path} kpoints_crys disagrees "
+            f"with WFN full-BZ k-points (max|dk|={float(np.max(np.abs(dk_full))):.3e})."
+        )
+    wfn_src = QPRotationsSlabSource(rot_path, header=header, kirr_to_kfull=kirr_wfn)
+    par_src = QPRotationsSlabSource(rot_path, header=header, kirr_to_kfull=parent_k_arr)
+
+    col0 = int(b_lo) - q0
+    col1 = int(b_hi) - q0
+    nb_win = col1 - col0
+
+    def _read_u_win_rank0():
+        ds_name = f"{wfn_src.group}/U_mnk" if wfn_src.group else "U_mnk"
+        # Read each unique stored k-row ONCE (1 matrix at a time), verify unitarity,
+        # and slice ONLY the narrow [b_lo, b_hi) window columns.
+        uniq_rows = sorted({int(r) for r in wfn_src.src_rows.tolist()} | {int(r) for r in par_src.src_rows.tolist()})
+        row_win: dict[int, np.ndarray] = {}
+        eye_rot = np.eye(nb_rot, dtype=np.complex128)
+        with open_h5_settled(rot_path, "r") as fh:
+            u_ds = fh[ds_name]
+            for r in uniq_rows:
+                u_k = np.asarray(u_ds[r], dtype=np.complex128)
+                if u_k.shape != (nb_rot, nb_rot) or not np.all(np.isfinite(u_k)):
+                    raise ValueError(
+                        f"GATE downfold_qp_rotations_invalid: {rot_path} U_mnk[{r}] "
+                        f"has invalid shape {u_k.shape} or non-finite entries."
+                    )
+                res_u = float(np.max(np.abs(u_k.conj().T @ u_k - eye_rot)))
+                if res_u > float(QP_WFN_UNITARITY_TOL):
+                    raise ValueError(
+                        f"GATE downfold_qp_rotations_nonunitary: {rot_path} U_mnk[{r}] "
+                        f"failed unitarity check: max|U^H U - I| = {res_u:.3e} > {QP_WFN_UNITARITY_TOL:g}."
+                    )
+                row_win[r] = np.ascontiguousarray(u_k[:, col0:col1], dtype=np.complex128)
+        u_wfn = np.empty((int(kirr_wfn.size), nb_rot, nb_win), dtype=np.complex128)
+        for ik, (sr, cj) in enumerate(zip(wfn_src.src_rows.tolist(), wfn_src.conj_flags.tolist())):
+            mat = row_win[int(sr)]
+            u_wfn[ik] = np.conj(mat) if cj else mat
+        u_par = np.empty((int(parent_k_arr.size), nb_rot, nb_win), dtype=np.complex128)
+        for ik, (sr, cj) in enumerate(zip(par_src.src_rows.tolist(), par_src.conj_flags.tolist())):
+            mat = row_win[int(sr)]
+            u_par[ik] = np.conj(mat) if cj else mat
+        return u_wfn, u_par
+
+    u_wfn_win, u_par_win = rank0_read_payload(
+        rot_path, stage="downfold.read_qp_rotations", read=_read_u_win_rank0, mesh=mesh_xy,
+    )
+    return {
+        "path": os.path.abspath(rot_path),
+        "band_range": (q0, q1),
+        "window_range": (int(b_lo), int(b_hi)),
+        "U_wfn_win": np.asarray(u_wfn_win, dtype=np.complex128),
+        "U_parent_win": np.asarray(u_par_win, dtype=np.complex128),
+        "E_qp_nk_rydberg": np.asarray(header["E_qp_nk_rydberg"], dtype=np.float64),
+        "header": header,
+    }
+
+
+def _rotate_parent_psi_l_window(
+    src: str,
+    qp_rot: dict,
+    *,
+    b0_parent: int,
+    mu_L_pad: int,
+    nk_parent: int,
+    ns: int,
+    mesh_xy,
+):
+    """Rotate DFT parent ``psi_parent_y`` on ``[q0, q1)`` into QSGW window ``[b_lo, b_hi)``."""
+    _load_deps()
+    from runtime.padding import mesh_divisor, padded_axis
+
+    q0, q1 = qp_rot["band_range"]
+    b_lo, b_hi = qp_rot["window_range"]
+    nb_rot = q1 - q0
+    nb_win = b_hi - b_lo
+    b_div = int(mesh_divisor(mesh_xy))
+    nb_win_pad = int(padded_axis(nb_win, b_div, name="downfold.rot_psi_l_win").carrier)
+    u_par = np.asarray(qp_rot["U_parent_win"], dtype=np.complex128)
+
+    acc = _zeros_psi_nmu_program(mesh_xy, nk_parent, nb_win_pad, ns, mu_L_pad)()
+    rot_fn = _rotate_psi_nmu_chunk_program(mesh_xy, nb_win_pad)
+    u_sh = NamedSharding(mesh_xy, P(None, "x", None))
+
+    world = max(1, int(mesh_xy.size))
+    per_band = max(1, (nk_parent * ns * mu_L_pad * 16) // world)
+    chunk_b = max(b_div, (max(1, _PSI_WRITE_STRIP_BYTES // per_band) // b_div) * b_div)
+
+    try:
+        for m0 in range(0, nb_rot, chunk_b):
+            m1 = min(nb_rot, m0 + chunk_b)
+            n_m = m1 - m0
+            psi_c = read_raw_parent_psi_slice(
+                src, mesh_xy,
+                band_range=(q0 - b0_parent + m0, q0 - b0_parent + m1),
+                mu_pad=mu_L_pad,
+                band_divisor=b_div,
+            )
+            mb_pad = int(psi_c.shape[1])
+            u_buf = np.zeros((nk_parent, mb_pad, nb_win_pad), dtype=np.complex128)
+            u_buf[:, :n_m, :nb_win] = u_par[:, m0:m1, :]
+            u_dev = device_put_process_local(u_buf, u_sh)
+            try:
+                acc = rot_fn(acc, psi_c, u_dev)
+            finally:
+                psi_c.delete()
+                u_dev.delete()
+    except BaseException:
+        if isinstance(acc, jax.Array) and not acc.is_deleted():
+            acc.delete()
+        raise
+    return acc
+
+
+@contextlib.contextmanager
+def _rotated_wfn_context(wfn, qp_rot: dict, mesh_xy):
+    """Temporarily rotate ``wfn.load`` outputs into the QSGW eigenbasis on ``[b_lo, b_hi)``.
+
+    Preserves ``isinstance(wfn, WfnLoader)`` and composes cleanly underneath
+    :func:`_cached_wfn_window` so both fresh centroid generation and ``psi_S``
+    sampling operate strictly on rotated QSGW orbitals.
+    """
+    _load_deps()
+    from runtime.padding import padded_axis
+    from wfn_loader import IBZRows
+
+    q0, q1 = qp_rot["band_range"]
+    b_lo_win, b_hi_win = qp_rot["window_range"]
+    nb_rot = q1 - q0
+    u_wfn_win = np.asarray(qp_rot["U_wfn_win"], dtype=np.complex128)  # (nk_file, nb_rot, nb_win)
+    nk_file = int(wfn.nkpts)
+    ngkmax = int(wfn.ngkmax)
+    p_size = int(mesh_xy.size)
+    band_spec = P(None, ("x", "y"), None, None)
+    u_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+
+    wfn.adopt_mesh(mesh_xy)
+    orig_load = wfn.load
+    had_instance_load = "load" in getattr(wfn, "__dict__", {})
+    prev_instance_load = wfn.__dict__.get("load") if had_instance_load else None
+
+    def _rotate_ibz_rows(
+        ibz_rows: np.ndarray,
+        lo: int,
+        hi: int,
+        *,
+        sharding,
+        bispinor: bool,
+        bispinor_lift,
+        pad_to: int | None,
+    ):
+        nb_out = int(hi) - int(lo)
+        raw_target = max(nb_out, int(pad_to)) if pad_to is not None else nb_out
+        nb_out_pad = int(padded_axis(raw_target, p_size, name="downfold.rot_wfn_out").carrier)
+        nk_req = int(ibz_rows.size)
+        ns_eff = 4 if bool(bispinor) else int(wfn.nspinor)
+        col0 = int(lo) - b_lo_win
+        col1 = int(hi) - b_lo_win
+        u_sub = u_wfn_win[ibz_rows, :, col0:col1]  # (nk_req, nb_rot, nb_out)
+
+        acc = _zeros_band_sharded(mesh_xy, nk_req, nb_out_pad, ns_eff, ngkmax)()
+        rot_fn = _rotate_psi_g_chunk_program(mesh_xy, nb_out_pad)
+        bytes_per_m = max(1, (nk_req * ns_eff * ngkmax * 16) // max(1, p_size))
+        chunk_m = max(p_size, (max(1, (128 << 20) // bytes_per_m) // p_size) * p_size)
+
+        try:
+            for m0 in range(0, nb_rot, chunk_m):
+                m1 = min(nb_rot, m0 + chunk_m)
+                n_m = m1 - m0
+                c_chunk = orig_load(
+                    bands=(q0 + m0, q0 + m1),
+                    k=IBZRows(tuple(int(r) for r in ibz_rows.tolist())),
+                    sharding=band_spec,
+                    bispinor=bispinor,
+                    bispinor_lift=bispinor_lift,
+                )
+                mb_pad = int(c_chunk.shape[1])
+                u_buf = np.zeros((nk_req, mb_pad, nb_out_pad), dtype=np.complex128)
+                u_buf[:, :n_m, :nb_out] = u_sub[:, m0:m1, :]
+                u_dev = device_put_process_local(u_buf, u_sh)
+                try:
+                    acc = rot_fn(acc, c_chunk, u_dev)
+                finally:
+                    c_chunk.delete()
+                    u_dev.delete()
+        except BaseException:
+            if isinstance(acc, jax.Array) and not acc.is_deleted():
+                acc.delete()
+            raise
+
+        if sharding is not None and sharding != band_spec:
+            out = _reshard_4d_program(mesh_xy, sharding)(acc)
+            if out is not acc:
+                acc.delete()
+            return out
+        return acc
+
+    def _rotated_load(
+        *,
+        bands: tuple[int, int],
+        k="full_bz",
+        sharding=None,
+        bispinor: bool = False,
+        bispinor_lift: str | None = None,
+        pad_to: int | None = None,
+        **extra_kw,
+    ):
+        lo, hi = int(bands[0]), int(bands[1])
+        if bool(extra_kw) or not (b_lo_win <= lo < hi <= b_hi_win):
+            return orig_load(
+                bands=bands, k=k, sharding=sharding,
+                bispinor=bispinor, bispinor_lift=bispinor_lift,
+                **({"pad_to": pad_to} if pad_to is not None else {}),
+                **extra_kw,
+            )
+        if isinstance(k, IBZRows):
+            rows = np.asarray(k.rows, dtype=np.int64)
+            return _rotate_ibz_rows(
+                rows, lo, hi, sharding=sharding,
+                bispinor=bispinor, bispinor_lift=bispinor_lift, pad_to=pad_to,
+            )
+        if isinstance(k, str) and k == "ibz":
+            return _rotate_ibz_rows(
+                np.arange(nk_file, dtype=np.int64), lo, hi, sharding=sharding,
+                bispinor=bispinor, bispinor_lift=bispinor_lift, pad_to=pad_to,
+            )
+        if isinstance(k, str):
+            if k != "full_bz":
+                return orig_load(
+                    bands=bands, k=k, sharding=sharding,
+                    bispinor=bispinor, bispinor_lift=bispinor_lift,
+                    **({"pad_to": pad_to} if pad_to is not None else {}),
+                )
+            full_k_req = None
+            req_list = list(range(int(wfn.symmetry().nk_tot)))
+        else:
+            full_k_req = np.asarray(k, dtype=np.int64)
+            req_list = [int(v) for v in full_k_req.tolist()]
+        groups = wfn.full_k_parent_groups(full_k_req)
+        pos_of = {fk: idx for idx, fk in enumerate(req_list)}
+        slots: list[jax.Array | None] = [None] * len(req_list)
+        try:
+            for parent, children in groups:
+                parent_psi = _rotate_ibz_rows(
+                    np.asarray([int(parent)], dtype=np.int64), lo, hi,
+                    sharding=band_spec,
+                    bispinor=bispinor, bispinor_lift=bispinor_lift, pad_to=pad_to,
+                )
+                try:
+                    for fk in children:
+                        fk_i = int(fk)
+                        slots[pos_of[fk_i]] = wfn.unfold_parent_to_full_k(
+                            parent_psi, parent=int(parent), full_k=fk_i, bispinor=bispinor,
+                        )
+                finally:
+                    parent_psi.delete()
+            if len(slots) == 1:
+                out = slots[0]
+                slots[0] = None
+            else:
+                out = _concat_k_band_sharded(mesh_xy)(tuple(slots))
+        except BaseException:
+            for s in slots:
+                if isinstance(s, jax.Array) and not s.is_deleted():
+                    s.delete()
+            raise
+        for s in slots:
+            if isinstance(s, jax.Array) and not s.is_deleted():
+                s.delete()
+        if sharding is not None and sharding != band_spec:
+            res = _reshard_4d_program(mesh_xy, sharding)(out)
+            if res is not out:
+                out.delete()
+            return res
+        return out
+
+    try:
+        wfn.load = _rotated_load
+        yield True
+    finally:
+        if had_instance_load:
+            wfn.load = prev_instance_load
+        elif "load" in getattr(wfn, "__dict__", {}):
+            delattr(wfn, "load")
+
+
+# ---------------------------------------------------------------------------
 # Auto-generation of fresh orbit-closed BSE-window centroids (mode = "overlap")
 # ---------------------------------------------------------------------------
 
@@ -2222,52 +2727,99 @@ def run_downfold(
             parent_input = discover_parent_input_file(src)
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
 
-    # Resolve mode="auto" from parent QP-rotation provenance, and keep explicit
-    # mode="overlap" refusing on QP-rotated parents (WFN.h5 carries DFT orbitals).
+    # Detect parent QP-rotation provenance before opening WFN; mode="auto" can
+    # use rotated-orbital "overlap" whenever WFN_qp.h5 matches or /qp_rotations
+    # (from qp_rotations_file or sibling sigma_mnk.h5) is available.
     qp_src = geom.get("qp_state_source")
-    is_qp_rotated = isinstance(qp_src, dict) and qp_src.get("qp_wfn_stamp") is not None
-    if req_mode == "auto":
-        mode = "cur" if is_qp_rotated else "overlap"
-        log.info(
-            f"  [downfold] mode=auto -> {mode} "
-            f"({'QP-rotated parent bundle' if is_qp_rotated else 'DFT-orbital parent bundle'})"
-        )
-    else:
-        mode = req_mode
-    if mode == "overlap" and is_qp_rotated:
-        raise ValueError(
-            "GATE downfold_overlap_qp_wfn: got: mode='overlap' on a QP-rotated parent bundle; "
-            "want: mode='cur' (or mode='auto', or DFT-orbital parent for mode='overlap'); "
-            "why: overlap mode resamples psi_S from WFN.h5 (DFT orbitals), which disagrees with "
-            "QP-rotated parent psi_L; fix: set mode = cur or mode = auto in [downfold]."
-        )
-    if mode == "cur":
-        raw_mu_s = cfg.mu_small
-        if isinstance(raw_mu_s, str) and _MULT_RE.match(raw_mu_s):
-            raise ValueError(
-                f"GATE downfold_mu_small_multiplier_mode: got: mu_small={raw_mu_s!r} with "
-                f"resolved mode='cur' (requested mode={req_mode!r}); "
-                "want: integer or 'auto' for mode = cur (multipliers like '16x' apply to mode = overlap); "
-                "why: band-multiplier sizing scales fresh BSE-window centroid generation; "
-                "fix: pass an explicit integer mu_small or mu_small = auto."
-            )
-        if str(raw_mu_s).strip().lower() == "from_file":
-            raise ValueError(
-                "GATE downfold_cur_centroids_file_small: got: centroids_file_small set with "
-                f"mu_small unset under resolved mode='cur' (requested mode={req_mode!r}); "
-                "want: integer or 'auto' mu_small without centroids_file_small; "
-                "why: CUR selects a subset of parent centroids rather than projecting onto an external table; "
-                "fix: omit centroids_file_small and set mu_small = <int> or mu_small = auto."
-            )
+    parent_qp_stamp = qp_src.get("qp_wfn_stamp") if isinstance(qp_src, dict) else None
+    is_qp_rotated = parent_qp_stamp is not None
 
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     zl_src = None
     staging_zeta = ""
     staging_out = ""
     try:
+        from file_io.qp_wfn import (
+            QP_STATE_SOURCE_SCHEMA as _QP_SRC_SCHEMA,
+            QP_WFN_SCHEME as _QP_WFN_SCHEME,
+        )
+        from file_io.restart_bundle import read_qp_wfn_stamp as _read_qp_wfn_stamp
+
+        wfn_path_live = getattr(wfn, "path", None)
+        wfn_qp_stamp = None
+        if is_qp_rotated and isinstance(wfn_path_live, (str, os.PathLike)) and str(wfn_path_live):
+            wfn_qp_stamp = rank0_read_payload(
+                str(wfn_path_live),
+                stage="downfold.read_wfn_qp_stamp",
+                read=lambda: _read_qp_wfn_stamp(str(wfn_path_live)),
+                mesh=mesh_xy,
+            )
+        wfn_is_matched_qp = (
+            is_qp_rotated
+            and isinstance(wfn_qp_stamp, dict)
+            and isinstance(parent_qp_stamp, dict)
+            and wfn_qp_stamp.get("scheme") == parent_qp_stamp.get("scheme")
+            and int(wfn_qp_stamp.get("band_start", -1)) == int(parent_qp_stamp.get("band_start", -2))
+            and int(wfn_qp_stamp.get("band_stop", -1)) == int(parent_qp_stamp.get("band_stop", -2))
+        )
+        qp_rot_path = _resolve_downfold_qp_rotations_path(
+            cfg,
+            src,
+            is_parent_qp_rotated=is_qp_rotated,
+            wfn_is_matched_qp=wfn_is_matched_qp,
+            mesh_xy=mesh_xy,
+        )
+        can_overlap = (not is_qp_rotated) or wfn_is_matched_qp or bool(qp_rot_path)
+        if req_mode == "auto":
+            mode = "overlap" if can_overlap else "cur"
+            if is_qp_rotated and wfn_is_matched_qp:
+                _mode_why = "QP-rotated parent with matching WFN_qp.h5"
+            elif is_qp_rotated and qp_rot_path:
+                _mode_why = f"QP-rotated parent with /qp_rotations ({os.path.basename(qp_rot_path)})"
+            elif is_qp_rotated:
+                _mode_why = "QP-rotated parent without /qp_rotations (accuracy-sized CUR)"
+            elif qp_rot_path:
+                _mode_why = f"DFT parent rotated via {os.path.basename(qp_rot_path)}"
+            else:
+                _mode_why = "DFT-orbital parent bundle"
+            log.info(f"  [downfold] mode=auto -> {mode} ({_mode_why})")
+        else:
+            mode = req_mode
+        if mode == "overlap" and not can_overlap:
+            raise ValueError(
+                "GATE downfold_overlap_qp_wfn: got: mode='overlap' on a QP-rotated parent bundle "
+                "without matching WFN_qp.h5 or /qp_rotations; "
+                "want: qp_rotations_file = sigma_mnk.h5 (or sibling sigma_mnk.h5 / WFN_qp.h5), "
+                "or mode='cur' / mode='auto'; "
+                "why: overlap mode resamples psi_S from WFN.h5 (DFT orbitals), which disagrees with "
+                "QP-rotated parent psi_L unless rotated into the QSGW eigenbasis; "
+                "fix: set qp_rotations_file = <parent_run>/sigma_mnk.h5, or set mode = cur / auto."
+            )
+        if mode == "cur":
+            raw_mu_s = cfg.mu_small
+            if isinstance(raw_mu_s, str) and _MULT_RE.match(raw_mu_s):
+                raise ValueError(
+                    f"GATE downfold_mu_small_multiplier_mode: got: mu_small={raw_mu_s!r} with "
+                    f"resolved mode='cur' (requested mode={req_mode!r}); "
+                    "want: integer or 'auto' for mode = cur (multipliers like '16x' apply to mode = overlap); "
+                    "why: band-multiplier sizing scales fresh BSE-window centroid generation; "
+                    "fix: pass an explicit integer mu_small or mu_small = auto."
+                )
+            if str(raw_mu_s).strip().lower() == "from_file":
+                raise ValueError(
+                    "GATE downfold_cur_centroids_file_small: got: centroids_file_small set with "
+                    f"mu_small unset under resolved mode='cur' (requested mode={req_mode!r}); "
+                    "want: integer or 'auto' mu_small without centroids_file_small; "
+                    "why: CUR selects a subset of parent centroids rather than projecting onto an external table; "
+                    "fix: omit centroids_file_small and set mu_small = <int> or mu_small = auto."
+                )
+
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
         # P0-11: Authenticate parent WFN fingerprint & Coulomb policy against parent_gw_cfg + wfn.
-        from common.parallel_transport import wfn_fingerprint as _df_wfn_fp
+        from common.parallel_transport import (
+            WFN_FINGERPRINT_SCHEME as _WFN_FP_SCHEME,
+            wfn_fingerprint as _df_wfn_fp,
+        )
         from file_io.tagged_arrays import (
             ARTIFACT_IDENTITY_DATASET as _ART_ID_DS,
             CHARGE_ZETA_IDENTITY_DATASET as _CZ_ID_DS,
@@ -2280,7 +2832,16 @@ def run_downfold(
             live_wfn_fp = str(_df_wfn_fp(wfn))
         except Exception:
             live_wfn_fp = ""
-        if isinstance(qp_src, dict) and qp_src.get("wfn_fingerprint") and live_wfn_fp:
+        # When downfolding a QP-rotated parent using its DFT WFN.h5 + /qp_rotations,
+        # the parent bundle may carry WFN_qp.h5's fingerprint while wfn is DFT WFN.h5;
+        # _load_downfold_qp_rotation authenticates wfn against /qp_rotations's source
+        # fingerprint and matches qp_wfn_stamp's band range instead.
+        if (
+            isinstance(qp_src, dict)
+            and qp_src.get("wfn_fingerprint")
+            and live_wfn_fp
+            and not (is_qp_rotated and bool(qp_rot_path))
+        ):
             if str(qp_src["wfn_fingerprint"]) != live_wfn_fp:
                 raise ValueError(
                     f"GATE downfold_parent_wfn_mismatch: source_restart {src} "
@@ -2404,16 +2965,68 @@ def run_downfold(
         emit_row("fit window", f"{window.describe()} (n_occ={n_occ}, nb={nb_parent}, ns={ns})")
         stg.result(f"parent mu_L={mu_L}, {n_q_disk} q ({'Q_ibz' if is_parent_ibz else 'full_bz'})")
 
+        # Load and authenticate /qp_rotations when rotating into the QSGW eigenbasis:
+        # - Case B: QP-rotated parent + DFT WFN.h5 + mode=="overlap" -> rotate wfn to match psi_L
+        # - Case C: DFT parent + explicit qp_rotations_file -> rotate BOTH psi_L and wfn (and child enk_full)
+        qp_rot = None
+        need_qp_rot = bool(qp_rot_path) and ((not is_qp_rotated) or (mode == "overlap"))
+        if need_qp_rot:
+            full_k_frac = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+            qp_rot = _load_downfold_qp_rotation(
+                qp_rot_path,
+                wfn=wfn,
+                parent_k_rows=parent_k_rows,
+                parent_k_frac=parent_k_frac,
+                full_k_frac=full_k_frac,
+                kgrid=kgrid,
+                b_lo=b_lo,
+                b_hi=b_hi,
+                qp_wfn_stamp=parent_qp_stamp,
+                mesh_xy=mesh_xy,
+            )
+            q0_rot, q1_rot = qp_rot["band_range"]
+            if (not is_qp_rotated) and (q0_rot < pop_lo or q1_rot > pop_hi):
+                raise ValueError(
+                    f"GATE downfold_qp_rot_outside_parent_populated: got: qp_rotations band_range "
+                    f"[{q0_rot}, {q1_rot}) vs parent populated psi band range [{pop_lo}, {pop_hi}); "
+                    f"want: {pop_lo} <= q0 < q1 <= {pop_hi}; "
+                    "why: rotating DFT parent psi_L into the QSGW eigenbasis requires every band "
+                    "in [q0, q1) to be populated in parent psi_parent_y; "
+                    "fix: downfold from a GW restart whose psi_parent_y covers [q0, q1)."
+                )
+            log.info(
+                f"  [downfold] QSGW orbital rotation active: {os.path.basename(qp_rot['path'])} "
+                f"(block [{q0_rot}:{q1_rot}) -> window [{b_lo}:{b_hi}), "
+                f"parent_psi={'already QP' if is_qp_rotated else 'rotated from DFT'})"
+            )
+            emit_row(
+                "QSGW basis",
+                f"rotated [{b_lo}:{b_hi}) via {os.path.basename(qp_rot['path'])} (block [{q0_rot}:{q1_rot}))",
+            )
+
+        write_win_only = (mode == "overlap") or (qp_rot is not None and not is_qp_rotated)
+
         # ---- Stage 2: Read ONLY the BSE fit-window slice of parent psi ---
         stg.begin(2, "Fit-window wavefunctions", name="downfold.stage_psi_win")
         single_face_ok = _can_use_single_face(mesh_xy, ns)
         with timing.section("downfold.load_psi_win", announce=True, label="parent fit-window psi slice"):
-            psi_L_nmu_win_canon = read_raw_parent_psi_slice(
-                src, mesh_xy,
-                band_range=(b_lo - b0_parent, b_hi - b0_parent),
-                mu_pad=mu_L_pad,
-                band_divisor=int(mesh_divisor(mesh_xy)),
-            )
+            if qp_rot is not None and not is_qp_rotated:
+                psi_L_nmu_win_canon = _rotate_parent_psi_l_window(
+                    src,
+                    qp_rot,
+                    b0_parent=b0_parent,
+                    mu_L_pad=mu_L_pad,
+                    nk_parent=nk_parent,
+                    ns=ns,
+                    mesh_xy=mesh_xy,
+                )
+            else:
+                psi_L_nmu_win_canon = read_raw_parent_psi_slice(
+                    src, mesh_xy,
+                    band_range=(b_lo - b0_parent, b_hi - b0_parent),
+                    mu_pad=mu_L_pad,
+                    band_divisor=int(mesh_divisor(mesh_xy)),
+                )
             nb_win_pad = int(psi_L_nmu_win_canon.shape[1])
             psi_L_nmu_win = basis_L.pack_axis(psi_L_nmu_win_canon, 3)
             need_sll = (mode == "cur") or bool(cfg.report_residual)
@@ -2422,7 +3035,10 @@ def run_downfold(
                 else (_psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_L_nmu_win)
                       if need_sll else None)
             )
-        stg.result(f"loaded bands [{b_lo}:{b_hi}) on {nk_parent} parent k (mu_L={mu_L})")
+        stg.result(
+            f"{'rotated' if (qp_rot is not None and not is_qp_rotated) else 'loaded'} "
+            f"bands [{b_lo}:{b_hi}) on {nk_parent} parent k (mu_L={mu_L})"
+        )
 
         # ---- Stage 3: Select / load / generate small basis R^S -----------
         stg.begin(3, "Small ISDF basis selection", name="downfold.stage_small_basis")
@@ -2432,141 +3048,240 @@ def run_downfold(
         if mode == "overlap":
             cent_small_in = str(getattr(cfg, "centroids_file_small", "") or "").strip()
             _cache_hi = min(int(wfn.nbands), int(b_hi))
-            _wfn_cache_ctx = (
-                _cached_wfn_window(wfn, mesh_xy, (int(b_lo), _cache_hi), bispinor=(ns == 4))
-                if not cent_small_in else contextlib.nullcontext(False)
+            _wfn_rot_ctx = (
+                _rotated_wfn_context(wfn, qp_rot, mesh_xy)
+                if qp_rot is not None else contextlib.nullcontext(False)
             )
-            with _wfn_cache_ctx as _wfn_cached:
-                wfn_cache_active = bool(_wfn_cached)
-                wfn_cache_nb = max(0, int(b_hi) - int(b_lo)) if wfn_cache_active else 0
-                with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
-                    if cent_small_in:
-                        loaded_S = _load_centroid_basis_rank0(
-                            cent_small_in, fft_grid, sym=sym_use, mesh=mesh_xy)
-                        indices_S = np.asarray(loaded_S.centroid_indices, dtype=np.int32)
-                        lattice_S = tuple(int(v) for v in loaded_S.lattice)
-                    else:
-                        raw_mu = cfg.mu_small
-                        if isinstance(raw_mu, str) and raw_mu.lower() == "auto":
-                            target_n: int | str = "auto"
-                        elif isinstance(raw_mu, str) and _MULT_RE.match(raw_mu):
-                            mult = float(_MULT_RE.match(raw_mu).group(1))
-                            n_win = max(int(window.left[1] - window.left[0]),
-                                        int(window.right[1] - window.right[0]))
-                            target_n = max(1, int(round(mult * n_win)))
+            with _wfn_rot_ctx:
+                _wfn_cache_ctx = (
+                    _cached_wfn_window(wfn, mesh_xy, (int(b_lo), _cache_hi), bispinor=(ns == 4))
+                    if not cent_small_in else contextlib.nullcontext(False)
+                )
+                with _wfn_cache_ctx as _wfn_cached:
+                    wfn_cache_active = bool(_wfn_cached)
+                    wfn_cache_nb = max(0, int(b_hi) - int(b_lo)) if wfn_cache_active else 0
+                    with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
+                        if cent_small_in:
+                            loaded_S = _load_centroid_basis_rank0(
+                                cent_small_in, fft_grid, sym=sym_use, mesh=mesh_xy)
+                            indices_S = np.asarray(loaded_S.centroid_indices, dtype=np.int32)
+                            lattice_S = tuple(int(v) for v in loaded_S.lattice)
                         else:
-                            target_n = int(raw_mu)
-                        indices_S, lattice_S = _generate_small_centroids_for_window(
+                            raw_mu = cfg.mu_small
+                            if isinstance(raw_mu, str) and raw_mu.lower() == "auto":
+                                target_n: int | str = "auto"
+                            elif isinstance(raw_mu, str) and _MULT_RE.match(raw_mu):
+                                mult = float(_MULT_RE.match(raw_mu).group(1))
+                                n_win = max(int(window.left[1] - window.left[0]),
+                                            int(window.right[1] - window.right[0]))
+                                target_n = max(1, int(round(mult * n_win)))
+                            else:
+                                target_n = int(raw_mu)
+                            indices_S, lattice_S = _generate_small_centroids_for_window(
+                                wfn=wfn,
+                                sym=sym_use,
+                                window=window,
+                                target_n=target_n,
+                                mesh_xy=mesh_xy,
+                                tolerance_mev=float(cfg.downfold_tolerance_mev),
+                            )
+                        mu_S = int(indices_S.shape[0])
+                        mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
+                        keep_idx = np.empty((0,), dtype=np.int64)
+                        sel = SelectionReport(
+                            mu_large=mu_L, mu_small=mu_S, rcond=float(cfg.downfold_rcond),
+                            select_tol=0.0, eigen_rank_pool=mu_S, select_rank=mu_S,
+                            eigen_rank_kept=None, requested_auto=(str(cfg.mu_small).lower() == "auto"),
+                            mu_small_requested=mu_S,
+                        )
+                    if psi_L_nmu_win is not psi_L_nmu_win_canon:
+                        psi_L_nmu_win_canon.delete()
+
+                    basis_S = PackedCentroidBasis.build(indices_S, sym_use, lattice_S, mesh_xy)
+                    plan_S = build_centroid_k_unfold_plan(
+                        sym_use, indices_S, lattice_S, mesh_xy,
+                        nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
+
+                    # Sample psi^S directly from WFN.h5 (or rotated QSGW WFN context) ONLY on
+                    # the retained band window [b_lo, b_hi).
+                    with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
+                        nb_win = int(b_hi - b_lo)
+                        log.info(
+                            f"  [downfold] sampling {'QSGW-rotated ' if qp_rot is not None else ''}"
+                            f"psi^S on retained window [{b_lo}:{b_hi}) ({nb_win} of {nb_parent} parent bands)"
+                        )
+                        meta_S = SimpleNamespace(
+                            nspinor=ns,
+                            nk_tot=nk_tot,
+                            fft_grid=fft_grid,
+                            b_id_4_user=b_hi,
+                            memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
+                        )
+                        _p_band = max(1, int(mesh_divisor(mesh_xy)))
+                        band_chunk = max(
+                            _p_band,
+                            -(-_overlap_psi_band_chunk(nb_win_pad, mesh_xy) // _p_band) * _p_band,
+                        )
+                        loaded_psi_S = load_parent_psi_G(
                             wfn=wfn,
-                            sym=sym_use,
-                            window=window,
-                            target_n=target_n,
                             mesh_xy=mesh_xy,
-                            tolerance_mev=float(cfg.downfold_tolerance_mev),
+                            meta=meta_S,
+                            band_range=(b_lo, b_hi),
+                            band_chunk=band_chunk,
+                            centroid_indices=indices_S,
+                            centroid_lattice=lattice_S,
+                            placement="none",
+                            bispinor=(ns == 4),
+                            bispinor_lift=(LARGE_BLOCK_LIFT if ns == 4 else None),
+                            k_domain=sym_use.parent_k_domain,
+                            single_face=True,
+                            print_fn=print_fn,
                         )
-                    mu_S = int(indices_S.shape[0])
-                    mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
-                    keep_idx = np.empty((0,), dtype=np.int64)
-                    sel = SelectionReport(
-                        mu_large=mu_L, mu_small=mu_S, rcond=float(cfg.downfold_rcond),
-                        select_tol=0.0, eigen_rank_pool=mu_S, select_rank=mu_S,
-                        eigen_rank_kept=None, requested_auto=(str(cfg.mu_small).lower() == "auto"),
-                        mu_small_requested=mu_S,
-                    )
-                if psi_L_nmu_win is not psi_L_nmu_win_canon:
-                    psi_L_nmu_win_canon.delete()
-
-                basis_S = PackedCentroidBasis.build(indices_S, sym_use, lattice_S, mesh_xy)
-                plan_S = build_centroid_k_unfold_plan(
-                    sym_use, indices_S, lattice_S, mesh_xy,
-                    nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
-
-                # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
-                # (load_parent_psi_G pads the band axis to P = mesh_divisor(mesh_xy) with exact
-                # zero-pad tail past b_hi via meta_S.b_id_4_user, and single_face=True avoids
-                # allocating a second psi_mun copy).
-                with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
-                    nb_win = int(b_hi - b_lo)
-                    log.info(
-                        f"  [downfold] sampling psi^S on retained window [{b_lo}:{b_hi}) "
-                        f"({nb_win} of {nb_parent} parent bands)"
-                    )
-                    meta_S = SimpleNamespace(
-                        nspinor=ns,
-                        nk_tot=nk_tot,
-                        fft_grid=fft_grid,
-                        b_id_4_user=b_hi,
-                        memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
-                    )
-                    _p_band = max(1, int(mesh_divisor(mesh_xy)))
-                    band_chunk = max(
-                        _p_band,
-                        -(-_overlap_psi_band_chunk(nb_win_pad, mesh_xy) // _p_band) * _p_band,
-                    )
-                    loaded_psi_S = load_parent_psi_G(
-                        wfn=wfn,
-                        mesh_xy=mesh_xy,
-                        meta=meta_S,
-                        band_range=(b_lo, b_hi),
-                        band_chunk=band_chunk,
-                        centroid_indices=indices_S,
-                        centroid_lattice=lattice_S,
-                        placement="none",
-                        bispinor=(ns == 4),
-                        bispinor_lift=(LARGE_BLOCK_LIFT if ns == 4 else None),
-                        k_domain=sym_use.parent_k_domain,
-                        single_face=True,
-                        print_fn=print_fn,
-                    )
-                    psi_S_nmu_win_canon, _ = loaded_psi_S.faces
-                    if int(psi_S_nmu_win_canon.shape[1]) != nb_win_pad:
-                        _psi_s_pad = _slice_band_window_nmu_program(
-                            mesh_xy, nb_win, nb_win_pad
-                        )(
-                            psi_S_nmu_win_canon,
-                            device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P())),
+                        psi_S_nmu_win_canon, _ = loaded_psi_S.faces
+                        if int(psi_S_nmu_win_canon.shape[1]) != nb_win_pad:
+                            _psi_s_pad = _slice_band_window_nmu_program(
+                                mesh_xy, nb_win, nb_win_pad
+                            )(
+                                psi_S_nmu_win_canon,
+                                device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P())),
+                            )
+                            psi_S_nmu_win_canon.delete()
+                            psi_S_nmu_win_canon = _psi_s_pad
+                        psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
+                        psi_S_mun_win = (
+                            None if single_face_ok
+                            else _psi_nmu_to_mun_program(
+                                mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
                         )
-                        psi_S_nmu_win_canon.delete()
-                        psi_S_nmu_win_canon = _psi_s_pad
-                    psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
-                    psi_S_mun_win = (
-                        None if single_face_ok
-                        else _psi_nmu_to_mun_program(
-                            mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
-                    )
         else:
-            # mode == "cur": build ONLY 1-q S_LL(q=0) and select whole orbits!
-            with timing.section("downfold.select_cur", announce=True, label="CUR selection on 1-q S_LL(q=0)"):
-                S_LL_q0_packed = _pair_density_gram_parent_hoisted(
-                    (None if single_face_ok else psi_L_mun_win),
-                    psi_L_nmu_win,
-                    window,
-                    left_plan=plan_L,
-                    right_plan=plan_L,
-                    kgrid=kgrid,
-                    mesh_xy=mesh_xy,
-                    q_rows=[0],
-                    band_offset=b_lo,
-                    return_q_host_spill=False,
-                )
-                S_LL_q0_canon = _unpack_1q_gram(S_LL_q0_packed, basis_L, basis_L)
-                if S_LL_q0_packed is not S_LL_q0_canon:
-                    S_LL_q0_packed.delete()
-                S_q0 = jax.lax.with_sharding_constraint(
-                    S_LL_q0_canon[0], NamedSharding(mesh_xy, P("x", "y")))
-                keep_idx, sel = select_cur_centroids(
-                    S_q0, cfg.mu_small, rcond=cfg.downfold_rcond,
-                    select_tol=cfg.downfold_select_tol, mesh_xy=mesh_xy,
-                    mu_large_logical=mu_L, print_fn=print_fn,
-                    sym_perm=(None if parent_tables is None
-                              else np.asarray(parent_tables.sym_perm)[:, :mu_L]),
-                    validate_ceiling=(str(cfg.mu_small).strip().lower() == "auto"),
-                )
-                S_LL_q0_canon.delete()
-                mu_S = int(sel.mu_small)
-                mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
-                indices_S = np.asarray(centroids_L.centroid_indices[keep_idx], dtype=np.int32)
-                lattice_S = tuple(int(v) for v in centroids_L.lattice)
+            # mode == "cur":
+            # - mu_small == "auto": size directly by true cancellation-free observable
+            #   residual on W0_qmunu / V_qmunu at q=0 (+ 1 finite q) against downfold_tolerance_mev.
+            # - explicit integer mu_small: orbit-closed pivoted-Cholesky subset on S_LL(q=0).
+            is_cur_auto = (str(cfg.mu_small).strip().lower() == "auto")
+            sym_perm_cur = (
+                None if parent_tables is None
+                else np.asarray(parent_tables.sym_perm)[:, :mu_L]
+            )
+            if is_cur_auto:
+                with timing.section(
+                    "downfold.select_cur_accuracy",
+                    announce=True,
+                    label="accuracy-sized CUR selection on observable probes",
+                ):
+                    q0_matches = np.flatnonzero(q_slots_full == 0)
+                    q0_slot = int(q0_matches[0]) if q0_matches.size else 0
+                    probe_slots = [q0_slot]
+                    for _qs in range(n_q_disk):
+                        if _qs != q0_slot:
+                            probe_slots.append(_qs)
+                            break
+                    probe_q_fulls = [int(q_slots_full[_qs]) for _qs in probe_slots]
+                    probe_names = tuple(
+                        nm for nm in ("W0_qmunu", "V_qmunu") if nm in geom["present"]
+                    )
+                    if not probe_names and geom["present"]:
+                        probe_names = (geom["present"][0],)
+
+                    S_probe_packed = _pair_density_gram_parent_hoisted(
+                        (None if single_face_ok else psi_L_mun_win),
+                        psi_L_nmu_win,
+                        window,
+                        left_plan=plan_L,
+                        right_plan=plan_L,
+                        kgrid=kgrid,
+                        mesh_xy=mesh_xy,
+                        q_rows=probe_q_fulls,
+                        band_offset=b_lo,
+                        return_q_host_spill=False,
+                    )
+                    probe_items: list[tuple[str, jax.Array, dict[str, jax.Array]]] = []
+                    probe_owned: list[jax.Array] = [S_probe_packed]
+                    S_q0 = None
+                    try:
+                        with SlabIO(src, mode="r", mesh=mesh_xy) as probe_io:
+                            for p_idx, (qs_i, qf_i) in enumerate(zip(probe_slots, probe_q_fulls)):
+                                S_p_sl = (
+                                    S_probe_packed if len(probe_slots) == 1
+                                    else S_probe_packed[p_idx:p_idx + 1]
+                                )
+                                S_p_canon = _unpack_1q_gram(S_p_sl, basis_L, basis_L)
+                                if S_p_sl is not S_probe_packed and S_p_sl is not S_p_canon:
+                                    S_p_sl.delete()
+                                if S_p_canon is not S_probe_packed:
+                                    probe_owned.append(S_p_canon)
+                                if p_idx == 0:
+                                    S_q0 = jax.lax.with_sharding_constraint(
+                                        S_p_canon[0], NamedSharding(mesh_xy, P("x", "y"))
+                                    )
+                                    probe_owned.append(S_q0)
+                                ops_map: dict[str, jax.Array] = {}
+                                for op_nm in probe_names:
+                                    A_p = probe_io.read_slab(
+                                        op_nm,
+                                        shape=(1, mu_L_pad, mu_L_pad),
+                                        valid_shape=(1, mu_L, mu_L),
+                                        offset=(qs_i, 0, 0),
+                                        dtype=np.complex128,
+                                        mesh=mesh_xy,
+                                        partition_spec=P(None, "x", "y"),
+                                    )
+                                    probe_owned.append(A_p)
+                                    ops_map[op_nm] = A_p
+                                probe_items.append((f"q_full={qf_i}", S_p_canon, ops_map))
+                        keep_idx, sel = select_cur_centroids_by_accuracy(
+                            S_q0,
+                            probe_items,
+                            tolerance_mev=float(cfg.downfold_tolerance_mev),
+                            rcond=cfg.downfold_rcond,
+                            select_tol=cfg.downfold_select_tol,
+                            mesh_xy=mesh_xy,
+                            mu_large_logical=mu_L,
+                            nk_tot=nk_tot,
+                            n_left=int(window.left[1] - window.left[0]),
+                            sym_perm=sym_perm_cur,
+                            print_fn=print_fn,
+                        )
+                    finally:
+                        for _arr in probe_owned:
+                            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                _arr.delete()
+            else:
+                with timing.section("downfold.select_cur", announce=True, label="CUR selection on 1-q S_LL(q=0)"):
+                    S_LL_q0_packed = _pair_density_gram_parent_hoisted(
+                        (None if single_face_ok else psi_L_mun_win),
+                        psi_L_nmu_win,
+                        window,
+                        left_plan=plan_L,
+                        right_plan=plan_L,
+                        kgrid=kgrid,
+                        mesh_xy=mesh_xy,
+                        q_rows=[0],
+                        band_offset=b_lo,
+                        return_q_host_spill=False,
+                    )
+                    S_LL_q0_canon = _unpack_1q_gram(S_LL_q0_packed, basis_L, basis_L)
+                    if S_LL_q0_packed is not S_LL_q0_canon:
+                        S_LL_q0_packed.delete()
+                    S_q0 = jax.lax.with_sharding_constraint(
+                        S_LL_q0_canon[0], NamedSharding(mesh_xy, P("x", "y")))
+                    try:
+                        keep_idx, sel = select_cur_centroids(
+                            S_q0, cfg.mu_small, rcond=cfg.downfold_rcond,
+                            select_tol=cfg.downfold_select_tol, mesh_xy=mesh_xy,
+                            mu_large_logical=mu_L, print_fn=print_fn,
+                            sym_perm=sym_perm_cur,
+                            validate_ceiling=False,
+                        )
+                    finally:
+                        if isinstance(S_q0, jax.Array) and not S_q0.is_deleted():
+                            S_q0.delete()
+                        if isinstance(S_LL_q0_canon, jax.Array) and not S_LL_q0_canon.is_deleted():
+                            S_LL_q0_canon.delete()
+            mu_S = int(sel.mu_small)
+            mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
+            indices_S = np.asarray(centroids_L.centroid_indices[keep_idx], dtype=np.int32)
+            lattice_S = tuple(int(v) for v in centroids_L.lattice)
             log.info(sel.describe())
 
             basis_S = PackedCentroidBasis.build(indices_S, sym_use, lattice_S, mesh_xy)
@@ -2578,8 +3293,9 @@ def run_downfold(
             if psi_L_nmu_win is not psi_L_nmu_win_canon:
                 psi_L_nmu_win_canon.delete()
             psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
-            if psi_S_nmu_win is not psi_S_nmu_win_canon:
+            if (not write_win_only) and (psi_S_nmu_win is not psi_S_nmu_win_canon):
                 psi_S_nmu_win_canon.delete()
+                psi_S_nmu_win_canon = None
             psi_S_mun_win = (
                 None if single_face_ok
                 else _psi_nmu_to_mun_program(
@@ -2935,7 +3651,30 @@ def run_downfold(
                     COULOMB_POLICY_DATASET,
                     np.asarray(format_coulomb_policy(geom.get("coulomb_policy") or {}).encode("utf-8"), dtype="S"),
                 )
-                if geom.get("qp_state_source") is not None:
+                if qp_rot is not None and not is_qp_rotated:
+                    _child_fp = (
+                        str(qp_src["wfn_fingerprint"])
+                        if (isinstance(qp_src, dict) and qp_src.get("wfn_fingerprint"))
+                        else live_wfn_fp
+                    )
+                    if _child_fp:
+                        q0_r, q1_r = qp_rot["band_range"]
+                        _child_qp_src = {
+                            "schema": _QP_SRC_SCHEMA,
+                            "wfn_fingerprint_scheme": _WFN_FP_SCHEME,
+                            "wfn_fingerprint": _child_fp,
+                            "qp_wfn_stamp": {
+                                "scheme": _QP_WFN_SCHEME,
+                                "band_start": int(q0_r),
+                                "band_stop": int(q1_r),
+                                "source": os.path.basename(str(qp_rot["path"])),
+                            },
+                        }
+                        dst_io.write_attr(
+                            QP_STATE_SOURCE_DATASET,
+                            encode_qp_state_source_provenance(_child_qp_src),
+                        )
+                elif geom.get("qp_state_source") is not None:
                     dst_io.write_attr(
                         QP_STATE_SOURCE_DATASET,
                         encode_qp_state_source_provenance(geom["qp_state_source"]),
@@ -3035,7 +3774,10 @@ def run_downfold(
                                       dtype=np.complex128, attrs=psi_attrs, early_alloc=True)
                 _contig_targets.append("psi_parent_y")
 
-                enk_host = np.asarray(geom["enk_full"], dtype=np.float64)
+                enk_host = np.array(geom["enk_full"], dtype=np.float64, copy=True)
+                if qp_rot is not None and not is_qp_rotated:
+                    q0_r, q1_r = qp_rot["band_range"]
+                    enk_host[:, q0_r - b0_parent : q1_r - b0_parent] = qp_rot["E_qp_nk_rydberg"]
                 enk_attrs = _shape_receipt_attrs(
                     (nk_tot, band_tag.carrier), (nk_tot, nb_parent),
                     axis_receipts=[(1, band_tag)],
@@ -3082,7 +3824,7 @@ def run_downfold(
                 # Write child psi_parent_y in dynamic <= 256 MiB/rank strips in BOTH overlap & cur modes
                 with timing.section("downfold.write_psi", announce=True, label="write child psi_parent_y"):
                     b_div = int(np.lcm(px_m, py_m))
-                    if mode == "overlap":
+                    if write_win_only:
                         nb_win_w = int(b_hi - b_lo)
                         per_band_ov = max(1, (nk_parent * ns * mu_S_pad * 16) // world_m)
                         b_chunk_ov = max(
@@ -3906,9 +4648,20 @@ def run_downfold(
                             dtype=np.int64,
                         )
                         g.attrs["psi_populated_band_range"] = np.asarray(
-                            ([b_lo, b_hi] if mode == "overlap" else [pop_lo, pop_hi]),
+                            ([b_lo, b_hi] if write_win_only else [pop_lo, pop_hi]),
                             dtype=np.int64,
                         )
+                        if qp_rot is not None:
+                            g.attrs["qp_rotations_file"] = str(os.path.abspath(qp_rot["path"]))
+                            g.attrs["qp_rotated_in_downfold"] = bool(not is_qp_rotated)
+                        if getattr(sel, "accuracy_sized", False):
+                            g.attrs["accuracy_sized"] = True
+                            if sel.achieved_error_mev is not None:
+                                g.attrs["achieved_error_mev"] = np.float64(sel.achieved_error_mev)
+                            if sel.tolerance_mev is not None:
+                                g.attrs["tolerance_mev"] = np.float64(sel.tolerance_mev)
+                            if sel.achieved_eps_w is not None:
+                                g.attrs["achieved_eps_w"] = np.float64(sel.achieved_eps_w)
                         g.attrs["eigen_rank_pool"] = np.int64(sel.eigen_rank_pool)
                         g.attrs["select_rank"] = np.int64(sel.select_rank)
                         g.attrs["eigen_rank_kept"] = np.int64(sel.eigen_rank_kept)

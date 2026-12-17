@@ -594,11 +594,26 @@ def _build_fixture_na_gw_parent(
     from isdf.core import c_q_from_psi_sm, factor_c_q
     from vcoul import lr_channels as vcoul_lr_channels
 
+    import shutil
+
     parent_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = parent_dir / "tmp"
     tmp_dir.mkdir(exist_ok=True)
 
-    wfn_path = _FIXTURE_NA / "WFN.h5"
+    # Create a gapped insulating copy of fixture_na/WFN.h5 (identical orbitals/G-vecs,
+    # uniform integer occupations ifmax=5, conduction bands shifted +0.8 Ry to match enk_full).
+    wfn_path = parent_dir / "WFN_gapped.h5"
+    shutil.copy2(_FIXTURE_NA / "WFN.h5", wfn_path)
+    with h5py.File(wfn_path, "r+") as wf:
+        kp = wf["mf_header/kpoints"]
+        n_occ_gap = int(np.max(np.asarray(kp["ifmax"])))
+        kp["ifmax"][...] = n_occ_gap
+        occ_new = np.zeros_like(np.asarray(kp["occ"], dtype=np.float64))
+        occ_new[..., :n_occ_gap] = 1.0
+        kp["occ"][...] = occ_new
+        el_new = np.asarray(kp["el"], dtype=np.float64).copy()
+        el_new[..., n_occ_gap:] += 0.8
+        kp["el"][...] = el_new
     with WfnLoader(wfn_path) as wfn:
         sym = wfn.symmetry()
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
@@ -614,10 +629,8 @@ def _build_fixture_na_gw_parent(
         n_sym_sp = int(sym_mats.shape[0])
         tnp = np.asarray(wfn.translations)[:n_sym_sp]
         parent_k_frac = np.asarray(wfn.kvecs(k=sym.parent_k_domain), dtype=np.float64)
-        # Build gapped enk_full (fixture_na is metallic; lift conduction bands by +0.8 Ry for clean gap)
         enk_raw = np.asarray(wfn.energies[0], dtype=np.float64)  # (nk_red, nb)
         enk_full = enk_raw[np.asarray(sym.irr_idx_k, dtype=np.int64)].copy()
-        enk_full[:, n_occ:] += 0.8
 
         mu_L = int(indices_L.shape[0])
         mu_L_pad = int(padded_mu_extent(mu_L, mesh2x2))
@@ -960,6 +973,7 @@ def _build_fixture_na_gw_parent(
         parent_dir=parent_dir,
         bundle_h5=out_h5,
         gw_in=gw_in,
+        wfn_path=wfn_path,
         cent_L_file=cent_L_file,
         indices_L=indices_L,
         V_q=V_q_h,

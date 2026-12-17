@@ -159,10 +159,14 @@ __all__ = [
     "pair_density_gram_parent",
     "negate_q_index",
     "select_cur_centroids",
+    "select_cur_centroids_by_accuracy",
+    "measure_subset_observable_error",
     "centroid_orbit_id",
     "star_stability",
     "slice_psi_to_centroids",
     "slice_psi_chunk_y",
+    "slice_gram_face",
+    "scatter_gram_face",
     "pool_gram_spectrum",
     "build_transfer",
     "record_kept_rank",
@@ -173,6 +177,7 @@ __all__ = [
     "transform_head_wings",
     "verify_wing_fold_identity",
     "observable_norm2",
+    "observable_trace",
     "epsilon_w",
     "R19_ANCHOR",
     "AUTO_HAZARD",
@@ -551,6 +556,15 @@ class SelectionReport:
     #: In orbit mode this is what ``select_rank`` counts, and it is NOT
     #: comparable to any point count — see :meth:`describe`.
     orbit_rank: int | None = None
+    #: True when ``mu_small = 'auto'`` was sized by direct observable-operator
+    #: accuracy (``select_cur_centroids_by_accuracy``) rather than raw Gram rank.
+    accuracy_sized: bool = False
+    #: Worst measured observable error (meV) at the selected basis (when ``accuracy_sized``).
+    achieved_error_mev: float | None = None
+    #: Target observable tolerance (meV) used by ``select_cur_centroids_by_accuracy``.
+    tolerance_mev: float | None = None
+    #: Worst measured relative operator residual ``eps_W`` across accuracy probes.
+    achieved_eps_w: float | None = None
 
     @property
     def orbit_mode(self) -> bool:
@@ -581,10 +595,20 @@ class SelectionReport:
         else:
             head = (f"{indent}[downfold/select] CUR selection from the parent "
                     f"set: mu_L={self.mu_large} -> mu_S={self.mu_small}")
+        auto_tag = ""
+        if self.requested_auto:
+            if self.accuracy_sized and self.achieved_error_mev is not None and self.tolerance_mev is not None:
+                auto_tag = (
+                    f"  (mu_small = auto: accuracy-sized to "
+                    f"{self.achieved_error_mev:.4g} meV <= {self.tolerance_mev:g} meV)"
+                )
+            else:
+                auto_tag = (
+                    "  (mu_small = auto: sized by the certified eigenvalue "
+                    "RANK, not by observable accuracy — see the warning above)"
+                )
         lines = [
-            head + ("  (mu_small = auto: sized by the certified eigenvalue "
-                    "RANK, not by observable accuracy — see the warning "
-                    "above)" if self.requested_auto else ""),
+            head + auto_tag,
             f"{indent}[downfold/select] TWO DIFFERENT RANKS, and they are "
             f"not the same knob:",
             f"{indent}[downfold/select]   EIGENVALUE rank of the pool Gram "
@@ -1597,6 +1621,71 @@ def slice_psi_chunk_y(psi_nmu_chunk, keep_idx, mu_small_pad: int, mesh_xy):
         mesh_xy, 3, P(None, "x", None, "y"), local + 1)(psi_nmu_chunk, idx_dev)
 
 
+def slice_gram_face(S_LL_q, keep_idx, mu_small_pad: int, mesh_xy):
+    """Slice a 1-q Gram face ``(nq, mu_L_pad, mu_L_pad)`` at ``P(None,'x','y')`` to ``(S_SS, S_SL)``."""
+    from common.collectives import device_put_process_local
+
+    keep = np.asarray(keep_idx, dtype=np.int32)
+    n_keep = int(keep.shape[0])
+    pad = int(mu_small_pad) - n_keep
+    if pad < 0:
+        raise ValueError(
+            f"downfold: mu_small_pad={mu_small_pad} is below kept count {n_keep}")
+    spec = P(None, "x", "y")
+    rep = NamedSharding(mesh_xy, P())
+    local_x = int(S_LL_q.shape[1]) // int(mesh_xy.shape["x"])
+    local_y = int(S_LL_q.shape[2]) // int(mesh_xy.shape["y"])
+    idx_x = np.pad(
+        (keep // local_x) * (local_x + 1) + keep % local_x,
+        (0, pad),
+        constant_values=local_x,
+    ).astype(np.int32)
+    idx_y = np.pad(
+        (keep // local_y) * (local_y + 1) + keep % local_y,
+        (0, pad),
+        constant_values=local_y,
+    ).astype(np.int32)
+    idx_x_dev = device_put_process_local(idx_x, rep)
+    idx_y_dev = device_put_process_local(idx_y, rep)
+    try:
+        S_SL = _slice_centroids_program(mesh_xy, 1, spec, local_x + 1)(S_LL_q, idx_x_dev)
+        S_SS = _slice_centroids_program(mesh_xy, 2, spec, local_y + 1)(S_SL, idx_y_dev)
+    finally:
+        idx_x_dev.delete()
+        idx_y_dev.delete()
+    return S_SS, S_SL
+
+
+def scatter_gram_face(A_S_q, keep_idx, mu_large_pad: int, mesh_xy):
+    """Embed ``A_S (nq, mu_S_pad, mu_S_pad)`` into ``P_S^T A_S P_S (nq, mu_L_pad, mu_L_pad)``."""
+    from common.collectives import device_put_process_local
+
+    keep = np.asarray(keep_idx, dtype=np.int64)
+    n_keep = int(keep.shape[0])
+    spec = P(None, "x", "y")
+    rep = NamedSharding(mesh_xy, P())
+    local_x = int(A_S_q.shape[1]) // int(mesh_xy.shape["x"])
+    local_y = int(A_S_q.shape[2]) // int(mesh_xy.shape["y"])
+    inv_x = np.full((int(mu_large_pad),), local_x, dtype=np.int32)
+    inv_y = np.full((int(mu_large_pad),), local_y, dtype=np.int32)
+    if n_keep > 0:
+        pos = np.arange(n_keep, dtype=np.int64)
+        inv_x[keep] = ((pos // local_x) * (local_x + 1) + (pos % local_x)).astype(np.int32)
+        inv_y[keep] = ((pos // local_y) * (local_y + 1) + (pos % local_y)).astype(np.int32)
+    inv_x_dev = device_put_process_local(inv_x, rep)
+    inv_y_dev = device_put_process_local(inv_y, rep)
+    tmp = None
+    try:
+        tmp = _slice_centroids_program(mesh_xy, 1, spec, local_x + 1)(A_S_q, inv_x_dev)
+        out = _slice_centroids_program(mesh_xy, 2, spec, local_y + 1)(tmp, inv_y_dev)
+    finally:
+        inv_x_dev.delete()
+        inv_y_dev.delete()
+        if tmp is not None and isinstance(tmp, jax.Array) and not tmp.is_deleted():
+            tmp.delete()
+    return out
+
+
 # ---------------------------------------------------------------------------
 # D3 — the transfer solve
 # ---------------------------------------------------------------------------
@@ -2410,6 +2499,467 @@ def _norm2_of(mesh_xy, axes):
         return jnp.real(jnp.sum(AS * jnp.conj(SA), axis=(1, 2)))
 
     return _norm2
+
+
+def observable_trace(A, S, mesh_xy, *, axes=("x", "y")):
+    """``Re tr(A S)`` per q for Hermitian ``S`` — exact diagonal observable sum.
+
+    Since ``S = X X†`` is Hermitian (``S_{ji} = conj(S_{ij})``), ``tr(A S)`` is
+    an elementwise contraction over ``(μ, ν)`` with a single scalar all-reduce,
+    O(μ²/P) per rank and zero GEMMs.
+    """
+    ax_x, ax_y = axes
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    n = int(A.shape[-1])
+    if ax_x == "x" and ax_y == "y" and px == py and n % px == 0:
+        from distrib_la import ensure_sharding
+        face = NamedSharding(mesh_xy, P(None, "x", "y"))
+        return _face_trace_of(mesh_xy)(ensure_sharding(A, face), ensure_sharding(S, face))
+    return _trace_of(mesh_xy, tuple(axes))(A, S)
+
+
+@lru_cache(maxsize=None)
+def _face_trace_of(mesh_xy):
+    from jax import shard_map
+
+    def _local(a_loc, s_loc):
+        from lxkit import ordered_psum
+        part = jnp.real(jnp.sum(a_loc * jnp.conj(s_loc), axis=(1, 2)))
+        return ordered_psum(part, ("x", "y"))
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+        out_specs=P(None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None)))
+
+
+@lru_cache(maxsize=None)
+def _trace_of(mesh_xy, axes):
+    ax_x, ax_y = axes
+    munu = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+    rep = NamedSharding(mesh_xy, P(None))
+
+    @partial(jax.jit, out_shardings=rep)
+    def _tr(A_, S_):
+        a_c = jax.lax.with_sharding_constraint(A_, munu)
+        s_c = jax.lax.with_sharding_constraint(S_, munu)
+        return jnp.real(jnp.sum(a_c * jnp.conj(s_c), axis=(1, 2)))
+
+    return _tr
+
+
+@lru_cache(maxsize=16)
+def _face_sub_of(mesh_xy):
+    """Cached 2D-sharded ``A - B`` at ``P(None, 'x', 'y')``."""
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=face)
+    def _sub(a, b):
+        return a - b
+
+    return _sub
+
+
+@lru_cache(maxsize=16)
+def _diag_vec_of(mesh_xy):
+    """Extract ``Re diag(A)`` of a 2D ``(M_pad, M_pad)`` face ``P('x','y')`` onto replicated ``(M_pad,)``."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if px == py:
+        def _local_diag(a_loc):
+            from lxkit import ordered_psum
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            m_loc = int(a_loc.shape[0])
+            d_loc = jnp.where(
+                ix == iy,
+                jnp.real(jnp.diagonal(a_loc)),
+                jnp.zeros((m_loc,), dtype=jnp.float64),
+            )
+            d_x = ordered_psum(d_loc, "y")
+            return jax.lax.all_gather(d_x, "x", axis=0, tiled=True)
+    else:
+        def _local_diag(a_loc):
+            from lxkit import ordered_psum
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            nr, nc = int(a_loc.shape[0]), int(a_loc.shape[1])
+            r = ix * nr + jnp.arange(nr, dtype=jnp.int32)[:, None]
+            c = iy * nc + jnp.arange(nc, dtype=jnp.int32)[None, :]
+            vals = jnp.where(r == c, jnp.real(a_loc), jnp.zeros_like(a_loc, dtype=jnp.float64))
+            d_loc = jnp.sum(vals, axis=1)
+            d_x = ordered_psum(d_loc, "y")
+            return jax.lax.all_gather(d_x, "x", axis=0, tiled=True)
+
+    sm = jax.shard_map(
+        _local_diag,
+        mesh=mesh_xy,
+        in_specs=P("x", "y"),
+        out_specs=P(),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        in_shardings=NamedSharding(mesh_xy, P("x", "y")),
+        out_shardings=NamedSharding(mesh_xy, P()),
+    )
+
+
+def measure_subset_observable_error(
+    keep_idx,
+    probe_items: list[tuple[str, jax.Array, dict[str, jax.Array]]],
+    *,
+    nk_tot: int,
+    n_left: int,
+    rcond: float,
+    mesh_xy,
+    parent_norm2: dict[tuple[str, str], float] | None = None,
+) -> dict[str, float]:
+    """Exact cancellation-free observable residual for a CUR subset ``keep_idx``.
+
+    For each probe ``(q_label, S_LL_q, {op_name: A_L_q})`` (each ``(1, mu_L_pad, mu_L_pad)``
+    at ``P(None, 'x', 'y')``), forms ``S_SS, S_SL`` by slicing ``S_LL_q``, solves the
+    rank-truncated transfer ``T = S_SS^+ S_SL``, projects ``A_S = T A_L T†``, embeds
+    ``A_hat = P_S^T A_S P_S`` back onto the parent grid, and evaluates the exact
+    difference operator ``ΔA = A_L - A_hat`` directly:
+
+        ‖𝒜_L − 𝒜_S‖_F² = tr(ΔA S_LL ΔA† S_LL)
+        tr(𝒜_L − 𝒜_S)  = tr(ΔA S_LL)
+
+    Because subtraction happens on ``A_L − A_hat`` BEFORE taking traces, FP64
+    catastrophic cancellation is eliminated down to machine precision even when
+    ``A_L`` carries a large ``q = 0`` head.
+
+    Energy error metrics (meV):
+    - ``delta_op_mev``: ``‖𝒜_L − 𝒜_S‖_F / N_k * RY_TO_MEV`` (bounds BSE kernel shift)
+    - ``delta_tr_mev``: ``|tr(𝒜_L − 𝒜_S)| / (N_k * n_left) * RY_TO_MEV`` (mean per-band
+      Coulomb-weighted residual)
+    - ``err_mev = max(delta_op_mev, delta_tr_mev)``
+    """
+    from common.units import RYD_TO_EV
+    from runtime.padding import padded_mu_extent
+
+    ry_to_mev = float(RYD_TO_EV) * 1.0e3
+    keep = np.asarray(keep_idx, dtype=np.int64)
+    mu_S = int(keep.size)
+    if mu_S < 1:
+        return {
+            "err_mev": float("inf"),
+            "delta_op_mev": float("inf"),
+            "delta_tr_mev": float("inf"),
+            "eps_w": float("inf"),
+        }
+    mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
+    operands_fn, project_fn = congruence(mesh_xy)
+    sub_fn = _face_sub_of(mesh_xy)
+    nk_f = float(max(1, int(nk_tot)))
+    nl_f = float(max(1, int(n_left)))
+
+    worst_err = 0.0
+    worst_op = 0.0
+    worst_tr = 0.0
+    worst_eps = 0.0
+    for q_label, S_LL_q, ops_dict in probe_items:
+        mu_L_pad = int(S_LL_q.shape[-1])
+        S_SS_q = S_SL_q = T_q = None
+        try:
+            S_SS_q, S_SL_q = slice_gram_face(S_LL_q, keep, mu_S_pad, mesh_xy)
+            T_q, _, _, _ = build_transfer(
+                S_SS_q, S_SL_q, mesh_xy, rcond=float(rcond), announce=False,
+            )
+            ops_q = operands_fn(T_q, T_q)
+            for op_name, A_L_q in ops_dict.items():
+                A_S_q = A_hat = dA = n2_dev = tr_dev = n2_L_dev = None
+                try:
+                    A_S_q = project_fn(A_L_q, *ops_q)
+                    A_hat = scatter_gram_face(A_S_q, keep, mu_L_pad, mesh_xy)
+                    dA = sub_fn(A_L_q, A_hat)
+                    n2_dev = observable_norm2(dA, S_LL_q, mesh_xy)
+                    tr_dev = observable_trace(dA, S_LL_q, mesh_xy)
+                    key = (str(q_label), str(op_name))
+                    if parent_norm2 is not None and key in parent_norm2:
+                        n2_L_val = float(parent_norm2[key])
+                        n2_d_h, tr_d_h = jax.device_get((n2_dev, tr_dev))
+                    else:
+                        n2_L_dev = observable_norm2(A_L_q, S_LL_q, mesh_xy)
+                        n2_d_h, tr_d_h, n2_L_h = jax.device_get((n2_dev, tr_dev, n2_L_dev))
+                        n2_L_val = float(np.asarray(n2_L_h).reshape(-1)[0])
+                        if parent_norm2 is not None:
+                            parent_norm2[key] = n2_L_val
+                    n2_d_val = float(np.asarray(n2_d_h).reshape(-1)[0])
+                    tr_d_val = float(np.asarray(tr_d_h).reshape(-1)[0])
+                    if not (np.isfinite(n2_d_val) and np.isfinite(tr_d_val) and np.isfinite(n2_L_val)):
+                        return {
+                            "err_mev": float("nan"),
+                            "delta_op_mev": float("nan"),
+                            "delta_tr_mev": float("nan"),
+                            "eps_w": float("nan"),
+                        }
+                    op_mev = float(np.sqrt(max(0.0, n2_d_val))) / nk_f * ry_to_mev
+                    tr_mev = abs(tr_d_val) / (nk_f * nl_f) * ry_to_mev
+                    eps_val = (
+                        float(np.sqrt(max(0.0, n2_d_val) / n2_L_val))
+                        if n2_L_val > 0.0 else 0.0
+                    )
+                    worst_op = max(worst_op, op_mev)
+                    worst_tr = max(worst_tr, tr_mev)
+                    worst_err = max(worst_err, op_mev, tr_mev)
+                    worst_eps = max(worst_eps, eps_val)
+                finally:
+                    for _t in (A_S_q, A_hat, dA, n2_dev, tr_dev, n2_L_dev):
+                        if isinstance(_t, jax.Array) and not _t.is_deleted():
+                            _t.delete()
+        finally:
+            for _t in (S_SS_q, S_SL_q, T_q):
+                if isinstance(_t, jax.Array) and not _t.is_deleted():
+                    _t.delete()
+    return {
+        "err_mev": float(worst_err),
+        "delta_op_mev": float(worst_op),
+        "delta_tr_mev": float(worst_tr),
+        "eps_w": float(worst_eps),
+    }
+
+
+def select_cur_centroids_by_accuracy(
+    S_q0,
+    probe_items: list[tuple[str, jax.Array, dict[str, jax.Array]]],
+    *,
+    tolerance_mev: float,
+    rcond: float,
+    select_tol: float | None,
+    mesh_xy,
+    mu_large_logical: int,
+    nk_tot: int,
+    n_left: int,
+    sym_perm=None,
+    print_fn=print,
+):
+    """Accuracy-sized CUR subset selection for ``mu_small = 'auto'``.
+
+    Replaces eigenvalue-rank sizing (``AUTO_HAZARD``) with direct binary search
+    over the pivoted-Cholesky orbit (or point) ranking, sizing ``mu_S`` to the
+    smallest orbit-closed subset whose cancellation-free projected observable
+    residual on ``W0_qmunu`` and ``V_qmunu`` satisfies ``<= tolerance_mev``.
+
+    Fails closed with ``GATE downfold_cur_auto_accuracy_unmet`` when even the
+    full parent basis at ``downfold_rcond`` cannot reach ``tolerance_mev`` —
+    eliminating silent eV-scale errors on non-overcomplete parents.
+    """
+    from centroid import distribution as dist
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.pivoted_cholesky import make_sharded_pivoted_cholesky_select
+    from runtime.padding import authenticate_padded_axis
+
+    if not (0.0 < float(rcond) < 1.0):
+        raise ValueError(f"downfold_rcond must lie in (0, 1); got {rcond!r}.")
+    tol_mev = float(tolerance_mev)
+    if not (np.isfinite(tol_mev) and tol_mev > 0.0):
+        raise ValueError(f"downfold_tolerance_mev must be finite and > 0; got {tolerance_mev!r}.")
+    if not probe_items:
+        raise ValueError("select_cur_centroids_by_accuracy requires at least one probe (S_LL, {op: A_L}).")
+
+    tol = (float(np.sqrt(np.finfo(np.float64).eps)) if select_tol is None
+           else float(select_tol))
+    mu_L = int(mu_large_logical)
+    select_axis = dist.require_axes(mesh_xy, dist.MESH_AXES,
+                                    "downfold.select_cur_centroids_by_accuracy")
+    n_dev = dist.n_shards(mesh_xy, select_axis)
+    M_pad = int(S_q0.shape[-1])
+    authenticate_padded_axis(mu_L, M_pad, n_dev, name="downfold parent-centroid carrier")
+    n_pad = M_pad - mu_L
+
+    # 1. Rank all orbits (or points) via pivoted Cholesky on S_q0.
+    diag_host = np.asarray(gather_to_host(_diag_vec_of(mesh_xy)(S_q0)), dtype=np.float64)[:mu_L]
+    orbit_id = orbit_sizes = None
+    n_orbits_avail = None
+    if sym_perm is not None:
+        orbit_id = centroid_orbit_id(np.asarray(sym_perm)[:, :mu_L])
+        orbit_sizes = np.bincount(orbit_id).astype(np.int64)
+        n_orbits_avail = int(orbit_sizes.size)
+        k_req = n_orbits_avail
+    else:
+        k_req = mu_L
+
+    G_rows = _face_to_row_sharded_program(mesh_xy, select_axis)(S_q0)
+    active_init = None
+    orbit_id_jax = None
+    try:
+        select_step = make_sharded_pivoted_cholesky_select(
+            mesh_xy, M_pad, k_req, mesh_axis=select_axis, tol_rel=tol)
+        if n_pad:
+            _act = np.ones((M_pad,), dtype=bool)
+            _act[mu_L:] = False
+            active_init = device_put_process_local(_act, NamedSharding(mesh_xy, P(select_axis)))
+        if orbit_id is not None:
+            _oid = np.asarray(orbit_id, dtype=np.int32)
+            if n_pad:
+                _oid = np.concatenate([_oid, np.full((n_pad,), -1, np.int32)])
+            orbit_id_jax = device_put_process_local(_oid, NamedSharding(mesh_xy, P(select_axis)))
+        piv, _L, rank, _d_final, _d_taken, _trR, psd_info = select_step(
+            G_rows, orbit_id_jax, active_init)
+        try:
+            piv_h, rank_h = jax.device_get((piv, rank))
+        finally:
+            for _t in (piv, _L, rank, _d_final, _d_taken, _trR):
+                if isinstance(_t, jax.Array) and not _t.is_deleted():
+                    _t.delete()
+            for _t in (psd_info if isinstance(psd_info, tuple) else (psd_info,)):
+                if isinstance(_t, jax.Array) and not _t.is_deleted():
+                    _t.delete()
+    finally:
+        if G_rows is not S_q0 and isinstance(G_rows, jax.Array) and not G_rows.is_deleted():
+            G_rows.delete()
+        for _t in (active_init, orbit_id_jax):
+            if isinstance(_t, jax.Array) and not _t.is_deleted():
+                _t.delete()
+
+    piv_np = np.asarray(piv_h, dtype=np.int64)
+    rank_i = int(np.asarray(rank_h))
+
+    if orbit_id is not None:
+        seen_orb: set[int] = set()
+        ordered_orbits: list[int] = []
+        for idx in piv_np[:max(0, min(rank_i, piv_np.size))]:
+            if 0 <= int(idx) < mu_L:
+                oid = int(orbit_id[int(idx)])
+                if oid not in seen_orb:
+                    seen_orb.add(oid)
+                    ordered_orbits.append(oid)
+        rem_orbits = [o for o in range(n_orbits_avail) if o not in seen_orb]
+        if rem_orbits:
+            rem_orbits.sort(
+                key=lambda o: (-float(np.max(diag_host[orbit_id == o])), o),
+            )
+            ordered_orbits.extend(rem_orbits)
+        ord_arr = np.asarray(ordered_orbits, dtype=np.int64)
+        n_steps = int(ord_arr.size)
+
+        def _subset_for_k(k: int) -> np.ndarray:
+            return np.sort(np.flatnonzero(np.isin(orbit_id, ord_arr[:k])).astype(np.int64))
+    else:
+        seen_pt: set[int] = set()
+        ordered_pts: list[int] = []
+        for idx in piv_np[:max(0, min(rank_i, piv_np.size))]:
+            ii = int(idx)
+            if 0 <= ii < mu_L and ii not in seen_pt:
+                seen_pt.add(ii)
+                ordered_pts.append(ii)
+        rem_pts = [i for i in range(mu_L) if i not in seen_pt]
+        if rem_pts:
+            rem_pts.sort(key=lambda i: (-float(diag_host[i]), i))
+            ordered_pts.extend(rem_pts)
+        ord_arr = np.asarray(ordered_pts, dtype=np.int64)
+        n_steps = int(ord_arr.size)
+
+        def _subset_for_k(k: int) -> np.ndarray:
+            return np.sort(ord_arr[:k].astype(np.int64))
+
+    # 2. Binary search over prefix count k in [1, n_steps] by true observable residual.
+    parent_norm2: dict[tuple[str, str], float] = {}
+    eval_cache: dict[int, dict[str, float]] = {}
+
+    def _eval_k(k: int, *, allow_singular: bool) -> dict[str, float]:
+        if k in eval_cache:
+            return eval_cache[k]
+        sub = _subset_for_k(k)
+        try:
+            res = measure_subset_observable_error(
+                sub,
+                probe_items,
+                nk_tot=nk_tot,
+                n_left=n_left,
+                rcond=float(rcond),
+                mesh_xy=mesh_xy,
+                parent_norm2=parent_norm2,
+            )
+        except ValueError:
+            if not allow_singular:
+                raise
+            res = {
+                "err_mev": float("inf"),
+                "delta_op_mev": float("inf"),
+                "delta_tr_mev": float("inf"),
+                "eps_w": float("inf"),
+            }
+        eval_cache[k] = res
+        return res
+
+    # Verify upper endpoint first so unattainable targets fail closed loudly.
+    hi_res = _eval_k(n_steps, allow_singular=False)
+    if (not np.isfinite(hi_res["err_mev"])) or hi_res["err_mev"] > tol_mev:
+        raise ValueError(
+            f"GATE downfold_cur_auto_accuracy_unmet: got: even using all {mu_L} parent "
+            f"centroids at downfold_rcond={float(rcond):g}, projected observable residual "
+            f"is {hi_res['err_mev']:.3f} meV (op={hi_res['delta_op_mev']:.3f} meV, "
+            f"tr={hi_res['delta_tr_mev']:.3f} meV, eps_W={hi_res['eps_w']:.3e}); "
+            f"want: <= {tol_mev:g} meV; "
+            "why: CUR subset selection at this rcond cannot meet the observable accuracy "
+            "target (the mechanism that previously caused silent eV-scale BSE errors); "
+            "fix: use mode = overlap (with qp_rotations_file = sigma_mnk.h5 on QSGW parents) "
+            "to generate fresh BSE-window centroids, tighten downfold_rcond, or raise "
+            "downfold_tolerance_mev / specify an explicit integer mu_small."
+        )
+
+    lo, hi = 1, n_steps
+    while lo < hi:
+        mid = (lo + hi) // 2
+        res_mid = _eval_k(mid, allow_singular=True)
+        if np.isfinite(res_mid["err_mev"]) and res_mid["err_mev"] <= tol_mev:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    k_star = lo
+    best_res = _eval_k(k_star, allow_singular=False)
+    keep_idx = _subset_for_k(k_star)
+    mu_S = int(keep_idx.size)
+
+    star = None
+    if sym_perm is not None:
+        star = star_stability(keep_idx, sym_perm)
+        log.info(star.describe())
+        if not star.closed:
+            raise ValueError(
+                "downfold: accuracy-sized CUR selection came back NOT orbit-closed.\n"
+                + star.describe(indent="  ")
+            )
+
+    log.info(
+        f"  [downfold/select] accuracy-sized CUR (mu_small=auto, target <= {tol_mev:g} meV): "
+        f"mu_L={mu_L} -> mu_S={mu_S} "
+        + (f"({k_star} of {n_orbits_avail} orbits)" if orbit_id is not None else "(point mode)")
+        + f", measured residual = {best_res['err_mev']:.4g} meV "
+        f"(op={best_res['delta_op_mev']:.4g} meV, tr={best_res['delta_tr_mev']:.4g} meV, "
+        f"eps_W={best_res['eps_w']:.3e}, {len(eval_cache)} binary-search probes)"
+    )
+
+    rep = SelectionReport(
+        mu_large=mu_L,
+        mu_small=mu_S,
+        rcond=float(rcond),
+        select_tol=tol,
+        eigen_rank_pool=mu_S,
+        select_rank=rank_i,
+        eigen_rank_kept=None,
+        pool_report=None,
+        kept_report=None,
+        requested_auto=True,
+        star=star,
+        mu_small_requested=mu_S,
+        n_orbits_kept=(k_star if orbit_id is not None else None),
+        n_orbits_pool=n_orbits_avail,
+        orbit_sizes=(None if orbit_sizes is None else tuple(int(v) for v in orbit_sizes)),
+        orbit_rank=(rank_i if orbit_id is not None else None),
+        accuracy_sized=True,
+        achieved_error_mev=float(best_res["err_mev"]),
+        tolerance_mev=tol_mev,
+        achieved_eps_w=float(best_res["eps_w"]),
+    )
+    return keep_idx, rep
 
 
 def epsilon_w(W_L, S_LL, W_S, S_SS, mesh_xy, *, axes=("x", "y")):
