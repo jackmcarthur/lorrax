@@ -197,11 +197,37 @@ stored q and stamps `W0_source = bgw_epsmat`, the reference path and each
 file's size, mtime and header digest; the source is never written
 (`GATE epsmat_project_output`). Both directions take $v$ at the file's own q
 and G list, which for q ≠ 0 is V_q's own $v$ (the same vector $q+G$) and at Γ
-is $v(q_0+G')$. At Γ the G = 0 row and column of `eps0mat.h5` are dropped: the
-bundle's Γ body has v(G = 0) = 0 and LORRAX carries the head separately.
-BerkeleyGW's own head ε⁻¹₀₀(q0, ω) is stored as `bgw_epsinv_head` (one entry
-per frequency) for the GW driver, and the producer's `whead` is kept for the
-BSE.
+is $v(q_0+G')$.
+
+**q → 0 head, wings, and `W0_lr` pathways (`head_mode`).** BerkeleyGW's head
+ε⁻¹₀₀(q0, ω) is stored as `bgw_epsinv_head` (one entry per frequency) for the GW
+driver, and `mode = project` populates the complete BSE/COHSEX head state
+(`vhead`, `whead`, and when semiconductor/slab: `S_cart_head`, projected
+`head_wing_L`/`head_wing_R`, `S_cart_head_direct`, and `W0_lr` for `kgrid_fine`
+`srlr` BSE) even when the producer was a cheap `compute_mode = hf` / `x_only`
+bundle with no prior `whead` or `W0_lr`:
+
+* **3D bulk insulator (`sys_dim = 3`, non-metallic):** `whead = vc0 · ε⁻¹₀₀(q0, ω)`
+  (with `vc0` the mini-BZ average `vhead`), isotropic `S_cart_head` inferred from
+  `ε⁻¹₀₀(q0, 0)` (recording the single-`q0` anisotropy caveat in dataset
+  attributes), and the Γ `G = 0` wings of `eps0mat.h5` are projected onto ζ̃ to
+  unfold the O(1) head–wing term from `W0_qmunu[Γ]` (recovering LORRAX's
+  `W_body(Γ)`) and populate `head_wing_L`, `head_wing_R`, and `S_cart_head_direct`.
+  `W0_lr` is dressed 1-q at a time via exact Woodbury formulas from `(Z, B, K, V)`.
+* **2D slab (`sys_dim = 2`, `icutv = 6`):** supports both standard single-`q0`
+  `eps0mat.h5` (fitting the 2D slab polarizability $\alpha_{2\mathrm{D}}$ /
+  in-plane `S_cart_head` at $q_0$ and integrating `whead` via `vcoul.Slab2D`) and
+  NNS `subsampled` `eps0mat.h5` (`subsample = 1`, reading embedded
+  `qpoints/subweights` or sibling `subweights.dat` to compute the weighted
+  mini-BZ average $\sum_s w_s \varepsilon^{-1}_{00}(q_s) v_{2\mathrm{D}}(q_s) / \sum_s w_s$),
+  together with projected wings and all $2 n_z + 1$ slab channels in `W0_lr`.
+* **3D metal (`head_mode = metal`, literal `q0 = 0`, `intraband_flag != 0`, or
+  metallic WFN):** when `eps0mat.h5` sits at literal `q0 = 0` with a finite
+  metallic head `ε⁻¹₀₀(0)`, the `G = 0` row and column are preserved
+  (`drop_head = False`) directly inside `W0_qmunu[Γ]` (with `v_0 = vc0 / Ω`) and
+  `whead` is set to 0 (`metal_head_embedded = True`) so the finite head is not
+  double-counted; nonzero `q0` metallic files compute `whead` from Thomas–Fermi
+  screening (`static_kappa2`) via `vcoul.Bulk3D`. `W0_lr` is omitted for metals.
 
 **Frequencies.** A `frequency_dependence 0` epsilon (`freq_dep 0`) gives W(0)
 in `W0_qmunu`; a `frequency_dependence 3` epsilon (`freq_dep 3`, the
@@ -210,7 +236,10 @@ W(iω_p) in `Wp_qmunu`, each dataset stamped with its ω in Ry. These are the
 two supports of LORRAX's GN-PPM fit, so the GW driver with
 `screening_source = bgw_epsmat` runs Σ on BerkeleyGW's W with no χ₀ and no
 Dyson solve, its q → 0 head at each ω being BerkeleyGW's ε⁻¹₀₀(q0, ω) through
-the `wcoul0_source = epshead` cell average. Full-frequency files refuse
+the `wcoul0_source = epshead` cell average. Hybertsen–Louie PPM (`freq_dep 1`)
+and full-frequency (`freq_dep 2`) files are also accepted to extract the exact
+static index 0 (ω = 0 -> `W0_qmunu`) needed by LORRAX BSE and COHSEX (logging
+that only static `W0_qmunu` was projected); unknown `freq_dep` values refuse
 (`GATE epsmat_project_freq_dep`), as do two files with different frequency
 tables (`GATE epsmat_project_freqs_differ`).
 
@@ -436,5 +465,5 @@ to 1.5 × 10⁻¹⁴.
 ## 9. Not exported
 
 * A frequency axis (`freq_dep` 2 or 3): the bundle holds W(0) only. The
-  projection (§4) reads `freq_dep` 3.
+  projection (§4) reads `freq_dep` 0, 1, 2 (static ω = 0) and 3 (static + probe).
 * Symmetry-rotated q (§7); the projection (§4) reads them.

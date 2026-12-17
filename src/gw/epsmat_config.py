@@ -57,6 +57,10 @@ EPSMAT_DEFAULTS = {
     # sys_dim 3 eps0mat with q0_wings = zero: the q -> 0 body omits the O(1) head-wing term
     # ε_b0 ε_00⁻¹ ε_0b.  ``refuse`` or ``omit_head_wing`` (write that body).
     "q0_body_3d": "refuse",
+    # project: q -> 0 head pathway.  ``auto`` detects 3D insulator, 2D slab (standard
+    # or NNS subsampled), or 3D metal from eps0mat metadata; ``insulator`` or ``metal``
+    # forces that pathway explicitly.
+    "head_mode": "auto",
     "verbose": False,   # read by runtime.read_verbose_switches; declared so it is not refused
 }
 
@@ -130,6 +134,7 @@ class EpsmatConfig:
     q0_head: str
     q0_body_3d: str
     q0_wings: str
+    head_mode: str = "auto"
 
     @classmethod
     def from_input_file(cls, filename: str) -> "EpsmatConfig":
@@ -177,6 +182,10 @@ class EpsmatConfig:
         if wings not in ("dipole", "zero"):
             raise ValueError(f"GATE epsmat_q0_wings_value: got {wings!r}; want dipole | zero; "
                              f"why: the q → 0 wing source; fix: set q0_wings")
+        head_mode = p["head_mode"].lower()
+        if head_mode not in ("auto", "insulator", "metal"):
+            raise ValueError(f"GATE epsmat_head_mode: got {head_mode!r}; want auto | insulator | metal; "
+                             f"why: selects the q → 0 head projection pathway; fix: set head_mode")
         ref = path("bgw_reference", mode == "project")
         ecut = float(p["epsmat_ecut"])
         if not ecut >= 0.0:
@@ -188,7 +197,8 @@ class EpsmatConfig:
                    parent_input_file=path("parent_input_file", True),
                    output_dir=path("output_dir", True), bgw_reference=ref,
                    epsmat_ecut=ecut, q0_vector=q0, files=files, rcond=rcond,
-                   q0_head=head, q0_body_3d=body, q0_wings=wings)
+                   q0_head=head, q0_body_3d=body, q0_wings=wings,
+                   head_mode=head_mode)
 
     def describe(self) -> str:
         """The resolved input, one key per line, for the run banner."""

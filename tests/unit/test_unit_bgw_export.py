@@ -341,15 +341,21 @@ def test_q_coverage_and_frequency_rules():
     with pytest.raises(ValueError, match="GATE epsmat_project_q_coverage"):
         ee.import_q_plan(src, {"epsmat": {"qpts": np.array([[1 / 6, 1 / 3, 1 / 8]])}})
     static = {"freqs/freq_dep": 0, "freqs/freqs": np.zeros((1, 2))}
+    hl = {"freqs/freq_dep": 1, "freqs/freqs": np.zeros((1, 2))}
+    ff = {"freqs/freq_dep": 2, "freqs/freqs": np.array([[0., 0.], [1.0, 0.], [2.0, 0.]])}
     gn = {"freqs/freq_dep": 3, "freqs/freqs": np.array([[0., 0.], [0., 27.2114]])}
     rows = ee.projection_frequencies({"eps0mat": gn, "epsmat": gn})
     assert [r.dataset for r in rows] == ["W0_qmunu", "Wp_qmunu"]
     assert abs(rows[1].omega_ry - 2j) < 1e-5
     assert [r.dataset for r in ee.projection_frequencies({"eps0mat": static})] == ["W0_qmunu"]
+    assert [r.dataset for r in ee.projection_frequencies({"eps0mat": hl, "epsmat": hl})] == ["W0_qmunu"]
+    assert [r.dataset for r in ee.projection_frequencies({"eps0mat": ff, "epsmat": ff})] == ["W0_qmunu"]
     with pytest.raises(ValueError, match="GATE epsmat_project_freqs_differ"):
         ee.projection_frequencies({"eps0mat": gn, "epsmat": static})
     with pytest.raises(ValueError, match="GATE epsmat_project_freq_dep"):
-        ee.projection_frequencies({"eps0mat": {"freqs/freq_dep": 2, "freqs/freqs": np.zeros((5, 2))}})
+        ee.projection_frequencies({"eps0mat": {"freqs/freq_dep": 4, "freqs/freqs": np.zeros((1, 2))}})
+    with pytest.raises(ValueError, match="GATE epsmat_project_freqs"):
+        ee.projection_frequencies({"eps0mat": {"freqs/freq_dep": 2, "freqs/freqs": np.array([[1.0, 0.]])}})
     real_axis = {"freqs/freq_dep": 3, "freqs/freqs": np.array([[0., 0.], [27.2114, 0.]])}
     with pytest.raises(ValueError, match="GATE epsmat_project_freqs"):
         ee.projection_frequencies({"eps0mat": real_axis})

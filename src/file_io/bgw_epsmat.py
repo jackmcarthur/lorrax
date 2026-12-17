@@ -40,7 +40,7 @@ __all__ = [
     "QGspace", "kinetic_energies", "gvector_order", "gcutoff", "q_gspace",
     "matrix_block_window", "create_epsmat_file", "write_q_gspace", "write_q_gspaces",
     "write_q_diagonal", "write_q_diagonals", "read_q_gspace", "read_q_gspaces",
-    "read_epsmat_header", "midgap_ry",
+    "read_epsmat_header", "read_subweights_dat", "midgap_ry",
     "matrix_shape", "register_matrix",
 ]
 
@@ -203,7 +203,8 @@ def midgap_ry(wfn_file, nband):
 
 def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
                        efermi_ry, icutv, freq_dep=0, freqs_ev=((0.0, 0.0),),
-                       nfreq_imag=0):
+                       nfreq_imag=0, subsample=0, subweights=None,
+                       intraband_flag=0):
     """Write a version-3 skeleton: headers, empty contiguous matrix datasets.
 
     Serial h5py, ONE process (the caller's rank 0), before any SlabIO handle
@@ -218,6 +219,9 @@ def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
     nmtx : (nq,) int.
     freqs_ev : (nfreq, 2) float, (Re, Im) in eV, BerkeleyGW's
         ``dFreqGrid + Re dFreqBrd, Im dFreqBrd``.
+    subsample : int, 0 or 1 (BerkeleyGW NNS subsampling flag).
+    subweights : optional (nsub,) float, NNS Voronoi subcell area fractions.
+    intraband_flag : int, BerkeleyGW metallic intraband flag (0 default).
     """
     qpts = np.asarray(qpts, dtype=np.float64).reshape(-1, 3)
     nmtx = np.asarray(nmtx, dtype=np.int32).reshape(-1)
@@ -233,8 +237,9 @@ def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
         p = f.create_group("eps_header/params")
         for k, v in (("matrix_type", 0), ("has_advanced", 0), ("nmatrix", 1),
                      ("matrix_flavor", 2), ("icutv", int(icutv)),
-                     ("nband", int(nband)), ("intraband_flag", 0),
-                     ("subsample", 0), ("subspace", 0)):
+                     ("nband", int(nband)), ("intraband_flag", int(intraband_flag)),
+                     ("subsample", int(bool(subsample) or subweights is not None)),
+                     ("subspace", 0)):
             p[k] = i4(v)
         p["ecuts"] = np.float64(ecuts)
         p["efermi"] = np.float64(efermi_ry)
@@ -244,6 +249,10 @@ def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
         g["qpts"] = qpts
         g["qgrid"] = np.asarray(qgrid, dtype=i4).reshape(3)
         g["qpt_done"] = np.zeros(nq, dtype=i4)
+        if subweights is not None:
+            sw = np.asarray(subweights, dtype=np.float64).reshape(-1)
+            g["nsub"] = i4(sw.size)
+            g["subweights"] = sw
         g = f.create_group("eps_header/freqs")
         g["freq_dep"] = i4(freq_dep)
         g["nfreq"] = i4(nfreq)
@@ -295,6 +304,44 @@ def write_q_diagonals(path, rows):
             done[iq] = np.int32(1)
 
 
+def read_subweights_dat(path):
+    """Parse BerkeleyGW's external ``subweights.dat`` (NNS subsampling weights).
+
+    Format (``Sigma/read_subweights.f90`` / ``subsample_coulomb.py``):
+    first non-comment line is ``nsub`` (int); the following ``nsub`` non-comment
+    lines carry each subsampled q-point's Voronoi area fraction in column 0.
+    Returns a 1-D float64 array of length ``nsub``.
+    """
+    lines = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            s = raw.split("#", 1)[0].strip()
+            if s:
+                lines.append(s)
+    if not lines:
+        raise ValueError(f"GATE epsmat_project_subweights: {path} is empty")
+    try:
+        nsub = int(lines[0].split()[0])
+    except ValueError as exc:
+        raise ValueError(
+            f"GATE epsmat_project_subweights: {path} line 1 {lines[0]!r} is not an integer nsub"
+        ) from exc
+    if nsub <= 0 or len(lines) < nsub + 1:
+        raise ValueError(
+            f"GATE epsmat_project_subweights: {path} declares nsub={nsub} "
+            f"but has only {len(lines) - 1} weight lines"
+        )
+    weights = np.empty(nsub, dtype=np.float64)
+    for i in range(nsub):
+        try:
+            weights[i] = float(lines[i + 1].split()[0])
+        except ValueError as exc:
+            raise ValueError(
+                f"GATE epsmat_project_subweights: {path} line {i + 2} {lines[i + 1]!r} is not a float weight"
+            ) from exc
+    return weights
+
+
 def read_epsmat_header(path):
     """Small, replicated facts of an eps file as a dict (serial h5py, any rank)."""
     with open_h5_settled(path, "r") as f:
@@ -303,9 +350,55 @@ def read_epsmat_header(path):
             "gspace/nmtx_max", "freqs/freq_dep", "freqs/nfreq", "freqs/freqs",
             "params/ecuts", "params/icutv", "params/matrix_type",
             "params/nmatrix", "params/matrix_flavor", "flavor", "versionnumber")}
+        params = f["eps_header/params"]
+        if "subsample" in params:
+            h["params/subsample"] = int(np.asarray(params["subsample"][()]))
+        elif "subsampling" in params:
+            h["params/subsample"] = int(np.asarray(params["subsampling"][()]))
+        else:
+            h["params/subsample"] = 0
+        h["params/intraband_flag"] = (
+            int(np.asarray(params["intraband_flag"][()]))
+            if "intraband_flag" in params else 0
+        )
+        h["params/subspace"] = (
+            int(np.asarray(params["subspace"][()]))
+            if "subspace" in params else 0
+        )
+        qgrp = f["eps_header/qpoints"]
+        nsub = None
+        if "nsub" in qgrp:
+            nsub = int(np.asarray(qgrp["nsub"][()]))
+        elif "nsub" in params:
+            nsub = int(np.asarray(params["nsub"][()]))
+        subweights = None
+        if "subweights" in qgrp:
+            subweights = np.asarray(qgrp["subweights"][()], dtype=np.float64).reshape(-1)
+        elif "eps_header/subsampling/subweights" in f:
+            subweights = np.asarray(
+                f["eps_header/subsampling/subweights"][()], dtype=np.float64
+            ).reshape(-1)
+        h["nsub"] = nsub
+        h["subweights"] = subweights
+        ggrp = f["eps_header/gspace"]
+        h["vcoul_head"] = (
+            np.asarray(ggrp["vcoul"][:, 0], dtype=np.float64).reshape(-1)
+            if "vcoul" in ggrp and ggrp["vcoul"].ndim == 2 and ggrp["vcoul"].shape[1] >= 1
+            else None
+        )
         h["components"] = np.asarray(f["mf_header/gspace/components"][()], dtype=np.int64)
         h["bdot"] = np.asarray(f["mf_header/crystal/bdot"][()], dtype=np.float64)
         h["celvol"] = float(np.asarray(f["mf_header/crystal/celvol"][()]))
+        is_metal_wfn = None
+        if "mf_header/kpoints/occ" in f:
+            occ_h5 = np.asarray(f["mf_header/kpoints/occ"][()], dtype=np.float64)
+            ifmax_h5 = (
+                np.asarray(f["mf_header/kpoints/ifmax"][()], dtype=np.int64)
+                if "mf_header/kpoints/ifmax" in f else None
+            )
+            from gw.gw_config import infer_material_class
+            is_metal_wfn = infer_material_class(occ_h5, ifmax=ifmax_h5) == "metal"
+        h["is_metal_wfn"] = is_metal_wfn
     h["qpts"] = h.pop("qpoints/qpts").reshape(-1, 3)
     h["nmtx"] = h.pop("gspace/nmtx").reshape(-1).astype(np.int64)
     return h
