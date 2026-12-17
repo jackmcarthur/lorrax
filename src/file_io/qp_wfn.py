@@ -3149,10 +3149,17 @@ def _refuse_conflicting_qp_state_sources(
                 "They do not carry the same psi/E representation; regenerate "
                 "the restart from the selected WFN.")
         if stamp != selected["qp_wfn_stamp"]:
-            raise ValueError(
-                f"{where}: restart {state_artifact_path} has a torn QP-state "
-                f"record for {wfn_path}: its content fingerprint matches but "
-                "its QP-WFN stamp does not.")
+            _df_qp_ok = False
+            if stamp is not None and selected["qp_wfn_stamp"] is None and state_artifact_path:
+                _df_prov = _bundle.read_downfold_provenance(state_artifact_path)
+                _df_qp_ok = bool(
+                    isinstance(_df_prov, dict) and _df_prov.get("qp_rotated_in_downfold", False)
+                )
+            if not _df_qp_ok:
+                raise ValueError(
+                    f"{where}: restart {state_artifact_path} has a torn QP-state "
+                    f"record for {wfn_path}: its content fingerprint matches but "
+                    "its QP-WFN stamp does not.")
         authenticated_restart_source = provenance
 
     if not external:
