@@ -1006,6 +1006,18 @@ def _close_isdf_restart_sessions(isdf, *, error: BaseException | None = None) ->
     return False
 
 
+def _close_hl_zeta_source(isdf) -> None:
+    """Release any retained live ZetaG handle held for G-space HL-PPM (idempotent)."""
+    hl_z = getattr(isdf, "hl_zeta_source", None)
+    if hl_z is not None and callable(getattr(hl_z, "close", None)):
+        try:
+            hl_z.close()
+        except OSError as exc:
+            log.debug(f"  [hl_ppm] close live ZetaG failed: {exc}")
+    if hasattr(isdf, "hl_zeta_source"):
+        isdf.hl_zeta_source = None
+
+
 @contextlib.contextmanager
 def _managed_restart_sessions(isdf):
     """Guarantee any deferred Stage-1 async restart write session closes on exit or error."""
@@ -1017,6 +1029,7 @@ def _managed_restart_sessions(isdf):
         raise
     finally:
         _close_isdf_restart_sessions(isdf, error=err)
+        _close_hl_zeta_source(isdf)
 
 
 def _format_isdf_layout_receipt(isdf, records) -> str:
@@ -1746,6 +1759,8 @@ def _run_oneshot_sigma(
                         occupation_state=oneshot_occupation_state,
                         material_class=material_class,
                         print_fn=print0,
+                        hl_zeta_source=getattr(isdf, "hl_zeta_source", None),
+                        V_q_scr=getattr(isdf, "V_q_scr", None),
                     )
                 if report is not None:
                     # The grid, its coverage and the band tail, under this stage.
@@ -1756,6 +1771,7 @@ def _run_oneshot_sigma(
         finally:
             precomputed_sigma_x = None
             _release_screening_spills(W_by_role)
+            _close_hl_zeta_source(isdf)
             if can_release_v:
                 _drop_v()
                 V_q = None
@@ -1956,6 +1972,8 @@ def _solve_qp_stage(
                 sc_result = run_sc_driver(
                     wfns_sigma, V_q, kin_ion,
                     V_q_hyb_sr=getattr(isdf, "V_q_hyb_sr", None),
+                    V_q_scr=getattr(isdf, "V_q_scr", None),
+                    hl_zeta_source=getattr(isdf, "hl_zeta_source", None),
                     wfns_transverse=wfns_transverse,
                     bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
                     photon_g0_vectors=isdf.photon_g0_vectors,
@@ -1976,6 +1994,7 @@ def _solve_qp_stage(
                 from .sc_report import last_run, sc_stage_verdict
                 _stage.result(sc_stage_verdict(last_run(), n_fallback=len(_maps)))
         finally:
+            _close_hl_zeta_source(isdf)
             _v_after = getattr(V_q, "values", V_q)
             if _v_after is not None and _coll.is_host_spill(_v_after):
                 _coll.release_host_spill(_v_after)
@@ -2926,7 +2945,7 @@ def _prepare_oneshot_host_staging(
                     _was_spill = _coll.is_host_spill(v_op.values)
                     if not _v_already_disk:
                         _coll.release_host_spill(v_op.values)
-                    if mode is ComputeMode.TANGENTIAL:
+                    if mode in (ComputeMode.TANGENTIAL, ComputeMode.HL_PPM):
                         if _v_already_disk:
                             V_q = v_op
                         else:
@@ -2961,7 +2980,7 @@ def _prepare_oneshot_host_staging(
                     )
                 elif _v_already_disk:
                     V_q = (
-                        v_op if mode is ComputeMode.TANGENTIAL
+                        v_op if mode in (ComputeMode.TANGENTIAL, ComputeMode.HL_PPM)
                         else _dc.replace(
                             v_op,
                             values=v_op.values.materialize_q_host_spill(),

@@ -1321,6 +1321,111 @@ class ZetaG:
         """Positions in :attr:`shell` of the stored-sphere slots ``sel (Q, j)``."""
         return shell_positions(self.shell_slots, sel)
 
+    def materialize_1q_zeta(self, q_idx: int) -> jax.Array:
+        """Materialize one q row ``ζ_q(μ, G)`` at ``P(None, ('x','y'), None)`` in packed μ order.
+
+        Streams ``ZStore`` one G-tile at a time for a single ``q_idx`` so GPU HBM
+        holds only one ``(1, μ_pad, μ_pad)`` fit factor plus one G-tile, and returns
+        ``(1, μ_pad, ngk_q)`` complex128 with valid columns ``[0, ngk_q)`` (zero-free
+        beyond ``ngk_q``).  Works without requiring ``write_zeta_file = true``.
+        """
+        from common.collectives import (
+            device_put_process_local_cached,
+            is_q_spill,
+            slice_host_spill,
+        )
+
+        st, mesh = self.store, self.mesh
+        q_i = int(q_idx)
+        if not (0 <= q_i < int(st.Q)):
+            raise IndexError(f"ZetaG.materialize_1q_zeta: q_idx={q_i} out of range [0, {st.Q})")
+        if self.L_q is None:
+            raise ValueError("ZetaG.materialize_1q_zeta: fit factor was already retired")
+        if self.solver_kind not in _FACE_KINDS:
+            raise NotImplementedError(
+                f"ZetaG.materialize_1q_zeta requires a face fit factor; got {self.solver_kind!r}"
+            )
+
+        ngk_q = int(self.ngk_per_q[q_i])
+        g_tile = int(st.g_tile)
+        n_tiles = max(1, (ngk_q + g_tile - 1) // g_tile)
+        direct_face = getattr(st, '_read_layout', 'q') == 'face'
+        inverse = self.solver_kind == 'inverse'
+        face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
+        mush_sh = NamedSharding(mesh, P(None, _XY, None))
+        rep_sh = NamedSharding(mesh, P())
+        to_face = None if direct_face else _to_mu_owner(mesh, 1, 'xy')
+        square = int(mesh.shape['x']) == int(mesh.shape['y'])
+
+        # Cached jitted 1-q tile apply -> P(None, ('x', 'y'), None).
+        t_key = ('hl_1q_zeta_tile', _mesh_id(mesh), g_tile, bool(inverse), bool(direct_face))
+        tile_fn = _kernel_cache.get(t_key)
+        if tile_fn is None:
+            from jax import shard_map
+            from distrib_la import matmul
+
+            gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=_face_room())
+
+            def _to_mush_local(z_loc):
+                return jax.lax.all_to_all(z_loc, 'y', split_axis=1, concat_axis=2, tiled=True)
+
+            to_mush_sm = shard_map(
+                _to_mush_local, mesh=mesh,
+                in_specs=P(None, 'x', 'y'), out_specs=P(None, _XY, None),
+                check_vma=False,
+            )
+
+            def _apply_tile(F_1q, Z_in, g0_val, ngk_val):
+                Z_f = Z_in if to_face is None else to_face(Z_in)
+                if inverse:
+                    z_f = _f_apply(mesh, F_1q, Z_f) if square else gemm(F_1q, Z_f)
+                else:
+                    z_f = _b_bh(mesh, F_1q, Z_f)
+                z_f = jax.lax.with_sharding_constraint(z_f, face_sh)
+                z_m = jax.lax.with_sharding_constraint(to_mush_sm(z_f), mush_sh)
+                g_idx = g0_val + jnp.arange(g_tile, dtype=jnp.int32)
+                return jnp.where((g_idx < ngk_val)[None, None, :], z_m, jnp.zeros((), dtype=z_m.dtype))
+
+            tile_fn = jax.jit(_apply_tile, out_shardings=mush_sh)
+            _kernel_cache[t_key] = tile_fn
+
+        owns_f = is_q_spill(self.L_q)
+        F_1q = (
+            slice_host_spill(self.L_q, q_i, q_i + 1)
+            if owns_f else self.L_q[q_i : q_i + 1]
+        )
+        ngk_dev = device_put_process_local_cached(np.int32(ngk_q), rep_sh)
+        parts: list[jax.Array] = []
+        try:
+            for t in range(n_tiles):
+                Zt = st.read_tile(t, q_idx=q_i)
+                g0_dev = device_put_process_local_cached(np.int32(t * g_tile), rep_sh)
+                try:
+                    part = tile_fn(F_1q, Zt, g0_dev, ngk_dev)
+                finally:
+                    _safe_delete_array(Zt)
+                    del Zt
+                parts.append(part)
+            # Concatenate tiles and slice to exact ngk_q columns on P(None, ('x', 'y'), None).
+            c_key = ('hl_1q_zeta_cat', _mesh_id(mesh), int(n_tiles), int(ngk_q))
+            cat_fn = _kernel_cache.get(c_key)
+            if cat_fn is None:
+                def _cat_and_slice(*tiles):
+                    full = tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=2)
+                    return jax.lax.slice_in_dim(full, 0, ngk_q, axis=2)
+
+                cat_fn = jax.jit(_cat_and_slice, out_shardings=mush_sh)
+                _kernel_cache[c_key] = cat_fn
+            out = cat_fn(*parts)
+            return out
+        finally:
+            for p_arr in parts:
+                _safe_delete_array(p_arr)
+            parts.clear()
+            if owns_f:
+                _safe_delete_array(F_1q)
+            del F_1q
+
     def release_fit_factor(self, *, delete: bool = False):
         """Retire this owner's factor after its last contraction, retaining head columns.
 

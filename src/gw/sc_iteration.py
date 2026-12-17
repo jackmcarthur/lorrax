@@ -460,6 +460,8 @@ class SCInputs:
     #: independently fingerprint the source WFN/zeta artifacts.
     wfn_fingerprint_binding: object | None = None
     charge_zeta_identity: dict | None = None
+    hl_zeta_source: object | None = None
+    V_q_scr: object | None = None
     tensors_filename: str | None = None
     #: Origin of the initial Hamiltonian carry.  This labels snapshot
     #: provenance and tells map 0 whether the supplied partition was already
@@ -4503,6 +4505,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                     iteration_head=iteration_head,
                     material_class=inputs.material_class,
                     write_sigma_omega_h5=False,
+                    hl_zeta_source=inputs.hl_zeta_source,
+                    V_q_scr=inputs.V_q_scr,
                     fixed_quadrature_session=inputs.fixed_quadrature_session,
                     print_fn=inputs.print_fn,
                 )
@@ -6981,6 +6985,8 @@ def run_sc_driver(
     kin_ion: jax.Array,
     *,
     V_q_hyb_sr=None,
+    V_q_scr=None,
+    hl_zeta_source=None,
     head_channel=None,
     wfns_transverse=None,
     bispinor_v_q_path=None,
@@ -7294,6 +7300,8 @@ def run_sc_driver(
             {} if int(config.sc.max_iter) > 1 else None),
         wfn_fingerprint_binding=wfn_fingerprint_binding,
         charge_zeta_identity=charge_zeta_identity,
+        hl_zeta_source=hl_zeta_source,
+        V_q_scr=V_q_scr,
         tensors_filename=tensors_filename,
         initial_state_role=("external_qp_seed" if seed_path is not None
                             else "dft_seed"),

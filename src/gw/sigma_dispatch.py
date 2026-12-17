@@ -1971,7 +1971,8 @@ def _compute_ppm_sigma(
         h_transverse, head_resolver, input_dir, iteration_head, mesh_xy, meta, mode,
         occupation_state, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag,
         print_fn, quad, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns,
-        write_sigma_omega_h5, *, consume_screening=False):
+        write_sigma_omega_h5, *, consume_screening=False,
+        hl_zeta_source=None, V_q_scr=None, hartree_basis_rotation=None):
     """Produce the two-point plasmon-pole Sigma result."""
     from .ppm_pipeline import compute_ppm_sigma_pipeline
     if bool(getattr(config, "restart", False)):
@@ -1989,7 +1990,7 @@ def _compute_ppm_sigma(
             f"gw_config.MODE_SIGMA_CHANNELS, and a case in "
             f"gw.screening.screening_requests_for.")
     prefitted_ppm = W_by_role.get("ppm_prefitted")
-    if prefitted_ppm is None and "probe" not in W_by_role:
+    if prefitted_ppm is None and mode is not ComputeMode.HL_PPM and "probe" not in W_by_role:
         raise KeyError(
             f"compute_sigma_xc: PPM mode {mode!r} requires "
             f"W_by_role['probe'] (set by screening_requests_for).")
@@ -2000,6 +2001,9 @@ def _compute_ppm_sigma(
         W_static_q=W_static,
         W_probe_q=W_by_role.get("probe"),
         prefitted_ppm=prefitted_ppm,
+        hl_zeta_source=hl_zeta_source,
+        V_q_scr=V_q_scr,
+        U_qp=hartree_basis_rotation,
         quad=quad,
         config=config, meta=meta, mesh_xy=mesh_xy,
         head_resolver=head_resolver,
@@ -2211,6 +2215,8 @@ def compute_sigma_xc(
     print_fn: Callable = print,
     consume_screening: bool = False,
     precomputed_sigma_x: tuple | None = None,
+    hl_zeta_source=None,
+    V_q_scr=None,
 ) -> SigmaResult:
     """Produce Sigma and Hartree fields; see docs/theory/bispinor-gw.md#dyson.
 
@@ -2282,7 +2288,10 @@ def compute_sigma_xc(
         h_transverse, head_resolver, input_dir, iteration_head, mesh_xy, meta, mode,
         occupation_state, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, print_fn,
         quad, sig_h, sig_x, sigma_lorentz, sym, v_h_scalar, wfn, wfns, write_sigma_omega_h5,
-        consume_screening=consume_screening)
+        consume_screening=consume_screening,
+        hl_zeta_source=hl_zeta_source,
+        V_q_scr=V_q_scr,
+        hartree_basis_rotation=hartree_basis_rotation)
 
 
 __all__ = [

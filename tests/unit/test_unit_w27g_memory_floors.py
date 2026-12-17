@@ -562,33 +562,33 @@ def test_w27g_2_vacate_psi_faces_for_class2_predicate_parity_and_exception(monke
 
 
 # ---------------------------------------------------------------------------
-# 3. hl_ppm P0-1: prices nk_full (not Q_ibz)
+# 3. hl_ppm G-space f-sum rule: stays on IBZ Q_ibz (no full-BZ real-axis probe)
 # ---------------------------------------------------------------------------
 
 
-def test_w27g_3_hl_ppm_prices_nk_full_not_q_ibz():
+def test_w27g_3_hl_ppm_prices_q_ibz_like_static_screening():
     from common.memory_plan import build_gw_memory_plan
     from gw.gw_config import ComputeMode
     from gw.screening import screening_host_staging_plan, screening_host_staging_plan_for_run
 
-    # Pure plan helper: n_q=5 IBZ, nk_full=64 -> HL_PPM must price 64*M, not 5*M!
+    # Pure plan helper: n_q=5 IBZ, nk_full=64 -> G-space f-sum HL_PPM runs static
+    # screening on the IBZ q-wedge (5*M), NOT full-BZ 64*M!
     M = 16.0 * (10000.0 ** 2) / 4.0
     p_hl = screening_host_staging_plan(
         n_mu=10000, n_q=5, nk_full=64, ranks=4, F_bytes=1.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.HL_PPM,
         trs_allowed=True, persist_w0=True, persist_v=True, eager_head_fold=True,
     )
-    p_gn = screening_host_staging_plan(
+    p_coh = screening_host_staging_plan(
         n_mu=10000, n_q=5, nk_full=64, ranks=4, F_bytes=1.0e9,
-        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.COHSEX,
         trs_allowed=True, persist_w0=True, persist_v=True, eager_head_fold=True,
     )
-    assert p_hl.resident_peak_bytes > 8.0 * p_gn.resident_peak_bytes
-    assert p_hl.mode == "host_staged"
-    assert p_gn.mode == "resident"
-    assert p_hl.host_bytes >= 64.0 * M
+    assert p_hl.resident_peak_bytes == pytest.approx(p_coh.resident_peak_bytes)
+    assert p_hl.mode == "resident"
+    assert p_hl.host_bytes == 0.0
 
-    # screening_host_staging_plan_for_run picks max(n_q_v, meta.nk_tot) for HL_PPM.
+    # screening_host_staging_plan_for_run stays on Q_ibz (=5) rather than nk_tot (=64).
     mesh = _mesh2x2()
     meta_stub = NS(
         nk_tot=64, n_rmu=10000, n_rmu_padded=10000,
@@ -603,9 +603,9 @@ def test_w27g_3_hl_ppm_prices_nk_full_not_q_ibz():
         ComputeMode.HL_PPM, cfg_hl, meta_stub, mesh, sym=sym_stub,
         budget_bytes=63.4e9, _force_host_staged=True,
     )
-    assert p_run_hl.host_bytes >= 64.0 * M
+    assert p_run_hl.host_bytes < 20.0 * M
 
-    # build_gw_memory_plan: HL_PPM vs GN_PPM with nk=64, nq_irr=10.
+    # build_gw_memory_plan: HL_PPM prices IBZ nq_irr (=10), matching GN_PPM screening q-count.
     mp_kw = dict(
         nk=64, n_parent=10, nq_irr=10, nb_sigma=200, nb_chi=400, n_mu=10000,
         nspinor=1, mesh_shape=(2, 2), budget_bytes=63.4e9, ngkmax=8000,
@@ -613,8 +613,7 @@ def test_w27g_3_hl_ppm_prices_nk_full_not_q_ibz():
     )
     mp_hl = build_gw_memory_plan(**mp_kw, compute_mode="hl_ppm")
     mp_gn = build_gw_memory_plan(**mp_kw, compute_mode="gn_ppm")
-    assert mp_hl.host_peak_bytes > 3.0 * mp_gn.host_peak_bytes
-    assert mp_hl.stages[3].peak_bytes > 2.5 * mp_gn.stages[3].peak_bytes
+    assert mp_hl.stages[3].peak_bytes <= mp_gn.stages[3].peak_bytes * 1.05
 
 
 # ---------------------------------------------------------------------------

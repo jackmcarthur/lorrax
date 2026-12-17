@@ -729,7 +729,8 @@ def _evaluate_gw_stage_model(
     scr_plan = None
     is_sc = bool(self_consistent) if self_consistent is not None else False
     dyson_contexts = ctx1_pending + ctx2_eff
-    n_q_scr = nk if mode == "hl_ppm" else nq
+    # True G-space f-sum-rule HL-PPM runs static screening on the IBZ q-wedge (same nq as gn_ppm/cohsex).
+    n_q_scr = nq
     QM_scr = float(n_q_scr) * M
     alloc_room_est = max(
         0.0,
@@ -1292,13 +1293,6 @@ def _evaluate_gw_stage_model(
         chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile),
                              mesh_shape=(px, py), v_on_host=scr_host_staged,
                              platform=plat_u)
-        if mode == "hl_ppm" and nk > nq:
-            chi_p = inv.chi0_route(
-                replace(deck, nq=nk), ranks, budget=budget, tile_bytes=int(tile),
-                mesh_shape=(px, py), v_on_host=scr_host_staged, platform=plat_u,
-            )
-            if float(chi_p["residents"] + chi_p["xla"]) > float(chi["residents"] + chi["xla"]):
-                chi = chi_p
         chi_b = float(chi["residents"] + chi["xla"]) + bisp_extra_f + bisp_extra_v
         chi_sub = chi.get("subtile_2d")
         chi_scale = (
@@ -1640,7 +1634,7 @@ def _evaluate_gw_stage_model(
     fit_lbl = ""
     tan_info = None
 
-    qm_pole = (float(nk) * M) if mode == "hl_ppm" else QM
+    qm_pole = QM
     if mode != "x_only":
         if scr_host_staged:
             # Wave 27F host-direct radix tail selection uses 0 B GPU + <= 0.25 * M
@@ -1649,7 +1643,7 @@ def _evaluate_gw_stage_model(
             # (base_ex + subtile_x instead of QM + base_ex + axis).
             fit_ppm_b = max(base_ex + 0.25 * M, ex_peak)
         else:
-            # Wave 23 in-place donated 1-q GN/HL-PPM fit (HL-PPM poles live on full BZ nk).
+            # Wave 23 in-place donated 1-q GN-PPM fit (or 1-q tiled G-space HL-PPM projection on IBZ nq).
             fit_base = max(
                 QM + 2.0 * qm_pole + F,
                 (2.5625 if trs_allowed else 3.5625) * qm_pole + F + 2.0 * M,
@@ -1752,8 +1746,7 @@ def _evaluate_gw_stage_model(
                 False,
             )
         if (not is_cpu) and is_pole_batch and pole_store > 0.0:
-            deck_sig = replace(deck, nq=nk) if mode == "hl_ppm" else deck
-            sub_sig = _try_sigma_subtile(deck_sig, base_no_poles=base_no_poles, pole_store_b=pole_store)
+            sub_sig = _try_sigma_subtile(deck, base_no_poles=base_no_poles, pole_store_b=pole_store)
             if sub_sig is not None:
                 n_m, n_n = sub_sig["subtile_2d"]
                 return (

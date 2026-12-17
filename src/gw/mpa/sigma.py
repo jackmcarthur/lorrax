@@ -38,6 +38,7 @@ from .poles import DiskPoleSource
 from .sigma_pole_source import (
     _POLE_SOURCE_TYPES,
     MemoryPoleSource,
+    SharedPoleSource,
     _SpilledPole4DSubtileSource,
     _active_mu_fn,
     _array_all_finite,
@@ -882,7 +883,11 @@ def _integrate_sigma_batches(
                                 else:
                                     with timing.section("tau.pole_slab_h2d"):
                                         if pole_source is not None:
-                                            if getattr(pole_source, "disk_backed", False):
+                                            if getattr(
+                                                pole_source,
+                                                "supports_pole_slice",
+                                                getattr(pole_source, "disk_backed", False),
+                                            ):
                                                 Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
                                                     rs, slab_plan.S_rows, cs, slab_plan.S_cols,
                                                     include_odd=True, consume=is_last_tile,
@@ -969,10 +974,15 @@ def _integrate_sigma_batches(
             host_pole_source = _packed_disk_src
             needs_pack = False
             consume_poles = True
+        _supports_ps = bool(getattr(
+            host_pole_source,
+            "supports_pole_slice",
+            getattr(host_pole_source, "disk_backed", False),
+        ))
         _hps_batches = (
             [(lo_p, min(int(pole_batch_size), int(n_poles) - lo_p))
              for lo_p in range(0, int(n_poles), int(pole_batch_size))]
-            if getattr(host_pole_source, "disk_backed", False) and int(n_poles) > 1
+            if _supports_ps and int(n_poles) > 1
             else [(0, int(n_poles))]
         )
         try:
@@ -991,7 +1001,6 @@ def _integrate_sigma_batches(
                         host_pole_source.release()
                 elif slab_plan is not None and not needs_pack:
                     # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
-                    _disk_backed = bool(getattr(host_pole_source, "disk_backed", False))
                     for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
                         _is_last_b = (_b_i == len(_hps_batches) - 1)
                         _psl = slice(_lo_p, _lo_p + _w_p)
@@ -1001,7 +1010,7 @@ def _integrate_sigma_batches(
                                 host_pole_source.read_row_slab(
                                     slab_plan.slab_starts[idx], slab_plan.S_rows,
                                     include_odd=True, consume=bool(consume_poles and _lb and is_last),
-                                    **({"pole_slice": _s} if _disk_backed else {}))
+                                    **({"pole_slice": _s} if _supports_ps else {}))
                             ),
                             collect_each=True,
                         )
@@ -1422,7 +1431,7 @@ def integrate_sigma_store(
             _force_pole_slabs=_force_pole_slabs,
             _force_subtile_2d=_force_subtile_2d)
 
-    if isinstance(fit_src, (MemoryPoleSource, DiskPoleSource)):
+    if isinstance(fit_src, _POLE_SOURCE_TYPES):
         return run(fit_src)
     raise TypeError(
         "compute_sigma_c_mpa_omega_grid non-tangential execution requires a "
@@ -1766,7 +1775,9 @@ def compute_sigma_c_mpa_omega_grid(
                     if extra_edges:
                         certificate = augment_tangential_pole_summaries(
                             certificate, union_freq, extra_edges)
-        if not tangential and isinstance(reader, _POLE_SOURCE_TYPES) and reader.host_staged:
+        if not tangential and isinstance(reader, _POLE_SOURCE_TYPES) and (
+            reader.host_staged or isinstance(reader, SharedPoleSource)
+        ):
             with timing.section("sigma.census"):
                 summaries.extend(reader.summarize_host_staged(
                     branches,
