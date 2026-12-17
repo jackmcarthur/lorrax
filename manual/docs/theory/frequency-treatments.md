@@ -9,12 +9,12 @@ Every GW run in LORRAX shares the same bare exchange $\Sigma^x$, analytic $\bq \
 
 | Option | $W$ solves | Model of $W^c_\bq(\mu,\nu;z)$ | Metals | Typical use |
 |---|---|---|---|---|
-| `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | 1 pole per $(\mu,\nu)$ | No | Fast insulator GW and QSGW |
-| `"hl_ppm"` | 1 ($z = 0$) + $f$-sum | $K = 24$ shared poles + $W^{\mathrm{st}}$ | No | BerkeleyGW-compatible 3D $G_0W_0$ |
-| `"tangential"` | 18–40 complex + moments | $K_\bq \le N_\mu$ shared poles | Yes | Production full-frequency GW and QSGW |
-| `"hf"` | 0 | $W^c = 0$ | Yes | Bare exchange only |
-| `"cohsex"` | 1 ($z = 0$) | Static $W^c(0)$ | No | Static screening reference |
-| `"cd"` | 100s | Exact ISDF $W^c(z)$ ($O(N^4)$) | Yes | Pole-free benchmark (`[expert]`) |
+| `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | $\dfrac{2\Omega_{\mu\nu}\,R(\mu,\nu)}{z^2 - \Omega_{\mu\nu}^2}$ | No | Fast insulator GW and QSGW |
+| `"hl_ppm"` | 1 ($z = 0$) + $f$-sum | $\sum_{p=1}^{24}\dfrac{2\Omega_p\,R_p(\mu,\nu)}{z^2 - \Omega_p^2} + W^{\mathrm{st}}$ | No | BerkeleyGW-compatible 3D $G_0W_0$ |
+| `"tangential"` | 18–40 complex + moments | $\sum_{p=1}^{K_\bq}\dfrac{2\Omega_p\,b_p(\mu)b_p^*(\nu)}{z^2 - \Omega_p^2}$ ($K_\bq \le N_\mu$) | Yes | Production full-frequency GW and QSGW |
+| `"hf"` | 0 | $0$ | Yes | Bare exchange only |
+| `"cohsex"` | 1 ($z = 0$) | $W^c_\bq(\mu,\nu;0)$ | No | Static screening reference |
+| `"cd"` | 100s | Exact ISDF $W^c_\bq(\mu,\nu;z)$ ($O(N^4)$) | Yes | Pole-free benchmark (`[expert]`) |
 
 !!! note "Versus BerkeleyGW"
     - **Plasmon-pole default:** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`). LORRAX provides that exact $\bG$-space model via `"hl_ppm"` for one-shot 3D $G_0W_0$, and defaults to Godby–Needs (`"gn_ppm"`) on insulators so 2D slabs, broken-TRS magnets, and QSGW work out of the box.
@@ -29,10 +29,10 @@ $$
 \Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{i}{2\pi N_k}\sum_{\bq}\int d\omega'\,G_{\bk-\bq}(\br_\mu,\br_\nu;\omega - \omega')\,W^c_{\bq}(\mu,\nu;\omega').
 $$
 
-Writing $W^c$ as a sum of causal poles,
+Writing $W^c$ as a sum of causal poles (shown above in its time-reversal-symmetric $z^2$ form),
 
 $$
-W^c_\bq(\mu,\nu;z) = \sum_{p} R_{p\bq}(\mu,\nu)\left[\frac{1}{z - \Omega_{p\bq}} - \frac{1}{z + \Omega_{p\bq}}\right],
+W^c_\bq(\mu,\nu;z) = \sum_{p} R_{p\bq}(\mu,\nu)\left[\frac{1}{z - \Omega_{p\bq}} - \frac{1}{z + \Omega_{p\bq}}\right] = \sum_{p} \frac{2\Omega_{p\bq}\,R_{p\bq}(\mu,\nu)}{z^2 - \Omega_{p\bq}^2},
 $$
 
 lets us evaluate the $\omega'$ integral analytically:
