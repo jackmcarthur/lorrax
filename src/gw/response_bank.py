@@ -7805,9 +7805,10 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
                 velocity = cache.get("direct_photon_velocity")
             if velocity is None:
                 from file_io.onebody import resolve_onebody_path
+                from .qsgw_head import _explicit_dipole_or_onebody_path
                 _dip_path, _ = resolve_onebody_path(
-                    config.input_dir, None, component="dipole",
-                    legacy_name="dipole.h5", mesh=mesh_xy,
+                    config.input_dir, _explicit_dipole_or_onebody_path(config),
+                    component="dipole", legacy_name="dipole.h5", mesh=mesh_xy,
                 )
                 velocity = read_authenticated_dipole_velocity(
                     _dip_path, wfn=wfn,

@@ -258,6 +258,7 @@ def _probe_onebody_component_on_rank0(
     wfn_fp: str | None,
     min_bands: int | None,
     strict_explicit: bool = False,
+    dipole_want: dict[str, Any] | None = None,
 ) -> tuple[str | None, DiskStatus, str, str | None]:
     """Inspect one onebody component (preferring ``onebody.h5`` then legacy standalone file)."""
     import h5py
@@ -317,6 +318,19 @@ def _probe_onebody_component_on_rank0(
                         return path, DiskStatus.STALE, f"bands [1:{nb}] (WFN mismatch)", "WFN fingerprint mismatch"
                     if min_bands is not None and nb < int(min_bands):
                         return path, DiskStatus.STALE, f"bands [1:{nb}] < {int(min_bands)}", f"only {nb} bands (< {min_bands})"
+                    if dipole_want:
+                        from file_io.dipole import prov_ne as _prov_ne
+                        for k_want, v_want in dipole_want.items():
+                            if v_want is None or k_want not in grp.attrs:
+                                continue
+                            v_got = grp.attrs[k_want]
+                            if _prov_ne(v_got, v_want):
+                                return (
+                                    path,
+                                    DiskStatus.STALE,
+                                    f"bands [1:{nb}] ({k_want}={v_got} != {v_want})",
+                                    f"{k_want} mismatch ({v_got} != {v_want})",
+                                )
                     return path, DiskStatus.DONE, f"{nk_s} k, bands [1:{nb}]", None
 
                 if component == "parallel_transport":
@@ -555,6 +569,26 @@ def probe_preprocessing_state(
             and mat_cls == "insulator" and not has_hubbard
         )
 
+        # Expected dipole provenance stamps (matches check_dipole_provenance so
+        # changing number_bands / nval / ncond / relativity triggers automatic
+        # rebuild under do_preprocessing instead of crashing in GW head setup).
+        _dip_want: dict[str, Any] = {}
+        if need_dipole:
+            try:
+                from common.four_current_model import resolve_four_current_representation
+                _fc_rep = resolve_four_current_representation(
+                    bool(bispinor), getattr(config, "bispinor_gw", None)
+                )
+                _dip_bispinor = bool(_fc_rep.scalar_head_bispinor)
+            except Exception:
+                _dip_bispinor = None
+            _dip_want = {
+                "prov_nval": int(getattr(config, "nval", 0) or 0) or None,
+                "prov_ncond": int(getattr(config, "ncond", 0) or 0) or None,
+                "prov_nband": int(nb_cfg) if nb_cfg else None,
+                "prov_bispinor": _dip_bispinor,
+            }
+
         # One-body components (kin_ion, dipole, parallel_transport, optional hall)
         need_ob: list[str] = []
         req_ob: list[str] = []
@@ -576,13 +610,14 @@ def probe_preprocessing_state(
                 ))
                 continue
             req_ob.append(comp)
-            comp_exp = explicit_ob or (getattr(config.paths, exp_attr, None) if exp_attr else None)
+            comp_exp = (getattr(config.paths, exp_attr, None) if exp_attr else None) or explicit_ob
             cand_p, _ = resolve_onebody_path(
                 run_dir, comp_exp, component=comp, legacy_name=leg_name, mesh=None,
             )
             found_p, st, det, bad = _probe_onebody_component_on_rank0(
                 run_dir, cand_p, component=comp, legacy_name=leg_name,
                 wfn_fp=wfn_fp, min_bands=min_b, strict_explicit=bool(explicit_ob),
+                dipole_want=(_dip_want if comp == "dipole" else None),
             )
             if st is DiskStatus.DONE:
                 act = PlannedAction.REUSE

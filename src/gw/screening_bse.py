@@ -840,9 +840,10 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                     }
                 else:
                     from file_io.onebody import resolve_onebody_path
+                    from .qsgw_head import _explicit_dipole_or_onebody_path
                     _dip_path, _ = resolve_onebody_path(
-                        config.input_dir, None, component="dipole",
-                        legacy_name="dipole.h5", mesh=mesh_xy,
+                        config.input_dir, _explicit_dipole_or_onebody_path(config),
+                        component="dipole", legacy_name="dipole.h5", mesh=mesh_xy,
                     )
                     head_kwargs = {
                         "head_dipole_path": _dip_path,

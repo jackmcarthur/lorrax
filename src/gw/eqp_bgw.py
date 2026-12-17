@@ -983,7 +983,7 @@ def make_eqp_bgw(
 	from file_io.onebody import resolve_onebody_path
 	from file_io.paths import resolve_qp_rotations_path
 	wfn_path = wfn_path or os.path.join(run_dir, "WFN.h5")
-	kin_ion_path = resolve_onebody_path(
+	kin_ion_path, _ = resolve_onebody_path(
 		run_dir, kin_ion_path, component="kin_ion", legacy_name="kin_ion.h5",
 	)
 	sigma_mnk_path = sigma_mnk_path or os.path.join(run_dir, "sigma_mnk.h5")

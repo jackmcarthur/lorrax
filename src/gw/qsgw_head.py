@@ -6499,7 +6499,7 @@ def compute_hybrid_head_velocity(
         raw_pt = str(getattr(getattr(config, "paths", None), "parallel_transport_file", "") or "").strip()
         explicit_ob = str(getattr(getattr(config, "paths", None), "onebody_file", "") or "").strip()
         pt_path, _ = resolve_onebody_path(
-            input_dir, explicit_ob or (raw_pt if raw_pt else None),
+            input_dir, (raw_pt if raw_pt else None) or (explicit_ob if explicit_ob else None),
             component="parallel_transport", legacy_name="parallel_transport.h5", mesh=mesh,
         )
         if not agreed_path_exists(pt_path, mesh=mesh):
