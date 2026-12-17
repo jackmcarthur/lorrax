@@ -7,16 +7,17 @@ The random-phase approximation screens the Coulomb interaction through independe
 
 ## From RPA to the Bethe–Salpeter resolvent {: #vertex }
 
-In the [resolvent form of $W$](w-structure.md#resolvent), inserting the electron–hole ladder swaps only the two-particle Hamiltonian:
+In the [resolvent form of $W$](w-structure.md#resolvent) used by the [tangential W model](tangential-w.md), inserting the electron–hole ladder swaps only the two-particle Hamiltonian inside $W^c_\bq(z) = U^\dagger(z\sigma - \mathcal{H}_\bq)^{-1}U$:
 
 $$
-W^c_\bq(z)=\phi_\bq(z-H_\bq)^{-1}\sigma\phi_\bq^\dagger,\qquad
-\phi_{mn\bk\bq}(\mu)=\sum_{\mu'}V_\bq(\mu,\mu')\psi^*_{m\bk}(\br_{\mu'})\psi_{n\bk+\bq}(\br_{\mu'}).
+W^c_\bq(z) = U^\dagger\big(z\sigma - \mathcal{H}_\bq\big)^{-1}U,
+\qquad
+U_{mn\bk\bq}(\mu) = \sum_{\mu'} V_\bq(\mu,\mu')\,\psi_{m\bk}(\br_{\mu'})\,\psi^*_{n,\bk+\bq}(\br_{\mu'}).
 $$
 
-Setting $H_\bq=H^{\mathrm{RPA}}_\bq$ (transition energies plus bare exchange) recovers RPA screening. Substituting $H^{\mathrm{BSE}}_\bq$, which adds direct attraction mediated by static $W^{\mathrm{RPA}}(0)$, sums the full electron–hole ladder in $W$. On closed-shell scalar crystals, $H^{\mathrm{BSE}}$ splits into singlet ($A_S=D+2V-W_d$) and triplet ($A_T=D-W_d$) blocks [5]; because the charge vertex is spin-diagonal, $W^{\mathrm{BSE}}$ couples exclusively to the singlet resolvent.
+Setting $\mathcal{H}_\bq = \mathcal{H}^{\mathrm{RPA}}_\bq$ (transition energies plus bare exchange) recovers RPA screening. Substituting $\mathcal{H}^{\mathrm{BSE}}_\bq$, which adds direct electron–hole attraction mediated by static $W^{\mathrm{RPA}}(0)$, sums the full electron–hole ladder inside $W$. On closed-shell scalar crystals, $\mathcal{H}^{\mathrm{BSE}}$ splits into singlet ($A_S = D + 2V - W_d$) and triplet ($A_T = D - W_d$) blocks [5]; because the charge vertex is spin-diagonal, $W^{\mathrm{BSE}}$ couples exclusively to the singlet resolvent.
 
-LORRAX never forms $H^{\mathrm{BSE}}_\bq$. Matrix-free GMRES evaluates $(z-H^{\mathrm{BSE}}_\bq)^{-1}\sigma\phi^\dagger_\bq r$ for each ISDF probe $r$: bare exchange contracts through $V_\bq$, while direct attraction convolves pair amplitudes $\Phi_\bk(\br_\mu,\br_\nu)$ with $W_\bR(\mu,\nu)$ via $\bk$-grid FFTs ([BSE theory](../drivers/bse/theory.md#hx)). Resonant and antiresonant branches keep distinct orbitals and energies, and every solve verifies its true residual.
+LORRAX never forms $\mathcal{H}^{\mathrm{BSE}}_\bq$. Matrix-free GMRES evaluates $(z\sigma - \mathcal{H}^{\mathrm{BSE}}_\bq)^{-1}U q_j$ directly for each spatial test potential $q_j$: bare exchange contracts through $V_\bq(\mu,\nu)$, while direct attraction convolves pair amplitudes $\Phi_\bk(\br_\mu,\br_\nu)$ with $W_\bR(\mu,\nu)$ via $\bk$-grid FFTs ([BSE theory](../drivers/bse/theory.md#hx)). Resonant and antiresonant branches keep distinct orbitals and energies, and every solve verifies its true residual.
 
 ## Tangential sampling and the q → 0 head {: #head }
 

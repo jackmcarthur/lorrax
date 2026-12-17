@@ -3,7 +3,7 @@
 `[gw] calculation = "qsgw"` Static Hermitian $\Sigma^{\mathrm{QSGW}}$, full-matrix quasiparticle self-consistency, and one-shot $G_0W_0$ as map 0.
 {: .page-summary }
 
-Quasiparticle self-consistent GW (QSGW) projects the dynamical self-energy $\Sigma^{xc}(\omega)$ onto a static Hermitian operator and solves for the Hamiltonian whose own orbitals and eigenvalues regenerate it [1]. Converging that fixed point removes mean-field starting-point bias across the Brillouin zone. LORRAX solves this full-matrix fixed-point problem in the fixed mean-field basis by applying exact unitary rotations to the DFT orbitals at every step—preventing cumulative round-off drift and avoiding DFT restarts—while updating the Hartree potential and Berry-curvature velocity matrix elements on the fly. Each iteration rebuilds real-axis tangential screening $W(\omega)$ directly on the updated quasiparticle spectrum, with standard one-shot $G_0W_0$ falling out cleanly as map 0.
+Quasiparticle self-consistent GW (QSGW) projects the dynamical self-energy $\Sigma^{xc}(\omega)$ onto a static Hermitian operator and solves for the Hamiltonian whose own orbitals and eigenvalues regenerate it [1]. Converging that fixed point removes mean-field starting-point bias across the Brillouin zone. LORRAX solves this full-matrix fixed-point problem in the fixed mean-field basis by applying exact unitary rotations to the DFT orbitals at every step—preventing cumulative round-off drift and avoiding DFT restarts—while updating the Hartree potential and Berry-connection velocity matrix elements on the fly ([QSGW head update](q0-head.md#qsgw-head)). Each iteration rebuilds real-axis [tangential screening](tangential-w.md) $W_\bq(\mu,\nu;\omega)$—or electron–hole [ladder screening](ladder-w.md) for $\mathrm{QSG}\hat{W}$—directly on the updated quasiparticle spectrum, with standard one-shot $G_0W_0$ falling out cleanly as map 0.
 
 <figure class="flowchart" markdown>
 [![QSGW self-consistency cycle](../assets/figures/g12.png)](../assets/figures/g12.png)
@@ -21,10 +21,10 @@ $$
 where $\mathrm{Re}[M]\equiv\tfrac{1}{2}(M+M^\dagger)$ denotes the **Hermitian part** of the matrix $M$ (not its elementwise real part, which would break complex Bloch-state phases and unitarity). Unlike Mode B—which freezes off-diagonal elements at a single reference energy $E_F$ and favors states near the Fermi level—Mode A evaluates every $(m,n)$ coupling at the actual quasiparticle energies $E^{\mathrm{QP}}_{m\bk}$ and $E^{\mathrm{QP}}_{n\bk}$, treating all active valence and conduction states symmetrically. The Hamiltonian stays in the fixed mean-field basis,
 
 $$
-H=T+V^{\mathrm{ion}}+V^{\mathrm H}+U\Sigma^{\mathrm{QSGW}}U^\dagger,\qquad H=F[H],
+H = T + V^{\mathrm{ion}} + V^{\mathrm H} + U\Sigma^{\mathrm{QSGW}}U^\dagger, \qquad H = F[H],
 $$
 
-with $T+V^{\mathrm{ion}}$ read once from `onebody.h5` (`/kin_ion`). Fixed coordinates keep mixer differences well defined, and no linearization $Z$-factor enters at the fixed point.
+where $U_\bk$ rotates from the quasiparticle eigenbasis back to the fixed DFT basis and $T + V^{\mathrm{ion}}$ is read once from `onebody.h5` (`/kin_ion`). Fixed coordinates keep mixer differences well defined, and no linearization $Z$-factor enters at the fixed point since $\Sigma$ is already evaluated at the converged $E^{\mathrm{QP}}$.
 
 Each map $F[H]$ runs five steps:
 
@@ -42,20 +42,20 @@ Only states inside $[0,b_3)$ ($b_3=n_{\mathrm{occ}}+\text{ncond}$) mix through $
 
 ## Anderson mixing and convergence {: #mixing }
 
-Because the Jacobian of $F[H]$ acquires strongly negative eigenvalues on dense manifolds, linear mixing oscillates. LORRAX accelerates the fixed point with Anderson type-II mixing [2] (`[expert] sc_history_depth = 20`) over $\sqrt{w_\bk}$-weighted Hermitian matrices: one half-step, then undamped updates guarded by conditioning checks and a secant fallback. Convergence holds once $\max_{n\bk}|E^{\mathrm{QP}}_{\mathrm{out},n\bk}-E^{\mathrm{QP}}_{\mathrm{in},n\bk}|$ drops below `sc.tol_ev` (default $10^{-4}$ eV; $10^{-3}$–$5\times10^{-3}$ eV in production). Stalls almost always stem from high empty states near $b_3$ with anomalous $Z$; lowering `ncond` resolves them immediately.
+Because the Jacobian of $F[H]$ acquires strongly negative eigenvalues on dense manifolds, linear mixing oscillates. LORRAX accelerates the fixed point with Anderson type-II mixing [2] (`[expert] sc_history_depth = 20`) over $\sqrt{w_\bk}$-weighted Hermitian matrices: one half-step, then undamped updates guarded by conditioning checks and a secant fallback. Convergence holds once $\max_{n\bk}|E^{\mathrm{QP}}_{\mathrm{out},n\bk}-E^{\mathrm{QP}}_{\mathrm{in},n\bk}|$ over the protected (non-scissored) bands drops below `sc.tol_ev` (default $10^{-4}$ eV; $10^{-3}$–$5\times10^{-3}$ eV in production). Stalls almost always stem from high empty states near $b_3$ with anomalous $Z$; lowering `ncond` resolves them immediately.
 
 ## One-shot G₀W₀ as map 0 {: #one-shot }
 
-One-shot $G_0W_0$ (`calculation = "g0w0"`) runs map 0 from $U=I$ and DFT energies (Fig. G11), writing diagonal $E^{(0)}_{n\bk}$ and linearized $E^{(1)}_{n\bk}=E_{n\bk}+Z_{n\bk}(E^{(0)}_{n\bk}-E_{n\bk})$ to `eqp0.dat` and `eqp1.dat`. Converged QSGW writes the eigenvalues of $F[H]$ to both files.
+One-shot $G_0W_0$ (`calculation = "g0w0"`) runs map 0 from $U = I$ and DFT energies (Fig. G11), writing diagonal perturbative $E^{(0)}_{n\bk}$ and linearized $E^{(1)}_{n\bk} = E_{n\bk} + Z_{n\bk}(E^{(0)}_{n\bk} - E_{n\bk})$ to `eqp0.dat` and `eqp1.dat` (matching BerkeleyGW), while the eigenvalues and eigenvectors $U_\bk$ of $H^{(0)}$ go to `sigma_mnk.h5`. Converged QSGW writes the eigenvalues of $F[H]$ to both `eqp0.dat` and `eqp1.dat`.
 
 <figure class="flowchart" markdown>
 [![One-shot quasiparticles](../assets/figures/g11.png)](../assets/figures/g11.png)
-<figcaption markdown="span"><strong>Fig. G11.</strong> One-shot $G_0W_0$: build $\Sigma^{\mathrm{QSGW}}$ at DFT energies (1), diagonalize $H^{(0)}$ (2), and write <code>eqp0</code>/<code>eqp1</code> (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G11.</strong> One-shot $G_0W_0$: build $\Sigma^{\mathrm{QSGW}}$ at DFT energies (1), diagonalize $H^{(0)}$ into <code>sigma_mnk.h5</code> (2), and write diagonal <code>eqp0.dat</code>/<code>eqp1.dat</code> (3).</figcaption>
 </figure>
 
 ## Outputs and configuration {: #out-files }
 
-Converged QSGW writes `eqp0.dat`, `eqp1.dat`, `eqp0_iterNNNN.dat`, `sigma_diag.dat`, `dipole_qsgw.h5`, updated $W(0)$ in `tmp/interactions.h5`, and `sigma_mnk.h5`—embedding $U_\bk$, $E^{\mathrm{QP}}$, and occupations under `/qp_rotations`. Setting `[gw] write_wfn = true` also writes rotated `WFN_qp.h5`. Per-map checkpoints in `tmp/sc_seed/sigma_mnk.h5` and `tmp/sc_seed/sc_checkpoint.h5` resume runs via `sc.initial_qp_rotations_file` ([GW keywords](../drivers/gw/keywords.md#sc)).
+Converged QSGW writes `eqp0.dat`, `eqp1.dat`, `eqp0_iterNNNN.dat`, `sigma_diag.dat`, updated $W(0)$ in `tmp/interactions.h5`, and `sigma_mnk.h5`—embedding $U_\bk$, $E^{\mathrm{QP}}$, and occupations under `/qp_rotations`. Setting `[gw] write_wfn = true` also writes rotated `WFN_qp.h5` and `dipole_qsgw.h5`. Per-map checkpoints in `tmp/sc_seed/sigma_mnk.h5` and `tmp/sc_seed/sc_checkpoint.h5` resume runs via `sc.initial_qp_rotations_file` ([GW keywords](../drivers/gw/keywords.md#sc)).
 
 ```toml
 [gw]

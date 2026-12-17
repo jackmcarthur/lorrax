@@ -1,77 +1,100 @@
 # Frequency treatments of Σ
 
-`[gw] frequency_dependence` How each LORRAX 1.0 treatment samples $W$, models $W^c(\omega)$, and evaluates $\Sigma^c$.
+`[gw] frequency_dependence` How each LORRAX 1.0 treatment samples $W_\bq(\mu,\nu;z)$, models its frequency dependence, and evaluates $\Sigma^c(\omega)$.
 {: .page-summary }
 
-Every GW run in LORRAX shares bare exchange $\Sigma^x$, the analytic $\bq\to 0$ head, and the quasiparticle solver. Setting `[gw] frequency_dependence` in `lorrax.in` selects how $W$ is sampled, modeled, and integrated into $\Sigma^c(\omega)$. Production work relies on `"gn_ppm"` (insulator default) for fast calculations and `"tangential"` for full-frequency real-axis RPA across insulators, metals, broken-TRS magnets, and satellites.
+Every GW run in LORRAX shares bare exchange $\Sigma^x$, the analytic $\bq \to 0$ head, and the quasiparticle solver. Setting `[gw] frequency_dependence` in `lorrax.in` selects how the screened interaction $W_\bq(\mu,\nu;z)$ is sampled, modeled, and integrated into $\Sigma^c(\omega)$. Production work relies on `"gn_ppm"` (insulator default) for fast calculations and `"tangential"` for full-frequency real-axis RPA across insulators, metals, broken-TRS magnets, and satellites.
 
 ## Comparing the treatments {: #compare }
 
 <span id="compare-table"></span>
 
-| Option | $W$ solves | $W^c(\omega)$ model | Metals | Role |
+| Option | $W_\bq(\mu,\nu;z)$ solves | Model of $W^c_\bq(\mu,\nu;z)$ | Metals | Role |
 |---|---|---|---|---|
-| `"hf"` | 0 | $W^c = 0$ | Yes | Bare exchange |
-| `"cohsex"` | 1 ($z=0$) | Static ($t=0$) | No | Static screening |
-| `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | 1 pole/entry | No | Production fast insulators |
-| `"hl_ppm"` | 2 ($0, \omega_p>\Delta_{\max}$) | 1 pole/entry | No | High-frequency probe (200 Ry, TRS insulators) |
-| `"tangential"` | 18–40 complex + $M_1, M_3$ | $K_\bq \le N_\mu$ shared poles | Yes | Production full-frequency |
-| `"cd"` | 100s (imag. GL + knots) | Exact ISDF $W^c(z)$ | Yes | Pole-free benchmark (`[expert]`) |
+| `"hf"` | 0 | $W^c_\bq(\mu,\nu;z) = 0$ | Yes | Bare exchange only (very fast) |
+| `"cohsex"` | 1 ($z = 0$) | Static $W^c_\bq(\mu,\nu;0)$ | No | Static screening reference |
+| `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | 1 pole per $(\mu,\nu)$ | No | Production fast insulators |
+| `"hl_ppm"` | 2 ($0, \omega_p > \Delta_{\max}$) | 1 pole per $(\mu,\nu)$ | No | High-frequency probe (200 Ry, TRS insulators) |
+| `"tangential"` | 18–40 complex + high-freq. moments | $K_\bq \le N_\mu$ shared poles | Yes | Production full-frequency |
+| `"cd"` | 100s (imag. GL + knots) | Exact ISDF $W^c_\bq(\mu,\nu;z)$ | Yes | Pole-free benchmark (`[expert]`) |
 
-**Versus plane-wave BerkeleyGW.** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`), driven by $\varepsilon^{-1}(0)$ and the charge-density $f$-sum rule $\rho(\bG-\bG')$. LORRAX defaults to `"gn_ppm"` on insulators: two smooth solves at $0$ and $i\omega_p$ preserve full off-diagonal ISDF matrix structure, require no sum rule, and handle broken time-reversal symmetry. For full-frequency GW, BerkeleyGW evaluates hundreds of real-axis $\varepsilon^{-1}(\bG,\bG';\omega)$ slices or contour deformation (`frequency_dependence 2`). LORRAX's `"tangential"` instead extracts shared real poles from 18–40 complex probes and integrates $\Sigma^c(\omega)$ directly on the real axis without analytic continuation. Metallic occupations refuse static and plasmon-pole routes ([metals](metals.md#refusals)).
+**Versus plane-wave BerkeleyGW.** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`), driven by $\varepsilon^{-1}(0)$ and the charge-density $f$-sum rule $\rho(\bG - \bG')$. LORRAX defaults to `"gn_ppm"` on insulators: two smooth solves at $0$ and $i\omega_p$ preserve full off-diagonal ISDF matrix structure, require no sum rule, and handle broken time-reversal symmetry. For full-frequency GW, BerkeleyGW evaluates hundreds of real-axis $\varepsilon^{-1}(\bG,\bG';\omega)$ slices or contour deformation (`frequency_dependence 2`); LORRAX's `"tangential"` instead extracts shared real poles from 18–40 complex probes and evaluates $\Sigma^c(\omega)$ directly on the real frequency axis without analytic continuation. Metallic occupations refuse static and plasmon-pole routes ([metals](metals.md#refusals)).
 
-## Shared time and pole framework {: #frame-time }
+## Shared pole and time-axis framework {: #frame-time }
 
-In real time, $\Sigma^c_{\bk}(\br_\mu,\br_\nu;t) = \frac{i}{N_k}\sum_{\bq} G^{\gtrless}_{\bk-\bq}(\br_\mu,\br_\nu;t)W^c_{\bq}(\mu,\nu;t)$ ($t \gtrless 0$) on the ISDF points $\br_\mu$. <span id="frame-poles"></span>Any pole model $W^c_\bq(z) = \sum_j R_{j\bq}[(z-\Omega_{j\bq})^{-1} - (z+\Omega_{j\bq})^{-1}]$ closes the frequency convolution analytically:
+<span id="frame-poles"></span>In the ISDF basis, the correlation self-energy is the frequency convolution of $G$ with $W^c_\bq(\mu,\nu;\omega') = W_\bq(\mu,\nu;\omega') - V_\bq(\mu,\nu)$:
+
+$$
+\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{i}{2\pi N_k}\sum_{\bq}\int d\omega'\,G_{\bk-\bq}(\br_\mu,\br_\nu;\omega - \omega')\,W^c_{\bq}(\mu,\nu;\omega').
+$$
+
+Because $G(z)$ has a representation as a sum of simple poles at the band energies $E_{n,\bk-\bq}$, introducing an analytic pole model for the screened interaction,
+
+$$
+W^c_\bq(\mu,\nu;z) = \sum_{j} R_{j\bq}(\mu,\nu)\left[\frac{1}{z - \Omega_{j\bq}} - \frac{1}{z + \Omega_{j\bq}}\right],
+$$
+
+allows us to perform the frequency integral analytically, giving an explicit sum over all $(n, j)$ band–pole pairs:
 
 $$
 \begin{aligned}
-\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,j} &\psi_{n\bk-\bq}(\br_\mu)\psi^*_{n\bk-\bq}(\br_\nu)\,R_{j\bq}(\mu,\nu) \\
-&\times\left[\frac{1-f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}-\Omega_{j\bq}+i\eta} + \frac{f_{n\bk-\bq}}{\omega-E_{n\bk-\bq}+\Omega_{j\bq}-i\eta}\right].
+\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,j} &\psi_{n,\bk-\bq}(\br_\mu)\psi^*_{n,\bk-\bq}(\br_\nu)\,R_{j\bq}(\mu,\nu) \\
+&\times\left[\frac{1 - f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} - \Omega_{j\bq} + i\eta} + \frac{f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} + \Omega_{j\bq} - i\eta}\right].
 \end{aligned}
 $$
 
-The broadening $\eta$ (`[gw] broadening`, default `0.25` eV) enters once inside $\Sigma$, never inside $\chi^0$. Keep `[gw] sigma_omega_range` tight around (`nval`, `ncond`) if you override the automatic window, since $(\omega_{\max}-\omega_{\min})/\eta$ sets the minimax time-node count and $\Sigma$ cost ([time–frequency transforms](time-frequency.md#sampling-count)).
+Evaluating that $n \times j$ sum directly for every $\bq$ costs $O(N^4)$. However, the same analytic pole model transforms analytically onto the **real time axis** as a sum of exponentials,
+
+$$
+W^c_\bq(\mu,\nu;t) = -i\sum_j R_{j\bq}(\mu,\nu)\,e^{-i\Omega_{j\bq}|t|},
+$$
+
+which lets LORRAX evaluate the exact same correlation self-energy as an equal-time product on the time axis (after Fourier-transforming $\bk, \bq \to \bR$)—$\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t)$ ($t \gtrless 0$)—decoupling the band and pole sums into $O(N^3)$ products and FFTs via mixed **real-time to real-frequency** and **imaginary-time to real-frequency** transforms ([time–frequency transforms](time-frequency.md#windows)).
+
+The broadening $\eta$ (`[gw] broadening`, default `0.25` eV) enters once inside $\Sigma^c$, never inside $\chi^0$. Keep `[gw] sigma_omega_range` tight around (`nval`, `ncond`) if you override the automatic window, since $(\omega_{\max} - \omega_{\min})/\eta$ sets the real-time node count and $\Sigma^c$ cost ([time–frequency transforms](time-frequency.md#sampling-count)).
 
 ## Static treatments: exchange and COHSEX {: #static }
 
-Bare exchange (`"hf"`) forms $\Sigma^x_\bk = \frac{i}{N_k}\sum_\bq G^<_{\bk-\bq}(0)V_\bq$ plus the analytic head ([q → 0 head](q0-head.md#sigma-x)). Taking $\omega - E \to 0$ yields static COHSEX (`"cohsex"`):
+Bare exchange (`"hf"`, very fast) evaluates $\Sigma^x_\bk(\br_\mu,\br_\nu) = \frac{i}{N_k}\sum_\bq G^<_{\bk-\bq}(\br_\mu,\br_\nu;0)\,V_\bq(\mu,\nu)$ plus the analytic head ([q → 0 head](q0-head.md#sigma-x)). Taking $\omega - E \to 0$ yields static COHSEX (`"cohsex"`):
 
 $$
-\Sigma^{\mathrm{COHSEX}}_{\bk} = \frac{i}{N_k}\sum_\bq \Big(G^{<}_{\bk-\bq}(0)W_{\bq}(0) + \tfrac{1}{2}\big[G^{>}-G^{<}\big]_{\bk-\bq}(0)W^c_{\bq}(0)\Big),
+\begin{aligned}
+\Sigma^{\mathrm{COHSEX}}_{\bk}(\br_\mu,\br_\nu) = \frac{i}{N_k}\sum_\bq \Big(&G^{<}_{\bk-\bq}(\br_\mu,\br_\nu;0)\,W_{\bq}(\mu,\nu;0) \\
+&+ \tfrac{1}{2}\big[G^{>} - G^{<}\big]_{\bk-\bq}(\br_\mu,\br_\nu;0)\,W^c_{\bq}(\mu,\nu;0)\Big),
+\end{aligned}
 $$
 
-with $W(0)$ from Laplace minimax quadrature ([time–frequency transforms](time-frequency.md#static)). Because $i[G^>-G^<](0) = \sum_{n=1}^{N_b}\psi_n\psi_n^*$ truncates at `number_bands` rather than invoking $\delta(\br-\br')$, COH requires band convergence.
+with $W_\bq(\mu,\nu;0)$ from imaginary-time minimax quadrature ([time–frequency transforms](time-frequency.md#response)). Because $G^>(0^+) = -i\sum_n(1 - f_n)\psi_n\psi_n^*$ and $G^<(0^-) = i\sum_n f_n\psi_n\psi_n^*$ give $i[G^> - G^<](0) = \sum_{n=1}^{N_b}\psi_n\psi_n^*$ truncated at `number_bands` rather than invoking $\delta(\br - \br')$, COH requires band convergence.
 
 <figure class="flowchart" markdown>
 [![Static self-energies: exchange and COHSEX](../assets/figures/g5.png)](../assets/figures/g5.png)
-<figcaption markdown="span"><strong>Fig. G5.</strong> Exchange (1) and static COHSEX (2) as equal-time FFT $\bk$-convolutions, plus $\bq\to 0$ head shifts (3).</figcaption>
+<figcaption markdown="span"><strong>Fig. G5.</strong> Exchange (1) and static COHSEX (2) as equal-time FFT $\bk$-convolutions, plus $\bq \to 0$ head shifts (3).</figcaption>
 </figure>
 
 ## Plasmon-pole models {: #ppm }
 
-Both `"gn_ppm"` [2] and `"hl_ppm"` [1] fit one pole pair $\pm\Omega$ per entry $(\bq,\mu,\nu)$ from $W^c(0)$ and $W^c(z_p)$:
+Both `"gn_ppm"` [2] and `"hl_ppm"` [1] fit one pole pair $\pm\Omega$ per matrix entry $(\bq,\mu,\nu)$ from $W^c_\bq(\mu,\nu;0)$ and $W^c_\bq(\mu,\nu;z_p)$:
 
 $$
-\Omega^2 = -z_p^2\,\frac{W^c(z_p)}{W^c(0)-W^c(z_p)}, \qquad R = -\tfrac{1}{2}\Omega\,W^c(0).
+\Omega^2 = -z_p^2\,\frac{W^c_\bq(\mu,\nu;z_p)}{W^c_\bq(\mu,\nu;0) - W^c_\bq(\mu,\nu;z_p)}, \qquad R = -\tfrac{1}{2}\Omega\,W^c_\bq(\mu,\nu;0).
 $$
 
-`"gn_ppm"` probes $z_p = i\omega_p$ (`[expert] ppm_omega_p = 2.0` Ry) on the irreducible $\bq$ wedge. `"hl_ppm"` probes real $\omega_p > \Delta_{\max}$ (default `200` Ry) across the full $\bq$ zone so $\omega_p^2 W^c(\omega_p) \to -\Omega^2 W^c(0)$ reads the band-summed $f$-sum directly, using $\rho(\bG)$ only in the head ([q → 0 head](q0-head.md#poles-fit)).
+`"gn_ppm"` probes $z_p = i\omega_p$ (`[expert] ppm_omega_p = 2.0` Ry) on the irreducible $\bq$ wedge. `"hl_ppm"` probes real $\omega_p > \Delta_{\max}$ (the maximum band-transition energy; default `200` Ry) across the full $\bq$ zone so $\omega_p^2 W^c_\bq(\mu,\nu;\omega_p) \to -\Omega^2 W^c_\bq(\mu,\nu;0)$ reads the band-summed $f$-sum directly, using only the mean electron density $\rho(\mathbf{0}) = N_e/V_{\mathrm{cell}}$ via bulk $\omega_{\mathrm{pl}}^2$ in the 3D head ([q → 0 head](q0-head.md#poles-fit)).
 
 <figure class="flowchart" markdown>
 [![Plasmon-pole models: GN and HL](../assets/figures/g7.png)](../assets/figures/g7.png)
 <figcaption markdown="span"><strong>Fig. G7.</strong> Elementwise plasmon poles (GN at $i\omega_p$, HL at $\omega_p > \Delta_{\max}$) feeding the time-node $\Sigma^c$ sweep.</figcaption>
 </figure>
 
-<span id="ppm-invalid"></span>Invalid entries ($\mathrm{Re}\,\Omega^2 \le 0$) obey `[expert] ppm_invalid_mode`: `"static_limit"` (default, BGW mode 3) adds the $\Omega\to\infty$ COHSEX term, `"zero"` drops them, and `"2ry"` uses `ppm_fallback_omega` (`2.0` Ry). GN-PPM also clamps the extreme 0.2% tails of valid poles.
+<span id="ppm-invalid"></span>Invalid entries ($\mathrm{Re}\,\Omega^2 \le 0$) obey `[expert] ppm_invalid_mode`: `"static_limit"` (default, BGW mode 3) adds the $\Omega \to \infty$ COHSEX term, `"zero"` drops them, and `"2ry"` uses `ppm_fallback_omega` (`2.0` Ry). GN-PPM also clamps the extreme 0.2% tails of valid poles.
 
-<span id="ppm-odd"></span>Under broken time-reversal symmetry, $W^c(i\omega_p) = h_p + a_p$ acquires an anti-Hermitian part $a_p$. GN-PPM fits $\Omega, R$ from $h_p$ and splits empty/occupied residues via $R_\pm = R \pm D$, where $D = ia_p(\omega_p^2+\Omega^2)/(2\omega_p)$. Real-axis $W^c(\omega_p)$ is Hermitian and cannot separate $R_\pm$, so `"hl_ppm"` refuses broken-TRS runs.
+<span id="ppm-odd"></span>Under broken time-reversal symmetry, $W^c_\bq(\mu,\nu;i\omega_p) = h_p + a_p$ acquires an anti-Hermitian part $a_p$. GN-PPM fits $\Omega, R$ from $h_p$ and splits empty/occupied residues via $R_\pm = R \pm D$, where $D = ia_p(\omega_p^2 + \Omega^2)/(2\omega_p)$. Real-axis $W^c_\bq(\mu,\nu;\omega_p)$ is Hermitian and cannot separate $R_\pm$, so `"hl_ppm"` refuses broken-TRS runs.
 
 ## Full-frequency routes and Σᶜ evaluation {: #sigma }
 
-`"tangential"` replaces elementwise fits with $K_\bq \le N_\mu$ shared real poles per irreducible $\bq$ and positive semidefinite residues $b_{j\bq}b^\dagger_{j\bq}$ ([tangential W model](tangential-w.md#model-form)). All pole routes share one certified complex-time $\Sigma^c$ executor ([time–frequency transforms](time-frequency.md#windows)): expanding $1/d \approx \sum_\ell w_\ell e^{it_\ell d}$ to `[expert] sigma_quadrature_eps` ($10^{-4}$) decouples band and pole sums into one FFT $\bk$-convolution per node. That sweep folds directly into on-shell $\Sigma^c_{mn\bk}(E_{m\bk})$, $\Sigma^c_{mn\bk}(E_{n\bk})$, and exact $\partial_\omega\Sigma^c_{nn\bk}|_{E_{n\bk}}$, followed by the analytic head ([q → 0 head](q0-head.md#sigma-c)).
+`"tangential"` replaces elementwise fits with $K_\bq \le N_\mu$ shared real poles per irreducible $\bq$ and outer-product residues $b_{j\bq}(\mu)b^*_{j\bq}(\nu)$ ([tangential W model](tangential-w.md#model-form)). All pole routes share one certified time-axis $\Sigma^c$ executor ([time–frequency transforms](time-frequency.md#windows)): expanding each energy denominator to `[expert] sigma_quadrature_eps` ($10^{-4}$) decouples band and pole sums into one FFT $\bk$-convolution per time node, folding straight into on-shell $\Sigma^c_{mn\bk}(E_{m\bk})$, $\Sigma^c_{mn\bk}(E_{n\bk})$, and exact $\partial_\omega\Sigma^c_{nn\bk}|_{E_{n\bk}}$, followed by the analytic head ([q → 0 head](q0-head.md#sigma-c)).
 
-For pole-free validation, `"cd"` (tuned in `[expert]`) streams exact ISDF RPA $W^c(z)$ along imaginary Gauss–Legendre nodes and a real-axis Hermite knot line, requiring `head_correction = "off"` and `band_extrapolation = false` ([contour deformation](contour-deformation.md)).
+For pole-free validation, `"cd"` (tuned in `[expert]`) streams exact ISDF RPA $W^c_\bq(\mu,\nu;z)$ along imaginary Gauss–Legendre nodes and a real-axis Hermite knot line, requiring `head_correction = "off"` and `band_extrapolation = false` ([contour deformation](contour-deformation.md)).
 
 ## References
 

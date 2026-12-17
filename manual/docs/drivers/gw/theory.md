@@ -23,8 +23,8 @@ Rather than storing $O(N_b^2)$ plane-wave matrix elements $M_{mn}(\bk,\bq,\bG)$ 
 
 $$
 \begin{aligned}
-\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br) &\approx \sum_\mu\zeta_{\bq\mu}(\br)\psi^*_{m\bk}(\br_\mu)\psi_{n\bk+\bq}(\br_\mu), \\
-V_\bq(\mu,\nu) &= \sum_{|\bq+\bG|^2\le E_{\mathrm{cut}}}\zeta^*_{\bq\mu}(\bG)v(\bq+\bG)\zeta_{\bq\nu}(\bG).
+\psi^*_{m\bk}(\br)\psi_{n,\bk+\bq}(\br) &\approx \sum_\mu\zeta_{\bq\mu}(\br)\psi^*_{m\bk}(\br_\mu)\psi_{n,\bk+\bq}(\br_\mu), \\
+V_\bq(\mu,\nu) &= \frac{1}{V_{\mathrm{cell}}}\sum_{|\bq+\bG|^2\le E_V}\zeta^*_{\bq\mu}(\bG)v(\bq+\bG)\zeta_{\bq\nu}(\bG).
 \end{aligned}\tag{1}
 $$
 
@@ -37,7 +37,7 @@ Factoring the least-squares normal equations through $\bG$-space band projectors
 
 ## 2. Screening and the tangential model {: #screening }
 
-In frequency space, computing $\chi^0_\bq(z)$ requires a quartic sum over every occupied–unoccupied band pair at every frequency. Moving to real or complex time separates occupied and empty bands into an equal-time product of single-particle Green's functions on $\br_\mu$ [5], transformed back via minimax quadrature to drive one $N_\mu \times N_\mu$ Dyson solve per irreducible $\bq$:
+In frequency space, computing $\chi^0_\bq(z)$ requires a quartic sum over every occupied–unoccupied band pair at every frequency. Moving to imaginary or complex time separates occupied and empty bands into an equal-time product of single-particle Green's functions on $\br_\mu$ [5], transformed back via minimax quadrature to drive one $N_\mu \times N_\mu$ Dyson solve per irreducible $\bq$:
 
 $$
 \chi^0_\bR(\br_\mu,\br_\nu;t)=-iG^{\gtrless}_\bR(\br_\mu,\br_\nu;t)G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t),\qquad
@@ -62,9 +62,9 @@ With `screening = "bse_ladder"`, a matrix-free Krylov resolvent replaces RPA inv
 
 ## 3. Self-energy and frequency treatments {: #sigma }
 
-Like $\chi^0$, the correlation self-energy $\Sigma^c = iG * W^c$ is a frequency convolution that collapses to a pointwise product in real time, avoiding both $O(N^4)$ state–pole sums and analytic continuation from the imaginary axis. Because every pole model has an analytic real-time transform $W^c_\bq(t)$, LORRAX integrates $\Sigma^c$ straight onto the broadened real frequency axis.
+Like $\chi^0$, the correlation self-energy $\Sigma^c = iG * W^c$ is a frequency convolution that collapses to a pointwise product on the time axis, avoiding both $O(N^4)$ state–pole sums and analytic continuation from the imaginary axis. Because every pole model has an analytic transform $W^c_\bq(\mu,\nu;t)$ on the real time axis, LORRAX integrates $\Sigma^c$ straight onto the broadened real frequency axis.
 
-Bare exchange $\Sigma^x_\bk=i\sum_\bq G^<_{\bk-\bq}(0)V_\bq$ is one static $\bk$-convolution. Every pole model enters the same correlation kernel $\Sigma^c_\bR(t)=iG^{\gtrless}_\bR(t)W^c_\bR(t)$ (Fig. G4), evaluated one time node at a time and transformed to the real axis ($\eta = \texttt{broadening}$, default `0.25` eV) using **real-time to real-frequency** rules on the low-energy resonant window and ~8-node **imaginary-time to real-frequency** rules on high-energy windows (Fig. G6). Real-time node counts scale linearly as $(\omega_{\max}-\omega_{\min})/\eta$, so `sigma_omega_range` and `broadening` govern $\Sigma$ runtime while extra empty bands add almost no nodes ([Time–frequency transforms](../../theory/time-frequency.md#windows)).
+Bare exchange $\Sigma^x_\bk(\br_\mu,\br_\nu)=\frac{i}{N_k}\sum_\bq G^<_{\bk-\bq}(\br_\mu,\br_\nu;0)\,V_\bq(\mu,\nu)$ is one static $\bk$-convolution. Every pole model enters the same correlation kernel $\Sigma^c_\bR(\br_\mu,\br_\nu;t)=iG^{\gtrless}_\bR(\br_\mu,\br_\nu;t)W^c_\bR(\mu,\nu;t)$ ($t \gtrless 0$, Fig. G4), evaluated one time node at a time and transformed to the real axis ($\eta = \texttt{broadening}$, default `0.25` eV) using **real-time to real-frequency** rules on the low-energy resonant window and ~8-node **imaginary-time to real-frequency** rules on high-energy windows (Fig. G6). Real-time node counts scale linearly as $(\omega_{\max}-\omega_{\min})/\eta$, so `sigma_omega_range` and `broadening` govern $\Sigma$ runtime while extra empty bands add almost no nodes ([Time–frequency transforms](../../theory/time-frequency.md#windows)).
 
 <figure class="flowchart" markdown>
 [![Σ at one time node: the G·W kernel](../../assets/figures/g4.png)](../../assets/figures/g4.png)
@@ -93,11 +93,11 @@ Bare exchange without correlation ($\Sigma^c = 0$) is also available via `"hf"`.
 Standard one-shot $G_0W_0$ updates only the diagonal quasiparticle energies while leaving the DFT wavefunctions unchanged. To capture band hybridization—and to support self-consistent QSGW or rotated orbitals in BSE—LORRAX also constructs a static, Hermitian quasiparticle Hamiltonian $H_\bk$ in the DFT basis alongside the familiar diagonal shifts. Specifically, it assembles Kotani–van Schilfgaarde–Faleev Mode-A Hermitian $\Sigma^{\mathrm{QSGW}}$ [3] with $T+V^{\mathrm{ion}}$ from [`onebody.h5`](../../utilities/onebody.md) (`/kin_ion`):
 
 $$
-\Sigma^{\mathrm{QSGW}}_{mn\bk}=\tfrac{1}{2}\mathrm{Re}\big[\Sigma^{xc}_{mn\bk}(E_{m\bk})+\Sigma^{xc}_{mn\bk}(E_{n\bk})\big],\qquad
-H_\bk=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}}.\tag{4}
+\Sigma^{\mathrm{QSGW}}_{mn\bk}=\tfrac{1}{2}\big[\mathrm{Re}\,\Sigma^{xc}_{\bk}(E_{m\bk})+\mathrm{Re}\,\Sigma^{xc}_{\bk}(E_{n\bk})\big]_{mn},\qquad
+H_\bk=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}},\tag{4}
 $$
 
-One-shot `"g0w0"` diagonalizes $H_\bk$ once alongside diagonal `eqp0.dat` and $Z$-linearized `eqp1.dat` (Fig. G11); `"qsgw"` rotates $\psi^{\mathrm{QP}}=U\psi$ and iterates $H_\bk$ with Anderson mixing ([QSGW](../../theory/qsgw.md)). The $\bq\to 0$ head is integrated analytically from `onebody.h5` (`/dipole`, updated via `/parallel_transport` Berry curvature in QSGW; [q → 0 head](../../theory/q0-head.md), [Metals](../../theory/metals.md)), while dynamic modes extrapolate $\Sigma^c$ across three band brackets ([Band extrapolation](../../theory/band-extrapolation.md)).
+where $\mathrm{Re}[M] \equiv \tfrac{1}{2}(M + M^\dagger)$ denotes the Hermitian part of $M$. One-shot `"g0w0"` diagonalizes $H_\bk$ once alongside diagonal `eqp0.dat` and $Z$-linearized `eqp1.dat` (Fig. G11); `"qsgw"` rotates $\psi^{\mathrm{QP}}=U\psi$ and iterates $H_\bk$ with Anderson mixing ([QSGW](../../theory/qsgw.md)). The $\bq\to 0$ head is integrated analytically from `onebody.h5` (`/dipole`, updated via `/parallel_transport` Berry connection in QSGW; [q → 0 head](../../theory/q0-head.md), [Metals](../../theory/metals.md)), while dynamic modes extrapolate $\Sigma^c$ across three band brackets ([Band extrapolation](../../theory/band-extrapolation.md)).
 
 <figure class="flowchart" markdown>
 [![One-shot quasiparticles](../../assets/figures/g11.png)](../../assets/figures/g11.png)
@@ -106,7 +106,7 @@ One-shot `"g0w0"` diagonalizes $H_\bk$ once alongside diagonal `eqp0.dat` and $Z
 
 ## 5. Four-current GW {: #four-current }
 
-`relativity = "4c"` keeps the two-component Pauli charge (avoiding relativistic-pseudopotential double-counting) while coupling the kinetic-balance Dirac current $J^i$ to the transverse photon $t_{ij}$ ([ISDF spinors](../../theory/isdf.md#isdf-spin)): `"bare_transverse"` adds static Breit exchange, whereas `"full_tangential"` solves coupled full-frequency CC/CT/TT screening for magnets.
+`relativity = "4c"` keeps the two-component Pauli charge (avoiding relativistic-pseudopotential double-counting) while coupling the kinetic-balance Dirac current $J^i$ to the transverse photon $t_{ij}$ ([ISDF spinors](../../theory/isdf.md#isdf-spin)): `[gw] bispinor_route = "bare_transverse"` adds static Breit exchange, whereas `"full_tangential"` solves coupled full-frequency charge/transverse (CC/CT/TT) screening for magnets.
 
 ## References {: #refs }
 

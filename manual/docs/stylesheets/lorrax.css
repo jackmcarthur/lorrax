@@ -74,8 +74,8 @@
 .md-typeset pre { border: 1px solid var(--lx-rule); border-radius: 4px; }
 .md-typeset .katex-display { margin: 12px 0; padding: 14px 18px; background: #fbfaf6; border: 1px solid var(--lx-rule-soft); border-radius: 4px; overflow-x: auto; overflow-y: hidden; }
 
-.md-typeset p.page-summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--lx-muted); font-size: 15px; margin: 0 0 26px; }
-.md-typeset p.page-summary > code:first-child { background: var(--lx-navy); color: #ffffff; font-size: 12.5px; padding: 2px 7px; }
+.md-typeset p.page-summary { color: var(--lx-muted); font-size: 15px; line-height: 1.55; margin: 0 0 26px; }
+.md-typeset p.page-summary > code:first-child { background: var(--lx-navy); color: #ffffff; font-size: 12.5px; padding: 2px 7px; margin-right: 8px; vertical-align: 1px; }
 .md-typeset p.lead { font-size: 17px; line-height: 1.6; color: var(--lx-ink); margin: 0 0 22px; }
 
 /* tables */

@@ -17,27 +17,29 @@ Just as plane-wave DFT never builds the full Hamiltonian matrix $H$—supplying 
 In the vertical electron–hole transition basis $|cv\bk\rangle$ of dimension $N = n_c n_v N_k$, the Tamm–Dancoff approximation (TDA) diagonalizes the resonant block $A = D + w_x V - W$:
 
 $$
-(AX)_{cv\bk} = (E^{\mathrm{QP}}_{c\bk}-E^{\mathrm{QP}}_{v\bk})X_{cv\bk} + (VX)_{cv\bk} - (WX)_{cv\bk},
+(AX)_{cv\bk} = (E^{\mathrm{QP}}_{c\bk}-E^{\mathrm{QP}}_{v\bk})X_{cv\bk} + w_x(VX)_{cv\bk} - (WX)_{cv\bk},
 $$
 
-with exchange weight $w_x = 2$ (singlet), $1$ (two-component spinor), or $0$ (triplet); setting the kernel to `"rpa"` omits $W$. Enabling `full_bse = true` couples resonant amplitudes $X^S$ and antiresonant amplitudes $Y^S$:
+with exchange weight $w_x = 2$ (singlet), $1$ (two-component spinor), or $0$ (triplet); setting `spin_channel = "rpa"` omits $W$. Enabling `full_bse = true` couples resonant amplitudes $X^S$ and antiresonant amplitudes $Y^S$:
 
 $$
 \begin{pmatrix}A&B\\-B^*&-A^*\end{pmatrix}\begin{pmatrix}X^S\\Y^S\end{pmatrix}=\Omega_S\begin{pmatrix}X^S\\Y^S\end{pmatrix},\qquad X^{S\dagger}X^S-Y^{S\dagger}Y^S=1.
 $$
 
-Whenever the stability matrix is positive definite, eigenvalues are real and occur in exact $\pm\Omega_S$ pairs.
+Whenever the stability matrix $\begin{pmatrix}A & B \\ B^* & A^*\end{pmatrix}$ is positive definite, eigenvalues are real and occur in exact $\pm\Omega_S$ pairs.
 
 ### Matrix-free matvec {: #hx }
 
-TDA Davidson, full-BSE Davidson, Haydock recursion, and [ladder screening](../../theory/ladder-w.md) all evaluate the same fused matrix-free action in the [ISDF](../../theory/isdf.md) basis, where bare exchange $V_{\bq=0}(\mu,\nu)$ and real-space static screening $W_\bR(\mu,\nu)$ (the inverse lattice FFT of $W_\bq(\mu,\nu;0)$) live on the $N_\mu$ interpolation points $\br_\mu$. Bare exchange contracts the trial vector $X$ into an $N_\mu$-component transition density $\rho(\br_\mu)$, applies $V_{\bq=0}$, and projects back in $O(N_k)$ time:
+TDA Davidson, full-BSE Davidson, Haydock recursion, and [ladder screening](../../theory/ladder-w.md) all evaluate the same fused matrix-free action in the [ISDF](../../theory/isdf.md) basis, where bare exchange $V_{\bq=0}(\mu,\nu)$ and real-space static screening $W_\bR(\mu,\nu)$ (the unitary $1/\sqrt{N_k}$ inverse lattice FFT of $W_\bq(\mu,\nu;0)$) live on the $N_\mu$ interpolation points $\br_\mu$. Bare exchange contracts the trial vector $X$ into an $N_\mu$-component transition density $\rho(\br_\mu)$, applies $V_{\bq=0}$, and projects back in $O(N_k)$ time:
 
 $$
-\rho(\br_\mu)=\frac{w_x}{\sqrt{N_k}}\sum_{c'v'\bk'}\psi_{c'\bk'}(\br_\mu)\psi^*_{v'\bk'}(\br_\mu)X_{c'v'\bk'},\qquad
-(VX)_{cv\bk}=\frac{1}{\sqrt{N_k}}\sum_\mu\psi^*_{c\bk}(\br_\mu)\psi_{v\bk}(\br_\mu)(V_{\bq=0}\rho)(\mu).
+\begin{aligned}
+\rho(\br_\mu) &= \frac{1}{\sqrt{N_k}}\sum_{c'v'\bk'}\psi_{c'\bk'}(\br_\mu)\psi^*_{v'\bk'}(\br_\mu)X_{c'v'\bk'}, \\
+(VX)_{cv\bk} &= \frac{1}{\sqrt{N_k}}\sum_\mu\psi^*_{c\bk}(\br_\mu)\psi_{v\bk}(\br_\mu)(V_{\bq=0}\rho)(\mu).
+\end{aligned}
 $$
 
-Direct attraction forms the $\bk$-resolved pair matrix $\Phi_\bk(\br_\mu,\br_\nu)=\sum_{cv}\psi_{c\bk}(\br_\mu)X_{cv\bk}\psi^*_{v\bk}(\br_\nu)$, turning the $O(N_k^2)$ sum against $W_{\bk-\bk'}$ into an $O(N_k\log N_k)$ lattice FFT convolution:
+Direct attraction forms the $\bk$-resolved pair matrix $\Phi_\bk(\br_\mu,\br_\nu)=\sum_{cv}\psi_{c\bk}(\br_\mu)X_{cv\bk}\psi^*_{v\bk}(\br_\nu)$, turning the $O(N_k^2)$ sum against $W_{\bk-\bk'}$ into an $O(N_k\log N_k)$ lattice FFT convolution (multiplying **elementwise** in $(\mu,\nu)$):
 
 $$
 \begin{aligned}
@@ -68,7 +70,7 @@ Because optical spectra depend on the lowest bound and near-edge excitons rather
 
 $$
 \varepsilon^\alpha_2(\omega)=\kappa\sum_S|d^\alpha_S|^2\delta_\eta(\omega-\Omega_S),\qquad
-\kappa=\frac{16\pi^2}{\Omega_{\mathrm{cell}}N_k n_{\mathrm{spin}}n_{\mathrm{spinor}}},
+\kappa=\frac{16\pi^2}{V_{\mathrm{cell}}N_k n_{\mathrm{spin}}n_{\mathrm{spinor}}},
 $$
 
 with Gaussian or Lorentzian broadening $\delta_\eta$, Kramers–Kronig $\varepsilon_1(\omega)$, and the independent-particle spectrum $\varepsilon^{0,\alpha}_2(\omega)$. To obtain full-window absorption spectra without solving for thousands of individual eigenvectors, `haydock = true` runs TDA Lanczos recursion starting from $|d_\alpha\rangle$ using the same matrix-free matvec and evaluates $\varepsilon^\alpha_2(\omega)=-(\kappa/\pi)\lVert d_\alpha\rVert^2\mathrm{Im}\,g^\alpha(\omega+i\eta)$ via continued fraction.

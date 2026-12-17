@@ -8,7 +8,7 @@ Plane-wave GW codes such as BerkeleyGW solve Hedin's equations by summing explic
 - **ISDF spatial compression.** Reconstructs every orbital product from its values at $N_\mu \ll N_r$ real-space interpolation points $\br_\mu$, replacing $N_G \times N_G$ Coulomb and dielectric matrices with compact $N_\mu \times N_\mu$ operators.
 - **Minimax time–frequency transforms on the real frequency axis.** Converts $O(N^4)$ band-pair frequency sums in $\chi^0$ and $\Sigma^c$ into $O(N^3)$ equal-time products of Green's functions $G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)$ and $O(N_k \log N_k)$ $\bk$-space FFTs—pairing **real-time to real-frequency** transforms for low-energy resonant states with **imaginary-time to real-frequency** transforms for high-energy states, with no analytic continuation.
 - **Tangential shared-pole $W(\omega)$.** Probes dynamic screening $W^c_\bq(z)$ at 18–40 smooth complex frequencies and condenses millions of RPA transitions into at most $N_\mu$ shared real poles whose analytic time transform $W^c_\bq(t)$ integrates $\Sigma^c(\omega)$ directly on the real frequency axis.
-- **Matrix-free BSE with ingredient interpolation.** Just as plane-wave DFT supplies $H\psi$ to Davidson without ever building $H$, LORRAX applies $H^{\mathrm{BSE}} X$ matrix-free on the $N_\mu$ points and interpolates the ingredients ($\psi$, $E^{\mathrm{QP}}$, $V$, $W(0)$) directly to fine grids and finite $\bQ$ via the H-transform and range-split $W(0)$.
+- **Matrix-free BSE with ingredient interpolation.** Just as plane-wave DFT supplies $H\psi$ to Davidson without ever building $H$, LORRAX applies $H^{\mathrm{BSE}} X$ matrix-free on the $N_\mu$ points and interpolates the ingredients ($\psi$, $E^{\mathrm{QP}}$, $V$, $W(0)$) directly to fine grids and finite $\bQ$ via the [H-transform](../utilities/bands.md#how) (in-memory orbital interpolation) and range-split $W(0)$.
 
 ## ISDF compression and scaling {: #isdf }
 
@@ -18,7 +18,7 @@ $$
 \psi^*_{m\bk}(\br)\,\psi_{n,\bk+\bq}(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n,\bk+\bq}(\br_\mu).
 $$
 
-Contracting the band-independent interpolation vectors $\zeta_{\bq\mu}$ once with the bare Coulomb kernel compresses $V_\bq$, $\chi^0_\bq$, and $W_\bq$ into $N_\mu \times N_\mu$ matrices indexed by $(\mu,\nu)$ ([ISDF and V(q)](isdf.md)). Because $N_b$ and $N_\mu$ both grow linearly with atom count $N$ at fixed $\bk$-grid, GW scales as $O(N^3)$ and BSE as $O(N^4)$.
+Contracting the band-independent interpolation vectors $\zeta_{\bq\mu}$ once with the bare Coulomb kernel compresses the $\zeta$-basis interactions $V_\bq(\mu,\nu)$ and $W_\bq(\mu,\nu;z)$—and point-sampled $\chi^0_\bq(\br_\mu,\br_\nu;z)$—into compact $N_\mu \times N_\mu$ matrices ([ISDF and V(q)](isdf.md)). Because $N_b$ and $N_\mu$ both grow linearly with atom count $N$ at fixed $\bk$-grid, GW scales as $O(N^3)$ and BSE as $O(N^4)$.
 
 Inverting $\varepsilon_\bq = I - V_\bq\chi^0_\bq$ sets GPU memory: each $N_\mu \times N_\mu$ `complex128` matrix occupies $16 N_\mu^2$ bytes ($16 N_\mu^2/P$ per rank on a square $P = p^2$ GPU mesh). At the default `eqp_tolerance = 5.0` meV, off-grid Coulomb refinement gives $N_\mu \approx 5 N_b$ (scalar) or $\sim 3 N_b$ (SOC spinors; [interpolation-point selection](centroid-selection.md)). Three-tier streaming across GPU HBM, host RAM, and local scratch disk keeps device memory scaling as $N_q^0$ ([Running on clusters](../using/clusters.md#workspace-heuristics)).
 
@@ -27,9 +27,13 @@ Inverting $\varepsilon_\bq = I - V_\bq\chi^0_\bq$ sets GPU memory: each $N_\mu \
 <span id="approx"></span>On the points $\br_\mu$, both $\chi^0$ and $\Sigma^c$ become equal-time products on the Born–von Kármán supercell lattice $\bR$ [1]:
 
 $$
-\chi^0_\bR(\br_\mu,\br_\nu;t) = -i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t), \qquad
-\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t), \qquad t \gtrless 0.
+\begin{aligned}
+\chi^0_\bR(\br_\mu,\br_\nu;t) &= -i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t), \\
+\Sigma^c_\bR(\br_\mu,\br_\nu;t) &= i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t), \qquad t \gtrless 0,
+\end{aligned}
 $$
+
+where $G^>$ ($t > 0$) sums over empty states, $G^<$ ($t < 0$) sums over occupied states, $W^c = W - V$, and the products act elementwise across point-sampled $(\br_\mu, \br_\nu)$ and $\zeta$-basis $(\mu, \nu)$ slots.
 
 Building $G^{\gtrless}_\bk(\br_\mu,\br_\nu;t)$ on the fly at one time node at a time replaces explicit band-pair sums with single-band products and lattice FFTs—nothing is stored over time. Splitting $G$ and the shared-pole [tangential $W^c$](tangential-w.md) by energy restricts the costly **real-time to real-frequency** transform to the small resonant window around $E_F$, while high-energy states use ~8-node **imaginary-time to real-frequency** transforms ([time–frequency transforms](time-frequency.md)). Exact contour deformation (`"cd"`) provides a pole-free benchmark ([frequency treatments](frequency-treatments.md)).
 
