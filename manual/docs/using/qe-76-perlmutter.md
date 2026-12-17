@@ -51,7 +51,7 @@ srun -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
 
 ## Large-band NSCF (`ParO` + `cuSOLVERMp`) {: #large-nscf }
 
-For large non-hybrid, norm-conserving NSCF runs (supercells and thousands of bands), switch from Davidson to **`ParO`** (`diagonalization = 'paro'`), a **low-memory alternative to Davidson** that uses a `1.25–1.35×` subspace instead of `2–4×`. On small calculations `ParO` can take ~1.5× longer than Davidson, but at large band counts it both fits far more bands in GPU memory and sharply reduces the $O(N_{\mathrm{sub}}^3)$ dense eigensolve cost—making it a clear net win when paired with multi-GPU `cuSOLVERMp` and per-$\bk$ HDF5 streaming:
+On routine runs with modest band counts, NSCF is dominated by applying $H|\psi\rangle$ (FFTs), where Davidson is fastest. At large band counts, however, every band must be orthogonalized and diagonalized inside a dense subspace matrix—so Davidson's $2\text{–}4\times N_b$ workspace blows up both GPU memory ($O(N_{\mathrm{sub}}^2)$) and the cubic dense eigensolve ($O(N_{\mathrm{sub}}^3)$). **`ParO`** (`diagonalization = 'paro'`) is a low-memory alternative that caps the subspace at $1.25\text{–}1.35\times N_b$ and runs several cheap per-band steps between rotations: it can take ~1.5× longer on small cells, but at thousands of bands it cuts both HBM and dense eigensolve cost sharply when paired with multi-GPU `cuSOLVERMp` and per-$\bk$ HDF5 streaming:
 
 ```fortran
 &CONTROL
@@ -101,6 +101,11 @@ srun -n 16 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
 ```
 
 With `QE_STREAM_WFC_HDF5=1`, each finished $\bk$-point is written directly to `prefix.save/wfc<ik>.hdf5`, so timed-out jobs resume cleanly at the next $\bk$-point via `restart_mode = 'restart'`.
+
+**Choosing `-nk` and `-ndiag`:**
+
+- **`-nk` ($\bk$-point pools):** divides your $P$ total GPUs into `nk` independent pools of `P / nk` GPUs, solving `nk` $\bk$-points simultaneously with zero cross-pool communication. **Always set `-nk` as large as your IBZ $\bk$-point count and per-pool GPU memory allow**—unnecessarily splitting one $\bk$-point across extra GPUs adds 3D-FFT and eigensolve communication (~1.5–2× slower).
+- **`-ndiag` (`cuSOLVERMp` GPUs per pool):** sets how many GPUs *within each pool* solve one $\bk$-point's dense eigensolve, and must be a perfect square $\le P / \text{nk}$. For example, on 4 nodes (16 GPUs), use `-nk 4 -ndiag 4` whenever one $\bk$-point fits on 1 node (keeping every `cuSOLVERMp` solve and FFT inside fast intra-node NVLink), and drop to `-nk 1 -ndiag 16` (1 $\bk$-point across all 16 GPUs) only when one $\bk$-point needs all 4 nodes' memory or you have fewer than 4 IBZ $\bk$-points.
 
 ## Exact exchange / Hybrid DFT (HSE06, PBE0) {: #exx }
 
