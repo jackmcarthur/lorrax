@@ -1818,9 +1818,9 @@ def _spread_mixed_row_step(
     return max(1, min(by_out, by_h2d))
 
 
-def _spread_real_k_program(mesh, n_k: int, nk_loc: int):
+def _spread_real_k_program(mesh, n_k: int, nk_loc: int, *, strided: bool = False):
     """Gather ONLY the ``n_k`` real k-points from ``P(axes)`` without materializing ``nk_pad >= P`` zeros."""
-    key = ("spread_real_k", mesh, int(n_k), int(nk_loc))
+    key = ("spread_real_k", mesh, int(n_k), int(nk_loc), bool(strided))
     if key not in _PROGRAMS:
         import jax
         import jax.numpy as jnp
@@ -1830,6 +1830,7 @@ def _spread_real_k_program(mesh, n_k: int, nk_loc: int):
         axes = tuple(mesh.axis_names)
         nk_i, nkl_i = int(n_k), int(nk_loc)
         n_dev = int(mesh.devices.size)
+        use_stride = bool(strided)
 
         def _local(x_loc):
             if n_dev <= 1:
@@ -1840,8 +1841,12 @@ def _spread_real_k_program(mesh, n_k: int, nk_loc: int):
             zero = jnp.zeros_like(x_loc[0])
 
             def _one_k(_, ki):
-                owner = ki // nkl_i
-                slot = ki % nkl_i
+                if use_stride:
+                    owner = ki % n_dev
+                    slot = ki // n_dev
+                else:
+                    owner = ki // nkl_i
+                    slot = ki % nkl_i
                 piece = jnp.where(rank == owner, x_loc[slot], zero)
                 gathered = lax.psum(piece, axes)  # exact-reduce: single owning rank per k, zeros elsewhere
                 return None, gathered
@@ -1854,10 +1859,85 @@ def _spread_real_k_program(mesh, n_k: int, nk_loc: int):
     return _PROGRAMS[key]
 
 
+def _mix_k_chunked_on_device(load_k_chunk, ki: int, blocks, bands: np.ndarray,
+                             n_band: int, ns: int, ng: int, b_step: int,
+                             dst: np.ndarray) -> None:
+    """Mix one full-BZ k-point into ``dst (n_rows, ns, ng)`` in ``<= _APPLY_CHUNK_BYTES`` band chunks.
+
+    Exact 1-hot rows (``bands`` and exact ``mix is None`` blocks) are copied directly with zero GEMMs;
+    dense random sketch blocks run on this process's device via cuBLAS instead of single-threaded CPU BLAS.
+    """
+    import jax
+    from jax.sharding import SingleDeviceSharding
+    from common.collectives import device_put_process_local
+
+    # Precompute block offsets on the sketched band axis and exact band positions.
+    blk_meta: list[tuple[int, int, int, np.ndarray | None]] = []
+    pos = 0
+    for lo, hi, mix in blocks:
+        if hi <= lo:
+            continue
+        k_out = (hi - lo) if mix is None else int(mix.shape[0])
+        blk_meta.append((pos, int(lo), int(hi), mix))
+        pos += k_out
+    n_sk = pos
+    exact_by_band: dict[int, list[int]] = {}
+    for r_i, b_val in enumerate(bands):
+        exact_by_band.setdefault(int(b_val), []).append(n_sk + r_i)
+
+    dev = jax.local_devices()[0]
+    sh = SingleDeviceSharding(dev)
+    for b0 in range(0, n_band, b_step):
+        b1 = min(n_band, b0 + b_step)
+        chunk = np.asarray(load_k_chunk(ki, b0, b1), dtype=np.complex128)
+        # Direct copy for exact carried bands inside [b0, b1) (zero GEMM).
+        for b_idx in range(b0, b1):
+            targets = exact_by_band.get(b_idx)
+            if targets:
+                sl = chunk[b_idx - b0]
+                for r_dst in targets:
+                    dst[r_dst] = sl
+        # Exact sketch blocks copied directly; dense sketch blocks contracted on device.
+        dense_blks = []
+        for pos_sk, blo, bhi, mix in blk_meta:
+            ov0, ov1 = max(b0, blo), min(b1, bhi)
+            if ov0 >= ov1:
+                continue
+            if mix is None:
+                dst[pos_sk + (ov0 - blo):pos_sk + (ov1 - blo)] = chunk[ov0 - b0:ov1 - b0]
+            else:
+                dense_blks.append((pos_sk, blo, ov0, ov1, mix))
+        if dense_blks:
+            x_d = device_put_process_local(
+                np.ascontiguousarray(chunk.reshape(b1 - b0, ns * ng), dtype=np.complex128), sh)
+            try:
+                for pos_sk, blo, ov0, ov1, mix in dense_blks:
+                    k_out = int(mix.shape[0])
+                    m_sub = np.ascontiguousarray(mix[:, ov0 - blo:ov1 - blo], dtype=np.complex128)
+                    m_d = device_put_process_local(m_sub, sh)
+                    x_sub = x_d if (ov0 == b0 and ov1 == b1) else x_d[ov0 - b0:ov1 - b0]
+                    part_d = m_d @ x_sub
+                    jax.block_until_ready(part_d)
+                    dst[pos_sk:pos_sk + k_out] += np.asarray(part_d).reshape(k_out, ns, ng)
+                    part_d.delete()
+                    m_d.delete()
+                    if x_sub is not x_d and not x_sub.is_deleted():
+                        x_sub.delete()
+            finally:
+                if not x_d.is_deleted():
+                    x_d.delete()
+        del chunk
+
+
 def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None,
-                 load_k_chunk=None, card_bytes: float | None = None) -> np.ndarray:
-    """The carried bands of every k ``(n_k, n_rows, n_s, n_G)`` on every process, each process reading and mixing
-    its own k (band-chunked when ``load_k_chunk(k, lo, hi)`` is supplied to keep host RAM ``<= 256 MiB``).
+                 load_k_chunk=None, card_bytes: float | None = None,
+                 sharded: bool = False):
+    """The carried bands of every k: replicated ``(n_k, n_rows, n_s, n_G)`` when ``sharded=False``,
+    or row-sharded :class:`ShardedCarriedBands` (``O(n_rows / P)`` host RAM) when ``sharded=True``.
+
+    Each process reads and mixes its own k on device (band-chunked when ``load_k_chunk(k, lo, hi)`` is
+    supplied to keep per-chunk H2D/host staging ``<= 256 MiB``).  Multi-process runs distribute k via
+    balanced strided ownership across all ``P`` ranks so trailing ranks never sit idle.
     """
     import jax
     from jax.sharding import NamedSharding, PartitionSpec
@@ -1870,22 +1950,20 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
     nk_pad = -(-int(n_k) // n_dev) * n_dev
     nk_loc = nk_pad // n_dev
     local_ords = process_local_device_ordinals(mesh)
+    # Multi-process runs use strided k ownership (ki = j * n_dev + oi) so every rank gets floor/ceil(n_k/P)
+    # k-points instead of leaving trailing ranks idle when n_k % nk_loc != 0; single-process runs preserve
+    # contiguous oi * nk_loc + j order.
+    strided = len(local_ords) < n_dev
     local = np.zeros((len(local_ords) * nk_loc, n_rows, ns, ng), dtype=np.complex128)
-    m_all = carried_rows(blocks, n_band, bands) if load_k_chunk is not None else None
     b_step = max(1, min(n_band, int(_APPLY_CHUNK_BYTES // max(1, ns * ng * 16)))) if load_k_chunk is not None else n_band
     for i, oi in enumerate(local_ords):
         for j in range(nk_loc):
-            ki = oi * nk_loc + j
+            ki = (j * n_dev + oi) if strided else (oi * nk_loc + j)
             if load_k_chunk is not None:
                 if ki < int(n_k):
-                    acc = np.zeros((n_rows, ns * ng), dtype=np.complex128)
-                    for b0 in range(0, n_band, b_step):
-                        b1 = min(n_band, b0 + b_step)
-                        chunk = np.asarray(load_k_chunk(ki, b0, b1), dtype=np.complex128).reshape(b1 - b0, ns * ng)
-                        acc += m_all[:, b0:b1] @ chunk
-                        del chunk
-                    local[i * nk_loc + j] = acc.reshape(n_rows, ns, ng)
-                    del acc
+                    _mix_k_chunked_on_device(
+                        load_k_chunk, ki, blocks, bands, n_band, ns, ng, b_step,
+                        local[i * nk_loc + j])
             elif ki < int(n_k):
                 psi_k = np.asarray(load_k(ki), dtype=np.complex128)
                 local[i * nk_loc + j, :n_sk] = apply_sketch(psi_k, blocks, on_device=True)
@@ -1899,14 +1977,41 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
     if not spread:
         if len(local_ords) != n_dev:
             raise ValueError("spread_mixed without the device spread needs every device on this process")
+        if sharded:
+            n_rows_pad = -(-n_rows // n_dev) * n_dev
+            rows_per_dev = n_rows_pad // n_dev
+            loc_out = np.zeros((int(n_k), len(local_ords) * rows_per_dev, ns, ng), dtype=np.complex128)
+            for di, oi in enumerate(local_ords):
+                g0 = oi * rows_per_dev
+                g1 = min(n_rows, g0 + rows_per_dev)
+                if g0 < g1:
+                    loc_out[:, di * rows_per_dev:di * rows_per_dev + (g1 - g0)] = local[:int(n_k), g0:g1]
+            del local
+            return ShardedCarriedBands(
+                loc_out, n_rows=n_rows, rows_per_dev=rows_per_dev,
+                mesh=mesh, local_ords=local_ords)
         return np.ascontiguousarray(local[:int(n_k)])
     if card_bytes is None:
         from .refine_face import card_bytes as agreed_card_bytes
         card_bytes = float(agreed_card_bytes(mesh))
     by_k = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names)))
-    gather_k = _spread_real_k_program(mesh, int(n_k), nk_loc)
-    out = np.empty((int(n_k), n_rows, ns, ng), dtype=np.complex128)
+    gather_k = _spread_real_k_program(mesh, int(n_k), nk_loc, strided=strided)
     step = _spread_mixed_row_step(int(n_k), ns, ng, nk_loc, card_bytes=card_bytes)
+    if sharded:
+        n_rows_pad = -(-n_rows // n_dev) * n_dev
+        rows_per_dev = n_rows_pad // n_dev
+        loc_out = np.zeros((int(n_k), len(local_ords) * rows_per_dev, ns, ng), dtype=np.complex128)
+        owned_ranges = [
+            (di, oi * rows_per_dev, min(n_rows, (oi + 1) * rows_per_dev))
+            for di, oi in enumerate(local_ords)
+            if oi * rows_per_dev < n_rows
+        ]
+        out = None
+    else:
+        rows_per_dev = 0
+        loc_out = None
+        owned_ranges = []
+        out = np.empty((int(n_k), n_rows, ns, ng), dtype=np.complex128)
     for b0 in range(0, n_rows, step):
         b1 = min(n_rows, b0 + step)
         arr = jax.make_array_from_process_local_data(by_k, np.ascontiguousarray(local[:, b0:b1]))
@@ -1916,7 +2021,32 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
         if rep is not arr and not arr.is_deleted():
             arr.delete()
         try:
-            if int(rep.nbytes) <= _HOST_STAGE_BYTES:
+            if sharded:
+                hits = [
+                    (di, g0, max(b0, g0), min(b1, g1))
+                    for di, g0, g1 in owned_ranges
+                    if max(b0, g0) < min(b1, g1)
+                ]
+                if hits:
+                    rep_loc = rep.addressable_data(0)
+                    if int(rep.nbytes) <= _HOST_STAGE_BYTES:
+                        host_blk = np.asarray(rep_loc)
+                        for di, g0, ov0, ov1 in hits:
+                            dst_off = di * rows_per_dev + (ov0 - g0)
+                            loc_out[:, dst_off:dst_off + (ov1 - ov0)] = host_blk[:, ov0 - b0:ov1 - b0]
+                        del host_blk
+                    else:
+                        for ki in range(int(n_k)):
+                            sl_k = rep_loc[ki]
+                            jax.block_until_ready(sl_k)
+                            host_k = np.asarray(sl_k)
+                            if sl_k is not rep_loc and not sl_k.is_deleted():
+                                sl_k.delete()
+                            for di, g0, ov0, ov1 in hits:
+                                dst_off = di * rows_per_dev + (ov0 - g0)
+                                loc_out[ki, dst_off:dst_off + (ov1 - ov0)] = host_k[ov0 - b0:ov1 - b0]
+                            del host_k
+            elif int(rep.nbytes) <= _HOST_STAGE_BYTES:
                 out[:, b0:b1] = np.asarray(rep.addressable_data(0))
             else:
                 rep_loc = rep.addressable_data(0)
@@ -1929,6 +2059,11 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
         finally:
             if not rep.is_deleted():
                 rep.delete()
+    if sharded:
+        del local
+        return ShardedCarriedBands(
+            loc_out, n_rows=n_rows, rows_per_dev=rows_per_dev,
+            mesh=mesh, local_ords=local_ords)
     return out
 
 

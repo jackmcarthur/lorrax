@@ -184,6 +184,7 @@ class LoopProgress:
             else _pluralize(self.item_name, self.num_steps)
         )
         self.bar_width = bar_width
+        self._max_updates = int(max_updates)
         self.enabled = (jax.process_index() == 0) if enabled is None else bool(enabled)
         self.quiet_single = bool(quiet_single)
         self._max_interval_s = (
@@ -191,12 +192,18 @@ class LoopProgress:
             if (max_interval_s is not None and float(max_interval_s) > 0.0)
             else None
         )
-        self._mask = _milestone_mask(self.num_steps, max_updates)
+        self._mask = _milestone_mask(self.num_steps, self._max_updates)
         self._current = 0
         self._start: float | None = None
         self._last_emit: float | None = None
         self._repeat = False
         self._bar_shown = False
+
+    def retarget(self, num_steps: int) -> None:
+        """Update total step count and milestone mask (e.g. after runtime chunk planning)."""
+        n = max(1, int(num_steps))
+        self.num_steps = n
+        self._mask = _milestone_mask(n, self._max_updates)
 
     def __enter__(self):
         return self

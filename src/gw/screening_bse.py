@@ -814,7 +814,6 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
               f"of the whole padded basis in one allocation")
     import time as _time
     from common.production_report import emit_milestone
-    from common.progress import LoopProgress
     _t_lad = _time.perf_counter()
     _diag_name = _resolvent_diagram_name(include_w)
     with timing.section("gw_jax.w_ladder", announce=True,
@@ -854,16 +853,9 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
             dict(live_data=live_data, live_sym=live_sym)
             if live_data is not None else {}
         )
-        stream = None
         if on_z is not None:
             from lxkit import memory
             clock = {"t": _time.perf_counter()}
-            _lprog = LoopProgress(
-                int(z.size), None,
-                title=f"BSE ladder W(q, z) GMRES ({_diag_name})",
-                item_name="freq",
-            )
-            _lprog.__enter__()
 
             def stream(iz, zz, wc_z, resid_z, iters_z):
                 wall = _time.perf_counter() - clock["t"]
@@ -891,17 +883,13 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                         f"column returns a finite, plausible tile; it is "
                         f"refused here rather than handed on.")
                 on_z(iz, complex(zz), wc_z)
-                _lprog.step(note=f"max res {worst_z:.1e}, {hot_z} it")
                 clock["t"] = _time.perf_counter()
-            try:
-                wedge = compute_wc_qwedge(
-                    tensors_filename, z, mesh_xy, include_w=include_w,
-                    gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
-                    probe_chunk=probe_chunk,
-                    input_file=input_file, on_z=stream,
-                    **live_kwargs, **head_kwargs)
-            finally:
-                _lprog.__exit__(None, None, None)
+            wedge = compute_wc_qwedge(
+                tensors_filename, z, mesh_xy, include_w=include_w,
+                gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
+                probe_chunk=probe_chunk,
+                input_file=input_file, on_z=stream,
+                **live_kwargs, **head_kwargs)
         else:
             wedge = compute_wc_qwedge(
                 tensors_filename, z, mesh_xy, include_w=include_w,

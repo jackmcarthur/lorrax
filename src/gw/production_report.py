@@ -1855,7 +1855,7 @@ def _peak_reader(rows):
 #: that matches none is a stage of its own.
 _STAGE_OF = (
     ("setup", ("runtime bring-up", "pre-main + imports", "pre-main & imports",
-               "input + run setup", "input & deck setup")),
+               "input + run setup", "input & deck setup", "inline preprocessing")),
     ("ISDF basis and bare Coulomb", (
         "restart load", "wavefunction I/O", "wavefunctions", "wavefunctions + I/O",
         "ISDF kernel precompile", "ISDF setup + I/O",
@@ -3370,7 +3370,8 @@ class GWProductionReport(ProductionReport):
         sig_ppm_fit = outer_prefixed("gn_ppm.fit", excluding=("sc.w_response",))
         setup_rt = total(lambda r: r["name"].startswith("gw_jax.runtime_stack."))
         setup_imp = top_level("gw_jax.imports")
-        setup_in = top_level("gw_jax.startup")
+        setup_preproc = top_level("gw_jax.preprocessing")
+        setup_in = (top_level("gw_jax.startup") - setup_preproc).floor()
         mean_field = outer("gw_jax.kin_ion_load")
         qp_solve = outer("gw_jax.solve_qp", "gw_jax.qp_eigh")
         result_writes = outer("gw_jax.output")
@@ -3420,6 +3421,7 @@ class GWProductionReport(ProductionReport):
                 ("runtime bring-up", setup_rt),
                 ("pre-main + imports", setup_imp),
                 ("input + run setup", setup_in),
+                ("inline preprocessing", setup_preproc),
                 ("zeta", zeta),
                 ("zeta backfill", zeta_backfill),
                 ("zeta transverse", zeta_transverse),
@@ -3557,6 +3559,7 @@ class GWProductionReport(ProductionReport):
                 ("runtime bring-up", setup_rt),
                 ("pre-main & imports", setup_imp),
                 ("input & deck setup", setup_in),
+                ("inline preprocessing", setup_preproc),
                 ("restart load", restart_load),
                 ("wavefunction I/O", isdf_support),
                 ("ISDF kernel precompile", isdf_precompile),

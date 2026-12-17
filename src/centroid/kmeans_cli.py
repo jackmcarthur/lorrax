@@ -424,15 +424,30 @@ def _resolve_sigma_window(args, wfn) -> tuple[int, int]:
     pre-fix centroid set is affected and should be regarded as selected for a
     different, much smaller problem than the one it was used on.
 
-    The new default is the FULL conduction window present in the WFN, which is
-    a superset of any deck's ncond and therefore always safe.  Narrowing is
-    available only through ``--fit-window`` (the ``--prune-n-val`` /
-    ``--prune-n-cond`` overrides were removed 2026-10-21).  Cost of the fix is
-    small and was measured, not assumed: the (0,1024) build took 349 s against
-    308 s for (0,52) at nb=1024 — +13% wall, +15 GB peak (81 GB of 186 GB).
+    When a GW input deck (``args.sigma_deck``) explicitly names ``number_bands``
+    (or ``number_bands_chi`` / ``number_bands_sigma``) and ``--fit-window`` is
+    not set, cap the conduction top at ``min(wfn.nbands, deck_nb)`` (floored by
+    ``n_val + sigma_ncond`` if set) so inline ``do_preprocessing`` and
+    ``interp-points -i lorrax.in`` do not sweep/refine hundreds of unused bands
+    above ``number_bands`` in ``WFN.h5``.  Without a deck (or without an
+    explicit band count in the deck), the default remains the full WFN band
+    count, which is a safe superset.
     """
     n_val = int(wfn.nelec)
-    return n_val, max(0, int(wfn.nbands) - n_val)
+    nb_top = int(wfn.nbands)
+    deck = getattr(args, "sigma_deck", None)
+    if deck is not None and getattr(args, "fit_window", None) is None:
+        from gw.gw_config import _DECK_NAMED_KEYS
+        named = deck.get(_DECK_NAMED_KEYS)
+        band_keys = ("number_bands", "nband", "number_bands_chi", "number_bands_sigma")
+        has_explicit_nb = (named is None) or any(k in named for k in band_keys)
+        if has_explicit_nb:
+            deck_nb = deck.get("nband") or deck.get("number_bands")
+            if deck_nb is not None and int(deck_nb) > 0:
+                sigma_nc = getattr(args, "sigma_ncond", None)
+                floor_nb = (n_val + int(sigma_nc)) if sigma_nc is not None else n_val
+                nb_top = min(nb_top, max(int(deck_nb), int(floor_nb)))
+    return n_val, max(0, nb_top - n_val)
 
 
 def _resolve_deck(args) -> tuple[dict | None, str]:
@@ -698,8 +713,8 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     occupied band, so the c×c' pairs Σ reads are weighted too.
     """
     _load_deps()
-    n_val, n_cond = _resolve_sigma_window(args, wfn)
     resolve_sigma_ncond(args, wfn, log.info)
+    n_val, n_cond = _resolve_sigma_window(args, wfn)
     left_range, right_range, range_label = prune_band_ranges(
         args, n_val, n_cond)
     if windows is not None:      # the density start: the occupied bands alone
@@ -1032,8 +1047,8 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
-    n_val, n_cond = _resolve_sigma_window(args, wfn)
     resolve_sigma_ncond(args, wfn, log.debug)
+    n_val, n_cond = _resolve_sigma_window(args, wfn)
     prune_left_init, prune_right_init, _ = prune_band_ranges(args, n_val, n_cond)
     # Compute full-BZ (cells, miller, live, g_bounds) ONCE and reuse across
     # refine_policy, build_kmeans_memory_plan, keep_face_bands, and prepare_refine_context.

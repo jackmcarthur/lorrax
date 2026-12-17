@@ -1078,7 +1078,8 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
 
 
 def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
-               near=None, sizes=None, lowered_from=None, kept=None, miller=None, live=None) -> FaceBands:
+               near=None, sizes=None, lowered_from=None, kept=None, miller=None, live=None,
+               card_bytes: float | None = None) -> FaceBands:
     """Sketch the band windows and read the carried bands (``refine_sketch``) for the face step.
 
     Supports:
@@ -1169,21 +1170,59 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
             " (TRS IBZ rows)" if stored_is_trs_ibz else (" (row-sharded)" if use_sharded else ""))
         intake = f"band-sharded chunks of the file{tag}, mixed on the devices" + not_kept
     else:
-        def load_k(k):
-            return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)], bispinor=is_curr, bispinor_lift=lift)[0]
+        import jax
+        from wfn_loader import WfnLoader
 
-        def load_k_chunk(k, lo, hi):
-            return _load_host_free_dev(wfn, bands=(h0 + int(lo), h0 + int(hi)), k=[int(k)],
-                                       bispinor=is_curr, bispinor_lift=lift)[0]
-
-        # Use band-chunked unfolded loading when one full k exceeds 512 MiB host RAM (defeats T8 64 GB OOM!)
+        rep_bytes = nk * (n_sk + len(bands)) * ns * ng * 16
+        use_sharded = int(mesh.devices.size) > 1 and rep_bytes > keep_host_budget_bytes()
         one_k_bytes = (h1 - h0) * ns * ng * 16
-        carried = spread_mixed(
-            load_k, blocks, bands, nk, (h1 - h0, ns, ng), mesh,
-            load_k_chunk=load_k_chunk if one_k_bytes > (512 << 20) else None,
+        # Real WfnLoader supports collective PHDF5 reads + on-device symmetry unfolding for any full-BZ
+        # k-list.  Route multi-process or large unfolded loads through mix_band_chunks so all P GPUs read
+        # unique IBZ parents once, unfold on GPU, mix via cuBLAS, and bound host RAM to O(1/P) when sharded.
+        use_collective_unfold = isinstance(wfn, WfnLoader) and (
+            use_sharded or one_k_bytes > (512 << 20) or int(jax.process_count()) > 1
         )
-        intake = ("each process the window of its own k (unfolded by the loader), mixed on its device"
-                  + f" ({why_unfolded})" + not_kept)
+        if use_collective_unfold:
+            from common.wfn_layout import band_sphere_spec
+            spec = band_sphere_spec()
+
+            def load_unfolded(lo, hi, rows):
+                kw = dict(bands=(int(lo), int(hi)), k=tuple(int(r) for r in rows), sharding=spec)
+                if is_curr:
+                    kw.update(bispinor=True, bispinor_lift=lift)
+                return wfn.load(**kw)
+
+            m_mat = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
+            carried = mix_band_chunks(load_unfolded, m_mat, h0, range(nk), ns, ng, mesh, sharded=use_sharded)
+            if use_sharded:
+                carried = carried.with_exact_dedup(
+                    n_sk, unique_bands, judged_in_unique, occ_in_unique, occ_in_judged=occ_in_judged,
+                )
+            tag = " (unfolded on devices, row-sharded)" if use_sharded else " (unfolded on devices)"
+            intake = f"band-sharded chunks of the file{tag}, mixed on the devices ({why_unfolded})" + not_kept
+        else:
+            def load_k(k):
+                return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)], bispinor=is_curr, bispinor_lift=lift)[0]
+
+            def load_k_chunk(k, lo, hi):
+                return _load_host_free_dev(wfn, bands=(h0 + int(lo), h0 + int(hi)), k=[int(k)],
+                                           bispinor=is_curr, bispinor_lift=lift)[0]
+
+            # Use band-chunked unfolded loading when one full k exceeds 512 MiB host RAM, and row-sharded
+            # ShardedCarriedBands whenever replicated host storage would exceed keep_host_budget_bytes().
+            carried = spread_mixed(
+                load_k, blocks, unique_bands if use_sharded else bands, nk, (h1 - h0, ns, ng), mesh,
+                load_k_chunk=load_k_chunk if one_k_bytes > (512 << 20) else None,
+                card_bytes=card_bytes,
+                sharded=use_sharded,
+            )
+            if use_sharded:
+                carried = carried.with_exact_dedup(
+                    n_sk, unique_bands, judged_in_unique, occ_in_unique, occ_in_judged=occ_in_judged,
+                )
+            sh_tag = ", row-sharded" if use_sharded else ""
+            intake = (f"each process the window of its own k (unfolded by the loader), mixed on its device{sh_tag}"
+                      + f" ({why_unfolded})" + not_kept)
 
     # Separate pure-TRS IBZ storage unfolding (storage_trs_meta) from TRS q-reduction + TRIM pairing (trs_k_meta):
     # on a pure-TRS IBZ file with an odd --refine-sketch, carried holds only nk_ibz rows and MUST still be
@@ -1823,7 +1862,8 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         miller=miller, live=live_b, g_bounds=g_bounds)
     face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
                       n_occ_rel=n_occ_rel, kvecs_full=kvecs_full, cells=cells, n_points=int(n_points), near=near,
-                      sizes=sizes, lowered_from=lowered_from, kept=kept, miller=miller, live=live_b)
+                      sizes=sizes, lowered_from=lowered_from, kept=kept, miller=miller, live=live_b,
+                      card_bytes=card)
     from .refine_sketch import pairs_per_point
     face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
                                            int(n_points))

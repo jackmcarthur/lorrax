@@ -681,6 +681,15 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
                       and not context["z_outer"] and int(context["nz"]) > 1)
     use_rk_x0 = bool(context.get("use_rational_x0", False)
                      and not context["z_outer"] and int(context["nz"]) > 1 and physical)
+    if use_rk_x0:
+        if memory.run():
+            room_rk = int(agreed_chunk(int(memory.room(bucketed=False))))
+            rk_budget = min(1 << 30, max(0, room_rk // 6))
+        else:
+            rk_budget = 1 << 30
+    else:
+        rk_budget = 0
+    rk_anchors_by_units: dict[int, int] = {}
     if rank:
         if use_2level:
             from .bse_gmres import _get_block_deflation_arnoldi
@@ -741,9 +750,13 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
         seed = seed_program.lower(probes, psi("psi_c_X", sh.psi_x),
                                   psi("psi_v_X", sh.psi_x), abstract(dq["V_q0"]),
                                   *seed_args).compile()
-        # Match runtime (x0, r0, r0_valid[, x0_sq]) pytree when Rational-Krylov x0 is active.
-        rhs_bytes = 32*chunk*nc*nv*nk//p
-        rk_fits = bool(use_rk_x0 and rhs_bytes <= (1 << 30))
+        # Match runtime (x0, r0, r0_valid[, x0_sq]) pytree when Rational-Krylov x0 is active,
+        # locking max_anc with the same room_rk // 6 budget used in _solve_blocks so runtime
+        # never flips between RK and non-RK pytrees across chunks/q.
+        rhs_bytes = max(1, (32 * chunk * nc * nv * nk) // p)
+        max_anc_u = min(6, rk_budget // rhs_bytes) if use_rk_x0 else 0
+        rk_anchors_by_units[int(units)] = int(max_anc_u)
+        rk_fits = bool(use_rk_x0 and max_anc_u >= 1)
         if rk_fits:
             r0_valid_s = jax.ShapeDtypeStruct((), jnp.bool_, sharding=NamedSharding(mesh, P()))
             x0_sq_s = rhs if slope else None
@@ -826,6 +839,7 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
             minimum=1, stage="BSE automatic probe block")
         units, price = choice.chunk, choice.price
     context["locked_batch_size"] = int(batch_by_units.get(int(units), 1))
+    context["locked_rk_max_anchors"] = int(rk_anchors_by_units.get(int(units), 0))
     memory.book(memory.priced(price, "compiled ladder block and response carries", increment=True),
                 stage="bse.probe_block")
     from common.log import get_logger as _get_logger
@@ -1524,6 +1538,7 @@ def sweep_q_wedge(
                     include_W=include_w)
     moment_actions = None
     locked_b_size = int(gmres_batch_size) if gmres_batch_size is not None else None
+    locked_rk_max_anchors: int | None = None
     data = _psi_at_rest_2d(data, mesh_xy)
     check_wbse_memory_limit(
         data, mesh_xy, include_w=include_w,
@@ -1565,7 +1580,7 @@ def sweep_q_wedge(
         return q, dq, solve_dq, diag_hq
 
     def _solve_blocks(iq, q, dq, solve_dq, diag_hq, z_items):
-        nonlocal probe_planned, locked_b_size, moment_actions
+        nonlocal probe_planned, locked_b_size, locked_rk_max_anchors, moment_actions
         from .bse_gmres import (
             RationalKrylovPredictor, _broadcast_rank0_host, _put_replicated,
             apply_2level_deflated_precond, build_ra_split_block_seeds,
@@ -1606,6 +1621,8 @@ def sweep_q_wedge(
             probe_chunk_plan(plan_ctx)
             if locked_b_size is None and "locked_batch_size" in plan_ctx:
                 locked_b_size = int(plan_ctx["locked_batch_size"])
+            if locked_rk_max_anchors is None and "locked_rk_max_anchors" in plan_ctx:
+                locked_rk_max_anchors = int(plan_ctx["locked_rk_max_anchors"])
             probe_planned = True
         # Walk dense z in farthest-first anchor order on q_outer multi-z sweeps so
         # Rational-Krylov x0 recycling gets well-spread anchors immediately.
@@ -1709,19 +1726,22 @@ def sweep_q_wedge(
                                   W_tile, resids, iters)
                 continue
             # Memory-guarded Rational-Krylov x0 + analytic-r0 predictor for multi-z q_outer solves.
+            # Lock max_anc once (or reuse plan_probes' decision) so room drift across chunks/q
+            # never flips the GMRES input pytree and triggers redundant recompilations.
             rk_pred = None
             if use_rational_x0 and not z_outer and len(z_walk) > 1 and physical:
-                from lxkit import memory as _lx_memory
-                rhs_bytes = max(1, (32 * block_w * nc_q * nv_q * nk_q) // p_tot)
-                if _lx_memory.run():
-                    from runtime.aot_memory import agreed_chunk
-                    room_rk = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
-                    budget_rk = min(1 << 30, max(0, room_rk // 6))
-                else:
-                    budget_rk = 1 << 30
-                max_anc = min(6, budget_rk // rhs_bytes)
-                if max_anc >= 1:
-                    rk_pred = RationalKrylovPredictor(rhs, max_anchors=max_anc)
+                if locked_rk_max_anchors is None:
+                    from lxkit import memory as _lx_memory
+                    rhs_bytes = max(1, (32 * block_w * nc_q * nv_q * nk_q) // p_tot)
+                    if _lx_memory.run():
+                        from runtime.aot_memory import agreed_chunk
+                        room_rk = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
+                        budget_rk = min(1 << 30, max(0, room_rk // 6))
+                    else:
+                        budget_rk = 1 << 30
+                    locked_rk_max_anchors = int(min(6, budget_rk // rhs_bytes))
+                if locked_rk_max_anchors >= 1:
+                    rk_pred = RationalKrylovPredictor(rhs, max_anchors=locked_rk_max_anchors)
             for wi, (iz, z) in enumerate(z_walk):
                 if use_2level:
                     defl_cur = defl_q
@@ -2528,6 +2548,31 @@ def compute_wc_qwedge(
         return bool(omit_z0_req and complex(z_val) == 0.0
                     and chunk == n_pad and (16 * n_pad * n_pad <= (128 << 20)))
 
+    def _total_solve_units(c_width: int) -> int:
+        n_blk = max(1, (nlog + max(1, int(c_width)) - 1) // max(1, int(c_width)))
+        return max(1, nq * (n_blk * len(dense_z_indices) + len(line_set)))
+
+    import time as _time
+    from common import timing as _timing
+    from common.progress import LoopProgress
+
+    tel = {"times": {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
+                     "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0},
+           "r_keep_by_q": {}}
+    n_solved_z = len(solved_z_indices)
+    z_desc = (
+        f"{len(dense_z_indices)} dense + {len(line_set)} line z"
+        if line_set else f"{n_solved_z} z"
+    )
+    stage_title = (
+        f"ladder W_BSE body ({nq} q x {z_desc}, N_mu={nlog})" if include_w
+        else f"RPA resolvent W body ({nq} q x {z_desc}, N_mu={nlog})"
+    )
+    bar_steps = _total_solve_units(chunk)
+    lp = LoopProgress(bar_steps, title=stage_title, item_name="solve",
+                      max_updates=min(12, max(bar_steps, 1)),
+                      max_interval_s=20.0).start()
+
     def plan_probes(context):
         nonlocal chunk
         # Reserve the full future result even though first-q planning happens
@@ -2546,6 +2591,8 @@ def compute_wc_qwedge(
         chunk = _plan_probe_chunk(context, probe_chunk, n_pad=n_pad,
             carry_bytes=(bank_fields+1)*face,
             stack_bytes=stack_fields*face)
+        if hasattr(lp, "retarget"):
+            lp.retarget(_total_solve_units(chunk))
 
     def _on_result(iq, q, iz, z, c0, n_real, W_tile, resids, its, fields=None):
         tiles[iz][iq] = _accumulate_columns(
@@ -2553,8 +2600,14 @@ def compute_wc_qwedge(
         resid[iz, iq, c0:c0 + n_real] = np.asarray(gather_to_host(resids))[:n_real]
         iters[iz, iq, c0:c0 + n_real] = np.asarray(gather_to_host(its))[:n_real]
         solved_cols_mask[iz, iq, c0:c0 + n_real] = True
-        progress.update(iz, iq, c0, n_real, iters[iz, iq, c0:c0 + n_real],
-                        resid[iz, iq, c0:c0 + n_real], chunk)
+        it_blk = iters[iz, iq, c0:c0 + n_real]
+        res_blk = resid[iz, iq, c0:c0 + n_real]
+        progress.update(iz, iq, c0, n_real, it_blk, res_blk, chunk)
+        n_blk = max(1, (nlog + max(1, int(chunk)) - 1) // max(1, int(chunk)))
+        blk_tag = f" blk {int(c0) // max(1, int(chunk)) + 1}/{n_blk}" if n_blk > 1 else ""
+        lp.step(note=(f"q {iq + 1}/{nq} z {iz + 1}/{nz}{blk_tag} · "
+                      f"it {float(it_blk.mean()):.1f}/{int(it_blk.max())} · "
+                      f"{float(res_blk.max()):.1e}"))
         for name, value in (fields or {}).items():
             if name in moment_tiles:
                 moment_tiles[name][iq] = _accumulate_columns(
@@ -2571,6 +2624,9 @@ def compute_wc_qwedge(
         resid[iz, iq, :r_active] = res_h
         iters[iz, iq, :r_active] = it_h
         solved_cols_mask[iz, iq, :r_active] = True
+        lp.step(note=(f"q {iq + 1}/{nq} line z {iz + 1}/{nz} r={int(r_active)} · "
+                      f"it {float(it_h.mean()):.1f}/{int(it_h.max())} · "
+                      f"{float(res_h.max()):.1e}"))
 
     def _on_line_even(iq, iz, even_ratio):
         rad_even[iz, iq] = float(even_ratio)
@@ -2599,27 +2655,6 @@ def compute_wc_qwedge(
             NamedSharding(mesh_xy, P(None, "x", "y")))
         _assert_pad_block_is_zero(value, nlog)
         return value
-
-    import time as _time
-    from common import timing as _timing
-    from common.progress import LoopProgress
-
-    tel = {"times": {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
-                     "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0},
-           "r_keep_by_q": {}}
-    n_solved_z = len(solved_z_indices)
-    z_desc = (
-        f"{len(dense_z_indices)} dense + {len(line_set)} line z"
-        if line_set else f"{n_solved_z} z"
-    )
-    stage_title = (
-        f"ladder W_BSE body ({nq} q x {z_desc}, N_mu={nlog})" if include_w
-        else f"RPA resolvent W body ({nq} q x {z_desc}, N_mu={nlog})"
-    )
-    bar_steps = nz if on_z is not None else nq
-    bar_item = "frequency" if on_z is not None else "q-point"
-    lp = LoopProgress(bar_steps, title=stage_title, item_name=bar_item,
-                      max_updates=min(12, max(bar_steps, 1))).start()
 
     def _close_z_row(iz, z_val):
         row = tiles[iz]
@@ -2682,9 +2717,6 @@ def compute_wc_qwedge(
                 moment_fields.clear()
         else:
             on_z(iz, z, wc_z, resid[iz], iters[iz])
-        it_z = iters[iz, :, :nlog]
-        res_z = resid[iz, :, :nlog]
-        lp.step(note=f"z {iz + 1}/{nz} · iters {float(it_z.mean()):.1f}/{int(it_z.max())} · res {float(res_z.max()):.2e}")
 
     def _step_q_bar(iq):
         m_q = solved_cols_mask[:, iq, :]
@@ -2693,8 +2725,11 @@ def compute_wc_qwedge(
         rk = tel["r_keep_by_q"].get(iq)
         dr = int(tel.get("deflation_rank", 0))
         d_txt = f" · defl {rk}/{dr}" if (rk is not None and dr > 0) else ""
-        lp.step(note=(f"q {iq + 1}/{nq}{d_txt} · iters "
-                      f"{float(it_q.mean()):.1f}/{int(it_q.max())} · res {float(res_q.max()):.2e}"))
+        if "log" in globals():
+            log.debug(
+                f"  q {iq + 1}/{nq} done{d_txt} · iters "
+                f"{float(it_q.mean()):.1f}/{int(it_q.max())} · res {float(res_q.max()):.2e}"
+            )
 
     def _on_q_done(iq, q):
         v_q = v_by_q.pop(iq, None) if route == "lift" else None

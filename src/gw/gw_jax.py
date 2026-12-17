@@ -631,82 +631,89 @@ def _run_do_preprocessing_if_needed(
     rec_c = None
     rec_cc = None
     rec_ob = None
+    _need_any = bool(
+        pre_plan.need_interp_points_charge
+        or pre_plan.need_interp_points_current
+        or pre_plan.need_onebody_groups
+    )
 
-    if pre_plan.need_interp_points_charge:
-        from centroid.kmeans_cli import run_interp_points_in_process
-        rec_c = run_interp_points_in_process(
-            input_file=config.input_file,
-            output_dir=config.input_dir,
-            wfn=wfn,
-            mesh=mesh_xy,
-            density_mode="scalar",
-        )
-        c_path = rec_c["path"]
-        ran_any = True
-        emit_milestone(
-            f"Built {os.path.basename(c_path)} ({int(rec_c['n_points'])} points)",
-            elapsed_s=float(rec_c.get("elapsed_s", 0.0)),
-        )
+    if _need_any:
+        with timing.section("gw_jax.preprocessing"):
+            if pre_plan.need_interp_points_charge:
+                from centroid.kmeans_cli import run_interp_points_in_process
+                rec_c = run_interp_points_in_process(
+                    input_file=config.input_file,
+                    output_dir=config.input_dir,
+                    wfn=wfn,
+                    mesh=mesh_xy,
+                    density_mode="scalar",
+                )
+                c_path = rec_c["path"]
+                ran_any = True
+                emit_milestone(
+                    f"Built {os.path.basename(c_path)} ({int(rec_c['n_points'])} points)",
+                    elapsed_s=float(rec_c.get("elapsed_s", 0.0)),
+                )
 
-    if pre_plan.need_interp_points_current:
-        from centroid.kmeans_cli import run_interp_points_in_process
-        rec_cc = run_interp_points_in_process(
-            input_file=config.input_file,
-            output_dir=config.input_dir,
-            wfn=wfn,
-            mesh=mesh_xy,
-            density_mode="current",
-        )
-        cc_path = rec_cc["path"]
-        ran_any = True
-        emit_milestone(
-            f"Built {os.path.basename(cc_path)} ({int(rec_cc['n_points'])} points)",
-            elapsed_s=float(rec_cc.get("elapsed_s", 0.0)),
-        )
+            if pre_plan.need_interp_points_current:
+                from centroid.kmeans_cli import run_interp_points_in_process
+                rec_cc = run_interp_points_in_process(
+                    input_file=config.input_file,
+                    output_dir=config.input_dir,
+                    wfn=wfn,
+                    mesh=mesh_xy,
+                    density_mode="current",
+                )
+                cc_path = rec_cc["path"]
+                ran_any = True
+                emit_milestone(
+                    f"Built {os.path.basename(cc_path)} ({int(rec_cc['n_points'])} points)",
+                    elapsed_s=float(rec_cc.get("elapsed_s", 0.0)),
+                )
 
-    if pre_plan.need_onebody_groups:
-        from psp.get_onebody_mtxels import run_onebody_in_process
-        all_req_groups = pre_plan.required_onebody_groups or tuple(
-            c.key.split(".", 1)[1]
-            for c in pre_plan.checks
-            if c.key.startswith("onebody.") and c.disk_status is not DiskStatus.NOT_NEEDED
-        )
-        # Always pass the union of already-valid groups in onebody.h5 and all
-        # required/missing groups so atomic SlabIO(mode="w") rebuilds (e.g.
-        # upgrading a G0W0 onebody.h5 with /kin_ion+/dipole to QSGW by adding
-        # /parallel_transport) never silently truncate existing groups, while
-        # respecting need_hall gating (never forcing /hall on metals, DFT+U,
-        # or x_only).
-        _ob_order = ("kin_ion", "dipole", "parallel_transport", "hall")
-        _existing_valid = set(getattr(pre_plan, "existing_onebody_groups", ()) or ())
-        if not bool(config.bispinor):
-            _existing_valid.discard("hall")
-        _ob_union = tuple(
-            c for c in _ob_order
-            if c in _existing_valid or c in all_req_groups or c in pre_plan.need_onebody_groups
-        )
-        ob_target = (
-            pre_plan.resolved_onebody_path
-            or os.path.join(config.input_dir, ONEBODY_FILENAME)
-        )
-        rec_ob = run_onebody_in_process(
-            config=config_probe,
-            input_file=config.input_file,
-            out_path=ob_target,
-            wfn=wfn,
-            sym=sym,
-            mesh=mesh_xy,
-            components=_ob_union,
-            with_hall=("hall" in _ob_union),
-            sys_dim=int(config.sys_dim),
-            log_fn=print0,
-        )
-        ob_path = rec_ob.out_path
-        ran_any = True
-        emit_milestone(
-            f"Built {os.path.basename(ob_path)} ({', '.join(rec_ob.components_written)})",
-            elapsed_s=float(rec_ob.elapsed_s),
-        )
+            if pre_plan.need_onebody_groups:
+                from psp.get_onebody_mtxels import run_onebody_in_process
+                all_req_groups = pre_plan.required_onebody_groups or tuple(
+                    c.key.split(".", 1)[1]
+                    for c in pre_plan.checks
+                    if c.key.startswith("onebody.") and c.disk_status is not DiskStatus.NOT_NEEDED
+                )
+                # Always pass the union of already-valid groups in onebody.h5 and all
+                # required/missing groups so atomic SlabIO(mode="w") rebuilds (e.g.
+                # upgrading a G0W0 onebody.h5 with /kin_ion+/dipole to QSGW by adding
+                # /parallel_transport) never silently truncate existing groups, while
+                # respecting need_hall gating (never forcing /hall on metals, DFT+U,
+                # or x_only).
+                _ob_order = ("kin_ion", "dipole", "parallel_transport", "hall")
+                _existing_valid = set(getattr(pre_plan, "existing_onebody_groups", ()) or ())
+                if not bool(config.bispinor):
+                    _existing_valid.discard("hall")
+                _ob_union = tuple(
+                    c for c in _ob_order
+                    if c in _existing_valid or c in all_req_groups or c in pre_plan.need_onebody_groups
+                )
+                ob_target = (
+                    pre_plan.resolved_onebody_path
+                    or os.path.join(config.input_dir, ONEBODY_FILENAME)
+                )
+                rec_ob = run_onebody_in_process(
+                    config=config_probe,
+                    input_file=config.input_file,
+                    out_path=ob_target,
+                    wfn=wfn,
+                    sym=sym,
+                    mesh=mesh_xy,
+                    components=_ob_union,
+                    with_hall=("hall" in _ob_union),
+                    sys_dim=int(config.sys_dim),
+                    log_fn=print0,
+                )
+                ob_path = rec_ob.out_path
+                ran_any = True
+                emit_milestone(
+                    f"Built {os.path.basename(ob_path)} ({', '.join(rec_ob.components_written)})",
+                    elapsed_s=float(rec_ob.elapsed_s),
+                )
 
     if report is not None:
         report._preprocessing_checks = preprocessing_summary_checks(
