@@ -601,6 +601,15 @@ def choose_sigma_subtile_plan(
 
         if _force_subtile_2d is None and _force_pole_slabs is None and str(mesh_platform(mesh_xy)).upper() == "CPU":
             return None
+        _n_rmu = int(face_shape[2])
+        _lr0 = max(1, _n_rmu // int(mesh_xy.shape["x"]))
+        _lc0 = max(1, _n_rmu // int(mesh_xy.shape["y"]))
+        if _lr0 < 2 and _lc0 < 2:
+            return None
+        if _force_pole_slabs is not None and _force_subtile_2d is None and (
+            is_tangential_synth or static or _lr0 < 2 or min(_lr0, int(_force_pole_slabs)) <= 1
+        ):
+            return None
         kgrid_t, sizes_d, g_tables, w_tables, backend, local_rows, local_cols = _sigma_table_setup(
             k_unfold_plan, q_wedge, face_shape, face_band_extent, mesh_xy, kgrid, static=static)
         n_rmu, ns, px, py = sizes_d["n_rmu"], sizes_d["ns"], sizes_d["px"], sizes_d["py"]
