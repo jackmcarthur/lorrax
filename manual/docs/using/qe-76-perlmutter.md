@@ -1,11 +1,26 @@
 # Quantum ESPRESSO 7.6 GPU on Perlmutter
 
-Shared GPU build of Quantum ESPRESSO 7.6 (`louiegroup_qe7.6_env`) on NERSC Perlmutter (`m4598`) with accelerated exact exchange, multi-GPU large-band `ParO` NSCF, and the noncollinear SOC GGA fix.
+Optional Perlmutter GPU build of Quantum ESPRESSO 7.6 (`louiegroup_qe7.6_env`, `m4598`) with `cuSOLVERMp` large-band NSCF, GPU exact-exchange fixes, and the noncollinear SOC GGA fix.
 {: .page-summary }
+
+Standard Quantum ESPRESSO workflows work perfectly well with LORRAX. For Perlmutter GPU users (`m4598`), we also provide an improved GPU module (`louiegroup_qe7.6_env`) that uses NVIDIA `cuSOLVERMp` routines to accelerate large-band NSCF calculations, fixes several GPU exact-exchange (EXX) bottlenecks and bugs, and repairs QE's noncollinear SOC GGA bug. Because LORRAX recommends exact bands with `band_extrapolation = true` rather than stochastic pseudobands ([For BerkeleyGW users](berkeleygw-users.md#concepts)), fast large-band NSCF is especially valuable on large supercells.
+
+After `pw.x`, use [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x`: it converts QE wavefunctions much faster and stripes the resulting `WFN.h5` cleanly for parallel GW I/O.
+
+## Measured Perlmutter speedups {: #benchmarks }
+
+Compared against stock Quantum ESPRESSO 7.6 GPU on NERSC Perlmutter (particularly large-band NSCF and hybrid exact-exchange workloads):
+
+| Workload | Stock QE 7.6 GPU | `louiegroup_qe7.6_env` | Speedup |
+|---|---:|---:|---:|
+| **Si₈ NSCF** (`nbnd = 2,000`, 1 GPU node) | `102.3 s` (`david` + ScaLAPACK) | **`24.1 s`** (`paro` + `cuSOLVERMp` + `PW_INIT`) | **`4.25×`** |
+| **NiO AFM-II SOC HSE06 NSCF** (`nbnd = 1,200`, 1 GPU node) | `388.2 s` (`vexx`: `332.9 s`) | **`45.1 s`** (`vexx`: **`6.4 s`**) | **`8.6×` total — `52×` faster exact exchange** |
+| **NiO AFM-II SOC HSE06 SCF** (`nbnd = 48`, 1 GPU node) | `147.1–205+ s` | **`124.1 s`** | **`1.2–1.7×`** |
+| **MoS₂ 8×8 NSCF** (`nbnd = 20,100`, 4 GPU nodes, 80 GB) | OOM / 2 GiB `davcio` crash (`500+ s`/diag) | **`~20 min/kpt`** (`21–29 s`/diag `cuSOLVERMp` + `StreamWFC`) | **Enables run (`~15–20×` diag)** |
 
 ## Boilerplate run script {: #boilerplate }
 
-On Perlmutter (`m4598` access), load `louiegroup_qe7.6_env` directly—it already loads `PrgEnv-nvidia`, `cray-hdf5-parallel`, `cray-fftw`, and `nccl`, adds `pw.x`, `pw2bgw.x`, `pp.x`, `bands.x`, and `projwfc.x` to `PATH`, exports `LIBSCI_OPT_PZHEEVD=0`, and sets `OMP_NUM_THREADS=16`.
+Loading `louiegroup_qe7.6_env` automatically loads `PrgEnv-nvidia`, `cray-hdf5-parallel`, `cray-fftw`, and `nccl`, adds `pw.x`, `pw2bgw.x`, `pp.x`, `bands.x`, and `projwfc.x` to `PATH`, exports `LIBSCI_OPT_PZHEEVD=0`, and sets `OMP_NUM_THREADS=16`.
 
 For standard PBE / PBE+SOC SCF, relaxations, and moderate NSCF (`nbnd <= 1,500`), this boilerplate Slurm script is all you need:
 
@@ -109,14 +124,3 @@ On insulators (`occupations = 'fixed'`) with `-nb 1`, occupied-only `exxbuff` bu
 - **`K_POINTS gamma` on GPU:** Always pass `-ndiag 1` for $\Gamma$-only GPU runs (upstream QE 7.6 has a stock GPU bug in `protate_wfc_gamma` for `-ndiag > 1`). Explicit $\bk$-point grids work cleanly with `-ndiag 4` or `-ndiag 16`.
 - **Noncollinear SOC GGA fix (always on):** Whenever `lspinorb = .true.`, this build replaces stock QE's fixed-axis collinear GGA shortcut with the general noncollinear GGA path (`1.1–1.6 meV/cell` shift even in the collinear limit; opt out with `QE_SOC_GENERAL_GGA=0` only when reproducing stock QE).
 - **Other fixes always active:** Fix F9 degenerate $\bG$-shell remapping in `read_rhog` (`from_scratch` `nscf` after `scf`), Cray LibSci OpenMP ABI and `LIBSCI_OPT_PZHEEVD=0` deadlock fixes, and GPU EXX fixes (`exxinit_gpu` noncollinear D2H hoist, $O(N)$ `egrp_pairs`, per-$\bk$ ACE `xi_d` cache, `aceinit0` host-RAM fix).
-
-## Measured Perlmutter speedups {: #benchmarks }
-
-Before and after against stock Quantum ESPRESSO 7.6 GPU on NERSC Perlmutter A100 nodes:
-
-| Workload | Stock QE 7.6 GPU | `louiegroup_qe7.6_env` | Speedup |
-|---|---:|---:|---:|
-| **Si₈ 50 Ry NSCF** (`nbnd = 2,000`, 1 node / 4×A100) | `102.3 s` (`david` + ScaLAPACK) | **`24.1 s`** (`paro` + `cuSOLVERMp` + `PW_INIT`) | **`4.25×`** |
-| **NiO AFM-II SOC HSE06 NSCF** (`nbnd = 1,200`, 1 node / 4×A100) | `388.2 s` (`vexx`: `332.9 s`) | **`45.1 s`** (`vexx`: `6.4 s`, `EXX_BLOCK_MB=128 EXX_FUSE=1`) | **`8.61×`** (`52×` `vexx`) |
-| **NiO AFM-II SOC HSE06 SCF** (`nbnd = 48`, 1 node / 4×A100) | `147.1–205+ s` | **`124.1 s`** (`EXX_BLOCK_MB=128 EXX_FUSE=1`) | **`1.2–1.7×`** |
-| **MoS₂ 8×8 80 Ry NSCF** (`nbnd = 20,100`, 4 nodes / 16×A100-80G) | OOM / 2 GiB `davcio` crash (`500+ s`/diag) | **`~20 min/kpt`** (`21–29 s`/diag `cuSOLVERMp` + `StreamWFC`) | **Enables run (`~15–20×` diag)** |
