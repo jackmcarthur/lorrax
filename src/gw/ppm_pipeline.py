@@ -1283,6 +1283,11 @@ def compute_ppm_sigma_pipeline(
             ppm = dataclasses.replace(
                 ppm, n_nodes_static=int(getattr(quad, "node_count", 0))
             )
+            if consume_ppm and hl_zeta_source is not None and hasattr(hl_zeta_source, "close"):
+                try:
+                    hl_zeta_source.close()
+                except Exception as exc:
+                    log.debug(f"  [hl_ppm] close live ZetaG after pole build failed: {exc}")
             _maybe_release_v_after_fit()
         else:
             q_neg = None

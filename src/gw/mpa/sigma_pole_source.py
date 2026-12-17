@@ -218,21 +218,13 @@ class _SpilledPole4DSubtileSource:
         if bundle is None:
             return passthrough
         sh_4d, spills = bundle
-        if len(spills) == 1:
-            return _q_host_spill_subtile_2d(
-                spills[0], rs, S_mu, cs, S_nu, sh_4d, consume=bool(consume))
-        parts = []
-        try:
-            for sp in spills:
-                parts.append(
-                    _q_host_spill_subtile_2d(
-                        sp, rs, S_mu, cs, S_nu, sh_4d, consume=bool(consume))
-                )
-            return _concat_p_axis_4d_program(self.mesh_xy)(tuple(parts))
-        finally:
-            for pt in parts:
-                if isinstance(pt, jax.Array) and not pt.is_deleted():
-                    pt.delete()
+        return _stack_staged_p_axis_4d(
+            self.mesh_xy,
+            len(spills),
+            lambda i: _q_host_spill_subtile_2d(
+                spills[i], rs, S_mu, cs, S_nu, sh_4d, consume=bool(consume),
+            ),
+        )
 
     def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
                         include_odd: bool = True, consume: bool = False):
@@ -1306,21 +1298,72 @@ class MemoryPoleSource:
         return take(self.Omega), take(self.B), B_odd
 
 
+@lru_cache(maxsize=16)
+def _alloc_p_axis_4d_from_first_program(mesh_xy, n_p: int):
+    """Allocate ``(n_p, n_q, S_r, S_c)`` on ``P(None,None,'x','y')`` with slot 0 filled."""
+    np_int = int(n_p)
+    spec_4d = P(None, None, "x", "y")
+    sh_4d = NamedSharding(mesh_xy, spec_4d)
+
+    def _local(first):
+        out = jnp.zeros((np_int, *first.shape[1:]), dtype=first.dtype)
+        return jax.lax.dynamic_update_slice_in_dim(out, first, 0, axis=0)
+
+    smap = jax.shard_map(
+        _local, mesh=mesh_xy, in_specs=spec_4d, out_specs=spec_4d, check_vma=False,
+    )
+    return jax.jit(smap, in_shardings=sh_4d, out_shardings=sh_4d)
+
+
 @lru_cache(maxsize=8)
-def _broadcast_shared_omega_program(mesh_xy):
-    """Broadcast replicated 1D ``omega (n_p,)`` onto the local ``P(None,None,'x','y')`` tile."""
+def _update_p_axis_4d_program(mesh_xy):
+    """Donated in-place write of ``(1, n_q, S_r, S_c)`` into ``(n_p, n_q, S_r, S_c)``."""
     spec_4d = P(None, None, "x", "y")
     sh_4d = NamedSharding(mesh_xy, spec_4d)
     rep = NamedSharding(mesh_xy, P())
 
-    def _local(om_1d, b_loc):
-        return jnp.broadcast_to(om_1d[:, None, None, None], b_loc.shape)
+    def _local(dst, part, p_idx):
+        return jax.lax.dynamic_update_slice_in_dim(dst, part, p_idx, axis=0)
 
     smap = jax.shard_map(
-        _local, mesh=mesh_xy, in_specs=(P(), spec_4d), out_specs=spec_4d,
+        _local, mesh=mesh_xy, in_specs=(spec_4d, spec_4d, P()), out_specs=spec_4d,
         check_vma=False,
     )
-    return jax.jit(smap, in_shardings=(rep, sh_4d), out_shardings=sh_4d)
+    return jax.jit(
+        smap, in_shardings=(sh_4d, sh_4d, rep), out_shardings=sh_4d, donate_argnums=(0,),
+    )
+
+
+def _stack_staged_p_axis_4d(mesh_xy, n_p: int, load_one_fn) -> jax.Array:
+    """Load ``n_p`` single-pole 4D slabs into one ``(n_p, n_q, S_r, S_c)`` with ``(n_p + 1)`` peak."""
+    count = int(n_p)
+    if count <= 0:
+        raise ValueError(f"_stack_staged_p_axis_4d requires n_p >= 1, got {count}")
+    first = load_one_fn(0)
+    if count == 1:
+        return first
+    rep = NamedSharding(mesh_xy, P())
+    dst = None
+    part = None
+    try:
+        dst = _alloc_p_axis_4d_from_first_program(mesh_xy, count)(first)
+        if isinstance(first, jax.Array) and not first.is_deleted():
+            first.delete()
+        first = None
+        upd = _update_p_axis_4d_program(mesh_xy)
+        for idx in range(1, count):
+            part = load_one_fn(idx)
+            dst = upd(dst, part, device_put_process_local_cached(np.int32(idx), rep))
+            if isinstance(part, jax.Array) and not part.is_deleted():
+                part.delete()
+            part = None
+        res = dst
+        dst = None
+        return res
+    finally:
+        for _tmp in (first, part, dst):
+            if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                _tmp.delete()
 
 
 class SharedPoleSource:
@@ -1337,11 +1380,13 @@ class SharedPoleSource:
       objects (``QHostSpill`` or ``QDiskSpill``), each ``(n_q, mu_pad, mu_pad)`` at
       ``P(None, 'x', 'y')`` (``host_staged=True``, ``supports_pole_slice=True``).
 
-    ``Omega`` is NEVER materialized in host RAM or on disk: it is broadcast on device
-    from the ``K`` scalars only for the active ``pole_slice`` and 2D sub-tile.
+    ``Omega`` is NEVER materialized as a 4D array on device, host, or disk: it is
+    passed directly as a 1D replicated ``(n_p,)`` scalar vector ``P()`` consumed
+    natively by :func:`gw.ppm_tau_kernel.build_shared_w_tau`.
     """
 
     supports_pole_slice = True
+    omega_is_scalar = True
     disk_backed = False
 
     def __init__(
@@ -1490,22 +1535,12 @@ class SharedPoleSource:
             out.append((p, ev))
         return tuple(out)
 
-    def _broadcast_omega(self, lo: int, hi: int, b_sub: jax.Array) -> jax.Array:
+    def _scalar_omega(self, lo: int, hi: int) -> jax.Array:
+        """Return 1D replicated ``(hi - lo,)`` float64 pole frequencies at ``P()``."""
         from common.collectives import device_put_process_local
 
         om_slice = np.ascontiguousarray(self.omega_nodes_ry[lo:hi], dtype=np.float64)
-        om_dev = device_put_process_local(om_slice, self._rep_sharding)
-        return _broadcast_shared_omega_program(self.mesh_xy)(om_dev, b_sub)
-
-    def _concat_staged(self, parts: list[jax.Array]) -> jax.Array:
-        if len(parts) == 1:
-            return parts[0]
-        try:
-            return _concat_p_axis_4d_program(self.mesh_xy)(tuple(parts))
-        finally:
-            for pt in parts:
-                if isinstance(pt, jax.Array) and not pt.is_deleted():
-                    pt.delete()
+        return device_put_process_local(om_slice, self._rep_sharding)
 
     def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
                       consume: bool = False, pole_slice=None):
@@ -1516,24 +1551,18 @@ class SharedPoleSource:
         if self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
         lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_row_slab")
-        parts = []
-        b_sub = None
+        b_sub = _stack_staged_p_axis_4d(
+            self.mesh_xy,
+            hi - lo,
+            lambda idx: _q_host_spill_row_slab(
+                self.B[lo + idx], slab_start, slab_rows, self._sharding_4d,
+                consume=bool(consume),
+            ),
+        )
         try:
-            for p in range(lo, hi):
-                parts.append(
-                    _q_host_spill_row_slab(
-                        self.B[p], slab_start, slab_rows, self._sharding_4d,
-                        consume=bool(consume),
-                    )
-                )
-            b_sub = self._concat_staged(parts)
-            parts = []
-            om_sub = self._broadcast_omega(lo, hi, b_sub)
+            om_sub = self._scalar_omega(lo, hi)
             return om_sub, b_sub, None
         except BaseException:
-            for pt in parts:
-                if isinstance(pt, jax.Array) and not pt.is_deleted():
-                    pt.delete()
             if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
                 b_sub.delete()
             raise
@@ -1547,24 +1576,18 @@ class SharedPoleSource:
         if self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
         lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_subtile_2d")
-        parts = []
-        b_sub = None
+        b_sub = _stack_staged_p_axis_4d(
+            self.mesh_xy,
+            hi - lo,
+            lambda idx: _q_host_spill_subtile_2d(
+                self.B[lo + idx], rs, S_mu, cs, S_nu, self._sharding_4d,
+                consume=bool(consume),
+            ),
+        )
         try:
-            for p in range(lo, hi):
-                parts.append(
-                    _q_host_spill_subtile_2d(
-                        self.B[p], rs, S_mu, cs, S_nu, self._sharding_4d,
-                        consume=bool(consume),
-                    )
-                )
-            b_sub = self._concat_staged(parts)
-            parts = []
-            om_sub = self._broadcast_omega(lo, hi, b_sub)
+            om_sub = self._scalar_omega(lo, hi)
             return om_sub, b_sub, None
         except BaseException:
-            for pt in parts:
-                if isinstance(pt, jax.Array) and not pt.is_deleted():
-                    pt.delete()
             if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
                 b_sub.delete()
             raise
@@ -1590,14 +1613,28 @@ class SharedPoleSource:
             om_sub, b_sub, _ = self.read_row_slab(
                 0, local_rows, consume=bool(consume), pole_slice=slice(lo, hi),
             )
-            if consume and hi >= self.n_poles:
-                self.release()
+            if consume:
+                self.release_pole_range(lo, hi)
+                if hi >= self.n_poles:
+                    self.release()
             return om_sub, b_sub, None
         if self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
         b_sub = self.B if (lo, hi) == (0, self.n_poles) else self.B[lo:hi]
-        om_sub = self._broadcast_omega(lo, hi, b_sub)
+        om_sub = self._scalar_omega(lo, hi)
         return om_sub, b_sub, None
+
+    def release_pole_range(self, lo: int, hi: int) -> None:
+        """Progressively free host/disk spills for finished disjoint pole batch ``[lo, hi)``."""
+        from common import collectives as _coll
+
+        if not self.host_staged or not isinstance(self.B, list):
+            return
+        for p in range(max(0, int(lo)), min(len(self.B), int(hi))):
+            sp = self.B[p]
+            if sp is not None:
+                _coll.release_host_spill(sp)
+                self.B[p] = None
 
     def release(self):
         from common import collectives as _coll
@@ -1606,7 +1643,8 @@ class SharedPoleSource:
         self.B = None
         if isinstance(b, (list, tuple)):
             for sp in b:
-                _coll.release_host_spill(sp)
+                if sp is not None:
+                    _coll.release_host_spill(sp)
         elif b is not None:
             _coll.release_host_spill(b)
 

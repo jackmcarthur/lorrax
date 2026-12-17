@@ -1321,13 +1321,17 @@ class ZetaG:
         """Positions in :attr:`shell` of the stored-sphere slots ``sel (Q, j)``."""
         return shell_positions(self.shell_slots, sel)
 
-    def materialize_1q_zeta(self, q_idx: int) -> jax.Array:
+    def materialize_1q_zeta(self, q_idx: int, *, to_host: bool = False):
         """Materialize one q row ``ζ_q(μ, G)`` at ``P(None, ('x','y'), None)`` in packed μ order.
 
         Streams ``ZStore`` one G-tile at a time for a single ``q_idx`` so GPU HBM
-        holds only one ``(1, μ_pad, μ_pad)`` fit factor plus one G-tile, and returns
-        ``(1, μ_pad, ngk_q)`` complex128 with valid columns ``[0, ngk_q)`` (zero-free
-        beyond ``ngk_q``).  Works without requiring ``write_zeta_file = true``.
+        holds only one ``(1, μ_pad, μ_pad)`` fit factor plus one G-tile, and returns:
+          - ``to_host=False`` (default): ``(1, μ_pad, ngk_q)`` complex128 ``jax.Array``
+            filled in-place into one preallocated buffer (zero 2x concat peak).
+          - ``to_host=True``: a host-sharded dict ``{"shards": {dev: ndarray(mu_loc, ngk_q)},
+            "mu_pad": mu_pad, "ng": ngk_q, "sharding": mush_sh}`` so peak GPU HBM stays
+            strictly ``O(N_G^0)`` (1 fit factor + 1 G-tile).
+        Works without requiring ``write_zeta_file = true``.
         """
         from common.collectives import (
             device_put_process_local_cached,
@@ -1347,6 +1351,7 @@ class ZetaG:
             )
 
         ngk_q = int(self.ngk_per_q[q_i])
+        mu_pad = int(st.mu_pad)
         g_tile = int(st.g_tile)
         n_tiles = max(1, (ngk_q + g_tile - 1) // g_tile)
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
@@ -1395,33 +1400,114 @@ class ZetaG:
             if owns_f else self.L_q[q_i : q_i + 1]
         )
         ngk_dev = device_put_process_local_cached(np.int32(ngk_q), rep_sh)
-        parts: list[jax.Array] = []
+        out = None
         try:
-            for t in range(n_tiles):
-                Zt = st.read_tile(t, q_idx=q_i)
-                g0_dev = device_put_process_local_cached(np.int32(t * g_tile), rep_sh)
+            if to_host:
+                ranks = max(1, int(_mesh_size(mesh)))
+                mu_loc = mu_pad // ranks
+                host_shards = {
+                    dev: np.zeros((mu_loc, ngk_q), dtype=np.complex128)
+                    for dev in mesh.local_devices
+                }
+                for t in range(n_tiles):
+                    g0 = t * g_tile
+                    g1 = min(ngk_q, g0 + g_tile)
+                    width = g1 - g0
+                    if width <= 0:
+                        break
+                    Zt = st.read_tile(t, q_idx=q_i)
+                    g0_dev = device_put_process_local_cached(np.int32(g0), rep_sh)
+                    part = None
+                    try:
+                        part = tile_fn(F_1q, Zt, g0_dev, ngk_dev)
+                        _safe_delete_array(Zt)
+                        del Zt
+                        Zt = None
+                        local_data = jax.device_get(
+                            tuple(sh.data for sh in part.addressable_shards)
+                        )
+                        for sh, arr_h in zip(part.addressable_shards, local_data):
+                            host_shards[sh.device][:, g0:g1] = np.asarray(arr_h)[0, :, :width]
+                    finally:
+                        if Zt is not None:
+                            _safe_delete_array(Zt)
+                        if part is not None:
+                            _safe_delete_array(part)
+                return host_shards
+
+            # Single-buffer donated fill on GPU (1x out + 1x tile, zero 2x concat peak).
+            if n_tiles == 1 and ngk_q == g_tile:
+                Zt = st.read_tile(0, q_idx=q_i)
+                g0_dev = device_put_process_local_cached(np.int32(0), rep_sh)
                 try:
-                    part = tile_fn(F_1q, Zt, g0_dev, ngk_dev)
+                    return tile_fn(F_1q, Zt, g0_dev, ngk_dev)
                 finally:
                     _safe_delete_array(Zt)
                     del Zt
-                parts.append(part)
-            # Concatenate tiles and slice to exact ngk_q columns on P(None, ('x', 'y'), None).
-            c_key = ('hl_1q_zeta_cat', _mesh_id(mesh), int(n_tiles), int(ngk_q))
-            cat_fn = _kernel_cache.get(c_key)
-            if cat_fn is None:
-                def _cat_and_slice(*tiles):
-                    full = tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=2)
-                    return jax.lax.slice_in_dim(full, 0, ngk_q, axis=2)
 
-                cat_fn = jax.jit(_cat_and_slice, out_shardings=mush_sh)
-                _kernel_cache[c_key] = cat_fn
-            out = cat_fn(*parts)
-            return out
+            z_key = ('hl_1q_zeta_zero', _mesh_id(mesh), mu_pad, ngk_q)
+            zero_fn = _kernel_cache.get(z_key)
+            if zero_fn is None:
+                zero_fn = jax.jit(
+                    lambda: jnp.zeros((1, mu_pad, ngk_q), dtype=jnp.complex128),
+                    out_shardings=mush_sh,
+                )
+                _kernel_cache[z_key] = zero_fn
+
+            def _get_upd_fn(width_w: int):
+                u_key = ('hl_1q_zeta_upd', _mesh_id(mesh), int(width_w))
+                fn = _kernel_cache.get(u_key)
+                if fn is None:
+                    w_i = int(width_w)
+
+                    def _upd_local(dst, src, g0_i):
+                        sl = jax.lax.slice_in_dim(src, 0, w_i, axis=2)
+                        return jax.lax.dynamic_update_slice_in_dim(dst, sl, g0_i, axis=2)
+
+                    sm = jax.shard_map(
+                        _upd_local, mesh=mesh,
+                        in_specs=(P(None, _XY, None), P(None, _XY, None), P()),
+                        out_specs=P(None, _XY, None),
+                        check_vma=False,
+                    )
+                    fn = jax.jit(
+                        sm,
+                        in_shardings=(mush_sh, mush_sh, rep_sh),
+                        out_shardings=mush_sh,
+                        donate_argnums=(0,),
+                    )
+                    _kernel_cache[u_key] = fn
+                return fn
+
+            out = zero_fn()
+            for t in range(n_tiles):
+                g0 = t * g_tile
+                g1 = min(ngk_q, g0 + g_tile)
+                width = g1 - g0
+                if width <= 0:
+                    break
+                Zt = st.read_tile(t, q_idx=q_i)
+                g0_dev = device_put_process_local_cached(np.int32(g0), rep_sh)
+                part = None
+                try:
+                    part = tile_fn(F_1q, Zt, g0_dev, ngk_dev)
+                    _safe_delete_array(Zt)
+                    del Zt
+                    Zt = None
+                    out = _get_upd_fn(width)(out, part, g0_dev)
+                finally:
+                    if Zt is not None:
+                        _safe_delete_array(Zt)
+                    if part is not None:
+                        _safe_delete_array(part)
+            res = out
+            out = None
+            return res
+        except BaseException:
+            if out is not None:
+                _safe_delete_array(out)
+            raise
         finally:
-            for p_arr in parts:
-                _safe_delete_array(p_arr)
-            parts.clear()
             if owns_f:
                 _safe_delete_array(F_1q)
             del F_1q

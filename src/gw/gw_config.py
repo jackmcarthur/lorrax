@@ -694,6 +694,34 @@ def refuse_unsupported_screening_diagrams(config) -> None:
 SCREENING_SOURCES = ("compute", "bgw_epsmat")
 
 
+def refuse_unsupported_hl_ppm(config) -> None:
+    """``GATE hl_ppm_one_shot_only``: refuse self-consistent QSGW with ``hl_ppm`` at parse time."""
+    mode = getattr(config, "compute_mode", None)
+    mode_val = str(getattr(mode, "value", mode) or "").strip().lower()
+    if mode_val != "hl_ppm":
+        return
+    solver = getattr(config, "qp_solver", None)
+    solver_val = str(getattr(solver, "value", solver) or "").strip().lower()
+    is_sc = (
+        solver is QPSolver.SELF_CONSISTENT
+        or solver_val == "self_consistent"
+        or bool(getattr(config, "self_consistent", False))
+    )
+    if is_sc:
+        raise ValueError(
+            "GATE hl_ppm_one_shot_only: self-consistent QSGW is not supported with hl_ppm.\n"
+            "  got:  calculation = qsgw, frequency_dependence = hl_ppm "
+            "(qp_solver = self_consistent, compute_mode = hl_ppm)\n"
+            "  want: calculation = g0w0 (one-shot) for hl_ppm, or "
+            "frequency_dependence = gn_ppm / tangential for qsgw\n"
+            "  fix:  set calculation = \"g0w0\" (or qp_solver = one_shot_dft) for hl_ppm, "
+            "or switch frequency_dependence to \"gn_ppm\" / \"tangential\" for qsgw.\n"
+            "  why:  HL-PPM evaluates the Hybertsen-Louie f-sum rule in plane-wave G-space "
+            "and is implemented for one-shot G0W0 only.\n"
+            "  doc:  docs/input_reference.md '## Sigma', compute_mode."
+        )
+
+
 def refuse_unsupported_screening_source(config) -> None:
     """``GATE screening_source_*``: what ``screening_source = bgw_epsmat`` serves.
 
@@ -2893,6 +2921,7 @@ def _apply_input_envelope(
             "explicitly to enter the authenticated restart loader "
             "(docs/input_reference.md, restart)")
     refuse_unsupported_screening_diagrams(resolved)
+    refuse_unsupported_hl_ppm(resolved)
     refuse_unsupported_screening_source(resolved)
     refuse_unsupported_head_dense(resolved)
     refuse_unsupported_bispinor_gw(resolved)

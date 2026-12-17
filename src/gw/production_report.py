@@ -1913,7 +1913,8 @@ _STAGE_OF = (
     ("Self-energy", (
         "bare exchange Sigma_x", "Hartree potential V_H",
         "static SX + COH (COHSEX)", "Sigma_c quadrature rules",
-        "GN-PPM pole fit", "HL-PPM pole fit", "GN-PPM fit",
+        "GN-PPM pole fit", "HL-PPM pole fit", "HL-PPM G-space f-sum poles",
+        "HL-PPM f-sum poles", "GN-PPM fit",
         "W(tau) pole synthesis setup",
         "Sigma_c full-freq integration", "Sigma_c contour deformation",
         "Sigma_c GN-PPM freq integration", "Sigma_c HL-PPM freq integration",
@@ -3393,7 +3394,10 @@ class GWProductionReport(ProductionReport):
         sigma_total = top_level("gw_jax.sigma", "gw_jax.sc_driver")
         sc_w_response = outer_prefixed("sc.w_response")
         sig_x = outer_prefixed("sigma.exchange", excluding=("sc.w_response",))
-        sig_ppm_fit = outer_prefixed("gn_ppm.fit", excluding=("sc.w_response",))
+        sig_ppm_fit = (
+            outer_prefixed("gn_ppm.fit", excluding=("sc.w_response",))
+            + outer_prefixed("hl_ppm.build", excluding=("sc.w_response",))
+        )
         setup_rt = total(lambda r: r["name"].startswith("gw_jax.runtime_stack."))
         setup_imp = top_level("gw_jax.imports")
         setup_preproc = top_level("gw_jax.preprocessing")
@@ -3433,7 +3437,7 @@ class GWProductionReport(ProductionReport):
                  + outer_prefixed("sigma.finalize_input_wait")),
                 ("Sigma exchange", sig_x),
                 ("Sigma Hartree", outer_prefixed("sigma.hartree")),
-                ("GN-PPM fit", sig_ppm_fit),
+                ("HL-PPM f-sum poles" if any(r["name"].startswith("hl_ppm.") for r in rows) else "GN-PPM fit", sig_ppm_fit),
                 ("Sigma model validation", outer_prefixed("sigma.model_validate")),
                 ("Sigma capacity", outer_prefixed("sigma.capacity")),
                 ("Sigma branches", outer_prefixed("sigma.branches")),
@@ -3564,7 +3568,7 @@ class GWProductionReport(ProductionReport):
                 or float(inside(sig_x) + inside(sig_ppm_fit)) >= 0.005
             )
             sig_rest = (sigma_net - sig_named_in_sigma).floor() if use_sig_children else _Band()
-            ppm_fit_label = "HL-PPM pole fit" if mode_val == "hl_ppm" else "GN-PPM pole fit"
+            ppm_fit_label = "HL-PPM G-space f-sum poles" if mode_val == "hl_ppm" else "GN-PPM pole fit"
             corr_int_label = (
                 "Sigma_c GN-PPM freq integration" if mode_val == "gn_ppm" else
                 "Sigma_c HL-PPM freq integration" if mode_val == "hl_ppm" else

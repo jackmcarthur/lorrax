@@ -1429,7 +1429,7 @@ def _evaluate_gw_stage_model(
                 persist_b = persist_res + persist_stage
                 persist_lbl = "persist_w0 (1-q host stream)"
             else:
-                persist_res = QM + (2 if is_ppm else 1) * QM + F + bisp_extra_f + bisp_extra_v
+                persist_res = QM + (2 if (is_ppm and mode != "hl_ppm") else 1) * QM + F + bisp_extra_f + bisp_extra_v
                 persist_b = persist_res + persist_stage
                 persist_lbl = "persist_w0 (V+W+F+q_chunk)"
         else:
@@ -1604,7 +1604,7 @@ def _evaluate_gw_stage_model(
     v_kept = 0.0 if v_host_staged else (QM if keep_v else 0.0)
     base_ex = F + bisp_extra_f + bisp_extra_v
     ex_res_cpu = (
-        QM + (QM if (n_pole and mode != "x_only") else (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0)))
+        QM + (QM if (n_pole and mode != "x_only") else (2.0 * QM if (is_ppm and mode != "hl_ppm") else (QM if mode != "x_only" else 0.0)))
         + base_ex
     )
     sub_ex = None
@@ -1636,7 +1636,14 @@ def _evaluate_gw_stage_model(
 
     qm_pole = QM
     if mode != "x_only":
-        if scr_host_staged:
+        if mode == "hl_ppm":
+            # 1-q tiled G-space HL-PPM projection on IBZ nq with room-sized pole
+            # batching (K_blk down to 1 -> <= 4*M GPU HBM) and O(N_G^0) host zeta.
+            if scr_host_staged:
+                fit_ppm_b = max(base_ex + 4.0 * M, ex_peak)
+            else:
+                fit_ppm_b = 2.0 * QM + F + 4.0 * M + v_kept + bisp_extra_f + bisp_extra_v
+        elif scr_host_staged:
             # Wave 27F host-direct radix tail selection uses 0 B GPU + <= 0.25 * M
             # 1-q uint8 orbit interior beside base_ex, while early Sigma_x and
             # invalid_static stream 2D sub-tiles when V_q is host-staged
@@ -1664,12 +1671,21 @@ def _evaluate_gw_stage_model(
         ppm_tag = "HL-PPM" if mode == "hl_ppm" else "GN-PPM"
         fit_lbl = (
             f"{ppm_tag} fit (1-q host-staged)" if scr_host_staged
-            else f"{ppm_tag} fit (Wc pair, V freed)"
+            else (
+                "HL-PPM G-space f-sum poles (1-q tiled)"
+                if mode == "hl_ppm" else "GN-PPM fit (Wc pair, V freed)"
+            )
         )
-        # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*qm_pole device;
-        # only 2.5*qm_pole stored on host since B_branch is materialized on device per branch).
-        pole_store = (1.5 if trs_allowed else 3.5) * qm_pole
-        pole_host = (1.5 if trs_allowed else 2.5) * qm_pole
+        if mode == "hl_ppm":
+            # SharedPoleSource passes 1D scalar Omega (0 B face overhead); 1-pole batch
+            # floor is 1.0 * qm_pole on GPU, while K+1=25 poles stage to QHostSpill/QDiskSpill.
+            pole_store = 1.0 * qm_pole
+            pole_host = 25.0 * qm_pole
+        else:
+            # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*qm_pole device;
+            # only 2.5*qm_pole stored on host since B_branch is materialized on device per branch).
+            pole_store = (1.5 if trs_allowed else 3.5) * qm_pole
+            pole_host = (1.5 if trs_allowed else 2.5) * qm_pole
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     elif is_scalar_tangential:
         # Wave 29 Seam D: scalar tangential has no dense B(q,mu,nu) pole store;
@@ -1722,6 +1738,9 @@ def _evaluate_gw_stage_model(
     max_slabs = max(1, mu // px)
 
     disk_backed_poles = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_poles", False))
+    if mode == "hl_ppm" and not is_cpu and not disk_backed_poles:
+        if host_share is not None and (25.0 * qm_pole) > 0.75 * float(host_share):
+            disk_backed_poles = True
     pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
     is_pole_batch = bool(is_ppm)
 
@@ -2002,7 +2021,7 @@ def _evaluate_gw_stage_model(
                 _, best_s = max(hs, key=lambda item: float(item[1].host_peak_bytes))
             h_peak_stage = _short_stage(best_s.name)
     disk_poles_bytes = (
-        float(((1.5 if trs_allowed else 2.5) + 0.008) * qm_pole * float(ranks))
+        float((25.0 if mode == "hl_ppm" else ((1.5 if trs_allowed else 2.5) + 0.008)) * qm_pole * float(ranks))
         if (not is_cpu and disk_backed_poles and is_ppm) else 0.0
     )
     z_disk_total = (

@@ -158,10 +158,11 @@ def tangential_row_window(*_args, **_kwargs):
 log = get_logger("gw")
 
 
-def _bounded_pole_batch_size(value):
+def _bounded_pole_batch_size(value, *, max_size: int = 8):
     size = int(value)
-    if not 1 <= size <= 8:
-        raise ValueError("MPA pole_batch_size must be in [1, 8]")
+    hi = max(8, int(max_size))
+    if not 1 <= size <= hi:
+        raise ValueError(f"MPA pole_batch_size must be in [1, {hi}]")
     return size
 
 
@@ -326,6 +327,7 @@ def _integrate_sigma_batches(
                         omega_is_complex=bool(
                             np.issubdtype(np.dtype(host_pole_source.Omega.dtype), np.complexfloating)
                         ),
+                        omega_is_scalar=bool(getattr(host_pole_source, "omega_is_scalar", False)),
                     )
                 if _pm is not None or _force_pole_slabs is not None or _force_subtile_2d is not None:
                     _needs_pack = (
@@ -349,6 +351,7 @@ def _integrate_sigma_batches(
                         n_p_batch=min(int(n_poles), int(pole_batch_size)),
                         has_odd=bool((_pm or {}).get("has_odd", False)),
                         omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
+                        omega_is_scalar=bool((_pm or {}).get("omega_is_scalar", False)),
                         F_bytes=_F_bytes,
                         live_room_bytes=_live_room_sig,
                         poles_on_host=bool(
@@ -992,21 +995,25 @@ def _integrate_sigma_batches(
             )
             with _disk_ctx:
                 if slab_plan is not None and is_subtile_2d_axis and not needs_pack:
+                    _can_release_range = hasattr(host_pole_source, "release_pole_range")
                     for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
                         _is_last_b = (_b_i == len(_hps_batches) - 1)
                         _run_subtile_2d_axis_batch(
                             _lo_p, _w_p, pole_source=host_pole_source,
-                            consume_last=bool(consume_poles and _is_last_b))
+                            consume_last=bool(consume_poles and (_is_last_b or _can_release_range)))
+                        if consume_poles and _can_release_range:
+                            host_pole_source.release_pole_range(_lo_p, _lo_p + _w_p)
                     if consume_poles:
                         host_pole_source.release()
                 elif slab_plan is not None and not needs_pack:
                     # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
+                    _can_release_range = hasattr(host_pole_source, "release_pole_range")
                     for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
                         _is_last_b = (_b_i == len(_hps_batches) - 1)
                         _psl = slice(_lo_p, _lo_p + _w_p)
                         _run_1d_row_slab_loop(
                             _lo_p, _w_p,
-                            lambda idx, is_last, _lb=_is_last_b, _s=_psl: (
+                            lambda idx, is_last, _lb=(_is_last_b or _can_release_range), _s=_psl: (
                                 host_pole_source.read_row_slab(
                                     slab_plan.slab_starts[idx], slab_plan.S_rows,
                                     include_odd=True, consume=bool(consume_poles and _lb and is_last),
@@ -1014,6 +1021,8 @@ def _integrate_sigma_batches(
                             ),
                             collect_each=True,
                         )
+                        if consume_poles and _can_release_range:
+                            host_pole_source.release_pole_range(_lo_p, _lo_p + _w_p)
                     if consume_poles:
                         host_pole_source.release()
                 elif slab_plan is not None and needs_pack:
@@ -1046,11 +1055,13 @@ def _integrate_sigma_batches(
                     del spilled_src
                     gc.collect()
                 else:
+                    _can_release_range = hasattr(host_pole_source, "release_pole_range")
                     for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
                         _is_last_b = (_b_i == len(_hps_batches) - 1)
                         Omega_full, B_full, B_odd_full = host_pole_source.read(
                             slice(_lo_p, _lo_p + _w_p), unfold=False, return_sharded=True, to_unit="Ry",
-                            include_odd=True, consume=bool(consume_poles and _is_last_b))
+                            include_odd=True,
+                            consume=bool(consume_poles and (_is_last_b or _can_release_range)))
                         if needs_pack:
                             Omega_full, B_full, B_odd_full = _pack_pole_fields(
                                 meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
@@ -1058,6 +1069,8 @@ def _integrate_sigma_batches(
                             _run_batch_windows(_lo_p, _w_p, Omega_full, B_full, B_odd_full)
                         finally:
                             _delete_arrays((Omega_full, B_full, B_odd_full))
+                        if consume_poles and _can_release_range:
+                            host_pole_source.release_pole_range(_lo_p, _lo_p + _w_p)
                         del Omega_full, B_full, B_odd_full
                         gc.collect()
         finally:
@@ -1371,12 +1384,17 @@ def integrate_sigma_store(
     plane-wave path's ``get_shared_sigma_tau_kernel(_sigma_kij=...)``); see
     :func:`_integrate_sigma_batches`, which also owns ``keep_branches``.
     """
-    if consume_source and (not isinstance(fit_src, _POLE_SOURCE_TYPES)
-                           or int(n_poles) != 1 or fit_src.n_poles != 1):
+    _is_shared_src = isinstance(fit_src, SharedPoleSource)
+    if consume_source and (
+        not isinstance(fit_src, _POLE_SOURCE_TYPES)
+        or ((not _is_shared_src) and (int(n_poles) != 1 or fit_src.n_poles != 1))
+    ):
         raise ValueError("GATE sigma_source_final_read: consumed source must be a "
-                         "fresh single-pole MemoryPoleSource/DiskPoleSource; keep consume_source=False "
-                         "for stores or multiple reads")
-    batch_size = _bounded_pole_batch_size(pole_batch_size)
+                         "fresh single-pole MemoryPoleSource/DiskPoleSource or SharedPoleSource; "
+                         "keep consume_source=False for stores or multiple reads")
+    batch_size = _bounded_pole_batch_size(
+        pole_batch_size, max_size=(64 if _is_shared_src else 8),
+    )
 
     q_wedge = getattr(fit_src, "q_wedge", None)
 
@@ -1415,6 +1433,7 @@ def integrate_sigma_store(
             n_q=int(ledger_r.get("n_q", _nq_default)),
             has_odd=has_odd_r,
             omega_is_complex=om_complex,
+            omega_is_scalar=bool(getattr(reader, "omega_is_scalar", False)),
         )
         return _integrate_sigma_batches(
             wfns, () if is_host_mem else batches(reader), int(n_poles), plan, request, meta,
@@ -1644,11 +1663,15 @@ def compute_sigma_c_mpa_omega_grid(
     """
     if sigma_w_model not in ("mpa", "tangential"):
         raise ValueError(f"sigma_w_model must be mpa or tangential; got {sigma_w_model!r}")
-    if consume_source and (not isinstance(fit_src, _POLE_SOURCE_TYPES)
-                           or fit_src.n_poles != 1 or odd_reference):
+    _is_shared_src = isinstance(fit_src, SharedPoleSource)
+    if consume_source and (
+        not isinstance(fit_src, _POLE_SOURCE_TYPES)
+        or ((not _is_shared_src) and fit_src.n_poles != 1)
+        or odd_reference
+    ):
         raise ValueError("GATE sigma_source_final_read: want a fresh single-pole "
-                         "MemoryPoleSource/DiskPoleSource and odd_reference=False; keep "
-                         "consume_source=False for borrowed or repeated reads")
+                         "MemoryPoleSource/DiskPoleSource or SharedPoleSource and "
+                         "odd_reference=False; keep consume_source=False for borrowed or repeated reads")
     if (request is None) == (omega_grid_ry is None):
         raise ValueError("compute_sigma_c_mpa_omega_grid: pass request (on shell) or "
                          "omega_grid_ry (the grid), not both")
@@ -1716,7 +1739,9 @@ def compute_sigma_c_mpa_omega_grid(
             "compute_sigma_c_mpa_omega_grid requires sigma_w_model='tangential' or a "
             f"MemoryPoleSource / DiskPoleSource; got {type(fit_src).__name__}. "
             "Elementwise body MPA disk stores were removed; use compute_mode = tangential or cd.")
-    pole_batch_size = _bounded_pole_batch_size(pole_batch_size)
+    pole_batch_size = _bounded_pole_batch_size(
+        pole_batch_size, max_size=(64 if _is_shared_src else 8),
+    )
     with timing.section("sigma.branches"):
         branches = (_branches(
             wfns, omega_grid_ry, efermi_ry,

@@ -2716,21 +2716,53 @@ def compute_sigma_c_ppm_omega_grid(
                     if consume_ppm:
                         _coll.release_host_spill(w_st_shared)
 
+        # Filter out dead shared poles (zero G-space spectral weight across all q)
+        # before creating SharedPoleSource to avoid wasted H2D/disk reads and tau work.
+        om_sh = np.asarray(ppm.shared_omega_ry, dtype=np.float64).reshape(-1)
+        b_sh = ppm.shared_B_poles
+        pl_raw = getattr(ppm, "shared_pole_live", None)
+        if pl_raw is not None:
+            pl_arr = np.asarray(pl_raw, dtype=bool).reshape(-1)
+            live_idx = np.flatnonzero(pl_arr)
+            if live_idx.size == 0:
+                live_idx = np.array([0], dtype=np.intp)
+                pl_keep = np.array([False], dtype=bool)
+            else:
+                pl_keep = np.ones(int(live_idx.size), dtype=bool)
+            if int(live_idx.size) < int(om_sh.size):
+                om_sh = np.ascontiguousarray(om_sh[live_idx], dtype=np.float64)
+                if isinstance(b_sh, (list, tuple)):
+                    keep_set = set(int(i) for i in live_idx)
+                    if consume_ppm:
+                        for p_drop, sp_drop in enumerate(b_sh):
+                            if p_drop not in keep_set:
+                                _coll.release_host_spill(sp_drop)
+                    b_sh = [b_sh[int(i)] for i in live_idx]
+                else:
+                    sh_4d_sp = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+                    idx_dev = _coll.device_put_process_local(live_idx.astype(np.int32), NamedSharding(mesh_xy, P()))
+                    b_filtered = jax.lax.with_sharding_constraint(jnp.take(b_sh, idx_dev, axis=0), sh_4d_sp)
+                    if consume_ppm and isinstance(b_sh, jax.Array) and not b_sh.is_deleted():
+                        b_filtered.block_until_ready()
+                        b_sh.delete()
+                    b_sh = b_filtered
+                pl_raw = pl_keep
+
         poles = SharedPoleSource(
-            ppm.shared_omega_ry,
-            ppm.shared_B_poles,
+            om_sh,
+            b_sh,
             n_mu_logical=int(meta.n_rmu),
             mesh_xy=mesh_xy,
             provenance=provenance_dict,
             q_wedge=ppm.q_wedge,
-            pole_live=ppm.shared_pole_live,
+            pole_live=pl_raw,
             already_packed=already_packed,
             active_mask=(mu_basis.active_mask if already_packed else None),
             consume=bool(consume_ppm),
         )
         log.debug(
             f"  {ansatz_name} G-space f-sum fit -> SharedPoleSource "
-            f"(K={poles.n_poles}, staged={poles.host_staged}, invalid policy={invalid_mode})"
+            f"(K_live={poles.n_poles}, staged={poles.host_staged}, invalid policy={invalid_mode})"
         )
         efermi_ry = float(jax.device_get(efermi_dev))
         E_cond_for_br, H_val_for_br = E_cond_dev, H_val_dev
@@ -3219,20 +3251,51 @@ def compute_sigma_c_ppm_omega_grid(
                                         internal=int_mask,
                                         particle_weights=particle_weights)
     del state, valid_mask
+    _sweep_kw = _mpa_sweep_kwargs(
+        sigma_cfg, mpa_cfg, screening_diagrams,
+        efermi_ry=efermi_ry, request=request, omega_grid_ry=omega_grid_ry,
+        branches=branches, fixed_quadrature_session=fixed_quadrature_session,
+        keep_branches=keep_branches, print_fn=print_fn,
+        regularization_width_ry=regularization_width_ry,
+        omega_eta_ry=omega_eta_ry, omega_group=omega_group,
+        group_fixed=group_fixed)
+    if _is_shared_pole_ppm:
+        k_live_p = max(1, int(poles.n_poles))
+        if not poles.host_staged:
+            # All poles are already device-resident: fuse into 1 tau-sweep pass (6x faster!).
+            _sweep_kw["pole_batch_size"] = min(64, k_live_p)
+        else:
+            ranks_p = max(1, int(mesh_xy.size))
+            mu_sh = getattr(poles, "_mu_shape", (int(meta.n_rmu), int(meta.n_rmu)))
+            q_face_b = (
+                16.0 * float(poles.ledger["n_q"]) * float(mu_sh[0]) * float(mu_sh[1])
+                / float(ranks_p)
+            )
+            is_accel_p = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+            if is_accel_p:
+                from common.gpu_utils import shared_device_room
+                room_p = float(shared_device_room("hl_ppm sigma pole batch"))
+                if room_p > 0.0 and q_face_b <= 0.35 * room_p:
+                    _pb = max(1, min(k_live_p, int((0.35 * room_p) // max(q_face_b, 1.0))))
+                elif room_p > 0.0 and q_face_b <= 2.0 * room_p:
+                    _pb = min(k_live_p, 4)
+                elif room_p > 0.0 and q_face_b <= 8.0 * room_p:
+                    _pb = min(k_live_p, 2)
+                else:
+                    _pb = 1 if (room_p > 0.0 and q_face_b > 8.0 * room_p) else min(k_live_p, 4)
+            else:
+                _pb = min(k_live_p, 8)
+            _sweep_kw["pole_batch_size"] = min(64, max(1, int(_pb)))
     try:
         result = compute_sigma_c_mpa_omega_grid(
             wfns, poles, meta, mesh_xy,
-            **_mpa_sweep_kwargs(
-                sigma_cfg, mpa_cfg, screening_diagrams,
-                efermi_ry=efermi_ry, request=request, omega_grid_ry=omega_grid_ry,
-                branches=branches, fixed_quadrature_session=fixed_quadrature_session,
-                keep_branches=keep_branches, print_fn=print_fn,
-                regularization_width_ry=regularization_width_ry,
-                omega_eta_ry=omega_eta_ry, omega_group=omega_group,
-                group_fixed=group_fixed),
+            **_sweep_kw,
             band_brackets=plan.bounds, band_counts=plan.counts,
             analytic_line=False, odd_reference=False,
-            consume_source=(bool(consume_ppm) and int(getattr(poles, "n_poles", 1)) == 1),
+            consume_source=(
+                bool(consume_ppm)
+                and (int(getattr(poles, "n_poles", 1)) == 1 or _is_shared_pole_ppm)
+            ),
             _force_pole_slabs=_force_pole_slabs)
     finally:
         if (

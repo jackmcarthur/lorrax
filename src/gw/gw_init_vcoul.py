@@ -394,6 +394,73 @@ def resolve_screened_coulomb(
     )
 
 
+def _spill_hl_fit_factor_off_device(
+    zeta_io,
+    mesh_xy,
+    *,
+    meta=None,
+    force: bool = False,
+    check_room: bool = False,
+) -> bool:
+    """Spill a live ``ZetaG.L_q`` off GPU to ``QHostSpill`` / ``QDiskSpill``.
+
+    Returns True when ``zeta_io.L_q`` was migrated off device, False otherwise.
+    Ensures retained HL-PPM ``ZetaG.L_q`` (``QM`` bytes) never stays pinned on
+    GPU through Stage 1E (``V_q``), Stage 2 Screening (``W_0``), or ``Sigma_x``.
+    """
+    if not hasattr(zeta_io, "contract_v"):
+        return False
+    lq = getattr(zeta_io, "L_q", None)
+    if lq is None or not isinstance(lq, jax.Array):
+        return False
+    from common.collectives import is_disk_spill, is_q_spill, release_host_spill, write_q_host_slice
+    if is_q_spill(lq):
+        return False
+    spec = getattr(getattr(lq, "sharding", None), "spec", None)
+    if spec is not None and len(spec) > 0 and spec[0] is not None:
+        return False
+    is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+    if (not force) and (not is_accel):
+        return False
+    ranks = max(1, int(mesh_xy.size))
+    qm_bytes = float(lq.size) * float(lq.dtype.itemsize) / float(ranks)
+    if check_room and not force:
+        try:
+            from common.gpu_utils import shared_device_room
+            room = int(shared_device_room("hl_ppm fit factor prespill"))
+            if room > 0 and 3.0 * qm_bytes <= float(room):
+                return False
+        except Exception:
+            return False
+    from common.q_sweep import allocate_q_spill_output, slice_face_q
+    spill = allocate_q_spill_output(
+        tuple(int(s) for s in lq.shape),
+        lq.dtype,
+        lq.sharding,
+        qm_bytes=qm_bytes,
+        source_hint=(getattr(meta, "tmp_dir", None),),
+        tag="hl_ppm_lq",
+    )
+    n_q = int(lq.shape[0])
+    try:
+        for qi in range(n_q):
+            row = slice_face_q(lq, qi, 1, mesh_xy)
+            write_q_host_slice(spill, qi, row, delete=True)
+        if is_disk_spill(spill):
+            spill.flush(agree=True)
+    except BaseException:
+        release_host_spill(spill)
+        raise
+    zeta_io.L_q = spill
+    if not lq.is_deleted():
+        lq.delete()
+    log.info(
+        f"  [HL-PPM] spilled retained ZetaG.L_q ({qm_bytes / 1e9:.2f} GB/rank) "
+        f"off device -> {'QDiskSpill' if is_disk_spill(spill) else 'QHostSpill'}"
+    )
+    return True
+
+
 def _maybe_prespill_fit_factor_for_two_pass(zeta_io, *, return_host_spill: bool) -> None:
     """Spill a live route-G device ``L_q`` once before 2-pass Stage 1E when 1-q host will run."""
     if not hasattr(zeta_io, "contract_v"):
@@ -1019,6 +1086,11 @@ def _compute_scalar_vq(
                         adot=_adot,
                     )
                 elif _is_gflat:
+                    if _retain_hl_zeta:
+                        _spill_hl_fit_factor_off_device(
+                            zeta_io, mesh_xy, meta=meta,
+                            force=bool(return_host_spill), check_room=True,
+                        )
                     V_q_raw, G0_all = compute_all_V_q_g_flat(
                         zeta_io,
                         kgrid=meta.kgrid, fft_grid=meta.fft_grid,
@@ -1087,6 +1159,13 @@ def _compute_scalar_vq(
                     vcoul_cutoff_ry=bare_ry,
                     print_fn=print_fn)
                 if extra_out is not None and _is_hl_ppm:
+                    if _retain_hl_zeta:
+                        # Free GPU HBM of retained ZetaG.L_q before Stage 2 Screening
+                        # and Stage 3 Sigma_x so HL-PPM matches gn_ppm HBM envelope.
+                        _spill_hl_fit_factor_off_device(
+                            zeta_io, mesh_xy, meta=meta,
+                            force=bool(return_host_spill), check_room=False,
+                        )
                     extra_out["hl_zeta_source"] = (
                         zeta_h5_path if _retain_hl_zeta
                         else getattr(zeta_h5_path, "path", zeta_h5_path)

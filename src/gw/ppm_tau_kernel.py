@@ -546,7 +546,8 @@ def choose_sigma_3axis_plan(
 def choose_sigma_subtile_plan(
     *, mesh_xy=None, kgrid=None, k_unfold_plan=None, q_wedge=None,
     face_shape=None, face_band_extent=None, n_q_pole: int = 0, n_p_batch: int = 1,
-    has_odd: bool = False, omega_is_complex: bool = False, F_bytes: float = 0.0,
+    has_odd: bool = False, omega_is_complex: bool = False,
+    omega_is_scalar: bool = False, F_bytes: float = 0.0,
     budget_bytes: float | None = None, live_room_bytes: float | None = None,
     poles_on_host: bool = False, poles_can_spill: bool = True,
     is_tangential_synth: bool = False, tangential_has_row_window: bool = False,
@@ -712,7 +713,8 @@ def choose_sigma_subtile_plan(
         elif static:
             pole_bytes = q_face_b
         else:
-            pole_bytes = (((16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)) / 16.0) * float(n_p_batch) * q_face_b
+            om_b = 0.0 if omega_is_scalar else (16.0 if omega_is_complex else 8.0)
+            pole_bytes = ((om_b + (48.0 if has_odd else 16.0)) / 16.0) * float(n_p_batch) * q_face_b
         # Warm-cache invariant: NEVER read live unbucketed memory.room(bucketed=False).
         # If an external caller (e.g. COHSEX) passes live_room_bytes, quantize via memory.bucket.
         if live_room_bytes is not None and not is_tangential_synth:

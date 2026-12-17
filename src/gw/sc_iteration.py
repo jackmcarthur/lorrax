@@ -7055,6 +7055,9 @@ def run_sc_driver(
         cannot be separated at the caller boundary.
     """
     import dataclasses
+    from gw.gw_config import refuse_unsupported_hl_ppm
+
+    refuse_unsupported_hl_ppm(config)
 
     # THE b0 == 0 ASSUMPTION, MADE EXPLICIT.  Every occupancy in this
     # module indexes the ACTIVE window with a GLOBAL band count:
