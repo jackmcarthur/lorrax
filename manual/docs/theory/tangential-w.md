@@ -98,7 +98,7 @@ Before subspace truncation, $W_r(z)$ satisfies this **tangential interpolation**
 
 ## 3. Using the shared poles in $\Sigma^c(\omega)$ {: #sig-synth }
 
-Once you have a pole expansion, why transform it onto the time axis instead of plugging each pole into an analytic frequency sum like a plasmon-pole model? With $K_\bq \sim N_\mu$ poles instead of one, summing over all band–pole pairs $(n, p)$ for every external state scales as $O(N^4)$—the same scaling as contour deformation's explicit residue sum.
+Evaluating a $K_\bq \sim N_\mu$ shared-pole expansion directly as an analytic frequency sum over band–pole pairs $(n, p)$ costs $O(N^4)$—matching the scaling of contour deformation's explicit residue sum.
 
 On the real time axis, however, the shared-pole model is a simple sum of exponentials just like $G(t)$:
 
@@ -123,7 +123,7 @@ $$
 
 A dedicated [time–frequency transform](time-frequency.md) selects one shared set of complex time nodes that evaluates $\chi^0_\bq(z_j)$ at every frequency in Fig. 1 in a single pass (certified to $10^{-8}$, or $10^{-7}$ in `"relaxed"` mode). Truncating the assembled pencil to the default production cap $K_\bq \le N_\mu$ reaches ~5 meV quasiparticle RMS error against exact contour deformation on Si (and 0.80 meV when the cap is raised to $1.8 N_\mu$; Fig. G9).
 
-<figure class="flowchart" markdown>
+<figure class="flowchart compact" markdown>
 [![Complex frequency sampling plane for the tangential W model](../assets/figures/theory-tangential-plane.png)](../assets/figures/theory-tangential-plane.png)
 <figcaption markdown="span"><strong>Fig. 1.</strong> Complex frequency samples of $W^c_\bq(z)$ (Si): a horizontal line $z = \omega + ih$ above the real-axis poles, log-spaced imaginary-axis points, and exact $z \to \infty$ high-frequency moments.</figcaption>
 </figure>

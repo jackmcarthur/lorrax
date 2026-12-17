@@ -202,9 +202,10 @@
 /* figures */
 .md-typeset .workflow-map, .md-typeset .chain-map { margin: 0 0 36px; }
 .md-typeset .algo-figure, .md-typeset .pipeline-figure { margin: 18px 0; overflow-x: auto; }
-/* headline flowcharts (maintainer addition): the slide-style renders from lorrax_flowcharts, embedded as images that
-   open full size on click; the figure keeps its own navy-on-white look against the cream page */
-.md-typeset figure.flowchart { margin: 22px 0 30px; max-width: 100%; }
+/* headline flowcharts and theory figures: centered, publication-proportioned widths that still open full size on click */
+.md-typeset figure.flowchart { margin: 20px auto 26px; max-width: 620px; }
+.md-typeset figure.flowchart.compact { max-width: 460px; }
+.md-typeset figure.flowchart.wide { max-width: 720px; }
 .md-typeset figure.flowchart img { display: block; width: 100%; height: auto; border: 1px solid var(--lx-rule); background: #ffffff; }
 .md-typeset figure.flowchart figcaption { max-width: none; margin-top: 8px; font-size: 13px; line-height: 1.5; color: var(--lx-muted); text-align: left; }
 .md-typeset figure.flowchart figcaption strong { color: var(--lx-ink); font-weight: 600; }

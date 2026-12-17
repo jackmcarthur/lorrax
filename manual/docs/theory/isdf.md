@@ -5,7 +5,7 @@
 
 In real-space GW, storing $G_\bR(\br,\br';t)$ on the full FFT mesh requires $N_r^2$ entries at every lattice vector and time node. Interpolative separable density fitting (ISDF) keeps a compact real-space sketch instead: every orbital product $\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ across the unit cell is reconstructed from its values at $N_\mu \ll N_r, N_b^2$ selected real-space points $\br_\mu$, using band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$ [1, 2].
 
-## Pair-density ansatz and why GW closes on the points {: #isdf-ansatz }
+## Pair-density ansatz and closure on interpolation points {: #isdf-ansatz }
 
 <span id="isdf-pairs"></span>At momentum transfer $\bq$, every pair density $\rho_{mn\bk\bq}(\br) \equiv \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br)$ is interpolated from its values at the $N_\mu$ selected points:
 
@@ -13,9 +13,9 @@ $$
 \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n\bk+\bq}(\br_\mu).
 $$
 
-<figure class="flowchart" markdown>
+<figure class="flowchart compact" markdown>
 [![Full real-space grid versus selected ISDF interpolation points](../assets/figures/theory-isdf-grid-vs-points.png)](../assets/figures/theory-isdf-grid-vs-points.png)
-<figcaption markdown="span"><strong>Fig. 1.</strong> Instead of storing two-point operators on all $N_r$ FFT grid points (left), ISDF selects $N_\mu \ll N_r$ orbit-closed points $\br_\mu$ concentrated where pair densities are large (right).</figcaption>
+<figcaption markdown="span"><strong>Fig. 1.</strong> Full FFT mesh of $N_r$ real-space grid points (left) versus $N_\mu \ll N_r$ orbit-closed ISDF interpolation points $\br_\mu$ concentrated where pair densities carry spectral weight (right).</figcaption>
 </figure>
 
 Every four-point quantity in GW is a matrix element between pair densities, so substituting the ansatz closes the entire workflow on these $N_\mu$ points without further approximation:
