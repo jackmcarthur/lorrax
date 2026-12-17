@@ -10,7 +10,7 @@ page: overview
 
 <div class="workflow-map" data-driver="bse" data-page="overview"></div>
 
-`lorrax bse` runs inside a GW directory or downfolded bundle, reading `lorrax.in` and `tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)—no `WFN_fi`, `WFNq_fi`, or `tmp/zeta.h5` required. Distributed block Davidson solves the optical ($\bQ = 0$) BSE matrix-free with a live progress bar, writing `bse.out`, `eigenvalues.dat`, BerkeleyGW-compatible `eigenvectors.h5`, `absorption_eh.dat`, and `absorption_noeh.dat`.
+`lorrax bse` runs inside a GW directory or downfolded bundle, reading `lorrax.in` and `tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)—no `WFN_fi`, `WFNq_fi`, or `tmp/zeta.h5` required. Distributed block Davidson solves the optical ($\bQ = 0$) BSE matrix-free with a live progress bar, writing `bse.out`, `eigenvalues*.dat`, BerkeleyGW-compatible `eigenvectors.h5`, `absorption*_eh.dat`, and `absorption*_noeh.dat` (tagged `_b1`, `_b2`, `_b3` when `polarization` is omitted).
 {: .lead }
 
 ## Launch and minimal deck {: #recipes }
@@ -35,11 +35,11 @@ write_eigenvectors       = -1       # write all converged states
 energy_resolution        = 0.1      # broadening in eV
 ```
 
-By default, `eqp_corrections = "auto"` selects `sigma_mnk.h5` (`/qp_rotations`) for QSGW or `eqp1.dat` for $G_0W_0$ (set `"dft"` to opt out). `dipoles` auto-discovers `onebody.h5` (`/dipole`), and omitted `omega_range_ev` auto-sizes from the solved roots. Set `full_bse = true` for resonant–antiresonant coupling or `haydock = true` for the full-window TDA spectrum.
+By default, `eqp_corrections = "auto"` selects `sigma_mnk.h5` (`/qp_rotations`) for QSGW or `eqp1.dat` for $G_0W_0$ (set `"dft"` to opt out). `dipoles` auto-discovers `onebody.h5` (`/dipole`), and omitted `omega_range_ev` auto-sizes from the solved roots. Set `full_bse = true` for resonant–antiresonant coupling. On large systems or dense fine grids with thousands of optical eigenstates, set `haydock = true` to converge the full-window TDA absorption spectrum finely (even at meV broadenings) via continued-fraction Lanczos recursion without solving for any eigenvectors ([Haydock recursion](theory.md#abs-haydock)).
 
 ## Fine grids, band windows, and downfolding {: #what }
 
-- **Range-split $W(0)$ interpolation (`kgrid_fine`, `kshift_fine`).** Dual-grid kernel interpolation inherits severe coarse-grid exciton overbinding. LORRAX removes this error without any fine-grid DFT run by splitting $W(0) = W^{\mathrm{SR}} + W^{\mathrm{LR}}$, reconstructing singular long-range screening analytically on `kgrid_fine`, and Fourier-interpolating only the smooth remainder ([Short- and long-range W](../../theory/w-range-splitting.md)).
+- **Range-split $W(0)$ interpolation (`kgrid_fine`, `kshift_fine`).** Dual-grid kernel interpolation inherits severe coarse-grid exciton overbinding. Borrowing the short-range/long-range separation from electron–phonon and polar-phonon interpolation, LORRAX removes this error without any fine-grid DFT run by splitting $W(0) = W^{\mathrm{SR}} + W^{\mathrm{LR}}$, reconstructing singular long-range screening analytically on `kgrid_fine`, and Fourier-interpolating only the smooth remainder ([Short- and long-range W](../../theory/w-range-splitting.md)).
 - **H-transform band window.** In-memory wavefunction interpolation requires **all valence bands** (barring a $\ge 3$ eV semicore gap) plus a couple eV of **protecting conduction bands** (`number_cond_bands_coarse >= ncond + 4`, more if conduction bands are closely spaced) so the smooth upper filter shoulder stays well above the BSE target window.
 - **Downfolding large BSEs.** GW represents $W$ on the basis needed for hundreds of bands, whereas BSE only spans a handful of valence and conduction bands. Run [`lorrax downfold`](../../utilities/downfold.md) before large fine-grid BSEs to shrink $V$ and $W(0)$ onto a much smaller BSE basis (`lorrax downfold && cd downfold && lorrax bse`), cutting memory and matvec cost by $(N_\mu / N_{\mu_S})^2$.
 
@@ -47,6 +47,14 @@ By default, `eqp_corrections = "auto"` selects `sigma_mnk.h5` (`/qp_rotations`) 
 [![BSE driver overview](../../assets/figures/b1.png)](../../assets/figures/b1.png)
 <figcaption markdown="span"><strong>Fig. B1.</strong> The four BSE stages: interpolating bands and range-split $W(0)$, defining the Hamiltonian, applying exchange and direct terms matrix-free, and solving for excitons and absorption.</figcaption>
 </figure>
+
+## Memory sizing {: #memory }
+
+- **Resident $W_\bR$:** Unlike GW ($N_q^0$ streaming), BSE keeps real `float64` $W_\bR$ GPU-resident across the full BSE mesh at **$8 N_k N_\mu^2 / P$ bytes/GPU**. On coarse BSE the one-time `W_q -> W_R` IFFT peaks at $5\times$, whereas `kgrid_fine` builds $W_\bR$ via a $\le 1\;\text{GiB}$ tiled scan at only $1\times$ fine + $2\times$ coarse.
+- **Downfolding savings:** Running [`lorrax downfold`](../../utilities/downfold.md) shrinks $W_\bR$ memory (and matvec cost) by **$(N_\mu / N_{\mu_S})^2$** (typically $10\text{–}50\times$).
+- **Davidson subspace:** Subspace vectors add **$32\, m_{\max}\, n_v n_c N_k s / P$ bytes/GPU** ($s = 1$ for TDA, $2$ for full BSE; default $m_{\max} = \max(10 N_{\mathrm{eig}}, 2(N_{\mathrm{eig}}+8))$, tunable via `[expert] davidson_m_max`).
+
+For example, on 4 GPUs, downfolded $N_{\mu_S} = 2{,}000$ on a $24^2\times 1$ fine grid holds $W_\bR$ in **4.6 GB/GPU** (vs. **41.5 GB/GPU** at $N_\mu = 6{,}000$). `bse.out` prints the exact `MEMORY PLAN` before Stage 1.
 
 ## Convergence, QSGW, and guards {: #keys }
 

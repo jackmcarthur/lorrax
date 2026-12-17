@@ -20,10 +20,11 @@ page: overview
 
 ## What it computes {: #what }
 
-1. **ISDF basis and $V_\bq$.** Stage 1 fits $\zeta_{\bq\mu}(\bG)$ in $\bG$ space and contracts it into `tmp/interactions.h5`, skipping `tmp/zeta.h5` by default.
-2. **Screening $W_\bq(z)$.** Stage 2 evaluates real-time $\chi^0=-iGG$, solves Dyson on the irreducible $\bq$ wedge, and condenses $W^c$ into shared real poles (`"tangential"`) or a single pole (`"gn_ppm"`).
-3. **Self-energy $\Sigma$.** Stage 3 integrates $\Sigma^x$ and real-axis $\Sigma^c(\omega)$ on shell with the analytic $\bq\to 0$ head and band extrapolation.
-4. **QP Hamiltonian.** Stage 4 diagonalizes static Hermitian $H=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}}$ once (`"g0w0"`) or under Anderson mixing (`"qsgw"`), writing `eqp0.dat`, `eqp1.dat`, and `sigma_mnk.h5` (`/qp_rotations`).
+- **Step 0 — Preprocessing (automatic with `restart = "do_preprocessing"`):** selects orbit-closed ISDF interpolation points (`interp_points.dat`) via weighted k-means + **Coulomb refinement**, and builds `onebody.h5` ($T + V^{\mathrm{ion}}$, analytic velocity dipoles, Berry links).
+- **Stage 1 — ISDF basis and $V_\bq$:** fits $\zeta_{\bq\mu}(\bG)$ in $\bG$ space and contracts it into `tmp/interactions.h5`, skipping `tmp/zeta.h5` by default.
+- **Stage 2 — Screening $W_\bq(z)$:** evaluates real-time $\chi^0=-iGG$, solves Dyson on the irreducible $\bq$ wedge, and condenses $W^c$ into **shared real-axis poles** (`"tangential"`) or a **plasmon-pole model** (`"gn_ppm"`).
+- **Stage 3 — Self-energy $\Sigma$:** integrates $\Sigma^x$ and real-axis $\Sigma^c(\omega)$ on shell with the analytic $\bq\to 0$ head and band extrapolation.
+- **Stage 4 — QP Hamiltonian:** diagonalizes static Hermitian $H=T+V^{\mathrm{ion}}+V^{\mathrm H}+\Sigma^{\mathrm{QSGW}}$ once (`"g0w0"`) or under Anderson mixing (`"qsgw"`), writing `eqp0.dat`, `eqp1.dat`, and `sigma_mnk.h5` (full off-diagonal $\Sigma_{mn\bk}$ matrices and `/qp_rotations`).
 
 ## Running {: #run }
 
@@ -49,7 +50,7 @@ ncond                = 24
 broadening           = 0.25         # eV
 ```
 
-With `restart = "do_preprocessing"`, `lorrax gw` automatically selects the ISDF interpolation points (`interp_points.dat`) and computes all kinetic, ionic, and dipole matrix elements (`onebody.h5`) in one pass before Stage 1, reusing valid caches on restarts. For self-consistent QSGW set `calculation = "qsgw"` (tuned via `sc = { max_iter = 6, tol_ev = 0.005 }`); for electron–hole vertex corrections in $W$, set `screening = "bse_ladder"`. Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5`, and avoid cutting through a degenerate set of bands. Omitting `nval` selects every valence band; setting a smaller `nval` skips deep semicore. `sigma_omega_range` is optional (defaulting to the requested QP band span $\pm 2$ eV), and its width divided by `broadening` controls real-axis $\Sigma$ runtime—leave `broadening = 0.25` eV unless you need sharper spectral resolution. Metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
+`restart = "do_preprocessing"` builds missing `interp_points.dat` and `onebody.h5` before Stage 1 and reuses valid caches on restarts. Set `calculation = "qsgw"` for self-consistent QSGW (`sc = { max_iter = 6, tol_ev = 0.005 }`) or `screening = "bse_ladder"` for electron–hole vertex corrections in $W$. Converge `number_bands` for $\chi^0$ (never extrapolated) with at least one spare band in `WFN.h5` and without cutting a degenerate multiplet; omit `nval` to keep every valence band or lower it to skip deep semicore. `sigma_omega_range` is optional (defaulting to the QP band span $\pm 2$ eV), and its width divided by `broadening` (`0.25` eV default) controls real-axis $\Sigma$ cost; metals also require `[gw] smearing` (`0.05`–`0.1` eV) and `"tangential"` ([Input keywords](keywords.md)).
 
 ## Σ treatments {: #treatment }
 

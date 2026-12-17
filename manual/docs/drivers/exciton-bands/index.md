@@ -32,7 +32,7 @@ qpath = [[0.0, 0.0, 0.0, "G"], [0.003, 0.003, 0.0], [0.333333, 0.333333, 0.0, "K
 srun -N 1 -n 4 --gpus-per-node=4 lorrax exciton-bands
 ```
 
-Pass `--q-per-segment 1` to honor short deck counts (near-$\Gamma$ steps or `--vq-mode ongrid`). Set `full_bse = true` to couple $+\bQ$ excitations to $-\bQ$ de-excitations without building explicit pair-amplitude matrices.
+TOML `[bse] qpath` per-segment counts are honored verbatim (`--q-per-segment` applies only to legacy INI decks). Set `full_bse = true` to couple $+\bQ$ excitations to $-\bQ$ de-excitations without building explicit pair-amplitude matrices.
 
 **H-transform window.** Retain **all valence bands** from band 1 (smooth occupied projector) plus at least four **protecting conduction bands** above `[bse] ncond` (`number_cond_bands_coarse` / `[gw] ncond` $\ge$ `ncond + 4`) to prevent off-grid ringing.
 
@@ -44,7 +44,7 @@ Direct $W$ sees only on-grid transfers $\bk-\bk'$, whereas bare exchange needs o
 |---|---|---|
 | `interp` (default) | 2D slabs | Real-space stencil plus long-range model from embedded `zeta_vq_lr`. |
 | `refit` | 3D or 2D | Per-$\bQ$ ISDF refit, certified on-grid to `--cert-grade` (`reference`: `0.01` meV; `visualization`: `1.0` meV). Use `--refit-window bse` on wide GW band sums. |
-| `ongrid` | Grid $\bQ$ | Exact stored coarse $V_\bQ$ (pass `--q-per-segment 1`). |
+| `ongrid` | Grid $\bQ$ | Exact stored coarse $V_\bQ$ (TOML `[bse] qpath` counts are honored verbatim; legacy INI decks need `--q-per-segment 1`). |
 
 ## Outputs and caveats {: #keys }
 

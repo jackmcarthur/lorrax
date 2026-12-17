@@ -51,19 +51,18 @@
 - [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
 - [Physics overview](https://jackmcarthur.github.io/lorrax/theory/physics/): manual/docs/theory/physics.md
 - [ISDF and V(q)](https://jackmcarthur.github.io/lorrax/theory/isdf/): manual/docs/theory/isdf.md
+- [Time–frequency transforms](https://jackmcarthur.github.io/lorrax/theory/time-frequency/): manual/docs/theory/time-frequency.md
 - [Frequency treatments of Σ](https://jackmcarthur.github.io/lorrax/theory/frequency-treatments/): manual/docs/theory/frequency-treatments.md
 - [Tangential W model](https://jackmcarthur.github.io/lorrax/theory/tangential-w/): manual/docs/theory/tangential-w.md
 - [Short- and long-range W](https://jackmcarthur.github.io/lorrax/theory/w-range-splitting/): manual/docs/theory/w-range-splitting.md
 - [The q → 0 head](https://jackmcarthur.github.io/lorrax/theory/q0-head/): manual/docs/theory/q0-head.md
 - [Quasiparticle self-consistency](https://jackmcarthur.github.io/lorrax/theory/qsgw/): manual/docs/theory/qsgw.md
-- [Time–frequency transforms](https://jackmcarthur.github.io/lorrax/theory/time-frequency/): manual/docs/theory/time-frequency.md
-- [Analytic structure of W](https://jackmcarthur.github.io/lorrax/theory/w-structure/): manual/docs/theory/w-structure.md
 - [Contour deformation](https://jackmcarthur.github.io/lorrax/theory/contour-deformation/): manual/docs/theory/contour-deformation.md
 - [Centroid selection](https://jackmcarthur.github.io/lorrax/theory/centroid-selection/): manual/docs/theory/centroid-selection.md
 - [Metals](https://jackmcarthur.github.io/lorrax/theory/metals/): manual/docs/theory/metals.md
 - [Band extrapolation](https://jackmcarthur.github.io/lorrax/theory/band-extrapolation/): manual/docs/theory/band-extrapolation.md
 - [Symmetry](https://jackmcarthur.github.io/lorrax/theory/symmetry/): manual/docs/theory/symmetry.md
-- [Velocity operator](https://jackmcarthur.github.io/lorrax/theory/velocity-operator/): manual/docs/theory/velocity-operator.md
+- [Velocity & Berry connection](https://jackmcarthur.github.io/lorrax/theory/velocity-operator/): manual/docs/theory/velocity-operator.md
 - [Ladder vertex corrections](https://jackmcarthur.github.io/lorrax/theory/ladder-w/): manual/docs/theory/ladder-w.md
 
 ## Unlisted pages (not in the sidebar)
@@ -77,6 +76,7 @@
 - [NSCF Files](https://jackmcarthur.github.io/lorrax/drivers/nscf/files/): manual/docs/drivers/nscf/files.md
 - [Orbital magnetization](https://jackmcarthur.github.io/lorrax/theory/orbital-magnetization/): manual/docs/theory/orbital-magnetization.md
 - [Parallel algorithms](https://jackmcarthur.github.io/lorrax/theory/parallel-algorithms/): manual/docs/theory/parallel-algorithms.md
+- [Analytic structure of W](https://jackmcarthur.github.io/lorrax/theory/w-structure/): manual/docs/theory/w-structure.md
 - [Developer reference](https://jackmcarthur.github.io/lorrax/developers/): manual/docs/developers/index.md
 - [minimax](https://jackmcarthur.github.io/lorrax/developers/minimax/): manual/docs/developers/minimax.md
 - [Compute kernels](https://jackmcarthur.github.io/lorrax/developers/kernels/): manual/docs/developers/kernels.md

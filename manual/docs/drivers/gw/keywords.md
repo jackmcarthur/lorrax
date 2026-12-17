@@ -56,13 +56,14 @@ Conduction bands above the CBM / $E_F$ included in the QP window; in QSGW this s
 Optional
 {: .kw-group }
 
-### `[gw] frequency_dependence` {: .kw data-type='"gn_ppm" | "tangential"' data-default='"gn_ppm"' #frequency_dependence }
+### `[gw] frequency_dependence` {: .kw data-type='"gn_ppm" | "tangential" | "cohsex" | "cd" | "hl_ppm" | "hf"' data-default='"gn_ppm"' #frequency_dependence }
 Frequency model for the dynamically screened interaction $W^c(\omega)$. `"gn_ppm"` (insulator default) fits a single Godby–Needs plasmon pole; `"tangential"` builds a full-frequency real-axis model for insulators, metals, magnets, and QSGW.
 
-??? note "Advanced frequency models (`cohsex`, `cd`, `hl_ppm`)"
+??? note "Advanced frequency models (`cohsex`, `cd`, `hl_ppm`, `hf`)"
     - `"cohsex"` — static COHSEX screening on insulators.
     - `"cd"` — one-shot contour deformation benchmark (requires `head_correction = "off"` and `band_extrapolation = false`).
     - `"hl_ppm"` — Hybertsen–Louie plasmon-pole approximation for time-reversal-symmetric insulators. Extracts the first frequency moment from a high real-frequency probe (`ppm_omega_p = 200` Ry) rather than the plane-wave $\rho(\bG-\bG')$ $f$-sum rule; prefer `"gn_ppm"` or `"tangential"` for production.
+    - `"hf"` — bare exchange $\Sigma^x$ only, very fast; useful for `tmp/zeta.h5` backfill or [BerkeleyGW projection](../berkeleygw-export.md#import).
 
 ### `[gw] nval` {: .kw data-type="int" data-default="all valence" #nval }
 Valence bands below the VBM / $E_F$ included in the QP window. Omitting `nval` selects every valence band; setting a smaller `nval` skips deep semicore states (in QSGW, occupied states below `nval` remain fixed at their DFT block unless `sc.semicore = "qp"`).
@@ -98,7 +99,7 @@ Better left unset in LORRAX: because screening operates in the real-space ISDF b
 Screening diagrams: standard `"rpa"`, or `"bse_ladder"` for electron–hole ladder vertex corrections in $G_0W_0$ and $\mathrm{QSG}\hat{W}$ (time-reversal-symmetric insulators).
 
 ### `[gw] sc` {: .kw data-type="table" data-default="{ max_iter = 30, tol_ev = 1e-4 }" #sc }
-QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval`; `"qp"` updates them), `frozen_core_bands` (`0`), `initial_qp_rotations_file`, and `head_update` (`"berry"`, `"dft_velocity"`, or `"off"`).
+QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval`; `"qp"` updates them), `frozen_core_bands` (`0`), `initial_qp_rotations_file`, and `head_update` (`"berry"`, `"interband_commutator"`, `"dft_velocity"`, or `"off"`; `"berry"` auto-enables when `/parallel_transport` links exist in `onebody.h5`).
 
 ### `[gw] write_zeta`, `write_wfn`, `write_poles`, `write_qsgw_datasets` {: .kw data-type="bool" data-default="false" #write_zeta }
 <span id="write_wfn"></span><span id="write_poles"></span>Optional extra outputs: `write_zeta` writes `tmp/zeta.h5` (only needed for `lorrax epsmat`/`bsemat`), `write_wfn` writes `WFN_qp.h5`, `write_poles` writes `tmp/screening/<label>_poles.h5`, and `write_qsgw_datasets` writes extra QSGW matrices to `sigma_mnk.h5`.
@@ -119,7 +120,7 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
     |---|---|---|
     | <span id="memory_per_device_gb"></span>`memory_per_device_gb` | `0.0` | Per-device memory planning budget in decimal GB (`0` auto-detects). |
     | <span id="screening_diagrams"></span>`screening_diagrams`, `screening_source`, `write_w` | `"w_rpa"`, `"compute"`, `false` | Diagram channel (`w_rpa`, `w_bse`, `w_rpa_resolvent`), native vs. `"bgw_epsmat"` $W$ source, and response-bank dump. |
-    | <span id="sigma_w_accuracy"></span>`sigma_w_accuracy`, `sigma_w_qp_window_ev`, `sigma_w_support_sites_ev` | `"production"`, `"-2.5:2.5"`, `""` | Tangential pole tier (`production`, `compact`, `compact_narrow`, `optical`, `ordered_optical`, `relaxed`), optical window, and custom support sites. |
+    | <span id="sigma_w_accuracy"></span>`sigma_w_accuracy`, `sigma_w_qp_window_ev`, `sigma_w_support_sites_ev` | `"production"`, `"-2.5:2.5"`, `""` | Tangential pole tier (`production`, `compact`, `compact_narrow`, `optical`, `ordered_optical`, `relaxed`), optical QP window (`sigma_w_qp_window_ev` applies only under `"optical"` / `"ordered_optical"`), and custom support sites. |
     | <span id="minimax_target_error"></span>`minimax_target_error`, <span id="minimax_max_nodes"></span>`minimax_max_nodes` | `1e-6`, `64` | Static/PPM $\chi^0$ minimax tolerance and node cap. |
     | <span id="sigma_quadrature_eps"></span>`sigma_quadrature_eps`, `sigma_out_of_grid`, `sigma_window_edge_factor` | `1e-4`, `"cover"`, `1.5` | Certified $\Sigma$ time–frequency error bound, QSGW out-of-range policy (`cover`, `clamp`, `static`), and window margin (`factor * eta`). |
     | `sigma_omega_patches_ev`, `sigma_omega_step_ev` | `""`, `0.25` | Custom `"lo:hi[:eta]"` semicore patches and frequency step. |

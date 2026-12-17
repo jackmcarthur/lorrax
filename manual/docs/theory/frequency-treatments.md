@@ -16,9 +16,9 @@ Every GW run in LORRAX shares bare exchange $\Sigma^x$, the analytic $\bq \to 0$
 | `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | 1 pole per $(\mu,\nu)$ | No | Production fast insulators |
 | `"hl_ppm"` | 2 ($0, \omega_p > \Delta_{\max}$) | 1 pole per $(\mu,\nu)$ | No | High-frequency probe (200 Ry, TRS insulators) |
 | `"tangential"` | 18–40 complex + high-freq. moments | $K_\bq \le N_\mu$ shared poles | Yes | Production full-frequency |
-| `"cd"` | 100s (imag. GL + knots) | Exact ISDF $W^c_\bq(\mu,\nu;z)$ | Yes | Pole-free benchmark (`[expert]`) |
+| `"cd"` | 100s (imag. GL + knots) | Exact ISDF $W^c_\bq(\mu,\nu;z)$ ($O(N^4)$) | Yes | Pole-free benchmark (`[expert]`) |
 
-**Versus plane-wave BerkeleyGW.** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`), driven by $\varepsilon^{-1}(0)$ and the charge-density $f$-sum rule $\rho(\bG - \bG')$. LORRAX defaults to `"gn_ppm"` on insulators: two smooth solves at $0$ and $i\omega_p$ preserve full off-diagonal ISDF matrix structure, require no sum rule, and handle broken time-reversal symmetry. For full-frequency GW, BerkeleyGW evaluates hundreds of real-axis $\varepsilon^{-1}(\bG,\bG';\omega)$ slices or contour deformation (`frequency_dependence 2`); LORRAX's `"tangential"` instead extracts shared real poles from 18–40 complex probes and evaluates $\Sigma^c(\omega)$ directly on the real frequency axis without analytic continuation. Metallic occupations refuse static and plasmon-pole routes ([metals](metals.md#refusals)).
+**Versus plane-wave BerkeleyGW.** BerkeleyGW [3] defaults to Hybertsen–Louie GPP (`frequency_dependence 1`), driven by $\varepsilon^{-1}(0)$ and the charge-density $f$-sum rule $\rho(\bG - \bG')$. LORRAX defaults to `"gn_ppm"` on insulators: two smooth solves at $0$ and $i\omega_p$ preserve full off-diagonal ISDF matrix structure, require no sum rule, and handle broken time-reversal symmetry. For full-frequency GW, BerkeleyGW evaluates hundreds of real-axis $\varepsilon^{-1}(\bG,\bG';\omega)$ slices or contour deformation (`frequency_dependence 2`); LORRAX's `"tangential"` instead extracts shared real poles from 18–40 complex probes and evaluates $\Sigma^c(\omega)$ directly on the real frequency axis without analytic continuation. Metallic occupations refuse static and plasmon-pole routes ([metals](metals.md#refusals)).
 
 ## Shared pole and time-axis framework {: #frame-time }
 
@@ -31,22 +31,22 @@ $$
 Because $G(z)$ has a representation as a sum of simple poles at the band energies $E_{n,\bk-\bq}$, introducing an analytic pole model for the screened interaction,
 
 $$
-W^c_\bq(\mu,\nu;z) = \sum_{j} R_{j\bq}(\mu,\nu)\left[\frac{1}{z - \Omega_{j\bq}} - \frac{1}{z + \Omega_{j\bq}}\right],
+W^c_\bq(\mu,\nu;z) = \sum_{p} R_{p\bq}(\mu,\nu)\left[\frac{1}{z - \Omega_{p\bq}} - \frac{1}{z + \Omega_{p\bq}}\right],
 $$
 
-allows us to perform the frequency integral analytically, giving an explicit sum over all $(n, j)$ band–pole pairs:
+allows us to perform the frequency integral analytically, giving an explicit sum over all $(n, p)$ band–pole pairs:
 
 $$
 \begin{aligned}
-\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,j} &\psi_{n,\bk-\bq}(\br_\mu)\psi^*_{n,\bk-\bq}(\br_\nu)\,R_{j\bq}(\mu,\nu) \\
-&\times\left[\frac{1 - f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} - \Omega_{j\bq} + i\eta} + \frac{f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} + \Omega_{j\bq} - i\eta}\right].
+\Sigma^c_{\bk}(\br_\mu,\br_\nu;\omega) = \frac{1}{N_k}\sum_{\bq,n,p} &\psi_{n,\bk-\bq}(\br_\mu)\psi^*_{n,\bk-\bq}(\br_\nu)\,R_{p\bq}(\mu,\nu) \\
+&\times\left[\frac{1 - f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} - \Omega_{p\bq} + i\eta} + \frac{f_{n,\bk-\bq}}{\omega - E_{n,\bk-\bq} + \Omega_{p\bq} - i\eta}\right].
 \end{aligned}
 $$
 
-Evaluating that $n \times j$ sum directly for every $\bq$ costs $O(N^4)$. However, the same analytic pole model transforms analytically onto the **real time axis** as a sum of exponentials,
+Evaluating that $n \times p$ sum directly for every $\bq$ costs $O(N^4)$. However, the same analytic pole model transforms analytically onto the **real time axis** as a sum of exponentials,
 
 $$
-W^c_\bq(\mu,\nu;t) = -i\sum_j R_{j\bq}(\mu,\nu)\,e^{-i\Omega_{j\bq}|t|},
+W^c_\bq(\mu,\nu;t) = -i\sum_p R_{p\bq}(\mu,\nu)\,e^{-i\Omega_{p\bq}|t|},
 $$
 
 which lets LORRAX evaluate the exact same correlation self-energy as an equal-time product on the time axis (after Fourier-transforming $\bk, \bq \to \bR$)—$\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t)$ ($t \gtrless 0$)—decoupling the band and pole sums into $O(N^3)$ products and FFTs via mixed **real-time to real-frequency** and **imaginary-time to real-frequency** transforms ([time–frequency transforms](time-frequency.md#windows)).
@@ -92,9 +92,21 @@ $$
 
 ## Full-frequency routes and Σᶜ evaluation {: #sigma }
 
-`"tangential"` replaces elementwise fits with $K_\bq \le N_\mu$ shared real poles per irreducible $\bq$ and outer-product residues $b_{j\bq}(\mu)b^*_{j\bq}(\nu)$ ([tangential W model](tangential-w.md#model-form)). All pole routes share one certified time-axis $\Sigma^c$ executor ([time–frequency transforms](time-frequency.md#windows)): expanding each energy denominator to `[expert] sigma_quadrature_eps` ($10^{-4}$) decouples band and pole sums into one FFT $\bk$-convolution per time node, folding straight into on-shell $\Sigma^c_{mn\bk}(E_{m\bk})$, $\Sigma^c_{mn\bk}(E_{n\bk})$, and exact $\partial_\omega\Sigma^c_{nn\bk}|_{E_{n\bk}}$, followed by the analytic head ([q → 0 head](q0-head.md#sigma-c)).
+`"tangential"` replaces elementwise fits with $K_\bq \le N_\mu$ shared real poles per irreducible $\bq$ and outer-product residues $b_{p\bq}(\mu)b^*_{p\bq}(\nu)$ ([tangential W model](tangential-w.md#model-form)). All pole routes share one certified time-axis $\Sigma^c$ executor ([time–frequency transforms](time-frequency.md#windows)): expanding each energy denominator to `[expert] sigma_quadrature_eps` ($10^{-4}$) decouples band and pole sums into one FFT $\bk$-convolution per time node, folding straight into on-shell $\Sigma^c_{mn\bk}(E_{m\bk})$, $\Sigma^c_{mn\bk}(E_{n\bk})$, and exact $\partial_\omega\Sigma^c_{nn\bk}|_{E_{n\bk}}$, followed by the analytic head ([q → 0 head](q0-head.md#sigma-c)).
 
-For pole-free validation, `"cd"` (tuned in `[expert]`) streams exact ISDF RPA $W^c_\bq(\mu,\nu;z)$ along imaginary Gauss–Legendre nodes and a real-axis Hermite knot line, requiring `head_correction = "off"` and `band_extrapolation = false` ([contour deformation](contour-deformation.md)).
+<span id="qp-equations"></span>Combining $\Sigma^{xc}(\omega) = \Sigma^x + \Sigma^c(\omega)$ with the DFT energies and exchange–correlation potential $V^{xc}$ yields the one-shot $G_0W_0$ quasiparticle energies (`eqp0.dat` and `eqp1.dat`):
+
+$$
+\begin{aligned}
+E^{(0)}_{n\bk} &= E^{\mathrm{DFT}}_{n\bk} + \langle n\bk|\Sigma^{xc}(E^{\mathrm{DFT}}_{n\bk}) - V^{xc}|n\bk\rangle, \\
+Z_{n\bk} &= \Big[1 - \partial_\omega\mathrm{Re}\,\Sigma^c_{nn\bk}\big|_{E^{\mathrm{DFT}}_{n\bk}}\Big]^{-1}, \\
+E^{(1)}_{n\bk} &= E^{\mathrm{DFT}}_{n\bk} + Z_{n\bk}\big(E^{(0)}_{n\bk} - E^{\mathrm{DFT}}_{n\bk}\big).
+\end{aligned}
+$$
+
+On every dynamic pole route (`"tangential"`, `"gn_ppm"`, `"hl_ppm"`), [band extrapolation](band-extrapolation.md) is enabled by default (`band_extrapolation = true`). In a single $\Sigma^c$ pass, LORRAX accumulates three band cutoffs (70%, 85%, and 100% of `number_bands_sigma`) and fits a pooled $E^{-3}$ spectral tail to extrapolate omitted virtual bands to the complete plane-wave basis limit.
+
+For pole-free validation, `"cd"` (tuned in `[expert]`) streams exact ISDF RPA $W^c_\bq(\mu,\nu;z)$ along imaginary Gauss–Legendre nodes and a real-axis Hermite knot line, requiring `head_correction = "off"` and `band_extrapolation = false` ([contour deformation](contour-deformation.md)). Because its explicit real-axis residue sum scales as $O(N^4)$, `"cd"` is reserved for small benchmarks—whereas `"tangential"` controls every approximation error systematically (~5 meV default) while keeping production full-frequency calculations $O(N^3)$.
 
 ## References
 

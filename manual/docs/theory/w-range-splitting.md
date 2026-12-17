@@ -5,7 +5,7 @@
 
 Converging exciton binding energies demands far denser $\bk$-grids than GW gaps, especially in 2D semiconductors. Instead of running fine-grid DFT (`WFN_fi`/`WFNq_fi`) and using dual-grid kernel interpolation—which inherits severe coarse-grid exciton overbinding [2]—LORRAX densifies the static screened interaction $W_\bq(\mu,\nu;0)$ directly from the coarse GW grid $\bq_{\mathrm{co}}$ to the fine BSE grid $\bq_{\mathrm{fi}}$.
 
-Static screening can be written either in plane waves $W_\bq(\bG,\bG';0)$ or in the compact ISDF basis $W_\bq(\mu,\nu) \equiv W_\bq(\mu,\nu;0)$ (suppressing the zero-frequency argument below). You can Fourier-interpolate $W_\bq(\mu,\nu)$ directly across the Brillouin zone, *except* that the Coulomb singularity at $\bq + \bG \to 0$ causes severe ringing near $\Gamma$. Following polar-phonon interpolation [4], LORRAX splits $W_\bq(\mu,\nu) = W^{\mathrm{SR}}_\bq(\mu,\nu) + W^{\mathrm{LR}}_\bq(\mu,\nu)$: the singular long-range block $W^{\mathrm{LR}}$ is built from a handful of $\bG$-space matrix elements and reconstructed analytically at every $\bq_{\mathrm{fi}}$, leaving a smooth short-range remainder $W^{\mathrm{SR}}$ that Fourier-interpolates cleanly in real space (Fig. 1).
+Static screening can be written either in plane waves $W_\bq(\bG,\bG';0)$ or in the compact ISDF basis $W_\bq(\mu,\nu) \equiv W_\bq(\mu,\nu;0)$ (suppressing the zero-frequency argument below). You can Fourier-interpolate $W_\bq(\mu,\nu)$ directly across the Brillouin zone, *except* that the Coulomb singularity at $\bq + \bG \to 0$ causes severe ringing near $\Gamma$. Following electron–phonon and polar-phonon interpolation [4], LORRAX splits $W_\bq(\mu,\nu) = W^{\mathrm{SR}}_\bq(\mu,\nu) + W^{\mathrm{LR}}_\bq(\mu,\nu)$: the singular long-range block $W^{\mathrm{LR}}$ is built from a handful of $\bG$-space matrix elements and reconstructed analytically at every $\bq_{\mathrm{fi}}$, leaving a smooth short-range remainder $W^{\mathrm{SR}}$ that Fourier-interpolates cleanly in real space (Fig. 1).
 
 ## Core decomposition: splitting out the singular $\bG_L$ block {: #overview }
 
@@ -14,11 +14,10 @@ Static screening can be written either in plane waves $W_\bq(\bG,\bG';0)$ or in 
 Taking the Schur complement of $W = (I - v\chi^0)^{-1}v$ on the $\bG_L$ block separates $W$ cleanly on $\bq_{\mathrm{co}}$ into a smooth short-range matrix $W^{\mathrm{SR}}_{SS} = (I - v_S\chi^0_{SS})^{-1}v_S$ plus a low-rank long-range term [1]:
 
 $$
-W = W^{\mathrm{SR}} + \Lambda^\dagger D\Lambda,
-\qquad
-P = \chi^0_{LL} + \chi^0_{LS}v_S(I - \chi^0_{SS}v_S)^{-1}\chi^0_{SL},
-\qquad
-D = \big[v_L^{-1} - P\big]^{-1},
+\begin{aligned}
+W &= W^{\mathrm{SR}} + \Lambda^\dagger D\Lambda, \qquad D = \big[v_L^{-1} - P\big]^{-1}, \\
+P &= \chi^0_{LL} + \chi^0_{LS}v_S(I - \chi^0_{SS}v_S)^{-1}\chi^0_{SL},
+\end{aligned}
 $$
 
 with local-field dressing $\Lambda = (I,\ \chi^0_{LS}v_S(I - \chi^0_{SS}v_S)^{-1})$. In the ISDF $(\mu,\nu)$ basis, this writes the singular long-range part in terms of just $N_L$ dressed vectors $\tilde\zeta_{\bq\mu}(\bG_L)$ and the tiny $N_L \times N_L$ macroscopic polarizability matrix $P_\bq$:
@@ -34,7 +33,7 @@ Woodbury's identity evaluates $P_\bq$ and $\tilde\zeta_{\bq\mu}(\bG_L)$ directly
 
 <figure class="flowchart" markdown>
 [![W along a line through Γ: the split and the two routes](../assets/figures/theory-wrange-split.png)](../assets/figures/theory-wrange-split.png)
-<figcaption markdown="span"><strong>Fig. 1.</strong> Range split along a line through $\Gamma$ (top) and 4× densification (bottom). Full `srlr` tracks exact fine-grid $W$, whereas subtracting only the $\Gamma$ point (`c1` head-only) overshoots near $\Gamma$.</figcaption>
+<figcaption markdown="span"><strong>Fig. 1.</strong> Range split along a line through $\Gamma$ (top) and 4× densification (bottom). Full range splitting (`srlr`) tracks exact fine-grid $W$, whereas head-only subtraction at $\Gamma$ (`c1` in the legend) overshoots near $\Gamma$.</figcaption>
 </figure>
 
 ## Interpolation and direct real-space assembly {: #interp }
@@ -44,7 +43,10 @@ Woodbury's identity evaluates $P_\bq$ and $\tilde\zeta_{\bq\mu}(\bG_L)$ directly
 A smooth $C^2$ taper $w(|\bq|)$ ($1$ below $q_{\mathrm{ins}}/3$, $0$ at $0.9\,q_{\mathrm{ins}}$) isolates the smooth short-range remainder $W^{\mathrm{SR}} = W - w W^{\mathrm{LR}}$ without zone-boundary discontinuities. Mapping coarse lattice vectors $\bR$ onto minimal Wigner–Seitz images [5], LORRAX assembles the fine real-space interaction $W^{\mathrm{fi}}_\bR(\mu,\nu)$ directly in $\bR$-space using unitary ($1/\sqrt{N_{k,\mathrm{fi}}}$) lattice FFT/IFFT (handling non-commensurate grids at half peak GPU memory):
 
 $$
-W_{\bR}^{\mathrm{fi}}(\mu,\nu) = \big[W^{\mathrm{SR}}\big]_{\bR}^{\mathrm{fi}}(\mu,\nu) + \mathrm{IFFT}_{\bq_{\mathrm{fi}}\to\bR}\!\big[w(|\bq_{\mathrm{fi}}|)\,W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}}(\mu,\nu)\big] + \frac{h_{\mathrm{fi}}}{V_{\mathrm{cell}}\sqrt{N_{k,\mathrm{fi}}}}\,\zeta^*_{\Gamma\mu}(\mathbf 0)\,\zeta_{\Gamma\nu}(\mathbf 0),
+\begin{aligned}
+W_{\bR}^{\mathrm{fi}}(\mu,\nu) &= \big[W^{\mathrm{SR}}\big]_{\bR}^{\mathrm{fi}}(\mu,\nu) + \mathrm{IFFT}_{\bq_{\mathrm{fi}}\to\bR}\!\big[w(|\bq_{\mathrm{fi}}|)\,W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}}(\mu,\nu)\big] \\
+&\quad + \frac{h_{\mathrm{fi}}}{V_{\mathrm{cell}}\sqrt{N_{k,\mathrm{fi}}}}\,\zeta^*_{\Gamma\mu}(\mathbf 0)\,\zeta_{\Gamma\nu}(\mathbf 0),
+\end{aligned}
 $$
 
 where the final term restores the fine $\Gamma$ head via $h_{\mathrm{fi}} = \bar W_{00}(0)\langle s\rangle_{\Gamma_{\mathrm{fi}}}/\langle s\rangle_{\Gamma_{\mathrm{co}}}$ with $s(\bq) = v(\bq)/[1 - v(\bq)\,\bq\cdot S^{\mathrm{eff}}(0)\cdot\bq]$ ([q → 0 head](q0-head.md#minibz-avg)). On commensurate grids ($\bq_{\mathrm{co}} \subset \bq_{\mathrm{fi}}$), subtracting $W^{\mathrm{LR}}$ on $\bq_{\mathrm{co}}$ and restoring it on $\bq_{\mathrm{fi}}$ reproduces every coarse point identically.
@@ -68,7 +70,7 @@ Across the lowest 40 TDA excitons (8v × 8c, identical QP energies), `srlr` matc
 <span id="files"></span><span id="writers"></span><span id="keys"></span>
 
 - **2D slabs (`coulomb_truncation = "slab"`):** The Ismail–Beigi truncated kernel $v^{\mathrm{2D}}(\bq + \bG) = (8\pi/|\bq + \bG|^2)(1 - e^{-z_c|\bq_\parallel + \bG_\parallel|}\cos G_z z_c)$ ($z_c = \pi/b_{3z}$ [3]) has a $1/|\bq_\parallel|$ singularity at $G_z = 0$ and finite-$|\bq_\parallel|$ cusps at $G_z \ne 0$. LORRAX therefore takes $\bG_L$ to be the out-of-plane column $\bG_{\mathrm{ws}} + n\mathbf{b}_3$ ($|n| \le n_z = \max(2, \lfloor 1\;\mathrm{bohr}^{-1}/|\mathbf{b}_3|\rfloor)$, e.g. $N_L = 7$ on MoS₂), capturing all out-of-plane cusps in the same $N_L \times N_L$ Schur split.
-- **Availability and downfolding:** Long-range channels are written automatically into `tmp/interactions.h5` on static-Dyson GW routes (`cohsex`, `gn_ppm`, `hl_ppm`, including QSGW, plus one-shot insulating non-4c `tangential`) and activate whenever `[bse] kgrid_fine` differs from `[system] kgrid` (omitted by tangential QSGW, metallic tangential, 4c, `hf`, and `cd`). [`lorrax downfold`](../utilities/downfold.md) projects $\tilde\zeta$ directly onto the smaller BSE basis via the downfold projection matrix while keeping $P$, $\bG_L$, and $v$ exact, cutting fine-grid BSE memory by $(N_\mu/N_{\mu_S})^2$.
+- **Availability and downfolding:** Long-range channels are written automatically to `tmp/interactions.h5` on all `cohsex`, `gn_ppm`, and `hl_ppm` runs (both $G_0W_0$ and QSGW), as well as one-shot $G_0W_0$ `tangential` runs on scalar or two-component SOC insulators; they activate whenever `[bse] kgrid_fine` differs from `[system] kgrid`. [`lorrax downfold`](../utilities/downfold.md) projects $\tilde\zeta$ directly onto the smaller BSE basis while keeping $P$, $\bG_L$, and $v$ exact, cutting fine-grid BSE memory by $(N_\mu/N_{\mu_S})^2$.
 
 ??? note "HDF5 storage layout in `tmp/interactions.h5`"
     - **`W0_lr/`** (`W0_lr/Ft`, `W0_lr/P`, `gvec`, `v`, `q_frac`): dressed long-range vectors $\tilde\zeta$, polarizability $P$, $\bG_L$ vectors, bare Coulomb weights, and irreducible wedge $\bq$-points.

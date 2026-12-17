@@ -18,7 +18,7 @@ Momentum path and bands
 {: .kw-group }
 
 ### `qpath`, `qpath_points` {: .kw data-type="list | table, int" data-default="required, 30" #qpath }
-Finite-$\bQ$ path in `[bse]`: high-symmetry labels (`["G", "M", "K", "G"]`), coordinate lists (`[[0, 0, 0, "G", 8], [0.004, 0.004, 0, 20], [0.333333, 0.333333, 0, "K"]]`), or `[bse.qpath]` tables. `--q-per-segment` (default `16`) floors per-segment counts; pass `1` for exact deck counts.
+Finite-$\bQ$ path in `[bse]`: high-symmetry labels (`["G", "M", "K", "G"]`), coordinate lists (`[[0, 0, 0, "G", 8], [0.004, 0.004, 0, 20], [0.333333, 0.333333, 0, "K"]]`), or `[bse.qpath]` tables. TOML `[bse] qpath` per-segment counts are honored verbatim (`--q-per-segment`, default `16`, is a floor for legacy INI decks only).
 
 ### `nval`, `ncond` {: .kw data-type="int, int" data-default="required" #exb_bands }
 Active valence and conduction bands; H-transform requires all valence bands above any semicore gap plus at least 4 protecting conduction bands (`number_cond_bands_coarse`, default `[gw] ncond`).

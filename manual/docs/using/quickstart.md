@@ -14,7 +14,7 @@ module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax/1.0
 ```
 
-Run `lorrax qe2wfn` and `lorrax doctor` on a login node; launch compute steps directly with `srun` on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes):
+Run `lorrax qe2wfn` on a login node; launch compute steps directly with `srun` on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes):
 
 ```bash
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
@@ -48,7 +48,7 @@ nval                     = 4
 ncond                    = 4
 number_cond_bands_coarse = 8        # >= ncond + 4 protecting bands (~2+ eV above ncond)
 kgrid_fine               = [12, 12, 12]
-kshift_fine              = [0.47, 0.37, 0.31]  # optional fine-grid shift
+# kshift_fine            = [0.47, 0.37, 0.31]  # optional fine-grid shift (omit for exciton-bands)
 number_eigenvalues       = 20
 write_eigenvectors       = -1       # write all converged states
 energy_resolution        = 0.1      # broadening in eV
@@ -59,7 +59,7 @@ energy_resolution        = 0.1      # broadening in eV
 # n_points       = "auto"
 ```
 
-With no extra flags, `lorrax gw` runs to **5 meV ISDF accuracy** (`eqp_tolerance = 5.0`), includes the full $\bq \to 0$ head correction, applies band extrapolation to the complete Coulomb-hole sum limit, screens at the bare Coulomb cutoff at no extra cost, auto-sizes `sigma_omega_range` to the requested QP bands $\pm 2$ eV, and skips writing `tmp/zeta.h5` (all options: [GW keywords](../drivers/gw/keywords.md), [BSE driver](../drivers/bse/index.md)).
+Defaults target 5 meV ISDF accuracy (`eqp_tolerance = 5.0`) with full $\bq \to 0$ head correction, band extrapolation, auto-sized `sigma_omega_range`, and no `tmp/zeta.h5` ([GW keywords](../drivers/gw/keywords.md), [BSE driver](../drivers/bse/index.md)).
 
 - **`broadening` and `sigma_omega_range`:** The width of `sigma_omega_range` divided by `broadening` controls real-axis $\Sigma$ cost; leave `broadening = 0.25` eV unless you need sharper spectral features.
 - **`nval` and `ncond`:** Omitting `nval` selects all valence bands; setting a smaller `nval` skips deep semicore separated by $\ge 3$ eV. For H-transform [`lorrax bands`](../utilities/bands.md#window) and fine-grid `lorrax bse`, keep all valence bands plus a couple eV of protecting conduction bands (`>= 4` bands above `[bse] ncond`) so the smooth upper filter roll-off stays well above the target window.
@@ -81,4 +81,4 @@ Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Bec
 
 ## 4. Sizing GPU memory {: #memory }
 
-Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `eqp_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).
+Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `eqp_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps GW device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. Unlike GW, `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the fine mesh ($8 N_k^{\mathrm{fi}} N_{\mu_S}^2 / P$ bytes/GPU), so run `lorrax downfold` before large fine-grid BSEs ([BSE memory sizing](../drivers/bse/index.md#memory)). See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).

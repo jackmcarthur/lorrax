@@ -17,7 +17,6 @@ write_zeta           = true
 number_bands         = 600
 nval                 = 14
 ncond                = 22
-sigma_omega_range    = [-8.5, 13.0]
 broadening           = 0.25
 
 [epsmat]

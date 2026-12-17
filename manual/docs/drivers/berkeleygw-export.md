@@ -52,14 +52,15 @@ $$
 W_\bq(\mu,\nu) = V_\bq(\mu,\nu) + \sum_{\bG\bG'} \tilde\zeta^{\,*}_{\bq\mu}(\bG)\,\big[\varepsilon^{-1}_\bq(\bG,\bG') - \delta_{\bG\bG'}\big]\,v_\bq(\bG')\,\tilde\zeta_{\bq\nu}(\bG').
 $$
 
-Run a quick HF job (`frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast — with `write_zeta = true`) for $V$ and `tmp/zeta.h5`, then project into a new directory:
+Run a quick HF job (`frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast — with `write_zeta = true`) for $V$ and `tmp/zeta.h5`, then project into a new directory. The projection `lorrax.in` must either include `[system]`/`[gw]` (copied from the parent deck, needed for the follow-up `lorrax gw` run) or set `parent_input_file = "../lorrax_hf/lorrax.in"` so `lorrax epsmat` does not refuse with `epsmat_required_key`:
 
 ```toml
 [epsmat]
-mode           = "project"
-source_restart = "../lorrax_hf"
-output_dir     = "."
-bgw_reference  = "../bgw/epsilon"
+mode              = "project"
+source_restart    = "../lorrax_hf"
+parent_input_file = "../lorrax_hf/lorrax.in"   # omit if [system]/[gw] are copied into this file
+output_dir        = "."
+bgw_reference     = "../bgw/epsilon"
 ```
 
 ```bash

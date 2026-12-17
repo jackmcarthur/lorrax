@@ -72,7 +72,7 @@ Crystal exciton momentum `[Qx, Qy, Qz]` and full-block flag consumed by [`lorrax
 
 <span id="gw-keys"></span><span id="cli"></span>Default TDA solves $A = D + w_x V - W$ ($w_x = 2$ singlet, $1$ spinor, $0$ triplet); `full_bse = true` solves the coupled $(A, B)$ system. Keep `[system]` (`coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`) and `[gw]` (`nval`, `ncond`, `number_bands`, `interp_points_file`) unchanged from GW.
 
-CLI flags: `-i`/`--input` (`./lorrax.in`), `--px`/`--py` (verify square mesh), `--report-file` (`bse.out`), `--out-prefix` (`absorption`), `--write-noeh-transitions`.
+CLI flags: `-i`/`--input` (`./lorrax.in`), `--px`/`--py` (verify square mesh), `--report-file` (`bse.out`), `--out-prefix` (`absorption`).
 
 ## Expert options {: #numerics }
 

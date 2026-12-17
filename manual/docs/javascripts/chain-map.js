@@ -17,8 +17,8 @@
   // data-driver -> what to highlight: a stage (focus), a helper box (helper) or an option chip of the focused stage (chip)
   const FOCUS = {
     nscf: { focus: 'mf', chip: 'nscf' }, qe2wfn: { helper: 'qe2wfn' }, pw2bgw: { helper: 'qe2wfn' },
-    'interp-points': { helper: 'interp-points' }, centroids: { helper: 'interp-points' },
-    onebody: { helper: 'onebody' }, 'kin-ion': { helper: 'onebody' }, dipole: { helper: 'onebody' },
+    'interp-points': { focus: 'gw' }, centroids: { focus: 'gw' },
+    onebody: { focus: 'gw' }, 'kin-ion': { focus: 'gw' }, dipole: { focus: 'gw' },
     gw: { focus: 'gw' }, bands: { helper: 'bands' }, htransform: { helper: 'bands' }, downfold: { helper: 'downfold' },
     bse: { focus: 'bse', chip: 'bse' }, 'exciton-bands': { focus: 'bse', chip: 'exciton-bands' }
   };
@@ -49,7 +49,24 @@
   const MONO = "'IBM Plex Mono',monospace";
   const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+  function base() {
+    try {
+      const href = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+      const b = new URL(window.__md_scope || '/', href).href;
+      return b.endsWith('/') ? b : b + '/';
+    } catch (e) {
+      return (typeof location !== 'undefined' ? location.origin : '') + '/';
+    }
+  }
+  function resolveHref(rel) {
+    if (!rel) return null;
+    try { return new URL(rel, base()).href; } catch (e) { return rel; }
+  }
+
   function caption(d, mode) {
+    if (d === 'all' || mode === 'home') {
+      return 'The LORRAX workflow: one coarse WFN.h5 feeds GW (with inline preprocessing), bands, downfold, and BSE.';
+    }
     const c = canon(d);
     if (mode === 'files') return 'Files ' + c + ' reads and writes.';
     if (mode === 'deps') return 'Where ' + c + ' sits in the chain: what it needs and what reads its output.';
@@ -70,11 +87,19 @@
 
   function render(el) {
     if (!window.FigureKit || !window.SPECS || !window.SPECS.lorraxPipeline) return;
-    const d = el.dataset.driver, mode = el.dataset.page || 'overview', f = FOCUS[d] || FOCUS[canon(d)] || {};
+    const d = el.dataset.driver, mode = el.dataset.page || 'overview';
+    const isHome = d === 'all' || mode === 'home';
+    const f = isHome ? {} : (FOCUS[d] || FOCUS[canon(d)] || {});
     const chip = canon(d) === 'gw' ? (el.dataset.treatment || null) : (f.chip || null);
     el.innerHTML = `<div class="lx-map-frame" style="position:relative;overflow:hidden"><div class="lx-map" style="transform-origin:0 0;width:max-content"></div></div>` +
       `<div style="margin-top:8px;font-size:13px;color:#6b7894;line-height:1.4">${esc(caption(d, mode))}</div>` + (mode === 'files' ? fileRow(d) : '');
-    window.FigureKit.pipeline(el.querySelector('.lx-map'), window.SPECS.lorraxPipeline, { focus: f.focus || null, focusHelper: f.helper || null, focusChip: chip });
+    window.FigureKit.pipeline(el.querySelector('.lx-map'), window.SPECS.lorraxPipeline, {
+      focus: f.focus || null,
+      focusAll: isHome,
+      focusHelper: f.helper || null,
+      focusChip: chip,
+      resolveHref
+    });
     fit(el);
   }
   function fit(el) {

@@ -1,45 +1,57 @@
 # Ladder vertex corrections
 
-`[gw] screening = "bse_ladder"` Vertex-corrected screening $W^{\mathrm{BSE}}$ summing electron–hole ladder diagrams inside $W$ for $G_0W_0$ and $\mathrm{QSG}\hat{W}$.
+`[gw] screening = "bse_ladder"` Vertex-corrected screening $W^{\mathrm{BSE}}$ summing electron–hole ladders inside $W$ for $G_0W_0$ and $\mathrm{QSG}\hat{W}$.
 {: .page-summary }
 
-The random-phase approximation screens the Coulomb interaction through independent virtual electron–hole pairs. Omitting their mutual attraction systematically underestimates dielectric constants and overshoots quasiparticle gaps in QSGW [3, 4]. That omission bites hardest whenever excitonic correlation reshapes screening itself—in strongly correlated transition-metal and ionic oxides, wide-gap insulators, and excitonic insulators bordering a condensate. Summing repeated electron–hole scattering inside the polarizability upgrades $W^{\mathrm{RPA}}$ to $W^{\mathrm{BSE}}$ ($\hat{W}$) while preserving $\Sigma=iGW$ [1, 2, 4].
+RPA screens through independent electron–hole pairs, systematically underestimating dielectric constants and overshooting QSGW gaps [3, 4]—most severely in transition-metal oxides, wide-gap insulators, and excitonic insulators. Summing repeated electron–hole scattering upgrades $W^{\mathrm{RPA}}$ to $W^{\mathrm{BSE}}$ ($\hat{W}$) while preserving $\Sigma=iGW$ [1, 2, 4].
 
 ## From RPA to the Bethe–Salpeter resolvent {: #vertex }
 
-In the [resolvent form of $W$](w-structure.md#resolvent) used by the [tangential W model](tangential-w.md), inserting the electron–hole ladder swaps only the two-particle Hamiltonian inside $W^c_\bq(z) = U^\dagger(z\sigma - \mathcal{H}_\bq)^{-1}U$:
+In the [resolvent form of $W$](tangential-w.md) ([summary](w-structure.md#resolvent)), inserting the ladder swaps only the two-particle Hamiltonian inside $W^c_\bq(z) = C(z\sigma - \mathcal{H}_\bq)^{-1}C^\dagger$:
 
 $$
-W^c_\bq(z) = U^\dagger\big(z\sigma - \mathcal{H}_\bq\big)^{-1}U,
-\qquad
-U_{mn\bk\bq}(\mu) = \sum_{\mu'} V_\bq(\mu,\mu')\,\psi_{m\bk}(\br_{\mu'})\,\psi^*_{n,\bk+\bq}(\br_{\mu'}).
+\begin{aligned}
+W^c_\bq(z) &= C\big(z\sigma - \mathcal{H}_\bq\big)^{-1}C^\dagger, \\[4pt]
+C_{\mu,\,mn\bk\bq} &= \sum_{\mu'} V_\bq(\mu,\mu')\,\psi^*_{m\bk}(\br_{\mu'})\,\psi_{n,\bk+\bq}(\br_{\mu'}).
+\end{aligned}
 $$
 
-Setting $\mathcal{H}_\bq = \mathcal{H}^{\mathrm{RPA}}_\bq$ (transition energies plus bare exchange) recovers RPA screening. Substituting $\mathcal{H}^{\mathrm{BSE}}_\bq$, which adds direct electron–hole attraction mediated by static $W^{\mathrm{RPA}}(0)$, sums the full electron–hole ladder inside $W$. On closed-shell scalar crystals, $\mathcal{H}^{\mathrm{BSE}}$ splits into singlet ($A_S = D + 2V - W_d$) and triplet ($A_T = D - W_d$) blocks [5]; because the charge vertex is spin-diagonal, $W^{\mathrm{BSE}}$ couples exclusively to the singlet resolvent.
+Setting $\mathcal{H}_\bq = \mathcal{H}^{\mathrm{RPA}}_\bq$ recovers RPA; substituting $\mathcal{H}^{\mathrm{BSE}}_\bq$ adds direct attraction mediated by static $W^{\mathrm{RPA}}(0)$. On closed-shell scalar crystals, $\mathcal{H}^{\mathrm{BSE}}$ splits into singlet ($D + 2V - W_d$) and triplet ($D - W_d$) blocks [5]; the spin-diagonal charge vertex couples exclusively to the singlet block.
 
-LORRAX never forms $\mathcal{H}^{\mathrm{BSE}}_\bq$. Matrix-free GMRES evaluates $(z\sigma - \mathcal{H}^{\mathrm{BSE}}_\bq)^{-1}U q_j$ directly for each spatial test potential $q_j$: bare exchange contracts through $V_\bq(\mu,\nu)$, while direct attraction convolves pair amplitudes $\Phi_\bk(\br_\mu,\br_\nu)$ with $W_\bR(\mu,\nu)$ via $\bk$-grid FFTs ([BSE theory](../drivers/bse/theory.md#hx)). Resonant and antiresonant branches keep distinct orbitals and energies, and every solve verifies its true residual.
+LORRAX never forms $\mathcal{H}^{\mathrm{BSE}}_\bq$. Matrix-free GMRES solves $(z\sigma - \mathcal{H}^{\mathrm{BSE}}_\bq)^{-1}C^\dagger q_j$ directly per test potential $q_j$ and reads out via $C$, contracting exchange through $V_\bq(\mu,\nu)$ and direct attraction via $\bk$-grid FFT convolution with $W_\bR(\mu,\nu)$ ([BSE theory](../drivers/bse/theory.md#hx)). Every solve verifies its true residual.
 
 ## Tangential sampling and the q → 0 head {: #head }
 
-Under `frequency_dependence = "tangential"`, matrix-free GMRES yields every support sample $W^c_\bq(z_a)$ and exact derivative $\partial_s W^c_\bq(z_a)$, while applying $H^{\mathrm{BSE}}_\bq$ gives exact ladder moments $M_1=\mathcal{C}H\mathcal{B}/2$ and $M_3=\mathcal{C}H^3\mathcal{B}/2$ ([analytic structure of W](w-structure.md#transfer)). Unconverged solves halt before fitting the Loewner pencil.
+Under `frequency_dependence = "tangential"`, GMRES yields support samples $W^c_\bq(z_a)$ and derivatives $\partial_s W^c_\bq(z_a)$, while applying $\mathcal{H}^{\mathrm{BSE}}_\bq$ gives exact moments ([analytic structure of W](w-structure.md#moments)):
 
-At $\bq\to 0$, velocity elements contract with the BSE resolvent into a dressed $3\times 3$ tensor $\Xi_{ab}(z)$. Because $\Xi(z)$ already contains local fields and the ladder rung, the head restores the macroscopic Coulomb channel once before mini-BZ averaging ([q → 0 head](q0-head.md#sources)):
+$$
+M_1 = \tfrac{1}{2}\,C\sigma\mathcal{H}^{\mathrm{BSE}}_\bq\sigma C^\dagger,
+\qquad
+M_3 = \tfrac{1}{2}\,C\big(\sigma\mathcal{H}^{\mathrm{BSE}}_\bq\big)^3\sigma C^\dagger,
+$$
+
+matching $W^c_\bq(z) = 2M_1/z^2 + 2M_3/z^4 + \cdots$ under TRS ($M_0 = M_2 = 0$). Unconverged solves halt before pencil assembly.
+
+At $\bq\to 0$, velocity elements contract with the BSE resolvent into a dressed $3\times 3$ tensor $\Xi_{ab}(z)$ already containing local fields and the ladder rung; mini-BZ averaging restores the macroscopic channel once ([q → 0 head](q0-head.md#sources)):
 
 $$
 \bar{W}^c_{00}(z)=\left\langle\frac{v(\bq)^2 q_a\Xi_{ab}(z)q_b}{1-v(\bq)q_a\Xi_{ab}(z)q_b}\right\rangle_{\mathrm{mBZ}}.
 $$
 
-In self-consistent $\mathrm{QSG}\hat{W}$ (`calculation = "qsgw"`), each map rebuilds the RPA rung, QP-basis ladder resolvent, and QP velocity head (`head_correction = "full"` requires `sc.head_update != "off"`).
+In $\mathrm{QSG}\hat{W}$ (`calculation = "qsgw"`), each map rebuilds the RPA rung, QP ladder resolvent, and QP velocity head (`head_correction = "full"` requires `sc.head_update != "off"`).
 
 ## Matrix-free scaling {: #scaling }
 
-A dense $N_t\times N_t$ Bethe–Salpeter kernel ($N_t=n_v n_c N_k$) scales as $O(N_k^2)$ in memory and $O(N_k^3)$ in operations—an untenable $0.39\ \mathrm{EB}$ on a $12^3$ mesh ($n_v=100$, $n_c=900$). Matrix-free ISDF products scale as $O(N_\mu^2 N_k\log N_k)$ in work and $O(N_\mu^2 N_k)$ in memory (under $1\ \mathrm{TB}$ across the mesh), spanning the full $\chi^0$ band window with zero truncation.
+Dense $N_t\times N_t$ BSE matrices ($N_t=n_v n_c N_k$) scale as $O(N_k^2)$ in memory and $O(N_k^3)$ in operations. Matrix-free ISDF actions scale as $O(N_\mu^2 N_k)$ in memory and $O(N_\mu^2 N_k\log N_k)$ in work across the full $\chi^0$ window with zero truncation.
 
 ## Enabling $W^{\mathrm{BSE}}$ in LORRAX {: #lorrax }
 
-Activate ladder screening in `lorrax.in` via `[gw] screening = "bse_ladder"`—or equivalently `[expert] screening_diagrams = "w_bse"` (with `"w_rpa_resolvent"` for one-shot cross-checks). Both $G_0W_0$ and $\mathrm{QSG}\hat{W}$ support `"tangential"`, `"cohsex"`, and `"gn_ppm"`, requiring a time-reversal-symmetric scalar or two-component insulator, orbit-closed points, and a bound `data-file-schema.xml` on spinor decks.
+Set `[gw] screening = "bse_ladder"`. Both $G_0W_0$ and $\mathrm{QSG}\hat{W}$ support `"tangential"`, `"cohsex"`, and `"gn_ppm"` on TRS-symmetric scalar or two-component insulators with orbit-closed points (and `data-file-schema.xml` on spinor decks).
 
-While $\Sigma$ uses $W^{\mathrm{BSE}}$, `tmp/interactions.h5` keeps the RPA rung in `W0_qmunu` (storing static ladder screening as `W0_ladder_qmunu` on static/PPM runs for `[expert] bse_screening_diagrams = "w_bse"`). Solving $N_\mu$ probes per irreducible $\bq$ and frequency makes ladder screening costlier than Dyson RPA; tune `LORRAX_LADDER_PROBE_CHUNK` to cap GPU memory.
+??? note "Expert controls and datasets"
+    - `[expert] screening_diagrams = "w_bse"` aliases `screening = "bse_ladder"`; `"w_rpa_resolvent"` swaps $\mathcal{H}^{\mathrm{RPA}}_\bq$ for one-shot cross-checks.
+    - `tmp/interactions.h5` keeps the RPA rung in `W0_qmunu` and stores static ladder screening in `W0_ladder_qmunu` for `[expert] bse_screening_diagrams = "w_bse"`.
+    - Tune `LORRAX_LADDER_PROBE_CHUNK` to cap GPU memory during probe solves.
 
 ## References
 

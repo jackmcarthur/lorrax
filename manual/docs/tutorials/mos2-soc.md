@@ -35,9 +35,8 @@ calculation          = "g0w0"
 frequency_dependence = "tangential"         # "gn_ppm" in gw_gnppm/lorrax_gnppm.in
 restart              = "do_preprocessing"   # builds interp_points.dat & onebody.h5
 number_bands         = 600
-nval                 = 14                   # skips deep Mo 4s/4p semicore
+nval                 = 14                   # skips deep Mo 4s/4p and S 3s semicore
 ncond                = 22
-sigma_omega_range    = [-8.5, 13.0]         # optional; defaults to QP bands +/- 2 eV
 broadening           = 0.25                 # eV
 
 [interp_points]
@@ -71,7 +70,7 @@ qpath                    = [                # for exciton-bands
 ]
 ```
 
-With these defaults, `lorrax gw` includes the analytic $\bq\to 0$ head correction, band extrapolation to the complete Coulomb-hole sum limit, full bare Coulomb screening, and skips `tmp/zeta.h5`. For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap and pad the top conduction window by a couple eV (`number_cond_bands_coarse >= ncond + 4`) so the smooth upper filter shoulder stays well above the target bands.
+Omitting `sigma_omega_range` auto-sizes the frequency grid to the requested QP span $\pm 2\;\text{eV}$ (for other GW defaults, see [GW keywords](../drivers/gw/keywords.md)). For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap and pad the top conduction window by a couple eV (`number_cond_bands_coarse >= ncond + 4`) so the smooth upper filter shoulder stays well above the target bands.
 
 ## 3. Run the pipeline {: #run }
 

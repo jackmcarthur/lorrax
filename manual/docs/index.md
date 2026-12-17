@@ -3,9 +3,9 @@
 `LORRAX` Low-scaling real-space, real-axis GW and BSE package for multi-GPU clusters.
 {: .page-summary }
 
-<div class="workflow-map" data-driver="gw" data-page="deps"></div>
+<div class="workflow-map" data-driver="all" data-page="home"></div>
 
-LORRAX computes quasiparticle energies $E^{\mathrm{QP}}_{n\bk}$ ($G_0W_0$, QSGW, $W_{\mathrm{BSE}}$), band structures, optical spectra, and finite-$\bQ$ exciton dispersions from a **single coarse Quantum ESPRESSO `WFN.h5`**—no fine-grid, shifted-grid, or $\bk$-path wavefunctions are needed. Two-particle operators compress via interpolative separable density fitting (ISDF) onto $N_\mu$ orbit-closed real-space points, while $\Sigma(\omega)$ is evaluated directly on the real axis from real-time Green's functions without analytic continuation. One TOML deck (`lorrax.in`) and `lorrax <subcommand>` CLI run JAX on a square number of GPUs ($P = 1, 4, 9, 16, \dots$; one MPI rank/GPU), with automatic GPU → host → disk streaming keeping device memory scaling as $N_q^0$ (see [Running on clusters](using/clusters.md#workspace-heuristics) for GPU memory sizing).
+LORRAX computes quasiparticle energies ($G_0W_0$, QSGW, and vertex-corrected $W$), band structures, optical absorption spectra, and finite-$\bQ$ exciton dispersions from a **single coarse Quantum ESPRESSO `WFN.h5`**—no shifted, fine-grid, or $\bk$-path DFT runs required. Two-particle operators compress onto a compact real-space ISDF basis while $\Sigma(\omega)$ is evaluated directly on the real axis without analytic continuation, driven across multi-GPU clusters by one `lorrax.in` file ([GPU sizing](using/clusters.md#workspace-heuristics)).
 {: .lead }
 
 ## Workflow {: #chain }

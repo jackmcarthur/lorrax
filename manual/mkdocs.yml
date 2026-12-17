@@ -71,6 +71,7 @@ not_in_nav: |
   /drivers/nscf/files.md
   /theory/orbital-magnetization.md
   /theory/parallel-algorithms.md
+  /theory/w-structure.md
   /developers/index.md
   /developers/minimax.md
   /developers/kernels.md
@@ -115,20 +116,19 @@ nav:
       - Core theory:
           - Physics overview: theory/physics.md
           - ISDF and V(q): theory/isdf.md
+          - Time–frequency transforms: theory/time-frequency.md
           - Frequency treatments of Σ: theory/frequency-treatments.md
           - Tangential W model: theory/tangential-w.md
           - Short- and long-range W: theory/w-range-splitting.md
           - The q → 0 head: theory/q0-head.md
           - Quasiparticle self-consistency: theory/qsgw.md
       - Specialized formalism:
-          - Time–frequency transforms: theory/time-frequency.md
-          - Analytic structure of W: theory/w-structure.md
           - Contour deformation: theory/contour-deformation.md
           - Interpolation points: theory/centroid-selection.md
           - Metals: theory/metals.md
           - Band extrapolation: theory/band-extrapolation.md
           - Symmetry: theory/symmetry.md
-          - Velocity & Berry curvature: theory/velocity-operator.md
+          - Velocity & Berry connection: theory/velocity-operator.md
           - Ladder vertex corrections: theory/ladder-w.md
 
 hooks:

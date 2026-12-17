@@ -1,6 +1,6 @@
 &control
    prefix = 'MoS2'
-   pseudo_dir = './pseudos'
+   pseudo_dir = './'
    outdir = './'
    calculation = 'nscf'
 /

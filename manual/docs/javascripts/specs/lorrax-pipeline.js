@@ -5,21 +5,25 @@
 window.SPECS = window.SPECS || {};
 window.SPECS.lorraxPipeline = {
   macros: { '\\bk': '\\mathbf{k}', '\\br': '\\mathbf{r}' },
-  layout: { stageWidth: 320, stageStepX: 416, stageStepY: 88 },
+  layout: { stageWidth: 320, stageHeight: 112, stageStepX: 416, stageStepY: 88 },
   stages: [
     { id: 'mf', number: '01', title: 'Mean field', summary: '$\\psi_{n\\bk}(\\br),\\ E_{n\\bk}$',
-      optionsLabel: 'QE', options: ['scf', 'nscf'], handoff: 'WFN.h5',
-      helperLabel: 'GW inputs', helpers: [
-        { name: 'qe2wfn', note: 'writes `WFN.h5` from QE' },
-        { name: 'interp-points', note: 'ISDF interpolation points $\\br_{\\mu}$ (auto in `gw`)' },
-        { name: 'onebody', note: '`onebody.h5`: $H_0$, $\\hat{v}$, $A_{\\bk}$ (auto in `gw`)' }] },
+      href: 'utilities/qe2wfn/',
+      optionsLabel: 'QE', options: ['scf', 'nscf'], handoff: 'WFN.h5 · XML · UPFs',
+      helperLabel: 'Convert', helpers: [
+        { name: 'qe2wfn', note: 'writes `WFN.h5` from QE', href: 'utilities/qe2wfn/' }] },
     { id: 'gw', number: '02', title: 'GW', summary: '$\\Sigma^{xc}_{n\\bk}(\\omega)\\ \\rightarrow\\ E^{\\mathrm{QP}}_{n\\bk}$',
-      optionsLabel: 'Σ', options: [{ id: 'gn_ppm', label: 'GN-PPM' }, { id: 'tangential', label: 'tangential' }, { id: 'cohsex', label: 'COHSEX' }, { id: 'hl_ppm', label: 'HL-GPP' }],
+      subnote: 'auto preproc: `interp_points` · `onebody`',
+      href: 'drivers/gw/',
+      optionsLabel: 'Σ', options: [{ id: 'gn_ppm', label: 'GN-PPM' }, { id: 'tangential', label: 'tangential' }, { id: 'cohsex', label: 'COHSEX' }, { id: 'hl_ppm', label: 'HL-PPM' }],
       handoff: 'tmp/interactions.h5 · eqp1.dat',
-      helperLabel: 'BSE inputs', helpers: [
-        { name: 'bands', note: 'QP bands via H-transform' },
-        { name: 'downfold', note: 'compress $V$, $W$ for BSE' }] },
+      helperLabel: 'Postprocess & BSE prep', helpers: [
+        { name: 'downfold', note: 'compress $V$, $W$ for BSE', href: 'utilities/downfold/' },
+        { name: 'bands', note: 'QP bands via H-transform', href: 'utilities/bands/', terminal: true }] },
     { id: 'bse', number: '03', title: 'BSE', summary: '$H^{\\mathrm{BSE}} A^{S} = \\Omega_{S}\\, A^{S}$',
-      optionsLabel: 'calc', options: [{ id: 'bse', label: 'absorption' }, { id: 'exciton-bands', label: 'exciton bands' }] }
+      href: 'drivers/bse/',
+      optionsLabel: 'calc', options: [
+        { id: 'bse', label: 'absorption', href: 'drivers/bse/' },
+        { id: 'exciton-bands', label: 'exciton bands', href: 'drivers/exciton-bands/' }] }
   ]
 };

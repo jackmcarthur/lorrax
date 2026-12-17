@@ -27,7 +27,7 @@
     f(H_{\bk_{\mathrm{co}}}) = C_{\bk_{\mathrm{co}}}\,f(E_{\bk_{\mathrm{co}}})\,C_{\bk_{\mathrm{co}}}^\dagger.
     $$
 
-3. **Fourier interpolation:** Real-space hoppings $f(H)_\bR$ evaluate via Wigner–Seitz shifts (paths) or box-pruned FFT with bit-exact 1-$\bR$ streaming (fine grids; batched via `[expert] wfn_fi_q_chunk`).
+3. **Fourier interpolation:** Real-space hoppings $f(H)_\bR$ evaluate via Wigner–Seitz shifts (paths) or box-pruned FFT with bit-exact 1-$\bR$ streaming (fine grids; batched via `LORRAX_WFN_FI_Q_CHUNK`).
 4. **Eigensolve:** Subspace iteration diagonalizes $f(H_{\bk_{\mathrm{fi}}})$, Newton inversion recovers $E_{n\bk_{\mathrm{fi}}}$, and eigenvectors give $\psi_{n\bk_{\mathrm{fi}}}(\br_\mu)$ (projected onto [downfolded](downfold.md) points for downfolded BSE).
 
 ## Running and keywords {: #run }
@@ -62,7 +62,7 @@ Standalone fine mesh written to `<stem>_fine.h5` (BSE uses `[bse] kgrid_fine`; n
 Protecting conduction guards above the target window; 0-based band $b_a$ setting shoulder width $a$.
 
 ### `--eqp-file`, `--qp-rotations` {: .kw data-type="path, path" data-default="auto" #-eqp-file }
-Diagonal QP table (rigid scissor on guards) or QSGW rotation file. Other CLI flags: `-o`, `--report-file`, `--plot`, `--velocity`, `--moments-grid NX NY NZ`.
+Diagonal QP table (rigid scissor on guards) or QSGW rotation file. Other CLI flags: `-o`, `--report-file`, `--plot`, `--velocity <path>` (`onebody.h5` or `dipole_qsgw.h5`), `--moments-grid NX NY NZ`.
 
 ### `[expert] htransform_qr_eps` {: .kw data-type="float" data-default="1e-3" #htransform_qr_eps }
 Full-grid refit pseudoinverse cutoff (does not set basis rank).
@@ -91,7 +91,7 @@ For `nspinor = 2`, `[bands] color` / `--color` projects operators along the path
 
 - **`band_operators_path.npz` and plots** — Written when `[bands] color` / `--color` is set. Keys: `operator_names`, `kpath_frac (nq, 3)`, `x_path (nq,)` (bohr⁻¹), `energies_ev (nq, nb)` (eV), `energy_reference_ev` (eV), `spin_axis (3,)`, and `path_operators (nq, n_op, nb, nb)` (diagonal `.real` = expectation value); `"orbital"` adds `orbital_moment_path (nq, 3, nb)` ($\mu_B$) and `orbital_color (nq, nb)` ($\mu_B$). `--color` saves `bands_<color>.png` (`:` → `_`), whereas `--plot` opens interactive `plt.show()`.
 - **`<stem>_fine.h5`** (default `bandstructure_fine.h5`, when `[bands] kgrid_fine` is set) — Datasets `kpoints (nk_fine, 3)` (crystal), `energies_ev (nk_fine, nb_fine)` (eV), `bands (nb_fine,)` (1-based absolute indices); attrs `kgrid`, `kgrid_shift`, `units`.
-- **`moments.txt`** (`--moments-grid NX NY NZ`) — Spin (and, with `--velocity` in `bands.out`, orbital) magnetic moments integrated at `[gw] smearing`.
+- **`moments.txt`** (`--moments-grid NX NY NZ`) — Spin (and, with `--velocity <onebody.h5|dipole_qsgw.h5>` in `bands.out`, orbital) magnetic moments integrated at `[gw] smearing`.
 - **`bands.out`** — Basis fidelity, real-space hopping decay $\|f(H)_\bR\|$ (large boundary hoppings signal an under-converged coarse $\bk$-grid), and gap summary.
 - <span id="galerkin"></span>**`interp_basis_<N>.h5`** — **Automatic internal cache** (reused on exact match; users do not open it manually).
 

@@ -47,16 +47,20 @@ Measured warm GN-PPM scaling across forced tiers on Perlmutter (1N × 4 × A100-
 | Tier 2 (Host-staged, capped 4.5 GB) | 107.7 s | 5.1 GB | 1.48× |
 | Tier 3 (Disk-spilled, capped 4.5 GB) | 178.9 s | 5.1 GB | 2.45× |
 
+### BSE memory {: #bse-memory }
+
+Unlike GW ($N_q^0$ streaming), `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the full BSE mesh at **$8 N_k N_\mu^2 / P$ bytes/GPU** (coarse BSE IFFT peaks at $5\times$; `kgrid_fine` builds $W_\bR$ via a $\le 1\;\text{GiB}$ tiled scan at $1\times$ fine + $2\times$ coarse), plus Davidson subspace vectors ($32\, m_{\max}\, n_v n_c N_k s / P$). Running [`lorrax downfold`](../utilities/downfold.md) cuts $W_\bR$ memory and matvec cost by **$(N_\mu / N_{\mu_S})^2$** (typically $10\text{–}50\times$). See [BSE memory sizing](../drivers/bse/index.md#memory) for full formulas and a concrete example.
+
 ## Perlmutter production runtimes {: #examples }
 
 Measured $G_0W_0$ wall times and per-GPU HBM peaks on NERSC Perlmutter:
 
 | System | Grid, bands, $N_\mu$ | Method | Resources | Wall time | Peak HBM / GPU |
 |---|---|---|---|---:|---:|
-| Monolayer MoS₂ (3 at, SOC) | 6×6×1, 600 b, $N_\mu = 1145$ (+ 30² BSE) | Tangential + downfolded BSE | 4×A100-80G | 109 s GW · 54 s BSE | 7.5 / 3.2 GB |
-| AFM2 NiO (4 at, SOC) | 4×4×4, 800 b, $N_\mu = 2116$ | GN-PPM | 4×A100-40G | 73 s | 14.8 GB |
-| bcc Fe metal (SOC) | 20×20×20 (8,000 $\bk$), 120 b, $N_\mu = 1198$ | Tangential full-freq | 16×A100-40G | 15.9 min | 5.9 GB |
-| 8×8 MoS₂ (192 at, 1.16 TB WFN) | 3×3×1, 20,032 b, $N_\mu = 60000$ | GN-PPM | 16×A100-80G | 95 min | 52.4 GB |
+| Monolayer MoS₂ (3 at, SOC) | 6×6×1, 600 b, $N_\mu = 1{,}145$ (+ 30² BSE) | Tangential + downfolded BSE | 4×A100-80G | 109 s GW · 54 s BSE | 7.5 / 3.2 GB |
+| AFM2 NiO (4 at, SOC) | 4×4×4, 800 b, $N_\mu = 2{,}116$ | GN-PPM | 4×A100-40G | 73 s | 14.8 GB |
+| bcc Fe metal (SOC) | 20×20×20 (8,000 $\bk$), 120 b, $N_\mu = 1{,}198$ | Tangential full-freq | 16×A100-40G | 15.9 min | 5.9 GB |
+| 8×8 MoS₂ (192 at, 1.16 TB WFN) | 3×3×1, 20,032 bands, $N_\mu = 60{,}000$ | GN-PPM | 16×A100-80G | 95 min | 52.4 GB |
 
 ## Frontier and TACC {: #other-clusters }
 

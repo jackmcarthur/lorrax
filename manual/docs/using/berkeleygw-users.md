@@ -27,7 +27,7 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
 | BerkeleyGW (`.inp`) | LORRAX (`lorrax.in`) | Notes |
 |---|---|---|
-| `cell_slab_truncation` | `[system] coulomb_truncation` | `"none"`, `"slab"`, `"box"` |
+| `cell_slab_truncation` | `[system] coulomb_truncation` | `"none"`, `"slab"` (`"box"` is preprocessor-only, refused by GW/BSE) |
 | `epsilon_cutoff` | `[gw] eqp_tolerance` | ISDF target error in meV (default `5.0`); `screened_coulomb_cutoff` optional for BGW matching |
 | `number_bands` | `[gw] number_bands` | Extrapolated by default via `band_extrapolation` |
 | `frequency_dependence` | `[gw] frequency_dependence` | `"gn_ppm"` (default), `"tangential"` (full frequency) |

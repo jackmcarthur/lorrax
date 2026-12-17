@@ -14,7 +14,6 @@ restart              = "do_preprocessing"
 number_bands         = 600
 nval                 = 14
 ncond                = 22
-sigma_omega_range    = [-8.5, 13.0]         # optional; defaults to QP bands +/- 2 eV
 broadening           = 0.25
 
 [interp_points]

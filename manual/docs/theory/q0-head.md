@@ -24,31 +24,32 @@ $$
 \langle m,\bk + \bq | e^{i\bq\cdot\br} | n\bk \rangle = \frac{\bq\cdot\mathbf{v}_{mn\bk}}{E_{m\bk} - E_{n\bk}} + O(q^2) \qquad (m \ne n),
 $$
 
-$S_{ab}(z)$ is summed over `number_bands_chi` directly from the analytic velocity elements $v^a_{mn\bk} = \langle m\bk | \hat v_a | n\bk \rangle$ in `onebody.h5` (`/dipole`, [velocity operator](velocity-operator.md)):
+$S_{ab}(z)$ is summed over `number_bands_chi` directly from the analytic velocity elements $v^a_{mn\bk} = \langle m\bk | \hat v_a | n\bk \rangle$ in `onebody.h5` (`/dipole`, formed by differentiating nonlocal UPF pseudopotential projectors analytically; [velocity operator](velocity-operator.md)):
 
 $$
 S_{ab}(z) = \frac{4}{V_{\mathrm{cell}} N_k\,n_{\mathrm{spin}}n_{\mathrm{spinor}}}\sum_{\bk,\,E_{m\bk} > E_{n\bk}}\frac{(f_{n\bk} - f_{m\bk})\,v^{a*}_{mn\bk}v^{b}_{mn\bk}}{\Delta_{mn\bk}\big(z^2 - \Delta_{mn\bk}^2\big)},
-\qquad
-\Delta_{mn\bk} = E_{m\bk} - E_{n\bk}.
 $$
 
-Only the symmetric part of $S_{ab}$ enters $q_a S_{ab} q_b$, discarding any antisymmetric Hall part.
+where $\Delta_{mn\bk} = E_{m\bk} - E_{n\bk}$. Only the symmetric part of $S_{ab}$ enters $q_a S_{ab} q_b$, discarding any antisymmetric Hall part.
 
-<span id="schur"></span><span id="sources"></span>**Microscopic local fields (RPA).** To dress $\chi^0_{00}$ with microscopic local fields, LORRAX forms the **wings** $Y^a(\br_\mu;z)$ and $Z^b(\br_\nu;z)$—the $O(q)$ polarizability vectors coupling the macroscopic $\bG = 0$ field along Cartesian axes $a, b$ to the $\bG \ne 0$ density response on the ISDF points—and contracts them with the **headless $\Gamma$ body** $W^{\mathrm{body}}_\Gamma(\mu,\nu;z)$ (the $\bq = 0$ screened interaction restricted to $\bG, \bG' \ne 0$). Taking the Schur complement over $\bG, \bG' \ne 0$ yields the dressed optical tensor $S^{\mathrm{eff}}_{ab}(z)$ [1]:
+<span id="schur"></span><span id="sources"></span>**Microscopic local fields (RPA).** To dress $\chi^0_{00}$ with microscopic local fields, LORRAX forms the **wings** $Y^a(\br_\mu;z)$ and $Z^b(\br_\nu;z)$—the $O(q)$ coefficients of $\chi^0_{0,\mu}(\bq,z) = q_a Y^a(\br_\mu;z)$ and $\chi^0_{\nu,0}(\bq,z) = q_b Z^b(\br_\nu;z)$ coupling the macroscopic $\bG = 0$ field along Cartesian axes $a, b$ to the $\bG \ne 0$ density response on the ISDF points—and contracts them with the **headless $\Gamma$ body** $W^{\mathrm{body}}_\Gamma(\mu,\nu;z)$ (the $\bq = 0$ screened interaction restricted to $\bG, \bG' \ne 0$). Because $Y^a$ and $Z^b$ absorb the opposite $\mp i$ factors from $e^{\mp i\bq\cdot\br} \approx 1 \mp i\bq\cdot\hat{\br}$ (so $Z^b = (Y^b)^\dagger$ at $z = 0$), taking the Schur complement over $\bG, \bG' \ne 0$ enters with a `+` sign [1]—making $S^{\mathrm{eff}}_{ab}(0)$ less negative and reducing the macroscopic dielectric constant:
 
 $$
-\chi_{00}(\bq, z) = q_a S^{\mathrm{eff}}_{ab}(z)\,q_b,
-\qquad
-S^{\mathrm{eff}}_{ab}(z) = S_{ab}(z) + \frac{1}{V_{\mathrm{cell}}}\,Y^a(z)\,W^{\mathrm{body}}_\Gamma(z)\,Z^b(z).
+\begin{aligned}
+\chi_{00}(\bq, z) &= q_a S^{\mathrm{eff}}_{ab}(z)\,q_b, \\
+S^{\mathrm{eff}}_{ab}(z) &= S_{ab}(z) + \frac{1}{V_{\mathrm{cell}}}\,Y^a(z)\,W^{\mathrm{body}}_\Gamma(z)\,Z^b(z).
+\end{aligned}
 $$
 
 **Implicit BSE dipole resolvent (ladder screening).** Under `[gw] screening = "bse_ladder"`, local fields and electron–hole attraction cannot be folded separately. Instead, LORRAX evaluates the dressed $3 \times 3$ optical tensor $\Xi_{ab}(z)$ directly via an **implicit matrix-free BSE resolvent solve** (GMRES) driven by the velocity dipole vectors $d^a_{cv\bk} = v^a_{cv\bk}/\Delta_{cv\bk}$ ([ladder vertex corrections](ladder-w.md#head)). Because $\Xi_{ab}(z)$ already incorporates both microscopic local fields and the ladder rung (and reproduces the exact local-field RPA $S^{\mathrm{eff}}_{ab}(z)$ when ladder attraction is zeroed), the macroscopic Coulomb head is restored once inside the mini-BZ average without double-folding.
 
-Default `[gw] head_correction = "full"` enables this head treatment ([GW keywords](../drivers/gw/keywords.md#head_correction)), including broken-TRS signed $\Gamma$ bodies and metallic Drude/Thomas–Fermi screening ([metals](metals.md#head)); set `"off"` to disable or pass an HDF5 path to load dense-$\bk$ velocities. Startup gates authenticate `onebody.h5` (`/dipole`) against the wavefunction, operator type, and band window.
+**Metals.** On metallic crystals, LORRAX supplements the interband tensor with an ab initio intraband response built from tetrahedron Fermi-surface weights—forming the Drude tensor $D_{ab}$ and evaluating an anisotropic Lindhard $\chi^{\mathrm{intra}}(\bq, z)$ inside the mini-BZ average that bridges the $1/\omega^2$ Drude limit ($|z| \gg q v_F$) to static Thomas–Fermi screening ($z \to 0$) without fitted plasma frequencies ([metals](metals.md#head)).
+
+Default `[gw] head_correction = "full"` enables this head treatment ([GW keywords](../drivers/gw/keywords.md#head_correction)), including broken-TRS signed $\Gamma$ bodies and metallic screening; set `"off"` to disable or pass an HDF5 path to load dense-$\bk$ velocities. Startup gates authenticate `onebody.h5` (`/dipole`) against the wavefunction, operator type, and band window.
 
 ## Self-consistent GW (QSGW) {: #qsgw-head }
 
-In self-consistent QSGW (`calculation = "qsgw"`), both the quasiparticle orbitals $\psi^{\mathrm{QP}}_{n\bk} = \sum_m U_{mn\bk}\psi^{\mathrm{DFT}}_{m\bk}$ and the static potential difference $\Delta H_\bk = \Delta V^{\mathrm H} + \Sigma^{\mathrm{QSGW}}_\bk - V^{xc}_\bk$ evolve at every iteration. Because $\Sigma^{\mathrm{QSGW}}_\bk$ is $\bk$-dependent, the quasiparticle velocity operator picks up an extra commutator with the position operator—evaluated via the Berry connection $\mathbf{A}_\bk$ stored in `onebody.h5` (`/parallel_transport`, [velocity operator](velocity-operator.md)):
+In self-consistent QSGW (`calculation = "qsgw"`), both the quasiparticle orbitals $\psi^{\mathrm{QP}}_{n\bk} = \sum_m U_{mn\bk}\psi^{\mathrm{DFT}}_{m\bk}$ and the static potential difference $\Delta H_\bk = \Delta V^{\mathrm H} + \Sigma^{\mathrm{QSGW}}_\bk - V^{xc}_\bk$ evolve at every iteration. Because $\Sigma^{\mathrm{QSGW}}_\bk$ is $\bk$-dependent, the quasiparticle velocity operator picks up an extra commutator with the position operator—evaluated via the Berry connection $\mathbf{A}_\bk$ stored in `onebody.h5` (`/parallel_transport`, [velocity operator](velocity-operator.md#forms-qp)):
 
 $$
 \hat{\mathbf{v}}^{\mathrm{QP}}_\bk = \hat{\mathbf{v}}^{\mathrm{DFT}}_\bk + \partial_\bk \Delta H_\bk - i\big[\mathbf{A}_\bk, \Delta H_\bk\big].
@@ -68,23 +69,26 @@ $$
 
 Quadrature matches `[system] coulomb_truncation`:
 
-- **3D bulk (`"none"`):** Scrambled Sobol Monte Carlo (10 replicates of $2^{18}$ points shared across frequencies); `[expert] head_minibz_average = true` splits out the analytic Baldereschi–Tosatti sphere [1] (must match BSE).
+- **3D bulk (`"none"`):** Scrambled Sobol Monte Carlo (10 replicates of $2^{18}$ points shared across frequencies); `[expert] head_minibz_average` (default `false`; setting `true` splits out the analytic Baldereschi–Tosatti sphere [1] and must match BSE).
 - **2D slab (`"slab"`):** Ismail–Beigi $v(\bq) = (8\pi/q^2)(1 - e^{-z_c q}) \to 8\pi z_c/q$ (with half-cell height $z_c = \pi/b_{3z}$ [3]) carries a $1/q$ cusp, integrated deterministically on the exact 2D Wigner–Seitz polygon via Duffy triangulation [4] across a verified 16/24/32-point Gauss–Legendre ladder.
 - **0D box (`"box"`):** Wigner–Seitz FFT truncation gives finite $v(\bG = 0)$ with no singularity ($\bar W_{00} = \bar v_{00}$ in `vcoul`; `lorrax gw` runs `"none"` and `"slab"`).
 
 ## Frequency quadrature and analytic integration {: #poles }
 
-<span id="poles-samples"></span><span id="poles-fit"></span>To perform $\Sigma$'s frequency integral analytically, LORRAX represents $\bar W^c_{00}(z) = \bar W_{00}(z) - \bar v_{00}$ as causal poles $\sum_j R_j[(z - \Omega_j)^{-1} - (z + \Omega_j)^{-1}]$ ($\mathrm{Im}\,\Omega_j \le 0$). On `"tangential"` runs, LORRAX evaluates $\bar W^c_{00}(z)$ on two lines above the real axis alongside a **24-point Gauss–Legendre imaginary-axis quadrature** for the on-shell slope moment $M_{-1} = \frac{1}{\pi}\int_0^\infty d\xi\,[\bar W^c_{00}(i\xi) - \bar W^c_{00}(0^+)]/\xi^2$ (proportional to $-\partial_\omega\Sigma^{\mathrm{head}}|_{E_{n\bk}}$). A compact Loewner solve pins both $\bar W^c_{00}(0)$ and $M_{-1}$ identically, so on-shell $\Sigma^{\mathrm{head}}_{n\bk}(E_{n\bk})$ and $\partial\Sigma^{\mathrm{head}}/\partial\omega$ match exact quadrature to machine precision. Plasmon-pole models fit one pole (`"gn_ppm"` at $0, i\omega_p$; `"hl_ppm"` via the $f$-sum rule $\Omega_h^2 = \omega_{\mathrm{pl}}^2/[1 - \bar W_{00}(0)/\bar v_{00}]$ [2]); `"cohsex"` uses static $\bar W_{00}(0)$.
+<span id="poles-samples"></span><span id="poles-fit"></span>To perform $\Sigma$'s frequency integral analytically, LORRAX represents $\bar W^c_{00}(z) = \bar W_{00}(z) - \bar v_{00}$ as causal poles $\sum_p R_p[(z - \Omega_p)^{-1} - (z + \Omega_p)^{-1}]$ ($\mathrm{Im}\,\Omega_p \le 0$). On `"tangential"` runs, LORRAX evaluates $\bar W^c_{00}(z)$ on two lines above the real axis alongside a **24-point Gauss–Legendre imaginary-axis quadrature** for the on-shell slope moment $M_{-1} = \frac{1}{\pi}\int_0^\infty d\xi\,[\bar W^c_{00}(i\xi) - \bar W^c_{00}(0^+)]/\xi^2$ (proportional to $-\partial_\omega\Sigma^{\mathrm{head}}|_{E_{n\bk}}$). A compact Loewner solve pins both $\bar W^c_{00}(0)$ and $M_{-1}$ identically, so on-shell $\Sigma^{\mathrm{head}}_{n\bk}(E_{n\bk})$ and $\partial\Sigma^{\mathrm{head}}/\partial\omega$ match exact quadrature to machine precision. Plasmon-pole models fit one pole (`"gn_ppm"` at $0, i\omega_p$; `"hl_ppm"` via the $f$-sum rule $\Omega_h^2 = \omega_{\mathrm{pl}}^2/[1 - \bar W_{00}(0)/\bar v_{00}]$ [2]); `"cohsex"` uses static $\bar W_{00}(0)$.
 
 ## Head injection into Σ and BSE {: #sigma }
 
 <span id="sigma-x"></span><span id="sigma-c"></span>Because $\langle m,\bk + \bq | e^{i\bq\cdot\br} | n\bk \rangle \to \delta_{mn}$ as $\bq \to 0$, $\Sigma$ adds the head strictly on the diagonal (bypassing ISDF compression error at $\bq \to 0$; odd wings cancel over the centrosymmetric mini-BZ under $\bq \to -\bq$):
 
 $$
-\Sigma^{\mathrm{head}}_{n\bk}(\omega) = \frac{1}{V_{\mathrm{cell}} N_k}\left\{-\bar v_{00}f_{n\bk} + \sum_j R_j\left[\frac{1 - f_{n\bk}}{\omega - E_{n\bk} - \Omega_j} + \frac{f_{n\bk}}{\omega - E_{n\bk} + \Omega_j}\right]\right\}.
+\begin{aligned}
+\Sigma^{\mathrm{head}}_{n\bk}(\omega) = \frac{1}{V_{\mathrm{cell}} N_k}\Bigg\{&-\bar v_{00}f_{n\bk} \\
+&+ \sum_p R_p\left[\frac{1 - f_{n\bk}}{\omega - E_{n\bk} - \Omega_p} + \frac{f_{n\bk}}{\omega - E_{n\bk} + \Omega_p}\right]\Bigg\}.
+\end{aligned}
 $$
 
-Exchange keeps $-\bar v_{00}f_{n\bk}/(V_{\mathrm{cell}}N_k)$; on shell ($\omega = E_{n\bk}$), every dynamic route reduces to $(\tfrac{1}{2} - f_{n\bk})\bar W^c_{00}(0)/(V_{\mathrm{cell}}N_k)$, matching COHSEX. <span id="bse-scalars"></span>`tmp/interactions.h5` persists `vhead`, `whead`, and `S_cart_head`; BSE injects rank-1 tiles $V_\Gamma(\mu,\nu) \mathrel{+}= (\bar v_{00}/V_{\mathrm{cell}})g^*_0(\mu) g_0(\nu)$ and $W_\Gamma(\mu,\nu;0) \mathrel{+}= (\bar W_{00}(0)/V_{\mathrm{cell}})g^*_0(\mu) g_0(\nu)$ ($g_0(\mu) = \zeta_{\Gamma\mu}(\mathbf 0)$), or rescales under `kgrid_fine` via [W range splitting](w-range-splitting.md) ([BSE theory](../drivers/bse/theory.md)).
+Exchange keeps $-\bar v_{00}f_{n\bk}/(V_{\mathrm{cell}}N_k)$; on shell ($\omega = E_{n\bk}$), the correlation part $\Sigma^{c,\mathrm{head}}_{n\bk}(E_{n\bk})$ of every dynamic route reduces to $(\tfrac{1}{2} - f_{n\bk})\bar W^c_{00}(0)/(V_{\mathrm{cell}}N_k)$, matching COHSEX. <span id="bse-scalars"></span>`tmp/interactions.h5` persists `vhead`, `whead`, and `S_cart_head`; BSE injects rank-1 tiles $V_\Gamma(\mu,\nu) \mathrel{+}= (\bar v_{00}/V_{\mathrm{cell}})g^*_0(\mu) g_0(\nu)$ and $W_\Gamma(\mu,\nu;0) \mathrel{+}= (\bar W_{00}(0)/V_{\mathrm{cell}})g^*_0(\mu) g_0(\nu)$ ($g_0(\mu) = \zeta_{\Gamma\mu}(\mathbf 0)$), or rescales under `kgrid_fine` via [W range splitting](w-range-splitting.md) ([BSE theory](../drivers/bse/theory.md)).
 
 ## BerkeleyGW comparisons {: #bgw }
 
