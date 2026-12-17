@@ -118,7 +118,7 @@ The same split applies to each causal branch—$(\omega \ge E_F, \omega < E_F) \
 
 ### Response rules for $\chi^0(z)$ {: #response }
 
-<span id="static"></span><span id="probes"></span>Computing $\chi^0_\bq(z)$ at the complex probe frequencies of the tangential model is even cheaper than $\Sigma^c$: along the complex sample line $z = \omega + ih$ ($h \ge \max(2.6\;\text{eV},\;4\eta)$), the line height $h$ acts as a large broadening, so all complex probe frequencies share one compact complex-time response bank ([tangential W](tangential-w.md#bank-times)). Static $W(0)$ uses pure imaginary-time minimax on $[\Delta_{\min}, \Delta_{\max}]$ (~10 nodes on semiconductors; metals have vanishing gaps and require `"tangential"`, [metals](metals.md)), while `"gn_ppm"` uses $\le 64$ imaginary-time nodes at $i\omega_p$.
+<span id="static"></span><span id="probes"></span>Computing $\chi^0_\bq(z)$ at the complex probe frequencies of the tangential model is even cheaper than $\Sigma^c$: along the complex sample line $z = \omega + ih$ ($h \ge \max(2.6\;\text{eV},\;4\eta)$), the line height $h$ acts as a large broadening, so all complex probe frequencies share one compact complex-time response bank ([tangential W](tangential-w.md#bank-times)). Static $W(0)$ (used by `"cohsex"` and one-shot 3D `"hl_ppm"`, which derives its plasmon poles from static screening and the $\bG$-space $f$-sum rule; [Hybertsen–Louie PPM](frequency-treatments.md#hl-ppm)) uses pure imaginary-time minimax on $[\Delta_{\min}, \Delta_{\max}]$ (~10 nodes on semiconductors; metals have vanishing gaps and require `"tangential"`, [metals](metals.md)), while `"gn_ppm"` additionally evaluates $W(i\omega_p)$ with $\le 64$ imaginary-time nodes.
 
 <span id="frame-keys"></span>
 ??? note "Quadrature construction and certification"
@@ -131,8 +131,8 @@ The same split applies to each causal branch—$(\omega \ge E_F, \omega < E_F) \
 
     | Rule | Target | Transform | `[expert]` accuracy key | Cap |
     |---|---|---|---|---|
-    | Minimax sum | static $W(0)$ | imag.-time $\to \omega=0$ | [`minimax_target_error`](../drivers/gw/keywords.md#minimax_target_error) ($10^{-6}$ Ry⁻¹) | [`minimax_max_nodes`](../drivers/gw/keywords.md#minimax_max_nodes) (64) |
-    | Shifted Laplace / elliptic | GN-PPM / HL-PPM | imag.-time $\to z_p$ | `minimax_target_error` | `minimax_max_nodes` (64) |
+    | Minimax sum | static $W(0)$ (`"cohsex"`, `"hl_ppm"`) | imag.-time $\to \omega=0$ | [`minimax_target_error`](../drivers/gw/keywords.md#minimax_target_error) ($10^{-6}$ Ry⁻¹) | [`minimax_max_nodes`](../drivers/gw/keywords.md#minimax_max_nodes) (64) |
+    | Shifted Laplace / elliptic | `"gn_ppm"` ($i\omega_p$) | imag.-time $\to i\omega_p$ | `minimax_target_error` | `minimax_max_nodes` (64) |
     | Shared complex bank | tangential $\chi^0(z)$ | complex-time $\to z_a$ | [`sigma_w_accuracy`](../drivers/gw/keywords.md#sigma_w_accuracy) (`"production"` $10^{-8}$, `"relaxed"` $10^{-7}$) | 192 |
     | Mixed real/imag. boxes | $\Sigma^c(\omega)$ | real- & imag.-time $\to \omega$ | [`sigma_quadrature_eps`](../drivers/gw/keywords.md#sigma_quadrature_eps) ($10^{-4}$) | none |
 

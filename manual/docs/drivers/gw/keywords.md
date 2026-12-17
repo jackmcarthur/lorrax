@@ -20,7 +20,7 @@ kgrid              = [4, 4, 4]
 
 [gw]
 calculation          = "g0w0"       # "g0w0" or "qsgw"
-frequency_dependence = "tangential" # "gn_ppm" default on insulators
+frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 3D), "tangential" (full-freq)
 restart              = "do_preprocessing"
 number_bands         = 200
 nval                 = 8
@@ -56,13 +56,16 @@ Conduction bands above the CBM / $E_F$ included in the QP window; in QSGW this s
 Optional
 {: .kw-group }
 
-### `[gw] frequency_dependence` {: .kw data-type='"gn_ppm" | "tangential" | "cohsex" | "cd" | "hl_ppm" | "hf"' data-default='"gn_ppm"' #frequency_dependence }
-Frequency model for the dynamically screened interaction $W^c(\omega)$. `"gn_ppm"` (insulator default) fits a single Godby–Needs plasmon pole; `"tangential"` builds a full-frequency real-axis model for insulators, metals, magnets, and QSGW.
+### `[gw] frequency_dependence` {: .kw data-type='"gn_ppm" | "hl_ppm" | "tangential" | "cohsex" | "cd" | "hf"' data-default='"gn_ppm"' #frequency_dependence }
+Frequency model for the dynamically screened interaction $W^c(\omega)$:
 
-??? note "Advanced frequency models (`cohsex`, `cd`, `hl_ppm`, `hf`)"
+- **`"gn_ppm"`** *(default on insulators)* — Godby–Needs plasmon-pole model; fast, native ISDF, works for both $G_0W_0$ and QSGW (2D/3D and broken-TRS magnets).
+- **`"hl_ppm"`** *(one-shot $G_0W_0$ only, 3D bulk insulators)* — Hybertsen–Louie generalized plasmon-pole model, **BerkeleyGW's default** (`frequency_dependence 1`). Evaluates the plane-wave $\bG$-space $f$-sum rule from static screening and valence $\rho(\bG - \bG')$ and projects into ISDF ($K = 24$ shared real poles plus the exact static remainder), matching BerkeleyGW $\Sigma^c$ within ~4–10 meV without requiring `write_zeta = true`. Refused on 2D slabs (`hl_head_3d_only`) and QSGW (`hl_ppm_one_shot_only`); see [Hybertsen–Louie PPM theory](../../theory/frequency-treatments.md#hl-ppm).
+- **`"tangential"`** — full-frequency real-axis tangential interpolation model (~5 meV accuracy; insulators, metals, magnets, and QSGW).
+
+??? note "Advanced frequency models (`cohsex`, `cd`, `hf`)"
     - `"cohsex"` — static COHSEX screening on insulators.
     - `"cd"` — one-shot contour deformation benchmark (requires `head_correction = "off"` and `band_extrapolation = false`).
-    - `"hl_ppm"` — Hybertsen–Louie plasmon-pole approximation for 3D bulk insulators (`coulomb_truncation = "none"`). Evaluates the plane-wave $\rho(\bG-\bG')$ $f$-sum rule directly in $\bG$-space (streaming bounded $\bG$-tiles from live $\zeta$ without requiring `write_zeta = true`) and projects onto $K = 24$ shared real poles plus the exact static remainder, matching BerkeleyGW `frequency_dependence 1` $\Sigma^c$ within ~4–10 meV. 2D slabs are guarded (`hl_head_3d_only`) because the bulk 3D plasma frequency $\omega_p^2 \propto 1/L_z$ is vacuum-dependent; prefer `"gn_ppm"` or `"tangential"` in 2D.
     - `"hf"` — bare exchange $\Sigma^x$ only, very fast; useful for `tmp/zeta.h5` backfill or [BerkeleyGW projection](../berkeleygw-export.md#import).
 
 ### `[gw] nval` {: .kw data-type="int" data-default="all valence" #nval }
@@ -126,7 +129,7 @@ QSGW controls: `max_iter`, `tol_ev`, `semicore` (`"dft"` pins states below `nval
     | `sigma_omega_patches_ev`, `sigma_omega_step_ev` | `""`, `0.25` | Custom `"lo:hi[:eta]"` semicore patches and frequency step. |
     | `band_extrapolation_bracket_scheme`, `band_extrapolation_checkpoints` | `"total_fractions"`, `""` | Bracket geometry (`total_fractions`, `conduction_fractions`, `conduction_energy_midpoint`) and multi-cutoff checkpoints. |
     | `no_degen_averaging`, `degen_avg_tol_ry` | `false`, `1e-6` | Disable or adjust BerkeleyGW-style averaging of written $\Sigma$ diagonals across degenerate DFT multiplets. |
-    | `ppm_omega_p`, `ppm_invalid_mode`, `ppm_fallback_omega`, `ppm_head_omega_h_ry` | `2.0` GN / `200` HL, `"static_limit"`, `2.0`, auto | Plasmon-pole probe frequency (Ry), invalid-pole policy (`static_limit`, `zero`, `2ry`), fallback pole, and head pole override. |
+    | `ppm_omega_p`, `ppm_invalid_mode`, `ppm_fallback_omega`, `ppm_head_omega_h_ry` | `2.0`, `"static_limit"`, `2.0`, auto | GN-PPM imaginary probe frequency (Ry), invalid-pole policy (`static_limit`, `zero`, `2ry`), fallback pole, and head pole override. |
     | <span id="cd"></span>`cd_imaginary_nodes`, `cd_knot_step_ev`, `cd_residue_reach_ev`, `cd_own_energy_band_min` | `96`, `0.0625`, `"auto"`, `1` | Contour-deformation imaginary GL nodes, real-axis knot spacing ($h \le \eta/4$), residue reach, and first own-energy band. |
     | `cd_chi0_rule_tolerance`, `cd_chi0_rule_capacity`, `cd_chi0_band_windows`, `cd_chi0_remote_margin_ev`, `cd_chi0_rules_file`, `cd_checkpoint` | `1e-8`, `1088`, `"off"`, `4.0`, `""`, `"off"` | CD $\chi^0$ response-bank accuracy/cap, crossing-vs.-remote split, precomputed rules, and `tmp/cd_checkpoint.h5`. |
     | `zeta_rcond`, `zeta_nband`, `ecutrho` | `1e-8`, top band, `ecutwfc` | Charge $\zeta$ Gram cutoff, narrowed $\zeta$-fit ceiling, and preprocessor density-grid cutoff (Ry). |
