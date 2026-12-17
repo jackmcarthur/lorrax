@@ -1,6 +1,13 @@
 # LORRAX 1.1 Roadmap & Engineering Backlog
 
-Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`), `v1.0.1` (`38b44b33f`), and `v1.0.2` releases. Completed `v1.0.x` milestones are marked `[x]`; remaining items are grouped by priority for `v1.1`.
+Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`), `v1.0.1` (`38b44b33f`), `v1.0.2` (`a8d0e1354`), and `v1.0.3` releases. Completed `v1.0.x` milestones are marked `[x]`; remaining items are grouped by priority for `v1.1`.
+
+## Completed in `v1.0.3`
+
+- [x] **HL-PPM 2D-sharded scaling, `gn_ppm` HBM parity, hoisted `T_I` speedup, logging & one-shot gate:** Rewrote `src/gw/hl_ppm.py` onto full 2D `P(None, ('x','y'))` sharding, hoisted `Z_I^H @ T_I` out of `(I, J)` tile pairs (`10×–100×` fewer $O(N_\mu^2)$ GEMMs), capped peak HBM at `<= 4 M + O(N_G^0)` (exact parity with `gn_ppm` via dynamic `K_blk` pole batching, donated pole-by-pole finalize, `_HostZeta1Q` streaming, and Tier-2/Tier-3 spills), eliminated `+1 QM` retained `ZetaG.L_q` GPU HBM, fused resident `SharedPoleSource` `Sigma_c` into 1 tau sweep with 1D scalar `Omega`, added `LoopProgress` + `emit_milestone` + `GWProductionReport` row, and enforced `GATE hl_ppm_one_shot_only` refusing QSGW + `hl_ppm`.
+- [x] **Deep `src/centroid/` & inline preprocessing hang/host-RAM hardening:** Closed 1-ULP Cholesky divergence deadlock in `sketch_select.py` (`lax.pmin`), 4 multi-rank hang paths in `refine_descent.py` (`_CMD_ERR`, `_agree_callback`, `status_local=3`), single-rank `ValueError` rollback deadlock & `lxkit.memory.reset()` wipe in `get_onebody_mtxels.py`, `nk < P` padding-rank cliffs in `refine_sketch.py`, unbucketed `memory.room` compile keys, and CrI₃ host-RAM pressure (`u_grid` headroom pinning + balanced exact-row in-place `drop_sketch_rows` + no-double-subtraction unified host cap restoring PCG `L_host` caching).
+- [x] **Systemic multi-rank collective, KV-abort & mesh spin-up hardening:** Added `file:lineno` call-site tagging + instant `GATE host-gather-site-mismatch` on `_host_gather`, cross-rank KV abort propagation (`lorrax/abort/v1`) in `_failfast` / `ordered_exit` / `barrier` / `wait_for_key` (≤15 s peer wakeup even under bare `srun`), non-root missing-rank heartbeats, eager `warm_mesh_hardware_limits(mesh)` in `prepare_mesh()`, `NCCL_ASYNC_ERROR_HANDLING=1` GPU default, idempotent `nccl_warmup()`, and permanent **AST Rule D** banning rank-predicated collectives repo-wide.
+- [x] **Top-level HL-PPM documentation & G-space theory expressions:** Promoted `"hl_ppm"` to top-level across `keywords.md`, `gw/index.md`, `berkeleygw-users.md`, `gw/theory.md`, `time-frequency.md`, and `frequency-treatments.md` (highlighting it as BerkeleyGW's default `frequency_dependence 1`, with exact Rydberg-unit $f$-sum-rule & shared-pole expressions and one-shot $G_0W_0$ rationale).
 
 ## Completed in `v1.0.2`
 

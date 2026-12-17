@@ -288,7 +288,8 @@ def bootstrap(*, platform: str = "gpu") -> None:
     _kill_warn = _launch_info.get("slurm_kill_bad_exit_warning")
     if _kill_warn and not _SLURM_KILL_BAD_EXIT_NOTED:
         _SLURM_KILL_BAD_EXIT_NOTED.append(True)
-        rank0_print(f"[runtime] NOTE: {_kill_warn}")
+        import logging as _logging
+        _logging.getLogger("lorrax.runtime").debug("[runtime] NOTE: %s", _kill_warn)
     # Source/package sealing is stdlib-only and MUST precede every existing
     # bootstrap step: it puts this checkout's declared service packages ahead of
     # stale installed copies and refuses a LORRAX_CHECKOUT/runtime mismatch

@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Sequence
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 _GATE_PREFIX_RE = re.compile(r"^GATE\s+[A-Za-z0-9_.-]+\s*:\s*")
 _INLINE_GATE_RE = re.compile(r";\s*GATE\s+[A-Za-z0-9_.-]+\s*:\s*")
