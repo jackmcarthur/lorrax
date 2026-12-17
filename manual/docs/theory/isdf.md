@@ -3,17 +3,28 @@
 `gw.isdf_fitting` Pair-density compression onto $N_\mu$ interpolation points, the factored $\bG$-space $\zeta$ fit, and the bare Coulomb metric $V_\bq(\mu,\nu)$.
 {: .page-summary }
 
-In plane-wave GW, a window of $N_b$ orbitals generates $O(N_b^2)$ pair densities $\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ on a fine real-space FFT grid (or as $M_{mn}(\bk,\bq,\bG)$ in reciprocal space), even though smooth Bloch states span a much lower-rank subspace than $N_b^2$ or $N_G$. Interpolative separable density fitting (ISDF) exploits that numerical redundancy by reconstructing every pair density across the unit cell from its values at $N_\mu \ll N_G, N_b^2$ selected real-space points $\br_\mu$, using band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$ [1, 2]. That factorization cleanly separates the orbital indices $(m,n)$—which appear only through point values $\psi^*_{m\bk}(\br_\mu)\psi_{n\bk+\bq}(\br_\mu)$—from the plane-wave index $\bG$, which lives solely inside $\zeta_{\bq\mu}(\bG)$. Contracting the bare Coulomb kernel once with $\zeta_{\bq\mu}(\bG)$ collapses every $N_G \times N_G$ two-particle operator—$V_\bq$, $\chi^0_\bq$, $W_\bq$, $\Sigma$, and the BSE kernels—into a compact $N_\mu \times N_\mu$ matrix for the entire workflow.
+In real-space GW, storing $G_\bR(\br,\br';t)$ on the full FFT mesh requires $N_r^2$ entries at every lattice vector and time node. Interpolative separable density fitting (ISDF) keeps a compact real-space sketch instead: every orbital product $\psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ across the unit cell is reconstructed from its values at $N_\mu \ll N_r, N_b^2$ selected real-space points $\br_\mu$, using band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$ [1, 2].
 
-## Pair-density ansatz {: #isdf-ansatz }
+## Pair-density ansatz and why GW closes on the points {: #isdf-ansatz }
 
-<span id="isdf-pairs"></span>At momentum transfer $\bq$, every orbital product $\rho_{mn\bk\bq}(\br) \equiv \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br)$ is interpolated from its values at the $N_\mu$ selected points:
+<span id="isdf-pairs"></span>At momentum transfer $\bq$, every pair density $\rho_{mn\bk\bq}(\br) \equiv \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br)$ is interpolated from its values at the $N_\mu$ selected points:
 
 $$
 \psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n\bk+\bq}(\br_\mu).
 $$
 
-Given a symmetry-closed set of points $\{\br_\mu\}$ and training band windows $m \in L$, $n \in R$, determining the interpolation vectors $\zeta_{\bq\mu}$ is a linear least-squares fit solved once per irreducible $\bq$ at startup.
+<figure class="flowchart" markdown>
+[![Full real-space grid versus selected ISDF interpolation points](../assets/figures/theory-isdf-grid-vs-points.png)](../assets/figures/theory-isdf-grid-vs-points.png)
+<figcaption markdown="span"><strong>Fig. 1.</strong> Instead of storing two-point operators on all $N_r$ FFT grid points (left), ISDF selects $N_\mu \ll N_r$ orbit-closed points $\br_\mu$ concentrated where pair densities are large (right).</figcaption>
+</figure>
+
+Why does the entire GW workflow close on these $N_\mu$ points without further approximation? Every four-point quantity in GW is a matrix element between pair densities, so substituting the ansatz turns it into a contraction with an $N_\mu \times N_\mu$ matrix:
+
+- **$\chi^0_\bq(\br_\mu,\br_\nu;t)$** is a product of two Green's functions evaluated at the points alone—never leaving $\{\br_\mu\}$.
+- **$\zeta_{\bq\mu}$ enters only once**, inside the bare Coulomb matrix $V_\bq(\mu,\nu) = \langle \zeta_{\bq\mu} | v | \zeta_{\bq\nu} \rangle$.
+- **The Dyson series closes on the points:** every term of $W_\bq = V_\bq + V_\bq\chi^0_\bq V_\bq + \dots$ multiplies $N_\mu \times N_\mu$ matrices, and the self-energy follows the same way ($\Sigma = iGW$, then project onto bands).
+
+The **only** approximation is the pair-density ansatz itself, and its error is controlled directly by $N_\mu$ (`eqp_tolerance`). Given a symmetry-closed set of points $\{\br_\mu\}$ and training band windows $m \in L$, $n \in R$, finding $\zeta_{\bq\mu}$ is a linear least-squares fit solved once per irreducible $\bq$ at startup.
 
 ## Factored G-space fit {: #isdf-fit }
 

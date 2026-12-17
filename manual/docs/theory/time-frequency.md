@@ -1,103 +1,137 @@
 # Time–frequency transforms
 
-How LORRAX evaluates the frequency convolutions of $\chi^0$ and $\Sigma$ as compact sums over certified complex time nodes, without analytic continuation.
+How LORRAX evaluates $\chi^0$ and $\Sigma(\omega)$ directly on the real frequency axis using **real-time to real-frequency** and **imaginary-time to real-frequency** minimax transforms—with no analytic continuation.
 {: .page-summary }
 
-Direct frequency evaluation of $\chi^0$ and $\Sigma$ requires $O(N^4)$ sums over band or state–pole pairs; transforming to time factorizes every denominator into single-band sums and lowers scaling to $O(N^3)$. Whereas a uniform real-time grid spanning a full 370 eV spectrum—like converged silicon—takes ~2,200 nodes, logarithmic minimax exponential rules collapse smooth off-resonant denominators to ~11 nodes. Rather than analytically continuing $\Sigma(i\omega)$ from the imaginary axis, LORRAX samples $\chi^0$ on compact complex-time rules, compresses $W^c$ onto shared real poles, and evaluates $\Sigma^c(\omega)$ directly on the broadened real axis.
+In plane-wave GW (such as BerkeleyGW), evaluating $\chi^0$ and $\Sigma$ in frequency space requires explicit sums over every band pair $(c, v)$ and every $\bk$-point pair ($N_c N_v N_k^2$), giving $O(N^4)$ scaling. Moving to time turns those convolutions into pointwise products and FFTs at $O(N^3)$ scaling, as in the space–time method [1]. Traditional space–time codes stay on the imaginary axis and rely on ill-posed analytic continuation to return to real frequencies. LORRAX instead keeps the $O(N^3)$ time-domain products while transforming directly to the **real frequency axis** by splitting each self-energy branch by energy into a small **real-time to real-frequency** window and ~8-node **imaginary-time to real-frequency** windows.
 
-## Frequency convolutions as equal-time products {: #conv-cost }
+## 1. Why move to time? Frequency convolutions as equal-time products {: #conv-cost }
 
-Both $G(\omega)$ and the pole expansion of $W^c(\omega) = W(\omega) - V$ ([frequency treatments](frequency-treatments.md#frame-poles)) are sums of simple poles [1]. Residue integration of $\chi^0 = -i\,G*G$ and $\Sigma = i\,G*W$ produces $N_c N_v$ band-pair denominators $\omega - (E_c - E_v) \pm i0^+$ and state–pole denominators $\omega - E_m \mp \Omega_j \pm i0^+$. Because band counts and basis size each grow linearly with atom count $N$, evaluating those sums directly costs $O(N^4)$ per frequency.
-
-<span id="conv-time"></span>In time, $e^{-i(E_c - E_v)t} = e^{-iE_c t}e^{iE_v t}$ decouples every pair into $N_c + N_v$ single-band sums. Splitting the time-ordered Green's function into empty ($t > 0$, $G^>_\bk$) and occupied ($t < 0$, $G^<_\bk$) branches converts both convolutions into equal-time products on the $N_\mu$ ISDF points, convolved across $\bk$ by FFT:
+<span id="conv-time"></span>In frequency space, $\chi^0 = -i\,G*G$ and $\Sigma^c = i\,G*W^c$ produce $N_c N_v$ band-pair denominators $\omega - (E_c - E_v) \pm i0^+$ and state–pole denominators $\omega - E_m \mp \Omega_p \pm i\eta$. In time, the exponential factorizes—$e^{-i(E_c - E_v)t} = e^{-iE_c t}\,e^{iE_v t}$—so conduction and valence bands decouple into single-band sums inside the empty ($t > 0$, $G^>$) and occupied ($t < 0$, $G^<$) Green's functions on the $N_\mu$ ISDF points:
 
 $$
-\chi^0_\bq(\br,\br';t) = -i\sum_\bk G^{\gtrless}_{\bk+\bq}(\br,\br';t)\,G^{\lessgtr}_{\bk}(\br',\br;-t),
+G^{\gtrless}_\bk(\br_\mu,\br_\nu;t) = \mp i \sum_n \psi_{n\bk}(\br_\mu)\psi^*_{n\bk}(\br_\nu)\,e^{-iE_{n\bk}t}\,[\theta(\pm t) - f_{n\bk}].
+$$
+
+Transforming $G_\bk \to G_\bR$ onto the Born–von Kármán supercell lattice $\bR$ (a $4\times 4\times 4$ $\bk$-grid corresponds to a $4\times 4\times 4$ supercell) turns every $\bk$-convolution into a pointwise product in $\bR$ [1]:
+
+$$
+\chi^0_\bR(\br_\mu,\br_\nu;t) = -i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t),
 \qquad
-\Sigma^c_\bk(\br,\br';t) = i\sum_\bq G^{\gtrless}_{\bk-\bq}(\br,\br';t)\,W^c_\bq(\br,\br';t),
+\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t),
 \qquad t \gtrless 0.
 $$
 
-On metals and at complex upper-half-plane frequencies $z$, $\chi^0$ uses the retarded prescription ($t > 0$) with $G^>$ weighted by $1 - f$ and $G^<$ by $f$ ([metals](metals.md#response)). Evaluating $X(\omega) \approx \sum_i w_i(\omega) X(t_i)$ over $N_\tau$ nodes costs $O\big(N_\tau N_k N_\mu^2(N_c + N_v + \log N_k)\big)$—cubic in $N$ because $N_\tau$ depends solely on energy spans [2, 3].
+Two bottlenecks disappear at once:
 
-## Broadening and the real-axis scaling law {: #broadening }
+- **Bands enter once instead of in pairs:** $N_c N_v$ becomes $(N_c + N_v) N_t$ when building $G$ at each of $N_t$ time nodes.
+- **$\bk$-sums become FFTs:** $N_k^2$ becomes $N_k \log N_k$ via lattice FFTs on a uniform $\bk$-grid.
 
-Converged band sums span hundreds of eV—537 silicon bands at 25 Ry reach 320 eV above $E_F$—while quasiparticles sit inside a narrow read window. Undamped real-time oscillations $e^{-iEt}$ never converge; applying one broadening $\eta$ (`[gw] broadening`, default `0.25` eV) inside $\Sigma$ shifts every pole off the real axis by $\eta$ and introduces the envelope $e^{-\eta t}$ (Fig. 1).
+On metals and at complex upper-half-plane frequencies $z$, $\chi^0$ uses the retarded prescription ($t > 0$) with $G^>$ weighted by $1 - f$ and $G^<$ by $f$ ([metals](metals.md#response)). Evaluating $X(\omega) \approx \sum_i w_i(\omega) X(t_i)$ one time node at a time—storing nothing over time—costs $O\big(N_t N_k N_\mu^2(N_c + N_v + \log N_k)\big)$, which is **cubic** in atom count $N$ provided $N_t$ stays small.
+
+## 2. Why imaginary time is easy—and why analytic continuation is not {: #exponentials }
+
+<span id="frame-node"></span>On the imaginary time axis ($t = -i\tau$), every band contributes a purely decaying exponential $e^{-|E_n - \mu|\tau}$. Any smooth, sign-definite energy denominator $1/x$ on $x \in [x_{\min}, x_{\max}]$ (ratio $R = x_{\max}/x_{\min}$) is a Laplace integral approximated by a short exponential sum:
+
+$$
+\frac{1}{x} = \int_0^\infty e^{-x\tau}\,d\tau \approx \sum_{i=1}^{N} w_i\,e^{-x\tau_i}, \qquad x_{\min} \le x \le x_{\max}.
+$$
+
+To integrate every band accurately, the imaginary-time grid only needs to resolve decay scales from $1/E_{\mathrm{gap}}$ down to $1/B$ (the inverse bandwidth). Optimizing $\{\tau_i, w_i\}$ in the minimax ($L_\infty$) norm produces a log-spaced grid whose node count grows only logarithmically as $O\big(\ln R \cdot \ln(1/\varepsilon)\big)$ [2, 3]:
 
 <figure class="flowchart" markdown>
-[![The poles of G and the three prescriptions in time](../assets/figures/theory-timefreq-prescriptions.png)](../assets/figures/theory-timefreq-prescriptions.png)
-<figcaption markdown="span"><strong>Fig. 1.</strong> Poles of time-ordered $G$ shifted by $\eta$ (a), contrasting imaginary-time decay (b), $\eta$-damped real time setting horizon $T$ and step $\Delta t$ (c), and undamped exact real time (d).</figcaption>
+[![Decaying exponentials in imaginary time resolved by 20 minimax points](../assets/figures/theory-imag-time-minimax.png)](../assets/figures/theory-imag-time-minimax.png)
+<figcaption markdown="span"><strong>Fig. 1.</strong> On the imaginary axis every band is a decaying exponential $e^{-|\varepsilon_n - \mu|\tau}$. About 20 log-spaced minimax points $\tau_j$ resolve every scale from gap ($0.6$ eV) to bandwidth ($20+$ eV) at once.</figcaption>
 </figure>
 
-<span id="sampling-count"></span>Resolving bandwidth $B$ to tolerance $\varepsilon$ on a uniform real-time grid requires horizon $T = \ln(1/\varepsilon)/\eta$ and anti-aliasing step $\Delta t \le 2\pi/B$ [4]:
+On $[1, 100]$ eV at $\varepsilon = 10^{-6}\;\text{Ry}^{-1}$, minimax needs just 11 nodes versus ~70 for Gauss–Legendre and $>1000$ uniformly. That makes imaginary-axis space–time GW fast—but returning from $\Sigma(i\omega)$ to real frequencies $\Sigma(\omega)$ requires **analytic continuation**, which is mathematically ill-posed and breaks down away from the band edges.
+
+## 3. Why naive real-time sampling takes thousands of points {: #broadening }
+
+<span id="sampling-count"></span>To stay on the real frequency axis without analytic continuation, suppose $W^c(\omega)$ is a sum of real poles at $\pm\Omega_p$ with residues $B_p$ ([tangential W](tangential-w.md#model-form)), so $W^c(t) = -i\sum_p B_p e^{-i\Omega_p|t|}$. Each band–pole pair then contributes one energy denominator to $\Sigma^c(\omega)$:
 
 $$
-N \approx \frac{T}{\Delta t} = \frac{B}{\eta}\cdot\frac{\ln(1/\varepsilon)}{2\pi}.
+\frac{1}{\omega - (E_c + \Omega_p) + i\eta} = -i \int_0^\infty e^{i\omega t}\,e^{-i(E_c + \Omega_p)t}\,e^{-\eta t}\,dt.
 $$
 
-At $\eta = 0.25$ eV and $\varepsilon = 10^{-4}$, a uniform grid needs ~2,200 nodes over a 370 eV $\Sigma$ branch versus ~117 across ±10 eV. Delegating distant tails to rotated contours confines this linear cost to the resonant window.
+Unlike imaginary time, **nothing decays on its own in real time**: every term oscillates forever at frequency $E_c + \Omega_p$, damped *only* by the broadening $\eta$ (`[gw] broadening`, default `0.25` eV):
+
+<figure class="flowchart" markdown>
+[![Real-time oscillations damped only by eta requiring fine step and long horizon](../assets/figures/theory-real-time-sampling.png)](../assets/figures/theory-real-time-sampling.png)
+<figcaption markdown="span"><strong>Fig. 2.</strong> Real-time contributions to $\Sigma(t)$ for $E_n + \Omega_p = 1$ eV and $8$ eV at $\eta = 0.25$ eV. Uniform sampling must keep step $\Delta t$ fine enough for the fastest oscillation while running all the way out to $t_{\max} = \ln(1/\varepsilon)/\eta$.</figcaption>
+</figure>
+
+Two competing scales now set the uniform real-time node count [4]:
+
+- **Time step $\Delta t \le 2\pi / B$:** must resolve the *fastest* oscillation across the full bandwidth $B$ (hundreds of eV in converged GW).
+- **Time horizon $t_{\max} = \ln(1/\varepsilon)/\eta$:** must run until the *slowest* damping envelope $e^{-\eta t}$ drops below tolerance $\varepsilon$.
+
+Their ratio gives the uniform node count:
+
+$$
+N \approx \frac{t_{\max}}{\Delta t} = \frac{B}{\eta}\cdot\frac{\ln(1/\varepsilon)}{2\pi}.
+$$
+
+At $\eta = 0.25$ eV and $\varepsilon = 10^{-4}$, a converged silicon band sum ($B \approx 370$ eV) takes **~2,200 uniform real-time nodes**—compared to ~20 on the imaginary axis.
+
+## 4. Mixed real-time and imaginary-time transforms to real frequency {: #windows }
+
+<span id="win-products"></span><span id="win-currency"></span>Most of those ~2,200 nodes are wasted because bands and poles reach hundreds of eV, whereas quasiparticle energies are only needed inside a **narrow requested frequency window** around $E_F$ (say $0$ to $10$ eV; `[gw] sigma_omega_range`). Look at how two different band–pole terms behave across that shaded window:
+
+<figure class="flowchart" markdown>
+[![Low-energy resonant red term versus high-energy smooth blue term over the requested omega window](../assets/figures/theory-mixed-real-imag-window.png)](../assets/figures/theory-mixed-real-imag-window.png)
+<figcaption markdown="span"><strong>Fig. 3.</strong> Two band–pole contributions across a requested $[0, 10]$ eV window. <strong>Red ($E_c + \Omega_p = 6$ eV):</strong> the denominator changes sign inside the window, so imaginary time diverges and a <strong>real-time to real-frequency</strong> transform is required. <strong>Blue ($E_c + \Omega_p = 15$ eV):</strong> smooth and strictly negative everywhere in the window, so an <strong>imaginary-time to real-frequency</strong> transform needs only ~8 nodes.</figcaption>
+</figure>
+
+Every band–pole pair falls into one of two regimes across the requested $\omega$ window:
+
+- **Low-energy pairs (red):** $\omega - (E_c + \Omega_p)$ changes sign *inside* the requested window. In imaginary time, $e^{(\omega - E_c - \Omega_p)\tau}$ grows exponentially for $\omega > E_c + \Omega_p$, so imaginary time fails. These pairs use a **real-time to real-frequency transform**, whose node count scales only with the *requested window width* divided by $\eta$ (roughly $4\,\Delta\omega/\eta$), not the 370 eV full bandwidth.
+- **High-energy pairs (blue):** $\omega - (E_c + \Omega_p)$ stays strictly negative for *every* requested $\omega$, so $e^{(\omega - E_c - \Omega_p)\tau}$ decays cleanly across the whole window. These smooth pairs use an **imaginary-time to real-frequency transform**, needing only **~8 minimax nodes** [3].
+
+### Splitting $G(t)\,W^c(t)$ by energy
+
+Because a time node costs one product $G_\bR(t)\,W^c_\bR(t)$, the two transforms must act on *groups* of pairs without ever enumerating $(c, p)$ pairs explicitly. That is why the shared-pole form of [tangential $W^c$](tangential-w.md#model-form) is essential: $W^c(t) = -i\sum_p B_p e^{-i\Omega_p|t|}$ is a sum of exponentials just like $G(t) = -i\sum_c \psi_c\psi_c^* e^{-iE_c t}$, so **both sums can be cut at the top of the requested $\omega$ range** (padded by margin $a = 1.5\eta$, `[expert] sigma_window_edge_factor`):
+
+$$
+G^>(t)\,W^c(t) = \underbrace{G^>_{\mathrm{low}}(t)\,W^c_{\mathrm{low}}(t)}_{\text{real-time} \to \text{real-}\omega} \;+\; \underbrace{G^>_{\mathrm{high}}(t)\,W^c_{\mathrm{low}}(t) + G^>(t)\,W^c_{\mathrm{high}}(t)}_{\text{imaginary-time} \to \text{real-}\omega}.
+$$
+
+<figure class="flowchart" markdown>
+[![Band-pole pairs partitioned into one red real-time diamond and three blue imaginary-time diamonds](../assets/figures/theory-pole-window-diamonds.png)](../assets/figures/theory-pole-window-diamonds.png)
+<figcaption markdown="span"><strong>Fig. 4.</strong> Cutting $G$ and $W^c$ at the top of the requested $\omega$ range ($10$ eV) sorts every band–pole pair into four diamonds: the single <strong>red</strong> low-energy diamond ($E_c, \Omega_p \le 10$ eV, containing every pair that can resonate inside the window) uses the real-time to real-frequency transform (~110 nodes in Si), while the three <strong>blue</strong> high-energy diamonds use imaginary-time to real-frequency transforms (~8 nodes each)—replacing ~2,200 uniform nodes.</figcaption>
+</figure>
+
+The same split applies to each causal branch—$(\omega \ge E_F, \omega < E_F) \times (\text{empty, occupied})$ [5].
 
 !!! important "Practical scaling law for $\Sigma^c$ runtime"
-    On crossing windows, the minimax node count—and thus $\Sigma^c$ contraction runtime—scales linearly with $(\omega_{\max} - \omega_{\min}) / \eta$, the span of `[gw] sigma_omega_range` divided by `[gw] broadening`. Keep `sigma_omega_range` tight: doubling the window or halving `broadening` roughly doubles crossing-window nodes.
+    Adding hundreds of empty bands or high-energy poles enters only through $\ln(\text{bandwidth})$ in the imaginary-time windows—adding **almost zero extra time nodes**. By contrast, widening `[gw] sigma_omega_range` or shrinking `[gw] broadening` ($\eta$) increases the real-time node count linearly as $(\omega_{\max} - \omega_{\min}) / \eta$. Keep `sigma_omega_range` tight (or leave it automatic) and leave `broadening = 0.25` eV unless you need sharper spectral features.
 
-## Minimax exponential sums {: #exponentials }
+## 5. Contour construction, certification, and χ⁰ rules {: #sigma-boxes }
 
-When a denominator keeps one sign on $[x_{\min}, x_{\max}]$ (ratio $R = x_{\max}/x_{\min}$), rotating time off the real axis converts oscillation into pure decay. <span id="frame-node"></span>Discretizing the Laplace integral yields a short exponential sum:
+<span id="win-coarse"></span>Inside each energy box, LORRAX constructs certified exponential weights $Q(d) = \sum_i w_i e^{it_i d}$ for $1/d$ using the cotangent-plus-remainder representation [4]:
 
-$$
-\frac{1}{x} = \int_0^\infty e^{-xt}\,dt \approx \sum_{i=1}^{N} w_i\,e^{-xt_i}, \qquad x_{\min} \le x \le x_{\max}.
-$$
+- **Resonant (real-time to real-frequency) boxes:** trapezoid nodes along a gently bent contour dipping just below the real time axis—speeding up decay on the high-energy flank while keeping narrow-side growth bounded—paired with compact imaginary-axis Gauss nodes.
+- **Sign-definite (imaginary-time to real-frequency) boxes:** log-spaced rotated elliptic-decay nodes whose count scales only with $\ln|d|$ (lower-half-plane occupied branches take the conjugate rule).
 
-Minimizing the worst-case error over $\{t_i, w_i\}$ yields an equioscillating minimax rule [3] whose log-spaced nodes scale only as $O\big(\ln R \cdot \ln(1/\varepsilon)\big)$, vastly outperforming uniform ($O(R)$) and Gauss–Legendre grids (Fig. 2). On $[1, 100]$ eV at $\varepsilon_\chi = 10^{-6}$ Ry⁻¹, minimax needs 11 nodes versus ~70 for Gauss–Legendre and $>1000$ uniformly.
+Weights are certified on every box boundary to $\sup_{d\in\partial\mathrm{box}} \rho(d)|Q(d) - 1/d| \le \varepsilon_\Sigma$ (`[expert] sigma_quadrature_eps = 1e-4`, giving $< 1$ meV integration error) with strict weight-norm stability bounds, where $\rho(d) = \eta_{\min}$ near resonance and $\rho(d) = |d|$ on sign-definite tails; any uncertified box halts at startup. Deep semicore states below `sigma_omega_range` automatically use coarse 5 eV patches (`[expert] sigma_omega_patches_ev`) so they never stretch fine-$\eta$ windows.
 
-<figure class="flowchart" markdown>
-[![Error of the minimax rule and generic rules](../assets/figures/theory-timefreq-laplace-error.png)](../assets/figures/theory-timefreq-laplace-error.png)
-<figcaption markdown="span"><strong>Fig. 2.</strong> Minimax equioscillation for $1/x$ at $N = 11$ (a) and worst-case error versus $N$ (b), demonstrating logarithmic growth from $R = 10^2$ to $10^4$.</figcaption>
-</figure>
+### Response rules for $\chi^0(z)$ {: #response }
 
-## Product windows and bent-contour rules for Σ {: #windows }
+<span id="static"></span><span id="probes"></span>Computing $\chi^0_\bq(z)$ at the complex probe frequencies of the tangential model is even cheaper than $\Sigma^c$: along the complex sample line $z = \omega + ih$ ($h \ge 4\eta$), the line height $h$ acts as a much larger broadening, so all complex probe frequencies share one compact complex-time response bank ([tangential W](tangential-w.md#bank-times)). Static $W(0)$ uses pure imaginary-time minimax on $[\Delta_{\min}, \Delta_{\max}]$ (~10 nodes on semiconductors; metals have vanishing gaps and require `"tangential"`, [metals](metals.md)), while `"gn_ppm"` uses $\le 64$ elliptic-decay nodes at $i\omega_p$.
 
-<span id="win-products"></span><span id="win-currency"></span>Across `sigma_omega_range`, empty-branch self-energy denominators $d = \omega - (E_m + \Omega_j) + i\eta$ behave in two qualitatively different ways. Near resonance ($\omega \approx E_m + \Omega_j$), $\mathrm{Re}\,d$ crosses zero, so $e^{itd}$ oscillates and cannot be rotated cleanly onto the imaginary time axis without amplifying half the spectrum. High-energy bands and poles, by contrast, stay far from zero and decay exponentially in ~8–12 rotated-time nodes; splitting off those high-energy tails confines the costly real-time grid strictly to the small resonant window, where a gently bent time contour speeds up decay along the flanks.
+<span id="frame-keys"></span>All time–frequency rules are built on the fly per run (never cached on disk) and are fixed by default—users do not need to converge them:
 
-To preserve $O(N^3)$ separation between $G$ and $W^c$, LORRAX partitions each causal branch—$(\omega \ge E_F, \omega < E_F) \times (\text{empty, occupied})$—into disjoint Cartesian product windows using margin $a = 1.5\eta$ (`[expert] sigma_window_edge_factor`, Fig. 3; cf. [5]):
-
-$$
-G^>(t)\,W^c(t) = G^>_{\mathrm{low}}(t)\,W^c_{\mathrm{low}}(t) + G^>_{\mathrm{high}}(t)\,W^c_{\mathrm{low}}(t) + G^>(t)\,W^c_{\mathrm{high}}(t).
-$$
-
-<figure class="flowchart" markdown>
-[![Product windows of one branch of Σ](../assets/figures/theory-timefreq-windows.png)](../assets/figures/theory-timefreq-windows.png)
-<figcaption markdown="span"><strong>Fig. 3.</strong> Empty $\omega \ge E_F$ branch in Si partitioned into a resonant square (110 nodes) plus state (8) and pole (11) sign-definite tails—129 nodes total versus 187 for one global window.</figcaption>
-</figure>
-
-<span id="sigma-boxes"></span>Each box rule $Q(d) = \sum_i w_i e^{it_i d}$ builds on the cotangent-plus-remainder representation [4]. Near resonance, trapezoid nodes follow a bent contour dipping below the real axis—attenuating the high-energy flank while bounding narrow-side growth—paired with compact imaginary-axis Gauss sets (Fig. 4). Sign-definite boxes instead use rotated elliptic-decay nodes whose count scales with $\ln|d|$; lower-half-plane occupied branches take the conjugate rule.
-
-<figure class="flowchart" markdown>
-[![Denominators near and far from resonance](../assets/figures/theory-timefreq-sigma-kinds.png)](../assets/figures/theory-timefreq-sigma-kinds.png)
-<figcaption markdown="span"><strong>Fig. 4.</strong> Si rules ($\eta = 0.25$ eV, $\varepsilon_\Sigma = 10^{-4}$): 8 log-spaced rotated nodes on a sign-definite tail (a) versus 110 bent-contour and imaginary-axis nodes near resonance (b–c).</figcaption>
-</figure>
-
-Boundary least-squares weights are certified on each box boundary to $\sup_{d\in\partial\mathrm{box}} \rho(d)|Q(d) - 1/d| \le \varepsilon_\Sigma$ under strict weight-norm stability bounds, with $\rho(d) = \eta_{\min}$ near resonance and $\rho(d) = |d|$ on sign-definite tails. Isolating the tails certifies true relative accuracy $\varepsilon_\Sigma$ across the high-energy background rather than $\varepsilon_\Sigma |d|/\eta$; any uncertified box halts during planning.
-
-<span id="win-coarse"></span>Deep semicore states below `sigma_omega_range` use coarse 5 eV patches (2.5 eV spacing, tolerance $\max(\varepsilon_\Sigma, 3\times 10^{-3})$) across dynamic routes (`tangential`, `gn_ppm`, `hl_ppm`) so they never stretch fine-$\eta$ windows; override via `[expert] sigma_omega_patches_ev`.
-
-## Response rules and accuracy controls {: #response }
-
-<span id="static"></span><span id="probes"></span>Static $W(0)$ uses imaginary-time minimax on $[\Delta_{\min}, \Delta_{\max}]$ (~10 nodes on semiconductors; vanishing gaps halt static/PPM routes because metals require `"tangential"`, [metals](metals.md)). GN-PPM ($i\omega_p$) uses $\le 64$ elliptic-decay nodes, HL-GPP ($\omega_p > \Delta_{\max}$) splits $\Delta/(\Delta^2 - \omega_p^2)$ into two $1/y$ rules, and `"tangential"` shares one complex-time response bank across all supports ([tangential W](tangential-w.md#bank-times), [parallel algorithms](parallel-algorithms.md#par-time)).
-
-<span id="frame-keys"></span>Rules are built cold per run and never cached on disk:
-
-| Rule | Target | Axis | `[expert]` accuracy key | Cap |
+| Rule | Target | Transform | `[expert]` accuracy key | Cap |
 |---|---|---|---|---|
-| Minimax sum | static $W(0)$ | imag. | [`minimax_target_error`](../drivers/gw/keywords.md#minimax_target_error) ($10^{-6}$ Ry⁻¹, abs.) | [`minimax_max_nodes`](../drivers/gw/keywords.md#minimax_max_nodes) (64) |
-| Elliptic / split $1/y$ | GN-PPM / HL-GPP | imag. ($\pm$) | `minimax_target_error` (rel. GN / abs. HL) | 64 / cap |
-| Shared bank | tangential $W$ | complex | [`sigma_w_accuracy`](../drivers/gw/keywords.md#sigma_w_accuracy) (`"production"` $10^{-8}$) | 192 |
-| Sector / bent-contour | $\Sigma^c$ windows | complex | [`sigma_quadrature_eps`](../drivers/gw/keywords.md#sigma_quadrature_eps) ($10^{-4}$) | none |
+| Minimax sum | static $W(0)$ | imag.-time $\to \omega=0$ | [`minimax_target_error`](../drivers/gw/keywords.md#minimax_target_error) ($10^{-6}$ Ry⁻¹) | [`minimax_max_nodes`](../drivers/gw/keywords.md#minimax_max_nodes) (64) |
+| Elliptic / split $1/y$ | GN-PPM / HL-PPM | imag.-time $\to z_p$ | `minimax_target_error` | 64 / cap |
+| Shared bank | tangential $\chi^0(z)$ | complex-time $\to z_a$ | [`sigma_w_accuracy`](../drivers/gw/keywords.md#sigma_w_accuracy) (`"production"` $10^{-8}$) | 192 |
+| Mixed real/imag. boxes | $\Sigma^c(\omega)$ | real- & imag.-time $\to \omega$ | [`sigma_quadrature_eps`](../drivers/gw/keywords.md#sigma_quadrature_eps) ($10^{-4}$) | none |
 
 ## References
 
-1. L. Hedin, *Phys. Rev.* **139**, A796 (1965).
-2. H. N. Rojas *et al.*, *Phys. Rev. Lett.* **74**, 1827 (1995).
-3. M. Kaltak *et al.*, *J. Chem. Theory Comput.* **10**, 2498 (2014).
+1. H. N. Rojas, R. W. Godby, and R. J. Needs, *Phys. Rev. Lett.* **74**, 1827 (1995).
+2. M. Kaltak, J. Klimeš, and G. Kresse, *J. Chem. Theory Comput.* **10**, 2498 (2014); M. Azizi *et al.*, *J. Open Source Softw.* **8**, 5570 (2023).
+3. W. Hackbusch, *Comput. Vis. Sci.* **20**, 1 (2019).
 4. L. N. Trefethen and J. A. C. Weideman, *SIAM Rev.* **56**, 385 (2014).
 5. M. Kim *et al.*, *Phys. Rev. B* **101**, 035139 (2020).

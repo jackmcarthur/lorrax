@@ -38,7 +38,7 @@ Run `lorrax downfold --print-schema` to inspect every accepted key and default w
 
 ## Basis sizing and options {: #keywords }
 
-<span id="mu-small"></span>For DFT parents, `n_points = "auto"` at `tolerance_mev = 1.0` sizes $N_{\mu_S}$ from the BSE-window density ([count rule](../theory/centroid-selection.md#cs-count)), omitting semicore states. Explicit integers, `"<N>x"` multipliers (in `"overlap"` mode), or a precomputed `centroids_file_small` also work; QSGW (`"cur"`) accepts an integer or `"auto"`.
+<span id="mu-small"></span>For DFT parents, `n_points = "auto"` at `tolerance_mev = 1.0` sizes $N_{\mu_S}$ from the BSE-window density ([count rule](../theory/centroid-selection.md#cs-count)), omitting semicore states. Explicit integers, `"<N>x"` multipliers (in `"overlap"` mode), or a precomputed `centroids_file_small` also work. On QSGW parents (`mode = "cur"`), `n_points = "auto"` currently sizes by eigenvalue rank rather than BSE accuracy—pass an explicit `n_points` and check coarse-grid BSE agreement against the parent bundle.
 
 ### `output_restart`, `source_restart` {: .kw data-type="path, path" data-default='"downfold", "."' #df_dirs }
 Output child bundle directory and parent GW directory (must differ).

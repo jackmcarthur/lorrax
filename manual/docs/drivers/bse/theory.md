@@ -10,7 +10,7 @@ page: theory
 
 <div class="workflow-map" data-driver="bse" data-page="theory"></div>
 
-Standard plane-wave BSE explicitly constructs and diagonalizes the $(n_c n_v N_k) \times (n_c n_v N_k)$ electron–hole Hamiltonian, hitting an $O(N_k^2)$ memory and $O(N_k^3)$ diagonalization wall on the dense $\bk$-grids needed for converged exciton binding energies. LORRAX never builds $H^{\mathrm{BSE}}$ explicitly. Working in the ISDF real-space basis on $N_\mu$ interpolation points, it applies bare exchange as a low-rank point sum and direct attraction as an $O(N_k \log N_k)$ lattice FFT convolution, feeding that fast matrix–vector product directly into iterative Davidson diagonalization or Haydock recursion. Meanwhile, in-memory H-transform orbital interpolation and range-split static screening $W(0)$ reach fine $\bk$-grids from the single coarse GW wavefunction without running `WFN_fi`.
+Just as plane-wave DFT never builds the full Hamiltonian matrix $H$—supplying only a routine that returns $H\psi$ for iterative Davidson diagonalization—LORRAX never builds the $(n_c n_v N_k) \times (n_c n_v N_k)$ BSE kernel. Working in the ISDF basis on $N_\mu$ interpolation points, it applies bare exchange as a low-rank point sum ($O(N_k)$) and direct attraction as a lattice FFT convolution ($O(N_k \log N_k)$), feeding that fast matrix–vector product straight into Davidson diagonalization or Haydock recursion. To reach dense $\bk$-grids without fine-grid DFT runs (`WFN_fi`) or dual-grid kernel interpolation, LORRAX interpolates the *ingredients* ($\psi$, $E^{\mathrm{QP}}$, $V$, $W(0)$) in memory via the H-transform and range-split $W(0)$.
 
 ## BSE Hamiltonian and matrix-free action {: #ham }
 
