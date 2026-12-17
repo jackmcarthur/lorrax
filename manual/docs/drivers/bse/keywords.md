@@ -30,13 +30,13 @@ Fine $\bk$-grid `[Nx, Ny, Nz]` and optional subgrid shift (in fractions of one f
 Coarse conduction bands entering the H-transform; pad by a couple eV (at least `ncond + 4` protecting bands) above the fine BSE window so the smooth upper filter roll-off stays safely above the target bands.
 
 ### `number_eigenvalues` {: .kw data-type="int" data-default="5" #number_eigenvalues }
-Lowest exciton eigenstates converged by Davidson iterative diagonalization.
+Lowest exciton eigenstates converged by Davidson iterative diagonalization (`0` with `haydock = true` runs Haydock-only absorption without Davidson).
 
 ### `eqp_corrections` {: .kw data-type='"auto" | "dft" | path' data-default='"auto"' #eqp_corrections }
 Quasiparticle energy source: `"auto"` picks `sigma_mnk.h5` `/qp_rotations` (QSGW) or `eqp1.dat` ($G_0W_0$); `"dft"` uses unshifted DFT energies; a path overrides explicitly.
 
 ### `haydock`, `number_iterations` {: .kw data-type="bool, int" data-default="false, 200" #haydock }
-Full-window TDA Haydock recursion for broadband absorption spectra and step count (can run in the same `lorrax bse` invocation as Davidson; unavailable for `full_bse`, QSGW, or `rpa`).
+Full-window TDA Haydock recursion for broadband absorption spectra with the Haydock–Nex square-root terminator and adaptive early stopping up to `number_iterations` steps (can run alongside Davidson or alone with `number_eigenvalues = 0`; unavailable for `full_bse`, QSGW, or `rpa`).
 
 ### `dipoles`, `dipole_file` {: .kw data-type="bool | path" data-default="true" #dipoles }
 `true` auto-discovers `onebody.h5` (`/dipole`); `false` skips optical matrix elements and spectra; a path or `dipole_file` overrides explicitly.
@@ -78,5 +78,6 @@ CLI flags: `-i`/`--input` (`./lorrax.in`), `--px`/`--py` (verify square mesh), `
 
 ??? note "Expert options"
     - **Davidson:** `davidson_tol_mev` (`0.01`), `solver_max_iter`, `davidson_margin` (`8`), `davidson_margin_tol_mev`, `davidson_m_max`, `davidson_precond` (`"exact"`, `"bare"`, `"auto"`), `davidson_olsen` (`false`), `davidson_eps_shift` (`0.001` Ry).
+    - **Haydock:** `haydock_terminator` (`true`, Haydock–Nex square-root terminator), `haydock_tol` (`1e-3`, adaptive early-stopping tolerance; `0` runs the full `number_iterations`).
     - **Full BSE & $W$:** `full_bse_solver` (`"davidson"` or `"dense"` $\le 4096$), `full_bse_instability` (`"refuse"` or `"continue"`), `bse_screening_diagrams` (`"w_rpa"` or `"w_bse"`).
     - **Bands, optics & heads:** `band_degeneracy` (`"strict"`, `"snap"`, `"off"`), `highest_occupied_band`, `htransform_qr_eps` (`0.001`), `dipole_position_fix`, `head_minibz_average`, `no_eps1`, `helicity_table`, `write_noeh_transitions`, `vhead`, `whead_0freq`.

@@ -1101,7 +1101,8 @@ def _load_u_sharded_and_window(
 def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
                      n_occ, n_val, n_cond, degeneracy_mode, degeneracy_tol_ry,
                      mesh_xy=None, sym=None, wfn=None, log=log.info,
-                     check_zeta_block: bool = True):
+                     check_zeta_block: bool = True,
+                     psi_already_qp_rotated: bool = False):
     """Read, authenticate and window one ``qp_wfn_rotations.h5`` for the BSE.
 
     When ``mesh_xy`` is provided, reads ``U_mnk`` via collective ``SlabIO`` at
@@ -1125,7 +1126,8 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
     wfn_path = _parse_wfn_path(input_file)
     refuse_conflicting_qp_state_sources(
         wfn_path=wfn_path, qp_rotations_file=path,
-        state_artifact_path=restart_file, where="bse qp_rotations_file")
+        state_artifact_path=(None if psi_already_qp_rotated else restart_file),
+        where="bse qp_rotations_file")
     owned_wfn = wfn is None
     if owned_wfn:
         wfn = WfnLoader(wfn_path, mesh=mesh_xy)

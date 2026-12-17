@@ -19,7 +19,7 @@ LORRAX stores interactions in the ISDF basis (`tmp/interactions.h5`); BerkeleyGW
     write_zeta           = true
     frequency_dependence = "hf"   # does Sigma_x only, very fast
     ```
-    Run `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw` once; only `tmp/zeta.h5` is written.
+    Run `srun -N 1 -n 4 --gpus-per-node=4 lorrax gw` once to write `tmp/zeta.h5` without touching $W(0)$ in `tmp/interactions.h5` (back up `eqp1.dat` and `sigma_diag.dat` first, or run this after `bands`/`bse`, because the HF pass overwrites those eigenvalue tables with $\Sigma^x$-only energies).
 
 ## Inverse dielectric matrix {: #epsmat }
 

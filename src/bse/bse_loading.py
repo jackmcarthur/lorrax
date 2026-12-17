@@ -616,7 +616,8 @@ def load_bse_data_from_restart_sharded(
             degeneracy_mode=degeneracy_mode,
             degeneracy_tol_ry=degeneracy_tol_ry, log=_log0,
             mesh_xy=mesh_xy, sym=sym, wfn=wfn,
-            check_zeta_block=not (psi_already_qp_rotated or (densify_pending and _is_df_bundle)))
+            check_zeta_block=not (psi_already_qp_rotated or (densify_pending and _is_df_bundle)),
+            psi_already_qp_rotated=psi_already_qp_rotated)
         n_val, n_cond = qp_rotation["n_val"], qp_rotation["n_cond"]
         if psi_already_qp_rotated and not densify_pending:
             assert_bse_window_in_zeta_training(header, n_occ - n_val, n_occ + n_cond)

@@ -9,11 +9,13 @@ If you have access to `m4598` on NERSC Perlmutter, load the shared module—no b
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0
+module load lorrax/1.0.1                         # (or lorrax/1.0)
 
 lorrax qe2wfn                                    # login node: *.save/ -> WFN.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # compute node: 1 rank per GPU
 ```
+
+The same modulepath also provides `louiegroup_qe7.6_env` (GPU Quantum ESPRESSO 7.6 with accelerated exact exchange and large-system NSCF; see [HSE06 references](hse06-reference.md)).
 
 ## Building from source {: #routes }
 

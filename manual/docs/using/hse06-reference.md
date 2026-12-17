@@ -40,11 +40,10 @@ Use `--gpu-bind=single:1` for `pw.x` only; `lorrax gw` binds GPUs automatically.
 
 ## Using HSE06 wavefunctions in LORRAX {: #lorrax }
 
-Stage `WFN.h5`, `data-file-schema.xml`, and exact UPFs, then launch `lorrax gw` (`calculation = "g0w0"` or `"qsgw"`, `restart = "do_preprocessing"`). Magnetic insulators (NiO, CrCl₃, Mg₇NiO₈) work directly under three caveats:
+Stage `WFN.h5`, `data-file-schema.xml`, and exact UPFs, then launch `lorrax gw` (`calculation = "g0w0"` or `"qsgw"`, `restart = "do_preprocessing"`). `lorrax qe2wfn` stamps `dft_functional`, `exx_fraction`, and `screening_parameter` onto `WFN.h5` (with `data-file-schema.xml` as fallback), and `lorrax gw` automatically upgrades the velocity operator to $\mathbf{v}^{\mathrm{hyb}} = \mathbf{v}^{\mathrm{DFT}} + D_{\mathbf{k}}(\alpha \Sigma^x_{\mathrm{hyb}})$ using its ISDF exchange pathway and `/parallel_transport` Berry links—so `[gw] head_correction = "full"` works out of the box (adding ~2.5 s on 796-band AFM-II SOC NiO, lifting $\varepsilon_0$ from $3.77$ to $4.73$ and shifting the $G_0W_0$ gap by $-0.106\;\text{eV}$). Magnetic insulators (NiO, CrCl₃, Mg₇NiO₈) work directly under two remaining caveats:
 
-1. **Set `[gw] head_correction = "off"`.** The [velocity operator](../theory/velocity-operator.md) includes $i[V^{\mathrm{NL}}, \hat{\mathbf r}]$ but omits $i[V^x, \hat{\mathbf r}]$, systematically underestimating $\bq \to 0$ head elements (shifting the 4×4×4 NiO gap +0.7 eV under `"full"`).
-2. **Nonmagnetic SOC crystals fail TRS checks.** QE's noncollinear HSE06 breaks Kramers pairing at $\sim 2\times 10^{-6}$ even at `conv_thr = 1d-12`, tripping LORRAX's $10^{-6}$ tolerance on solids like GaAs.
-3. **Compute empty states in QE.** `lorrax nscf` is PBE-only and refuses hybrid saves.
+1. **Nonmagnetic SOC crystals fail TRS checks.** QE's noncollinear HSE06 breaks Kramers pairing at $\sim 2\times 10^{-6}$ even at `conv_thr = 1d-12`, tripping LORRAX's $10^{-6}$ tolerance on solids like GaAs.
+2. **Compute empty states in QE.** `lorrax nscf` is PBE-only and refuses hybrid saves.
 
 ## Limits {: #limits }
 

@@ -2,10 +2,9 @@ help([[
 LORRAX @REF8@ on NERSC Perlmutter (node-local runtime image).
 Install prefix: @PREFIX@
 
-Login node (preprocessing, environment checks, deck migration):
+Login node (preprocessing and environment checks):
   lorrax qe2wfn                        # auto-detects *.save/ -> WFN.h5, auto workers
-  lorrax doctor [-i lorrax.in]         # checks env or validates lorrax.in (TOML; .toml also accepted)
-  lorrax migrate old_deck.in           # writes ./lorrax.in
+  lorrax doctor [-i lorrax.in]         # checks env or validates lorrax.in (TOML)
 
 Compute node (restores the runtime image node-local once per node and binds 1 GPU/rank):
   srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
