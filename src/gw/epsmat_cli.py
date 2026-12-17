@@ -143,6 +143,8 @@ def _parameter_rows(cfg: EpsmatConfig) -> list[tuple[str, str, str]]:
         if cfg.epsmat_ecut > 0.0:
             rows.append(("epsmat_ecut", f"{cfg.epsmat_ecut:g} Ry", "deck"))
         rows.append(("q0_head / wings", f"{cfg.q0_head} / {cfg.q0_wings}", "deck"))
+    else:
+        rows.append(("head_mode", cfg.head_mode, "deck"))
     if cfg.bgw_reference:
         rows.append(("bgw_reference", cfg.bgw_reference, "deck"))
     return rows
@@ -224,6 +226,13 @@ def main(argv=None) -> int:
                 if rels else "no LORRAX W(0) in bundle to compare"
             )
             result_rows.append(("projected screening", f"{names} on {len(result['q'])} stored q ({cmp_txt})"))
+            if "head_pathway" in result:
+                w0_ry = complex(result["whead"][0]).real if result.get("whead") else 0.0
+                lr_txt = "W0_lr written" if result.get("w0_lr_written") else "W0_lr skipped"
+                result_rows.append((
+                    "q -> 0 head pathway",
+                    f"{result['head_pathway']} (whead[0] = {w0_ry:.4f} Ry*bohr^3, {lr_txt})",
+                ))
             file_rows.append(("projected restart", "written", result["path"]))
             stages.result(f"Projected {names} on {len(result['q'])} q")
         stages.end()

@@ -38,6 +38,7 @@ __all__ = [
     "match_q_umklapp", "zeta_slots", "coulomb_whitener", "q0_body_policy", "q0_dipole_terms",
     "whitened_correlation", "epsinv_block", "project_block", "coulomb_gram",
     "run_epsmat_export", "run_epsmat_projection", "projection_frequencies",
+    "resolve_projection_head_pathway", "compute_projected_head_state",
     "import_q_plan", "import_gvectors", "import_zeta_face", "W_SOURCE_BGW",
 ]
 
@@ -500,6 +501,226 @@ def _face_matvec(mesh):
 
 
 @functools.lru_cache(maxsize=None)
+def _face_apply_matvec(mesh):
+    """jit: sharded face ``A (1, m, m)`` and replicated ``x (m,)`` -> ``(A x, Aᴴ x)`` replicated."""
+    rep = NamedSharding(mesh, P())
+
+    def _local_mv(a_loc, x):
+        p = _square_side(mesh)
+        bs = int(a_loc.shape[1])
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        x_y = jax.lax.dynamic_slice_in_dim(x, iy * bs, bs, axis=0)
+        ax_part = a_loc[0] @ x_y
+        ax_x = ordered_psum(ax_part, "y") if p > 1 else ax_part
+        ax = jax.lax.all_gather(ax_x, "x", axis=0, tiled=True) if p > 1 else ax_x
+        x_x = jax.lax.dynamic_slice_in_dim(x, ix * bs, bs, axis=0)
+        ahx_part = jnp.conj(a_loc[0].T) @ x_x
+        ahx_y = ordered_psum(ahx_part, "x") if p > 1 else ahx_part
+        ahx = jax.lax.all_gather(ahx_y, "y", axis=0, tiled=True) if p > 1 else ahx_y
+        return ax, ahx
+
+    smap = shard_map(_local_mv, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+                     out_specs=(P(), P()), check_vma=False)
+    return jax.jit(smap, in_shardings=(_face(mesh), rep), out_shardings=(rep, rep))
+
+
+@functools.lru_cache(maxsize=None)
+def _extract_q0_wings_program(mesh, n_pad):
+    """jit: sharded ``(1, 1, 1, n_pad, n_pad, 2)`` block -> ``(w0b, wa0)`` replicated ``(n_pad,)``.
+
+    File orientation ``T[a, b] = ε⁻¹(G_b, G_a)``:
+    ``w0b[b] = T[0, b] = ε⁻¹(G_b, 0)`` (column wing) and
+    ``wa0[a] = T[a, 0] = ε⁻¹(0, G_a)`` (row wing), zero at index 0 and past ``n_valid``.
+    Touches only ``ix == 0`` and ``iy == 0`` ranks with O(n_pad) collectives.
+    """
+    rep = NamedSharding(mesh, P())
+    bsh = NamedSharding(mesh, P(None, None, None, "x", "y", None))
+    p = _square_side(mesh)
+    bs = int(n_pad) // p
+
+    def _tile(blk, n_valid):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        a_idx = ix * bs + jnp.arange(bs, dtype=jnp.int32)
+        b_idx = iy * bs + jnp.arange(bs, dtype=jnp.int32)
+        t = blk[0, 0, 0, ..., 0] + 1j * blk[0, 0, 0, ..., 1]
+        zero = jnp.zeros((bs,), dtype=t.dtype)
+        loc_w0b = jnp.where((ix == 0) & (b_idx > 0) & (b_idx < n_valid), t[0, :], zero)
+        row_w0b = ordered_psum(loc_w0b, "x") if p > 1 else loc_w0b
+        w0b = jax.lax.all_gather(row_w0b, "y", axis=0, tiled=True) if p > 1 else row_w0b
+        loc_wa0 = jnp.where((iy == 0) & (a_idx > 0) & (a_idx < n_valid), t[:, 0], zero)
+        col_wa0 = ordered_psum(loc_wa0, "y") if p > 1 else loc_wa0
+        wa0 = jax.lax.all_gather(col_wa0, "x", axis=0, tiled=True) if p > 1 else col_wa0
+        return w0b, wa0
+
+    smap = shard_map(_tile, mesh=mesh,
+                     in_specs=(P(None, None, None, "x", "y", None), P()),
+                     out_specs=(P(), P()), check_vma=False)
+    return jax.jit(smap, in_shardings=(bsh, rep), out_shardings=(rep, rep))
+
+
+@functools.lru_cache(maxsize=None)
+def _project_q0_wings_program(mesh):
+    """jit: sharded ``Z_f (1, μ, n)`` + wing vectors -> ``(p_R_raw, p_L_raw)`` replicated ``(μ,)``.
+
+    ``p_R_raw[μ] = Σ_{g>0} conj(Z_f[μ, g]) w0b[g]``,
+    ``p_L_raw[μ] = Σ_{g>0} Z_f[μ, g] wa0_v[g]`` with O(μ + n) communication.
+    """
+    rep = NamedSharding(mesh, P())
+    p = _square_side(mesh)
+
+    def _tile(zf_loc, w0b, wa0_v):
+        iy = jax.lax.axis_index("y")
+        bs_n = int(zf_loc.shape[2])
+        w0b_loc = jax.lax.dynamic_slice_in_dim(w0b, iy * bs_n, bs_n, axis=0)
+        wa0v_loc = jax.lax.dynamic_slice_in_dim(wa0_v, iy * bs_n, bs_n, axis=0)
+        pr_part = jnp.einsum("mg,g->m", jnp.conj(zf_loc[0]), w0b_loc)
+        pl_part = jnp.einsum("mg,g->m", zf_loc[0], wa0v_loc)
+        pr_x = ordered_psum(pr_part, "y") if p > 1 else pr_part
+        pl_x = ordered_psum(pl_part, "y") if p > 1 else pl_part
+        pr = jax.lax.all_gather(pr_x, "x", axis=0, tiled=True) if p > 1 else pr_x
+        pl = jax.lax.all_gather(pl_x, "x", axis=0, tiled=True) if p > 1 else pl_x
+        return pr, pl
+
+    smap = shard_map(_tile, mesh=mesh, in_specs=(P(None, "x", "y"), P(), P()),
+                     out_specs=(P(), P()), check_vma=False)
+    return jax.jit(smap, in_shardings=(_face(mesh), rep, rep), out_shardings=(rep, rep))
+
+
+@functools.lru_cache(maxsize=None)
+def _extract_z0_program(mesh, mu_pad, n_mu):
+    """jit: μ-sharded ``Z (1, μ_pad, ngk)`` + ``slot0`` -> replicated ``z0 (μ_pad,)``."""
+    rep = NamedSharding(mesh, P())
+    z_sh = NamedSharding(mesh, P(None, _XY, None))
+
+    def _tile(z_loc, slot0):
+        vec = z_loc[0][:, slot0]
+        full = jax.lax.all_gather(vec, _XY, axis=0, tiled=True) if int(mesh.devices.size) > 1 else vec
+        if int(mu_pad) > int(n_mu):
+            full = jnp.where(jnp.arange(int(mu_pad), dtype=jnp.int32) < int(n_mu), full, 0.0)
+        return full
+
+    smap = shard_map(_tile, mesh=mesh, in_specs=(P(None, _XY, None), P()),
+                     out_specs=P(), check_vma=False)
+    return jax.jit(smap, in_shardings=(z_sh, rep), out_shardings=rep)
+
+
+@functools.lru_cache(maxsize=None)
+def _extract_lr_bare_from_z(mesh, mu_pad, n_mu):
+    """jit: μ-sharded ``Z (1, μ_pad, ngk)`` + ``slots (n_L,)`` -> ``F (1, n_L, μ_pad)`` at ``P(None, None, ('x','y'))``."""
+    z_sh = NamedSharding(mesh, P(None, _XY, None))
+    rep = NamedSharding(mesh, P())
+    row_sh = NamedSharding(mesh, P(None, None, _XY))
+
+    @functools.partial(jax.jit, in_shardings=(z_sh, rep, rep), out_shardings=row_sh)
+    def _extract(z_q, slots_q, inv_sqrt_vol):
+        gathered = jnp.take(z_q, slots_q, axis=2)
+        F = jnp.transpose(gathered, (0, 2, 1)) * inv_sqrt_vol
+        if int(mu_pad) > int(n_mu):
+            valid = jnp.arange(int(mu_pad), dtype=jnp.int32) < int(n_mu)
+            F = jnp.where(valid[None, None, :], F, jnp.zeros((), F.dtype))
+        return F
+
+    return _extract
+
+
+@functools.lru_cache(maxsize=None)
+def _conj_transpose_col_to_row(mesh):
+    """jit: ``(1, μ, n_L)`` at ``P(None, ('x','y'), None)`` -> ``(1, n_L, μ)`` at ``P(None, None, ('x','y'))``."""
+    col_sh = NamedSharding(mesh, P(None, _XY, None))
+    row_sh = NamedSharding(mesh, P(None, None, _XY))
+
+    @functools.partial(jax.jit, in_shardings=(col_sh,), out_shardings=row_sh)
+    def _ct(a):
+        return jnp.swapaxes(jnp.conj(a), -1, -2)
+
+    return _ct
+
+
+@functools.lru_cache(maxsize=None)
+def _lr_woodbury_from_fbk(mesh):
+    """jit: ``(F, FB, FBK, FchiV, v_q)`` -> ``(Ft, P)`` using exact Woodbury dressing."""
+    from .lr_channels import _solve_dressed_rows
+    row_spec = P(None, None, _XY)
+    row_sh = NamedSharding(mesh, row_spec)
+    rep = NamedSharding(mesh, P())
+
+    def _local(f_loc, fb_loc, fbk_loc, fchiv_loc, v_loc):
+        q_part = jnp.matmul(fbk_loc, jnp.swapaxes(jnp.conj(fb_loc), -1, -2))
+        Q = ordered_psum(q_part, _XY) if int(mesh.devices.size) > 1 else q_part
+        G = f_loc + fchiv_loc
+        return _solve_dressed_rows(G, Q, v_loc)
+
+    smap = shard_map(_local, mesh=mesh,
+                     in_specs=(row_spec, row_spec, row_spec, row_spec, P()),
+                     out_specs=(row_spec, P()), check_vma=False)
+    return jax.jit(smap, in_shardings=(row_sh, row_sh, row_sh, row_sh, rep),
+                   out_shardings=(row_sh, rep))
+
+
+def _dress_lr_channel_q(Z, slots_q, B, K, V, v_q, *, mesh, cell_volume, n_mu):
+    """Dress one stored q's ``W0_lr`` channels ``(Ft_q, P_q_host)`` from ``(Z, B, K, V)``.
+
+    With ``W = V + V χ^μ V`` and ``χ^μ = B K Bᴴ`` on the retained Coulomb span,
+    ``G = F (1 + χ^μ V)`` and ``Q = F χ^μ Fᴴ = (F B) K (F B)ᴴ`` feed the exact
+    Woodbury solve ``(1 + Q diag v) Ft = G``, ``(1 + Q diag v) P = Q``
+    (``gw.lr_channels``) with O(n_L μ / P) memory and zero extra ``(μ, μ)`` faces.
+    """
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+    from .lr_channels import _lr_programs
+
+    rep = NamedSharding(mesh, P())
+    mu_pad = int(Z.shape[1])
+    slots_dev = device_put_process_local(np.asarray(slots_q, dtype=np.int32), rep)
+    inv_sv = device_put_process_local_cached(np.float64(1.0 / np.sqrt(float(cell_volume))), rep)
+    one = device_put_process_local_cached(np.float64(1.0), rep)
+    v_dev = device_put_process_local(np.asarray(v_q, dtype=np.float64)[None, :], rep)
+
+    F_q = _extract_lr_bare_from_z(mesh, mu_pad, int(n_mu))(Z, slots_dev, inv_sv)
+    left, right, _ = _lr_programs(mesh)
+    FB = left(F_q, B, one)
+    FBK = left(FB, K, one)
+    Fchi_col = right(B, FBK, one)
+    Fchi = _conj_transpose_col_to_row(mesh)(Fchi_col)
+    del Fchi_col
+    FchiV = left(Fchi, V, one)
+    del Fchi
+    Ft_q, P_q = _lr_woodbury_from_fbk(mesh)(F_q, FB, FBK, FchiV, v_dev)
+    del F_q, FB, FBK, FchiV
+    P_q_host = np.asarray(jax.device_get(P_q), dtype=np.complex128)[0]
+    del P_q
+    return Ft_q, P_q_host
+
+
+def _apply_w_body_pinv(B, U_K_2d, ev, p_vec, *, mesh, n_mu):
+    """Apply ``W_body^+ = B U_K diag(1/(1+κ)) U_Kᴴ Bᴴ`` to replicated ``p_vec`` via face mat-vecs.
+
+    Returns ``(wr (n_mu,), wl (n_mu,), fold)`` where ``wl = conj(wr)`` and
+    ``fold = Re(p_vecᴴ W_body^+ p_vec) = wlᵀ W_body wr >= 0``.
+    """
+    from common.collectives import device_put_process_local
+
+    rep = NamedSharding(mesh, P())
+    mv = _face_apply_matvec(mesh)
+    U_face = _on_face(mesh)(U_K_2d)[None]
+    p_dev = device_put_process_local(np.asarray(p_vec, dtype=np.complex128), rep)
+    _, y1 = mv(B, p_dev)
+    _, y2 = mv(U_face, y1)
+    d = np.where(1.0 + ev > 1.0e-8, 1.0 / np.maximum(1.0 + ev, 1.0e-8), 0.0)
+    d_dev = device_put_process_local(np.asarray(d, dtype=np.float64), rep)
+    y3 = y2 * d_dev
+    y4, _ = mv(U_face, y3)
+    wr_dev, _ = mv(B, y4)
+    fold_dev = jnp.real(jnp.vdot(y2, y3))
+    wr_h, fold_h = jax.device_get((wr_dev, fold_dev))
+    wr_out = np.asarray(wr_h, dtype=np.complex128)[: int(n_mu)]
+    wl_out = np.conj(wr_out)
+    del U_face, p_dev, y1, y2, y3, y4, wr_dev
+    return wr_out, wl_out, float(fold_h)
+
+
+@functools.lru_cache(maxsize=None)
 def _add_outer(mesh):
     """jit: face ``χ + c u ũᵀ`` (an elementwise program; u, ũ replicated vectors)."""
     rep = NamedSharding(mesh, P())
@@ -839,6 +1060,7 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
                         "L": np.asarray(f["head_wing_L"][()]) if "head_wing_L" in f else None,
                         "R": np.asarray(f["head_wing_R"][()]) if "head_wing_R" in f else None,
                         "G0": (np.asarray(f["G0_mu_nu"][()]) if "G0_mu_nu" in f else None),
+                        "vhead": (np.asarray(f["vhead"][()]) if "vhead" in f else None),
                         "whead": (np.asarray(f["whead"][()]) if "whead" in f else None),
                         "head_correction": (str(f["whead"].attrs.get("head_correction", ""))
                                             if "whead" in f else str(gw.head.correction.value))}
@@ -1675,32 +1897,38 @@ class ProjectFrequency(NamedTuple):
 def projection_frequencies(heads):
     """The frequency rows of BerkeleyGW's files that become W_μν datasets, or refuse.
 
-    ``freq_dep 0`` (epsilon ``frequency_dependence 0``) gives W(0) →
-    ``W0_qmunu``; ``freq_dep 3`` (``frequency_dependence 3``, the Godby–Needs
-    pair ω = 0 and iω_p) gives W(0) and W(iω_p) → ``Wp_qmunu``, the two
-    supports of LORRAX's GN-PPM fit.  BerkeleyGW stores ``freqs (nfreq, 2)``
-    as (Re, Im) in eV.  The full-frequency files (``freq_dep 2``) and two
-    files with different tables refuse.
+    ``freq_dep 0`` (static) gives W(0) → ``W0_qmunu``.
+    ``freq_dep 1`` (Hybertsen–Louie PPM) and ``freq_dep 2`` (full-frequency)
+    extract index 0 (ω = 0) → ``W0_qmunu`` for LORRAX BSE and static COHSEX.
+    ``freq_dep 3`` (Godby–Needs: ω = 0 and iω_p) gives W(0) → ``W0_qmunu`` and
+    W(iω_p) → ``Wp_qmunu``, the two supports of LORRAX's GN-PPM fit.
+    BerkeleyGW stores ``freqs (nfreq, 2)`` as (Re, Im) in eV.  Unsupported
+    ``freq_dep`` values and two files with different frequency tables refuse.
     """
     from common.units import RYD_TO_EV
     ref = None
     for name, h in heads.items():
         dep = int(h["freqs/freq_dep"])
         f = np.asarray(h["freqs/freqs"], dtype=np.float64).reshape(-1, 2)
-        if dep not in (0, 3):
+        if dep not in (0, 1, 2, 3):
             _refuse("epsmat_project_freq_dep", f"{name}.h5 freq_dep {dep}",
-                    "0 (static) or 3 (Godby-Needs: omega = 0 and i omega_p)",
-                    "the static and GN-PPM screening read W at those frequencies only",
-                    "run BerkeleyGW epsilon with frequency_dependence 0 or 3")
+                    "0 (static), 1 (HL-PPM), 2 (full-frequency static index 0), "
+                    "or 3 (Godby-Needs: omega = 0 and i omega_p)",
+                    "LORRAX projects omega = 0 (for BSE/COHSEX) and optionally the GN i omega_p probe",
+                    "run BerkeleyGW epsilon with frequency_dependence 0, 1, 2, or 3")
         tol = FREQ_MATCH_TOL_EV
-        shape_ok = f.shape[0] == (1 if dep == 0 else 2) and bool(np.all(np.abs(f[0]) <= tol))
-        if dep == 3 and shape_ok:
-            shape_ok = abs(f[1, 0]) <= tol and f[1, 1] > tol
+        if dep == 0:
+            shape_ok = f.shape[0] == 1 and bool(np.all(np.abs(f[0]) <= tol))
+        elif dep in (1, 2):
+            shape_ok = f.shape[0] >= 1 and bool(np.all(np.abs(f[0]) <= tol))
+        else:  # dep == 3
+            shape_ok = (f.shape[0] == 2 and bool(np.all(np.abs(f[0]) <= tol))
+                        and abs(f[1, 0]) <= tol and f[1, 1] > tol)
         if not shape_ok:
             _refuse("epsmat_project_freqs", f"{name}.h5 freqs {f.tolist()} eV at freq_dep {dep}",
-                    "[(0, 0)] or [(0, 0), (0, omega_p > 0)]",
-                    "row 0 is W(0) and row 1 the imaginary-axis GN probe",
-                    "project an epsilon file of frequency_dependence 0 or 3")
+                    "row 0 at (0, 0) eV (and row 1 at (0, omega_p > 0) for freq_dep 3)",
+                    "row 0 is static W(0) and row 1 (freq_dep 3) is the imaginary-axis GN probe",
+                    "project an epsilon file whose frequency index 0 is omega = 0")
         if ref is None:
             ref = (dep, f, name)
         elif ref[0] != dep or ref[1].shape != f.shape or np.max(np.abs(ref[1] - f)) > tol:
@@ -1712,6 +1940,372 @@ def projection_frequencies(heads):
     if ref[0] == 3:
         rows.append(ProjectFrequency(1, 1j * float(ref[1][1, 1]) / RYD_TO_EV, "probe", "Wp_qmunu"))
     return rows
+
+
+class ProjectionHeadPathway(NamedTuple):
+    """Resolved q → 0 head/wing projection pathway for one BerkeleyGW ``eps0mat.h5``."""
+    kind: str                    # "bulk_3d" | "slab_2d" | "slab_2d_nns" | "metal_3d_q0_zero" | "metal_3d_tf"
+    drop_head: bool              # False only for metal_3d_q0_zero (preserves finite G=0 in W0)
+    iq_body: int                 # eps0mat q-row used for the Gamma body (0 unless NNS reordered)
+    sub_iqs: object              # (nsub,) int64 for slab_2d_nns, else None
+    subweights: object           # (nsub,) float64 normalized to sum 1 for slab_2d_nns, else None
+    nns_weights_sum: object      # raw sum of input subweights for slab_2d_nns, else None
+    reason: str                  # human-readable summary
+
+
+def resolve_projection_head_pathway(src, eps0_head, *, head_mode="auto"):
+    """Select the physically exact q → 0 head/wing pathway from ``eps0mat.h5`` metadata.
+
+    Pathways:
+      * ``bulk_3d``: 3D bulk insulator (``icutv = 0``, ``|q0| > 0``).
+      * ``slab_2d``: 2D slab non-subsampled (``icutv = 6``).
+      * ``slab_2d_nns``: 2D slab NNS subsampled (``icutv = 6``, ``subsample = 1`` / ``subweights``).
+      * ``metal_3d_q0_zero``: 3D metal with literal ``q0 = 0`` (preserves finite ``G = 0`` in ``W0``).
+      * ``metal_3d_tf``: 3D metal with small nonzero ``q0`` (Thomas–Fermi mini-BZ head).
+    """
+    mode = str(head_mode or "auto").strip().lower()
+    if mode not in ("auto", "insulator", "metal"):
+        _refuse("epsmat_head_mode", f"head_mode={head_mode!r}", "auto | insulator | metal",
+                "selects the q → 0 head projection pathway", "set head_mode")
+    sys_dim = int(src.config.sys_dim)
+    qpts = np.asarray(eps0_head["qpts"], dtype=np.float64).reshape(-1, 3)
+    if qpts.shape[0] < 1:
+        _refuse("epsmat_project_inputs", "eps0mat.h5 has 0 q-points", ">= 1 q-point",
+                "Gamma requires an eps0mat block", "check eps0mat.h5")
+    bvec = np.asarray(src.geometry.bvec, dtype=np.float64)
+    q_cart = qpts @ bvec
+    q_norms = np.linalg.norm(q_cart, axis=1)
+
+    if sys_dim == 2:
+        if mode == "metal":
+            _refuse("epsmat_project_metal_2d", "head_mode=metal with sys_dim=2",
+                    "sys_dim=3 for metallic projection, or head_mode=auto/insulator for 2D slabs",
+                    "2D metallic head screening is not yet supported in LORRAX",
+                    "set head_mode = auto on a gapped 2D slab")
+        sub_flag = int(eps0_head.get("params/subsample", 0)) != 0
+        subweights_raw = eps0_head.get("subweights", None)
+        is_sub = sub_flag or (subweights_raw is not None and np.asarray(subweights_raw).size > 0)
+        if is_sub:
+            if subweights_raw is None:
+                _refuse("epsmat_project_subweights",
+                        "eps0mat.h5 sets subsample=1 without subweights",
+                        "eps_header/qpoints/subweights or subweights.dat beside eps0mat.h5",
+                        "NNS subsampled 2D mini-BZ averaging requires the subcell weights",
+                        "provide subweights in eps0mat.h5 or place subweights.dat in bgw_reference")
+            w_sub = np.asarray(subweights_raw, dtype=np.float64).reshape(-1)
+            if w_sub.size == 0 or not np.all(np.isfinite(w_sub)) or np.any(w_sub < 0.0) or float(np.sum(w_sub)) <= 0.0:
+                _refuse("epsmat_project_subweights", f"invalid subweights {w_sub.tolist()[:8]}",
+                        "non-negative finite weights with positive sum",
+                        "NNS weights are Voronoi subcell area fractions",
+                        "check eps0mat.h5 subweights / subweights.dat")
+            nq = int(qpts.shape[0])
+            if w_sub.size == nq:
+                sub_iqs = np.arange(nq, dtype=np.int64)
+                iq_body = int(np.argmin(q_norms))
+            elif w_sub.size == nq - 1:
+                sub_iqs = np.arange(1, nq, dtype=np.int64)
+                iq_body = 0
+            else:
+                _refuse("epsmat_project_subweights",
+                        f"len(subweights)={w_sub.size} vs eps0mat nq={nq}",
+                        "len(subweights) equal to nq or nq - 1",
+                        "each subweight must pair with one eps0mat q-point",
+                        "check subweights against eps0mat.h5 qpoints/qpts")
+            if np.any(q_norms[sub_iqs] <= 1.0e-12):
+                _refuse("epsmat_project_q0_zero",
+                        f"subsampled 2D eps0mat contains q=0 at rows {np.flatnonzero(q_norms[sub_iqs] <= 1e-12).tolist()}",
+                        "nonzero in-plane subsampled q-points",
+                        "v_2D(q) diverges at q = 0",
+                        "use nonzero NNS subsampled q-points")
+            w_sum = float(np.sum(w_sub))
+            return ProjectionHeadPathway(
+                kind="slab_2d_nns", drop_head=True, iq_body=iq_body,
+                sub_iqs=sub_iqs, subweights=w_sub / w_sum, nns_weights_sum=w_sum,
+                reason=f"2D slab NNS subsampled ({w_sub.size} q-points, sum(w)={w_sum:.6g}, body row {iq_body})",
+            )
+        if q_norms[0] <= 1.0e-12:
+            _refuse("epsmat_project_q0_zero", "2D slab eps0mat.h5 has q0 = (0, 0, 0)",
+                    "a small nonzero in-plane q0 (e.g. [0.001, 0, 0])",
+                    "2D slab screening requires finite |q0| to fit alpha_2D",
+                    "run BerkeleyGW epsilon with a nonzero in-plane q0")
+        return ProjectionHeadPathway(
+            kind="slab_2d", drop_head=True, iq_body=0,
+            sub_iqs=None, subweights=None, nns_weights_sum=None,
+            reason="2D slab non-subsampled (Ismail-Beigi alpha_2D model fitted at q0)",
+        )
+
+    if sys_dim == 3:
+        if q_norms[0] <= 1.0e-12:
+            if mode == "insulator":
+                _refuse("epsmat_project_q0_zero", "eps0mat.h5 has q0 = (0, 0, 0) with head_mode=insulator",
+                        "nonzero q0 for an insulator, or head_mode=auto/metal for a 3D metal",
+                        "an insulator dielectric matrix at q=0 requires a small finite q0 shift",
+                        "set head_mode = auto or provide an insulating eps0mat.h5 with q0 != 0")
+            return ProjectionHeadPathway(
+                kind="metal_3d_q0_zero", drop_head=False, iq_body=0,
+                sub_iqs=None, subweights=None, nns_weights_sum=None,
+                reason="3D metal with literal q0 = 0 (preserving finite G = 0 head and wings in W0_qmunu)",
+            )
+        intraband = int(eps0_head.get("params/intraband_flag", 0))
+        is_metal_wfn = eps0_head.get("is_metal_wfn", None)
+        is_metal_nonzero = (
+            mode == "metal"
+            or (mode == "auto" and (intraband != 0 or is_metal_wfn is True))
+        )
+        if is_metal_nonzero:
+            return ProjectionHeadPathway(
+                kind="metal_3d_tf", drop_head=True, iq_body=0,
+                sub_iqs=None, subweights=None, nns_weights_sum=None,
+                reason=f"3D metal at finite q0 (Thomas-Fermi mini-BZ head; intraband_flag={intraband}, mode={mode})",
+            )
+        return ProjectionHeadPathway(
+            kind="bulk_3d", drop_head=True, iq_body=0,
+            sub_iqs=None, subweights=None, nns_weights_sum=None,
+            reason="3D bulk insulator (isotropic S_cart_head + mini-BZ whead = vc0 * eps^-1_00 + q0 wings)",
+        )
+
+    _refuse("epsmat_project_crystal", f"sys_dim {sys_dim}", "2 (slab) or 3 (bulk)",
+            "q → 0 head projection is defined for 2D slabs and 3D bulk only",
+            "use a 2D slab or 3D bulk deck")
+
+
+def compute_projected_head_state(src, eps0_head, pathway, freqs, heads_bgw, *, sub_heads_bgw=None):
+    """Compute ``vhead``, ``whead``, and ``S_cart_head`` for the resolved ``eps0mat.h5`` pathway.
+
+    Every scalar is in LORRAX's canonical bare head units (Ry·bohr³, no ``1/Ω``),
+    matching ``vcoul.Bulk3D.q0_average``, ``vcoul.Slab2D.q0_average``, and
+    ``bse.bse_head`` / ``bse.bse_densify``.
+    """
+    from ffi import _services
+    _services.ensure_on_path()
+    import vcoul
+
+    bvec = np.asarray(src.geometry.bvec, dtype=np.float64)
+    omega = float(src.geometry.cell_volume)
+    analytic_sphere = bool(src.config.head.head_minibz_average)
+    vhead_override = getattr(src.config.head, "vhead", None)
+    qpts = np.asarray(eps0_head["qpts"], dtype=np.float64).reshape(-1, 3)
+    q0_vec = qpts[int(pathway.iq_body)]
+    eps0_static = complex(heads_bgw[0])
+
+    if pathway.kind == "bulk_3d":
+        if not np.isfinite(eps0_static) or float(eps0_static.real) <= 0.0:
+            _refuse("epsmat_project_head_nonpositive", f"eps^-1_00(q0, 0) = {eps0_static}",
+                    "finite positive Re(eps^-1_00(q0, 0))",
+                    "3D bulk insulator static screening requires 0 < eps^-1_00 <= 1",
+                    "check eps0mat.h5 head element")
+        eps0_re = float(eps0_static.real)
+        s_iso = min(0.0, -(1.0 / eps0_re - 1.0) / (8.0 * np.pi))
+        S_cart = np.diag([s_iso, s_iso, s_iso]).astype(np.complex128)
+        vc0_calc, _ = vcoul.get_kernel(3).q0_average(
+            src.geometry, src.kgrid, S_cart=S_cart,
+            analytic_sphere=analytic_sphere, method="auto",
+        )
+        vc0 = complex(vhead_override) if vhead_override is not None else complex(vc0_calc)
+        whead = np.asarray([
+            vc0 * (complex(float(np.real(hb)), 0.0) if fr.role == "static" else complex(hb))
+            for fr, hb in zip(freqs, heads_bgw)
+        ], dtype=np.complex128)
+        note = (
+            f"3D isotropic S_cart_head derived from single-direction BGW q0="
+            f"{np.round(q0_vec, 6).tolist()}; head_wing_L/R carry only the q0_hat "
+            f"projection (anisotropic 3D crystals require dipole.h5 or multi-q0 "
+            f"directional sampling for full 3x3 anisotropy)"
+        )
+        return {
+            "vhead": vc0,
+            "whead": whead,
+            "S_cart_head": S_cart,
+            "head_source": "bgw_eps0mat_bulk_3d",
+            "anisotropy_note": note,
+            "eps_m_static": 1.0 / eps0_re,
+        }
+
+    if pathway.kind == "slab_2d":
+        if not np.isfinite(eps0_static) or float(eps0_static.real) <= 0.0:
+            _refuse("epsmat_project_head_nonpositive", f"eps^-1_00(q0, 0) = {eps0_static}",
+                    "finite positive Re(eps^-1_00(q0, 0))",
+                    "2D slab static screening requires 0 < eps^-1_00 <= 1",
+                    "check eps0mat.h5 head element")
+        eps0_re = float(eps0_static.real)
+        zc = vcoul.Slab2D.truncation_half_height(src.geometry)
+        q0c = q0_vec @ bvec
+        q0_xy2 = float(q0c[0] ** 2 + q0c[1] ** 2)
+        if q0_xy2 <= 1.0e-24:
+            _refuse("epsmat_project_q0_zero", f"2D slab q0={q0_vec.tolist()} has zero in-plane norm",
+                    "nonzero in-plane q0", "alpha_2D fit divides by |q0_xy|^2",
+                    "provide an eps0mat.h5 with nonzero in-plane q0")
+        v_2d_q0 = float(bare_v_bgw_units(src, q0_vec, np.zeros((1, 3), int))[0])
+        s_par = min(0.0, -(1.0 / eps0_re - 1.0) / (v_2d_q0 * q0_xy2))
+        alpha_2d = float(-8.0 * np.pi * zc * s_par)
+        S_cart = np.diag([s_par, s_par, 0.0]).astype(np.complex128)
+        slab_k = vcoul.get_kernel(2)
+        vc0_calc, wc0_static = slab_k.q0_average(src.geometry, src.kgrid, S_cart=S_cart)
+        vc0 = complex(vhead_override) if vhead_override is not None else complex(vc0_calc)
+        whead = np.empty(len(freqs), dtype=np.complex128)
+        for f_i, (fr, hb) in enumerate(zip(freqs, heads_bgw)):
+            if fr.role == "static":
+                whead[f_i] = complex(float(np.real(wc0_static)), 0.0)
+            else:
+                hb_re = float(np.real(hb))
+                if hb_re > 0.0:
+                    sp_p = min(0.0, -(1.0 / hb_re - 1.0) / (v_2d_q0 * q0_xy2))
+                    _, wc0_p = slab_k.q0_average(
+                        src.geometry, src.kgrid,
+                        S_cart=np.diag([sp_p, sp_p, 0.0]).astype(np.complex128),
+                    )
+                    whead[f_i] = complex(wc0_p)
+                else:
+                    whead[f_i] = vc0 * complex(hb)
+        note = (
+            f"2D in-plane isotropic S_cart_head (alpha_2D={alpha_2d:.4f} bohr) fitted "
+            f"from BGW eps0mat at q0={np.round(q0_vec, 6).tolist()}; whead integrated "
+            f"by exact vcoul.Slab2D Wigner-Seitz cubature; head_wing_L/R carry q0_hat"
+        )
+        return {
+            "vhead": vc0,
+            "whead": whead,
+            "S_cart_head": S_cart,
+            "alpha_2d_bohr": alpha_2d,
+            "head_source": "bgw_eps0mat_slab_2d",
+            "anisotropy_note": note,
+        }
+
+    if pathway.kind == "slab_2d_nns":
+        sub_iqs = np.asarray(pathway.sub_iqs, dtype=np.int64)
+        w_norm = np.asarray(pathway.subweights, dtype=np.float64)
+        zc = vcoul.Slab2D.truncation_half_height(src.geometry)
+        q_sub = qpts[sub_iqs]
+        v_2d_sub = np.asarray(
+            [float(bare_v_bgw_units(src, qs, np.zeros((1, 3), int))[0]) for qs in q_sub],
+            dtype=np.float64,
+        )
+        whead = np.empty(len(freqs), dtype=np.complex128)
+        for f_i, fr in enumerate(freqs):
+            val = complex(np.sum(w_norm * sub_heads_bgw[:, f_i] * v_2d_sub))
+            whead[f_i] = complex(val.real, 0.0) if fr.role == "static" else val
+        slab_k = vcoul.get_kernel(2)
+        vc0_calc, _ = slab_k.q0_average(
+            src.geometry, src.kgrid, S_cart=np.zeros((3, 3), dtype=np.complex128),
+        )
+        vc0 = complex(vhead_override) if vhead_override is not None else complex(vc0_calc)
+        q_sub_c = q_sub @ bvec
+        q_sub_xy2 = q_sub_c[:, 0] ** 2 + q_sub_c[:, 1] ** 2
+        s_min = int(np.argmin(q_sub_xy2))
+        if float(q_sub_xy2[s_min]) <= 1.0e-24:
+            _refuse("epsmat_project_q0_zero", "2D NNS subsampled q-point has zero in-plane norm",
+                    "nonzero in-plane subsampled q-points", "alpha_2D fit divides by |q_xy|^2",
+                    "check subsampled eps0mat.h5 qpoints/qpts")
+        eps_min_re = float(np.real(sub_heads_bgw[s_min, 0]))
+        if not np.isfinite(eps_min_re) or eps_min_re <= 0.0:
+            _refuse("epsmat_project_head_nonpositive",
+                    f"NNS smallest-|q| eps^-1_00(q_s, 0) = {sub_heads_bgw[s_min, 0]}",
+                    "finite positive Re(eps^-1_00)",
+                    "2D slab screening requires positive static eps^-1_00",
+                    "check subsampled eps0mat.h5")
+        s_par = min(0.0, -(1.0 / eps_min_re - 1.0) / (float(v_2d_sub[s_min]) * float(q_sub_xy2[s_min])))
+        alpha_2d = float(-8.0 * np.pi * zc * s_par)
+        S_cart = np.diag([s_par, s_par, 0.0]).astype(np.complex128)
+        nns_bare_v = float(np.sum(w_norm * v_2d_sub))
+        note = (
+            f"2D NNS subsampled whead ({len(sub_iqs)} points, <v_2D>_NNS={nns_bare_v:.4f} vs "
+            f"<v_2D>_WS={complex(vc0_calc).real:.4f} Ry*bohr^3); S_cart_head "
+            f"(alpha_2D={alpha_2d:.4f} bohr) fitted at smallest |q_s|"
+        )
+        return {
+            "vhead": vc0,
+            "whead": whead,
+            "S_cart_head": S_cart,
+            "alpha_2d_bohr": alpha_2d,
+            "nns_weights_sum": float(pathway.nns_weights_sum),
+            "nns_bare_v_avg": nns_bare_v,
+            "head_source": "bgw_eps0mat_slab_2d_nns",
+            "anisotropy_note": note,
+        }
+
+    if pathway.kind == "metal_3d_q0_zero":
+        if not np.isfinite(eps0_static) or float(eps0_static.real) < -1.0e-6:
+            _refuse("epsmat_project_head_nonpositive", f"metallic eps^-1_00(0, 0) = {eps0_static}",
+                    "finite non-negative Re(eps^-1_00(0, 0))",
+                    "passive static metallic screening satisfies 0 <= eps^-1_00 <= 1",
+                    "check metallic eps0mat.h5 head element")
+        vcoul_head_arr = eps0_head.get("vcoul_head", None)
+        vc0_file = (
+            float(vcoul_head_arr[int(pathway.iq_body)])
+            if (vcoul_head_arr is not None and int(pathway.iq_body) < len(vcoul_head_arr)
+                and np.isfinite(vcoul_head_arr[int(pathway.iq_body)])
+                and float(vcoul_head_arr[int(pathway.iq_body)]) > 0.0)
+            else None
+        )
+        if vhead_override is not None:
+            vc0 = complex(vhead_override)
+        elif vc0_file is not None:
+            vc0 = complex(vc0_file)
+        elif src.head.get("vhead") is not None and float(np.real(src.head["vhead"])) > 0.0:
+            vc0 = complex(src.head["vhead"])
+        else:
+            vc0_calc, _ = vcoul.get_kernel(3).q0_average(
+                src.geometry, src.kgrid, epshead=1.0,
+                analytic_sphere=analytic_sphere, method="auto",
+            )
+            vc0 = complex(vc0_calc)
+        vc0_re = float(vc0.real)
+        v0_ry = vc0_re / omega
+        metal_w00 = float(np.real(vc0_re * eps0_static))
+        whead = np.zeros(len(freqs), dtype=np.complex128)
+        note = (
+            f"3D metal q0=0: finite G=0 head (W_00={metal_w00:.6g} Ry*bohr^3, "
+            f"vc0={vc0_re:.6g} Ry*bohr^3, eps^-1_00={float(eps0_static.real):.6g}) "
+            f"and G=0 wings preserved directly inside W0_qmunu[Gamma] (drop_head=False); "
+            f"whead stored as 0 to avoid double-counting"
+        )
+        return {
+            "vhead": vc0,
+            "whead": whead,
+            "S_cart_head": None,
+            "metal_v0_ry": v0_ry,
+            "metal_w00_ry_bohr3": metal_w00,
+            "head_source": "bgw_eps0mat_metal_q0_zero",
+            "anisotropy_note": note,
+        }
+
+    # pathway.kind == "metal_3d_tf"
+    if not np.isfinite(eps0_static) or float(eps0_static.real) <= 0.0:
+        _refuse("epsmat_project_head_nonpositive", f"metallic eps^-1_00(q0, 0) = {eps0_static}",
+                "finite positive Re(eps^-1_00(q0, 0))",
+                "Thomas-Fermi kappa^2 requires positive eps^-1_00(q0, 0)",
+                "check eps0mat.h5 head element")
+    eps0_re = float(eps0_static.real)
+    q0c = q0_vec @ bvec
+    q0sq = float(np.dot(q0c, q0c))
+    kappa2 = max(0.0, q0sq * (1.0 / eps0_re - 1.0))
+    if kappa2 > 0.0:
+        vc0_calc, wc0_static = vcoul.get_kernel(3).q0_average(
+            src.geometry, src.kgrid, static_kappa2=kappa2,
+            analytic_sphere=analytic_sphere, method="auto",
+        )
+    else:
+        vc0_calc, wc0_static = vcoul.get_kernel(3).q0_average(
+            src.geometry, src.kgrid, epshead=1.0,
+            analytic_sphere=analytic_sphere, method="auto",
+        )
+    vc0 = complex(vhead_override) if vhead_override is not None else complex(vc0_calc)
+    whead = np.asarray([
+        complex(float(np.real(wc0_static)), 0.0) if fr.role == "static" else vc0 * complex(hb)
+        for fr, hb in zip(freqs, heads_bgw)
+    ], dtype=np.complex128)
+    note = (
+        f"3D metal Thomas-Fermi mini-BZ head (kappa_TF^2={kappa2:.6g} bohr^-2) "
+        f"fitted from BGW eps0mat at q0={np.round(q0_vec, 6).tolist()}"
+    )
+    return {
+        "vhead": vc0,
+        "whead": whead,
+        "S_cart_head": None,
+        "static_kappa2": kappa2,
+        "head_source": "bgw_eps0mat_metal_tf",
+        "anisotropy_note": note,
+    }
 
 
 def check_bgw_crystal(src, heads):
@@ -1750,14 +2344,14 @@ class ImportRow(NamedTuple):
     sym_row: int                 # 0, or the SymMaps row with q_store ≡ S q_file
 
 
-def import_q_plan(src, heads):
+def import_q_plan(src, heads, *, iq_gamma=0):
     """The BerkeleyGW block of every stored q, or refuse naming every uncovered q.
 
-    Γ is ``eps0mat`` row 0.  Any other stored q takes an ``epsmat`` row that
-    is the same q up to a reciprocal lattice vector, else one that a
-    symmetry of the WFN maps onto it (``SymMaps.operation_rows``; the
-    antiunitary rows only on a measured time-reversal-invariant deck), the
-    way BerkeleyGW's Sigma unfolds its own irreducible q list.
+    Γ is ``eps0mat`` row ``iq_gamma`` (0 by default).  Any other stored q takes
+    an ``epsmat`` row that is the same q up to a reciprocal lattice vector, else
+    one that a symmetry of the WFN maps onto it (``SymMaps.operation_rows``; the
+    antiunitary rows only on a measured time-reversal-invariant deck), the way
+    BerkeleyGW's Sigma unfolds its own irreducible q list.
     """
     sym = src.sym
     n_sym = int(np.asarray(sym.sym_matrices).shape[0])
@@ -1769,7 +2363,7 @@ def import_q_plan(src, heads):
     plan, missing = [], []
     for iq, q in enumerate(np.asarray(src.q_stored, dtype=np.float64)):
         if iq in gamma:
-            plan.append(ImportRow(iq, "eps0mat", 0, np.zeros(3, np.int64), 0))
+            plan.append(ImportRow(iq, "eps0mat", int(iq_gamma), np.zeros(3, np.int64), 0))
             continue
         if q_file.shape[0] == 0:
             missing.append(q)
@@ -1930,19 +2524,74 @@ def _copy_qirr_stamp(f, src_name, dst_name):
     f[dst_name].attrs["qirr_data_ready"] = True
 
 
+def _prepare_w0_lr_plan(src, pathway):
+    """Prepare per-q LR channel metadata and sphere slots for ``W0_lr``, or ``None``."""
+    if pathway.kind not in ("bulk_3d", "slab_2d", "slab_2d_nns"):
+        log.info(f"  W0_lr       skipped for pathway {pathway.kind} "
+                 "(metallic screening has no 1/q^2 semiconductor head pole)")
+        return None
+    from ffi import _services
+    _services.ensure_on_path()
+    from vcoul import lr_channels as vcoul_lr_channels
+    from .lr_channels import slab_shells
+    from .v_q_g_flat import v_head_fn_in_V
+
+    sys_dim = int(src.config.sys_dim)
+    bvec = np.asarray(src.geometry.bvec, dtype=np.float64)
+    cell_volume = float(src.geometry.cell_volume)
+    n_z = slab_shells(bvec) if sys_dim == 2 else 0
+    mc_avg = bool(src.config.head.mc_average_vcoul_body)
+    vfn = v_head_fn_in_V(
+        mc_average_vcoul_body=mc_avg, sys_dim=sys_dim,
+        kgrid=src.kgrid, bvec=bvec, cell_volume=cell_volume,
+    )
+    ch = vcoul_lr_channels(
+        src.q_stored, bvec=bvec, sys_dim=sys_dim, n_z=n_z,
+        head_fn=None if vfn is None else (lambda K: cell_volume * vfn(K)),
+    )
+    head_kernel = "point" if vfn is None else "minibz_average"
+    n_q = int(src.q_stored.shape[0])
+    n_L = int(ch.gvec.shape[1])
+    slots_all = np.empty((n_q, n_L), dtype=np.int32)
+    for iq in range(n_q):
+        sphere = src.zeta.gvecs(q=[iq])[0]
+        ngk = int(src.zeta.ngk_valid(q=[iq])[0])
+        sl = zeta_slots(sphere, ngk, ch.gvec[iq], fill=-1)
+        if np.any(sl < 0):
+            log.warning(
+                f"  W0_lr skipped: stored q {iq} LR channel G {ch.gvec[iq].tolist()} "
+                "not all inside the stored ζ sphere (kgrid_fine srlr will be unavailable)"
+            )
+            return None
+        slots_all[iq] = sl
+    return {
+        "ch": ch,
+        "n_z": int(n_z),
+        "sys_dim": sys_dim,
+        "head_kernel": head_kernel,
+        "slots": slots_all,
+        "n_L": n_L,
+    }
+
+
 def run_epsmat_projection(cfg, mesh, *, print_fn=None):
     """Project BerkeleyGW's ε⁻¹ onto the bundle's ζ and write a variant bundle.
 
     For every stored q the BerkeleyGW block that gives it (an umklapp or a
-    symmetry image, :func:`import_q_plan`; Γ is the eps0mat q0) is read tile
-    by tile, at every frequency the files carry (:func:`projection_frequencies`),
-    and a COPY of the bundle in ``output_dir/tmp`` receives
-    ``W_ω = V + Z_εᴴ [(ε⁻¹_ω − 1) diag(v)] Z_ε`` (E7): ``W0_qmunu`` at ω = 0
-    and, from a Godby–Needs file, ``Wp_qmunu`` at iω_p.  At Γ the G = 0 row
-    and column are dropped; ``bgw_epsinv_head`` keeps BerkeleyGW's
-    ε⁻¹_00(q0, ω) for the GW driver's head (``screening_source = bgw_epsmat``),
-    and the producer's ``whead`` stays for the BSE.  LORRAX's own W(0) is
-    not needed; when the bundle has one the receipt compares the two.
+    symmetry image, :func:`import_q_plan`; Γ is the eps0mat row chosen by
+    :func:`resolve_projection_head_pathway`) is read tile by tile, at every
+    frequency :func:`projection_frequencies` selects (static ``freq_dep 0``,
+    static index 0 from HL-PPM ``freq_dep 1`` or full-frequency ``freq_dep 2``,
+    or the Godby–Needs pair ``freq_dep 3``), and a COPY of the bundle in
+    ``output_dir/tmp`` receives ``W_ω = V + Z_εᴴ [(ε⁻¹_ω − 1) diag(v)] Z_ε``
+    (E7): ``W0_qmunu`` at ω = 0 and, from a Godby–Needs file, ``Wp_qmunu`` at
+    iω_p.  Populates system-specific q → 0 head datasets (``vhead``, ``whead``,
+    ``bgw_epsinv_head``, and for 3D insulators / 2D slabs: ``S_cart_head``,
+    projected ``head_wing_L``/``head_wing_R``, ``S_cart_head_direct``, and
+    ``W0_lr`` for ``kgrid_fine`` ``srlr`` BSE), while preserving the finite
+    ``G = 0`` head directly inside ``W0_qmunu`` for 3D metals with ``q0 = 0``.
+    LORRAX's own W(0) is not needed (e.g., an ``hf`` / ``x_only`` producer is
+    sufficient); when the bundle has one the receipt compares the two.
     Returns the receipt dict.  The bundle is read through one handle
     (:func:`held_bundle`).
     """
@@ -1962,17 +2611,26 @@ def _run_epsmat_projection(cfg, mesh, src):
     )
     import shutil
     from common import timing
-    from common.collectives import _reserve_staging_path, process_rank, rank0_transaction
+    from common.collectives import (
+        _reserve_staging_path, device_put_process_local, process_rank, rank0_transaction,
+    )
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
     from file_io import bgw_epsmat as be
     from file_io.slab_io import SlabIO
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
 
     files = {name: os.path.join(cfg.bgw_reference, f"{name}.h5") for name in ("eps0mat", "epsmat")}
 
     def _read_bgw_heads():
         present = [name for name, p in files.items() if os.path.isfile(p)]
-        return {name: be.read_epsmat_header(files[name]) for name in present}
+        out_h = {name: be.read_epsmat_header(files[name]) for name in present}
+        if "eps0mat" in out_h and out_h["eps0mat"].get("subweights") is None:
+            if int(out_h["eps0mat"].get("params/subsample", 0)) != 0:
+                sw_path = os.path.join(cfg.bgw_reference, "subweights.dat")
+                if os.path.isfile(sw_path):
+                    out_h["eps0mat"]["subweights"] = be.read_subweights_dat(sw_path)
+        return out_h
 
     heads = rank0_read_payload(
         cfg.bgw_reference,
@@ -1997,11 +2655,20 @@ def _run_epsmat_projection(cfg, mesh, src):
                     "finish the BerkeleyGW epsilon run")
     check_bgw_crystal(src, heads)
     freqs = projection_frequencies(heads)
-    plan = import_q_plan(src, heads)
+    head_mode = getattr(cfg, "head_mode", "auto")
+    pathway = resolve_projection_head_pathway(src, heads["eps0mat"], head_mode=head_mode)
+    plan = import_q_plan(src, heads, iq_gamma=pathway.iq_body)
     n_rot = sum(r.sym_row != 0 for r in plan)
     n_g = sum(r.name == "eps0mat" for r in plan)
+    dep0 = int(heads["eps0mat"]["freqs/freq_dep"])
+    if dep0 in (1, 2):
+        dep_label = "HL-PPM" if dep0 == 1 else "full-frequency"
+        nfreq_file = int(heads["eps0mat"]["freqs/nfreq"])
+        log.info(f"  freq_dep={dep0} ({dep_label}, {nfreq_file} stored frequencies): "
+                 "projecting static omega=0 (index 0) -> W0_qmunu only (for BSE/COHSEX)")
     log.info("  frequencies " + ", ".join(
         f"{f.dataset} <- {f.role} ω = {f.omega_ry:.6f} Ry" for f in freqs))
+    log.info(f"  head path   {pathway.kind}: {pathway.reason}")
     log.info(f"  q plan      {len(plan)} stored q: {n_g} from eps0mat, "
              f"{len(plan) - n_rot - n_g} umklapp and {n_rot} symmetry images from epsmat")
     log.info(f"  LORRAX W(0) {'in the bundle: compared' if src.w0_ready else 'absent: not compared'}")
@@ -2028,6 +2695,13 @@ def _run_epsmat_projection(cfg, mesh, src):
                 tmp_target, expected_bytes=os.path.getsize(src.bundle), nranks=int(mesh.devices.size)
             )
             shutil.copyfile(src.bundle, tmp_target)
+            # Clear any stale W0_lr group from the copied producer bundle before SlabIO
+            # creates the fresh W0_lr/Ft dataset (avoids shape/dtype clashes).
+            with open_h5_settled(tmp_target, "a") as f:
+                if LR_CHANNELS_GROUP in f:
+                    set_commit_state(f, False)
+                    del f[LR_CHANNELS_GROUP]
+                    set_commit_state(f, True)
             link = resolve_zeta_path(out_tmp, mu_l=0, for_write=True)
             if not os.path.lexists(link):
                 os.symlink(os.path.abspath(src.zeta._path), link)
@@ -2056,54 +2730,110 @@ def _run_epsmat_projection(cfg, mesh, src):
 
         def _read_proj_meta():
             with open_h5_settled(files["eps0mat"], "r") as f:
-                h_bgw = [complex(f[be.MATRIX][0, 0, fr.ifreq, 0, 0, 0],
-                                 f[be.MATRIX][0, 0, fr.ifreq, 0, 0, 1]) for fr in freqs]
+                h_bgw = [complex(f[be.MATRIX][pathway.iq_body, 0, fr.ifreq, 0, 0, 0],
+                                 f[be.MATRIX][pathway.iq_body, 0, fr.ifreq, 0, 0, 1]) for fr in freqs]
+                sub_h = None
+                if pathway.sub_iqs is not None:
+                    sub_h = np.empty((len(pathway.sub_iqs), len(freqs)), dtype=np.complex128)
+                    for s_i, iq_s in enumerate(pathway.sub_iqs):
+                        for f_i, fr in enumerate(freqs):
+                            sub_h[s_i, f_i] = complex(
+                                f[be.MATRIX][int(iq_s), 0, fr.ifreq, 0, 0, 0],
+                                f[be.MATRIX][int(iq_s), 0, fr.ifreq, 0, 0, 1],
+                            )
             gs_raw = {}
             for name in sorted({r.name for r in plan}):
                 iqs = sorted({r.iq_file for r in plan if r.name == name})
                 for iq, (qg, _) in zip(iqs, be.read_q_gspaces(files[name], iqs)):
                     gs_raw[(name, iq)] = (qg.order[:qg.nmtx].copy(), int(qg.nmtx))
             bgw_fps = "[" + ", ".join(bgw_file_fingerprint(files[k], heads[k]) for k in sorted(heads)) + "]"
-            return h_bgw, gs_raw, bgw_fps
+            return h_bgw, sub_h, gs_raw, bgw_fps
 
-        heads_bgw, gs_raw, bgw_fps = rank0_read_payload(
+        heads_bgw, sub_heads_bgw, gs_raw, bgw_fps = rank0_read_payload(
             files["eps0mat"], stage="epsmat.project.meta", read=_read_proj_meta, mesh=mesh
+        )
+        head_state = compute_projected_head_state(
+            src, heads["eps0mat"], pathway, freqs, heads_bgw, sub_heads_bgw=sub_heads_bgw,
+        )
+        log.info(
+            f"  head values vhead={complex(head_state['vhead']).real:.4f}, "
+            f"whead[0]={complex(head_state['whead'][0]).real:.4f} Ry·bohr³ "
+            f"({head_state['head_source']})"
+            + (f", alpha_2D={head_state['alpha_2d_bohr']:.4f} bohr"
+               if "alpha_2d_bohr" in head_state else "")
+            + (f", kappa_TF^2={head_state['static_kappa2']:.4g} bohr^-2"
+               if "static_kappa2" in head_state else "")
+        )
+        w0_lr_plan = _prepare_w0_lr_plan(src, pathway)
+        P_lr = (
+            np.zeros((src.q_stored.shape[0], w0_lr_plan["n_L"], w0_lr_plan["n_L"]),
+                     dtype=np.complex128)
+            if w0_lr_plan is not None else None
         )
         gspaces = {
             k: (be.QGspace(ekin=None, order=ord_, nmtx=nm), None)
             for k, (ord_, nm) in gs_raw.items()
         }
         figs = []
+        wings_result = None
+        rep = NamedSharding(mesh, P())
         with SlabIO(tmp_target, mode="a", mesh=mesh) as io, _bgw_readers(files, heads, mesh) as readers:
             # Register (W0) or create (Wp, or W0 of a bundle without screening):
             # the parallel tier writes only datasets its handle created.
             for fr in freqs:
                 io.create_dataset(fr.dataset, shape=(src.q_stored.shape[0], src.n_mu, src.n_mu),
                                   dtype=np.complex128)
+            if w0_lr_plan is not None:
+                io.create_dataset(
+                    f"{LR_CHANNELS_GROUP}/Ft",
+                    shape=(src.q_stored.shape[0], w0_lr_plan["n_L"], src.n_mu),
+                    dtype=np.complex128,
+                )
             for row in plan:
                 iq, is_g = row.iq_store, row.name == "eps0mat"
+                is_metal_q0 = bool(is_g and pathway.kind == "metal_3d_q0_zero")
+                drop_head = bool(is_g and pathway.drop_head)
+                project_wings = bool(is_g and pathway.kind in ("bulk_3d", "slab_2d", "slab_2d_nns"))
                 h = heads[row.name]
-                with timing.section("q_basis_and_whiten"):
-                    Z, V, W_lx, basis = q_basis(src, iq, mesh, with_w=src.w0_ready)
-                    B, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
                 qg, _ = gspaces[(row.name, row.iq_file)]
                 n = qg.nmtx
                 g_file = h["components"][qg.order[:n]]
+                if is_g and np.any(g_file[0] != 0):
+                    _refuse("epsmat_q0_head_first", f"first eps0mat G {g_file[0].tolist()}",
+                            "G = [0, 0, 0] first at Gamma", "the head and wings sit at row/col 0",
+                            "check eps0mat.h5 gind_eps2rho ordering")
                 q_file = np.asarray(h["qpts"][row.iq_file], dtype=np.float64)
                 g_s, phase, anti = import_gvectors(src, row, q_file, g_file)
                 sphere = src.zeta.gvecs(q=[iq])[0]
                 ngk = int(src.zeta.ngk_valid(q=[iq])[0])
-                slots = zeta_slots(sphere, ngk, g_s, fill=Z.shape[2])
-                outside = int(np.count_nonzero(slots >= ngk))
-                if outside:
-                    _refuse("epsmat_project_sphere",
-                            f"{outside} of {n} BerkeleyGW G at stored q {iq} outside the ζ sphere",
-                            "BerkeleyGW's ecuts within the producer's bare-Coulomb sphere",
-                            "ζ̃ is zero there, so that part of ε⁻¹ would be dropped silently",
-                            "rerun epsilon with a smaller epsilon_cutoff, or GW with a larger "
-                            "bare_coulomb_cutoff")
-                v_eps = (_file_q_v(src, q_file, g_file, True) if is_g
-                         else lorrax_v(src, src.q_stored[iq], g_s))
+                with timing.section("q_basis_and_whiten"):
+                    Z, V, W_lx, basis = q_basis(src, iq, mesh, with_w=src.w0_ready)
+                    slots = zeta_slots(sphere, ngk, g_s, fill=Z.shape[2])
+                    outside = int(np.count_nonzero(slots >= ngk))
+                    if outside:
+                        _refuse("epsmat_project_sphere",
+                                f"{outside} of {n} BerkeleyGW G at stored q {iq} outside the ζ sphere",
+                                "BerkeleyGW's ecuts within the producer's bare-Coulomb sphere",
+                                "ζ̃ is zero there, so that part of ε⁻¹ would be dropped silently",
+                                "rerun epsilon with a smaller epsilon_cutoff, or GW with a larger "
+                                "bare_coulomb_cutoff")
+                    if is_metal_q0:
+                        v0_metal = float(head_state["metal_v0_ry"])
+                        v_eps = np.array(lorrax_v(src, q_file, g_file), dtype=np.float64)
+                        v_eps[0] = v0_metal
+                        slot0_dev = device_put_process_local(np.int32(slots[0]), rep)
+                        z0_dev = _extract_z0_program(mesh, src.mu_pad, src.n_mu)(Z, slot0_dev)
+                        V_eff = _add_outer(mesh)(
+                            V, jnp.conj(z0_dev), z0_dev,
+                            device_put_process_local(np.complex128(v0_metal), rep),
+                        )
+                        del z0_dev
+                        B_eff, _ = coulomb_whitener(V_eff, rcond=cfg.rcond, plan=src.eigh)
+                    else:
+                        v_eps = (_file_q_v(src, q_file, g_file, True) if is_g
+                                 else lorrax_v(src, src.q_stored[iq], g_s))
+                        V_eff = V
+                        B_eff, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
                 n_pad = _pad_to(n, p * p)
                 Zf = import_zeta_face(Z, slots, phase, anti, mesh=mesh, n=n, n_pad=n_pad)
                 row_figs = {"q": np.round(src.q_stored[iq], 6).tolist(), "iq_store": int(iq),
@@ -2111,19 +2841,68 @@ def _run_epsmat_projection(cfg, mesh, src):
                             "q_file": np.round(q_file, 6).tolist(), "g0": np.asarray(row.g0).tolist(),
                             "sym_row": int(row.sym_row), "antiunitary": anti, "nmtx": n,
                             "err_v": basis["err_v"]}
+                v0_q0 = (
+                    float(bare_v_bgw_units(src, q_file, np.zeros((1, 3), int))[0])
+                    / float(src.geometry.cell_volume)
+                    if project_wings else 0.0
+                )
+                v_eps_pad_dev = None
+                if project_wings:
+                    vv_p = np.zeros(n_pad, dtype=np.float64)
+                    vv_p[: len(v_eps)] = v_eps
+                    v_eps_pad_dev = device_put_process_local(vv_p, rep)
+                freq_index = {fr.ifreq: i for i, fr in enumerate(freqs)}
                 for fr, blk in _frequency_blocks(readers[row.name], row.iq_file, freqs, n_pad,
                                                  f_tile, mesh):
+                    w0b_dev = wa0_dev = None
+                    if project_wings:
+                        w0b_dev, wa0_dev = _extract_q0_wings_program(mesh, n_pad)(
+                            blk, device_put_process_local(np.int32(n), rep),
+                        )
                     with timing.section("project_block"):
-                        Wc = project_block(blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=is_g)
+                        Wc = project_block(blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=drop_head)
                         del blk
                         if anti:
                             Wc = jnp.conj(Wc)
+                    p_sym_static = None
+                    wing_diag = None
+                    if project_wings:
+                        hb = complex(heads_bgw[freq_index[fr.ifreq]])
+                        if abs(hb) > 1.0e-12 and v0_q0 > 0.0:
+                            pr_raw, pl_raw = _project_q0_wings_program(mesh)(
+                                Zf, w0b_dev, wa0_dev * v_eps_pad_dev,
+                            )
+                            pr_h, pl_h = jax.device_get((pr_raw, pl_raw))
+                            del pr_raw, pl_raw
+                            p_R_h = np.asarray(pr_h, dtype=np.complex128) / hb
+                            p_L_h = np.asarray(pl_h, dtype=np.complex128) / (v0_q0 * hb)
+                            if src.mu_pad > src.n_mu:
+                                p_R_h[src.n_mu:] = 0.0
+                                p_L_h[src.n_mu:] = 0.0
+                            wnorm = float(max(np.linalg.norm(p_R_h), np.linalg.norm(p_L_h)))
+                            if wnorm > 0.0:
+                                p_sym_h = 0.5 * (p_R_h + np.conj(p_L_h))
+                                asym = float(np.linalg.norm(p_R_h - np.conj(p_L_h)) / max(wnorm, 1e-300))
+                                p_sym_d = device_put_process_local(p_sym_h, rep)
+                                coeff_d = device_put_process_local(
+                                    np.complex128(-v0_q0 * float(hb.real)), rep,
+                                )
+                                Wc = _add_outer(mesh)(Wc, p_sym_d, jnp.conj(p_sym_d), coeff_d)
+                                del p_sym_d, coeff_d
+                                wing_diag = {"wing_norm": wnorm, "wing_herm_asym": asym}
+                                if fr.role == "static":
+                                    p_sym_static = p_sym_h
+                            elif fr.role == "static":
+                                p_sym_static = np.zeros(src.mu_pad, dtype=np.complex128)
+                                wing_diag = {"wing_norm": 0.0, "wing_herm_asym": 0.0}
+                        del w0b_dev, wa0_dev
                     with timing.section("passivity_gate"):
                         herm_dev = (2.0 * jnp.linalg.norm(Wc - hermitian(Wc))
                                     / jnp.maximum(jnp.linalg.norm(Wc), 1e-300))
-                        ev_dev, _ = src.eigh(hermitian(whitened_correlation(Wc, B, mesh=mesh))[0])
+                        K_face = whitened_correlation(Wc, B_eff, mesh=mesh)
+                        ev_dev, U_K_dev = src.eigh(hermitian(K_face)[0])
                         rel_dev = None
-                        if fr.role == "static" and W_lx is not None:
+                        if fr.role == "static" and W_lx is not None and not is_metal_q0:
                             Wc_lx = W_lx - V
                             rel_dev = jnp.linalg.norm(Wc - Wc_lx) / jnp.linalg.norm(Wc_lx)
                         herm_h, ev_h, rel_h = jax.device_get((herm_dev, ev_dev, rel_dev))
@@ -2138,11 +2917,51 @@ def _run_epsmat_projection(cfg, mesh, src):
                                     "a passive ε⁻¹ projects to a non-positive correlation; a positive "
                                     "eigenvalue is a sign, orientation or basis defect",
                                     "report the files and the bundle; do not consume the output")
+                    if project_wings and fr.role == "static" and p_sym_static is not None:
+                        if float(np.linalg.norm(p_sym_static)) > 0.0:
+                            wr_h, wl_h, fold_val = _apply_w_body_pinv(
+                                B_eff, U_K_dev, ev, p_sym_static, mesh=mesh, n_mu=src.n_mu,
+                            )
+                        else:
+                            wr_h = np.zeros(src.n_mu, dtype=np.complex128)
+                            wl_h = np.zeros(src.n_mu, dtype=np.complex128)
+                            fold_val = 0.0
+                        q0c = q_file @ np.asarray(src.geometry.bvec, dtype=np.float64)
+                        q0_norm = float(np.linalg.norm(q0c))
+                        q0_hat = q0c / q0_norm
+                        L_arr = -(q0_hat[:, None] / q0_norm) * wl_h[None, :]
+                        R_arr = -(wr_h[:, None] / q0_norm) * q0_hat[None, :]
+                        fold_over_omega = float(fold_val) / float(src.geometry.cell_volume)
+                        S_direct = (
+                            np.asarray(head_state["S_cart_head"], dtype=np.complex128)
+                            - (fold_over_omega / (q0_norm ** 2)) * np.outer(q0_hat, q0_hat)
+                        )
+                        wings_result = {
+                            "L": np.ascontiguousarray(L_arr, dtype=np.complex128),
+                            "R": np.ascontiguousarray(R_arr, dtype=np.complex128),
+                            "S_direct": np.ascontiguousarray(S_direct, dtype=np.complex128),
+                            "fold": float(fold_val),
+                            "q0": np.asarray(q_file, dtype=np.float64),
+                        }
+                        if wing_diag is not None:
+                            wing_diag["fold"] = float(fold_val)
+                    del U_K_dev
+                    if fr.role == "static" and w0_lr_plan is not None:
+                        Ft_q, P_q_h = _dress_lr_channel_q(
+                            Z, w0_lr_plan["slots"][iq], B_eff, K_face, V_eff,
+                            w0_lr_plan["ch"].v[iq], mesh=mesh,
+                            cell_volume=float(src.geometry.cell_volume), n_mu=src.n_mu,
+                        )
+                        P_lr[iq] = P_q_h
+                        io.write_slab(f"{LR_CHANNELS_GROUP}/Ft", Ft_q, offset=(iq, 0, 0))
+                        del Ft_q
+                    del K_face
                     with timing.section("write_slab"):
-                        io.write_slab(fr.dataset, V + Wc, offset=(iq, 0, 0))
+                        io.write_slab(fr.dataset, V_eff + Wc, offset=(iq, 0, 0))
                     row_figs[fr.role] = {"omega_ry": fr.omega_ry, "herm": herm,
                                          "k_min": float(ev[0]), "k_max": float(ev[-1]),
-                                         "rel_Wc_bgw_vs_lorrax": rel}
+                                         "rel_Wc_bgw_vs_lorrax": rel,
+                                         **({"q0_wings": wing_diag} if wing_diag is not None else {})}
                     log.info(f"    stored q {iq} <- {row.name}[{row.iq_file}]"
                              + (f" by row {row.sym_row}{' (TR)' if anti else ''}" if row.sym_row else "")
                              + f" nmtx {n} {fr.role}: K∈[{ev[0]:.4f}, {ev[-1]:.1e}], "
@@ -2150,20 +2969,48 @@ def _run_epsmat_projection(cfg, mesh, src):
                              + ("" if rel is None else f", |Wc_BGW − Wc_LX|/|Wc_LX| = {rel:.4e}"))
                     del Wc
                 figs.append(row_figs)
-                del Z, V, W_lx, B, Zf
+                if V_eff is not V:
+                    del V_eff
+                del Z, V, W_lx, B_eff, Zf, v_eps_pad_dev
             # BerkeleyGW's epsilon is the RPA series (file_io.restart_bundle.W_SERIES_LABELS).
             stamp = {"W0_source": W_SOURCE_BGW, "screening_diagrams": "w_rpa",
                      "bgw_reference": os.path.abspath(cfg.bgw_reference),
                      "bgw_files": bgw_fps,
                      "bgw_ecuts_ry": float(heads["eps0mat"]["params/ecuts"]),
-                     "bgw_q0": np.asarray(heads["eps0mat"]["qpts"][0], dtype=np.float64),
-                     "q0_head_note": "G = 0 row/column dropped at Gamma; BerkeleyGW's head is "
-                                     "bgw_epsinv_head, the producer's whead is kept for the BSE"}
+                     "bgw_q0": np.asarray(heads["eps0mat"]["qpts"][pathway.iq_body], dtype=np.float64),
+                     "bgw_freq_dep": dep0,
+                     "q0_head_pathway": pathway.kind,
+                     "q0_head_note": head_state["anisotropy_note"]}
             for fr in freqs:
                 io.stamp_dataset_attrs(fr.dataset, {**stamp, "omega_ry_re": fr.omega_ry.real,
                                                     "omega_ry_im": fr.omega_ry.imag,
                                                     "screening_role": fr.role,
                                                     **({"W0_ready": True} if fr.role == "static" else {})})
+
+        w0_lr_ok = False
+        w0_lr_worst = float("nan")
+        if w0_lr_plan is not None and P_lr is not None:
+            lam_lr = np.linalg.eigvalsh(P_lr)
+            off_lr = np.linalg.norm(src.q_stored, axis=1) > 1.0e-12
+            ratio_lr = lam_lr[:, -1] / np.maximum(np.abs(lam_lr[:, 0]), 1.0e-300)
+            w0_lr_worst = float(np.max(ratio_lr[off_lr])) if off_lr.any() else 0.0
+            if np.all(np.isfinite(P_lr)) and w0_lr_worst <= 1.0e-3:
+                w0_lr_ok = True
+                log.info(
+                    f"  W0_lr       {w0_lr_plan['n_L']} channel(s) on {src.q_stored.shape[0]} q "
+                    f"(sys_dim={w0_lr_plan['sys_dim']}, |G_z|<={w0_lr_plan['n_z']}, "
+                    f"head={w0_lr_plan['head_kernel']}); P definiteness max λ_max/|λ_min|={w0_lr_worst:.3e}"
+                )
+            else:
+                log.warning(
+                    f"  W0_lr withheld: P definiteness max λ_max/|λ_min|={w0_lr_worst:.3e} > 1e-3 "
+                    "(or non-finite); fine-grid srlr BSE will refuse on this bundle"
+                )
+
+        omega_grid_head = np.asarray(
+            [abs(fr.omega_ry) if fr.role == "probe" else 0.0 for fr in freqs],
+            dtype=np.float64,
+        )
 
         def _commit_projection():
             with open_h5_settled(tmp_target, "a") as f:
@@ -2176,7 +3023,108 @@ def _run_epsmat_projection(cfg, mesh, src):
                 d.attrs["omega_ry_re"] = np.asarray([fr.omega_ry.real for fr in freqs])
                 d.attrs["omega_ry_im"] = np.asarray([fr.omega_ry.imag for fr in freqs])
                 d.attrs["roles"] = ",".join(fr.role for fr in freqs)
-                d.attrs["bgw_q0"] = np.asarray(heads["eps0mat"]["qpts"][0], dtype=np.float64)
+                d.attrs["bgw_q0"] = np.asarray(
+                    heads["eps0mat"]["qpts"][pathway.iq_body], dtype=np.float64,
+                )
+                d.attrs["pathway"] = pathway.kind
+                d.attrs["metal_head_embedded"] = bool(pathway.kind == "metal_3d_q0_zero")
+
+                # vhead & whead (populated for BSE / COHSEX even on hf / x_only producers)
+                if "vhead" in f:
+                    del f["vhead"]
+                vh_ds = f.create_dataset("vhead", data=np.complex128(head_state["vhead"]))
+                vh_ds.attrs["head_source"] = str(head_state["head_source"])
+
+                if "whead" in f:
+                    del f["whead"]
+                wh_ds = f.create_dataset(
+                    "whead", data=np.asarray(head_state["whead"], dtype=np.complex128).reshape(-1),
+                )
+                wh_ds.attrs["omega_grid"] = omega_grid_head
+                wh_ds.attrs["head_correction"] = "full"
+                wh_ds.attrs["response_kind"] = "full_local_fields"
+                wh_ds.attrs["head_source"] = str(head_state["head_source"])
+                wh_ds.attrs["screening_diagrams"] = "w_rpa"
+                wh_ds.attrs["W0_source"] = W_SOURCE_BGW
+                wh_ds.attrs["anisotropy_note"] = str(head_state["anisotropy_note"])
+                if "alpha_2d_bohr" in head_state:
+                    wh_ds.attrs["alpha_2d_bohr"] = np.float64(head_state["alpha_2d_bohr"])
+                if "nns_weights_sum" in head_state:
+                    wh_ds.attrs["nsub"] = np.int32(len(pathway.sub_iqs))
+                    wh_ds.attrs["nns_subweights_sum"] = np.float64(head_state["nns_weights_sum"])
+                if "metal_w00_ry_bohr3" in head_state:
+                    wh_ds.attrs["metal_head_embedded"] = True
+                    wh_ds.attrs["metal_w00_ry_bohr3"] = np.float64(head_state["metal_w00_ry_bohr3"])
+                if "static_kappa2" in head_state:
+                    wh_ds.attrs["static_kappa2_bohr_m2"] = np.float64(head_state["static_kappa2"])
+
+                # S_cart_head (bulk_3d, slab_2d, slab_2d_nns)
+                if "S_cart_head" in f:
+                    del f["S_cart_head"]
+                if head_state["S_cart_head"] is not None:
+                    sd = f.create_dataset(
+                        "S_cart_head",
+                        data=np.asarray(head_state["S_cart_head"], dtype=np.complex128),
+                    )
+                    sd.attrs["convention"] = "cartesian_q2_coefficient"
+                    sd.attrs["omega_ry"] = 0.0
+                    sd.attrs["head_source"] = str(head_state["head_source"])
+                    sd.attrs["anisotropy_note"] = str(head_state["anisotropy_note"])
+
+                # Projected q -> 0 wings (head_wing_L, head_wing_R, S_cart_head_direct)
+                for wname in ("S_cart_head_direct", "head_wing_L", "head_wing_R"):
+                    if wname in f:
+                        del f[wname]
+                if wings_result is not None:
+                    for wname, wdata in (
+                        ("S_cart_head_direct", wings_result["S_direct"]),
+                        ("head_wing_L", wings_result["L"]),
+                        ("head_wing_R", wings_result["R"]),
+                    ):
+                        wds = f.create_dataset(wname, data=wdata)
+                        wds.attrs["omega_ry"] = 0.0
+                        wds.attrs["bgw_q0"] = wings_result["q0"]
+                        wds.attrs["anisotropy_note"] = str(head_state["anisotropy_note"])
+                    f["S_cart_head_direct"].attrs["convention"] = "cartesian_q2_coefficient_direct"
+                    f["head_wing_L"].attrs["convention"] = (
+                        "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
+                        "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega"
+                    )
+                    f["head_wing_R"].attrs["convention"] = (
+                        "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
+                    )
+
+                # W0_lr group metadata & small arrays (Ft was written via SlabIO)
+                if w0_lr_ok and LR_CHANNELS_GROUP in f:
+                    grp = f[LR_CHANNELS_GROUP]
+                    for key, val in (
+                        ("P", np.asarray(P_lr, dtype=np.complex128)),
+                        ("gvec", np.asarray(w0_lr_plan["ch"].gvec, dtype=np.int32)),
+                        ("v", np.asarray(w0_lr_plan["ch"].v, dtype=np.float64)),
+                        ("q_frac", np.asarray(src.q_stored, dtype=np.float64)),
+                    ):
+                        if key in grp:
+                            del grp[key]
+                        grp.create_dataset(key, data=val)
+                    grp.attrs["n_z"] = int(w0_lr_plan["n_z"])
+                    grp.attrs["sys_dim"] = int(w0_lr_plan["sys_dim"])
+                    grp.attrs["head_kernel"] = str(w0_lr_plan["head_kernel"])
+                    grp.attrs["bvec"] = np.asarray(src.geometry.bvec, dtype=np.float64)
+                    grp.attrs["cell_volume"] = float(src.geometry.cell_volume)
+                    grp.attrs["screening_diagrams"] = "w_rpa"
+                    grp.attrs["W0_source"] = W_SOURCE_BGW
+                    grp.attrs["convention"] = (
+                        "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); W0 = J + Ft^H "
+                        "[diag(1/v) - P]^-1 Ft (gw.lr_channels)"
+                    )
+                elif LR_CHANNELS_GROUP in f:
+                    del f[LR_CHANNELS_GROUP]
+
+                # Ensure an MPA producer stamp does not trigger GATE bse_mpa_w0 after
+                # W0_qmunu has been replaced with BerkeleyGW's exact static W(0).
+                if str(f.attrs.get("gw_compute_mode", "")).strip().lower() == "mpa":
+                    f.attrs["gw_compute_mode"] = W_SOURCE_BGW
+                f.attrs["gw_screening_diagrams"] = "w_rpa"
                 set_commit_state(f, True)
             os.replace(tmp_target, target)
 
@@ -2191,6 +3139,19 @@ def _run_epsmat_projection(cfg, mesh, src):
         raise
     log.info("  BerkeleyGW ε⁻¹_00(q0): " + ", ".join(
         f"{fr.role} {hb:.6f}" for fr, hb in zip(freqs, heads_bgw)))
-    return {"path": target, "frequencies": [{"role": fr.role, "dataset": fr.dataset,
-                                              "omega_ry": fr.omega_ry} for fr in freqs],
-            "bgw_epsinv_head": heads_bgw, "q": figs}
+    return {
+        "path": target,
+        "frequencies": [{"role": fr.role, "dataset": fr.dataset,
+                         "omega_ry": fr.omega_ry} for fr in freqs],
+        "bgw_epsinv_head": heads_bgw,
+        "head_pathway": pathway.kind,
+        "vhead": complex(head_state["vhead"]),
+        "whead": [complex(x) for x in head_state["whead"]],
+        "S_cart_head": (
+            None if head_state["S_cart_head"] is None
+            else np.asarray(head_state["S_cart_head"]).real.tolist()
+        ),
+        "wings_projected": bool(wings_result is not None),
+        "w0_lr_written": bool(w0_lr_ok),
+        "q": figs,
+    }
