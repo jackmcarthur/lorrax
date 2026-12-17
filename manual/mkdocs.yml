@@ -107,11 +107,8 @@ nav:
           - Input keywords: drivers/exciton-bands/keywords.md
           - Theory: drivers/exciton-bands/theory.md
           - Files: drivers/exciton-bands/files.md
+      - Band Structure and Fine-Grid Interpolation: utilities/bands.md
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
-  - Band Structure and Fine-Grid Interpolation: utilities/bands.md
-  - Utilities:
-      - qe2wfn: utilities/qe2wfn.md
-      - downfold: utilities/downfold.md
   - Theory:
       - Core theory:
           - Physics overview: theory/physics.md
@@ -130,6 +127,9 @@ nav:
           - Symmetry: theory/symmetry.md
           - Velocity & Berry connection: theory/velocity-operator.md
           - Ladder vertex corrections: theory/ladder-w.md
+  - Utilities:
+      - qe2wfn: utilities/qe2wfn.md
+      - downfold: utilities/downfold.md
 
 hooks:
   - hooks/strip_comments.py

@@ -46,10 +46,13 @@ Switch `diagonalization = 'paro'` in `nscf.in` and leave a short `max_seconds` c
 /
 &ELECTRONS
   diagonalization = 'paro'       ! replaces Davidson for large band counts
-  diago_thr_init  = 1.0d-4
-  conv_thr        = 1.0d-8
+  conv_thr        = 1.0d-10
+  diago_full_acc  = .true.       ! converge empty bands to diago_thr_init too (otherwise stopped at 1e-5)
+  diago_thr_init  = 1.0d-6       ! eigenvalue threshold for all bands (use 1.0d-7 if tighter wanted)
 /
 ```
+
+Setting `diago_full_acc = .true.` together with `diago_thr_init = 1.0d-6` (or `1.0d-7`) forces occupied and unoccupied states alike to that threshold—tighter than QE's default `1e-5` empty-state floor, without wasting `ParO` iterations driving 20,000 empty bands down to `~1e-13`.
 
 Add the `ParO` + multi-GPU `cuSOLVERMp` + streaming HDF5 exports to your Slurm script, stripe `outdir` on `$PSCRATCH` *before* writing `wfc*.hdf5`, and set `-ndiag` to a perfect square (`4` on 1 node, `16` on 4 nodes):
 
@@ -84,6 +87,7 @@ Keep `diagonalization = 'david'` (do not use `'paro'` or `'cg'` for GPU ACE), ma
 /
 &ELECTRONS
   diagonalization = 'david'      ! always Davidson for GPU ACE
+  conv_thr        = 1.0d-10
   diago_full_acc  = .true.       ! in nscf.in, keep ~10% spare bands above GW number_bands
 /
 ```

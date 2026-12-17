@@ -3,11 +3,11 @@
 Short, copy-ready Quantum ESPRESSO and `lorrax.in` recipes for metals, hybrid-functional starting points, self-consistent QSGW, and vertex-corrected `bse_ladder` screening.
 {: .page-summary }
 
-Each recipe assumes you have skimmed the [MoS₂ + SOC tutorial](mos2-soc.md) and highlights only the flags, environment variables, and pitfalls that change. In every QE input below, use standard unshifted `K_POINTS automatic` with full symmetries on (never `nosym` or `noinv`—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively and does not need `kgrid.x`). Jump to: [Magnetic metal (bcc Fe)](#metal) · [HSE06 starting point (NiO)](#hse06) · [QSGW + rotated-orbital BSE (CrI₃)](#qsgw) · [Vertex-corrected `bse_ladder` (MoS₂)](#ladder).
+Each recipe assumes you have skimmed the [MoS₂ + SOC tutorial](mos2-soc.md) and highlights only the flags, environment variables, and pitfalls that change. In every QE input below, use standard unshifted `K_POINTS automatic` with full symmetries on (never `nosym` or `noinv`—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively and does not need `kgrid.x`). Jump to: [Metal (bcc Fe)](#metal) · [HSE06 starting point (NiO)](#hse06) · [QSGW + rotated-orbital BSE (CrI₃)](#qsgw) · [Vertex-corrected `bse_ladder` (MoS₂)](#ladder).
 
 ---
 
-## 1. Magnetic metal (ferromagnetic bcc Fe with SOC) {: #metal }
+## 1. Metal (ferromagnetic bcc Fe with SOC) {: #metal }
 
 Metals require **Fermi–Dirac smearing** in both Quantum ESPRESSO and LORRAX, and **full-frequency tangential $G_0W_0$** (plasmon-pole models are refused on metals).
 
@@ -167,7 +167,7 @@ Switching from $G_0W_0$ to QSGW updates both eigenvalues and orbitals self-consi
 
     [gw]
     calculation          = "qsgw"     # switches G0W0 -> self-consistent QSGW
-    frequency_dependence = "gn_ppm"   # fast for SC loops; use "tangential" for full-frequency QSGW
+    frequency_dependence = "gn_ppm"   # or "tangential" for full-frequency QSGW
     restart              = "do_preprocessing"
     number_bands         = 600
     nval                 = 24
@@ -209,8 +209,8 @@ Switching from $G_0W_0$ to QSGW updates both eigenvalues and orbitals self-consi
 
 **Practical advice:**
 
-- **No extra rotation files needed:** Leave `write_qsgw_datasets = false` (default) unless you explicitly want `WFN_qp.h5` and `dipole_qsgw.h5` for external tools—`lorrax downfold`, `lorrax bands`, and `lorrax bse` read `sigma_mnk.h5` directly.
-- **Start with `gn_ppm`, refine with `tangential`:** On 600-band magnetic CrI₃ (`6×6×1`), `do_preprocessing` + 8-iteration `gn_ppm` QSGW + rotated `downfold` + 32-state BSE finishes in ~8 min on 4×A100 nodes (0.19 GB/GPU in BSE).
+- **Writing rotated wavefunctions or QSGW dipoles:** If you want rotated QSGW wavefunctions (`WFN_qp.h5`) or QSGW dipoles (`dipole_qsgw.h5`) on disk for external analysis, set `write_qsgw_datasets = true` (`lorrax downfold`, `bands`, and `bse` read `sigma_mnk.h5` directly without it).
+- **Example runtime:** On 600-band magnetic CrI₃ (`6×6×1`), `do_preprocessing` + 8-iteration `gn_ppm` QSGW + rotated `downfold` + 32-state BSE finishes in ~8 min on 4×A100 nodes (0.19 GB/GPU in BSE).
 - **Magnetic broken-TRS crystals:** Keep the SCF `*.save/` directory next to `WFN.h5` so LORRAX certifies the magnetic symmetry group and antiunitary operations cleanly.
 
 ---
@@ -222,12 +222,12 @@ To include electron–hole ladder vertex corrections in the screened interaction
 ```toml
 [gw]
 calculation          = "g0w0"        # or "qsgw" for QSGW-hat
-frequency_dependence = "tangential"  # or "gn_ppm" for faster QSGW-hat loops
+frequency_dependence = "gn_ppm"      # start with gn_ppm; use "tangential" for full frequency
 screening            = "bse_ladder"  # replaces default "rpa"
 restart              = "do_preprocessing"
 ```
 
 **Practical advice:**
 
-- **TRS certification is required:** Keep the QE SCF `*.save/` directory beside `WFN.h5` so LORRAX certifies global time-reversal symmetry (`bse_ladder` refuses broken-TRS magnets in 1.0). `restart = "do_preprocessing"` automatically builds `onebody.h5:/parallel_transport` and enables live QP velocity updates (`sc_head_update = "parallel_transport"`) for `QSGW-hat`.
-- **Expect higher cost than RPA:** `bse_ladder` solves a BSE resolvent at every irreducible $\bq$ and complex frequency, so start on compact $\bk$-grids (e.g., `4×4×4` in 3D or `3×3×1` in 2D) and scale up to 4 nodes (`-N 4 -n 16`) for production cells. On very coarse 2D grids where the DFT gap is smaller than the exciton binding energy, $G_0\hat{W}_0$ refuses cleanly at the negative-exciton passivity gate (`tangential_gram_valid`); use `QSGW-hat` or a denser $\bk$-grid. See [Ladder vertex corrections](../theory/ladder-w.md) for formalism details.
+- **Scaling ($O(N^4)$ vs. $O(N^3)$):** Unlike RPA screening ($O(N^3)$), ladder-corrected screening scales as **$O(N^4)$** with system size because it solves a BSE resolvent at every irreducible $\bq$ and frequency—so cost grows rapidly on larger supercells. Start with `frequency_dependence = "gn_ppm"` and compact $\bk$-grids (e.g., `4×4×4` in 3D or `3×3×1` in 2D) before moving to full-frequency `tangential`, and scale up to 4 nodes (`-N 4 -n 16`) for production cells.
+- **TRS certification and coarse-grid gaps:** Keep the QE SCF `*.save/` directory beside `WFN.h5` so LORRAX certifies global time-reversal symmetry (`bse_ladder` refuses broken-TRS magnets in 1.0); `restart = "do_preprocessing"` automatically builds `onebody.h5:/parallel_transport` for `QSGW-hat`. On very coarse 2D grids where the DFT gap is smaller than the exciton binding energy, $G_0\hat{W}_0$ refuses cleanly at the negative-exciton passivity gate (`tangential_gram_valid`); use `QSGW-hat` or a denser $\bk$-grid. See [Ladder vertex corrections](../theory/ladder-w.md) for formalism details.
