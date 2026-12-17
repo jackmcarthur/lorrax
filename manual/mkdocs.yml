@@ -62,7 +62,6 @@ extra_javascript:
 # llms.txt for developers/agents, but kept out of the user sidebar.
 not_in_nav: |
   /using/hse06-reference.md
-  /using/qe-76-perlmutter.md
   /utilities/centroids.md
   /utilities/onebody.md
   /drivers/nscf/index.md
@@ -87,6 +86,7 @@ nav:
       - Quickstart: using/quickstart.md
       - Installation: using/installation.md
       - Running on clusters: using/clusters.md
+      - QE 7.6 GPU (Perlmutter): using/qe-76-perlmutter.md
       - For BerkeleyGW users: using/berkeleygw-users.md
   - Tutorials:
       - "MoS₂ with spin–orbit coupling": tutorials/mos2-soc.md
