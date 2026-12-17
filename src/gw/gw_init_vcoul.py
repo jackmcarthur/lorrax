@@ -859,7 +859,15 @@ def _compute_scalar_vq(
         and _basis is not None
         and not getattr(_basis, 'is_identity', False)
     )
+    _cm_raw = getattr(cfg, "compute_mode", None)
+    _is_hl_ppm = str(getattr(_cm_raw, "value", _cm_raw) or "").strip().lower() == "hl_ppm"
+    _retain_hl_zeta = bool(
+        _is_hl_ppm
+        and hasattr(zeta_h5_path, "contract_v")
+        and getattr(zeta_h5_path, "pending_file", None) is None
+    )
     V_q_scr_raw = None
+    _vq_ok = False
     try:
         with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
             with _zeta_ctx as zeta_io:
@@ -996,7 +1004,7 @@ def _compute_scalar_vq(
                         sym=sym,
                         centroid_indices=_cent_idx_np,
                         centroid_lattice=meta.mu_basis.lattice,
-                        consume_fit_factor=True,
+                        consume_fit_factor=(not _retain_hl_zeta),
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                         keep_packed_v=_keep_packed_v,
@@ -1026,7 +1034,7 @@ def _compute_scalar_vq(
                         sym=sym,
                         centroid_indices=_cent_idx_np,
                         centroid_lattice=meta.mu_basis.lattice,
-                        consume_fit_factor=True,
+                        consume_fit_factor=(not _retain_hl_zeta),
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                         keep_packed_v=_keep_packed_v,
@@ -1052,7 +1060,7 @@ def _compute_scalar_vq(
                         centroid_indices=_cent_idx_np,
                         centroid_lattice=meta.mu_basis.lattice,
                         g_chunk_size=_g_chunk,
-                        consume_fit_factor=True,
+                        consume_fit_factor=(not _retain_hl_zeta),
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                     )
@@ -1078,8 +1086,14 @@ def _compute_scalar_vq(
                     centroid_indices=_cent_idx_np,
                     vcoul_cutoff_ry=bare_ry,
                     print_fn=print_fn)
+                if extra_out is not None and _is_hl_ppm:
+                    extra_out["hl_zeta_source"] = (
+                        zeta_h5_path if _retain_hl_zeta
+                        else getattr(zeta_h5_path, "path", zeta_h5_path)
+                    )
+        _vq_ok = True
     finally:
-        if hasattr(zeta_h5_path, 'contract_v'):
+        if hasattr(zeta_h5_path, 'contract_v') and (not _retain_hl_zeta or not _vq_ok):
             zeta_h5_path.close()
     return V_q_raw, V_q_scr_raw, G0_all, head_channel
 

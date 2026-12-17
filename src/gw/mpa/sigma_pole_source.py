@@ -1306,7 +1306,318 @@ class MemoryPoleSource:
         return take(self.Omega), take(self.B), B_odd
 
 
-_POLE_SOURCE_TYPES = (MemoryPoleSource, DiskPoleSource)
+@lru_cache(maxsize=8)
+def _broadcast_shared_omega_program(mesh_xy):
+    """Broadcast replicated 1D ``omega (n_p,)`` onto the local ``P(None,None,'x','y')`` tile."""
+    spec_4d = P(None, None, "x", "y")
+    sh_4d = NamedSharding(mesh_xy, spec_4d)
+    rep = NamedSharding(mesh_xy, P())
+
+    def _local(om_1d, b_loc):
+        return jnp.broadcast_to(om_1d[:, None, None, None], b_loc.shape)
+
+    smap = jax.shard_map(
+        _local, mesh=mesh_xy, in_specs=(P(), spec_4d), out_specs=spec_4d,
+        check_vma=False,
+    )
+    return jax.jit(smap, in_shardings=(rep, sh_4d), out_shardings=sh_4d)
+
+
+class SharedPoleSource:
+    """Shared-frequency multi-pole source ``(omega_p, R_p(q))`` for G-space HL-PPM -> ISDF.
+
+    Every pole ``p in 0..K-1`` carries a single positive real frequency
+    ``omega_nodes_ry[p]`` shared across all ``(q, mu, nu)`` entries, paired with a
+    Hermitian residue matrix ``R_p(q)`` on ``P(None, 'x', 'y')``.
+
+    Storage is either:
+    * **Resident**: ``B_poles`` is a 4D ``jax.Array`` ``(K, n_q, mu_pad, mu_pad)`` at
+      ``P(None, None, 'x', 'y')`` (``host_staged=False``).
+    * **Host/Disk-staged**: ``B_poles`` is a list/tuple of ``K`` 3D ``QSpillBase``
+      objects (``QHostSpill`` or ``QDiskSpill``), each ``(n_q, mu_pad, mu_pad)`` at
+      ``P(None, 'x', 'y')`` (``host_staged=True``, ``supports_pole_slice=True``).
+
+    ``Omega`` is NEVER materialized in host RAM or on disk: it is broadcast on device
+    from the ``K`` scalars only for the active ``pole_slice`` and 2D sub-tile.
+    """
+
+    supports_pole_slice = True
+    disk_backed = False
+
+    def __init__(
+        self,
+        omega_nodes_ry,
+        B_poles,
+        *,
+        n_mu_logical: int,
+        mesh_xy,
+        provenance: dict,
+        q_wedge=None,
+        pole_live=None,
+        already_packed: bool = True,
+        active_mask=None,
+        consume: bool = False,
+        owns_disk_spills: bool | None = None,
+    ):
+        from common import collectives as _coll
+
+        om_np = np.asarray(omega_nodes_ry, dtype=np.float64).reshape(-1)
+        if om_np.size == 0 or not np.all(np.isfinite(om_np)) or not np.all(om_np > 0.0):
+            raise ValueError(
+                f"SharedPoleSource: omega_nodes_ry must be nonempty finite positive float64; "
+                f"got shape={om_np.shape}, min={float(om_np.min()) if om_np.size else None}"
+            )
+        self.omega_nodes_ry = np.ascontiguousarray(om_np, dtype=np.float64)
+        self.n_poles = int(om_np.size)
+        self.mesh_xy = mesh_xy
+        self.already_packed = bool(already_packed)
+        self.q_wedge = q_wedge
+        self.B_odd = None
+        self.Omega = self.omega_nodes_ry
+        self._sharding_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        self._rep_sharding = NamedSharding(mesh_xy, P())
+        n_mu = int(n_mu_logical)
+        if pole_live is None:
+            self.pole_live = np.ones(self.n_poles, dtype=bool)
+        else:
+            pl = np.asarray(pole_live, dtype=bool).reshape(-1)
+            if pl.size != self.n_poles:
+                raise ValueError(
+                    f"SharedPoleSource: pole_live length {pl.size} != n_poles {self.n_poles}"
+                )
+            self.pole_live = pl
+
+        if isinstance(B_poles, (list, tuple)):
+            if len(B_poles) != self.n_poles:
+                raise ValueError(
+                    f"SharedPoleSource: len(B_poles)={len(B_poles)} != n_poles={self.n_poles}"
+                )
+            if not all(_coll.is_q_spill(sp) for sp in B_poles):
+                raise TypeError(
+                    "SharedPoleSource: staged B_poles sequence must contain QSpillBase entries"
+                )
+            raw_shape = tuple(int(s) for s in B_poles[0].shape)
+            if len(raw_shape) != 3:
+                raise ValueError(f"SharedPoleSource: expected 3D QSpillBase, got {raw_shape}")
+            for p_i, sp in enumerate(B_poles):
+                if tuple(int(s) for s in sp.shape) != raw_shape:
+                    raise ValueError(
+                        f"SharedPoleSource: B_poles[{p_i}] shape {tuple(sp.shape)} != {raw_shape}"
+                    )
+            _resolve_logical_mu_mask(
+                raw_shape[1:], n_mu, mesh_xy,
+                already_packed=self.already_packed, active_mask=active_mask, axis=None,
+                label="SharedPoleSource",
+            )
+            self.host_staged = True
+            self.B = list(B_poles)
+            self._n_q = int(raw_shape[0])
+            self._mu_shape = (int(raw_shape[1]), int(raw_shape[2]))
+            has_disk = any(_coll.is_disk_spill(sp) for sp in self.B)
+            self.owns_disk_spills = bool(owns_disk_spills) if owns_disk_spills is not None else has_disk
+            self._consume = bool(consume)
+        else:
+            shape = tuple(int(s) for s in B_poles.shape)
+            if len(shape) != 4 or shape[0] != self.n_poles:
+                raise ValueError(
+                    f"SharedPoleSource: resident B_poles must have shape ({self.n_poles}, n_q, mu, mu); "
+                    f"got {shape}"
+                )
+            mask_1d, is_packed_mask = _resolve_logical_mu_mask(
+                shape[2:], n_mu, mesh_xy,
+                already_packed=self.already_packed, active_mask=active_mask, axis=None,
+                label="SharedPoleSource",
+            )
+            if is_packed_mask:
+                mask_dev = device_put_process_local_cached(mask_1d, self._rep_sharding)
+                keep_fn = _active_mu_fn(self._sharding_4d, bool(consume))
+                keep_extra = (mask_dev,)
+            else:
+                keep_fn = _logical_mu_fn(self._sharding_4d, n_mu, bool(consume))
+                keep_extra = ()
+            masked = _run_priced(
+                keep_fn, B_poles, *keep_extra, mesh=mesh_xy,
+                label="SharedPoleSource logical mask",
+            )
+            if consume and masked is not B_poles and isinstance(B_poles, jax.Array) and not B_poles.is_deleted():
+                masked.block_until_ready()
+                B_poles.delete()
+            self.host_staged = False
+            self.B = masked
+            self._n_q = int(shape[1])
+            self._mu_shape = (int(shape[2]), int(shape[3]))
+            self.owns_disk_spills = False
+            self._consume = bool(consume)
+
+        self.ledger = {
+            "n_p": self.n_poles,
+            "n_q": self._n_q,
+            "n_mu": n_mu,
+            "ordered_residues": False,
+            "q_storage": "full" if q_wedge is None else "ibz",
+            "energy_unit": "Ry",
+            "provenance": dict(provenance),
+        }
+
+    def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
+                              extra_edges=None):
+        """Exact O(K) analytical pole census from shared real pole frequencies."""
+        from .sigma_windows import _geometry
+
+        _omega_max, _eta, _edges, selectors = _geometry(
+            branches, regularization_width_ry, edge_factor,
+        )
+        if extra_edges:
+            for edge in extra_edges:
+                for key, sel_b in pole_edge_selectors(edge):
+                    selectors[key] = sel_b
+        sel_items = tuple(
+            (name, np.asarray(bnd, dtype=np.float64)) for name, bnd in selectors.items()
+        )
+        out = []
+        for p in range(self.n_poles):
+            w = float(self.omega_nodes_ry[p])
+            live_p = bool(self.pole_live[p])
+            ev = {}
+            for name, bnd in sel_items:
+                hit = (
+                    live_p
+                    and (w > bnd[0]) and (w <= bnd[1])
+                    and (0.0 >= bnd[2]) and (0.0 > bnd[3])
+                    and (0.0 < bnd[4]) and (0.0 <= bnd[5])
+                )
+                ev[name] = (w, w, 0.0, 0.0) if hit else None
+            out.append((p, ev))
+        return tuple(out)
+
+    def _broadcast_omega(self, lo: int, hi: int, b_sub: jax.Array) -> jax.Array:
+        from common.collectives import device_put_process_local
+
+        om_slice = np.ascontiguousarray(self.omega_nodes_ry[lo:hi], dtype=np.float64)
+        om_dev = device_put_process_local(om_slice, self._rep_sharding)
+        return _broadcast_shared_omega_program(self.mesh_xy)(om_dev, b_sub)
+
+    def _concat_staged(self, parts: list[jax.Array]) -> jax.Array:
+        if len(parts) == 1:
+            return parts[0]
+        try:
+            return _concat_p_axis_4d_program(self.mesh_xy)(tuple(parts))
+        finally:
+            for pt in parts:
+                if isinstance(pt, jax.Array) and not pt.is_deleted():
+                    pt.delete()
+
+    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
+                      consume: bool = False, pole_slice=None):
+        """Stage one local-row slab for ``pole_slice`` from host/disk QSpills."""
+        del include_odd
+        if not self.host_staged:
+            raise RuntimeError("SharedPoleSource.read_row_slab called on resident source")
+        if self.B is None:
+            raise RuntimeError("SharedPoleSource: poles were already released")
+        lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_row_slab")
+        parts = []
+        b_sub = None
+        try:
+            for p in range(lo, hi):
+                parts.append(
+                    _q_host_spill_row_slab(
+                        self.B[p], slab_start, slab_rows, self._sharding_4d,
+                        consume=bool(consume),
+                    )
+                )
+            b_sub = self._concat_staged(parts)
+            parts = []
+            om_sub = self._broadcast_omega(lo, hi, b_sub)
+            return om_sub, b_sub, None
+        except BaseException:
+            for pt in parts:
+                if isinstance(pt, jax.Array) and not pt.is_deleted():
+                    pt.delete()
+            if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
+                b_sub.delete()
+            raise
+
+    def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
+                        include_odd: bool = True, consume: bool = False, pole_slice=None):
+        """Stage one 2D sub-tile for ``pole_slice`` from host/disk QSpills."""
+        del include_odd
+        if not self.host_staged:
+            raise RuntimeError("SharedPoleSource.read_subtile_2d called on resident source")
+        if self.B is None:
+            raise RuntimeError("SharedPoleSource: poles were already released")
+        lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_subtile_2d")
+        parts = []
+        b_sub = None
+        try:
+            for p in range(lo, hi):
+                parts.append(
+                    _q_host_spill_subtile_2d(
+                        self.B[p], rs, S_mu, cs, S_nu, self._sharding_4d,
+                        consume=bool(consume),
+                    )
+                )
+            b_sub = self._concat_staged(parts)
+            parts = []
+            om_sub = self._broadcast_omega(lo, hi, b_sub)
+            return om_sub, b_sub, None
+        except BaseException:
+            for pt in parts:
+                if isinstance(pt, jax.Array) and not pt.is_deleted():
+                    pt.delete()
+            if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
+                b_sub.delete()
+            raise
+
+    def read(self, pole_slice=None, *, unfold=False, return_sharded=False,
+             to_unit=None, include_odd=False, consume=False):
+        del include_odd
+        if not return_sharded or to_unit not in (None, "Ry"):
+            raise ValueError(
+                "SharedPoleSource serves sharded Ry batches only; got "
+                f"return_sharded={return_sharded}, to_unit={to_unit!r}"
+            )
+        if unfold and self.q_wedge is not None:
+            raise ValueError(
+                "SharedPoleSource: fields are on the q wedge; executor unfolds on load"
+            )
+        lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read")
+        if self.host_staged:
+            if self.B is None:
+                raise RuntimeError("SharedPoleSource: poles were already released")
+            px = int(self.mesh_xy.shape["x"])
+            local_rows = int(self._mu_shape[0]) // px
+            om_sub, b_sub, _ = self.read_row_slab(
+                0, local_rows, consume=bool(consume), pole_slice=slice(lo, hi),
+            )
+            if consume and hi >= self.n_poles:
+                self.release()
+            return om_sub, b_sub, None
+        if self.B is None:
+            raise RuntimeError("SharedPoleSource: poles were already released")
+        b_sub = self.B if (lo, hi) == (0, self.n_poles) else self.B[lo:hi]
+        om_sub = self._broadcast_omega(lo, hi, b_sub)
+        return om_sub, b_sub, None
+
+    def release(self):
+        from common import collectives as _coll
+
+        b = self.B
+        self.B = None
+        if isinstance(b, (list, tuple)):
+            for sp in b:
+                _coll.release_host_spill(sp)
+        elif b is not None:
+            _coll.release_host_spill(b)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+_POLE_SOURCE_TYPES = (MemoryPoleSource, DiskPoleSource, SharedPoleSource)
 
 
 def _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges):

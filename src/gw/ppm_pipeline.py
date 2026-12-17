@@ -1151,23 +1151,15 @@ def extrapolate_sigma_body(
 
 
 def refuse_hl_ppm_without_trs(config, sym) -> None:
-    """``GATE hl_ppm_requires_measured_trs``, before any basis, ζ or V.
+    """Historical TRS gate for real-axis-probe HL-PPM (no-op for G-space f-sum-rule HL-PPM).
 
-    HL fits one residue on a real-axis probe, which cannot carry the
-    anti-Hermitian residue of a time-reversal-broken store; GN's ordered
-    fit splits W(iω_p) into both halves.
+    The true G-space f-sum-rule Hybertsen-Louie model evaluates ``epsinv(q, 0)`` and
+    ``Omega^2_{G,G'}(q)`` from Hermitian static screening and valence ``rho(G - G')``,
+    producing Hermitian shared-pole residues ``R_p(q)`` and static ``W_st(q)`` with or
+    without global time-reversal symmetry.
     """
-    if config.compute_mode.ppm_model != "hl":
-        return
-    from .screening import _trs_verdict
-    if not _trs_verdict(sym):
-        raise ValueError(
-            "GATE hl_ppm_requires_measured_trs: compute_mode = hl_ppm keeps "
-            "one residue, but SymMaps.trs_allowed is false, so W(ω) has an "
-            "anti-Hermitian residue the real-axis probe cannot carry.\n"
-            "  want: compute_mode = gn_ppm (its ordered fit carries both "
-            "halves)\n"
-            "  doc:  docs/theory/gn-ppm-nonhermitian.md §6.")
+    del config, sym
+    return
 
 
 def compute_ppm_sigma_pipeline(
@@ -1191,6 +1183,10 @@ def compute_ppm_sigma_pipeline(
     print_fn=print,
     consume_screening: bool = False,
     prefitted_ppm=None,
+    hl_zeta_source=None,
+    V_q_scr=None,
+    rho_G_box=None,
+    U_qp=None,
 ) -> PPMOutputs:
     """Run the GN/HL-PPM dynamic Σ^c(ω) pipeline given pre-computed W's.
 
@@ -1264,6 +1260,28 @@ def compute_ppm_sigma_pipeline(
         screening_source = {}
         if prefitted_ppm is not None:
             ppm = prefitted_ppm
+            _maybe_release_v_after_fit()
+        elif is_hl and W_probe_q is None:
+            from .hl_ppm import build_hl_ppm_poles
+            ppm = build_hl_ppm_poles(
+                V_q=V_q,
+                W_static_q=W_static_q,
+                zeta_source=hl_zeta_source,
+                wfn=wfn,
+                sym=sym,
+                meta=meta,
+                config=config,
+                mesh_xy=mesh_xy,
+                V_q_scr=V_q_scr,
+                rho_G_box=rho_G_box,
+                occupation_state=occupation_state,
+                U_qp=U_qp,
+                print_fn=print_fn,
+                consume_static=bool(consume_ppm and consume_screening != "keep_static"),
+            )
+            ppm = dataclasses.replace(
+                ppm, n_nodes_static=int(getattr(quad, "node_count", 0))
+            )
             _maybe_release_v_after_fit()
         else:
             q_neg = None

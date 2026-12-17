@@ -78,6 +78,15 @@ class PPMBuildResult:
     #: ``B``, optional ``B_odd``, and bit-packed ``valid_mask_bits`` on disk
     #: (0 B pole Host RAM).
     disk_pole_store: object | None = None
+    #: Optional shared-pole G-space HL-PPM representation: 1D ascending positive
+    #: pole frequencies ``(K,)`` (Ry), paired with ``shared_B_poles``
+    #: (resident ``(K, n_q, mu, mu)`` or list of ``K`` 3D ``QSpillBase``) and
+    #: ``shared_W_static_q`` (static invalid-mode + high-frequency tail ``W_st``).
+    shared_omega_ry: np.ndarray | None = None
+    shared_B_poles: object | None = None
+    shared_W_static_q: object | None = None
+    shared_pole_live: np.ndarray | None = None
+    fit_protocol: str = "two_point_ppm"
 
 
 @lru_cache(maxsize=1)
@@ -2497,7 +2506,7 @@ def compute_sigma_c_ppm_omega_grid(
     if (request_for is None) == (omega_grid_ry is None):
         raise ValueError("compute_sigma_c_ppm_omega_grid: pass request_for (on shell) "
                          "or omega_grid_ry (the grid), not both")
-    from .mpa.sigma import MemoryPoleSource, compute_sigma_c_mpa_omega_grid
+    from .mpa.sigma import MemoryPoleSource, SharedPoleSource, compute_sigma_c_mpa_omega_grid
 
     s = wfns.slices
     plan = _resolve_ppm_band_plan(
@@ -2541,11 +2550,15 @@ def compute_sigma_c_ppm_omega_grid(
 
     assert_gapped_occupations_for_ppm(occ_full, print_fn=print_fn)
     from common import collectives as _coll
+    _is_shared_pole_ppm = getattr(ppm, "shared_omega_ry", None) is not None
     _disk_pole_store = getattr(ppm, "disk_pole_store", None)
     _is_host_staged_ppm = (
-        _disk_pole_store is not None
-        or bool(getattr(ppm, "host_staged", False))
-        or _coll.is_host_spill(ppm.Omega_q)
+        (not _is_shared_pole_ppm)
+        and (
+            _disk_pole_store is not None
+            or bool(getattr(ppm, "host_staged", False))
+            or _coll.is_host_spill(ppm.Omega_q)
+        )
     )
     fallback_val = float(getattr(ppm, "fallback_omega", None) or ppm_cfg.fallback_omega)
 
@@ -2583,7 +2596,7 @@ def compute_sigma_c_ppm_omega_grid(
     already_packed = mu_basis is not None
     diagram_value = str(getattr(screening_diagrams, "value", screening_diagrams))
     provenance_dict = {
-        "fit_protocol": "two_point_ppm",
+        "fit_protocol": str(getattr(ppm, "fit_protocol", "two_point_ppm") or "two_point_ppm"),
         "pole_model": ansatz_name,
         "ppm_invalid_mode": invalid_mode,
         "screening_diagrams": diagram_value,
@@ -2591,7 +2604,141 @@ def compute_sigma_c_ppm_omega_grid(
         "unfulfilled_fraction": float(ppm.unfulfilled_fraction),
     }
 
-    if _is_host_staged_ppm:
+    if _is_shared_pole_ppm:
+        # Shared-pole G-space f-sum-rule HL-PPM projected into ISDF:
+        # K shared real poles (shared_omega_ry, shared_B_poles) + exact static W_st.
+        with timing.section("sigma.state"):
+            efermi_dev, E_cond_dev, H_val_dev, cond_mask_dev, val_mask_dev = (
+                _prepare_energy_only_state(enk_for_state, occ_full)
+            )
+        w_st_shared = getattr(ppm, "shared_W_static_q", None)
+        if w_st_shared is not None:
+            with timing.section("sigma.invalid_static"):
+                want_coh = internal is None or internal.coulomb_hole
+                try:
+                    if _coll.is_host_spill(w_st_shared):
+                        sigma_sx_k, _, W_static_op = _invalid_static_kernels(
+                            wfns, w_st_shared, None, meta, mesh_xy, ppm.q_wedge, already_masked=True,
+                        )
+                        _unpatched_st = (
+                            _compute_invalid_static_sigma is _ORIG_COMPUTE_INVALID_STATIC_SIGMA
+                            and _invalid_static_coh_by_bracket is _ORIG_INVALID_STATIC_COH_BY_BRACKET
+                        )
+                        if _unpatched_st and hasattr(sigma_sx_k, "_host_batch") and plan.n_brackets > 1:
+                            from .cohsex_sigma import _build_occ_kn
+                            Gij_st = _build_occ_kn(meta, mesh_xy, occupation_state)
+                            br_list = [(int(lo), int(hi)) for lo, hi in plan.bounds]
+                            batch_out = sigma_sx_k._host_batch(
+                                wfns, Gij_st, W_static_op,
+                                include_sx=True, coh_brackets=br_list, sum_layout=None,
+                                receipt_label="hl_ppm_static",
+                            )
+                            sx = _mask_band_sigma_sharded(batch_out[0], wfns, mesh_xy)
+                            coh_diags_l = []
+                            coh_total = None
+                            for raw_b in batch_out[1:]:
+                                coh_b = _mask_band_sigma_sharded(raw_b, wfns, mesh_xy)
+                                coh_diags_l.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
+                                if want_coh:
+                                    coh_total = coh_b if coh_total is None else (coh_total + coh_b)
+                            coh_diags = np.stack(coh_diags_l, axis=0)
+                            sigma_static_host = (
+                                (sx + coh_total) if (want_coh and coh_total is not None) else sx
+                            )
+                            static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                        elif plan.n_brackets > 1 and want_coh:
+                            sx = _compute_invalid_static_sigma(
+                                wfns, w_st_shared, None, meta, mesh_xy,
+                                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                                coulomb_hole=False, already_masked=True, sum_layout=None)
+                            coh_out = _invalid_static_coh_by_bracket(
+                                wfns, w_st_shared, None, meta, mesh_xy,
+                                plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                                already_masked=True, sum_layout=None)
+                            if isinstance(coh_out, tuple):
+                                coh_diags, coh_total = coh_out
+                                sigma_static_host = sx + coh_total
+                                static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                            else:
+                                sigma_static_host = sx
+                                static_coh_at_counts = np.cumsum(coh_out, axis=0)
+                        else:
+                            sigma_static_host = _compute_invalid_static_sigma(
+                                wfns, w_st_shared, None, meta, mesh_xy,
+                                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                                coulomb_hole=want_coh, already_masked=True, sum_layout=None)
+                            if plan.n_brackets > 1:
+                                static_coh_at_counts = np.cumsum(
+                                    _invalid_static_coh_by_bracket(
+                                        wfns, w_st_shared, None, meta, mesh_xy,
+                                        plan.bounds, q_wedge=ppm.q_wedge,
+                                        already_masked=True, sum_layout=None),
+                                    axis=0)
+                    else:
+                        green_cache = {}
+                        try:
+                            if plan.n_brackets > 1 and want_coh:
+                                sx = _compute_invalid_static_sigma(
+                                    wfns, w_st_shared, None, meta, mesh_xy,
+                                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                                    coulomb_hole=False, already_masked=True, green_cache=green_cache)
+                                coh_out = _invalid_static_coh_by_bracket(
+                                    wfns, w_st_shared, None, meta, mesh_xy,
+                                    plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                                    already_masked=True, green_cache=green_cache)
+                                if isinstance(coh_out, tuple):
+                                    coh_diags, coh_total = coh_out
+                                    sigma_static_host = sx + coh_total
+                                    static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                                else:
+                                    sigma_static_host = sx
+                                    static_coh_at_counts = np.cumsum(coh_out, axis=0)
+                            else:
+                                sigma_static_host = _compute_invalid_static_sigma(
+                                    wfns, w_st_shared, None, meta, mesh_xy,
+                                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                                    coulomb_hole=want_coh, already_masked=True, green_cache=green_cache)
+                                if plan.n_brackets > 1:
+                                    static_coh_at_counts = np.cumsum(
+                                        _invalid_static_coh_by_bracket(
+                                            wfns, w_st_shared, None, meta, mesh_xy,
+                                            plan.bounds, q_wedge=ppm.q_wedge,
+                                            already_masked=True, green_cache=green_cache),
+                                        axis=0)
+                        finally:
+                            green_cache.clear()
+                    max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
+                    log.debug(
+                        "  HL-PPM static (invalid + high-w tail) -> static COHSEX: "
+                        f"max|Sigma_static| = {max_static_ry * RYD_TO_EV:.4f} eV"
+                    )
+                finally:
+                    if consume_ppm:
+                        _coll.release_host_spill(w_st_shared)
+
+        poles = SharedPoleSource(
+            ppm.shared_omega_ry,
+            ppm.shared_B_poles,
+            n_mu_logical=int(meta.n_rmu),
+            mesh_xy=mesh_xy,
+            provenance=provenance_dict,
+            q_wedge=ppm.q_wedge,
+            pole_live=ppm.shared_pole_live,
+            already_packed=already_packed,
+            active_mask=(mu_basis.active_mask if already_packed else None),
+            consume=bool(consume_ppm),
+        )
+        log.debug(
+            f"  {ansatz_name} G-space f-sum fit -> SharedPoleSource "
+            f"(K={poles.n_poles}, staged={poles.host_staged}, invalid policy={invalid_mode})"
+        )
+        efermi_ry = float(jax.device_get(efermi_dev))
+        E_cond_for_br, H_val_for_br = E_cond_dev, H_val_dev
+        cond_mask_for_br, val_mask_for_br = cond_mask_dev, val_mask_dev
+        efermi_for_pop = efermi_dev
+        state = None
+        valid_mask = None
+    elif _is_host_staged_ppm:
         # Host-staged or disk-backed path: Omega, B, valid, [B_odd] live in QHostSpill
         # or on scratch disk (DiskPoleStore, 0 B host RAM).
         with timing.section("sigma.state"):
@@ -3084,7 +3231,8 @@ def compute_sigma_c_ppm_omega_grid(
                 omega_eta_ry=omega_eta_ry, omega_group=omega_group,
                 group_fixed=group_fixed),
             band_brackets=plan.bounds, band_counts=plan.counts,
-            analytic_line=False, odd_reference=False, consume_source=consume_ppm,
+            analytic_line=False, odd_reference=False,
+            consume_source=(bool(consume_ppm) and int(getattr(poles, "n_poles", 1)) == 1),
             _force_pole_slabs=_force_pole_slabs)
     finally:
         if (

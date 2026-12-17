@@ -4094,6 +4094,7 @@ def _prepare_fresh_isdf(
         state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
         state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = False
+        state_out["hl_zeta_source"] = _vq_extra.get("hl_zeta_source")
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
@@ -5097,6 +5098,15 @@ def _prepare_restart_isdf(
         state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
         state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = bool(zeta_backfilled)
+        _cm_r = getattr(cfg, "compute_mode", None)
+        if str(getattr(_cm_r, "value", _cm_r) or "").strip().lower() == "hl_ppm":
+            from file_io.paths import resolve_zeta_path
+            _z_hl_disk = resolve_zeta_path(tmp_dir, for_write=False)
+            _z_hl_exists = rank0_read_payload(
+                _z_hl_disk, stage="restart_hl_ppm.zeta_exists",
+                read=lambda: os.path.isfile(_z_hl_disk), mesh=mesh_xy,
+            )
+            state_out["hl_zeta_source"] = _z_hl_disk if _z_hl_exists else None
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _make_restart_session_closer(
@@ -5237,6 +5247,7 @@ def prepare_isdf_and_wavefunctions(
 	V_qmunu = None
 	V_q_scr = None
 	V_q_hyb_sr = None
+	hl_zeta_source = None
 	zeta_backfilled = False
 	try:
 		if not cfg.restart:
@@ -5257,6 +5268,7 @@ def prepare_isdf_and_wavefunctions(
 		        state_out=_isdf_extra)
 		V_q_scr = _isdf_extra.get("V_q_scr") if _split_v_scr else None
 		V_q_hyb_sr = _isdf_extra.get("V_q_hyb_sr")
+		hl_zeta_source = _isdf_extra.get("hl_zeta_source")
 		zeta_backfilled = bool(_isdf_extra.get("zeta_backfilled", False))
 		if _restart_sessions:
 			_v_val_s = getattr(V_qmunu, "values", V_qmunu)
@@ -5346,6 +5358,11 @@ def prepare_isdf_and_wavefunctions(
 	except BaseException as _exc:
 		_session_error = _exc
 		clear_screened_coulomb()
+		if hl_zeta_source is not None and hasattr(hl_zeta_source, "close"):
+			try:
+				hl_zeta_source.close()
+			except BaseException as _cleanup_exc:
+				log.debug("error unwind: hl_zeta_source.close() failed: %s", _cleanup_exc)
 		from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
 		for _v_err in (
 			V_qmunu,
@@ -5395,6 +5412,7 @@ def prepare_isdf_and_wavefunctions(
 		wf_binding_transverse=transverse_basis_binding,
 		head_channel=head_channel,
 		photon_g0_vectors=photon_g0_vectors,
+		hl_zeta_source=hl_zeta_source,
 		close_restart_sessions=_close_restart,
 	)
 

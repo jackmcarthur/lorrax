@@ -383,7 +383,7 @@ def _estimate_resident_peak(
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     n_q_i = max(1, int(n_q))
-    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
+    is_ppm = (mode_s == "gn_ppm")
     M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
     QM = float(n_q_i) * M
     F = max(0.0, float(F_bytes))
@@ -503,10 +503,8 @@ def screening_host_staging_plan(
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     mode_s = str(getattr(mode, "value", mode)).strip().lower()
-    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
+    is_ppm = (mode_s == "gn_ppm")
     n_q_i = max(1, int(n_q))
-    if mode_s == "hl_ppm" and nk_full is not None:
-        n_q_i = max(n_q_i, int(nk_full))
     F = max(0.0, float(F_bytes))
     budget = max(0.0, float(budget_bytes))
     ctx = max(0.0, float(contexts_bytes))
@@ -866,8 +864,8 @@ def screening_host_staging_plan_for_run(
                  if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
                  else nk_full)
         n_mu = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
-    # HL-PPM probe screening and pole fit run on the full BZ (nq_probe = nk_full).
-    n_q = max(n_q_v, nk_full) if mode_s == "hl_ppm" else n_q_v
+    # True G-space f-sum-rule HL-PPM runs static screening on the IBZ q-wedge (same n_q as V).
+    n_q = n_q_v
 
     from file_io.commit_state import agreed_path_exists
 
@@ -1342,8 +1340,9 @@ def screening_requests_for(
         return [static, ScreeningRequest(
             omega_ry=1j * float(config.ppm.omega_p), role="probe")]
     if mode is ComputeMode.HL_PPM:
-        return [static, ScreeningRequest(
-            omega_ry=complex(float(config.ppm.omega_p), 0.0), role="probe")]
+        # True G-space f-sum-rule HL-PPM derives plasmon frequencies from static
+        # epsinv(q, 0) and valence rho(G-G'); only static W(0) is needed.
+        return [static]
     if mode.is_pole_route or mode is ComputeMode.CD:
         # Tangential builds its shared-pole bank directly; CD streams W(z)
         # on the fly inside gw.cd.sigma. Neither uses discrete PPM requests.

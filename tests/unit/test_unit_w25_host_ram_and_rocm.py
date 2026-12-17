@@ -721,13 +721,17 @@ def test_w25_unfold_1q_packed_row_nontrivial_sym_and_trs_false_disk_v(monkeypatc
         assert err < 1e-13, f"q_full={q_full} (parent={p_idx}, sym={int(V_ibz.sym_idx[q_full])}) err={err}"
     assert nontrivial_count > 0
 
-    # 2. End-to-end HL-PPM (full-BZ probe Dyson) with IBZ q_storage="ibz" disk_backed_v + trs=False!
+    # 2. End-to-end real-axis full-BZ probe Dyson with IBZ q_storage="ibz" disk_backed_v + trs=False!
     tensors_h5 = tmp_path / "isdf_notrs_hl_diskv.h5"
     _write_v_qmunu_h5(tensors_h5, V_ibz, ibz_fx["meta"], mesh, tag_ibz=True)
     cfg_hl = _make_gn_ppm_config(write_restart_tensors=True)
     cfg_hl.compute_mode = ComputeMode.HL_PPM
     cfg_hl.ppm = dataclasses.replace(cfg_hl.ppm, model="hl", omega_p=10.0)
-    reqs_hl = screening_requests_for(ComputeMode.HL_PPM, cfg_hl)
+    from gw.screening import ScreeningRequest
+    reqs_hl = [
+        ScreeningRequest(omega_ry=0.0 + 0.0j, role="static"),
+        ScreeningRequest(omega_ry=complex(float(cfg_hl.ppm.omega_p), 0.0), role="probe"),
+    ]
     base_plan = ScreeningHostStagingPlan(
         mode="host_staged", dyson_tier=2, disk_backed_w0=False, reason="test_hl_ram",
         resident_peak_bytes=0.0, staged_peak_bytes=0.0, dyson_t2_bytes=0.0,

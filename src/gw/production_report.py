@@ -182,7 +182,7 @@ def method_rows(config) -> list[tuple[str, str]]:
             else:
                 suffix = {
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
-                    "hl_ppm": f"HL-PPM; z = 0, {omega_p:.2f} eV",
+                    "hl_ppm": "HL-PPM; z = 0 + G-space f-sum rule",
                     "cohsex": "static z = 0",
                     "tangential": "tangential pole model",
                 }.get(mode, mode)
@@ -380,7 +380,15 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
             f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
             src("compute_mode", "cd_imaginary_nodes", "cd_knot_step_ev"),
         ))
-    elif mode in ("gn_ppm", "hl_ppm") and ppm is not None:
+    elif mode == "hl_ppm" and ppm is not None:
+        from gw.hl_ppm import HL_PPM_DEFAULT_N_POLES
+        inv = getattr(ppm, "invalid_mode", "static_limit")
+        rows.append(ParameterRow(
+            "HL-PPM f-sum",
+            f"G-space f-sum rule ({HL_PPM_DEFAULT_N_POLES} shared poles -> ISDF), invalid={inv}",
+            src("compute_mode", "ppm_invalid_mode"),
+        ))
+    elif mode == "gn_ppm" and ppm is not None:
         wp = getattr(ppm, "omega_p", None)
         inv = getattr(ppm, "invalid_mode", "static_cohsex")
         if wp is not None:
@@ -2757,8 +2765,7 @@ class GWProductionReport(ProductionReport):
                                     if not allowed else "symmetric completion")
                     + ", in its own pass")
         if mode == "hl_ppm":
-            return ("HL probe: real-axis completion"
-                    + ("; the broken-time-reversal limitation is kept" if not allowed else ""))
+            return "HL-PPM: static W(0) + G-space f-sum rule (Hermitian; TRS-agnostic)"
         return None
 
     def bands(self, *, config, wfn, band_slices, zeta_ranges,
