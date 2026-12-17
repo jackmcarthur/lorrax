@@ -665,6 +665,7 @@ def scan_unbucketed_room_in_cache_keys(
 
 _SCRATCH_DIR_OWNERS = frozenset({
     "src/common/collectives.py",
+    "src/common/q_store.py",
     "src/common/q_sweep.py",
     "src/file_io/_rank_local_scratch.py",
     "src/file_io/_slab_io_contig.py",
@@ -1053,6 +1054,7 @@ def check_leading_response_directions_face_strip(
 
 _Q_SWEEP_OWNERS = frozenset({
     "src/common/collectives.py",
+    "src/common/q_store.py",
     "src/common/q_sweep.py",
 })
 

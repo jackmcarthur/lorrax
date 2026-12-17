@@ -55,6 +55,7 @@ ROOT = Path(__file__).resolve().parents[2]
 _CANONICAL_SPILL_OWNER = "src/common/collectives.py"
 _CANONICAL_SPILL_OWNERS = frozenset({
     "src/common/collectives.py",
+    "src/common/q_store.py",
     "src/common/q_sweep.py",
 })
 

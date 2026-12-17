@@ -5361,6 +5361,8 @@ _HOST_GATHER_SKIP_FILES = frozenset({
     "aot_memory.py",
     "commit_state.py",
     "memory.py",
+    "q_store.py",
+    "stage_plan.py",
 })
 
 
