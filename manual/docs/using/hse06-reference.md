@@ -33,7 +33,7 @@ calculation = 'nscf',  nbnd = 1200,  diagonalization = 'david',  diago_full_acc 
 export OMP_NUM_THREADS=8 OMP_PLACES=threads OMP_PROC_BIND=spread
 export EXX_BLOCK_MB=128 EXX_FUSE=1
 srun -N1 -n4 -c32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=single:1 pw.x -nk 4 -in nscf.in
-module load lorrax/1.0 && lorrax qe2wfn
+module load lorrax && lorrax qe2wfn
 ```
 
 Use `--gpu-bind=single:1` for `pw.x` only; `lorrax gw` binds GPUs automatically. Budget **~10% extra bands** above your GW cutoff, because QE's pass-2 ACE projector omits higher states and pushes the top ~10% upward (up to 50 meV on 400-band NiO). Keep QE symmetries on—QE drops time reversal automatically on magnetic noncollinear HSE06—and convert `<prefix>.save/` to `WFN.h5` and `data-file-schema.xml` with [`lorrax qe2wfn`](../utilities/qe2wfn.md).

@@ -11,7 +11,7 @@ In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0
+module load lorrax
 
 lorrax qe2wfn   # MoS2.save/ -> WFN.h5 (0.73 GB) + data-file-schema.xml
 ```
@@ -160,7 +160,7 @@ srun -N 1 -n 4 --gpus-per-node=4 lorrax bsemat -i lorrax_bgw_export.in   # write
 
 ## 6. Measured Perlmutter timings {: #timings }
 
-Measured on one Perlmutter GPU node (**4×A100-80GB**, `module load lorrax/1.0`):
+Measured on one Perlmutter GPU node (**4×A100-80GB**, `module load lorrax`):
 
 | Stage | Total runtime | Physics compute | Peak GPU |
 |---|---:|---:|---:|
@@ -175,4 +175,4 @@ Measured on one Perlmutter GPU node (**4×A100-80GB**, `module load lorrax/1.0`)
 
 ¹ Includes 43.5 s for one-time inline preprocessing (`interp_points.dat` + `onebody.h5`) and 10.8 s of GW compute (excluding cold JAX compile). Un-downfolded $30^2\times 1$ BSE takes 134.5 s (120.7 s compute, 5.48 GB/GPU).
 
-The archived 2026 BerkeleyGW workshop `6a-SOC` parity overlay ([Phys. Rev. B **106**, 115127 (2022)](https://doi.org/10.1103/PhysRevB.106.115127)) remains under [`examples/MoS2_SOC_2026/results/`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results).
+The archived 2026 BerkeleyGW workshop `6a-SOC` parity overlay ([Phys. Rev. B **106**, 115127 (2022)](https://doi.org/10.1103/PhysRevB.106.115127)) remains under [`examples/MoS2_SOC_2026/results/`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results). For short copy-ready setups covering metals, HSE06 starting points, QSGW, and `bse_ladder` screening, see [Metals, HSE06, and QSGW recipes](recipes.md).

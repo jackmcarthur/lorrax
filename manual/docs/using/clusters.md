@@ -16,7 +16,7 @@ Perlmutter Slurm template, GPU sizing, three-tier memory streaming, and measured
 #SBATCH -o slurm-%j.out
 
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0
+module load lorrax
 
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
 ```

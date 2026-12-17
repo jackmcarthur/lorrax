@@ -9,7 +9,7 @@ If you have access to `m4598` on NERSC Perlmutter, load the shared module—no b
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0.1                         # (or lorrax/1.0)
+module load lorrax                               # defaults to 1.0.1 (lorrax/1.0 aliases to 1.0.1)
 
 lorrax qe2wfn                                    # login node: *.save/ -> WFN.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # compute node: 1 rank per GPU

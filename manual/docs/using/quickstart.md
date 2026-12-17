@@ -11,7 +11,7 @@ On Perlmutter (`m4598` access), load the shared module:
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0
+module load lorrax
 ```
 
 Run `lorrax qe2wfn` on a login node; launch compute steps directly with `srun` on a **square number of GPUs** ($P = 1, 4, 9, 16, 25, \dots$, i.e. 1, 4, 9, … four-GPU Perlmutter nodes):
@@ -81,4 +81,4 @@ Every subcommand auto-discovers `lorrax.in` and reads `tmp/interactions.h5`. Bec
 
 ## 4. Sizing GPU memory {: #memory }
 
-Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `eqp_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps GW device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. Unlike GW, `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the fine mesh ($8 N_k^{\mathrm{fi}} N_{\mu_S}^2 / P$ bytes/GPU), so run `lorrax downfold` before large fine-grid BSEs ([BSE memory sizing](../drivers/bse/index.md#memory)). See [Running on clusters](clusters.md) and the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md).
+Inverting $\varepsilon_\bq$ distributes $N_\mu \times N_\mu$ `complex128` matrices ($16 N_\mu^2$ bytes each) across all $P$ GPUs. At `eqp_tolerance = 5.0` (5 meV), expect $N_\mu \approx 5 N_b$ for scalar wavefunctions or $\sim 3 N_b$ for two-component SOC. Automatic three-tier GPU → host → disk streaming keeps GW device memory scaling as $N_q^0$: finer $\bk$-grids add runtime and scratch disk rather than GPU HBM pressure. Unlike GW, `lorrax bse` keeps real `float64` $W_\bR$ GPU-resident across the fine mesh ($8 N_k^{\mathrm{fi}} N_{\mu_S}^2 / P$ bytes/GPU), so run `lorrax downfold` before large fine-grid BSEs ([BSE memory sizing](../drivers/bse/index.md#memory)). See [Running on clusters](clusters.md), the [MoS₂ SOC tutorial](../tutorials/mos2-soc.md), and the short [metals, HSE06, and QSGW recipes](../tutorials/recipes.md).
