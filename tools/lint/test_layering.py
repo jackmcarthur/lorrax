@@ -164,6 +164,8 @@ _L3_MODULES = frozenset({
     "runtime.launch_env",
     # the cross-process service and its one policy client
     "common.collectives", "centroid.distribution",
+    # unified 3-tier q-store & static up-front stage planner (L3 substrate)
+    "common.q_store", "common.stage_plan",
     # movement primitives.  Named, owned patterns — NOT generic ``shard_map``
     # wrappers, which is a refusal recorded in docs/architecture/layers.md.
     "common.contract_bands", "common.staged_reshard", "common.sharding_fit",

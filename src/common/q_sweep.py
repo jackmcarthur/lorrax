@@ -5,40 +5,43 @@ mu-batched V_q contraction, Coulomb wedge packing, tangential static W0,
 and MPA/PPM pole packing:
 
 * :func:`choose_q_batch_width` — room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD``
+  (delegated downhill to L3 :mod:`common.stage_plan`)
 * :func:`slice_face_q`, :func:`pad_face_q`, :func:`concat_face_q`,
   :func:`update_face_q`, :func:`copy_face_q` — cached zero-collective face-q programs
+  (delegated downhill to L3 :mod:`common.q_store`)
 * :func:`allocate_q_spill_output` — unified disk-vs-host spill policy + scratch resolution
-* :func:`staged_q_sweep` — unified 1-q / ``k*P`` sweep with F-vacation, session
-  management, full-chunk disk prefetch, tail-to-``P`` padding, PJRT 512 MiB
-  pinned-burst flush guard, donated-retry reload, and deadlock-immune cleanup.
+* :func:`staged_q_sweep` — unified 1-q / ``k*P`` sweep natively supporting
+  :class:`common.q_store.QStore` (``DeviceQStore``, ``HostQStore``, ``DiskQStore``,
+  ``Hdf5ReadOnlyQStore``, ``QStoreRowView``) as well as raw ``jax.Array``,
+  ``QHostSpill``, ``QDiskSpill``, and ``VSource`` inputs & outputs.
 """
 from __future__ import annotations
 
 import contextlib
-from functools import lru_cache
 import math
 
 import jax
-import jax.numpy as jnp
 import numpy as np
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import PartitionSpec as P
 
-from common import collectives, timing
+from common import collectives, q_store, stage_plan, timing
 
 _FACE_SPEC = P(None, "x", "y")
 _BATCH_SPEC = P(("x", "y"), None, None)
 
+# Share the exact warning-dedup set and canonical batch sizer with L3 stage_plan.
+_ZERO_ROOM_WARNED = stage_plan._ZERO_ROOM_WARNED
+choose_q_batch_width = stage_plan.choose_q_batch_width
+
 
 def _is_replicated_ragged(arr, mesh_xy) -> bool:
-    sh = getattr(arr, "sharding", None)
-    if not getattr(sh, "is_fully_replicated", False) or arr.ndim < 3:
-        return False
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    return bool((int(arr.shape[1]) % px) or (int(arr.shape[2]) % py))
+    return q_store._is_replicated_ragged(arr, mesh_xy)
 
 
 def is_writable_q_spill(obj) -> bool:
-    """True when ``obj`` is a writable :class:`QSpillBase` (not a read-only row view)."""
+    """True when ``obj`` is a writable spill container or non-device writable :class:`QStore`."""
+    if q_store.is_q_store(obj):
+        return bool(obj.writable and obj.tier != "device")
     return bool(
         collectives.is_q_spill(obj)
         and not hasattr(obj, "_backing")
@@ -57,226 +60,54 @@ def writer_d2h_done_on_submit(writer) -> bool:
     return bool(getattr(pw, "d2h_done_on_submit", False)) if pw is not None else False
 
 
-_ZERO_ROOM_WARNED: set[tuple] = set()
-
-
-def choose_q_batch_width(
-    n_q: int,
-    n_ext: int,
-    mesh_xy,
-    room_bytes: float,
-    *,
-    matrices_per_q: float = 6.0,
-    op: str | None = None,
-    dtype=np.complex128,
-    allow_batch_reshard: bool = True,
-    force_1q: bool = False,
-    max_mult: int = 16,
-    room_fraction: float = 0.25,
-    max_stage_bytes: int | None = None,
-    stage: str | None = None,
-) -> int:
-    """Choose room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD`` staged sweeps.
-
-    Allows a single parallel layer ``B_q = P`` when ``n_q`` fills at least half
-    of a large mesh (``P >= 9`` and ``n_q >= P // 2``, e.g. ``Q = 15, P = 16``),
-    while keeping ``n_q < P`` serial at ``P = 4`` and respecting ``force_1q`` /
-    ``allow_batch_reshard=False``.
-    """
-    if force_1q or not allow_batch_reshard:
-        return 1
-    if float(room_bytes) <= 0.0:
-        stage_lbl = str(stage or op or "q_sweep")
-        key = (stage_lbl, int(n_q), int(n_ext))
-        if key not in _ZERO_ROOM_WARNED:
-            _ZERO_ROOM_WARNED.add(key)
-            if int(jax.process_index()) == 0:
-                import logging
-                logging.getLogger("lorrax.common.q_sweep").warning(
-                    "  [q_sweep] %s: room_bytes=%.2f GB <= 0; forcing 1-q serial fallback (n_q=%d, n=%d)",
-                    stage_lbl, float(room_bytes) / 1e9, int(n_q), int(n_ext),
-                )
-        return 1
-    n_q_i = max(1, int(n_q))
-    n_i = int(n_ext)
-    if isinstance(mesh_xy, (int, np.integer)):
-        p = max(1, int(mesh_xy))
-    else:
-        p = max(1, int(mesh_xy.size))
-        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-        if n_i % px != 0 or n_i % py != 0:
-            return 1
-    if op is not None and p <= 1:
-        return 1
-    min_q = 2 if p == 1 else min(p, max(4, p // 2))
-    if n_q_i < min_q:
-        return 1
-
-    dt = np.dtype(dtype)
-    mat_bytes = float(n_i) * float(n_i) * float(dt.itemsize)
-    tile = mat_bytes / float(p)
-    budget = float(room_fraction) * float(room_bytes)
-
-    if op is not None:
-        from distrib_la import analytic_op_bytes
-        single_ws = float(analytic_op_bytes(str(op), n_i, dt))
-        per_k = single_ws + float(matrices_per_q) * mat_bytes
-        if per_k <= 0.0 or budget < per_k:
-            return 1
-        k_fit = int(budget // per_k)
-        k_q = max(1, n_q_i // p)
-        k = min(int(max_mult), k_fit, k_q)
-        if max_stage_bytes is not None:
-            k = min(k, max(1, int(max_stage_bytes) // max(1, int(mat_bytes))))
-        if k < 1:
-            return 1
-        return (1 << (k.bit_length() - 1)) * p
-
-    whole_ws = 2.0 * mat_bytes
-    min_b = p if p > 1 else 2
-    if float(matrices_per_q) * float(min_b) * tile + whole_ws > budget:
-        return 1
-    max_b = int((budget - whole_ws) // max(1.0, float(matrices_per_q) * tile))
-    if p == 1:
-        k = min(int(max_mult), max_b, n_q_i)
-        return (1 << (k.bit_length() - 1)) if k >= 2 else 1
-    k_q = max(1, n_q_i // p)
-    k = min(int(max_mult), max_b // p, k_q)
-    if max_stage_bytes is not None:
-        k = min(k, max(1, int(max_stage_bytes) // max(1, int(mat_bytes))))
-    if k < 1:
-        return 1
-    return (1 << (k.bit_length() - 1)) * p
-
-
-@lru_cache(maxsize=64)
 def _slice_face_q_program(mesh_xy, width: int, replicated: bool = False):
-    w_i = int(width)
     spec = P() if replicated else _FACE_SPEC
-
-    def _local(arr, q0):
-        return jax.lax.dynamic_slice_in_dim(arr, q0, w_i, axis=0)
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=(spec, P()), out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
-    )
+    return q_store._slice_q_program(mesh_xy, spec, int(width))
 
 
 def slice_face_q(arr, q0: int, width: int, mesh_xy):
     """Cached zero-comm axis-0 slice ``arr[q0:q0 + width]`` on ``P(None, 'x', 'y')``."""
-    rep = _is_replicated_ragged(arr, mesh_xy)
-    q0_dev = collectives.device_put_process_local_cached(np.int32(q0), NamedSharding(mesh_xy, P()))
-    return _slice_face_q_program(mesh_xy, int(width), rep)(arr, q0_dev)
+    return q_store.slice_q_span(arr, q0, width, mesh_xy)
 
 
-@lru_cache(maxsize=64)
 def _pad_face_q_program(mesh_xy, pad_n: int, mode: str, replicated: bool = False):
-    p_i = int(pad_n)
     spec = P() if replicated else _FACE_SPEC
-    if mode not in ("zero", "edge"):
-        raise ValueError(f"pad_face_q: unsupported mode {mode!r}; expected 'zero' or 'edge'")
-
-    def _local(arr):
-        pad_w = ((0, p_i),) + ((0, 0),) * (arr.ndim - 1)
-        return jnp.pad(arr, pad_w, mode=("constant" if mode == "zero" else "edge"))
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
-    )
+    return q_store._pad_q_program(mesh_xy, spec, int(pad_n), str(mode))
 
 
 def pad_face_q(arr, target_b: int, mesh_xy, *, mode: str = "zero"):
     """Cached zero-comm axis-0 padding of ``arr`` to ``target_b`` (``'zero'`` or ``'edge'``)."""
-    pad_n = int(target_b) - int(arr.shape[0])
-    if pad_n <= 0:
-        return arr
-    return _pad_face_q_program(mesh_xy, pad_n, str(mode), _is_replicated_ragged(arr, mesh_xy))(arr)
+    return q_store.pad_q_array(arr, target_b, mesh_xy, mode=mode)
 
 
-@lru_cache(maxsize=16)
 def _copy_face_q_program(mesh_xy, replicated: bool = False):
     spec = P() if replicated else _FACE_SPEC
-    return jax.jit(
-        jax.shard_map(lambda a: jnp.copy(a), mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
-    )
+    return q_store._copy_q_program(mesh_xy, spec)
 
 
 def copy_face_q(arr, mesh_xy):
     """Cached zero-comm sharded copy of a face-q array on ``P(None, 'x', 'y')``."""
-    return _copy_face_q_program(mesh_xy, _is_replicated_ragged(arr, mesh_xy))(arr)
+    return q_store.copy_q_array(arr, mesh_xy)
 
 
-@lru_cache(maxsize=16)
 def _update_face_q_program(mesh_xy, replicated: bool = False):
     spec = P() if replicated else _FACE_SPEC
-
-    def _local(arr, sl, q0):
-        return jax.lax.dynamic_update_slice_in_dim(arr, sl, q0, axis=0)
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=(spec, spec, P()), out_specs=spec, check_vma=False),
-        donate_argnums=(0,),
-        out_shardings=NamedSharding(mesh_xy, spec),
-    )
+    return q_store._update_q_program(mesh_xy, spec)
 
 
 def update_face_q(arr, slice_q, q0: int, mesh_xy):
     """Cached donated in-place axis-0 update ``arr[q0:q0 + w] = slice_q`` on ``P(None, 'x', 'y')``."""
-    rep = _is_replicated_ragged(arr, mesh_xy)
-    q0_dev = collectives.device_put_process_local_cached(np.int32(q0), NamedSharding(mesh_xy, P()))
-    return _update_face_q_program(mesh_xy, rep)(arr, slice_q, q0_dev)
+    return q_store.update_q_span(arr, slice_q, q0, mesh_xy)
 
 
-@lru_cache(maxsize=32)
 def _concat_face_q_program(mesh_xy, n_parts: int, replicated: bool = False):
-    del n_parts
     spec = P() if replicated else _FACE_SPEC
-
-    def _local(*parts):
-        return jnp.concatenate(parts, axis=0)
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
-    )
+    return q_store._concat_q_program(mesh_xy, spec, int(n_parts))
 
 
 def concat_face_q(parts, mesh_xy, *, release_parts: bool = False):
     """Cached sharded axis-0 concatenation of face-q arrays (fan-in bounded to <= 16 args)."""
-    cur = list(parts)
-    if not cur:
-        raise ValueError("concat_face_q requires at least one array")
-    rep = _is_replicated_ragged(cur[0], mesh_xy)
-    if len(cur) == 1:
-        return cur[0] if release_parts else _copy_face_q_program(mesh_xy, rep)(cur[0])
-    owns_cur = bool(release_parts)
-    while len(cur) > 1:
-        nxt: list = []
-        try:
-            for i in range(0, len(cur), 16):
-                grp = cur[i : i + 16]
-                if len(grp) == 1:
-                    nxt.append(grp[0])
-                    continue
-                merged = _concat_face_q_program(mesh_xy, len(grp), rep)(*grp)
-                if owns_cur:
-                    for el in grp:
-                        if el is not merged:
-                            collectives.release_host_spill(el)
-                nxt.append(merged)
-        except BaseException:
-            for el in nxt:
-                collectives.release_host_spill(el)
-            if owns_cur:
-                for el in cur:
-                    collectives.release_host_spill(el)
-            raise
-        cur = nxt
-        owns_cur = True
-    return cur[0]
+    return q_store.concat_q_arrays(parts, mesh_xy, release_parts=release_parts)
 
 
 def allocate_q_spill_output(
@@ -292,10 +123,23 @@ def allocate_q_spill_output(
     scratch_dir: str | None = None,
     tag: str = "qspill",
     preallocate: bool = False,
+    as_q_store: bool = False,
+    tier: str | None = None,
 ):
-    """Allocate a :class:`QDiskSpill` or :class:`QHostSpill` via unified 3-tier policy."""
+    """Allocate a :class:`QDiskSpill`, :class:`QHostSpill`, or :class:`QStore` via unified 3-tier policy."""
     shape_t = tuple(int(s) for s in shape)
     dt = np.dtype(dtype)
+    if tier is not None:
+        hints = (
+            tuple(source_hint) if isinstance(source_hint, (tuple, list))
+            else ((source_hint,) if source_hint is not None else ())
+        )
+        sdir = collectives.resolve_scratch_dir(scratch_dir, *hints)
+        store = q_store.allocate_q_store(
+            shape_t, dt, sharding, tier=tier, scratch_dir=sdir, tag=str(tag), preallocate=bool(preallocate),
+        )
+        return store if as_q_store else store.raw
+
     mesh = getattr(sharding, "mesh", None)
     ranks = max(1, int(mesh.size)) if mesh is not None else 1
     if qm_bytes is None:
@@ -329,16 +173,21 @@ def allocate_q_spill_output(
             else ((source_hint,) if source_hint is not None else ())
         )
         sdir = collectives.resolve_scratch_dir(scratch_dir, *hints)
-        return collectives.allocate_q_disk_spill(
+        spill = collectives.allocate_q_disk_spill(
             shape_t, dt, sharding, scratch_dir=sdir, tag=str(tag),
         )
-    return collectives.allocate_q_host_spill(
+        return q_store.wrap_q_store(spill) if as_q_store else spill
+    spill = collectives.allocate_q_host_spill(
         shape_t, dt, sharding, preallocate=bool(preallocate),
     )
+    return q_store.wrap_q_store(spill) if as_q_store else spill
 
 
 def _prefetch_chunk(inp, next_qs: list[int]) -> None:
     if inp is None or not next_qs:
+        return
+    if q_store.is_q_store(inp):
+        inp.prefetch(next_qs)
         return
     base = getattr(inp, "_source", inp)
     base = getattr(base, "_backing", base)
@@ -363,6 +212,13 @@ def _read_input_chunk(inp, q_chunk: list[int], mesh_xy):
         return None, False
     qn = len(q_chunk)
     is_contig = (qn == 1) or (q_chunk == list(range(q_chunk[0], q_chunk[0] + qn)))
+    if q_store.is_q_store(inp):
+        if is_contig:
+            arr = inp.get_device(q_chunk[0], q_chunk[-1] + 1, mesh_xy=mesh_xy)
+            owned = (not inp.is_resident) or (arr is not inp.raw)
+            return arr, owned
+        parts = [inp.get_device(q_i, q_i + 1, mesh_xy=mesh_xy) for q_i in q_chunk]
+        return concat_face_q(parts, mesh_xy, release_parts=True), True
     if hasattr(inp, "read_q_span"):
         if is_contig:
             arr = inp.read_q_span(q_chunk[0], q_chunk[-1] + 1, mesh_xy)
@@ -382,7 +238,17 @@ def _read_input_chunk(inp, q_chunk: list[int], mesh_xy):
 
 
 def _release_input_chunk(inp, q_chunk: list[int]) -> None:
-    if inp is None or not collectives.is_q_spill(inp):
+    if inp is None:
+        return
+    if q_store.is_q_store(inp):
+        qn = len(q_chunk)
+        if qn == 1 or q_chunk == list(range(q_chunk[0], q_chunk[0] + qn)):
+            inp.release_slot(q_chunk[0], q_chunk[-1] + 1)
+        else:
+            for q_i in q_chunk:
+                inp.release_slot(q_i, q_i + 1)
+        return
+    if not collectives.is_q_spill(inp):
         return
     qn = len(q_chunk)
     if qn == 1 or q_chunk == list(range(q_chunk[0], q_chunk[0] + qn)):
@@ -404,6 +270,26 @@ def _trim_if_padded(arr, qn: int, target_b: int, mesh_xy):
     if trimmed is not arr:
         collectives.release_host_spill(arr)
     return trimmed
+
+
+def _is_disk_output(obj) -> bool:
+    if obj is None:
+        return False
+    if q_store.is_q_store(obj):
+        return bool(obj.tier == "disk" and obj.writable)
+    return bool(collectives.is_disk_spill(obj))
+
+
+def _raw_disk_spill(obj):
+    return obj.raw if q_store.is_q_store(obj) else obj
+
+
+def _needs_async_host_writer(obj) -> bool:
+    if obj is None:
+        return False
+    if q_store.is_q_store(obj):
+        return bool(obj.tier != "device")
+    return True
 
 
 def staged_q_sweep(
@@ -441,7 +327,8 @@ def staged_q_sweep(
     outputs_t = tuple(outputs)
     n_outs = len(outputs_t)
     consume_set = frozenset(int(i) for i in consume_inputs)
-    disk_outs = [o for o in outputs_t if o is not None and collectives.is_disk_spill(o)]
+    disk_outs = [o for o in outputs_t if _is_disk_output(o)]
+    raw_disk_outs = [_raw_disk_spill(o) for o in disk_outs]
 
     max_slice_bytes = 0
     for obj in inputs_t + outputs_t:
@@ -479,12 +366,12 @@ def staged_q_sweep(
                     stack.enter_context(inp.open_session(q_order=q_list))
 
             if async_writer is not None:
-                for ds in disk_outs:
+                for ds in raw_disk_outs:
                     if hasattr(async_writer, "register_disk_spill"):
                         async_writer.register_disk_spill(ds)
                 writer = async_writer
-            elif any(o is not None for o in outputs_t):
-                writer = stack.enter_context(collectives.AsyncQHostWriter(disk_spills=disk_outs))
+            elif any(_needs_async_host_writer(o) for o in outputs_t):
+                writer = stack.enter_context(collectives.AsyncQHostWriter(disk_spills=raw_disk_outs))
             else:
                 writer = None
 
@@ -608,10 +495,19 @@ def staged_q_sweep(
                                 out_list[oi] = None
                                 if out_spill is not None and out_arr is not None:
                                     with _tsec("d2h"):
-                                        writer.submit(
-                                            out_spill, pos_chunk[0], out_arr,
-                                            delete=True, overlap=bool(overlap_d2h),
-                                        )
+                                        if q_store.is_q_store(out_spill):
+                                            out_spill.put_device(
+                                                pos_chunk[0],
+                                                out_arr,
+                                                delete=True,
+                                                writer=None if out_spill.tier == "device" else writer,
+                                                overlap=bool(overlap_d2h),
+                                            )
+                                        else:
+                                            writer.submit(
+                                                out_spill, pos_chunk[0], out_arr,
+                                                delete=True, overlap=bool(overlap_d2h),
+                                            )
                                 elif out_arr is not None:
                                     collectives.release_host_spill(out_arr)
                     except BaseException:
@@ -633,7 +529,10 @@ def staged_q_sweep(
                     with _tsec("d2h"):
                         writer.flush()
                 for ds in disk_outs:
-                    if not getattr(ds, "closed", False):
+                    if q_store.is_q_store(ds):
+                        if not ds.is_deleted():
+                            ds.flush(agree=True)
+                    elif not getattr(ds, "closed", False):
                         ds.flush(agree=True)
                 if prog is not None:
                     prog.finish()
@@ -644,7 +543,9 @@ def staged_q_sweep(
     except BaseException:
         if cleanup_outputs_on_error:
             for o in outputs_t:
-                if o is not None and collectives.is_q_spill(o):
+                if q_store.is_q_store(o):
+                    o.release()
+                elif o is not None and collectives.is_q_spill(o):
                     collectives.release_host_spill(o)
         raise
 
