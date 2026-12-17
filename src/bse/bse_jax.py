@@ -653,27 +653,64 @@ def _preview_lanczos(
     # Run Haydock BEFORE rank-0 root/spectrum file writes so peer ranks do not
     # sit idle waiting at Haydock's first collective while rank 0 writes .dat files.
     haydock_files = []
+    haydock_steps_done = 0
     if haydock is not None:
         # ε₂(ω) by the Haydock recursion on THIS payload: the loaded bundle,
         # the eigensolve's W_R (keep_W_R) and the same matvec, so the second
         # process's startup, load (htransform + densify on kgrid_fine), W
         # transform and compiles are not paid again.
+        import numpy as np
         from .absorption_common import (build_dipole_vector_bse,
                                         polarization_directions, project_dipoles)
-        from .absorption_haydock import haydock_coefficients, write_haydock_outputs
+        from .absorption_haydock import (HAYDOCK_DEFAULT_TOL, haydock_coefficients,
+                                         write_haydock_outputs)
         from .bse_window import _parse_wfn_path
         directions, labels = polarization_directions(
             haydock["polarization"], _parse_wfn_path(input_file), wfn=wfn)
+        hay_terminator = bool(haydock.get("terminator", True))
+        hay_tol = float(haydock.get("tol", HAYDOCK_DEFAULT_TOL))
+        hay_max_iter = int(haydock["n_iter"])
+        omegas_hay_ry = (
+            np.linspace(
+                float(haydock["omega_min_ev"]),
+                float(haydock["omega_max_ev"]),
+                int(haydock["n_omega"]),
+            )
+            / RYD_TO_EV
+        )
+        eta_hay_ry = float(haydock["eta_ev"]) / RYD_TO_EV
         with manual_stage(n_stages, n_stages, "Haydock absorption",
                           name="bse.haydock") as _hay:
-            stage_row("recursion", f"{len(labels)} block(s) "
-                                   f"({' '.join(labels)}) x "
-                                   f"{int(haydock['n_iter'])} steps on the "
-                                   f"eigensolve's payload")
+            stage_row(
+                "recursion",
+                f"{len(labels)} block(s) ({' '.join(labels)}) x <= {hay_max_iter} steps "
+                f"(tol {hay_tol:g}, terminator {'on' if hay_terminator else 'off'}) "
+                f"on the eigensolve's payload",
+            )
             d_block = project_dipoles(build_dipole_vector_bse(
                 d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad), directions)
-            alphas, betas, norms = haydock_coefficients(
-                data, mesh_xy, d_block, int(haydock["n_iter"]))
+            alphas, betas, norms, hay_info = haydock_coefficients(
+                data, mesh_xy, d_block, hay_max_iter,
+                omegas_Ry=omegas_hay_ry, eta_Ry=eta_hay_ry,
+                tol=hay_tol, terminator=hay_terminator, return_info=True)
+            haydock_steps_done = int(hay_info["steps_done"])
+            stage_row("convergence", str(hay_info["summary"]))
+            hay_meta = {
+                "haydock_max_iter": hay_max_iter,
+                "haydock_converged": bool(hay_info["converged"]),
+                "haydock_stop_reason": str(hay_info["reason"]),
+                "haydock_tol": hay_tol,
+                "haydock_max_rel_diff": (
+                    float("nan") if hay_info["max_rel_diff"] is None
+                    else float(hay_info["max_rel_diff"])
+                ),
+            }
+            if data["densified"]:
+                hay_meta.update({
+                    "dipole_route": data["dipoles"]["route"],
+                    "dipole_source": data["dipoles"]["source"],
+                    "dipole_on_grid_rel": data["dipoles"]["on_grid_rel"],
+                })
             haydock_files = write_haydock_outputs(
                 out_prefix=haydock["out_prefix"], directions=directions,
                 labels=labels, alphas=alphas,
@@ -684,13 +721,11 @@ def _preview_lanczos(
                 omega_min_eV=haydock["omega_min_ev"],
                 omega_max_eV=haydock["omega_max_ev"],
                 n_omega=int(haydock["n_omega"]), no_eps1=haydock["no_eps1"],
-                n_iter=int(haydock["n_iter"]),
-                metadata=({"dipole_route": data["dipoles"]["route"],
-                           "dipole_source": data["dipoles"]["source"],
-                           "dipole_on_grid_rel": data["dipoles"]["on_grid_rel"]}
-                          if data["densified"] else None))
-            _hay.result(f"{haydock['out_prefix']}.h5, eta "
-                        f"{haydock['eta_ev']:.4f} eV")
+                n_iter=haydock_steps_done,
+                terminator=hay_terminator,
+                metadata=hay_meta)
+            _hay.result(f"{haydock['out_prefix']}.h5, {haydock_steps_done}/{hay_max_iter} steps, "
+                        f"eta {haydock['eta_ev']:.4f} eV")
 
     # Every root, in BerkeleyGW's own files (with its dipoles when computed).
     # Per-transition ASCII ``eigenvalues*_noeh.dat`` is opt-in via
@@ -755,7 +790,7 @@ def _preview_lanczos(
             complete_ev=float(energies_ev.max()) if energies_ev.size else float("nan"),
             haydock_files=haydock_files,
             haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
-            haydock_steps=(haydock or {}).get("n_iter", 0))
+            haydock_steps=haydock_steps_done if haydock_steps_done else (haydock or {}).get("n_iter", 0))
 
         _win_extra = (
             (("band window", f"{n_val_eff}v x {n_cond_eff}c (widened from {int(n_val)}v x {int(n_cond)}c "
@@ -983,13 +1018,15 @@ def _settings_parser():
     parser.add_argument("--haydock-n-spin", type=int, default=1)
     parser.add_argument("--haydock-no-eps1", action="store_true")
     parser.add_argument("--haydock-out-prefix", default="absorption_haydock")
+    parser.add_argument("--haydock-terminator", action="store_true")
+    parser.add_argument("--haydock-tol", type=float, default=1.0e-3)
     parser.add_argument("--eqp", type=str, default=None)
     parser.add_argument("--qp-rotations", default=None)
     parser.add_argument("--n-occ", type=int, default=None)
     parser.add_argument("--degeneracy-check-override", action="store_true")
     # TDA (BerkeleyGW's default; full_bse opts out) and the screened kernel
     # (D + w V - W; local_fields = true drops W) are the defaults.
-    parser.set_defaults(tda=True, bse=True)
+    parser.set_defaults(tda=True, bse=True, haydock_terminator=True)
     parser.add_argument("--haydock", action="store_true")
     parser.add_argument("--number-iterations", type=int, default=None)
     parser.add_argument("--delta-frequency", type=float, default=None)
@@ -1043,6 +1080,8 @@ def _bse_keys() -> dict:
             "davidson_m_max": Key("davidson_m_max", "int"),
             "haydock": Key("haydock", "bool"),
             "number_iterations": Key("number_iterations", "int"),
+            "haydock_terminator": Key("haydock_terminator", "bool"),
+            "haydock_tol": Key("haydock_tol", "float"),
             "energy_resolution": Key("haydock_eta_ev", "float"),
             "omega_min_ev": Key("haydock_omega_min_ev", "float"),
             "omega_max_ev": Key("haydock_omega_max_ev", "float"),
@@ -1061,6 +1100,7 @@ _SHARED_KEYS = frozenset({
     "band_degeneracy", "degeneracy_check_override", "degeneracy_tol_ry",
     "dipole_file", "dipole_position_fix", "number_eigenvalues", "solver",
     "solver_max_iter", "davidson_tol_mev", "number_iterations",
+    "haydock_terminator", "haydock_tol",
     "energy_resolution", "omega_min_ev", "omega_max_ev", "delta_frequency", "no_eps1",
     "polarization", "lorentzian_broadening", "gaussian_broadening",
 })
@@ -1281,6 +1321,9 @@ def parse_args(argv=None):
                      "roots: it must be >= davidson_tol_mev")
     if args.haydock_iter < 0:
         parser.error("number_iterations must be > 0")
+    import math
+    if not math.isfinite(float(args.haydock_tol)) or float(args.haydock_tol) < 0.0:
+        parser.error("haydock_tol must be a finite number >= 0")
     if args.haydock_iter > 0:
         if not args.tda or args.dipole is None:
             parser.error("haydock = true runs the TDA Haydock recursion seeded "
@@ -1377,6 +1420,8 @@ def _haydock_settings(args) -> dict | None:
             "delta_ev": delta_ev,
             "n_omega": int(args.haydock_n_omega), "n_spin": int(args.haydock_n_spin),
             "no_eps1": bool(args.haydock_no_eps1),
+            "terminator": bool(getattr(args, "haydock_terminator", True)),
+            "tol": float(getattr(args, "haydock_tol", 1.0e-3)),
             "out_prefix": str(args.haydock_out_prefix)}
 
 

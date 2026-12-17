@@ -1580,7 +1580,8 @@ BSE_DECK_KEYS = (
     "trlan_m_max", "trlan_n_keep",
     "block_size", "lanczos_rtol", "lanczos_check_every", "lanczos_n_reorth",
     # spectrum (Haydock)
-    "haydock", "number_iterations", "energy_resolution", "omega_min_ev",
+    "haydock", "number_iterations", "haydock_terminator", "haydock_tol",
+    "energy_resolution", "omega_min_ev",
     "omega_max_ev", "delta_frequency", "no_eps1", "polarization", "lorentzian_broadening",
     "gaussian_broadening",
     # The KPM keys (kpm_*) and the FEAST keys (feast*, gmres_*) are retired and
