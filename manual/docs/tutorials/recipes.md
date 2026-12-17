@@ -132,11 +132,10 @@ Because LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + 
 
     # 1. GPU HSE06 SCF + NSCF with the shared QE 7.6 build (1 MPI rank & 1 k-pool per GPU)
     module load louiegroup_qe7.6_env
-    export OMP_NUM_THREADS=8 OMP_PLACES=threads OMP_PROC_BIND=spread
     export EXX_BLOCK_MB=128 EXX_FUSE=1
-    srun -N 1 -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=single:1 \
+    srun -N 1 -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
       pw.x -nk 4 -in scf.in
-    srun -N 1 -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=single:1 \
+    srun -N 1 -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
       pw.x -nk 4 -in nscf.in
 
     # 2. Convert and run LORRAX GW (no --gpu-bind=single:1 for lorrax)
@@ -147,7 +146,7 @@ Because LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + 
 
 **Practical advice:**
 
-- **QE GPU settings matter:** Always use `diagonalization = 'david'`, `EXX_BLOCK_MB=128 EXX_FUSE=1`, and `--gpu-bind=single:1` with `-nk` equal to your GPU count (never pass `--gpu-bind=single:1` to `lorrax`).
+- **QE GPU settings matter:** Always use `diagonalization = 'david'`, `EXX_BLOCK_MB=128 EXX_FUSE=1`, and `--gpu-bind=none` with `-nk` equal to your GPU count.
 - **Match $\bk$-grids and pad empty bands:** Keep identical `K_POINTS` between HSE06 SCF and NSCF so ACE projectors align, and request ~10% extra NSCF bands above `number_bands` so QE's pass-2 ACE shoulder stays above your GW window.
 - **Automatic head commutator:** On 796-band AFM-II NiO, upgrading $\mathbf{v}^{\mathrm{DFT}} \to \mathbf{v}^{\mathrm{hyb}}$ takes ~2.5 s, lifts $\varepsilon_0$ from $3.77$ to $4.73$, and shifts the $G_0W_0$ gap by $-0.106\;\text{eV}$. See the [Perlmutter QE 7.6 GPU guide](../using/qe-76-perlmutter.md) for `louiegroup_qe7.6_env` benchmarks/flags and [HSE06 references](../using/hse06-reference.md) for limits (insulators only, nonmagnetic SOC Kramers noise).
 
@@ -228,9 +227,7 @@ screening            = "bse_ladder"  # replaces default "rpa"
 restart              = "do_preprocessing"
 ```
 
-**Practical advice:** `restart = "do_preprocessing"` automatically builds `onebody.h5:/parallel_transport` and enables live QP velocity updates (`sc_head_update = "parallel_transport"`) for `QSGW-hat`. Vertex screening is substantially costlier than RPA—start with compact $\bk$-grids (e.g., `4×4×4` in 3D or `3×3×1` in 2D) and watch the per-block GMRES progress lines. On very coarse 2D grids where the DFT gap is smaller than the exciton binding energy, $G_0\hat{W}_0$ cleanly refuses at the negative-exciton passivity gate (`tangential_gram_valid`); use `QSGW-hat` or a denser $\bk$-grid.
-
 **Practical advice:**
 
-- **TRS certification is required:** Keep the QE SCF `*.save/` directory beside `WFN.h5` so LORRAX certifies global time-reversal symmetry (`bse_ladder` refuses broken-TRS magnets in 1.0).
-- **Expect higher cost than RPA:** `bse_ladder` solves a BSE resolvent at every irreducible $\bq$ and complex frequency, so start on a modest band window and scale up to 4 nodes (`-N 4 -n 16`) for production cells. See [Ladder vertex corrections](../theory/ladder-w.md) for formalism details.
+- **TRS certification is required:** Keep the QE SCF `*.save/` directory beside `WFN.h5` so LORRAX certifies global time-reversal symmetry (`bse_ladder` refuses broken-TRS magnets in 1.0). `restart = "do_preprocessing"` automatically builds `onebody.h5:/parallel_transport` and enables live QP velocity updates (`sc_head_update = "parallel_transport"`) for `QSGW-hat`.
+- **Expect higher cost than RPA:** `bse_ladder` solves a BSE resolvent at every irreducible $\bq$ and complex frequency, so start on compact $\bk$-grids (e.g., `4×4×4` in 3D or `3×3×1` in 2D) and scale up to 4 nodes (`-N 4 -n 16`) for production cells. On very coarse 2D grids where the DFT gap is smaller than the exciton binding energy, $G_0\hat{W}_0$ refuses cleanly at the negative-exciton passivity gate (`tangential_gram_valid`); use `QSGW-hat` or a denser $\bk$-grid. See [Ladder vertex corrections](../theory/ladder-w.md) for formalism details.
