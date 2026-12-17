@@ -338,9 +338,13 @@ def _preview_lanczos(
     # auto-detects valence by ``mean_enk < fermi_energy``; user-given
     # n_occ replaces that detection identically to _load_ring_subset.
     # We pass fermi_energy=0.0 (default) and rely on enk_full's reference.
+    run_eigensolve = int(n_eig) > 0
+    if not run_eigensolve:
+        write_eigs = None
     has_post_stage = (dipole_file is not None) or (write_eigs is not None)
-    n_stages = 2 + int(has_post_stage) + int(haydock is not None)
-    with manual_stage(1, n_stages, "Reading inputs and assembling BSE matvec",
+    n_stages = 1 + int(run_eigensolve) + int(has_post_stage) + int(haydock is not None)
+    _stage_idx = 1
+    with manual_stage(_stage_idx, n_stages, "Reading inputs and assembling BSE matvec",
                       name="bse.load") as stage:
         _t_load0 = time.perf_counter()
         data = load_bse_data_from_restart_sharded(
@@ -470,83 +474,96 @@ def _preview_lanczos(
         "Structure-preserving Davidson diagonalization" if full_davidson else
         "Dense full-BSE diagonalization"
     )
-    with manual_stage(2, n_stages, stage2_title,
-                      name="bse.eigensolve") as _sec:
-        n_phys_states = n_val_eff * n_cond_eff * nk
-        stage_row(
-            "problem",
-            f"{nc_pad}c x {nv_pad}v x {nk}k = {bse_dim} states (mesh {grid_x}x{grid_y})",
-        )
-        if full_davidson:
+    stopped = None
+    stability_rows = ()
+    if run_eigensolve:
+        _stage_idx += 1
+        with manual_stage(_stage_idx, n_stages, stage2_title,
+                          name="bse.eigensolve") as _sec:
+            n_phys_states = n_val_eff * n_cond_eff * nk
             stage_row(
-                "solver",
-                f"structure-preserving Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
-                f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV, "
-                f"{davidson_precond} precond (indefinite: {full_bse_instability})",
+                "problem",
+                f"{nc_pad}c x {nv_pad}v x {nk}k = {bse_dim} states (mesh {grid_x}x{grid_y})",
             )
-        elif not tda:
-            stage_row(
-                "solver",
-                f"dense full-BSE solve ({bse_dim} states, K z = omega Sigma z)",
+            if full_davidson:
+                stage_row(
+                    "solver",
+                    f"structure-preserving Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
+                    f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV, "
+                    f"{davidson_precond} precond (indefinite: {full_bse_instability})",
+                )
+            elif not tda:
+                stage_row(
+                    "solver",
+                    f"dense full-BSE solve ({bse_dim} states, K z = omega Sigma z)",
+                )
+            else:
+                stage_row(
+                    "solver",
+                    f"Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
+                    f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV "
+                    f"({davidson_precond} precond)",
+                )
+            eigenvalues, eigenvectors, _ = solve_bse_sharded(
+                data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
+                include_W=include_W, tda=tda,
+                davidson_m_max=davidson_m_max,
+                davidson_eps_shift_Ry=(1e-3 if davidson_eps_shift is None
+                                       else davidson_eps_shift),
+                davidson_precond=davidson_precond,
+                davidson_olsen=davidson_olsen,
+                davidson_tol_Ry=float(davidson_tol_mev) / (RYD_TO_EV * 1.0e3),
+                davidson_margin=int(davidson_margin),
+                davidson_margin_tol_Ry=(None if davidson_margin_tol_mev is None else
+                                        float(davidson_margin_tol_mev) / (RYD_TO_EV * 1.0e3)),
+                keep_W_R=haydock is not None,
+                full_solver=full_bse_solver, full_on_indefinite=full_bse_instability,
+                show_progress=True,
             )
-        else:
-            stage_row(
-                "solver",
-                f"Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
-                f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV "
-                f"({davidson_precond} precond)",
+            _sec.watch(eigenvalues, eigenvectors)
+            if tda:
+                stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
+                                           budget=block_max_iter, dim=bse_dim)
+            if full_davidson:
+                stopped, stability_rows = _full_davidson_report()
+            elif not tda:
+                from .bse_nontda import LAST_DENSE as _dense_snap
+                if _dense_snap:
+                    stability_rows = ((
+                        "stability",
+                        f"positive definite (dense {_dense_snap['route']}); "
+                        f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
+                    ),)
+            for sk, sv in stability_rows:
+                stage_row(sk, sv)
+            eigenvalues_host = jax.device_get(eigenvalues).real
+            _sec.result(
+                stopped if stopped else
+                f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
+                + ("TDA" if tda else "full") + " BSE"
             )
-        eigenvalues, eigenvectors, _ = solve_bse_sharded(
-            data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
-            include_W=include_W, tda=tda,
-            davidson_m_max=davidson_m_max,
-            davidson_eps_shift_Ry=(1e-3 if davidson_eps_shift is None
-                                   else davidson_eps_shift),
-            davidson_precond=davidson_precond,
-            davidson_olsen=davidson_olsen,
-            davidson_tol_Ry=float(davidson_tol_mev) / (RYD_TO_EV * 1.0e3),
-            davidson_margin=int(davidson_margin),
-            davidson_margin_tol_Ry=(None if davidson_margin_tol_mev is None else
-                                    float(davidson_margin_tol_mev) / (RYD_TO_EV * 1.0e3)),
-            keep_W_R=haydock is not None,
-            full_solver=full_bse_solver, full_on_indefinite=full_bse_instability,
-            show_progress=True,
-        )
-        _sec.watch(eigenvalues, eigenvectors)
-        stopped = None
-        if tda:
-            stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
-                                       budget=block_max_iter, dim=bse_dim)
-        stability_rows = ()
-        if full_davidson:
-            stopped, stability_rows = _full_davidson_report()
-        elif not tda:
-            from .bse_nontda import LAST_DENSE as _dense_snap
-            if _dense_snap:
-                stability_rows = ((
-                    "stability",
-                    f"positive definite (dense {_dense_snap['route']}); "
-                    f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
-                ),)
-        for sk, sv in stability_rows:
-            stage_row(sk, sv)
-        eigenvalues_host = jax.device_get(eigenvalues).real
-        _sec.result(
-            stopped if stopped else
-            f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
-            + ("TDA" if tda else "full") + " BSE"
-        )
+    else:
+        import numpy as np
+        eigenvalues = None
+        eigenvectors = None
+        eigenvalues_host = np.zeros((0,), dtype=np.float64)
     # No second Davidson solve runs on this payload; release the q=0 W slice
     # (~2 GB/rank on MoS2 8x8) before post-processing and Haydock.
     data.pop("_W_q0_for_precond", None)
-    log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
-    log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
+    if run_eigensolve:
+        log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
+        log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
     helicity_lines = ()
     dipoles = d_alpha = de_op = dipole_attrs = None
     n_write = 0
     if has_post_stage:
-        with manual_stage(3, n_stages, "Absorption and post-processing", name="bse.output") as _out:
+        _stage_idx += 1
+        _post_title = (
+            "Absorption and post-processing" if run_eigensolve
+            else "Optical dipole matrix elements"
+        )
+        with manual_stage(_stage_idx, n_stages, _post_title, name="bse.output") as _out:
             if dipole_file is not None:
                 from file_io.restart_bundle import read_metadata
                 from .absorption_common import (build_dipole_vector_bse,
@@ -573,22 +590,24 @@ def _preview_lanczos(
                             "source": data["dipoles"]["source"],
                             "velocity": data["dipoles"]["velocity"],
                             "on_grid_rel": data["dipoles"]["on_grid_rel"]}
-                    dipoles = exciton_dipoles_distributed(
-                        eigenvectors, build_dipole_vector_bse(
-                            d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad),
-                        int(n_eig))
-                emit_milestone(
-                    "Computed exciton dipoles <0|r|S>",
-                    elapsed_s=getattr(_sec_dip, "elapsed", None),
-                    details=(
-                        ("states", f"{int(dipoles.shape[0])} from {os.path.basename(str(dipole_file))}"),
-                    ),
-                )
-                if helicity_table and report is not None:
-                    from .absorption_common import helicity_table_lines
-                    helicity_lines = tuple(helicity_table_lines(
-                        eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
-            if write_eigs is not None:
+                    if run_eigensolve:
+                        dipoles = exciton_dipoles_distributed(
+                            eigenvectors, build_dipole_vector_bse(
+                                d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad),
+                            int(n_eig))
+                if run_eigensolve:
+                    emit_milestone(
+                        "Computed exciton dipoles <0|r|S>",
+                        elapsed_s=getattr(_sec_dip, "elapsed", None),
+                        details=(
+                            ("states", f"{int(dipoles.shape[0])} from {os.path.basename(str(dipole_file))}"),
+                        ),
+                    )
+                    if helicity_table and report is not None:
+                        from .absorption_common import helicity_table_lines
+                        helicity_lines = tuple(helicity_table_lines(
+                            eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
+            if write_eigs is not None and run_eigensolve:
                 n_write = n_eig if write_eigs < 0 else min(write_eigs, n_eig)
                 from .bse_io import write_eigenvectors_stream
                 from .bse_window import _parse_wfn_path
@@ -632,8 +651,10 @@ def _preview_lanczos(
             _out.result(
                 f"eigenvectors.h5: {int(n_write)} states"
                 + (" with <0|r|S>" if dipoles is not None else "")
-                if write_eigs is not None else
-                f"<0|r|S> for {int(dipoles.shape[0])} states"
+                if (write_eigs is not None and run_eigensolve) else
+                (f"<0|r|S> for {int(dipoles.shape[0])} states"
+                 if dipoles is not None else
+                 f"window dipoles ready ({n_val_eff}v x {n_cond_eff}c x {nk} k)")
             )
 
     energies_ev = eigenvalues_host[:n_eig] * RYD_TO_EV
@@ -731,20 +752,22 @@ def _preview_lanczos(
         from .absorption_common import window_band_energies
         ec_ry, ev_ry = window_band_energies(data)
         noeh = (ec_ry * RYD_TO_EV, ev_ry * RYD_TO_EV, d_alpha)
-    with timing.section("bse.write_roots") as _sec_roots:
-        roots_files = _write_all_roots(
-            input_file, energies_ev, dipoles, nk, noeh=noeh,
-            polarization=(spectrum or haydock or {}).get("polarization"),
-            triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
-                                   channel=data.get("exchange_channel", "singlet")) == 0,
-            wfn=wfn)
-    if roots_files:
-        emit_file_written(
-            _files_text(roots_files),
-            os.path.abspath(str(roots_files[0])),
-            elapsed_s=getattr(_sec_roots, "elapsed", None),
-            dims=f"{int(n_eig)} roots",
-        )
+    roots_files = []
+    if run_eigensolve:
+        with timing.section("bse.write_roots") as _sec_roots:
+            roots_files = _write_all_roots(
+                input_file, energies_ev, dipoles, nk, noeh=noeh,
+                polarization=(spectrum or haydock or {}).get("polarization"),
+                triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
+                                       channel=data.get("exchange_channel", "singlet")) == 0,
+                wfn=wfn)
+        if roots_files:
+            emit_file_written(
+                _files_text(roots_files),
+                os.path.abspath(str(roots_files[0])),
+                elapsed_s=getattr(_sec_roots, "elapsed", None),
+                dims=f"{int(n_eig)} roots",
+            )
     spectrum_files = []
     if dipoles is not None and spectrum is not None:
         # BerkeleyGW's absorption_eh.dat / absorption_noeh.dat from the solved
@@ -1318,6 +1341,8 @@ def parse_args(argv=None):
     import math
     if not math.isfinite(float(args.haydock_tol)) or float(args.haydock_tol) < 0.0:
         parser.error("haydock_tol must be a finite number >= 0")
+    if args.n_eig <= 0 and args.haydock_iter <= 0:
+        parser.error("number_eigenvalues must be >= 1 unless haydock = true")
     if args.haydock_iter > 0:
         if not args.tda or args.dipole is None:
             parser.error("haydock = true runs the TDA Haydock recursion seeded "

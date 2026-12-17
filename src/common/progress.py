@@ -117,8 +117,8 @@ def _format_progress(
         body = f"{item} {step:{digits}d} / {num_steps} · {tail}"
     prefix = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] "
     line = prefix + body
-    if len(line) > 92 and note:
-        avail = 92 - len(prefix) - len(f" · {tail}")
+    if len(line) > 104 and note:
+        avail = 104 - len(prefix) - len(f" · {tail}")
         if avail >= 8:
             clean_note = _clean_item(note)[:avail - 3].rstrip() + "..."
             line = prefix + f"{clean_note} · {tail}"
