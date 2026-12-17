@@ -93,8 +93,8 @@ srun -n 16 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
 Adjusting for smaller or larger runs:
 
 - **Keep `-c 32` unchanged** (CPU threads per GPU rank on Perlmutter).
-- **Use as many $\bk$-pools (`-nk`) as fit in GPU memory** (up to your IBZ $\bk$-point count) and keep **`-nk` × `-ndiag` = `-n`** (total GPUs).
-- **Set `-ndiag` to a perfect square** (`4`, `16`, …)—the number of GPUs running each $\bk$-point's `cuSOLVERMp` eigensolve. On 4 nodes, prefer `-nk 4 -ndiag 4` whenever one $\bk$-point fits on 1 node (keeping `cuSOLVERMp` inside fast intra-node NVLink) and drop to `-nk 1 -ndiag 16` only when one $\bk$-point needs all 4 nodes; on 1 node, use `-N 1`, `-n 4`, and `-nk 1 -ndiag 4`.
+- **Tune `-nk` ($\bk$-point pools):** increasing `-nk` (up to your IBZ $\bk$-point count) reduces communication but increases GPU memory requirements; keep **`-nk` × `-ndiag` = `-n`** (total GPUs).
+- **Set `-ndiag` to a perfect square** (`4`, `16`, …)—the number of GPUs running each $\bk$-point's `cuSOLVERMp` dense eigensolve. On 4 nodes, prefer `-nk 4 -ndiag 4` whenever one $\bk$-point fits on 1 node (keeping the dense eigensolve inside fast intra-node NVLink) and drop to `-nk 1 -ndiag 16` only when one $\bk$-point needs all 4 nodes; on 1 node, use `-N 1`, `-n 4`, and `-nk 1 -ndiag 4`.
 - **Tight on GPU memory (15k–25k bands):** lower `QE_PARO_EXTRA` to `0.25`. With `QE_STREAM_WFC_HDF5=1`, each completed $\bk$-point is flushed to `prefix.save/wfc<ik>.hdf5`, so timed-out jobs resume cleanly with `restart_mode = 'restart'`.
 
 ## Exact exchange / Hybrid DFT (HSE06, PBE0) {: #exx }
