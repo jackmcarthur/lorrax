@@ -106,8 +106,52 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
             )
         is_qp_rotated = isinstance(qp_rec, dict) and qp_rec.get("qp_wfn_stamp") is not None
 
+    qp_rot_file_cfg = str(getattr(cfg, "qp_rotations_file", "") or "").strip()
+    has_qp_rot = bool(qp_rot_file_cfg)
+    wfn_is_matched_qp = False
+    if is_qp_rotated and not has_qp_rot:
+        from file_io.restart_bundle import read_qp_wfn_stamp
+        from gw.downfold_config import discover_parent_input_file
+        from gw.gw_config import LorraxConfig
+
+        try:
+            parent_inp = str(getattr(cfg, "parent_input_file", "") or "").strip()
+            if not parent_inp:
+                parent_inp = discover_parent_input_file(src)
+            if parent_inp and os.path.isfile(parent_inp):
+                p_cfg = LorraxConfig.from_input_file(parent_inp)
+                wfn_st = read_qp_wfn_stamp(p_cfg.paths.wfn_file)
+                par_st = qp_rec.get("qp_wfn_stamp") if isinstance(qp_rec, dict) else None
+                wfn_is_matched_qp = (
+                    isinstance(wfn_st, dict)
+                    and isinstance(par_st, dict)
+                    and wfn_st.get("scheme") == par_st.get("scheme")
+                    and int(wfn_st.get("band_start", -1)) == int(par_st.get("band_start", -2))
+                    and int(wfn_st.get("band_stop", -1)) == int(par_st.get("band_stop", -2))
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            wfn_is_matched_qp = False
+        if not wfn_is_matched_qp:
+            src_dir = os.path.dirname(os.path.abspath(src))
+            run_dir = os.path.dirname(src_dir) if os.path.basename(src_dir) == "tmp" else src_dir
+            for cand in (
+                os.path.join(run_dir, "sigma_mnk.h5"),
+                os.path.join(src_dir, "sigma_mnk.h5"),
+                os.path.join(run_dir, "qp_wfn_rotations.h5"),
+                os.path.join(src_dir, "qp_wfn_rotations.h5"),
+            ):
+                if os.path.isfile(cand):
+                    try:
+                        with open_h5_settled(cand, "r") as rf:
+                            if "qp_rotations" in rf or "U_mnk" in rf:
+                                has_qp_rot = True
+                                break
+                    except (OSError, ValueError, KeyError):
+                        continue
+
+    can_overlap = (not is_qp_rotated) or wfn_is_matched_qp or has_qp_rot
     req_mode = str(getattr(cfg, "mode", "auto") or "auto").strip().lower()
-    resolved_mode = ("cur" if is_qp_rotated else "overlap") if req_mode == "auto" else req_mode
+    resolved_mode = ("overlap" if can_overlap else "cur") if req_mode == "auto" else req_mode
 
     if cfg.band_range_left is not None and cfg.band_range_right is not None:
         b_lo = min(int(cfg.band_range_left[0]), int(cfg.band_range_right[0]))
@@ -150,6 +194,8 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
         "has_w0_lr": has_w0_lr,
         "q_storage": q_storage,
         "is_qp_rotated": is_qp_rotated,
+        "has_qp_rotations": has_qp_rot,
+        "wfn_is_matched_qp": wfn_is_matched_qp,
         "resolved_mode": resolved_mode,
     }
 
@@ -201,13 +247,21 @@ class DownfoldProductionReport(ScientificProductionReport):
         """Render the ``INPUT PARAMETERS`` block (<= 92 cols)."""
         req_mode = str(getattr(cfg, "mode", "auto") or "auto").strip().lower()
         resolved_mode = str((preflight or {}).get("resolved_mode") or req_mode).strip().lower()
+        is_qp_rot = bool((preflight or {}).get("is_qp_rotated", False))
+        has_qp_rot = bool((preflight or {}).get("has_qp_rotations", False))
+        wfn_qp_match = bool((preflight or {}).get("wfn_is_matched_qp", False))
         if req_mode == "auto":
             if resolved_mode == "cur":
-                mode_desc = "auto -> cur (QP-rotated parent; orbit-closed CUR subset)"
+                mode_desc = "auto -> cur (QP-rotated parent; accuracy-sized orbit-closed CUR)"
             elif resolved_mode == "overlap":
-                mode_desc = "auto -> overlap (DFT parent; fresh-centroid overlap projection)"
+                if is_qp_rot and wfn_qp_match:
+                    mode_desc = "auto -> overlap (QP parent + WFN_qp.h5; fresh-centroid overlap)"
+                elif has_qp_rot:
+                    mode_desc = "auto -> overlap (QSGW /qp_rotations; rotated-orbital overlap)"
+                else:
+                    mode_desc = "auto -> overlap (DFT parent; fresh-centroid overlap projection)"
             else:
-                mode_desc = "auto (cur on QP-rotated parent, overlap on DFT parent)"
+                mode_desc = "auto (overlap when orbitals available, else accuracy-sized cur)"
         else:
             mode_desc = (
                 "overlap (fresh-centroid overlap projection)"
@@ -233,6 +287,8 @@ class DownfoldProductionReport(ScientificProductionReport):
             rows.append(("small centroids", blocks.display_path(cfg.centroids_file_small, self.directory)))
         if cfg.parent_centroids_file:
             rows.append(("parent centroids", blocks.display_path(cfg.parent_centroids_file, self.directory)))
+        if getattr(cfg, "qp_rotations_file", ""):
+            rows.append(("QP rotations", blocks.display_path(cfg.qp_rotations_file, self.directory)))
         if resolved_mode == "cur" and cfg.downfold_select_tol is not None:
             rows.append(("select_tol", f"{cfg.downfold_select_tol:g}"))
         if cfg.memory_per_device_gb > 0.0:
@@ -289,6 +345,19 @@ class DownfoldProductionReport(ScientificProductionReport):
             ("W0_lr transport", "yes (enables w_head_densify = srlr)" if result.wrote_w0_lr else "no"),
             ("head wings", "yes (covariant head_wing_L/R)" if result.wrote_head_wings else "no"),
         ]
+        sel_obj = getattr(result, "selection", None)
+        if (
+            getattr(sel_obj, "accuracy_sized", False)
+            and getattr(sel_obj, "achieved_error_mev", None) is not None
+        ):
+            tol_v = getattr(sel_obj, "tolerance_mev", None)
+            eps_v = getattr(sel_obj, "achieved_eps_w", None)
+            acc_txt = f"{float(sel_obj.achieved_error_mev):.4g} meV"
+            if tol_v is not None:
+                acc_txt += f" <= {float(tol_v):g} meV"
+            if eps_v is not None:
+                acc_txt += f" (eps_W={float(eps_v):.3e})"
+            rows.append(("CUR accuracy", acc_txt))
         for name, vals in (result.eps_w or {}).items():
             arr = np.asarray(vals, dtype=np.float64).reshape(-1)
             fin = arr[np.isfinite(arr)]
@@ -336,6 +405,8 @@ def downfold_file_rows(cfg: Any, result: Any) -> list[tuple[str, str, str]]:
         rows.append(("small centroids", "read", cfg.centroids_file_small))
     if cfg.w0_lr_file:
         rows.append(("W0_lr sidecar", "read", cfg.w0_lr_file))
+    if getattr(cfg, "qp_rotations_file", ""):
+        rows.append(("QP rotations", "read", cfg.qp_rotations_file))
 
     rows.append(("downfolded bundle", "written", result.output_file))
     if result.centroid_file:

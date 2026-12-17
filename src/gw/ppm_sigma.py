@@ -777,45 +777,62 @@ def assert_gapped_occupations_for_ppm(occ_full, *, print_fn=print) -> int:
     negative-lobe and 12 over-one (k,n) entries, and the step split assigns
     every one of them fully to one branch with weight 1.
 
-    This is the SCOPE LIMIT the module has documented in prose since the
-    ``TODO(metal-greens)`` at ``_prepare_sigma_state`` was written, enforced.
-    The port itself — feeding the iteration's ``OccupationState`` into
-    ``branches_for_omega_grid`` as ``cond_weight = 1-f`` / ``val_weight = f``
-    — remains open work; a documented limitation that nothing enforces is a
-    limitation only the reader has.
+    Enforces the gapped-only scope limit of the GN/HL plasmon-pole Sigma
+    driver (owner ruling 2026-09-17: metals must use ``compute_mode = mpa``
+    with ``sigma_w_model = tangential`` and explicit fractional occupations).
+    Refuses both Fermi-crossing bands AND non-binary/fractional occupations
+    (including Gamma-only metals and Methfessel-Paxton negative/over-one lobes).
     """
-    occ = np.asarray(jax.device_get(occ_full))
+    occ = np.asarray(jax.device_get(occ_full), dtype=np.float64)
     if occ.ndim != 2:
         raise ValueError(
             f"assert_gapped_occupations_for_ppm: expected (nk, nb) "
             f"occupations, got shape {occ.shape}")
+    if not np.all(np.isfinite(occ)):
+        raise ValueError(
+            "GATE ppm_sigma_gapped_occupations: got: non-finite occupation "
+            "entries on the GN/HL plasmon-pole Sigma driver; want: finite "
+            "binary {0, 1} occupations uniform over k."
+        )
     filled = occ > 0.5
     crossing = np.flatnonzero(filled.any(axis=0) & ~filled.all(axis=0))
-    if crossing.size == 0:
+    fractional = np.flatnonzero(
+        np.any((np.abs(occ) > 1.0e-6) & (np.abs(occ - 1.0) > 1.0e-6), axis=0)
+    )
+    if crossing.size == 0 and fractional.size == 0:
         return 0
     # No override: GN-PPM is not allowed for metals (owner ruling
     # 2026-09-17), and the former crossing-bands environment debugging
     # hatch was the one way to run it on a Fermi-crossing spectrum.
+    bad_parts = []
+    if crossing.size:
+        bad_parts.append(
+            f"{crossing.size} Fermi-crossing band(s) at "
+            f"{crossing.tolist()[:12]}"
+            + (" (first 12 shown)" if crossing.size > 12 else "")
+        )
+    if fractional.size:
+        bad_parts.append(
+            f"{fractional.size} fractional/non-binary band(s) at "
+            f"{fractional.tolist()[:12]}"
+            + (" (first 12 shown)" if fractional.size > 12 else "")
+        )
     raise ValueError(
-        f"GATE ppm_sigma_gapped_occupations: this spectrum has "
-        f"{crossing.size} Fermi-crossing band(s) — occupied at some k and "
-        f"empty at others — at band index/indices "
-        f"{crossing.tolist()[:12]}"
-        + (" (first 12 shown)" if crossing.size > 12 else "") + ".\n"
-        f"  got:  a metallic occupation table on the GN/HL plasmon-pole "
-        f"Sigma driver, whose band split is a hard occ > 0.5 step\n"
-        f"  want: a gapped spectrum, i.e. every band uniformly occupied or "
-        f"uniformly empty over k\n"
-        f"  fix:  GN/HL-PPM is not allowed for metals (owner ruling "
-        f"2026-09-17): run this system with compute_mode = mpa and "
-        f"sigma_w_model = tangential on a WFN with its fractional "
-        f"occupations and occ_smearing_width_ry; or narrow the band window "
-        f"so no band crosses E_F\n"
-        f"  why:  with a crossing band, vbm > cbm, so the 'midgap' Fermi "
-        f"reference this driver derives is not in any gap, and E_cond/H_val "
-        f"are clipped at zero so a wrong-side band cannot be represented.  "
-        f"Nothing about that changes an array shape or the exit code.\n"
-        f"  doc:  docs/theory/metallic-mpa-screening.md")
+        "GATE ppm_sigma_gapped_occupations: this spectrum has "
+        + " and ".join(bad_parts) + ".\n"
+        "  got:  a metallic or smeared occupation table on the GN/HL "
+        "plasmon-pole Sigma driver, whose band split is a hard occ > 0.5 step\n"
+        "  want: a gapped spectrum, i.e. every band uniformly occupied (f=1) "
+        "or uniformly empty (f=0) over k\n"
+        "  fix:  GN/HL-PPM is not allowed for metals (owner ruling "
+        "2026-09-17): run this system with compute_mode = mpa and "
+        "sigma_w_model = tangential on a WFN with its fractional "
+        "occupations and occ_smearing_width_ry; or narrow the band window "
+        "so no band crosses E_F\n"
+        "  why:  with crossing or fractional bands, the 'midgap' Fermi "
+        "reference is invalid, E_cond/H_val clip wrong-side states to zero, "
+        "and fractional/MP1 weights cannot be represented by a 0/1 step.\n"
+        "  doc:  docs/theory/metallic-mpa-screening.md")
 
 
 def ppm_fermi_frame(enk_full, occ_full):
@@ -862,8 +879,9 @@ def _prepare_sigma_state(
     excludes them here — and in every other Ω/B consumer — with no mask
     argument (docs/architecture/padding.md#pad-extent-invariance).
     """
-    # TODO(metal-greens): the finite-occupation Green's-function/Sigma
-    # decomposition needs particle/hole weights f and 1-f, not f > 0.5.
+    # Enforced by assert_gapped_occupations_for_ppm at driver entry: GN/HL-PPM
+    # admits only uniform binary {0, 1} insulating occupations (owner ruling
+    # 2026-09-17; metals use MPA + tangential real-axis Sigma).
     occ_mask = occ_full > 0.5
     unocc_mask = ~occ_mask
     efermi = ppm_fermi_frame(enk_full, occ_full)

@@ -942,6 +942,8 @@ def test_downfold_mode_auto_selects_overlap_on_dft_and_cur_on_qp_parent(tmp_path
         mesh2x2, tmp_path / "parent_qp", indices_L=idx_L,
         include_w0_lr=False, include_head_wings=False,
     )
+    with WfnLoader(parent_qp["wfn_path"]) as wfn_qp_src:
+        wfn_fp = str(wfn_fingerprint(wfn_qp_src))
     qp_record = {
         "schema": QP_STATE_SOURCE_SCHEMA,
         "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,

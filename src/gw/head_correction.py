@@ -531,7 +531,16 @@ def compute_q0_averages_screened(
 def build_S_cart_omega(wfn, sym, meta, params, dipole_path, omega,
                        *, eta: float = 0.0, print_fn=print) -> np.ndarray:
     """``S(ω)``, the Cartesian q²-coefficient tensor, from ``dipole.h5``; see docs/theory/bispinor-gw.md#head."""
-    if not getattr(wfn, "occupations_are_exact_integer", True):
+    occ_int = getattr(wfn, "occupations_are_exact_integer", None)
+    is_metal = (occ_int is False)
+    if not is_metal and occ_int is None:
+        occs = getattr(wfn, "occs", None)
+        if occs is not None:
+            from gw.gw_config import infer_material_class
+            is_metal = (
+                infer_material_class(occs, ifmax=getattr(wfn, "ifmax", None)) == "metal"
+            )
+    if is_metal:
         raise ValueError(
             "GATE head_s_tensor_metal_unsupported: build_S_cart_omega uses an "
             "integer ifmax v/c step and is invalid on metallic WFNs; use the "
@@ -549,8 +558,9 @@ def build_S_cart_omega(wfn, sym, meta, params, dipole_path, omega,
             "channel pass it).")
     nk_tot = int(sym.nk_tot)
     nelec = int(wfn.nelec)
-    # TODO(metal-head): this legacy one-shot dipole path retains the ifmax
-    # step occupation; metallic QSGW uses the explicit weighted PT head.
+    # Invariant: gated to exact-integer insulating WFNs above because dipole.h5
+    # only stores interband (c, v) blocks and omits metallic intraband Drude
+    # and fractional-occupation terms (metallic GW/QSGW routes through gw.qsgw_head).
     with _tmg.section("head.read_dipole"):
         v_cvk, dE_cv = read_dipole_cv_block(
             dipole_path, nelec=nelec, mesh=mesh, wfn_path=wfn.path)

@@ -71,6 +71,29 @@ class Meta:
     # leave its occupied sum.  The defaults are the full term.
     transverse_exchange: bool = True
     transverse_exchange_skip_bands: int = 0
+    # Occupation-support metadata populated from WFN occupations by from_system:
+    # ``occ_band_full`` is the count of lowest bands uniformly occupied (f == 1)
+    # across all spins and k-points; ``occ_band_stop`` is the exclusive upper
+    # bound of bands carrying any nonzero occupation weight (|f| > 1e-6).
+    # For gapped insulators ``occ_band_full == occ_band_stop == b_id_2`` and
+    # ``occupations_are_exact_integer`` is True; for metals
+    # ``occ_band_full < occ_band_stop`` gives the exact partially occupied band
+    # manifold while ``b_id_2`` remains the ``max(ifmax)`` window anchor.
+    occupations_are_exact_integer: bool = True
+    occ_band_full: int = -1
+    occ_band_stop: int = 0
+
+    @property
+    def is_metallic(self) -> bool:
+        """True when occupations are fractional or k-varying across the BZ."""
+        return (not bool(self.occupations_are_exact_integer)) or (
+            int(self.occ_band_full) < int(self.occ_band_stop)
+        )
+
+    @property
+    def partial_occ_band_range(self) -> tuple[int, int]:
+        """Half-open ``(occ_band_full, occ_band_stop)`` range of partially occupied bands."""
+        return (int(self.occ_band_full), int(self.occ_band_stop))
 
     @property
     def mu_solve_extent(self) -> int:
@@ -116,6 +139,10 @@ class Meta:
             self.b_id_4_chi = self.b_id_4
         if not self.b_id_4_sigma:
             self.b_id_4_sigma = self.b_id_4
+        if self.occ_band_full < 0:
+            self.occ_band_full = int(self.b_id_2)
+        if self.occ_band_stop <= 0 and self.b_id_2 > 0:
+            self.occ_band_stop = int(self.b_id_2)
         self.nelec = self.b_id_2
         self.nb_sigma = self.b_id_3 - self.b_id_0
         self.kgrid = (self.nkx, self.nky, self.nkz)
@@ -174,12 +201,49 @@ class Meta:
                 f"scalar (nspinor=1) WFN, halve its band counts: each scalar "
                 f"band holds two electrons.  Fix: nval <= {int(wfn.nelec)}.")
         b_id_1 = int(wfn.nelec - nval)
-        # TODO(metal-band-windows): ``wfn.nelec=max(ifmax)`` is only the
-        # highest partially occupied band boundary.  Replace this single b2
-        # valence/conduction split when finite-q metallic screening and Sigma
-        # consume occupation weights rather than integer band manifolds.
+        # ``b_id_2 = wfn.nelec`` (= max(ifmax)) is the valence-window anchor for
+        # legacy band-window slicing (``b_id_1 .. b_id_3``).  Metallic screening
+        # and tangential Sigma consume explicit occupation weights across
+        # ``[occ_band_full, occ_band_stop)`` rather than a single integer split.
         b_id_2 = int(wfn.nelec)
         b_id_3 = int(wfn.nelec + ncond)
+        occ_raw = getattr(wfn, "occs", None)
+        ifmax_raw = getattr(wfn, "ifmax", None)
+        phys_stop = getattr(wfn, "physical_density_band_stop", None)
+        occ_int_attr = getattr(wfn, "occupations_are_exact_integer", None)
+        if occ_raw is not None:
+            occ_arr = np.asarray(occ_raw, dtype=np.float64)
+            if occ_arr.ndim >= 2 and occ_arr.shape[-1] > 0:
+                occ_2d = occ_arr.reshape(-1, int(occ_arr.shape[-1]))
+                is_one = np.all(np.abs(occ_2d - 1.0) <= 1.0e-6, axis=0)
+                occ_band_full = (
+                    int(occ_2d.shape[1]) if bool(np.all(is_one)) else int(np.argmin(is_one))
+                )
+                nz = np.flatnonzero(np.any(np.abs(occ_2d) > 1.0e-6, axis=0))
+                occ_band_stop = int(nz[-1]) + 1 if nz.size else 0
+                is_binary = bool(
+                    np.all((np.abs(occ_2d) <= 1.0e-6) | (np.abs(occ_2d - 1.0) <= 1.0e-6))
+                )
+                is_uniform = bool(np.all((occ_2d > 0.5) == (occ_2d[:1] > 0.5)))
+                inferred_exact_int = is_binary and is_uniform
+            else:
+                occ_band_full = b_id_2
+                occ_band_stop = b_id_2
+                inferred_exact_int = True
+        elif ifmax_raw is not None:
+            ifmax_arr = np.asarray(ifmax_raw, dtype=np.int64).ravel()
+            occ_band_full = int(ifmax_arr.min()) if ifmax_arr.size else b_id_2
+            occ_band_stop = int(ifmax_arr.max()) if ifmax_arr.size else b_id_2
+            inferred_exact_int = (occ_band_full == occ_band_stop)
+        else:
+            occ_band_full = b_id_2
+            occ_band_stop = b_id_2
+            inferred_exact_int = True
+        if phys_stop is not None:
+            occ_band_stop = max(occ_band_stop, int(phys_stop))
+        occupations_are_exact_integer = (
+            bool(occ_int_attr) if occ_int_attr is not None else inferred_exact_int
+        )
         # b_id_4 is the padded upper bound for the two persistent face-WFN
         # layouts.  Their band axes are sharded over x and y separately, so
         # the canonical divisor is lcm(px, py), NOT the device product.  The
@@ -269,4 +333,7 @@ class Meta:
             b_id_4_chi=b_id_4_chi,
             b_id_4_sigma=b_id_4_sigma,
             mu_basis=mu_basis,
+            occupations_are_exact_integer=occupations_are_exact_integer,
+            occ_band_full=occ_band_full,
+            occ_band_stop=occ_band_stop,
         )

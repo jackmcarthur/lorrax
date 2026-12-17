@@ -301,7 +301,11 @@ def main(argv=None) -> int:
         stages.end()
 
         report.downfold_results(cfg, result)
-        if getattr(result.selection, "requested_auto", False) and str(getattr(result, "mode", cfg.mode)).strip().lower() == "cur":
+        if (
+            getattr(result.selection, "requested_auto", False)
+            and not getattr(result.selection, "accuracy_sized", False)
+            and str(getattr(result, "mode", cfg.mode)).strip().lower() == "cur"
+        ):
             from gw.downfold import AUTO_HAZARD
 
             report.warn(
