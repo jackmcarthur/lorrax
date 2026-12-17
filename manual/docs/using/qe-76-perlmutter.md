@@ -9,25 +9,18 @@ Because LORRAX recommends exact bands with `band_extrapolation = true` rather th
 
 ## Measured Perlmutter speedups {: #benchmarks }
 
-Compared against stock Quantum ESPRESSO 7.6 GPU on NERSC Perlmutter (particularly large-band NSCF and hybrid exact-exchange workloads):
+Compared against stock Quantum ESPRESSO 7.6 GPU on NERSC Perlmutter (timings are per $\bk$-point; NiO runs a `2×2×2` grid across 4 $\bk$-pools, i.e. 1 $\bk$-point per GPU):
 
 | Workload | Stock QE 7.6 GPU | `louiegroup_qe7.6_env` | Speedup |
 |---|---:|---:|---:|
-| **Si₈ NSCF** (`nbnd = 2,000`, 1 GPU node) | `102.3 s` (`david` + ScaLAPACK) | **`24.1 s`** (`paro` + `cuSOLVERMp` + `PW_INIT`) | **`4.25×`** |
+| **Si₈ NSCF** (`nbnd = 2,000`, 1 GPU node) | `102.3 s/kpt` (`david` + ScaLAPACK) | **`24.1 s/kpt`** (`paro` + `cuSOLVERMp` + `PW_INIT`) | **`4.25×`** |
 | **NiO AFM-II SOC HSE06 NSCF** (`nbnd = 1,200`, 1 GPU node) | `388.2 s` (`vexx`: `332.9 s`) | **`45.1 s`** (`vexx`: **`6.4 s`**) | **`8.6×` total — `52×` faster exact exchange** |
 | **NiO AFM-II SOC HSE06 SCF** (`nbnd = 48`, 1 GPU node) | `147.1–205+ s` | **`124.1 s`** | **`1.2–1.7×`** |
-| **MoS₂ 8×8 NSCF** (`nbnd = 20,100`, 4 GPU nodes, 80 GB) | OOM / 2 GiB `davcio` crash (`500+ s`/diag) | **`~20 min/kpt`** (`21–29 s`/diag `cuSOLVERMp` + `StreamWFC`) | **Enables run (`~15–20×` diag)** |
-
-## QE settings for LORRAX {: #lorrax-qe }
-
-- **Use `K_POINTS automatic` for SCF and NSCF (no `kgrid.x`):** Unlike BerkeleyGW, LORRAX uses full spatial and time-reversal symmetry natively. Using an unshifted `K_POINTS automatic` grid with symmetries on (never `nosym`, `noinv`, or `no_t_rev`) is faster—up to 2× fewer IBZ $\bk$-points—and prevents symmetry mismatches.
-- **One coarse NSCF only:** No `WFNq`, `WFN_fi`, `vxc.dat`, `kih.dat`, or `RHO` runs are needed; just keep $\ge 1$ spare band above LORRAX's `number_bands` so the cutoff never splits a degenerate multiplet.
-- **Norm-conserving UPFs + `data-file-schema.xml`:** Use norm-conserving UPF v2 pseudopotentials only (no USPP or PAW) and keep both the exact `*.upf` files and `data-file-schema.xml` (copied automatically by `lorrax qe2wfn`) accessible to LORRAX.
-- **Magnets and metals:** Run magnetic systems as noncollinear spinors (`noncolin = .true.`, since collinear `nspin = 2` is not yet supported), and use Fermi–Dirac smearing (`smearing = 'fd'`) on metals.
+| **MoS₂ 8×8 supercell NSCF** (`nbnd = 20,100`, 4 GPU nodes, 80 GB) | OOM / 2 GiB `davcio` crash (`500+ s`/diag) | **`~20 min/kpt`** (`21–29 s`/diag `cuSOLVERMp` + `StreamWFC`) | **Enables run (`~15–20×` diag)** |
 
 ## Standard SCF and NSCF {: #boilerplate }
 
-Loading `louiegroup_qe7.6_env` configures the GPU compiler, MPI/HDF5/NCCL stack, OpenMP threads, and `pw.x` automatically. For standard PBE / PBE+SOC SCF, relaxations, and routine NSCF runs, submit this Slurm script directly:
+For standard semi-local SCF, relaxations, and NSCF runs, use the following script:
 
 ```bash
 #!/bin/bash
@@ -44,22 +37,19 @@ Loading `louiegroup_qe7.6_env` configures the GPU compiler, MPI/HDF5/NCCL stack,
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load louiegroup_qe7.6_env
 
-# Parallelize over k-points first (-nk up to N_k)
 srun -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
   pw.x -nk 4 -in scf.in > scf.out
 ```
 
+Adjust `-nk` up to your IBZ $\bk$-point count and total GPU count (`-n`).
+
 ## Large-band NSCF (`ParO` + `cuSOLVERMp`) {: #large-nscf }
 
-On routine runs with modest band counts, NSCF is dominated by applying $H|\psi\rangle$ (FFTs), where Davidson is fastest. At large band counts, however, every band must be orthogonalized and diagonalized inside a dense subspace matrix—so Davidson's $2\text{–}4\times N_b$ workspace blows up both GPU memory ($O(N_{\mathrm{sub}}^2)$) and the cubic dense eigensolve ($O(N_{\mathrm{sub}}^3)$). **`ParO`** (`diagonalization = 'paro'`) is a low-memory alternative that caps the subspace at $1.25\text{–}1.35\times N_b$ and runs several cheap per-band steps between rotations: it can take ~1.5× longer on small cells, but at thousands of bands it cuts both HBM and dense eigensolve cost sharply when paired with multi-GPU `cuSOLVERMp` and per-$\bk$ HDF5 streaming:
+On small runs, NSCF is dominated by applying $H|\psi\rangle$ (FFTs), where Davidson is fastest. At large band counts, every band must be orthogonalized and diagonalized inside a dense subspace matrix—so Davidson's workspace of $2\text{–}4\times$ the number of requested bands blows up both GPU memory and the cubic dense eigensolve. **`ParO`** (`diagonalization = 'paro'`) is a low-memory alternative that caps the subspace at $1.25\text{–}1.35\times$ the number of requested bands: on small calculations it can take longer than Davidson, but at large band counts cutting the dense eigensolve cost delivers roughly a **2–4× overall speedup** (and fits far more bands in GPU memory) when paired with `cuSOLVERMp`.
+
+Use the following `&ELECTRONS` card:
 
 ```fortran
-&CONTROL
-  calculation = 'nscf'
-  outdir      = './out'
-  disk_io     = 'low'
-  max_seconds = 6600             ! ~10 min below walltime for clean per-k restart
-/
 &ELECTRONS
   diagonalization = 'paro'       ! low-memory alternative to Davidson
   conv_thr        = 1.0d-10
@@ -68,14 +58,14 @@ On routine runs with modest band counts, NSCF is dominated by applying $H|\psi\r
 /
 ```
 
-Submit with the full Slurm script below (set `-ndiag` to a perfect square matching your GPU count per $\bk$-pool: `4` on 1 node, `16` on 4 nodes):
+Submit with the full Slurm script below:
 
 ```bash
 #!/bin/bash
 #SBATCH -A m4598_g          # replace with your GPU account
 #SBATCH -C gpu&hbm80g       # 80 GB GPUs recommended for large supercells
 #SBATCH -q regular
-#SBATCH -N 4                # adjust -N, -n (= 4*N), and -ndiag together
+#SBATCH -N 4
 #SBATCH -n 16
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
@@ -100,16 +90,16 @@ srun -n 16 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
   pw.x -nk 1 -ndiag 16 -in nscf.in > nscf.out
 ```
 
-With `QE_STREAM_WFC_HDF5=1`, each finished $\bk$-point is written directly to `prefix.save/wfc<ik>.hdf5`, so timed-out jobs resume cleanly at the next $\bk$-point via `restart_mode = 'restart'`.
+Adjusting for smaller or larger runs:
 
-**Choosing `-nk` and `-ndiag`:**
-
-- **`-nk` ($\bk$-point pools):** divides your $P$ total GPUs into `nk` independent pools of `P / nk` GPUs, solving `nk` $\bk$-points simultaneously with zero cross-pool communication. **Always set `-nk` as large as your IBZ $\bk$-point count and per-pool GPU memory allow**—unnecessarily splitting one $\bk$-point across extra GPUs adds 3D-FFT and eigensolve communication (~1.5–2× slower).
-- **`-ndiag` (`cuSOLVERMp` GPUs per pool):** sets how many GPUs *within each pool* solve one $\bk$-point's dense eigensolve, and must be a perfect square $\le P / \text{nk}$. For example, on 4 nodes (16 GPUs), use `-nk 4 -ndiag 4` whenever one $\bk$-point fits on 1 node (keeping every `cuSOLVERMp` solve and FFT inside fast intra-node NVLink), and drop to `-nk 1 -ndiag 16` (1 $\bk$-point across all 16 GPUs) only when one $\bk$-point needs all 4 nodes' memory or you have fewer than 4 IBZ $\bk$-points.
+- **Keep `-c 32` unchanged** (CPU threads per GPU rank on Perlmutter).
+- **Use as many $\bk$-pools (`-nk`) as fit in GPU memory** (up to your IBZ $\bk$-point count) and keep **`-nk` × `-ndiag` = `-n`** (total GPUs).
+- **Set `-ndiag` to a perfect square** (`4`, `16`, …)—the number of GPUs running each $\bk$-point's `cuSOLVERMp` eigensolve. On 4 nodes, prefer `-nk 4 -ndiag 4` whenever one $\bk$-point fits on 1 node (keeping `cuSOLVERMp` inside fast intra-node NVLink) and drop to `-nk 1 -ndiag 16` only when one $\bk$-point needs all 4 nodes; on 1 node, use `-N 1`, `-n 4`, and `-nk 1 -ndiag 4`.
+- **Tight on GPU memory (15k–25k bands):** lower `QE_PARO_EXTRA` to `0.25`. With `QE_STREAM_WFC_HDF5=1`, each completed $\bk$-point is flushed to `prefix.save/wfc<ik>.hdf5`, so timed-out jobs resume cleanly with `restart_mode = 'restart'`.
 
 ## Exact exchange / Hybrid DFT (HSE06, PBE0) {: #exx }
 
-For GPU hybrid SCF or NSCF (see also the [HSE06 → LORRAX GW example](../tutorials/recipes.md#hse06)), keep `diagonalization = 'david'`, match `K_POINTS` and `nqx*` between SCF and NSCF so ACE projectors stay aligned, keep the cell compact, and lower `ecutfock` to `1.5–2× ecutwfc` once converged:
+Applies to both hybrid SCF and NSCF (see also the [HSE06 → LORRAX GW example](../tutorials/recipes.md#hse06)). Add these flags to your `pw.x` input:
 
 ```fortran
 &SYSTEM
@@ -126,7 +116,7 @@ For GPU hybrid SCF or NSCF (see also the [HSE06 → LORRAX GW example](../tutori
 /
 ```
 
-Submit with `-nk` equal to your GPU count, keep `-nb 1` (default), and enable the batched/fused exact-exchange path:
+Add `EXX_BLOCK_MB=128` and `EXX_FUSE=1` to the standard script above (keeping `-nk` equal to your GPU count and `-nb 1`):
 
 ```bash
 #!/bin/bash
@@ -151,6 +141,13 @@ srun -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
 ```
 
 On insulators (`occupations = 'fixed'`) with `-nb 1`, occupied-only `exxbuff` buffering turns on automatically—cutting hybrid NSCF memory and `vexx` time by roughly `nbnd / nocc`—and disables itself automatically on metals or smeared runs. Do not set `QE_STREAM_WFC_HDF5=1` on hybrid jobs.
+
+## QE settings for LORRAX {: #lorrax-qe }
+
+- **Use `K_POINTS automatic` for SCF and NSCF (no `kgrid.x`):** Unlike BerkeleyGW, LORRAX uses full spatial and time-reversal symmetry natively. Using an unshifted `K_POINTS automatic` grid with symmetries on (never `nosym`, `noinv`, or `no_t_rev`) is faster—up to 2× fewer IBZ $\bk$-points—and avoids symmetry mismatches.
+- **One coarse NSCF only:** No `WFNq`, `WFN_fi`, `vxc.dat`, `kih.dat`, or `RHO` runs are needed; keep $\ge 1$ spare band above LORRAX's `number_bands` so the cutoff never splits a degenerate multiplet.
+- **Norm-conserving UPFs (e.g. PseudoDojo) + `data-file-schema.xml`:** Use norm-conserving UPF v2 pseudopotentials only (no USPP or PAW) and keep both the exact `*.upf` files and `data-file-schema.xml` (copied automatically by `lorrax qe2wfn`) accessible to LORRAX.
+- **Magnets and metals:** Run magnetic systems as noncollinear spinors (`noncolin = .true.`, since collinear `nspin = 2` is not yet supported), and use Fermi–Dirac smearing (`smearing = 'fd'`) on metals.
 
 ## Caveats {: #fixes }
 
