@@ -20,6 +20,15 @@ Permanently seals three recurring multi-rank / cross-machine collective bug clas
    Sanctioned memory owners ``services/lxkit/src/lxkit/memory.py`` and
    ``src/common/gpu_utils.py`` are exempt; pure availability null-checks and
    pure logging/diagnostic readers are cleanly permitted.
+4. **Rule D — No rank-asymmetric collective calls inside rank-predicated branches**:
+   forbids calling cross-rank collectives (``all_gather_processes``,
+   ``reduce_bytes_to_all``, ``broadcast_bytes``, ``broadcast_from_process``,
+   ``barrier``, ``agreed_chunk``, ``agreed_path_exists``, ``agreed_card_bytes``,
+   ``gather_to_host``, ``ordered_psum``, ``psum_replicate``, etc.) inside any
+   rank-predicated ``if`` / ``while`` / ternary / short-circuit boolean guard
+   (``if rank == ...``, ``if process_rank() ...``, ``if jax.process_index() ...``)
+   outside the explicitly whitelisted transport owners (``collectives.py``,
+   ``broadcast.py``) and audited paired coordinator/follower protocols.
 
 Pure stdlib AST — no JAX, no numpy, no ``src`` imports. Runs standalone on login
 nodes (``python3 tools/lint/test_collective_determinism_lint.py``) and under
@@ -76,6 +85,77 @@ _DIAGNOSTIC_CALL_NAMES = frozenset({
     "debug", "info", "warning", "warn", "error", "critical", "log",
     "print", "append", "setdefault",
 })
+
+#: Cross-rank collective calls forbidden inside rank-predicated branches (Rule D).
+_RANK_GATED_COLLECTIVES = frozenset({
+    "all_gather_processes",
+    "reduce_bytes_to_all",
+    "broadcast_bytes",
+    "broadcast_from_process",
+    "barrier",
+    "agreed_chunk",
+    "agreed_chunks",
+    "agreed_path_exists",
+    "agreed_card_bytes",
+    "gather_to_host",
+    "ordered_psum",
+    "ordered_psum_scatter",
+    "psum_replicate",
+    "gather_indexed_blocks",
+    "gather_indexed_blocks_to_owner",
+    "gather_contiguous_processes",
+    "gather_k_blocks",
+    "agree_io_error",
+    "rank0_transaction",
+    "rank0_read",
+    "rank0_atomic_file_transaction",
+    "collective_atomic_file_transaction",
+})
+
+#: Function/method call names returning a rank-dependent identity or rank-0 predicate (Rule D).
+_RANK_PREDICATE_CALLS = frozenset({
+    "process_rank",
+    "process_index",
+    "rank0",
+    "_rank0",
+    "is_rank0",
+    "_resolve_proc_id",
+    "_local_node_rank",
+    "axis_index",
+})
+
+#: Tuple-returning ``(rank, world)`` helpers whose first element is rank-dependent (Rule D).
+_RANK_WORLD_PAIR_CALLS = frozenset({
+    "process_rank_world",
+    "_rank_world",
+})
+
+#: Parameter names representing a process rank or rank-0 predicate (Rule D).
+_RANK_PARAM_NAMES = frozenset({
+    "rank",
+    "proc_idx",
+    "process_index",
+    "process_rank",
+    "proc_rank",
+    "is_rank0",
+    "is_root",
+    "rank0",
+})
+
+#: Transport implementation owners allowed to branch on rank inside collective primitives (Rule D).
+_RANK_GATED_EXEMPT_FILES = frozenset({
+    "src/common/collectives.py",
+    "src/ffi/common/broadcast.py",
+})
+
+#: Monotonic ratchet of audited paired coordinator/follower protocols outside transport owners.
+#: Keys are ``(relpath, fn_chain)`` -> maximum sanctioned call sites (must never increase).
+_RANK_GATED_SANCTIONED_FUNCTIONS: dict[tuple[str, str], int] = {
+    # Paired if process_rank() != 0 / else gather_to_host loop while rank 0 holds open HDF5 file.
+    ("src/bse/bse_io.py", "_write_eigenvectors_serial"): 2,
+    # Paired rank-0 L-BFGS coordinator / non-zero follower broadcast_from_process RPC loop.
+    ("src/centroid/refine_descent.py", "_refine_points_host_single"): 7,
+}
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
@@ -556,6 +636,208 @@ def test_no_unagreed_memory_stats_branch():
     )
 
 
+# ---------------------------------------------------------------------------
+# Rule D: No rank-asymmetric collective calls inside rank-predicated branches
+# ---------------------------------------------------------------------------
+
+def _is_rank_predicate_expr(expr: ast.AST, rank_vars: set[str]) -> bool:
+    """True when ``expr`` reads a rank-specific identity (e.g. ``process_rank()``,
+    ``jax.process_index()``, ``_rank0()``, or a local variable derived from one)."""
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Call) and _call_name(sub) in _RANK_PREDICATE_CALLS:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in ("process_index", "process_rank"):
+            return True
+    return bool(_expr_names(expr) & rank_vars)
+
+
+def _iter_expr_calls_shallow(node: ast.AST):
+    """Yield ``ast.Call`` nodes inside ``node`` without crossing into nested defs/classes/lambdas."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.Call):
+            yield cur
+        stack.extend(ast.iter_child_nodes(cur))
+
+
+def scan_rank_gated_collectives(source: str, relpath: str) -> list[tuple[int, str, str, int, str, str]]:
+    """Flag collective calls executed inside rank-predicated branches or short-circuit guards.
+
+    Returns ``[(lineno, collective_name, fn_chain, guard_lineno, guard_expr, snippet)]``.
+    """
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str, int, str, str]] = []
+
+    def _scan_scope(stmts: list[ast.stmt], fn_chain: list[str], inherited_rank_vars: set[str]) -> None:
+        rank_vars = set(inherited_rank_vars)
+        chain = ">".join(fn_chain) or "<module>"
+
+        def _collect_branch_calls(block: list[ast.stmt], guard_ln: int, guard_expr: str) -> None:
+            for s in block:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                for call in _iter_expr_calls_shallow(s):
+                    cname = _call_name(call)
+                    if cname in _RANK_GATED_COLLECTIVES:
+                        hits.append((
+                            call.lineno,
+                            cname,
+                            chain,
+                            guard_ln,
+                            guard_expr,
+                            lines[call.lineno - 1].strip(),
+                        ))
+
+        def _check_inline_rank_gates(stmt: ast.stmt) -> None:
+            stack: list[ast.AST] = [stmt]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(cur, ast.IfExp) and _is_rank_predicate_expr(cur.test, rank_vars):
+                    guard_expr = ast.unparse(cur.test)
+                    for side in (cur.body, cur.orelse):
+                        for call in _iter_expr_calls_shallow(side):
+                            cname = _call_name(call)
+                            if cname in _RANK_GATED_COLLECTIVES:
+                                hits.append((
+                                    call.lineno,
+                                    cname,
+                                    chain,
+                                    cur.lineno,
+                                    guard_expr,
+                                    lines[call.lineno - 1].strip(),
+                                ))
+                elif isinstance(cur, ast.BoolOp):
+                    saw_rank = False
+                    for val in cur.values:
+                        if saw_rank:
+                            for call in _iter_expr_calls_shallow(val):
+                                cname = _call_name(call)
+                                if cname in _RANK_GATED_COLLECTIVES:
+                                    hits.append((
+                                        call.lineno,
+                                        cname,
+                                        chain,
+                                        cur.lineno,
+                                        ast.unparse(cur),
+                                        lines[call.lineno - 1].strip(),
+                                    ))
+                        if _is_rank_predicate_expr(val, rank_vars):
+                            saw_rank = True
+                for child in ast.iter_child_nodes(cur):
+                    if not isinstance(child, ast.stmt):
+                        stack.append(child)
+
+        def _visit_block(block: list[ast.stmt], in_rank_branch: bool = False) -> None:
+            for s in block:
+                if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nested_vars = set(rank_vars)
+                    params = [a.arg for a in (s.args.posonlyargs + s.args.args + s.args.kwonlyargs)]
+                    for p in params:
+                        nested_vars.discard(p)
+                        if p in _RANK_PARAM_NAMES:
+                            nested_vars.add(p)
+                    _scan_scope(s.body, fn_chain + [s.name], nested_vars)
+                    continue
+                if isinstance(s, ast.ClassDef):
+                    _scan_scope(s.body, fn_chain + [s.name], set())
+                    continue
+
+                if isinstance(s, ast.Assign):
+                    if isinstance(s.value, ast.Call) and _call_name(s.value) in _RANK_WORLD_PAIR_CALLS:
+                        for t in s.targets:
+                            if isinstance(t, (ast.Tuple, ast.List)) and t.elts:
+                                if isinstance(t.elts[0], ast.Name):
+                                    rank_vars.add(t.elts[0].id)
+                                for rest in t.elts[1:]:
+                                    if isinstance(rest, ast.Name):
+                                        rank_vars.discard(rest.id)
+                    else:
+                        tainted = _is_rank_predicate_expr(s.value, rank_vars)
+                        for t in s.targets:
+                            if isinstance(t, ast.Name):
+                                if tainted:
+                                    rank_vars.add(t.id)
+                                else:
+                                    rank_vars.discard(t.id)
+                elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is not None:
+                    if _is_rank_predicate_expr(s.value, rank_vars):
+                        rank_vars.add(s.target.id)
+                    else:
+                        rank_vars.discard(s.target.id)
+
+                if not in_rank_branch:
+                    _check_inline_rank_gates(s)
+
+                if isinstance(s, (ast.If, ast.While)):
+                    if not in_rank_branch and _is_rank_predicate_expr(s.test, rank_vars):
+                        guard_expr = ast.unparse(s.test)
+                        _collect_branch_calls(s.body, s.lineno, guard_expr)
+                        _collect_branch_calls(s.orelse, s.lineno, guard_expr)
+                        _visit_block(s.body, in_rank_branch=True)
+                        _visit_block(s.orelse, in_rank_branch=True)
+                    else:
+                        _visit_block(s.body, in_rank_branch=in_rank_branch)
+                        _visit_block(s.orelse, in_rank_branch=in_rank_branch)
+                else:
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub = getattr(s, attr, None)
+                        if isinstance(sub, list):
+                            _visit_block(sub, in_rank_branch=in_rank_branch)
+                    handlers = getattr(s, "handlers", None)
+                    if isinstance(handlers, list):
+                        for h in handlers:
+                            _visit_block(h.body, in_rank_branch=in_rank_branch)
+
+        _visit_block(stmts)
+
+    _scan_scope(tree.body, [], set())
+    hits.sort(key=lambda item: (item[0], item[1]))
+    return hits
+
+
+def test_no_rank_gated_collectives():
+    """Rule D: zero rank-asymmetric collective calls inside rank-predicated branches."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in _RANK_GATED_EXEMPT_FILES:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not any(tok in text for tok in _RANK_GATED_COLLECTIVES):
+            continue
+        hits = scan_rank_gated_collectives(text, rel)
+        if not hits:
+            continue
+        by_fn: dict[str, list[tuple[int, str, str, int, str, str]]] = {}
+        for h in hits:
+            by_fn.setdefault(h[2], []).append(h)
+        for fn_chain, fn_hits in sorted(by_fn.items()):
+            budget = _RANK_GATED_SANCTIONED_FUNCTIONS.get((rel, fn_chain), 0)
+            if len(fn_hits) > budget:
+                for ln, cname, _, gln, gexpr, snippet in fn_hits:
+                    violations.append(
+                        f"{rel}:{ln} [{cname} in {fn_chain} under L{gln} `{gexpr}`]: {snippet}"
+                    )
+
+    assert not violations, (
+        "GATE collective-no-rank-gated-call: got collective call(s) inside rank-predicated "
+        "branch(es) [" + " | ".join(violations) + "]; "
+        "want every rank to execute collectives unconditionally at the identical call site; "
+        "why rank-predicated collectives deadlock peers or fail GATE host-gather-site-mismatch; "
+        "fix move the collective outside the rank branch (compute rank-local value inside the "
+        "branch, then call the collective unconditionally on all ranks)."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -635,6 +917,46 @@ def test_control_unagreed_memory_stats_branch():
     )
     hits = scan_unagreed_memory_stats_branches(sample, "src/gw/bad_mem.py")
     assert [ln for ln, _, _ in hits] == [3, 9, 12, 14, 16, 18], hits
+
+
+def test_control_rank_gated_collectives():
+    sample = (
+        "import jax\n"
+        "def bad_direct(x):\n"
+        "    if jax.process_index() == 0:\n"
+        "        return all_gather_processes(x)\n"
+        "    if process_rank() != 0:\n"
+        "        barrier('mismatch')\n"
+        "    return x\n"
+        "def bad_vars_and_inline(x):\n"
+        "    rank, world = process_rank_world()\n"
+        "    if world > 1:\n"
+        "        y = agreed_chunk(4)  # OK: world is rank-uniform\n"
+        "    if rank == 0:\n"
+        "        z = agreed_card_bytes(None)\n"
+        "    is_r0 = (rank == 0)\n"
+        "    if is_r0:\n"
+        "        broadcast_bytes(x, key='k')\n"
+        "    else:\n"
+        "        reduce_bytes_to_all(x, key='k', reduce=lambda r: r[0])\n"
+        "    v = agreed_path_exists('p') if is_r0 else False\n"
+        "    w = is_r0 and gather_to_host(x)\n"
+        "    return y, z, v, w\n"
+        "def good_symmetric(x):\n"
+        "    rank, world = process_rank_world()\n"
+        "    local_val = x if rank == 0 else 0\n"
+        "    return all_gather_processes(local_val)\n"
+    )
+    hits = scan_rank_gated_collectives(sample, "src/gw/bad_rank_coll.py")
+    assert [(ln, cn) for ln, cn, *_ in hits] == [
+        (4, "all_gather_processes"),
+        (6, "barrier"),
+        (13, "agreed_card_bytes"),
+        (16, "broadcast_bytes"),
+        (18, "reduce_bytes_to_all"),
+        (19, "agreed_path_exists"),
+        (20, "gather_to_host"),
+    ], hits
 
 
 def _main() -> int:

@@ -28,15 +28,20 @@ cost about 53 ms per agreement at P64.
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 import numpy as np
 import jax
 
-__all__ = ["broadcast_bytes", "reduce_bytes_to_all", "wait_for_key",
+__all__ = ["ABORT_SENTINEL_KEY", "publish_abort_sentinel", "check_abort_sentinel",
+           "broadcast_bytes", "reduce_bytes_to_all", "wait_for_key",
            "publish_rank_record", "rank_records", "collect_rank_records"]
 
+ABORT_SENTINEL_KEY = "lorrax/abort/v1"
 _HEARTBEAT_MS = 60_000
+_ABORT_POLL_MS = 15_000
+_ABORT_REASON_MAX_BYTES = 768
 
 
 def _is_wait_timeout(exc: BaseException) -> bool:
@@ -62,18 +67,97 @@ def _safe_process_rank() -> int | str:
         return "?"
 
 
+def _supports_abort_probe(client) -> bool:
+    """True when ``client`` exposes a non-blocking ``try_get`` probe."""
+    return (
+        callable(getattr(client, "key_value_try_get_bytes", None))
+        or callable(getattr(client, "key_value_try_get", None))
+    )
+
+
+def publish_abort_sentinel(reason: str, *, client=None,
+                           rank: int | None = None) -> bool:
+    """Best-effort publish of ``lorrax/abort/v1`` so peers wake instead of hanging.
+
+    Strictly exception-free: safe to invoke right before ``os._exit`` inside
+    fail-fast / nonzero shutdown / broken-barrier handlers.  The first crashing
+    rank's sentinel wins if multiple ranks fail simultaneously (subsequent
+    ``ALREADY_EXISTS`` responses are ignored silently).
+    """
+    try:
+        if client is None:
+            if int(jax.process_count()) <= 1:
+                return False
+            from jax._src.distributed import global_state
+            client = getattr(global_state, "client", None)
+            if client is None:
+                return False
+        rank_tok = _safe_process_rank() if rank is None else int(rank)
+        clean_reason = " ".join(str(reason).splitlines()).strip()
+        if len(clean_reason) > _ABORT_REASON_MAX_BYTES:
+            clean_reason = clean_reason[:_ABORT_REASON_MAX_BYTES] + "..."
+        msg = f"rank={rank_tok} pid={os.getpid()}: {clean_reason}"
+        payload = msg.encode("utf-8", errors="replace")
+        set_bytes = getattr(client, "key_value_set_bytes", None)
+        if callable(set_bytes):
+            set_bytes(ABORT_SENTINEL_KEY, payload)
+            return True
+        set_str = getattr(client, "key_value_set", None)
+        if callable(set_str):
+            set_str(ABORT_SENTINEL_KEY, msg)
+            return True
+        return False
+    except BaseException:                                # noqa: BLE001
+        return False
+
+
+def check_abort_sentinel(client) -> str | None:
+    """Non-blocking probe for ``lorrax/abort/v1``; returns abort reason or ``None``.
+
+    Never raises and never blocks on the coordination service (only uses
+    ``key_value_try_get_bytes`` / ``key_value_try_get``).  Never called on the
+    fast path of :func:`wait_for_key`.
+    """
+    if client is None:
+        return None
+    try:
+        try_bytes = getattr(client, "key_value_try_get_bytes", None)
+        if callable(try_bytes):
+            raw = try_bytes(ABORT_SENTINEL_KEY)
+            if raw:
+                return bytes(raw).decode("utf-8", errors="replace")
+            return None
+        try_str = getattr(client, "key_value_try_get", None)
+        if callable(try_str):
+            raw_s = try_str(ABORT_SENTINEL_KEY)
+            return str(raw_s) if raw_s else None
+    except BaseException:                                # noqa: BLE001
+        return None
+    return None
+
+
 def wait_for_key(client, key: str, timeout_ms: int, *, what: str,
                  pending=None) -> bytes:
-    """Wait for one host-coordination key, with visible 60 s heartbeats.
+    """Wait for one host-coordination key, with 15 s abort probes and 60 s heartbeats.
 
     ``timeout_ms <= 0`` waits without a deadline.  ``pending()``, when
     given, returns a short text naming what is still missing; it is read
-    only at a heartbeat or a deadline, never on the fast path.
+    only at a 60 s heartbeat or a deadline, never on the fast path.
+    When ``client`` supports non-blocking ``try_get``, wakes every
+    ``min(_ABORT_POLL_MS, _HEARTBEAT_MS)`` ms (15 s default) to probe
+    :data:`ABORT_SENTINEL_KEY` (zero RPC cost on fast paths < 15 s) and
+    raises ``RuntimeError("GATE peer_rank_aborted: ...")`` immediately if a
+    peer rank crashed, while keeping stderr heartbeat cadence strictly at
+    ``_HEARTBEAT_MS`` (60 s).
     """
     started = time.monotonic()
+    hb_ms = max(1, int(_HEARTBEAT_MS))
+    can_probe = _supports_abort_probe(client)
+    poll_ms = min(hb_ms, max(1, int(_ABORT_POLL_MS))) if can_probe else hb_ms
+    hb_accum_ms = 0
     while True:
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        chunk_ms = _HEARTBEAT_MS
+        chunk_ms = poll_ms
         if timeout_ms > 0:
             chunk_ms = min(chunk_ms, timeout_ms - elapsed_ms)
             if chunk_ms <= 0:
@@ -81,14 +165,27 @@ def wait_for_key(client, key: str, timeout_ms: int, *, what: str,
                 raise TimeoutError(
                     f"{what}: not within {timeout_ms / 1000:g} seconds"
                     f"{detail}")
+        call_started = time.monotonic()
         try:
             return client.blocking_key_value_get_bytes(key, max(1, chunk_ms))
         except Exception as exc:                         # noqa: BLE001
-            elapsed_ms = int((time.monotonic() - started) * 1000)
+            now = time.monotonic()
+            elapsed_ms = int((now - started) * 1000)
+            call_ms = int((now - call_started) * 1000)
             if not _is_wait_timeout(exc):
                 raise
+            abort_reason = check_abort_sentinel(client) if can_probe else None
+            if abort_reason:
+                raise RuntimeError(
+                    f"GATE peer_rank_aborted: peer aborted while waiting for "
+                    f"{what} (key={key}): {abort_reason}"
+                ) from exc
             if timeout_ms > 0 and elapsed_ms >= timeout_ms:
                 continue                     # the deadline branch above raises
+            hb_accum_ms += max(call_ms, chunk_ms)
+            if hb_accum_ms < hb_ms:
+                continue
+            hb_accum_ms = 0
             detail = _safe_pending_detail(pending)
             rank = _safe_process_rank()
             print(f"  [host control] [rank={rank} key={key}] still waiting for {what} "
@@ -128,6 +225,8 @@ def rank_records(client, directory: str, n_proc: int) -> list:
 
 def _missing_ranks_text(records) -> str:
     missing = [rank for rank, record in enumerate(records) if record is None]
+    if not missing:
+        return "all ranks published; waiting on rank 0 result"
     shown = ", ".join(str(rank) for rank in missing[:16])
     more = f", ... ({len(missing)} ranks)" if len(missing) > 16 else ""
     return f"missing rank(s) {shown}{more}"
@@ -154,7 +253,9 @@ def collect_rank_records(client, directory: str, n_proc: int,
 
 def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
                         max_bytes: int = 4096,
-                        timeout_ms: int = 0) -> np.ndarray:
+                        timeout_ms: int = 0,
+                        what_detail: str = "",
+                        allow_variable_sizes: bool = False) -> np.ndarray:
     """Gather bounded byte records on rank zero and broadcast one reduction.
 
     This is the control-plane counterpart of tensor collectives.  It exists
@@ -171,7 +272,11 @@ def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
     ``key`` must identify one occurrence and be identical on every process;
     the transaction owns every key under ``key/``.  ``timeout_ms <= 0``
     retains the collective convention of waiting without a deadline while
-    emitting one heartbeat per minute.
+    emitting one heartbeat per minute.  ``what_detail``, when non-empty,
+    is appended to heartbeat and timeout diagnostics (e.g. caller ``file:line``).
+    ``allow_variable_sizes=True`` delegates cross-rank size checking to
+    ``reduce`` so structured callers can diagnose mismatches (e.g. diverging
+    call sites) before rejecting sizes.
     """
     arr = np.ascontiguousarray(buf)
     if arr.dtype != np.uint8 or arr.ndim != 1:
@@ -203,18 +308,20 @@ def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
             "absent "
             f"at process_count={n_proc}")
 
+    detail_suffix = f" ({what_detail})" if what_detail else ""
     result_key = f"{key}/result"
     publish_rank_record(client, key, proc_idx, n_proc, arr.tobytes())
     if proc_idx == 0:
         try:
             payloads = collect_rank_records(
                 client, key, n_proc, timeout_ms,
-                what=f"host receipts for {key}")
-            sizes = {len(payload) for payload in payloads}
-            if sizes != {arr.nbytes}:
-                raise RuntimeError(
-                    f"ranks published sizes {sorted(sizes)}, expected "
-                    f"{arr.nbytes}")
+                what=f"host receipts for {key}{detail_suffix}")
+            if not allow_variable_sizes:
+                sizes = {len(payload) for payload in payloads}
+                if sizes != {arr.nbytes}:
+                    raise RuntimeError(
+                        f"ranks published sizes {sorted(sizes)}, expected "
+                        f"{arr.nbytes}")
             records = [np.frombuffer(payload, dtype=np.uint8).copy()
                        for payload in payloads]
             result = np.ascontiguousarray(reduce(records))
@@ -231,11 +338,14 @@ def reduce_bytes_to_all(buf: np.ndarray, *, key: str, reduce,
         client.key_value_set_bytes(result_key, envelope)
         wait_for_key(
             client, f"{key}/read/complete", timeout_ms,
-            what=f"every rank to read the host reduction for {key}")
+            what=f"every rank to read the host reduction for {key}{detail_suffix}")
         client.key_value_delete(key)          # the whole key/ directory
     else:
         envelope = wait_for_key(
-            client, result_key, timeout_ms, what=f"host reduction for {key}")
+            client, result_key, timeout_ms,
+            what=f"host reduction for {key}{detail_suffix}",
+            pending=lambda: _missing_ranks_text(
+                rank_records(client, key, n_proc)))
         _arrive(client, f"{key}/read", n_proc - 1)
     if not envelope or envelope[0] not in (0, 1):
         raise RuntimeError(
