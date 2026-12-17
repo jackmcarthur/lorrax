@@ -1,6 +1,13 @@
 # LORRAX 1.1 Roadmap & Engineering Backlog
 
-Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`) and `v1.0.1` releases. Completed `v1.0.1` milestones are marked `[x]`; remaining items are grouped by priority for `v1.1`.
+Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`), `v1.0.1` (`38b44b33f`), and `v1.0.2` releases. Completed `v1.0.x` milestones are marked `[x]`; remaining items are grouped by priority for `v1.1`.
+
+## Completed in `v1.0.2`
+
+- [x] **True $\mathbf{G}$-space $f$-sum-rule HL-PPM projected into ISDF (`src/gw/hl_ppm.py`):** Replaced the 200 Ry real-frequency probe with exact bounded-$B_G \times B_G$ plane-wave HL-GPP projected onto $K = 24$ shared real poles plus exact static remainder $W_{\mathrm{st}}$, streaming 1 IBZ $q$ at a time from live `ZetaG` (no `write_zeta = true` required). Verified on Perlmutter GPUs against live BerkeleyGW 4.0 `frequency_dependence 1` (`4–10 meV` $\Sigma_c$ parity on 4×4×4 Si SOC vs `58–116 meV` in v1.0.1; `< 0.8 meV` on exact Si/GaAs benchmarks).
+- [x] **BerkeleyGW `epsmat` import (`mode = "project"`) → LORRAX BSE head/wing/`W0_lr` pathways:** Upgraded `src/gw/epsmat_export.py` and `src/file_io/bgw_epsmat.py` across 3D bulk (`bulk_3d`, verified `+0.67 meV` vs BGW 4.0 on Si coarse + `6×6×6` fine `srlr`), 2D slab (`slab_2d` & NNS `slab_2d_nns`, exact $v_\Gamma$ rescaling eliminating $K=-43$ even-$G_z$ leakage, $\pm\mathbf{q}_0$ real-symmetrization at $\Gamma$ for non-centrosymmetric BSE Hermiticity, verified `+1.9 meV` / `0.04 meV` splittings on 2D MoS₂), 3D metal (`head_mode = auto | insulator | metal`), and static $\omega=0$ extraction from `freq_dep = 1, 2`. Tightened `passivity_gate` to enforce $-1 \preceq K \preceq 0$.
+- [x] **`w_bse` inner progress bars, RK anchor locking & CrI₃ unfolded `refine` host-RAM/band-cap fixes:** Added per-block / line-panel `LoopProgress` inside `compute_wc_qwedge`, locked Rational-Krylov `max_anchors` to prevent 16-GPU compile drift, routed unfolded `WfnLoader` `face_bands` through collective GPU `mix_band_chunks(..., sharded=True)` (fixing the 145 s rank 12–15 stall and cutting 600-band CrI₃ host RSS by 18–58 GB/rank), capped `_resolve_sigma_window` at `[gw] number_bands`, and separated `"inline preprocessing"` in `GWProductionReport`.
+- [x] **Live-verified `v1.0.2` UX & bug fixes:** Fixed `resolved.do_preprocessing` auto-promotion of `sc_head_update = "parallel_transport"` for cold `QSGW` / `QSGW-hat` runs, added square-dipole fallback / clear `GATE` for `sc_head_update = "interband_commutator"`, fixed `BAND WINDOWS` `semicore` band slice display, suppressed `band_extrapolation_sc_tolerance` warnings on one-shot `G0W0`, and fixed `band_offset` alignment in `restart_bundle` for BerkeleyGW `eqp1.dat` files starting at `band_index_min > 1`.
 
 ## Completed in `v1.0.1`
 
@@ -15,21 +22,16 @@ Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`) and `v1.
 
 1. **Expand `hsuite` (`tests/hsuite/chain.py`) coverage**
    - Core 1.0 migration (`lorrax.in` TOML, `onebody.h5`, `:qp_rotations/`) shipped in `v1.0.1`.
-   - Remaining: add GPU E2E stages for `onebody --with-hall`, `downfold`, `rotate-wfn`, `w_bse`, `cd`, `exciton-bands --vq-mode refit`, and `interp-points --density-mode current`.
+   - Remaining: add GPU E2E stages for `onebody --with-hall`, `downfold`, `rotate-wfn`, `w_bse`, `cd`, `hl_ppm`, `exciton-bands --vq-mode refit`, and `interp-points --density-mode current`.
 
-2. **Lower Tangential Stage-4 HBM ceiling (`20× M`), `v1.0.1` perf hotspots & Wave 32 deferrals**
+2. **Lower Tangential Stage-4 HBM ceiling (`20× M`), QSGW compile count & Wave 32 deferrals**
    - Compress/stream `spole.gram_reduction` and `passivity_held` (`src/gw/screening.py:331-343`, currently ~20× $16 N_\mu^2/P$, capping 1-node tangential band capacity at ~60% of GN-PPM) toward GN-PPM's ~5× $M$ envelope.
    - Stream tangential `model.h5:factor` per `(b, c)` slab inside Seam D `SubTile2DGrid` `"axis"` $\Sigma^c$ (`docs/architecture/execution_taxonomy.md:173-176`).
    - Fuse static + probe $\chi^0(0, i\omega_p)$ into a single sweep (halving GN-PPM $\chi^0$ GEMMs/gathers) and add async `SlabIO.open_prefetch` for WFN band chunks.
-   - **Preproc & host-RAM hotspots observed in `v1.0.1` 16-GPU CrI₃ (`600b`, `30.2 GB WFN.h5`):** (a) rank-0 serial k-means took ~145 s before Coulomb refinement while ranks 1–15 waited on `lorrax/host-gather/v1/8`; (b) refinement probe construction read all `1,260` WFN bands (`65 s`) rather than capping at `number_bands = 600`; (c) host RSS peaked at `60.98 GB/rank` (`244 GB/node`, dangerously close to 40GB-node `256 GB` RAM) during setup/WFN I/O vs `4.06 GB/rank` estimated; (d) cold QSGW compiled `531` XLA programs (`51 s`) and `Sigma_c head, at-DFT & I/O` spent `40.4 s` across 8 iters (`5 s/iter`); (e) add per-frequency progress and verify 16-GPU scaling inside `w_bse` `ladder W_BSE body` (ran >30 min silently on 200-band 6×6 MoS₂).
+   - Trim remaining cold QSGW compile overhead (`531` XLA programs / `51 s` on 16-GPU CrI₃) and `Sigma_c head, at-DFT & I/O` (`5 s/iter`), and investigate GPU-parallel `w_bse` scaling on large 16-GPU systems.
 
-3. **Implement true $\mathbf{G}$-space $f$-sum rule HL-PPM projected into ISDF**
-   - Replace the current 200 Ry real-frequency probe approximation with the genuine $\mathbf{G}$-space Hybertsen–Louie $f$-sum rule built from $\rho(\mathbf{G}-\mathbf{G}')$ and $\varepsilon^{-1}(\mathbf{G},\mathbf{G}')$, then project into the ISDF representation so LORRAX HL-PPM matches BerkeleyGW `frequency_dependence 1`.
-
-4. **Audit BerkeleyGW `epsmat` import (`mode = "project"`) for GW & BSE head pathways**
-   - Audit `src/gw/epsmat_export.py` (`run_epsmat_projection`, `L1933-2195`): currently accepts only static (`0`) and GN-PPM (`3`), drops the $\Gamma$ $\mathbf{G}=0$ row/column (wings + head), stores only scalar `bgw_epsinv_head` for GW (`screening_source = "bgw_epsmat"`), and leaves the producer's `whead` untouched for BSE (which fails or is absent when the producer was a cheap `frequency_dependence = "hf"` run, and leaves `W0_lr` / `head_wing_L/R` absent for `kgrid_fine` BSE).
-   - Implement system-specific BGW $\mathbf{q}\to 0$ head/wing projection pathways into `interactions.h5`: (a) 3D bulk semiconductor (`cell_slab_truncation = 0`: `whead = vc0 * epsinv_00(q0, 0)` + projected $\mathbf{G}=0$ wings), (b) 2D slab (`cell_slab_truncation = 6`: read NNS `subsampled` `eps0mat.h5` weights or fit $\alpha_{2\mathrm{D}}$ to populate `whead` + `W0_lr` for fine-grid `srlr` BSE), (c) 3D metal (preserve finite $\mathbf{G}=0$ Thomas–Fermi/Drude head instead of `drop_head=True`), and (d) allow static $\omega=0$ projection from `freq_dep = 1` (HL-PPM) and `freq_dep = 2` (full-frequency) `epsmat` files for BSE.
-   - Complete matched code-to-code BerkeleyGW parity benchmarks for a 2D slab (MoS₂) and a metal.
+3. **Matched code-to-code BerkeleyGW metal parity benchmark**
+   - Complete a matched code-to-code BerkeleyGW metal parity benchmark (3D bulk Si and 2D slab MoS₂ GW/HL-PPM/BSE parity verified in `v1.0.2`).
 
 ## Medium Priority (Physics, Features & Clusters)
 

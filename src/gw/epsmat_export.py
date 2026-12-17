@@ -2938,6 +2938,19 @@ def _run_epsmat_projection(cfg, mesh, src):
                     with timing.section("passivity_gate"):
                         herm_dev = (2.0 * jnp.linalg.norm(Wc - hermitian(Wc))
                                     / jnp.maximum(jnp.linalg.norm(Wc), 1e-300))
+                        if is_g:
+                            # At exact q = 0 in the real-space ISDF basis (V(0) real symmetric),
+                            # static/imaginary-axis W_c(q=0) = W_c(q=0)^T is real symmetric.
+                            # BGW eps0mat.h5 is evaluated at finite +q0, which in non-centrosymmetric
+                            # crystals (e.g. 2D MoS2 D_3h) introduces an odd-in-q0 imaginary part
+                            # (W_c(-q0) = W_c(+q0)^*). Averaging ±q0 preserves -1 <= K <= 0 passivity
+                            # and guarantees H_BSE = H_BSE^H (no Davidson residual floor).
+                            v_im_rel = float(jax.device_get(
+                                jnp.linalg.norm(jnp.imag(V_eff))
+                                / jnp.maximum(jnp.linalg.norm(V_eff), 1e-300)
+                            ))
+                            if v_im_rel < 1.0e-6:
+                                Wc = jnp.real(hermitian(Wc)).astype(Wc.dtype)
                         K_face = whitened_correlation(Wc, B_eff, mesh=mesh)
                         ev_dev, U_K_dev = src.eigh(hermitian(K_face)[0])
                         rel_dev = None

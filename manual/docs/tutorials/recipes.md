@@ -223,10 +223,12 @@ To include electron–hole ladder vertex corrections in the screened interaction
 ```toml
 [gw]
 calculation          = "g0w0"        # or "qsgw" for QSGW-hat
-frequency_dependence = "tangential"  # required for bse_ladder
+frequency_dependence = "tangential"  # or "gn_ppm" for faster QSGW-hat loops
 screening            = "bse_ladder"  # replaces default "rpa"
 restart              = "do_preprocessing"
 ```
+
+**Practical advice:** `restart = "do_preprocessing"` automatically builds `onebody.h5:/parallel_transport` and enables live QP velocity updates (`sc_head_update = "parallel_transport"`) for `QSGW-hat`. Vertex screening is substantially costlier than RPA—start with compact $\bk$-grids (e.g., `4×4×4` in 3D or `3×3×1` in 2D) and watch the per-block GMRES progress lines. On very coarse 2D grids where the DFT gap is smaller than the exciton binding energy, $G_0\hat{W}_0$ cleanly refuses at the negative-exciton passivity gate (`tangential_gram_valid`); use `QSGW-hat` or a denser $\bk$-grid.
 
 **Practical advice:**
 

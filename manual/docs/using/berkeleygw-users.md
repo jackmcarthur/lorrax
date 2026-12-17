@@ -19,7 +19,7 @@ LORRAX combines BerkeleyGW's `epsilon.x` and `sigma.x` into `lorrax gw`, `kernel
 
 - **Empty-band extrapolation.** To accelerate empty-band convergence in $\Sigma^c$, BerkeleyGW adds the static COHSEX remainder (`exact_static_ch`). LORRAX instead evaluates a few partial band sums in one pass and fits a tail function to extrapolate to the complete plane-wave limit (`band_extrapolation = true` by default; [band extrapolation](../theory/band-extrapolation.md)).
 
-- **Real-axis full frequency and plasmon-pole differences.** For full-frequency GW, LORRAX uses a different algorithm—a real-axis [tangential interpolation model](../theory/tangential-w.md) (`frequency_dependence = "tangential"`) that converges within ~5 meV on both insulators and metals. Note that Godby–Needs plasmon-pole runs (`"gn_ppm"`, the insulator default) can differ from BerkeleyGW's plasmon-pole results on the order of ~50 meV because the plasmon-pole fit is basis-dependent.
+- **Real-axis full frequency and plasmon-pole differences.** For full-frequency GW, LORRAX uses a different algorithm—a real-axis [tangential interpolation model](../theory/tangential-w.md) (`frequency_dependence = "tangential"`) that converges within ~5 meV on both insulators and metals. Note that Godby–Needs plasmon-pole runs (`"gn_ppm"`, the insulator default) can differ from BerkeleyGW's plasmon-pole results on the order of ~50 meV because the plasmon-pole fit is basis-dependent; for 3D bulk insulators, `"hl_ppm"` implements the true $\bG$-space $f$-sum rule projected into ISDF to match BerkeleyGW `frequency_dependence 1`.
 
 - **In-memory interpolation and matrix-free BSE.** Both [`lorrax bands`](../utilities/bands.md) and fine-grid `lorrax bse` interpolate wavefunctions via the H-transform, which requires **all valence bands** (from band 1) plus a couple eV of **protecting conduction bands** (at least 4 bands above the target window) for accurate interpolation. `lorrax bse` applies static $V$ and $W(0)$ matrix-free in real space instead of forming `bsemat.h5`; for large systems, run [`lorrax downfold`](../utilities/downfold.md) first to compress $W$ onto the small BSE band window.
 
@@ -47,5 +47,7 @@ Matching all three (`band_extrapolation = false`, `mc_average_vcoul_body = false
 
 - **Full-frequency $G_0W_0$ vs. BGW contour deformation:** indirect gap **+0.1 meV** (BGW 1.0798 eV), direct gap **+1.5 meV** (3.0706 eV), **0.6 meV std** within ±1 eV of midgap.
 - **Static COHSEX (60 bands, `exact_static_ch 0`, imposed head):** **0.34 meV MAE** (1.07 meV max) vs. `Sig'`.
+- **3D $\bG$-space HL-PPM (`frequency_dependence = "hl_ppm"` vs. BGW `frequency_dependence 1`, 4×4×4 Si SOC, 80 bands, 15 Ry):** $\Sigma^c$ within **4–10 meV** at VBM/CBM (`-4.0` / `+10.1` meV; note use `kih.dat` in BGW when comparing NLCC pseudopotentials).
+- **BGW `epsmat` import (`mode = "project"`) → `lorrax bse` vs. BGW 4.0 `absorption.x`:** **+0.67 meV** on 4×4×4 bulk Si SOC (both DFT and HL-PPM QP ladders) and **+1.9 meV** (bright–dark and A–B SOC splittings within **0.04 meV**) on 2D 3×3×1 MoS₂ SOC.
 
-Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal and slab benchmarks are ongoing.
+Re-enabling `band_extrapolation = true` opens that Si indirect gap by +45.8 meV; matched metal benchmarks are ongoing.

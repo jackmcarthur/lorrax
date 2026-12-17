@@ -43,16 +43,19 @@ This recovers the GW run's exact plane-wave RPA $\varepsilon^{-1}$ within the sp
 
 ## Importing BerkeleyGW screening {: #import }
 
-!!! warning "Experimental (planned for 1.1 audit)"
-    `mode = "project"` currently supports **only** BerkeleyGW static (`frequency_dependence 0`) and Godby–Needs (`frequency_dependence 3`, GN-PPM matching `ppm_omega_p`) files—HL-PPM (`1`) and full-frequency (`2`) are refused. At $\Gamma$, the $\bG = 0$ wings are dropped and only the scalar head $\varepsilon^{-1}_{00}(\bq_0, \omega)$ is carried into GW; full head/wing parity with BerkeleyGW still needs a dedicated audit before relying on this path for production.
-
-Setting `mode = "project"` contracts BerkeleyGW's $\varepsilon^{-1}_\bq(\bG,\bG')$ with $\tilde\zeta_{\bq\mu}(\bG)$:
+Setting `mode = "project"` contracts BerkeleyGW's $\varepsilon^{-1}_\bq(\bG,\bG')$ (`eps0mat.h5` + `epsmat.h5`) with $\tilde\zeta_{\bq\mu}(\bG)$:
 
 $$
 W_\bq(\mu,\nu) = V_\bq(\mu,\nu) + \sum_{\bG\bG'} \tilde\zeta^{\,*}_{\bq\mu}(\bG)\,\big[\varepsilon^{-1}_\bq(\bG,\bG') - \delta_{\bG\bG'}\big]\,v_\bq(\bG')\,\tilde\zeta_{\bq\nu}(\bG').
 $$
 
-Run a quick HF job (`frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast — with `write_zeta = true`) for $V$ and `tmp/zeta.h5`, then project into a new directory. The projection `lorrax.in` must either include `[system]`/`[gw]` (copied from the parent deck, needed for the follow-up `lorrax gw` run) or set `parent_input_file = "../lorrax_hf/lorrax.in"` so `lorrax epsmat` does not refuse with `epsmat_required_key`:
+Supported BerkeleyGW `frequency_dependence` modes: static (`0`) and GN-PPM (`3`, carrying both static `W0_qmunu` and probe `Wp_qmunu`), plus **static $\omega = 0$ extraction** from HL-PPM (`1`) and full-frequency (`2`) files for BSE/COHSEX. At $\Gamma$, projection automatically resolves the head, $\bG = 0$ wings, and long-range `W0_lr` channels across four pathways (`head_mode = "auto" | "insulator" | "metal"`):
+
+- **3D bulk insulators (`bulk_3d`):** populates `vhead`, `whead = vc0 * epsinv_00(q0, 0)`, `S_cart_head`, unfolded $\Gamma$ wings (`head_wing_L/R`), and 1-channel `W0_lr` for fine-grid `kgrid_fine` `srlr` BSE (verified within **+0.67 meV** of BerkeleyGW 4.0 `absorption.x` on 4×4×4 Si SOC).
+- **2D slabs (`slab_2d` and NNS `slab_2d_nns`):** fits in-plane $\alpha_{2\mathrm{D}}$ (or reads NNS `subweights` / `subweights.dat` when `subsample = 1`), populates `whead`, wings, and $2 n_z + 1$ slab `W0_lr` channels, and $\pm\bq_0$-symmetrizes $W_c(\Gamma)$ for non-centrosymmetric crystals (verified within **+1.9 meV**, bright–dark/SOC splittings within **0.04 meV**, of BerkeleyGW 4.0 on 3×3×1 MoS₂ SOC).
+- **3D metals (`metal_3d_q0_zero` / `metal_3d_tf`):** preserves the finite $\bG = 0$ head/wings directly in `W0_qmunu[Gamma]` when $\bq_0 = 0$ (or fits Thomas–Fermi $\kappa_{\mathrm{TF}}^2$ for finite $\bq_0$).
+
+Run a quick HF job (`frequency_dependence = "hf"` — does $\Sigma^x$ only, very fast — with `write_zeta = true`) for $V$ and `tmp/zeta.h5` (plus `lorrax onebody -i lorrax.in --components kin_ion,dipole` if running `lorrax bse` for optical dipoles), then project into a new directory. The projection `lorrax.in` must either include `[system]`/`[gw]` (copied from the parent deck, needed for the follow-up `lorrax gw` run) or set `parent_input_file = "../lorrax_hf/lorrax.in"` so `lorrax epsmat` does not refuse with `epsmat_required_key`:
 
 ```toml
 [epsmat]
@@ -64,12 +67,12 @@ bgw_reference     = "../bgw/epsilon"
 ```
 
 ```bash
-srun -N 1 -n 4 --gpus-per-node=4 lorrax epsmat   # writes projected W into ./tmp/
+srun -N 1 -n 4 --gpus-per-node=4 lorrax epsmat   # writes projected W, whead, wings, W0_lr into ./tmp/
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # restart = true, [expert] screening_source = "bgw_epsmat"
-srun -N 1 -n 4 --gpus-per-node=4 lorrax bse      # optional: BSE on projected W(0)
+srun -N 1 -n 4 --gpus-per-node=4 lorrax bse      # coarse or fine-grid (srlr) BSE on projected W(0)
 ```
 
-Projection writes an automatic internal cache at `<output_dir>/tmp/interactions.h5` (a copy of the source bundle populated with projected static `W0_qmunu`, optional GN-PPM probe-frequency `Wp_qmunu`, and BerkeleyGW's scalar $\bq \to 0$ head `bgw_epsinv_head`) alongside a symlinked `<output_dir>/tmp/zeta.h5` and the log `epsmat.out`—do not edit `<output_dir>/tmp/` manually; downstream `lorrax gw` (`[expert] screening_source = "bgw_epsmat"`) and `lorrax bse` read it directly. BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
+Projection writes an automatic internal cache at `<output_dir>/tmp/interactions.h5` (populated with projected static `W0_qmunu`, optional GN-PPM `Wp_qmunu`, `vhead`/`whead`/`S_cart_head`, $\Gamma$ wings, `W0_lr`, and `bgw_epsinv_head`) alongside a symlinked `<output_dir>/tmp/zeta.h5` and `epsmat.out`—do not edit `<output_dir>/tmp/` manually. Downstream `lorrax gw` (`[expert] screening_source = "bgw_epsmat"`) and `lorrax bse` (including direct consumption of BerkeleyGW `eqp1.dat` files starting at `band_index_min > 1`) read it directly; BerkeleyGW's $\bq$-list maps automatically via crystal symmetry.
 
 ## BSE kernel {: #bsemat }
 

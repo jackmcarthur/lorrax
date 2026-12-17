@@ -62,7 +62,7 @@ Frequency model for the dynamically screened interaction $W^c(\omega)$. `"gn_ppm
 ??? note "Advanced frequency models (`cohsex`, `cd`, `hl_ppm`, `hf`)"
     - `"cohsex"` — static COHSEX screening on insulators.
     - `"cd"` — one-shot contour deformation benchmark (requires `head_correction = "off"` and `band_extrapolation = false`).
-    - `"hl_ppm"` — Hybertsen–Louie plasmon-pole approximation for time-reversal-symmetric insulators. Extracts the first frequency moment from a high real-frequency probe (`ppm_omega_p = 200` Ry) rather than the plane-wave $\rho(\bG-\bG')$ $f$-sum rule; prefer `"gn_ppm"` or `"tangential"` for production.
+    - `"hl_ppm"` — Hybertsen–Louie plasmon-pole approximation for 3D bulk insulators (`coulomb_truncation = "none"`). Evaluates the plane-wave $\rho(\bG-\bG')$ $f$-sum rule directly in $\bG$-space (streaming bounded $\bG$-tiles from live $\zeta$ without requiring `write_zeta = true`) and projects onto $K = 24$ shared real poles plus the exact static remainder, matching BerkeleyGW `frequency_dependence 1` $\Sigma^c$ within ~4–10 meV. 2D slabs are guarded (`hl_head_3d_only`) because the bulk 3D plasma frequency $\omega_p^2 \propto 1/L_z$ is vacuum-dependent; prefer `"gn_ppm"` or `"tangential"` in 2D.
     - `"hf"` — bare exchange $\Sigma^x$ only, very fast; useful for `tmp/zeta.h5` backfill or [BerkeleyGW projection](../berkeleygw-export.md#import).
 
 ### `[gw] nval` {: .kw data-type="int" data-default="all valence" #nval }

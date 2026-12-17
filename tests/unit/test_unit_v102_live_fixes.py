@@ -287,3 +287,31 @@ def test_persist_w0_hl_ppm_is_static_head_only():
     src = inspect.getsource(_persist_w0_and_head_body)
     assert 'if static_head_only or ppm_model == "hl":' in src
     assert "config.ppm.omega_p), 0.0" not in src
+
+
+def test_eps0mat_gamma_real_symmetrization_guard_present_and_passive():
+    """Verify epsmat_export averages ±q0 at Gamma for real-symmetric V(0) to keep H_BSE Hermitian."""
+    import inspect
+    from gw.epsmat_export import _run_epsmat_projection
+
+    src = inspect.getsource(_run_epsmat_projection)
+    assert "if v_im_rel < 1.0e-6:" in src
+    assert "Wc = jnp.real(hermitian(Wc)).astype(Wc.dtype)" in src
+    assert "ev[0] < -1.0 - lower_tol" in src
+    # Mathematical passivity check: averaging W_c(+q0) and W_c(+q0)^* keeps -V <= W_c <= 0
+    rng = np.random.default_rng(11)
+    n = 8
+    R = rng.standard_normal((n, n))
+    V = R @ R.T + 0.5 * np.eye(n)
+    ev_v, U_v = np.linalg.eigh(V)
+    B = U_v @ np.diag(ev_v ** -0.5) @ U_v.T
+    # Complex Hermitian passive K in [-0.9, -0.05] (mimicking non-centrosymmetric +q0)
+    Q, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    K_q0 = Q @ np.diag(np.linspace(-0.9, -0.05, n)) @ Q.conj().T
+    Wc_q0 = (U_v @ np.diag(ev_v ** 0.5) @ U_v.T) @ K_q0 @ (U_v @ np.diag(ev_v ** 0.5) @ U_v.T)
+    assert np.max(np.abs(Wc_q0.imag)) > 1e-2
+    Wc_sym = np.real(0.5 * (Wc_q0 + Wc_q0.conj().T))
+    K_sym = B @ Wc_sym @ B
+    ev_sym = np.linalg.eigvalsh(K_sym)
+    assert ev_sym[0] >= -0.9 - 1e-12 and ev_sym[-1] <= -0.05 + 1e-12
+    np.testing.assert_allclose(Wc_sym, Wc_sym.T, atol=1e-14)
