@@ -202,6 +202,8 @@ def _integrate_sigma_batches(
     pole_meta=None,
     _force_pole_slabs: int | None = None,
     _force_subtile_2d: tuple[int, int] | None = None,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -242,6 +244,16 @@ def _integrate_sigma_batches(
     fence = _band_fence if synthesis else _unfenced
     fence('tau.setup', sync_ranks=timing.stage_sync())
     with timing.section('tau.setup'):
+        from lxkit import memory as _lx_mem_sig
+        _had_mem_run = bool(_lx_mem_sig.run())
+        if stage_plan is None:
+            from common.stage_plan import plan_stage_memory as _plan_stage_memory
+            stage_plan = _plan_stage_memory(
+                "gw.mpa.sigma_batches",
+                mesh_xy=mesh_xy,
+                entry_room_override=(None if room_bytes is None else int(room_bytes)),
+            )
+        _sigma_room_bytes = int(stage_plan.entry_room_bytes)
         scalar_subtile = tau_kernel_factory is None
         can_defer = scalar_subtile or bool(getattr(tau_kernel_factory, "_supports_defer_finish", False))
         spec = _sigma_window_spec(
@@ -285,11 +297,12 @@ def _integrate_sigma_batches(
             if request is None:
                 return _grid_accumulator(spec.omega, spatial_shape, output_sharding,
                                          brackets if bracketed else None,
-                                         sigma_axis, mesh_xy)
+                                         sigma_axis, mesh_xy,
+                                         room_bytes=_sigma_room_bytes)
             return DeviceOmegaAccumulator(
                 request, carrier=sigma_axis.carrier, sharding=output_sharding,
                 reduce=spec.reduce_fn, deferred_reduce=spec.deferred_reduce,
-                shape=spec.acc_shape)
+                shape=spec.acc_shape, room_bytes=_sigma_room_bytes)
         # keep_branches: one total per causal branch, both always present.
         accumulators = ({space: new_accumulator() for space in BRANCH_SPACES}
                         if keep_branches else None)
@@ -335,10 +348,9 @@ def _integrate_sigma_batches(
                         and getattr(meta, "mu_basis", None) is not None
                         and not getattr(meta.mu_basis, "is_identity", False)
                     )
-                    from lxkit import memory as _lx_mem_sig
                     _live_room_sig = (
-                        float(_lx_mem_sig.bucket(_lx_mem_sig.room(bucketed=True)))
-                        if _lx_mem_sig.run() else None
+                        float(stage_plan.bucketed_room_bytes)
+                        if (_had_mem_run or room_bytes is not None) else None
                     )
                     slab_plan = choose_sigma_pole_slabs(
                         mesh_xy=mesh_xy,
@@ -666,7 +678,9 @@ def _integrate_sigma_batches(
                         chosen_layout, prepared, tau_kernel = prepare_green_operands(
                             subtile_faces, mesh_xy, build, label="Sigma",
                             receipt_stage=None if synthesis else "sigma.tau_sweep",
-                            materialize_left_face=False)
+                            materialize_left_face=False,
+                            room_bytes=_sigma_room_bytes,
+                            stage_plan=stage_plan)
                         psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = prepared
                         if synthesis:
                             tau_kernel._right = (psi_coh_yr, psi_proj_yn)
@@ -1136,7 +1150,8 @@ def _integrate_sigma_batches(
             """One accumulator's fold -> the result's Sigma object."""
             if request is None:
                 return _grid_finalize(total, k_unfold_plan.sym, bracketed,
-                                      output_sharding, mesh_xy)
+                                      output_sharding, mesh_xy,
+                                      room_bytes=_sigma_room_bytes)
             # The counts stay on the wedge; each is unfolded when it is read.
             matrices, diagonals = total
             sym = k_unfold_plan.sym
@@ -1145,7 +1160,8 @@ def _integrate_sigma_batches(
                 matrices=list(matrices), slot_diagonals=list(diagonals),
                 unfold=((lambda value: value) if full else partial(
                     _run_priced, _on_shell_unfold_fn(sym, output_sharding), mesh=mesh_xy,
-                    label="Sigma on-shell output unfold")),
+                    label="Sigma on-shell output unfold",
+                    room_bytes=_sigma_room_bytes)),
                 unfold_rows=((lambda slots: slots) if full else
                              _band_count_rows_fn(sym, mesh_xy)),
                 nk=int(sym.nk_tot), fresh=not full, mesh_xy=mesh_xy, request=request,
@@ -1217,7 +1233,8 @@ def sum_sigma_branches(branches: dict):
     return out
 
 
-def _grid_accumulator(omega, spatial_shape, output_sharding, brackets, sigma_axis, mesh_xy):
+def _grid_accumulator(omega, spatial_shape, output_sharding, brackets, sigma_axis, mesh_xy,
+                      *, room_bytes: int | None = None):
     """The omega-grid accumulator (``sigma_omega_grid_debug``) of one Sigma sweep.
 
     Unbracketed it folds the ``(n_omega, n_parent, nb, nb)`` cube; bracketed,
@@ -1233,13 +1250,16 @@ def _grid_accumulator(omega, spatial_shape, output_sharding, brackets, sigma_axi
                  ((omega.size, spatial_shape[0], sigma_axis.carrier,
                    int(mesh_xy.shape["y"])),) * n_between)
     return DeviceOmegaAccumulator.grid(
-        omega, shape=shape, sharding=output_sharding, omega_axis=0, reduce=reduce)
+        omega, shape=shape, sharding=output_sharding, omega_axis=0, reduce=reduce,
+        room_bytes=room_bytes)
 
 
-def _grid_finalize(sigma, sym, bracketed, output_sharding, mesh_xy):
+def _grid_finalize(sigma, sym, bracketed, output_sharding, mesh_xy,
+                   *, room_bytes: int | None = None):
     """The grid sweep's result: the full-BZ cube, or the counts kept on the wedge."""
     if not bracketed:
-        return _unfold_sigma_cube(sigma, sym, k_axis=1, sharding=output_sharding)
+        return _unfold_sigma_cube(sigma, sym, k_axis=1, sharding=output_sharding,
+                                  room_bytes=room_bytes)
     # The counts stay on the wedge; each is unfolded when it is read.
     matrices, diagonals = sigma
     full = _wedge_is_full_bz(sym)
@@ -1247,13 +1267,14 @@ def _grid_finalize(sigma, sym, bracketed, output_sharding, mesh_xy):
         matrices=list(matrices), slot_diagonals=[], diagonals=list(diagonals),
         unfold=((lambda value: value) if full else
                 partial(_run_priced, _unfold_sigma_cube_fn(sym, 1, output_sharding),
-                        mesh=mesh_xy, label="Sigma grid output unfold")),
+                        mesh=mesh_xy, label="Sigma grid output unfold",
+                        room_bytes=room_bytes)),
         unfold_rows=((lambda slots: slots) if full else
                      _band_count_rows_fn(sym, mesh_xy)),
         nk=int(sym.nk_tot), fresh=not full, mesh_xy=mesh_xy, request=None)
 
 
-def _unfold_sigma_cube(sigma, sym, *, k_axis, sharding):
+def _unfold_sigma_cube(sigma, sym, *, k_axis, sharding, room_bytes: int | None = None):
     """FILE wedge -> full BZ on the k axis of the Sigma(omega) cube, band axes kept sharded.
 
     Transpose is complex-linear, so transport follows the complete omega fold
@@ -1263,7 +1284,8 @@ def _unfold_sigma_cube(sigma, sym, *, k_axis, sharding):
     57 GB temp at P64 -- the map-0 OOM).
     """
     return _run_priced(_unfold_sigma_cube_fn(sym, int(k_axis), sharding), sigma,
-                       mesh=sharding.mesh, label="Sigma grid output unfold")
+                       mesh=sharding.mesh, label="Sigma grid output unfold",
+                       room_bytes=room_bytes)
 
 
 # The two finalize executables are built once per (symmetry table, layout),
@@ -1362,6 +1384,8 @@ def integrate_sigma_store(
     consume_source=False,
     _force_pole_slabs: int | None = None,
     _force_subtile_2d: tuple[int, int] | None = None,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """Read, unfold, consume, and release one pole range at a time.
 
@@ -1448,7 +1472,9 @@ def integrate_sigma_store(
             host_pole_source=(reader if is_host_mem else None),
             pole_meta=p_meta,
             _force_pole_slabs=_force_pole_slabs,
-            _force_subtile_2d=_force_subtile_2d)
+            _force_subtile_2d=_force_subtile_2d,
+            stage_plan=stage_plan,
+            room_bytes=room_bytes)
 
     if isinstance(fit_src, _POLE_SOURCE_TYPES):
         return run(fit_src)
@@ -1617,6 +1643,8 @@ def compute_sigma_c_mpa_omega_grid(
     consume_source=False,
     _force_pole_slabs: int | None = None,
     _force_subtile_2d: tuple[int, int] | None = None,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """Read a fitted MPA store, derive its windows, and compute Sigma_c.
 
@@ -1677,6 +1705,13 @@ def compute_sigma_c_mpa_omega_grid(
                          "omega_grid_ry (the grid), not both")
     from gw.ppm_pipeline import _maybe_release_v_after_fit
     _maybe_release_v_after_fit()
+    if stage_plan is None:
+        from common.stage_plan import plan_stage_memory as _plan_stage_memory
+        stage_plan = _plan_stage_memory(
+            "gw.mpa.sigma",
+            mesh_xy=mesh_xy,
+            entry_room_override=(None if room_bytes is None else int(room_bytes)),
+        )
     # The grid sweep folds onto omega_grid_ry; on shell the windows are
     # planned on the request's frequencies.
     grid_ry = omega_grid_ry if request is None else None
@@ -2145,7 +2180,8 @@ def compute_sigma_c_mpa_omega_grid(
                         sector_label=(sector_context.get("sector_label")
                                       if isinstance(sector_context, dict) else None),
                         _force_pole_slabs=_force_pole_slabs,
-                        _force_subtile_2d=_force_subtile_2d)
+                        _force_subtile_2d=_force_subtile_2d,
+                        stage_plan=stage_plan)
                 except BaseException:
                     if owned:
                         synthesis.close()
@@ -2165,7 +2201,8 @@ def compute_sigma_c_mpa_omega_grid(
                     print_fn=print_fn,
                     consume_source=(consume_source and not (ordered_residues and odd_reference)),
                     _force_pole_slabs=_force_pole_slabs,
-                    _force_subtile_2d=_force_subtile_2d)
+                    _force_subtile_2d=_force_subtile_2d,
+                    stage_plan=stage_plan)
             _pre_subtile_faces = None
         # odd_reference=False: the caller builds its own D=0 reference (the GN
         # arm does, in ppm_pipeline), so a second twin here would be a whole
@@ -2187,7 +2224,8 @@ def compute_sigma_c_mpa_omega_grid(
                 print_fn=lambda *args, **kwargs: None,
                 consume_source=consume_source,
                 _force_pole_slabs=_force_pole_slabs,
-                _force_subtile_2d=_force_subtile_2d)
+                _force_subtile_2d=_force_subtile_2d,
+                stage_plan=stage_plan)
             return _attach_ordered_odd_sigma(total, even)
         finally:
             clear_w_loads()

@@ -653,6 +653,9 @@ def interpolate_band_operator(operator_cart, source_coefficients,
             path_coefficients.reshape((step, n_pass) + path_coefficients.shape[1:]),
             0, 1)
         if code_is_host else None)
+    from common.gpu_utils import shared_device_room as _orb_shared_room
+    _orb_op_room_raw = _orb_shared_room("orbital_path_op")
+    _orb_op_room = int(_orb_op_room_raw) if isinstance(_orb_op_room_raw, (int, np.integer)) else 0
     for a0 in range(0, n_op, b_comp):
         a1 = min(a0 + b_comp, n_op)
         width = a1 - a0
@@ -677,7 +680,8 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                     rank=rank, mesh_xy=mesh,
                     routes=("face",) if _force_face else NODE_ROUTES,
                     cache_key=("orbital_path_op_stream", _mesh_key(mesh),
-                               int(rank), int(step), int(width)))
+                               int(rank), int(step), int(width)),
+                    room_bytes=_orb_op_room)
             rt_s, rot_fn = stream_routes[width]
             pass_outs = []
             for p_i in range(n_pass):
@@ -701,7 +705,8 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                     (q_tab, path_coefficients, operator_R, table["code"]),
                     rank=rank, mesh_xy=mesh,
                     routes=NODE_ROUTES,
-                    cache_key=scan_cache_key)
+                    cache_key=scan_cache_key,
+                    room_bytes=_orb_op_room)
             parts.append(jax.block_until_ready(
                 scans[width](q_tab, path_coefficients, operator_R, table["code"])))
         operator_R.delete()
@@ -1103,15 +1108,29 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
     # Component-batched operator evaluation: accept either a single callable
     # returning (nk, n_op, rank, rank) or a sequence of per-component builders.
-    def _can_fold_o(width: int) -> bool:
+    _o_fold_room_f: float | None = None
+    if use_grid_fft and route == "q-batched" and pair_ws_grid_plan_uses_fft(grid_plan, carrier, aligned_start=True):
+        _o_room_snap = shared_device_room("grid_moments.ws_box_op")
+        _o_fold_room_f = (
+            float(_o_room_snap)
+            if isinstance(_o_room_snap, (int, float, np.integer, np.floating))
+            else 0.0
+        )
+
+    def _can_fold_o(width: int, *, room_bytes: int | None = None) -> bool:
         if not (use_grid_fft and route == "q-batched"):
             return False
         if not pair_ws_grid_plan_uses_fft(grid_plan, carrier, aligned_start=True):
             return False
-        o_room = shared_device_room("grid_moments.ws_box_op")
-        o_room_f = (float(o_room)
-                    if isinstance(o_room, (int, float, np.integer, np.floating))
-                    else 0.0)
+        if room_bytes is not None:
+            o_room_f = float(max(0, int(room_bytes)))
+        elif _o_fold_room_f is not None:
+            o_room_f = _o_fold_room_f
+        else:
+            o_room = shared_device_room("grid_moments.ws_box_op")
+            o_room_f = (float(o_room)
+                        if isinstance(o_room, (int, float, np.integer, np.floating))
+                        else 0.0)
         box_o_b = 16.0 * float(_n_box) * float(width) * float(rank) * float(rank) / float(_p_dev)
         return not (o_room_f > 0.0 and 2.0 * box_o_b > 0.45 * o_room_f)
 

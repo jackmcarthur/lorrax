@@ -1146,6 +1146,8 @@ def sweep_uniform_current_matrix_elements(
     kvecs,
     use_scan: bool = True,
     kinetic_balance_lift: str,
+    room_bytes: float | int | None = None,
+    stage_plan=None,
 ) -> UniformGaugeCurrentMatrixElements:
     """Select only ``Gamma_raw`` from the canonical uniform-gauge sweep.
 
@@ -1171,6 +1173,8 @@ def sweep_uniform_current_matrix_elements(
         box_index=box_index,
         kvecs=kvecs,
         use_scan=use_scan,
+        room_bytes=room_bytes,
+        stage_plan=stage_plan,
     )
     return UniformGaugeCurrentMatrixElements(
         gamma_raw=gamma_raw,
@@ -1302,7 +1306,8 @@ def _tile_cap_bytes(agreed_room: int | None) -> int:
 
 
 def plan_sweep(geom: SweepGeometry, operator, *,
-               room_bytes: float | int | None = None) -> SweepPlan:
+               room_bytes: float | int | None = None,
+               stage_plan=None) -> SweepPlan:
     """The G carrier and the k tile.
 
     THE k TILE PACKS k ONLY WHILE THE ALL-TO-ALL IS LATENCY-BOUND.  A tile
@@ -1335,7 +1340,11 @@ def plan_sweep(geom: SweepGeometry, operator, *,
     ops = (operator,) if isinstance(operator, Operator) else tuple(operator)
     g_carrier, step = _step_bytes(geom, ops)
     from lxkit import memory as _lx_mem
-    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
+    _eff_room = (
+        int(stage_plan.entry_room_bytes)
+        if (room_bytes is None and stage_plan is not None) else room_bytes
+    )
+    agreed_room = _lx_mem.room_or_none(_eff_room, bucketed=False)
     sphere = geom.nk * nb_rank * geom.ns * geom.ngkmax * c128
     k_budget = sphere
     if agreed_room is not None:
@@ -1399,7 +1408,8 @@ def sweep_transient_bytes(geom: SweepGeometry, operator, *,
 
 
 def _band_chunk(geom, ops, nb_rank: int, step_bytes: float, *,
-                room_bytes: float | int | None = None) -> int:
+                room_bytes: float | int | None = None,
+                stage_plan=None) -> int:
     """Bands per application of the band-layout operators, from the run's budget.
 
     A band operator holds FFT boxes of ``ns·N_r·16`` bytes per band: ψ(r), one
@@ -1416,7 +1426,11 @@ def _band_chunk(geom, ops, nb_rank: int, step_bytes: float, *,
     if not copies:
         return nb_rank
     from lxkit import memory as _lx_mem
-    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
+    _eff_room = (
+        int(stage_plan.entry_room_bytes)
+        if (room_bytes is None and stage_plan is not None) else room_bytes
+    )
+    agreed_room = _lx_mem.room_or_none(_eff_room, bucketed=False)
     cap_bytes = _tile_cap_bytes(agreed_room)
     box = copies * float(geom.ns) * float(np.prod(geom.fft_grid)) * 16.0
     fit = max(1, min(nb_rank, int(cap_bytes // max(box, 1.0))))
@@ -1906,6 +1920,7 @@ def sweep_matrix_elements(
     donate_psi: bool = False,
     sphere_tx=None,
     room_bytes: float | int | None = None,
+    stage_plan=None,
     coeffs_cap_bytes: int | None = None,
 ):
     """``H[k, m, n] = Σ_{s,G} conj(ψ_mk) (O ∘ ψ)_nk`` for every k.
@@ -2034,7 +2049,11 @@ def sweep_matrix_elements(
     psi = pad_axis(psi, geom.p_prod, axis=1).array
 
     from lxkit import memory as _lx_mem
-    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
+    _eff_room = (
+        int(stage_plan.entry_room_bytes)
+        if (room_bytes is None and stage_plan is not None) else room_bytes
+    )
+    agreed_room = _lx_mem.room_or_none(_eff_room, bucketed=False)
     plan = plan_sweep(
         geom, operators,
         room_bytes=(-1 if agreed_room is None else agreed_room),

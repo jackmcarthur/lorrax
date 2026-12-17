@@ -29,6 +29,15 @@ Permanently seals three recurring multi-rank / cross-machine collective bug clas
    (``if rank == ...``, ``if process_rank() ...``, ``if jax.process_index() ...``)
    outside the explicitly whitelisted transport owners (``collectives.py``,
    ``broadcast.py``) and audited paired coordinator/follower protocols.
+5. **Rule E — No live memory/host room probes inside ``for`` / ``while`` loops**:
+   forbids direct calls to ``memory.room(...)``, ``memory.room_or_none(...)``,
+   ``shared_device_room(...)``, or ``host_bytes_per_process(...)`` (including
+   local import aliases) lexically inside ``for`` / ``while`` loop bodies or
+   comprehensions across ``src/`` and ``services/*/src/`` (excluding canonical
+   owners ``lxkit/memory.py``, ``common/gpu_utils.py``, ``common/stage_plan.py``,
+   and ``common/collectives.py``). Callers must hoist a single ``StagePlan`` or
+   agreed room snapshot outside the loop and pass ``stage_plan`` / ``room_bytes``
+   down.
 
 Pure stdlib AST — no JAX, no numpy, no ``src`` imports. Runs standalone on login
 nodes (``python3 tools/lint/test_collective_determinism_lint.py``) and under
@@ -156,6 +165,33 @@ _RANK_GATED_SANCTIONED_FUNCTIONS: dict[tuple[str, str], int] = {
     # Paired rank-0 L-BFGS coordinator / non-zero follower broadcast_from_process RPC loop.
     ("src/centroid/refine_descent.py", "_refine_points_host_single"): 7,
 }
+
+#: Canonical memory/stage-plan owners exempt from Rule E in-loop room-probe checks.
+_IN_LOOP_ROOM_EXEMPT_FILES = frozenset({
+    "services/lxkit/src/lxkit/memory.py",
+    "src/common/gpu_utils.py",
+    "src/common/stage_plan.py",
+    "src/common/collectives.py",
+})
+
+#: Strictly zero legacy ratchet for Rule E (zero live room/host probes inside loops).
+_IN_LOOP_ROOM_RATCHET: dict[str, int] = {}
+
+#: Default receiver identifiers treated as ``lxkit.memory`` module aliases (Rule E).
+_MEMORY_MODULE_ALIASES = frozenset({
+    "memory",
+    "_memory",
+    "_lx_memory",
+    "_lx_mem",
+    "_mem",
+})
+
+#: Direct function names always treated as live room/host probes (Rule E).
+_ROOM_PROBE_FUNC_NAMES = frozenset({
+    "room_or_none",
+    "shared_device_room",
+    "host_bytes_per_process",
+})
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
@@ -838,6 +874,151 @@ def test_no_rank_gated_collectives():
     )
 
 
+# ---------------------------------------------------------------------------
+# Rule E: No live memory.room / shared_device_room / host_bytes_per_process in loops
+# ---------------------------------------------------------------------------
+
+def scan_in_loop_memory_probes(
+    source: str, relpath: str,
+) -> list[tuple[int, str, str, tuple[str, int], str]]:
+    """Return ``[(lineno, call_repr, fn_chain, (loop_kind, loop_lineno), snippet)]``
+    for live memory/host room probes lexically inside ``for`` / ``while`` loops or comprehensions.
+    """
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+
+    mem_aliases = set(_MEMORY_MODULE_ALIASES)
+    fn_aliases = set(_ROOM_PROBE_FUNC_NAMES)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            mod = n.module or ""
+            for al in n.names:
+                bound = al.asname or al.name
+                if mod == "lxkit" and al.name == "memory":
+                    mem_aliases.add(bound)
+                elif mod in ("lxkit.memory", "memory") and al.name in ("room", "room_or_none"):
+                    fn_aliases.add(bound)
+                elif mod in ("common.gpu_utils", "gpu_utils") and al.name in (
+                    "shared_device_room", "host_bytes_per_process",
+                ):
+                    fn_aliases.add(bound)
+        elif isinstance(n, ast.Import):
+            for al in n.names:
+                if al.name == "lxkit.memory" and al.asname:
+                    mem_aliases.add(al.asname)
+
+    def _match_probe(call: ast.Call) -> str | None:
+        fn = call.func
+        if isinstance(fn, ast.Name):
+            return fn.id if fn.id in fn_aliases else None
+        if isinstance(fn, ast.Attribute):
+            if fn.attr in _ROOM_PROBE_FUNC_NAMES:
+                return ast.unparse(fn)
+            if fn.attr == "room":
+                recv = ast.unparse(fn.value)
+                if recv in mem_aliases or recv.endswith(".memory"):
+                    return f"{recv}.room"
+        return None
+
+    hits: list[tuple[int, str, str, tuple[str, int], str]] = []
+
+    def _visit(
+        node: ast.AST,
+        loop_stack: list[tuple[str, int]],
+        fn_stack: list[str],
+    ) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.iter_child_nodes(node):
+                _visit(child, loop_stack, fn_stack + [node.name])
+            return
+        if isinstance(node, ast.ClassDef):
+            for child in ast.iter_child_nodes(node):
+                _visit(child, loop_stack, fn_stack + [node.name])
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            _visit(node.iter, loop_stack, fn_stack)
+            nxt = loop_stack + [("for", int(node.lineno))]
+            for stmt in node.body:
+                _visit(stmt, nxt, fn_stack)
+            for stmt in node.orelse:
+                _visit(stmt, loop_stack, fn_stack)
+            return
+        if isinstance(node, ast.While):
+            nxt = loop_stack + [("while", int(node.lineno))]
+            _visit(node.test, nxt, fn_stack)
+            for stmt in node.body:
+                _visit(stmt, nxt, fn_stack)
+            for stmt in node.orelse:
+                _visit(stmt, loop_stack, fn_stack)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            if node.generators:
+                _visit(node.generators[0].iter, loop_stack, fn_stack)
+                nxt = loop_stack + [("comp", int(node.lineno))]
+                for g in node.generators[1:]:
+                    _visit(g.iter, nxt, fn_stack)
+                for g in node.generators:
+                    for cond in g.ifs:
+                        _visit(cond, nxt, fn_stack)
+                if isinstance(node, ast.DictComp):
+                    _visit(node.key, nxt, fn_stack)
+                    _visit(node.value, nxt, fn_stack)
+                else:
+                    _visit(node.elt, nxt, fn_stack)
+            return
+        if isinstance(node, ast.Call) and loop_stack:
+            probe = _match_probe(node)
+            if probe is not None:
+                chain = ">".join(fn_stack) or "<module>"
+                hits.append((
+                    int(node.lineno),
+                    probe,
+                    chain,
+                    loop_stack[-1],
+                    lines[node.lineno - 1].strip(),
+                ))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, loop_stack, fn_stack)
+
+    _visit(tree, [], [])
+    hits.sort(key=lambda item: (item[0], item[1]))
+    return hits
+
+
+def test_no_in_loop_memory_probes():
+    """Rule E: zero live memory.room / shared_device_room / host_bytes_per_process calls inside loops."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in _IN_LOOP_ROOM_EXEMPT_FILES or "/tests/" in rel or "/bench/" in rel:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if (
+            "room" not in text
+            and "shared_device_room" not in text
+            and "host_bytes_per_process" not in text
+        ):
+            continue
+        hits = scan_in_loop_memory_probes(text, rel)
+        budget = _IN_LOOP_ROOM_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            for ln, probe, fn_chain, (lkind, lln), snippet in hits:
+                violations.append(
+                    f"{rel}:{ln} [{probe} in {fn_chain} inside {lkind}@L{lln}]: {snippet}"
+                )
+
+    assert not violations, (
+        "GATE collective-no-in-loop-memory-probe (Rule E): got live memory/host room probe(s) "
+        "inside a loop [" + " | ".join(violations) + "]; "
+        "want ONE StagePlan (common.stage_plan.plan_stage_memory) or room snapshot hoisted "
+        "outside the loop and threaded down via stage_plan / room_bytes; "
+        "why mid-loop room probes add per-iteration collectives and drift across iterations."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -956,6 +1137,42 @@ def test_control_rank_gated_collectives():
         (18, "reduce_bytes_to_all"),
         (19, "agreed_path_exists"),
         (20, "gather_to_host"),
+    ], hits
+
+
+def test_control_in_loop_memory_probes():
+    sample = (
+        "from lxkit import memory as _lx_mem\n"
+        "from common.gpu_utils import shared_device_room as _sdr, host_bytes_per_process as _hbp\n"
+        "def bad_loops(xs):\n"
+        "    for x in xs:\n"
+        "        a = _lx_mem.room(bucketed=False)\n"
+        "        b = _lx_mem.room_or_none(bucketed=False)\n"
+        "        c = _sdr('stage')\n"
+        "        d = _hbp(0.8)\n"
+        "    while _lx_mem.room() > 0:\n"
+        "        break\n"
+        "    vals = [_lx_mem.room() for _ in xs]\n"
+        "    return a, b, c, d, vals\n"
+        "def good_hoisted(xs):\n"
+        "    r0 = _lx_mem.room(bucketed=False)\n"
+        "    h0 = _hbp(0.9)\n"
+        "    s0 = _sdr('stage')\n"
+        "    def room(n):\n"
+        "        return n * 2\n"
+        "    out = []\n"
+        "    for x in xs:\n"
+        "        out.append((r0, h0, s0, room(x)))\n"
+        "    return out\n"
+    )
+    hits = scan_in_loop_memory_probes(sample, "src/gw/bad_loop_room.py")
+    assert [(ln, probe) for ln, probe, *_ in hits] == [
+        (5, "_lx_mem.room"),
+        (6, "_lx_mem.room_or_none"),
+        (7, "_sdr"),
+        (8, "_hbp"),
+        (9, "_lx_mem.room"),
+        (11, "_lx_mem.room"),
     ], hits
 
 

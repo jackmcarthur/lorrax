@@ -664,3 +664,97 @@ def test_ast_zero_memory_room_in_loops_and_banned_primitives():
             "ThreadPoolExecutor(",
         ):
             assert banned not in src, f"{rel} must not contain {banned!r}"
+
+
+def test_rule_e_in_loop_memory_probe_controls():
+    """Verify AST Rule E catches direct & aliased in-loop room/host probes and allows hoisted snapshots."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[2]
+    lint_path = root / "tools/lint/test_collective_determinism_lint.py"
+    spec = importlib.util.spec_from_file_location("_rule_e_lint", lint_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    bad_src = (
+        "from lxkit import memory as _m\n"
+        "from common.gpu_utils import shared_device_room as _sdr, host_bytes_per_process as _hbp\n"
+        "def f(items):\n"
+        "    for it in items:\n"
+        "        r = _m.room(bucketed=False)\n"
+        "        rn = _m.room_or_none(bucketed=False)\n"
+        "        sr = _sdr('stage')\n"
+        "        hb = _hbp(0.8)\n"
+        "    while _m.room() > 0:\n"
+        "        break\n"
+        "    return r, rn, sr, hb\n"
+    )
+    hits = mod.scan_in_loop_memory_probes(bad_src, "src/gw/synthetic_bad.py")
+    assert [ln for ln, *_ in hits] == [5, 6, 7, 8, 9], hits
+
+    good_src = (
+        "from common.stage_plan import plan_stage_memory\n"
+        "def g(items, mesh):\n"
+        "    sp = plan_stage_memory('stage', mesh_xy=mesh)\n"
+        "    out = []\n"
+        "    for it in items:\n"
+        "        out.append((it, sp.entry_room_bytes, sp.host_budget_bytes))\n"
+        "    return out\n"
+    )
+    assert mod.scan_in_loop_memory_probes(good_src, "src/gw/synthetic_good.py") == []
+
+
+def test_hoisted_room_bytes_bypass_live_memory_room(monkeypatch):
+    """Verify hoisted room_bytes / stage_plan skips live memory.room() across GW/BSE/common helpers."""
+    from types import SimpleNamespace
+    from lxkit import memory as lx_memory
+    from common import collectives, q_store, stage_plan
+    from bse import bse_solve, w_ladder
+    from gw import gw_jax, ppm_accumulators
+
+    mesh = _make_mesh_2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    # 1. Fail-loud spy on lxkit.memory.room
+    def _boom_room(*_a, **_kw):
+        raise AssertionError("live lxkit.memory.room() must not be called when room_bytes is hoisted")
+
+    monkeypatch.setattr(lx_memory, "room", _boom_room)
+    saved_run = dict(lx_memory._RUN)
+    lx_memory._RUN["budget"] = float(16 << 30)
+    try:
+        # 2. bse_solve._price_davidson_basis with explicit room_bytes
+        x0 = jnp.zeros((2, 4, 4, 2), dtype=jnp.complex128)
+        bse_solve._price_davidson_basis(8, x0, mesh, room_bytes=(8 << 30))
+
+        # 3. w_ladder._choose_gmres_batch_size with explicit room_bytes
+        dq = {"n_cond_pad": 4, "n_val_pad": 4, "nkx": 2, "nky": 1, "nkz": 1}
+        b_sz = w_ladder._choose_gmres_batch_size(dq, mesh, 16, room_bytes=(8 << 30))
+        assert 1 <= b_sz <= 16
+
+        # 4. ppm_accumulators._run_priced with explicit room_bytes
+        prog = jax.jit(lambda: jnp.zeros((2, 4, 4), dtype=jnp.complex128), out_shardings=sh)
+        out = ppm_accumulators._run_priced(prog, mesh=mesh, label="test_hoisted_room", room_bytes=(8 << 30))
+        assert tuple(out.shape) == (2, 4, 4)
+
+        # 5. gw_jax._materialize_v_to_device works uniformly on QHostSpill, HostQStore, and DeviceQStore
+        arr_dev = collectives.device_put_process_local(
+            np.arange(2 * 4 * 4, dtype=np.float64).reshape(2, 4, 4).astype(np.complex128), sh,
+        )
+        host_spill = collectives.spill_to_q_host(arr_dev, delete=True)
+        host_store = q_store.wrap_q_store(host_spill, mesh_xy=mesh)
+        box = SimpleNamespace(V_qmunu=host_store)
+        mat = gw_jax._materialize_v_to_device(host_store, box)
+        assert isinstance(mat, jax.Array)
+        assert np.allclose(np.asarray(mat), np.arange(32, dtype=np.float64).reshape(2, 4, 4))
+        assert box.V_qmunu is mat
+        assert host_spill.is_deleted()
+
+        # DeviceQStore / resident jax.Array is a zero-copy pass-through
+        dev_store = q_store.wrap_q_store(mat, mesh_xy=mesh)
+        assert gw_jax._materialize_v_to_device(dev_store, box) is dev_store
+        assert gw_jax._materialize_v_to_device(mat, box) is mat
+    finally:
+        lx_memory._RUN.clear()
+        lx_memory._RUN.update(saved_run)

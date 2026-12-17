@@ -256,6 +256,8 @@ def _fit_mubatch(
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
     psi_nmu_parent=None,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """The μ-batch fit: Z^{μ_L}_q(G) of every channel by batches, C⁻¹ on the sphere.
 
@@ -308,6 +310,13 @@ def _fit_mubatch(
     b_hi = min(int(band_range_full[1]),
                int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]))
     nb = b_hi - b_lo
+    if stage_plan is None:
+        from common.stage_plan import plan_stage_memory as _plan_stage_memory
+        stage_plan = _plan_stage_memory(
+            "isdf.fit_mubatch",
+            mesh_xy=mesh_xy,
+            entry_room_override=(None if room_bytes is None else int(room_bytes)),
+        )
     rep = NamedSharding(mesh_xy, P())
     axis = int(np.argmax(fft_grid))
     q_sel_arr = (np.arange(nk, dtype=np.int32) if q_irr_full_idx is None
@@ -326,7 +335,8 @@ def _fit_mubatch(
                 store_conj=_load_host,
                 bispinor=bool(bispinor),
                 bispinor_lift=(bispinor_lift if bispinor else None),
-                k_domain=_pd, print_fn=print_fn)
+                k_domain=_pd, print_fn=print_fn,
+                room_bytes=int(stage_plan.entry_room_bytes))
         _br = tuple(int(v) for v in parent_psi.band_range)
         if _br[0] != b_lo or _br[1] < b_hi:
             raise ValueError(
@@ -563,8 +573,8 @@ def _fit_mubatch(
         # faces during a current fit) is already in the allocator's floor.
         # compiled_new_bytes adds only new work and the lookahead output;
         # do not subtract the analytic resident floor or arguments again.
-        room = int(memory.room(bucketed=False))
-        pipe_room = memory.bucket(room)
+        room = int(stage_plan.entry_room_bytes)
+        pipe_room = int(stage_plan.bucketed_room_bytes)
         check = check_chunk(
             c_plan, build=build, stage="zeta route-G mu batch", minimum=c_min,
             fixed=at(c_plan) - c_plan * slope - ws0, per_unit=slope,
@@ -609,11 +619,10 @@ def _fit_mubatch(
         for stage in ('source', 'planes', 'kconv'):
             split_kernels[stage] = zmb.make_route_g_kernel(**kern_args, stop_at=stage)
     # Compilation and WFN loading may have consumed the proposal's host headroom.
-    from common.gpu_utils import host_bytes_per_process
     _n_loc_dev = len(mesh_xy.local_devices) if getattr(mesh_xy, "local_devices", None) else 1
     host_budget = min(
         plan.host_budget_bytes,
-        host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(_n_loc_dev),
+        float(stage_plan.host_budget_bytes) * (float(_ZSTORE_HOST_FRAC) / 0.90),
     )
     if jax.default_backend() == 'cpu':
         # NumPy stores share CPU RAM with the pre-admitted batch; their pages
@@ -623,7 +632,7 @@ def _fit_mubatch(
         fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices) / float(_n_loc_dev)
         host_budget = max(
             0.0,
-            min(host_budget, memory.room(bucketed=False) * devices / float(_n_loc_dev))
+            min(host_budget, float(room) * devices / float(_n_loc_dev))
             - fit_host_bytes,
         )
     store_bytes, placement = zstore_layout(
@@ -753,7 +762,8 @@ def _fit_mubatch(
                         with_zeta_io=bool(ch0.write and defer_zeta_write),
                         room_hint=room,
                         consume_fit_factor=True,
-                        return_host_spill=_v_spill_ahead)
+                        return_host_spill=_v_spill_ahead,
+                        stage_plan=stage_plan)
                 if precompile_sym is not None:
                     from .gw_init import precompile_coulomb_wedge_ahead
                     precompile_coulomb_wedge_ahead(
@@ -1148,6 +1158,8 @@ def fit_zeta_to_h5(
     precomputed_zstores: dict | None = None,
     precompile_v_host_spill: bool = False,
     print_fn=print,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """Fit canonical q-IBZ ζ for each channel of ``output_files`` on route G.
 
@@ -1650,6 +1662,16 @@ def fit_zeta_to_h5(
             parent_psi = spill_parent_psi_g(parent_psi)
             _parent_psi_spilled = True
 
+    from common.stage_plan import plan_stage_memory as _plan_stage_memory
+    _fit_stage_plan = (
+        stage_plan if stage_plan is not None
+        else _plan_stage_memory(
+            "isdf.fit_zeta",
+            mesh_xy=mesh_xy,
+            entry_room_override=(None if room_bytes is None else int(room_bytes)),
+        )
+    )
+
     channels = []
     _charge_rank = None
     try:
@@ -1691,11 +1713,7 @@ def fit_zeta_to_h5(
                 if _c_host_staged:
                     _c_host_budget = None
                     if _disk_q_pol() == "auto" and _tier_pin_v == "auto" and not _is_cpu_mesh:
-                        try:
-                            from common.gpu_utils import host_bytes_per_process as _hbp
-                            _c_host_budget = float(_hbp(0.80))
-                        except Exception:
-                            _c_host_budget = None
+                        _c_host_budget = float(_fit_stage_plan.host_budget_bytes) * float(_c_n_loc) * (0.80 / 0.90)
                     if isinstance(precomputed_zstores, dict):
                         for _zs in precomputed_zstores.values():
                             if _zs is not None and hasattr(_zs, "sync"):
@@ -1736,7 +1754,8 @@ def fit_zeta_to_h5(
                     terms=terms,
                     return_q_host_spill=_c_host_staged,
                     use_disk_spill=_c_disk_spill,
-                    disk_spill_dir=_c_disk_dir)
+                    disk_spill_dir=_c_disk_dir,
+                    stage_plan=_fit_stage_plan)
                 if _is_q_spill(C_q):
                     if tuple(int(s) for s in C_q.shape) != (n_q_disk, n_rmu_padded, n_rmu_padded):
                         _release_host_spill(C_q)
@@ -1879,13 +1898,7 @@ def fit_zeta_to_h5(
                             else (_eigh_qm if _will_1q_spill else 0.0)
                         )
                     if not _is_cpu_mesh:
-                        from common.gpu_utils import shared_device_room as _shared_dev_room
-                        _raw_room = _shared_dev_room("zeta_fit.cholesky")
-                        _eigh_room = (
-                            float(max(0, int(_raw_room)))
-                            if isinstance(_raw_room, (int, float))
-                            else 0.0
-                        )
+                        _eigh_room = float(max(0, int(_fit_stage_plan.entry_room_bytes)))
                     psi_nmu_parent = None
                     psi_mun_parent = None
                 _charge_pad_mask = (
@@ -1916,7 +1929,8 @@ def fit_zeta_to_h5(
                                 zeta_rcond=zeta_rcond, consume=(v == 0),
                                 return_q_host_spill=_c_host_staged,
                                 use_disk_spill=_c_disk_spill,
-                                disk_spill_dir=_c_disk_dir)
+                                disk_spill_dir=_c_disk_dir,
+                                stage_plan=_fit_stage_plan)
                         except BaseException:
                             # Release C_q_flat BEFORE vacate_psi_faces.__exit__ restores psi_nmu to GPU.
                             _release_host_spill(C_q_flat)
@@ -1990,6 +2004,12 @@ def fit_zeta_to_h5(
             # reclaims the host tiles immediately at the end of the mu-batch loop.
             _parent_psi_for_fit = _parent_psi_for_fit._replace(host_tile=None)
         parent_psi = None
+        _mubatch_stage_plan = (
+            _fit_stage_plan.with_updates(
+                entry_room_bytes=max(0, int(_fit_stage_plan.entry_room_bytes) - int(_psi_g_bytes))
+            )
+            if _parent_psi_spilled else _fit_stage_plan
+        )
         t_mb0 = time.perf_counter()
         zetas, n_run, n_total = _fit_mubatch(
             wfn=wfn, meta=meta, centroid_indices=centroid_indices,
@@ -2016,7 +2036,8 @@ def fit_zeta_to_h5(
             charge_rank_text=_charge_rank_text,
             release_host_psi=release_host_psi,
             precomputed_zstores=precomputed_zstores,
-            psi_nmu_parent=psi_nmu_parent)
+            psi_nmu_parent=psi_nmu_parent,
+            stage_plan=_mubatch_stage_plan)
         del _parent_psi_for_fit
     except BaseException:
         _release_fit_channels_and_zstores(channels, precomputed_zstores)
@@ -2125,6 +2146,8 @@ class _Tier3ChannelRunner:
         host_budget_cap: float | None = None,
         acc_face_shape: tuple[int, int, int, int] | None = None,
         fin_face_shape: tuple[int, int, int, int] | None = None,
+        stage_plan=None,
+        room_bytes: int | None = None,
     ):
         from isdf import zeta_mubatch as zmb
         from common.wfn_transforms import psi_cylinder_tables
@@ -2135,8 +2158,15 @@ class _Tier3ChannelRunner:
             agreed_chunk, cached_compile, check_chunk, compiled_new_bytes, step_up,
         )
         from runtime.padding import mesh_divisor, padded_axis
-        from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+        from common.gpu_utils import device_budget_bytes
         from lxkit import memory
+        if stage_plan is None:
+            from common.stage_plan import plan_stage_memory as _plan_stage_memory
+            stage_plan = _plan_stage_memory(
+                "isdf.tier3_runner",
+                mesh_xy=mesh_xy,
+                entry_room_override=(None if room_bytes is None else int(room_bytes)),
+            )
 
         self.mesh_xy = mesh_xy
         self.meta = meta
@@ -2353,8 +2383,8 @@ class _Tier3ChannelRunner:
         with timing.section("zeta_fit.mubatch.memcheck"):
             planned = build(c_plan)
             device_budget_bytes()
-            room = int(memory.room(bucketed=False))
-            pipe_room_t3 = memory.bucket(room)
+            room = int(stage_plan.entry_room_bytes)
+            pipe_room_t3 = int(stage_plan.bucketed_room_bytes)
             chk = check_chunk(
                 c_plan, build=build, stage="zeta route-G Tier-3 mu batch",
                 minimum=c_min, fixed=at(c_plan) - c_plan * slope - ws0,
@@ -2424,16 +2454,15 @@ class _Tier3ChannelRunner:
                 )
 
         b = int(mb.b)
-        n_loc_dev = max(1, len(mesh_xy.local_devices))
         host_budget = min(
             plan.host_budget_bytes,
-            host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(n_loc_dev),
+            float(stage_plan.host_budget_bytes) * (float(_ZSTORE_HOST_FRAC) / 0.90),
         )
         if host_budget_cap is not None:
             host_budget = max(0.0, min(host_budget, float(host_budget_cap)))
         if jax.default_backend() == 'cpu':
             fit_host_bytes = -agreed_chunk(-int(fit_new_bytes))
-            host_budget = max(0.0, min(host_budget, memory.room(bucketed=False))
+            host_budget = max(0.0, min(host_budget, float(room))
                               - fit_host_bytes)
         store_bytes, placement = zstore_layout(
             Q, int(mb.n_batch) * b, int(self.g_axis.carrier),
@@ -2877,6 +2906,8 @@ def stream_parent_psi_and_zstores(
     r_pass_splits: list[tuple[int, int]] | None = None,
     single_face: bool = False,
     print_fn=print,
+    stage_plan=None,
+    room_bytes: int | None = None,
 ):
     """Tier-3 single-WFN-read interleaved centroid face + ZStore builder.
 
@@ -2974,8 +3005,15 @@ def stream_parent_psi_and_zstores(
         )
 
     from common.bispinor_init import LARGE_BLOCK_LIFT
-    from common.gpu_utils import host_bytes_per_process as _host_bytes_per_proc
     from gw.gflat_memory_model import _ZSTORE_HOST_FRAC as _T3_ZSTORE_HOST_FRAC
+    if stage_plan is None:
+        from common.stage_plan import plan_stage_memory as _plan_stage_memory
+        stage_plan = _plan_stage_memory(
+            "isdf.tier3_stream",
+            mesh_xy=mesh_xy,
+            entry_room_override=(None if room_bytes is None else int(room_bytes)),
+        )
+    _t3_room_bytes = int(stage_plan.entry_room_bytes)
     primary_zero_small = (
         bool(primary_zero_small_spinors)
         if primary_zero_small_spinors is not None else
@@ -2985,7 +3023,6 @@ def stream_parent_psi_and_zstores(
     # Coordinate per-device host RAM budget across live Tier-3 psi slabs + ALL
     # channel runners (charge + transverse) so demand-paged ZStores never jointly
     # exceed host RAM (all quantities uniformly in per-device bytes).
-    _n_local_dev = max(1, len(mesh_xy.local_devices))
     _psi_slab_bands = nb_l_car if (symmetric_mode and len(sym_blocks) == 1) else (nb_l_car + nb_r_car)
     _psi_slab_host_bytes = (
         float(n_par * _psi_slab_bands * ns_load * ngk_l * 16)
@@ -2997,7 +3034,7 @@ def stream_parent_psi_and_zstores(
     )
     _rem_host_budget = max(
         0.0,
-        float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC)) / float(_n_local_dev)
+        float(stage_plan.host_budget_bytes) * (float(_T3_ZSTORE_HOST_FRAC) / 0.90)
         - max(_psi_slab_host_bytes, _b_host_reserve),
     )
     import contextlib
@@ -3059,7 +3096,8 @@ def stream_parent_psi_and_zstores(
             zstore_placement=zstore_placement, symmetric_mode=symmetric_mode,
             host_budget_cap=_rem_host_budget,
             acc_face_shape=_primary_acc_sh,
-            fin_face_shape=_primary_fin_sh)
+            fin_face_shape=_primary_fin_sh,
+            stage_plan=stage_plan)
         _runner_stack.callback(primary_runner.close)
         if primary_runner.resolved_plan.placement == "host":
             _rem_host_budget = max(0.0, _rem_host_budget - float(primary_runner.resolved_plan.store_bytes))
@@ -3083,7 +3121,8 @@ def stream_parent_psi_and_zstores(
                 symmetric_mode=symmetric_mode,
                 host_budget_cap=_rem_host_budget,
                 acc_face_shape=_ef_acc_sh,
-                fin_face_shape=_ef_fin_sh)
+                fin_face_shape=_ef_fin_sh,
+                stage_plan=stage_plan)
             _runner_stack.callback(_rnr.close)
             if _rnr.resolved_plan.placement == "host":
                 _rem_host_budget = max(0.0, _rem_host_budget - float(_rnr.resolved_plan.store_bytes))
@@ -3294,7 +3333,8 @@ def stream_parent_psi_and_zstores(
                     placement="none", bispinor=eff_bispinor,
                     bispinor_lift=eff_lift, k_domain=k_domain,
                     mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
-                    print_fn=print_fn)
+                    print_fn=print_fn,
+                    room_bytes=_t3_room_bytes)
                 if state["pending_g"] is not None:
                     pend = state["pending_g"]
                     state["pending_g"] = None
@@ -3319,7 +3359,8 @@ def stream_parent_psi_and_zstores(
                         bispinor=eff_bispinor,
                         bispinor_lift=eff_lift, k_domain=k_domain,
                         show_progress=False,
-                        print_fn=lambda *_a, **_k: None)
+                        print_fn=lambda *_a, **_k: None,
+                        room_bytes=_t3_room_bytes)
                     if is_host_passes:
                         pa_tiles = pa.local_host_tiles(mesh_xy)
                         want_a = (n_par, int(nb_l_car), ns_load, ngk_l)
@@ -3351,7 +3392,8 @@ def stream_parent_psi_and_zstores(
                             bispinor=eff_bispinor,
                             bispinor_lift=eff_lift, k_domain=k_domain,
                             show_progress=False,
-                            print_fn=lambda *_a, **_k: None)
+                            print_fn=lambda *_a, **_k: None,
+                            room_bytes=_t3_room_bytes)
                         if is_host_passes:
                             pb_tiles = pb.local_host_tiles(mesh_xy)
                             want_b = (n_par, int(nb_r_car), ns_load, ngk_l)
@@ -3517,7 +3559,8 @@ def stream_parent_psi_and_zstores(
                 placement="none", bispinor=eff_bispinor,
                 bispinor_lift=eff_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
-                print_fn=print_fn)
+                print_fn=print_fn,
+                room_bytes=_t3_room_bytes)
             if state["pending_g"] is not None:
                 pend = state["pending_g"]
                 state["pending_g"] = None

@@ -79,13 +79,9 @@ _RULE_7B_RATCHET: dict[str, int] = {
     "src/file_io/_slab_io_contig.py": 2,
     "src/file_io/_slab_io_rank.py": 1,
     "src/file_io/epsreader.py": 1,
-    "src/file_io/qe2wfn.py": 1,
     "src/file_io/restart_bundle.py": 3,
     "src/gw/isdf_fitting.py": 1,
-    "src/gw/screening.py": 3,
-    "src/gw/w_isdf.py": 1,
     "src/isdf/core.py": 1,
-    "src/isdf/zeta_mubatch.py": 2,
 }
 
 #: Info-slot discard names forbidden in dense-LA FFI tuple unpacks (Rule 7A).

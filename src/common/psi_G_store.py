@@ -1526,6 +1526,7 @@ def load_parent_psi_G(
     single_face: bool = False,
     show_progress: bool | None = None,
     print_fn=print,
+    room_bytes: int | None = None,
 ) -> ParentPsiG:
     """Read ψ(G) of the raw parents ONCE; return the G-slot store and the faces.
 
@@ -1682,6 +1683,12 @@ def load_parent_psi_G(
     from lxkit import memory as _lx_memory
     from runtime.aot_memory import compiled_price as _compiled_price
 
+    _dev_budget()
+    _load_room_bytes = (
+        max(0, int(room_bytes)) if room_bytes is not None
+        else int(_lx_memory.room(bucketed=False))
+    )
+
     accs = ()
     if zero_shapes:
         stage = ("psi_G_store.gslot.zero_faces_and_store" if (with_faces and alloc_store)
@@ -1694,9 +1701,8 @@ def load_parent_psi_G(
         total_zero_bytes = sum(
             int(np.prod(ls, dtype=np.int64)) * 16 for ls in local_shapes)
         if total_zero_bytes <= (16 << 20):
-            _dev_budget()
             price = _lx_memory.priced(total_zero_bytes, stage, increment=True)
-            _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
+            _lx_memory.admit(stage, price, _load_room_bytes)
             _lx_memory.book(price)
             z_out = tuple(
                 device_put_process_tiles(
@@ -1760,7 +1766,7 @@ def load_parent_psi_G(
         if pending_futs:
             _wait_futures(pending_futs)
 
-    def _finish_priced(key, fut, stage, extra=0):
+    def _finish_priced(key, fut, stage, extra=0, *, room_bytes: int | None = None):
         if key not in _EXECUTABLES:
             _EXECUTABLES[key] = fut.result()
         compiled = _EXECUTABLES[key]
@@ -1770,7 +1776,8 @@ def load_parent_psi_G(
                    == set(s.mesh.axis_names) for s in jax.tree.leaves(compiled.output_shardings))
         price = _replace(_compiled_price(compiled=compiled, ranks=ranks, face=face,
                          source=stage, extra=int(extra)), increment=True)
-        _lx_memory.admit(stage, price, _lx_memory.room(bucketed=False))
+        admit_room = int(room_bytes) if room_bytes is not None else _load_room_bytes
+        _lx_memory.admit(stage, price, admit_room)
         _lx_memory.book(price)
         return compiled
 

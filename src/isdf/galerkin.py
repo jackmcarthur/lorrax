@@ -1357,7 +1357,7 @@ QUADRATURE_BLOCK_BYTES = 1 << 26
 _PRICED_EXECUTABLES: dict = {}
 
 
-def _run_priced(label, fn, operands, mesh):
+def _run_priced(label, fn, operands, mesh, *, room_bytes: int | None = None):
     """Compile once per (fn, operand layout), admit and execute beside inputs."""
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
@@ -1371,9 +1371,10 @@ def _run_priced(label, fn, operands, mesh):
         new = -agreed_chunk(-compiled_new_bytes(executable))
         cached = _PRICED_EXECUTABLES[key] = (executable, new)
     executable, new = cached
+    admit_room = int(room_bytes) if room_bytes is not None else memory.room()
     memory.admit(label, (("mesh stage", memory.Price(
         xla=memory.Term(0.0, new * int(mesh.size), label),
-        ranks=int(mesh.size), label=label)),), memory.room())
+        ranks=int(mesh.size), label=label)),), admit_room)
     return executable(*operands)
 
 
@@ -2923,15 +2924,15 @@ def _eigh_local_face_kernel(mesh: Mesh):
 
 
 def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
-                      coefficient_blocks=None):
+                      coefficient_blocks=None, room_bytes: int | None = None):
     """Face factor ``B B^H = G^+`` of the coefficient node Gram.
 
     Coefficient blocks, normal products, eigensystems and the inverse factor
     stay tiled over the mesh. Only the linear diagonal and eigenvalues are
     replicated. The relative eigenvalue cutoff remains ``refit_rcond**2``.
     """
-    from common.gpu_utils import shared_device_room
-    from distrib_la import plan as linalg_plan
+    from common.gpu_utils import device_budget_bytes, shared_device_room
+    from distrib_la import plan as linalg_plan, room_or_exhausted
     from lxkit import memory as lx_memory
     n_nodes = int(basis.basis_at_nodes.n_nodes)
     n = -(-n_nodes // int(mesh_xy.shape['x'])) * int(mesh_xy.shape['x'])
@@ -2941,16 +2942,31 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
               else coefficient_blocks)
     gram = jnp.zeros((1, n, n), blocks[0].dtype, device=face)
     add_gram = _add_gram_kernel(mesh_xy)
+    _gram_budget = int(device_budget_bytes())
+    _gram_room = (
+        max(0, int(room_bytes)) if room_bytes is not None
+        else int(lx_memory.room(bucketed=False))
+    )
     for block in blocks:
         gram = _run_priced('Galerkin refit node Gram', add_gram,
-                           (block, gram), mesh_xy)
+                           (block, gram), mesh_xy, room_bytes=_gram_room)
     unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
     if n <= _LOEWDIN_LOCAL_MAX_N and not lx_memory.force_distributed_la():
         lam, vec = _eigh_local_face_kernel(mesh_xy)(unit)
     else:
+        _eigh_budget = (
+            room_or_exhausted(
+                int(lx_memory.bucket(_gram_room)),
+                stage='Galerkin node Gram eigh',
+                priced_bytes=max(0, _gram_budget - int(lx_memory.bucket(_gram_room))),
+                available_bytes=_gram_budget,
+            )
+            if room_bytes is not None
+            else shared_device_room('Galerkin node Gram eigh')
+        )
         lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
                                batched_route='auto',
-                               budget_bytes=shared_device_room('Galerkin node Gram eigh')).batched(unit)
+                               budget_bytes=_eigh_budget).batched(unit)
     cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
     return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 
@@ -2976,7 +2992,8 @@ def _zeta_kernel(mesh: Mesh, nspinor: int):
 def iter_galerkin_rchunks(
         source, basis: GalerkinBasis, meta, mesh_xy: Mesh, *,
         r_chunk_ranges, retained_band_range: tuple[int, int],
-        receipt: dict | None = None):
+        receipt: dict | None = None,
+        room_bytes: int | None = None):
     """Yield bounded basis rows and requested WFN rows together.
 
     The least-squares rows of the coefficient space on the grid,
@@ -3025,8 +3042,16 @@ def iter_galerkin_rchunks(
         ctilde_use, n_nodes=n_nodes, nspinor=nspinor, mesh=mesh_xy,
         band_range=(int(lo) - b_start, int(hi) - b_start), band_carrier=bc)
         for lo, hi in source.band_chunk_ranges]
+    from common.gpu_utils import device_budget_bytes as _gal_dev_budget
+    from lxkit import memory as _gal_mem
+    _gal_dev_budget()
+    _gal_room_bytes = (
+        max(0, int(room_bytes)) if room_bytes is not None
+        else int(_gal_mem.room(bucketed=False))
+    )
     factor = _node_gram_factor(basis, nspinor=nspinor, mesh_xy=mesh_xy,
-                               coefficient_blocks=phis)
+                               coefficient_blocks=phis,
+                               room_bytes=_gal_room_bytes)
     n_face = int(factor.shape[1])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     p = int(mesh_xy.shape['x'])
@@ -3065,7 +3090,8 @@ def iter_galerkin_rchunks(
                 source.iter_rchunk_bandwise(
                     r0, r1, product_r_spec=psi_layout.spec)):
             acc = _run_priced('Galerkin refit sampled overlap', _zeta,
-                              (psi_bc, phis[bc_idx], acc), mesh_xy)
+                              (psi_bc, phis[bc_idx], acc), mesh_xy,
+                              room_bytes=_gal_room_bytes)
             if receipt is not None:
                 n_valid = int(bc_range[1]) - int(bc_range[0])
                 totals[0] += scalar(_norm2_prefix(
@@ -3079,7 +3105,8 @@ def iter_galerkin_rchunks(
             else:
                 del psi_bc
         basis_chunk, fitted, zeta = _run_priced(
-            'Galerkin refit basis rows', _rows, (factor, acc), mesh_xy)
+            'Galerkin refit basis rows', _rows, (factor, acc), mesh_xy,
+            room_bytes=_gal_room_bytes)
         del acc
         if receipt is not None:
             totals[1] += scalar(fitted)
@@ -3090,7 +3117,8 @@ def iter_galerkin_rchunks(
                         ctilde_use, n_nodes=n_nodes, nspinor=nspinor,
                         mesh=mesh_xy, band_range=(lo - b_start, hi - b_start))
                 res2, nrm2 = _run_priced('Galerkin refit residual',
-                    _part_residual, (rows, psi, zeta), mesh_xy)
+                    _part_residual, (rows, psi, zeta), mesh_xy,
+                    room_bytes=_gal_room_bytes)
                 totals[2] += scalar(res2)
                 totals[3] += scalar(nrm2)
         del zeta

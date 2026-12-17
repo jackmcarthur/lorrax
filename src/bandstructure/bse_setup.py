@@ -471,6 +471,7 @@ def compute_wfns_fi(
     sym=None,
     ibz_fine: bool = False,
     need_x: bool = True,
+    room_bytes: int | None = None,
 ):
     """Recover ψ at the ISDF centroids on a finer uniform k-grid — or on an
     EXPLICIT list of arbitrary q (the arbitrary-Q generalization,
@@ -635,9 +636,10 @@ def compute_wfns_fi(
         a_band_index=a_band_index, log_fn=log,
         quality_record_fn=htransform_quality_record_fn,
         backmap=B_at_mu.target_values,
-        ibz_unfold=ibz_unfold)
+        ibz_unfold=ibz_unfold,
+        room_bytes=room_bytes)
     _f_shoulder_gate(_f_eps, b_min, b_max, shift, log, rank=rank)
-    ws_table = node_pair_table(B_at_mu, kgrid_co, mesh_xy)
+    ws_table = node_pair_table(B_at_mu, kgrid_co, mesh_xy, room_bytes=room_bytes)
     ws_code, ws_target = ws_table["code"], ws_table["target_code"]
     stream_eval = bool(
         is_host_spill(fH_R) or is_host_spill(L_R)
@@ -653,8 +655,11 @@ def compute_wfns_fi(
     # wasted serial face solves even when nq << P).
     from common.gpu_utils import shared_device_room
     t_carrier_n = int(B_at_mu.target_values.shape[2])
-    _qbat_room = shared_device_room("bse_setup.qbat_route")
-    _qbat_room_f = float(_qbat_room) if isinstance(_qbat_room, (int, float, np.integer, np.floating)) else 0.0
+    if room_bytes is not None:
+        _qbat_room_f = float(max(0, int(room_bytes)))
+    else:
+        _qbat_room = shared_device_room("bse_setup.qbat_route")
+        _qbat_room_f = float(_qbat_room) if isinstance(_qbat_room, (int, float, np.integer, np.floating)) else 0.0
     _per_q_bytes = max(
         1,
         2 * 16 * int(rank) * int(rank)
@@ -735,8 +740,11 @@ def compute_wfns_fi(
         _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
         _box_L_b = 16.0 * float(_n_box) * float(t_carrier_n) * float(rank) / float(_p_dev)
         _fold_peak_need = (_box_fH_b + _box_L_b) + _box_fH_b
-        _ws_room = shared_device_room("bse_setup.ws_box")
-        _ws_room_f = float(_ws_room) if isinstance(_ws_room, (int, float, np.integer, np.floating)) else 0.0
+        if room_bytes is not None:
+            _ws_room_f = _qbat_room_f
+        else:
+            _ws_room = shared_device_room("bse_setup.ws_box")
+            _ws_room_f = float(_ws_room) if isinstance(_ws_room, (int, float, np.integer, np.floating)) else 0.0
         _fft_q_count = 1 if _force_face else bs_qbat
         if not pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True):
             log(f"  bse_setup: skipping WS-box fold (n_box={_n_box}, "
@@ -859,7 +867,11 @@ def compute_wfns_fi(
             rep=rep, out_shardings_face=out_shardings_face,
             q_shardings_fn=_q_shardings_for, build_q_local_solver_fn=_build_q_local_solver,
             project_fn=_project, kernel_cache=_BSE_CHUNK_KERNELS,
-            admit_fn=admit_node_route, compile_and_price_fn=compile_and_price,
+            admit_fn=(
+                admit_node_route if room_bytes is None
+                else partial(admit_node_route, room_bytes=int(_qbat_room_f))
+            ),
+            compile_and_price_fn=compile_and_price,
             node_routes=NODE_ROUTES, force_face_only=force_face_only,
             compile_only_face=compile_only_face, analytic_qbat_bytes=analytic_qbat_bytes,
             ws_table=ws_table, grid_plan=grid_plan,
@@ -1075,7 +1087,7 @@ def compute_wfns_fi(
     memory.admit('fine wavefunction bundle', (('staged q/centroid redistribution',
         memory.priced(0, 'compiled fine-wavefunction epilogue',
             spread=needed*int(mesh_xy.size), ranks=int(mesh_xy.size))),),
-        memory.room(bucketed=False))
+        int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
     psi_rmu_Y, psi_rmuT_X, energies_fi, lam_fi, coeffs_fi = executable(*arguments)
     del arguments, psi_fi
 

@@ -100,7 +100,7 @@ def _slice_reshape_roots_jit(n_eig: int, nc_pad: int, nv_pad: int, nk: int, root
     return jax.jit(_slice_reshape, out_shardings=root_sharding)
 
 
-def _price_davidson_basis(capacity, X0, mesh_xy) -> None:
+def _price_davidson_basis(capacity, X0, mesh_xy, *, room_bytes: int | None = None) -> None:
     """Book and admit the Davidson basis and its images: 2 x capacity complex128
     vectors of the transition dimension, sharded over the mesh."""
     from lxkit import memory
@@ -110,12 +110,15 @@ def _price_davidson_basis(capacity, X0, mesh_xy) -> None:
                           spread=2.0 * capacity * n * 16, ranks=int(mesh_xy.devices.size))
     budget = device_budget_bytes()
     memory.book(basis)
-    run_info = memory.run() if hasattr(memory, "run") else None
-    room = (
-        memory.room(bucketed=False)
-        if (hasattr(memory, "room") and (run_info is None or "budget" in run_info))
-        else budget
-    )
+    if room_bytes is not None:
+        room = int(room_bytes)
+    else:
+        run_info = memory.run() if hasattr(memory, "run") else None
+        room = (
+            memory.room(bucketed=False)
+            if (hasattr(memory, "room") and (run_info is None or "budget" in run_info))
+            else budget
+        )
     memory.admit("bse.davidson_basis", basis, room)
 
 
@@ -145,6 +148,7 @@ def solve_bse_sharded(
     davidson_margin_lock_default: float = 1.0,
     davidson_m_max_use_n_solve: bool = False,
     show_progress: bool = True,
+    room_bytes: int | None = None,
 ) -> Tuple[jax.Array, jax.Array]:
     """The BSE eigensolve (the Tamm-Dancoff Davidson, or the full BSE) on any mesh.
 
@@ -424,7 +428,7 @@ def solve_bse_sharded(
               + ("" if davidson_margin_tol_Ry is None else
                  f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
               f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
-    _price_davidson_basis(m_max_warm, X0, mesh_xy)
+    _price_davidson_basis(m_max_warm, X0, mesh_xy, room_bytes=room_bytes)
     from . import bse_stack_matvec as _bsm
     _canonical_builder = _bsm.build_bse_stack_matvec is _CANONICAL_TDA_BUILDER
     if davidson_plan_key is False or (davidson_plan_key is None and not _canonical_builder):

@@ -1313,7 +1313,8 @@ def _put_ws_code_host_spill(shape: tuple[int, ...], sharding: NamedSharding,
 
 
 def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh, *,
-                    spill_to_host: bool | None = None) -> dict:
+                    spill_to_host: bool | None = None,
+                    room_bytes: int | None = None) -> dict:
     """Per-pair Wigner–Seitz code tables of the node-pair R tensors.
 
     Built once per (k grid, node and target geometry) from
@@ -1347,8 +1348,11 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh, *,
     ranks = int(mesh_xy.size)
     stage = f"htransform WS code tables ({n_c} x {t_carrier} x {rank})"
     tiles = 2.0 * n_c * rank * (rank + (0 if targets is None else t_carrier))
-    room = shared_device_room(stage)
-    room_val = int(room) if isinstance(room, (int, np.integer)) else 0
+    if room_bytes is not None:
+        room_val = max(0, int(room_bytes))
+    else:
+        room = shared_device_room(stage)
+        room_val = int(room) if isinstance(room, (int, np.integer)) else 0
     if spill_to_host is None:
         host_staged = (
             room_val > 0 and n_c > 1
@@ -1955,7 +1959,8 @@ def node_route_map(route: str, fn, *xs):
 
 def admit_node_route(stage: str, program, operands, *, rank: int,
                      mesh_xy: Mesh, routes=NODE_ROUTES, cache_key=None,
-                     analytic_bytes: float | None = None):
+                     analytic_bytes: float | None = None,
+                     room_bytes: int | None = None):
     """THE route of one node-pair stage, admitted by ``lxkit.memory``.
 
     When ``analytic_bytes`` is supplied and the fastest ``q-batched`` route
@@ -1986,8 +1991,11 @@ def admit_node_route(stage: str, program, operands, *, rank: int,
                                 label=src, whole=int(rank))
         return price
 
-    room = shared_device_room(stage)
-    room = int(room) if isinstance(room, (int, np.integer)) else 0
+    if room_bytes is not None:
+        room = max(0, int(room_bytes))
+    else:
+        room = shared_device_room(stage)
+        room = int(room) if isinstance(room, (int, np.integer)) else 0
     fast_qbatched = (
         analytic_bytes is not None
         and len(routes) >= 1
@@ -3281,7 +3289,8 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                keep_active_on_device: bool | None = None,
                use_2d_summa: bool | None = None,
                ibz_unfold=None,
-               stream_r: bool | None = None):
+               stream_r: bool | None = None,
+               room_bytes: int | None = None):
     """f-transformed Hamiltonian in real-space lattice representation.
 
     Math (htransform paper):
@@ -3430,8 +3439,11 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     _stage = (f"htransform R images ({nk_co} x {_rank}^2"
               + ("" if backmap is None else
                  f" + {int(backmap.shape[2])} x {_rank} back-map") + ")")
-    _room = shared_device_room(_stage)
-    _room_val = int(_room) if isinstance(_room, (int, np.integer)) else 0
+    if room_bytes is not None:
+        _room_val = max(0, int(room_bytes))
+    else:
+        _room = shared_device_room(_stage)
+        _room_val = int(_room) if isinstance(_room, (int, np.integer)) else 0
     op_bytes_per_rank = (
         float(nk_co) * float(_rank) * float(_rank) * 16.0 / max(ranks, 1))
     t_car_est = None if backmap_work is None else int(backmap_work.shape[2])
@@ -5523,7 +5535,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                             cache_key=("ht_kpath_stream", _mesh_key(mesh_xy),
                                        kgrid_t, int(states), int(nb_keep),
                                        bool(use_active), bool(return_coeffs), _ibz_key),
-                            analytic_bytes=None if force_face_only else analytic_qbat_bytes)
+                            analytic_bytes=None if force_face_only else analytic_qbat_bytes,
+                            room_bytes=int(_room_f))
                     if not use_active:
                         p_ops = (w_k[:bs_cur], fH_R, ws_code, coeffs, columns, f_params_dev, v_m[:bs_cur])
                     elif active_on_device:
@@ -5538,7 +5551,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                                    int(nb_keep), bool(use_active), bool(active_on_device),
                                    int(n_qp_corrected), bool(return_coeffs),
                                    ws_table["_cache_key"], _ibz_key),
-                        analytic_bytes=None if force_face_only else analytic_qbat_bytes)
+                        analytic_bytes=None if force_face_only else analytic_qbat_bytes,
+                        room_bytes=int(_room_f))
 
                 route, _kpath_batch, batch_size, _kcarrier = admit_chunk_route_with_face_resize(
                     bs_qbat=bs_qbat, bs_face=bs_face, force_face=_force_face,
