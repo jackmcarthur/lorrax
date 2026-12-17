@@ -1055,6 +1055,9 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
             & (jnp.min(d2) > 0.5)
             & (jnp.max(jnp.abs(H2 - eye_t)) < 1.0e-2)
         )
+        # Agree across CAND shards before branching into _tsqr_svd_guarded's collectives so
+        # 1-ULP cuSOLVER Cholesky differences across GPUs can never split ranks across branches.
+        chol_ok = lax.pmin(chol_ok.astype(jnp.int32), CAND) > 0
         L2_safe = jnp.where(chol_ok, L2, eye_t)
         X_chol = _right_solve_upper_h(X, L2_safe)
 
@@ -1557,7 +1560,7 @@ def prune_candidates_by_sketch(
     from lxkit import memory
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
-    live_room = memory.room(bucketed=False) if "budget" in memory.run() else None
+    live_room = memory.room(bucketed=True) if "budget" in memory.run() else None
     n_slots = (int(sketch_block) if int(sketch_block) > 0
                else sketch_block_default(s_max, n_rows_pad, room_bytes=live_room))
     n_slots = max(1, min(n_slots, n_groups))

@@ -561,7 +561,7 @@ def build_feature_metric_diagonal(
 
     union_lo = edges[0]
     union_hi = edges[-1]
-    cached_room = _lx_mem.room_or_none(bucketed=False)
+    cached_room = _lx_mem.room_or_none(bucketed=True)
     room_arg = -1 if cached_room is None else cached_room
     k_chunk, band_chunk, budget = _metric_chunk_plan(
         n_parents=int(parents_used.size), n_bands=union_hi - union_lo,

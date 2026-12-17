@@ -1428,6 +1428,9 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
         lattice, receipt = fft_grid, None
         tried = []
         if refine:
+            if n_starts <= 1 and prepared_grid is not None:
+                prepared_grid.release()
+                prepared_grid = None
             from .refine_stage import _refuse, prepare_refine_context, refine_selection
             stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
             left, right, _ = prune_band_ranges(args, n_val, n_cond)
@@ -1447,6 +1450,7 @@ def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
                     mesh=mesh, log=log, **ctx_kw)
+                refine_ctx.allow_sketch_eviction = True
                 kept_bands = None               # the context owns them now
                 if psi_stash is not None:
                     psi_stash.clear()
