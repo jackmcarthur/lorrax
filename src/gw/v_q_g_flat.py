@@ -323,7 +323,8 @@ _gflat_gram_program.__wrapped__ = _gflat_gram_program_impl.__wrapped__
 
 
 def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
-                       n_mu_out=None, g_chunk=None):
+                       n_mu_out=None, g_chunk=None,
+                       room_bytes: int | None = None, stage_plan=None):
     """Contract the producer's Coulomb Gram directly to a distributed face.
 
     Parameters
@@ -395,9 +396,14 @@ def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
         _GFLAT_GRAM_COMPILED[ckey] = (executable, needed)
     else:
         executable, needed = cached
+    _gram_room = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
+    )
     memory.admit('Coulomb G-flat Gram', (('producer G panels', memory.priced(
         0, 'compiled producer G-flat Gram', spread=needed*int(mesh_xy.size),
-        ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
+        ranks=int(mesh_xy.size))),), _gram_room)
     return executable(zeta_G, weights)
 
 
@@ -1275,6 +1281,8 @@ def _compute_V_q_g_flat_one_tile(
     return_host_spill: bool = False,
     keep_packed_v: bool = False,
     pre_unfold_name: str = "V_qmunu",
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Contract one q-parent V tile and its separately transported full-q G=0 leg.
 
@@ -1297,7 +1305,9 @@ def _compute_V_q_g_flat_one_tile(
         verbose=verbose, budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
         return_host_spill=return_host_spill,
-        keep_packed_v=keep_packed_v)[0]
+        keep_packed_v=keep_packed_v,
+        room_bytes=room_bytes,
+        stage_plan=stage_plan)[0]
 
 
 def _compute_V_q_g_flat_tiles(
@@ -1308,6 +1318,8 @@ def _compute_V_q_g_flat_tiles(
     consume_fit_factor: bool = False,
     return_host_spill: bool = False,
     keep_packed_v: bool = False,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
 
@@ -1429,7 +1441,14 @@ def _compute_V_q_g_flat_tiles(
     # once its H2D completes (3175fbbb), so the staging is one live tile.
     from common.gpu_utils import host_bytes_per_process
     host_budget = host_bytes_per_process()
-    live_room = float(memory.room()) if (budget is None and "budget" in memory.run()) else None
+    _entry_room_bytes: int | None = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else None)
+    )
+    if _entry_room_bytes is None and budget is None and "budget" in memory.run():
+        _entry_room_bytes = int(memory.room())
+    live_room = float(_entry_room_bytes) if (budget is None and _entry_room_bytes is not None) else None
     q_tile, g_chunk, priced = _plan_vq_group(
         [dict(n_rmu_L=s['nL'], n_rmu_R=s['nR'], same_zeta=s['same_zeta'],
               n_sub=n_sub if s['one_leg'] else 0) for s in specs],
@@ -1497,13 +1516,24 @@ def _compute_V_q_g_flat_tiles(
             )
             if packed_v_basis is not None:
                 kw_cv['keep_packed_v'] = True
+            if _entry_room_bytes is not None or stage_plan is not None:
+                import inspect as _inspect
+                try:
+                    _cv_params = _inspect.signature(loaders[0].contract_v).parameters
+                except (TypeError, ValueError):
+                    _cv_params = {}
+                if "stage_plan" in _cv_params and stage_plan is not None:
+                    kw_cv["stage_plan"] = stage_plan
+                elif "room_bytes" in _cv_params and _entry_room_bytes is not None:
+                    kw_cv["room_bytes"] = _entry_room_bytes
             specs[0]['V'] = loaders[0].contract_v(specs[0]['v'], **kw_cv)
         else:
             from isdf.zeta_mubatch import contract_v_group
             Vs = contract_v_group(
                 loaders, [(slot(s['L']), slot(s['L'] if s['same_zeta'] else s['R']))
                           for s in specs],
-                [s['v'] for s in specs], keep=keep)
+                [s['v'] for s in specs], keep=keep,
+                room_bytes=_entry_room_bytes, stage_plan=stage_plan)
             for s, V in zip(specs, Vs):
                 s['V'] = V
             del Vs
@@ -1581,8 +1611,12 @@ def _compute_V_q_g_flat_tiles(
                 built.append(ex)
             return max(built, key=compiled_new_bytes)
         resident = priced['priced'] - priced['work'] - q_tile * priced['per_q']   # the accumulators
-        room = (budget - resident if budget is not None
-                else memory.room() if memory.run() else float("inf"))
+        if budget is not None:
+            room = budget - resident
+        elif _entry_room_bytes is not None:
+            room = max(0.0, float(_entry_room_bytes) - float(resident))
+        else:
+            room = float("inf")
         check = check_chunk(q_tile, build=build, stage="V(q) q tile", fixed=priced['work'],
                             per_unit=per_q, room=room, extra=lambda c, _: c * per_q)
         q_tile = check.chunk
@@ -2163,6 +2197,8 @@ def compute_all_V_q_g_flat(
     pre_unfold_name: str = "V_qmunu",
     adot: np.ndarray | None = None,
     screening_parameter: float = 0.0,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
@@ -2333,6 +2369,8 @@ def compute_all_V_q_g_flat(
         return_host_spill=return_host_spill,
         keep_packed_v=_eff_keep_packed_v,
         pre_unfold_name=pre_unfold_name,
+        room_bytes=room_bytes,
+        stage_plan=stage_plan,
     )
 
     if (capture_bare_lr_channels

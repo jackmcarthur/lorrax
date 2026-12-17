@@ -2119,6 +2119,8 @@ def _should_spill_idle_w_for_sigma_x(
     mesh_xy: Mesh,
     precomputed_sigma_x=None,
     omit_v_h: bool = False,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> bool:
     """Decide whether idle device-resident ``W_by_role`` must spill to host across ``Sigma_x + Hartree``.
 
@@ -2150,7 +2152,12 @@ def _should_spill_idle_w_for_sigma_x(
         return True
     from common.gpu_utils import device_budget_bytes, shared_device_room
     budget = float(device_budget_bytes())
-    live_room = float(shared_device_room("sigma.spill_w"))
+    if stage_plan is not None:
+        live_room = float(stage_plan.entry_room_bytes)
+    elif room_bytes is not None:
+        live_room = float(room_bytes)
+    else:
+        live_room = float(shared_device_room("sigma.spill_w"))
     if budget <= 0.0 or live_room <= 0.0:
         return True
     ranks = max(1, int(getattr(mesh_xy, "size", 1)))
@@ -2217,6 +2224,8 @@ def compute_sigma_xc(
     precomputed_sigma_x: tuple | None = None,
     hl_zeta_source=None,
     V_q_scr=None,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> SigmaResult:
     """Produce Sigma and Hartree fields; see docs/theory/bispinor-gw.md#dyson.
 
@@ -2231,6 +2240,31 @@ def compute_sigma_xc(
     _builds_static_screened = mode_builds_channels(
         mode, SigmaChannel.SX, SigmaChannel.COH)
     _has_prefitted_ppm = "ppm_prefitted" in W_by_role
+    _sigma_plan = stage_plan
+    if (
+        _sigma_plan is None
+        and room_bytes is None
+        and bool(consume_screening)
+        and not _builds_static_screened
+        and not _has_prefitted_ppm
+        and mode is not ComputeMode.X_ONLY
+        and mode is not ComputeMode.COHSEX
+        and bool(W_by_role)
+        and not (precomputed_sigma_x is not None and bool(omit_v_h))
+        and any(
+            getattr(d, "platform", "cpu") != "cpu"
+            for d in getattr(mesh_xy, "local_devices", ())
+        )
+    ):
+        from common.collectives import tier_pin_policy as _tier_pin_policy
+        if _tier_pin_policy() != "gpu":
+            from common.gpu_utils import shared_device_room as _shared_room_sigma
+            from common.stage_plan import plan_stage_memory
+            _sigma_plan = plan_stage_memory(
+                "sigma_xc",
+                mesh_xy=mesh_xy,
+                entry_room_override=int(_shared_room_sigma("sigma.spill_w")),
+            )
     _should_spill_w = _should_spill_idle_w_for_sigma_x(
         consume_screening=consume_screening,
         builds_static_screened=_builds_static_screened,
@@ -2242,6 +2276,8 @@ def compute_sigma_xc(
         mesh_xy=mesh_xy,
         precomputed_sigma_x=precomputed_sigma_x,
         omit_v_h=bool(omit_v_h),
+        room_bytes=room_bytes,
+        stage_plan=_sigma_plan,
     )
     _spilled_w: dict = {}
     try:

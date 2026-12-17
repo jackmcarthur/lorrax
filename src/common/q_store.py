@@ -1312,6 +1312,11 @@ class HostQStore(_SpillQStoreBase):
     def _read_target(self):
         return self._legacy_host_spill if self._legacy_host_spill is not None else self._spill
 
+    @property
+    def q_shards(self):
+        """Compatibility view of per-q host slots on the backing ``QHostSpill``."""
+        return getattr(self._spill, "q_shards", None)
+
     def _iter_target(self):
         if self._legacy_host_spill is None:
             return self._spill

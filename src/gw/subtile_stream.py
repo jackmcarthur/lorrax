@@ -1547,7 +1547,8 @@ def axis_green_placement_fits(
 
 def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
                            receipt_stage=None, _force_layout=None,
-                           materialize_left_face: bool = False):
+                           materialize_left_face: bool = False,
+                           room_bytes: int | None = None, stage_plan=None):
     """Choose and admit a shared Green layout from analytic pre-gating + consumer AOT.
 
     ``operands`` are two canonical Green faces, optionally followed by two
@@ -1555,8 +1556,9 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     compiled consumer programs and their native scratch bytes.  Analytic
     per-rank ``axis`` retained bytes gate out ``axis`` BEFORE compiling any
     ``axis`` placement or consumer executable when ``axis`` cannot fit the
-    quantized budget; live ``memory.room(bucketed=False)`` is read ONCE strictly
-    for post-compile ``memory.admit``.
+    quantized budget; when ``stage_plan`` or ``room_bytes`` is supplied, reuses
+    that stage-entry snapshot without re-probing live ``memory.room()`` inside
+    window loops (falling back to a one-time snapshot only for standalone callers).
     """
     from common.gpu_utils import device_budget_bytes
     from common.log import get_logger
@@ -1564,7 +1566,12 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
 
     static_budget = float(device_budget_bytes())
-    room = memory.room(bucketed=False)
+    if stage_plan is not None:
+        room = int(stage_plan.entry_room_bytes)
+    elif room_bytes is not None:
+        room = int(room_bytes)
+    else:
+        room = memory.room(bucketed=False)
     if _force_layout is not None:
         layouts = (_force_layout,)
     else:

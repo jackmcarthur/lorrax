@@ -38,12 +38,17 @@ def ordered_partners(full_indices, kgrid):
     return np.argsort(indices)[negative[indices]]
 
 
-def _ordered_eigh_room(stage: str):
-    """Resolve live device room for ordered-delivery eigh, returning ``RoomExhausted`` at 0."""
+def _ordered_eigh_room(stage: str, *, room_bytes: int | None = None, stage_plan=None):
+    """Resolve device room for ordered-delivery eigh, returning ``RoomExhausted`` at 0."""
     from distrib_la import room_or_exhausted
     from lxkit import memory
 
-    raw_room = int(memory.room())
+    if stage_plan is not None:
+        raw_room = int(stage_plan.entry_room_bytes)
+    elif room_bytes is not None:
+        raw_room = int(room_bytes)
+    else:
+        raw_room = int(memory.room())
     avail = int(memory.run().get("budget", raw_room) or raw_room)
     return room_or_exhausted(
         raw_room,
@@ -54,7 +59,19 @@ def _ordered_eigh_room(stage: str):
 
 
 def project_ordered_round(
-    model, counts, *, ids, spec, mesh, budget, ledger, column_extent, tolerance, backend
+    model,
+    counts,
+    *,
+    ids,
+    spec,
+    mesh,
+    budget,
+    ledger,
+    column_extent,
+    tolerance,
+    backend,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ):
     """Project each parent while its carrier is live. Only delivered factors survive the round."""
     from gw.tangential_local import batch_to_face, face_rows
@@ -89,6 +106,22 @@ def project_ordered_round(
     face = model[0] if is_face(model[0]) else batch_to_face(mesh)(model[0])
     poles_rep = device_put_process_local(model[1], rep)
     width = column_extent(window.target)
+    _round_room_bytes: int | None = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else None)
+    )
+    if _round_room_bytes is None and any(int(c) > int(window.target) for c in counts):
+        from lxkit import memory as _lx_memory
+        _round_room_bytes = int(_lx_memory.room())
+    _round_eigh_room = (
+        _ordered_eigh_room(
+            "ordered_optical branch projection eigh",
+            room_bytes=_round_room_bytes,
+        )
+        if _round_room_bytes is not None
+        else None
+    )
     result = []
     for slot, (q, count) in enumerate(zip(ids, counts, strict=True)):
         b = face_rows(mesh, (slot,))(face)
@@ -107,7 +140,11 @@ def project_ordered_round(
             mesh=mesh,
             eigenplan=lambda n: face_eigh(
                 mesh, n,
-                room=_ordered_eigh_room("ordered_optical branch projection eigh"),
+                room=(
+                    _round_eigh_room
+                    if _round_eigh_room is not None
+                    else _ordered_eigh_room("ordered_optical branch projection eigh")
+                ),
                 backend=backend,
             ),
             column_extent=column_extent,
@@ -226,6 +263,8 @@ def check_ordered_delivery(
     gates,
     column_extent,
     backend,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ):
     """Apply the original signed passivity, held and full-moment equations to the delivered q/−q."""
     from common import timing
@@ -282,6 +321,27 @@ def check_ordered_delivery(
     budget.batch_width = width
     budget.retained_panels = tuple(a for m in models.values() for a in m)
     delivery_rounds = parent_rounds(len(partners), width)
+    _delivery_room_bytes: int | None = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else None)
+    )
+    if _delivery_room_bytes is None and (not local) and delivery_rounds:
+        from lxkit import memory as _lx_memory
+        _delivery_room_bytes = int(_lx_memory.room())
+    _face_delivery_plan = (
+        None
+        if (local or not delivery_rounds)
+        else face_eigh(
+            mesh,
+            int(meta.n_rmu_padded),
+            room=_ordered_eigh_room(
+                "ordered_optical delivery eigh",
+                room_bytes=_delivery_room_bytes,
+            ),
+            backend=backend,
+        )
+    )
     with timing.section("spole.ordered_delivery"):
         _dprog = LoopProgress(
             max(1, len(delivery_rounds)),
@@ -328,15 +388,7 @@ def check_ordered_delivery(
                 live = (*live, *m.values())
                 budget.live(live)
                 n = int(meta.n_rmu_padded)
-                plan = (
-                    budget.eigenplan(n)
-                    if local
-                    else face_eigh(
-                        mesh, n,
-                        room=_ordered_eigh_room("ordered_optical delivery eigh"),
-                        backend=backend,
-                    )
-                )
+                plan = budget.eigenplan(n) if local else _face_delivery_plan
                 qi, _ = infinity_directions(
                     kernels,
                     m["M1"],

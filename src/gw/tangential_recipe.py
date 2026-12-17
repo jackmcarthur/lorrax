@@ -365,7 +365,8 @@ class CapacityLedger:
     copy larger than its device panel (coordinator ruling 11).
     """
 
-    def __init__(self, meta, *, mesh_xy, device_budget_bytes=None, baseline_bytes=0):
+    def __init__(self, meta, *, mesh_xy, device_budget_bytes=None, baseline_bytes=0,
+                 room_bytes=None, stage_plan=None):
         geometry = dict(nq=meta.nk_tot, nspinor=meta.nspinor, nmu=meta.n_rmu,
                         px=mesh_xy.shape['x'], py=mesh_xy.shape['y'])
         from lxkit import memory
@@ -391,7 +392,13 @@ class CapacityLedger:
         if self.device_budget_bytes_per_rank <= 0:
             raise ValueError("capacity device budget must be positive")
         self.baseline_bytes_per_rank = self._bytes(baseline_bytes)
-        self.room_bytes = None           # the device room at the last agreed phase point
+        self._stage_plan = stage_plan
+        if stage_plan is not None:
+            self.room_bytes = int(stage_plan.bucketed_room_bytes)
+        elif room_bytes is not None:
+            self.room_bytes = int(memory.bucket(int(room_bytes)))
+        else:
+            self.room_bytes = None           # the device room at the last agreed phase point
         self.entries = []
         self._accepted = {}
         self._ephemeral_peaks = {}
@@ -501,10 +508,26 @@ class CapacityLedger:
         self._accepted[stage] = row
         return copy.deepcopy(row)
 
-    def at_phase(self):
-        """Read the quantized device room (``lxkit.memory.room``) at an agreed phase point:
-        the ledger bind, a constructor phase's entry, a bank kernel's admission (every process enters)."""
+    def at_phase(self, *, room_bytes: int | None = None, stage_plan=None, refresh: bool = False):
+        """Bind or reuse the quantized device room at an agreed phase point.
+
+        Reuses a stage-entry ``StagePlan`` / ``room_bytes`` snapshot across
+        groups, spans, and rounds without re-probing live ``lxkit.memory.room``
+        inside inner loops. Standalone ledgers with ``room_bytes is None``
+        snapshot once on first call (or when ``refresh=True``)."""
         from lxkit import memory
+        if stage_plan is not None:
+            self._stage_plan = stage_plan
+            self.room_bytes = int(stage_plan.bucketed_room_bytes)
+            return
+        if room_bytes is not None:
+            self.room_bytes = int(memory.bucket(int(room_bytes)))
+            return
+        if self._stage_plan is not None and not refresh:
+            self.room_bytes = int(self._stage_plan.bucketed_room_bytes)
+            return
+        if self.room_bytes is not None and not refresh:
+            return
         if "budget" in memory.run():
             self.room_bytes = int(memory.bucket(memory.room(bucketed=True)))
 
@@ -1424,7 +1447,8 @@ def support_rule_line_sites(energies_ev, mu_ev, eta_ev, height_ev, reads_ev, cou
 
 def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                               support_reads_ev, support_session=None, occupation_state=None,
-                              required_reads_ev=None):
+                              required_reads_ev=None, room_bytes: int | None = None,
+                              stage_plan=None):
     """Resolve DESIGN §5 from current metadata into scalars and small arrays.
 
     ``bind_tangential_census`` must have consumed this map's occupation state.
@@ -1469,13 +1493,29 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         raise ValueError("GATE tangential_census: got: stale energies; want: census rebound at current bands; why: SC must rebuild geometry")
     # The run's budget in decimal GB (was per_device_gb * 2**30: GiB, 7.4% over the deck).
     from common.gpu_utils import device_budget_bytes
+    from common.stage_plan import plan_stage_memory
     from lxkit import memory
     device_budget = int(device_budget_bytes())
     # What the allocator holds outside the ledger now (the driver's arrays), the largest over
-    # processes: memory.room takes the minimum room, so every rank gets the same baseline.
-    baseline = max(0, device_budget - memory.room(bucketed=False))
+    # processes: StagePlan captures one agreed room snapshot at recipe bind.
+    if stage_plan is not None:
+        _recipe_plan = stage_plan
+    elif room_bytes is not None:
+        _recipe_plan = plan_stage_memory(
+            "tangential_recipe",
+            mesh_xy=mesh_xy,
+            entry_room_override=int(room_bytes),
+        )
+    else:
+        _recipe_plan = plan_stage_memory("tangential_recipe", mesh_xy=mesh_xy)
+    baseline = max(0, device_budget - int(_recipe_plan.entry_room_bytes))
     meta.tangential_capacity = CapacityLedger(
-        meta, mesh_xy=mesh_xy, device_budget_bytes=device_budget, baseline_bytes=baseline)
+        meta,
+        mesh_xy=mesh_xy,
+        device_budget_bytes=device_budget,
+        baseline_bytes=baseline,
+        stage_plan=_recipe_plan,
+    )
     meta.tangential_capacity.room_bytes = int(memory.bucket(max(0, device_budget - baseline)))
     log.debug(f"tangential ledger: budget {device_budget / 1e9:.2f} GB/rank, {baseline / 1e9:.2f} GB/rank "
              f"live outside the ledger at bind (the driver's arrays); admissions see "

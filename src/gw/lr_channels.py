@@ -608,6 +608,8 @@ def restore_channel_rows_from_bare(
     kgrid,
     mc_average_vcoul_body: bool,
     mesh_xy,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ):
     """Restore ``(F, ch, n_z, head_kernel, n_rmu_logical)`` from an in-memory bare capture."""
     from common.collectives import restore_from_host
@@ -638,9 +640,14 @@ def restore_channel_rows_from_bare(
         )
     spill = bare_payload["F_spill"]
     device_budget_bytes()
+    _admit_room = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
+    )
     memory.admit("bare LR rows", (("owned centroid channels", memory.priced(
         0, "placed bare long-range rows", spread=16 * int(np.prod(spill.shape)),
-        ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
+        ranks=int(mesh_xy.size))),), _admit_room)
     F = restore_from_host(spill)
     return (F, ch, n_z, "point" if vfn is None else "minibz_average", n_rmu)
 
@@ -737,7 +744,7 @@ def _solve_dressed_rows(G, Q, v):
 
 
 def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_body, mesh_xy,
-                      centroid_lattice):
+                      centroid_lattice, room_bytes: int | None = None, stage_plan=None):
     """Bare channel rows F (n_q, n_L, n_rmu) in canonical order, and the channel table.
 
     Owned centroid hyperslabs of n_L columns per q from ``zeta_q_G`` (the q rows of
@@ -801,9 +808,14 @@ def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_bod
         from common.gpu_utils import device_budget_bytes
         from lxkit import memory
         device_budget_bytes()
+        _admit_room = (
+            int(stage_plan.entry_room_bytes)
+            if stage_plan is not None
+            else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
+        )
         memory.admit('bare LR rows', (('owned centroid channels', memory.priced(
             0, 'placed bare long-range rows', spread=16*int(np.prod(shape)),
-            ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
+            ranks=int(mesh_xy.size))),), _admit_room)
         F, error = None, None
         try:
             F = device_put_process_tiles(shape,
@@ -921,7 +933,8 @@ def _concat_q_program(mesh_xy, spec, n_q: int):
     return jax.jit(_concat_q, out_shardings=sh)
 
 
-def _run_lr_program(name, program, *operands, admit: bool = True):
+def _run_lr_program(name, program, *operands, admit: bool = True,
+                    room_bytes: int | None = None, stage_plan=None):
     """Admit and run the cached skinny-row executable; all large fields stay on device."""
     from common.collectives import warm_mesh_cliques
     from common.gpu_utils import device_budget_bytes
@@ -944,14 +957,20 @@ def _run_lr_program(name, program, *operands, admit: bool = True):
     if admit:
         needed = -agreed_chunk(-compiled_new_bytes(executable))
         ranks = int(operands[0].sharding.mesh.size)
+        _admit_room = (
+            int(stage_plan.entry_room_bytes)
+            if stage_plan is not None
+            else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
+        )
         memory.admit(name, (('distributed long-range rows', memory.priced(
             0, 'compiled long-range row program', spread=needed*ranks, ranks=ranks)),),
-            memory.room(bucketed=False))
+            _admit_room)
     return executable(*operands)
 
 
 def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
-          tensors_filename: str | None = None, wfn=None):
+          tensors_filename: str | None = None, wfn=None,
+          room_bytes: int | None = None, stage_plan=None):
     """Read the channel rows and take Fχ, χFᴴ 1-q at a time before the Dyson solve.
 
     Returns the hand-off for :func:`finish`, or ``None`` when this run has no
@@ -1064,7 +1083,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
             _wfn_id_exp = str(_lr_wfn_fp(wfn))
         except Exception:
             _wfn_id_exp = None
-    if _bare_lr_matches(
+    _use_bare = _bare_lr_matches(
         bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
         n_rmu_expected=n_rmu_meta,
         bvec_expected=_bvec_exp,
@@ -1073,19 +1092,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
         n_z_expected=_nz_exp,
         zeta_cutoff_expected=_zcut_exp,
         wfn_id_expected=_wfn_id_exp,
-    ):
-        F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
-            bare, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
-            mc_average_vcoul_body=mc_avg, mesh_xy=mesh_xy,
-        )
-    elif has_zeta_file:
-        F, ch, n_z, head_kernel, n_rmu = read_channel_rows(
-            zeta_path, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
-            mc_average_vcoul_body=mc_avg,
-            mesh_xy=mesh_xy,
-            centroid_lattice=(None if centroid_indices is None else
-                              off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)))
-    else:
+    )
+    if not _use_bare and not has_zeta_file:
         if bool(getattr(config, "write_restart_tensors", True)):
             from common.log import message as _log_msg
             log.warning(
@@ -1099,6 +1107,31 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 ),
             )
         return None
+    from common.stage_plan import plan_stage_memory
+    if stage_plan is not None:
+        _lr_plan = stage_plan
+    elif room_bytes is not None:
+        _lr_plan = plan_stage_memory(
+            "lr_channels.begin", mesh_xy=mesh_xy, entry_room_override=int(room_bytes),
+        )
+    else:
+        _lr_plan = plan_stage_memory("lr_channels.begin", mesh_xy=mesh_xy)
+    _lr_room = int(_lr_plan.entry_room_bytes)
+    if _use_bare:
+        F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
+            bare, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
+            mc_average_vcoul_body=mc_avg, mesh_xy=mesh_xy,
+            stage_plan=_lr_plan,
+        )
+    else:
+        F, ch, n_z, head_kernel, n_rmu = read_channel_rows(
+            zeta_path, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
+            mc_average_vcoul_body=mc_avg,
+            mesh_xy=mesh_xy,
+            centroid_lattice=(None if centroid_indices is None else
+                              off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)),
+            stage_plan=_lr_plan,
+        )
     _scr_cut_cfg = getattr(getattr(config, "head", None), "screened_coulomb_cutoff", None)
     if _scr_cut_cfg is not None:
         _bvec_chk = _bvec_exp
@@ -1163,8 +1196,14 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                     else:
                         chi_q = chi0_q
                 with timing.section("lr_channels.1q_contract"):
-                    fchi_q = _run_lr_program("LR F chi", fchi, F_q, chi_q, pref, admit=(q == 0))
-                    chif_q = _run_lr_program("LR chi Fh", chif, chi_q, F_q, pref, admit=(q == 0))
+                    fchi_q = _run_lr_program(
+                        "LR F chi", fchi, F_q, chi_q, pref,
+                        admit=(q == 0), room_bytes=_lr_room,
+                    )
+                    chif_q = _run_lr_program(
+                        "LR chi Fh", chif, chi_q, F_q, pref,
+                        admit=(q == 0), room_bytes=_lr_room,
+                    )
                     jax.block_until_ready((fchi_q, chif_q))
                 fchi_slices.append(fchi_q)
                 chif_slices.append(chif_q)
@@ -1203,10 +1242,11 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
     return dict(F_run=F_run, Fchi=Fchi, chiFh=chiFh, ch=ch, n_z=n_z,
                 head_kernel=head_kernel,
                 q_frac=q_frac, n_rmu=n_rmu, sys_dim=sys_dim, basis=basis,
-                mesh_xy=mesh_xy)
+                mesh_xy=mesh_xy, room_bytes=_lr_room, stage_plan=_lr_plan)
 
 
-def fchiw_slice(state, q: int, W_q_slice, *, admit: bool = True):
+def fchiw_slice(state, q: int, W_q_slice, *, admit: bool = True,
+                room_bytes: int | None = None, stage_plan=None):
     """Compute one ``q`` row of ``(F χ) W`` from a 1-q ``W_q_slice`` ``(1, mu, mu)``."""
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1226,17 +1266,22 @@ def fchiw_slice(state, q: int, W_q_slice, *, admit: bool = True):
         Fchi_q = _slice_q1_program(mesh_xy, row_spec)(Fchi_all, q_dev)
     else:
         Fchi_q = Fchi_all
+    _sl_room = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
+    )
     try:
         return _run_lr_program(
             "LR F chi W (1-q)", fchi, Fchi_q, W_q_slice, np.float64(1.0),
-            admit=admit,
+            admit=admit, room_bytes=_sl_room,
         )
     finally:
         if owns_fchi_q and isinstance(Fchi_q, jax.Array) and not Fchi_q.is_deleted():
             Fchi_q.delete()
 
 
-def finish_from_fchiw(state, FchiW):
+def finish_from_fchiw(state, FchiW, *, room_bytes: int | None = None, stage_plan=None):
     """Finish Woodbury dressing and deposit ``W0_lr`` from pre-contracted ``FchiW`` ``(Q, n_L, mu)``.
 
     Used by both :func:`finish` (single source of truth) and Tier-2 1-q
@@ -1255,8 +1300,16 @@ def finish_from_fchiw(state, FchiW):
             FchiW = _concat_q_program(mesh_xy, row_spec, len(FchiW))(tuple(FchiW))
     from common.collectives import device_put_process_local
     v = device_put_process_local(state['ch'].v, NamedSharding(mesh_xy, P()))
-    Ft, P_device = _run_lr_program("LR Woodbury dressing", dressed,
-        state['F_run'], state['chiFh'], FchiW, v)
+    _fin_room = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
+    )
+    Ft, P_device = _run_lr_program(
+        "LR Woodbury dressing", dressed,
+        state['F_run'], state['chiFh'], FchiW, v,
+        room_bytes=_fin_room,
+    )
     # P is small channel-pair metadata and deliberately replicated. Only its
     # local replica leaves the device; no centroid row field is transferred.
     Pm = np.asarray(P_device.addressable_data(0))
@@ -1296,7 +1349,7 @@ def finish_from_fchiw(state, FchiW):
           f"deposited for the restart")
 
 
-def finish(state, W_q):
+def finish(state, W_q, *, room_bytes: int | None = None, stage_plan=None):
     """(F χ) W 1-q at a time, the Woodbury dressing, and the deposit for the restart writer."""
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1314,6 +1367,16 @@ def finish(state, W_q):
         _slice_q1_program(mesh_xy, face_spec)
         if (not w_is_spill and n_q > 1) else None
     )
+    _fin_room = (
+        int(stage_plan.entry_room_bytes)
+        if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
+    )
+    if _fin_room is None and n_q > 0:
+        from common.stage_plan import plan_stage_memory
+        _fin_room = int(
+            plan_stage_memory("lr_channels.finish", mesh_xy=mesh_xy).entry_room_bytes
+        )
     from common import timing
     from common.progress import LoopProgress
     prog = None
@@ -1341,7 +1404,7 @@ def finish(state, W_q):
                     else:
                         W_q_1 = W_q
                 with timing.section("lr_channels.1q_contract"):
-                    sl = fchiw_slice(state, q, W_q_1, admit=(q == 0))
+                    sl = fchiw_slice(state, q, W_q_1, admit=(q == 0), room_bytes=_fin_room)
                     jax.block_until_ready(sl)
                 fchiw_slices.append(sl)
             finally:
@@ -1353,7 +1416,7 @@ def finish(state, W_q):
             W_q.check_errors(agree=True, stage="lr_channels.fchiw")
         if prog is not None:
             prog.finish()
-        return finish_from_fchiw(state, fchiw_slices)
+        return finish_from_fchiw(state, fchiw_slices, room_bytes=_fin_room)
     finally:
         for sl in fchiw_slices:
             if isinstance(sl, jax.Array) and not sl.is_deleted():

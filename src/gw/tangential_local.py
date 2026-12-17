@@ -1268,12 +1268,13 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
                 mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False,
-                held_omitted: bool = False):
+                held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None):
     """Run ``round_checks`` through the plan matching the arrays' layout.
 
-    A face round given ``room`` decides its eighs against ``room(price)``, the room beside
-    ``face_check_bytes`` (a proposal); the program compiled for the parent is what is booked
-    (:func:`book_check_eighs`) and runs."""
+    A face round given ``room`` (or a stage-entry ``stage_plan``/``room_bytes``
+    snapshot) decides its eighs once outside the per-slot loop against the room
+    beside ``face_check_bytes`` (a proposal); the program compiled for the
+    parent is what is booked (:func:`book_check_eighs`) and runs."""
     import jax
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1294,16 +1295,41 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
         program = lambda plan: face_round_check_program(
             mesh_xy, bool(ordered), plan, plan_room(plan), held_omitted=bool(held_omitted))
         n, rows = int(check_model[0].shape[-2]), []
+        if int(real) > 0:
+            if stage_plan is not None or room_bytes is not None:
+                from distrib_la import room_or_exhausted
+                raw_room = (
+                    int(stage_plan.entry_room_bytes)
+                    if stage_plan is not None
+                    else int(room_bytes)
+                )
+                check_price = int(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1])))
+                eigh_plan = face_eigh(
+                    mesh_xy,
+                    n,
+                    room=room_or_exhausted(
+                        max(0, raw_room - check_price),
+                        stage="tangential passivity/held checks",
+                        priced_bytes=check_price,
+                        available_bytes=max(0, raw_room),
+                    ),
+                    backend=eigh_plan.requested,
+                )
+                room = None
+            elif callable(room):
+                # The same deck eigh request as the round's own face plan, hoisted out of the slot loop.
+                eigh_plan, room = face_eigh(
+                    mesh_xy,
+                    n,
+                    room=room(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1]))),
+                    backend=eigh_plan.requested,
+                ), None
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
             args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),
                     pick(inverse_coulomb_sqrt), *(pick(h) for h in held),
                     np.asarray(nodes, np.complex128), np.float64(eta_ry),
                     *(pick(m) for m in moments), pick(infinity_directions))
-            if callable(room):
-                # The same deck eigh request as the round's own face plan.
-                eigh_plan, room = face_eigh(mesh_xy, n, room=room(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1]))),
-                                            backend=eigh_plan.requested), None
             executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), eigh_plan.budget_bytes,
                                             lambda _, plan=eigh_plan: program(plan), args)
             book_check_eighs(eigh_plan, n, executable)

@@ -68,7 +68,7 @@ def _one_parent_eigh(a,*,cut=None):
 _SCALAR_HEAD_COMPILED: dict = {}
 
 
-def _execute(program,args,*,mesh,side,label):
+def _execute(program,args,*,mesh,side,label,room_bytes=None,stage_plan=None):
     """Admit the actual replicated small program and its provider workspace."""
     if not jax.config.jax_enable_x64:
         raise ValueError('GATE scalar_head_x64: physical head actions require the existing x64 mode')
@@ -88,11 +88,16 @@ def _execute(program,args,*,mesh,side,label):
     if executable is None:
         executable = _SCALAR_HEAD_COMPILED[key] = program.lower(*args).compile()
     # Prepared H, its RHS, the body state and these concrete scalar inputs
-    # coexist with this execution. The allocator room already charges all
-    # of them; only the executable's NEW buffers and provider scratch remain.
-    jax.block_until_ready(args)
-    device_budget_bytes()
-    room=memory.room(bucketed=False)
+    # coexist with this execution. When a stage-entry StagePlan / room_bytes
+    # snapshot is supplied by the caller, reuse it across refinement/cut loops.
+    if stage_plan is not None:
+        room = int(stage_plan.entry_room_bytes)
+    elif room_bytes is not None:
+        room = int(room_bytes)
+    else:
+        jax.block_until_ready(args)
+        device_budget_bytes()
+        room = memory.room(bucketed=False)
     vendor=local_eigh_workspace(mesh,1,int(side),np.complex128)
     total=compiled_new_bytes(executable)+vendor
     price=memory.priced(total,f'scalar head {label}: new program buffers + provider beside live operands')
@@ -147,7 +152,8 @@ def _scalar_ritz_program():
     return execute
 
 
-def scalar_head_ritz(z, values, slopes, *, moment_m1, moment_m3, gram_keep=None,mesh=None):
+def scalar_head_ritz(z, values, slopes, *, moment_m1, moment_m3, gram_keep=None,mesh=None,
+                     room_bytes=None, stage_plan=None):
     """Construct a physical scalar head from exact response actions.
 
     ``z``, ``values`` and ``slopes`` are matching vectors, in Ry and bare
@@ -181,7 +187,8 @@ def scalar_head_ritz(z, values, slopes, *, moment_m1, moment_m3, gram_keep=None,
     args=(
         jnp.asarray(points),jnp.asarray(outputs),jnp.asarray(derivatives),
         jnp.asarray(moment_m1),jnp.asarray(moment_m3),jnp.asarray(gram_keep,jnp.float64))
-    result,priced=_execute(program,args,mesh=mesh,side=len(points)+1,label='Ritz')
+    result,priced=_execute(program,args,mesh=mesh,side=len(points)+1,label='Ritz',
+                           room_bytes=room_bytes,stage_plan=stage_plan)
     model,reduction,zero,retained = jax.device_get(result)
     for name in ('gram_diagonal_positive','gram_valid','retained_metric_positive','ritz_eigh_finite'):
         if not _all_valid(reduction[name],mesh):
@@ -222,7 +229,8 @@ def _scalar_check_program():
     return execute
 
 
-def scalar_head_certificate(model,observations,*,eta_ry,static_value,inverse_m1,mesh=None):
+def scalar_head_certificate(model,observations,*,eta_ry,static_value,inverse_m1,mesh=None,
+                            room_bytes=None, stage_plan=None):
     """Measure the common passivity/held checks and scalar on-shell moments.
 
     ``observations`` holds z/Wc/dWc_ds and the same vc0/M1/M3 quadrature
@@ -251,7 +259,8 @@ def scalar_head_certificate(model,observations,*,eta_ry,static_value,inverse_m1,
         jnp.asarray(omega.real),jnp.asarray(residue.real),jnp.asarray(z),
         jnp.asarray(values),jnp.asarray(slopes),jnp.asarray(np.real(bare_coulomb)),
         jnp.asarray(eta_ry),jnp.asarray(moment_m1),jnp.asarray(moment_m3))
-    result,priced=_execute(_scalar_check_program(),args,mesh=mesh,side=1,label='certificate')
+    result,priced=_execute(_scalar_check_program(),args,mesh=mesh,side=1,label='certificate',
+                           room_bytes=room_bytes,stage_plan=stage_plan)
     passive,errors,reciprocity,moments,predicted=jax.device_get(result)
     if not _all_valid(passive['passivity'],mesh):
         raise ValueError('GATE scalar_head_passivity: shared Coulomb-normalized bounds failed')

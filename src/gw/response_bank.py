@@ -18,7 +18,7 @@ import time
 
 import jax
 from lxkit import ordered_norm, ordered_sum
-from common import timing
+from common import q_store, stage_plan as _stage_plan_mod, timing
 from common.log import get_logger, message, record
 
 log = get_logger(__name__)
@@ -859,13 +859,33 @@ def _stream_variant(state, layout):
     return variants[layout]
 
 
-def _resolve_stream_program(state, args, *, ahead=False):
-    """Choose 'axis' vs 'face' analytically from quantized room BEFORE compiling, then admit ONCE."""
+def _resolve_stream_program(
+    state,
+    args,
+    *,
+    ahead=False,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
+    """Choose 'axis' vs 'face' analytically from stage-entry quantized room BEFORE compiling, then admit ONCE."""
     from lxkit import memory
     force = state["force"]
     axis_min = int(state.get("axis_min_bytes", 0))
     native = int(state.get("native", 0))
-    plan_room = int(memory.bucket(memory.room(bucketed=True)))
+    if stage_plan is not None:
+        room = int(stage_plan.entry_room_bytes)
+        plan_room = int(stage_plan.bucketed_room_bytes)
+    elif room_bytes is not None:
+        room = max(0, int(room_bytes))
+        plan_room = int(memory.bucket(room))
+    else:
+        _sp = _stage_plan_mod.plan_stage_memory(
+            "response_bank.stream_program",
+            mesh_xy=state["mesh"],
+            host_budget_override=0,
+        )
+        room = int(_sp.entry_room_bytes)
+        plan_room = int(_sp.bucketed_room_bytes)
     chosen = force or (
         "face" if (axis_min and axis_min > plan_room) else "axis"
     )
@@ -877,7 +897,6 @@ def _resolve_stream_program(state, args, *, ahead=False):
     kernel = _stream_variant(state, chosen)
     executable = _program_compiled(kernel, args)
     need = -agreed_chunk(-compiled_new_bytes(executable, extra=native))
-    room = memory.room(bucketed=False)
     if chosen == "axis" and need > room:
         if force:
             raise ValueError("GATE response_axis_room: forced axis stream exceeds compiled room")
@@ -885,7 +904,6 @@ def _resolve_stream_program(state, args, *, ahead=False):
         kernel = _stream_variant(state, chosen)
         executable = _program_compiled(kernel, args)
         need = -agreed_chunk(-compiled_new_bytes(executable, extra=native))
-        room = memory.room(bucketed=False)
     price = memory.priced(0, f"response {chosen} summed bands, compiled stream + native scratch",
                           spread=need * state["mesh"].size, ranks=state["mesh"].size)
     memory.admit("Response sum-band operands", [(chosen, price)], room)
@@ -1798,17 +1816,17 @@ def operator_digest(values, mesh_xy, *, cache=True):
     temp_sliced = None
     if not isinstance(values, (np.ndarray, jax.Array)):
         from gw.v_source import VSource, is_v_source
-        from common import collectives as _coll
-        from file_io.restart_bundle import is_disk_v_source as _is_disk_v
-        if (is_v_source(values)
-                or _coll.is_host_spill(values)
-                or _coll.is_q_spill(values)
-                or _is_disk_v(values)):
-            v_src = VSource.of(values)
+        v_src = None
+        if is_v_source(values) or q_store.is_q_store(values):
+            v_src = VSource.of(values, mesh_xy=mesh_xy)
+        else:
+            try:
+                v_src = VSource.of(values, mesh_xy=mesh_xy)
+            except (TypeError, ValueError):
+                v_src = None
+        if v_src is not None:
             if not v_src.is_resident:
-                eff_mesh = mesh_xy
-                if eff_mesh is None and v_src.sharding is not None:
-                    eff_mesh = getattr(v_src.sharding, "mesh", None)
+                eff_mesh = mesh_xy if mesh_xy is not None else v_src.mesh_xy
                 if eff_mesh is None:
                     raise ValueError("operator_digest: mesh_xy is required for a non-resident VSource")
                 digest = v_src.digest(eff_mesh)
@@ -1920,7 +1938,14 @@ def response_dense_workspace(mesh_xy, n, batch, layout, *, with_eigh, eigh_plan=
     return dict(gemm=gemm,eigh=eig,total=gemm+eig,scope="actual-shape ISERV query; GEMM persistent plus concurrent eigh scratch")
 
 
-def _compiled(kernel, args, *, ahead=False):
+def _compiled(
+    kernel,
+    args,
+    *,
+    ahead=False,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """``kernel.lower(*args).compile()`` once per kernel and argument signature, per process.
 
     AOT lowering bypasses jit's executable cache, so an admission repeated at
@@ -1936,8 +1961,12 @@ def _compiled(kernel, args, *, ahead=False):
     state = _STREAM_PROGRAMS.get(kernel)
     if state is not None:
         if ahead:
-            return _resolve_stream_program(state, args, ahead=True)
-        kernel = _resolve_stream_program(state, args)
+            return _resolve_stream_program(
+                state, args, ahead=True, stage_plan=stage_plan, room_bytes=room_bytes,
+            )
+        kernel = _resolve_stream_program(
+            state, args, stage_plan=stage_plan, room_bytes=room_bytes,
+        )
     if isinstance(kernel, (_Decided, _LocalOrFaceProgram)):
         kernel = kernel.resolve(*args)          # the variant its decision names
     return _program_compiled(kernel, args, ahead=ahead)
@@ -1974,7 +2003,10 @@ def _program_compiled(kernel, args, *, ahead=False):
     return ex
 
 
-def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
+def _bank_execution(
+    meta, mesh_xy, receipt, config, *, photon=False,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+):
     """Compile and admit new dense work; stream outputs are reserved by batch."""
     def execute(kernel, args, stage, runtime_bytes=0):
         """``runtime_bytes``: what the executable draws at run time outside its
@@ -1986,7 +2018,7 @@ def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
             kernel = kernel.resolve(*args)
         with timing.section('bank.compile.' + stage, announce=True):
             started = time.monotonic()
-            executable = _compiled(kernel, args)
+            executable = _compiled(kernel, args, stage_plan=stage_plan)
             receipt["seconds"]["compilation"] = (receipt["seconds"].get("compilation", 0.)
                 + time.monotonic() - started)
         with timing.section('bank.admission.' + stage, announce=True):
@@ -2340,7 +2372,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
     return kernel
 
 
-def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
+def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout, room=None):
     """Admit the complete root program before running a whole-parent route.
 
     A single eigensolve fitting does not imply that the stack's two root
@@ -2359,7 +2391,7 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
     def price(candidate):
         import distrib_la
         kernel = (proposed if candidate == proposed_layout else
-                  _coulomb_algebra(mesh_xy, n, n_logical, candidate, nb=batch))
+                  _coulomb_algebra(mesh_xy, n, n_logical, candidate, room, nb=batch))
         programs[candidate] = kernel
         with distrib_la.pricing_only():
             executable = _compiled(kernel, (values,))
@@ -2385,9 +2417,10 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
         return priced
 
     candidates = (proposed_layout,) if proposed_layout != "local" else ("local", "distributed")
+    admit_room = memory.room() if room is None else max(0, int(room))
     chosen = memory.admit("Coulomb root program",
         [(candidate, lambda candidate=candidate: price(candidate)) for candidate in candidates],
-        memory.room())
+        admit_room)
     return programs[chosen]
 
 
@@ -2413,21 +2446,33 @@ def _coulomb_pack(basis, mesh_xy):
 _COULOMB_ROOTS: dict = {}
 
 
+def _release_if_non_resident(item) -> None:
+    """Release a non-resident ``VSource`` or writable ``QStore`` / spill (no-op on resident arrays)."""
+    if item is None:
+        return
+    from .v_source import is_v_source
+    if is_v_source(item):
+        if not item.is_resident:
+            item.release()
+        return
+    try:
+        st = q_store.wrap_q_store(item)
+    except TypeError:
+        return
+    if not st.is_resident and st.writable:
+        st.release()
+
+
 def release_coulomb_cache():
     """Release the bare-operator, root, and photon-V host holds after their last screening use.
 
     Ordinary callers keep their arrays; only the cache's references are
-    removed. Staged ``VSource`` root spills (``QHostSpill`` / ``QDiskSpill``)
-    owned by ``_COULOMB_ROOTS`` are released deterministically.
+    removed. Staged ``VSource`` / ``QStore`` root spills (``QHostSpill`` /
+    ``QDiskSpill``) owned by ``_COULOMB_ROOTS`` are released deterministically.
     """
-    from common import collectives as _coll_c
-    from .v_source import is_v_source
     for roots in list(_COULOMB_ROOTS.values()):
         for item in roots[:2]:
-            if is_v_source(item) and not item.is_resident:
-                item.release()
-            elif _coll_c.is_host_spill(item):
-                _coll_c.release_host_spill(item)
+            _release_if_non_resident(item)
     _COULOMB_ROOTS.clear()
     _COULOMB_OPERATORS.clear()
     _OPERATOR_DIGESTS.clear()
@@ -2441,14 +2486,22 @@ def _spill_coulomb_cache_gpu(*, keep_sqrt: bool = False) -> None:
     for k, entry in list(_COULOMB_ROOTS.items()):
         h_val, hi_val, ranks = entry
         changed = False
-        if (not keep_sqrt and h_val is not None and isinstance(h_val, jax.Array)
-                and not is_v_source(h_val) and not h_val.is_deleted()):
-            h_val = _coll_c.spill_to_host(h_val, delete=True)
-            changed = True
-        if (hi_val is not None and isinstance(hi_val, jax.Array)
-                and not is_v_source(hi_val) and not hi_val.is_deleted()):
-            hi_val = _coll_c.spill_to_host(hi_val, delete=True)
-            changed = True
+        if not keep_sqrt and h_val is not None and not is_v_source(h_val):
+            try:
+                h_st = q_store.wrap_q_store(h_val)
+            except TypeError:
+                h_st = None
+            if h_st is not None and h_st.is_resident and not h_st.is_deleted():
+                h_val = _coll_c.spill_to_host(h_st.raw, delete=True)
+                changed = True
+        if hi_val is not None and not is_v_source(hi_val):
+            try:
+                hi_st = q_store.wrap_q_store(hi_val)
+            except TypeError:
+                hi_st = None
+            if hi_st is not None and hi_st.is_resident and not hi_st.is_deleted():
+                hi_val = _coll_c.spill_to_host(hi_st.raw, delete=True)
+                changed = True
         if changed:
             _COULOMB_ROOTS[k] = (h_val, hi_val, ranks)
 
@@ -2476,18 +2529,32 @@ def _predict_roots_staged(meta, config, bank_io, mesh_xy, q_span, *, wfns=None) 
     return False
 
 
-@lru_cache(maxsize=32)
-def _pad_edge_q_program(mesh_xy, pad_rows: int):
-    """Cached zero-comm axis-0 edge padding (repeats last q slice) on ``P(None, 'x', 'y')``."""
-    pad_i = int(pad_rows)
-    spec = P(None, "x", "y")
+def _bucket_coulomb_eigh_room(
+    stage: str,
+    mesh_xy,
+    *,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
+    """Resolve bucketed eigh room (or ``RoomExhausted``) from a StagePlan snapshot."""
+    from distrib_la import room_or_exhausted
+    from lxkit import memory as _lx_mem
 
-    def _local(x):
-        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)), mode="edge")
-
-    return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
+    if stage_plan is not None:
+        budget = int(stage_plan.budget_bytes)
+        room_q = int(stage_plan.bucketed_room_bytes)
+    elif room_bytes is not None:
+        from common.gpu_utils import device_budget_bytes
+        budget = int(device_budget_bytes())
+        room_q = int(_lx_mem.bucket(max(0, int(room_bytes))))
+    else:
+        sp = _stage_plan_mod.plan_stage_memory(
+            stage, mesh_xy=mesh_xy, host_budget_override=0,
+        )
+        budget = int(sp.budget_bytes)
+        room_q = int(sp.bucketed_room_bytes)
+    return room_or_exhausted(
+        room_q, stage=stage, priced_bytes=max(0, budget - room_q), available_bytes=budget,
     )
 
 
@@ -2620,8 +2687,10 @@ def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *
 def _coulomb_roots_staged_1q(
     meta, basis, resource, layout, mesh_xy, q_span, *,
     wfns=None, bank_io=None, force_disk=None, need_sqrt: bool = True, need_inv: bool = True,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
 ):
-    """Build ``(H, H_pinv)`` via room-sized ``B_q = k * P`` batched (or 1-q) ``eigh`` into spill.
+    """Build ``(H, H_pinv)`` via room-sized ``B_q = k * P`` batched (or 1-q) ``eigh`` via ``staged_q_sweep`` + ``QStore``.
 
     Uses ``ROUTE_BATCH_RESHARD`` rank-local parallel ``syevd`` batches whenever
     ``B_q = k * P >= P`` matrices fit inside device room (eliminating per-q
@@ -2631,10 +2700,11 @@ def _coulomb_roots_staged_1q(
     and spilling the unneeded root (2x less work and 2x less spill).
     """
     from common import collectives
-    from common.gpu_utils import device_budget_bytes, host_bytes_per_process, shared_device_room
+    from common.gpu_utils import device_budget_bytes
+    from common.q_sweep import staged_q_sweep
     import distrib_la as _dla
     from distrib_la import checked_local_eigh, mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
-    from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
+    from .screening import psi_face_bytes_per_rank
     from .v_source import VSource
     from .w_dyson import staged_batch_q_width
 
@@ -2653,10 +2723,17 @@ def _coulomb_roots_staged_1q(
 
     platform = str(mesh_platform(mesh_xy)).upper()
     is_cpu = platform == "CPU"
-    host_cap = (
-        None if (is_cpu or force_disk is not None)
-        else float(host_bytes_per_process(fraction=0.50))
-    )
+    if is_cpu or force_disk is not None:
+        host_cap = None
+    elif stage_plan is not None and stage_plan.host_budget_bytes > 0:
+        host_cap = float(stage_plan.host_budget_bytes) * (0.50 / 0.90)
+    else:
+        _sp_host = _stage_plan_mod.plan_stage_memory(
+            "response_bank.coulomb_roots_host",
+            mesh_xy=None,
+            entry_room_override=0,
+        )
+        host_cap = float(_sp_host.host_budget_bytes) * (0.50 / 0.90)
     spill_mult = float(int(bool(need_sqrt)) + int(bool(need_inv)))
     use_disk = collectives.should_use_disk_q_spill(
         qm_bytes=spill_mult * float(qm_bytes),
@@ -2665,278 +2742,246 @@ def _coulomb_roots_staged_1q(
         is_cpu=is_cpu,
         force=force_disk,
     )
+    out_tier: _stage_plan_mod.Tier = "disk" if use_disk else "host"
     scratch_dir = bank_io.get("root") if isinstance(bank_io, dict) else None
-    if use_disk:
-        h_spill = (
-            collectives.allocate_q_disk_spill(
-                (nq, n_packed, n_packed), np.complex128, face,
-                scratch_dir=scratch_dir, tag="coulomb_h",
-            )
-            if need_sqrt else None
-        )
-        hi_spill = (
-            collectives.allocate_q_disk_spill(
-                (nq, n_packed, n_packed), np.complex128, face,
-                scratch_dir=scratch_dir, tag="coulomb_hi",
-            )
-            if need_inv else None
-        )
-    else:
-        h_spill = (
-            collectives.allocate_q_host_spill(
-                (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
-            )
-            if need_sqrt else None
-        )
-        hi_spill = (
-            collectives.allocate_q_host_spill(
-                (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
-            )
-            if need_inv else None
-        )
-
-    eigh_room = shared_device_room("tangential 1-q Coulomb root eigh")
-    eigh_plan = linalg_plan(
-        "eigh", mesh_xy, backend="auto", n=n_packed,
-        budget_bytes=eigh_room,
-    )
-    eff_wfns = wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None)
-    f_bytes = psi_face_bytes_per_rank(eff_wfns, mesh_xy)
-    try:
-        avail_room = max(0.0, float(device_budget_bytes()) - float(f_bytes))
-    except Exception:
-        avail_room = 0.0
-    from lxkit import memory as _lx_mem_bq
-    px_r, py_r = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    b_q = (
-        staged_batch_q_width(
-            nq, n_packed, ranks, avail_room, matrices_per_q=5.0, max_mult=16,
-        )
-        if (
-            isinstance(eigh_plan, _dla.Plan)
-            and not (_lx_mem_bq.force_distributed_la() and ranks > 1)
-            and (n_packed % px_r == 0)
-            and (n_packed % py_r == 0)
-        )
-        else 1
-    )
-    try:
-        eigh_ws_est = (
-            int(workspace_bytes_per_rank(
-                eigh_plan, "eigh", ((1, n_packed, n_packed),), np.complex128, checked=True,
-            ))
-            if b_q == 1 else int(2 * ranks * face_bytes)
-        )
-    except Exception:
-        eigh_ws_est = 0
-    tol = float(n_logical * np.finfo(np.float64).eps)
-    recon_sqrt = (
-        _coulomb_recon_1q_program(
-            mesh_xy, n_packed, n_logical, power="sqrt", donate_vectors=(not need_inv),
-            batch_width=b_q,
+    h_store = (
+        q_store.allocate_q_store(
+            (nq, n_packed, n_packed), np.complex128, face,
+            tier=out_tier, scratch_dir=scratch_dir, tag="coulomb_h", preallocate=True,
         )
         if need_sqrt else None
     )
-    recon_inv = (
-        _coulomb_recon_1q_program(
-            mesh_xy, n_packed, n_logical,
-            power=("inv_sqrt" if need_sqrt else "inv_sqrt_checked"),
-            donate_vectors=True,
-            batch_width=b_q,
+    hi_store = (
+        q_store.allocate_q_store(
+            (nq, n_packed, n_packed), np.complex128, face,
+            tier=out_tier, scratch_dir=scratch_dir, tag="coulomb_hi", preallocate=True,
         )
         if need_inv else None
     )
-    force_vac = bank_io.get("_force_vacate_coulomb") if isinstance(bank_io, dict) else None
-    need_keep_mask = basis.n_packed > basis.n_canonical
-    if need_keep_mask:
-        from common.collectives import device_put_process_local_cached
-        mx = device_put_process_local_cached(
-            basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")),
-        )
-        my = device_put_process_local_cached(
-            basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")),
-        )
-        q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh_xy, P()))
-        mask_prog = _coulomb_keep_mask_kernel(mesh_xy, b_q)
 
-    # distrib_la result-check failures raise ValueError("GATE distrib_la_result_check: ...");
-    # also honor any custom distrib_la.LinalgFailed exception subclass if installed (e.g. unit tests).
-    _linalg_failed = getattr(_dla, "LinalgFailed", None)
-    _retry_exc_types = (
-        (ValueError, _linalg_failed)
-        if (isinstance(_linalg_failed, type) and issubclass(_linalg_failed, BaseException))
-        else (ValueError,)
-    )
-
-    def _load_v_1q(q_idx: int, *, copy_resident: bool):
-        v_raw = v_src.read_1q(q_idx, mesh_xy)
-        if copy_resident and v_src.is_resident:
-            # Never mutate caller's resident V_q via donated eigh; free transient slice (P1-8).
-            v_cur = jnp.copy(v_raw)
-            if v_raw is not v_src.source and isinstance(v_raw, jax.Array) and not v_raw.is_deleted():
-                v_raw.delete()
-            del v_raw
-        else:
-            v_cur = v_raw
-        if need_keep_mask:
-            v_masked = mask_prog(v_cur, q0_zero, mx, my)
-            if v_masked is not v_cur and v_cur is not v_src.source:
-                collectives.release_host_spill(v_cur)
-            v_cur = v_masked
-        return v_cur
-
-    is_disk_v = collectives.is_disk_spill(v_src.source)
-
-    def _prefetch_span(s0: int, s1: int) -> None:
-        if is_disk_v:
-            for idx in range(s0, s1):
-                v_src.source.prefetch(v_src._backing_index(q0 + idx))
-
-    def _load_v_chunk(start: int, stop: int, pad_rows: int, *, copy_resident: bool):
-        if b_q == 1:
-            return _load_v_1q(q0 + start, copy_resident=copy_resident)
-        v_raw = v_src.read_q_span(q0 + start, q0 + stop, mesh_xy)
-        if pad_rows > 0:
-            v_cur = _pad_edge_q_program(mesh_xy, pad_rows)(v_raw)
-            if v_raw is not v_src.source and v_cur is not v_raw:
-                collectives.release_host_spill(v_raw)
-        else:
-            v_cur = v_raw
-        if need_keep_mask:
-            v_masked = mask_prog(v_cur, q0_zero, mx, my)
-            if v_masked is not v_cur and v_cur is not v_src.source:
-                collectives.release_host_spill(v_cur)
-            v_cur = v_masked
-        return v_cur
-
-    def _write_chunk(spill, start: int, chunk_len: int, pad_rows: int, arr) -> None:
-        if pad_rows > 0:
-            trimmed = _q_span_slice(arr, 0, chunk_len, mesh_xy)
-            collectives.release_host_spill(arr)
-            collectives.write_q_host_slice(spill, start, trimmed, delete=True)
-        else:
-            collectives.write_q_host_slice(spill, start, arr, delete=True)
-
-    ranks_out: list[int] = []
-    q_list = list(range(q0, q1))
-    peak_est = (
-        f_bytes + float(max(4, 5 * b_q)) * float(face_bytes) + float(eigh_ws_est)
-    )
     try:
-        with vacate_psi_faces_for_class2(
-            eff_wfns, mesh_xy,
-            estimated_peak_with_f=peak_est,
-            stage_label=(
+        eigh_room = _bucket_coulomb_eigh_room(
+            "tangential 1-q Coulomb root eigh",
+            mesh_xy,
+            stage_plan=stage_plan,
+            room_bytes=room_bytes,
+        )
+        eigh_plan = linalg_plan(
+            "eigh", mesh_xy, backend="auto", n=n_packed,
+            budget_bytes=eigh_room,
+        )
+        eff_wfns = wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None)
+        f_bytes = psi_face_bytes_per_rank(eff_wfns, mesh_xy)
+        try:
+            dev_budget = (
+                float(stage_plan.budget_bytes)
+                if (stage_plan is not None and stage_plan.budget_bytes > 0)
+                else float(device_budget_bytes())
+            )
+            avail_room = max(0.0, dev_budget - float(f_bytes))
+        except Exception:
+            avail_room = 0.0
+        from lxkit import memory as _lx_mem_bq
+        b_q = (
+            staged_batch_q_width(
+                nq, n_packed, ranks, avail_room, matrices_per_q=5.0, max_mult=16,
+            )
+            if (
+                isinstance(eigh_plan, _dla.Plan)
+                and not (_lx_mem_bq.force_distributed_la() and ranks > 1)
+                and (n_packed % px == 0)
+                and (n_packed % py == 0)
+            )
+            else 1
+        )
+        try:
+            eigh_ws_est = (
+                int(workspace_bytes_per_rank(
+                    eigh_plan, "eigh", ((1, n_packed, n_packed),), np.complex128, checked=True,
+                ))
+                if b_q == 1 else int(2 * ranks * face_bytes)
+            )
+        except Exception:
+            eigh_ws_est = 0
+        tol = float(n_logical * np.finfo(np.float64).eps)
+        recon_sqrt = (
+            _coulomb_recon_1q_program(
+                mesh_xy, n_packed, n_logical, power="sqrt", donate_vectors=(not need_inv),
+                batch_width=b_q,
+            )
+            if need_sqrt else None
+        )
+        recon_inv = (
+            _coulomb_recon_1q_program(
+                mesh_xy, n_packed, n_logical,
+                power=("inv_sqrt" if need_sqrt else "inv_sqrt_checked"),
+                donate_vectors=True,
+                batch_width=b_q,
+            )
+            if need_inv else None
+        )
+        force_vac = bank_io.get("_force_vacate_coulomb") if isinstance(bank_io, dict) else None
+        need_keep_mask = basis.n_packed > basis.n_canonical
+        if need_keep_mask:
+            from common.collectives import device_put_process_local_cached
+            mx = device_put_process_local_cached(
+                basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")),
+            )
+            my = device_put_process_local_cached(
+                basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")),
+            )
+            q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh_xy, P()))
+
+        # distrib_la result-check failures raise ValueError("GATE distrib_la_result_check: ...");
+        # also honor any custom distrib_la.LinalgFailed exception subclass if installed (e.g. unit tests).
+        _linalg_failed = getattr(_dla, "LinalgFailed", None)
+        _retry_exc_types = (
+            (ValueError, _linalg_failed)
+            if (isinstance(_linalg_failed, type) and issubclass(_linalg_failed, BaseException))
+            else (ValueError,)
+        )
+
+        def _apply_mask_if_needed(arr, *, is_raw_in: bool):
+            if not need_keep_mask:
+                return arr
+            prog = _coulomb_keep_mask_kernel(mesh_xy, int(arr.shape[0]))
+            masked = prog(arr, q0_zero, mx, my)
+            if masked is not arr and not is_raw_in and arr is not v_src.source:
+                collectives.release_host_spill(arr)
+            return masked
+
+        ranks_out: list[int] = []
+        peak_est = (
+            f_bytes + float(max(4, 5 * b_q)) * float(face_bytes) + float(eigh_ws_est)
+        )
+
+        def _step(chunk_in, q_chunk, pos_chunk, reload_fn):
+            qn = len(q_chunk)
+            v_in = chunk_in[0]
+            v_work = lam = vectors = h_b = hi_b = None
+            try:
+                if b_q == 1 and v_src.is_resident and v_in is v_src.source:
+                    v_work = q_store.copy_q_array(v_in, mesh_xy)
+                else:
+                    v_work = v_in
+                v_work = _apply_mask_if_needed(v_work, is_raw_in=(v_work is v_in))
+                if eigh_plan.is_native and ranks == 1:
+                    lam, vectors = checked_local_eigh(v_work)
+                else:
+                    eigh_kw = (
+                        dict(cut=tol, _route=_dla.ROUTE_BATCH_RESHARD)
+                        if b_q > 1 else dict(cut=tol, donate=True)
+                    )
+                    try:
+                        lam, vectors = eigh_plan.batched(v_work, **eigh_kw)
+                    except _retry_exc_types as _eigh_exc:
+                        _is_check_fail = (
+                            (_linalg_failed is not None and isinstance(_eigh_exc, _linalg_failed))
+                            or "distrib_la_result_check" in str(_eigh_exc)
+                        )
+                        if not _is_check_fail:
+                            raise
+                        # Re-read clean input and retry with donate=False to restore
+                        # distrib_la's full shifted + fallback retry chain (both b_q == 1 and b_q > 1).
+                        if v_work is not None and v_work is not v_in and v_work is not v_src.source:
+                            collectives.release_host_spill(v_work)
+                        v_work = None
+                        v_rel = reload_fn(0)
+                        v_work = _apply_mask_if_needed(v_rel, is_raw_in=False)
+                        lam, vectors = eigh_plan.batched(v_work, cut=tol, donate=False)
+                if vectors is not v_work and v_work is not v_in and v_work is not v_src.source:
+                    collectives.release_host_spill(v_work)
+                v_work = None
+
+                if need_sqrt:
+                    h_b, neg_b, rank_b, fin_h = recon_sqrt(vectors, lam)
+                    fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_b, rank_b))
+                    if not bool(fin_h_val):
+                        raise ValueError(
+                            "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
+                        )
+                    if bool(neg_val):
+                        raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+                    ranks_out.extend(int(r_i) for r_i in np.asarray(rank_val).reshape(-1)[:qn])
+                    if need_inv:
+                        # Flush h_b before recon_inv allocates hi_b so GPU peak never holds both roots at once.
+                        h_out = h_b
+                        if int(h_out.shape[0]) > qn:
+                            h_out = q_store.slice_q_span(h_b, 0, qn, mesh_xy)
+                            collectives.release_host_spill(h_b)
+                        h_b = None
+                        h_store.put_device(pos_chunk[0], h_out, delete=True)
+
+                if need_inv:
+                    if need_sqrt:
+                        hi_b, fin_hi = recon_inv(vectors, lam)
+                        if not bool(jax.device_get(fin_hi)):
+                            raise ValueError(
+                                "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
+                            )
+                    else:
+                        hi_b, neg_b, rank_b, fin_hi = recon_inv(vectors, lam)
+                        fin_hi_val, neg_val, rank_val = jax.device_get((fin_hi, neg_b, rank_b))
+                        if not bool(fin_hi_val):
+                            raise ValueError(
+                                "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(-1/2) factor"
+                            )
+                        if bool(neg_val):
+                            raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+                        ranks_out.extend(int(r_i) for r_i in np.asarray(rank_val).reshape(-1)[:qn])
+                    if hi_b is not vectors:
+                        collectives.release_host_spill(vectors)
+                    vectors = None
+                    collectives.release_host_spill(lam)
+                    lam = None
+                    return (None, hi_b)
+                collectives.release_host_spill(vectors)
+                vectors = None
+                collectives.release_host_spill(lam)
+                lam = None
+                return (h_b, None)
+            except BaseException:
+                for _buf in (v_work, lam, vectors, h_b, hi_b):
+                    if _buf is not None and _buf is not v_in and _buf is not v_src.source:
+                        collectives.release_host_spill(_buf)
+                raise
+
+        staged_q_sweep(
+            range(q0, q1),
+            mesh_xy=mesh_xy,
+            batch_q=b_q,
+            pad_mode="edge",
+            inputs=(v_src,),
+            outputs=(h_store, hi_store),
+            step_fn=_step,
+            wfns=eff_wfns,
+            vacate_peak_bytes=peak_est,
+            vacate_label=(
                 f"tangential {b_q}-q batched Coulomb roots" if b_q > 1
                 else "tangential 1-q Coulomb roots"
             ),
-            _force=force_vac,
-        ):
-            with v_src.open_session(q_list):
-                _prefetch_span(0, min(nq, b_q))
-                for start in range(0, nq, b_q):
-                    stop = min(nq, start + b_q)
-                    chunk_len = stop - start
-                    pad_rows = b_q - chunk_len
-                    if stop < nq:
-                        _prefetch_span(stop, min(nq, stop + b_q))
-                    v_work = lam = vectors = h_b = hi_b = None
-                    try:
-                        v_work = _load_v_chunk(start, stop, pad_rows, copy_resident=(b_q == 1))
-                        if eigh_plan.is_native and ranks == 1:
-                            lam, vectors = checked_local_eigh(v_work)
-                        else:
-                            eigh_kw = (
-                                dict(cut=tol, _route=_dla.ROUTE_BATCH_RESHARD)
-                                if b_q > 1 else dict(cut=tol, donate=True)
-                            )
-                            try:
-                                lam, vectors = eigh_plan.batched(v_work, **eigh_kw)
-                            except _retry_exc_types as _eigh_exc:
-                                _is_check_fail = (
-                                    (_linalg_failed is not None and isinstance(_eigh_exc, _linalg_failed))
-                                    or "distrib_la_result_check" in str(_eigh_exc)
-                                )
-                                if not _is_check_fail:
-                                    raise
-                                # Re-read clean input and retry with donate=False to restore
-                                # distrib_la's full shifted + fallback retry chain (both b_q == 1 and b_q > 1).
-                                if v_work is not None and v_work is not v_src.source:
-                                    collectives.release_host_spill(v_work)
-                                v_work = None
-                                v_work = _load_v_chunk(start, stop, pad_rows, copy_resident=False)
-                                lam, vectors = eigh_plan.batched(v_work, cut=tol, donate=False)
-                        if vectors is not v_work and v_work is not v_src.source:
-                            collectives.release_host_spill(v_work)
-                        v_work = None
-
-                        if need_sqrt:
-                            h_b, neg_b, rank_b, fin_h = recon_sqrt(vectors, lam)
-                            fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_b, rank_b))
-                            if not bool(fin_h_val):
-                                raise ValueError(
-                                    "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
-                                )
-                            if bool(neg_val):
-                                raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
-                            ranks_out.extend(int(r_i) for r_i in np.asarray(rank_val).reshape(-1)[:chunk_len])
-                            _write_chunk(h_spill, start, chunk_len, pad_rows, h_b)
-                            h_b = None
-
-                        if need_inv:
-                            if need_sqrt:
-                                hi_b, fin_hi = recon_inv(vectors, lam)
-                                if not bool(jax.device_get(fin_hi)):
-                                    raise ValueError(
-                                        "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
-                                    )
-                            else:
-                                hi_b, neg_b, rank_b, fin_hi = recon_inv(vectors, lam)
-                                fin_hi_val, neg_val, rank_val = jax.device_get((fin_hi, neg_b, rank_b))
-                                if not bool(fin_hi_val):
-                                    raise ValueError(
-                                        "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(-1/2) factor"
-                                    )
-                                if bool(neg_val):
-                                    raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
-                                ranks_out.extend(int(r_i) for r_i in np.asarray(rank_val).reshape(-1)[:chunk_len])
-                            if hi_b is not vectors:
-                                collectives.release_host_spill(vectors)
-                            vectors = None
-                            collectives.release_host_spill(lam)
-                            lam = None
-                            _write_chunk(hi_spill, start, chunk_len, pad_rows, hi_b)
-                            hi_b = None
-                        else:
-                            collectives.release_host_spill(vectors)
-                            vectors = None
-                            collectives.release_host_spill(lam)
-                            lam = None
-                    except BaseException:
-                        for _buf in (v_work, lam, vectors, h_b, hi_b):
-                            if _buf is not None and _buf is not v_src.source:
-                                collectives.release_host_spill(_buf)
-                        raise
-        if h_spill is not None and collectives.is_disk_spill(h_spill):
-            h_spill.flush(agree=True)
-        if hi_spill is not None and collectives.is_disk_spill(hi_spill):
-            hi_spill.flush(agree=True)
+            force_vacate=force_vac,
+            overlap_d2h=True,
+            cleanup_outputs_on_error=True,
+        )
         return (
-            VSource.of(h_spill) if h_spill is not None else None,
-            VSource.of(hi_spill) if hi_spill is not None else None,
+            VSource.of(h_store) if h_store is not None else None,
+            VSource.of(hi_store) if hi_store is not None else None,
             ranks_out,
         )
     except BaseException:
-        if h_spill is not None:
-            collectives.release_host_spill(h_spill)
-        if hi_spill is not None:
-            collectives.release_host_spill(hi_spill)
+        if h_store is not None:
+            h_store.release()
+        if hi_store is not None:
+            hi_store.release()
         raise
 
 
 def _coulomb_batch(
     meta, config, bank_io, mesh_xy, q_span, execute, *,
     allow_staged: bool = False, need_sqrt: bool = True, need_inv: bool = True, wfns=None,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
 ):
     """Read one authenticated canonical V batch; convert through its owner."""
     if "photon_v" in bank_io:
@@ -2952,7 +2997,6 @@ def _coulomb_batch(
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     def usable(roots, *, require_sqrt: bool = True, require_inv: bool = True):
-        from common import collectives as _coll_c
         if roots is None:
             return False
         h_val, hi_val = roots[0], roots[1]
@@ -2966,25 +3010,24 @@ def _coulomb_batch(
             if is_v_source(value):
                 if value.is_deleted():
                     return False
-            elif _coll_c.is_host_spill(value):
-                if value.is_deleted() or value.sharding != face:
-                    return False
-            elif value.is_deleted() or value.sharding != face:
-                return False
+            else:
+                try:
+                    st = q_store.wrap_q_store(value, mesh_xy=mesh_xy)
+                except TypeError:
+                    if value.is_deleted() or value.sharding != face:
+                        return False
+                else:
+                    if st.is_deleted() or st.sharding != face:
+                        return False
         return True
 
     def _evict_entry(stale_key):
-        from common import collectives as _coll_c
         old = _COULOMB_ROOTS.pop(stale_key, None)
         if old is not None:
             for item in old[:2]:
-                if is_v_source(item) and not item.is_resident:
-                    item.release()
-                elif _coll_c.is_host_spill(item):
-                    _coll_c.release_host_spill(item)
+                _release_if_non_resident(item)
 
     def _materialize_span(cover, a: int, b: int):
-        from common import collectives as _coll_c
         h_cov, hi_cov, r_cov = cover
         full_span = (a == 0 and b == len(r_cov))
         ranks_slice = list(r_cov) if full_span else list(r_cov[a:b])
@@ -3009,14 +3052,10 @@ def _coulomb_batch(
         def _take_root(arr):
             if arr is None:
                 return None
-            if _coll_c.is_host_spill(arr):
-                restored = _coll_c.restore_from_host(arr, consume=False)
-                if full_span:
-                    return restored
-                sl = _q_span_slice(restored, a, b, mesh_xy)
-                _coll_c.release_host_spill(restored)
-                return sl
-            return arr if full_span else _q_span_slice(arr, a, b, mesh_xy)
+            st = q_store.wrap_q_store(arr, mesh_xy=mesh_xy)
+            if full_span:
+                return st.raw if st.is_resident else st.materialize_device(consume=False)
+            return st.get_device(a, b, mesh_xy=mesh_xy)
 
         return (
             _take_root(h_cov) if need_sqrt else None,
@@ -3074,6 +3113,7 @@ def _coulomb_batch(
             meta, basis, resource, layout, mesh_xy, (cov_lo, cov_hi),
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=miss_sqrt, need_inv=miss_inv,
+            stage_plan=stage_plan, room_bytes=room_bytes,
         )
         merged = (
             h_add if miss_sqrt else h_cov,
@@ -3105,9 +3145,13 @@ def _coulomb_batch(
             meta, basis, resource, layout, mesh_xy, compute_span,
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=bool(need_sqrt), need_inv=bool(need_inv),
+            stage_plan=stage_plan, room_bytes=room_bytes,
         )
     else:
-        h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, compute_span, execute)
+        h, hi, ranks = _coulomb_roots(
+            meta, basis, resource, layout, mesh_xy, compute_span, execute,
+            stage_plan=stage_plan, room_bytes=room_bytes,
+        )
     if cache_key is not None:
         # Evict every prior entry (including disjoint sub-span QHostSpills) so
         # _COULOMB_ROOTS never leaks dozens of un-evicted host/disk spills.
@@ -3292,7 +3336,11 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
               (_packed_v(mesh_xy, n_q, basis.n_packed),), ahead=True)
 
 
-def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
+def _coulomb_roots(
+    meta, basis, resource, layout, mesh_xy, q_span, execute, *,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """The PSD roots of the q span of V through the service plan.
 
     The scalar operator is held on the devices (``path`` None) and its parents
@@ -3303,10 +3351,14 @@ def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
     spec = P(None, "x", "y")
     # A span the W-model setup did not submit (compile_coulomb_roots_ahead)
     # compiles beside the read and the pack below instead of after them.
-    # Under linalg = local the root's eigh is placed in the room beside what the bank holds now
-    # (bucketed: the program is cached on it); every rank enters the agreement.
-    from common.gpu_utils import shared_device_room
-    room = shared_device_room("tangential bank Coulomb root eigh")
+    # Under linalg = local the root's eigh is placed in the stage-entry quantized
+    # room (bucketed: the program is cached on it); every rank enters the agreement.
+    room = _bucket_coulomb_eigh_room(
+        "tangential bank Coulomb root eigh",
+        mesh_xy,
+        stage_plan=stage_plan,
+        room_bytes=room_bytes,
+    )
     kernel = _coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=shape[0])
     _compiled(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed),), ahead=True)
     if resource.get("path") is None:
@@ -3349,7 +3401,8 @@ def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
         del canonical
     with timing.section("bank.plan.coulomb_roots"):
         kernel = _select_coulomb_program(kernel, v, mesh_xy=mesh_xy,
-                                         n_logical=basis.n_logical, layout=layout)
+                                         n_logical=basis.n_logical, layout=layout,
+                                         room=room)
     h, hi, negative, ranks = execute(kernel, (v,), "coulomb_sqrt")
     if bool(negative):
         raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
@@ -3665,7 +3718,10 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
             memory.book(memory.priced(
                 in_flight, "moment passes in flight (carry and its batch-major copy)",
                 increment=True))
-            passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder)
+            passes = _passes_ahead(
+                bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder,
+                stage_plan=_moment_stage_plan,
+            )
             from common.collectives import device_put_process_local_cached
             rep0 = NamedSharding(mesh_xy, P())
             for p, (k_p, fix_p, shape) in enumerate(passes):
@@ -3800,7 +3856,13 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
         # M1/M3 are the 1/s and 1/s^2 coefficients; the odd channel starts at
         # 1/z^3, so the same six correlations stay exact on an ordered bank.
         receipt["ordered"] = True
-    execute = _bank_execution(meta, mesh_xy, receipt, config, photon=vertex is not None)
+    _moment_stage_plan = _stage_plan_mod.plan_stage_memory(
+        "response_bank.moment_bank", mesh_xy=mesh_xy, host_budget_override=0,
+    )
+    execute = _bank_execution(
+        meta, mesh_xy, receipt, config,
+        photon=vertex is not None, stage_plan=_moment_stage_plan,
+    )
     ledger = meta.tangential_capacity
     ambient = ledger.live_stages
     started = time.monotonic()
@@ -3883,6 +3945,14 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                     quiet_single=True,
                 )
                 moment_prog.start()
+            _moment_coulomb_plan = (
+                _moment_stage_plan
+                if (
+                    "photon_v" not in bank_io
+                    and (not np.asarray(header["moment_written"]).all() or support_policy is not None)
+                )
+                else None
+            )
             for q0 in range(0,len(qids),qwidth):
                 q1 = min(q0+qwidth,len(qids))
                 ledger.live_stages = ambient
@@ -3898,6 +3968,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         h, _, _ = _coulomb_batch(
                             meta, config, bank_io, mesh_xy, (q0, q1), execute,
                             need_inv=False, wfns=wfns,
+                            stage_plan=_moment_coulomb_plan,
                         )
                         a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
                                                        execute=execute, ordered=True, first_pair_only=True)
@@ -3911,6 +3982,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         h, hi, ranks = _coulomb_batch(
                             meta, config, bank_io, mesh_xy, (q0, q1), execute,
                             need_inv=False, wfns=wfns,
+                            stage_plan=_moment_coulomb_plan,
                         )
                         del hi
                     with _moment_phase(receipt, "correlations"):
@@ -4836,7 +4908,11 @@ def _group_carry(mesh_xy, shape):
                                 sharding=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
-def _passes_ahead(shapes, lead, mesh_xy, common, tail, stream):
+def _passes_ahead(
+    shapes, lead, mesh_xy, common, tail, stream, *,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """``(kernel, fixed, carry shape)`` of every row pass of a streamed bank, each
     pass's program already handed to a helper thread's compile.
 
@@ -4850,9 +4926,19 @@ def _passes_ahead(shapes, lead, mesh_xy, common, tail, stream):
     rep0 = NamedSharding(mesh_xy, P())
     p_abstract = jax.ShapeDtypeStruct((), jnp.int32, sharding=rep0)
     passes = [(*stream(p), (*lead, px * rows, py * cols)) for p, (rows, cols) in enumerate(shapes)]
+    passes_plan = stage_plan
+    if passes_plan is None and room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in passes):
+        passes_plan = _stage_plan_mod.plan_stage_memory(
+            "response_bank.passes_ahead", mesh_xy=mesh_xy, host_budget_override=0,
+        )
     for p, (kernel, fixed, shape) in enumerate(passes):
-        _compiled(kernel, common + tuple(fixed) + tail + (_group_carry(mesh_xy, shape), p_abstract),
-                  ahead=True)
+        _compiled(
+            kernel,
+            common + tuple(fixed) + tail + (_group_carry(mesh_xy, shape), p_abstract),
+            ahead=True,
+            stage_plan=passes_plan,
+            room_bytes=room_bytes,
+        )
     return passes
 
 
@@ -5776,7 +5862,9 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
 
 def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, n, extra=(),
                  mirrored=False, ahead=False, pair_layout="face", ordered_pair=False, pref=None,
-                 has_dense=True):
+                 has_dense=True,
+                 stage_plan: _stage_plan_mod.StagePlan | None = None,
+                 room_bytes: int | None = None):
     """(resident, workspace) bytes per rank of the sample Dyson phase beside a group's carry.
 
     Counted as :func:`_bank_execution` admits them: the compiled arguments
@@ -5820,12 +5908,17 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
                        (held_roots, face, face, face, face), 0),)
         stages = (stages + pair_stage) if has_dense else pair_stage
     import distrib_la
+    phase_plan = stage_plan
+    if phase_plan is None and room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in stages):
+        phase_plan = _stage_plan_mod.plan_stage_memory(
+            "response_bank.dyson_phase", mesh_xy=mesh_xy, host_budget_override=0,
+        )
     if ahead:
         with distrib_la.pricing_only():
             for kernel, args, _ in stages:
                 if isinstance(kernel, _Decided):
                     kernel = kernel.resolve(*args)
-                _compiled(kernel, args, ahead=True)
+                _compiled(kernel, args, ahead=True, stage_plan=phase_plan, room_bytes=room_bytes)
         return None
     with distrib_la.pricing_only():
         native = response_dense_workspace(mesh_xy, int(n), int(nq), layout, with_eigh=False)["total"]
@@ -5841,7 +5934,7 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
             kept = (held if has_held else 0) + extra_bytes
             if isinstance(kernel, _Decided):
                 kernel = kernel.resolve(*args)
-            executable = _compiled(kernel, args)
+            executable = _compiled(kernel, args, stage_plan=phase_plan, room_bytes=room_bytes)
             memory = executable.memory_analysis()
             if memory is None:
                 raise ValueError("GATE response_capacity: compiled memory unavailable")
@@ -6059,7 +6152,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if ordered:
             receipt["ordered"] = True
         started = time.monotonic()
-        execute = _bank_execution(meta, mesh_xy, receipt, config, photon=vertex is not None)
+        _sample_stage_plan = _stage_plan_mod.plan_stage_memory(
+            "response_bank.sample_bank", mesh_xy=mesh_xy, host_budget_override=0,
+        )
+        execute = _bank_execution(
+            meta, mesh_xy, receipt, config,
+            photon=vertex is not None, stage_plan=_sample_stage_plan,
+        )
         ledger = meta.tangential_capacity
         ambient = ledger.live_stages
     from file_io.tangential_store import (dense_sample_rows, read_tangential_bank,
@@ -6189,6 +6288,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             roots, inverse, _ = _coulomb_batch(
                 meta, config, bank_io, mesh_xy, (0, len(qids)), execute,
                 allow_staged=True, need_inv=False, wfns=wfns,
+                stage_plan=_sample_stage_plan,
             )
             del inverse
             roots_staged = is_v_source(roots) and not roots.is_resident
