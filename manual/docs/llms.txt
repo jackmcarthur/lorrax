@@ -76,7 +76,6 @@
 - [NSCF Files](https://jackmcarthur.github.io/lorrax/drivers/nscf/files/): manual/docs/drivers/nscf/files.md
 - [Orbital magnetization](https://jackmcarthur.github.io/lorrax/theory/orbital-magnetization/): manual/docs/theory/orbital-magnetization.md
 - [Parallel algorithms](https://jackmcarthur.github.io/lorrax/theory/parallel-algorithms/): manual/docs/theory/parallel-algorithms.md
-- [Analytic structure of W](https://jackmcarthur.github.io/lorrax/theory/w-structure/): manual/docs/theory/w-structure.md
 - [Developer reference](https://jackmcarthur.github.io/lorrax/developers/): manual/docs/developers/index.md
 - [minimax](https://jackmcarthur.github.io/lorrax/developers/minimax/): manual/docs/developers/minimax.md
 - [Compute kernels](https://jackmcarthur.github.io/lorrax/developers/kernels/): manual/docs/developers/kernels.md

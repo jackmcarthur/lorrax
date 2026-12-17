@@ -1,115 +1,142 @@
 # Tangential W model
 
-`[gw] frequency_dependence = "tangential"` A compact shared-pole model of $W^c_\bq(\mu,\nu;\omega)$ built by projecting the RPA Hamiltonian onto a small subspace directly from complex-frequency samples—without ever storing an RPA eigenvector.
+`[gw] frequency_dependence = "tangential"` is LORRAX's $O(N^3)$-scaling full-frequency GW method—a real-axis alternative to $O(N^4)$ contour deformation and plasmon-pole models.
 {: .page-summary }
 
-In the random-phase approximation, the correlation part of the screened interaction $W^c_\bq(z) = W_\bq(z) - V_\bq$ is formally a sum over all neutral excitations $S$ of the RPA Hamiltonian:
+In standard plane-wave GW (such as BerkeleyGW), the correlation part of the screened Coulomb interaction $W^c_\bq(z) = W_\bq(z) - V_\bq$ is built from the Dyson equation. In LORRAX's compact [ISDF](isdf.md) auxiliary basis of size $N_\mu = O(N_{\mathrm{at}})$ (replacing plane waves $\bG, \bG'$), this reads
+
+$$
+W^c_\bq(z) = \big[I - V_\bq\,\chi^0_\bq(z)\big]^{-1}V_\bq - V_\bq.
+$$
+
+Evaluating $W^c_\bq(z)$ at any single complex frequency $z$ away from the real axis takes just one $N_\mu \times N_\mu$ matrix solve. Computing full-frequency $\Sigma^c(\omega)$ directly on the real axis, however, would require hundreds of solves near the real-axis poles, while exact contour deformation (`"cd"`) scales as $O(N^4)$ because of its explicit residue sum ([frequency treatments](frequency-treatments.md)).
+
+In the random-phase approximation (RPA), $W^c_\bq(z)$ also has an exact spectral representation over all neutral excitations $S$ of the RPA Hamiltonian $H_{\mathrm{RPA}}(\bq)$ [1, 2]:
 
 $$
 \begin{aligned}
 W^c_\bq(\br,\br';z) &= \sum_S \mathrm{sgn}(\Omega_{S\bq})\,\frac{b_{S\bq}(\br)\,b^*_{S\bq}(\br')}{z - \Omega_{S\bq}}, \\
-b_{S\bq}(\br) &= \int d\br'\,v(\br,\br')\sum_{mn\bk} M_{mn\bk\bq}(\br')\,A^{S\bq}_{mn\bk},
+b_{S\bq}(\br) &= \sqrt{w_x}\int d\br'\,v(\br,\br')\sum_{mn\bk} M_{mn\bk\bq}(\br')\,A^{S\bq}_{mn\bk},
 \end{aligned}
 $$
 
-where $A^{S\bq}_{mn\bk}$ are the RPA exciton amplitudes and $M_{mn\bk\bq}(\br) = \psi^*_{m\bk}(\br)\psi_{n,\bk+\bq}(\br)$ are the pair densities [1].
-
-Equivalently, written in operator form on the $N_\mu$ ISDF basis, $W^c_\bq(\mu,\nu;z)$ is the resolvent of the $2N_{\mathrm{ph}} \times 2N_{\mathrm{ph}}$ Hermitian RPA Hamiltonian $\mathcal{H}^{\mathrm{RPA}}_\bq$ [2] (with $N_{\mathrm{ph}} = N_c N_v N_k$ particle–hole transitions and $\sigma = \mathrm{diag}(+I, -I)$ separating resonant and antiresonant branches). That resolvent sits between the coupling/readout matrix $C$ (corresponding to $V M$ on the ISDF points) and its adjoint $C^\dagger$: $C^\dagger$ applies a spatial potential on the $N_\mu$ points to all $2N_{\mathrm{ph}}$ transitions, and $C$ reads the screened response back out at the points:
+where $(m,n)$ runs over all $2N_{\mathrm{ph}} = 2N_c N_v N_k$ particle–hole transitions $(v,c)$ and $(c,v)$, $M_{mn\bk\bq}(\br) = \psi^*_{m\bk}(\br)\psi_{n,\bk+\bq}(\br)$ are the pair densities, and $w_x$ is the spin degeneracy ($2$ for spin-unpolarized spatial orbitals, $1$ for spinors). Here $H_{\mathrm{RPA}}(\bq) = \begin{pmatrix}A(\bq) & B(\bq) \\ B(\bq)^\dagger & A'(\bq)\end{pmatrix} \succ 0$ is the Hermitian $2N_{\mathrm{ph}} \times 2N_{\mathrm{ph}}$ RPA stability matrix whose resonant block is
 
 $$
-W^c_\bq(z) = \underbrace{C}_{\text{read out at }\br_\mu}\,\underbrace{\big(z\sigma - \mathcal{H}^{\mathrm{RPA}}_\bq\big)^{-1}}_{\text{all } 2N_{\mathrm{ph}} \text{ transitions}}\,\underbrace{C^\dagger}_{\text{apply at }\br_\mu}.
+\big[A(\bq)\big]_{vc\bk,\,v'c'\bk'} = (E_{c,\bk+\bq} - E_{v\bk})\,\delta_{vv'}\delta_{cc'}\delta_{\bk\bk'} + w_x\,V_{vc\bk,\,v'c'\bk'}(\bq),
 $$
 
-For real materials, $N_{\mathrm{ph}} \sim 10^6$, so we can never form $\mathcal{H}^{\mathrm{RPA}}_\bq$ or hold even a single one of its eigenvectors in memory. Yet evaluating the $N_\mu \times N_\mu$ matrix $W^c_\bq(\mu,\nu;z) = [I - V_\bq\chi^0_\bq(z)]^{-1}V_\bq - V_\bq$ at any complex frequency $z$ away from the real axis takes just one Dyson solve.
+with bare Coulomb pair integrals $V_{vc\bk,\,v'c'\bk'}(\bq)$ and off-diagonal resonant–antiresonant coupling $B(\bq)$. Its eigenpairs $(\Omega_{S\bq}, A^{S\bq})$ satisfy the generalized eigenproblem $H_{\mathrm{RPA}}(\bq)\,A^{S\bq} = \Omega_{S\bq}\,\sigma\,A^{S\bq}$ with the resonant–antiresonant metric $\sigma = \mathrm{diag}(+I,-I)$ and normalization $(A^{S\bq})^\dagger\sigma A^{S'\bq} = \mathrm{sgn}(\Omega_{S\bq})\,\delta_{SS'}$. This exact form places one real-axis pole at each of the $2N_{\mathrm{ph}} \sim 10^6$ neutral excitations.
 
-## 1. Compressing the RPA Hamiltonian into shared poles {: #model-form }
+For real materials, forming $H_{\mathrm{RPA}}(\bq)$—or holding even a single eigenvector—is prohibitive. Instead, LORRAX constructs a compact approximation of this exact same real-axis pole form, with $K_\bq \ll 2N_{\mathrm{ph}}$ shared poles $\Omega_{p\bq}$ and residue vectors $b_{p\bq}$, directly from a few tens of smooth complex-frequency Dyson solves.
 
-A plasmon-pole model (`"gn_ppm"`) collapses the entire RPA sum to one pole per matrix element $(\mu,\nu)$. Full-frequency GW needs the true spectral structure, yet evaluating $W^c_\bq(\mu,\nu;\omega)$ across hundreds of real frequencies is prohibitive. The **tangential model** instead builds a **small** compressed Hamiltonian $\tilde{H}$ and overlap matrix $\tilde{S}$:
+## 1. Compressing $H_{\mathrm{RPA}}(\bq)$ into shared poles {: #model-form }
 
-$$
-W^c_\bq(z) = C\big(z\sigma - \mathcal{H}^{\mathrm{RPA}}_\bq\big)^{-1}C^\dagger \;\longrightarrow\; W_r(z) = \tilde{C}\big(z\tilde{S} - \tilde{H}\big)^{-1}\tilde{C}^\dagger.
-$$
-
-Solving the small generalized eigenproblem $\tilde{H}_\bq B_p = \Omega_{p\bq}\,\tilde{S}_\bq B_p$ directly yields a compact set of **shared real poles** with outer-product residues $b_{p\bq}b^\dagger_{p\bq}$ instead of full $N_\mu \times N_\mu$ matrices:
+Unlike a plasmon-pole model (`"gn_ppm"`), which collapses each $(\mu,\nu)$ matrix element to a single pole, full-frequency GW preserves the shared spectral structure across matrix elements. Written in matrix form on the $N_\mu$-dimensional ISDF basis, the exact RPA spectral sum is
 
 $$
-W^c_\bq(\mu,\nu;z) \approx \sum_{p=1}^{K_\bq} b_{p\bq}(\mu)\,b^*_{p\bq}(\nu)\left[\frac{1}{z-\Omega_{p\bq}} - \frac{1}{z+\Omega_{p\bq}}\right]
+W^c_\bq(z) = C\,\big(z\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}C^\dagger,
 $$
 
-under time-reversal symmetry (when magnetism breaks time-reversal symmetry, poles enter individually with signed residues $\mathrm{sgn}(\Omega_{p\bq})$ as in the RPA Lehmann sum above). Because $W^c_\bq(z)$ maps an $N_\mu$-dimensional space to itself and rational interpolation off the real axis converges geometrically in a fixed number of complex frequencies (independent of $N_{\mathrm{ph}}$), the number of poles needed for ~5 meV accuracy scales only with the ISDF basis size ($K_\bq \approx N_\mu$), never with the millions of particle–hole transitions $2N_{\mathrm{ph}}$. Storing one vector $b_{p\bq}$ per pole cuts memory dramatically, guarantees physical **passivity** (real poles $\Omega_{p\bq}$ and positive semidefinite residues $b_{p\bq}b^\dagger_{p\bq} \succeq 0$, analogous to passive causal rational interpolation [6]), and recovers static screening at $z = 0$.
+where the $N_\mu \times 2N_{\mathrm{ph}}$ coupling matrix $C$ ($C_{\mu,\,mn\bk\bq} = \sqrt{w_x}\sum_{\mu'} V_\bq(\mu,\mu')M_{mn\bk\bq}(\br_{\mu'})$) reads the particle–hole response out onto the ISDF basis ($b_{S\bq} = C A^{S\bq}$), and $C^\dagger$ applies a spatial potential on the ISDF basis to all $2N_{\mathrm{ph}}$ transitions.
 
-## 2. Building $(\tilde{H}, \tilde{S})$ from spatial test potentials {: #loewner }
-
-Our goal is a compressed representation of $\mathcal{H} = \mathcal{H}^{\mathrm{RPA}}_\bq$ (its action on the ISDF channels) without ever forming a vector of length $2N_{\mathrm{ph}}$. Naively, one might try to build this compressed basis out of the eigenvectors $A^{S\bq}_{mn\bk}$ in the particle–hole space; sampling directly on the $N_\mu$ ISDF basis is vastly cheaper because $N_\mu \ll N_{\mathrm{ph}}$.
-
-Pick a small set of complex frequencies $z_j$ and, at each $z_j$, a few **spatial test potentials** $q_j(\mu)$ (vectors defined on the $N_\mu$ ISDF basis—specifically the dominant singular vectors of each sampled $N_\mu \times N_\mu$ matrix $W^c_\bq(z_j)$). Applying $q_j$ at frequency $z_j$ formally excites an implicit state in the $2N_{\mathrm{ph}}$-dimensional transition space:
+The **tangential model** projects $H_{\mathrm{RPA}}(\bq)$ onto a small subspace, yielding a compressed Hamiltonian $\tilde{H}_\bq$, overlap $\tilde{S}_\bq$, and readout $\tilde{C}$:
 
 $$
-|\phi_j\rangle = (z_j\sigma - \mathcal{H})^{-1}C^\dagger q_j,
+W_r(z) = \tilde{C}\,\big(z\tilde{S}_\bq - \tilde{H}_\bq\big)^{-1}\tilde{C}^\dagger.
+$$
+
+Solving the small generalized eigenproblem $\tilde{H}_\bq B_p = \Omega_{p\bq}\,\tilde{S}_\bq B_p$ (normalized by $B_p^\dagger\tilde{S}_\bq B_{p'} = \mathrm{sgn}(\Omega_{p\bq})\,\delta_{pp'}$, with $b_{p\bq} = \tilde{C}B_p$) directly produces a compact set of **shared real-axis poles** with rank-1 outer-product residues instead of full $N_\mu \times N_\mu$ matrices:
+
+$$
+W^c_\bq(\mu,\nu;z) \approx \sum_{p=1}^{K_\bq} b_{p\bq}(\mu)\,b^*_{p\bq}(\nu)\left[\frac{1}{z-\Omega_{p\bq}} - \frac{1}{z+\Omega_{p\bq}}\right], \qquad \Omega_{p\bq} > 0,
+$$
+
+under time-reversal symmetry (when magnetism breaks time-reversal symmetry, positive and negative poles enter individually with signed residues $\mathrm{sgn}(\Omega_{p\bq})$ as in the exact RPA sum). Because $W^c_\bq(z)$ maps an $N_\mu$-dimensional space to itself, accurate screening needs only $K_\bq \lesssim N_\mu$ shared poles rather than $2N_{\mathrm{ph}}$. Storing a single vector $b_{p\bq}$ per pole cuts memory dramatically; together with RPA stability ($H_{\mathrm{RPA}}(\bq) \succ 0 \implies \tilde{H}_\bq \succ 0$), this guarantees strictly real poles $\Omega_{p\bq}$ and positive semidefinite spectral weights $b_{p\bq}b^\dagger_{p\bq} \succeq 0$ (**passivity** [6]).
+
+## 2. Building $(\tilde{H}_\bq, \tilde{S}_\bq)$ from spatial test potentials {: #loewner }
+
+To project $H_{\mathrm{RPA}}(\bq)$ without ever forming a vector of length $2N_{\mathrm{ph}}$, we sample $W^c_\bq(z)$ via the Dyson equation at a few tens of complex frequencies off the real axis. At each sampled frequency, $W^c_\bq(z)$ is dominated by its leading screening modes—its dominant right singular vectors (or eigenvectors on the imaginary axis). Taking these **spatial test potentials** $u_j$ and indexing each frequency–direction pair $(z_j, u_j)$ by $j = 1,\dots,M$ (multiple directions $u_j$ share each complex frequency $z_j$), each pair defines the exact RPA particle–hole response state driven by $u_j$ at frequency $z_j$:
+
+$$
+|\phi_j\rangle = \big(z_j\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}C^\dagger u_j,
 \qquad
-\langle\phi_i| = q_i^\dagger C\,(\bar{z}_i\sigma - \mathcal{H})^{-1}.
+\langle\phi_i| = (|\phi_i\rangle)^\dagger = u_i^\dagger C\,\big(\bar{z}_i\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}.
 $$
 
-Choosing the left states at the conjugate frequencies $\bar{z}_i$ with $q_i^\dagger$ (**Hermitian intertwining**) makes the projected matrices strictly Hermitian from the start.
+Because $H_{\mathrm{RPA}}(\bq)$ and $\sigma$ are Hermitian, ordinary Galerkin projection onto $\{|\phi_j\rangle\}$—using $\langle\phi_i| = (|\phi_i\rangle)^\dagger$ at the conjugate frequency $\bar{z}_i$—makes both projected matrices strictly Hermitian from the start.
 
-To write the Ritz eigenproblem of $\mathcal{H}$ in this basis, we need the **overlap matrix** $\tilde{S}_{ij} = \langle\phi_i|\sigma|\phi_j\rangle$ and the **compressed Hamiltonian** $\tilde{H}_{ij} = \langle\phi_i|\mathcal{H}|\phi_j\rangle$. Although $|\phi_j\rangle$ lives in the full $2N_{\mathrm{ph}}$-dimensional space we can never store, the **Loewner resolvent identity** [3, 4],
+We need only the **overlap matrix** $\tilde{S}_{ij} = \langle\phi_i|\sigma|\phi_j\rangle$ and the **compressed Hamiltonian** $\tilde{H}_{ij} = \langle\phi_i|H_{\mathrm{RPA}}(\bq)|\phi_j\rangle$. Although $|\phi_j\rangle$ lives in the full $2N_{\mathrm{ph}}$-dimensional space, the **Loewner identity** [3, 4],
 
 $$
-(\bar{z}_i\sigma - \mathcal{H})^{-1}\,\sigma\,(z_j\sigma - \mathcal{H})^{-1} = \frac{(\bar{z}_i\sigma - \mathcal{H})^{-1} - (z_j\sigma - \mathcal{H})^{-1}}{z_j - \bar{z}_i},
+\big(\bar{z}_i\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}\sigma\,\big(z_j\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}
+= \frac{\big(\bar{z}_i\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1} - \big(z_j\sigma - H_{\mathrm{RPA}}(\bq)\big)^{-1}}{z_j - \bar{z}_i},
 $$
 
-combined with Hermitian symmetry $W^c(\bar{z}_i) = W^c(z_i)^\dagger$, expresses both matrices purely as **divided differences of the $N_\mu \times N_\mu$ samples $W^c_\bq(z_j)$**:
+combined with $H_{\mathrm{RPA}}(\bq) = z_j\sigma - (z_j\sigma - H_{\mathrm{RPA}}(\bq))$ and Hermitian symmetry $W^c_\bq(\bar{z}_i) = W^c_\bq(z_i)^\dagger$, turns both matrix elements into divided differences of the sampled $N_\mu \times N_\mu$ matrices $W^c_\bq(z_j)$:
 
 $$
 \begin{aligned}
-\tilde{S}_{ij} = \langle\phi_i|\sigma|\phi_j\rangle &= \frac{q_i^\dagger\big[W^c(z_i)^\dagger - W^c(z_j)\big]q_j}{z_j - \bar{z}_i}, \\[6pt]
-\tilde{H}_{ij} = \langle\phi_i|\mathcal{H}|\phi_j\rangle &= \frac{q_i^\dagger\big[\bar{z}_i W^c(z_i)^\dagger - z_j W^c(z_j)\big]q_j}{z_j - \bar{z}_i}.
+\tilde{S}_{ij} = \langle\phi_i|\sigma|\phi_j\rangle &= \frac{u_i^\dagger\big[W^c_\bq(z_i)^\dagger - W^c_\bq(z_j)\big]u_j}{z_j - \bar{z}_i}, \\[6pt]
+\tilde{H}_{ij} = \langle\phi_i|H_{\mathrm{RPA}}(\bq)|\phi_j\rangle &= \frac{u_i^\dagger\big[\bar{z}_i W^c_\bq(z_i)^\dagger - z_j W^c_\bq(z_j)\big]u_j}{z_j - \bar{z}_i}.
 \end{aligned}
 $$
 
-The compressed readout columns are simply the screened responses to those test potentials, $\tilde{C}_{:,j} = C|\phi_j\rangle = W^c(z_j)\,q_j$. Notice three consequences:
+The compressed readout columns are simply the screened responses to those test potentials, $\tilde{C}_{:,j} = C|\phi_j\rangle = W^c_\bq(z_j)\,u_j$. Both $\tilde{S}_\bq$ and $\tilde{H}_\bq$ thus come solely from $N_\mu \times N_\mu$ Dyson solves, with no particle–hole vectors ever formed.
 
-- **No RPA eigenvectors are ever formed:** the exact overlap $\tilde{S}$ and compressed Hamiltonian $\tilde{H}$ come solely from divided differences of a few tens of $N_\mu \times N_\mu$ Dyson solves.
-- **Why "tangential":** matching every entry of $W^c_\bq(z)$ at every frequency would multiply the subspace size by $N_\mu$ per sample; matching only the action on a few dominant spatial test potentials $q_j$ keeps $(\tilde{H}, \tilde{S})$ compact.
-- **Exact interpolation, not a nonlinear fit:** by construction, $W_r(z) = \tilde{C}(z\tilde{S} - \tilde{H})^{-1}\tilde{C}^\dagger$ reproduces $W^c_\bq$ **exactly** at every sampled frequency along every test potential ($W_r(z_j)q_j = W^c_\bq(z_j)q_j$), and solving $\tilde{H}_\bq B_p = \Omega_{p\bq}\,\tilde{S}_\bq B_p$ yields the Ritz poles $\Omega_{p\bq}$ and residue vectors $b_{p\bq} = \tilde{C} B_p$ directly [5].
-
-<span id="pen-ordered"></span>Under time-reversal symmetry, pairing $+z$ and $-z$ (working in $s = z^2$) combines each $\pm\Omega_{p\bq}$ pair into positive-residue poles $2\Omega_{p\bq} b_{p\bq} b_{p\bq}^\dagger / (s - \Omega_{p\bq}^2)$, making $\tilde{S}_\bq \succ 0$ strictly positive definite so standard whitening yields even $\pm\Omega_{p\bq}$ pole pairs anchored by the even high-frequency moments $M_1, M_3$. When magnetism breaks time-reversal symmetry ([symmetry](symmetry.md#sym-trs)), $+z$ and $-z$ no longer pair at a single $\bq$: poles enter individually with signed residues $\mathrm{sgn}(\Omega_{p\bq})$ as in the RPA Lehmann sum above, and the indefinite metric $\tilde{S}_\bq$ is reduced via an ordered Schur-complement solve pairing $+\bq$ and $-\bq$ with the odd high-frequency moments $M_0, M_2$, preserving exact reciprocity $W^c_\bq(z) = W^c_{-\bq}(-z)^{\mathsf T}$.
-
-*(The exact same resolvent construction extends beyond RPA: replacing $\mathcal{H}^{\mathrm{RPA}}_\bq \to \mathcal{H}^{\mathrm{BSE}}_\bq$ sums electron–hole ladder diagrams in $W$ for $\mathrm{QSG}\hat{W}$—see [Ladder vertex corrections](ladder-w.md) and [Quasiparticle self-consistency](qsgw.md).)*
-
-## 3. Using the shared poles in Σᶜ(ω) {: #sig-synth }
-
-This shared-pole expansion feeds directly into the mixed time–frequency transforms on the [Time–frequency transforms](time-frequency.md#windows) page. On the **real time axis**, $W^c_\bq(\mu,\nu;t)$ is a sum of exponentials just like $G(t)$:
+Even better, checking the $j$-th column of $z_j\tilde{S}_\bq - \tilde{H}_\bq$ gives $(z_j\tilde{S}_\bq - \tilde{H}_\bq)_{ij} = u_i^\dagger W^c_\bq(z_i)^\dagger u_j = (\tilde{C}^\dagger)_{i,:} u_j$, so $(z_j\tilde{S}_\bq - \tilde{H}_\bq)e_j = \tilde{C}^\dagger u_j$ and immediately
 
 $$
-W^c_\bq(\mu,\nu;t) = -i\sum_{p=1}^{K_\bq} b_{p\bq}(\mu)\,b^*_{p\bq}(\nu)\,e^{-i\Omega_{p\bq}|t|}
+W_r(z_j)\,u_j = \tilde{C}\,(z_j\tilde{S}_\bq - \tilde{H}_\bq)^{-1}\tilde{C}^\dagger u_j = \tilde{C}\,e_j = W^c_\bq(z_j)\,u_j.
 $$
 
-(under TRS; on broken-TRS crystals, positive and negative poles separate cleanly onto the $t > 0$ and $t < 0$ branches). LORRAX can therefore partition the poles into low- and high-energy subspaces, evaluate $\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t)$ one time node at a time, and transform straight onto the real frequency axis at $O(N^3)$ cost (Fig. G9b).
+Before subspace truncation, $W_r(z)$ satisfies this **tangential interpolation** condition at every sampled pair $(z_j, u_j)$—reproducing the exact action of $W^c_\bq(z_j)$ on its dominant right singular subspace ($W_r(z_j)v_k = \sigma_k w_k$, and equivalently $v_k^\dagger W_r(\bar{z}_j) = \sigma_k w_k^\dagger$ at $\bar{z}_j$) rather than matching all $N_\mu$ columns at every frequency [5]. In practice the raw $M \times M$ sample space ($M \gtrsim N_\mu$) is overcomplete, so LORRAX drops near-zero redundant directions before diagonalizing to at most $K_\bq \le N_\mu$ modes.
+
+<span id="pen-ordered"></span>**Time-reversal symmetry vs. magnetism.** Under time-reversal symmetry (TRS), $W^c_\bq(z)$ is even in $z$ and can be written in $s = z^2$ as $\mathcal{W}_\bq(s) = \sum_{p=1}^{K_\bq} 2\Omega_{p\bq}\,b_{p\bq}b^\dagger_{p\bq}/(s - \Omega_{p\bq}^2)$. Applying the exact same divided-difference formulas in $s$ produces a strictly positive definite overlap $\tilde{S}^{(s)}_\bq \succ 0$ and Hamiltonian $\tilde{H}^{(s)}_\bq \succ 0$: solving $\tilde{H}^{(s)}_\bq B_p = \Omega_{p\bq}^2\tilde{S}^{(s)}_\bq B_p$ ($B_p^\dagger\tilde{S}^{(s)}_\bq B_{p'} = \delta_{pp'}$) yields $K_\bq$ guaranteed real $\pm\Omega_{p\bq}$ pairs with $b_{p\bq} = \tilde{C}^{(s)} B_p / \sqrt{2\Omega_{p\bq}}$. When magnetism breaks TRS ([symmetry](symmetry.md#sym-trs)), $+z$ and $-z$ no longer pair at a single $\bq$: LORRAX works directly in $z$ with the indefinite overlap $\tilde{S}_\bq$, whitening the positive-definite Hamiltonian $\tilde{H}_\bq \succ 0$ across paired $+\bq$ and $-\bq$ samples to preserve exact real poles and reciprocity $W^c_\bq(z) = W^c_{-\bq}(-z)^{\mathsf T}$.
+
+**Beyond RPA:** Replacing $H_{\mathrm{RPA}}(\bq)$ with the Bethe–Salpeter Hamiltonian $H_{\mathrm{BSE}}(\bq)$ in this exact construction sums electron–hole ladder diagrams inside $W$ for $\mathrm{QSG}\hat{W}$—see [Ladder vertex corrections](ladder-w.md) and [Quasiparticle self-consistency](qsgw.md).
+
+## 3. Using the shared poles in $\Sigma^c(\omega)$ {: #sig-synth }
+
+Once you have a pole expansion, why transform it onto the time axis instead of plugging each pole into an analytic frequency sum like a plasmon-pole model? With $K_\bq \sim N_\mu$ poles instead of one, summing over all band–pole pairs $(n, p)$ for every external state scales as $O(N^4)$—the same scaling as contour deformation's explicit residue sum.
+
+On the real time axis, however, the shared-pole model is a simple sum of exponentials just like $G(t)$:
+
+$$
+W^c_\bq(\mu,\nu;t) = -i\sum_{p=1}^{K_\bq} b_{p\bq}(\mu)\,b^*_{p\bq}(\nu)\,e^{-i\Omega_{p\bq}|t|}, \qquad \Omega_{p\bq} > 0
+$$
+
+(under TRS; on broken-TRS crystals, positive and negative poles separate cleanly onto the $t > 0$ and $t < 0$ branches). Reconstructing $W^c_\bq(\mu,\nu;t)$ at each time node costs one $O(N_\mu^2 K_\bq) = O(N^3)$ outer-product GEMM independent of $N_{\mathrm{ph}}$. Because each pole enters linearly with a known oscillation frequency $\Omega_{p\bq}$, LORRAX partitions the poles into low- and high-energy windows ([Time–frequency transforms](time-frequency.md#windows)), transforms $W^c_\bq$ and the single-particle Green's functions $G^{\gtrless}_\bk$ onto the Born–von Kármán supercell lattice $\bR$, multiplies $\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t)$ one time node at a time, and transforms straight onto the real frequency axis at $O(N^3)$ cost (Fig. G9b).
 
 <figure class="flowchart" markdown>
 [![Tangential W in the self-energy](../assets/figures/g9b.png)](../assets/figures/g9b.png)
 <figcaption markdown="span"><strong>Fig. G9b.</strong> Evaluating $\Sigma^c(\omega)$ from shared poles: build $W^c_\bq(\mu,\nu;t)$ per time node, multiply with $G^{\gtrless}$ in $\bR$, transform to real frequency, and archive $W_\bq(0)$ for BSE.</figcaption>
 </figure>
 
-## 4. Implementation details {: #sup-line }
+## 4. Sampling plane, high-frequency moments, and accuracy {: #sup-line }
 
-<span id="bank-times"></span><span id="bank-accuracy"></span><span id="ritz"></span><span id="ritz-count"></span>To sample $W^c_\bq(z)$ smoothly away from the real-axis poles, LORRAX uses a single shared set of 18–40 complex frequencies for all irreducible $\bq$: a horizontal line $z = \omega + ih$ ($h \ge \max(2.6\;\text{eV},\;4\eta)$) spaced according to the joint density of states $J_{\mathrm{dos}}(E_c - E_v)$ across the requested energy range, together with a handful of log-spaced points on the imaginary axis (Fig. 1). A dedicated time–frequency transform chooses one shared set of complex time nodes that evaluates $\chi^0_\bq(z_j)$ at all frequencies in Fig. 1 in a single pass (certified to $10^{-8}$, or $10^{-7}$ in `"relaxed"` mode).
+<span id="bank-times"></span><span id="bank-accuracy"></span><span id="ritz"></span><span id="ritz-count"></span>To sample $W^c_\bq(z)$ cleanly without ill-conditioned imaginary-axis analytic continuation, LORRAX uses one shared set of 18–40 complex frequencies for all irreducible $\bq$ (Fig. 1), dividing the labor across three regions:
+
+- **Horizontal line $z = \omega + ih$** ($h \ge \max(2.6\;\text{eV},\;4\eta)$, where $\eta$ is `[gw] broadening`): resolves sharp real-axis plasmon and satellite structure across the requested energy window, spaced by the joint density of states $J_{\mathrm{dos}}(E_c - E_v)$.
+- **Imaginary axis ($z = i\omega$):** a handful of log-spaced points anchor the smooth high-energy response tail.
+- **Exact $z \to \infty$ moments:** finite samples alone can miss distant spectral weight and underestimate the $f$-sum rule, so LORRAX anchors the high-frequency asymptotics $W^c_\bq(z) = \sum_{k=0}^\infty M_k / z^{k+1}$ using exact band-sum moments $M_k = \sum_S \mathrm{sgn}(\Omega_{S\bq})\Omega_{S\bq}^k\,b_{S\bq}b^\dagger_{S\bq}$.
+
+A dedicated [time–frequency transform](time-frequency.md) selects one shared set of complex time nodes that evaluates $\chi^0_\bq(z_j)$ at every frequency in Fig. 1 in a single pass (certified to $10^{-8}$, or $10^{-7}$ in `"relaxed"` mode). Truncating the assembled pencil to the default production cap $K_\bq \le N_\mu$ reaches ~5 meV quasiparticle RMS error against exact contour deformation on Si (and 0.80 meV when the cap is raised to $1.8 N_\mu$; Fig. G9).
 
 <figure class="flowchart" markdown>
 [![Complex frequency sampling plane for the tangential W model](../assets/figures/theory-tangential-plane.png)](../assets/figures/theory-tangential-plane.png)
-<figcaption markdown="span"><strong>Fig. 1.</strong> Complex frequency samples of $W^c_\bq(z)$ (Si): a horizontal line $z = \omega + ih$ above the real-axis poles, a few log-spaced points on the imaginary axis, and exact $z \to \infty$ high-frequency moments.</figcaption>
+<figcaption markdown="span"><strong>Fig. 1.</strong> Complex frequency samples of $W^c_\bq(z)$ (Si): a horizontal line $z = \omega + ih$ above the real-axis poles, log-spaced imaginary-axis points, and exact $z \to \infty$ high-frequency moments.</figcaption>
 </figure>
 
-??? note "Practical refinements: coinciding points, moments at infinity, truncation, and checks"
-    - **Coinciding left and right frequencies:** On the imaginary axis in the paired variable $s = z^2$ (where $s_i = -\omega_i^2$ is real so $\bar{s}_i = s_i$), the divided difference smoothly becomes the Hermite derivative limit $-q_i^\dagger [\partial_s W^c(s_i)] q_i$, matching both value and slope tangentially.
-    - **High-frequency asymptotics ($z \to \infty$) and Stieltjes passivity:** Finite samples alone can miss distant spectral weight and underestimate the $f$-sum rule, so LORRAX appends a support at $z \to \infty$ anchored by exact high-frequency moments computed directly from band sums. Under time-reversal symmetry, $W^c_\bq(z) = M_1/z^2 + M_3/z^4 + \cdots$ with $M_{2k-1} = 2\sum_{\Omega_{S\bq}>0}\Omega_{S\bq}^{2k-1}\,b_{S\bq}b_{S\bq}^\dagger$, and $-W^c_\bq(s)$ is a matrix Stieltjes function of $-s$ satisfying $W^c_\bq(i\omega) \preceq 0$ and $\partial_s W^c_\bq(s) \preceq 0$ for all $s < 0$. When magnetism breaks time-reversal symmetry, the odd moments $M_0, M_2$ enter alongside $M_1, M_3$ inside the ordered Schur-complement pencil.
-    - **Subspace truncation and verification:** LORRAX drops near-zero redundant directions of $\tilde{S}$ (retaining at most $K_\bq \le N_\mu$ modes), whitens $\tilde{S}$ (or runs the ordered Schur-complement solve without TRS), and solves the compressed eigenproblem (Fig. G9). Automated gates verify passivity, moments, and reciprocity before $\Sigma$ starts (`[expert] sigma_w_accuracy` selects `"production"`, `"optical"`, or `"relaxed"`). Against exact contour deformation on Si, $K_\bq \le N_\mu$ reaches ~5 meV QP RMS error (0.80 meV at $1.8 N_\mu$).
+<figure class="flowchart" markdown>
+[![Tangential W model assembly](../assets/figures/g9.png)](../assets/figures/g9.png)
+<figcaption markdown="span"><strong>Fig. G9.</strong> Model build: sample $W^c$ at complex frequencies (1), assemble $(\tilde{H}_\bq, \tilde{S}_\bq)$ with $z \to \infty$ moments (2), and truncate/diagonalize into $(\Omega_{p\bq}, b_{p\bq})$ (3).</figcaption>
+</figure>
 
-    <figure class="flowchart" markdown>
-    [![Tangential W model assembly](../assets/figures/g9.png)](../assets/figures/g9.png)
-    <figcaption markdown="span"><strong>Fig. G9.</strong> Model build: sample $W^c$ at complex frequencies (1), assemble $(\tilde{H}, \tilde{S})$ with $z \to \infty$ moments (2), and whiten/diagonalize into $(\Omega_{p\bq}, b_{p\bq})$ (3).</figcaption>
-    </figure>
+??? note "Numerical details: coinciding points, moment asymptotics, broken-TRS solver, and gates"
+    - **Coinciding imaginary-axis points:** In the TRS variable $s = z^2$, imaginary-axis samples sit at real $s_i = -\omega_i^2 = \bar{s}_i$, where the $s$-space divided difference smoothly becomes the Hermite derivative limit $-u_i^\dagger [\partial_s \mathcal{W}_\bq(s_i)] u_i \ge 0$, matching both value and slope tangentially.
+    - **High-frequency moments and Stieltjes positivity:** Under TRS, $W^c_\bq(z) = M_1/z^2 + M_3/z^4 + \cdots$ uses the $z$-even ($1/z^2, 1/z^4$) moments $M_{2k-1} = 2\sum_{\Omega_{S\bq}>0}\Omega_{S\bq}^{2k-1}\,b_{S\bq}b^\dagger_{S\bq}$, and $-\mathcal{W}_\bq(s)$ satisfies $\mathcal{W}_\bq(-\omega^2) \preceq 0$ and $\partial_s \mathcal{W}_\bq(s) \preceq 0$ for all $s < 0$. Without TRS, the $z$-odd ($1/z, 1/z^3$) moments $M_0, M_2$ enter alongside $M_1, M_3$.
+    - **Broken-TRS solver & verification gates:** Without TRS, LORRAX whitens the positive-definite Hamiltonian $\tilde{H}_\bq \succ 0$ via an ordered Schur-complement solve ($Y^\dagger\tilde{H}_\bq Y = I$) and diagonalizes the Hermitian matrix $Y^\dagger\tilde{S}_\bq Y$ to extract strictly real poles $\Omega_{p\bq}$. Automated gates verify passivity, high-frequency moments, and reciprocity before $\Sigma$ starts (`[expert] sigma_w_accuracy` selects `"production"`, `"optical"`, or `"relaxed"`).
 
 ## Configuration and outputs {: #keys }
 

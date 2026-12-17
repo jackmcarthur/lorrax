@@ -10,7 +10,7 @@ page: overview
 
 <div class="workflow-map" data-driver="bse" data-page="overview"></div>
 
-`lorrax bse` runs inside a GW directory or downfolded bundle, reading `lorrax.in` and `tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)—no `WFN_fi`, `WFNq_fi`, or `tmp/zeta.h5` required. Distributed block Davidson solves the optical ($\bQ = 0$) BSE matrix-free with a live progress bar, writing `bse.out`, `eigenvalues*.dat`, BerkeleyGW-compatible `eigenvectors.h5`, `absorption*_eh.dat`, and `absorption*_noeh.dat` (tagged `_b1`, `_b2`, `_b3` when `polarization` is omitted).
+`lorrax bse` runs inside a GW directory or downfolded bundle, reading `lorrax.in` and `tmp/interactions.h5` (or `downfold/tmp/interactions.h5`)—no `WFN_fi`, `WFNq_fi`, or `tmp/zeta.h5` required. Because the matrix-free ISDF matvec never forms the $(n_c n_v N_k) \times (n_c n_v N_k)$ kernel, it scales cleanly to **many hundreds of bands** and millions of transitions—where explicit dense BSE is prohibitive—writing `bse.out`, `eigenvalues*.dat`, BerkeleyGW-compatible `eigenvectors.h5`, `absorption*_eh.dat`, and `absorption*_noeh.dat` (tagged `_b1`, `_b2`, `_b3` when `polarization` is omitted).
 {: .lead }
 
 ## Launch and minimal deck {: #recipes }

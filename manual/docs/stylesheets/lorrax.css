@@ -45,11 +45,11 @@
 .md-nav--secondary > .md-nav__list > .md-nav__item > .md-nav__link { font-weight: 600; font-size: 13px; color: #2b2f3a; }
 .md-nav--secondary .md-nav .md-nav__link { font-size: 12.5px; color: var(--lx-muted); font-weight: 400; }
 
+.md-sidebar--secondary, .md-sidebar--primary .md-nav--secondary { display: none !important; }
 .md-path { font-size: 13px; color: var(--lx-muted); }
-/* wide layout (owner, 2026-10-20): the page grid grows to 1800px (Material's default is 61rem) and the content
-   column takes all of it between the nav and the table of contents, so wide figures and tables get the room */
-.md-grid { max-width: 1800px; }
-.md-content { max-width: none; }
+/* wide layout: keep reading column generous while avoiding ultra-wide text lines without a right TOC */
+.md-grid { max-width: 1400px; }
+.md-content { max-width: 980px; }
 .md-content__inner { padding-top: 6px; }
 .md-content__button { color: var(--lx-blue); }
 

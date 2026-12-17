@@ -53,14 +53,14 @@ Unlike GW ($N_q^0$ streaming), `lorrax bse` keeps real `float64` $W_\bR$ GPU-res
 
 ## Perlmutter production runtimes {: #examples }
 
-Measured $G_0W_0$ wall times and per-GPU HBM peaks on NERSC Perlmutter:
+Measured $G_0W_0$ and BSE wall times and per-GPU HBM peaks on NERSC Perlmutter:
 
 | System | Grid, bands, $N_\mu$ | Method | Resources | Wall time | Peak HBM / GPU |
 |---|---|---|---|---:|---:|
 | Monolayer MoS₂ (3 at, SOC) | 6×6×1, 600 b, $N_\mu = 1{,}145$ (+ 30² BSE) | Tangential + downfolded BSE | 4×A100-80G | 109 s GW · 54 s BSE | 7.5 / 3.2 GB |
 | AFM2 NiO (4 at, SOC) | 4×4×4, 800 b, $N_\mu = 2{,}116$ | GN-PPM | 4×A100-40G | 73 s | 14.8 GB |
 | bcc Fe metal (SOC) | 20×20×20 (8,000 $\bk$), 120 b, $N_\mu = 1{,}198$ | Tangential full-freq | 16×A100-40G | 15.9 min | 5.9 GB |
-| 8×8 MoS₂ (192 at, 1.16 TB WFN) | 3×3×1, 20,032 bands, $N_\mu = 60{,}000$ | GN-PPM | 16×A100-80G | 95 min | 52.4 GB |
+| 8×8 MoS₂ (192 at, 1.16 TB WFN) | 3×3×1, 20,032 b, $N_\mu = 60{,}000$ (+ 20² BSE, 128v×128c) | GN-PPM + downfolded BSE | 16×A100-80G | 95 min GW · 11 min BSE | 52.4 GB (GW) |
 
 ## Frontier and TACC {: #other-clusters }
 

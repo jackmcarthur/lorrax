@@ -30,17 +30,21 @@ Tracked engineering backlog following the LORRAX `v1.0.0` release (`898cd9848`).
 
 ## Medium Priority (Physics, Features & Clusters)
 
-7. **2D metallic slabs (graphene, metallic TMDs)**
-   - Implement 2D metallic/Thomas–Fermi screening and 2D $\sqrt{q}$ plasmon head quadrature in `Slab2D.q0_average_screened` to lift `GATE slab_2d_scalar_metal_unsupported` (`src/gw/gw_config.py:4490-4505`).
-   - Clean up the remaining 3 `TODO(metal-*)` integer `ifmax` / `f > 0.5` splits (`src/common/meta.py:177`, `src/gw/head_correction.py:552`, `src/gw/ppm_sigma.py:865`).
+7. **Metals completeness (ISDF refinement, 2D slabs, Fermi-surface interpolation, dynamic Lindhard, BSE/QSGW)**
+   - **Off-grid Coulomb refinement for metals:** Generalize `J_x` in `src/centroid/refine_stage.py:165-176` beyond $\mathbf{k}$-independent occupied band-index projectors so metals no longer fall back to unrefined FFT-grid points ($1.65\times$ larger $N_\mu$, $\sim 2.7\times$ memory, $\sim 4.5\times$ dense LA).
+   - **2D metallic slabs (graphene, metallic TMDs):** Implement 2D metallic/Thomas–Fermi screening and 2D $\sqrt{q}$ plasmon head quadrature in `Slab2D.q0_average_screened` to lift `GATE slab_2d_scalar_metal_unsupported` (`src/gw/gw_config.py:4490-4505`).
+   - **Dense / H-transform Fermi-surface interpolation:** Lift `GATE head_dense_metal` (`src/gw/qsgw_head.py:6989`) so sharp Fermi pockets do not rely strictly on coarse GW $\mathbf{k}$-grid tetrahedra (eliminating $N_k^{-1/3}$ coarse-grid Padé plasmon bias and $T=0$/finite-$T$ weight mismatch).
+   - **Scalar dynamic anisotropic Lindhard head:** Extend per-sample $\mathbf{q}$-resolved anisotropic Lindhard Landau-continuum quadrature (currently 4c `photon_direct_head` only) to the bulk scalar metallic head (currently generalized Drude $D\,r(z)/z^2$).
+   - **Collinear `nspin = 2`, metallic/doped BSE & QSGW checks:** Evaluate collinear spin-polarized metal support, fractional-occupation Pauli-blocked metallic/doped BSE (`GATE bse_metal_unsupported`) & `bse_ladder`, and QSGW metallic Luttinger-volume / Fermi-surface drift checks; clean up remaining `TODO(metal-*)` integer `ifmax` splits (`src/common/meta.py:177`, `src/gw/head_correction.py:552`, `src/gw/ppm_sigma.py:865`).
 
 8. **HSE06 and DFT+U starting points**
    - **HSE06:** compute the exact-exchange starting-point contribution (energy / velocity commutator) directly inside LORRAX's own ISDF $\Sigma^x$ pathway—which is substantially faster than any external route—so HSE06 no longer forces `head_correction = "off"` (+0.7 eV NiO error otherwise). Also address QE nonmagnetic SOC HSE06 Kramers noise (`~2e-6` vs `1e-6` TRS gate).
    - **DFT+U:** add scalar (`nspinor = 1`) support and numerical/behavioral regression tests for `src/psp/hubbard_ops.py` (currently noncollinear-only prototype with zero numerical tests).
 
-9. **`exciton-bands` & `full_bse` completeness**
+9. **BSE Haydock upgrades, `exciton-bands`, & `full_bse` completeness**
+   - **Haydock recursion (`src/bse/absorption_haydock.py`):** Add the Haydock–Nex asymptotic $(a_\infty, b_\infty)$ square-root terminator (damping Gibbs ringing at fine meV broadenings and halving continuum iterations), add adaptive convergence stopping checked on `[omega_min, omega_max]` every ~20 steps (instead of fixed `number_iterations`), and add pseudo-Hermitian Haydock recursion (Grüning–Marini–Gonze 2011) for `full_bse = true`.
    - Add QSGW `/qp_rotations` support, nonzero `kshift_fine`, and a fast 3D finite-$\mathbf{Q}$ $V_\mathbf{Q}$ interpolation mode in `src/bse/exciton_bands.py` (currently 2D-only for `--vq-mode interp`, forcing expensive untested `--vq-mode refit` in 3D).
-   - Implement `use_tda = 0` eigenvector loading (`src/bse/absorption_common.py:396-407`) and full-BSE / QSGW Haydock support where physically applicable.
+   - Implement `use_tda = 0` eigenvector loading (`src/bse/absorption_common.py:396-407`) and QSGW Haydock support where physically applicable.
 
 10. **`bse_ladder` (`w_bse`) extensions**
     - Lift TRS-only restriction (`GATE w_bse_requires_measured_trs`) for magnetic $\mathrm{QSG}\hat{W}$.

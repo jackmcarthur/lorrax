@@ -9,6 +9,7 @@ import os
 #: {old page directory: new page directory}, both relative to the site root.
 REDIRECTS = {
     "theory/shared-pole-w/": "theory/tangential-w/",          # 2026-10-21, tangential W model
+    "theory/w-structure/": "theory/tangential-w/",            # 2026-12-16, retired analytic structure stub
     "utilities/kin-ion/": "utilities/onebody/",               # 2026-12-16, unified onebody page
     "utilities/dipole/": "utilities/onebody/",                # 2026-12-16, unified onebody page
     "utilities/htransform/": "utilities/bands/",              # 2026-12-16, unified bands page
