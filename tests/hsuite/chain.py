@@ -5,16 +5,17 @@ Python process on each of the four srun ranks (one GPU each, MPI world 4;
 one runtime, one FFI load, one compile cache), in one shared run directory,
 in the order a user runs them:
 
-    kmeans -> kin_ion -> dipole -> gwjax GN-PPM one-shot
+    kmeans -> onebody (kin_ion + dipole -> onebody.h5) -> gwjax GN-PPM one-shot
            -> BSE (Tamm-Dancoff, then the full BSE with the Davidson and the
               dense solver) -> htransform
            -> exciton bands (Tamm-Dancoff, then the full BSE at every Q)
            -> restarted: COHSEX, tangential one-shot with
               W and pole exports
-           -> bispinor kin_ion, dipole -> four-current tangential QSGW
+           -> bispinor onebody (onebody_bisp.h5) -> four-current tangential QSGW
               (2 maps, fresh zeta; its map 0 is the one-shot)
-           -> bcc Na (run/na): fixed kin_ion input, dipole -> metal
-              tangential QSGW (2 maps, the production defaults)
+           -> bcc Na (run/na): fixed kin_ion input, na_onebody (dipole +
+              parallel_transport -> onebody.h5) -> metal tangential QSGW (2 maps,
+              the production defaults)
 
 Each stage is then checked against the stored outputs in ``reference/``
 (eqp columns, numeric members of the written h5 files, solver outputs)
@@ -80,19 +81,29 @@ ATOL = {
     # every transverse term off must reproduce the two-component matrices
     # element by element; the physics audit's gate is 0.05 meV.
     "null_ev": 5.0e-5,
+    # Embedded /qp_rotations/U_mnk gauge-invariant multiplet block singular
+    # values (perturbed by O(dSigma/dE) across P1 vs P4 rule splits) and
+    # strict unitarity bound max|U^H U - I|.
+    "qp_rotation": 1.0e-2,
+    "qp_unitarity": 1.0e-8,
+    "qp_occ": 1.0e-4,
 }
 # The SC stages' sigma h5 files, compared at ATOL["sc_sigma_ev"], and the
 # GN-PPM one: its output window holds the deep occupied bands 1-2 of the
 # H2- fixture, where P1 vs P4 reads 0.98 meV.
 SC_SIGMA_H5 = ("bsc_sigma.h5:", "na_sigma.h5:", "gnppm_sigma.h5:")
 
-# h5 members not compared.  line_charge_* are the W bank's selected
+# h5 members unconditionally excluded.  line_charge_* are the W bank's selected
 # direction states: a gauge per direction, and padded to the mesh (P1 6x1,
-# P4 8x2); Wc, dWc_ds and the moments are compared.  :qp_rotations/ is the
-# embedded /qp_rotations subgroup appended to <prefix>_sigma.h5 (LORRAX 1.0),
-# carrying band-gauge U_mnk rotations and metadata absent from pre-1.0
-# reference .npz archives; QP energies and Sigma matrices stay compared.
-H5_UNCOMPARED = ("_w.h5:line_charge_", ":qp_rotations/")
+# P4 8x2); Wc, dWc_ds and the moments are compared.
+H5_UNCOMPARED = ("_w.h5:line_charge_",)
+
+# Subgroups compared strictly whenever present in ``reference/<stage>.npz``,
+# and tolerated only when comparing against pre-1.0 reference archives written
+# before ``/qp_rotations`` (embedded in ``<prefix>_sigma.h5``) and unified
+# ``onebody.h5:/parallel_transport`` existed.  Regenerating references on P4
+# (``--regenerate all``) automatically activates strict comparison for both.
+H5_LEGACY_OPTIONAL = (":qp_rotations/", ":parallel_transport/")
 
 FAILURE_SIGNATURES = (
     "Traceback (most recent call last)",
@@ -146,49 +157,98 @@ def _coordinator():
 def _runtime_started():
     return getattr(runtime, "_STACK", None) is not None
 
+# Canonical 1.0 TOML decks (lorrax.in syntax).  Every stage deck uses [system],
+# [gw], [gw.sc], [bse], [bands], and [expert] tables — no legacy [cohsex] INI
+# or inline K_POINTS blocks.
+#
 # nval = 3: every occupied band of the H2⁻ fixture, which htransform requires
 # (it refuses a window that omits one) and every restarted stage must share.
-_DECK_COMMON = """[cohsex]
-centroids_file = {centroids}
+_SYS_H2 = """[system]
+coulomb_truncation = "none"
+wfn_file = "WFN.h5"
+"""
+
+_GW_H2_COMMON = """[gw]
+interp_points_file = "{centroids}"
 nval = 3
 ncond = 2
 number_bands = 7
-sys_dim = 3
-bispinor = false
-wfn_file = WFN.h5
-kin_ion_file = kin_ion.h5
-write_restart_tensors = true
+relativity = "2c"
+onebody_file = "onebody.h5"
+"""
+
+_EXPERT_H2_COMMON = """write_restart_tensors = true
 sigma_freq_debug_output = false
 """
 
-# GN-PPM one-shot: fresh zeta fit, local dense algebra, default heads (the
-# dipole written by the stage before) and default band extrapolation.
-GNPPM_DECK = _DECK_COMMON + """restart = false
-compute_mode = gn_ppm
-qp_solver = one_shot_dft
-sigma_regularization_ev = 0.25
-sigma_diag_file = gnppm_sigma.dat
-eqp0_file = gnppm_eqp0.dat
-eqp1_file = gnppm_eqp1.dat
-report_file = gnppm.out
-sigma_omega_h5_file = gnppm_sigma.h5
-""" + """\
-# bse.bse_jax (BerkeleyGW absorption.x names)
-number_val_bands_fine = 1
-number_cond_bands_fine = 2
-highest_occupied_band = 3
-band_degeneracy = off
-solver_max_iter = 40
-number_eigenvalues = 2
+
+def _h2_output_expert(prefix: str) -> str:
+    return (
+        f'sigma_diag_file = "{prefix}_sigma.dat"\n'
+        f'eqp0_file = "{prefix}_eqp0.dat"\n'
+        f'eqp1_file = "{prefix}_eqp1.dat"\n'
+        f'report_file = "{prefix}.out"\n'
+        f'sigma_omega_h5_file = "{prefix}_sigma.h5"\n'
+    )
+
+
+def _toml_deck(
+    *,
+    system: str = _SYS_H2,
+    gw: str = "",
+    gw_sc: str = "",
+    bands: str = "",
+    bse: str = "",
+    expert: str = "",
+) -> str:
+    blocks = [system.strip()]
+    if gw.strip():
+        blocks.append(gw.strip())
+    if gw_sc.strip():
+        blocks.append("[gw.sc]\n" + gw_sc.strip())
+    if bands.strip():
+        blocks.append("[bands]\n" + bands.strip())
+    if bse.strip():
+        blocks.append("[bse]\n" + bse.strip())
+    if expert.strip():
+        blocks.append("[expert]\n" + expert.strip())
+    return "\n\n".join(blocks) + "\n"
+
+
+_GNPPM_GW = _GW_H2_COMMON + """calculation = "g0w0"
+frequency_dependence = "gn_ppm"
+restart = false
+broadening = 0.25
 """
 
-_PATH = """
-K_POINTS {{crystal_b}}
-3
-  0.000000  0.000000  0.000000  1  # G
-  0.400000  0.000000  0.000000  1  # X
-  0.400000  0.400000  0.000000  1  # M
+_GNPPM_BSE = """nval = 1
+ncond = 2
+number_eigenvalues = 2
+eqp_corrections = "none"
+dipoles = false
 """
+
+_GNPPM_EXPERT_BASE = _EXPERT_H2_COMMON + _h2_output_expert("gnppm") + """highest_occupied_band = 3
+band_degeneracy = "off"
+"""
+
+# GN-PPM one-shot: fresh zeta fit, local dense algebra, default heads (onebody.h5
+# written by the stage before) and default band extrapolation.
+GNPPM_DECK = _toml_deck(
+    gw=_GNPPM_GW,
+    bse=_GNPPM_BSE,
+    expert=_GNPPM_EXPERT_BASE + "solver_max_iter = 40\n",
+)
+
+# Three corners on the 5 x 5 x 1 coarse grid (every Q on-grid for --vq-mode ongrid).
+# Doubled braces survive str.format(centroids=...) in write_decks().
+_PATH_SEGMENTS = (
+    '{{ segments = [\n'
+    '  {{ k = [0.0, 0.0, 0.0], n = 1, label = "G" }},\n'
+    '  {{ k = [0.4, 0.0, 0.0], n = 1, label = "X" }},\n'
+    '  {{ k = [0.4, 0.4, 0.0], n = 1, label = "M" }},\n'
+    '] }}'
+)
 
 # The same corners with two interior points per segment (QE's crystal_b: each
 # count is the steps to the next corner).  The 5 x 5 x 1 coarse grid
@@ -197,31 +257,40 @@ K_POINTS {{crystal_b}}
 # point (star covariance, the WS images, the top-block solve, the back-map).
 # exciton_bands keeps the corner-only path above: its `--vq-mode ongrid`
 # needs every Q on the grid.
-_PATH_OFFGRID = """
-K_POINTS {{crystal_b}}
-3
-  0.000000  0.000000  0.000000  3  # G
-  0.400000  0.000000  0.000000  3  # X
-  0.400000  0.400000  0.000000  1  # M
-"""
+_PATH_OFFGRID_SEGMENTS = (
+    '{{ segments = [\n'
+    '  {{ k = [0.0, 0.0, 0.0], n = 3, label = "G" }},\n'
+    '  {{ k = [0.4, 0.0, 0.0], n = 3, label = "X" }},\n'
+    '  {{ k = [0.4, 0.4, 0.0], n = 1, label = "M" }},\n'
+    '] }}'
+)
 
 # Five k-points per side leave the Galerkin basis no room below the full
 # state count at the default QRCP tolerance (1e-3 saturates at 80 of 80).
-_EXCITED_BASE = _DECK_COMMON + """restart = true
-compute_mode = cohsex
-qp_solver = one_shot_dft
-htransform_qr_eps = 1e-2
+_EXCITED_GW = _GW_H2_COMMON + """calculation = "g0w0"
+frequency_dependence = "cohsex"
+restart = true
 """
+
 # bse.exciton_bands: one conduction band, so the window's top band lies below
 # the fitted window's top (compute_wfns_fi refuses otherwise).
-_EXCITED_BSE = """\
-number_val_bands_fine = 1
-number_cond_bands_fine = 1
+_EXCITED_BSE_COMMON = f"""nval = 1
+ncond = 1
 number_eigenvalues = 1
-solver_max_iter = 40
-band_degeneracy = off
+dipoles = false
+qpath = {_PATH_SEGMENTS}
 """
-EXCITED_DECK = _EXCITED_BASE + _EXCITED_BSE + _PATH
+
+_EXCITED_EXPERT_COMMON = _EXPERT_H2_COMMON + """htransform_qr_eps = 1e-2
+solver_max_iter = 40
+band_degeneracy = "off"
+"""
+
+EXCITED_DECK = _toml_deck(
+    gw=_EXCITED_GW,
+    bse=_EXCITED_BSE_COMMON + 'eqp_corrections = "none"\n',
+    expert=_EXCITED_EXPERT_COMMON,
+)
 
 # The full (non-Tamm-Dancoff) BSE stages: bse_full and bse_full_dense (bse.bse_jax
 # on the `bse` stage's window) and exciton_bands_full (bse.exciton_bands on the
@@ -240,94 +309,127 @@ EXCITED_DECK = _EXCITED_BASE + _EXCITED_BSE + _PATH
 # BSE's two solvers and of its finite-Q path, not an exciton calculation.
 FULL_BSE_SCISSOR_EV = 5.0
 FULL_BSE_EQP = "full_bse_eqp.dat"
-_FULL_BSE_COMMON = f"eqp_corrections = {FULL_BSE_EQP}\nfull_bse = true\n"
+_FULL_BSE_GNPPM_BSE = (
+    _GNPPM_BSE.replace('eqp_corrections = "none"', f'eqp_corrections = "{FULL_BSE_EQP}"')
+    + "full_bse = true\n"
+)
 # bse_jax refuses a dense solve that names solver_max_iter or davidson_tol_mev
 # away from their defaults (the dense solve has no iteration): the dense input
 # file drops the shared solver_max_iter = 40 that the GN-PPM deck carries.
 BSE_FULL_DECKS = {
-    "bse_full.in": GNPPM_DECK + _FULL_BSE_COMMON + "full_bse_solver = davidson\n",
-    "bse_full_dense.in": (GNPPM_DECK.replace("solver_max_iter = 40\n", "")
-                          + _FULL_BSE_COMMON + "full_bse_solver = dense\n"),
+    "bse_full.in": _toml_deck(
+        gw=_GNPPM_GW,
+        bse=_FULL_BSE_GNPPM_BSE,
+        expert=_GNPPM_EXPERT_BASE + 'solver_max_iter = 40\nfull_bse_solver = "davidson"\n',
+    ),
+    "bse_full_dense.in": _toml_deck(
+        gw=_GNPPM_GW,
+        bse=_FULL_BSE_GNPPM_BSE,
+        expert=_GNPPM_EXPERT_BASE + 'full_bse_solver = "dense"\n',
+    ),
 }
 # exciton_bands reads the same three input keys; its Davidson reads
 # solver_max_iter (it refuses it under the dense solve) and `solver` stays default.
-EXCITED_FULL_DECK = (_EXCITED_BASE + _EXCITED_BSE + _FULL_BSE_COMMON
-                     + "full_bse_solver = davidson\n" + _PATH)
+EXCITED_FULL_DECK = _toml_deck(
+    gw=_EXCITED_GW,
+    bse=_EXCITED_BSE_COMMON + f'eqp_corrections = "{FULL_BSE_EQP}"\nfull_bse = true\n',
+    expert=_EXCITED_EXPERT_COMMON + 'full_bse_solver = "davidson"\n',
+)
 
-HTRANSFORM_DECK = _EXCITED_BASE + _PATH_OFFGRID
+HTRANSFORM_DECK = _toml_deck(
+    gw=_EXCITED_GW,
+    bands=f'eqp_corrections = "none"\nkpath = {_PATH_OFFGRID_SEGMENTS}\n',
+    expert=_EXPERT_H2_COMMON + "htransform_qr_eps = 1e-2\n",
+)
 
 _SIDE = "2" if rank_session._resolve_proc_count() == 4 else "1"
 
+
 # Restarted steps: each reads the tmp/ state (zeta, V(q), W0) the chain has
 # written and covers one more route.
-def _restart_deck(prefix, body):
-    return _DECK_COMMON + "restart = true\n" + body + f"""\
-sigma_diag_file = {prefix}_sigma.dat
-eqp0_file = {prefix}_eqp0.dat
-eqp1_file = {prefix}_eqp1.dat
-report_file = {prefix}.out
-sigma_omega_h5_file = {prefix}_sigma.h5
-"""
+def _restart_deck(prefix: str, gw_extra: str, expert_extra: str = "") -> str:
+    return _toml_deck(
+        gw=_GW_H2_COMMON + "restart = true\n" + gw_extra,
+        expert=_EXPERT_H2_COMMON + expert_extra + _h2_output_expert(prefix),
+    )
 
 
 RESTART_DECKS = {
-    "cohsex.in": _restart_deck("cohsex", """compute_mode = cohsex
-qp_solver = one_shot_dft
-"""),
+    "cohsex.in": _restart_deck(
+        "cohsex",
+        'calculation = "g0w0"\nfrequency_dependence = "cohsex"\n',
+    ),
     # The tangential file-model path: one-shot with the W bank, the folded
     # head and the pole model exported.
-    "sp_export.in": _restart_deck("spx", """compute_mode = tangential
-qp_solver = one_shot_dft
-sigma_regularization_ev = 0.25
-write_w = true
-write_poles = true
-"""),
+    "sp_export.in": _restart_deck(
+        "spx",
+        'calculation = "g0w0"\nfrequency_dependence = "tangential"\n'
+        "broadening = 0.25\nwrite_poles = true\n",
+        expert_extra="write_w = true\n",
+    ),
 }
 
 # The four-current route, last in the chain: its fresh bispinor zeta fit
 # rewrites the tmp/ restart the scalar restarted steps read.  SP-full
-# (bispinor_gw = full_tangential: ordered CC/CT/TC/TT sector poles, direct
+# (bispinor_route = "full_tangential": ordered CC/CT/TC/TT sector poles, direct
 # four-current Gamma head) through the SC driver for two maps, with its own
-# kinetic-balance kin_ion, the per-map head (dft_velocity), the live
-# four-current density (density_self_consistent, required) and the default
-# band extrapolation (the CC class's band sum).  Map 0 is the
-# one-shot, so there is no separate one-shot stage (suite wall).  The
-# transverse zeta is fitted on the charge centroid set: one kmeans stage, and
-# any point set is a legal ISDF basis for the current rows.
-_BISP_COMMON = """bispinor = true
-centroids_file_current = {centroids}
-bispinor_gw = full_tangential
-compute_mode = tangential
-sigma_regularization_ev = 0.25
+# onebody_bisp.h5, the per-map head (dft_velocity), the live four-current
+# density (density_self_consistent, required) and the default band extrapolation
+# (the CC class's band sum).  Map 0 is the one-shot, so there is no separate
+# one-shot stage (suite wall).  The transverse zeta is fitted on the charge
+# centroid set: one kmeans stage, and any point set is a legal ISDF basis for
+# the current rows.
+_GW_BISP_BASE = """[gw]
+interp_points_file = "{centroids}"
+interp_points_file_current = "{centroids}"
+nval = 1
+ncond = 2
+number_bands = 7
+relativity = "4c"
+bispinor_route = "full_tangential"
+frequency_dependence = "tangential"
+broadening = 0.25
+onebody_file = "onebody_bisp.h5"
 """
 
 
-def _bisp_deck(prefix, body):
+def _bisp_deck(
+    prefix: str,
+    gw_extra: str,
+    *,
+    gw_sc: str = "",
+    bse: str = "",
+    expert_extra: str = "",
+    bispinor_route: str = "full_tangential",
+) -> str:
     # nval = 1: the fresh bispinor fit shares no restart window with the
     # scalar stages, and three SC bands keep the stage wall.
-    return (_DECK_COMMON.replace("bispinor = false\n", "")
-            .replace("nval = 3\n", "nval = 1\n")
-            .replace("kin_ion_file = kin_ion.h5", "kin_ion_file = kin_ion_bisp.h5")
-            + _BISP_COMMON + body + f"""\
-sigma_diag_file = {prefix}_sigma.dat
-eqp0_file = {prefix}_eqp0.dat
-eqp1_file = {prefix}_eqp1.dat
-report_file = {prefix}.out
-sigma_omega_h5_file = {prefix}_sigma.h5
-""")
+    gw_body = _GW_BISP_BASE.replace(
+        'bispinor_route = "full_tangential"',
+        f'bispinor_route = "{bispinor_route}"',
+    ) + gw_extra
+    return _toml_deck(
+        gw=gw_body,
+        gw_sc=gw_sc,
+        bse=bse,
+        expert=_EXPERT_H2_COMMON + expert_extra + _h2_output_expert(prefix),
+    )
 
 
-# The bare_transverse one-shots (the default bispinor_gw): CC screening on the
-# two-component charge (the Pauli carrier) plus the transverse direct field
+# The bare_transverse one-shots (the default bispinor_route): CC screening on
+# the two-component charge (the Pauli carrier) plus the transverse direct field
 # and the bare transverse exchange Sigma^B, fresh fit, on the bisp_sc window.
 # bisp_bt keeps both terms and is the one-shot reference stage; it writes the
-# sector matrices (sigma_lorentz_oneshot.h5, TT = Sigma^B).  bisp_bt_null turns both off and
-# must equal bt_twin, the two-component run of the same deck (the null test).
-def _bt_deck(prefix, body=""):
-    return (_bisp_deck(prefix, """restart = false
-qp_solver = one_shot_dft
-""" + body).replace("bispinor_gw = full_tangential\n",
-                     "bispinor_gw = bare_transverse\n"))
+# sector matrices (sigma_lorentz_oneshot.h5, TT = Sigma^B).  bisp_bt_null turns
+# both off and must equal bt_twin, the two-component run of the same deck (the
+# null test).
+def _bt_deck(prefix: str, expert_extra: str = "") -> str:
+    return _bisp_deck(
+        prefix,
+        'restart = false\ncalculation = "g0w0"\n',
+        expert_extra=expert_extra,
+        bispinor_route="bare_transverse",
+    )
 
 
 BT_NULL_KEYS = """bispinor_transverse_hartree = false
@@ -337,39 +439,52 @@ RESTART_DECKS.update({
     "bisp_bt.in": _bt_deck("bbt", "sigma_lorentz_debug_output = true\n"),
     "bisp_bt_null.in": _bt_deck("bbtn", BT_NULL_KEYS),
     # The twin: the same deck on the two-component WFN path, the scalar
-    # kin_ion.h5, dipole_bisp's two-spinor dipole.h5 of the same window, its
-    # own fresh fit on the same centroids.
-    "bt_twin.in": (_bt_deck("btw")
-                   .replace("bispinor = true\n", "bispinor = false\n")
-                   .replace("centroids_file_current = {centroids}\n", "")
-                   .replace("bispinor_gw = bare_transverse\n", "")
-                   .replace("kin_ion_file = kin_ion_bisp.h5", "kin_ion_file = kin_ion.h5")),
+    # onebody.h5:/kin_ion, and onebody_bisp.h5:/dipole of the same window
+    # (nval = 1, prov_bispinor = false), its own fresh fit on the same centroids.
+    "bt_twin.in": _toml_deck(
+        gw=(
+            '[gw]\n'
+            'interp_points_file = "{centroids}"\n'
+            'nval = 1\n'
+            'ncond = 2\n'
+            'number_bands = 7\n'
+            'relativity = "2c"\n'
+            'frequency_dependence = "tangential"\n'
+            'broadening = 0.25\n'
+            'onebody_file = "onebody_bisp.h5"\n'
+            'restart = false\n'
+            'calculation = "g0w0"\n'
+        ),
+        expert=(
+            _EXPERT_H2_COMMON
+            + 'kin_ion_file = "onebody.h5"\n'
+            + _h2_output_expert("btw")
+        ),
+    ),
 })
 
 RESTART_DECKS.update({
-    "bisp_sc.in": _bisp_deck("bsc", """restart = false
-qp_solver = self_consistent
-sc_max_iter = 2
-sc_tol_ev = 3.0
-sc_head_update = dft_velocity
-density_self_consistent = true
-number_val_bands_fine = 1
-number_cond_bands_fine = 2
-highest_occupied_band = 3
-band_degeneracy = off
-solver_max_iter = 40
-number_eigenvalues = 2
-"""),
+    "bisp_sc.in": _bisp_deck(
+        "bsc",
+        'restart = false\ncalculation = "qsgw"\n',
+        gw_sc='max_iter = 2\ntol_ev = 3.0\nhead_update = "dft_velocity"\n',
+        bse=_GNPPM_BSE,
+        expert_extra=(
+            "density_self_consistent = true\n"
+            "highest_occupied_band = 3\n"
+            'band_degeneracy = "off"\n'
+            "solver_max_iter = 40\n"
+        ),
+    ),
     # The compile check (steady_compile_problems), run only when named in
     # --only: the bisp_sc deck on the face route (LORRAX_FORCE_DISTRIBUTED_LA=1 at P4)
     # for three maps, so map 2 is a steady map. It ends unconverged by design.
-    "bisp_sc3.in": _bisp_deck("bsc3", """restart = false
-qp_solver = self_consistent
-sc_max_iter = 3
-sc_tol_ev = 1e-9
-sc_head_update = dft_velocity
-density_self_consistent = true
-"""),
+    "bisp_sc3.in": _bisp_deck(
+        "bsc3",
+        'restart = false\ncalculation = "qsgw"\n',
+        gw_sc='max_iter = 3\ntol_ev = 1e-9\nhead_update = "dft_velocity"\n',
+        expert_extra="density_self_consistent = true\n",
+    ),
 })
 _P = ["--px", _SIDE, "--py", _SIDE]
 
@@ -382,27 +497,35 @@ _P = ["--px", _SIDE, "--py", _SIDE]
 # (parallel_transport; the 3^3 links fail the window gate, so its Sigma term
 # is zero on every map) and its per-map head block (gap 0 on a metal),
 # spectral_shell extrapolation, and the held SC windows, all at their defaults.  Scalar WFN, fresh zeta.
-NA_DECK = """[cohsex]
-centroids_file = {centroids}
+# Fixed fixture_na/kin_ion.h5 stays in [expert] kin_ion_file while na_onebody
+# writes /dipole and /parallel_transport into na/onebody.h5 (auto-discovered).
+NA_DECK = """[system]
+coulomb_truncation = "none"
+wfn_file = "WFN.h5"
+
+[gw]
+calculation = "qsgw"
+frequency_dependence = "tangential"
+restart = false
+interp_points_file = "{centroids}"
 number_bands_protected = 8
 number_bands = 13
-sys_dim = 3
-bispinor = false
-wfn_file = WFN.h5
-kin_ion_file = kin_ion.h5
-restart = false
-compute_mode = tangential
-occ_smearing_width_ry = 0.01
-qp_solver = self_consistent
-sc_max_iter = 2
-sc_tol_ev = {sc_tol}
+relativity = "scalar"
+smearing = 0.13605693122994
 write_qsgw_datasets = true
+
+[gw.sc]
+max_iter = 2
+tol_ev = {sc_tol}
+
+[expert]
+kin_ion_file = "kin_ion.h5"
 sigma_freq_debug_output = false
-sigma_diag_file = na_sigma.dat
-eqp0_file = na_eqp0.dat
-eqp1_file = na_eqp1.dat
-report_file = na.out
-sigma_omega_h5_file = na_sigma.h5
+sigma_diag_file = "na_sigma.dat"
+eqp0_file = "na_eqp0.dat"
+eqp1_file = "na_eqp1.dat"
+report_file = "na.out"
+sigma_omega_h5_file = "na_sigma.h5"
 """
 # Map 1 moves 1.04 eV: the 1.5 eV criterion stops after two maps, converged.
 NA_SC_TOL_EV = "1.5"
@@ -519,8 +642,8 @@ STAGES = (
     ("kmeans", "centroid.kmeans_cli",
      ["6", "--seed", "42",
       "--fit-window", "0:3,0:7", "--density-mode", "scalar"]),
-    ("kin_ion", "gw.kin_ion_io", ["-i", "gnppm.in"]),
-    ("dipole", "psp.get_dipole_mtxels", ["-i", "gnppm.in"]),
+    ("onebody", "psp.get_onebody_mtxels",
+     ["-i", "gnppm.in", "-o", "onebody.h5", "--report-file", "onebody.out"]),
     ("gnppm", "gw.gw_jax", ["-i", "gnppm.in"]),
     # A regression check, not physics: the DFT gap is 72 meV, far below the
     # ~1 eV exciton binding of this weakly screened molecule, so the TDA
@@ -550,17 +673,14 @@ STAGES = (
       "--out-prefix", "exciton_full", "--report-file", "exciton_full.out"]),
     ("cohsex", "gw.gw_jax", ["-i", "cohsex.in"]),
     ("sp_export", "gw.gw_jax", ["-i", "sp_export.in"]),
-    ("kin_ion_bisp", "gw.kin_ion_io", ["-i", "bisp_sc.in", "-o", "kin_ion_bisp.h5"]),
-    # The direct head authenticates the dipole's representation stamp, so
-    # the four-component route writes its own (over the scalar one).
-    ("dipole_bisp", "psp.get_dipole_mtxels", ["-i", "bisp_sc.in"]),
-    # The null test's two-component twin.  It runs AFTER dipole_bisp and reads
-    # its dipole.h5: the head authenticates the file's band window
-    # (prov_nval/ncond/nband) against the deck, and the scalar dipole stage
-    # wrote it for gnppm.in (nval = 3), not for this window (nval = 1;
-    # GATE dft_head_dipole_provenance on eeeac8866).  dipole_bisp's file is the
-    # two-spinor dipole of this exact window (prov_bispinor = false), the
-    # head both null runs then read: one file for both sides.
+    # Unified 4c onebody bundle: kinetic-balance /kin_ion (bispinor=true) plus
+    # two-spinor /dipole (prov_bispinor=false, nval=1) in one pass.
+    ("onebody_bisp", "psp.get_onebody_mtxels",
+     ["-i", "bisp_sc.in", "-o", "onebody_bisp.h5", "--report-file", "onebody_bisp.out"]),
+    # The null test's two-component twin.  It runs AFTER onebody_bisp and reads
+    # onebody.h5:/kin_ion (scalar) + onebody_bisp.h5:/dipole (the nval=1 two-spinor
+    # window the head authenticates, prov_bispinor=false): one dipole group for
+    # both sides of the null test.
     ("bt_twin", "gw.gw_jax", ["-i", "bt_twin.in"]),
     # bare_transverse one-shots: the reference stage, then every transverse
     # term off, compared with bt_twin (CHECKS "twin") rather than a reference.
@@ -575,8 +695,8 @@ STAGES = (
     # gnppm.in.  H2- is an insulator (ifmax = 3 at every k) on an IBZ-unfolded
     # 5x5x1 uniform k-grid with 4 nonsymmorphic spatial operations, so
     # refine_policy activates Coulomb refinement onto a fine invariant centroid
-    # lattice.  --out-suffix _auto_refine keeps centroids_frac_6.txt and
-    # kmeans.out untouched and preserves all 21 stored reference digests.
+    # lattice.  --out-suffix _auto_refine keeps interp_points.dat and
+    # interp_points.out untouched and preserves all stored reference digests.
     # The refinement runs on the default step (--refine-step face, REQUIRED_LINES
     # below); the stage verifies itself and holds no reference of either step.
     ("kmeans_auto_refine", "centroid.kmeans_cli",
@@ -585,16 +705,20 @@ STAGES = (
     # bcc Na in run/na/.  Its centroids are stored in fixture_na/ (kmeans
     # is covered above): 56 orbit-closed points from `centroid.kmeans_cli 64
     # --seed 42 --oversample 1.5 --fit-window 0:8,0:13` (the zeta legs).
-    ("na_dipole", "psp.get_dipole_mtxels", ["-i", "na.in"]),
+    # kin_ion.h5 is a fixed fixture input; na_onebody builds /dipole and
+    # /parallel_transport into na/onebody.h5.
+    ("na_onebody", "psp.get_onebody_mtxels",
+     ["-i", "na.in", "--components", "dipole,parallel_transport",
+      "-o", "onebody.h5", "--report-file", "na_onebody.out"]),
     ("na_sc", "gw.gw_jax", ["-i", "na.in"]),
 )
 
 # Stages that run in a subdirectory of the run (their own fixture).
-_STAGE_DIR = {name: NA_DIR for name in ("na_dipole", "na_sc")}
+_STAGE_DIR = {name: NA_DIR for name in ("na_onebody", "na_sc")}
 # Per-stage env overrides (applied in-process for the stage and restored after).
 _STAGE_ENV = {
     "bisp_sc3": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"},
-    **({"na_dipole": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"},
+    **({"na_onebody": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"},
         "na_sc": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"}} if _SIDE == "2" else {}),
 }
 
@@ -608,8 +732,7 @@ BSE_ROOT_ROW = r"^\s*S\d+\s+([0-9.+-]+)\s*$"
 #   must agree with this stage's within ATOL["bse_ev"] (stdout_twin_problems),
 #   in addition to this stage's own reference.
 CHECKS = {
-    "kin_ion": {"h5": ["kin_ion.h5"]},
-    "dipole": {"h5": ["dipole.h5"]},
+    "onebody": {"h5": ["onebody.h5"]},
     "gnppm": {"eqp": ["gnppm_eqp0.dat", "gnppm_eqp1.dat"],
               "h5": ["gnppm_sigma.h5"]},
     "bse": {"stdout_floats": BSE_ROOT_ROW},
@@ -625,7 +748,7 @@ CHECKS = {
     "sp_export": {"eqp": ["spx_eqp0.dat", "spx_eqp1.dat"],
                   "h5": ["spx_sigma.h5", "tmp/screening/oneshot_w.h5"],
                   "shapes": ["tmp/screening/oneshot_poles.h5"]},
-    "kin_ion_bisp": {"h5": ["kin_ion_bisp.h5"]},
+    "onebody_bisp": {"h5": ["onebody_bisp.h5"]},
     # Judged through bisp_bt_null (no stored reference of its own).
     "bt_twin": {"twin": None},
     "bisp_bt": {"eqp": ["bbt_eqp0.dat", "bbt_eqp1.dat"],
@@ -637,7 +760,6 @@ CHECKS = {
         ("sigma_sx_kij_ev", "sigma_sx_kij_ev"),
         ("sigma_c_kij_ev", "sigma_c_kij_ev")),
         ("hartree_transverse_kij_ev",))},
-    "dipole_bisp": {"h5": ["dipole.h5"]},
     "bisp_sc": {"eqp": ["bsc_eqp0.dat", "bsc_eqp1.dat"],
                 "h5": ["bsc_sigma.h5"],
                 "report_floats": ("bsc.out",
@@ -646,7 +768,7 @@ CHECKS = {
     # Self-verified against the written fine centroid lattice, objective descent,
     # and WFN symmetry orbit closure (no stored .npz reference required).
     "kmeans_auto_refine": {"auto_refine_centroid": "_auto_refine"},
-    "na_dipole": {"h5": ["dipole.h5"]},
+    "na_onebody": {"h5": ["onebody.h5"]},
     "na_sc": {"eqp": ["na_eqp0.dat", "na_eqp1.dat"],
               "h5": ["na_sigma.h5"],
               "report_floats": ("na.out",
@@ -996,6 +1118,19 @@ def _tol(label):
     if "_w.h5:" in label:
         # The W bank: chi0 and V(q) reductions reorder with P.
         return ATOL["w_bank"], True
+    if ":qp_rotations/" in label:
+        ry_ev = 13.605693122994
+        base_ev = (ATOL["sc_sigma_ev"] if label.startswith(SC_SIGMA_H5)
+                   else ATOL["eqp_ev"])
+        if label.endswith("E_qp_nk_rydberg") or label.endswith("E_full_nk_rydberg"):
+            return base_ev / ry_ev, False
+        if label.endswith("E_qp_nk_hartree"):
+            return base_ev / (2.0 * ry_ev), False
+        if label.endswith("/U_mnk"):
+            return ATOL["qp_rotation"], False
+        if label.endswith("/occupations_kn"):
+            return ATOL["qp_occ"], False
+        return ATOL["h5"], True
     if "sigma" in label or "eqp" in label:
         # Sigma-derived: absolute, in the file's energy unit (eV).
         return (ATOL["sc_sigma_ev"] if label.startswith(SC_SIGMA_H5)
@@ -1005,6 +1140,55 @@ def _tol(label):
     if label.endswith(":residuals"):
         return ATOL["sc_residual_ev"], False
     return ATOL["bse_ev"], False
+
+
+def _energy_groups(energies, degenerate_ev=1e-5):
+    order = np.argsort(energies)
+    return np.split(order, np.flatnonzero(np.diff(energies[order]) > degenerate_ev) + 1)
+
+
+def _qp_rotation_gauge_free(u_mnk, e_in_ev, e_out_ev, degenerate_ev=1e-5):
+    """Gauge-invariant multiplet block singular values of ``U_mnk`` (shape ``(nk, nb, nb)``).
+
+    ``U_mnk`` transforms DFT states (rows) into QP eigenstates (columns), so each
+    nondegenerate state carries an arbitrary phase and each degenerate multiplet
+    carries an arbitrary unitary mixing on both axes.  The singular values of each
+    ``(DFT-multiplet, QP-multiplet)`` sub-block are invariant under both gauges.
+    """
+    u = np.asarray(u_mnk)
+    if u.ndim != 3 or u.shape[1] != u.shape[2]:
+        return np.abs(u).ravel()
+    nk, nb, _ = u.shape
+    have_in = e_in_ev is not None and np.asarray(e_in_ev).shape == (nk, nb)
+    have_out = e_out_ev is not None and np.asarray(e_out_ev).shape == (nk, nb)
+    if not (have_in or have_out):
+        return np.abs(u).ravel()
+    ein = np.asarray(e_in_ev if have_in else e_out_ev, dtype=np.float64).real
+    eout = np.asarray(e_out_ev if have_out else e_in_ev, dtype=np.float64).real
+    out = []
+    for k in range(nk):
+        g_rows = _energy_groups(ein[k], degenerate_ev)
+        g_cols = _energy_groups(eout[k], degenerate_ev)
+        for gr in g_rows:
+            for gc in g_cols:
+                blk = u[k][gr[:, None], gc[None, :]]
+                out.append(np.linalg.svd(blk, compute_uv=False).ravel())
+    return np.concatenate(out)
+
+
+def _qp_rotation_unitarity_defect(u_mnk) -> float:
+    u = np.asarray(u_mnk)
+    if u.ndim != 3 or u.shape[1] != u.shape[2] or u.size == 0:
+        return 0.0
+    eye = np.eye(u.shape[1], dtype=np.complex128)[None, :, :]
+    prod = np.matmul(np.swapaxes(u.conj(), -1, -2), u)
+    return float(np.max(np.abs(prod - eye)))
+
+
+def _is_uncompared(label: str, legacy_skip: tuple[str, ...]) -> bool:
+    return any(tag in label for tag in H5_UNCOMPARED) or any(
+        tag in label for tag in legacy_skip
+    )
 
 
 def _gauge_free(m, energies, degenerate_ev=1e-5):
@@ -1019,8 +1203,7 @@ def _gauge_free(m, energies, degenerate_ev=1e-5):
         return np.concatenate([np.einsum("...ii->...i", m).ravel(), np.abs(m).ravel()])
     out = []
     for k, e in enumerate(np.asarray(energies).real):
-        order = np.argsort(e)
-        groups = np.split(order, np.flatnonzero(np.diff(e[order]) > degenerate_ev) + 1)
+        groups = _energy_groups(e, degenerate_ev)
         for ga in groups:
             for gb in groups:
                 block = m[..., k, :, :][..., ga[:, None], gb[None, :]]
@@ -1035,8 +1218,14 @@ def _gauge_free(m, energies, degenerate_ev=1e-5):
 
 def compare(name, got, ref):
     problems = []
+    # Pre-1.0 reference archives lack embedded /qp_rotations and /parallel_transport
+    # subgroups; compare them strictly as soon as the reference includes them.
+    legacy_skip = tuple(
+        tag for tag in H5_LEGACY_OPTIONAL
+        if not any(tag in k for k in ref)
+    )
     for label, want in ref.items():
-        if any(tag in label for tag in H5_UNCOMPARED):
+        if _is_uncompared(label, legacy_skip):
             continue
         if label not in got:
             problems.append(f"{name}: {label} missing")
@@ -1052,7 +1241,20 @@ def compare(name, got, ref):
         scale = max(1.0, float(np.max(np.abs(want)))) if (
             relative and want.size) else 1.0
         bound = tol * scale
-        if label.endswith("_kij_ev"):
+        if label.endswith(":qp_rotations/U_mnk"):
+            defect = _qp_rotation_unitarity_defect(have)
+            if not np.isfinite(defect) or defect > ATOL["qp_unitarity"]:
+                problems.append(
+                    f"{name}: {label} unitarity defect {defect:.3e} > {ATOL['qp_unitarity']:.1e}"
+                )
+                continue
+            prefix = label.split(":", 1)[0]
+            e_in = ref.get(prefix + ":sigma_eval_rel_ev")
+            e_qp_ry = ref.get(prefix + ":qp_rotations/E_qp_nk_rydberg")
+            e_out = None if e_qp_ry is None else (np.asarray(e_qp_ry) * 13.605693122994)
+            have = _qp_rotation_gauge_free(have, e_in, e_out)
+            want = _qp_rotation_gauge_free(want, e_in, e_out)
+        elif label.endswith("_kij_ev"):
             # Band-basis matrices carry the eigensolver's gauge, a phase per
             # band and a rotation inside each degenerate multiplet: compare
             # what that gauge keeps (_gauge_free).
@@ -1069,7 +1271,7 @@ def compare(name, got, ref):
             problems.append(f"{name}: {label} |diff| {abs(have - want).ravel()[at]:.3e} > "
                             f"{np.broadcast_to(bound, want.shape).ravel()[at]:.1e}")
     for label in got:
-        if any(tag in label for tag in H5_UNCOMPARED):
+        if _is_uncompared(label, legacy_skip):
             continue
         if label not in ref:
             problems.append(f"{name}: {label} not in the reference")
@@ -1282,10 +1484,16 @@ def _save(name, got):
                                            for k, v in got.items()})
 
 
-def _load(name):
-    path = REFERENCE / f"{name}.npz"
-    if not path.is_file():
-        return None
+# Compatibility mapping from pre-1.0 split kin_ion/dipole .npz archives to
+# unified 1.0 onebody.h5 datasets until `--regenerate all` refreshes reference/.
+_LEGACY_ONEBODY_REFS = {
+    "onebody": ("onebody.h5", (("kin_ion", "kin_ion"), ("dipole", "dipole"))),
+    "onebody_bisp": ("onebody_bisp.h5", (("kin_ion_bisp", "kin_ion"), ("dipole_bisp", "dipole"))),
+    "na_onebody": ("onebody.h5", (("na_dipole", "dipole"),)),
+}
+
+
+def _load_npz(path: Path) -> dict:
     with np.load(path) as ref:
         out = {}
         for k in ref.files:
@@ -1294,6 +1502,28 @@ def _load(name):
                 label = "tmp/screening/" + label[len("tmp/mpa/"):]
             out[label] = ref[k]
         return out
+
+
+def _load(name):
+    path = REFERENCE / f"{name}.npz"
+    if path.is_file():
+        return _load_npz(path)
+    legacy = _LEGACY_ONEBODY_REFS.get(name)
+    if legacy is None:
+        return None
+    target_h5, parts = legacy
+    out = {}
+    for ref_stage, group in parts:
+        part_path = REFERENCE / f"{ref_stage}.npz"
+        if not part_path.is_file():
+            return None
+        for label, arr in _load_npz(part_path).items():
+            sub = label.split(":", 1)[1] if ":" in label else label
+            if sub == "lorrax_io_committed":
+                out[f"{target_h5}:lorrax_io_committed"] = arr
+            else:
+                out[f"{target_h5}:{group}/{sub}"] = arr
+    return out
 
 
 def run_chain(out, *, regenerate=False, cache_dir=None, timeout=600,
@@ -1332,7 +1562,8 @@ def run_chain(out, *, regenerate=False, cache_dir=None, timeout=600,
         if name not in only if only else name in OPT_IN:
             continue
         where = run / _STAGE_DIR.get(name, "")
-        if name == "kin_ion" and lead:
+        if (name != "kmeans" and _STAGE_DIR.get(name) is None
+                and not (run / "gnppm.in").is_file() and lead):
             write_decks(run)
         if lead:
             for rel in _CLEAR_BEFORE.get(name, ()):

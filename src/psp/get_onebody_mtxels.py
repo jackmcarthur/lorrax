@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-i", "--input",
         required=True,
-        help="Input deck (INI-like) with [cohsex] / GW settings",
+        help="Input deck (lorrax.in TOML or legacy [cohsex] INI)",
     )
     parser.add_argument(
         "-o", "--output", "--out",
@@ -1040,6 +1040,7 @@ def run_onebody_in_process(
     pt_bands: int = 0,
     pseudo_dir=None,
     report=None,
+    stages=None,
     log_fn=None,
     sys_dim: int | None = None,
     pt_rcond: float = 1.0e-10,
@@ -1319,6 +1320,21 @@ def run_onebody_in_process(
                 "GATE dftu_velocity_route: with_hall has no i[r, V_U] term"
             )
 
+        if report is not None:
+            _emit_report_header_facts(
+                report, wfn=active_wfn, wfn_path=wfn_path, sym=active_sym,
+                meta=meta, pseudos=pseudos, hubbard_in=hubbard_in,
+                params=params, input_file=str(input_path),
+                sys_dim=resolved_sys_dim, bispinor=bispinor_dipole,
+                requested=requested, nb_kin=nb_kin, nb_head=nb_head,
+                nb_pt=nb_pt, pt_active=pt_active, skip_vnl=skip_vnl,
+                vnl_setup=None, with_finite_q=with_finite_q,
+                dipole_band_rows=dipole_band_rows,
+            )
+
+        if stages is not None:
+            stages.begin(1, "Pseudopotential operators", name="onebody.potentials", emit_result=False)
+
         # ---- ONE V_loc build (if kin_ion) & ONE V_NL setup ----
         V_loc_r = None
         if want_kin_ion:
@@ -1348,17 +1364,8 @@ def run_onebody_in_process(
         nk_full = int(active_sym.nk_tot)
         bvec_cart = np.asarray(active_wfn.bvec, dtype=np.float64) * float(active_wfn.blat)
 
-        if report is not None:
-            _emit_report_header_facts(
-                report, wfn=active_wfn, wfn_path=wfn_path, sym=active_sym,
-                meta=meta, pseudos=pseudos, hubbard_in=hubbard_in,
-                params=params, input_file=str(input_path),
-                sys_dim=resolved_sys_dim, bispinor=bispinor_dipole,
-                requested=requested, nb_kin=nb_kin, nb_head=nb_head,
-                nb_pt=nb_pt, pt_active=pt_active, skip_vnl=skip_vnl,
-                vnl_setup=vnl_setup, with_finite_q=with_finite_q,
-                dipole_band_rows=dipole_band_rows,
-            )
+        if stages is not None:
+            stages.begin(2, "One-body matrix sweep", name="onebody.sweep", emit_result=False)
 
         band_energies = (
             band_energies_on_full_bz(active_wfn, active_sym, nb_head)
@@ -1474,174 +1481,93 @@ def run_onebody_in_process(
                         hubbard_provenance=hubbard_stamp,
                     )
 
-                for k0 in range(0, n_wedge, k_tile_used):
-                    k1 = min(k0 + k_tile_used, n_wedge)
-                    if star is not None:
-                        ibz_rows = tuple(int(r) for r in wedge_labels[k0:k1])
-                        k_spec_t = IBZRows(ibz_rows)
-                    else:
-                        ibz_rows = None
-                        k_spec_t = list(range(k0, k1))
-                    g_sel = slice(k0, k1)
-                    bidx_t = active_wfn.box_index(k=k_spec_t)
-
-                    with timing.section("load_psi_sphere") as load_sec:
-                        psi_tile = active_wfn.load(
-                            bands=(0, nb_max), k=k_spec_t,
-                            sharding=band_sphere_spec(), bispinor=bispinor_dipole,
-                        )
-                        load_sec.watch(psi_tile)
-
-                    fused_tile = (
-                        want_kin_ion and want_dipole
-                        and nb_kin == nb_head and nb_max == nb_head
-                        and dipole_nb_rows_eff == nb_head
-                        and not skip_vnl and vnl_setup is not None
-                        and hubbard_setup is None
-                    )
-                    if fused_tile:
-                        geom_t = SweepGeometry(
-                            mesh=mesh, fft_grid=meta.fft_grid,
-                            ngkmax=int(psi_tile.shape[3]), nb=nb_head,
-                            ns=int(psi_tile.shape[2]), nk=k1 - k0,
-                            cell_volume=float(active_wfn.cell_volume),
-                        )
-                        op_vloc = local_potential_operator(geom_t, V_loc_r)
-                        op_tp = _kinetic_and_momentum_operator(
-                            geom_t, bdot=active_wfn.bdot,
-                            bvec=active_wfn.bvec, blat=active_wfn.blat,
-                        )
-                        op_nl = vnl_and_velocity_separable(geom_t, vnl_setup)
-                        with timing.section("onebody_sweep"):
-                            if pt_active and nb_pt == nb_head:
-                                h_vloc_t, h_tp_t, h_nl_t = sweep_matrix_elements(
-                                    psi_tile, operator=(op_vloc, op_tp, op_nl), geom=geom_t,
-                                    gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
-                                    box_index=bidx_t, kvecs=kvecs_all[g_sel],
-                                )
-                                h_kin_t = h_vloc_t + h_tp_t[:, 0] + h_nl_t[:, 0]
-                                h_p_t = h_tp_t[:, 1:4]
-                                h_v_t = h_p_t + h_nl_t[:, 1:4]
-                                del h_vloc_t, h_tp_t, h_nl_t
-                            else:
-                                h_vloc_t, h_4_t = sweep_matrix_elements(
-                                    psi_tile, operator=(op_vloc, sum_operators(op_tp, op_nl)),
-                                    geom=geom_t, gvecs=gtab_wedge.gvecs[g_sel],
-                                    gmask=gtab_wedge.mask[g_sel], box_index=bidx_t,
-                                    kvecs=kvecs_all[g_sel],
-                                )
-                                h_kin_t = h_vloc_t + h_4_t[:, 0]
-                                h_v_t = h_4_t[:, 1:4]
-                                h_p_t = None
-                                del h_vloc_t, h_4_t
-                        with timing.section("write_h5"):
-                            kin_io.write_slab("kin_ion", h_kin_t, offset=(k0, 0, 0))
-                        del h_kin_t
+                from common.progress import LoopProgress
+                n_k_tiles = (n_wedge + k_tile_used - 1) // k_tile_used
+                with LoopProgress(
+                    n_k_tiles,
+                    title="one-body k-tile sweep",
+                    item_name="k-tile",
+                    max_updates=10,
+                    quiet_single=True,
+                ) as ob_prog:
+                    for k0 in range(0, n_wedge, k_tile_used):
+                        k1 = min(k0 + k_tile_used, n_wedge)
                         if star is not None:
-                            full_rows, unfolded_v = _unfold_polar_slice(active_sym, h_v_t, ibz_rows)
-                            unfolded_p = (
-                                _unfold_polar_slice(active_sym, h_p_t, ibz_rows)[1]
-                                if h_p_t is not None else None
-                            )
+                            ibz_rows = tuple(int(r) for r in wedge_labels[k0:k1])
+                            k_spec_t = IBZRows(ibz_rows)
                         else:
-                            full_rows = np.arange(k0, k1, dtype=np.int32)
-                            unfolded_v, unfolded_p = h_v_t, h_p_t
-                        del h_v_t, h_p_t
-                        if unfolded_v is not None:
-                            with timing.section("write_h5"):
-                                for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
-                                    dip_writer.write_k_slab(unfolded_v[s0:s1], k_offset=dst_k0, sync=True)
-                                    if pt_io is not None and nb_pt == nb_head:
-                                        pt_io.write_slab(
-                                            VELOCITY_DFT_DATASET,
-                                            jnp.moveaxis(unfolded_v[s0:s1], 1, 0),
-                                            offset=(0, dst_k0, 0, 0),
-                                        )
-                                        if unfolded_p is not None:
-                                            pt_io.write_slab(
-                                                VELOCITY_KINETIC_DATASET,
-                                                jnp.moveaxis(unfolded_p[s0:s1], 1, 0),
-                                                offset=(0, dst_k0, 0, 0),
-                                            )
-                            del unfolded_v, unfolded_p
-                    else:
-                        if want_kin_ion:
-                            psi_kin_t = (
-                                psi_tile if nb_kin == nb_max
-                                else slice_band_sphere(psi_tile, nb_kin, mesh)
+                            ibz_rows = None
+                            k_spec_t = list(range(k0, k1))
+                        g_sel = slice(k0, k1)
+                        bidx_t = active_wfn.box_index(k=k_spec_t)
+
+                        with timing.section("load_psi_sphere") as load_sec:
+                            psi_tile = active_wfn.load(
+                                bands=(0, nb_max), k=k_spec_t,
+                                sharding=band_sphere_spec(), bispinor=bispinor_dipole,
                             )
-                            geom_k = SweepGeometry(
+                            load_sec.watch(psi_tile)
+
+                        fused_tile = (
+                            want_kin_ion and want_dipole
+                            and nb_kin == nb_head and nb_max == nb_head
+                            and dipole_nb_rows_eff == nb_head
+                            and not skip_vnl and vnl_setup is not None
+                            and hubbard_setup is None
+                        )
+                        if fused_tile:
+                            geom_t = SweepGeometry(
                                 mesh=mesh, fft_grid=meta.fft_grid,
-                                ngkmax=int(psi_kin_t.shape[3]), nb=nb_kin,
-                                ns=int(psi_kin_t.shape[2]), nk=k1 - k0,
+                                ngkmax=int(psi_tile.shape[3]), nb=nb_head,
+                                ns=int(psi_tile.shape[2]), nk=k1 - k0,
                                 cell_volume=float(active_wfn.cell_volume),
                             )
-                            k_terms = [
-                                kinetic_operator(geom_k, np.asarray(active_wfn.bdot, dtype=float)),
-                                local_potential_operator(geom_k, V_loc_r),
-                            ]
-                            if vnl_setup is not None:
-                                k_terms.append(vnl_operator(geom_k, vnl_setup))
-                            with timing.section("kin_ion"):
-                                h_kin_t = sweep_matrix_elements(
-                                    psi_kin_t, operator=sum_operators(*k_terms), geom=geom_k,
-                                    gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
-                                    box_index=bidx_t, kvecs=kvecs_all[g_sel],
-                                )
-                            if psi_kin_t is not psi_tile:
-                                del psi_kin_t
+                            op_vloc = local_potential_operator(geom_t, V_loc_r)
+                            op_tp = _kinetic_and_momentum_operator(
+                                geom_t, bdot=active_wfn.bdot,
+                                bvec=active_wfn.bvec, blat=active_wfn.blat,
+                            )
+                            op_nl = vnl_and_velocity_separable(geom_t, vnl_setup)
+                            with timing.section("onebody_sweep"):
+                                if pt_active and nb_pt == nb_head:
+                                    h_vloc_t, h_tp_t, h_nl_t = sweep_matrix_elements(
+                                        psi_tile, operator=(op_vloc, op_tp, op_nl), geom=geom_t,
+                                        gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
+                                        box_index=bidx_t, kvecs=kvecs_all[g_sel],
+                                    )
+                                    h_kin_t = h_vloc_t + h_tp_t[:, 0] + h_nl_t[:, 0]
+                                    h_p_t = h_tp_t[:, 1:4]
+                                    h_v_t = h_p_t + h_nl_t[:, 1:4]
+                                    del h_vloc_t, h_tp_t, h_nl_t
+                                else:
+                                    h_vloc_t, h_4_t = sweep_matrix_elements(
+                                        psi_tile, operator=(op_vloc, sum_operators(op_tp, op_nl)),
+                                        geom=geom_t, gvecs=gtab_wedge.gvecs[g_sel],
+                                        gmask=gtab_wedge.mask[g_sel], box_index=bidx_t,
+                                        kvecs=kvecs_all[g_sel],
+                                    )
+                                    h_kin_t = h_vloc_t + h_4_t[:, 0]
+                                    h_v_t = h_4_t[:, 1:4]
+                                    h_p_t = None
+                                    del h_vloc_t, h_4_t
                             with timing.section("write_h5"):
                                 kin_io.write_slab("kin_ion", h_kin_t, offset=(k0, 0, 0))
                             del h_kin_t
-
-                        if want_dipole:
-                            psi_d_t = (
-                                psi_tile if nb_head == nb_max
-                                else slice_band_sphere(psi_tile, nb_head, mesh)
-                            )
-                            geom_d = SweepGeometry(
-                                mesh=mesh, fft_grid=meta.fft_grid,
-                                ngkmax=int(psi_d_t.shape[3]), nb=nb_head,
-                                ns=int(psi_d_t.shape[2]), nk=k1 - k0,
-                                cell_volume=float(active_wfn.cell_volume),
-                            )
-                            want_kin_here = bool(pt_active and nb_pt == nb_head and dipole_nb_rows_eff == nb_head)
-                            mode_d, ops_d = _q0_dipole_ops(
-                                geom_d, wfn=active_wfn, vnl_setup=vnl_setup,
-                                hubbard_setup=hubbard_setup, skip_vnl=skip_vnl,
-                                want_kinetic=want_kin_here,
-                            )
-                            with timing.section("dipole_sweep"):
-                                raw_d = sweep_matrix_elements(
-                                    psi_d_t, operator=ops_d, geom=geom_d,
-                                    gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
-                                    box_index=bidx_t, kvecs=kvecs_all[g_sel],
-                                    nb_rows=(None if want_kin_here else dipole_nb_rows_eff),
-                                )
-                            if psi_d_t is not psi_tile:
-                                del psi_d_t
-                            if mode_d == "single":
-                                hv_d_w, hp_d_w = raw_d[0], None
-                            elif mode_d == "p_only":
-                                hv_d_w = hp_d_w = raw_d[0]
-                            else:
-                                hp_d_w = raw_d[0]
-                                hv_d_w = raw_d[0] + raw_d[1]
                             if star is not None:
-                                full_rows, unfolded_v = _unfold_polar_slice(active_sym, hv_d_w, ibz_rows)
+                                full_rows, unfolded_v = _unfold_polar_slice(active_sym, h_v_t, ibz_rows)
                                 unfolded_p = (
-                                    _unfold_polar_slice(active_sym, hp_d_w, ibz_rows)[1]
-                                    if hp_d_w is not None else None
+                                    _unfold_polar_slice(active_sym, h_p_t, ibz_rows)[1]
+                                    if h_p_t is not None else None
                                 )
                             else:
                                 full_rows = np.arange(k0, k1, dtype=np.int32)
-                                unfolded_v, unfolded_p = hv_d_w, hp_d_w
-                            del hv_d_w, hp_d_w
+                                unfolded_v, unfolded_p = h_v_t, h_p_t
+                            del h_v_t, h_p_t
                             if unfolded_v is not None:
                                 with timing.section("write_h5"):
                                     for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
                                         dip_writer.write_k_slab(unfolded_v[s0:s1], k_offset=dst_k0, sync=True)
-                                        if want_kin_here and pt_io is not None:
+                                        if pt_io is not None and nb_pt == nb_head:
                                             pt_io.write_slab(
                                                 VELOCITY_DFT_DATASET,
                                                 jnp.moveaxis(unfolded_v[s0:s1], 1, 0),
@@ -1654,86 +1580,177 @@ def run_onebody_in_process(
                                                     offset=(0, dst_k0, 0, 0),
                                                 )
                                 del unfolded_v, unfolded_p
-
-                        if pt_active and (not want_dipole or nb_pt != nb_head or dipole_nb_rows_eff != nb_head):
-                            psi_pt_t = (
-                                psi_tile if nb_pt == nb_max
-                                else slice_band_sphere(psi_tile, nb_pt, mesh)
-                            )
-                            geom_pt_t = SweepGeometry(
-                                mesh=mesh, fft_grid=meta.fft_grid,
-                                ngkmax=int(psi_pt_t.shape[3]), nb=nb_pt,
-                                ns=int(psi_pt_t.shape[2]), nk=k1 - k0,
-                                cell_volume=float(active_wfn.cell_volume),
-                            )
-                            mode_p, ops_p = _q0_dipole_ops(
-                                geom_pt_t, wfn=active_wfn, vnl_setup=vnl_setup,
-                                hubbard_setup=hubbard_setup, skip_vnl=skip_vnl,
-                                want_kinetic=True,
-                            )
-                            with timing.section("dipole_sweep"):
-                                raw_p = sweep_matrix_elements(
-                                    psi_pt_t, operator=ops_p, geom=geom_pt_t,
-                                    gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
-                                    box_index=bidx_t, kvecs=kvecs_all[g_sel],
+                        else:
+                            if want_kin_ion:
+                                psi_kin_t = (
+                                    psi_tile if nb_kin == nb_max
+                                    else slice_band_sphere(psi_tile, nb_kin, mesh)
                                 )
-                            if psi_pt_t is not psi_tile:
-                                del psi_pt_t
-                            if mode_p == "p_only":
-                                hv_p_w = hp_p_w = raw_p[0]
-                            else:
-                                hp_p_w = raw_p[0]
-                                hv_p_w = raw_p[0] + raw_p[1]
-                            if star is not None:
-                                full_rows, unf_v = _unfold_polar_slice(active_sym, hv_p_w, ibz_rows)
-                                _, unf_p = _unfold_polar_slice(active_sym, hp_p_w, ibz_rows)
-                            else:
-                                full_rows = np.arange(k0, k1, dtype=np.int32)
-                                unf_v, unf_p = hv_p_w, hp_p_w
-                            del hv_p_w, hp_p_w
-                            if unf_v is not None:
+                                geom_k = SweepGeometry(
+                                    mesh=mesh, fft_grid=meta.fft_grid,
+                                    ngkmax=int(psi_kin_t.shape[3]), nb=nb_kin,
+                                    ns=int(psi_kin_t.shape[2]), nk=k1 - k0,
+                                    cell_volume=float(active_wfn.cell_volume),
+                                )
+                                k_terms = [
+                                    kinetic_operator(geom_k, np.asarray(active_wfn.bdot, dtype=float)),
+                                    local_potential_operator(geom_k, V_loc_r),
+                                ]
+                                if vnl_setup is not None:
+                                    k_terms.append(vnl_operator(geom_k, vnl_setup))
+                                with timing.section("kin_ion"):
+                                    h_kin_t = sweep_matrix_elements(
+                                        psi_kin_t, operator=sum_operators(*k_terms), geom=geom_k,
+                                        gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
+                                        box_index=bidx_t, kvecs=kvecs_all[g_sel],
+                                    )
+                                if psi_kin_t is not psi_tile:
+                                    del psi_kin_t
                                 with timing.section("write_h5"):
-                                    for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
-                                        pt_io.write_slab(
-                                            VELOCITY_DFT_DATASET,
-                                            jnp.moveaxis(unf_v[s0:s1], 1, 0),
-                                            offset=(0, dst_k0, 0, 0),
-                                        )
-                                        pt_io.write_slab(
-                                            VELOCITY_KINETIC_DATASET,
-                                            jnp.moveaxis(unf_p[s0:s1], 1, 0),
-                                            offset=(0, dst_k0, 0, 0),
-                                        )
-                                del unf_v, unf_p
+                                    kin_io.write_slab("kin_ion", h_kin_t, offset=(k0, 0, 0))
+                                del h_kin_t
 
-                    if want_hall:
-                        psi_h_2 = (
-                            psi_tile if nb_hall == nb_max
-                            else slice_band_sphere(psi_tile, nb_hall, mesh)
-                        )
-                        psi_h_4 = lift_band_sphere_to_4spinor(
-                            psi_h_2, gtab_wedge.gvecs[g_sel], kvecs_all[g_sel],
-                            bvec_cart, representation=fc_rep.current_lift, mesh=mesh,
-                        )
-                        if psi_h_2 is not psi_tile:
-                            del psi_h_2
-                        geom_h_t = SweepGeometry(
-                            mesh=mesh, fft_grid=meta.fft_grid,
-                            ngkmax=int(psi_h_4.shape[3]), nb=nb_hall,
-                            ns=4, nk=k1 - k0, cell_volume=float(active_wfn.cell_volume),
-                        )
-                        with timing.section("static_gauge_uniform_sweep"):
-                            ug_t = sweep_uniform_current_matrix_elements(
-                                psi_h_4, wfn=active_wfn, band_start=0, band_stop=nb_hall,
-                                geom=geom_h_t, bvec=active_wfn.bvec, blat=active_wfn.blat,
-                                vnl_setup=vnl_setup, gvecs=gtab_wedge.gvecs[g_sel],
-                                gmask=gtab_wedge.mask[g_sel], box_index=bidx_t,
-                                kvecs=kvecs_all[g_sel], kinetic_balance_lift=fc_rep.current_lift,
+                            if want_dipole:
+                                psi_d_t = (
+                                    psi_tile if nb_head == nb_max
+                                    else slice_band_sphere(psi_tile, nb_head, mesh)
+                                )
+                                geom_d = SweepGeometry(
+                                    mesh=mesh, fft_grid=meta.fft_grid,
+                                    ngkmax=int(psi_d_t.shape[3]), nb=nb_head,
+                                    ns=int(psi_d_t.shape[2]), nk=k1 - k0,
+                                    cell_volume=float(active_wfn.cell_volume),
+                                )
+                                want_kin_here = bool(pt_active and nb_pt == nb_head and dipole_nb_rows_eff == nb_head)
+                                mode_d, ops_d = _q0_dipole_ops(
+                                    geom_d, wfn=active_wfn, vnl_setup=vnl_setup,
+                                    hubbard_setup=hubbard_setup, skip_vnl=skip_vnl,
+                                    want_kinetic=want_kin_here,
+                                )
+                                with timing.section("dipole_sweep"):
+                                    raw_d = sweep_matrix_elements(
+                                        psi_d_t, operator=ops_d, geom=geom_d,
+                                        gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
+                                        box_index=bidx_t, kvecs=kvecs_all[g_sel],
+                                        nb_rows=(None if want_kin_here else dipole_nb_rows_eff),
+                                    )
+                                if psi_d_t is not psi_tile:
+                                    del psi_d_t
+                                if mode_d == "single":
+                                    hv_d_w, hp_d_w = raw_d[0], None
+                                elif mode_d == "p_only":
+                                    hv_d_w = hp_d_w = raw_d[0]
+                                else:
+                                    hp_d_w = raw_d[0]
+                                    hv_d_w = raw_d[0] + raw_d[1]
+                                if star is not None:
+                                    full_rows, unfolded_v = _unfold_polar_slice(active_sym, hv_d_w, ibz_rows)
+                                    unfolded_p = (
+                                        _unfold_polar_slice(active_sym, hp_d_w, ibz_rows)[1]
+                                        if hp_d_w is not None else None
+                                    )
+                                else:
+                                    full_rows = np.arange(k0, k1, dtype=np.int32)
+                                    unfolded_v, unfolded_p = hv_d_w, hp_d_w
+                                del hv_d_w, hp_d_w
+                                if unfolded_v is not None:
+                                    with timing.section("write_h5"):
+                                        for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
+                                            dip_writer.write_k_slab(unfolded_v[s0:s1], k_offset=dst_k0, sync=True)
+                                            if want_kin_here and pt_io is not None:
+                                                pt_io.write_slab(
+                                                    VELOCITY_DFT_DATASET,
+                                                    jnp.moveaxis(unfolded_v[s0:s1], 1, 0),
+                                                    offset=(0, dst_k0, 0, 0),
+                                                )
+                                                if unfolded_p is not None:
+                                                    pt_io.write_slab(
+                                                        VELOCITY_KINETIC_DATASET,
+                                                        jnp.moveaxis(unfolded_p[s0:s1], 1, 0),
+                                                        offset=(0, dst_k0, 0, 0),
+                                                    )
+                                    del unfolded_v, unfolded_p
+
+                            if pt_active and (not want_dipole or nb_pt != nb_head or dipole_nb_rows_eff != nb_head):
+                                psi_pt_t = (
+                                    psi_tile if nb_pt == nb_max
+                                    else slice_band_sphere(psi_tile, nb_pt, mesh)
+                                )
+                                geom_pt_t = SweepGeometry(
+                                    mesh=mesh, fft_grid=meta.fft_grid,
+                                    ngkmax=int(psi_pt_t.shape[3]), nb=nb_pt,
+                                    ns=int(psi_pt_t.shape[2]), nk=k1 - k0,
+                                    cell_volume=float(active_wfn.cell_volume),
+                                )
+                                mode_p, ops_p = _q0_dipole_ops(
+                                    geom_pt_t, wfn=active_wfn, vnl_setup=vnl_setup,
+                                    hubbard_setup=hubbard_setup, skip_vnl=skip_vnl,
+                                    want_kinetic=True,
+                                )
+                                with timing.section("dipole_sweep"):
+                                    raw_p = sweep_matrix_elements(
+                                        psi_pt_t, operator=ops_p, geom=geom_pt_t,
+                                        gvecs=gtab_wedge.gvecs[g_sel], gmask=gtab_wedge.mask[g_sel],
+                                        box_index=bidx_t, kvecs=kvecs_all[g_sel],
+                                    )
+                                if psi_pt_t is not psi_tile:
+                                    del psi_pt_t
+                                if mode_p == "p_only":
+                                    hv_p_w = hp_p_w = raw_p[0]
+                                else:
+                                    hp_p_w = raw_p[0]
+                                    hv_p_w = raw_p[0] + raw_p[1]
+                                if star is not None:
+                                    full_rows, unf_v = _unfold_polar_slice(active_sym, hv_p_w, ibz_rows)
+                                    _, unf_p = _unfold_polar_slice(active_sym, hp_p_w, ibz_rows)
+                                else:
+                                    full_rows = np.arange(k0, k1, dtype=np.int32)
+                                    unf_v, unf_p = hv_p_w, hp_p_w
+                                del hv_p_w, hp_p_w
+                                if unf_v is not None:
+                                    with timing.section("write_h5"):
+                                        for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
+                                            pt_io.write_slab(
+                                                VELOCITY_DFT_DATASET,
+                                                jnp.moveaxis(unf_v[s0:s1], 1, 0),
+                                                offset=(0, dst_k0, 0, 0),
+                                            )
+                                            pt_io.write_slab(
+                                                VELOCITY_KINETIC_DATASET,
+                                                jnp.moveaxis(unf_p[s0:s1], 1, 0),
+                                                offset=(0, dst_k0, 0, 0),
+                                            )
+                                    del unf_v, unf_p
+
+                        if want_hall:
+                            psi_h_2 = (
+                                psi_tile if nb_hall == nb_max
+                                else slice_band_sphere(psi_tile, nb_hall, mesh)
                             )
-                        hall_gamma_tiles.append(ug_t.gamma_raw)
-                        del psi_h_4
+                            psi_h_4 = lift_band_sphere_to_4spinor(
+                                psi_h_2, gtab_wedge.gvecs[g_sel], kvecs_all[g_sel],
+                                bvec_cart, representation=fc_rep.current_lift, mesh=mesh,
+                            )
+                            if psi_h_2 is not psi_tile:
+                                del psi_h_2
+                            geom_h_t = SweepGeometry(
+                                mesh=mesh, fft_grid=meta.fft_grid,
+                                ngkmax=int(psi_h_4.shape[3]), nb=nb_hall,
+                                ns=4, nk=k1 - k0, cell_volume=float(active_wfn.cell_volume),
+                            )
+                            with timing.section("static_gauge_uniform_sweep"):
+                                ug_t = sweep_uniform_current_matrix_elements(
+                                    psi_h_4, wfn=active_wfn, band_start=0, band_stop=nb_hall,
+                                    geom=geom_h_t, bvec=active_wfn.bvec, blat=active_wfn.blat,
+                                    vnl_setup=vnl_setup, gvecs=gtab_wedge.gvecs[g_sel],
+                                    gmask=gtab_wedge.mask[g_sel], box_index=bidx_t,
+                                    kvecs=kvecs_all[g_sel], kinetic_balance_lift=fc_rep.current_lift,
+                                )
+                            hall_gamma_tiles.append(ug_t.gamma_raw)
+                            del psi_h_4
 
-                    del psi_tile
+                        del psi_tile
+                        ob_prog.step()
 
                 if dip_writer is not None:
                     with timing.section("write_h5"):
@@ -2264,6 +2281,8 @@ def run_onebody_in_process(
                 del psi_G
 
         # ---- Post-write degeneracy check for /kin_ion ----
+        if stages is not None:
+            stages.begin(3, "Artifact verification", name="onebody.verify", emit_result=False)
         degeneracy = None
         size_bytes = None
         if want_kin_ion:
@@ -2461,26 +2480,28 @@ def main(argv=None) -> int:
         report = run.report
         report.begin(input_file=str(input_path))
         report.devices(mesh_role="band-matrix axes X x Y")
-        receipt = run_onebody_in_process(
-            input_file=str(input_path),
-            out_path=str(out_path),
-            mesh=rt.mesh,
-            components=requested,
-            with_hall=bool(args.with_hall),
-            with_finite_q=bool(args.with_finite_q),
-            skip_vnl=bool(args.skip_vnl),
-            dipole_band_rows=int(args.dipole_band_rows),
-            pt_bands=int(args.pt_bands),
-            pseudo_dir=args.pseudo_dir,
-            report=report,
-            sys_dim=args.sys_dim,
-            pt_rcond=float(args.parallel_transport_rcond),
-            pt_atol=float(args.parallel_transport_validation_atol),
-            pt_rtol=float(args.parallel_transport_validation_rtol),
-            pt_velocity_only=bool(args.parallel_transport_velocity_only),
-            pt_explicit=pt_explicit,
-            iq_list=args.iq_list,
-        )
+        with StageSequence(3) as stages:
+            receipt = run_onebody_in_process(
+                input_file=str(input_path),
+                out_path=str(out_path),
+                mesh=rt.mesh,
+                components=requested,
+                with_hall=bool(args.with_hall),
+                with_finite_q=bool(args.with_finite_q),
+                skip_vnl=bool(args.skip_vnl),
+                dipole_band_rows=int(args.dipole_band_rows),
+                pt_bands=int(args.pt_bands),
+                pseudo_dir=args.pseudo_dir,
+                report=report,
+                stages=stages,
+                sys_dim=args.sys_dim,
+                pt_rcond=float(args.parallel_transport_rcond),
+                pt_atol=float(args.parallel_transport_validation_atol),
+                pt_rtol=float(args.parallel_transport_validation_rtol),
+                pt_velocity_only=bool(args.parallel_transport_velocity_only),
+                pt_explicit=pt_explicit,
+                iq_list=args.iq_list,
+            )
         run.complete(files=[
             ("one-body bundle", "written", receipt.out_path),
             ("wavefunctions", "read", receipt.wfn_path),

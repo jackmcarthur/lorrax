@@ -2846,7 +2846,7 @@ def build_parser():
     ap = argparse.ArgumentParser(allow_abbrev=False,
         description="Exciton bandstructure E_S(Q) along a K_POINTS crystal_b path")
     ap.add_argument("-i", "--input", required=True,
-                    help="cohsex.in with a K_POINTS crystal_b Q-path block")
+                    help="Input deck (lorrax.in TOML with [bse] qpath or legacy [cohsex] K_POINTS)")
     ap.add_argument("--q-per-segment", type=int, default=16,
                     dest="q_per_segment",
                     help="MINIMUM number of Q the driver puts on each "
@@ -3629,24 +3629,23 @@ def main(argv=None):
             if len(_path_rank_records) != 1:
                 raise RuntimeError(
                     f"exciton_bands htransform returned {len(_path_rank_records)} spectral receipts; expected one")
-            stage_row("Q path", "\n".join(
-                [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
+            stage_row(
+                "Q path",
+                f"{qpath_label_string(node_labels, nQ_path)}"
+                + (f" ({nQ_u} star-unique)" if _star_reduced else ""),
+            )
             t0 = time.time()
             nb_window, nval_in = int(ctilde.shape[1]), int(params["nval"])
             b_min, b_max, n_guard = resolve_conduction_window(
                 enk_sigma, nb_window=nb_window, nval_in=nval_in, n_cond=n_cond,
                 tol_ry=args.degeneracy_tol_ry, mode=args.band_degeneracy, input_file=args.input, log_fn=log)
             _nelec = int(wfn.nelec)
-            stage_row("BSE bands", f"valence {band_range(_nelec - n_val, _nelec)}, "
-                                   f"conduction {band_range(_nelec, _nelec + n_cond)} "
-                                   f"({float(getattr(wfn, 'num_electrons', _nelec)):.5f} electrons)")
-            stage_row("fitted bands", f"{band_range(_nelec - nval_in, _nelec - nval_in + nb_window)} "
-                                      f"({int(n_guard)} conduction guard band{'' if int(n_guard) == 1 else 's'})")
-            stage_row("transitions", f"{int(n_cond * n_val * nk)} per Q ({int(nc_pad * nv_pad * nk)} padded)")
-            stage_row("centroids", f"{int(n_rmu)} from " + (
-                f"the parent htransform sites {os.path.basename(str(centroids_path))} "
-                "(the downfold selection is stored in the restart)"
-                if keep_idx is not None else os.path.basename(str(centroids_path))))
+            stage_row(
+                "window",
+                f"BSE {band_range(_nelec - n_val, _nelec)}v x {band_range(_nelec, _nelec + n_cond)}c "
+                f"({int(n_cond * n_val * nk)} trans/Q), fit {band_range(_nelec - nval_in, _nelec - nval_in + nb_window)} "
+                f"({int(n_guard)} guard), {int(n_rmu)} interp pts",
+            )
             k_frac = np.stack(np.meshgrid(np.arange(nkx) / nkx, np.arange(nky) / nky,
                                           np.arange(nkz) / nkz, indexing="ij"), axis=-1).reshape(-1, 3)
             q_list, _q_inv = _dedup_path_q_list(Qpath_u, k_frac)

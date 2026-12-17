@@ -2588,16 +2588,27 @@ class GWProductionReport(ProductionReport):
             ))
 
         run_dir = str(getattr(config, "input_dir", ".") or ".")
+        raw_keys = getattr(config, "raw_input_keys", frozenset()) or frozenset()
         explicit_ob = str(getattr(config.paths, "onebody_file", "") or "").strip()
         onebody_cand = explicit_ob if explicit_ob else os.path.join(run_dir, "onebody.h5")
+        legacy_key_map = {
+            "kin_ion": "kin_ion_file",
+            "dipole": "dipole_file",
+            "parallel_transport": "parallel_transport_file",
+        }
 
         def _pick_onebody(comp: str, explicit_legacy: str | None, legacy_name: str) -> tuple[str, bool]:
-            if explicit_ob:
-                return explicit_ob, True
+            lkey = legacy_key_map.get(comp, "")
+            if lkey in raw_keys and explicit_legacy:
+                cand = explicit_legacy
+            elif explicit_ob and "onebody_file" in raw_keys:
+                cand = explicit_ob
+            else:
+                cand = explicit_legacy or explicit_ob
             try:
                 from file_io.onebody import resolve_onebody_path
                 chosen, grp = resolve_onebody_path(
-                    run_dir, explicit_legacy, component=comp, legacy_name=legacy_name, mesh=None,
+                    run_dir, cand, component=comp, legacy_name=legacy_name, mesh=None,
                 )
                 return chosen, bool(grp)
             except Exception:

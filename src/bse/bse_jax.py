@@ -475,31 +475,25 @@ def _preview_lanczos(
         n_phys_states = n_val_eff * n_cond_eff * nk
         stage_row(
             "problem",
-            f"BSE problem (sharded {grid_x}x{grid_y}): "
-            f"{nc_pad} cond × {nv_pad} val × {nk} k = {bse_dim} dim",
+            f"{nc_pad}c x {nv_pad}v x {nk}k = {bse_dim} states (mesh {grid_x}x{grid_y})",
         )
         if full_davidson:
             stage_row(
                 "solver",
-                f"Full BSE: structure-preserving Davidson on the {bse_dim}-state window "
-                f"(paired trial vectors over the pair applier A X + B conj(X), no dense "
-                f"assembly): {int(n_eig)} roots + up to {int(davidson_margin)} margin, "
-                f"≤ {block_max_iter} iterations, residual stop {float(davidson_tol_mev):g} meV, "
-                f"{davidson_precond} diagonal preconditioner; an unstable reference state: "
-                f"{full_bse_instability}",
+                f"structure-preserving Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
+                f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV, "
+                f"{davidson_precond} precond (indefinite: {full_bse_instability})",
             )
         elif not tda:
             stage_row(
                 "solver",
-                f"Full BSE: dense structure-preserving solve of the {bse_dim}-state "
-                f"window (A and B assembled, host eigh of K z = omega Sigma z); "
-                f"the Davidson settings are not read",
+                f"dense full-BSE solve ({bse_dim} states, K z = omega Sigma z)",
             )
         else:
             stage_row(
                 "solver",
-                f"Davidson: {int(n_eig)} roots + up to {int(davidson_margin)} margin, "
-                f"≤ {block_max_iter} iterations, tol {float(davidson_tol_mev):g} meV "
+                f"Davidson: {int(n_eig)} roots (+{int(davidson_margin)} margin), "
+                f"<= {block_max_iter} iters, tol {float(davidson_tol_mev):g} meV "
                 f"({davidson_precond} precond)",
             )
         eigenvalues, eigenvectors, _ = solve_bse_sharded(

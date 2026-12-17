@@ -55,8 +55,7 @@ four-component stages retain that coverage and their numerical references.
 | stage | driver | option covered |
 |---|---|---|
 | kmeans | `centroid.kmeans_cli` | symmetric (orbit-closed) charge centroids |
-| kin_ion | `gw.kin_ion_io` | spinor kinetic + ionic matrix elements |
-| dipole | `psp.get_dipole_mtxels` | dipole with analytic V_NL velocity |
+| onebody | `psp.get_onebody_mtxels` | unified single-pass `onebody.h5` (`/kin_ion` + `/dipole` with analytic V_NL velocity) |
 | gnppm | `gw.gw_jax` | fresh ζ fit, GN-PPM one-shot, `head_correction = full`, spectral_shell band extrapolation, local linalg |
 | bse | `bse.bse_jax` | TDA Davidson on the GN-PPM restart bundle, screened direct term (D + V − W) |
 | bse_full | `bse.bse_jax` | the full (non-Tamm–Dancoff) BSE on the `bse` stage's window (1 valence × 2 conduction bands, 2 roots), `full_bse = true`, `full_bse_solver = davidson` (structure-preserving Davidson, residual stop 0.01 meV, `solver_max_iter = 40`), on the scissored energies below; the rank-0 root table is compared with `chain.ATOL["bse_ev"]` |
@@ -66,18 +65,17 @@ four-component stages retain that coverage and their numerical references.
 | exciton_bands_full | `bse.exciton_bands` | the full BSE at every Q of the same G–X–M path (`--vq-mode ongrid`, `--q-per-segment 1`), `full_bse = true`, `full_bse_solver = davidson`, the same scissor; own `--out-prefix exciton_full` and `--report-file exciton_full.out`, `exciton_full.dat` compared as `exciton.dat` is. K at each Q is built from one joint-window interpolation (valence bands at k + Q for the antiresonant pair) and `W(q) = conj W(−q)` is measured once |
 | cohsex | `gw.gw_jax` | static COHSEX one-shot, restarted |
 | sp_export | `gw.gw_jax` | tangential one-shot with `write_w`/`write_poles` (the file-model path), restarted; the W bank is compared by value, the pole model by member shapes |
-| kin_ion_bisp | `gw.kin_ion_io` | four-component kinetic-balance kinetic + ionic matrix elements |
-| dipole_bisp | `psp.get_dipole_mtxels` | the four-component dipole the direct head authenticates |
-| bt_twin | `gw.gw_jax` | the null test's two-component twin: the `bisp_bt` deck with `bispinor = false` (tangential one-shot, fresh ζ on the same centroids, the scalar `kin_ion.h5`, and `dipole_bisp`'s two-spinor `dipole.h5`, whose band-window stamps are this deck's: the scalar `dipole` stage's file is stamped for `nval = 3` and the head refuses it); no reference of its own, judged through `bisp_bt_null` |
+| onebody_bisp | `psp.get_onebody_mtxels` | unified single-pass `onebody_bisp.h5` (four-component `/kin_ion` + two-spinor `/dipole` for `nval = 1`) |
+| bt_twin | `gw.gw_jax` | the null test's two-component twin: the `bisp_bt` deck with `relativity = "2c"` (tangential one-shot, fresh ζ on the same centroids, scalar `onebody.h5:/kin_ion`, and `onebody_bisp.h5:/dipole`, whose band-window stamps are this deck's: the scalar `onebody` stage's file is stamped for `nval = 3` and the head refuses it); no reference of its own, judged through `bisp_bt_null` |
 | bisp_bt | `gw.gw_jax` | `bispinor_gw = bare_transverse` tangential one-shot (the default bispinor route), fresh charge + transverse ζ: CC screening on the two-component (Pauli) charge, the transverse direct field and the bare transverse exchange Σ^B; the one-shot reference stage, so its reference moves with the carrier and with either transverse term; with `sigma_lorentz_debug_output` it writes and compares `sigma_lorentz_oneshot.h5` (CC, CT+TC, TT; TT = Σ^B) |
 | bisp_bt_null | `gw.gw_jax` | the null test: `bisp_bt` with `bispinor_transverse_hartree = false` and `bispinor_transverse_exchange = false`; `hartree_scalar_kij_ev`, `sigma_sx_kij_ev` and `sigma_c_kij_ev` must equal `bt_twin`'s element by element within `chain.ATOL["null_ev"]` = 0.05 meV, and `hartree_transverse_kij_ev` must be exactly zero (`chain.twin_problems`; no stored reference) |
 | bisp_sc | `gw.gw_jax` | `bispinor_gw = full_tangential` through the SC driver, 2 maps: fresh charge + transverse ζ (both on the charge centroid set), ordered CC/CT/TC/TT sector poles, direct four-current Γ head, `sc_head_update = dft_velocity`, live four-current density, the default band extrapolation (on the CC class); map 0 is the one-shot |
 | bse_bisp | `bse.bse_jax` | TDA Davidson after `bisp_sc` on the four-component restart: the final map's W0 = V + W_c,CC(0) (charge sector only) |
-| kmeans_auto_refine | `centroid.kmeans_cli` | 1.0 production centroid defaults: `n_centroids auto` + `--refine auto` against `gnppm.in` (`--out-suffix _auto_refine`). H₂⁻ is an insulator (`ifmax = 3` at every k) on an IBZ-unfolded 5 × 5 × 1 uniform k-grid with 4 nonsymmorphic spatial operations, so `refine_policy` activates Coulomb refinement, on the default step (`--refine-step face`: `REQUIRED_LINES` asks for its `band sketch` line), onto a fine invariant centroid lattice (bcc Na is a metal, where `refine_policy` cleanly declines via `refine_occupations`). Self-verified (`chain.auto_refine_centroid_problems` + `REQUIRED_LINES`): strict `J` descent, fine lattice multiple of the FFT box, WFN 4-op orbit closure; leaves `centroids_frac_6.txt`, `kmeans.out`, and all 21 stored `.npz` references untouched |
-| na_dipole | `psp.get_dipole_mtxels` | the default dipole: q→0 velocity plus the parallel-transport link artifact |
+| kmeans_auto_refine | `centroid.kmeans_cli` | 1.0 production centroid defaults: `n_centroids auto` + `--refine auto` against `gnppm.in` (`--out-suffix _auto_refine`). H₂⁻ is an insulator (`ifmax = 3` at every k) on an IBZ-unfolded 5 × 5 × 1 uniform k-grid with 4 nonsymmorphic spatial operations, so `refine_policy` activates Coulomb refinement, on the default step (`--refine-step face`: `REQUIRED_LINES` asks for its `band sketch` line), onto a fine invariant centroid lattice (bcc Na is a metal, where `refine_policy` cleanly declines via `refine_occupations`). Self-verified (`chain.auto_refine_centroid_problems` + `REQUIRED_LINES`): strict `J` descent, fine lattice multiple of the FFT box, WFN 4-op orbit closure; leaves `interp_points.dat`, `interp_points.out`, and stored `.npz` references untouched |
+| na_onebody | `psp.get_onebody_mtxels` | unified `na/onebody.h5` (`--components dipole,parallel_transport`): q→0 velocity plus the parallel-transport link artifact beside fixed `fixture_na/kin_ion.h5` |
 | na_sc | `gw.gw_jax` | metal tangential QSGW, 2 maps to a 1.5 eV criterion, production defaults: Fermi-Dirac fixed-N occupations and metal head, `number_bands_protected = 8` (QP matrix 1–8, tail 9–13), 2s and 2p read on two coarse windows at η 5 eV, `sc_semicore = dft`, the rigid tail with min(Z, 1/Z) weights, spectral_shell extrapolation, held Σ windows re-planned on escape, `write_qsgw_datasets`, the unnamed `sc_head_update`, which resolves to `parallel_transport` (the 3³ links fail `GATE pt_head_window_hybridized`, so the map runs with the Σ term D_kΔH zeroed) with its per-map head block, distributed linalg |
 
-The default chain has 22 driver stages (88 rank records at P4; 21 stages compared against stored `.npz` references plus the self-verified `kmeans_auto_refine` stage). Na reads the
+The default chain has 20 driver stages (80 rank records at P4; 19 stages compared against stored `.npz` references plus the self-verified `kmeans_auto_refine` stage). Every stage deck is written in canonical 1.0 `lorrax.in` TOML syntax. Na reads the
 fixed kinetic/ionic input; it is not counted as an executed or compared stage.
 
 The three full-BSE stages run on a scissored spectrum. On the DFT energies this
@@ -159,7 +157,7 @@ regenerate command.
 
 `--only` accepts driver-stage names from the table; unknown names, including
 the removed `na_kin_ion`, refuse rather than pass an empty selection. The Na
-chain alone is `--only na_dipole na_sc` and uses the same fixed input.
+chain alone is `--only na_onebody na_sc` and uses the same fixed input.
 `--regenerate` rewrites driver output references only, never the Na input. Under `--regenerate missing` a stage without a reference prints `reference missing; written to reference/<stage>.npz` and is listed in `summary.json` `references_written_missing`; that run is no verdict for it. The `bisp_bt` reference (`bbt_eqp0/1.dat`, `bbt_sigma.h5`, `sigma_lorentz_oneshot.h5`) comes from the first P4 run on the hardening branch and is committed only after a numeric review of its transverse terms.
 `reference/walls.json` is a historical regeneration receipt, not a current
 stage-count or timing assertion. Any `--regenerate` run rewrites it from that
@@ -235,4 +233,4 @@ Run it a second time on the same `--cache-dir` and its receipts show what a
 warm process still compiles.
 
     lx run -N 1 -G 4 -n 4 -- python3 -m tests.hsuite.chain --out DIR --cache-dir CACHE \
-        --only kmeans kin_ion kin_ion_bisp dipole_bisp bisp_sc3
+        --only kmeans onebody onebody_bisp bisp_sc3
