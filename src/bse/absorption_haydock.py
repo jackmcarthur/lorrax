@@ -94,13 +94,25 @@ def _sharded_inner_real_fn(mesh_xy):
 
 
 def _haydock_progress_cb(step, total, max_beta) -> None:
-    """Rank-0 throttled progress callback emitted from inside ``haydock_recursion_block``."""
+    """Rank-0 throttled framed progress bar emitted from ``haydock_recursion_block``."""
     if int(jax.process_index()) != 0:
         return
     import logging
+    import time
+    from common.log import block
+
+    s_i = int(step)
+    n_i = max(1, int(total))
+    pct = int(round(100.0 * s_i / n_i))
+    filled = min(10, max(0, int(round(10.0 * s_i / n_i))))
+    bar = "█" * filled + "░" * (10 - filled)
+    ts = time.strftime("%H:%M:%S", time.localtime())
+    line = (
+        f"             [ {ts} | {bar} | {pct:3d}% ] "
+        f"[haydock] iter {s_i}/{n_i} · |beta| {float(max_beta):.2e} Ry"
+    )
     logging.getLogger("lorrax.bse.haydock").info(
-        "  [haydock] iter %d/%d (max|beta| = %.3e Ry)",
-        int(step), int(total), float(max_beta),
+        line, extra=block("progress", phase="bar"),
     )
 
 

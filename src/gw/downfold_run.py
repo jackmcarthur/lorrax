@@ -2645,7 +2645,8 @@ def run_downfold(
         )
         _downfold_layout = f"{_wfn_layout_desc} · transfer 1-q face"
         emit_row("layout", _downfold_layout)
-        log.info(f"  layout  {_downfold_layout}")
+        if not has_stages:
+            log.info(f"  layout  {_downfold_layout}")
         # Optional W0_lr & zeta_q.h5 sources
         lr_src_path = explicit_lr_file
         if explicit_lr_file:
@@ -3329,6 +3330,14 @@ def run_downfold(
                                     for _g_sp in (S_SS_all, S_SL_all, S_LL_all):
                                         if _g_sp is not None and _is_q_spill(_g_sp):
                                             _g_sp.prefetch(0)
+                                from common.progress import LoopProgress
+                                _q_prog = LoopProgress(
+                                    n_q_disk,
+                                    title="1-q Q_ibz overlap transfer & projection",
+                                    item_name="q-point",
+                                    max_updates=10,
+                                    quiet_single=True,
+                                ).start()
                                 for q_slot in range(n_q_disk):
                                     q_full = int(q_slots_full[q_slot])
 
@@ -3673,7 +3682,9 @@ def run_downfold(
                                     T_q.delete()
                                     if S_SS_q is not S_SS_all:
                                         S_SS_q.delete()
+                                    _q_prog.step()
                     finally:
+                        _q_prog.finish()
                         _release_host_spill(S_SS_all)
                         _release_host_spill(S_SL_all)
                         _release_host_spill(S_LL_all)
@@ -4414,6 +4425,14 @@ def _project_lr_Z_distributed(
 
         # Compute (d_lr, v_lr) / (d_rl, v_rl) lazily inside k_big & q_slot (O(n_L * ngkmax)
         # host RAM instead of O(nk * n_q * n_L * ngkmax) = 326-652 GB/node!).
+        from common.progress import LoopProgress
+        _lr_prog = LoopProgress(
+            len(n_blocks),
+            title="W0_lr bare LR projection",
+            item_name="band block",
+            max_updates=10,
+            quiet_single=True,
+        ).start()
         for ni, (n0, n1) in enumerate(n_blocks):
             psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
             k_chunk_n = _wfn_k_chunk_size(n0, n1)
@@ -4521,8 +4540,8 @@ def _project_lr_Z_distributed(
                             c2_chunk_4d.delete()
             finally:
                 psi_R_allk.delete()
-            if process_rank() == 0 and (ni == 0 or (ni + 1) % max(1, len(n_blocks) // 5) == 0 or ni + 1 == len(n_blocks)):
-                log.info(f"  [downfold/w0_lr] bare LR projection block {ni + 1}/{len(n_blocks)} (bands [{n0}:{n1}))")
+            _lr_prog.step(note=f"block {ni + 1}/{len(n_blocks)} (bands [{n0}:{n1}))")
+        _lr_prog.finish()
 
         Z_all = np.zeros((n_q, mu_packed, n_L), dtype=np.complex128)
         for q_slot in range(n_q):
@@ -5228,29 +5247,38 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
             if hasattr(writer, "prepare_contig_write"):
                 writer.prepare_contig_write(("zeta_q_G",))
             zeta_chunk_bytes = _effective_zeta_g_chunk_bytes()
-            for q in range(nq_disk):
-                q_dev = device_put_process_local(np.int32(perm[q]), rep)
-                g0_cap = _stream_transport_zeta_1q(
-                    src_io=zl.slab_io,
-                    src_dset=zl._zeta_dataset_name,
-                    dst_io=writer,
-                    dst_dset="zeta_q_G",
-                    q_src=q,
-                    q_dst=q,
-                    T_all=T,
-                    q_T_dev=q_dev,
-                    mu_L=mu_L_file,
-                    mu_L_pad=mu_L_pad,
-                    mu_S=int(mu_S),
-                    ngkmax=ngkmax,
-                    mesh_xy=mesh_xy,
-                    contract_q=contract_q,
-                    slice_g0=slice_g0,
-                    capture_g0=(int(perm[q]) == 0),
-                    chunk_bytes=zeta_chunk_bytes,
-                )
-                if int(perm[q]) == 0 and g0_cap is not None:
-                    g0_chk = g0_cap
+            from common.progress import LoopProgress
+            with LoopProgress(
+                nq_disk,
+                title="downfolding zeta_q_G",
+                item_name="q-point",
+                max_updates=10,
+                quiet_single=True,
+            ) as _z_prog:
+                for q in range(nq_disk):
+                    q_dev = device_put_process_local(np.int32(perm[q]), rep)
+                    g0_cap = _stream_transport_zeta_1q(
+                        src_io=zl.slab_io,
+                        src_dset=zl._zeta_dataset_name,
+                        dst_io=writer,
+                        dst_dset="zeta_q_G",
+                        q_src=q,
+                        q_dst=q,
+                        T_all=T,
+                        q_T_dev=q_dev,
+                        mu_L=mu_L_file,
+                        mu_L_pad=mu_L_pad,
+                        mu_S=int(mu_S),
+                        ngkmax=ngkmax,
+                        mesh_xy=mesh_xy,
+                        contract_q=contract_q,
+                        slice_g0=slice_g0,
+                        capture_g0=(int(perm[q]) == 0),
+                        chunk_bytes=zeta_chunk_bytes,
+                    )
+                    if int(perm[q]) == 0 and g0_cap is not None:
+                        g0_chk = g0_cap
+                    _z_prog.step()
         _gate_g0_against_zeta(g0_chk, g0_host, print_fn)
 
         def _finalize_zeta_out() -> None:

@@ -625,6 +625,15 @@ def build_feature_metric_diagonal(
                 for _ in rho_windows]
     val_row_field = (jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
                      if val_source is not None else None)
+    n_k_chunks = (int(parents_used.size) + k_chunk - 1) // k_chunk
+    from common.progress import LoopProgress
+    _metric_prog = LoopProgress(
+        n_k_chunks,
+        title=f"feature-metric WFN sweep ({mode})",
+        item_name="k-chunk",
+        max_updates=10,
+        quiet_single=True,
+    ).start()
     for c0 in range(0, parents_used.size, k_chunk):
         chunk = tuple(int(p) for p in parents_used[c0:c0 + k_chunk])
         k_spec = IBZRows(chunk)
@@ -821,6 +830,8 @@ def build_feature_metric_diagonal(
             log.debug(
                 f"    [{mode} metric] {c0 + len(chunk)}/{len(parents_used)} "
                 f"parents after {time.perf_counter() - t0:.1f}s")
+        _metric_prog.step()
+    _metric_prog.finish()
 
     metric_dev = jnp.zeros(n_grid, dtype=jnp.float64)
     rho_dev = [jnp.zeros(n_grid, dtype=jnp.float64) for _ in rho_rows]

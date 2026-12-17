@@ -31,7 +31,7 @@ def main():
         f"{os.environ.get('SLURM_STEP_ID', '0')}")
     from tests.hsuite import chain
     walls, problems = chain.run_chain(root / "chain", cache_dir=None,
-                                      only=["kmeans", "kin_ion", "kin_ion_bisp"])
+                                      only=["kmeans", "onebody", "onebody_bisp"])
     assert not problems, problems
     run = root / "chain" / "run"
     import runtime

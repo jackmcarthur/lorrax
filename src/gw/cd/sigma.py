@@ -2322,7 +2322,16 @@ def compute_sigma_c_cd_omega_grid(
             if resume is not None else "(fresh)"))
     if instrument:
         _say(print_fn, started, f"LORRAX_CD_STOP_AFTER {json.dumps(stop_after)}: instrument run, no Sigma is finalized")
+    from common.progress import LoopProgress
     chi_started, chi0_calls = [None], []
+    _imag_prog = LoopProgress(
+        len(imag_chunks), title="CD imaginary-axis Sigma_c",
+        item_name="chunk", max_updates=10, quiet_single=True,
+    )
+    _real_prog = LoopProgress(
+        len(real_chunks), title="CD real-axis Sigma_c",
+        item_name="chunk", max_updates=10, quiet_single=True,
+    )
 
     def imag_step(ic, c0, c1, accs):
         t_chunk = t0 = time.monotonic()
@@ -2345,7 +2354,11 @@ def compute_sigma_c_cd_omega_grid(
         clock("contract_imag", t0)
         del W
         ledger.append(ledger_sample("imag", ic, time.monotonic() - t_chunk))
-        _say(print_fn, started, f"imaginary nodes {min(c1, n_imag)}/{n_imag} " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
+        _imag_prog.step(note=f"imag nodes {min(c1, n_imag)}/{n_imag}")
+        if ic == len(imag_chunks) - 1:
+            _imag_prog.finish()
+        log.debug(f"  CD +{time.monotonic() - started:7.1f}s imaginary nodes {min(c1, n_imag)}/{n_imag} "
+                  + json.dumps({k: round(v, 1) for k, v in timings.items()}))
         return dict(accs, acc_imag=out[0], own_imag=out[1], **dict(zip(d_keys[:1], out[2:])))
 
     def chi_real(ic):
@@ -2369,8 +2382,10 @@ def compute_sigma_c_cd_omega_grid(
             # skip FD-9 slope, batched Dyson LU, and full-zone unfold completely.
             del chi_e
             ledger.append(ledger_sample("real", ic, time.monotonic() - t_chunk))
+            _real_prog.step(note=f"real knots {min(j1, J)}/{J}")
             if ic % 10 == 0 or j1 >= J_pad:
-                _say(print_fn, started, f"real knots {min(j1, J)}/{J} " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
+                log.debug(f"  CD +{time.monotonic() - started:7.1f}s real knots {min(j1, J)}/{J} "
+                          + json.dumps({k: round(v, 1) for k, v in timings.items()}))
             return accs
         z_core = _rep(real_ry[j0:j1] + 1j * eta)
         dchi = slope_fn(chi_e, z_core, h_ry_dev)
@@ -2396,8 +2411,10 @@ def compute_sigma_c_cd_omega_grid(
         clock("contract_real", t0)
         del W, dW
         ledger.append(ledger_sample("real", ic, time.monotonic() - t_chunk))
+        _real_prog.step(note=f"real knots {min(j1, J)}/{J}")
         if ic % 10 == 0 or j1 >= J_pad:
-            _say(print_fn, started, f"real knots {min(j1, J)}/{J} " + json.dumps({k: round(v, 1) for k, v in timings.items()}))
+            log.debug(f"  CD +{time.monotonic() - started:7.1f}s real knots {min(j1, J)}/{J} "
+                      + json.dumps({k: round(v, 1) for k, v in timings.items()}))
         return dict(accs, acc_anc=anc[0], own_anc=anc[1], acc_real=res[0], own_real=res[1],
                     **dict(zip(d_keys[2:], anc[2:])), **dict(zip(d_keys[1:2], res[2:])))
 
@@ -2410,11 +2427,15 @@ def compute_sigma_c_cd_omega_grid(
                        host=dict(n_imag_chunks=len(imag_chunks), n_real_chunks=len(real_chunks), tree=ckpt_tree))
             clock("checkpoint", t0)
 
-    accs, loop_info = stream_cd_chunks(
-        imag_chunks=imag_chunks, real_chunks=real_chunks, chi_real=chi_real, join=join_fn, tail_of=tail_fn,
-        imag_step=imag_step, real_step=real_step, resume=resume, on_chunk=on_chunk, stop_after=stop_after,
-        accs=dict(acc_imag=acc_imag, own_imag=own_imag, acc_real=acc_real, own_real=own_real,
-                  acc_anc=acc_anc, own_anc=own_anc, **d_accs))
+    try:
+        accs, loop_info = stream_cd_chunks(
+            imag_chunks=imag_chunks, real_chunks=real_chunks, chi_real=chi_real, join=join_fn, tail_of=tail_fn,
+            imag_step=imag_step, real_step=real_step, resume=resume, on_chunk=on_chunk, stop_after=stop_after,
+            accs=dict(acc_imag=acc_imag, own_imag=own_imag, acc_real=acc_real, own_real=own_real,
+                      acc_anc=acc_anc, own_anc=own_anc, **d_accs))
+    finally:
+        _imag_prog.finish()
+        _real_prog.finish()
     acc_imag, own_imag, acc_real, own_real, acc_anc, own_anc = (
         accs[k] for k in ("acc_imag", "own_imag", "acc_real", "own_real", "acc_anc", "own_anc"))
     d_accs = {k: accs[k] for k in d_keys}

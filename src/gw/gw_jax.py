@@ -740,14 +740,14 @@ def _resolve_onebody_paths_for_run(config, mesh_xy):
     raw_keys = getattr(config, "raw_input_keys", frozenset()) or frozenset()
     ob_explicit = str(getattr(config.paths, "onebody_file", "") or "").strip() or None
 
-    kin_exp = ob_explicit or (
-        config.paths.kin_ion_file if "kin_ion_file" in raw_keys else None
+    kin_exp = (
+        config.paths.kin_ion_file if "kin_ion_file" in raw_keys else ob_explicit
     )
     kin_path, kin_grp = resolve_onebody_path(
         run_dir, kin_exp, component="kin_ion", legacy_name="kin_ion.h5", mesh=mesh_xy,
     )
-    pt_exp = ob_explicit or (
-        config.paths.parallel_transport_file if "parallel_transport_file" in raw_keys else None
+    pt_exp = (
+        config.paths.parallel_transport_file if "parallel_transport_file" in raw_keys else ob_explicit
     )
     pt_path, pt_grp = resolve_onebody_path(
         run_dir, pt_exp, component="parallel_transport",
@@ -765,8 +765,8 @@ def _resolve_onebody_paths_for_run(config, mesh_xy):
                 break
     if bool(getattr(config, "bispinor", False)):
         hall_cur = getattr(config.paths, "static_gauge_hall_file", None)
-        hall_exp = ob_explicit or (
-            hall_cur if "static_gauge_hall_file" in raw_keys else None
+        hall_exp = (
+            hall_cur if "static_gauge_hall_file" in raw_keys else ob_explicit
         )
         hall_path, hall_grp = resolve_onebody_path(
             run_dir, hall_exp, component="hall",
@@ -2903,7 +2903,7 @@ def _prepare_oneshot_host_staging(
                         )
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
-                    log.info(
+                    log.debug(
                         f"  [screening disk_backed_v] "
                         f"{'kept lazy disk-backed V_q (0 B preload)' if _v_already_disk else ('dropped V_q (host spill)' if _was_spill else 'dropped V_q (GPU HBM directly, 0 B D2H)')}; "
                         f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"

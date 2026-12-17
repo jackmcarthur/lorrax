@@ -592,13 +592,11 @@ import pytest
 
 
 def _deck_keys(text):
-    keys = {}
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
-        if "=" in line:
-            key, value = (part.strip() for part in line.split("=", 1))
-            keys[key] = value
-    return keys
+    import tomllib
+    from common import deck_toml
+    raw = tomllib.loads(text.format(centroids="interp_points.dat"))
+    sec, _ = deck_toml.flatten_gw_bse_toml(raw, path="deck.in", discover_centroids=False)
+    return {k: v for k, v in sec.items()}
 
 
 def test_null_decks_differ_by_the_representation_only():
@@ -607,9 +605,9 @@ def test_null_decks_differ_by_the_representation_only():
     twin = _deck_keys(chain.RESTART_DECKS["bt_twin.in"])
     null = _deck_keys(chain.RESTART_DECKS["bisp_bt_null.in"])
     ref = _deck_keys(chain.RESTART_DECKS["bisp_bt.in"])
-    assert null["bispinor_gw"] == "bare_transverse" and null["bispinor"] == "true"
-    assert null["bispinor_transverse_hartree"] == "false"
-    assert null["bispinor_transverse_exchange"] == "false"
+    assert null["bispinor_gw"] == "bare_transverse" and null["bispinor"] is True
+    assert null["bispinor_transverse_hartree"] is False
+    assert null["bispinor_transverse_exchange"] is False
     assert "bispinor_transverse_hartree" not in ref
     diff = {k for k in set(twin) | set(null) if twin.get(k) != null.get(k)}
     per_file = {"sigma_diag_file", "eqp0_file", "eqp1_file", "report_file",
@@ -619,15 +617,15 @@ def test_null_decks_differ_by_the_representation_only():
         "bispinor_transverse_hartree", "bispinor_transverse_exchange"}
     assert twin["centroids_file"] == null["centroids_file"]
     names = [name for name, _module, _argv in chain.STAGES]
-    # bt_twin reads dipole_bisp's file (the window the head authenticates).
-    assert (names.index("kin_ion") < names.index("dipole_bisp") < names.index("bt_twin")
+    # bt_twin reads onebody.h5:/kin_ion + onebody_bisp.h5:/dipole (the window the head authenticates).
+    assert (names.index("onebody") < names.index("onebody_bisp") < names.index("bt_twin")
             < names.index("bisp_bt") < names.index("bisp_bt_null") < names.index("bisp_sc"))
     # Each is a fresh tangential one-shot after another one (tmp/screening + legacy tmp/mpa cleared).
     assert all(chain._CLEAR_BEFORE[n] == ("tmp/screening", "tmp/mpa")
                for n in ("bt_twin", "bisp_bt", "bisp_bt_null"))
     for deck in ("bt_twin.in", "bisp_bt.in", "bisp_bt_null.in"):
         keys = _deck_keys(chain.RESTART_DECKS[deck])
-        dip = _deck_keys(chain.RESTART_DECKS["bisp_sc.in"])     # dipole_bisp's input file
+        dip = _deck_keys(chain.RESTART_DECKS["bisp_sc.in"])     # onebody_bisp's input file
         assert all(keys[k] == dip[k] for k in ("nval", "ncond", "number_bands",
                                                "wfn_file", "sys_dim")), deck
 
@@ -713,14 +711,11 @@ import pytest
 FIXTURE = Path(__file__).resolve().parents[1] / "hsuite" / "fixture"
 
 
-def _keys(text):
-    keys = {}
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
-        if "=" in line:
-            key, value = (part.strip() for part in line.split("=", 1))
-            keys[key] = value
-    return keys
+def _keys(path: Path):
+    from common import deck_toml
+    raw = deck_toml.load_toml_deck(str(path))
+    sec, _ = deck_toml.flatten_gw_bse_toml(raw, path=str(path), discover_centroids=False)
+    return {k: v for k, v in sec.items()}
 
 
 @pytest.fixture()
@@ -733,20 +728,20 @@ def run(tmp_path):
 
 
 def test_the_full_bse_decks_differ_from_the_bse_deck_by_the_full_bse_keys(run):
-    base = _keys((run / "gnppm.in").read_text())
-    davidson = _keys((run / "bse_full.in").read_text())
-    dense = _keys((run / "bse_full_dense.in").read_text())
+    base = _keys(run / "gnppm.in")
+    davidson = _keys(run / "bse_full.in")
+    dense = _keys(run / "bse_full_dense.in")
     assert {k: v for k, v in davidson.items() if base.get(k) != v} == {
-        "eqp_corrections": "full_bse_eqp.dat", "full_bse": "true",
+        "eqp_corrections": "full_bse_eqp.dat", "full_bse": True,
         "full_bse_solver": "davidson"}
     # the dense solve reads no iteration cap (bse_jax refuses one): the only key it drops
     assert set(base) - set(dense) == {"solver_max_iter"}
     assert {k: v for k, v in dense.items() if base.get(k) != v} == {
-        "eqp_corrections": "full_bse_eqp.dat", "full_bse": "true",
+        "eqp_corrections": "full_bse_eqp.dat", "full_bse": True,
         "full_bse_solver": "dense"}
-    exb, exb_full = (_keys((run / n).read_text()) for n in ("excited.in", "excited_full.in"))
+    exb, exb_full = (_keys(run / n) for n in ("excited.in", "excited_full.in"))
     assert {k: v for k, v in exb_full.items() if exb.get(k) != v} == {
-        "eqp_corrections": "full_bse_eqp.dat", "full_bse": "true",
+        "eqp_corrections": "full_bse_eqp.dat", "full_bse": True,
         "full_bse_solver": "davidson"}
     assert set(exb) <= set(exb_full)
 
@@ -830,7 +825,7 @@ def test_stage_order_and_rules():
             < names.index("bse_full_dense") < names.index("htransform")
             < names.index("exciton_bands") < names.index("exciton_bands_full")
             < names.index("cohsex"))
-    assert len([n for n in names if n not in chain.OPT_IN]) == 22
+    assert len([n for n in names if n not in chain.OPT_IN]) == 20
     argv = {name: a for name, _module, a in chain.STAGES}
     assert argv["exciton_bands_full"][-4:] == ["--out-prefix", "exciton_full",
                                                "--report-file", "exciton_full.out"]

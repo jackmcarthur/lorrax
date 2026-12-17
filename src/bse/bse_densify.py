@@ -3549,9 +3549,17 @@ def _interpolate_bse_data_to_grid(
 
     # A kernel without the direct term (the loader's ``need_W=False``) has no W
     # to densify and no screened head: its placeholder rides through unchanged.
+    import time as _time
+    from common.production_report import emit_milestone as _emit_milestone
+    _t_w_dens = _time.perf_counter()
     if data.get("w_loaded", True):
         W_R_fine, W_q0_precond, q0_head_ry = _densified_w()
         w_updates = {"W_q": None, "W_R": W_R_fine, "_W_q0_for_precond": W_q0_precond}
+        _emit_milestone(
+            f"Densified screened W {coarse_grid[0]}x{coarse_grid[1]}x{coarse_grid[2]} -> "
+            f"{fine_grid[0]}x{fine_grid[1]}x{fine_grid[2]} in R-space",
+            elapsed_s=_time.perf_counter() - _t_w_dens,
+        )
     else:
         q0_head_ry = 0.0
         w_updates = {"W_q": data["W_q"]}

@@ -2036,6 +2036,17 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
             estimated[key] = got
         return estimated[key]
 
+    from common.progress import LoopProgress
+    _max_iters_i = max(1, int(args.refine_iterations))
+    _desc_prog = LoopProgress(
+        _max_iters_i,
+        title="Coulomb refinement descent",
+        item_name="eval",
+        max_updates=10,
+        quiet_single=True,
+        max_interval_s=15.0,
+    ).start()
+
     def on_eval(phase: str, trial, out, dt: float) -> None:
         if t_face["evals"] == 0:
             t_face["first"] = dt
@@ -2045,6 +2056,10 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
             if len(last_eval) >= 32:
                 last_eval.pop(next(iter(last_eval)))
             last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x))
+        _ev_n = int(t_face["evals"])
+        if _ev_n <= _max_iters_i:
+            _j_val = float(getattr(out, "j_v", float("nan"))) + float(getattr(out, "j_x", 0.0))
+            _desc_prog.step(note=f"phase {phase} eval {_ev_n} (J={_j_val:.3e})")
 
     # the estimate costs an evaluation and the exact bands' sum: at every STOP_CHECK_EVERY-th accepted iterate
     accepted = [0]
@@ -2061,13 +2076,16 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-9 -> all-q@1e-9) when enabled
     # (auto on dense grids n_q >= 8 & max_iters >= 8, or explicit args.refine_two_phase=True for n_q >= 3),
     # descending with the balanced L-BFGS on J (FACE_DESCENT) and keeping L_host warm for final validation.
-    res = _face.refine_face_two_phase(
-        problem, rows, fft_grid, Rinv, tau, ctx.avec,
-        mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
-        orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=FACE_DESCENT,
-        accept_cap=accept_cap, met=met, two_phase=getattr(args, "refine_two_phase", None),
-        on_eval=on_eval,
-    )
+    try:
+        res = _face.refine_face_two_phase(
+            problem, rows, fft_grid, Rinv, tau, ctx.avec,
+            mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
+            orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=FACE_DESCENT,
+            accept_cap=accept_cap, met=met, two_phase=getattr(args, "refine_two_phase", None),
+            on_eval=on_eval,
+        )
+    finally:
+        _desc_prog.finish()
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(

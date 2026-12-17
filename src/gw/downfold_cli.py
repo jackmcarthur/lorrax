@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "-i", "--input",
-        help="the downfold input file (a [downfold] section)",
+        help="Input deck (lorrax.in [downfold] table or standalone downfold.in)",
     )
     p.add_argument(
         "--report-file",

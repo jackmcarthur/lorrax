@@ -115,10 +115,14 @@ def _format_progress(
         digits = len(str(num_steps))
         item = _clean_item(item_name)
         body = f"{item} {step:{digits}d} / {num_steps} · {tail}"
-    return (
-        " " * _DETAIL_INDENT
-        + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
-    )
+    prefix = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] "
+    line = prefix + body
+    if len(line) > 92 and note:
+        avail = 92 - len(prefix) - len(f" · {tail}")
+        if avail >= 8:
+            clean_note = _clean_item(note)[:avail - 3].rstrip() + "..."
+            line = prefix + f"{clean_note} · {tail}"
+    return line
 
 
 def _format_detail_lines(details: Sequence[str | tuple[str, str]]) -> list[str]:
@@ -170,6 +174,7 @@ class LoopProgress:
         max_updates: int = 10, bar_width: int = 10,
         enabled: bool | None = None,
         quiet_single: bool = False,
+        max_interval_s: float | None = 20.0,
     ):
         self.num_steps = int(num_steps)
         self.title = _clean_item(title)
@@ -181,9 +186,15 @@ class LoopProgress:
         self.bar_width = bar_width
         self.enabled = (jax.process_index() == 0) if enabled is None else bool(enabled)
         self.quiet_single = bool(quiet_single)
+        self._max_interval_s = (
+            float(max_interval_s)
+            if (max_interval_s is not None and float(max_interval_s) > 0.0)
+            else None
+        )
         self._mask = _milestone_mask(self.num_steps, max_updates)
         self._current = 0
         self._start: float | None = None
+        self._last_emit: float | None = None
         self._repeat = False
         self._bar_shown = False
 
@@ -197,6 +208,7 @@ class LoopProgress:
         """Begin timing (and print the opening card header for multi-step loops)."""
         if self._start is None:
             self._start = time.time()
+            self._last_emit = self._start
             self._repeat = _repeated_loop(self.title)
             if self.enabled and self.num_steps > 1:
                 self._bar_shown = True
@@ -224,22 +236,33 @@ class LoopProgress:
             self.start()
         previous = self._current
         self._current += count
-        milestone = (
+        # Deterministic step-mask milestone drives collective stage_wait across all ranks.
+        mask_milestone = (
             self._current <= self.num_steps
             and (self._mask[self._current] if count == 1 else
                  np.any(self._mask[previous + 1:self._current + 1])))
-        if milestone and wait is not None:
+        if mask_milestone and wait is not None:
             from common.timing import stage_wait
             stage_wait(wait)
-        if self.enabled and milestone and self.num_steps > 1:
-            elapsed = time.time() - self._start
-            line = _format_progress(
-                self._current, self.num_steps, elapsed,
-                self.title, self.item_name, self.bar_width, note=note)
-            if not self._repeat or self._current == self.num_steps:
-                _say(line, phase="bar")
-            else:
-                _LOG.info(line)          # untagged: the rank stream only
+        if self.enabled and self.num_steps > 1 and self._current <= self.num_steps:
+            now = time.time()
+            time_due = (
+                not mask_milestone
+                and self._max_interval_s is not None
+                and self._last_emit is not None
+                and self._current < self.num_steps
+                and (now - self._last_emit) >= self._max_interval_s
+            )
+            if mask_milestone or time_due:
+                self._last_emit = now
+                elapsed = now - self._start
+                line = _format_progress(
+                    self._current, self.num_steps, elapsed,
+                    self.title, self.item_name, self.bar_width, note=note)
+                if not self._repeat or self._current == self.num_steps:
+                    _say(line, phase="bar")
+                else:
+                    _LOG.info(line)          # untagged: the rank stream only
 
     def finish(self, *, details: Sequence[str | tuple[str, str]] = ()):
         """Print the closing ``Completed`` milestone line and optional details."""
@@ -282,6 +305,7 @@ class DavidsonProgress:
         max_updates: int = 10,
         bar_width: int = 10,
         enabled: bool | None = None,
+        max_interval_s: float | None = 20.0,
     ):
         self.n_eig = max(1, int(n_eig))
         self.max_iter = max(1, int(max_iter))
@@ -293,7 +317,13 @@ class DavidsonProgress:
         self.max_updates = max(2, int(max_updates))
         self.bar_width = int(bar_width)
         self.enabled = (jax.process_index() == 0) if enabled is None else bool(enabled)
+        self._max_interval_s = (
+            float(max_interval_s)
+            if (max_interval_s is not None and float(max_interval_s) > 0.0)
+            else None
+        )
         self._start: float | None = None
+        self._last_emit: float | None = None
         self._initial_res: float | None = None
         self._last_iter: int = 0
         self._last_conv: int = -1
@@ -305,6 +335,7 @@ class DavidsonProgress:
         """Emit the opening ``Starting`` line."""
         if self._start is None:
             self._start = time.time()
+            self._last_emit = self._start
             if self.enabled:
                 self._bar_shown = True
                 noun = "eigenstate" if self.n_eig == 1 else "eigenstates"
@@ -344,15 +375,23 @@ class DavidsonProgress:
         if it <= self._last_iter:
             return
         done = (conv >= self.n_eig) or (it >= self.max_iter) or (st is not None and st != 0)
-        # Emit on iter 1, completion, milestone convergence jumps, or stride.
+        now = time.time()
+        time_due = (
+            self._max_interval_s is not None
+            and self._last_emit is not None
+            and (now - self._last_emit) >= self._max_interval_s
+        )
+        # Emit on iter 1, completion, milestone convergence jumps, stride, or elapsed timeout.
         should_emit = (
             it == 1
             or done
+            or time_due
             or (conv > self._last_conv and self._emitted < self.max_updates)
             or (it - self._last_iter >= self._stride and self._emitted < self.max_updates + 2)
         )
         if not should_emit:
             return
+        self._last_emit = now
         frac = self._fraction(conv, res, done)
         pct = int(round(100.0 * frac))
         filled = min(max(int(round(self.bar_width * frac)), 0), self.bar_width)

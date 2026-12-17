@@ -1804,15 +1804,18 @@ class _ProgressReporter:
         total_bytes: int,
         log_file: str | os.PathLike[str] | None = None,
         bar_width: int = 20,
+        max_interval_s: float = 20.0,
     ) -> None:
         self.enabled = bool(enabled)
         self.total_items = max(1, int(total_items))
         self.item_label = str(item_label)
         self.total_bytes = max(1, int(total_bytes))
         self.bar_width = int(bar_width)
+        self.max_interval_s = float(max_interval_s)
         self._is_tty = bool(self.enabled and getattr(sys.stdout, "isatty", lambda: False)())
         self._t0 = time.monotonic()
         self._last_tty_t = 0.0
+        self._last_log_t = self._t0
         self._last_pct_emitted = -1
         self._tty_active = False
         self._last_tty_len = 0
@@ -1861,6 +1864,7 @@ class _ProgressReporter:
         backend: str,
         mpi_size: int,
         stripe_info: tuple[int, int] | None = None,
+        unit_label: str = "rank",
     ) -> None:
         if not self.enabled:
             return
@@ -1888,7 +1892,7 @@ class _ProgressReporter:
             f"  lustre={stripe_info[0]}x{stripe_info[1] >> 20}MiB"
             if stripe_info is not None else ""
         )
-        rank_word = "rank" if mpi_size == 1 else "ranks"
+        rank_word = unit_label if mpi_size == 1 else f"{unit_label}s"
         lines = [
             f"[qe2wfn] {meta.save_dir} ({save_format}) -> {out_path}",
             f"         kpts={meta.nrk}  bands={meta.mnband}  ng={ng:,}  ngktot={ngktot:,}  "
@@ -1950,13 +1954,20 @@ class _ProgressReporter:
 
         # Clean periodic timestamped lines for non-TTY stdout or --log-file (zero \r).
         bucket = (pct // 10) * 10
+        time_due = (
+            self.max_interval_s > 0.0
+            and 0 < done < self.total_items
+            and (now - self._last_log_t) >= self.max_interval_s
+        )
         should_log = (
             force
             or (done >= self.total_items and self._last_pct_emitted < 100)
             or (bucket >= 10 and bucket > self._last_pct_emitted)
+            or time_due
         )
         if should_log:
-            self._last_pct_emitted = 100 if done >= self.total_items else bucket
+            self._last_pct_emitted = 100 if done >= self.total_items else max(self._last_pct_emitted, bucket)
+            self._last_log_t = now
             ts = time.strftime("%H:%M:%S", time.localtime())
             line = f"         [{ts}] {core}"
             if not self._is_tty:
@@ -2865,6 +2876,7 @@ def _convert_posix_direct(
             backend="posix-direct",
             mpi_size=n_workers,
             stripe_info=stripe_info,
+            unit_label=("worker" if use_mp_pool else "rank"),
         )
 
         try:

@@ -7,7 +7,6 @@ Pure-CPU, zero-GPU regression guard for Bug #3 (retired 1.0 deck keys in
 """
 from __future__ import annotations
 
-import configparser
 from pathlib import Path
 
 import h5py
@@ -21,10 +20,6 @@ from tests.hsuite import chain
 
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLES_DIR = REPO / "examples"
-
-
-def _strip_kpoints(text: str) -> str:
-    return text.split("K_POINTS", 1)[0]
 
 
 def _validate_gw_and_bse_deck(deck_path: Path) -> None:
@@ -69,10 +64,13 @@ def test_hsuite_chain_decks_have_no_retired_keys_or_values(tmp_path):
     assert {p.name for p in deck_files} == expected_names
 
     for deck_path in deck_files:
-        cp = configparser.ConfigParser()
-        cp.read_string(_strip_kpoints(deck_path.read_text(encoding="utf-8")))
-        assert "cohsex" in cp, f"{deck_path.name} missing [cohsex] section"
-        sec = cp["cohsex"]
+        text = deck_path.read_text(encoding="utf-8")
+        assert deck_toml.is_toml_deck(str(deck_path), text), (
+            f"{deck_path.name} must be canonical 1.0 TOML (no legacy [cohsex] INI)"
+        )
+        assert "[cohsex]" not in text.lower(), f"{deck_path.name} still carries legacy [cohsex]"
+        raw = deck_toml.load_toml_deck(str(deck_path))
+        sec, _meta = deck_toml.flatten_gw_bse_toml(raw, path=str(deck_path))
         renames.refuse_old_deck_keys("gw", sec)
         renames.refuse_old_deck_values("gw", dict(sec.items()))
         _validate_gw_and_bse_deck(deck_path)
@@ -84,12 +82,39 @@ def test_hsuite_chain_stage_cli_flags_have_no_retired_flags():
         assert not bad, f"stage {name} ({module}) passes retired CLI flags: {bad}"
 
 
+def test_hsuite_chain_uses_onebody_and_loads_legacy_references():
+    stage_mods = {name: mod for name, mod, _ in chain.STAGES}
+    assert stage_mods["onebody"] == "psp.get_onebody_mtxels"
+    assert stage_mods["onebody_bisp"] == "psp.get_onebody_mtxels"
+    assert stage_mods["na_onebody"] == "psp.get_onebody_mtxels"
+    for legacy_name in ("kin_ion", "dipole", "kin_ion_bisp", "dipole_bisp", "na_dipole"):
+        assert legacy_name not in stage_mods
+
+    ob_ref = chain._load("onebody")
+    assert ob_ref is not None
+    assert "onebody.h5:kin_ion/kin_ion" in ob_ref
+    assert "onebody.h5:dipole/dipole_cart" in ob_ref
+    assert "onebody.h5:lorrax_io_committed" in ob_ref
+
+    obb_ref = chain._load("onebody_bisp")
+    assert obb_ref is not None
+    assert "onebody_bisp.h5:kin_ion/kin_ion" in obb_ref
+    assert "onebody_bisp.h5:dipole/dipole_cart" in obb_ref
+
+    na_ref = chain._load("na_onebody")
+    assert na_ref is not None
+    assert "onebody.h5:dipole/dipole_cart" in na_ref
+
+
 # ---------------------------------------------------------------------------
-# (b) chain.compare() symmetric H5_UNCOMPARED filtering for :qp_rotations/
+# (b) chain.compare() :qp_rotations/ comparison & legacy-reference fallback
 # ---------------------------------------------------------------------------
 
 def test_hsuite_compare_ignores_qp_rotations_across_gw_references():
-    assert ":qp_rotations/" in chain.H5_UNCOMPARED
+    # :qp_rotations/ is no longer unconditionally excluded: it is optional only
+    # when comparing against pre-1.0 reference archives that predate it.
+    assert ":qp_rotations/" not in chain.H5_UNCOMPARED
+    assert ":qp_rotations/" in chain.H5_LEGACY_OPTIONAL
     assert "_w.h5:line_charge_" in chain.H5_UNCOMPARED
 
     gw_sigma_stages = (
@@ -138,14 +163,30 @@ def test_hsuite_compare_symmetric_filtering_still_catches_real_drift_and_extras(
         "gnppm_sigma.h5:hartree_kij_ev": hartree.copy(),
         "gnppm_sigma.h5:lorrax_io_committed": np.array([1], dtype=np.int32),
     }
-    # 1. Extra :qp_rotations/* in got, absent in ref -> clean pass
+    # 1. Extra :qp_rotations/* in got, absent in pre-1.0 ref -> clean pass
     assert chain.compare("gnppm", got, ref) == []
 
-    # 2. Symmetric: :qp_rotations/* in ref (different shape/value or absent in got) -> clean pass
-    ref_with_qprot = dict(ref)
-    ref_with_qprot["gnppm_sigma.h5:qp_rotations/U_mnk"] = np.zeros((2, 3, 3), dtype=np.complex128)
-    ref_with_qprot["gnppm_sigma.h5:qp_rotations/legacy_only"] = np.array([42], dtype=np.int64)
-    assert chain.compare("gnppm", got, ref_with_qprot) == []
+    # 2. Post-1.0 ref WITH :qp_rotations/*: gauge-rotated unitary U passes; drift/non-unitary fails!
+    ref_10 = {k: np.array(v, copy=True) for k, v in got.items()}
+    assert chain.compare("gnppm", got, ref_10) == []
+
+    # Phase gauge change on U_mnk is allowed
+    got_phase = {k: np.array(v, copy=True) for k, v in got.items()}
+    phases = np.diag([np.exp(0.7j), np.exp(-1.1j), np.exp(2.3j)])
+    got_phase["gnppm_sigma.h5:qp_rotations/U_mnk"][0] = got_phase["gnppm_sigma.h5:qp_rotations/U_mnk"][0] @ phases
+    assert chain.compare("gnppm", got_phase, ref_10) == []
+
+    # Non-unitary U_mnk is caught
+    got_bad_u = {k: np.array(v, copy=True) for k, v in got.items()}
+    got_bad_u["gnppm_sigma.h5:qp_rotations/U_mnk"][0, 0, 0] = 2.0
+    u_probs = chain.compare("gnppm", got_bad_u, ref_10)
+    assert any("unitarity defect" in p for p in u_probs), u_probs
+
+    # Drifted E_qp_nk_rydberg is caught when ref carries :qp_rotations/
+    got_bad_e = {k: np.array(v, copy=True) for k, v in got.items()}
+    got_bad_e["gnppm_sigma.h5:qp_rotations/E_qp_nk_rydberg"][0, 1] += 0.01
+    e_probs = chain.compare("gnppm", got_bad_e, ref_10)
+    assert any("E_qp_nk_rydberg" in p and "|diff|" in p for p in e_probs), e_probs
 
     # 3. Real drift in a compared sigma dataset -> caught
     drifted = {k: np.array(v, copy=True) for k, v in got.items()}
@@ -206,3 +247,31 @@ def test_examples_lorrax_in_decks_parse_cleanly_without_retired_keys():
             if tbl_name in raw:
                 out = extractor(str(deck_path))
                 assert isinstance(out, dict)
+
+
+def test_resolve_onebody_paths_honors_explicit_kin_ion_override(tmp_path):
+    """Mixed bundle: explicit [expert] kin_ion_file overrides [gw] onebody_file (bt_twin / na)."""
+    from gw import gw_jax
+
+    # Create valid minimal onebody.h5 (kin_ion + dipole) and onebody_bisp.h5 (kin_ion + dipole)
+    for fname in ("onebody.h5", "onebody_bisp.h5"):
+        with h5py.File(tmp_path / fname, "w") as h5:
+            h5.create_dataset("lorrax_io_committed", data=np.array([1], dtype=np.int32))
+            h5.attrs["onebody_components"] = "kin_ion,dipole"
+            kg = h5.create_group("kin_ion")
+            kg.create_dataset("kin_ion", data=np.zeros((1, 2, 2), dtype=np.complex128))
+            dg = h5.create_group("dipole")
+            dg.create_dataset("dipole_cart", data=np.zeros((3, 1, 2, 2), dtype=np.complex128))
+
+    (tmp_path / "interp_points.dat").write_text("0.0 0.0 0.0\n", encoding="utf-8")
+    bt_deck = tmp_path / "bt_twin.in"
+    bt_deck.write_text(
+        chain.RESTART_DECKS["bt_twin.in"].format(centroids="interp_points.dat"),
+        encoding="utf-8",
+    )
+    cfg = LorraxConfig.from_input_file(
+        str(bt_deck), resolve_hardware=False, print_fn=lambda *_: None,
+    )
+    resolved = gw_jax._resolve_onebody_paths_for_run(cfg, mesh_xy=None)
+    assert Path(resolved.paths.kin_ion_file).name == "onebody.h5"
+    assert Path(resolved.paths.onebody_file).name == "onebody_bisp.h5"

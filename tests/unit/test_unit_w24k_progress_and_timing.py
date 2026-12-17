@@ -624,3 +624,81 @@ def test_choose_sigma_pole_slabs_clamps_target_k_to_local_rows():
             budget_bytes=1.0,  # forces avail=1.0 -> raw ceil would be > 1000
         )
     assert captured_target == [8], f"Expected target_k clamped to local_rows=8, got {captured_target}"
+
+
+def test_loop_progress_time_interval_emits_between_mask_milestones(caplog):
+    """Slow loops emit framed progress bars at max_interval_s between step-mask milestones."""
+    import logging
+    from common.progress import LoopProgress
+
+    fake_clock = [1000.0]
+
+    def _fake_time():
+        return fake_clock[0]
+
+    with (
+        patch("common.progress.time.time", side_effect=_fake_time),
+        caplog.at_level(logging.INFO, logger="lorrax.progress"),
+    ):
+        prog = LoopProgress(
+            100, title="slow sweep", item_name="q-point",
+            max_updates=5, enabled=True, max_interval_s=20.0,
+        ).start()
+        for step in range(1, 26):
+            fake_clock[0] += 10.0  # 10 s/step -> fires every 2 steps between mask hits
+            prog.step()
+        prog.finish()
+
+    bars = [
+        r.getMessage() for r in caplog.records
+        if (getattr(r, "lorrax", None) or {}).get("block") == "progress"
+        and (getattr(r, "lorrax", None) or {}).get("phase") == "bar"
+    ]
+    # Mask alone for 100 steps / max_updates=5 only hits step 1 and 26 in [1..25];
+    # time-interval fallback must add intermediate updates every ~20 s.
+    assert len(bars) >= 10, f"expected >= 10 bars with 20s interval over 250s, got {len(bars)}"
+    assert all(len(b) <= 92 for b in bars)
+
+
+def test_qe2wfn_progress_reporter_time_fallback_and_worker_label(tmp_path, capsys):
+    """qe2wfn _ProgressReporter prints 'workers' for mp pool and respects max_interval_s."""
+    from file_io import qe2wfn
+    from file_io.qe2wfn import _ProgressReporter
+
+    qe2wfn._load_deps()
+
+    meta = types.SimpleNamespace(
+        save_dir=tmp_path,
+        nrk=100,
+        mnband=10,
+        nspin=1,
+        nspinor=1,
+        flavor=2,
+        gamma_only=False,
+        kgrid=np.array([4, 4, 1], dtype=np.int32),
+        sym_time_rev=np.zeros(1, dtype=np.int32),
+        ntran=1,
+        functional="PBE",
+        xc_extensions=(),
+        hybrid=None,
+    )
+    fake_mono = [100.0]
+    with patch("file_io.qe2wfn.time.monotonic", side_effect=lambda: fake_mono[0]):
+        with _ProgressReporter(
+            enabled=True, total_items=100, item_label="kpts",
+            total_bytes=1_000_000_000, max_interval_s=20.0,
+        ) as rep:
+            rep._is_tty = False
+            rep.header(
+                meta=meta, save_format="hdf5", out_path=tmp_path / "WFN.h5",
+                ng=100, ngktot=1000, coeffs_bytes=1_000_000_000,
+                backend="posix-direct", mpi_size=4, unit_label="worker",
+            )
+            fake_mono[0] = 125.0
+            rep.update(3)  # 3% < 10% bucket, but 25s >= 20s -> must emit
+            fake_mono[0] = 150.0
+            rep.update(100)
+    out = capsys.readouterr().out
+    assert "(4 workers)" in out
+    assert "(3/100 kpts" in out
+    assert "(100/100 kpts" in out
