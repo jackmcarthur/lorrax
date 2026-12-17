@@ -427,7 +427,7 @@ def test_legacy_io_callback_retired_and_streaming_restore_wired():
         n_pc=2, ns=2, b=16, ngk_l=200_000, nb_tot=5_000, psi_source="host")
     assert w_host[0] <= w_res[0]
 
-    # _contract_v_face_1q_host must use restore_q_host_spill_streaming (not restore_q_host_spill).
+    # _contract_v_face_1q_host must use streaming restore (directly or via QStore.materialize_device).
     src_1q = inspect.getsource(zmb.ZetaG._contract_v_face_1q_host)
-    assert "restore_q_host_spill_streaming(" in src_1q
+    assert ("restore_q_host_spill_streaming(" in src_1q) or ("materialize_device(" in src_1q)
     assert "restore_q_host_spill(" not in src_1q

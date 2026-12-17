@@ -2116,35 +2116,40 @@ def _count_invalid_qhost_spills(
     n_invalid_q = np.zeros(nq_h, dtype=np.int64)
     if nq_h <= 0:
         return n_total_q, n_invalid_q
-    for q, (om_slot, val_slot) in _coll.iter_q_spill_slots(omega_q, valid_mask_q, flush_in=True):
-        q_tasks: list[tuple[np.ndarray, np.ndarray | None]] = []
-        q_bytes = 0
-        for dev, om_buf in om_slot.items():
-            om_arr = np.asarray(om_buf)
-            val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
-            q_bytes += int(om_arr.nbytes) + (0 if val_arr is None else int(val_arr.nbytes))
-            for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
-                q_tasks.append((
-                    om_arr[sl] if sl else om_arr,
-                    (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
-                ))
-        nw = (
-            max(1, min(int(max_workers), len(q_tasks)))
-            if max_workers is not None
-            else _cpu_pool_workers(len(q_tasks) * nq_h, q_bytes * nq_h)
-        )
-        results = _coll._host_pool_map(
-            lambda t: _count_invalid_qhost_chunk(t[0], t[1]),
-            q_tasks,
-            workers=nw,
-        )
-        nt_q = ni_q = 0
-        for nt_c, ni_c in results:
-            nt_q += nt_c
-            ni_q += ni_c
-        n_total_q[q] = nt_q
-        n_invalid_q[q] = ni_q
-        del om_slot, val_slot
+    try:
+        for q, (om_slot, val_slot) in _coll.iter_q_spill_slots(omega_q, valid_mask_q, flush_in=True):
+            q_tasks: list[tuple[np.ndarray, np.ndarray | None]] = []
+            q_bytes = 0
+            for dev, om_buf in om_slot.items():
+                om_arr = np.asarray(om_buf)
+                val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+                q_bytes += int(om_arr.nbytes) + (0 if val_arr is None else int(val_arr.nbytes))
+                for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                    q_tasks.append((
+                        om_arr[sl] if sl else om_arr,
+                        (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
+                    ))
+            nw = (
+                max(1, min(int(max_workers), len(q_tasks)))
+                if max_workers is not None
+                else _cpu_pool_workers(len(q_tasks) * nq_h, q_bytes * nq_h)
+            )
+            results = _coll._host_pool_map(
+                lambda t: _count_invalid_qhost_chunk(t[0], t[1]),
+                q_tasks,
+                workers=nw,
+            )
+            nt_q = ni_q = 0
+            for nt_c, ni_c in results:
+                nt_q += nt_c
+                ni_q += ni_c
+            n_total_q[q] = nt_q
+            n_invalid_q[q] = ni_q
+            del om_slot, val_slot
+    except RuntimeError as exc:
+        if "QHostSpill slot" in str(exc) and "Omega_q" not in str(exc):
+            raise RuntimeError(f"Omega_q {exc}") from exc
+        raise
     return n_total_q, n_invalid_q
 
 
@@ -2248,30 +2253,40 @@ def _mask_live_poles_qhost_spills(
     batch_bytes: int = _PPM_CPU_BATCH_BYTES,
     max_workers: int | None = None,
 ) -> None:
-    """Unified threaded, 1-slot-prefetched live-pole masking over ``QHostSpill`` & ``QDiskSpill``.
+    """Unified threaded, 1-slot-prefetched live-pole masking over :class:`QStore` (host & disk).
 
-    Preserves zero-copy in-place masking on clean/writeable RAM ``QHostSpill`` shards
+    Preserves zero-copy in-place masking on clean/writeable RAM host shards
     when ``consume_ppm=True``, selective copy on dirty read-only shards, and O(1 slot)
-    streaming with 1-slot prefetch on ``QDiskSpill``.
+    streaming with 1-slot prefetch on disk-backed stores.
     """
     from common import collectives as _coll
+    from common.q_store import QStoreBase, wrap_q_store
     from .mpa.sigma import _cpu_pool_workers
+    from .mpa.sigma_pole_source import _iter_q_store_slots
 
-    del batch_bytes  # Strictly 1-q streaming keeps RAM O(1 slot) for both RAM and disk spills.
-    nq_h = int(omega_q.shape[0])
+    del batch_bytes  # Strictly 1-q streaming keeps RAM O(1 slot) for both RAM and disk stores.
+    om_in = wrap_q_store(omega_q)
+    b_in = wrap_q_store(b_q)
+    d_in = None if b_odd_q is None else wrap_q_store(b_odd_q)
+    val_in = None if valid_mask_q is None else wrap_q_store(valid_mask_q)
+    om_out = wrap_q_store(om_out_host)
+    b_out = wrap_q_store(b_out_host)
+    d_out = None if d_out_host is None else wrap_q_store(d_out_host)
+
+    nq_h = int(om_in.n_q)
     if nq_h <= 0:
         return
-    has_valid_mask = valid_mask_q is not None
-    has_odd = b_odd_q is not None
+    has_valid_mask = val_in is not None
+    has_odd = d_in is not None
     keep_inv = bool(keep_invalid)
     need_val = has_valid_mask and (not keep_inv)
-    can_mutate_in = bool(consume_ppm or _coll.is_disk_spill(omega_q))
-    can_mutate_b = bool(consume_ppm or _coll.is_disk_spill(b_q))
-    can_mutate_d = bool(consume_ppm or (b_odd_q is not None and _coll.is_disk_spill(b_odd_q)))
+    can_mutate_in = bool(consume_ppm or om_in.tier == "disk")
+    can_mutate_b = bool(consume_ppm or b_in.tier == "disk")
+    can_mutate_d = bool(consume_ppm or (d_in is not None and d_in.tier == "disk"))
     out_is_disk = (
-        _coll.is_disk_spill(om_out_host)
-        or _coll.is_disk_spill(b_out_host)
-        or (d_out_host is not None and _coll.is_disk_spill(d_out_host))
+        om_out.tier == "disk"
+        or b_out.tier == "disk"
+        or (d_out is not None and d_out.tier == "disk")
     )
 
     def _run_map(fn, items, approx_bytes: int = 0):
@@ -2286,8 +2301,9 @@ def _mask_live_poles_qhost_spills(
 
     loop_err: BaseException | None = None
     try:
-        for q, (om_slot, b_slot, d_slot, val_slot) in _coll.iter_q_spill_slots(
-            omega_q, b_q, b_odd_q, (valid_mask_q if need_val else None), flush_in=True,
+        for q, (om_slot, b_slot, d_slot, val_slot) in _iter_q_store_slots(
+            om_in, b_in, d_in, (val_in if need_val else None),
+            flush_in=True, names=("Omega_q", "B_q", "B_odd_q", "valid_mask_q"),
         ):
             q_bytes = 0
             if can_mutate_in and can_mutate_b and (not has_odd or can_mutate_d):
@@ -2399,32 +2415,38 @@ def _mask_live_poles_qhost_spills(
                         ),
                         copy_tasks, q_bytes,
                     )
-            om_out_host.put_slot_host(q, om_out_map)
-            b_out_host.put_slot_host(q, b_out_map)
-            if has_odd and d_out_host is not None:
-                d_out_host.put_slot_host(q, d_out_map)
-            if consume_ppm and has_valid_mask and _coll.is_q_spill(valid_mask_q):
-                valid_mask_q.release_slot(q)
+            om_out.put_host(q, om_out_map)
+            b_out.put_host(q, b_out_map)
+            if has_odd and d_out is not None:
+                d_out.put_host(q, d_out_map)
+            if consume_ppm and val_in is not None and not val_in.is_resident:
+                val_in.release_slot(q)
             del om_slot, b_slot, d_slot, val_slot, om_out_map, b_out_map, d_out_map
     except BaseException as exc:  # noqa: BLE001
         loop_err = exc
         raise
     finally:
-        for _dst in (om_out_host, b_out_host, d_out_host):
-            if _dst is None:
+        for _dst in (om_out, b_out, d_out):
+            if _dst is None or _dst.tier != "disk":
                 continue
-            if _coll.is_disk_spill(_dst):
-                try:
-                    _dst.flush(agree=False)
-                except BaseException as fl_exc:  # noqa: BLE001
-                    if hasattr(_dst, "record_io_error"):
-                        _dst.record_io_error(fl_exc)
-                _dst.agree_io("flush", context_error=loop_err)
+            try:
+                _dst.flush(agree=False)
+            except BaseException as fl_exc:  # noqa: BLE001
+                if hasattr(_dst.raw, "record_io_error"):
+                    _dst.raw.record_io_error(fl_exc)
+            _dst.raw.agree_io("flush", context_error=loop_err)
     if consume_ppm and not out_is_disk:
-        om_out_host.dtype = np.dtype(np.float64)
-        b_out_host.dtype = np.dtype(np.complex128)
-        if has_odd and d_out_host is not None:
-            d_out_host.dtype = np.dtype(np.complex128)
+        for _st, _orig, _dt in (
+            (om_out, om_out_host, np.dtype(np.float64)),
+            (b_out, b_out_host, np.dtype(np.complex128)),
+            (d_out, d_out_host, np.dtype(np.complex128)),
+        ):
+            if _st is None:
+                continue
+            if hasattr(_st.raw, "dtype"):
+                _st.raw.dtype = _dt
+            if isinstance(_orig, QStoreBase):
+                _orig._dtype = _dt
 
 
 _mask_live_poles_qdisk_spills = _mask_live_poles_qhost_spills
@@ -2455,6 +2477,8 @@ def compute_sigma_c_ppm_omega_grid(
     coarse_windows_ev=None,
     e_eval_ev=None,
     _force_pole_slabs: int | None = None,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> SigmaOmegaResult:
     """Compute GN/HL-PPM Sigma_c through the shared MPA dynamic route.
 
@@ -2551,6 +2575,20 @@ def compute_sigma_c_ppm_omega_grid(
     assert_gapped_occupations_for_ppm(occ_full, print_fn=print_fn)
     from common import collectives as _coll
     _is_shared_pole_ppm = getattr(ppm, "shared_omega_ry", None) is not None
+    _is_accel_mesh = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+    if stage_plan is not None:
+        _entry_room_bytes = int(stage_plan.entry_room_bytes)
+    elif room_bytes is not None:
+        _entry_room_bytes = int(room_bytes)
+    elif (
+        _is_shared_pole_ppm
+        and _is_accel_mesh
+        and isinstance(getattr(ppm, "shared_B_poles", None), (list, tuple))
+    ):
+        from common.stage_plan import plan_stage_memory
+        _entry_room_bytes = int(plan_stage_memory("ppm_sigma", mesh_xy=mesh_xy).entry_room_bytes)
+    else:
+        _entry_room_bytes = None
     _disk_pole_store = getattr(ppm, "disk_pole_store", None)
     _is_host_staged_ppm = (
         (not _is_shared_pole_ppm)
@@ -2943,67 +2981,67 @@ def compute_sigma_c_ppm_omega_grid(
                 f"invalid policy={invalid_mode}"
             )
         else:
-            # Mask live poles directly on CPU when all host-staged fields are QSpillBase
+            # Mask live poles directly on CPU when all staged fields are non-legacy QStores
             # with matching shardings (zero GPU round-trip / zero PCIe); fall back to 1-q
-            # GPU masking for HostSpill or mismatched shardings.
+            # GPU masking for legacy HostSpill or mismatched shardings.
+            from common.q_store import wrap_q_store
+            from common.q_sweep import allocate_q_spill_output, staged_q_sweep
+
             has_odd = ppm.B_odd_q is not None
-            _out_sharding = getattr(ppm.Omega_q, "sharding", None)
+            om_src_st = wrap_q_store(ppm.Omega_q, mesh_xy=mesh_xy)
+            b_src_st = wrap_q_store(ppm.B_q, mesh_xy=mesh_xy)
+            val_src_st = None if not has_valid_mask else wrap_q_store(ppm.valid_mask_q, mesh_xy=mesh_xy)
+            d_src_st = None if not has_odd else wrap_q_store(ppm.B_odd_q, mesh_xy=mesh_xy)
+            _out_sharding = om_src_st.sharding
             if _out_sharding is None:
                 _out_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
-            _mask_srcs = [
-                s for s in (
-                    ppm.Omega_q,
-                    ppm.B_q,
-                    ppm.valid_mask_q if has_valid_mask else None,
-                    ppm.B_odd_q if has_odd else None,
-                )
-                if s is not None
-            ]
+            _mask_srcs = [s for s in (om_src_st, b_src_st, val_src_st, d_src_st) if s is not None]
             _cpu_mask_qspill = all(
-                _coll.is_q_spill(s) and getattr(s, "sharding", None) == _out_sharding
+                (not s.is_resident)
+                and getattr(s, "_legacy_host_spill", None) is None
+                and s.sharding == _out_sharding
                 for s in _mask_srcs
             )
             _owned_live_spills: list = []
 
-            from common.q_sweep import (
-                allocate_q_spill_output, is_writable_q_spill, staged_q_sweep,
-            )
-
             def _resolve_live_pole_dst(src, dt, tag: str):
                 can_reuse = (
                     consume_ppm
-                    and is_writable_q_spill(src)
-                    and getattr(src, "sharding", None) == _out_sharding
+                    and src.writable
+                    and (not src.is_resident)
+                    and getattr(src, "_legacy_host_spill", None) is None
+                    and src.sharding == _out_sharding
                 )
                 if can_reuse:
                     return src
                 dst = allocate_q_spill_output(
                     src.shape, dt, _out_sharding,
-                    force_disk=_coll.is_disk_spill(src),
+                    tier=("disk" if src.tier == "disk" else "host"),
                     source_hint=(src, getattr(meta, "tmp_dir", None)),
                     tag=tag,
+                    as_q_store=True,
                 )
                 _owned_live_spills.append(dst)
                 return dst
 
-            om_out_host = b_out_host = d_out_host = None
+            om_out_st = b_out_st = d_out_st = None
             try:
-                om_out_host = _resolve_live_pole_dst(ppm.Omega_q, np.float64, "ppm_om_live")
-                b_out_host = _resolve_live_pole_dst(ppm.B_q, np.complex128, "ppm_b_live")
-                d_out_host = (
+                om_out_st = _resolve_live_pole_dst(om_src_st, np.float64, "ppm_om_live")
+                b_out_st = _resolve_live_pole_dst(b_src_st, np.complex128, "ppm_b_live")
+                d_out_st = (
                     None if not has_odd
-                    else _resolve_live_pole_dst(ppm.B_odd_q, np.complex128, "ppm_bodd_live")
+                    else _resolve_live_pole_dst(d_src_st, np.complex128, "ppm_bodd_live")
                 )
                 with timing.section("sigma.mask_live_poles"):
                     if _cpu_mask_qspill:
                         _mask_live_poles_qhost_spills(
-                            ppm.Omega_q,
-                            ppm.B_q,
-                            ppm.B_odd_q if has_odd else None,
-                            ppm.valid_mask_q if has_valid_mask else None,
-                            om_out_host,
-                            b_out_host,
-                            d_out_host,
+                            om_src_st,
+                            b_src_st,
+                            d_src_st,
+                            val_src_st,
+                            om_out_st,
+                            b_out_st,
+                            d_out_st,
                             keep_invalid=bool(keep_invalid),
                             consume_ppm=bool(consume_ppm),
                         )
@@ -3042,26 +3080,21 @@ def compute_sigma_c_ppm_omega_grid(
 
                         staged_q_sweep(
                             range(nq_h), mesh_xy=mesh_xy, batch_q=1,
-                            inputs=(
-                                ppm.Omega_q,
-                                ppm.B_q,
-                                ppm.valid_mask_q if has_valid_mask else None,
-                                ppm.B_odd_q if has_odd else None,
-                            ),
+                            inputs=(om_src_st, b_src_st, val_src_st, d_src_st),
                             consume_inputs=(frozenset({2}) if (consume_ppm and has_valid_mask) else frozenset()),
-                            outputs=(om_out_host, b_out_host, d_out_host),
+                            outputs=(om_out_st, b_out_st, d_out_st),
                             step_fn=_mask_1q_step,
                             cleanup_outputs_on_error=False,
                         )
 
                 _owns_all_out = (
-                    om_out_host is not ppm.Omega_q
-                    and b_out_host is not ppm.B_q
-                    and (d_out_host is None or d_out_host is not ppm.B_odd_q)
+                    om_out_st is not om_src_st
+                    and b_out_st is not b_src_st
+                    and (d_out_st is None or d_out_st is not d_src_st)
                 )
-                _owns_any_disk = any(_coll.is_disk_spill(sp) for sp in _owned_live_spills)
+                _owns_any_disk = any(st.tier == "disk" for st in _owned_live_spills)
                 poles = MemoryPoleSource(
-                    om_out_host, b_out_host, d_out_host,
+                    om_out_st, b_out_st, d_out_st,
                     consume=bool(consume_ppm or _owns_all_out),
                     n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy,
                     q_wedge=ppm.q_wedge, already_packed=already_packed,
@@ -3071,7 +3104,7 @@ def compute_sigma_c_ppm_omega_grid(
                 )
             except BaseException:
                 for _sp in _owned_live_spills:
-                    _coll.release_host_spill(_sp)
+                    _sp.release()
                 raise
             log.debug(
                 f"  {ansatz_name} fit -> host-staged one-pole source (no store); "
@@ -3271,10 +3304,9 @@ def compute_sigma_c_ppm_omega_grid(
                 16.0 * float(poles.ledger["n_q"]) * float(mu_sh[0]) * float(mu_sh[1])
                 / float(ranks_p)
             )
-            is_accel_p = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+            is_accel_p = _is_accel_mesh
             if is_accel_p:
-                from common.gpu_utils import shared_device_room
-                room_p = float(shared_device_room("hl_ppm sigma pole batch"))
+                room_p = float(_entry_room_bytes if _entry_room_bytes is not None else 0)
                 if room_p > 0.0 and q_face_b <= 0.35 * room_p:
                     _pb = max(1, min(k_live_p, int((0.35 * room_p) // max(q_face_b, 1.0))))
                 elif room_p > 0.0 and q_face_b <= 2.0 * room_p:

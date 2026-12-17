@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import sys
 
@@ -44,7 +45,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common import collectives, jax_profile
+from common import collectives, jax_profile, q_store, stage_plan as _stage_plan_mod
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -784,28 +785,32 @@ def _resident_host_spill_bytes_per_rank(V_q, ranks: int) -> float:
     ``V_q``'s resident allocation).
     """
     v_val = getattr(V_q, "values", V_q)
-    if v_val is None or not collectives.is_host_spill(v_val):
+    if v_val is None:
+        return 0.0
+    v_inner = getattr(v_val, "store", v_val)
+    try:
+        store = q_store.wrap_q_store(v_inner)
+    except TypeError:
+        return 0.0
+    # P0-2: Only host-tier stores occupy resident host RAM; device and disk
+    # stores (including QDiskSpill with rank-varying transient nbytes_host)
+    # deterministically report 0.0 so they are never added back to host_budget.
+    if store.tier != "host" or store.is_deleted():
         return 0.0
     r = max(1, int(ranks))
-    if collectives.is_disk_spill(v_val):
-        # P0-2: QDiskSpill holds payloads on disk; its transient async nbytes_host
-        # (in_flight_write_bytes + prefetch_bytes) varies across ranks and must
-        # never be added back to host_budget.
-        return 0.0
-    if isinstance(v_val, collectives.QHostSpill):
-        n_pop = sum(1 for sh in v_val.q_shards if sh is not None)
-        if n_pop <= 0 or len(v_val.shape) < 2:
+    raw = store.raw
+    if len(store.shape) >= 2 and hasattr(raw, "slot_valid"):
+        rows = (
+            store.rows
+            if isinstance(store, q_store.QStoreRowView)
+            else range(store.n_q)
+        )
+        n_pop = sum(1 for q in rows if raw.slot_valid(q))
+        if n_pop <= 0:
             return 0.0
-        elem_per_q = 1
-        for dim in v_val.shape[1:]:
-            elem_per_q *= int(dim)
-        return float(n_pop * elem_per_q * np.dtype(v_val.dtype).itemsize) / float(r)
-    if isinstance(v_val, collectives.HostSpill):
-        if not v_val.shards:
-            return 0.0
-        dt = np.dtype(v_val.shards[0][1].dtype)
-        return float(int(np.prod(v_val.shape)) * dt.itemsize) / float(r)
-    return 0.0
+        elem_per_q = math.prod(int(dim) for dim in store.shape[1:])
+        return float(n_pop * elem_per_q * int(store.dtype.itemsize)) / float(r)
+    return float(store.host_resident_bytes()) / float(r)
 
 
 def screening_host_staging_plan_for_run(
@@ -826,12 +831,13 @@ def screening_host_staging_plan_for_run(
     release_w0: bool | None = None,
     allow_disk_backed_w0: bool = True,
     extra_resident_f_bytes: float = 0.0,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
     _force_disk_chi0: bool | None = None,
 ) -> ScreeningHostStagingPlan:
     """Resolve :class:`ScreeningHostStagingPlan` for a live GW run (one-shot or SC)."""
-    from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+    from common.gpu_utils import device_budget_bytes
     from distrib_la import mesh_platform
     from lxkit import memory as _mem
     from runtime.padding import padded_mu_extent
@@ -946,17 +952,23 @@ def screening_host_staging_plan_for_run(
         # resident/ineligibility checks confirm host staging is needed (saves an
         # MPI/JAX all-gather on Tier-1 GPU-resident and CPU runs without duplicating
         # admission evaluation).
+        if stage_plan is not None:
+            return float(stage_plan.host_budget_bytes)
         from runtime.aot_memory import agreed_chunk as _agreed_chunk
 
-        hb = float(host_bytes_per_process())
         _v_live_host = _resident_host_spill_bytes_per_rank(V_q, ranks)
         _v_live_agreed = float(-_agreed_chunk(-int(round(_v_live_host))))
-        if _v_live_agreed > 0.0:
-            # host_bytes_per_process(0.9) samples live MemAvailable which ALREADY
-            # has V_q's resident host spill deducted; add 0.9 * V_q back (agreed
-            # across ranks) so total-demand thresholds do not double-count V_q.
-            hb = float(hb) + 0.9 * _v_live_agreed
-        return hb
+        # Live MemAvailable already has V_q's resident host spill deducted;
+        # pass 0.9 * V_q (agreed across ranks) as prior_resident_host_bytes to
+        # plan_stage_memory so total-demand thresholds never double-count V_q
+        # (and DiskQStore always reports 0.0 per P0-2).
+        _sp = _stage_plan_mod.plan_stage_memory(
+            "screening.host_staging",
+            mesh_xy=None,
+            prior_resident_host_bytes=int(round(0.9 * max(0.0, _v_live_agreed))),
+            entry_room_override=0,
+        )
+        return float(_sp.host_budget_bytes)
 
     _qp_s = str(
         getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))
@@ -1104,6 +1116,7 @@ def vacate_psi_faces_for_class2(
     room_bytes: float | None = None,
     stage_label: str = "Class II",
     threshold: float = 0.85,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
     _force: bool | None = None,
 ):
     """Context manager vacating idle ``psi`` face(s) across a Class II GPU stage.
@@ -1149,7 +1162,7 @@ def vacate_psi_faces_for_class2(
         yield False
         return
 
-    from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+    from common.gpu_utils import device_budget_bytes
     from distrib_la import mesh_platform
 
     platform = mesh_platform(mesh_xy)
@@ -1188,7 +1201,15 @@ def vacate_psi_faces_for_class2(
             yield False
             return
         if host_avail_bytes is None and str(platform).upper() != "CPU":
-            h_avail = float(host_bytes_per_process(fraction=0.85))
+            if stage_plan is not None:
+                h_avail = float(stage_plan.host_budget_bytes) * (0.85 / 0.9)
+            else:
+                _vac_sp = _stage_plan_mod.plan_stage_memory(
+                    "screening.vacate_psi_faces",
+                    mesh_xy=None,
+                    entry_room_override=0,
+                )
+                h_avail = float(_vac_sp.host_budget_bytes) * (0.85 / 0.9)
         else:
             h_avail = host_avail_bytes
 
@@ -1588,52 +1609,78 @@ def compute_static_w(
                 V_q, V_q_scr=V_q_scr, config=config, meta=meta,
                 tensors_filename=tensors_filename, mesh_xy=mesh_xy,
             )
-            from file_io.restart_bundle import is_disk_v_source as _is_disk_v_csw
             from .v_source import is_v_source as _is_v_src_csw
 
             def _extract_v_for_dyson(v_input):
                 _v_op = QirrOperator.of(v_input)
-                _v_raw = (
-                    _v_op.values.source if _is_v_src_csw(_v_op.values)
+                _v_inner = (
+                    _v_op.values.store if _is_v_src_csw(_v_op.values)
                     else _v_op.values
                 )
-                _v_disk = _is_disk_v_csw(_v_raw)
-                _v_sp = collectives.is_host_spill(_v_raw)
+                _v_store = q_store.wrap_q_store(_v_inner, mesh_xy=mesh_xy)
+                if _v_store.is_resident:
+                    if isinstance(_v_store, q_store.QStoreRowView):
+                        _v_arr = _v_store.get_device(0, _v_store.n_q, mesh_xy=mesh_xy)
+                        _v_op = dataclasses.replace(_v_op, values=_v_arr)
+                    if use_ibz_w:
+                        return _v_op.restrict(QirrOperator(values=None, **wedge[0])).values, False
+                    return _v_op.unfold(mesh_xy), False
+                _v_base = (
+                    _v_store.backing
+                    if isinstance(_v_store, q_store.QStoreRowView)
+                    else _v_store
+                )
+                _is_hdf5_ro = isinstance(_v_base, q_store.Hdf5ReadOnlyQStore)
                 if use_ibz_w:
-                    if _v_disk:
-                        if _v_op.is_whole_zone():
-                            return _v_raw.select_rows(
-                                np.asarray(wedge[0]["full_rows"], dtype=np.int64),
-                            ).materialize_q_host_spill(), True
-                        return _v_raw.materialize_q_host_spill(), True
-                    if _v_sp:
-                        if _v_op.is_whole_zone():
-                            return collectives.view_q_spill_rows(
-                                _v_raw,
-                                np.asarray(wedge[0]["full_rows"], dtype=np.int64),
-                            ), False
-                        return _v_raw, False
-                    return _v_op.restrict(QirrOperator(values=None, **wedge[0])).values, False
-                if _v_disk:
-                    if _v_op.is_whole_zone():
-                        return _v_raw.materialize_q_host_spill(), True
-                    _v_tmp = _v_raw.materialize_q_host_spill()
-                    _v_rest = collectives.restore_any_host_spill(_v_tmp, consume=True)
-                    _v_unf = dataclasses.replace(_v_op, values=_v_rest).unfold(mesh_xy)
-                    if _v_unf is not _v_rest:
-                        collectives.release_host_spill(_v_rest)
-                    return _v_unf, True
-                if _v_sp:
-                    if _v_op.is_whole_zone():
-                        return _v_raw, False
-                    _v_rest = collectives.restore_any_host_spill(_v_raw, consume=False)
-                    _v_unf = dataclasses.replace(_v_op, values=_v_rest).unfold(mesh_xy)
-                    if (_v_unf is not _v_rest
-                            and (collectives.is_q_spill(_v_raw)
-                                 or not collectives._is_cpu_array(_v_rest))):
-                        collectives.release_host_spill(_v_rest)
-                    return _v_unf, True
-                return _v_op.unfold(mesh_xy), False
+                    _rows_target = (
+                        np.asarray(wedge[0]["full_rows"], dtype=np.int64)
+                        if _v_op.is_whole_zone() else None
+                    )
+                    _sub_st = (
+                        _v_store.select_rows(_rows_target)
+                        if _rows_target is not None else _v_store
+                    )
+                    if _is_hdf5_ro:
+                        _raw_h5 = _v_base.raw
+                        if hasattr(_raw_h5, "materialize_q_host_spill"):
+                            if isinstance(_sub_st, q_store.QStoreRowView):
+                                _sel_h5 = _raw_h5.select_rows(
+                                    np.asarray(_sub_st.rows, dtype=np.int64),
+                                )
+                                return _sel_h5.materialize_q_host_spill(), True
+                            return _raw_h5.materialize_q_host_spill(), True
+                        return _sub_st.get_device(0, _sub_st.n_q, mesh_xy=mesh_xy), True
+                    if isinstance(_sub_st, q_store.QStoreRowView):
+                        return collectives.view_q_spill_rows(
+                            _sub_st.raw, np.asarray(_sub_st.rows, dtype=np.int64),
+                        ), False
+                    return _sub_st.raw, False
+                if _v_op.is_whole_zone():
+                    if _is_hdf5_ro:
+                        _raw_h5 = _v_base.raw
+                        if (hasattr(_raw_h5, "materialize_q_host_spill")
+                                and not isinstance(_v_store, q_store.QStoreRowView)):
+                            return _raw_h5.materialize_q_host_spill(), True
+                        return _v_store.get_device(0, _v_store.n_q, mesh_xy=mesh_xy), True
+                    if isinstance(_v_store, q_store.QStoreRowView):
+                        return collectives.view_q_spill_rows(
+                            _v_store.raw, np.asarray(_v_store.rows, dtype=np.int64),
+                        ), False
+                    return _v_store.raw, False
+                if _is_hdf5_ro and hasattr(_v_base.raw, "materialize_q_host_spill"):
+                    _v_tmp_st = q_store.wrap_q_store(
+                        _v_base.raw.materialize_q_host_spill(), mesh_xy=mesh_xy,
+                    )
+                    _v_rest = _v_tmp_st.materialize_device(consume=True)
+                else:
+                    _v_rest = _v_store.materialize_device(consume=False)
+                _v_unf = dataclasses.replace(_v_op, values=_v_rest).unfold(mesh_xy)
+                if (_v_unf is not _v_rest
+                        and (_is_hdf5_ro
+                             or collectives.is_q_spill(_v_base.raw)
+                             or not collectives._is_cpu_array(_v_rest))):
+                    q_store.wrap_q_store(_v_rest, mesh_xy=mesh_xy).release()
+                return _v_unf, True
 
             if use_ibz_w:
                 with timing.section("W.slice_to_ibz"):
@@ -1698,18 +1745,18 @@ def compute_static_w(
                     q_idx = (np.asarray(jax.device_get(sym.q_irr_full_idx),
                                         dtype=np.int64)
                              if use_ibz_w else None)
-                    _v_hc_dev = None
-                    if collectives.is_host_spill(V_q_solve):
-                        _v_hc_dev = collectives.restore_any_host_spill(V_q_solve, consume=False)
-                        _v_hc_in = _v_hc_dev
-                    else:
-                        _v_hc_in = V_q_solve
+                    _v_solve_st = q_store.wrap_q_store(V_q_solve, mesh_xy=mesh_xy)
+                    _v_hc_dev = (
+                        None if _v_solve_st.is_resident
+                        else _v_solve_st.materialize_device(consume=False)
+                    )
+                    _v_hc_in = _v_hc_dev if _v_hc_dev is not None else _v_solve_st.raw
                     try:
                         V_body_solve, V_bare_solve = _hc.build_v_arms(
                             _v_hc_in, head_channel, mesh_xy, q_index=q_idx)
                     finally:
                         if _v_hc_dev is not None and _v_hc_dev is not V_q_solve:
-                            collectives.release_host_spill(_v_hc_dev)
+                            q_store.wrap_q_store(_v_hc_dev, mesh_xy=mesh_xy).release()
                     with timing.section(
                             "W.exec", announce=True,
                             label=f"{_w} Dyson solve x2 (head-channel placement "
@@ -1737,16 +1784,18 @@ def compute_static_w(
                     if _gamma_scr_out is not None:
                         _gamma_scr_out.append(collectives.spill_to_q_host(W_q_solve[0:1], delete=False))
                     _v_bare_s, _owned_vb = _extract_v_for_dyson(V_q)
+                    _v_bare_st = q_store.wrap_q_store(_v_bare_s, mesh_xy=mesh_xy)
+                    _v_scr_st = q_store.wrap_q_store(V_q_solve, mesh_xy=mesh_xy)
                     _v_bare_dev = None
                     _v_scr_dev = None
                     try:
                         _v_bare_dev = (
-                            collectives.restore_any_host_spill(_v_bare_s, consume=False)
-                            if collectives.is_host_spill(_v_bare_s) else _v_bare_s
+                            _v_bare_st.raw if _v_bare_st.is_resident
+                            else _v_bare_st.materialize_device(consume=False)
                         )
                         _v_scr_dev = (
-                            collectives.restore_any_host_spill(V_q_solve, consume=False)
-                            if collectives.is_host_spill(V_q_solve) else V_q_solve
+                            _v_scr_st.raw if _v_scr_st.is_resident
+                            else _v_scr_st.materialize_device(consume=False)
                         )
                         W_q_solve = _add_delta_v_high_program(mesh_xy)(
                             W_q_solve, _v_bare_dev, _v_scr_dev
@@ -1754,14 +1803,14 @@ def compute_static_w(
                         timing.stage_wait(W_q_solve)
                     finally:
                         if _v_bare_dev is not None and _v_bare_dev is not _v_bare_s:
-                            collectives.release_host_spill(_v_bare_dev)
+                            q_store.wrap_q_store(_v_bare_dev, mesh_xy=mesh_xy).release()
                         if _v_scr_dev is not None and _v_scr_dev is not V_q_solve:
-                            collectives.release_host_spill(_v_scr_dev)
+                            q_store.wrap_q_store(_v_scr_dev, mesh_xy=mesh_xy).release()
                         if _owned_vb:
-                            collectives.release_host_spill(_v_bare_s)
+                            _v_bare_st.release()
             finally:
                 if _owned_v_solve:
-                    collectives.release_host_spill(V_q_solve)
+                    q_store.wrap_q_store(V_q_solve, mesh_xy=mesh_xy).release()
             # The wedge W and the tables of its IBZ → full-BZ unfold
             # (centroid double-permute + L-phase + TRS conj), the same
             # wedge V is held on; nothing is unfolded here.
@@ -2076,44 +2125,51 @@ def release_screening_spills(W_by_role, *, keep_static: bool = False) -> None:
     """Idempotently release host/disk spills and owned ``DiskPoleStore`` inside ``W_by_role``."""
     if not isinstance(W_by_role, dict):
         return
+    from .v_source import is_v_source
+
+    def _release_non_resident(val) -> None:
+        if val is None:
+            return
+        if is_v_source(val):
+            if not val.is_resident:
+                val.release()
+            return
+        try:
+            st = q_store.wrap_q_store(val)
+        except TypeError:
+            return
+        if not st.is_resident and st.writable:
+            st.release()
+
     ppm = W_by_role.get("ppm_prefitted")
     if ppm is not None:
         store = getattr(ppm, "disk_pole_store", None)
         if store is not None and hasattr(store, "release"):
             store.release()
         for attr in ("Omega_q", "B_q", "valid_mask_q", "B_odd_q"):
-            val = getattr(ppm, attr, None)
-            if collectives.is_host_spill(val):
-                collectives.release_host_spill(val)
+            _release_non_resident(getattr(ppm, attr, None))
     roles = ("probe",) if keep_static else ("static", "probe")
     for role in roles:
         if role in W_by_role:
             val = getattr(W_by_role[role], "values", W_by_role[role])
-            if collectives.is_host_spill(val):
-                collectives.release_host_spill(val)
+            _release_non_resident(val)
     gamma_rows = W_by_role.get("_gamma_rows")
     if isinstance(gamma_rows, dict):
         for g_val in gamma_rows.values():
-            if collectives.is_host_spill(g_val):
-                collectives.release_host_spill(g_val)
+            _release_non_resident(g_val)
         gamma_rows.clear()
     W_by_role.pop("_folded_head_terms", None)
 
 
 def _slice_or_unfold_q_host(op_host, q: int, *, on_wedge: bool, mesh_xy):
     """Stage row ``q`` from a host/disk-staged ``QirrOperator`` (1-q direct slice or 1-q unfold)."""
-    from file_io.restart_bundle import is_disk_v_source as _is_disk_v_src
     from symmetry_maps import unfold_isdf_operator
-    from .v_source import is_v_source as _is_v_src
+    from .v_source import VSource
 
-    vals = op_host.values
+    v_src = VSource.of(op_host.values, mesh_xy=mesh_xy)
 
     def _read_row(idx: int):
-        if _is_v_src(vals):
-            return vals.read_1q(int(idx), mesh_xy)
-        if _is_disk_v_src(vals):
-            return vals.read_1q_3d(int(idx))
-        return collectives.slice_host_spill(vals, int(idx), int(idx) + 1)
+        return v_src.read_1q(int(idx), mesh_xy)
 
     if on_wedge or op_host.is_whole_zone():
         return _read_row(int(q))
@@ -2561,13 +2617,22 @@ def _resolve_direct_w0_spec(
     )
 
 
+def _writer_supports_strip_overlap(writer) -> bool:
+    if writer is None:
+        return False
+    if bool(getattr(writer, "supports_strip_overlap", False)):
+        return True
+    inner = getattr(writer, "_inner", None)
+    return bool(getattr(inner, "supports_strip_overlap", False)) if inner is not None else False
+
+
 def _probe_1q_d2h_overlap_allowed(
     *arrays,
     limit_bytes: int | None = None,
     writer=None,
 ) -> bool:
     """Allow async D2H overlap when tensors fit the pinned burst cap or ``writer`` enforces bounded strips."""
-    if writer is not None and bool(getattr(writer, "supports_strip_overlap", False)):
+    if _writer_supports_strip_overlap(writer):
         return True
     cap = int(
         collectives.PINNED_BURST_FLUSH_BYTES if limit_bytes is None else limit_bytes
@@ -2598,13 +2663,18 @@ def _submit_probe_1q_pole_writes(
     anti_q,
     ordered: bool,
 ) -> None:
-    """Submit 1-q GN/HL-PPM pole D2H writes while capping concurrent PJRT pinned bursts."""
+    """Submit 1-q GN/HL-PPM pole D2H writes via ``QStore`` while capping concurrent PJRT pinned bursts."""
+    omega_st = q_store.wrap_q_store(Omega_host)
+    b_st = q_store.wrap_q_store(B_host)
+    valid_st = q_store.wrap_q_store(valid_host)
+    odd_st = q_store.wrap_q_store(a_odd_host) if (ordered and anti_q is not None and a_odd_host is not None) else None
+
     if writer is None:
-        collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
-        collectives.write_q_host_slice(B_host, q, b_q, delete=True)
-        collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
-        if ordered and anti_q is not None:
-            collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+        omega_st.put_device(q, o_q, delete=True)
+        b_st.put_device(q, b_q, delete=True)
+        valid_st.put_device(q, g_q, delete=True)
+        if odd_st is not None:
+            odd_st.put_device(q, anti_q, delete=True)
         return
     # Overlap (Omega, B, valid[, anti_q]) whenever either:
     # (a) writer enforces bounded <= 2 * 256 MiB <= 512 MiB strip-chunked overlap
@@ -2612,38 +2682,28 @@ def _submit_probe_1q_pole_writes(
     # (b) their combined 1-q local shard bytes stay strictly below
     #     PINNED_BURST_FLUSH_BYTES (512 MiB).
     # Otherwise serialize every submit with flush_prior=True and overlap=False.
-    strip_overlap = bool(getattr(writer, "supports_strip_overlap", False))
+    is_store_writer = isinstance(writer, q_store.AsyncQStoreWriter)
+    strip_overlap = _writer_supports_strip_overlap(writer)
     allow_overlap = _probe_1q_d2h_overlap_allowed(
         o_q, b_q, g_q, anti_q if ordered else None,
         writer=writer,
     )
-    if ordered and anti_q is not None:
+
+    def _tgt(st: q_store.QStoreBase, orig):
+        return st if is_store_writer else orig
+
+    if odd_st is not None:
         writer.submit(
-            a_odd_host, q, anti_q,
+            _tgt(odd_st, a_odd_host), q, anti_q,
             delete=True,
             overlap=bool(strip_overlap and allow_overlap),
             flush_prior=not allow_overlap,
         )
-    if allow_overlap:
-        writer.submit(
-            Omega_host, q, o_q,
-            delete=True, overlap=True, flush_prior=False)
-        writer.submit(
-            B_host, q, b_q,
-            delete=True, overlap=True, flush_prior=False)
-        writer.submit(
-            valid_host, q, g_q,
-            delete=True, overlap=True, flush_prior=False)
-    else:
-        writer.submit(
-            Omega_host, q, o_q,
-            delete=True, overlap=False, flush_prior=True)
-        writer.submit(
-            B_host, q, b_q,
-            delete=True, overlap=False, flush_prior=True)
-        writer.submit(
-            valid_host, q, g_q,
-            delete=True, overlap=False, flush_prior=True)
+    ov = bool(allow_overlap)
+    fp = not allow_overlap
+    writer.submit(_tgt(omega_st, Omega_host), q, o_q, delete=True, overlap=ov, flush_prior=fp)
+    writer.submit(_tgt(b_st, B_host), q, b_q, delete=True, overlap=ov, flush_prior=fp)
+    writer.submit(_tgt(valid_st, valid_host), q, g_q, delete=True, overlap=ov, flush_prior=fp)
 
 
 def _dyson_la_route_label(
@@ -2673,8 +2733,8 @@ def _dyson_la_route_label(
                         if ("local" in rt or "batch_reshard" in rt or "one_device" in rt)
                         else "dist-face"
                     )
-    except Exception:
-        pass
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+        log.debug("  [screening] routing_decisions lookup fallback: %s", exc)
     try:
         from .w_dyson import _dyson_route_plan, _normalize_dyson_mode
         n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
@@ -2698,10 +2758,10 @@ def _dyson_la_route_label(
             ).strip().lower()
             if resolved == "one_device":
                 return "local-batch"
-        except Exception:
-            pass
+        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+            log.debug("  [screening] resolve_backend lookup fallback: %s", exc)
         return "dist-face"
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
         br_s = str(batched_route or "").strip().lower()
         if br_s == "batch_reshard":
             return "local-batch"
@@ -2732,6 +2792,7 @@ def _compute_static_w_host_staged(
     fermi_surface_swap: jax.Array | None = None,
     occupation_state=None,
     chi0_disk_spill=None,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
     _force_posix_io: bool | None = None,
     print_fn: Callable = print,
     wfn=None,
@@ -2953,10 +3014,16 @@ def _compute_static_w_host_staged(
                     full_rows_s = irr_idx_s = sym_idx_s = None
                     identity_sym0 = False
 
+                _static_stage_plan = stage_plan
                 _static_host_avail = None
                 if direct_w0_path or disk_v_dyson is not None or (split_v_scr and disk_v is not None):
-                    from common.gpu_utils import host_bytes_per_process
-                    _static_host_avail = float(host_bytes_per_process(0.9))
+                    if _static_stage_plan is None:
+                        _static_stage_plan = _stage_plan_mod.plan_stage_memory(
+                            "screening.static_host_staged",
+                            mesh_xy=None,
+                            entry_room_override=0,
+                        )
+                    _static_host_avail = float(_static_stage_plan.host_budget_bytes)
 
                 direct_w0 = _resolve_direct_w0_spec(
                     direct_w0_path,
@@ -3403,7 +3470,12 @@ def _compute_static_w_host_staged(
                         _v_slice_fn = (
                             _read_static_v_q if disk_v_dyson is not None else (
                                 (lambda q_i, _vs=v_src_static: _vs.read_1q(q_i, mesh_xy))
-                                if v_src_static is not None else None
+                                if v_src_static is not None else (
+                                    (lambda q_i, _st=q_store.wrap_q_store(V_solve_spill, mesh_xy=mesh_xy):
+                                     _st.get_device(int(q_i), int(q_i) + 1, mesh_xy=mesh_xy))
+                                    if (direct_w0 is not None and direct_w0.use_posix_pwrite and V_solve_spill is not None)
+                                    else None
+                                )
                             )
                         )
                         _sh_s = tuple(int(s) for s in chi0_host.shape)
@@ -3430,6 +3502,7 @@ def _compute_static_w_host_staged(
                             ),
                             pending_host_growth_bytes=_static_growth,
                             stage_label="static 1-q Dyson W(0)",
+                            stage_plan=_static_stage_plan,
                         ):
                             solve_w(
                                 None if (_v_slice_fn is not None) else V_solve_spill,
@@ -3595,6 +3668,7 @@ def compute_screening_host_staged(
     occupation_state=None,
     _coarsen_extreme_tails: bool | None = None,
     _force_posix_io: bool | None = None,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
     wfn=None,
     V_q_scr=None,
 ) -> dict:
@@ -3655,8 +3729,8 @@ def compute_screening_host_staged(
             reason=host_plan.reason,
             platform=mesh_platform(mesh_xy),
         )
-    except Exception:
-        pass
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+        log.debug("  [screening] record_routing_decision skipped: %s", exc)
     record_host_hold("screening.host_staged", float(host_plan.host_bytes))
     log.info(
         f"  screening host-staged route: Tier {host_plan.dyson_tier} Dyson "
@@ -3698,9 +3772,14 @@ def compute_screening_host_staged(
             _vsh = tuple(int(s) for s in v_op_arg.values.shape)
             _vdt = np.dtype(v_op_arg.values.dtype)
             _vshd = v_op_arg.values.sharding
+            _v_is_q_host = (
+                (not _is_lazy)
+                and collectives.is_q_spill(v_op_arg.values)
+                and q_store.wrap_q_store(v_op_arg.values, mesh_xy=mesh_xy).tier == "host"
+            )
             if not _is_lazy:
-                collectives.release_host_spill(v_op_arg.values)
-            if isinstance(v_op_arg.values, collectives.QHostSpill):
+                q_store.wrap_q_store(v_op_arg.values, mesh_xy=mesh_xy).release()
+            if _v_is_q_host:
                 _v_host = v_op_arg
             else:
                 _v_host = dataclasses.replace(
@@ -3823,6 +3902,29 @@ def compute_screening_host_staged(
         gamma_rows: dict = {}
         folded_head_terms: dict = {}
 
+        _entry_stage_plan_box: list[_stage_plan_mod.StagePlan | None] = [stage_plan]
+
+        def _get_entry_stage_plan() -> _stage_plan_mod.StagePlan:
+            if _entry_stage_plan_box[0] is None:
+                _entry_stage_plan_box[0] = _stage_plan_mod.plan_stage_memory(
+                    "screening.host_staged",
+                    mesh_xy=None,
+                    entry_room_override=0,
+                )
+            return _entry_stage_plan_box[0]
+
+        if (
+            _entry_stage_plan_box[0] is None
+            and (
+                _want_direct_w0
+                or disk_v is not None
+                or disk_v_scr is not None
+                or (use_disk_poles and _force_posix_io is not False)
+                or str(mesh_platform(mesh_xy)).upper() != "CPU"
+            )
+        ):
+            _get_entry_stage_plan()
+
         direct_w0_state: dict = {}
         W0_op_host = None
         try:
@@ -3846,6 +3948,7 @@ def compute_screening_host_staged(
                         meta=meta, mesh=mesh_xy),
                     occupation_state=occupation_state,
                     chi0_disk_spill=chi0_disk_spill,
+                    stage_plan=_entry_stage_plan_box[0],
                     _force_posix_io=_force_posix_io,
                     print_fn=print_fn,
                     wfn=wfn,
@@ -4086,10 +4189,10 @@ def compute_screening_host_staged(
                             tag=("hl_ppm" if is_hl else "gn_ppm"),
                             expected_bytes=_elems_pole * _bpe_pole,
                         )
-                        _pole_host_avail = None
-                        if _force_posix_io is not False:
-                            from common.gpu_utils import host_bytes_per_process
-                            _pole_host_avail = float(host_bytes_per_process(0.9))
+                        _pole_host_avail = (
+                            float(_get_entry_stage_plan().host_budget_bytes)
+                            if _force_posix_io is not False else None
+                        )
                         disk_pole_store = DiskPoleStore(
                             _pole_path,
                             n_p=1,
@@ -4493,8 +4596,7 @@ def compute_screening_host_staged(
                         )
                         _probe_host_avail = None
                         if (disk_w0_active or disk_v_probe is not None or (split_v_scr and disk_v is not None)) and _force_posix_io is not False:
-                            from common.gpu_utils import host_bytes_per_process
-                            _probe_host_avail = float(host_bytes_per_process(0.9))
+                            _probe_host_avail = float(_get_entry_stage_plan().host_budget_bytes)
                         from file_io.slab_io import SlabIO
 
                         _probe_w0_sio = None
@@ -4647,9 +4749,11 @@ def compute_screening_host_staged(
                                     )
                         _probe_writer = (
                             None if use_disk_poles else
-                            _w0_stack.enter_context(collectives.AsyncQHostWriter(
-                                disk_spills=[Omega_host, B_host, valid_host, a_odd_host],
-                            ))
+                            _w0_stack.enter_context(q_store.AsyncQStoreWriter([
+                                q_store.wrap_q_store(s, mesh_xy=mesh_xy)
+                                for s in (Omega_host, B_host, valid_host, a_odd_host)
+                                if s is not None
+                            ]))
                         )
                         probe_writer_box[0] = _probe_writer
                         if _v_lazy_probe:
@@ -4712,6 +4816,7 @@ def compute_screening_host_staged(
                                 ),
                                 pending_host_growth_bytes=_probe_host_growth,
                                 stage_label=f"probe 1-q Dyson {model_label}",
+                                stage_plan=_entry_stage_plan_box[0],
                             ):
                                 solve_w(
                                     V_probe_spill, chi_probe_in, meta, mesh_xy,

@@ -10,11 +10,80 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local_cached
+from common.q_store import QStoreBase, allocate_q_store, wrap_q_store
 from gw.ppm_accumulators import _run_priced
 from gw.sigma_box_plan import pole_edge_selectors
 
 from .poles import DiskPoleSource, _pole_range
 from .sigma_windows import _stats_all_poles, summarize_sigma_poles
+
+
+def _wrap_staged_store(obj, mesh_xy=None) -> QStoreBase | None:
+    """Wrap a host/disk spill or staged :class:`QStore`; return ``None`` for resident/scalar values."""
+    if obj is None:
+        return None
+    try:
+        st = wrap_q_store(obj, mesh_xy=mesh_xy)
+    except TypeError:
+        return None
+    return None if st.is_resident else st
+
+
+def _store_local_cols(store: QStoreBase, mesh_xy=None) -> int:
+    """Return local trailing-axis shard width for a 3D :class:`QStore`."""
+    sh = store.sharding
+    if sh is not None and hasattr(sh, "shard_shape"):
+        return int(sh.shard_shape(store.shape)[2])
+    mesh = mesh_xy if mesh_xy is not None else store.mesh_xy
+    if mesh is not None and hasattr(mesh, "shape") and "y" in mesh.shape:
+        return int(store.shape[2]) // int(mesh.shape["y"])
+    slot0 = store.get_host(0, agree=False)
+    return int(next(iter(slot0.values())).shape[2])
+
+
+def _iter_q_store_slots(
+    *stores: QStoreBase | None,
+    flush_in: bool = True,
+    agree: bool = True,
+    names: tuple[str, ...] | None = None,
+):
+    """Yield ``(q, (slot_0, ...))`` across any mix of :class:`QStore` / ``None`` with 1-slot prefetch."""
+    unique_live: list[QStoreBase] = []
+    seen_ids: set[int] = set()
+    for st in stores:
+        if st is not None and id(st) not in seen_ids:
+            seen_ids.add(id(st))
+            unique_live.append(st)
+    if not unique_live:
+        return
+    if flush_in:
+        for st in unique_live:
+            st.flush(agree=True)
+    nq = int(unique_live[0].n_q)
+    if nq <= 0:
+        return
+    for st in unique_live:
+        st.prefetch(0)
+    for q in range(nq):
+        slot_list = []
+        for idx_s, st in enumerate(stores):
+            if st is None:
+                slot_list.append(None)
+            else:
+                try:
+                    slot_list.append(st.get_host(q, agree=agree))
+                except RuntimeError as exc:
+                    if names is not None and idx_s < len(names):
+                        nm = names[idx_s]
+                        if nm and nm not in str(exc):
+                            raise RuntimeError(f"{nm} {exc}") from exc
+                    raise
+        slots = tuple(slot_list)
+        if q + 1 < nq:
+            q_nxt = q + 1
+            for st in unique_live:
+                st.prefetch(q_nxt)
+        yield q, slots
 
 
 @lru_cache(maxsize=1)
@@ -120,11 +189,10 @@ class _SpilledPole4DSubtileSource:
 
     @classmethod
     def from_host_pole_source_packed(cls, host_pole_source, mu_basis, mesh_xy, *, consume: bool = False):
-        """Pack a 1-pole ``QHostSpill`` ``host_pole_source`` 1-q at a time into packed ``QHostSpill``s.
+        """Pack a 1-pole staged ``host_pole_source`` 1-q at a time into packed :class:`QStore`s.
 
         Avoids materializing full ``(1, Q, mu, mu)`` on GPU during ``_pack_pole_fields`` (SF-A).
         """
-        from common.collectives import is_disk_spill, is_q_spill, release_host_spill
         from common.q_sweep import allocate_q_spill_output, staged_q_sweep
 
         inst = cls.__new__(cls)
@@ -138,58 +206,62 @@ class _SpilledPole4DSubtileSource:
             # P1-1: never materialize full host QHostSpills or drop poles p >= 1 on DiskPoleSource!
             return host_pole_source.pack_to_disk(mu_basis, consume=bool(consume))
 
-        def _pack_1q_spill(spill, *, is_omega: bool):
-            if spill is None:
+        def _pack_1q_store(field, *, is_omega: bool):
+            if field is None:
                 return None, None
-            if not is_q_spill(spill):
-                return None, spill
-            nq = int(spill.shape[0])
-            dt = np.dtype(spill.dtype)
-            should_pack = (not is_omega) or (len(spill.shape) >= 3 and tuple(int(v) for v in spill.shape[-2:]) == (mu_can, mu_can))
-            out_shape = (nq, n_pk, n_pk) if should_pack else tuple(int(v) for v in spill.shape)
-            out_sh = sh_3d if should_pack else spill.sharding
-            out_spill = allocate_q_spill_output(
+            src_store = _wrap_staged_store(field, mesh_xy)
+            if src_store is None:
+                return None, field
+            nq = int(src_store.shape[0])
+            dt = np.dtype(src_store.dtype)
+            should_pack = (not is_omega) or (
+                len(src_store.shape) >= 3 and tuple(int(v) for v in src_store.shape[-2:]) == (mu_can, mu_can)
+            )
+            out_shape = (nq, n_pk, n_pk) if should_pack else tuple(int(v) for v in src_store.shape)
+            out_sh = sh_3d if should_pack else src_store.sharding
+            out_store = allocate_q_spill_output(
                 out_shape, dt, out_sh,
-                force_disk=is_disk_spill(spill),
-                source_hint=(spill, host_pole_source),
+                tier=src_store.tier,
+                source_hint=(src_store, host_pole_source),
                 tag=("mpa_om_pack" if is_omega else "mpa_b_pack"),
+                as_q_store=True,
             )
             staged_q_sweep(
                 range(nq), mesh_xy=mesh_xy, batch_q=1,
-                inputs=(spill,),
+                inputs=(src_store,),
                 consume_inputs=(frozenset({0}) if consume else frozenset()),
-                outputs=(out_spill,),
+                outputs=(out_store,),
                 step_fn=lambda chunk_in, _qc, _pc, _r: (
                     mu_basis.pack_operator(chunk_in[0], consume=True) if should_pack else chunk_in[0]
                 ),
             )
-            if consume and is_disk_spill(spill):
-                release_host_spill(spill)
-            return (sh_4d, [out_spill]), None
+            if consume and src_store.tier == "disk":
+                src_store.release()
+            return (sh_4d, [out_store]), None
 
-        inst._om_spills, inst._om_passthrough = _pack_1q_spill(host_pole_source.Omega, is_omega=True)
-        inst._b_spills, inst._b_passthrough = _pack_1q_spill(host_pole_source.B, is_omega=False)
-        inst._d_spills, inst._d_passthrough = _pack_1q_spill(host_pole_source.B_odd, is_omega=False)
+        inst._om_spills, inst._om_passthrough = _pack_1q_store(
+            getattr(host_pole_source, "_omega_store", None) or host_pole_source.Omega, is_omega=True,
+        )
+        inst._b_spills, inst._b_passthrough = _pack_1q_store(
+            getattr(host_pole_source, "_b_store", None) or host_pole_source.B, is_omega=False,
+        )
+        inst._d_spills, inst._d_passthrough = _pack_1q_store(
+            getattr(host_pole_source, "_b_odd_store", None) or host_pole_source.B_odd, is_omega=False,
+        )
         return inst
 
     def _spill_field(self, arr, *, delete: bool):
         if arr is None or int(arr.ndim) != 4:
             return None, arr
-        from common.collectives import (
-            QSpillBase,
-            allocate_q_host_spill,
-            write_q_host_slice,
-        )
-
         n_p, n_q, n_mu, n_nu = (int(s) for s in arr.shape)
         sh_4d = arr.sharding
         sh_3d = NamedSharding(self.mesh_xy, P(None, "x", "y"))
         dt = np.dtype(arr.dtype)
         shards = arr.addressable_shards
         slice_1pq = _slice_1pq_4d_program()
-        spills: list[QSpillBase] = []
+        stores: list[QStoreBase] = []
         for p in range(n_p):
-            spill = allocate_q_host_spill((n_q, n_mu, n_nu), dt, sh_3d)
+            store = allocate_q_store((n_q, n_mu, n_nu), dt, sh_3d, tier="host")
             p_i = np.int32(p)
             for q in range(n_q):
                 q_i = np.int32(q)
@@ -201,28 +273,28 @@ class _SpilledPole4DSubtileSource:
                     pq_arr = jax.make_array_from_single_device_arrays(
                         (1, n_mu, n_nu), sh_3d, local_subs,
                     )
-                    write_q_host_slice(spill, q, pq_arr, delete=True)
+                    store.put_device(q, pq_arr, delete=True)
                 finally:
                     if isinstance(pq_arr, jax.Array) and not pq_arr.is_deleted():
                         pq_arr.delete()
                     for sub in local_subs:
                         if isinstance(sub, jax.Array) and not sub.is_deleted():
                             sub.delete()
-            spills.append(spill)
+            stores.append(store)
         if delete and not arr.is_deleted():
             arr.delete()
-        return (sh_4d, spills), None
+        return (sh_4d, stores), None
 
     def _read_field(self, bundle, passthrough, rs: int, S_mu: int, cs: int, S_nu: int, *,
                     consume: bool):
         if bundle is None:
             return passthrough
-        sh_4d, spills = bundle
+        sh_4d, stores = bundle
         return _stack_staged_p_axis_4d(
             self.mesh_xy,
-            len(spills),
-            lambda i: _q_host_spill_subtile_2d(
-                spills[i], rs, S_mu, cs, S_nu, sh_4d, consume=bool(consume),
+            len(stores),
+            lambda i: stores[i].get_subtile(
+                rs, S_mu, cs, S_nu, sh_4d, consume=bool(consume),
             ),
         )
 
@@ -251,12 +323,11 @@ class _SpilledPole4DSubtileSource:
             raise
 
     def release(self) -> None:
-        from common import collectives as _coll
         for attr in ("_om_spills", "_b_spills", "_d_spills"):
             bundle = getattr(self, attr, None)
             if bundle is not None:
-                for sp in bundle[1]:
-                    _coll.release_host_spill(sp)
+                for st in bundle[1]:
+                    st.release()
             setattr(self, attr, None)
 
 
@@ -268,11 +339,12 @@ def _q_host_spill_row_slab(
     *,
     consume: bool = False,
 ) -> jax.Array:
-    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D QHostSpill into 4D."""
-    from common.collectives import stream_q_host_row_slab_4d
-
-    return stream_q_host_row_slab_4d(
-        spill, slab_start, slab_rows, sharding_4d, consume=bool(consume))
+    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D staged store into 4D."""
+    st = wrap_q_store(spill)
+    if st.n_q <= 0 or st.is_deleted() or st.ndim != 3:
+        raise RuntimeError(f"MemoryPoleSource.read_row_slab: {st.tier} store is empty, closed, or non-3D")
+    local_cols = _store_local_cols(st)
+    return st.get_subtile(slab_start, slab_rows, 0, local_cols, sharding_4d, consume=bool(consume))
 
 
 def _q_host_spill_subtile_2d(
@@ -285,11 +357,8 @@ def _q_host_spill_subtile_2d(
     *,
     consume: bool = False,
 ) -> jax.Array:
-    """Stream local 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from a 3D QHostSpill into 4D."""
-    from common.collectives import stream_q_host_subtile_4d
-
-    return stream_q_host_subtile_4d(
-        spill, rs, S_mu, cs, S_nu, sharding_4d, consume=bool(consume))
+    """Stream local 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from a 3D staged store into 4D."""
+    return wrap_q_store(spill).get_subtile(rs, S_mu, cs, S_nu, sharding_4d, consume=bool(consume))
 
 
 @lru_cache(maxsize=32)
@@ -832,22 +901,31 @@ class MemoryPoleSource:
         sharding_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
         self._sharding_4d = sharding_4d
 
+        self._omega_store: QStoreBase | None = None
+        self._b_store: QStoreBase | None = None
+        self._b_odd_store: QStoreBase | None = None
+
         if self.host_staged:
-            if not (_coll.is_q_spill(Omega_p) and _coll.is_q_spill(B_p)):
+            om_st = _wrap_staged_store(Omega_p, mesh_xy)
+            b_st = _wrap_staged_store(B_p, mesh_xy)
+            if om_st is None or b_st is None:
                 raise TypeError(
-                    "MemoryPoleSource(host_staged=True) requires QSpillBase (QHostSpill/QDiskSpill) inputs for Omega/B"
+                    "MemoryPoleSource(host_staged=True) requires staged QStore/QSpillBase inputs for Omega/B"
                 )
-            if B_odd_p is not None and not _coll.is_q_spill(B_odd_p):
-                raise TypeError(
-                    "MemoryPoleSource(host_staged=True) requires QSpillBase or None for B_odd"
-                )
-            raw_shape = tuple(int(n) for n in Omega_p.shape)
-            if len(raw_shape) != 3 or tuple(int(n) for n in B_p.shape) != raw_shape or (
-                    B_odd_p is not None and tuple(int(n) for n in B_odd_p.shape) != raw_shape):
+            d_st = None
+            if B_odd_p is not None:
+                d_st = _wrap_staged_store(B_odd_p, mesh_xy)
+                if d_st is None:
+                    raise TypeError(
+                        "MemoryPoleSource(host_staged=True) requires staged QStore/QSpillBase or None for B_odd"
+                    )
+            raw_shape = tuple(int(n) for n in om_st.shape)
+            if len(raw_shape) != 3 or tuple(int(n) for n in b_st.shape) != raw_shape or (
+                    d_st is not None and tuple(int(n) for n in d_st.shape) != raw_shape):
                 raise ValueError(
-                    "MemoryPoleSource(host_staged=True): Omega/B/B_odd QSpills must share "
-                    f"one (n_q, mu, nu) shape; got {raw_shape}, {tuple(B_p.shape)}, "
-                    f"{None if B_odd_p is None else tuple(B_odd_p.shape)}"
+                    "MemoryPoleSource(host_staged=True): Omega/B/B_odd stores must share "
+                    f"one (n_q, mu, nu) shape; got {raw_shape}, {tuple(b_st.shape)}, "
+                    f"{None if d_st is None else tuple(d_st.shape)}"
                 )
             shape = (1, *raw_shape)
             sharding_3d = NamedSharding(mesh_xy, P(None, "x", "y"))
@@ -856,35 +934,36 @@ class MemoryPoleSource:
                 already_packed=self.already_packed, active_mask=active_mask, axis=axis,
             )
 
-            from common.q_sweep import allocate_q_spill_output, is_writable_q_spill, staged_q_sweep
+            from common.q_sweep import allocate_q_spill_output, staged_q_sweep
 
             nq_tot = raw_shape[0]
-            def _alloc_pole_dst(src, tag: str):
+            def _alloc_pole_dst(src_st: QStoreBase, tag: str) -> QStoreBase:
                 return allocate_q_spill_output(
-                    raw_shape, src.dtype, sharding_3d,
-                    force_disk=_coll.is_disk_spill(src),
-                    source_hint=(src, Omega_p, B_p, B_odd_p),
+                    raw_shape, src_st.dtype, sharding_3d,
+                    tier=src_st.tier,
+                    source_hint=(src_st, om_st, b_st, d_st),
                     tag=tag,
+                    as_q_store=True,
                 )
 
-            _owned_dsts: list = []
-            om_dst = b_dst = d_dst = None
+            _owned_dsts: list[QStoreBase] = []
+            om_dst_st = b_dst_st = d_dst_st = None
             try:
-                if consume and is_writable_q_spill(Omega_p) and is_writable_q_spill(B_p) and (
-                    B_odd_p is None or is_writable_q_spill(B_odd_p)
+                if consume and om_st.writable and b_st.writable and (
+                    d_st is None or d_st.writable
                 ):
-                    om_dst, b_dst, d_dst = Omega_p, B_p, B_odd_p
+                    om_dst_st, b_dst_st, d_dst_st = om_st, b_st, d_st
                 else:
-                    om_dst = _alloc_pole_dst(Omega_p, "pole_om")
-                    _owned_dsts.append(om_dst)
-                    b_dst = _alloc_pole_dst(B_p, "pole_b")
-                    _owned_dsts.append(b_dst)
-                    if B_odd_p is not None:
-                        d_dst = _alloc_pole_dst(B_odd_p, "pole_bodd")
-                        _owned_dsts.append(d_dst)
+                    om_dst_st = _alloc_pole_dst(om_st, "pole_om")
+                    _owned_dsts.append(om_dst_st)
+                    b_dst_st = _alloc_pole_dst(b_st, "pole_b")
+                    _owned_dsts.append(b_dst_st)
+                    if d_st is not None:
+                        d_dst_st = _alloc_pole_dst(d_st, "pole_bodd")
+                        _owned_dsts.append(d_dst_st)
 
                 if _coll.can_stream_host_disjoint(
-                    (Omega_p, B_p, B_odd_p), mesh_xy,
+                    (om_st.raw, b_st.raw, None if d_st is None else d_st.raw), mesh_xy,
                     required_spec=P(None, "x", "y"), require_mesh_match=True,
                 ):
                     idx_map = sharding_3d.addressable_devices_indices_map(raw_shape)
@@ -915,15 +994,15 @@ class MemoryPoleSource:
                         )
 
                     local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
-                    om_inplace, b_inplace, d_inplace = (om_dst is Omega_p), (b_dst is B_p), (d_dst is B_odd_p)
-                    om_is_disk = _coll.is_disk_spill(Omega_p)
-                    b_is_disk = _coll.is_disk_spill(B_p)
-                    d_is_disk = B_odd_p is not None and _coll.is_disk_spill(B_odd_p)
-                    om_dst_disk = _coll.is_disk_spill(om_dst)
-                    b_dst_disk = _coll.is_disk_spill(b_dst)
-                    d_dst_disk = d_dst is not None and _coll.is_disk_spill(d_dst)
+                    om_inplace, b_inplace, d_inplace = (om_dst_st is om_st), (b_dst_st is b_st), (d_dst_st is d_st)
+                    om_is_disk = om_st.tier == "disk"
+                    b_is_disk = b_st.tier == "disk"
+                    d_is_disk = d_st is not None and d_st.tier == "disk"
+                    om_dst_disk = om_dst_st.tier == "disk"
+                    b_dst_disk = b_dst_st.tier == "disk"
+                    d_dst_disk = d_dst_st is not None and d_dst_st.tier == "disk"
                     _sample_bytes = (
-                        int(raw_shape[1]) * int(raw_shape[2]) * 16 * (3 if B_odd_p is not None else 2)
+                        int(raw_shape[1]) * int(raw_shape[2]) * 16 * (3 if d_st is not None else 2)
                         // max(1, int(mesh_xy.devices.size))
                     )
                     _n_workers = _cpu_pool_workers(
@@ -949,13 +1028,13 @@ class MemoryPoleSource:
                                     need_w = True
                             return arr, need_w
 
-                        for q, (om_slot, b_slot, d_slot) in _coll.iter_q_spill_slots(
-                            Omega_p, B_p, B_odd_p, flush_in=True,
+                        for q, (om_slot, b_slot, d_slot) in _iter_q_store_slots(
+                            om_st, b_st, d_st, flush_in=True,
                         ):
                             om_out_map, b_out_map, d_out_map = {}, {}, {}
                             om_need_w = not om_inplace
                             b_need_w = not b_inplace
-                            d_need_w = d_dst is not None and not d_inplace
+                            d_need_w = d_dst_st is not None and not d_inplace
                             q_tasks: list[tuple] = []
                             for dev, om_buf in om_slot.items():
                                 rm, cm, all_r, all_c = dev_masks[dev]
@@ -1000,25 +1079,24 @@ class MemoryPoleSource:
                                 local_counts[q, 0] += nf_c
                                 local_counts[q, 1] += bc_c
                             if (not om_dst_disk) or om_need_w:
-                                om_dst.put_slot_host(q, om_out_map)
+                                om_dst_st.put_host(q, om_out_map)
                             if (not b_dst_disk) or b_need_w:
-                                b_dst.put_slot_host(q, b_out_map)
-                            if d_dst is not None and ((not d_dst_disk) or d_need_w):
-                                d_dst.put_slot_host(q, d_out_map)
+                                b_dst_st.put_host(q, b_out_map)
+                            if d_dst_st is not None and ((not d_dst_disk) or d_need_w):
+                                d_dst_st.put_host(q, d_out_map)
                     except BaseException as exc:  # noqa: BLE001
                         loop_err = exc
                         raise
                     finally:
-                        for _dst in (om_dst, b_dst, d_dst):
-                            if _dst is None:
+                        for _dst in (om_dst_st, b_dst_st, d_dst_st):
+                            if _dst is None or _dst.tier != "disk":
                                 continue
-                            if _coll.is_disk_spill(_dst):
-                                try:
-                                    _dst.flush(agree=False)
-                                except BaseException as fl_exc:  # noqa: BLE001
-                                    if hasattr(_dst, "record_io_error"):
-                                        _dst.record_io_error(fl_exc)
-                                _dst.agree_io("flush", context_error=loop_err)
+                            try:
+                                _dst.flush(agree=False)
+                            except BaseException as fl_exc:  # noqa: BLE001
+                                if hasattr(_dst.raw, "record_io_error"):
+                                    _dst.raw.record_io_error(fl_exc)
+                            _dst.raw.agree_io("flush", context_error=loop_err)
                         if not (om_dst_disk or b_dst_disk or d_dst_disk):
                             try:
                                 _coll.agree_io_error(
@@ -1074,19 +1152,22 @@ class MemoryPoleSource:
 
                     staged_q_sweep(
                         range(nq_tot), mesh_xy=mesh_xy, batch_q=1,
-                        inputs=(Omega_p, B_p, B_odd_p),
-                        outputs=(om_dst, b_dst, d_dst),
+                        inputs=(om_st, b_st, d_st),
+                        outputs=(om_dst_st, b_dst_st, d_dst_st),
                         step_fn=_mask_validate_step,
                         cleanup_outputs_on_error=False,
                     )
             except BaseException:
                 for _od in _owned_dsts:
-                    _coll.release_host_spill(_od)
+                    _od.release()
                 raise
-            self.Omega = om_dst
-            self.B = b_dst
-            self.B_odd = d_dst
-            _has_owned_disk = any(_coll.is_disk_spill(x) for x in _owned_dsts)
+            self._omega_store = om_dst_st
+            self._b_store = b_dst_st
+            self._b_odd_store = d_dst_st
+            self.Omega = om_dst_st.raw
+            self.B = b_dst_st.raw
+            self.B_odd = None if d_dst_st is None else d_dst_st.raw
+            _has_owned_disk = any(x.tier == "disk" for x in _owned_dsts)
             self.owns_disk_spills = bool(owns_disk_spills) if owns_disk_spills is not None else _has_owned_disk
         else:
             shape = tuple(int(n) for n in Omega_p.shape)
@@ -1137,23 +1218,28 @@ class MemoryPoleSource:
 
     def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
                               extra_edges=None):
-        """Exact pole census over host-staged QSpill poles (0 B H2D on disjoint P(None,'x','y'))."""
+        """Exact pole census over host-staged :class:`QStore` poles (0 B H2D on disjoint P(None,'x','y'))."""
         from common import collectives as _coll
 
         if not self.host_staged:
             raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
-        nq = int(self.Omega.shape[0])
+        om_st = self._omega_store if self._omega_store is not None else wrap_q_store(self.Omega, mesh_xy=self.mesh_xy)
+        b_st = self._b_store if self._b_store is not None else wrap_q_store(self.B, mesh_xy=self.mesh_xy)
+        d_st = self._b_odd_store if self._b_odd_store is not None else (
+            None if self.B_odd is None else wrap_q_store(self.B_odd, mesh_xy=self.mesh_xy)
+        )
+        nq = int(om_st.shape[0])
         if _coll.can_stream_host_disjoint(
-            (self.Omega, self.B, self.B_odd), self.mesh_xy,
+            (om_st.raw, b_st.raw, None if d_st is None else d_st.raw), self.mesh_xy,
             required_spec=P(None, "x", "y"), require_mesh_match=True,
         ):
-            if self.B.shape != self.Omega.shape:
+            if b_st.shape != om_st.shape:
                 raise ValueError("Omega_poles and B_poles must have identical shapes")
             _CPU_CHUNK_BYTES = 16 * 1024 * 1024
 
             def _iter_batches():
-                for _q, (om_slot, b_slot, d_slot) in _coll.iter_q_spill_slots(
-                    self.Omega, self.B, self.B_odd, flush_in=True,
+                for _q, (om_slot, b_slot, d_slot) in _iter_q_store_slots(
+                    om_st, b_st, d_st, flush_in=True,
                 ):
                     q_tasks: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
                     q_bytes = 0
@@ -1182,7 +1268,7 @@ class MemoryPoleSource:
                 regularization_width_ry=regularization_width_ry,
                 edge_factor=edge_factor,
                 extra_edges=extra_edges,
-                has_odd=(self.B_odd is not None),
+                has_odd=(d_st is not None),
                 pole_idx=0,
             )
             return ((0, merged),)
@@ -1216,7 +1302,7 @@ class MemoryPoleSource:
 
         staged_q_sweep(
             range(nq), mesh_xy=self.mesh_xy, batch_q=1,
-            inputs=(self.Omega, self.B, self.B_odd),
+            inputs=(om_st, b_st, d_st),
             outputs=(), step_fn=_summary_step,
         )
         return ((0, merged),)
@@ -1224,13 +1310,13 @@ class MemoryPoleSource:
     def _read_staged_fields(self, read_fn, *, include_odd: bool, label: str):
         if not self.host_staged:
             raise RuntimeError(f"{label} called on resident MemoryPoleSource")
-        if self.Omega is None or self.B is None:
+        if self._omega_store is None or self._b_store is None or self.Omega is None or self.B is None:
             raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
         om_s = b_s = d_s = None
         try:
-            om_s = read_fn(self.Omega)
-            b_s = read_fn(self.B)
-            d_s = read_fn(self.B_odd) if (include_odd and self.B_odd is not None) else None
+            om_s = read_fn(self._omega_store)
+            b_s = read_fn(self._b_store)
+            d_s = read_fn(self._b_odd_store) if (include_odd and self._b_odd_store is not None) else None
             return om_s, b_s, d_s
         except BaseException:
             for arr in (d_s, b_s, om_s):
@@ -1242,24 +1328,36 @@ class MemoryPoleSource:
                       consume: bool = False):
         """Stage one local-row slab ``[slab_start, slab_start + slab_rows)`` to devices."""
         return self._read_staged_fields(
-            lambda sp: _q_host_spill_row_slab(sp, slab_start, slab_rows, self._sharding_4d, consume=consume),
+            lambda st: st.get_subtile(
+                slab_start, slab_rows, 0, _store_local_cols(st, self.mesh_xy),
+                self._sharding_4d, consume=bool(consume),
+            ),
             include_odd=include_odd, label="read_row_slab",
         )
 
     def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
                         include_odd: bool = True, consume: bool = False):
-        """Stage one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from QHostSpill in ``<= 512 MiB`` strips."""
+        """Stage one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from staged :class:`QStore`s."""
         return self._read_staged_fields(
-            lambda sp: _q_host_spill_subtile_2d(sp, rs, S_mu, cs, S_nu, self._sharding_4d, consume=consume),
+            lambda st: st.get_subtile(rs, S_mu, cs, S_nu, self._sharding_4d, consume=bool(consume)),
             include_odd=include_odd, label="read_subtile_2d",
         )
 
     def release(self):
         """Delete resident device or host-staged pole buffers once their final consumer finishes."""
         from common import collectives as _coll
-        for name in ("Omega", "B", "B_odd"):
-            _coll.release_host_spill(getattr(self, name, None))
-            setattr(self, name, None)
+        for st_attr, raw_attr in (
+            ("_omega_store", "Omega"),
+            ("_b_store", "B"),
+            ("_b_odd_store", "B_odd"),
+        ):
+            st = getattr(self, st_attr, None)
+            if st is not None:
+                st.release()
+                setattr(self, st_attr, None)
+            else:
+                _coll.release_host_spill(getattr(self, raw_attr, None))
+            setattr(self, raw_attr, None)
 
     def __enter__(self):
         return self
@@ -1432,22 +1530,24 @@ class SharedPoleSource:
                 )
             self.pole_live = pl
 
+        self._b_stores: list[QStoreBase | None] | None = None
         if isinstance(B_poles, (list, tuple)):
             if len(B_poles) != self.n_poles:
                 raise ValueError(
                     f"SharedPoleSource: len(B_poles)={len(B_poles)} != n_poles={self.n_poles}"
                 )
-            if not all(_coll.is_q_spill(sp) for sp in B_poles):
+            stores = [_wrap_staged_store(sp, mesh_xy) for sp in B_poles]
+            if any(st is None for st in stores):
                 raise TypeError(
-                    "SharedPoleSource: staged B_poles sequence must contain QSpillBase entries"
+                    "SharedPoleSource: staged B_poles sequence must contain staged QStore/QSpillBase entries"
                 )
-            raw_shape = tuple(int(s) for s in B_poles[0].shape)
+            raw_shape = tuple(int(s) for s in stores[0].shape)
             if len(raw_shape) != 3:
-                raise ValueError(f"SharedPoleSource: expected 3D QSpillBase, got {raw_shape}")
-            for p_i, sp in enumerate(B_poles):
-                if tuple(int(s) for s in sp.shape) != raw_shape:
+                raise ValueError(f"SharedPoleSource: expected 3D staged QStore, got {raw_shape}")
+            for p_i, st in enumerate(stores):
+                if tuple(int(s) for s in st.shape) != raw_shape:
                     raise ValueError(
-                        f"SharedPoleSource: B_poles[{p_i}] shape {tuple(sp.shape)} != {raw_shape}"
+                        f"SharedPoleSource: B_poles[{p_i}] shape {tuple(st.shape)} != {raw_shape}"
                     )
             _resolve_logical_mu_mask(
                 raw_shape[1:], n_mu, mesh_xy,
@@ -1455,10 +1555,11 @@ class SharedPoleSource:
                 label="SharedPoleSource",
             )
             self.host_staged = True
-            self.B = list(B_poles)
+            self._b_stores = stores
+            self.B = [st.raw for st in stores]
             self._n_q = int(raw_shape[0])
             self._mu_shape = (int(raw_shape[1]), int(raw_shape[2]))
-            has_disk = any(_coll.is_disk_spill(sp) for sp in self.B)
+            has_disk = any(st.tier == "disk" for st in stores)
             self.owns_disk_spills = bool(owns_disk_spills) if owns_disk_spills is not None else has_disk
             self._consume = bool(consume)
         else:
@@ -1544,19 +1645,20 @@ class SharedPoleSource:
 
     def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
                       consume: bool = False, pole_slice=None):
-        """Stage one local-row slab for ``pole_slice`` from host/disk QSpills."""
+        """Stage one local-row slab for ``pole_slice`` from staged :class:`QStore`s."""
         del include_odd
         if not self.host_staged:
             raise RuntimeError("SharedPoleSource.read_row_slab called on resident source")
-        if self.B is None:
+        if self._b_stores is None or self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
         lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_row_slab")
         b_sub = _stack_staged_p_axis_4d(
             self.mesh_xy,
             hi - lo,
-            lambda idx: _q_host_spill_row_slab(
-                self.B[lo + idx], slab_start, slab_rows, self._sharding_4d,
-                consume=bool(consume),
+            lambda idx: self._b_stores[lo + idx].get_subtile(
+                slab_start, slab_rows, 0,
+                _store_local_cols(self._b_stores[lo + idx], self.mesh_xy),
+                self._sharding_4d, consume=bool(consume),
             ),
         )
         try:
@@ -1569,19 +1671,18 @@ class SharedPoleSource:
 
     def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
                         include_odd: bool = True, consume: bool = False, pole_slice=None):
-        """Stage one 2D sub-tile for ``pole_slice`` from host/disk QSpills."""
+        """Stage one 2D sub-tile for ``pole_slice`` from staged :class:`QStore`s."""
         del include_odd
         if not self.host_staged:
             raise RuntimeError("SharedPoleSource.read_subtile_2d called on resident source")
-        if self.B is None:
+        if self._b_stores is None or self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
         lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_subtile_2d")
         b_sub = _stack_staged_p_axis_4d(
             self.mesh_xy,
             hi - lo,
-            lambda idx: _q_host_spill_subtile_2d(
-                self.B[lo + idx], rs, S_mu, cs, S_nu, self._sharding_4d,
-                consume=bool(consume),
+            lambda idx: self._b_stores[lo + idx].get_subtile(
+                rs, S_mu, cs, S_nu, self._sharding_4d, consume=bool(consume),
             ),
         )
         try:
@@ -1625,23 +1726,29 @@ class SharedPoleSource:
         return om_sub, b_sub, None
 
     def release_pole_range(self, lo: int, hi: int) -> None:
-        """Progressively free host/disk spills for finished disjoint pole batch ``[lo, hi)``."""
-        from common import collectives as _coll
-
-        if not self.host_staged or not isinstance(self.B, list):
+        """Progressively free host/disk stores for finished disjoint pole batch ``[lo, hi)``."""
+        if not self.host_staged or self._b_stores is None:
             return
-        for p in range(max(0, int(lo)), min(len(self.B), int(hi))):
-            sp = self.B[p]
-            if sp is not None:
-                _coll.release_host_spill(sp)
+        for p in range(max(0, int(lo)), min(len(self._b_stores), int(hi))):
+            st = self._b_stores[p]
+            if st is not None:
+                st.release()
+                self._b_stores[p] = None
+            if isinstance(self.B, list) and p < len(self.B):
                 self.B[p] = None
 
     def release(self):
         from common import collectives as _coll
 
+        stores = self._b_stores
+        self._b_stores = None
         b = self.B
         self.B = None
-        if isinstance(b, (list, tuple)):
+        if stores is not None:
+            for st in stores:
+                if st is not None:
+                    st.release()
+        elif isinstance(b, (list, tuple)):
             for sp in b:
                 if sp is not None:
                     _coll.release_host_spill(sp)

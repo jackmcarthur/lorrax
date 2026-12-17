@@ -57,6 +57,8 @@ def _post_cusolvermp_lu_chunk_room(
     *,
     keep_v: bool = False,
     room_key: int | None = None,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ) -> bool:
     """Shared cuSOLVERMp LU chunk-room negotiation for GN-PPM and Tangential 1-q Dyson."""
     if p.backend != "cusolvermp":
@@ -77,7 +79,12 @@ def _post_cusolvermp_lu_chunk_room(
     rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
     run_state = _mem.run()
     if run_state:
-        live_free = int(_mem.room(bucketed=False))
+        if stage_plan is not None:
+            live_free = int(stage_plan.entry_room_bytes)
+        elif room_bytes is not None:
+            live_free = int(room_bytes)
+        else:
+            live_free = int(_mem.room(bucketed=False))
         ctx_b = int(dyson_contexts("CUDA").fixed)
         if isinstance(run_state, dict):
             lim = run_state.get("limit")
@@ -412,6 +419,8 @@ def dyson_sym_1q_donated(
     donate_dchi: bool = True,
     consume_h: bool = False,
     post_chunk_room: bool = True,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ):
     """Donated 1-q symmetric Dyson ``W_c`` (and optional ``dW_c/ds``) sharing cuSOLVERMp LU.
 
@@ -425,7 +434,11 @@ def dyson_sym_1q_donated(
     from lxkit import memory as _lx_mem
 
     n_ext = int(n)
-    room_key = None if room is None else _lx_mem.bucket(room, step=256 << 20)
+    eff_room_b = (
+        int(stage_plan.entry_room_bytes) if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else (int(room) if room is not None else None))
+    )
+    room_key = None if eff_room_b is None else _lx_mem.bucket(eff_room_b, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
     p = (
         lu_plan if lu_plan is not None else
@@ -438,7 +451,8 @@ def dyson_sym_1q_donated(
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
     posted = (
         _post_cusolvermp_lu_chunk_room(
-            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True,
+            room_key=room_key, room_bytes=eff_room_b,
         )
         if post_chunk_room else False
     )
@@ -527,6 +541,8 @@ def dyson_sym_sweep_1q(
     donate_dchi: bool = True,
     vacate_threshold: float = 0.85,
     _force_vacate: bool | None = None,
+    room_bytes: int | None = None,
+    stage_plan=None,
 ):
     """Run a staged donated symmetric Dyson sweep over ``q_indices`` with optional ``F``-vacation.
 
@@ -566,7 +582,11 @@ def dyson_sym_sweep_1q(
     q_list = [int(q) for q in q_indices]
     n_q_list = len(q_list)
     v_h = VSource.of(h_source)
-    room_key = None if room is None else _lx_mem.bucket(room, step=256 << 20)
+    eff_room_b = (
+        int(stage_plan.entry_room_bytes) if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else (int(room) if room is not None else None))
+    )
+    room_key = None if eff_room_b is None else _lx_mem.bucket(eff_room_b, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
     p = linalg_plan(
         "solve_lu", mesh_xy, backend=str(backend), n=n_ext,
@@ -578,7 +598,7 @@ def dyson_sym_sweep_1q(
     f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy) if wfns is not None else 0.0
     try:
         avail_room = (
-            float(room) if room is not None
+            float(eff_room_b) if eff_room_b is not None
             else max(0.0, float(device_budget_bytes()) - float(f_bytes))
         )
     except Exception:
@@ -749,7 +769,8 @@ def dyson_sym_sweep_1q(
         ):
             posted = (
                 _post_cusolvermp_lu_chunk_room(
-                    p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+                    p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True,
+                    room_key=room_key, room_bytes=eff_room_b,
                 )
                 if b_q == 1 else False
             )
@@ -1193,9 +1214,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         return _identity_minus(prod), V_m
 
-    def _post_dyson_chunk_room(eff_qc: int, *, keep_v: bool = False) -> bool:
+    def _post_dyson_chunk_room(eff_qc: int, *, keep_v: bool = False, room_bytes: int | None = None) -> bool:
         return _post_cusolvermp_lu_chunk_room(
-            p, mesh_xy, n_ext, tile_bytes, eff_qc, keep_v=keep_v, room_key=room_key,
+            p, mesh_xy, n_ext, tile_bytes, eff_qc, keep_v=keep_v,
+            room_key=room_key, room_bytes=room_bytes,
         )
 
     def _solve_dist(V_flat, chi_flat, pref: jax.Array, *,
@@ -1204,7 +1226,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     out_host=None,
                     release_v: bool = False, release_chi: bool = False,
                     write_output: bool = True, async_writer=None,
-                    progress_title: str | None = None):
+                    progress_title: str | None = None,
+                    room_bytes: int | None = None):
         from common import collectives
         from distrib_la import Plan as _DlaPlan
 
@@ -1228,7 +1251,9 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             )
         else:
             eff_qc = nb
-        posted = _post_dyson_chunk_room(eff_qc, keep_v=bool(pass_v_to_callback and chi_spilled))
+        posted = _post_dyson_chunk_room(
+            eff_qc, keep_v=bool(pass_v_to_callback and chi_spilled), room_bytes=room_bytes,
+        )
         out_arr = None
         try:
             if not host_staged and eff_qc >= nb:
@@ -1370,6 +1395,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 finally:
                     p.chunk_room(n_ext, n_ext, None)
 
+    _solve_dist._accepts_room_bytes = True
     _w_solve_cache[cache_key] = _solve_dist
     return _solve_dist
 
@@ -1563,10 +1589,12 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
 
 
 def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
-                      keep_v_live: bool = False):
+                      keep_v_live: bool = False,
+                      room_bytes: int | None = None,
+                      stage_plan=None):
     """``("local" | "distributed", room, q_chunk)``: shared planner for :func:`_dyson_route`
     and :func:`_resolve_w_solve_fn` so admission and execution always use the same
-    ``dyson_budget``, ``contexts``, ``memory.room()`` snapshot, and ``q_chunk``."""
+    ``dyson_budget``, ``contexts``, ``StagePlan`` / ``memory.room()`` snapshot, and ``q_chunk``."""
     from common.gpu_utils import device_budget_bytes
     from distrib_la import mesh_platform
     from lxkit import memory
@@ -1585,7 +1613,12 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if platform == "CUDA" else 0.0
     dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     effective_budget = max(0.0, budget - opened_ctx)
-    alloc_room = memory.room()
+    if stage_plan is not None:
+        alloc_room = int(stage_plan.bucketed_room_bytes)
+    elif room_bytes is not None:
+        alloc_room = int(memory.bucket(int(room_bytes)))
+    else:
+        alloc_room = memory.room()
     donate_cuda = platform == "CUDA"
     qc = (1 if tier > 0 else
           dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
@@ -1640,7 +1673,9 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
                         distrib_la_batched_route: str = "auto",
                         pref=None, nq=None, stack=None,
                         host_staged_tier: int = 0,
-                        keep_v_live: bool = False):
+                        keep_v_live: bool = False,
+                        room_bytes: int | None = None,
+                        stage_plan=None):
     """Return ``(solve_fn, pref)`` for the requested W plan; see docs/theory/bispinor-gw.md#dyson.
 
     ``pref``/``nq`` given (a caller with no ISDF ``meta``, e.g. the plane-wave
@@ -1652,7 +1687,7 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     dyson = _normalize_dyson_mode(dyson_solver)
     routed, room, routed_qc = _dyson_route_plan(
         dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier),
-        keep_v_live=bool(keep_v_live))
+        keep_v_live=bool(keep_v_live), room_bytes=room_bytes, stage_plan=stage_plan)
     if routed != dyson:
         # The provider plan, not route (c): staged whole matrices are what did not fit.
         dyson, distrib_la_batched_route = routed, "auto"
@@ -1727,7 +1762,9 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             release_chi: bool = False, write_output: bool = True,
             host_staged_tier: int | None = None,
             async_writer=None,
-            progress_title: str | None = None):
+            progress_title: str | None = None,
+            room_bytes: int | None = None,
+            stage_plan=None):
     """W(q) = (I − pref·V χ₀)⁻¹ V via a Dyson solve; see docs/theory/bispinor-gw.md#dyson.
 
     ISDF callers pass ``meta`` (the prefactor 2/(√N_k·n_spin·n_spinor) and the
@@ -1760,31 +1797,45 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
         auto_promoted = True
     tier = 2 if (chi_spilled or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
     nq_arg = int(chi0_q.shape[0])
+    if stage_plan is None and (int(mesh_xy.size) > 1 or room_bytes is not None):
+        from common.stage_plan import plan_stage_memory
+        stage_plan = plan_stage_memory(
+            "w_dyson", mesh_xy=mesh_xy, entry_room_override=room_bytes,
+        )
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
         pref=pref, nq=None if meta is not None else nq_arg,
         stack=nq_arg, host_staged_tier=tier,
-        keep_v_live=bool(pass_v_to_callback))
+        keep_v_live=bool(pass_v_to_callback),
+        room_bytes=room_bytes, stage_plan=stage_plan)
+    _dist_room_kw = (
+        {"room_bytes": int(stage_plan.entry_room_bytes)}
+        if (stage_plan is not None and getattr(solve_fn, "_accepts_room_bytes", False))
+        else {}
+    )
     with jax_profile.annotation("W_solve"):
         if not chi_spilled:
-            if progress_title is not None and not hasattr(solve_fn, "lower"):
-                return solve_fn(V_q, chi0_q, pref, progress_title=progress_title)
+            if not hasattr(solve_fn, "lower"):
+                _call_kw = dict(_dist_room_kw)
+                if progress_title is not None:
+                    _call_kw["progress_title"] = progress_title
+                return solve_fn(V_q, chi0_q, pref, **_call_kw)
             return solve_fn(V_q, chi0_q, pref)
         # Local solve_fn is a @jax.jit (has .lower); distributed solve_fn is _solve_dist.
         if hasattr(solve_fn, "lower"):
             from common.gpu_utils import device_budget_bytes
             from common.q_sweep import choose_q_batch_width
-            from lxkit import memory as _lx_mem
 
             solve_1q = _get_w_solve_fn(
                 mesh_xy, 1, int(chi0_q.shape[1]), int(n_logical), mode="local")
             b_q_loc = 1
             ranks_loc = int(mesh_xy.size)
             if v_slice_fn is None and ranks_loc > 1 and nq_arg >= ranks_loc:
-                _r_loc = _lx_mem.room_or_none(bucketed=True)
-                if _r_loc is None:
+                if stage_plan is not None:
+                    _r_loc = float(stage_plan.bucketed_room_bytes)
+                else:
                     try:
                         _r_loc = float(device_budget_bytes())
                     except Exception:
@@ -1816,7 +1867,8 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 out_host=out_host,
                 release_v=release_v,
                 release_chi=release_chi, write_output=write_output,
-                async_writer=async_writer, progress_title=progress_title)
+                async_writer=async_writer, progress_title=progress_title,
+                **_dist_room_kw)
     if auto_promoted and write_output and out_host is None and res is not None:
         return collectives.restore_any_host_spill(res, consume=True)
     return res
@@ -1828,7 +1880,9 @@ def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                        pref=None, axis=None,
                        v_slice_fn=None, on_q_solved=None,
                        pass_v_to_callback: bool = False,
-                       host_staged_tier: int | None = None):
+                       host_staged_tier: int | None = None,
+                       room_bytes: int | None = None,
+                       stage_plan=None):
     """AOT lower+compile of the W-solve jit (``solve_w``'s arguments); see docs/theory/bispinor-gw.md#dyson."""
     ensure_jax_compile_cache()
     n_logical = _require_w_operand_geometry(
@@ -1848,7 +1902,8 @@ def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
         distrib_la_batched_route=distrib_la_batched_route,
         pref=pref, nq=None if meta is not None else nq_arg,
         stack=nq_arg, host_staged_tier=tier,
-        keep_v_live=bool(pass_v_to_callback))
+        keep_v_live=bool(pass_v_to_callback),
+        room_bytes=room_bytes, stage_plan=stage_plan)
     # Host-staged solves run 1-q via Python loops over spills, and the DISTRIBUTED
     # plan is a plain function around chunked jits + one FFI call, not a single jit.
     if will_stage or not hasattr(solve_fn, "lower"):

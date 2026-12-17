@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import common.timing as timing
-from common import jax_profile
+from common import jax_profile, q_store, stage_plan as _stage_plan_mod
 from common.collectives import barrier
 from common.log import get_logger, record
 from file_io.isdf_header import off_box_lattice
@@ -394,6 +394,25 @@ def resolve_screened_coulomb(
     )
 
 
+def _resolve_vcoul_stage_room(
+    stage: str,
+    mesh_xy,
+    *,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+) -> int:
+    """Resolve stage-entry device room from explicit override/StagePlan or one StagePlan snapshot."""
+    if room_bytes is not None:
+        return max(0, int(room_bytes))
+    if stage_plan is not None:
+        return int(stage_plan.entry_room_bytes)
+    return int(
+        _stage_plan_mod.plan_stage_memory(
+            stage, mesh_xy=mesh_xy, host_budget_override=0,
+        ).entry_room_bytes
+    )
+
+
 def _spill_hl_fit_factor_off_device(
     zeta_io,
     mesh_xy,
@@ -401,8 +420,10 @@ def _spill_hl_fit_factor_off_device(
     meta=None,
     force: bool = False,
     check_room: bool = False,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
 ) -> bool:
-    """Spill a live ``ZetaG.L_q`` off GPU to ``QHostSpill`` / ``QDiskSpill``.
+    """Spill a live ``ZetaG.L_q`` off GPU to ``QHostSpill`` / ``QDiskSpill`` via :mod:`common.q_store`.
 
     Returns True when ``zeta_io.L_q`` was migrated off device, False otherwise.
     Ensures retained HL-PPM ``ZetaG.L_q`` (``QM`` bytes) never stays pinned on
@@ -411,65 +432,81 @@ def _spill_hl_fit_factor_off_device(
     if not hasattr(zeta_io, "contract_v"):
         return False
     lq = getattr(zeta_io, "L_q", None)
-    if lq is None or not isinstance(lq, jax.Array):
+    if lq is None:
         return False
-    from common.collectives import is_disk_spill, is_q_spill, release_host_spill, write_q_host_slice
-    if is_q_spill(lq):
+    try:
+        lq_store = q_store.wrap_q_store(lq, mesh_xy=mesh_xy)
+    except TypeError:
         return False
-    spec = getattr(getattr(lq, "sharding", None), "spec", None)
+    if not lq_store.is_resident:
+        return False
+    spec = getattr(lq_store.sharding, "spec", None)
     if spec is not None and len(spec) > 0 and spec[0] is not None:
         return False
     is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
     if (not force) and (not is_accel):
         return False
     ranks = max(1, int(mesh_xy.size))
-    qm_bytes = float(lq.size) * float(lq.dtype.itemsize) / float(ranks)
+    qm_bytes = float(lq_store.nbytes_total()) / float(ranks)
     if check_room and not force:
         try:
-            from common.gpu_utils import shared_device_room
-            room = int(shared_device_room("hl_ppm fit factor prespill"))
+            room = _resolve_vcoul_stage_room(
+                "gw_init.hl_ppm_fit_factor_prespill",
+                mesh_xy,
+                stage_plan=stage_plan,
+                room_bytes=room_bytes,
+            )
             if room > 0 and 3.0 * qm_bytes <= float(room):
                 return False
         except Exception:
             return False
-    from common.q_sweep import allocate_q_spill_output, slice_face_q
-    spill = allocate_q_spill_output(
-        tuple(int(s) for s in lq.shape),
-        lq.dtype,
-        lq.sharding,
+    from common.q_sweep import allocate_q_spill_output
+    out_store = allocate_q_spill_output(
+        lq_store.shape,
+        lq_store.dtype,
+        lq_store.sharding,
         qm_bytes=qm_bytes,
         source_hint=(getattr(meta, "tmp_dir", None),),
         tag="hl_ppm_lq",
+        as_q_store=True,
     )
-    n_q = int(lq.shape[0])
+    n_q = lq_store.n_q
     try:
         for qi in range(n_q):
-            row = slice_face_q(lq, qi, 1, mesh_xy)
-            write_q_host_slice(spill, qi, row, delete=True)
-        if is_disk_spill(spill):
-            spill.flush(agree=True)
+            row = lq_store.get_device(qi, qi + 1, mesh_xy=mesh_xy, copy_if_resident=True)
+            out_store.put_device(qi, row, delete=True)
+        if out_store.tier == "disk":
+            out_store.flush(agree=True)
     except BaseException:
-        release_host_spill(spill)
+        out_store.release()
         raise
-    zeta_io.L_q = spill
-    if not lq.is_deleted():
-        lq.delete()
+    zeta_io.L_q = out_store.raw
+    lq_store.release()
     log.info(
         f"  [HL-PPM] spilled retained ZetaG.L_q ({qm_bytes / 1e9:.2f} GB/rank) "
-        f"off device -> {'QDiskSpill' if is_disk_spill(spill) else 'QHostSpill'}"
+        f"off device -> {'QDiskSpill' if out_store.tier == 'disk' else 'QHostSpill'}"
     )
     return True
 
 
-def _maybe_prespill_fit_factor_for_two_pass(zeta_io, *, return_host_spill: bool) -> None:
+def _maybe_prespill_fit_factor_for_two_pass(
+    zeta_io,
+    *,
+    return_host_spill: bool,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+) -> None:
     """Spill a live route-G device ``L_q`` once before 2-pass Stage 1E when 1-q host will run."""
     if not hasattr(zeta_io, "contract_v"):
         return
     lq = getattr(zeta_io, "L_q", None)
-    if lq is None or not isinstance(lq, jax.Array):
+    if lq is None:
         return
-    from common.collectives import is_q_spill, spill_to_q_host
-    if is_q_spill(lq):
+    try:
+        lq_store = q_store.wrap_q_store(lq)
+    except TypeError:
+        return
+    if not lq_store.is_resident:
         return
     st = getattr(zeta_io, "store", None)
     q_cnt = int(getattr(st, "Q", 1)) if st is not None else 1
@@ -478,18 +515,30 @@ def _maybe_prespill_fit_factor_for_two_pass(zeta_io, *, return_host_spill: bool)
     should_spill = bool(return_host_spill)
     if not should_spill:
         try:
-            from common.gpu_utils import shared_device_room
             mesh = getattr(zeta_io, "mesh", None)
             ranks = max(1, int(mesh.size)) if mesh is not None else 1
-            qm_bytes = int(lq.size) * int(lq.dtype.itemsize) // ranks
-            room = int(shared_device_room("isdf two_pass v_q prespill"))
+            qm_bytes = lq_store.nbytes_total() // ranks
+            room = _resolve_vcoul_stage_room(
+                "gw_init.two_pass_vq_prespill",
+                mesh,
+                stage_plan=stage_plan,
+                room_bytes=room_bytes,
+            )
             # 1-q host path runs whenever L_q + V + workspace exceeds live room.
             if 3 * qm_bytes > room:
                 should_spill = True
         except Exception:
             should_spill = False
     if should_spill:
-        zeta_io.L_q = spill_to_q_host(lq, delete=True)
+        host_store = q_store.allocate_q_store(
+            lq_store.shape, lq_store.dtype, lq_store.sharding, tier="host",
+        )
+        try:
+            host_store.put_device(0, lq_store.materialize_device(consume=True), delete=True)
+        except BaseException:
+            host_store.release()
+            raise
+        zeta_io.L_q = host_store.raw
 
 
 def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
@@ -510,9 +559,19 @@ def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
         np.asarray(jax.device_get(centroid_indices), dtype=np.int32)
         if centroid_indices is not None else None
     )
+    _cc_stage_plan: _stage_plan_mod.StagePlan | None = None
+    if hyb_sr_mu > 0.0 or split_v_scr:
+        try:
+            _cc_stage_plan = _stage_plan_mod.plan_stage_memory(
+                "gw_init.bispinor_cc", mesh_xy=mesh_xy, host_budget_override=0,
+            )
+        except Exception:
+            _cc_stage_plan = None
     try:
         if hyb_sr_mu > 0.0:
-            _maybe_prespill_fit_factor_for_two_pass(zeta_g, return_host_spill=False)
+            _maybe_prespill_fit_factor_for_two_pass(
+                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan,
+            )
             _saved_pending_hyb = getattr(zeta_g, "pending_file", None)
             if hasattr(zeta_g, "pending_file"):
                 zeta_g.pending_file = None
@@ -547,7 +606,9 @@ def _bispinor_charge_tile(zeta_g, *, cfg, meta, wfn, sym, centroid_indices,
                 if hasattr(zeta_g, "pending_file"):
                     zeta_g.pending_file = _saved_pending_hyb
         if split_v_scr:
-            _maybe_prespill_fit_factor_for_two_pass(zeta_g, return_host_spill=False)
+            _maybe_prespill_fit_factor_for_two_pass(
+                zeta_g, return_host_spill=False, stage_plan=_cc_stage_plan,
+            )
             _saved_pending = getattr(zeta_g, "pending_file", None)
             if hasattr(zeta_g, "pending_file"):
                 zeta_g.pending_file = None
@@ -899,7 +960,8 @@ def _compute_photon_vq(
 def _compute_scalar_vq(
         bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
         vcoul_cutoff_ry, wfn, zeta_h5_path, *, write_v_file: bool = True,
-        return_host_spill: bool = False, extra_out: dict | None = None):
+        return_host_spill: bool = False, extra_out: dict | None = None,
+        stage_plan: _stage_plan_mod.StagePlan | None = None):
     """Produce the scalar Coulomb operator (and optional split ``V_q_scr``) and live head views."""
     from .compute_vcoul import compute_all_V_q
     from .v_q_g_flat import compute_all_V_q_g_flat
@@ -959,10 +1021,24 @@ def _compute_scalar_vq(
                 _g_chunk = int(cfg.memory.vq_g_chunk_size)
                 _is_gflat = getattr(zeta_io, 'zeta_layout', None) == 'G_flat'
                 _hyb_sr_mu = hybrid_sr_screening_parameter(cfg, wfn, sys_dim=meta.sys_dim)
+                _vq_stage_plan = stage_plan
+                if (
+                    _vq_stage_plan is None
+                    and _is_gflat
+                    and (_hyb_sr_mu > 0.0 or split_v_scr or _retain_hl_zeta)
+                ):
+                    try:
+                        _vq_stage_plan = _stage_plan_mod.plan_stage_memory(
+                            "gw_init.scalar_vq", mesh_xy=mesh_xy, host_budget_override=0,
+                        )
+                    except Exception:
+                        _vq_stage_plan = None
                 if _is_gflat and _hyb_sr_mu > 0.0:
                     from .restart_q_storage import take_pre_unfold as _take_hyb_pre
                     _maybe_prespill_fit_factor_for_two_pass(
-                        zeta_io, return_host_spill=bool(return_host_spill)
+                        zeta_io,
+                        return_host_spill=bool(return_host_spill),
+                        stage_plan=_vq_stage_plan,
                     )
                     log.info(
                         f"  [V_q hybrid SR] screening_parameter = {_hyb_sr_mu:.6g} bohr^-1: "
@@ -1013,7 +1089,9 @@ def _compute_scalar_vq(
                         )
                     # Spill live device L_q once before Pass 1 when 1-q host will run.
                     _maybe_prespill_fit_factor_for_two_pass(
-                        zeta_io, return_host_spill=bool(return_host_spill)
+                        zeta_io,
+                        return_host_spill=bool(return_host_spill),
+                        stage_plan=_vq_stage_plan,
                     )
                     log.info(
                         f"  [V_q 2-pass] screened_coulomb_cutoff = {scr_ry:.2f} Ry "
@@ -1090,6 +1168,7 @@ def _compute_scalar_vq(
                         _spill_hl_fit_factor_off_device(
                             zeta_io, mesh_xy, meta=meta,
                             force=bool(return_host_spill), check_room=True,
+                            stage_plan=_vq_stage_plan,
                         )
                     V_q_raw, G0_all = compute_all_V_q_g_flat(
                         zeta_io,
@@ -1165,6 +1244,7 @@ def _compute_scalar_vq(
                         _spill_hl_fit_factor_off_device(
                             zeta_io, mesh_xy, meta=meta,
                             force=bool(return_host_spill), check_room=False,
+                            stage_plan=_vq_stage_plan,
                         )
                     extra_out["hl_zeta_source"] = (
                         zeta_h5_path if _retain_hl_zeta
@@ -1246,7 +1326,15 @@ def precompile_coulomb_wedge_ahead(
     return futs
 
 
-def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
+def _select_coulomb_q_rows(
+    V_full,
+    *,
+    sym,
+    centroid_indices,
+    meta,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """Select canonical representative rows before the full parent is released.
 
     Return the array and the existing packed-basis q tables separately. The
@@ -1276,37 +1364,41 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
                 QirrOperator(values=None, **canonical[0])):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
-    from common.collectives import (
-        is_disk_spill, is_host_spill,
-        iter_q_spill_slots, view_q_spill_rows,
-    )
-    from common.q_sweep import allocate_q_spill_output
-    from file_io.restart_bundle import is_disk_v_source
+    from common import collectives
     rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
-    if is_disk_v_source(V_full):
+    v_store = q_store.wrap_q_store(V_full)
+    v_base = v_store.backing if isinstance(v_store, q_store.QStoreRowView) else v_store
+    if isinstance(v_base, q_store.Hdf5ReadOnlyQStore):
         return V_full.select_rows(rows_tuple), tables
-    if is_host_spill(V_full):
-        if is_disk_spill(V_full):
-            if rows_tuple == tuple(range(int(V_full.shape[0]))):
-                return V_full, tables
-            selected_spill = allocate_q_spill_output(
-                (len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
-                V_full.dtype, V_full.sharding,
-                force_disk=True,
-                source_hint=(V_full, getattr(meta, "tmp_dir", None)),
-                tag="vq_sel",
-            )
-            try:
-                for dst_q, (_src_q, (slot_map,)) in enumerate(
-                    iter_q_spill_slots(V_full, q_indices=rows_tuple, flush_in=True)
-                ):
-                    selected_spill.put_slot_host(dst_q, slot_map)
-                selected_spill.flush(agree=True)
-            except BaseException:
-                selected_spill.close(suppress_error=True, agree=False)
-                raise
+    if not v_store.is_resident:
+        if v_store.tier == "disk":
+            if rows_tuple == tuple(range(v_store.n_q)):
+                selected_spill = V_full
+            else:
+                sdir = collectives.resolve_scratch_dir(
+                    v_store.scratch_dir, getattr(meta, "tmp_dir", None),
+                )
+                dst_store = q_store.allocate_q_store(
+                    (len(rows_tuple), *v_store.shape[1:]),
+                    v_store.dtype, v_store.sharding,
+                    tier="disk",
+                    scratch_dir=sdir,
+                    tag="vq_sel",
+                )
+                try:
+                    for dst_q, (_src_q, (slot_map,)) in enumerate(
+                        collectives.iter_q_spill_slots(
+                            v_store.raw, q_indices=rows_tuple, flush_in=True,
+                        )
+                    ):
+                        dst_store.put_host(dst_q, slot_map)
+                    dst_store.flush(agree=True)
+                except BaseException:
+                    dst_store.release()
+                    raise
+                selected_spill = dst_store.raw
         else:
-            selected_spill = view_q_spill_rows(V_full, rows_tuple)
+            selected_spill = collectives.view_q_spill_rows(V_full, rows_tuple)
         if hasattr(V_full, "_vq_packed_basis"):
             selected_spill._vq_packed_basis = V_full._vq_packed_basis
         from .v_q_g_flat import _valid_vq_gpu_stats
@@ -1327,10 +1419,14 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_full.sharding.mesh.size)
     source = "canonical Coulomb representative rows"
+    admit_room = (
+        int(room_bytes) if room_bytes is not None
+        else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+    )
     memory.admit(source,
                  [(source, memory.priced(0, source, spread=need*ranks,
                                          ranks=ranks))],
-                 int(memory.room()))
+                 admit_room)
     selected = compiled(V_full)
     # Completion is needed for the memory handoff, independently of timing:
     # the caller can now drop the last full-zone reference before packing.
@@ -1338,20 +1434,24 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
     return selected, tables
 
 
-def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
+def _coulomb_on_wedge(
+    V_selected,
+    *,
+    q_tables,
+    meta,
+    consume: bool = False,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """Pack selected canonical rows and attach the existing q-wedge tables."""
-    from common.collectives import (
-        is_disk_spill, is_host_spill,
-        q_host_spill_nbytes, release_host_spill,
-    )
-    from common.gpu_utils import shared_device_room
     from common.q_sweep import allocate_q_spill_output, staged_q_sweep
-    from file_io.restart_bundle import is_disk_v_source
     from symmetry_maps import QirrOperator
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     basis = getattr(meta, 'mu_basis', None)
-    if is_disk_v_source(V_selected):
+    v_store = q_store.wrap_q_store(V_selected)
+    v_base = v_store.backing if isinstance(v_store, q_store.QStoreRowView) else v_store
+    if isinstance(v_base, q_store.Hdf5ReadOnlyQStore):
         v_lazy = V_selected.with_basis(basis)
         return (QirrOperator.of(v_lazy) if q_tables is None
                 else QirrOperator(values=v_lazy, **q_tables))
@@ -1359,13 +1459,13 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
             or getattr(V_selected, '_vq_packed_basis', None) is basis):
         return (QirrOperator.of(V_selected) if q_tables is None
                 else QirrOperator(values=V_selected, **q_tables))
-    spec = V_selected.sharding.spec
-    if is_host_spill(V_selected):
-        nq = int(V_selected.shape[0])
-        n_can = int(V_selected.shape[1])
+    spec = v_store.sharding.spec
+    if not v_store.is_resident:
+        nq = v_store.n_q
+        n_can = int(v_store.shape[1])
         n_packed = int(basis.n_packed)
-        v_dtype = np.dtype(V_selected.dtype)
-        v_sh = V_selected.sharding
+        v_dtype = v_store.dtype
+        v_sh = v_store.sharding
         pack_1q = _pack_coulomb_program(basis, spec, consume=True)
         pack_key_1q = ('pack', basis, spec, (1, n_can, n_can), v_sh, True)
         fut_1q = _COULOMB_AHEAD.pop(pack_key_1q, None)
@@ -1374,25 +1474,31 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         need = -agreed_chunk(-compiled_new_bytes(compiled_1q))
         ranks = int(v_sh.mesh.size)
         source = "canonical Coulomb centroid packing (1-q host-staged)"
+        admit_room = _resolve_vcoul_stage_room(
+            "gw_init.coulomb_wedge_pack_1q",
+            v_sh.mesh,
+            stage_plan=stage_plan,
+            room_bytes=room_bytes,
+        )
         memory.admit(source,
                      [(source, memory.priced(0, source, spread=need * ranks,
                                              ranks=ranks))],
-                     int(memory.room()))
+                     admit_room)
         slice_bytes = (max(n_can, n_packed) ** 2 * int(v_dtype.itemsize)) // max(1, ranks)
-        live_room = int(shared_device_room("coulomb wedge pack 1q"))
-        overlap = bool(live_room >= int(need) + 2 * int(slice_bytes))
-        _in_is_disk = is_disk_spill(V_selected)
+        overlap = bool(admit_room >= int(need) + 2 * int(slice_bytes))
+        _in_is_disk = v_store.tier == "disk"
         _pack_qm_bytes = float(nq) * float(n_packed * n_packed * int(v_dtype.itemsize)) / float(max(1, ranks))
         _pack_live_host = (
-            0.0 if (consume or _in_is_disk)
-            else float(-agreed_chunk(-int(q_host_spill_nbytes(V_selected))))
+            0.0 if consume
+            else float(-agreed_chunk(-int(v_store.host_resident_bytes())))
         )
-        packed_host = allocate_q_spill_output(
+        packed_store = allocate_q_spill_output(
             (nq, n_packed, n_packed), v_dtype, v_sh,
             qm_bytes=_pack_qm_bytes, live_host_bytes=_pack_live_host,
             host_fraction=0.80, force_disk=(True if _in_is_disk else None),
             source_hint=(V_selected, getattr(meta, "tmp_dir", None)),
             tag="vq_packed",
+            as_q_store=True,
         )
         from .v_q_g_flat import _valid_vq_gpu_stats
         in_stats = _valid_vq_gpu_stats(V_selected)
@@ -1405,14 +1511,15 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
 
         staged_q_sweep(
             range(nq), mesh_xy=v_sh.mesh, batch_q=1,
-            inputs=(V_selected,),
+            inputs=(v_store,),
             consume_inputs=(frozenset({0}) if consume else frozenset()),
-            outputs=(packed_host,),
+            outputs=(packed_store,),
             step_fn=_pack_step,
             overlap_d2h=overlap,
         )
         if consume and _in_is_disk:
-            release_host_spill(V_selected)
+            v_store.release()
+        packed_host = packed_store.raw
         packed_host._vq_packed_basis = basis
         _n_log_pack = int(getattr(basis, "n_logical", getattr(meta, "n_rmu", n_can)))
         _dropped_pad_slots = bool(n_can > _n_log_pack or n_packed < n_can)
@@ -1432,30 +1539,37 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_selected.sharding.mesh.size)
     source = "canonical Coulomb centroid packing"
+    admit_room = (
+        int(room_bytes) if room_bytes is not None
+        else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+    )
     memory.admit(source,
                  [(source, memory.priced(0, source, spread=need*ranks,
                                          ranks=ranks))],
-                 int(memory.room()))
+                 admit_room)
     packed = compiled(V_selected)
     timing.stage_wait(packed)
-    if consume and isinstance(V_selected, jax.Array) and not V_selected.is_deleted():
-        V_selected.delete()
+    if consume:
+        v_store.release()
     return (QirrOperator.of(packed) if q_tables is None
             else QirrOperator(values=packed, **q_tables))
 
 
 def _gamma_row_and_trace(values, q0_rep: int = 0):
     """Extract row ``values[q0_rep]`` and its real trace in one small cached JIT."""
-    from common.collectives import is_host_spill, slice_host_spill
-    if is_host_spill(values):
+    try:
+        v_store = q_store.wrap_q_store(values)
+    except TypeError:
+        v_store = None
+    if v_store is not None and not v_store.is_resident:
         from jax.sharding import NamedSharding, PartitionSpec as P
         from common.collectives import device_put_process_local_cached
-        mesh = values.sharding.mesh
-        v_row = slice_host_spill(values, int(q0_rep), int(q0_rep) + 1)
+        mesh = v_store.sharding.mesh
+        v_row = v_store.get_device(int(q0_rep), int(q0_rep) + 1, mesh_xy=mesh)
         try:
             q0_zero = device_put_process_local_cached(
                 np.int32(0), NamedSharding(mesh, P()))
-            trace_dev, gamma = _gamma_row_trace_program(mesh, int(values.shape[-1]))(
+            trace_dev, gamma = _gamma_row_trace_program(mesh, int(v_store.shape[-1]))(
                 v_row, q0_zero)
             tr_val = float(np.asarray(jax.device_get(trace_dev)))
         finally:
@@ -1739,11 +1853,11 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
 
 
 def _finalize_vq_views(
-        G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn):
+        G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn,
+        *, stage_plan: _stage_plan_mod.StagePlan | None = None):
     """Validate every canonical q row before restart I/O and wedge packing."""
     from common.collectives import (
         device_put_process_local_cached, gather_to_host as _gather_to_host,
-        is_host_spill, slice_host_spill,
     )
     from jax.sharding import NamedSharding, PartitionSpec as P
     G0_gathered = _gather_to_host(G0_all)
@@ -1757,39 +1871,44 @@ def _finalize_vq_views(
     if isinstance(V_q_raw, QirrOperator):
         stats, pair, gamma, _vq0_trace, herm = _canonical_coulomb_stats(
             V_q_raw, tuple(meta.kgrid), return_gamma_checks=True,
-            return_gamma=False)
-    elif is_host_spill(V_q_raw):
-        mesh = V_q_raw.sharding.mesh
-        n_mu = int(V_q_raw.shape[-1])
-        v0 = slice_host_spill(V_q_raw, 0, 1)
-        try:
-            q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh, P()))
-            g_scalars = np.asarray(jax.device_get(
-                _gamma_row_stats_program(mesh, n_mu, sanity.sanity_enabled(), False)(v0, q0_zero)
-            ))
-        finally:
-            if isinstance(v0, jax.Array) and not v0.is_deleted():
-                v0.delete()
-            del v0
-        gamma = None
-        _vq0_trace = float(g_scalars[0])
-        herm = (float(g_scalars[1]), float(g_scalars[2]))
-        if sanity.sanity_enabled():
-            per_p = _host_spill_per_parent_finite_stats(V_q_raw)
-            size = int(np.prod(V_q_raw.shape))
-            stats = (
-                int(np.sum(np.rint(per_p[0]).astype(np.int64))),
-                int(np.sum(np.rint(per_p[1]).astype(np.int64))),
-                float(np.max(per_p[2])) if per_p.shape[1] else 0.0,
-                size,
-            )
-            pair = _host_spill_whole_zone_reciprocity(V_q_raw, meta.kgrid)
-        else:
-            stats = (0, 0, 0.0, int(np.prod(V_q_raw.shape)))
-            pair = (0.0, 0.0)
+            return_gamma=False, stage_plan=stage_plan)
     else:
-        stats, pair, herm = None, None, None
-        gamma, _vq0_trace = _gamma_row_and_trace(V_q_raw, 0)
+        try:
+            _v_raw_st = q_store.wrap_q_store(V_q_raw)
+        except TypeError:
+            _v_raw_st = None
+        if _v_raw_st is not None and not _v_raw_st.is_resident:
+            mesh = _v_raw_st.sharding.mesh
+            n_mu = int(_v_raw_st.shape[-1])
+            v0 = _v_raw_st.get_device(0, 1, mesh_xy=mesh)
+            try:
+                q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh, P()))
+                g_scalars = np.asarray(jax.device_get(
+                    _gamma_row_stats_program(mesh, n_mu, sanity.sanity_enabled(), False)(v0, q0_zero)
+                ))
+            finally:
+                if isinstance(v0, jax.Array) and not v0.is_deleted():
+                    v0.delete()
+                del v0
+            gamma = None
+            _vq0_trace = float(g_scalars[0])
+            herm = (float(g_scalars[1]), float(g_scalars[2]))
+            if sanity.sanity_enabled():
+                per_p = _host_spill_per_parent_finite_stats(V_q_raw)
+                size = int(np.prod(_v_raw_st.shape))
+                stats = (
+                    int(np.sum(np.rint(per_p[0]).astype(np.int64))),
+                    int(np.sum(np.rint(per_p[1]).astype(np.int64))),
+                    float(np.max(per_p[2])) if per_p.shape[1] else 0.0,
+                    size,
+                )
+                pair = _host_spill_whole_zone_reciprocity(V_q_raw, meta.kgrid)
+            else:
+                stats = (0, 0, 0.0, int(np.prod(_v_raw_st.shape)))
+                pair = (0.0, 0.0)
+        else:
+            stats, pair, herm = None, None, None
+            gamma, _vq0_trace = _gamma_row_and_trace(V_q_raw, 0)
     log.debug(f"    V_q=0 trace: {_vq0_trace:.4f}")
     if stats is None:
         sanity.check_finite("V_q", V_q_raw, print_fn=print_fn)
@@ -2007,8 +2126,16 @@ def _parent_finite_stats_program(mesh):
         out_specs=P(), check_vma=False))
 
 
-def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
-                             return_gamma_checks=False, return_gamma=True):
+def _canonical_coulomb_stats(
+    operator,
+    kgrid,
+    *,
+    reciprocity=True,
+    return_gamma_checks=False,
+    return_gamma=True,
+    stage_plan: _stage_plan_mod.StagePlan | None = None,
+    room_bytes: int | None = None,
+):
     """Exact full-zone finite/reciprocity/Gamma totals in O(M) per-rank temporary memory.
 
     The canonical parents remain ``V_qirr(mu_X,nu_Y)``. Gamma trace and
@@ -2022,20 +2149,20 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         from symmetry_maps import QirrTables, QirrOperator, q_negation_index
         from common.collectives import (
             device_put_process_local, device_put_process_local_cached,
-            is_disk_spill, is_host_spill, slice_host_spill,
         )
         from jax.sharding import NamedSharding, PartitionSpec as P
         from lxkit import memory
         from runtime.aot_memory import compiled_new_bytes
         from common import sanity
         values = operator.values
-        v_is_spill = is_host_spill(values)
-        mesh = values.sharding.mesh
-        if (operator.n_full != int(np.prod(kgrid)) or len(values.shape) != 3
-                or values.shape[-2] != values.shape[-1]):
+        v_store = q_store.wrap_q_store(values, mesh_xy=getattr(getattr(values, "sharding", None), "mesh", None))
+        v_is_spill = not v_store.is_resident
+        mesh = v_store.sharding.mesh
+        if (operator.n_full != int(np.prod(kgrid)) or len(v_store.shape) != 3
+                or v_store.shape[-2] != v_store.shape[-1]):
             raise ValueError("GATE bare_coulomb_q_identity: wrong full q or matrix extent")
         auth_val = (
-            jax.ShapeDtypeStruct(values.shape, values.dtype, sharding=values.sharding)
+            jax.ShapeDtypeStruct(v_store.shape, v_store.dtype, sharding=v_store.sharding)
             if v_is_spill else values
         )
         authenticated = QirrOperator.from_tables(auth_val, QirrTables(
@@ -2044,16 +2171,16 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         if not operator.same_wedge(authenticated):
             raise ValueError("GATE bare_coulomb_q_identity: invalid representative rows")
         checks = sanity.sanity_enabled()
-        n_mu = int(values.shape[-1])
+        n_mu = int(v_store.shape[-1])
         size = operator.n_full * n_mu * n_mu
         replicated = NamedSharding(mesh, P())
         q0_is_id = int(operator.sym_idx[0]) == 0
         if v_is_spill:
-            # 1-q QHostSpill validation: <= 1*M GPU peak for Gamma trace/Hermiticity
+            # 1-q QStore validation: <= 1*M GPU peak for Gamma trace/Hermiticity
             # and zero GPU memory for all-parent finite checks (<= 2*M under strict).
             from symmetry_maps import unfold_isdf_operator as _unfold_op
             p0 = int(operator.irr_idx[0])
-            v_p0 = slice_host_spill(values, p0, p0 + 1)
+            v_p0 = v_store.get_device(p0, p0 + 1, mesh_xy=mesh)
             q0_row_dev = v_p0
             try:
                 if not q0_is_id:
@@ -2088,10 +2215,10 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
             if not checks:
                 log.debug(
                     f"  canonical Coulomb validation: route=gamma_only_host_spill "
-                    f"(sanity off, n_parents={int(values.shape[0])}, n_full={int(operator.n_full)})",
+                    f"(sanity off, n_parents={v_store.n_q}, n_full={int(operator.n_full)})",
                     extra=record(
                         "coulomb.validate", route="gamma_only",
-                        n_parents=int(values.shape[0]), n_full=int(operator.n_full),
+                        n_parents=v_store.n_q, n_full=int(operator.n_full),
                         reciprocity=bool(reciprocity), reciprocity_checked=False,
                     ),
                 )
@@ -2101,7 +2228,7 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
             per_parent = _host_spill_per_parent_finite_stats(values)
             mult = np.bincount(
                 np.asarray(operator.irr_idx, dtype=np.int64),
-                minlength=int(values.shape[0]),
+                minlength=v_store.n_q,
             )
             used = mult > 0
             n_bad = int(np.sum(mult * np.rint(per_parent[0]).astype(np.int64)))
@@ -2110,11 +2237,11 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
             stats = (n_bad, n_nan, max_abs, size)
             if not (sanity.sanity_strict() and reciprocity):
                 log.debug(
-                    f"  canonical Coulomb validation: route=parents_host_spill ({int(values.shape[0])} wedge "
+                    f"  canonical Coulomb validation: route=parents_host_spill ({v_store.n_q} wedge "
                     f"parents, n_full={int(operator.n_full)}, reciprocity_checked=False)",
                     extra=record(
                         "coulomb.validate", route="parents",
-                        n_parents=int(values.shape[0]), n_full=int(operator.n_full),
+                        n_parents=v_store.n_q, n_full=int(operator.n_full),
                         reciprocity=bool(reciprocity), reciprocity_checked=False,
                     ),
                 )
@@ -2148,7 +2275,7 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
             def _unfold_one(q_idx_full: int):
                 p_i = int(operator.irr_idx[q_idx_full])
                 sym_i = int(operator.sym_idx[q_idx_full])
-                vp = slice_host_spill(values, p_i, p_i + 1)
+                vp = v_store.get_device(p_i, p_i + 1, mesh_xy=mesh)
                 if sym_i == 0 and id_sym0:
                     return vp
                 out = None
@@ -2172,31 +2299,30 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
 
             pair_diff = 0.0
             pair_scale = max_abs
-            v_is_disk = is_disk_spill(values)
             pairs = [
                 (q_i, int(negative[q_i]))
                 for q_i in range(int(operator.n_full))
                 if q_i <= int(negative[q_i])
             ]
-            if v_is_disk and pairs:
-                values.prefetch(int(operator.irr_idx[pairs[0][0]]))
+            if pairs:
+                v_store.prefetch(int(operator.irr_idx[pairs[0][0]]))
             for idx, (q_i, neg_i) in enumerate(pairs):
                 fwd = _unfold_one(q_i)
-                if v_is_disk and q_i != neg_i:
-                    values.prefetch(int(operator.irr_idx[neg_i]))
+                if q_i != neg_i:
+                    v_store.prefetch(int(operator.irr_idx[neg_i]))
                 rev = None
                 try:
                     if q_i == neg_i:
-                        if v_is_disk and idx + 1 < len(pairs):
-                            values.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
+                        if idx + 1 < len(pairs):
+                            v_store.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
                         if jnp.iscomplexobj(fwd):
                             d_val = float(np.asarray(jax.device_get(2.0 * jnp.max(jnp.abs(jnp.imag(fwd))))))
                             if d_val > pair_diff:
                                 pair_diff = d_val
                     else:
                         rev = _unfold_one(neg_i)
-                        if v_is_disk and idx + 1 < len(pairs):
-                            values.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
+                        if idx + 1 < len(pairs):
+                            v_store.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
                         d_val = float(np.asarray(jax.device_get(jnp.max(jnp.abs(fwd - jnp.conj(rev))))))
                         if d_val > pair_diff:
                             pair_diff = d_val
@@ -2323,10 +2449,14 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         routes = [(1, _price_full)]
         if not sanity.sanity_strict():
             routes.append(("parents", _price_parents))
+        admit_room = (
+            int(room_bytes) if room_bytes is not None
+            else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+        )
         route = memory.admit(
             "canonical Coulomb all-q validation",
             routes,
-            int(memory.room()),
+            admit_room,
         )
         if route == "parents":
             full_state.clear()
@@ -2444,7 +2574,7 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 	rank0_transaction(base_path, stage="zeta_flush", write=_fsync_all)
 
 
-def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False, return_v_scr: bool = False, extra_out: dict | None = None):
+def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False, return_v_scr: bool = False, extra_out: dict | None = None, stage_plan: _stage_plan_mod.StagePlan | None = None):
 	"""Produce bare Coulomb (and optional split ``V_q_scr``) and head views; see docs/theory/bispinor-gw.md#dyson."""
 	photon_g0_vectors = None
 
@@ -2467,9 +2597,11 @@ def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=pr
 	        bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
 	        vcoul_cutoff_ry, wfn, zeta_h5_path, write_v_file=write_v_file,
 	        return_host_spill=bool(return_host_spill),
-	        extra_out=extra_out)
+	        extra_out=extra_out,
+	        stage_plan=stage_plan)
 	V_q_fin, G0_fin, hc_fin, pg0_fin = _finalize_vq_views(
-	    G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn)
+	    G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn,
+	    stage_plan=stage_plan)
 	if return_v_scr:
 	    return V_q_fin, (V_q_fin if V_q_scr_raw is V_q_raw else V_q_scr_raw), G0_fin, hc_fin, pg0_fin
 	return V_q_fin, G0_fin, hc_fin, pg0_fin
