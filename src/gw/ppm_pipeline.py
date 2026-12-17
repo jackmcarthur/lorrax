@@ -990,7 +990,8 @@ def _report_band_extrapolation(
         f"     [driving] E_nk for this iteration is built from the "
         f"EXTRAPOLATED Sigma_c ({estimator}), not S(N3).")
 
-    tol_ev = getattr(getattr(config, "sc", None), "tol_ev", None)
+    is_sc_solver = getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent"
+    tol_ev = getattr(getattr(config, "sc", None), "tol_ev", None) if is_sc_solver else None
     if tol_ev is not None:
         _tol_warn, ruling = sc_tolerance_ruling(fit, float(tol_ev))
         log.info(ruling)

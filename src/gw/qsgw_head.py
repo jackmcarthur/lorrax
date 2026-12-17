@@ -1510,6 +1510,84 @@ def load_interband_commutator_head(
     )
 
 
+def load_interband_commutator_dipole_head(
+    input_dir, *, mesh: Mesh, wfn, meta, config, sym=None,
+) -> InterbandCommutatorHeadData:
+    """Load square V_NL-authenticated DFT velocity from ``onebody.h5:/dipole`` / ``dipole.h5``
+    for ``sc_head_update = interband_commutator`` when no parallel-transport artifact exists.
+
+    Only valid on 3D k-grids with no collapsed (single-point) axes (collapsed axes require
+    ``collapsed_position`` from ``onebody.h5:/parallel_transport``).
+    """
+    from common.parallel_transport import collapsed_axes
+    from file_io.commit_state import agreed_path_exists
+    from file_io.onebody import resolve_onebody_path
+
+    axes = tuple(int(a) for a in collapsed_axes(wfn.kgrid)) if wfn is not None else ()
+    if axes:
+        raise ValueError(
+            "GATE pt_collapsed_axis_artifact: sc_head_update = interband_commutator on a "
+            f"k-grid {tuple(int(n) for n in wfn.kgrid)} with collapsed axis {axes} requires "
+            "onebody.h5:/parallel_transport (for collapsed_position).\n"
+            "  fix: run with `restart = \"do_preprocessing\"` (or `lorrax onebody -i lorrax.in`)"
+        )
+    if int(meta.b_id_0) != 0:
+        raise ValueError(
+            "sc_head_update = interband_commutator requires a band manifold starting at 0"
+        )
+    dipole_path, _ = resolve_onebody_path(
+        input_dir, _explicit_dipole_or_onebody_path(config),
+        component="dipole", legacy_name="dipole.h5", mesh=mesh,
+    )
+    if not agreed_path_exists(dipole_path, is_file=True, mesh=mesh):
+        raise ValueError(
+            "GATE interband_commutator_artifact_missing: sc_head_update = interband_commutator "
+            "found neither parallel_transport nor a square dipole velocity artifact.\n"
+            f"  got:  no parallel_transport.h5 / onebody.h5:/parallel_transport and no {dipole_path!r}\n"
+            "  want: square V_NL velocity in onebody.h5 (or parallel_transport.h5 / square dipole.h5)\n"
+            "  fix:  run with `restart = \"do_preprocessing\"` (or `lorrax onebody -i lorrax.in`)"
+        )
+    dip_meta: dict = {}
+    try:
+        velocity = read_authenticated_dipole_velocity(
+            dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
+            require_square=True, meta_out=dip_meta,
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "GATE interband_commutator_artifact_missing: sc_head_update = interband_commutator "
+            f"needs a square V_NL velocity (onebody.h5:/parallel_transport or square dipole), "
+            f"but {dipole_path!r} could not supply one ({exc}).\n"
+            "  fix: run with `restart = \"do_preprocessing\"` (or regenerate onebody.h5 for QSGW)"
+        ) from exc
+    if int(dip_meta.get("vnl_included", 0) or 0) != 1:
+        raise ValueError(
+            "GATE interband_commutator_requires_vnl: sc_head_update = interband_commutator "
+            f"requires vnl_included = 1 in {dipole_path!r} (got {dip_meta.get('vnl_included')!r}).\n"
+            "  fix: regenerate onebody.h5 with UPF pseudopotentials (`restart = \"do_preprocessing\"`)"
+        )
+    nb_head = int(meta.b_id_4_user)
+    nb_chi = int(meta.b_id_4_chi_user)
+    if nb_head < nb_chi:
+        velocity = head_band_block(velocity, nb_head, mesh=mesh, nb_outer=nb_chi)
+    eff_sym = sym if sym is not None else (wfn.symmetry() if hasattr(wfn, "symmetry") else None)
+    _check_trs_velocity_parity(
+        velocity,
+        path=dipole_path,
+        sym=eff_sym,
+        expected_nb=nb_head,
+        expected_kgrid=np.asarray(wfn.kgrid, dtype=np.int32),
+        require_sym=False,
+    )
+    return InterbandCommutatorHeadData(
+        velocity_dft_cart=velocity,
+        nb_logical=nb_head,
+        reciprocal_lattice_cart=np.asarray(wfn.bvec) * float(wfn.blat),
+        collapsed_position=None,
+        collapsed_axes=(),
+    )
+
+
 def _interband_commutator_kernel(
     mesh: Mesh, *, nb_logical: int, nb_active: int, n_occ: int,
 ) -> Callable:

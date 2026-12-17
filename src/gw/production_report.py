@@ -1416,10 +1416,29 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
     n_coarse = int(getattr(cc, "n_coarse", 0) or 0) if cc is not None else 0
     if n_coarse > 0:
         semi_mode = str(getattr(sc_cfg, "semicore", "dft") or "dft") if sc_cfg is not None else "dft"
-        c_span = _window_energy_span(energies_ev, ref_ev, 0, n_coarse)
+        floor_ev = float(getattr(cc, "coarse_floor_ev", -np.inf))
+        semi_slice = None
+        c_span = "-"
+        if energies_ev is not None and np.isfinite(floor_ev):
+            semi_mask = energies_ev < floor_ev
+            b_idx = np.flatnonzero(np.any(semi_mask, axis=0))
+            if b_idx.size > 0:
+                b_lo, b_hi = int(b_idx[0]), int(b_idx[-1]) + 1
+                semi_slice = band_slice(b_lo, b_hi)
+                vals = energies_ev[semi_mask] - float(ref_ev)
+                e_lo, e_hi = float(np.min(vals)), float(np.max(vals))
+                if abs(e_lo) < 5e-3:
+                    e_lo = 0.0
+                if abs(e_hi) < 5e-3:
+                    e_hi = 0.0
+                c_span = f"{e_lo:+6.2f} .. {e_hi:+6.2f}"
+                if int(semi_mask.sum()) != int(energies_ev.shape[0]) * int(b_idx.size):
+                    c_span += f" ({n_coarse} k,b)"
+        if semi_slice is None:
+            semi_slice = f"{n_coarse} (k,state)"
         if getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent" and semi_mode == "dft":
             c_span += " (pinned E_DFT)"
-        table_rows.append(("semicore", band_slice(0, n_coarse), c_span))
+        table_rows.append(("semicore", semi_slice, c_span))
     tx_skip = int(getattr(meta, "transverse_exchange_skip_bands", 0) or 0) if meta is not None else 0
     if tx_skip > 0:
         table_rows.append(("transverse skip", band_slice(0, tx_skip),

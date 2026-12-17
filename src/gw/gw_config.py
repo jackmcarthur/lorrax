@@ -2838,15 +2838,15 @@ def _apply_input_envelope(
         )
         _links_label = f"{links}:/{links_grp}" if links_grp else links
         _dipole_label = f"{dipole}:/{dip_grp}" if dip_grp else dipole
-        _will_preproc = bool(getattr(resolved.restart, "do_preprocessing", False))
+        _will_preproc = bool(getattr(resolved, "do_preprocessing", False))
         if _has_links:
             mode, why = "parallel_transport", f"{_links_label} exists"
-        elif _has_dipole:
-            mode, why = "dft_velocity", (
-                f"no link artifact {_links_label}; {_dipole_label} exists")
         elif _will_preproc:
             mode, why = "parallel_transport", (
                 "restart = do_preprocessing will build onebody.h5:/parallel_transport")
+        elif _has_dipole:
+            mode, why = "dft_velocity", (
+                f"no link artifact {_links_label}; {_dipole_label} exists")
         else:
             mode, why = "off", "no link artifact and no dipole.h5/onebody.h5"
         # A bare_transverse METAL (the deck's Fermi-Dirac width marks it; the

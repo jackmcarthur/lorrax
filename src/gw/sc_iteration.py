@@ -6840,6 +6840,17 @@ def load_head_velocity_source(
         return source
 
     if mode == "interband_commutator":
+        if not agreed_path_exists(pt_path, is_file=True, mesh=mesh):
+            from .qsgw_head import load_interband_commutator_dipole_head
+
+            source = load_interband_commutator_dipole_head(
+                input_dir, mesh=mesh, wfn=wfn, meta=meta, config=config, sym=sym)
+            log.info(
+                "  SC head: interband commutator on the square V_NL DFT velocity "
+                f"from dipole/onebody (no {pt_path}, nb={source.nb_logical}); each "
+                "map adds [DeltaH, W], W_vc = v_vc/(E_v - E_c) across the gap only, "
+                "with no links and no k stencil (insulators)")
+            return source
         from .qsgw_head import load_interband_commutator_head
 
         source = load_interband_commutator_head(
