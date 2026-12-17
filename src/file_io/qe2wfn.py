@@ -806,14 +806,24 @@ def parse_qe_save(
 
     # DFT / hybrid / boundary / magnetization provenance
     dft_el = _child(out, "dft")
-    functional = (_child_text(dft_el, "functional") or "").upper()
+    dft_in_el = _child(inp, "dft") if inp is not None else None
+    functional = (
+        _child_text(dft_el, "functional")
+        or _child_text(dft_in_el, "functional")
+        or ""
+    ).upper()
     xc_ext: list[str] = []
     for tag in ("hybrid", "vdW", "dftU"):
-        if _child(dft_el, tag) is not None:
+        if _child(dft_el, tag) is not None or _child(dft_in_el, tag) is not None:
             xc_ext.append(tag)
+
+    def _xml_float(txt: str) -> float:
+        return float(txt.strip().replace("D", "E").replace("d", "e"))
 
     hybrid_meta: HybridMetadata | None = None
     hyb_el = _child(dft_el, "hybrid")
+    if hyb_el is None and dft_in_el is not None:
+        hyb_el = _child(dft_in_el, "hybrid")
     if hyb_el is not None:
         qg = _child(hyb_el, "qpoint_grid")
         nq = (
@@ -826,12 +836,12 @@ def parse_qe_save(
         ecutv_t = _child_text(hyb_el, "ecutvcut")
         hybrid_meta = HybridMetadata(
             nq=nq,
-            ecutfock_ry=2.0 * float(ecutfock_t) if ecutfock_t is not None else ecutrho,
-            exx_fraction=float(exx_frac_t) if exx_frac_t is not None else 0.0,
-            screening_parameter=float(scr_t) if scr_t is not None else None,
+            ecutfock_ry=2.0 * _xml_float(ecutfock_t) if ecutfock_t is not None else ecutrho,
+            exx_fraction=_xml_float(exx_frac_t) if exx_frac_t is not None else 0.0,
+            screening_parameter=_xml_float(scr_t) if scr_t is not None else None,
             exxdiv_treatment=_child_text(hyb_el, "exxdiv_treatment") or "none",
             x_gamma_extrapolation=_parse_bool(_child_text(hyb_el, "x_gamma_extrapolation"), default=False),
-            ecutvcut_ry=2.0 * float(ecutv_t) if ecutv_t is not None else None,
+            ecutvcut_ry=2.0 * _xml_float(ecutv_t) if ecutv_t is not None else None,
         )
 
     bc_el = _child(out, "boundary_conditions")
@@ -2775,6 +2785,15 @@ def _convert_posix_direct(
                     h5f.create_group(grp)
                 for name, val in header_tables.items():
                     h5f.create_dataset(name, data=val)
+                from .hybrid_metadata import write_wfn_hybrid_attrs
+                write_wfn_hybrid_attrs(
+                    h5f,
+                    dft_functional=meta.functional,
+                    exx_fraction=(meta.hybrid.exx_fraction if meta.hybrid is not None else 0.0),
+                    screening_parameter=(
+                        meta.hybrid.screening_parameter if meta.hybrid is not None else 0.0
+                    ),
+                )
                 h5f.create_dataset("wfns/gvecs", data=wfns_gvecs)
                 coeffs_ds = _create_coeffs_dataset_nofill(h5f, coeffs_shape)
                 ds_offset = int(coeffs_ds.id.get_offset())

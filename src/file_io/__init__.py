@@ -92,6 +92,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "N_SYM_SPATIAL_ATTR": ("file_io.kin_ion", "N_SYM_SPATIAL_ATTR"),
     "SYM_IDX_DATASET": ("file_io.kin_ion", "SYM_IDX_DATASET"),
     "broadcast_ibz_to_full_bz": ("file_io.kin_ion", "broadcast_ibz_to_full_bz"),
+    # hybrid_metadata
+    "ResolvedHybridMetadata": ("file_io.hybrid_metadata", "ResolvedHybridMetadata"),
+    "WFN_ATTR_DFT_FUNCTIONAL": ("file_io.hybrid_metadata", "WFN_ATTR_DFT_FUNCTIONAL"),
+    "WFN_ATTR_EXX_FRACTION": ("file_io.hybrid_metadata", "WFN_ATTR_EXX_FRACTION"),
+    "WFN_ATTR_SCREENING_PARAMETER": ("file_io.hybrid_metadata", "WFN_ATTR_SCREENING_PARAMETER"),
+    "read_qe_xml_hybrid_attrs": ("file_io.hybrid_metadata", "read_qe_xml_hybrid_attrs"),
+    "read_wfn_hybrid_attrs": ("file_io.hybrid_metadata", "read_wfn_hybrid_attrs"),
+    "resolve_hybrid_metadata": ("file_io.hybrid_metadata", "resolve_hybrid_metadata"),
+    "resolve_wfn_hybrid_metadata": ("file_io.hybrid_metadata", "resolve_wfn_hybrid_metadata"),
+    "write_wfn_hybrid_attrs": ("file_io.hybrid_metadata", "write_wfn_hybrid_attrs"),
     # centroids
     "LoadedCentroids": ("file_io.centroids", "LoadedCentroids"),
     "load_centroid_basis": ("file_io.centroids", "load_centroid_basis"),

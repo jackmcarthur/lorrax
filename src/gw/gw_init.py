@@ -2355,6 +2355,7 @@ from .gw_init_vcoul import (
 	_vcoul_transverse_inputs,
 	clear_screened_coulomb,
 	compute_V_q,
+	hybrid_sr_screening_parameter,
 	is_split_screened_coulomb,
 	precompile_coulomb_wedge_ahead,
 	register_screened_coulomb,
@@ -3684,7 +3685,7 @@ def _should_use_lazy_disk_v_restart(
 def _prepare_fresh_coulomb(
         basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym,
         wfn, zeta_path, *, write_v_file=True, return_host_spill: bool = False,
-        return_v_scr: bool = False):
+        return_v_scr: bool = False, extra_out: dict | None = None):
     """Produce Coulomb tensors and their canonical Gamma vectors."""
     from common.collectives import is_host_spill
     _res = compute_V_q(
@@ -3693,7 +3694,8 @@ def _prepare_fresh_coulomb(
     	bgw_v_grid_fn=bgw_v_grid_fn,
     	sym=sym, centroid_indices=centroid_indices, write_v_file=write_v_file,
     	return_host_spill=bool(return_host_spill),
-    	return_v_scr=bool(return_v_scr))
+    	return_v_scr=bool(return_v_scr),
+    	extra_out=extra_out)
     if return_v_scr:
         V_qmunu, V_q_scr, G0, head_channel, photon_g0_vectors = _res
     else:
@@ -3947,6 +3949,7 @@ def _prepare_fresh_isdf(
     zeta_path = None
     V_qmunu = None
     V_q_scr = None
+    V_q_hyb_sr = None
     try:
         (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
             WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
@@ -4007,7 +4010,9 @@ def _prepare_fresh_isdf(
             else (_vq_f + 2.0 * _vq_qm + _vq_m)
         )
         _vq_split_scr = is_split_screened_coulomb(cfg, wfn)
-        _vq_host_mult = 2.0 if _vq_split_scr else 1.0
+        _vq_hyb_sr = hybrid_sr_screening_parameter(cfg, wfn, sys_dim=meta.sys_dim) > 0.0
+        _vq_host_mult = 1.0 + (1.0 if _vq_split_scr else 0.0) + (1.0 if _vq_hyb_sr else 0.0)
+        _vq_extra: dict = {}
         with vacate_psi_faces_for_class2(
             (None if cfg.bispinor else sigma_parent_carrier),
             mesh_xy,
@@ -4020,7 +4025,8 @@ def _prepare_fresh_isdf(
             (V_qmunu, V_q_scr, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
                 basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
                 zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
-                return_host_spill=_v_host_spill, return_v_scr=True)
+                return_host_spill=_v_host_spill, return_v_scr=True, extra_out=_vq_extra)
+        V_q_hyb_sr = _vq_extra.get("V_q_hyb_sr")
         restart_session = _write_fresh_restart(
             G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
             basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
@@ -4067,6 +4073,11 @@ def _prepare_fresh_isdf(
                 _rel_spill(getattr(V_q_scr, "values", V_q_scr))
             except BaseException as _cleanup_exc:
                 log.debug("error unwind: release_host_spill(V_q_scr) failed: %s", _cleanup_exc)
+        if V_q_hyb_sr is not None:
+            try:
+                _rel_spill(getattr(V_q_hyb_sr, "values", V_q_hyb_sr))
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: release_host_spill(V_q_hyb_sr) failed: %s", _cleanup_exc)
         raise
     if ((hasattr(zeta_path, 'contract_v') or cfg.bispinor)
             and jax.process_index() == 0):
@@ -4081,6 +4092,7 @@ def _prepare_fresh_isdf(
     log.debug("  Chunked ISDF path complete")
     if state_out is not None:
         state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
+        state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = False
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
@@ -4879,6 +4891,7 @@ def _prepare_restart_isdf(
     _split_v_scr = is_split_screened_coulomb(cfg, wfn)
     V_qmunu = None
     V_q_scr = None
+    V_q_hyb_sr = None
     zeta_backfilled = False
     try:
         with timing.section(
@@ -5012,9 +5025,66 @@ def _prepare_restart_isdf(
             mesh_xy=mesh_xy, cfg=cfg, band_slices=band_slices, tmp_dir=tmp_dir,
             sigma_parent_carrier=sigma_parent_carrier,
             wfns_transverse=wfns_transverse, print0=print0)
+        V_q_hyb_sr = None
+        _hyb_sr_mu_r = hybrid_sr_screening_parameter(cfg, wfn, sys_dim=meta.sys_dim)
+        if _hyb_sr_mu_r > 0.0:
+            from file_io.paths import resolve_zeta_path
+            _z_disk = resolve_zeta_path(tmp_dir, for_write=False)
+            _z_exists = rank0_read_payload(
+                _z_disk, stage="restart_hyb_sr.zeta_exists",
+                read=lambda: os.path.isfile(_z_disk), mesh=mesh_xy,
+            )
+            if _z_exists:
+                from .v_q_g_flat import compute_all_V_q_g_flat
+                from .restart_q_storage import take_pre_unfold as _take_hyb_r
+                _bvec_r, _bare_ry_r = _vcoul_bvec_and_cutoff(cfg, wfn)
+                _cent_r_np = (
+                    np.asarray(jax.device_get(centroid_indices), dtype=np.int32)
+                    if centroid_indices is not None else None
+                )
+                log.info(
+                    f"  [V_q hybrid SR restart] screening_parameter = {_hyb_sr_mu_r:.6g} bohr^-1: "
+                    f"contracting V_q_hyb_sr from {os.path.basename(_z_disk)}"
+                )
+                with ZetaLoader(
+                    _z_disk, mesh=mesh_xy,
+                    centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
+                ) as _z_io_r:
+                    V_q_hyb_sr, _ = compute_all_V_q_g_flat(
+                        _z_io_r,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=_bvec_r, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy,
+                        sys_dim=meta.sys_dim,
+                        bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                            if meta.sys_dim == 0 else None,
+                        bare_coulomb_cutoff_ry=_bare_ry_r,
+                        bgw_v_grid_fn=None,
+                        mc_average_vcoul_body=False,
+                        g_chunk=(int(cfg.memory.vq_g_chunk_size)
+                                 if cfg.memory.vq_g_chunk_size > 0 else None),
+                        sym=sym,
+                        centroid_indices=_cent_r_np,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        consume_fit_factor=False,
+                        retain_wedge=True,
+                        return_host_spill=bool(return_v_host_spill),
+                        keep_packed_v=False,
+                        write_g0=False,
+                        capture_bare_lr_channels=False,
+                        capture_head_channel=False,
+                        capture_vq_lr=False,
+                        pre_unfold_name="V_qmunu_hyb_sr",
+                        screening_parameter=_hyb_sr_mu_r,
+                    )
+                _take_hyb_r("V_qmunu_hyb_sr")
     except BaseException:
         from common.collectives import is_disk_spill as _is_ds_pr, release_host_spill as _rel_hs_pr
-        for _v_pr in (V_qmunu, (V_q_scr if V_q_scr is not V_qmunu else None)):
+        for _v_pr in (
+            V_qmunu,
+            (V_q_scr if V_q_scr is not V_qmunu else None),
+            V_q_hyb_sr,
+        ):
             if _v_pr is not None:
                 _v_pr_val = getattr(_v_pr, "values", _v_pr)
                 if _is_ds_pr(_v_pr_val):
@@ -5025,6 +5095,7 @@ def _prepare_restart_isdf(
         raise
     if state_out is not None:
         state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu
+        state_out["V_q_hyb_sr"] = V_q_hyb_sr
         state_out["zeta_backfilled"] = bool(zeta_backfilled)
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
@@ -5165,6 +5236,7 @@ def prepare_isdf_and_wavefunctions(
 	_isdf_extra: dict = {}
 	V_qmunu = None
 	V_q_scr = None
+	V_q_hyb_sr = None
 	zeta_backfilled = False
 	try:
 		if not cfg.restart:
@@ -5184,6 +5256,7 @@ def prepare_isdf_and_wavefunctions(
 		        return_v_host_spill=return_v_host_spill,
 		        state_out=_isdf_extra)
 		V_q_scr = _isdf_extra.get("V_q_scr") if _split_v_scr else None
+		V_q_hyb_sr = _isdf_extra.get("V_q_hyb_sr")
 		zeta_backfilled = bool(_isdf_extra.get("zeta_backfilled", False))
 		if _restart_sessions:
 			_v_val_s = getattr(V_qmunu, "values", V_qmunu)
@@ -5232,6 +5305,16 @@ def prepare_isdf_and_wavefunctions(
 			    V_q_scr, q_tables=_coulomb_q_tables_scr, meta=meta, consume=_v_consume)
 		else:
 			V_q_scr = V_qmunu
+		if V_q_hyb_sr is not None:
+			_vh_before_select = V_q_hyb_sr
+			V_q_hyb_sr, _coulomb_q_tables_hyb = _select_coulomb_q_rows(
+			    V_q_hyb_sr, sym=sym, centroid_indices=centroid_indices, meta=meta)
+			_vh_before_val = getattr(_vh_before_select, "values", _vh_before_select)
+			if _is_ds_sel(_vh_before_val) and _vh_before_val is not getattr(V_q_hyb_sr, "values", V_q_hyb_sr):
+				_rel_hs_sel(_vh_before_val)
+			del _vh_before_select, _vh_before_val
+			V_q_hyb_sr = _coulomb_on_wedge(
+			    V_q_hyb_sr, q_tables=_coulomb_q_tables_hyb, meta=meta, consume=_v_consume)
 		register_screened_coulomb(
 		    V_q_scr,
 		    split=bool(_split_v_scr and V_q_scr is not V_qmunu),
@@ -5264,7 +5347,11 @@ def prepare_isdf_and_wavefunctions(
 		_session_error = _exc
 		clear_screened_coulomb()
 		from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
-		for _v_err in (V_qmunu, (V_q_scr if V_q_scr is not V_qmunu else None)):
+		for _v_err in (
+			V_qmunu,
+			(V_q_scr if V_q_scr is not V_qmunu else None),
+			V_q_hyb_sr,
+		):
 			if _v_err is not None:
 				_v_err_val = getattr(_v_err, "values", _v_err)
 				if _is_ds_err(_v_err_val):
@@ -5291,6 +5378,7 @@ def prepare_isdf_and_wavefunctions(
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		V_q_scr=V_q_scr,
+		V_q_hyb_sr=V_q_hyb_sr,
 		zeta_backfilled=bool(zeta_backfilled),
 		wf_bundle=wfns,
 		wf_bundle_transverse=wfns_transverse,

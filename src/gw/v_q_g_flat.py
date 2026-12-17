@@ -2162,14 +2162,16 @@ def compute_all_V_q_g_flat(
     capture_vq_lr: bool = True,
     pre_unfold_name: str = "V_qmunu",
     adot: np.ndarray | None = None,
+    screening_parameter: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
-    Thin wrapper that builds the bare-Coulomb ``v(q+G)`` per-q-sphere
-    builder and dispatches to :func:`_compute_V_q_g_flat_one_tile`
-    with ``zeta_R=None`` (same_zeta) and ``write_g0=True``.  The sync
-    per-q loop is already ~6× faster than the legacy μ × ν tile driver
-    on MoS2 3×3.
+    Thin wrapper that builds the bare-Coulomb (or, when
+    ``screening_parameter > 0``, short-range HSE erfc-screened Coulomb)
+    ``v(q+G)`` per-q-sphere builder and dispatches to
+    :func:`_compute_V_q_g_flat_one_tile` with ``zeta_R=None`` (same_zeta).
+    The sync per-q loop is already ~6× faster than the legacy μ × ν tile
+    driver on MoS2 3×3.
 
     ``consume_fit_factor`` is an explicit scalar-initialization lifecycle:
     release a live route-G fit factor after its last G contraction, before
@@ -2187,20 +2189,22 @@ def compute_all_V_q_g_flat(
     # import; the head function comes from ``v_head_fn_in_V``.
     from .compute_vcoul import compute_v_q_per_G
 
+    _mu_sr = float(screening_parameter)
+    if not math.isfinite(_mu_sr) or _mu_sr < 0.0:
+        raise ValueError(
+            "compute_all_V_q_g_flat: screening_parameter must be finite and >= 0; "
+            f"got {screening_parameter!r}."
+        )
     # 3D bulk: build the mini-BZ-averaged head ⟨v(K+δq)⟩ ONCE, as a
-    # function of the Cartesian K = q+G.  ``v_qG_table`` evaluates it at
-    # every slot attaining argmin |q+G| — see its HEAD SLOT note; the old
-    # per-q table keyed on the Miller-(0,0,0) label was not equivariant
-    # under q → −q and cost V_q 6.0e−3 of reciprocity against a 1.16e−7
-    # floor.
-    # The IBZ → full-BZ V_q unfold is bilinear in ζ and inherits this
-    # head value through ``unfold_isdf_operator``'s centroid-permute + L-phase,
-    # so injecting at every IBZ q is sufficient — no separate full-BZ pass.
-    # 2D ``f2d → 0`` regularizes v at G=0 already; the MC flag is a 3D-
-    # only refinement and is silently no-op'd for sys_dim=2.
-    _v_head_fn = v_head_fn_in_V(
-        mc_average_vcoul_body=mc_average_vcoul_body, sys_dim=sys_dim,
-        kgrid=kgrid, bvec=bvec, cell_volume=cell_volume)
+    # function of the Cartesian K = q+G.  Short-range HSE (mu > 0) is finite
+    # at q -> 0 and skips mini-BZ head averaging.
+    _v_head_fn = (
+        None
+        if _mu_sr > 0.0
+        else v_head_fn_in_V(
+            mc_average_vcoul_body=mc_average_vcoul_body, sys_dim=sys_dim,
+            kgrid=kgrid, bvec=bvec, cell_volume=cell_volume)
+    )
 
     def _bare_v_per_G(q_irr_frac, gvec_components):
         v = compute_v_q_per_G(
@@ -2209,10 +2213,11 @@ def compute_all_V_q_g_flat(
             sys_dim=sys_dim, vcoul_cutoff_ry=bare_coulomb_cutoff_ry,
             bdot=bdot,
             v_head_fn=_v_head_fn,
+            screening_parameter=_mu_sr,
         )                                                   # (n_q_ibz, ngkmax) f64
         # Optional BGW vcoul overlay — host-side scatter from BGW's
         # full-FFT-grid v into the per-q WFN.h5 sphere positions.
-        if bgw_v_grid_fn is not None:
+        if bgw_v_grid_fn is not None and _mu_sr == 0.0:
             nx, ny, nz = (int(s) for s in fft_grid)
             for qi in range(q_irr_frac.shape[0]):
                 v_full = np.asarray(

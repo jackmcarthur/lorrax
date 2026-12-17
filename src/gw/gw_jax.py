@@ -1220,7 +1220,7 @@ def _prepare_oneshot_response(
                 and not packed_photon_replaces_charge_sigma(config)
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
             from .production_report import emit_head_dft_summary
-            from .qsgw_head import build_dft_head_response
+            from .qsgw_head import build_dft_head_response, compute_hybrid_head_velocity
             from .sc_iteration import _sc_head_frequency_plan
             _reqs, oneshot_mpa_plan, _head_omegas = _sc_head_frequency_plan(
                 config, quad, material_class=material_class,
@@ -1229,6 +1229,35 @@ def _prepare_oneshot_response(
             oneshot_head_requests = None if (mode.is_pole_route or mode is ComputeMode.CD) else _reqs
             oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
             if oneshot_omegas.size:
+                _v_hyb_override = None
+                _v_hyb_sr = getattr(_isdf_ref, "V_q_hyb_sr", None)
+                try:
+                    with timing.section("gw.head_hybrid_velocity"):
+                        _v_hyb_override, _dv_hyb, _hyb_meta = compute_hybrid_head_velocity(
+                            wfns=wfns_sigma,
+                            V_q_bare=(None if host_staging_inputs is None else host_staging_inputs.get("V_q")),
+                            V_q_hyb_sr=_v_hyb_sr,
+                            wfn=wfn,
+                            sym=(None if host_staging_inputs is None else host_staging_inputs.get("sym")),
+                            meta=meta,
+                            mesh=mesh_xy,
+                            config=config,
+                            input_dir=input_dir,
+                            occupation_state=(occupation_state if material_class == "metal" else None),
+                            head_resolver=(None if host_staging_inputs is None else host_staging_inputs.get("head_resolver")),
+                            nb_target=int(meta.b_id_4_chi_user) - int(meta.b_id_0),
+                            print_fn=print0,
+                        )
+                    del _dv_hyb
+                finally:
+                    if _v_hyb_sr is not None:
+                        from common.collectives import is_host_spill as _is_hs_hyb, release_host_spill as _rel_hs_hyb
+                        _vh_val = getattr(_v_hyb_sr, "values", _v_hyb_sr)
+                        if _is_hs_hyb(_vh_val):
+                            _rel_hs_hyb(_vh_val)
+                        if hasattr(_isdf_ref, "V_q_hyb_sr"):
+                            _isdf_ref.V_q_hyb_sr = None
+                        del _v_hyb_sr
                 with timing.section("gw.head_dft") as _sec_head:
                     oneshot_head_response = build_dft_head_response(
                         wfns_sigma, oneshot_omegas,
@@ -1237,7 +1266,9 @@ def _prepare_oneshot_response(
                         wfn_fingerprint_binding=getattr(
                             _isdf_ref, "wfn_fingerprint_binding", None),
                         occupation_state=(occupation_state
-                                          if material_class == "metal" else None))
+                                          if material_class == "metal" else None),
+                        velocity_override=_v_hyb_override)
+                del _v_hyb_override
                 if material_class == "metal":
                     from .qsgw_head import metal_head_summary
                     log.debug("  " + metal_head_summary(oneshot_head_response, occupation_state))
@@ -1675,6 +1706,12 @@ def _run_oneshot_sigma(
                 _coll.release_host_spill(getattr(V_q, "values", V_q))
             if hasattr(isdf, "V_qmunu"):
                 isdf.V_qmunu = None
+            _vh_after = getattr(isdf, "V_q_hyb_sr", None)
+            if _vh_after is not None:
+                _vh_after_val = getattr(_vh_after, "values", _vh_after)
+                if _coll.is_host_spill(_vh_after_val):
+                    _coll.release_host_spill(_vh_after_val)
+                isdf.V_q_hyb_sr = None
 
         v_guard = release_v_after_fit(_drop_v) if can_release_v else contextlib.nullcontext()
         _sig_idx = 2 if stages.x_only else 3
@@ -1911,6 +1948,7 @@ def _solve_qp_stage(
                 log_chi_rules()
                 sc_result = run_sc_driver(
                     wfns_sigma, V_q, kin_ion,
+                    V_q_hyb_sr=getattr(isdf, "V_q_hyb_sr", None),
                     wfns_transverse=wfns_transverse,
                     bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
                     photon_g0_vectors=isdf.photon_g0_vectors,
@@ -1936,6 +1974,12 @@ def _solve_qp_stage(
                 _coll.release_host_spill(_v_after)
             if hasattr(isdf, "V_qmunu"):
                 isdf.V_qmunu = None
+            _vh_after = getattr(isdf, "V_q_hyb_sr", None)
+            if _vh_after is not None:
+                _vh_after_val = getattr(_vh_after, "values", _vh_after)
+                if _coll.is_host_spill(_vh_after_val):
+                    _coll.release_host_spill(_vh_after_val)
+                isdf.V_q_hyb_sr = None
         stages.open(3, "Quasiparticle bands and outputs", name="gw_jax.qp_bands")
         sigma_result = sc_result.sigma_result_dft
         sigma_total = sc_result.sigma_total_dft

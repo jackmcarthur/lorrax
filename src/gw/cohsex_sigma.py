@@ -1929,11 +1929,14 @@ def compute_sigma_x(
     *,
     Gij: jax.Array | None = None,
     static_head_terms=None,
+    head_diag=None,
+    nb_out: int | None = None,
     wfns_transverse=None,
     bispinor_v_q_path=None,
     mu_bases=None,
     occupation_state=None,
     return_transverse: bool = False,
+    receipt_label: str = "Sigma_x",
     _force_subtile_2d: tuple[int, int] | None = None,
 ):
     """Bare-exchange-only path for modes without static screening.
@@ -1941,28 +1944,52 @@ def compute_sigma_x(
     Accepts ``V_q`` as either a resident ``jax.Array`` / ``QirrOperator`` or a
     host-staged ``QHostSpill`` (or ``QirrOperator(values=QHostSpill)``), automatically
     streaming 2D ``(μ_b, ν_c)`` sub-tiles without ever materializing full ``(Q, μ, μ)``.
+
+    Parameters
+    ----------
+    nb_out : int or None, optional
+        Output band count for ``Sigma_x (nk, nb_out, nb_out)``.  Defaults to
+        ``wfns.slices.nb_sigma`` (exact historical behavior).  Callers such as
+        the hybrid exact-exchange head velocity commutator pass the full head
+        band extent (``<= wfns.slices.b4``).
+    head_diag : array_like or None, optional
+        Optional ``(nk, nb_out)`` or ``(nb_out,)`` diagonal ``q=0, G=0`` head
+        contribution in Ry.  Overrides ``static_head_terms.sigma_x_diag`` when
+        provided.
     """
+    nb_target = int(wfns.slices.nb_sigma) if nb_out is None else int(nb_out)
+    fkw = _face_kwargs(wfns)
+    if nb_out is not None:
+        nb_face = int(fkw["face_shape"][1])
+        if nb_target <= 0 or nb_target > nb_face:
+            raise ValueError(
+                f"compute_sigma_x: nb_out={nb_target} outside loaded band extent [1, {nb_face}]."
+            )
+        fkw["nb_window"] = nb_target
     sigma_sx_k, _ = _make_cohsex_kernels(
-        mesh_xy, meta.kgrid, int(meta.nk_tot), **_face_kwargs(wfns))
+        mesh_xy, meta.kgrid, int(meta.nk_tot), **fkw)
     fused = bool(getattr(sigma_sx_k, "_supports_fused_finalize", False))
     occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True, host=fused)
-    nb_sigma = wfns.slices.nb_sigma
+    x_diag = (
+        head_diag
+        if head_diag is not None
+        else (None if static_head_terms is None else static_head_terms.sigma_x_diag)
+    )
     from common.timing import stage_wait
     if fused:
-        x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
         sig_x = sigma_sx_k(
-            wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
-            _force_subtile_2d=_force_subtile_2d, receipt_label="Sigma_x",
+            wfns, occ, V_q, finalize_nb=nb_target, head_diag=x_diag,
+            _force_subtile_2d=_force_subtile_2d, receipt_label=receipt_label,
         )
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
     else:
-        sig_x = sigma_sx_k(wfns, occ, V_q, receipt_label="Sigma_x")
-        sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
+        sig_x = sigma_sx_k(wfns, occ, V_q, receipt_label=receipt_label)
+        sig_x = _finalize_band_sigma(sig_x, nb_target, mesh_xy)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 
-        if static_head_terms is not None:
+        if x_diag is not None:
             sig_x = _add_diag_head(
-                sig_x, static_head_terms.sigma_x_diag,
+                sig_x, x_diag,
                 nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
             stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 

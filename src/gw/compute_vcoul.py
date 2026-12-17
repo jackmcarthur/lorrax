@@ -67,14 +67,16 @@ def compute_v_q_per_G(
     bdot: np.ndarray | None = None,
     fft_grid: np.ndarray | None = None,
     v_head_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    screening_parameter: float = 0.0,
 ) -> np.ndarray:
     """Compute ``v(q+G)`` at the per-q WFN.h5-style G-list.
 
-    Evaluates the bare (optionally 2D-truncated) Coulomb ``v(q+G)``
-    directly on the per-q ``gvec_components`` table (rather than a full
-    FFT grid) — the writer's ``isdf_header/gvec_components`` is exactly
-    the input the G-flat V_q contract needs.  Returns one ``(ngkmax,)``
-    row of ``v(q+G)`` per q in ``q_irr_frac``.
+    Evaluates the bare (optionally 2D-truncated) Coulomb ``v(q+G)`` — or, when
+    ``screening_parameter > 0``, the short-range HSE erfc-screened Coulomb
+    ``(8 pi / |q+G|^2) (1 - exp(-|q+G|^2 / (4 mu^2))) / cell_volume`` (with the
+    ``|q+G| = 0`` slot zeroed for analytical head injection) — directly on the
+    per-q ``gvec_components`` table (rather than a full FFT grid).  Returns one
+    ``(ngkmax,)`` row of ``v(q+G)`` per q in ``q_irr_frac``.
 
     Pad slots in ``gvec_components`` (sentinel Miller index
     ``(-nx/2, -ny/2, -nz/2)``) get whatever ``v`` is at that
@@ -94,6 +96,13 @@ def compute_v_q_per_G(
         cutoff; may be < the ζ-sphere cutoff that built
         ``gvec_components``).  ``bdot`` / ``fft_grid`` are read only by
         the 0-D box kernel.
+    v_head_fn : callable or None, optional
+        Mini-BZ head-slot evaluator for bare 3D Coulomb.  Ignored when
+        ``screening_parameter > 0`` (the short-range HSE kernel is finite at
+        ``q -> 0`` and has no integrable singularity).
+    screening_parameter : float, optional
+        Range-separation inverse length ``mu >= 0`` in ``bohr^-1``.  ``0.0``
+        (default) uses the bare ``get_kernel(sys_dim)`` path identically.
 
     Returns
     -------
@@ -110,18 +119,23 @@ def compute_v_q_per_G(
     Since 2026-08-06 this is a **thin dispatcher** over the single
     ``v(q+G)`` driver — since the 2026-08-07 audit-arm consensus it goes
     straight to :func:`vcoul.v_qG_table`; the arithmetic lives once per
-    dimensionality in ``vcoul.{bulk_3d,slab_2d,box_0d}`` and is
-    shared with :meth:`CoulombKernel.v_qG`.  The
-    dimension-independent capabilities (``vcoul_cutoff_ry`` masking, the
-    ``argmin |q+G|`` head-slot injection, the ``(n_q, ngkmax)`` float64
-    contract) are implemented once in that driver.  ``sys_dim=0`` is now SERVED rather
-    than refused — ``Box0D`` supplies the WS-box formula at q=0 — but the
-    G-flat V_q pipeline still cannot reach it, because
-    ``gw.isdf_fitting`` builds no per-q sphere for ``sys_dim == 0``
-    (``isdf_fitting.py:670``) and ``compute_all_V_q_g_flat`` refuses
-    ``sys_dim not in (2, 3)`` (``v_q_g_flat.py:527``).  Those two are the
-    real, accurate gate; the refusal that used to live here was not.
+    dimensionality in ``vcoul.{bulk_3d,slab_2d,box_0d,hse_sr}`` and is
+    shared with :meth:`CoulombKernel.v_qG`.
     """
+    mu = float(screening_parameter)
+    if not np.isfinite(mu) or mu < 0.0:
+        raise ValueError(
+            f"compute_v_q_per_G: screening_parameter must be finite and >= 0; got {screening_parameter!r}"
+        )
+    if mu > 0.0:
+        from vcoul import CoulombGeometry, ShortRangeHSE, v_qG_table
+        return v_qG_table(
+            ShortRangeHSE(mu, zero_q0=True), q_irr_frac, gvec_components,
+            geometry=CoulombGeometry(bvec=bvec, cell_volume=cell_volume,
+                                     bdot=bdot, fft_grid=fft_grid),
+            vcoul_cutoff_ry=vcoul_cutoff_ry,
+            v_head_fn=None,
+        )
     if sys_dim not in (0, 2, 3):
         raise NotImplementedError(
             f"compute_v_q_per_G: sys_dim must be 0 / 2 / 3; got {sys_dim}")

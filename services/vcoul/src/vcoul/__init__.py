@@ -121,6 +121,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Bulk3D": ("vcoul.bulk_3d", "Bulk3D"),
     "Slab2D": ("vcoul.slab_2d", "Slab2D"),
     "Box0D": ("vcoul.box_0d", "Box0D"),
+    "ShortRangeHSE": ("vcoul.hse_sr", "ShortRangeHSE"),
+    "hse_sr_coulomb_ry": ("vcoul.hse_sr", "hse_sr_coulomb_ry"),
+    "hse_sr_q0_value_ry": ("vcoul.hse_sr", "hse_sr_q0_value_ry"),
     # the slab q->0 cell-average rule
     "Q0_RULE_EXACT": ("vcoul.slab_2d", "Q0_RULE_EXACT"),
     "SlabQ0Certificate": ("vcoul.slab_2d", "SlabQ0Certificate"),
@@ -185,6 +188,7 @@ __all__ = [
     # long-range channels (W densification)
     "LRChannels", "lr_channels", "lr_kernel", "ws_shift", "inscribed_radius",
     "Bulk3D", "Slab2D", "Box0D",
+    "ShortRangeHSE", "hse_sr_coulomb_ry", "hse_sr_q0_value_ry",
     # the slab q->0 cell-average rule
     "Q0_RULE_EXACT", "SlabQ0Certificate",
     # standalone host quadrature owner

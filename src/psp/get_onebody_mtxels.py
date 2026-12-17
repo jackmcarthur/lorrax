@@ -2168,7 +2168,7 @@ def run_onebody_in_process(
                         c for c in ONEBODY_COMPONENTS
                         if c in preserved_groups or c in active_components
                     )
-                    io.stamp_dataset_attrs("/", {
+                    _root_attrs = {
                         "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
                         "onebody_schema": ONEBODY_SCHEMA,
                         "onebody_components": ",".join(_root_components),
@@ -2182,7 +2182,21 @@ def run_onebody_in_process(
                         "nb_head": np.int32(nb_head if want_dipole else int(existing_nb.get("nb_head", 0))),
                         "nb_pt": np.int32(nb_pt if pt_active else int(existing_nb.get("nb_pt", 0))),
                         "generator_commit": _generator_commit() if rank == 0 else "",
-                    })
+                    }
+                    from file_io.hybrid_metadata import (
+                        WFN_ATTR_DFT_FUNCTIONAL,
+                        WFN_ATTR_EXX_FRACTION,
+                        WFN_ATTR_SCREENING_PARAMETER,
+                        resolve_wfn_hybrid_metadata,
+                    )
+                    _hyb_ob = resolve_wfn_hybrid_metadata(active_wfn, mesh=mesh, warn=False)
+                    if _hyb_ob.is_hybrid:
+                        _root_attrs[WFN_ATTR_DFT_FUNCTIONAL] = _hyb_ob.dft_functional
+                        _root_attrs[WFN_ATTR_EXX_FRACTION] = np.float64(_hyb_ob.exx_fraction)
+                        _root_attrs[WFN_ATTR_SCREENING_PARAMETER] = np.float64(
+                            _hyb_ob.screening_parameter
+                        )
+                    io.stamp_dataset_attrs("/", _root_attrs)
 
             del H_kin_ion, H_p_pt, finite_q
             if H_v_dip is not H_v_pt:

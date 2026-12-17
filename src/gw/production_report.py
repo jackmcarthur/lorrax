@@ -1247,6 +1247,14 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
     electrons = float(getattr(wfn, "num_electrons", np.nan))
     if np.isfinite(electrons):
         rows.append(("electrons", fmt_count(electrons)))
+    try:
+        from file_io.hybrid_metadata import resolve_wfn_hybrid_metadata
+        hyb = resolve_wfn_hybrid_metadata(wfn, warn=False)
+        if hyb.is_hybrid:
+            rows.append(("hybrid DFT", hyb.summary_line()))
+    except (ImportError, OSError, AttributeError, ValueError) as exc:
+        from common.log import get_logger
+        get_logger(__name__).debug("  [wavefunction_lines] hybrid metadata probe skipped: %s", exc)
     if material_class:
         if material_class == "metal":
             ef = getattr(wfn, "efermi", None)
@@ -2544,6 +2552,12 @@ class GWProductionReport(ProductionReport):
         """WAVEFUNCTIONS (WFN.h5): dimensionality, k-grid, bands, spin, FFT, state."""
         n_bands = int(np.asarray(wfn.energies).shape[-1])
         self.heading("Wavefunctions", f"({os.path.basename(config.paths.wfn_file)})")
+        try:
+            from file_io.hybrid_metadata import resolve_wfn_hybrid_metadata
+            resolve_wfn_hybrid_metadata(wfn, warn=True)
+        except (ImportError, OSError, AttributeError, ValueError) as exc:
+            from common.log import get_logger
+            get_logger(__name__).debug("  [GWReport.wavefunctions] hybrid metadata probe skipped: %s", exc)
         self.emit_lines(wavefunction_lines(
             wfn=wfn, sym=sym, n_bands=n_bands, band_slices=band_slices,
             material_class=material_class, sys_dim=getattr(config, "sys_dim", None),
@@ -2654,10 +2668,18 @@ class GWProductionReport(ProductionReport):
 
         is_sc = getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent"
         sc_head = str(getattr(getattr(config, "sc", None), "head_update", "off") or "off")
+        is_hybrid = False
+        try:
+            from file_io.hybrid_metadata import resolve_wfn_hybrid_metadata
+            is_hybrid = bool(resolve_wfn_hybrid_metadata(wfn, warn=False).is_hybrid)
+        except (ImportError, OSError, AttributeError, ValueError) as exc:
+            from common.log import get_logger
+            get_logger(__name__).debug("  [GWReport.auxiliary_files] hybrid metadata probe skipped: %s", exc)
+            is_hybrid = False
         need_pt = bool(is_sc and sc_head == "parallel_transport")
         transport_exp = getattr(config.paths, "parallel_transport_file", None)
         transport_path, _ = _pick_onebody("parallel_transport", transport_exp, "parallel_transport.h5")
-        if need_pt or (is_sc and transport_path):
+        if need_pt or ((is_sc or (is_hybrid and need_dipole and nk_tot > 1)) and transport_path):
             specs.append(InputFileSpec(
                 "Berry curvature", str(transport_path), kind="parallel_transport",
                 required=need_pt, min_bands=b_prot,

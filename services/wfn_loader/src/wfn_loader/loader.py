@@ -838,6 +838,8 @@ class WfnLoader:
         self._qe_symmetry_checked = False
         self.qe_symmetry_binding = None
         self.qe_symmetry_diagnostic = "symmetry has not been initialized"
+        self._hybrid_wfn_attrs: dict | None = None
+        self._resolved_hybrid_metadata = None
 
         if backend == "auto":
             backend = self._auto_pick_backend()
@@ -879,28 +881,32 @@ class WfnLoader:
         try:
             if broadcast_header:
                 def _read_header():
+                    from file_io.hybrid_metadata import read_wfn_hybrid_attrs
                     with open_h5_settled(self._path, "r") as handle:
                         assert_committed(handle, path=self._path)
                         hdr_local = read_mf_header_from_file(handle)
                         src = handle.attrs.get("qp_wfn_source", "")
                         src = src.decode() if isinstance(src, bytes) else str(src)
+                        hyb_attrs = read_wfn_hybrid_attrs(handle)
                         gds = handle["wfns/gvecs"]
                         g_shape = tuple(int(s) for s in gds.shape)
                         g_dtype = np.dtype(gds.dtype)
-                    return hdr_local._asdict(), src, g_shape, g_dtype
+                    return hdr_local._asdict(), src, hyb_attrs, g_shape, g_dtype
 
-                (hdr_dict, self._qp_wfn_source,
+                (hdr_dict, self._qp_wfn_source, self._hybrid_wfn_attrs,
                  self._gvecs_shape, self._gvecs_dtype) = rank0_read_payload(
                     self._path, stage="wfn_loader.init/header",
                     read=_read_header, mesh=mesh)
                 hdr = MfHeader(**hdr_dict)
             else:
+                from file_io.hybrid_metadata import read_wfn_hybrid_attrs
                 self._file_handle = open_h5_settled(self._path, "r")
                 assert_committed(self._file_handle, path=self._path)
                 hdr = read_mf_header_from_file(self._file_handle)
                 src = self._file_handle.attrs.get("qp_wfn_source", "")
                 self._qp_wfn_source = (
                     src.decode() if isinstance(src, bytes) else str(src))
+                self._hybrid_wfn_attrs = read_wfn_hybrid_attrs(self._file_handle)
                 self._coeffs_ds = (
                     self._file_handle["wfns/coeffs"]
                     if self.backend == "eager" else None)
@@ -1556,6 +1562,26 @@ class WfnLoader:
         """QE ``<spinorbit>`` from the authenticated schema; None if none binds."""
         binding = self.resolve_qe_symmetry()
         return None if binding is None else binding.spinorbit
+
+    def resolve_hybrid_metadata(self, *, warn: bool = True):
+        """Resolve and cache hybrid starting-point provenance (``WFN.h5`` + authenticated QE XML)."""
+        if self._resolved_hybrid_metadata is None:
+            from file_io.hybrid_metadata import resolve_hybrid_metadata
+            binding = self.resolve_qe_symmetry()
+            xml_path = None if binding is None else getattr(binding, "schema_path", None)
+            self._resolved_hybrid_metadata = resolve_hybrid_metadata(
+                wfn_path=self._path,
+                xml_path=xml_path,
+                wfn_attrs=self._hybrid_wfn_attrs,
+                mesh=self._mesh,
+                warn=warn,
+            )
+        return self._resolved_hybrid_metadata
+
+    @property
+    def hybrid_metadata(self):
+        """Cached :class:`file_io.hybrid_metadata.ResolvedHybridMetadata` for this WFN."""
+        return self.resolve_hybrid_metadata()
 
     #: Compat alias.  Internal call sites and the sibling wave-1 branches
     #: still spell ``_ensure_sym``; one line keeps them working.

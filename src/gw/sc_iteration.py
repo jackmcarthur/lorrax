@@ -6969,6 +6969,7 @@ def run_sc_driver(
     V_q: jax.Array,
     kin_ion: jax.Array,
     *,
+    V_q_hyb_sr=None,
     head_channel=None,
     wfns_transverse=None,
     bispinor_v_q_path=None,
@@ -7143,6 +7144,62 @@ def run_sc_driver(
             "screening_diagrams = w_bse with head_correction = full requires "
             "a live QP velocity source (sc_head_update = parallel_transport, "
             "interband_commutator, or dft_velocity).")
+    _v_hyb_sc_override = None
+    try:
+        from .qsgw_head import compute_hybrid_head_velocity
+        if (parallel_transport is not None
+                and getattr(parallel_transport, "forward_links", None) is not None):
+            _v_hyb_sc, _dv_hyb_sc, _ = compute_hybrid_head_velocity(
+                wfns=wfns,
+                V_q_bare=V_q,
+                V_q_hyb_sr=V_q_hyb_sr,
+                wfn=wfn,
+                sym=sym,
+                meta=meta,
+                mesh=mesh_xy,
+                config=config,
+                input_dir=input_dir,
+                pt_source=parallel_transport,
+                head_resolver=head_resolver,
+                nb_target=int(parallel_transport.nb_logical),
+                print_fn=print_fn,
+            )
+            del _dv_hyb_sc
+            if _v_hyb_sc is not None:
+                # For a hybrid starting point H^hyb = H^{loc+NL} + alpha * Sigma^x_hyb,
+                # upgrading v_DFT -> v_hyb = v_DFT + D_k(alpha * Sigma^x_hyb) once here
+                # ensures iteration 1 matches one-shot G0W0@hyb AND iteration t > 1 gives
+                # v_hyb + D_k(H^QP - H^hyb) = v_DFT + D_k(H^QP - H^{loc+NL}) = i[H^QP, r].
+                parallel_transport = dataclasses.replace(
+                    parallel_transport, velocity_dft_cart=_v_hyb_sc,
+                )
+        elif (parallel_transport is None
+                and _driver_diagrams is not ScreeningDiagrams.W_BSE
+                and config.head.correction is HeadCorrection.FULL
+                and config.sigma.w_model != "tangential"
+                and material_class != "metal"):
+            _v_hyb_sc_override, _dv_hyb_sc, _ = compute_hybrid_head_velocity(
+                wfns=wfns,
+                V_q_bare=V_q,
+                V_q_hyb_sr=V_q_hyb_sr,
+                wfn=wfn,
+                sym=sym,
+                meta=meta,
+                mesh=mesh_xy,
+                config=config,
+                input_dir=input_dir,
+                head_resolver=head_resolver,
+                nb_target=int(meta.b_id_4_chi_user) - int(meta.b_id_0),
+                print_fn=print_fn,
+            )
+            del _dv_hyb_sc
+    finally:
+        if V_q_hyb_sr is not None:
+            from common.collectives import is_host_spill as _is_hs_sc, release_host_spill as _rel_hs_sc
+            _vh_sc_val = getattr(V_q_hyb_sr, "values", V_q_hyb_sr)
+            if _is_hs_sc(_vh_sc_val):
+                _rel_hs_sc(_vh_sc_val)
+            V_q_hyb_sr = None
     fixed_dft_head_response = None
     # A metal's frozen head needs its DFT fixed-N state, which the map
     # solves (``_fixed_dft_head_occupation_state``); it is built there.
@@ -7161,7 +7218,9 @@ def run_sc_driver(
         fixed_dft_head_response = build_dft_head_response(
             wfns, np.asarray(fixed_head_omegas, dtype=np.complex128),
             input_dir=input_dir, mesh=mesh_xy, wfn=wfn, meta=meta,
-            config=config, wfn_fingerprint_binding=wfn_fingerprint_binding)
+            config=config, wfn_fingerprint_binding=wfn_fingerprint_binding,
+            velocity_override=_v_hyb_sc_override)
+        del _v_hyb_sc_override
         log.debug(
             "  SC head: cached fixed DFT direct response and wings for "
             f"{len(fixed_head_omegas)} frequency sample(s); each map folds "

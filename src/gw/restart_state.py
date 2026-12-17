@@ -418,14 +418,31 @@ def probe_preprocessing_state(
     # to 'parallel_transport' (gw_config.py:2790), treat unnamed 'off' as needing PT
     # on multi-k grids, while honoring explicit head_update = 'off'/'dft_velocity'/'none'.
     hu_explicit = ("sc_head_update" in raw_keys) or (head_update not in ("off", "auto"))
+    is_hybrid = False
+    try:
+        from file_io.hybrid_metadata import resolve_wfn_hybrid_metadata
+        is_hybrid = bool(
+            resolve_wfn_hybrid_metadata(wfn, mesh=mesh_xy, warn=False).is_hybrid
+        )
+    except (ImportError, OSError, AttributeError, ValueError) as exc:
+        import logging
+        logging.getLogger(__name__).debug(
+            "  [restart_state] hybrid metadata probe skipped: %s", exc,
+        )
+        is_hybrid = False
     nk_full_hint = int(getattr(sym, "nk_tot", 2) or 2)
     need_pt = bool(
-        is_qsgw
-        and need_dipole
+        need_dipole
         and nk_full_hint > 1
         and (
-            head_update not in ("dft_velocity", "off", "none")
-            or (head_update == "off" and not hu_explicit)
+            (
+                is_qsgw
+                and (
+                    head_update not in ("dft_velocity", "off", "none")
+                    or (head_update == "off" and not hu_explicit)
+                )
+            )
+            or is_hybrid
         )
     )
 

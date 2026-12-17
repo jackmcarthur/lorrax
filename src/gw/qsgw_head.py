@@ -45,7 +45,9 @@ __all__ = [
     "assemble_delta_head_manifold",
     "build_iteration_head_response",
     "build_dft_head_response",
+    "compute_hybrid_head_velocity",
     "head_source",
+    "hybrid_exchange_velocity",
     "read_head_sum_set",
     "covariant_link_derivative",
     "head_s_tensor_sharded",
@@ -6294,6 +6296,381 @@ def qp_velocity(
                       bound=bound, zeroed=zeroed, label=label)
 
 
+def _hermitianize_band_operator(op, *, mesh: Mesh):
+    """Return ``0.5 * (op + op^H)`` on ``(nk, nb, nb)``, preserving 2-D ``('x','y')`` sharding."""
+    arr = jnp.asarray(op, dtype=jnp.complex128)
+    ax_x, ax_y = _mesh_xy(mesh)
+    px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+    sh = getattr(arr, "sharding", None)
+    spec = getattr(sh, "spec", None)
+    is_xy_sharded = (
+        px == py
+        and px > 1
+        and spec is not None
+        and len(spec) >= 3
+        and spec[-2] == ax_x
+        and spec[-1] == ax_y
+    )
+    if is_xy_sharded:
+        from common.collectives import transpose_xy
+        adj = jax.lax.with_sharding_constraint(
+            jnp.conj(transpose_xy(arr, mesh)),
+            NamedSharding(mesh, P(None, ax_x, ax_y)),
+        )
+        return 0.5 * (arr + adj)
+    return 0.5 * (arr + jnp.swapaxes(jnp.conj(arr), -1, -2))
+
+
+def hybrid_exchange_velocity(
+    velocity_dft_cart,
+    sigma_x_hyb_kij_ry,
+    *,
+    exx_fraction: float,
+    forward_links,
+    forward_neighbors,
+    mesh: Mesh,
+    kgrid,
+    bvec_cart,
+    nb_logical: int,
+    nb_links: int | None = None,
+    collapsed_position=None,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Upgrade ``v^DFT = p + i[V_NL, r]`` to the exact hybrid velocity ``v^hyb``.
+
+    For a hybrid Kohn-Sham starting point (HSE06, PBE0, HF),
+
+        H^hyb = T + V^ion + V^H + V^{xc,loc} + alpha * Sigma^x_hyb,
+
+    where ``Sigma^x_hyb`` (Ry, **negative** on occupied states — matching
+    :func:`gw.cohsex_sigma.compute_sigma_x`) is evaluated with the short-range
+    erfc-screened Coulomb kernel ``v^SR(q; mu) = (8 pi / q^2)(1 - exp(-q^2 / (4 mu^2)))``
+    for HSE06 (``mu > 0``) or the bare Coulomb kernel for global hybrids
+    (``mu = 0``), INCLUDING the ``q = 0, G = 0`` band-diagonal head
+    ``-(v0 / (N_k * Omega)) * f_{nk}`` whose commutator ``-i[A_k, Sigma^{x,head}]``
+    is nonzero across the gap.
+
+    The exact velocity matrix elements of ``H^hyb`` in the starting-point Bloch
+    basis (Ry * bohr) are therefore
+
+        v^hyb = v^DFT + D_k (alpha * Sigma^x_hyb)
+              = v^DFT + d_k (alpha * Sigma^x_hyb) - i [A_k, alpha * Sigma^x_hyb],
+
+    computed gauge-covariantly through :func:`covariant_link_derivative` using
+    the stored ``/parallel_transport`` Berry links.
+
+    When ``exx_fraction == 0.0`` (semilocal PBE/LDA), this is an exact no-op
+    returning ``(v_dft, None)``.
+
+    Parameters
+    ----------
+    velocity_dft_cart : ``(3, nk, S_h, S_h)`` complex128
+        Stored ``v^DFT = p + i[V_NL, r]`` on the head carrier ``S_h`` (Ry * bohr).
+    sigma_x_hyb_kij_ry : ``(nk, na, na)`` complex128
+        Exact-exchange matrix ``Sigma^x_hyb`` (Ry, negative on occupied states,
+        including the ``q = 0, G = 0`` head) on ``na <= nb_links`` bands.
+    exx_fraction : float
+        Hybrid exact-exchange mixing ``alpha >= 0`` (e.g. ``0.25`` for HSE06/PBE0).
+    forward_links : ``(n_steps, nk, S_o, S_o)`` complex128
+        Unitary parallel-transport Berry links on the outer storage extent ``S_o``.
+    forward_neighbors : ``(nk, n_steps)`` int64
+        Full-BZ neighbour index table for ``forward_links``.
+    mesh : Mesh
+        2-D JAX device mesh ``('x', 'y')``.
+    kgrid : tuple of 3 int
+        Monkhorst-Pack k-grid dimensions.
+    bvec_cart : ``(3, 3)`` float64
+        Cartesian reciprocal lattice vectors (bohr^-1, rows are ``b_0, b_1, b_2``).
+    nb_logical : int
+        Logical band count of the output head velocity.
+    nb_links : int or None, optional
+        Logical band count of ``forward_links`` (defaults to ``nb_logical``).
+    collapsed_position : ``(3, nk, S_o, S_o)`` complex128 or None, optional
+        Stored position operator ``Z_a`` for any collapsed k-grid axis (``n_a == 1``).
+
+    Returns
+    -------
+    v_hyb : ``(3, nk, S_h, S_h)`` complex128
+        Upgraded hybrid velocity ``v^DFT + D_k (alpha * Sigma^x_hyb)`` in Ry * bohr.
+    dv_hyb : ``(3, nk, S_h, S_h)`` complex128 or None
+        The exact-exchange commutator correction ``D_k (alpha * Sigma^x_hyb)``,
+        or ``None`` when ``exx_fraction == 0``.
+    """
+    alpha = float(exx_fraction)
+    if not math.isfinite(alpha) or alpha < 0.0:
+        raise ValueError(
+            f"hybrid_exchange_velocity: exx_fraction must be finite and >= 0; got {exx_fraction!r}"
+        )
+    v_dft = jnp.asarray(velocity_dft_cart, dtype=jnp.complex128)
+    if alpha == 0.0:
+        return v_dft, None
+
+    nb_head = int(nb_logical)
+    nb_outer = int(nb_links) if nb_links is not None else nb_head
+    links = jnp.asarray(forward_links, dtype=jnp.complex128)
+    outer_storage = int(links.shape[-1])
+    if outer_storage < nb_outer:
+        raise ValueError(
+            f"hybrid_exchange_velocity: forward_links extent {outer_storage} < nb_links {nb_outer}"
+        )
+
+    h_exx_active = alpha * _hermitianize_band_operator(sigma_x_hyb_kij_ry, mesh=mesh)
+    if h_exx_active.ndim != 3 or h_exx_active.shape[-2] != h_exx_active.shape[-1]:
+        raise ValueError(
+            "hybrid_exchange_velocity: sigma_x_hyb_kij_ry must have shape (nk, na, na); "
+            f"got {tuple(h_exx_active.shape)}"
+        )
+    nk = int(h_exx_active.shape[0])
+    na = int(h_exx_active.shape[-1])
+    if na > outer_storage:
+        h_exx_active = h_exx_active[:, :outer_storage, :outer_storage]
+        na = outer_storage
+
+    out_sh = NamedSharding(mesh, P(None, *_mesh_xy(mesh)))
+    if na == outer_storage:
+        h_exx_outer = jax.lax.with_sharding_constraint(h_exx_active, out_sh)
+    else:
+        # Continue any uncomputed outer conduction tail smoothly at the top
+        # evaluated band's diagonal while keeping mesh padding slots at 0.
+        top_diag = jnp.real(h_exx_active[:, na - 1, na - 1])
+        tail_diag = jnp.zeros((nk, outer_storage), dtype=jnp.float64)
+        if nb_outer > na:
+            tail_diag = tail_diag.at[:, na:nb_outer].set(top_diag[:, None])
+        h_exx_outer = _assemble_delta_kernel(mesh, outer_storage)(h_exx_active, tail_diag)
+
+    dv_outer = covariant_link_derivative(
+        h_exx_outer,
+        links,
+        forward_neighbors,
+        mesh=mesh,
+        kgrid=kgrid,
+        bvec_cart=bvec_cart,
+        collapsed_position=collapsed_position,
+    )
+    dv = head_band_block(dv_outer, nb_head, mesh=mesh, nb_outer=nb_outer)
+    return v_dft + dv, dv
+
+
+def compute_hybrid_head_velocity(
+    *,
+    wfns,
+    V_q_bare,
+    V_q_hyb_sr,
+    wfn,
+    sym,
+    meta,
+    mesh: Mesh,
+    config,
+    input_dir: str,
+    occupation_state=None,
+    pt_source: ParallelTransportHeadData | None = None,
+    head_resolver=None,
+    nb_target: int | None = None,
+    print_fn=None,
+):
+    """Evaluate ``v^hyb = v^DFT + D_k (alpha * Sigma^x_hyb)`` for a hybrid starting point.
+
+    Returns ``(v_hyb_cart, dv_hyb_cart, hyb_meta)``.  For semilocal DFT
+    (``exx_fraction == 0``), returns ``(None, None, hyb_meta)`` with zero work.
+    When ``exx_fraction > 0`` but ``/parallel_transport`` links or ``V_q_hyb_sr``
+    are unavailable, emits an explicit actionable warning and returns
+    ``(None, None, hyb_meta)`` so the caller falls back cleanly to ``v^DFT``.
+    """
+    from file_io.hybrid_metadata import resolve_wfn_hybrid_metadata
+
+    hyb = resolve_wfn_hybrid_metadata(wfn, mesh=mesh, warn=False)
+    if not hyb.is_hybrid:
+        return None, None, hyb
+
+    if int(meta.b_id_0) != 0:
+        log.warning(
+            "  hybrid head velocity commutator skipped: band window starts at b0=%d != 0; "
+            "falling back to v_DFT.",
+            int(meta.b_id_0),
+        )
+        return None, None, hyb
+
+    # 1. Resolve or load /parallel_transport Berry links.
+    pt = pt_source
+    if pt is None:
+        from file_io.commit_state import agreed_path_exists
+        from file_io.onebody import resolve_onebody_path
+        from common.parallel_transport import link_stencil
+
+        raw_pt = str(getattr(getattr(config, "paths", None), "parallel_transport_file", "") or "").strip()
+        explicit_ob = str(getattr(getattr(config, "paths", None), "onebody_file", "") or "").strip()
+        pt_path, _ = resolve_onebody_path(
+            input_dir, explicit_ob or (raw_pt if raw_pt else None),
+            component="parallel_transport", legacy_name="parallel_transport.h5", mesh=mesh,
+        )
+        if not agreed_path_exists(pt_path, mesh=mesh):
+            log.warning(
+                "  hybrid head velocity commutator (%s): missing /parallel_transport Berry links "
+                "at %s; falling back to v_DFT (missing i[alpha * Sigma^x_hyb, r]). "
+                "Run get_onebody_mtxels.py (with parallel_transport) or enable do_preprocessing = true.",
+                hyb.summary_line(), pt_path,
+            )
+            return None, None, hyb
+        kgrid_t = tuple(int(n) for n in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        try:
+            link_stencil(kgrid_t, _head_bvec(wfn))
+        except ValueError as exc:
+            log.warning(
+                "  hybrid head velocity commutator (%s): k-grid %s unsupported by Berry link stencil "
+                "(%s); falling back to v_DFT.",
+                hyb.summary_line(), kgrid_t, str(exc).strip().splitlines()[0],
+            )
+            return None, None, hyb
+        try:
+            links_ok, _ = parallel_transport_link_state(pt_path, mesh=mesh)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "  hybrid head velocity commutator (%s): could not inspect /parallel_transport "
+                "at %s (%s); falling back to v_DFT.",
+                hyb.summary_line(), pt_path, exc,
+            )
+            return None, None, hyb
+        if not links_ok:
+            log.warning(
+                "  hybrid head velocity commutator (%s): /parallel_transport links at %s are "
+                "incomplete; falling back to v_DFT.",
+                hyb.summary_line(), pt_path,
+            )
+            return None, None, hyb
+        try:
+            pt = load_parallel_transport_head(
+                pt_path, mesh=mesh, sym=sym, wfn=wfn, meta=meta, config=config,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "  hybrid head velocity commutator (%s): refusing /parallel_transport at %s (%s); "
+                "falling back to v_DFT.",
+                hyb.summary_line(), pt_path, exc,
+            )
+            return None, None, hyb
+
+    if pt.forward_links is None or pt.forward_neighbors is None:
+        log.warning(
+            "  hybrid head velocity commutator (%s): loaded parallel-transport source carries no "
+            "Berry links; falling back to v_DFT.",
+            hyb.summary_line(),
+        )
+        return None, None, hyb
+
+    # 2. Select hybrid Coulomb operator V_hyb and analytical q=0, G=0 scalar v0 (Ry * bohr^3).
+    from ffi import _services
+    _services.ensure_on_path()
+    if hyb.is_range_separated:
+        if V_q_hyb_sr is None:
+            log.warning(
+                "  hybrid head velocity commutator (%s): short-range HSE Coulomb V_q_hyb_sr is "
+                "unavailable (for example, restart = true without tmp/zeta_q.h5); falling back "
+                "to v_DFT. Rerun with restart = false or write_zeta_file = true to include "
+                "D_k(alpha * Sigma^x_hyb).",
+                hyb.summary_line(),
+            )
+            return None, None, hyb
+        from vcoul import hse_sr_q0_value_ry
+        V_hyb = V_q_hyb_sr
+        v0_hyb_ry = hse_sr_q0_value_ry(hyb.screening_parameter)
+    else:
+        V_hyb = V_q_bare
+        if head_resolver is not None:
+            v0_hyb_ry = float(np.real(head_resolver.bare_vc0().vc0))
+        else:
+            from vcoul import CoulombGeometry, get_kernel
+            vc0_mean, _ = get_kernel(int(meta.sys_dim)).q0_average(
+                CoulombGeometry.from_wfn(wfn), wfn.kgrid,
+            )
+            v0_hyb_ry = float(np.real(vc0_mean))
+
+    # 3. Evaluate ISDF Sigma^x_hyb (Ry, negative on occupied states) over the link/head window.
+    from .cohsex_sigma import compute_sigma_x
+
+    nb_loaded = int(getattr(wfns.slices, "b4_logical", wfns.slices.b4)) - int(wfns.slices.b0)
+    if getattr(wfns, "green_parent", None) is not None and getattr(wfns.green_parent, "psi_nmu", None) is not None:
+        nb_loaded = min(nb_loaded, int(wfns.green_parent.psi_nmu.shape[1]))
+    nb_eval = min(int(pt.nb_links), nb_loaded)
+    if nb_eval <= 0:
+        return None, None, hyb
+
+    if occupation_state is not None:
+        occ_eval = np.asarray(occupation_state.f_kn[:, :nb_eval], dtype=np.float64)
+    else:
+        occ_src = (
+            jax.device_get(wfns.occ[:, :nb_eval])
+            if isinstance(wfns.occ, jax.Array) else wfns.occ[:, :nb_eval]
+        )
+        occ_eval = np.asarray(occ_src, dtype=np.float64)
+
+    pref_v0 = float(v0_hyb_ry) / (float(meta.cell_volume) * float(meta.nk_tot))
+    head_diag_ry = (-pref_v0) * occ_eval
+
+    sigma_x_hyb = compute_sigma_x(
+        wfns,
+        V_hyb,
+        meta,
+        mesh,
+        occupation_state=occupation_state,
+        nb_out=nb_eval,
+        head_diag=head_diag_ry,
+        receipt_label="Sigma_x_hyb",
+    )
+
+    nb_head_out = int(pt.nb_logical) if nb_target is None else int(nb_target)
+    v_base = head_band_block(
+        pt.velocity_dft_cart, nb_head_out, mesh=mesh, nb_outer=int(pt.nb_logical),
+    )
+
+    try:
+        v_hyb, dv_hyb = hybrid_exchange_velocity(
+            v_base,
+            sigma_x_hyb,
+            exx_fraction=hyb.exx_fraction,
+            forward_links=pt.forward_links,
+            forward_neighbors=pt.forward_neighbors,
+            mesh=mesh,
+            kgrid=wfn.kgrid,
+            bvec_cart=_head_bvec(wfn),
+            nb_logical=nb_head_out,
+            nb_links=int(pt.nb_links),
+            collapsed_position=pt.collapsed_position,
+        )
+    finally:
+        if isinstance(sigma_x_hyb, jax.Array) and not sigma_x_hyb.is_deleted():
+            sigma_x_hyb.delete()
+        del sigma_x_hyb
+
+    # 4. Log concise physical diagnostic (relative norm + TRS parity check).
+    dv_norm, v_norm = jax.device_get((
+        jnp.linalg.norm(dv_hyb),
+        jnp.linalg.norm(v_base),
+    ))
+    rel_dv = float(dv_norm) / max(float(v_norm), 1.0e-30)
+    kernel_desc = (
+        f"HSE SR (mu={hyb.screening_parameter:.6g} bohr^-1, v0={v0_hyb_ry:.4g} Ry*bohr^3)"
+        if hyb.is_range_separated
+        else f"bare Coulomb (mu=0, v0={v0_hyb_ry:.4g} Ry*bohr^3)"
+    )
+    log.info(
+        "  hybrid head velocity: upgraded v_DFT -> v_hyb = v_DFT + D_k(%.6g * Sigma^x_hyb) "
+        "[%s, nb=%d, |dv|/|v_DFT|=%.3e]",
+        hyb.exx_fraction, kernel_desc, nb_head_out, rel_dv,
+    )
+    if sym is not None and bool(getattr(sym, "trs_allowed", False)):
+        report_trs_velocity_parity(
+            "hybrid v_hyb",
+            trs_velocity_parity_residual(
+                v_hyb[..., :nb_head_out, :nb_head_out],
+                kgrid=tuple(int(n) for n in wfn.kgrid),
+                trs_measured=True,
+            ),
+            trs_measured=True,
+        )
+    if print_fn is not None:
+        del print_fn
+    return v_hyb, dv_hyb, hyb
+
+
 @dataclass(frozen=True)
 class HeadVelocityTerms:
     """One map's QP velocity, its p / V_NL / Sigma shares and Drude tensor.
@@ -6943,6 +7320,7 @@ def build_dft_head_response(
     occupation_state=None,
     frozen_parts: dict | None = None,
     source: HeadSource | None = None,
+    velocity_override=None,
 ) -> IterationHeadResponse:
     """Build the one-shot DFT head on exactly the chi0 band manifold.
 
@@ -7037,10 +7415,11 @@ def build_dft_head_response(
         occupations = np.ascontiguousarray(f_state[:, :nb_logical], dtype=np.float64)
         coulomb_moment = _cached_minibz_coulomb_moment(
             _head_bvec(wfn), wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
+        _ov_flag = velocity_override is not None
         cached_metal_part = (
             None if frozen_parts is None
-            else (frozen_parts.get((has_static_row, occ_key, True))
-                  or frozen_parts.get((has_static_row, occ_key, False)))
+            else (frozen_parts.get((has_static_row, occ_key, True, _ov_flag))
+                  or frozen_parts.get((has_static_row, occ_key, False, _ov_flag)))
         )
         if cached_metal_part is not None and cached_metal_part.get("metal") is not None:
             surface = cached_metal_part["metal"][0]
@@ -7050,39 +7429,48 @@ def build_dft_head_response(
                 energies,
                 float(occupation_state.mu_ry), sym=wfn.symmetry(),
                 kgrid=wfn.kgrid, bvec_cart=_head_bvec(wfn)), dtype=np.float64)
-    parent_only_ctx = _can_use_parent_only_dft_head(
-        wfns, wfn=wfn, occupation_state=occupation_state,
-        energies=energies, occupations=occupations,
-        surface=surface, coulomb_moment=coulomb_moment)
+    parent_only_ctx = (
+        None if velocity_override is not None
+        else _can_use_parent_only_dft_head(
+            wfns, wfn=wfn, occupation_state=occupation_state,
+            energies=energies, occupations=occupations,
+            surface=surface, coulomb_moment=coulomb_moment)
+    )
     parts_key = (
         has_static_row,
         occ_key,
         bool(parent_only_ctx is not None),
+        velocity_override is not None,
     )
     parts = None if frozen_parts is None else frozen_parts.get(parts_key)
     if parts is None:
-        from file_io.commit_state import agreed_path_exists
-        if not agreed_path_exists(dipole_path, mesh=mesh):
-            raise FileNotFoundError(
-                "head_correction=full requires dipole.h5 to build the direct "
-                f"head and wings; missing {dipole_path}.")
-        parent_only = parent_only_ctx is not None
-        dip_meta: dict = {}
-        # The one velocity owner at DeltaH = 0 and U = I: v_DFT, no Sigma
-        # term (the SC dft_velocity head on the DFT states).  Held on the
-        # devices, band-sharded on the head carrier, as the frozen part it is.
-        raw_vel = read_authenticated_dipole_velocity(
-            dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
-            wfn_fingerprint_binding=wfn_fingerprint_binding,
-            parents_only=parent_only, meta_out=dip_meta)
-        if "stored_band_rows" not in dip_meta and "stored_bands" not in dip_meta:
-            from file_io.restart_bundle import read_dipole_metadata
-            dip_meta = read_dipole_metadata(dipole_path, mesh=mesh)
-        stored_rows = int(dip_meta.get("stored_band_rows", dip_meta["stored_bands"]))
-        nb_rows_logical = min(nb_logical, max(0, stored_rows - b0))
-        occ_for_vel = occupations[parent_only_ctx[1]] if parent_only else occupations
-        velocity_cart = qp_velocity(
-            raw_vel, occ_for_vel, mesh=mesh, nb_logical=nb_logical).dft_cart
+        if velocity_override is not None:
+            parent_only = False
+            velocity_cart = jnp.asarray(velocity_override, dtype=jnp.complex128)
+            nb_rows_logical = nb_logical
+        else:
+            from file_io.commit_state import agreed_path_exists
+            if not agreed_path_exists(dipole_path, mesh=mesh):
+                raise FileNotFoundError(
+                    "head_correction=full requires dipole.h5 to build the direct "
+                    f"head and wings; missing {dipole_path}.")
+            parent_only = parent_only_ctx is not None
+            dip_meta: dict = {}
+            # The one velocity owner at DeltaH = 0 and U = I: v_DFT, no Sigma
+            # term (the SC dft_velocity head on the DFT states).  Held on the
+            # devices, band-sharded on the head carrier, as the frozen part it is.
+            raw_vel = read_authenticated_dipole_velocity(
+                dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
+                wfn_fingerprint_binding=wfn_fingerprint_binding,
+                parents_only=parent_only, meta_out=dip_meta)
+            if "stored_band_rows" not in dip_meta and "stored_bands" not in dip_meta:
+                from file_io.restart_bundle import read_dipole_metadata
+                dip_meta = read_dipole_metadata(dipole_path, mesh=mesh)
+            stored_rows = int(dip_meta.get("stored_band_rows", dip_meta["stored_bands"]))
+            nb_rows_logical = min(nb_logical, max(0, stored_rows - b0))
+            occ_for_vel = occupations[parent_only_ctx[1]] if parent_only else occupations
+            velocity_cart = qp_velocity(
+                raw_vel, occ_for_vel, mesh=mesh, nb_logical=nb_logical).dft_cart
     else:
         velocity_cart = parts["velocity_cart"]
         nb_rows_logical = int(parts.get("nb_rows_logical", min(nb_logical, int(velocity_cart.shape[2]))))
