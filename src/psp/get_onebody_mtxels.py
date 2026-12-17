@@ -1024,6 +1024,24 @@ def _reduce_hall_from_wedge_gamma(
     )
 
 
+def _agree_pt_value_error(err: ValueError | None) -> tuple[bool, int, str]:
+    """Agree across all processes whether a ``parallel_transport`` ``ValueError`` occurred."""
+    if int(jax.process_count()) <= 1:
+        if err is None:
+            return False, -1, ""
+        return True, 0, str(err)
+    from common.collectives import all_gather_processes
+    flags = np.asarray(
+        all_gather_processes(np.array([1 if err is not None else 0], dtype=np.int64)),
+        dtype=np.int64,
+    ).reshape(-1)
+    if not np.any(flags != 0):
+        return False, -1, ""
+    bad_rank = int(np.flatnonzero(flags != 0)[0])
+    reason = str(err) if err is not None else f"parallel_transport failed on rank {bad_rank}"
+    return True, bad_rank, reason
+
+
 def run_onebody_in_process(
     *,
     config=None,
@@ -1099,7 +1117,9 @@ def run_onebody_in_process(
     params = read_cohsex_input(str(input_path), allow_0d=True)
     deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
-        resolve_device_budget_gb(deck_mem_gb)
+        from lxkit import memory as _lx_mem
+        if config is None or "budget" not in _lx_mem.run():
+            resolve_device_budget_gb(deck_mem_gb)
 
     if wfn is not None:
         raw_wfn = getattr(wfn, "_filename", None) or params.get("wfn_file", "WFN.h5")
@@ -2136,6 +2156,7 @@ def run_onebody_in_process(
                             psi_G if nb_pt == nb_max
                             else slice_band_sphere(psi_G, nb_pt, mesh)
                         )
+                        pt_vel_err: ValueError | None = None
                         try:
                             pt_collapsed_pos = publish_dft_velocity(
                                 out_p, H_v_pt, psi_pt_vel,
@@ -2156,19 +2177,24 @@ def run_onebody_in_process(
                                 group="parallel_transport",
                             )
                         except ValueError as exc:
+                            pt_vel_err = exc
+                        pt_vel_failed, _, pt_vel_reason = _agree_pt_value_error(pt_vel_err)
+                        if pt_vel_failed:
                             if pt_explicit:
-                                raise
-                            pt_dropped_reason = str(exc)
+                                if pt_vel_err is not None:
+                                    raise pt_vel_err
+                                raise ValueError(pt_vel_reason)
+                            pt_dropped_reason = pt_vel_reason
                             pt_active = False
                             active_components = [
                                 c for c in active_components if c != "parallel_transport"
                             ]
                             io.scoped("parallel_transport").stamp_dataset_attrs(
-                                "/", {"complete": np.int32(0), "rollback_reason": str(exc)},
+                                "/", {"complete": np.int32(0), "rollback_reason": pt_vel_reason},
                             )
                             log.warning(
                                 "onebody.h5:/parallel_transport not written; /kin_ion and /dipole unaffected",
-                                extra=message("onebody_pt_dropped", kind="NOTE", lines=(str(exc),)),
+                                extra=message("onebody_pt_dropped", kind="NOTE", lines=(pt_vel_reason,)),
                             )
                         if psi_pt_vel is not psi_G:
                             del psi_pt_vel
@@ -2232,46 +2258,53 @@ def run_onebody_in_process(
         # ---- Phase 2: Complete /parallel_transport in mode='a' with rollback safety ----
         pt_capture = CapturedBlock()
         if pt_active:
+            pt_comp_err: ValueError | None = None
             try:
-                complete_parallel_transport(
-                    out_p,
-                    wfn=active_wfn,
-                    sym=active_sym,
-                    mesh=mesh,
-                    nbands=nb_pt,
-                    bispinor=bispinor_dipole,
-                    batched_route="auto",
-                    eigh_backend="auto",
-                    rcond=float(pt_rcond),
-                    velocity_only=bool(pt_velocity_only),
-                    atol=float(pt_atol),
-                    rtol=float(pt_rtol),
-                    report=pt_capture,
-                    head_nbands=nb_pt_head,
-                    preloaded_velocity_kmajor=pt_velocity_preloaded,
-                    preloaded_collapsed_position=pt_collapsed_pos,
-                    preloaded_parent_psi=pt_preloaded_psi,
-                    group="parallel_transport",
-                )
-            except ValueError as exc:
-                if pt_explicit:
-                    raise
-                pt_dropped_reason = str(exc)
-                pt_active = False
-                _rollback_onebody_parallel_transport(
-                    str(out_p),
-                    active_components=tuple(
-                        c for c in ONEBODY_COMPONENTS
-                        if c in preserved_groups or c in active_components
-                    ),
-                    reason=str(exc),
-                    mesh=mesh,
-                )
-                active_components = [c for c in active_components if c != "parallel_transport"]
-                log.warning(
-                    "onebody.h5:/parallel_transport rolled back; /kin_ion and /dipole intact",
-                    extra=message("onebody_pt_rollback", kind="NOTE", lines=(str(exc),)),
-                )
+                try:
+                    complete_parallel_transport(
+                        out_p,
+                        wfn=active_wfn,
+                        sym=active_sym,
+                        mesh=mesh,
+                        nbands=nb_pt,
+                        bispinor=bispinor_dipole,
+                        batched_route="auto",
+                        eigh_backend="auto",
+                        rcond=float(pt_rcond),
+                        velocity_only=bool(pt_velocity_only),
+                        atol=float(pt_atol),
+                        rtol=float(pt_rtol),
+                        report=pt_capture,
+                        head_nbands=nb_pt_head,
+                        preloaded_velocity_kmajor=pt_velocity_preloaded,
+                        preloaded_collapsed_position=pt_collapsed_pos,
+                        preloaded_parent_psi=pt_preloaded_psi,
+                        group="parallel_transport",
+                    )
+                except ValueError as exc:
+                    pt_comp_err = exc
+                pt_comp_failed, _, pt_comp_reason = _agree_pt_value_error(pt_comp_err)
+                if pt_comp_failed:
+                    if pt_explicit:
+                        if pt_comp_err is not None:
+                            raise pt_comp_err
+                        raise ValueError(pt_comp_reason)
+                    pt_dropped_reason = pt_comp_reason
+                    pt_active = False
+                    _rollback_onebody_parallel_transport(
+                        str(out_p),
+                        active_components=tuple(
+                            c for c in ONEBODY_COMPONENTS
+                            if c in preserved_groups or c in active_components
+                        ),
+                        reason=pt_comp_reason,
+                        mesh=mesh,
+                    )
+                    active_components = [c for c in active_components if c != "parallel_transport"]
+                    log.warning(
+                        "onebody.h5:/parallel_transport rolled back; /kin_ion and /dipole intact",
+                        extra=message("onebody_pt_rollback", kind="NOTE", lines=(pt_comp_reason,)),
+                    )
             finally:
                 del pt_velocity_preloaded, pt_collapsed_pos, pt_preloaded_psi
                 if "psi_G" in locals():

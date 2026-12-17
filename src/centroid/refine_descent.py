@@ -34,6 +34,7 @@ _CMD_DONE = 0
 _CMD_EVAL = 1
 _CMD_MET = 2
 _CMD_ITER = 3
+_CMD_ERR = 4
 
 _REASON_TABLE = (
     "rule",
@@ -503,8 +504,36 @@ def _refine_points_host_single(
         np.add.at(g_rep, orbit_id, np.einsum("iba,ib->ia", Rinv_op, np.asarray(grad, dtype=np.float64)))
         return np.einsum("oab,oa->ob", basis, g_rep)[active]
 
+    peers_aborted = [False]
+
+    def _agree_callback(fn, *cb_args):
+        """Run a collective-safe callback on all ranks, unwinding every rank if any rank raises."""
+        err_local: Exception | None = None
+        out = None
+        try:
+            out = fn(*cb_args)
+        except Exception as err:  # noqa: BLE001
+            err_local = err
+        if not distributed:
+            if err_local is not None:
+                raise err_local
+            return out
+        statuses = np.asarray(
+            all_gather_processes(np.array([1 if err_local is not None else 0], dtype=np.int64)),
+            dtype=np.int64,
+        ).reshape(-1)
+        if np.any(statuses != 0):
+            peers_aborted[0] = True
+            if err_local is not None:
+                raise err_local
+            bad_rank = int(np.flatnonzero(statuses != 0)[0])
+            raise RuntimeError(
+                f"refine_descent: rank {bad_rank} failed inside collective callback; see rank {bad_rank} traceback"
+            )
+        return out
+
     def _eval_collective(trial_rows: np.ndarray, is_first: bool):
-        """Run ``objective(trial_rows, fine)`` with cross-rank agreement on rejections & finiteness."""
+        """Run ``objective(trial_rows, fine)`` with cross-rank agreement on rejections, errors & finiteness."""
         status_local = 0
         val_local = 0.0
         g_red_local = np.zeros(nf, dtype=np.float64)
@@ -513,6 +542,9 @@ def _refine_points_host_single(
             value, grad = objective(trial_rows, fine)
         except TrialStepRejected as err:
             status_local = 1
+            err_local = err
+        except Exception as err:  # noqa: BLE001
+            status_local = 3
             err_local = err
         else:
             val_local = float(value)
@@ -524,7 +556,17 @@ def _refine_points_host_single(
             statuses = np.asarray(
                 all_gather_processes(np.array([status_local], dtype=np.int64)), dtype=np.int64
             ).reshape(-1)
+            if np.any(statuses == 3):
+                peers_aborted[0] = True
+                if err_local is not None:
+                    raise err_local
+                bad_rank = int(np.flatnonzero(statuses == 3)[0])
+                raise RuntimeError(
+                    f"refine_descent: rank {bad_rank} raised during collective objective evaluation; "
+                    f"see rank {bad_rank} traceback"
+                )
             if np.any(statuses == 2):
+                peers_aborted[0] = True
                 bad_rank = int(np.flatnonzero(statuses == 2)[0])
                 detail = (
                     f"J {val_local}, finite gradient {bool(np.isfinite(g_red_local).all())}"
@@ -535,12 +577,15 @@ def _refine_points_host_single(
                         "the line search cannot be evaluated", "check the face solve")
             if np.any(statuses == 1):
                 if is_first:
+                    peers_aborted[0] = True
                     bad_rank = int(np.flatnonzero(statuses == 1)[0])
                     msg = str(err_local) if err_local is not None else f"rank {bad_rank} rejected initial x0"
                     raise ValueError(f"GATE refine_face_value: {msg}") from err_local
                 return False, 0.0, np.zeros(nf, dtype=np.float64)
             return True, val_local, g_red_local
 
+        if status_local == 3 and err_local is not None:
+            raise err_local
         if status_local == 2:
             _refuse("refine_face_value",
                     f"J {val_local}, finite gradient {bool(np.isfinite(g_red_local).all())}",
@@ -571,15 +616,17 @@ def _refine_points_host_single(
                 rows_sync = np.asarray(
                     broadcast_from_process(rows_zero, src_rank=0, mesh=mesh), dtype=np.int64
                 )
-                if met is not None:
-                    met(rows_sync)
+                _agree_callback((lambda r: met(r)) if met is not None else (lambda _r: None), rows_sync)
             elif cmd == _CMD_ITER:
                 j_sync = np.asarray(
                     broadcast_from_process(j_zero, src_rank=0, mesh=mesh), dtype=np.float64
                 ).reshape(-1)
                 follower_hist.append(float(j_sync[0]))
-                if extra != 0 and on_iter is not None:
-                    on_iter(len(follower_hist) - 1, follower_hist.copy(), int(max_iters))
+                if extra != 0:
+                    _agree_callback(
+                        (lambda n, h, m_it: on_iter(n, h, m_it)) if on_iter is not None else (lambda *_a: None),
+                        len(follower_hist) - 1, follower_hist.copy(), int(max_iters),
+                    )
             elif cmd == _CMD_DONE:
                 reason_final = _REASON_TABLE[extra]
                 meta = np.asarray(
@@ -595,6 +642,8 @@ def _refine_points_host_single(
                     dtype=np.float64,
                 )[:hist_len].copy()
                 break
+            elif cmd == _CMD_ERR:
+                raise RuntimeError("refine_descent: rank 0 aborted descent; see rank 0 traceback")
             else:
                 raise RuntimeError(f"refine_descent follower received unknown command {cmd}")
         return _finalize_result(rows_final, fine, Rinv_arr, tau_arr, sizes, hist_final, n_evals_final,
@@ -625,7 +674,7 @@ def _refine_points_host_single(
             )
             broadcast_from_process(np.array([float(j_val)], dtype=np.float64), src_rank=0, mesh=mesh)
         if invoke:
-            on_iter(len(hist_now) - 1, hist_now.copy(), int(max_iters))
+            _agree_callback(on_iter, len(hist_now) - 1, hist_now.copy(), int(max_iters))
 
     def _check_met(rows_now: np.ndarray) -> bool:
         if met is None:
@@ -636,7 +685,7 @@ def _refine_points_host_single(
                 broadcast_from_process(np.ascontiguousarray(rows_now, dtype=np.int64), src_rank=0, mesh=mesh),
                 dtype=np.int64,
             )
-            return bool(met(rows_sync))
+            return bool(_agree_callback(met, rows_sync))
         return bool(met(rows_now))
 
     def _broadcast_done(rows_final: np.ndarray, hist_l: list[float], n_ev: int, reason_str: str) -> None:
@@ -651,6 +700,7 @@ def _refine_points_host_single(
         broadcast_from_process(np.array([int(n_ev), hist_len], dtype=np.int64), src_rank=0, mesh=mesh)
         broadcast_from_process(np.ascontiguousarray(rows_final, dtype=np.int64), src_rank=0, mesh=mesh)
         broadcast_from_process(hist_pad, src_rank=0, mesh=mesh)
+        peers_aborted[0] = True
 
     trial_cache: dict[bytes, tuple[float, np.ndarray]] = {}
     n_evals = 0
@@ -686,178 +736,190 @@ def _refine_points_host_single(
         trial_cache[key] = (val, g_red)
         return True, val, g_red.copy(), trial_sync
 
-    x = np.zeros(nf, dtype=np.float64)
-    ok0, j_cur, g_raw, rows_cur = eval_raw(x)
-    assert ok0
-    history_l = [j_cur]
-    _emit_on_iter(j_cur, history_l, invoke=face)
-    if nf == 0:
-        _broadcast_done(rows_cur, history_l, n_evals, "no free coordinate")
-        return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
-                                "no free coordinate", window, rel, max_iters, accept_cap)
+    def _run_rank0_lbfgs():
+        x = np.zeros(nf, dtype=np.float64)
+        ok0, j_cur, g_raw, rows_cur = eval_raw(x)
+        if not ok0:
+            _refuse("refine_point_count", "initial rows could not be snapped without collisions",
+                    "distinct orbit-closed rows on the fine lattice",
+                    "the starting point set is invalid for descent",
+                    "rerun the selection with another --seed, or use --refine none")
+        history_l = [j_cur]
+        _emit_on_iter(j_cur, history_l, invoke=face)
+        if nf == 0:
+            _broadcast_done(rows_cur, history_l, n_evals, "no free coordinate")
+            return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
+                                    "no free coordinate", window, rel, max_iters, accept_cap)
 
-    use_log = j_cur > 0.0 and not face
+        use_log = j_cur > 0.0 and not face
 
-    def scale_fg(j_v: float, g_v: np.ndarray) -> tuple[float, np.ndarray]:
-        if not use_log:
-            return j_v, g_v
-        if j_v > 1e-300:
-            return float(np.log(j_v)), g_v / j_v
-        return -700.0, np.zeros_like(g_v)
+        def scale_fg(j_v: float, g_v: np.ndarray) -> tuple[float, np.ndarray]:
+            if not use_log:
+                return j_v, g_v
+            if j_v > 1e-300:
+                return float(np.log(j_v)), g_v / j_v
+            return -700.0, np.zeros_like(g_v)
 
-    def unwrapped_displacement(r_new: np.ndarray, r_cur: np.ndarray, x_prev: np.ndarray, x_trial: np.ndarray):
-        """Exact unwrapped periodic displacement in reduced coordinates without >0.5 fractional aliasing."""
-        t_prev = np.zeros(active.shape, dtype=np.float64)
-        t_prev[active] = x_prev
-        t_trial = np.zeros(active.shape, dtype=np.float64)
-        t_trial[active] = x_trial
-        u_prev = u0 + np.einsum("oab,ob->oa", basis, t_prev)
-        u_trial = u0 + np.einsum("oab,ob->oa", basis, t_trial)
-        du_snapped = (r_new[rep_index] - r_cur[rep_index]) / m_f64[None, :]
-        du_unwrapped = du_snapped + np.rint((u_trial - u_prev) - du_snapped)
-        return np.einsum("oab,ob->oa", basis_pinv, du_unwrapped)[active]
+        def unwrapped_displacement(r_new: np.ndarray, r_cur: np.ndarray, x_prev: np.ndarray, x_trial: np.ndarray):
+            """Exact unwrapped periodic displacement in reduced coordinates without >0.5 fractional aliasing."""
+            t_prev = np.zeros(active.shape, dtype=np.float64)
+            t_prev[active] = x_prev
+            t_trial = np.zeros(active.shape, dtype=np.float64)
+            t_trial[active] = x_trial
+            u_prev = u0 + np.einsum("oab,ob->oa", basis, t_prev)
+            u_trial = u0 + np.einsum("oab,ob->oa", basis, t_trial)
+            du_snapped = (r_new[rep_index] - r_cur[rep_index]) / m_f64[None, :]
+            du_unwrapped = du_snapped + np.rint((u_trial - u_prev) - du_snapped)
+            return np.einsum("oab,ob->oa", basis_pinv, du_unwrapped)[active]
 
-    f_cur, g_cur = scale_fg(j_cur, g_raw)
-    S = np.zeros((L_BFGS_MEMORY, nf), dtype=np.float64)
-    Y = np.zeros((L_BFGS_MEMORY, nf), dtype=np.float64)
-    RHO = np.zeros(L_BFGS_MEMORY, dtype=np.float64)
-    m_hist = 0
-    head = 0
-    previous_step: np.ndarray | None = None
-    reason = "cap"
+        f_cur, g_cur = scale_fg(j_cur, g_raw)
+        S = np.zeros((L_BFGS_MEMORY, nf), dtype=np.float64)
+        Y = np.zeros((L_BFGS_MEMORY, nf), dtype=np.float64)
+        RHO = np.zeros(L_BFGS_MEMORY, dtype=np.float64)
+        m_hist = 0
+        head = 0
+        previous_step: np.ndarray | None = None
+        reason = "cap"
 
-    for _it in range(max_iters):
-        if float(np.max(np.abs(g_raw))) <= 1e-14 * max(1.0, abs(j_cur)):
-            reason = "zero projected gradient"
-            break
+        for _it in range(max_iters):
+            if float(np.max(np.abs(g_raw))) <= 1e-14 * max(1.0, abs(j_cur)):
+                reason = "zero projected gradient"
+                break
 
-        accepted_step = False
-        for attempt in range(2):
-            diag = _fit_orbit_diagonal(S, Y, RHO, m_hist, head, active) if use_balanced_metric else None
-            d = _lbfgs_dir_np(g_cur, S, Y, RHO, m_hist, head, diag)
-            dg0 = float(np.dot(g_cur, d))
-            if not np.isfinite(dg0) or dg0 >= 0.0:
-                m_hist = 0
-                d = -g_cur
+            accepted_step = False
+            for attempt in range(2):
+                diag = _fit_orbit_diagonal(S, Y, RHO, m_hist, head, active) if use_balanced_metric else None
+                d = _lbfgs_dir_np(g_cur, S, Y, RHO, m_hist, head, diag)
                 dg0 = float(np.dot(g_cur, d))
                 if not np.isfinite(dg0) or dg0 >= 0.0:
-                    break
-            if face and m_hist == 0:
-                # Unit first step even when raw J is tiny; on a restart preserve the last step scale.
-                d_norm = float(np.linalg.norm(d))
-                if d_norm > 0.0:
-                    prev_len = float(np.linalg.norm(previous_step)) if previous_step is not None else 1.0
-                    length = 1.0 if prev_len <= 0.0 else min(1.0, prev_len)
-                    d = d * (length / d_norm)
+                    m_hist = 0
+                    d = -g_cur
                     dg0 = float(np.dot(g_cur, d))
-            gmax = float(np.max(np.abs(g_cur)))
-            a = min(1.0, 0.15 / max(gmax, 1e-30)) if (m_hist == 0 and not face) else 1.0
-            a_prev, f_prev, dg_prev = 0.0, f_cur, dg0
-            in_zoom = False
-            lo = hi = 0.0
-            f_lo = dg_lo = f_hi = dg_hi = 0.0
-            hi_valid = True
-            best = None                                     # (f_t, j_t, x_t, g_raw_t, g_t, rows_t)
-
-            for ls in range(max_ls):
-                x_t = x + a * d
-                ok_t, j_t, gr_t, r_t = eval_raw(x_t)
-                same_ref = ok_t and np.array_equal(r_t, rows_cur)
-                if ok_t:
-                    f_t, g_t = scale_fg(j_t, gr_t)
-                    dg_t = float(np.dot(g_t, d))
-                    if j_t < j_cur and (best is None or f_t < best[0]):
-                        best = (f_t, j_t, x_t, gr_t, g_t, r_t)
-                else:
-                    f_t = f_cur + 10.0 * abs(f_cur) + 10.0
-                    g_t = np.zeros(nf, dtype=np.float64)
-                    dg_t = 0.0
-
-                if not in_zoom:
-                    if (not ok_t) or (f_t > f_cur + _C1 * a * dg0) or (ls > 0 and f_t >= f_prev):
-                        in_zoom = True
-                        lo, f_lo, dg_lo = a_prev, f_prev, dg_prev
-                        hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
-                    elif (abs(dg_t) <= -_C2 * dg0) if face else (dg_t >= _C2 * dg0):
-                        best = (f_t, j_t, x_t, gr_t, g_t, r_t)
+                    if not np.isfinite(dg0) or dg0 >= 0.0:
                         break
-                    elif face and dg_t >= 0.0:
-                        # Passed a minimum on the far wall (Nocedal & Wright Alg. 3.5 lines 9-11): zoom immediately.
-                        in_zoom = True
-                        lo, f_lo, dg_lo = a, f_t, dg_t
-                        hi, f_hi, dg_hi, hi_valid = a_prev, f_prev, dg_prev, True
+                if face and m_hist == 0:
+                    # Unit first step even when raw J is tiny; on a restart preserve the last step scale.
+                    d_norm = float(np.linalg.norm(d))
+                    if d_norm > 0.0:
+                        prev_len = float(np.linalg.norm(previous_step)) if previous_step is not None else 1.0
+                        length = 1.0 if prev_len <= 0.0 else min(1.0, prev_len)
+                        d = d * (length / d_norm)
+                        dg0 = float(np.dot(g_cur, d))
+                gmax = float(np.max(np.abs(g_cur)))
+                a = min(1.0, 0.15 / max(gmax, 1e-30)) if (m_hist == 0 and not face) else 1.0
+                a_prev, f_prev, dg_prev = 0.0, f_cur, dg0
+                in_zoom = False
+                lo = hi = 0.0
+                f_lo = dg_lo = f_hi = dg_hi = 0.0
+                hi_valid = True
+                best = None                                     # (f_t, j_t, x_t, g_raw_t, g_t, rows_t)
+
+                for ls in range(max_ls):
+                    x_t = x + a * d
+                    ok_t, j_t, gr_t, r_t = eval_raw(x_t)
+                    same_ref = ok_t and np.array_equal(r_t, rows_cur)
+                    if ok_t:
+                        f_t, g_t = scale_fg(j_t, gr_t)
+                        dg_t = float(np.dot(g_t, d))
+                        if j_t < j_cur and (best is None or f_t < best[0]):
+                            best = (f_t, j_t, x_t, gr_t, g_t, r_t)
                     else:
-                        # L-BFGS-B-like unbracketed expansion (1, 5, 21, ...) on Phase A warm-up.
-                        a_next = a + 4.0 * (a - a_prev) if warmup else a * 4.0
-                        a_prev, f_prev, dg_prev = a, f_t, dg_t
-                        a = min(a_next, 1e6)
-                        if a == a_prev:
-                            break
-                        continue
-                else:
-                    if (not ok_t) or (f_t > f_cur + _C1 * a * dg0) or (f_t >= f_lo):
-                        hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
-                    else:
-                        if (abs(dg_t) <= -_C2 * dg0) if face else (dg_t >= _C2 * dg0):
+                        f_t = f_cur + 10.0 * abs(f_cur) + 10.0
+                        g_t = np.zeros(nf, dtype=np.float64)
+                        dg_t = 0.0
+
+                    if not in_zoom:
+                        if (not ok_t) or (f_t > f_cur + _C1 * a * dg0) or (ls > 0 and f_t >= f_prev):
+                            in_zoom = True
+                            lo, f_lo, dg_lo = a_prev, f_prev, dg_prev
+                            hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
+                        elif (abs(dg_t) <= -_C2 * dg0) if face else (dg_t >= _C2 * dg0):
                             best = (f_t, j_t, x_t, gr_t, g_t, r_t)
                             break
-                        if dg_t * (hi - lo) >= 0.0:
-                            hi, f_hi, dg_hi, hi_valid = lo, f_lo, dg_lo, True
-                        lo, f_lo, dg_lo = a, f_t, dg_t
+                        elif face and dg_t >= 0.0:
+                            # Passed a minimum on the far wall (Nocedal & Wright Alg. 3.5 lines 9-11): zoom immediately.
+                            in_zoom = True
+                            lo, f_lo, dg_lo = a, f_t, dg_t
+                            hi, f_hi, dg_hi, hi_valid = a_prev, f_prev, dg_prev, True
+                        else:
+                            # L-BFGS-B-like unbracketed expansion (1, 5, 21, ...) on Phase A warm-up.
+                            a_next = a + 4.0 * (a - a_prev) if warmup else a * 4.0
+                            a_prev, f_prev, dg_prev = a, f_t, dg_t
+                            a = min(a_next, 1e6)
+                            if a == a_prev:
+                                break
+                            continue
+                    else:
+                        if (not ok_t) or (f_t > f_cur + _C1 * a * dg0) or (f_t >= f_lo):
+                            hi, f_hi, dg_hi, hi_valid = a, f_t, dg_t, ok_t
+                        else:
+                            if (abs(dg_t) <= -_C2 * dg0) if face else (dg_t >= _C2 * dg0):
+                                best = (f_t, j_t, x_t, gr_t, g_t, r_t)
+                                break
+                            if dg_t * (hi - lo) >= 0.0:
+                                hi, f_hi, dg_hi, hi_valid = lo, f_lo, dg_lo, True
+                            lo, f_lo, dg_lo = a, f_t, dg_t
 
-                if same_ref and lo == 0.0:
+                    if same_ref and lo == 0.0:
+                        break
+                    if abs(hi - lo) <= 1e-14 * max(1.0, abs(lo) + abs(hi)):
+                        break
+                    if hi_valid:
+                        a = _cubic_step_np(lo, f_lo, dg_lo, hi, f_hi, dg_hi, hermite=face)
+                    else:
+                        a = 0.5 * (lo + hi) if lo > 0.0 else 0.25 * hi
+
+                if best is not None and best[1] < j_cur:
+                    f_new, j_new, x_trial, gr_new, g_new, r_new = best
+                    if warmup:
+                        s_vec = x_trial - x
+                        x_new = x_trial
+                    else:
+                        s_vec = unwrapped_displacement(r_new, rows_cur, x, x_trial)
+                        x_new = x + s_vec
+                    previous_step = s_vec
+                    y_vec = g_new - g_cur
+                    sy = float(np.dot(s_vec, y_vec))
+                    ss = float(np.dot(s_vec, s_vec))
+                    yy = float(np.dot(y_vec, y_vec))
+                    if sy > 1e-12 * np.sqrt(max(ss * yy, 0.0)) and yy > 1e-30:
+                        S[head] = s_vec
+                        Y[head] = y_vec
+                        RHO[head] = 1.0 / sy
+                        head = (head + 1) % L_BFGS_MEMORY
+                        m_hist = min(m_hist + 1, L_BFGS_MEMORY)
+                    x, j_cur, f_cur, g_raw, g_cur, rows_cur = x_new, j_new, f_new, gr_new, g_new, r_new
+                    history_l.append(j_cur)
+                    _emit_on_iter(j_cur, history_l)
+                    accepted_step = True
                     break
-                if abs(hi - lo) <= 1e-14 * max(1.0, abs(lo) + abs(hi)):
+                if m_hist == 0 or attempt == 1:
                     break
-                if hi_valid:
-                    a = _cubic_step_np(lo, f_lo, dg_lo, hi, f_hi, dg_hi, hermite=face)
-                else:
-                    a = 0.5 * (lo + hi) if lo > 0.0 else 0.25 * hi
+                m_hist = 0                                      # reset stale Hessian and retry steepest descent
 
-            if best is not None and best[1] < j_cur:
-                f_new, j_new, x_trial, gr_new, g_new, r_new = best
-                if warmup:
-                    s_vec = x_trial - x
-                    x_new = x_trial
-                else:
-                    s_vec = unwrapped_displacement(r_new, rows_cur, x, x_trial)
-                    x_new = x + s_vec
-                previous_step = s_vec
-                y_vec = g_new - g_cur
-                sy = float(np.dot(s_vec, y_vec))
-                ss = float(np.dot(s_vec, s_vec))
-                yy = float(np.dot(y_vec, y_vec))
-                if sy > 1e-12 * np.sqrt(max(ss * yy, 0.0)) and yy > 1e-30:
-                    S[head] = s_vec
-                    Y[head] = y_vec
-                    RHO[head] = 1.0 / sy
-                    head = (head + 1) % L_BFGS_MEMORY
-                    m_hist = min(m_hist + 1, L_BFGS_MEMORY)
-                x, j_cur, f_cur, g_raw, g_cur, rows_cur = x_new, j_new, f_new, gr_new, g_new, r_new
-                history_l.append(j_cur)
-                _emit_on_iter(j_cur, history_l)
-                accepted_step = True
+            if not accepted_step:
+                reason = "line search: no decrease"
                 break
-            if m_hist == 0 or attempt == 1:
+            if _check_met(rows_cur):
+                reason = "tolerance"                            # EXPERIMENT: the caller's criterion holds at this iterate
                 break
-            m_hist = 0                                      # reset stale Hessian and retry steepest descent
+            if len(history_l) > window and history_l[-1 - window] - history_l[-1] < rel * history_l[-1 - window]:
+                reason = "rule"
+                break
+            if len(history_l) - 1 >= max_iters:
+                reason = "cap"
+                break
 
-        if not accepted_step:
-            reason = "line search: no decrease"
-            break
-        if _check_met(rows_cur):
-            reason = "tolerance"                            # EXPERIMENT: the caller's criterion holds at this iterate
-            break
-        if len(history_l) > window and history_l[-1 - window] - history_l[-1] < rel * history_l[-1 - window]:
-            reason = "rule"
-            break
-        if len(history_l) - 1 >= max_iters:
-            reason = "cap"
-            break
+        _broadcast_done(rows_cur, history_l, n_evals, reason)
+        return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
+                                reason, window, rel, max_iters, accept_cap)
 
-    _broadcast_done(rows_cur, history_l, n_evals, reason)
-    return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
-                            reason, window, rel, max_iters, accept_cap)
+    try:
+        return _run_rank0_lbfgs()
+    except BaseException:
+        if distributed and not peers_aborted[0]:
+            broadcast_from_process(np.array([_CMD_ERR, 0], dtype=np.int64), src_rank=0, mesh=mesh)
+        raise
 
 
 def _ops_in_descent_group(

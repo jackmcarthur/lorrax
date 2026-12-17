@@ -1090,9 +1090,10 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     When TRS reduction is active (``sym.trs_allowed`` with ``nk_trs < nk_full``), uses real orthonormal ``Q`` with
     exact TRIM pairing (:func:`refine_sketch.trs_pair_trim_blocks`) so ``G_{-q} = conj(G_q)`` holds to ``1e-16``.
     """
-    from .refine_sketch import (ShardedCarriedBands, apply_trs_G, carried_rows, default_sketch,
-                                exact_bands, keep_host_budget_bytes, mix_band_chunks, parse_sketch, sketch_plan,
-                                spread_mixed, trs_pair_trim_blocks, unique_exact_bands)
+    from .refine_sketch import (ShardedCarriedBands, apply_trs_G, balanced_carried_rows, carried_rows,
+                                default_sketch, exact_bands, keep_host_budget_bytes, mix_band_chunks,
+                                parse_sketch, sketch_plan, spread_mixed, trs_pair_trim_blocks,
+                                unique_exact_bands)
 
     h0, h1 = (int(v) for v in hull)
     nk = int(len(kvecs_full))
@@ -1160,11 +1161,17 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
         rep_bytes = len(read_rows) * (n_sk + len(bands)) * ns * ng * 16
         use_sharded = int(mesh.devices.size) > 1 and rep_bytes > keep_host_budget_bytes()
-        m_mat = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
+        if use_sharded:
+            m_mat, sketch_phys, exact_phys = balanced_carried_rows(
+                blocks, h1 - h0, unique_bands, int(mesh.devices.size))
+        else:
+            m_mat = carried_rows(blocks, h1 - h0, bands)
+            sketch_phys = exact_phys = None
         carried = mix_band_chunks(load, m_mat, h0, read_rows, ns, ng, mesh, sharded=use_sharded)
         if use_sharded:
             carried = carried.with_exact_dedup(
                 n_sk, unique_bands, judged_in_unique, occ_in_unique, occ_in_judged=occ_in_judged,
+                sketch_phys=sketch_phys, exact_phys=exact_phys,
             )
         tag = " (TRS IBZ rows, row-sharded)" if (stored_is_trs_ibz and use_sharded) else (
             " (TRS IBZ rows)" if stored_is_trs_ibz else (" (row-sharded)" if use_sharded else ""))
@@ -1192,11 +1199,17 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
                     kw.update(bispinor=True, bispinor_lift=lift)
                 return wfn.load(**kw)
 
-            m_mat = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
+            if use_sharded:
+                m_mat, sketch_phys, exact_phys = balanced_carried_rows(
+                    blocks, h1 - h0, unique_bands, int(mesh.devices.size))
+            else:
+                m_mat = carried_rows(blocks, h1 - h0, bands)
+                sketch_phys = exact_phys = None
             carried = mix_band_chunks(load_unfolded, m_mat, h0, range(nk), ns, ng, mesh, sharded=use_sharded)
             if use_sharded:
                 carried = carried.with_exact_dedup(
                     n_sk, unique_bands, judged_in_unique, occ_in_unique, occ_in_judged=occ_in_judged,
+                    sketch_phys=sketch_phys, exact_phys=exact_phys,
                 )
             tag = " (unfolded on devices, row-sharded)" if use_sharded else " (unfolded on devices)"
             intake = f"band-sharded chunks of the file{tag}, mixed on the devices ({why_unfolded})" + not_kept
@@ -1762,6 +1775,9 @@ class RefineContext:
     card_bytes: float | None = None         # the bytes of one card every process agreed on (refine_face.card_bytes)
     # per q set: (the pairs of the descent with the VALIDATION couplings, the exact pairs with them or None)
     validation_by_q_key: dict = field(default_factory=dict)
+    # When True (production kmeans_cli), compact ShardedCarriedBands in place to drop sketched rows once
+    # probe projections and the cached orbital source (_STATE['sources']) have consumed them.
+    allow_sketch_eviction: bool = False
 
     def release(self) -> None:
         """Drop cached problem couplings, host wavefunction references, and device refine caches."""
@@ -2037,6 +2053,21 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
         release_refine_caches()
         t_probe = time.perf_counter() - t_p0
         ctx.by_q_key[q_key] = (qs, weights, use_ibz, n_g, problem, t_probe)
+        # In production kmeans_cli (allow_sketch_eviction=True), pre-populate the cached orbital source
+        # and immediately compact ShardedCarriedBands in place to evict dead sketched rows before L_host
+        # and all-q Gram spills allocate (saves O(n_sketch / P) host RAM on every rank with zero copy spike).
+        if ctx.allow_sketch_eviction and face.n_sketch > 0:
+            from .refine_sketch import ShardedCarriedBands
+            if isinstance(face.carried, ShardedCarriedBands):
+                _face._orbital_source(
+                    problem, mesh, ctx.orbitals, ctx.card_bytes, n_points_hint=int(len(rows)),
+                )
+                freed_sk = face.carried.drop_sketch_rows(face.n_sketch)
+                if freed_sk > 0 and log is not None:
+                    log.debug(
+                        "  [refine] evicted %d sketched rows from ShardedCarriedBands (freed %.2f GiB/rank)",
+                        int(face.n_sketch), freed_sk / float(1 << 30),
+                    )
 
     # --refine-stop-at F: end the descent at the first checked iterate whose estimate is at or below F x --tolerance
     raw_stop_at = float(getattr(args, "refine_stop_at", 0.0) or 0.0)

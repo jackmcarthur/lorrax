@@ -523,6 +523,64 @@ def carried_rows(blocks, n_band: int, bands) -> np.ndarray:
     return np.concatenate([mix_matrix(blocks, n_band), keep], axis=0)
 
 
+def balanced_carried_rows(
+    blocks, n_band: int, unique_bands, n_dev: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a row-balanced mixing matrix ``(n_sk + n_u, n_band)`` with exact rows spread evenly across devices.
+
+    Places each device's share of ``unique_bands`` at the front of its ``rows_per_dev`` slice and its share
+    of sketched rows at the tail (zero extra padding rows: ``raw_n_rows == n_sk + n_u``).  When
+    :meth:`ShardedCarriedBands.drop_sketch_rows` runs after NUFFT grid construction, EVERY rank shrinks
+    uniformly to ``ceil(n_u / n_dev)`` rows in place instead of leaving trailing ranks stuck holding 100%
+    exact rows.
+    """
+    m_sk = mix_matrix(blocks, n_band)
+    ub = np.asarray(unique_bands, dtype=np.int64).reshape(-1)
+    n_sk, n_u, nd = int(m_sk.shape[0]), int(ub.size), max(1, int(n_dev))
+    m_ex = np.zeros((n_u, int(n_band)), dtype=np.complex128)
+    if n_u > 0:
+        m_ex[np.arange(n_u), ub] = 1.0
+    if nd <= 1 or n_sk == 0 or n_u == 0:
+        m_cat = np.concatenate([m_sk, m_ex], axis=0)
+        return m_cat, np.arange(n_sk, dtype=np.int64), n_sk + np.arange(n_u, dtype=np.int64)
+
+    raw_n = n_sk + n_u
+    rpd = -(-raw_n // nd)
+    caps = [max(0, min(raw_n, (d + 1) * rpd) - d * rpd) for d in range(nd)]
+    ex_cnt = [0] * nd
+    rem_ex = n_u
+    # Round-robin fill keeps per-device exact counts balanced to within 1 row and <= cap[d].
+    while rem_ex > 0:
+        progressed = False
+        for d in range(nd):
+            if rem_ex > 0 and ex_cnt[d] < caps[d]:
+                ex_cnt[d] += 1
+                rem_ex -= 1
+                progressed = True
+        if not progressed:
+            break
+
+    m_out = np.zeros((raw_n, int(n_band)), dtype=np.complex128)
+    sketch_phys = np.empty(n_sk, dtype=np.int64)
+    exact_phys = np.empty(n_u, dtype=np.int64)
+    ex_cur = 0
+    sk_cur = 0
+    for d in range(nd):
+        base = d * rpd
+        cap = caps[d]
+        ne = ex_cnt[d]
+        if ne > 0:
+            m_out[base:base + ne] = m_ex[ex_cur:ex_cur + ne]
+            exact_phys[ex_cur:ex_cur + ne] = np.arange(base, base + ne, dtype=np.int64)
+            ex_cur += ne
+        ns_d = cap - ne
+        if ns_d > 0:
+            m_out[base + ne:base + cap] = m_sk[sk_cur:sk_cur + ns_d]
+            sketch_phys[sk_cur:sk_cur + ns_d] = np.arange(base + ne, base + cap, dtype=np.int64)
+            sk_cur += ns_d
+    return m_out, sketch_phys, exact_phys
+
+
 def narrow_reason(blocks_kept, blocks, *, allow_exact_to_sketch: bool = True) -> str | None:
     """Why bands mixed with ``blocks_kept`` cannot give the band axis of ``blocks`` (``None``: they can).
 
@@ -831,7 +889,8 @@ class ShardedCarriedBands:
                  judged_in_unique: np.ndarray | None = None,
                  occ_in_unique: np.ndarray | None = None,
                  occ_in_judged: np.ndarray | None = None,
-                 exact_unique_offset: int | None = None):
+                 exact_unique_offset: int | None = None,
+                 exact_phys_rows: np.ndarray | None = None):
         self.local_data = local_data
         self.n_k = int(local_data.shape[0])
         self.n_rows = int(n_rows)
@@ -850,6 +909,8 @@ class ShardedCarriedBands:
         self.occ_in_unique = None if occ_in_unique is None else np.asarray(occ_in_unique, dtype=np.int64)
         self.occ_in_judged = None if occ_in_judged is None else np.asarray(occ_in_judged, dtype=np.int64)
         self.exact_unique_offset = None if exact_unique_offset is None else int(exact_unique_offset)
+        self.exact_phys_rows = None if exact_phys_rows is None else np.asarray(exact_phys_rows, dtype=np.int64)
+        self._sketch_dropped = False
 
     @property
     def shape(self) -> tuple[int, int, int, int]:
@@ -864,14 +925,15 @@ class ShardedCarriedBands:
         return 0 if self.unique_exact_bands is None else int(len(self.unique_exact_bands))
 
     def with_exact_dedup(self, n_sketch: int, unique_bands, judged_in_unique, occ_in_unique,
-                         *, occ_in_judged=None) -> "ShardedCarriedBands":
+                         *, occ_in_judged=None, sketch_phys=None, exact_phys=None) -> "ShardedCarriedBands":
         """Zero-copy view exposing logical ``[sketch, judged, occupied]`` rows over deduplicated physical exact rows.
 
-        ``self`` holds ``n_sketch`` sketched rows followed by ``len(unique_bands)`` unique exact rows in
-        ``local_data``.  The returned view shares ``self.local_data`` with zero host reallocation while
-        exposing exact backward-compatible logical indices ``[0..n_sketch + len(judged) + len(occupied))``
-        plus explicit ``unique_exact_bands`` / ``judged_in_unique`` / ``occ_in_unique`` / ``occ_in_judged``
-        metadata for zero-duplication validation consumers.
+        ``self`` holds ``n_sketch`` sketched rows and ``len(unique_bands)`` unique exact rows in
+        ``local_data`` (either contiguous ``[sketch, exact]`` or balanced via ``sketch_phys``/``exact_phys``).
+        The returned view shares ``self.local_data`` with zero host reallocation while exposing exact
+        backward-compatible logical indices ``[0..n_sketch + len(judged) + len(occupied))`` plus explicit
+        ``unique_exact_bands`` / ``judged_in_unique`` / ``occ_in_unique`` / ``occ_in_judged`` metadata for
+        zero-duplication validation consumers.
         """
         n_sk = int(n_sketch)
         ub = np.asarray(unique_bands, dtype=np.int64).reshape(-1)
@@ -885,17 +947,24 @@ class ShardedCarriedBands:
                 o_in_j = None
         else:
             o_in_j = np.asarray(occ_in_judged, dtype=np.int64).reshape(-1)
-        raw_ex_off = n_sk if self.row_map is None else int(self.row_map[n_sk]) if len(ub) else n_sk
-        if self.row_map is None:
+        if sketch_phys is not None and exact_phys is not None:
+            sk_map = np.asarray(sketch_phys, dtype=np.int64).reshape(-1)
+            sk_sc = np.ones(len(sk_map), dtype=np.float64)
+            ex_phys = np.asarray(exact_phys, dtype=np.int64).reshape(-1)
+            ex_sc = np.ones(len(ex_phys), dtype=np.float64)
+            raw_ex_off = int(ex_phys[0]) if len(ex_phys) else 0
+        elif self.row_map is None:
             sk_map = np.arange(n_sk, dtype=np.int64)
             sk_sc = np.ones(n_sk, dtype=np.float64)
             ex_phys = n_sk + np.arange(len(ub), dtype=np.int64)
             ex_sc = np.ones(len(ub), dtype=np.float64)
+            raw_ex_off = n_sk
         else:
             sk_map = self.row_map[:n_sk]
             sk_sc = self.row_scale[:n_sk]
             ex_phys = self.row_map[n_sk:n_sk + len(ub)]
             ex_sc = self.row_scale[n_sk:n_sk + len(ub)]
+            raw_ex_off = int(self.row_map[n_sk]) if len(ub) else n_sk
         rm = np.concatenate([sk_map, ex_phys[jm], ex_phys[om]])
         rs = np.concatenate([sk_sc, ex_sc[jm], ex_sc[om]])
         return ShardedCarriedBands(
@@ -904,6 +973,7 @@ class ShardedCarriedBands:
             row_map=rm, row_scale=rs, raw_n_rows=self.raw_n_rows,
             unique_exact_bands=ub, judged_in_unique=jm, occ_in_unique=om,
             occ_in_judged=o_in_j, exact_unique_offset=raw_ex_off,
+            exact_phys_rows=ex_phys,
         )
 
     def unique_exact_view(self) -> "ShardedCarriedBands":
@@ -912,7 +982,8 @@ class ShardedCarriedBands:
             raise ValueError("ShardedCarriedBands carries no deduplicated exact-band metadata")
         n_u = int(len(self.unique_exact_bands))
         off = int(self.exact_unique_offset)
-        rm = np.arange(off, off + n_u, dtype=np.int64)
+        rm = (np.asarray(self.exact_phys_rows, dtype=np.int64)
+              if self.exact_phys_rows is not None else np.arange(off, off + n_u, dtype=np.int64))
         rs = np.ones(n_u, dtype=np.float64)
         return ShardedCarriedBands(
             self.local_data, n_rows=n_u, rows_per_dev=self.rows_per_dev,
@@ -923,7 +994,119 @@ class ShardedCarriedBands:
             occ_in_unique=self.occ_in_unique,
             occ_in_judged=self.occ_in_judged,
             exact_unique_offset=off,
+            exact_phys_rows=rm,
         )
+
+    def drop_sketch_rows(self, n_sketch: int) -> int:
+        """Compact ``local_data`` in place to retain ONLY exact rows after NUFFT grids & probes are built.
+
+        Frees ``O(n_sketch / P)`` host RAM per rank with zero transient host allocation when ``local_data``
+        is uniquely owned (``ndarray.resize(refcheck=True)``) and trims the glibc heap.  Marks logical
+        sketched rows ``[0, n_sketch)`` with sentinel ``-1`` so stale reads fail loudly.  Returns bytes freed
+        on this process.
+        """
+        import gc
+        if self._sketch_dropped:
+            return 0
+        n_sk = int(n_sketch)
+        if n_sk <= 0 or n_sk >= self.n_rows:
+            return 0
+        old_rpd = int(self.rows_per_dev)
+        old_bytes = int(self.local_data.nbytes)
+        if self.row_map is None:
+            rm_cur = np.arange(self.n_rows, dtype=np.int64)
+            rs_cur = np.ones(self.n_rows, dtype=np.float64)
+        else:
+            rm_cur = self.row_map.copy()
+            rs_cur = self.row_scale.copy()
+        ex_phys_set = set(int(p) for p in rm_cur[n_sk:] if int(p) >= 0)
+        if self.exact_phys_rows is not None:
+            ex_phys_set.update(int(p) for p in self.exact_phys_rows if int(p) >= 0)
+        if not ex_phys_set:
+            return 0
+        kept_by_dev: list[list[int]] = [[] for _ in range(self.n_dev)]
+        for p in sorted(ex_phys_set):
+            d = p // old_rpd
+            if 0 <= d < self.n_dev:
+                kept_by_dev[d].append(p - d * old_rpd)
+        new_rpd = max((len(v) for v in kept_by_dev), default=0)
+        if new_rpd <= 0 or new_rpd >= old_rpd:
+            return 0
+        phys_remap: dict[int, int] = {}
+        for d in range(self.n_dev):
+            for new_loc, old_loc in enumerate(kept_by_dev[d]):
+                phys_remap[d * old_rpd + old_loc] = d * new_rpd + new_loc
+
+        n_loc = len(self.local_ords)
+        new_shape = (self.n_k, n_loc * new_rpd, self.n_s, self.n_g)
+        elem_row = self.n_s * self.n_g
+        can_inplace = bool(
+            isinstance(self.local_data, np.ndarray)
+            and self.local_data.flags.owndata
+            and self.local_data.flags.c_contiguous
+        )
+        if can_inplace:
+            gc.collect()
+            flat = self.local_data.reshape(-1)
+            # Strictly forward-safe: (k * n_loc + di) * new_rpd + j <= (k * n_loc + di) * old_rpd + old_loc
+            # because new_rpd <= old_rpd and j <= old_loc (kept_by_dev[oi] is strictly ascending).
+            for k in range(self.n_k):
+                k_src_base = k * n_loc * old_rpd
+                k_dst_base = k * n_loc * new_rpd
+                for di, oi in enumerate(self.local_ords):
+                    src_d = k_src_base + di * old_rpd
+                    dst_d = k_dst_base + di * new_rpd
+                    kept_locs = kept_by_dev[oi]
+                    for j, old_loc in enumerate(kept_locs):
+                        dst_off = (dst_d + j) * elem_row
+                        src_off = (src_d + old_loc) * elem_row
+                        if dst_off != src_off:
+                            flat[dst_off:dst_off + elem_row] = flat[src_off:src_off + elem_row]
+                    if len(kept_locs) < new_rpd:
+                        z0 = (dst_d + len(kept_locs)) * elem_row
+                        z1 = (dst_d + new_rpd) * elem_row
+                        flat[z0:z1] = 0.0
+            del flat
+            try:
+                self.local_data.resize(new_shape, refcheck=True)
+            except ValueError:
+                self.local_data = np.ascontiguousarray(
+                    self.local_data.reshape(-1)[:int(np.prod(new_shape))].reshape(new_shape)
+                )
+        else:
+            new_arr = np.zeros(new_shape, dtype=self.local_data.dtype)
+            for di, oi in enumerate(self.local_ords):
+                src_d = di * old_rpd
+                dst_d = di * new_rpd
+                for j, old_loc in enumerate(kept_by_dev[oi]):
+                    new_arr[:, dst_d + j] = self.local_data[:, src_d + old_loc]
+            self.local_data = new_arr
+
+        new_rm = np.full(self.n_rows, -1, dtype=np.int64)
+        for i in range(n_sk, self.n_rows):
+            new_rm[i] = phys_remap[int(rm_cur[i])]
+        self.row_map = new_rm
+        self.row_scale = rs_cur
+        if self.exact_phys_rows is not None:
+            self.exact_phys_rows = np.array([phys_remap[int(p)] for p in self.exact_phys_rows], dtype=np.int64)
+            self.exact_unique_offset = int(self.exact_phys_rows[0]) if len(self.exact_phys_rows) else 0
+        elif self.unique_exact_bands is not None and self.exact_unique_offset is not None:
+            n_u = int(len(self.unique_exact_bands))
+            off = int(self.exact_unique_offset)
+            self.exact_phys_rows = np.array([phys_remap[off + i] for i in range(n_u)], dtype=np.int64)
+            self.exact_unique_offset = int(self.exact_phys_rows[0]) if n_u else 0
+        self.rows_per_dev = new_rpd
+        self.raw_n_rows = self.n_dev * new_rpd
+        self.n_rows_pad = self.n_dev * new_rpd
+        self._sketch_dropped = True
+        freed = max(0, old_bytes - int(self.local_data.nbytes))
+        if freed > 0:
+            try:
+                from common.collectives import _maybe_trim_host_heap
+                _maybe_trim_host_heap(freed)
+            except (ImportError, AttributeError):
+                pass
+        return freed
 
     def local_row_range(self, dev_idx: int) -> tuple[int, int]:
         oi = self.local_ords[dev_idx]
@@ -977,6 +1160,7 @@ class ShardedCarriedBands:
             occ_in_unique=self.occ_in_unique,
             occ_in_judged=self.occ_in_judged,
             exact_unique_offset=self.exact_unique_offset,
+            exact_phys_rows=self.exact_phys_rows,
         )
         return view, n_sk_new, n_sk_new
 
@@ -995,6 +1179,11 @@ class ShardedCarriedBands:
         count = max(0, r1 - r0)
         if count == 0:
             return np.zeros((0, self.n_s, self.n_g), dtype=np.complex128)
+        if self.row_map is not None and np.any(self.row_map[r0:r1] < 0):
+            raise RuntimeError(
+                f"ShardedCarriedBands.gather_rows_lockstep: requested rows [{r0}, {r1}) "
+                "include sketched rows already evicted after NUFFT grid construction"
+            )
         if (not force_collective) and jax.process_count() == 1 and len(self.local_ords) == self.n_dev:
             if self.row_map is None:
                 return np.ascontiguousarray(self.local_data[k, r0:r1])
@@ -1813,9 +2002,13 @@ def _spread_mixed_row_step(
         0.05, floor=int(SPREAD_CHUNK_BYTES), ceil=2 << 30,
         budget_bytes=0 if card_bytes is None else card_bytes, snap=False,
     )
-    by_out = max(1, int(spread_budget // max(1, int(n_k) * int(ns) * int(ng) * 16)))
+    per_row_all_k = max(1, int(n_k) * int(ns) * int(ng) * 16)
+    by_out = max(1, int(spread_budget // per_row_all_k))
     by_h2d = max(1, int(_HOST_STAGE_BYTES // max(1, max(1, int(nk_loc)) * int(ns) * int(ng) * 16)))
-    return max(1, min(by_out, by_h2d))
+    # Keep replicated gather buffer <= _HOST_STAGE_BYTES whenever one row across all k fits,
+    # avoiding per-k device slicing inside spread_mixed.
+    by_d2h = max(1, int(_HOST_STAGE_BYTES // per_row_all_k))
+    return max(1, min(by_out, by_h2d, by_d2h))
 
 
 def _spread_real_k_program(mesh, n_k: int, nk_loc: int, *, strided: bool = False):
@@ -1929,6 +2122,30 @@ def _mix_k_chunked_on_device(load_k_chunk, ki: int, blocks, bands: np.ndarray,
         del chunk
 
 
+def _warmup_sketch_on_device(blocks, ns: int, ng: int) -> None:
+    """Compile the exact same chunked device sketch products on padding k using ``<= _APPLY_CHUNK_BYTES``."""
+    import jax
+    from jax.sharding import SingleDeviceSharding
+    from common.collectives import device_put_process_local
+
+    dev = jax.local_devices()[0]
+    sh = SingleDeviceSharding(dev)
+    for lo, hi, mix in blocks:
+        if hi <= lo or mix is None:
+            continue
+        n = int(hi - lo)
+        b_step = max(1, min(n, int(_APPLY_CHUNK_BYTES // max(1, int(ns) * int(ng) * 16))))
+        for b0 in range(0, n, b_step):
+            b1 = min(n, b0 + b_step)
+            m_d = device_put_process_local(np.ascontiguousarray(mix[:, b0:b1], dtype=np.complex128), sh)
+            x_d = device_put_process_local(np.zeros((b1 - b0, int(ns) * int(ng)), dtype=np.complex128), sh)
+            part_d = m_d @ x_d
+            jax.block_until_ready(part_d)
+            m_d.delete()
+            x_d.delete()
+            part_d.delete()
+
+
 def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None,
                  load_k_chunk=None, card_bytes: float | None = None,
                  sharded: bool = False):
@@ -1964,14 +2181,16 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
                     _mix_k_chunked_on_device(
                         load_k_chunk, ki, blocks, bands, n_band, ns, ng, b_step,
                         local[i * nk_loc + j])
+                elif not all(m is None for _, _, m in blocks):
+                    _warmup_sketch_on_device(blocks, ns, ng)
             elif ki < int(n_k):
                 psi_k = np.asarray(load_k(ki), dtype=np.complex128)
                 local[i * nk_loc + j, :n_sk] = apply_sketch(psi_k, blocks, on_device=True)
                 local[i * nk_loc + j, n_sk:] = psi_k[bands]
                 del psi_k
             elif not all(m is None for _, _, m in blocks):
-                # a padding k: the same device products on zeros, so every process compiles the same programs
-                apply_sketch(np.zeros((n_band, ns, ng), dtype=np.complex128), blocks, on_device=True)
+                # a padding k: same chunked device products on <= _APPLY_CHUNK_BYTES zeros (never full n_band)
+                _warmup_sketch_on_device(blocks, ns, ng)
     if spread is None:
         spread = jax.process_count() > 1
     if not spread:
@@ -2027,25 +2246,27 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
                     for di, g0, g1 in owned_ranges
                     if max(b0, g0) < min(b1, g1)
                 ]
-                if hits:
-                    rep_loc = rep.addressable_data(0)
-                    if int(rep.nbytes) <= _HOST_STAGE_BYTES:
+                rep_loc = rep.addressable_data(0)
+                if int(rep.nbytes) <= _HOST_STAGE_BYTES:
+                    if hits:
                         host_blk = np.asarray(rep_loc)
                         for di, g0, ov0, ov1 in hits:
                             dst_off = di * rows_per_dev + (ov0 - g0)
                             loc_out[:, dst_off:dst_off + (ov1 - ov0)] = host_blk[:, ov0 - b0:ov1 - b0]
                         del host_blk
-                    else:
-                        for ki in range(int(n_k)):
-                            sl_k = rep_loc[ki]
-                            jax.block_until_ready(sl_k)
+                else:
+                    # Execute identical device slice sequence on every rank (never gate device ops on local hits).
+                    for ki in range(int(n_k)):
+                        sl_k = rep_loc[ki]
+                        jax.block_until_ready(sl_k)
+                        if hits:
                             host_k = np.asarray(sl_k)
-                            if sl_k is not rep_loc and not sl_k.is_deleted():
-                                sl_k.delete()
                             for di, g0, ov0, ov1 in hits:
                                 dst_off = di * rows_per_dev + (ov0 - g0)
                                 loc_out[ki, dst_off:dst_off + (ov1 - ov0)] = host_k[ov0 - b0:ov1 - b0]
                             del host_k
+                        if sl_k is not rep_loc and not sl_k.is_deleted():
+                            sl_k.delete()
             elif int(rep.nbytes) <= _HOST_STAGE_BYTES:
                 out[:, b0:b1] = np.asarray(rep.addressable_data(0))
             else:

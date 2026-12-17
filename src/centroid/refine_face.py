@@ -234,9 +234,27 @@ def clear_refine_face_caches() -> None:
     _PROGRAMS.clear()
     _PROVIDERS.clear()
     _CARD.clear()
+    _LOCAL_DEV_MAX.clear()
 
 
 _CARD: dict = {}           # per mesh: the bytes of one card that every process agreed on (card_bytes)
+_LOCAL_DEV_MAX: dict = {}  # per mesh: max local devices owned by any process (agreed across processes)
+
+
+def _agreed_max_local_devices(mesh) -> int:
+    """Process-agreed maximum number of local devices on any process in ``mesh``."""
+    hit = _LOCAL_DEV_MAX.get(mesh)
+    if hit is not None:
+        return int(hit)
+    mine = max(1, sum(1 for d in mesh.devices.flat if d.process_index == jax.process_index()))
+    if int(jax.process_count()) > 1:
+        from common.collectives import all_gather_processes
+        vals = np.asarray(all_gather_processes(np.array([mine], dtype=np.int64)), dtype=np.int64)
+        res = max(1, int(np.max(vals)))
+    else:
+        res = int(mine)
+    _LOCAL_DEV_MAX[mesh] = res
+    return res
 
 
 def card_bytes(mesh, limit: float | None = None) -> float:
@@ -758,14 +776,15 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
 
 
 def _u_grid_stream_plan(nk_stored: int, n_ch: int, g_bounds, n_dev: int, w: int, sigma: float,
-                        card_v: float, mesh) -> tuple[bool, int]:
+                        card_v: float, mesh, *, u_budget_override: float | None = None) -> tuple[bool, int]:
     """Budget-gated multi-slot residency plan ``(stream, k_pinned)`` for exact FP64 ``u_grid``.
 
-    When all ``slots_per_dev`` exceed ``_U_GRID_RESIDENT_FRACTION * card_v``, pins ``k_pinned = max(0, k_res - 1)``
-    slots permanently in GPU HBM (leaving 1 dynamic swap slot for the remaining ``slots_per_dev - k_pinned``
-    host-spilled slots so total GPU HBM stays ``<= k_res * slot_bytes <= _U_GRID_RESIDENT_FRACTION * card_v``)
-    instead of dropping to a 1-slot binary cliff.  Explicit ``FACE_U_GRID_STREAM=True`` forces 1-slot streaming
-    (``k_pinned = 0``).
+    When all ``slots_per_dev`` exceed ``u_budget`` (default ``_U_GRID_RESIDENT_FRACTION * card_v``, or
+    headroom-scaled up to ``FACE_GRID_FRACTION * card_v`` when passed by :func:`_orbital_source`),
+    pins ``k_pinned = max(0, k_res - 1)`` slots permanently in GPU HBM (leaving 1 dynamic swap slot for
+    the remaining ``slots_per_dev - k_pinned`` host-spilled slots so total GPU HBM stays
+    ``<= k_res * slot_bytes <= u_budget``) instead of dropping to a 1-slot binary cliff.  Explicit
+    ``FACE_U_GRID_STREAM=True`` forces 1-slot streaming (``k_pinned = 0``).
     """
     n_blk, _, _, n_slots = _kb_grid_layout(nk_stored, n_ch, n_dev)
     slots_per_dev = n_slots // max(1, int(n_dev))
@@ -776,7 +795,8 @@ def _u_grid_stream_plan(nk_stored: int, n_ch: int, g_bounds, n_dev: int, w: int,
     if FACE_U_GRID_STREAM is False:
         return False, 0
     per_dev = float(grid_bytes_per_device(nk_stored, n_ch, g_bounds, n_dev, w, sigma))
-    u_budget = _U_GRID_RESIDENT_FRACTION * float(card_v)
+    base_budget = _U_GRID_RESIDENT_FRACTION * float(card_v)
+    u_budget = base_budget if u_budget_override is None else max(base_budget, float(u_budget_override))
     if per_dev <= u_budget:
         return False, 0
     slot_bytes = per_dev / float(slots_per_dev)
@@ -785,12 +805,19 @@ def _u_grid_stream_plan(nk_stored: int, n_ch: int, g_bounds, n_dev: int, w: int,
     k_res = max(1, min(slots_per_dev - 1, int(u_budget // max(1.0, slot_bytes))))
     k_pinned = max(0, k_res - 1)
     spill_slots = slots_per_dev - k_pinned
-    n_local = max(1, sum(1 for d in mesh.devices.flat if d.process_index == jax.process_index()))
+    n_local = _agreed_max_local_devices(mesh)
     spill_proc_bytes = float(n_local) * float(spill_slots) * slot_bytes
     host_proc = _host_ram_per_process_bytes(mesh)
     if spill_proc_bytes <= 0.35 * host_proc:
         return True, int(k_pinned)
+    # Never fall back to all-resident GPU when per_dev would crowd or exceed the card and host RAM can
+    # still hold the spill cleanly within 50% of live available host RAM.
+    if per_dev > 0.65 * float(card_v) and spill_proc_bytes <= 0.50 * host_proc:
+        return True, int(k_pinned)
     return False, 0
+
+
+_DEFAULT_U_GRID_STREAM_PLAN = _u_grid_stream_plan
 
 
 def _nufft_prepare_weights_program(mesh, grid_shape: tuple[int, int, int], w: int, sigma: float, need_grad: bool):
@@ -1199,7 +1226,8 @@ def _ensure_u_slot_resident(src: dict, si: int):
     return new_arr
 
 
-def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None = None) -> dict:
+def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None = None, *,
+                    n_points_hint: int | None = None) -> dict:
     """The sharded source of the orbitals of ``problem.read_psi_G``, built once per reader, mesh and route.
 
     When ``problem.read_psi_G`` carries TRS k-reduction metadata (``trs_k_parents`` and ``trs_k_is_conj``),
@@ -1306,9 +1334,31 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None =
         g_bounds = _g_bounds_from_miller(miller, live)
         n_blk, ch_loc, _, n_slots = _kb_grid_layout(nk_stored, nb * ns, n_dev)
         card_v = float(card_bytes(mesh, card))
-        do_stream, k_pinned = _u_grid_stream_plan(
-            nk_stored, nb * ns, g_bounds, n_dev, int(w_k), float(sigma), card_v, mesh)
+        u_budget_opt = None
+        if n_points_hint is not None and int(n_points_hint) > 0:
+            n_p_est = int(n_points_hint)
+            x_loc_b = 2.0 * float(nb) * float(nk) * float(ns) * float(n_p_est) * 16.0 / float(n_dev)
+            tile_b_est = 16.0 * float(n_p_est) * float(n_p_est) / float(n_dev)
+            gram_solve_b = max(3.5 * tile_b_est, 2.5e9) + 2.5e9
+            u_budget_opt = min(
+                0.45 * card_v,
+                max(_U_GRID_RESIDENT_FRACTION * card_v, 0.80 * card_v - x_loc_b - gram_solve_b),
+            )
+            alloc_r = _allocator_room()
+            if alloc_r is not None and float(alloc_r) > 0.0:
+                u_budget_opt = min(u_budget_opt, max(_U_GRID_RESIDENT_FRACTION * card_v, 0.55 * float(alloc_r)))
+        if _u_grid_stream_plan is _DEFAULT_U_GRID_STREAM_PLAN and u_budget_opt is not None:
+            do_stream, k_pinned = _u_grid_stream_plan(
+                nk_stored, nb * ns, g_bounds, n_dev, int(w_k), float(sigma), card_v, mesh,
+                u_budget_override=u_budget_opt,
+            )
+        else:
+            do_stream, k_pinned = _u_grid_stream_plan(
+                nk_stored, nb * ns, g_bounds, n_dev, int(w_k), float(sigma), card_v, mesh)
         if do_stream:
+            # Snapshot agreed available host RAM BEFORE allocating u_grid_spill so downstream unified host
+            # caps (0.55 * pre_spill_ram - u_grid_proc) never double-subtract u_grid_spill from live MemAvailable.
+            pre_spill_host_ram_proc = _host_ram_per_process_bytes(mesh)
             u_spill, slot_kpts_list, slots_per_dev, layout, cur_slot, u_pinned, u_grid_shape = _grids_kb_streamed_spill(
                 reader, miller, live, kpts, (nb, ns), k_indices, g_bounds, mesh, int(w_k), float(sigma), card,
                 k_pinned=k_pinned)
@@ -1324,6 +1374,7 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None =
                 slots_per_dev=slots_per_dev,
                 stream_layout=layout,
                 u_grid_host_bytes=per_dev_b * spill_frac,
+                pre_spill_host_ram_proc=float(pre_spill_host_ram_proc),
                 n_blk=n_blk, ch_loc=ch_loc,
             )
         else:
@@ -4657,13 +4708,27 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
         q_is_real = [False] * n_q
 
     g_max = int(src.get("g_max", 1))
-    n_local_dev = max(1, sum(1 for d in mesh.devices.flat if d.process_index == jax.process_index()))
-    u_grid_proc = _u_grid_spill_process_bytes(src)
+    n_local_dev = _agreed_max_local_devices(mesh)
+    # Process-agreed u_grid spill footprint (deterministic across all ranks; zero rank drift).
+    u_grid_proc = (
+        float(n_local_dev) * float(src["u_grid_host_bytes"])
+        if "u_grid_host_bytes" in src
+        else _u_grid_spill_process_bytes(src)
+    )
+    pre_spill_ram = src.get("pre_spill_host_ram_proc")
     eval_host_ram: list[float | None] = [None]
 
     def _refresh_host_ram_proc(*, force: bool = False) -> float:
+        """Process-agreed effective pre-spill host RAM, live-refreshed per eval without double-subtracting u_grid."""
         if force or eval_host_ram[0] is None:
-            eval_host_ram[0] = _host_ram_per_process_bytes(mesh)
+            live_ram = _host_ram_per_process_bytes(mesh)
+            if pre_spill_ram is not None:
+                # live_ram already reflects u_grid_proc allocated during _orbital_source; adding u_grid_proc
+                # back (capped at the actual pre-spill snapshot) avoids double-subtracting u_grid_proc while
+                # still reacting immediately if external host RAM drops during descent.
+                eval_host_ram[0] = max(0.0, min(float(pre_spill_ram), live_ram + u_grid_proc))
+            else:
+                eval_host_ram[0] = live_ram
         return float(eval_host_ram[0])
 
     # PCG preconditioner cache (keyed by mesh, n_pad, reader identity, orbitals, windows, ridge, kq, qv; cleared by release())
@@ -4682,8 +4747,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
             pcg.get("L_host", {}).clear()
             pcg.get("coup_refs", {}).clear()
         host_ram_proc_init = _refresh_host_ram_proc() if (pcg_on or FACE_GRAM_ALL_Q) else 0.0
-        # host_bytes_per_process(1.0) reads live MemAvailable, which already reflects allocated u_grid_spill.
-        host_cap_init = max(0.0, _UNIFIED_HOST_FRACTION * host_ram_proc_init) if pcg_on else 0.0
+        host_cap_init = max(0.0, _UNIFIED_HOST_FRACTION * host_ram_proc_init - u_grid_proc) if pcg_on else 0.0
         if pcg_on:
             l_bytes_list = sorted(
                 ((4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0))
@@ -4791,21 +4855,28 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
     def _is_finite_v(v_arr) -> bool:
         return bool(fin_ops["v"](v_arr).addressable_data(0))
 
+    def _q_L_host_bytes(q: int) -> float:
+        elem_b = (4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0)
+        return elem_b * float(n_pad) * float(n_pad) * float(n_local_dev) / float(n_dev)
+
     def _live_L_host_bytes() -> float:
-        total = 0.0
-        for ent in pcg["L_host"].values():
-            sp_e = ent[0] if isinstance(ent, tuple) and ent else ent
-            if is_q_spill(sp_e):
-                total += float(q_host_spill_nbytes(sp_e))
-            elif isinstance(sp_e, dict):
-                total += sum(float(v.nbytes) for v in sp_e.values())
-        return total
+        # Process-agreed byte sum over cached q keys so every rank takes identical caching decisions.
+        return sum(_q_L_host_bytes(int(q_k)) for q_k in pcg["L_host"])
 
     live_g_spills_ref: list[list] = [[]]
+    live_g_qs_ref: list[list[int]] = [[]]
 
     def _live_g_spills_bytes() -> float:
+        g_tile_p = 16.0 * float(n_pad) * float(n_pad) * float(n_local_dev) / float(n_dev)
+        qs_live = live_g_qs_ref[0]
+        sps = live_g_spills_ref[0]
+        if len(qs_live) == len(sps):
+            return sum(
+                (0.5 if q_is_real[q_c] else 1.0) * g_tile_p
+                for q_c, sp in zip(qs_live, sps) if sp is not None
+            )
         total = 0.0
-        for sp in live_g_spills_ref[0]:
+        for sp in sps:
             if sp is None:
                 continue
             if is_q_spill(sp):
@@ -4813,10 +4884,6 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
             elif isinstance(sp, dict):
                 total += sum(float(v.nbytes) for v in sp.values())
         return total
-
-    def _q_L_host_bytes(q: int) -> float:
-        elem_b = (4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0)
-        return elem_b * float(n_pad) * float(n_pad) * float(n_local_dev) / float(n_dev)
 
     def _cache_L_host(q: int, L_handle) -> None:
         if not pcg_on:
@@ -5454,6 +5521,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                                 res_arrs[_j] = None
 
                     live_g_spills_ref[0] = g_spills
+                    live_g_qs_ref[0] = list(grp[n_gpu_grp:])
                     try:
                         for iq, q in enumerate(grp):
                             if iq < n_gpu_grp:
@@ -5474,6 +5542,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                             )
                     finally:
                         live_g_spills_ref[0] = []
+                        live_g_qs_ref[0] = []
                         for _g in g_res_list:
                             _safe_delete_arr(_g)
                         for sp in g_spills:
@@ -5618,7 +5687,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     name_m = mesh_provider(mesh, _padded_extent(n_log, mesh, for_mesh=True))[0] if how == "mesh" else None
     use_chol_mesh = (how == "mesh") and _use_mesh_cholesky(mesh, name_m)
     t = _q_tables(problem, mesh, n_log, for_mesh=use_chol_mesh)
-    src = _orbital_source(problem, mesh, orbitals, card)
+    src = _orbital_source(problem, mesh, orbitals, card, n_points_hint=int(t["n_pad"]))
     rep = NamedSharding(mesh, P())
     u = device_put_process_local(rows.astype(np.float64) / np.asarray(lattice, dtype=np.float64)[None, :], rep)
     nufft_weights = None
