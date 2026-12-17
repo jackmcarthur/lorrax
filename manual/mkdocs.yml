@@ -62,6 +62,7 @@ extra_javascript:
 # llms.txt for developers/agents, but kept out of the user sidebar.
 not_in_nav: |
   /using/hse06-reference.md
+  /using/qe-76-perlmutter.md
   /utilities/centroids.md
   /utilities/onebody.md
   /drivers/nscf/index.md

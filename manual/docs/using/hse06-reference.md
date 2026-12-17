@@ -8,7 +8,7 @@ Because LORRAX evaluates $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H}
 
 ## Perlmutter module and EXX patch {: #patch }
 
-<span id="build"></span><span id="tests"></span>On Perlmutter, skip compiling Quantum ESPRESSO—the shared module already ships all GPU exact-exchange fixes:
+<span id="build"></span><span id="tests"></span>On Perlmutter, skip compiling Quantum ESPRESSO—the shared module already ships all GPU exact-exchange fixes, large-band `ParO` + `cuSOLVERMp`, and the noncollinear SOC GGA fix (see [Perlmutter QE 7.6 GPU guide](qe-76-perlmutter.md) for full benchmarks and flags):
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles

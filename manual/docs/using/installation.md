@@ -15,7 +15,7 @@ lorrax qe2wfn                                    # login node: *.save/ -> WFN.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # compute node: 1 rank per GPU
 ```
 
-The same modulepath also provides `louiegroup_qe7.6_env` (GPU Quantum ESPRESSO 7.6 with accelerated exact exchange and large-system NSCF; see [HSE06 references](hse06-reference.md)).
+The same modulepath also provides `louiegroup_qe7.6_env` — a unified GPU Quantum ESPRESSO 7.6 build with 4–8× faster NSCF/HSE06 exact exchange, large-band `ParO` + `cuSOLVERMp`, and the noncollinear SOC GGA fix ([Perlmutter QE 7.6 GPU guide](qe-76-perlmutter.md)).
 
 ## Building from source {: #routes }
 

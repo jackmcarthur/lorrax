@@ -149,7 +149,7 @@ Because LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + 
 
 - **QE GPU settings matter:** Always use `diagonalization = 'david'`, `EXX_BLOCK_MB=128 EXX_FUSE=1`, and `--gpu-bind=single:1` with `-nk` equal to your GPU count (never pass `--gpu-bind=single:1` to `lorrax`).
 - **Match $\bk$-grids and pad empty bands:** Keep identical `K_POINTS` between HSE06 SCF and NSCF so ACE projectors align, and request ~10% extra NSCF bands above `number_bands` so QE's pass-2 ACE shoulder stays above your GW window.
-- **Automatic head commutator:** On 796-band AFM-II NiO, upgrading $\mathbf{v}^{\mathrm{DFT}} \to \mathbf{v}^{\mathrm{hyb}}$ takes ~2.5 s, lifts $\varepsilon_0$ from $3.77$ to $4.73$, and shifts the $G_0W_0$ gap by $-0.106\;\text{eV}$. See [HSE06 references](../using/hse06-reference.md) for limits (insulators only, nonmagnetic SOC Kramers noise).
+- **Automatic head commutator:** On 796-band AFM-II NiO, upgrading $\mathbf{v}^{\mathrm{DFT}} \to \mathbf{v}^{\mathrm{hyb}}$ takes ~2.5 s, lifts $\varepsilon_0$ from $3.77$ to $4.73$, and shifts the $G_0W_0$ gap by $-0.106\;\text{eV}$. See the [Perlmutter QE 7.6 GPU guide](../using/qe-76-perlmutter.md) for `louiegroup_qe7.6_env` benchmarks/flags and [HSE06 references](../using/hse06-reference.md) for limits (insulators only, nonmagnetic SOC Kramers noise).
 
 ---
 

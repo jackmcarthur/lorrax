@@ -21,7 +21,7 @@ Scalar, noncollinear spinor (`nspinor = 2`), `gamma_only`, DFT+$U$, and hybrid-f
 - <span id="magnets"></span>**Magnets and metals:** Collinear `nspin = 2` is unsupported—run magnetic crystals noncollinear (`nspinor = 2`) with full symmetries and keep the SCF `*.save/` accessible so LORRAX can check time-reversal symmetry (TRS holds below $10^{-4}\,\mu_B$/cell). Metals require Fermi–Dirac smearing (`smearing = 'fd'`) in QE and `[gw] smearing` (eV) with `frequency_dependence = "tangential"`.
 - <span id="bands"></span>**Spare bands and 2D slabs:** Request spare bands in NSCF (`nbnd >= number_bands + 4`) so band cutoffs never bisect a degenerate set of bands. For 2D slabs, match QE's `assume_isolated = '2D'` with `[system] coulomb_truncation = "slab"`. For hybrid-functional (HSE06) starting points, see [HSE06 references](../using/hse06-reference.md).
 
-On NERSC Perlmutter (`m4598`), `module load louiegroup_qe7.6_env` provides a GPU Quantum ESPRESSO 7.6 build with accelerated exact exchange and large-band NSCF (batch templates sit under `/global/cfs/cdirs/m4598/jackm/software/qe-7.6-gpu/examples/`).
+On NERSC Perlmutter (`m4598`), `module load louiegroup_qe7.6_env` provides a GPU Quantum ESPRESSO 7.6 build with accelerated exact exchange, large-band `ParO` + `cuSOLVERMp` NSCF, and the noncollinear SOC GGA fix (see the [Perlmutter QE 7.6 GPU guide](../using/qe-76-perlmutter.md) and templates under `/global/cfs/cdirs/m4598/jackm/software/qe-7.6-gpu/examples/`).
 
 ## Running {: #run }
 

@@ -17,16 +17,18 @@ Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`) and `v1.
    - Core 1.0 migration (`lorrax.in` TOML, `onebody.h5`, `:qp_rotations/`) shipped in `v1.0.1`.
    - Remaining: add GPU E2E stages for `onebody --with-hall`, `downfold`, `rotate-wfn`, `w_bse`, `cd`, `exciton-bands --vq-mode refit`, and `interp-points --density-mode current`.
 
-2. **Lower Tangential Stage-4 HBM ceiling (`20× M`) & land Wave 32 scaling deferrals**
+2. **Lower Tangential Stage-4 HBM ceiling (`20× M`), `v1.0.1` perf hotspots & Wave 32 deferrals**
    - Compress/stream `spole.gram_reduction` and `passivity_held` (`src/gw/screening.py:331-343`, currently ~20× $16 N_\mu^2/P$, capping 1-node tangential band capacity at ~60% of GN-PPM) toward GN-PPM's ~5× $M$ envelope.
    - Stream tangential `model.h5:factor` per `(b, c)` slab inside Seam D `SubTile2DGrid` `"axis"` $\Sigma^c$ (`docs/architecture/execution_taxonomy.md:173-176`).
    - Fuse static + probe $\chi^0(0, i\omega_p)$ into a single sweep (halving GN-PPM $\chi^0$ GEMMs/gathers) and add async `SlabIO.open_prefetch` for WFN band chunks.
+   - **Preproc & host-RAM hotspots observed in `v1.0.1` 16-GPU CrI₃ (`600b`, `30.2 GB WFN.h5`):** (a) rank-0 serial k-means took ~145 s before Coulomb refinement while ranks 1–15 waited on `lorrax/host-gather/v1/8`; (b) refinement probe construction read all `1,260` WFN bands (`65 s`) rather than capping at `number_bands = 600`; (c) host RSS peaked at `60.98 GB/rank` (`244 GB/node`, dangerously close to 40GB-node `256 GB` RAM) during setup/WFN I/O vs `4.06 GB/rank` estimated; (d) cold QSGW compiled `531` XLA programs (`51 s`) and `Sigma_c head, at-DFT & I/O` spent `40.4 s` across 8 iters (`5 s/iter`); (e) add per-frequency progress and verify 16-GPU scaling inside `w_bse` `ladder W_BSE body` (ran >30 min silently on 200-band 6×6 MoS₂).
 
 3. **Implement true $\mathbf{G}$-space $f$-sum rule HL-PPM projected into ISDF**
    - Replace the current 200 Ry real-frequency probe approximation with the genuine $\mathbf{G}$-space Hybertsen–Louie $f$-sum rule built from $\rho(\mathbf{G}-\mathbf{G}')$ and $\varepsilon^{-1}(\mathbf{G},\mathbf{G}')$, then project into the ISDF representation so LORRAX HL-PPM matches BerkeleyGW `frequency_dependence 1`.
 
-4. **Audit BerkeleyGW `epsmat` import (`mode = "project"`) & complete BGW parity suite**
-   - Audit `src/gw/epsmat_export.py` (`run_epsmat_projection`, `L1933-1995`): currently accepts only static (`0`) and GN-PPM (`3`), drops $\Gamma$ $\mathbf{G}=0$ wings, imports only scalar `bgw_epsinv_head` for GW, and retains the producer's `whead` for BSE. Verify full 3D and 2D slab head/wing parity and decide whether to add HL-PPM / full-frequency import.
+4. **Audit BerkeleyGW `epsmat` import (`mode = "project"`) for GW & BSE head pathways**
+   - Audit `src/gw/epsmat_export.py` (`run_epsmat_projection`, `L1933-2195`): currently accepts only static (`0`) and GN-PPM (`3`), drops the $\Gamma$ $\mathbf{G}=0$ row/column (wings + head), stores only scalar `bgw_epsinv_head` for GW (`screening_source = "bgw_epsmat"`), and leaves the producer's `whead` untouched for BSE (which fails or is absent when the producer was a cheap `frequency_dependence = "hf"` run, and leaves `W0_lr` / `head_wing_L/R` absent for `kgrid_fine` BSE).
+   - Implement system-specific BGW $\mathbf{q}\to 0$ head/wing projection pathways into `interactions.h5`: (a) 3D bulk semiconductor (`cell_slab_truncation = 0`: `whead = vc0 * epsinv_00(q0, 0)` + projected $\mathbf{G}=0$ wings), (b) 2D slab (`cell_slab_truncation = 6`: read NNS `subsampled` `eps0mat.h5` weights or fit $\alpha_{2\mathrm{D}}$ to populate `whead` + `W0_lr` for fine-grid `srlr` BSE), (c) 3D metal (preserve finite $\mathbf{G}=0$ Thomas–Fermi/Drude head instead of `drop_head=True`), and (d) allow static $\omega=0$ projection from `freq_dep = 1` (HL-PPM) and `freq_dep = 2` (full-frequency) `epsmat` files for BSE.
    - Complete matched code-to-code BerkeleyGW parity benchmarks for a 2D slab (MoS₂) and a metal.
 
 ## Medium Priority (Physics, Features & Clusters)
