@@ -390,6 +390,30 @@ def _tune_rank_threads(env: MutableMapping[str, str], *, live: bool) -> str:
     return msg
 
 
+def _slurm_kill_bad_exit_advisory(env: Mapping[str, str]) -> str | None:
+    """Return a concise advisory when a multi-rank Slurm step lacks ``--kill-on-bad-exit=1``."""
+    has_step = bool(env.get("SLURM_STEP_ID", "").strip() or env.get("SLURM_STEPID", "").strip())
+    if not has_step:
+        return None
+    raw_ntasks = (env.get("SLURM_NTASKS") or env.get("SLURM_STEP_NUM_TASKS") or "").strip()
+    try:
+        ntasks = int(raw_ntasks) if raw_ntasks else 1
+    except ValueError:
+        ntasks = 1
+    if ntasks <= 1:
+        return None
+    kill_flag = env.get("SLURM_KILL_BAD_EXIT", "").strip().lower()
+    if kill_flag in ("1", "true", "yes", "on"):
+        return None
+    return (
+        f"multi-rank Slurm step ({ntasks} ranks) launched without --kill-on-bad-exit=1 "
+        f"(SLURM_KILL_BAD_EXIT={env.get('SLURM_KILL_BAD_EXIT', '<unset>')!r}); "
+        "LORRAX KV-store abort propagation (lorrax/abort/v1) and NCCL_ASYNC_ERROR_HANDLING=1 "
+        "are active, and passing --kill-on-bad-exit=1 to srun is recommended for immediate "
+        "step teardown on native crashes."
+    )
+
+
 def prepare_launch_environment(
     *,
     bind_gpu: bool = True,
@@ -474,6 +498,18 @@ def prepare_launch_environment(
     else:
         thread_action = "skipped (tune_threads=False)"
 
+    # 6. Async NCCL/RCCL error handling so peer death aborts device collectives
+    # instead of spinning until walltime; caller override always wins.
+    if is_cpu:
+        nccl_async_action = "skipped (cpu)"
+    elif not target_env.get("NCCL_ASYNC_ERROR_HANDLING", "").strip():
+        target_env["NCCL_ASYNC_ERROR_HANDLING"] = "1"
+        nccl_async_action = "set NCCL_ASYNC_ERROR_HANDLING=1"
+    else:
+        nccl_async_action = f"already {target_env['NCCL_ASYNC_ERROR_HANDLING'].strip()}"
+
+    slurm_kill_warning = _slurm_kill_bad_exit_advisory(target_env)
+
     return {
         "platform": "cpu" if is_cpu else ("rocm" if is_rocm_env else "cuda"),
         "mpich_gpu_support": target_env.get("MPICH_GPU_SUPPORT_ENABLED"),
@@ -484,4 +520,8 @@ def prepare_launch_environment(
         "gpu_action": gpu_action,
         "rank_threads": target_env.get("LORRAX_RANK_THREADS"),
         "thread_action": thread_action,
+        "nccl_async_error_handling": target_env.get("NCCL_ASYNC_ERROR_HANDLING"),
+        "nccl_async_action": nccl_async_action,
+        "slurm_kill_bad_exit": target_env.get("SLURM_KILL_BAD_EXIT"),
+        "slurm_kill_bad_exit_warning": slurm_kill_warning,
     }

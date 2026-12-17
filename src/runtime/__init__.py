@@ -256,6 +256,9 @@ def _record_demotion(msg: str) -> None:
         _DEMOTIONS.append(msg)
 
 
+_SLURM_KILL_BAD_EXIT_NOTED: list = []
+
+
 def bootstrap(*, platform: str = "gpu") -> None:
     """Seal package origins, set env, initialize distributed, and fall back.
 
@@ -275,9 +278,17 @@ def bootstrap(*, platform: str = "gpu") -> None:
     # anything reads it and before any parser sees --verbose.
     read_verbose_switches()
     # Self-sufficient per-rank launch environment (line buffering, MPICH GPU
-    # support, CUDA_CACHE_PATH, cudart shim, 1-GPU binding, CPU core affinity).
+    # support, CUDA_CACHE_PATH, cudart shim, 1-GPU binding, CPU core affinity,
+    # NCCL_ASYNC_ERROR_HANDLING=1, and Slurm kill-on-bad-exit advisory).
     from .launch_env import prepare_launch_environment
-    prepare_launch_environment(platform=platform)
+    _launch_info = prepare_launch_environment(platform=platform)
+    # Arm fail-fast before any collective bring-up step (idempotent when
+    # initialize_communicator_stack already armed it at step 0).
+    install_failfast_excepthook()
+    _kill_warn = _launch_info.get("slurm_kill_bad_exit_warning")
+    if _kill_warn and not _SLURM_KILL_BAD_EXIT_NOTED:
+        _SLURM_KILL_BAD_EXIT_NOTED.append(True)
+        rank0_print(f"[runtime] NOTE: {_kill_warn}")
     # Source/package sealing is stdlib-only and MUST precede every existing
     # bootstrap step: it puts this checkout's declared service packages ahead of
     # stale installed copies and refuses a LORRAX_CHECKOUT/runtime mismatch
@@ -484,6 +495,18 @@ def install_failfast_excepthook() -> None:
                 stream.write(text)
                 stream.flush()
             except Exception:
+                pass
+        # Best-effort KV abort sentinel right before os._exit(1) so peers in
+        # wait_for_key/barrier wake within <=15 s with this exact failure even
+        # when launched under bare srun without --kill-on-bad-exit=1.
+        if "jax" in sys.modules:
+            try:
+                from ffi.common.broadcast import publish_abort_sentinel
+                publish_abort_sentinel(
+                    f"{exc_type.__name__}: {exc_value}",
+                    rank=rank,
+                )
+            except BaseException:                              # noqa: BLE001
                 pass
         os._exit(1)
 
@@ -1433,9 +1456,12 @@ def _resolve_coordinator_address() -> str | None:
     if explicit or not (nodelist and job.isdigit()):
         return explicit or None
     from runtime.network_env import expand_nodelist
+    hosts = expand_nodelist(nodelist)
+    if not hosts:
+        return None
     step = os.environ.get("SLURM_STEP_ID", "0").strip()
     step = int(step) if step.isdigit() else 0
-    return f"{expand_nodelist(nodelist)[0]}:{61440 + (int(job) + 257 * step) % 4096}"
+    return f"{hosts[0]}:{61440 + (int(job) + 257 * step) % 4096}"
 
 
 def _under_tool(marker: str, environ=None, maps_text: str | None = None) -> bool:
@@ -1600,6 +1626,9 @@ def _enforce_gpu_placement() -> None:
             "for the job.")
 
 
+_NCCL_WARMED_MESHES: set = set()
+
+
 def nccl_warmup(mesh_xy) -> None:
     """Pre-initialise every NCCL communicator and P2P channel we'll need later.
 
@@ -1617,13 +1646,17 @@ def nccl_warmup(mesh_xy) -> None:
     patterns in ONE fused ``jit(shard_map(...))`` at driver init warms every
     NCCL ring/tree and P2P channel (``all_gather``/``psum_scatter`` reuse the
     same ``ncclComm_t`` channels as ``psum``) and moves the multi-second
-    first-call cost off timed stages (1 cached program + 1 sync).  No-op in
-    single-process mode.
+    first-call cost off timed stages (1 cached program + 1 sync).  Idempotent
+    per mesh (marks warmed after completion); no-op in single-process mode.
     """
     import jax
     import jax.numpy as jnp
     import numpy as np
     if jax.process_count() <= 1:
+        return
+    key = (tuple(int(d.id) for d in mesh_xy.devices.ravel()),
+           tuple(mesh_xy.axis_names))
+    if key in _NCCL_WARMED_MESHES:
         return
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1654,6 +1687,7 @@ def nccl_warmup(mesh_xy) -> None:
         check_vma=False)
     jax.block_until_ready(
         jax.jit(mapped, out_shardings=NamedSharding(mesh_xy, P()))(x_in))
+    _NCCL_WARMED_MESHES.add(key)
 
 
 def _gpu_is_present() -> bool:

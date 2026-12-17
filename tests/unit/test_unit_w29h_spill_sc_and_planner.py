@@ -260,13 +260,12 @@ def test_memory_pole_source_accepts_qdiskspill(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 2. Fix 2D.3: collectives._host_gather 8-byte header verification
+# 2. Fix 2D.3: collectives._host_gather framing header verification
 # ---------------------------------------------------------------------------
 
 
 def test_host_gather_header_roundtrip_and_mismatch_gate(monkeypatch):
-    """_host_gather verifies (dtype_hash, nbytes) across ranks and raises GATE host-gather-mismatch."""
-    import struct
+    """_host_gather verifies (dtype_hash, nbytes, site_hash) across ranks and raises GATE host-gather-mismatch."""
     from common import collectives as coll
     import ffi.common.broadcast as bcast
 
@@ -284,7 +283,7 @@ def test_host_gather_header_roundtrip_and_mismatch_gate(monkeypatch):
         (np.array([(7, 2.5)], dtype=struct_dt), False),
     ]
     for arr, tiled in samples:
-        def _fake_reduce_ok(buf, *, key, reduce, max_bytes=4096, timeout_ms=0):
+        def _fake_reduce_ok(buf, *, key, reduce, max_bytes=4096, timeout_ms=0, **_kw):
             del key, max_bytes, timeout_ms
             return reduce([buf.copy(), buf.copy()])
 
@@ -297,25 +296,21 @@ def test_host_gather_header_roundtrip_and_mismatch_gate(monkeypatch):
         assert got.shape == exp.shape
         np.testing.assert_array_equal(got, exp)
 
-    # 2. Same nbytes (8 B) but different dtype (int64 vs float64) -> GATE host-gather-mismatch!
+    # 2. Same site & nbytes (8 B) but different dtype (int64 vs float64) -> GATE host-gather-mismatch!
     arr_r0 = np.asarray([1], dtype=np.int64)
     arr_r1 = np.asarray([1.0], dtype=np.float64)
-    hdr_r1 = np.frombuffer(
-        struct.pack("<II", coll._host_gather_dtype_hash(arr_r1.dtype), int(arr_r1.nbytes)),
-        dtype=np.uint8,
-    )
-    framed_r1 = np.concatenate((hdr_r1, np.frombuffer(arr_r1.tobytes(), dtype=np.uint8)))
+    framed_r1 = coll._pack_host_gather_record(arr_r1, site="test_same_site.py:100")
 
-    def _fake_reduce_dtype_mismatch(buf, *, key, reduce, max_bytes=4096, timeout_ms=0):
+    def _fake_reduce_dtype_mismatch(buf, *, key, reduce, max_bytes=4096, timeout_ms=0, **_kw):
         del key, max_bytes, timeout_ms
         return reduce([buf.copy(), framed_r1])
 
     monkeypatch.setattr(bcast, "reduce_bytes_to_all", _fake_reduce_dtype_mismatch)
     with pytest.raises(RuntimeError, match="GATE host-gather-mismatch"):
-        coll._host_gather(arr_r0, tiled=False)
+        coll._host_gather(arr_r0, tiled=False, site="test_same_site.py:100")
 
     # 3. Different nbytes -> GATE host-gather-mismatch!
-    def _fake_reduce_size_mismatch(buf, *, key, reduce, max_bytes=4096, timeout_ms=0):
+    def _fake_reduce_size_mismatch(buf, *, key, reduce, max_bytes=4096, timeout_ms=0, **_kw):
         del buf, key, reduce, max_bytes, timeout_ms
         raise RuntimeError("reduce_bytes_to_all: ranks published sizes [12, 16], expected 12")
 

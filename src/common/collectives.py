@@ -127,6 +127,9 @@ __all__ = [
     "single_device_mesh",
     "mesh_is_emulated",
     "prepare_mesh",
+    "warm_mesh_hardware_limits",
+    "agreed_card_bytes",
+    "agreed_host_ram_bytes",
     # staging a host table onto a mesh, without a collective
     "device_put_process_local",
     "device_put_process_local_cached",
@@ -308,6 +311,16 @@ def _coordination_barrier(name, _mh):
     every rank, in program order), so a name can recur.  Without a distributed client
     (a multi-process run started outside ``jax.distributed``) the device barrier is
     used, with one notice (GATE barrier_coordination).
+
+    NOTE on ``wait_at_barrier`` retries and thread safety:
+    JAX's ``DistributedRuntimeClient.wait_at_barrier(barrier_id, timeout_ms)`` is
+    single-shot per ``barrier_id`` (a timed-out barrier id is permanently failed in
+    ``CoordinationService`` and MUST NOT be chunk-retried with the same id), and we
+    never call the JAX client from the heartbeat timer thread.  Instead we probe
+    ``lorrax/abort/v1`` synchronously right before entering ``wait_at_barrier`` so
+    already-published peer aborts fail immediately, while JAX's own coordination
+    service heartbeat watchdog aborts an in-flight ``wait_at_barrier`` if a peer
+    terminates unexpectedly.
     """
     from jax._src import distributed as _dist
     client = getattr(_dist.global_state, "client", None)
@@ -322,6 +335,13 @@ def _coordination_barrier(name, _mh):
         )
         return
     n = _BARRIER_SERIAL[name] = _BARRIER_SERIAL.get(name, 0) + 1
+    from ffi.common.broadcast import check_abort_sentinel
+    abort_reason = check_abort_sentinel(client)
+    if abort_reason:
+        raise RuntimeError(
+            f"GATE peer_rank_aborted: peer aborted before barrier {name!r} "
+            f"(#{n}): {abort_reason}"
+        )
     _run_with_barrier_heartbeat(
         str(name),
         n,
@@ -359,7 +379,16 @@ def barrier(name: str, *, print_fn: Callable[..., Any] = _stderr_print) -> bool:
     except Exception as exc:
         # Do NOT swallow.  A broken barrier in a multi-process run means
         # this rank is about to diverge from its peers; continuing turns a
-        # crash into a hang-then-rc-0.
+        # crash into a hang-then-rc-0.  Publish the best-effort abort sentinel
+        # so peers in KV waits wake within <=15 s instead of hanging.
+        if "GATE peer_rank_aborted" not in str(exc):
+            try:
+                from ffi.common.broadcast import publish_abort_sentinel
+                publish_abort_sentinel(
+                    f"barrier {name!r} failed ({type(exc).__name__}: {exc})"
+                )
+            except BaseException:                              # noqa: BLE001
+                pass
         print_fn(
             f"  *** LORRAX SANITY FAILURE: collective barrier {name!r} failed "
             f"across {process_count()} processes ({type(exc).__name__}: "
@@ -588,8 +617,115 @@ def mesh_is_emulated(mesh) -> bool:
     return size > 1 and process_count() == 1
 
 
+#: Per-mesh agreed hardware limits eagerly populated during :func:`prepare_mesh`
+#: so mid-algorithm queries (:func:`agreed_card_bytes`, :func:`agreed_host_ram_bytes`,
+#: ``gpu_utils._processes_on_this_node``, ``gpu_utils.device_budget_bytes``) never
+#: trigger a surprise first-call collective after startup.
+_AGREED_HARDWARE_CACHE: dict[tuple, dict[str, Any]] = {}
+
+
+def _mesh_hw_cache_key(mesh) -> tuple:
+    return (
+        tuple(int(d.id) for d in mesh.devices.ravel()),
+        tuple(mesh.axis_names),
+    )
+
+
+def _clear_hardware_agreement_cache() -> None:
+    """Clear per-mesh hardware-agreement cache (unit tests)."""
+    _AGREED_HARDWARE_CACHE.clear()
+
+
+def warm_mesh_hardware_limits(mesh=None) -> dict[str, Any]:
+    """Eagerly agree and cache static hardware/memory limits once per ``mesh``.
+
+    Runs inside :func:`prepare_mesh` while all ranks are guaranteed in lockstep:
+    1. Populates ``common.gpu_utils._NODE_PROCESS_COUNT_CACHE`` via
+       ``_processes_on_this_node()``.
+    2. Ensures ``lxkit.memory`` has a resolved device budget/limit via
+       ``common.gpu_utils.device_budget_bytes()`` (eliminating surprise first-call
+       collectives on both CPU and GPU).
+    3. Agrees ``(card_bytes, host_ram_bytes)`` across all ranks in ONE packed
+       host-gather collective and caches the result per mesh key.
+
+    Idempotent: subsequent calls for an already-warmed mesh perform ZERO collectives.
+    """
+    import numpy as np
+
+    mesh = resolve_mesh(mesh)
+    mkey = _mesh_hw_cache_key(mesh)
+    cached = _AGREED_HARDWARE_CACHE.get(mkey)
+    if cached is not None:
+        return dict(cached)
+
+    from common import gpu_utils
+    from lxkit import memory as _lx_memory
+
+    per_node = int(gpu_utils._processes_on_this_node())
+    if "budget" not in _lx_memory.run():
+        gpu_utils.device_budget_bytes()
+    run_mem = _lx_memory.run()
+
+    local_devs = list(getattr(mesh, "local_devices", ()) or ())
+    local_card = 0.0
+    if local_devs and getattr(local_devs[0], "platform", "cpu") != "cpu":
+        from runtime.xla_memory import device_total_bytes
+        ordinal = int(getattr(local_devs[0], "local_hardware_id", 0) or 0)
+        local_card = float(device_total_bytes(ordinal) or 0.0)
+    if local_card <= 0.0:
+        local_card = float(run_mem.get("limit") or run_mem.get("budget") or 0.0)
+
+    local_host = (
+        float(gpu_utils.get_host_memory_total_gb() or 0.0)
+        * 1e9
+        / float(max(1, per_node))
+    )
+    limits_vec = np.asarray([local_card, local_host], dtype=np.float64)
+    gathered = np.asarray(all_gather_processes(limits_vec), dtype=np.float64)
+    gathered_2d = gathered.reshape(-1, 2)
+    entry = {
+        "card_bytes": float(np.min(gathered_2d[:, 0])),
+        "host_ram_bytes": float(np.min(gathered_2d[:, 1])),
+        "processes_on_node": per_node,
+        "device_budget_bytes": float(run_mem.get("budget") or 0.0),
+    }
+    _AGREED_HARDWARE_CACHE[mkey] = entry
+    return dict(entry)
+
+
+def agreed_card_bytes(mesh=None, limit: float | None = None) -> float:
+    """Process-agreed per-card memory capacity (bytes), cached at :func:`prepare_mesh`.
+
+    When ``limit`` is provided and positive, returns ``float(limit)`` directly.
+    Otherwise reads the cache pre-populated by :func:`prepare_mesh` (ZERO
+    collectives after mesh spin-up).
+    """
+    if limit is not None and float(limit) > 0.0:
+        return float(limit)
+    mesh = resolve_mesh(mesh)
+    mkey = _mesh_hw_cache_key(mesh)
+    cached = _AGREED_HARDWARE_CACHE.get(mkey)
+    if cached is None:
+        cached = warm_mesh_hardware_limits(mesh)
+    return float(cached["card_bytes"])
+
+
+def agreed_host_ram_bytes(mesh=None) -> float:
+    """Process-agreed per-rank host RAM total (bytes), cached at :func:`prepare_mesh`.
+
+    Reads the cache pre-populated by :func:`prepare_mesh` (ZERO collectives
+    after mesh spin-up).
+    """
+    mesh = resolve_mesh(mesh)
+    mkey = _mesh_hw_cache_key(mesh)
+    cached = _AGREED_HARDWARE_CACHE.get(mkey)
+    if cached is None:
+        cached = warm_mesh_hardware_limits(mesh)
+    return float(cached["host_ram_bytes"])
+
+
 def prepare_mesh(mesh=None, *, axis_names=("x", "y"), print_fn=print):
-    """:func:`resolve_mesh`, then warm every communicator the run will need.
+    """:func:`resolve_mesh`, then warm every communicator and hardware cache.
 
     THE call a driver should make once, before any jit.  Nobody owned
     collective warm-up, so it was happening by luck: ``gw.gw_jax`` calls only
@@ -615,11 +751,12 @@ def prepare_mesh(mesh=None, *, axis_names=("x", "y"), print_fn=print):
       callable from a top-level jit, and its purpose is to force
       ``ncclCommInitRank`` topology discovery, which has no thread constraint.
 
-    A merged body would have to satisfy both, and the CPU constraint bounds
-    program size in a way the GPU one does not need.
+    Also eagerly populates static hardware-agreement caches
+    (:func:`warm_mesh_hardware_limits`) while all ranks are in lockstep so
+    mid-algorithm hardware queries never fire surprise first-call collectives.
 
-    Both are no-ops off their platform, at P=1, and on an already-warmed mesh,
-    so this is safe to call unconditionally.  It IS a collective: call it
+    All three warm-ups are no-ops at P=1 and on an already-warmed mesh, so
+    this is safe to call unconditionally.  It IS a collective: call it
     synchronously on every rank.
     """
     from common import timing
@@ -630,6 +767,7 @@ def prepare_mesh(mesh=None, *, axis_names=("x", "y"), print_fn=print):
             warm_mesh_cliques(mesh, print_fn=print_fn)
             from runtime import nccl_warmup
             nccl_warmup(mesh)
+            warm_mesh_hardware_limits(mesh)
     return mesh
 
 
@@ -5139,7 +5277,7 @@ def _psum_kernel(ndim: int, mesh):
     return fn
 
 
-def all_gather_processes(x, *, tiled: bool = False):
+def all_gather_processes(x, *, tiled: bool = False, site: str | None = None):
     """Every process's ``x`` → the ``(world, *x.shape)`` host array on all.
 
     THE wrapper for ``jax.experimental.multihost_utils.process_allgather``,
@@ -5153,7 +5291,9 @@ def all_gather_processes(x, *, tiled: bool = False):
       backend that is not up yet.
 
     ``tiled=False`` stacks (leading axis = process index); ``tiled=True``
-    concatenates along axis 0, as in the underlying call.
+    concatenates along axis 0, as in the underlying call.  ``site``, when
+    supplied, overrides the automatic ``basename:lineno`` call-site tag checked
+    across ranks by :func:`_host_gather`.
 
     A host record whose gathered bytes fit :data:`_HOST_GATHER_BYTES` (budgets,
     host names, receipts, plan digests) goes through the distributed host
@@ -5182,7 +5322,9 @@ def all_gather_processes(x, *, tiled: bool = False):
     world = int(process_count())
     if nbytes * world <= _host_gather_limit(world):
         arr_h = np.asarray(x) if is_jax_arr else arr
-        return _host_gather(arr_h, tiled)
+        if site is None:
+            return _host_gather(arr_h, tiled)
+        return _host_gather(arr_h, tiled, site=site)
     if not is_jax_arr:
         x = jax.device_put(arr, jax.local_devices()[0])
     return np.asarray(_mh.process_allgather(x, tiled=tiled))
@@ -5202,7 +5344,48 @@ def _host_gather_limit(world: int | None = None) -> int:
     return max(int(_HOST_GATHER_BYTES), int(_HOST_GATHER_PER_RANK_BYTES) * max(1, w))
 
 
-_HOST_GATHER_HEADER_BYTES = 8
+#: Fixed per-rank framing header for :func:`_host_gather`:
+#:   - 12 bytes: little-endian ``<III`` = ``(dtype_hash, nbytes, site_hash)``
+#:   - 68 bytes: NUL-padded UTF-8 ``basename:lineno`` caller site label
+#: Fixed header width ensures ranks diverging across call sites of different
+#: filename lengths still publish equal-length records (for equal payload sizes)
+#: and surface ``GATE host-gather-site-mismatch`` naming every diverging site.
+_HOST_GATHER_FIXED_HEADER_BYTES = 12
+_HOST_GATHER_SITE_MAX_BYTES = 68
+_HOST_GATHER_HEADER_BYTES = (
+    _HOST_GATHER_FIXED_HEADER_BYTES + _HOST_GATHER_SITE_MAX_BYTES
+)
+
+_HOST_GATHER_SKIP_FILES = frozenset({
+    "collectives.py",
+    "aot_memory.py",
+    "commit_state.py",
+    "memory.py",
+})
+
+
+def _caller_site_tag() -> str:
+    """Fast ``basename:lineno`` call-site tag past internal collective wrappers.
+
+    Strips directory prefixes via ``os.path.basename`` so ranks mounted at
+    different filesystem paths (e.g. node-local ``/tmp/...`` vs ``$PSCRATCH/...``)
+    still produce identical site tags.
+    """
+    try:
+        frame = sys._getframe(1)
+    except (AttributeError, ValueError):
+        return "unknown:0"
+    fallback = "unknown:0"
+    while frame is not None:
+        co = frame.f_code
+        base = os.path.basename(co.co_filename or "") or "<unknown>"
+        tag = f"{base}:{frame.f_lineno}"
+        if fallback == "unknown:0" and co.co_name != "_caller_site_tag":
+            fallback = tag
+        if base not in _HOST_GATHER_SKIP_FILES:
+            return tag
+        frame = frame.f_back
+    return fallback
 
 
 def _host_gather_dtype_hash(dt) -> int:
@@ -5213,53 +5396,117 @@ def _host_gather_dtype_hash(dt) -> int:
     return int(zlib.crc32(tag) & 0xFFFFFFFF)
 
 
-def _host_gather(arr, tiled):
+def _host_gather_site_hash(site: str) -> int:
+    """Deterministic 32-bit cross-process call-site fingerprint for :func:`_host_gather`."""
+    import zlib
+
+    return int(zlib.crc32(str(site).encode("utf-8", errors="replace")) & 0xFFFFFFFF)
+
+
+def _encode_host_gather_site_slot(site: str) -> bytes:
+    """Encode ``site`` into a fixed ``_HOST_GATHER_SITE_MAX_BYTES`` NUL-padded UTF-8 slot."""
+    raw = str(site).encode("utf-8", errors="replace")
+    if len(raw) > _HOST_GATHER_SITE_MAX_BYTES:
+        tail = raw[-_HOST_GATHER_SITE_MAX_BYTES:]
+        # Avoid splitting a multi-byte UTF-8 sequence at the leading edge while
+        # always preserving the trailing ``:lineno`` suffix intact.
+        idx = 0
+        while idx < len(tail) and (tail[idx] & 0xC0) == 0x80:
+            idx += 1
+        raw = tail[idx:]
+    return raw.ljust(_HOST_GATHER_SITE_MAX_BYTES, b"\x00")
+
+
+def _pack_host_gather_record(arr, *, site: str):
+    """Pack one rank's ``(dtype_hash, nbytes, site_hash, site_label) + payload`` record."""
+    import struct
+    import numpy as np
+
+    dt = np.dtype(arr.dtype)
+    dhash = _host_gather_dtype_hash(dt)
+    nbytes = int(arr.nbytes)
+    shash = _host_gather_site_hash(site)
+    hdr_bytes = struct.pack("<III", dhash, nbytes, shash) + _encode_host_gather_site_slot(site)
+    header = np.frombuffer(hdr_bytes, dtype=np.uint8)
+    body = np.frombuffer(arr.tobytes(), dtype=np.uint8)
+    return np.concatenate((header, body))
+
+
+def _unpack_host_gather_header(rec) -> tuple[int, int, int, str]:
+    """Unpack ``(dtype_hash, nbytes, site_hash, site_label)`` from a framed record."""
+    import struct
+
+    dhash, nbytes, shash = struct.unpack(
+        "<III", rec[:_HOST_GATHER_FIXED_HEADER_BYTES].tobytes()
+    )
+    site_label = (
+        rec[_HOST_GATHER_FIXED_HEADER_BYTES:_HOST_GATHER_HEADER_BYTES]
+        .tobytes()
+        .rstrip(b"\x00")
+        .decode("utf-8", errors="replace")
+    )
+    return int(dhash), int(nbytes), int(shash), site_label
+
+
+def _host_gather(arr, tiled, *, site: str | None = None):
     """Every rank's equal-shape host ``arr`` through the host control store.
 
-    Prepends an 8-byte ``(dtype_hash, nbytes)`` header per rank inside
-    :func:`reduce_bytes_to_all` and verifies all ranks published identical
-    ``(dtype_hash, nbytes)`` before concatenation so any rank-divergent
-    collective fails immediately with ``GATE host-gather-mismatch`` instead
-    of reshaping or silently corrupting unrelated data.
+    Prepends an 80-byte ``(dtype_hash, nbytes, site_hash, site_label)`` header
+    per rank inside :func:`reduce_bytes_to_all` and verifies all ranks arrived
+    from the same call site (``GATE host-gather-site-mismatch``) with identical
+    ``(dtype_hash, nbytes)`` (``GATE host-gather-mismatch``) before
+    concatenation, while attaching the caller ``file:line`` to every 60 s
+    control-plane heartbeat.
     """
-    import struct
     import numpy as np
     from ffi.common.broadcast import reduce_bytes_to_all
 
     world = int(process_count())
     key = f"lorrax/host-gather/v1/{next(_HOST_GATHER_OCCURRENCE)}"
     dt = np.dtype(arr.dtype)
-    dhash = _host_gather_dtype_hash(dt)
     nbytes = int(arr.nbytes)
-    header = np.frombuffer(
-        struct.pack("<II", dhash, nbytes), dtype=np.uint8,
-    )
-    body = np.frombuffer(arr.tobytes(), dtype=np.uint8)
-    framed = np.concatenate((header, body))
+    site_tag = _caller_site_tag() if site is None else str(site)
+    framed = _pack_host_gather_record(arr, site=site_tag)
 
     def _reduce_checked(records):
         if not records:
             return np.empty((0,), dtype=np.uint8)
-        first = records[0]
-        if int(first.nbytes) < _HOST_GATHER_HEADER_BYTES:
-            raise RuntimeError(
-                f"GATE host-gather-mismatch: truncated header ({int(first.nbytes)} B) for {key}"
-            )
-        exp_hash, exp_nb = struct.unpack("<II", first[:_HOST_GATHER_HEADER_BYTES].tobytes())
-        payloads = []
+        parsed = []
         for rank_i, rec in enumerate(records):
             if int(rec.nbytes) < _HOST_GATHER_HEADER_BYTES:
                 raise RuntimeError(
                     f"GATE host-gather-mismatch: rank {rank_i} sent truncated header "
-                    f"({int(rec.nbytes)} B) for {key}"
+                    f"({int(rec.nbytes)} B < {_HOST_GATHER_HEADER_BYTES} B) for {key}"
                 )
-            r_hash, r_nb = struct.unpack("<II", rec[:_HOST_GATHER_HEADER_BYTES].tobytes())
+            r_hash, r_nb, r_shash, r_site = _unpack_host_gather_header(rec)
             r_body_nb = int(rec.nbytes) - _HOST_GATHER_HEADER_BYTES
+            parsed.append((rank_i, r_hash, r_nb, r_shash, r_site, r_body_nb, rec))
+
+        _, exp_hash, exp_nb, exp_shash, exp_site, _, _ = parsed[0]
+        if any(item[3] != exp_shash for item in parsed):
+            by_site: dict[tuple[str, int], list[int]] = {}
+            for rank_i, _, _, r_shash, r_site, _, _ in parsed:
+                by_site.setdefault((r_site or "<unknown>", r_shash), []).append(rank_i)
+            parts = []
+            for (s_label, s_hash), rlist in by_site.items():
+                shown = ", ".join(str(r) for r in rlist[:16])
+                more = f", ... ({len(rlist)} ranks)" if len(rlist) > 16 else ""
+                parts.append(f"rank(s) [{shown}{more}] at {s_label} (0x{s_hash:08x})")
+            raise RuntimeError(
+                f"GATE host-gather-site-mismatch: ranks diverged at {key}: "
+                + "; ".join(parts)
+                + ". Every rank must execute host gathers from the identical call site "
+                "and program order."
+            )
+
+        payloads = []
+        for rank_i, r_hash, r_nb, _, r_site, r_body_nb, rec in parsed:
             if r_hash != exp_hash or r_nb != exp_nb or r_body_nb != exp_nb:
                 raise RuntimeError(
-                    f"GATE host-gather-mismatch: rank {rank_i} sent "
+                    f"GATE host-gather-mismatch: rank {rank_i} at {r_site} sent "
                     f"(dtype_hash=0x{r_hash:08x}, nbytes={r_nb}, body={r_body_nb}) != "
-                    f"rank 0 (dtype_hash=0x{exp_hash:08x}, nbytes={exp_nb}) for {key}"
+                    f"rank 0 at {exp_site} (dtype_hash=0x{exp_hash:08x}, nbytes={exp_nb}) "
+                    f"for {key}"
                 )
             payloads.append(rec[_HOST_GATHER_HEADER_BYTES:])
         return np.concatenate(payloads) if payloads else np.empty((0,), dtype=np.uint8)
@@ -5270,17 +5517,24 @@ def _host_gather(arr, tiled):
             key=key,
             reduce=_reduce_checked,
             max_bytes=_host_gather_limit(world) + _HOST_GATHER_HEADER_BYTES * max(1, world),
+            what_detail=site_tag,
+            allow_variable_sizes=True,
         )
     except RuntimeError as exc:
         msg = str(exc)
-        if "ranks published sizes" in msg and "GATE host-gather-mismatch" not in msg:
+        if (
+            "ranks published sizes" in msg
+            and "GATE host-gather-mismatch" not in msg
+            and "GATE host-gather-site-mismatch" not in msg
+        ):
             raise RuntimeError(f"GATE host-gather-mismatch: {msg}") from exc
         raise
     expected_total = world * nbytes
     if int(raw.nbytes) != expected_total:
         raise RuntimeError(
             f"GATE host-gather-mismatch: gathered {int(raw.nbytes)} B != expected "
-            f"{expected_total} B (world={world}, nbytes={nbytes}, dtype={dt}) for {key}"
+            f"{expected_total} B (world={world}, nbytes={nbytes}, dtype={dt}) "
+            f"for {key} ({site_tag})"
         )
     out = raw.view(dt).reshape((world,) + arr.shape)
     return out.reshape((-1,) + arr.shape[1:]) if tiled else out

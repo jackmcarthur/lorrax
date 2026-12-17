@@ -133,11 +133,26 @@ def _at_shutdown():
     # handle_system_exit before Py_Exit started the shutdown that called us.
     rc, _message = exit_status(_state["exit_exc"])
     if rc != 0:
+        # Best-effort KV abort sentinel before os._exit so surviving peers in
+        # wait_for_key/barrier wake up within <=15 s even without --kill-on-bad-exit=1.
+        if "jax" in sys.modules:
+            try:
+                from ffi.common.broadcast import publish_abort_sentinel
+                reason = f"nonzero exit rc={rc}"
+                if _message:
+                    reason = f"{reason}: {_message}"
+                elif _state["exit_exc"] is not None:
+                    exc = _state["exit_exc"]
+                    reason = f"{reason} ({type(exc).__name__}: {exc})"
+                publish_abort_sentinel(reason)
+            except BaseException:                          # noqa: BLE001
+                pass
         _flush()
         try:
             os._exit(rc)
         except OverflowError:                              # CPython exits 1 on such a code too
             os._exit(1)
+        return
     _state["finalize"](0)
     # A finalize that returned (a stub, or an already-running finalize) still
     # must not hand the process back to interpreter teardown.
