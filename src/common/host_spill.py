@@ -150,10 +150,12 @@ def _run_agreed_disk_read(spill, stage: str, full_stage: str, body_fn: Callable[
         _safe_delete(out)
         raise
     finally:
-        _drop_disk_prefetch(spill)
+        if read_err is not None:
+            _drop_disk_prefetch(spill)
         try:
             _agree_disk_spill_io(spill, stage, context_error=read_err, full_stage=full_stage)
         except BaseException:
+            _drop_disk_prefetch(spill)
             _safe_delete(out)
             raise
     return out
