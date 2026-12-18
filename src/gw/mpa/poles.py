@@ -464,10 +464,21 @@ class DiskPoleStore(RankLocalScratchMixin):
         base = self._field_base[name] + int(q_idx) * self._q_stride[name] + int(dev_idx) * self._dev_stride[name] + int(r0) * self._row_bytes[name]
         return base if name == "valid_mask_bits" else base + int(p_idx) * self._p_stride[name]
 
-    def _agree_error(self, err: BaseException | None, *, stage: str) -> None:
+    def _agree_error(
+        self,
+        err: BaseException | None,
+        *,
+        stage: str,
+        context_error: BaseException | None = None,
+    ) -> None:
         if err is not None:
             self._scratch.record_err(err)
-        self._scratch.check_errors(agree=True, stage=stage)
+        self._scratch.agree_io(
+            stage,
+            context_error=context_error,
+            extra_error=err,
+            full_stage=stage,
+        )
 
     def _is_io_err(self, exc: BaseException) -> bool:
         return isinstance(exc, (OSError, MemoryError)) or exc is self._scratch.worker_err
@@ -1000,12 +1011,16 @@ class DiskPoleStore(RankLocalScratchMixin):
                                     row_scratch=None, dontneed=True,
                                 )
                         dev_slabs.append(slab)
-                except Exception as exc:  # noqa: BLE001
-                    if self._is_io_err(exc):
-                        read_err = exc
-                    else:
-                        raise
-                self._agree_error(read_err, stage=f"disk_poles.read_subtile.{name}")
+                except BaseException as exc:  # noqa: BLE001
+                    read_err = exc
+                non_io = read_err is not None and not self._is_io_err(read_err)
+                self._agree_error(
+                    read_err,
+                    stage=f"disk_poles.read_subtile.{name}",
+                    context_error=(read_err if non_io else None),
+                )
+                if non_io:
+                    raise read_err
                 pairs = [
                     (dev, np.ascontiguousarray(dev_slabs[dev_idx][:, :, :, cs_i : cs_i + sn]))
                     for dev_idx, dev in enumerate(self._local_devs)
@@ -1026,9 +1041,16 @@ class DiskPoleStore(RankLocalScratchMixin):
             row_scratch = None
             try:
                 row_scratch = np.empty((sr_row, self.nl), dtype=dt, order="C")
-            except MemoryError as exc:
+            except BaseException as exc:  # noqa: BLE001
                 alloc_err = exc
-            self._agree_error(alloc_err, stage=f"disk_poles.read_subtile.{name}")
+            non_io_alloc = alloc_err is not None and not self._is_io_err(alloc_err)
+            self._agree_error(
+                alloc_err,
+                stage=f"disk_poles.read_subtile.{name}",
+                context_error=(alloc_err if non_io_alloc else None),
+            )
+            if non_io_alloc:
+                raise alloc_err
             scratch_bytes = int(row_scratch.nbytes)
         buf_cap = max(4096, strip_cap - scratch_bytes)
 
@@ -1046,12 +1068,16 @@ class DiskPoleStore(RankLocalScratchMixin):
                                 row_scratch=row_scratch, dontneed=use_dontneed,
                             )
                     pairs.append((dev, buf))
-            except Exception as exc:  # noqa: BLE001
-                if self._is_io_err(exc):
-                    read_err = exc
-                else:
-                    raise
-            self._agree_error(read_err, stage=f"disk_poles.read_subtile.{name}")
+            except BaseException as exc:  # noqa: BLE001
+                read_err = exc
+            non_io_direct = read_err is not None and not self._is_io_err(read_err)
+            self._agree_error(
+                read_err,
+                stage=f"disk_poles.read_subtile.{name}",
+                context_error=(read_err if non_io_direct else None),
+            )
+            if non_io_direct:
+                raise read_err
             return _coll.put_local_device_shards(dst_shape, self.sharding_4d, pairs)
 
         dst = _sharded_zeros_program(self.mesh_xy, dst_shape, dt)()
@@ -1076,14 +1102,18 @@ class DiskPoleStore(RankLocalScratchMixin):
                                     row_scratch=row_scratch, dontneed=use_dontneed,
                                 )
                                 pairs.append((dev, s_buf))
-                        except Exception as exc:  # noqa: BLE001
-                            if self._is_io_err(exc):
-                                strip_err = exc
-                            else:
-                                raise
-                        # Agree every strip read BEFORE insert_prog so 1-rank OSError/MemoryError
-                        # never breaks early and causes a compile-agreement deadlock!
-                        self._agree_error(strip_err, stage=f"disk_poles.read_subtile.{name}")
+                        except BaseException as exc:  # noqa: BLE001
+                            strip_err = exc
+                        # Agree every strip read BEFORE insert_prog so 1-rank errors
+                        # never break early and cause a compile-agreement deadlock!
+                        non_io_strip = strip_err is not None and not self._is_io_err(strip_err)
+                        self._agree_error(
+                            strip_err,
+                            stage=f"disk_poles.read_subtile.{name}",
+                            context_error=(strip_err if non_io_strip else None),
+                        )
+                        if non_io_strip:
+                            raise strip_err
                         strip_dev = _coll.put_local_device_shards(
                             (1, 1, self.px * h, self.py * sn), self.sharding_4d, pairs,
                         )
@@ -1467,24 +1497,30 @@ class DiskPoleSource:
                             dst_store.write_q_row_strip_np(
                                 None, q, r0, r1, p_idx=p_i, field_maps=w_maps, overlap=(not consume),
                             )
+            if consume and (apply_live_mask or not bool(np.all(mask_1d))):
+                # Rank-uniform invalidation: never leave clean ranks with stale _inv_populated_qs
+                # while dirty ranks cleared it in write_q_row_strip_np (deadlock in count_invalid).
+                dst_store._inv_populated_qs.clear()
             dst_store._open_for_write = False
             dst_store._scratch.flush(agree=False, stage="disk_poles.from_ppm_disk_store")
             if not consume:
                 store.close_io()
-        except Exception as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001
             io_err = exc
-        except BaseException:
-            _cleanup_on_err()
-            raise
 
+        non_std_exc = io_err is not None and not isinstance(io_err, Exception)
         if io_err is None:
             io_err = store._scratch.worker_err or dst_store._scratch.worker_err
         try:
             dst_store._scratch.agree_io(
                 "from_ppm_disk_store",
+                context_error=(io_err if non_std_exc else None),
                 extra_error=io_err,
                 full_stage="disk_poles.from_ppm_disk_store",
             )
+            if non_std_exc:
+                _cleanup_on_err()
+                raise io_err
         except BaseException:
             if io_err is not None and store is not dst_store:
                 with store._scratch._io_lock:
@@ -1727,13 +1763,25 @@ class DiskPoleSource:
             owns_store=True,
         )
 
-    def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        self._ctx_depth = 0
+    def release(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+    ) -> None:
+        if not self._released:
+            self._released = True
+            self._ctx_depth = 0
         if self._owns_store:
-            self._store.release(unlink=True)
+            # Never gate collective release agreement on self._released;
+            # CollectiveIOGuard.close drains/unlinks once and agrees symmetrically.
+            self._store.release(
+                unlink=True,
+                context_error=context_error,
+                agree=agree,
+                suppress_error=suppress_error,
+            )
         else:
             self._store.close_io()
 

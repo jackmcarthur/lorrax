@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 #: Sanctioned owner of strip-chunked (<= 512 MiB) PJRT async D2H helpers.
 SANCTIONED_D2H_OWNERS = frozenset({
     "src/common/collectives.py",
+    "src/common/host_spill.py",
 })
 
 #: Monotonic ratchet allowlist ONLY for strictly <= 512 MiB-bounded audited D2H sites.

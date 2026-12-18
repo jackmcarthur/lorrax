@@ -38,7 +38,6 @@ _RULE_3A_RATCHET: dict[str, int] = {}
 
 #: Exact empirical legacy ceiling for Rule 3B (pending-future drains).
 _RULE_3B_RATCHET: dict[str, int] = {
-    "src/common/collectives.py": 1,
     "src/ffi/fft.py": 2,
     "src/file_io/_slab_io_rank.py": 2,
     "src/gw/ppm_sigma.py": 1,

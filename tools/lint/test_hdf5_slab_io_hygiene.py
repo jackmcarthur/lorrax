@@ -99,6 +99,7 @@ _PROBE_FUNCTIONS = frozenset({
 
 #: Rule A: single-owner allowlist for POSIX pread/pwrite & low-level HDF5 layout/offset ops.
 _POSIX_H5_ALLOWED = frozenset({
+    "src/file_io/_disk_spill.py",       # canonical QDiskSpill engine owned by file_io
     "src/file_io/_rank_local_scratch.py",  # canonical rank-local scratch primitive + shared POSIX loops
     "src/file_io/_slab_io_contig.py",   # single authoritative async contiguous engine owned by SlabIO
     "src/file_io/_slab_io_rank.py",     # StreamedBank rank-local O_DIRECT tier owned by SlabIO
@@ -125,14 +126,12 @@ _SINGLE_THREAD_NP_BOMB_OPS = frozenset({
 })
 #: Chunked/threaded helpers explicitly allowed to operate on <=32 MiB host-spill strips.
 _HOST_SPILL_SCAN_ALLOWLIST = frozenset({
-    ("src/common/collectives.py", "_parallel_copy_2d"),
+    ("src/common/host_spill.py", "_parallel_copy_2d"),
     ("src/gw/minimax_screening.py", "_map_host_chunks"),
     ("src/gw/minimax_screening.py", "_inplace_b_odd_cpu_host"),
 })
 #: Exact empirical legacy ceiling for Rule B (HostSpill/QHostSpill single-thread NumPy ops).
-_RULE_B_HOST_SPILL_NP_RATCHET: dict[str, int] = {
-    "src/gw/minimax_screening.py": 21,
-}
+_RULE_B_HOST_SPILL_NP_RATCHET: dict[str, int] = {}
 
 #: Rule C: HDF5 provenance/restart readers audited for silent OSError/KeyError -> return None drops.
 _RULE_C_HDF5_READER_FILES = frozenset({

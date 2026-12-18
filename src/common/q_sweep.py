@@ -160,12 +160,21 @@ def allocate_q_spill_output(
             from common.gpu_utils import host_bytes_per_process
             n_loc = max(1, len(mesh.local_devices)) if mesh is not None else 1
             hcap = float(host_bytes_per_process(float(host_fraction))) / float(n_loc)
-            use_disk = collectives.should_use_disk_q_spill(
+            local_use_disk = collectives.should_use_disk_q_spill(
                 qm_bytes=float(qm_bytes),
                 host_budget_bytes=hcap,
                 live_host_bytes=float(live_host_bytes),
                 is_cpu=is_cpu,
             )
+            if collectives.process_count() > 1:
+                gathered = np.asarray(
+                    collectives.all_gather_processes(
+                        np.asarray(int(bool(local_use_disk)), dtype=np.int8)
+                    )
+                )
+                use_disk = bool(np.any(gathered))
+            else:
+                use_disk = bool(local_use_disk)
 
     if use_disk:
         hints = (
@@ -366,9 +375,13 @@ def staged_q_sweep(
                     stack.enter_context(inp.open_session(q_order=q_list))
 
             if async_writer is not None:
+                registered = False
                 for ds in raw_disk_outs:
                     if hasattr(async_writer, "register_disk_spill"):
                         async_writer.register_disk_spill(ds)
+                        registered = True
+                if raw_disk_outs and not registered:
+                    stack.enter_context(collectives.AsyncQHostWriter(disk_spills=raw_disk_outs))
                 writer = async_writer
             elif any(_needs_async_host_writer(o) for o in outputs_t):
                 writer = stack.enter_context(collectives.AsyncQHostWriter(disk_spills=raw_disk_outs))
@@ -528,12 +541,6 @@ def staged_q_sweep(
                 if writer is not None:
                     with _tsec("d2h"):
                         writer.flush()
-                for ds in disk_outs:
-                    if q_store.is_q_store(ds):
-                        if not ds.is_deleted():
-                            ds.flush(agree=True)
-                    elif not getattr(ds, "closed", False):
-                        ds.flush(agree=True)
                 if prog is not None:
                     prog.finish()
             except BaseException:
@@ -543,6 +550,8 @@ def staged_q_sweep(
     except BaseException:
         if cleanup_outputs_on_error:
             for o in outputs_t:
+                if async_writer is not None and _is_disk_output(o):
+                    continue
                 if q_store.is_q_store(o):
                     o.release()
                 elif o is not None and collectives.is_q_spill(o):
