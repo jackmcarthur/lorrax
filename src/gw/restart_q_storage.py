@@ -332,7 +332,12 @@ class _CaptureScope:
         return self
 
     def __exit__(self, *exc):
-        _SINK.pop()
+        dropped = _SINK.pop()
+        if dropped:
+            from common import collectives
+            for cap in dropped.values():
+                if isinstance(cap, PreUnfoldCapture) and cap.X_ibz is not None:
+                    collectives.release_host_spill(cap.X_ibz)
         return False
 
 

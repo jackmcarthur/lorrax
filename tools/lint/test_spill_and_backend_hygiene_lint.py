@@ -55,8 +55,10 @@ ROOT = Path(__file__).resolve().parents[2]
 _CANONICAL_SPILL_OWNER = "src/common/collectives.py"
 _CANONICAL_SPILL_OWNERS = frozenset({
     "src/common/collectives.py",
+    "src/common/host_spill.py",
     "src/common/q_store.py",
     "src/common/q_sweep.py",
+    "src/file_io/_disk_spill.py",
 })
 
 _CONCRETE_QSPILL_TYPES = frozenset({
@@ -74,9 +76,7 @@ _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {}
 
 #: Audited RAM-only ``.q_shards`` access inside verified fast paths / local-only QHostSpills.
 #: Upper-bound ratchet: counts may only shrink.
-_AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
-    "src/gw/minimax_screening.py": 15,       # local RAM-only QHostSpill scratch buffers
-}
+_AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {}
 
 #: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**``).
 _PENDING_W29H_ALLOWLIST: dict[str, dict[str, int]] = {

@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common import collectives
+from common import collectives, host_spill as _hs
 
 Tier = Literal["device", "host", "disk"]
 _VALID_TIERS = frozenset({"device", "host", "disk"})
@@ -68,25 +68,17 @@ def _spec_for_array(arr, mesh_xy=None) -> P:
 
 
 def _spec_axis_factor(mesh, spec: P | None, axis: int) -> int:
-    if mesh is None or spec is None or not (0 <= axis < len(spec)) or spec[axis] is None:
-        return 1
-    entry = spec[axis]
-    return int(mesh.shape[entry]) if isinstance(entry, str) else math.prod(int(mesh.shape[n]) for n in entry)
+    return 1 if mesh is None else _hs._spec_axis_factor(mesh, spec, axis)
 
 
 def _local_shard_shape(shape: tuple[int, ...], sharding) -> tuple[int, ...]:
-    if sharding is not None and hasattr(sharding, "shard_shape"):
-        return tuple(int(s) for s in sharding.shard_shape(shape))
-    mesh, spec = getattr(sharding, "mesh", None), getattr(sharding, "spec", None)
-    return tuple(int(shape[ax]) // _spec_axis_factor(mesh, spec, ax) for ax in range(len(shape)))
+    return tuple(int(s) for s in shape) if sharding is None else _hs._local_shape_for_sharding(shape, sharding)
 
 
 def _local_devices_for(sharding, mesh_xy=None) -> list[Any]:
-    assign = getattr(sharding, "_addressable_device_assignment", None)
-    if assign is not None:
-        return list(assign)
     mesh = _resolve_mesh(sharding, mesh_xy)
-    return list(mesh.local_devices) if (mesh is not None and hasattr(mesh, "local_devices")) else list(jax.local_devices())
+    fb = list(mesh.local_devices) if (mesh is not None and hasattr(mesh, "local_devices")) else list(jax.local_devices())
+    return _hs._ordered_local_devices(sharding, fb)
 
 
 def _rep_dev(mesh, val):
@@ -327,16 +319,12 @@ def _reshape_lead_axis0(arr, sharding_out, *, expand: bool):
     return _axis0_reshape_program(mesh, _spec_for_array(arr, mesh), _spec_from_sharding(sharding_out), bool(expand))(arr)
 
 
-@lru_cache(maxsize=32)
-def _zeros_sharded_program(mesh, shape: tuple[int, ...], dtype_str: str, spec: P):
-    return jax.jit(lambda: jnp.zeros(shape, dtype=jnp.dtype(dtype_str)), out_shardings=NamedSharding(mesh, spec))
-
-
 def _zeros_sharded(shape: tuple[int, ...], dtype, sharding):
-    shape_t, dt, mesh = tuple(int(s) for s in shape), np.dtype(dtype), _resolve_mesh(sharding)
+    shape_t, j_dt, mesh = tuple(int(s) for s in shape), jnp.dtype(dtype), _resolve_mesh(sharding)
     if mesh is None:
-        return jnp.zeros(shape_t, dtype=jnp.dtype(dt))
-    return _zeros_sharded_program(mesh, shape_t, str(dt), _spec_from_sharding(sharding))()
+        return jnp.zeros(shape_t, dtype=j_dt)
+    sh = sharding if isinstance(sharding, NamedSharding) else NamedSharding(mesh, _spec_from_sharding(sharding))
+    return _hs._get_stream_restore_zeros_fn(mesh, shape_t, j_dt, sh)()
 
 
 def _sharding_shift_4d(sharding, mesh_xy=None, *, to_4d: bool):
@@ -607,8 +595,12 @@ class _SpillQStoreBase(QStoreBase):
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
         out = collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
         if consume:
-            jax.block_until_ready(out)
-            self.release_slot(q0_i, q1_i)
+            try:
+                jax.block_until_ready(out)
+                self.release_slot(q0_i, q1_i)
+            except BaseException:
+                collectives.release_host_spill(out)
+                raise
         return out
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
@@ -634,21 +626,25 @@ class _SpillQStoreBase(QStoreBase):
         if not rows or sm_i == 0 or sn_i == 0:
             return out
         loc_devices = _local_devices_for(sh_out, mesh)
-        for out_i, (_q_idx, (slot_map,)) in enumerate(collectives.iter_q_spill_slots(self._iter_target(), q_indices=rows, flush_in=True, agree=True)):
-            local_shards = [(dev, np.ascontiguousarray(slot_map[dev][:, :, r0_i : r0_i + sm_i, c0_i : c0_i + sn_i])) for dev in loc_devices]
-            sl_dev = collectives.restore_from_host(
-                collectives.HostSpill(shape=(1, int(self._shape[1]), px * sm_i, py * sn_i), sharding=sh_out, shards=local_shards), consume=True,
-            )
-            try:
-                out = update_q_span(out, sl_dev, out_i, mesh)
-            finally:
-                if sl_dev is not out:
-                    collectives.release_host_spill(sl_dev)
-        if consume:
-            jax.block_until_ready(out)
-            for q_idx in dict.fromkeys(rows):
-                self.release_slot(q_idx, q_idx + 1)
-        return out
+        try:
+            for out_i, (_q_idx, (slot_map,)) in enumerate(collectives.iter_q_spill_slots(self._iter_target(), q_indices=rows, flush_in=True, agree=True)):
+                local_shards = [(dev, np.ascontiguousarray(slot_map[dev][:, :, r0_i : r0_i + sm_i, c0_i : c0_i + sn_i])) for dev in loc_devices]
+                sl_dev = collectives.restore_from_host(
+                    collectives.HostSpill(shape=(1, int(self._shape[1]), px * sm_i, py * sn_i), sharding=sh_out, shards=local_shards), consume=True,
+                )
+                try:
+                    out = update_q_span(out, sl_dev, out_i, mesh)
+                finally:
+                    if sl_dev is not out:
+                        collectives.release_host_spill(sl_dev)
+            if consume:
+                jax.block_until_ready(out)
+                for q_idx in dict.fromkeys(rows):
+                    self.release_slot(q_idx, q_idx + 1)
+            return out
+        except BaseException:
+            collectives.release_host_spill(out)
+            raise
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
         if self.ndim == 3:
@@ -702,16 +698,12 @@ class _SpillQStoreBase(QStoreBase):
             loc_sub = _local_shard_shape(tuple(int(s) for s in arr.shape), getattr(arr, "sharding", None))
             rlo_i, rhi_i = int(rlo), (int(loc_sub[1]) if rhi is None else int(rhi))
             clo_i, chi_i = int(clo), (int(loc_sub[2]) if chi is None else int(chi))
-            self._prepare_subtile_slots_3d(int(q0), int(arr.shape[0]), rhi_i - rlo_i, chi_i - clo_i)
             collectives.write_q_host_subtile(self._spill, arr, int(r0), rlo_i, rhi_i, int(c0), clo_i, chi_i, q0=int(q0), delete=bool(delete))
             return
         if self.ndim == 4:
             self._put_subtile_host_slots(q0, r0, c0, arr, delete=delete, rlo=rlo, rhi=rhi, clo=clo, chi=chi)
             return
         raise ValueError(f"put_subtile supports 3D and 4D stores; got shape={self._shape}")
-
-    def _prepare_subtile_slots_3d(self, q0: int, nq_sub: int, nr: int, nc: int) -> None:
-        del q0, nq_sub, nr, nc
 
 
 class HostQStore(_SpillQStoreBase):
@@ -744,17 +736,6 @@ class HostQStore(_SpillQStoreBase):
             shape=self._shape, dtype=self._dtype, sharding=self._sharding,
             q_shards=[self._spill.get_slot_host(q, agree=False) for q in range(self.n_q)],
         )
-
-    def _prepare_subtile_slots_3d(self, q0: int, nq_sub: int, nr: int, nc: int) -> None:
-        if self._legacy_host_spill is not None or not isinstance(self._spill, collectives.QHostSpill):
-            return
-        _, mu_loc, nu_loc = _local_shard_shape(self._shape, self._sharding)
-        if nr >= mu_loc and nc >= nu_loc:
-            return
-        loc_devices = _local_devices_for(self._sharding, self._mesh_xy)
-        for q_idx in range(q0, q0 + nq_sub):
-            if 0 <= q_idx < self.n_q and self._spill.q_shards[q_idx] is None:
-                self._spill.q_shards[q_idx] = {dev: np.zeros((1, mu_loc, nu_loc), dtype=self._dtype, order="C") for dev in loc_devices}
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
         if self._legacy_host_spill is not None:
@@ -996,12 +977,21 @@ class QStoreRowView(QStoreBase):
 class AsyncQStoreWriter:
     """Uniform async writer context manager across ``device``, ``host``, and ``disk`` stores."""
 
-    def __init__(self, stores: QStoreBase | Sequence[QStoreBase | None] | None = None) -> None:
+    def __init__(
+        self,
+        stores: QStoreBase | Sequence[QStoreBase | None] | None = None,
+        *,
+        disk_spills: Sequence[Any] | None = None,
+    ) -> None:
         self._inner: collectives.AsyncQHostWriter | None = None
         self._entered, self._disk_spills, self._needs_async = False, [], False
         if stores is not None:
-            for st in ((stores,) if isinstance(stores, QStoreBase) else tuple(stores)):
+            single = isinstance(stores, QStoreBase) or collectives.is_q_spill(stores)
+            for st in ((stores,) if single else tuple(stores)):
                 self.register_store(st)
+        if disk_spills is not None:
+            for sp in disk_spills:
+                self.register_disk_spill(sp)
 
     def _ensure_inner(self) -> collectives.AsyncQHostWriter:
         if self._inner is None:
@@ -1025,13 +1015,14 @@ class AsyncQStoreWriter:
 
     def register_disk_spill(self, spill: Any) -> None:
         raw = spill.raw if isinstance(spill, QStoreBase) else spill
-        if raw is None:
+        if raw is None or not collectives.is_disk_spill(raw):
             return
         self._needs_async = True
         if not any(existing is raw for existing in self._disk_spills):
             self._disk_spills.append(raw)
-        if self._inner is not None:
-            self._inner.register_disk_spill(raw)
+        # Eagerly initialize inner AsyncQHostWriter whenever a disk spill is registered so
+        # __exit__ always runs collective agree_io even on early failure before first submit().
+        self._ensure_inner().register_disk_spill(raw)
 
     d2h_done_on_submit = property(lambda self: True if self._inner is None else bool(self._inner.d2h_done_on_submit))
     has_pending = property(lambda self: False if self._inner is None else bool(self._inner.has_pending))
@@ -1039,12 +1030,16 @@ class AsyncQStoreWriter:
 
     def __enter__(self) -> "AsyncQStoreWriter":
         self._entered = True
-        if self._needs_async:
+        if self._inner is not None:
+            self._inner.__enter__()
+        elif self._needs_async or self._disk_spills:
             self._ensure_inner()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         self._entered = False
+        if self._inner is None and self._disk_spills:
+            self._ensure_inner()
         return bool(self._inner.__exit__(exc_type, exc, tb)) if self._inner is not None else False
 
     def submit(self, store, q0: int, arr: jax.Array, *, delete: bool = True, overlap: bool = True, flush_prior: bool = True) -> None:

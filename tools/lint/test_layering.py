@@ -163,7 +163,7 @@ _L3_MODULES = frozenset({
     # ``cli`` and ``runtime.bootstrap`` before any JAX/MPI/GPU init
     "runtime.launch_env",
     # the cross-process service and its one policy client
-    "common.collectives", "centroid.distribution",
+    "common.collectives", "common.host_spill", "centroid.distribution",
     # unified 3-tier q-store & static up-front stage planner (L3 substrate)
     "common.q_store", "common.stage_plan",
     # movement primitives.  Named, owned patterns — NOT generic ``shard_map``
@@ -203,7 +203,7 @@ _L3_MODULES = frozenset({
     # ``_slab_io_ffi`` is made of — so it sits beside it and not above it.
     "file_io.slab_io", "file_io._slab_io_ffi",
     "file_io.commit_state", "file_io._slab_io_serial", "file_io._slab_io_rank",
-    "file_io._slab_io_contig", "file_io._rank_local_scratch",
+    "file_io._slab_io_contig", "file_io._rank_local_scratch", "file_io._disk_spill",
     "file_io._collective_io_guard",
     "file_io.paths", "file_io.hdf5_owner", "file_io.h5_journal",
     "file_io.io_timing",

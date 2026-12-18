@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SANCTIONED_OWNERS = frozenset({
     "services/lxkit/src/lxkit/placement.py",
     "src/common/collectives.py",
+    "src/common/host_spill.py",
 })
 
 #: Monotonic upper-bound ratchet for remaining legacy raw ``jax.device_put``
