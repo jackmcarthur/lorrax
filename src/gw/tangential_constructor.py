@@ -1113,6 +1113,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     budget.retained_panels = retained_models()
                 _tprog.step(note=f"{_r_pfx}ordered projection complete")
                 continue
+            stream_payload = None
             with phase("export_prepare"):
                 # The sorted model is an active prefix: keep the round's widest K, then restore to the face.
                 # On SC runs (tangential_k_capacity bound from map 0), hold a fixed padded round width in
@@ -1159,31 +1160,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     poles_full, counts_full = _round_pole_rows_program(
                         mesh_xy, int(full_slots), int(width), full_slot_tuple,
                     )((vectors[0],), (vectors[1],))
-                    with phase("writer"):
-                        from common.collectives import device_put_process_local
-                        rep_sh = NamedSharding(mesh_xy, P())
-                        for q0_s, q1_s, span_slots in _contiguous_q_spans(ids, real):
-                            if span_slots == full_slot_tuple:
-                                public_s, poles_s, counts_s = public_full, poles_full, counts_full
-                            else:
-                                idx_list = list(span_slots)
-                                public_s = _slice_face_rows_host(public_full, span_slots, mesh_xy)
-                                poles_s = device_put_process_local(
-                                    np.ascontiguousarray(np.asarray(jax.device_get(poles_full))[idx_list]), rep_sh)
-                                counts_s = device_put_process_local(
-                                    np.ascontiguousarray(np.asarray(jax.device_get(counts_full))[idx_list]), rep_sh)
-                            k_host_s = np.asarray(counts[:real], dtype=np.int64)[list(span_slots)]
-                            store_header = write_tangential_model(
-                                output, public_s, poles_s, k_host_s, q_span=(q0_s, q1_s),
-                                meta=meta, tables=bank["tables"], recipe=recipe,
-                                receipts={
-                                    "identity": identity,
-                                    "q_receipts": [receipts[q] for q in range(q0_s, q1_s)],
-                                },
-                                ordered=ordered, device_counts=counts_s,
-                            )
-                            if span_slots != full_slot_tuple:
-                                del public_s, poles_s, counts_s
+                    stream_payload = (public_full, poles_full, counts_full, full_slot_tuple)
                     del public_full, poles_full, counts_full
                 else:
                     factors.append(_round_face_factor(
@@ -1195,24 +1172,53 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 store_counts.append(counts[:real])
                 placed += list(ids[:real])
                 del round_model, round_signed, qi, reductions, vectors
-                if not common_tail and not ordered_tail:
-                    for q0_rel, q1_rel, _ in _contiguous_q_spans(ids, real):
-                        if hasattr(bank["path"], "release_slab"):
-                            bank["path"].release_slab((q0_rel, q1_rel))
-                        if moments["path"] is not bank["path"] and hasattr(moments["path"], "release_slab"):
-                            moments["path"].release_slab((q0_rel, q1_rel))
-                ledger.live_stages = upstream
-                budget.retained_panels = retained_models()
-                if stream_to_file:
-                    from gw.tangential_capacity import _shard_bytes as _ret_shard_bytes
-                    _ret_end = sum(_ret_shard_bytes(a) for a in {id(a): a for a in budget.retained_panels}.values())
-                    _check_round_stationarity(
-                        _r_idx,
-                        stream_to_file=True,
-                        retained_live=_ret_end,
-                        factors_len=len(factors),
-                        state=_stationarity_state,
-                    )
+            if stream_payload is not None:
+                public_full, poles_full, counts_full, full_slot_tuple = stream_payload
+                del stream_payload
+                with phase("writer"):
+                    from common.collectives import device_put_process_local
+                    rep_sh = NamedSharding(mesh_xy, P())
+                    for q0_s, q1_s, span_slots in _contiguous_q_spans(ids, real):
+                        if span_slots == full_slot_tuple:
+                            public_s, poles_s, counts_s = public_full, poles_full, counts_full
+                        else:
+                            idx_list = list(span_slots)
+                            public_s = _slice_face_rows_host(public_full, span_slots, mesh_xy)
+                            poles_s = device_put_process_local(
+                                np.ascontiguousarray(np.asarray(jax.device_get(poles_full))[idx_list]), rep_sh)
+                            counts_s = device_put_process_local(
+                                np.ascontiguousarray(np.asarray(jax.device_get(counts_full))[idx_list]), rep_sh)
+                        k_host_s = np.asarray(counts[:real], dtype=np.int64)[list(span_slots)]
+                        store_header = write_tangential_model(
+                            output, public_s, poles_s, k_host_s, q_span=(q0_s, q1_s),
+                            meta=meta, tables=bank["tables"], recipe=recipe,
+                            receipts={
+                                "identity": identity,
+                                "q_receipts": [receipts[q] for q in range(q0_s, q1_s)],
+                            },
+                            ordered=ordered, device_counts=counts_s,
+                        )
+                        if span_slots != full_slot_tuple:
+                            del public_s, poles_s, counts_s
+                del public_full, poles_full, counts_full
+            if not common_tail and not ordered_tail:
+                for q0_rel, q1_rel, _ in _contiguous_q_spans(ids, real):
+                    if hasattr(bank["path"], "release_slab"):
+                        bank["path"].release_slab((q0_rel, q1_rel))
+                    if moments["path"] is not bank["path"] and hasattr(moments["path"], "release_slab"):
+                        moments["path"].release_slab((q0_rel, q1_rel))
+            ledger.live_stages = upstream
+            budget.retained_panels = retained_models()
+            if stream_to_file:
+                from gw.tangential_capacity import _shard_bytes as _ret_shard_bytes
+                _ret_end = sum(_ret_shard_bytes(a) for a in {id(a): a for a in budget.retained_panels}.values())
+                _check_round_stationarity(
+                    _r_idx,
+                    stream_to_file=True,
+                    retained_live=_ret_end,
+                    factors_len=len(factors),
+                    state=_stationarity_state,
+                )
             _tprog.step(note=(f"{nq} {_q_tag} complete" if _r_idx + 1 == _n_rounds
                               else f"{_r_pfx}exported"))
     _all_k = np.concatenate([np.asarray(c, dtype=np.int64).reshape(-1) for c in store_counts]) if store_counts else np.array([], dtype=np.int64)

@@ -972,9 +972,13 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                 complete = np.asarray(header["moment_written"])[q0:q1].all()
                 if complete and support_policy is not None:
                     with _moment_phase(receipt, "support_recovery"):
+                        _cache_inv_m = (
+                            "photon_v" not in bank_io
+                            and ((q0 == 0 and q1 == len(qids)) or (q1 - q0) < int(mesh_xy.size))
+                        )
                         h, _, _ = cb_fn(
                             meta, config, bank_io, mesh_xy, (q0, q1), execute,
-                            need_inv=False, wfns=wfns,
+                            need_inv=False, cache_inv=_cache_inv_m, wfns=wfns,
                             stage_plan=_moment_coulomb_plan,
                         )
                         a0, o0, _ = ebm_fn(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
@@ -985,9 +989,13 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                         receipt["correlation_count"] += 3
                 if not complete:
                     with _moment_phase(receipt, "coulomb"):
+                        _cache_inv_m = (
+                            "photon_v" not in bank_io
+                            and ((q0 == 0 and q1 == len(qids)) or (q1 - q0) < int(mesh_xy.size))
+                        )
                         h, hi, ranks = cb_fn(
                             meta, config, bank_io, mesh_xy, (q0, q1), execute,
-                            need_inv=False, wfns=wfns,
+                            need_inv=False, cache_inv=_cache_inv_m, wfns=wfns,
                             stage_plan=_moment_coulomb_plan,
                         )
                         del hi

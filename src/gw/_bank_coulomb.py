@@ -737,10 +737,11 @@ def _coulomb_roots_staged_1q(
     _alloc_root = lambda tag: q_store.allocate_q_store(
         (nq, n_packed, n_packed), np.complex128, face, tier=out_tier, scratch_dir=scratch_dir, tag=tag, preallocate=True,
     )
-    h_store = _alloc_root("coulomb_h") if need_sqrt else None
-    hi_store = _alloc_root("coulomb_hi") if need_inv else None
-
+    h_store = None
+    hi_store = None
     try:
+        h_store = _alloc_root("coulomb_h") if need_sqrt else None
+        hi_store = _alloc_root("coulomb_hi") if need_inv else None
         eigh_room = _bucket_coulomb_eigh_room(
             "tangential 1-q Coulomb root eigh",
             mesh_xy,
@@ -956,6 +957,7 @@ def _coulomb_batch(
     allow_staged: bool = False, need_sqrt: bool = True, need_inv: bool = True, wfns=None,
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
+    cache_inv: bool = False,
 ):
     """Read one authenticated canonical V batch; convert through its owner."""
     if "photon_v" in bank_io:
@@ -1075,7 +1077,7 @@ def _coulomb_batch(
         cov_lo, cov_hi = partial_cover_key[1]
         h_cov, hi_cov, r_cov = partial_cover
         miss_sqrt = bool(need_sqrt) and (h_cov is None)
-        miss_inv = bool(need_inv) and (hi_cov is None)
+        miss_inv = bool(need_inv or (cache_inv and miss_sqrt)) and (hi_cov is None)
         h_add, hi_add, r_add = staged_fn(
             meta, basis, resource, layout, mesh_xy, (cov_lo, cov_hi),
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
@@ -1105,10 +1107,11 @@ def _coulomb_batch(
             cache_key = (token, compute_span, *key[2:])
 
     if use_staged:
+        compute_inv = bool(need_inv or (cache_inv and need_sqrt))
         h, hi, ranks = staged_fn(
             meta, basis, resource, layout, mesh_xy, compute_span,
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
-            need_sqrt=bool(need_sqrt), need_inv=bool(need_inv),
+            need_sqrt=bool(need_sqrt), need_inv=compute_inv,
             stage_plan=stage_plan, room_bytes=room_bytes,
         )
     else:
@@ -1610,7 +1613,7 @@ class _CoulombRootHolder:
             spill_fn = self._spill_cache_fn or _rb_attr("_spill_coulomb_cache_gpu", _spill_coulomb_cache_gpu)
             h_loaded, inverse, _ = batch_fn(
                 self.meta, self.config, self.bank_io, self.mesh_xy, (0, self.n_q), self.execute,
-                allow_staged=True, need_inv=False, wfns=self.wfns,
+                allow_staged=True, need_inv=False, cache_inv=True, wfns=self.wfns,
                 stage_plan=self.stage_plan,
             )
             del inverse

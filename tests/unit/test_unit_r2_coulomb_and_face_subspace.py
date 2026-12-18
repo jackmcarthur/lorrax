@@ -1,0 +1,582 @@
+"""Unit tests for staged Coulomb V^(-1/2) cache reuse and 2D-face Hermitian subspace-eigh.
+
+Covers:
+1. Optimization A (``_bank_coulomb.py`` / ``_bank_moments.py``):
+   - ``_CoulombRootHolder.ensure_for_dyson`` populates BOTH ``V^(1/2)`` and
+     ``V^(-1/2)`` in a single staged ``eigh`` pass (for both host and disk tiers)
+     so Stage 4 ``response_coulomb_powers(..., need_sqrt=False)`` gets a 0-``eigh``
+     cache hit with ``< 1e-12`` parity and clean ``release_coulomb_cache()`` cleanup.
+   - Resident-then-spilled SC Map 2 (``cache_inv=True, need_inv=False``) hits the
+     cache WITHOUT restoring ``V^(-1/2)`` onto device.
+   - Bank-restart moments path (``cache_inv=True``) also populates ``V^(-1/2)``
+     alongside ``V^(1/2)`` in a single ``eigh``.
+2. Optimization B (``tangential_directions.py``):
+   - ``_subspace_face_bucket`` sizing across L6 (11.3k), 8x8 (56k), and small-budget guards.
+   - ``_leading_subspace_face_kernel`` & ``leading_response_directions`` on 3D and 4D
+     2D-face stacks (``herm_sign = +1, -1, 0``), ``real_rows`` tail slicing, TRIM realness,
+     boundary degenerate multiplet closure, rank-deficient (CholQR2 -> eigh fallback),
+     exact-zero and purely anti-Hermitian inputs, indefinite / flat-spectrum fallback,
+     and non-Hermitian ``herm_sign=0`` refusal.
+   - Compiled HLO verification: zero ``n x n`` ``eigh`` custom-calls, fast ``ell x ell``
+     Cholesky path present, zero replicated ``(n, ell)`` probe.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+import runtime as _runtime
+import jax
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+assert _runtime is not None
+jax.config.update("jax_enable_x64", True)
+
+
+def _mesh2x2() -> Mesh:
+    devs = np.asarray(jax.devices())
+    if devs.size < 4:
+        pytest.skip("requires >= 4 virtual CPU devices")
+    return Mesh(devs[:4].reshape(2, 2), ("x", "y"))
+
+
+def _make_psd_v(nq: int, n: int, seed: int = 4101, *, null_mode: bool = True) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    out = np.zeros((nq, n, n), dtype=np.complex128)
+    for q in range(nq):
+        a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        h = (a @ a.conj().T) / float(n)
+        _, u = np.linalg.eigh(h)
+        w = np.linspace(0.3, 3.2, n) + 0.1 * q
+        if null_mode and n >= 4:
+            w[0] = 0.0
+        out[q] = (u * w[None, :]) @ u.conj().T
+        out[q] = 0.5 * (out[q] + out[q].conj().T)
+    return out
+
+
+def _make_decay_herm(
+    n: int, *, seed: int, sign: float = 1.0, real_only: bool = False,
+    multiplet_at: int | None = None, multiplet_deg: int = 3,
+    rank: int | None = None, indefinite: bool = False, flat: bool = False,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    if real_only:
+        a = rng.standard_normal((n, n))
+        q, _ = np.linalg.qr(a)
+        q = q.astype(np.complex128)
+    else:
+        a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        q, _ = np.linalg.qr(a)
+    if flat:
+        w = np.linspace(1.0, 0.99, n)
+    else:
+        # Rapid physical decay (geometric) so subspace iteration converges in a few steps
+        w = 4.0 * np.exp(-0.18 * np.arange(n, dtype=np.float64))
+    if multiplet_at is not None:
+        val = float(w[multiplet_at - 1])
+        for j in range(multiplet_at - 1, min(n, multiplet_at - 1 + multiplet_deg)):
+            w[j] = val
+    if rank is not None:
+        w[rank:] = 0.0
+    if indefinite:
+        w[-1] = -5.0
+    h = (q * w[None, :]) @ q.conj().T
+    h = 0.5 * (h + h.conj().T)
+    return sign * h
+
+
+@dataclass(frozen=True)
+class _BasisStub:
+    n_packed: int
+    n_logical: int
+    n_canonical: int
+
+
+# ===========================================================================
+# 1. Optimization A: Staged Coulomb V^(-1/2) cache reuse (1 eigh, 0 extra GPU)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("tier_mode", ("host", "disk"))
+def test_opt_a_ensure_for_dyson_caches_inv_sqrt_in_single_eigh(tmp_path, monkeypatch, tier_mode):
+    """_CoulombRootHolder.ensure_for_dyson populates V^(1/2) AND V^(-1/2) in 1 eigh pass."""
+    from common import collectives
+    from gw import response_bank as rb
+    from gw import _bank_coulomb as bc
+    from gw.tangential_recipe import CapacityLedger
+    from gw.tangential_screening import _coulomb_resource
+    from gw.v_source import is_v_source
+    from gw.w_dyson import response_coulomb_powers
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    nq, n = 4, 8
+    v_np = _make_psd_v(nq, n, seed=4101, null_mode=True)
+    v_dev = collectives.device_put_process_local(v_np, face)
+    v_host = collectives.spill_to_q_host(v_dev, delete=False)
+
+    # Exact numpy reference for V^(1/2) and V^(-1/2)
+    h_ref = np.zeros_like(v_np)
+    hi_ref = np.zeros_like(v_np)
+    tol = n * np.finfo(np.float64).eps
+    for q in range(nq):
+        w, u = np.linalg.eigh(v_np[q])
+        sup = w > tol * float(np.max(np.abs(w)))
+        rt = np.sqrt(np.where(sup, w, 0.0))
+        irt = np.where(sup, 1.0 / np.where(sup, rt, 1.0), 0.0)
+        h_ref[q] = (u * rt[None, :]) @ u.conj().T
+        hi_ref[q] = (u * irt[None, :]) @ u.conj().T
+
+    basis = _BasisStub(n_packed=n, n_logical=n, n_canonical=n)
+    meta = NS(nk_tot=nq, nspinor=1, n_rmu=n, mu_basis=basis)
+    meta.tangential_capacity = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=1 << 36)
+    meta.tangential_capacity.live_stages = ()
+    sym = NS(q_irr_full_idx=np.arange(nq, dtype=np.int64))
+    cfg = NS(backend=NS(linalg="off"), debug=NS(sigma_freq_debug_output=False))
+
+    rb.release_coulomb_cache()
+    staged_calls: list[tuple[bool, bool]] = []
+    orig_staged = bc._coulomb_roots_staged_1q
+
+    def _spy_staged(*args, **kwargs):
+        staged_calls.append((bool(kwargs.get("need_sqrt", True)), bool(kwargs.get("need_inv", True))))
+        return orig_staged(*args, **kwargs)
+
+    try:
+        coul = _coulomb_resource(QirrOperator.whole_zone(v_host), meta, sym, mesh)
+        bank_st = dict(
+            coulomb=coul,
+            identity={"test": f"opt_a_{tier_mode}"},
+            root=str(tmp_path),
+            _force_staged_roots=tier_mode,
+        )
+        rcpt = rb._receipt("coulomb", {}, bank_st)
+        exe = rb._bank_execution(meta, mesh, rcpt, cfg)
+        dyson = NS(pair=lambda _layout: None, place=lambda x: x)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(rb, "_coulomb_roots_staged_1q", _spy_staged)
+            mp.setattr(bc, "_coulomb_roots_staged_1q", _spy_staged)
+
+            holder = rb._CoulombRootHolder(
+                meta=meta, config=cfg, bank_io=bank_st, mesh_xy=mesh,
+                n_q=nq, n=n, dyson=dyson, dyson_is_local=False, execute=exe,
+            )
+            assert holder.roots_staged is True
+
+            # Stage 1: ensure_for_dyson computes BOTH H and H_pinv in 1 staged eigh call
+            holder.ensure_for_dyson()
+            assert staged_calls == [(True, True)], f"Expected 1 staged call with need_inv=True, got {staged_calls}"
+            assert is_v_source(holder.roots) and holder.roots.tier == tier_mode
+            np.testing.assert_allclose(
+                np.asarray(holder.roots.read_q_span(0, nq, mesh)), h_ref, rtol=1e-12, atol=1e-12
+            )
+
+            # Stage 4: response_coulomb_powers(..., need_sqrt=False) MUST be a 0-eigh cache hit!
+            h_none, hi_all, rcpt_all = response_coulomb_powers(
+                meta, cfg, mesh_xy=mesh, bank_io=bank_st, q_span=(0, nq), need_sqrt=False,
+            )
+            assert h_none is None
+            assert len(staged_calls) == 1, f"Stage 4 re-ran eigh! calls={staged_calls}"
+            assert rcpt_all["support_ranks"] == [n - 1] * nq
+            np.testing.assert_allclose(np.asarray(hi_all), hi_ref, rtol=1e-12, atol=1e-12)
+
+            # Partial span cache hit too (e.g. multi-round Stage 4)
+            h_none2, hi_sub, rcpt_sub = response_coulomb_powers(
+                meta, cfg, mesh_xy=mesh, bank_io=bank_st, q_span=(1, 3), need_sqrt=False,
+            )
+            assert h_none2 is None
+            assert len(staged_calls) == 1
+            assert rcpt_sub["support_ranks"] == [n - 1, n - 1]
+            np.testing.assert_allclose(np.asarray(hi_sub), hi_ref[1:3], rtol=1e-12, atol=1e-12)
+
+            # Capture underlying stores before release to assert cleanup
+            cached_entries = list(rb._COULOMB_ROOTS.values())
+            assert len(cached_entries) == 1
+            h_cached, hi_cached, _ = cached_entries[0]
+            holder.release_held_spans()
+            rb.release_coulomb_cache()
+            assert h_cached.is_deleted()
+            assert hi_cached.is_deleted()
+    finally:
+        rb.release_coulomb_cache()
+        collectives.release_host_spill(v_host)
+        if not v_dev.is_deleted():
+            v_dev.delete()
+
+
+def test_opt_a_resident_sc_map2_cache_inv_no_unwanted_hi_restore(monkeypatch):
+    """On resident SC Map 2 (already spilled), need_inv=False, cache_inv=True never restores hi."""
+    from common import collectives
+    from gw import response_bank as rb
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    nq, n = 4, 4
+    h_np = _make_psd_v(nq, n, seed=4102, null_mode=False)
+    hi_np = _make_psd_v(nq, n, seed=4103, null_mode=False)
+    h_dev = collectives.device_put_process_local(h_np, face)
+    hi_dev = collectives.device_put_process_local(hi_np, face)
+
+    basis = _BasisStub(n_packed=n, n_logical=n, n_canonical=n)
+    meta = NS(mu_basis=basis)
+    token = "opt_a_map2_tok"
+    bank_io = {"coulomb": {"operator": token, "path": None}}
+    cache_key = (token, (0, nq), n, n, basis, mesh)
+
+    restored_ids: list[int] = []
+    orig_restore = collectives.restore_from_host
+
+    def _spy_restore(sp, *, consume=False):
+        restored_ids.append(id(sp))
+        return orig_restore(sp, consume=consume)
+
+    rb.release_coulomb_cache()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(collectives, "_is_cpu_array", lambda _a: False)
+            h_sp = collectives.spill_to_host(h_dev, delete=True)
+            hi_sp = collectives.spill_to_host(hi_dev, delete=True)
+            rb._COULOMB_ROOTS[cache_key] = (h_sp, hi_sp, [n] * nq)
+            mp.setattr(collectives, "restore_from_host", _spy_restore)
+            mp.setattr(rb, "dense_layout", lambda *_a, **_kw: "local")
+
+            h_out, hi_out, ranks = rb._coulomb_batch(
+                meta, None, bank_io, mesh, (0, nq), None,
+                allow_staged=True, need_sqrt=True, need_inv=False, cache_inv=True,
+            )
+            assert hi_out is None
+            assert ranks == [n] * nq
+            assert id(h_sp) in restored_ids
+            assert id(hi_sp) not in restored_ids, "SC Map 2 unnecessarily restored V^(-1/2) to GPU!"
+            if isinstance(h_out, jax.Array) and not h_out.is_deleted():
+                h_out.delete()
+    finally:
+        rb.release_coulomb_cache()
+
+
+# ===========================================================================
+# 2. Optimization B: 2D-face Hermitian subspace-eigh
+# ===========================================================================
+
+
+def test_opt_b_subspace_face_bucket_sizing():
+    """_subspace_face_bucket admits L6 (11.3k) and 8x8 (56k) and rejects small n / tiny budgets."""
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    # Production L6-scale widths on 40 GB GPU (budget ~34 GB)
+    assert td._subspace_face_bucket(mesh, 11280, 705, room_bytes=34e9) == (705, 1058)
+    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) == (1410, 2116)
+    # 8x8 supercell scale (n=56000, w=3000 -> over capped at 768 -> ell=3768 <= 4096)
+    assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=34e9) == (3000, 3768)
+    # Below minimum N_mu -> None
+    assert td._subspace_face_bucket(mesh, 512, 32, room_bytes=34e9) is None
+    # ell >= n // 2 -> None
+    assert td._subspace_face_bucket(mesh, 1024, 400, room_bytes=34e9) is None
+    # Tiny budget rejects large ell=2116 (71.6 MB > max(64 MiB, 5% of 100 MB))
+    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=100e6) is None
+    # Rectangular mesh (px != py) must return None (panel_matmul requires square mesh)
+    devs = np.asarray(jax.devices())
+    if devs.size >= 2:
+        rect_mesh = Mesh(devs[:2].reshape(2, 1), ("x", "y"))
+        assert td._subspace_face_bucket(rect_mesh, 2048, 64, room_bytes=34e9) is None
+
+
+def test_opt_b_face_subspace_3d_4d_parity_trim_and_multiplet(monkeypatch):
+    """2D-face subspace-eigh matches exact eigh (<1e-12) on 3D, 4D, real_rows, TRIM, and multiplets."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    n, width = 128, 16
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(2, -(-int(w) // 4) * 4)
+
+    # Construct 3D stack: row 0 = general complex PSD with 3-fold multiplet straddling width=16,
+    # row 1 = real-symmetric TRIM PSD, row 2 = synthetic (ignored via real_rows=2)
+    m0 = _make_decay_herm(n, seed=4201, sign=1.0, multiplet_at=width, multiplet_deg=3)
+    m1 = _make_decay_herm(n, seed=4202, sign=1.0, real_only=True)
+    m2 = _make_decay_herm(n, seed=4203, sign=1.0)
+    # Add exact anti-Hermitian noise (noise^H == -noise) to verify herm_sign=+1.0 cancels it cleanly
+    noise = 1e-4 * 1j * (m0 + m0.conj().T)
+    m3_np = np.stack([m0 + noise, m1, m2], axis=0)
+    m3_dev = device_put_process_local(m3_np, face3)
+
+    # Construct 4D stack (b=2, s=2) for negative-Hermitian imaginary selection (herm_sign=-1.0)
+    w4_np = np.zeros((2, 2, n, n), dtype=np.complex128)
+    for b in range(2):
+        for s in range(2):
+            w4_np[b, s] = _make_decay_herm(n, seed=4300 + 10 * b + s, sign=-1.0)
+    w4_dev = device_put_process_local(w4_np, face4)
+
+    fb_calls: list[int] = []
+    orig_le = distrib_la.leading_eigenvectors
+
+    def _spy_le(*args, **kwargs):
+        fb_calls.append(1)
+        return orig_le(*args, **kwargs)
+
+    td._leading_subspace_face_kernel.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
+
+        # (a) 3D face stack with real_rows=2 and herm_sign=+1.0
+        q3, s3 = td.leading_response_directions(
+            m3_dev, width, herm_sign=1.0, eigh_plan=eigh_plan,
+            column_extent=extent, multiplet_tol=1e-6, real_rows=2,
+        )
+        assert fb_calls == [], "3D face subspace-eigh unexpectedly fell back to dense eigh!"
+        assert q3.sharding.is_equivalent_to(face3, 3)
+        q3_np = np.asarray(jax.device_get(q3))
+        # Row 0: 3-fold multiplet at index 15,16,17 -> closed count = 18
+        assert len(s3[0]) == width + 2
+        assert len(s3[1]) == width
+        assert len(s3[2]) == 0
+        assert float(np.max(np.abs(q3_np[2]))) == 0.0
+        for idx, mat_raw in ((0, 0.5 * (m3_np[0] + m3_np[0].conj().T)), (1, m1)):
+            c = len(s3[idx])
+            w_ref, v_ref = np.linalg.eigh(mat_raw)
+            w_ref, v_ref = w_ref[::-1][:c], v_ref[:, ::-1][:, :c]
+            q_c = q3_np[idx, :, :c]
+            np.testing.assert_allclose(s3[idx], w_ref, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(q_c.conj().T @ q_c, np.eye(c), atol=1e-12)
+            proj_err = np.linalg.norm(q_c @ q_c.conj().T - v_ref @ v_ref.conj().T)
+            assert proj_err < 1e-11, f"Row {idx} subspace projector error {proj_err}"
+        # Row 1 TRIM realness preserved (subspace projector P = Q Q^H is real; ROCm-safe)
+        q_trim = q3_np[1, :, :len(s3[1])]
+        assert float(np.max(np.abs((q_trim @ q_trim.conj().T).imag))) < 1e-12
+
+        # (b) 4D face stack with herm_sign=-1.0 (imaginary samples)
+        q4, s4 = td.leading_response_directions(
+            w4_dev, width, herm_sign=-1.0, eigh_plan=eigh_plan,
+            column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert fb_calls == [], "4D face subspace-eigh unexpectedly fell back to dense eigh!"
+        assert q4.sharding.is_equivalent_to(face4, 4)
+        q4_np = np.asarray(jax.device_get(q4))
+        for b in range(2):
+            for s in range(2):
+                c = len(s4[b][s])
+                assert c == width
+                target = -0.5 * (w4_np[b, s] + w4_np[b, s].conj().T)
+                w_ref, v_ref = np.linalg.eigh(target)
+                w_ref, v_ref = w_ref[::-1][:c], v_ref[:, ::-1][:, :c]
+                q_c = q4_np[b, s, :, :c]
+                np.testing.assert_allclose(s4[b][s], w_ref, rtol=1e-12, atol=1e-12)
+                np.testing.assert_allclose(q_c.conj().T @ q_c, np.eye(c), atol=1e-12)
+                proj_err = np.linalg.norm(q_c @ q_c.conj().T - v_ref @ v_ref.conj().T)
+                assert proj_err < 1e-11
+
+        # (c) Real compiled XLA HLO + zero-pinned-device-array closure check
+        kern = td._leading_subspace_face_kernel(mesh, n, width, 48, n * np.finfo(np.float64).eps, 1e-6)
+        # Recursively verify closure pins zero concrete jax.Arrays (prevents 71-268 MiB HBM leak)
+        seen_ids: set[int] = set()
+        pinned_arrays: list[tuple[int, ...]] = []
+
+        def _scan_closure(obj):
+            oid = id(obj)
+            if oid in seen_ids:
+                return
+            seen_ids.add(oid)
+            if isinstance(obj, jax.Array):
+                pinned_arrays.append(tuple(int(d) for d in obj.shape))
+                return
+            if hasattr(obj, "__closure__") and obj.__closure__:
+                for cell in obj.__closure__:
+                    try:
+                        _scan_closure(cell.cell_contents)
+                    except ValueError:
+                        pass
+            if hasattr(obj, "__wrapped__"):
+                _scan_closure(obj.__wrapped__)
+
+        _scan_closure(kern)
+        assert pinned_arrays == [], f"_leading_subspace_face_kernel closure pinned jax.Arrays: {pinned_arrays}"
+
+        a_one = device_put_process_local(m1[None], face3)
+        rep_sh = NamedSharding(mesh, P())
+        hlo = kern.lower(a_one, device_put_process_local(np.float64(1.0), rep_sh)).compile().as_text()
+        assert "cholesky" in hlo.lower()
+        assert f"c128[1,{n // 2},24]" in hlo, "Expected sharded face panel c128[1,n/2,ell/2] in XLA HLO"
+        assert f"c128[1,{n},48]" not in hlo, "Replicated (1, n, ell) probe leaked into XLA HLO"
+        assert f"c128[1,{n},{n}]" not in hlo, "Replicated (1, n, n) matrix leaked into XLA HLO"
+        assert "c128[1,48,48]" in hlo and "c128[1,48,48]{2,1,0} constant(" not in hlo
+
+
+def test_opt_b_face_subspace_rank_deficient_zero_and_exact_fallbacks(monkeypatch):
+    """Rank-deficient/zero/anti-Hermitian succeed cleanly; indefinite/flat/non-Hermitian fall back."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    n, width = 128, 16
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(2, -(-int(w) // 4) * 4)
+
+    fb_calls: list[int] = []
+    orig_le = distrib_la.leading_eigenvectors
+
+    def _spy_le(*args, **kwargs):
+        fb_calls.append(1)
+        return orig_le(*args, **kwargs)
+
+    td._leading_subspace_face_kernel.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
+
+        # (a) Rank-deficient (rank=10 < width=16 < ell=48) triggers CholQR2 -> eigh fallback inside kernel
+        m_low = _make_decay_herm(n, seed=4401, rank=10)
+        q_low, s_low = td.leading_response_directions(
+            device_put_process_local(m_low[None], face3), width,
+            herm_sign=1.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert fb_calls == [], "Rank-deficient PSD should certify without dense eigh fallback"
+        assert len(s_low[0]) == 10
+        w_ref, v_ref = np.linalg.eigh(m_low)
+        w_ref, v_ref = w_ref[::-1][:10], v_ref[:, ::-1][:, :10]
+        q_c = np.asarray(jax.device_get(q_low))[0, :, :10]
+        np.testing.assert_allclose(s_low[0], w_ref, rtol=1e-11, atol=1e-11)
+        assert np.linalg.norm(q_c @ q_c.conj().T - v_ref @ v_ref.conj().T) < 1e-11
+
+        # (b) Exact-zero matrix & purely anti-Hermitian matrix with herm_sign=+1.0 -> c=0, zero NaNs
+        z_mat = np.zeros((1, n, n), dtype=np.complex128)
+        q_z, s_z = td.leading_response_directions(
+            device_put_process_local(z_mat, face3), width,
+            herm_sign=1.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert fb_calls == []
+        assert len(s_z[0]) == 0 and float(np.max(np.abs(jax.device_get(q_z)))) == 0.0
+
+        ah_mat = (1j * np.eye(n, dtype=np.complex128))[None]
+        q_ah, s_ah = td.leading_response_directions(
+            device_put_process_local(ah_mat, face3), width,
+            herm_sign=1.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert fb_calls == []
+        assert len(s_ah[0]) == 0 and float(np.max(np.abs(jax.device_get(q_ah)))) == 0.0
+
+        # (c) Indefinite matrix -> cleanly returns ok=False and falls back to exact eigh
+        m_indef = _make_decay_herm(n, seed=4402, indefinite=True)
+        q_ind, s_ind = td.leading_response_directions(
+            device_put_process_local(m_indef[None], face3), width,
+            herm_sign=0.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert len(fb_calls) == 1, "Indefinite matrix must fall back to exact eigh"
+        w_ref, _ = np.linalg.eigh(m_indef)
+        np.testing.assert_allclose(s_ind[0], w_ref[::-1][:width], rtol=1e-12, atol=1e-12)
+
+        # (d) Flat stalling spectrum -> bails out early and falls back to exact eigh
+        m_flat = _make_decay_herm(n, seed=4403, flat=True)
+        q_fl, s_fl = td.leading_response_directions(
+            device_put_process_local(m_flat[None], face3), width,
+            herm_sign=1.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+        assert len(fb_calls) == 2, "Flat stalling spectrum must fall back cleanly to exact eigh"
+        w_ref, _ = np.linalg.eigh(m_flat)
+        np.testing.assert_allclose(s_fl[0], w_ref[::-1][:width], rtol=1e-12, atol=1e-12)
+
+        # (e) Non-Hermitian matrix with herm_sign=0.0 -> falls back and triggers exact GATE refusal
+        rng = np.random.default_rng(4404)
+        m_nonherm = rng.standard_normal((1, n, n)) + 1j * rng.standard_normal((1, n, n))
+        with pytest.raises(ValueError, match="Hermitian|GATE"):
+            td.leading_response_directions(
+                device_put_process_local(m_nonherm, face3), width,
+                herm_sign=0.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+            )
+        assert len(fb_calls) == 3
+
+        # (f) Multi-scale / q=Gamma head-body spectra (kappa > 1e6) MUST NOT silently drop modes!
+        for case_idx, w_spec in enumerate((
+            np.concatenate([[1e4], np.geomspace(1e-3, 1e-5, 31), np.zeros(n - 32)]),
+            np.concatenate([np.geomspace(1.0, 0.1, 10), np.geomspace(1e-8, 1e-9, 22), np.zeros(n - 32)]),
+        )):
+            rng_g = np.random.default_rng(4500 + case_idx)
+            a_g = rng_g.standard_normal((n, n)) + 1j * rng_g.standard_normal((n, n))
+            u_g, _ = np.linalg.qr(a_g)
+            m_gamma = (u_g * w_spec[None, :]) @ u_g.conj().T
+            m_gamma = 0.5 * (m_gamma + m_gamma.conj().T)
+            q_g, s_g = td.leading_response_directions(
+                device_put_process_local(m_gamma[None], face3), width,
+                herm_sign=1.0, eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+            )
+            w_ref = np.linalg.eigh(m_gamma)[0][::-1][:width]
+            assert len(s_g[0]) == width, (
+                f"Multi-scale/q=Gamma case {case_idx} silently dropped modes: got {len(s_g[0])}, want {width}"
+            )
+            np.testing.assert_allclose(s_g[0], w_ref, rtol=1e-11, atol=1e-11)
+            q_c = np.asarray(jax.device_get(q_g))[0, :, :width]
+            np.testing.assert_allclose(q_c.conj().T @ q_c, np.eye(width), atol=1e-11)
+
+
+def test_opt_a_partial_cover_cache_inv_populates_hi_once(tmp_path, monkeypatch):
+    """When _COULOMB_ROOTS has a partial cover with only H_inv or cold moments runs with cache_inv=True."""
+    from common import collectives
+    from gw import response_bank as rb
+    from gw import _bank_coulomb as bc
+    from gw.tangential_recipe import CapacityLedger
+    from gw.tangential_screening import _coulomb_resource
+    from gw.w_dyson import response_coulomb_powers
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    nq, n = 4, 8
+    v_np = _make_psd_v(nq, n, seed=4601, null_mode=True)
+    v_dev = collectives.device_put_process_local(v_np, face)
+    v_host = collectives.spill_to_q_host(v_dev, delete=False)
+
+    basis = _BasisStub(n_packed=n, n_logical=n, n_canonical=n)
+    meta = NS(nk_tot=nq, nspinor=1, n_rmu=n, mu_basis=basis)
+    meta.tangential_capacity = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=1 << 36)
+    meta.tangential_capacity.live_stages = ()
+    sym = NS(q_irr_full_idx=np.arange(nq, dtype=np.int64))
+    cfg = NS(backend=NS(linalg="off"), debug=NS(sigma_freq_debug_output=False))
+
+    rb.release_coulomb_cache()
+    calls: list[tuple[bool, bool]] = []
+    orig_staged = bc._coulomb_roots_staged_1q
+
+    def _spy(*args, **kwargs):
+        calls.append((bool(kwargs.get("need_sqrt", True)), bool(kwargs.get("need_inv", True))))
+        return orig_staged(*args, **kwargs)
+
+    try:
+        coul = _coulomb_resource(QirrOperator.whole_zone(v_host), meta, sym, mesh)
+        bank_st = dict(
+            coulomb=coul, identity={"test": "opt_a_partial"}, root=str(tmp_path), _force_staged_roots="host"
+        )
+        rcpt = rb._receipt("coulomb", {}, bank_st)
+        exe = rb._bank_execution(meta, mesh, rcpt, cfg)
+        with monkeypatch.context() as mp:
+            mp.setattr(rb, "_coulomb_roots_staged_1q", _spy)
+            mp.setattr(bc, "_coulomb_roots_staged_1q", _spy)
+            # Cold bank-restart moments call: need_inv=False, cache_inv=True on full (0, nq)
+            h_m, hi_m, _ = rb._coulomb_batch(
+                meta, cfg, bank_st, mesh, (0, nq), exe, need_inv=False, cache_inv=True
+            )
+            assert h_m is not None and hi_m is None
+            assert calls == [(True, True)]
+            # Stage 4 follow-up gets 0-eigh cache hit!
+            h_none, hi_s4, _ = response_coulomb_powers(
+                meta, cfg, mesh_xy=mesh, bank_io=bank_st, q_span=(0, nq), need_sqrt=False
+            )
+            assert h_none is None and hi_s4 is not None
+            assert len(calls) == 1
+    finally:
+        rb.release_coulomb_cache()
+        collectives.release_host_spill(v_host)
+        if not v_dev.is_deleted():
+            v_dev.delete()
