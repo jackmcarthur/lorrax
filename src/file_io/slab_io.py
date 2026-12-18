@@ -26,13 +26,12 @@ from common.collectives import agree_io_error as _agree_io_error, barrier as _ba
 
 from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
+from ._disk_spill import QDiskSpill, ZDiskSpill
 from ._rank_local_scratch import detach_host_array
 from ._slab_io_contig import (
     PrefetchToken,
-    QDiskSpill,
     SlabContigHandle,
     SlabPrefetcher,
-    ZDiskSpill,
     _ContigMultiDatasetWriter,
     _DEFAULT_STRIPE_BYTES,
     _DEFAULT_STRIP_BYTES,

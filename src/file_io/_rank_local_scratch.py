@@ -148,6 +148,13 @@ _SYNC_FILE_RANGE_WRITE = 2
 _SYNC_FILE_RANGE_WAIT_AFTER = 4
 
 
+def _is_native_byteorder(dtype) -> bool:
+    bo = np.dtype(dtype).byteorder
+    if bo in ("=", "|"):
+        return True
+    return bo == ("<" if sys.byteorder == "little" else ">")
+
+
 def align_bytes(nbytes: int, align: int = _ALIGN_BYTES) -> int:
     """Round ``nbytes`` up to a multiple of ``align`` (``0`` stays ``0``)."""
     n = max(0, int(nbytes))
@@ -172,6 +179,8 @@ _SCRATCH_SEQ = itertools.count(1)
 _ATEXIT_UNLINK_PATHS: set[str] = set()
 _ACTIVE_SCRATCH_COUNT = 0
 _STRIPE_POOL_REFS = 0
+_IO_POOL_REFS = 0
+_ACTIVE_IO_LANE_JOBS = 0
 
 #: Process-wide ledger of unreserved (sparse) bytes promised across BOTH
 #: :class:`RankLocalScratchFile` (QDiskSpill/ZDiskSpill/DiskPoleStore) and
@@ -217,16 +226,24 @@ def _get_shared_stripe_pool() -> ThreadPoolExecutor:
         return _SHARED_STRIPE_POOL
 
 
+def _get_shared_io_pool_locked() -> ThreadPoolExecutor:
+    """Return (or lazily create) the shared I/O lane pool; caller MUST hold ``_POOL_LOCK``."""
+    global _SHARED_IO_POOL
+    if _SHARED_IO_POOL is None:
+        _SHARED_IO_POOL = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="lorrax-io-lane",
+        )
+        _maybe_register_stage_hook()
+    return _SHARED_IO_POOL
+
+
 def _get_shared_io_pool() -> ThreadPoolExecutor:
     """Return the process-wide bounded 4-worker pool driving per-file :class:`SerialLane` tasks."""
-    global _SHARED_IO_POOL
     with _POOL_LOCK:
-        if _SHARED_IO_POOL is None:
-            _SHARED_IO_POOL = ThreadPoolExecutor(
-                max_workers=4, thread_name_prefix="lorrax-io-lane",
-            )
-            _maybe_register_stage_hook()
-        return _SHARED_IO_POOL
+        return _get_shared_io_pool_locked()
+
+
+_ORIG_GET_SHARED_IO_POOL = _get_shared_io_pool
 
 
 def _get_shared_hint_exec() -> ThreadPoolExecutor:
@@ -277,12 +294,45 @@ def release_shared_stripe_pool() -> None:
         _STRIPE_POOL_REFS = max(0, _STRIPE_POOL_REFS - 1)
 
 
-def _release_idle_shared_executors() -> None:
-    """Stage-boundary hook: recycle shared pools only when no scratch file or stripe handle is open."""
+def acquire_shared_io_pool_ref() -> ThreadPoolExecutor:
+    """Acquire a refcounted hold on the shared I/O lane pool (blocks idle teardown)."""
+    global _IO_POOL_REFS
     with _SCRATCH_LOCK:
-        if _ACTIVE_SCRATCH_COUNT > 0 or _STRIPE_POOL_REFS > 0:
+        _IO_POOL_REFS += 1
+    try:
+        return _get_shared_io_pool()
+    except BaseException:
+        with _SCRATCH_LOCK:
+            _IO_POOL_REFS = max(0, _IO_POOL_REFS - 1)
+        raise
+
+
+def release_shared_io_pool_ref() -> None:
+    """Release a refcounted hold acquired via :func:`acquire_shared_io_pool_ref`."""
+    global _IO_POOL_REFS
+    with _SCRATCH_LOCK:
+        _IO_POOL_REFS = max(0, _IO_POOL_REFS - 1)
+
+
+def _release_idle_shared_executors() -> None:
+    """Stage-boundary hook: recycle shared pools only when no scratch file, pool ref, or lane job is active."""
+    global _SHARED_STRIPE_POOL, _SHARED_IO_POOL, _SHARED_HINT_EXEC
+    with _SCRATCH_LOCK:
+        if _ACTIVE_SCRATCH_COUNT > 0 or _STRIPE_POOL_REFS > 0 or _IO_POOL_REFS > 0:
             return
-    _shutdown_shared_executors()
+        with _POOL_LOCK:
+            if _ACTIVE_IO_LANE_JOBS > 0:
+                return
+            pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_HINT_EXEC)
+            _SHARED_IO_POOL = None
+            _SHARED_STRIPE_POOL = None
+            _SHARED_HINT_EXEC = None
+    for pool in pools:
+        if pool is not None:
+            try:
+                pool.shutdown(wait=True)
+            except (OSError, RuntimeError):
+                pass
 
 
 def _atexit_cleanup_scratch() -> None:
@@ -325,8 +375,23 @@ class SerialLane:
             if start:
                 self._running = True
         if start:
+            use_shared = (
+                self._pool_getter is _ORIG_GET_SHARED_IO_POOL
+                and _get_shared_io_pool is _ORIG_GET_SHARED_IO_POOL
+            )
             try:
-                self._pool_getter().submit(self._pump)
+                if use_shared:
+                    global _ACTIVE_IO_LANE_JOBS
+                    with _POOL_LOCK:
+                        pool = _get_shared_io_pool_locked()
+                        _ACTIVE_IO_LANE_JOBS += 1
+                        try:
+                            pool.submit(self._pump, True)
+                        except BaseException:
+                            _ACTIVE_IO_LANE_JOBS = max(0, _ACTIVE_IO_LANE_JOBS - 1)
+                            raise
+                else:
+                    self._pool_getter().submit(self._pump, False)
             except BaseException as exc:  # noqa: BLE001
                 with self._lock:
                     self._running = False
@@ -338,20 +403,26 @@ class SerialLane:
                 raise
         return fut
 
-    def _pump(self) -> None:
-        while True:
-            with self._lock:
-                if not self._queue:
-                    self._running = False
-                    return
-                fut, fn, args, kwargs = self._queue.popleft()
-            if fut.set_running_or_notify_cancel():
-                try:
-                    res = fn(*args, **kwargs)
-                except BaseException as exc:  # noqa: BLE001
-                    fut.set_exception(exc)
-                else:
-                    fut.set_result(res)
+    def _pump(self, tracked_shared: bool = False) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if not self._queue:
+                        self._running = False
+                        return
+                    fut, fn, args, kwargs = self._queue.popleft()
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        res = fn(*args, **kwargs)
+                    except BaseException as exc:  # noqa: BLE001
+                        fut.set_exception(exc)
+                    else:
+                        fut.set_result(res)
+        finally:
+            if tracked_shared:
+                global _ACTIVE_IO_LANE_JOBS
+                with _POOL_LOCK:
+                    _ACTIVE_IO_LANE_JOBS = max(0, _ACTIVE_IO_LANE_JOBS - 1)
 
     def shutdown(self, wait: bool = True) -> None:
         """Drain any in-flight/queued futures on this lane (shared underlying pool stays alive)."""
@@ -480,40 +551,49 @@ def fadvise_dontneed(fd: int, offset: int, nbytes: int) -> None:
 
 _DISPATCH_GUARD = threading.local()
 
+_SPILL_HOOK_MODULES = ("file_io._disk_spill", "file_io._slab_io_contig")
+_EXACT_HOOK_MODULES = ("file_io._disk_spill", "file_io._slab_io_contig", "file_io.restart_bundle")
+
+
+def _find_patched_hook(mod_names: tuple[str, ...], attr: str, originals: tuple):
+    for mod_name in mod_names:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            fn = getattr(mod, attr, None)
+            if fn is not None and all(fn is not orig for orig in originals):
+                return fn
+    return None
+
 
 _ORIG_FADVISE_WILLNEED = fadvise_willneed
 _ORIG_FADVISE_DONTNEED = fadvise_dontneed
 
 
 def _dispatch_fadvise_willneed(fd: int, offset: int, nbytes: int) -> None:
-    """Invoke ``fadvise_willneed``, honoring test spies on ``_slab_io_contig``."""
+    """Invoke ``fadvise_willneed``, honoring test spies on ``_disk_spill`` / ``_slab_io_contig``."""
     if not getattr(_DISPATCH_GUARD, "in_willneed", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            fn = getattr(sic, "_qspill_fadvise_willneed", None)
-            if fn is not None and fn is not _ORIG_FADVISE_WILLNEED:
-                _DISPATCH_GUARD.in_willneed = True
-                try:
-                    fn(fd, offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_willneed = False
+        fn = _find_patched_hook(_SPILL_HOOK_MODULES, "_qspill_fadvise_willneed", (_ORIG_FADVISE_WILLNEED,))
+        if fn is not None:
+            _DISPATCH_GUARD.in_willneed = True
+            try:
+                fn(fd, offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_willneed = False
     fadvise_willneed(fd, offset, nbytes)
 
 
 def _dispatch_fadvise_dontneed(fd: int, offset: int, nbytes: int) -> None:
-    """Invoke ``fadvise_dontneed``, honoring test spies on ``_slab_io_contig``."""
+    """Invoke ``fadvise_dontneed``, honoring test spies on ``_disk_spill`` / ``_slab_io_contig``."""
     if not getattr(_DISPATCH_GUARD, "in_dontneed", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            fn = getattr(sic, "_qspill_fadvise_dontneed", None)
-            if fn is not None and fn is not _ORIG_FADVISE_DONTNEED:
-                _DISPATCH_GUARD.in_dontneed = True
-                try:
-                    fn(fd, offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_dontneed = False
+        fn = _find_patched_hook(_SPILL_HOOK_MODULES, "_qspill_fadvise_dontneed", (_ORIG_FADVISE_DONTNEED,))
+        if fn is not None:
+            _DISPATCH_GUARD.in_dontneed = True
+            try:
+                fn(fd, offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_dontneed = False
     fadvise_dontneed(fd, offset, nbytes)
 
 
@@ -649,52 +729,28 @@ _ORIG_PRESTRIPE = prestripe_new_file
 def _base_pread_exact(fd: int, dst_arr, file_offset: int, nbytes: int) -> None:
     """Invoke ``pread_exact``, honoring ``_pread_exact`` monkeypatches (never re-checking ``_dispatch_pread_exact``)."""
     if not getattr(_DISPATCH_GUARD, "in_pread_fn", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched_fn = getattr(sic, "_pread_exact", None)
-            if patched_fn is not None and patched_fn is not _ORIG_PREAD_EXACT:
-                _DISPATCH_GUARD.in_pread_fn = True
-                try:
-                    patched_fn(fd, dst_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pread_fn = False
-        rb = sys.modules.get("file_io.restart_bundle")
-        if rb is not None:
-            patched_rb = getattr(rb, "_pread_exact", None)
-            if patched_rb is not None and patched_rb is not _ORIG_PREAD_EXACT:
-                _DISPATCH_GUARD.in_pread_fn = True
-                try:
-                    patched_rb(fd, dst_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pread_fn = False
+        patched_fn = _find_patched_hook(_EXACT_HOOK_MODULES, "_pread_exact", (_ORIG_PREAD_EXACT,))
+        if patched_fn is not None:
+            _DISPATCH_GUARD.in_pread_fn = True
+            try:
+                patched_fn(fd, dst_arr, file_offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_pread_fn = False
     pread_exact(fd, dst_arr, file_offset, nbytes)
 
 
 def _base_pwrite_exact(fd: int, src_arr, file_offset: int, nbytes: int) -> None:
     """Invoke ``pwrite_exact``, honoring ``_pwrite_exact`` monkeypatches (never re-checking ``_dispatch_pwrite_exact``)."""
     if not getattr(_DISPATCH_GUARD, "in_pwrite_fn", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched_fn = getattr(sic, "_pwrite_exact", None)
-            if patched_fn is not None and patched_fn is not _ORIG_PWRITE_EXACT:
-                _DISPATCH_GUARD.in_pwrite_fn = True
-                try:
-                    patched_fn(fd, src_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pwrite_fn = False
-        rb = sys.modules.get("file_io.restart_bundle")
-        if rb is not None:
-            patched_rb = getattr(rb, "_pwrite_exact", None)
-            if patched_rb is not None and patched_rb is not _ORIG_PWRITE_EXACT:
-                _DISPATCH_GUARD.in_pwrite_fn = True
-                try:
-                    patched_rb(fd, src_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pwrite_fn = False
+        patched_fn = _find_patched_hook(_EXACT_HOOK_MODULES, "_pwrite_exact", (_ORIG_PWRITE_EXACT,))
+        if patched_fn is not None:
+            _DISPATCH_GUARD.in_pwrite_fn = True
+            try:
+                patched_fn(fd, src_arr, file_offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_pwrite_fn = False
     pwrite_exact(fd, src_arr, file_offset, nbytes)
 
 
@@ -703,49 +759,51 @@ _ORIG_BASE_PWRITE_EXACT = _base_pwrite_exact
 
 
 def _dispatch_pread_exact(fd: int, dst_arr, file_offset: int, nbytes: int) -> None:
-    """Invoke ``pread_exact``, honoring test monkeypatches on ``_slab_io_contig`` / ``restart_bundle``."""
+    """Invoke ``pread_exact``, honoring test monkeypatches on ``_disk_spill`` / ``_slab_io_contig`` / ``restart_bundle``."""
     if not getattr(_DISPATCH_GUARD, "in_pread_disp", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched_disp = getattr(sic, "_dispatch_pread_exact", None)
-            if patched_disp is not None and patched_disp not in (_dispatch_pread_exact, _ORIG_BASE_PREAD_EXACT):
-                _DISPATCH_GUARD.in_pread_disp = True
-                try:
-                    patched_disp(fd, dst_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pread_disp = False
+        patched_disp = _find_patched_hook(
+            _SPILL_HOOK_MODULES,
+            "_dispatch_pread_exact",
+            (_dispatch_pread_exact, _ORIG_BASE_PREAD_EXACT),
+        )
+        if patched_disp is not None:
+            _DISPATCH_GUARD.in_pread_disp = True
+            try:
+                patched_disp(fd, dst_arr, file_offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_pread_disp = False
     _base_pread_exact(fd, dst_arr, file_offset, nbytes)
 
 
 def _dispatch_pwrite_exact(fd: int, src_arr, file_offset: int, nbytes: int) -> None:
-    """Invoke ``pwrite_exact``, honoring test monkeypatches on ``_slab_io_contig`` / ``restart_bundle``."""
+    """Invoke ``pwrite_exact``, honoring test monkeypatches on ``_disk_spill`` / ``_slab_io_contig`` / ``restart_bundle``."""
     if not getattr(_DISPATCH_GUARD, "in_pwrite_disp", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched_disp = getattr(sic, "_dispatch_pwrite_exact", None)
-            if patched_disp is not None and patched_disp not in (_dispatch_pwrite_exact, _ORIG_BASE_PWRITE_EXACT):
-                _DISPATCH_GUARD.in_pwrite_disp = True
-                try:
-                    patched_disp(fd, src_arr, file_offset, nbytes)
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pwrite_disp = False
+        patched_disp = _find_patched_hook(
+            _SPILL_HOOK_MODULES,
+            "_dispatch_pwrite_exact",
+            (_dispatch_pwrite_exact, _ORIG_BASE_PWRITE_EXACT),
+        )
+        if patched_disp is not None:
+            _DISPATCH_GUARD.in_pwrite_disp = True
+            try:
+                patched_disp(fd, src_arr, file_offset, nbytes)
+                return
+            finally:
+                _DISPATCH_GUARD.in_pwrite_disp = False
     _base_pwrite_exact(fd, src_arr, file_offset, nbytes)
 
 
 def _dispatch_prestripe(path: str, *, stripe_count: int, stripe_size: int):
-    """Invoke ``prestripe_new_file``, honoring test monkeypatches on ``_slab_io_contig``."""
+    """Invoke ``prestripe_new_file``, honoring test monkeypatches on ``_disk_spill`` / ``_slab_io_contig``."""
     if not getattr(_DISPATCH_GUARD, "in_prestripe", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched = getattr(sic, "prestripe_new_file", None)
-            if patched is not None and patched is not _ORIG_PRESTRIPE:
-                _DISPATCH_GUARD.in_prestripe = True
-                try:
-                    return patched(path, stripe_count=stripe_count, stripe_size=stripe_size)
-                finally:
-                    _DISPATCH_GUARD.in_prestripe = False
+        patched = _find_patched_hook(_SPILL_HOOK_MODULES, "prestripe_new_file", (_ORIG_PRESTRIPE,))
+        if patched is not None:
+            _DISPATCH_GUARD.in_prestripe = True
+            try:
+                return patched(path, stripe_count=stripe_count, stripe_size=stripe_size)
+            finally:
+                _DISPATCH_GUARD.in_prestripe = False
     return prestripe_new_file(path, stripe_count=stripe_count, stripe_size=stripe_size)
 
 
@@ -840,21 +898,19 @@ def _dispatch_pwrite_parallel(
     stripe_pool: ThreadPoolExecutor | None = None,
     stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
 ) -> None:
-    """Invoke ``pwrite_parallel``, honoring test monkeypatches on ``_slab_io_contig``."""
+    """Invoke ``pwrite_parallel``, honoring test monkeypatches on ``_disk_spill`` / ``_slab_io_contig``."""
     if not getattr(_DISPATCH_GUARD, "in_pwrite_par", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched = getattr(sic, "_pwrite_parallel", None)
-            if patched is not None and patched is not _ORIG_PWRITE_PARALLEL:
-                _DISPATCH_GUARD.in_pwrite_par = True
-                try:
-                    patched(
-                        fd, src_arr, file_offset, nbytes,
-                        stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
-                    )
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pwrite_par = False
+        patched = _find_patched_hook(_SPILL_HOOK_MODULES, "_pwrite_parallel", (_ORIG_PWRITE_PARALLEL,))
+        if patched is not None:
+            _DISPATCH_GUARD.in_pwrite_par = True
+            try:
+                patched(
+                    fd, src_arr, file_offset, nbytes,
+                    stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
+                )
+                return
+            finally:
+                _DISPATCH_GUARD.in_pwrite_par = False
     pwrite_parallel(
         fd, src_arr, file_offset, nbytes,
         stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
@@ -870,21 +926,19 @@ def _dispatch_pread_parallel(
     stripe_pool: ThreadPoolExecutor | None = None,
     stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
 ) -> None:
-    """Invoke ``pread_parallel``, honoring test monkeypatches on ``_slab_io_contig``."""
+    """Invoke ``pread_parallel``, honoring test monkeypatches on ``_disk_spill`` / ``_slab_io_contig``."""
     if not getattr(_DISPATCH_GUARD, "in_pread_par", False):
-        sic = sys.modules.get("file_io._slab_io_contig")
-        if sic is not None:
-            patched = getattr(sic, "_pread_parallel", None)
-            if patched is not None and patched is not _ORIG_PREAD_PARALLEL:
-                _DISPATCH_GUARD.in_pread_par = True
-                try:
-                    patched(
-                        fd, dst_arr, file_offset, nbytes,
-                        stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
-                    )
-                    return
-                finally:
-                    _DISPATCH_GUARD.in_pread_par = False
+        patched = _find_patched_hook(_SPILL_HOOK_MODULES, "_pread_parallel", (_ORIG_PREAD_PARALLEL,))
+        if patched is not None:
+            _DISPATCH_GUARD.in_pread_par = True
+            try:
+                patched(
+                    fd, dst_arr, file_offset, nbytes,
+                    stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
+                )
+                return
+            finally:
+                _DISPATCH_GUARD.in_pread_par = False
     pread_parallel(
         fd, dst_arr, file_offset, nbytes,
         stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
@@ -957,12 +1011,20 @@ def statvfs_free_bytes(directory) -> int | None:
 
 
 def _read_mem_available_bytes() -> int | None:
-    """Return agreed node host memory budget in bytes via :func:`common.gpu_utils.host_bytes_per_process`."""
-    from common.gpu_utils import host_bytes_per_process
-    per_proc = int(host_bytes_per_process() or 0)
-    if per_proc <= 0:
+    """Return this node's rank-local ``MemAvailable`` in bytes via :func:`common.gpu_utils.get_host_memory_available_gb`.
+
+    Strictly rank-local (zero cross-rank collectives) so lazy ``validate_scratch_dir()`` /
+    ``ensure_open()`` under ``_fd_lock`` can never deadlock waiting on peer ranks.
+    """
+    from common.gpu_utils import get_host_memory_available_gb
+
+    avail_gb = get_host_memory_available_gb()
+    if avail_gb is None:
         return None
-    return per_proc * _local_ranks_per_node()
+    avail_bytes = int(float(avail_gb) * 1e9)
+    if avail_bytes <= 0:
+        return None
+    return avail_bytes
 
 
 def _world_size() -> int:
@@ -1179,7 +1241,7 @@ def _release_promised_state(state: list) -> None:
 
 
 def _close_fd_state(state: list) -> None:
-    """GC finalizer holding ONLY ``[fd, path, unlinked, counted, promised, promised_tmpfs]`` (never ``self``)."""
+    """GC finalizer holding ONLY ``[fd, path, unlinked, counted, promised, promised_tmpfs, st_dev, created_file]`` (never ``self``)."""
     fd = state[0]
     state[0] = None
     if fd is not None:
@@ -1188,10 +1250,11 @@ def _close_fd_state(state: list) -> None:
         except OSError:
             pass
     path = state[1]
+    created_file = bool(state[7]) if len(state) > 7 else True
     if path is not None:
         with _SCRATCH_LOCK:
             _ATEXIT_UNLINK_PATHS.discard(path)
-        if not state[2]:
+        if created_file and not state[2]:
             try:
                 if os.path.lexists(path):
                     os.unlink(path)
@@ -1455,9 +1518,16 @@ class RankLocalScratchFile(CollectiveIOGuard):
         self._trailing_lock = threading.Lock()
         self._trailing_dirty: tuple[int, int] | None = None
 
-        # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes] — NEVER holds a reference to self.
-        self._fd_state: list = [None, self.path, False, False, 0, 0, _dev_of_path(self._scratch_dir)]
+        # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes, st_dev, created_file]
+        # — NEVER holds a reference to self.
+        self._fd_state: list = [
+            None, self.path, False, False, 0, 0, _dev_of_path(self._scratch_dir), False,
+        ]
         self._finalizer = weakref.finalize(self, _close_fd_state, self._fd_state)
+
+    @property
+    def created_file(self) -> bool:
+        return bool(self._fd_state[7])
 
     @property
     def scratch_dir(self) -> str:
@@ -1619,6 +1689,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
             self._unlinked = unlinked
             self._fd_state[0] = fd
             self._fd_state[2] = unlinked
+            self._fd_state[7] = True
             global _ACTIVE_SCRATCH_COUNT
             with _SCRATCH_LOCK:
                 if not self._fd_state[3]:
@@ -2123,7 +2194,8 @@ class RankLocalScratchFile(CollectiveIOGuard):
                 pass
         with _SCRATCH_LOCK:
             _ATEXIT_UNLINK_PATHS.discard(self.path)
-        if not self._unlinked:
+        created_file = bool(self._fd_state[7]) if len(self._fd_state) > 7 else True
+        if created_file and not self._unlinked:
             try:
                 if os.path.lexists(self.path):
                     os.unlink(self.path)
@@ -2173,6 +2245,14 @@ class RankLocalScratchMixin(CollectiveIOGuard):
 
     @_worker_err.setter
     def _worker_err(self, value: BaseException | None) -> None:
+        self._scratch.worker_err = value
+
+    @property
+    def worker_err(self) -> BaseException | None:
+        return self._scratch.worker_err
+
+    @worker_err.setter
+    def worker_err(self, value: BaseException | None) -> None:
         self._scratch.worker_err = value
 
     def _record_err(self, exc: BaseException) -> None:
@@ -2291,8 +2371,10 @@ __all__ = [
     "_get_shared_hint_exec",
     "_get_shared_io_pool",
     "_get_shared_stripe_pool",
+    "_is_native_byteorder",
     "_should_evict_page_cache",
     "_under_page_cache_pressure",
+    "acquire_shared_io_pool_ref",
     "acquire_shared_stripe_pool",
     "advise_dontneed_ranges",
     "advise_willneed_bounded",
@@ -2310,6 +2392,7 @@ __all__ = [
     "promised_tmpfs_bytes",
     "pwrite_exact",
     "pwrite_parallel",
+    "release_shared_io_pool_ref",
     "release_shared_stripe_pool",
     "scratch_evict_policy",
     "statvfs_free_bytes",
