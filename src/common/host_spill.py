@@ -2604,7 +2604,9 @@ def _get_stream_restore_2d_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axi
     return _get_stream_restore_axes_fn(mesh, sh, ndim=ndim, axes=(int(q_axis), int(row_axis), int(col_axis)))
 
 
-def _stream_q_slice_to_device(spill, q0_i: int, q1_i: int, *, local_devices: list | None = None, consume: bool = False):
+def _stream_q_slice_to_device(
+    spill, q0_i: int, q1_i: int, *, local_devices: list | None = None, consume: bool = False, agree: bool = False,
+):
     """Unified strip-H2D engine streaming ``[q0_i:q1_i)`` onto device in bounded double-buffered strips."""
     import jax
     import jax.numpy as jnp
@@ -2662,7 +2664,7 @@ def _stream_q_slice_to_device(spill, q0_i: int, q1_i: int, *, local_devices: lis
                 jax.block_until_ready(res)
                 spill.release_slot(q0_i)
             return res
-        return _run_agreed_disk_read(spill, "stream_h2d", "q_disk_spill.stream_h2d", _load_1q) if disk else _load_1q()
+        return _run_agreed_disk_read(spill, "stream_h2d", "q_disk_spill.stream_h2d", _load_1q) if (disk and agree) else _load_1q()
 
     out = _get_stream_restore_zeros_fn(mesh, shape_t, jnp.dtype(dt), sh)()
     rep = NamedSharding(mesh, _P())
@@ -2742,7 +2744,7 @@ def _stream_q_slice_to_device(spill, q0_i: int, q1_i: int, *, local_devices: lis
                 sl = _put_local_device_shards(q1_shape, sh, [(dev, slot[dev]) for dev in local_devices])
                 del slot
                 pipe.submit(sl, lambda dst, _s=sl, _q=q_dev: upd_fn(dst, _s, _q), done_token=src_q)
-        if disk:
+        if disk and agree:
             _run_agreed_disk_read(spill, "stream_h2d", "q_disk_spill.stream_h2d", _loop_whole)
         else:
             _loop_whole()
@@ -2767,8 +2769,8 @@ def _concat_q_slots(spill, q0: int, q1: int, local_devices: list, local_tail: tu
     return [(dev, cats[dev]) for dev in local_devices]
 
 
-def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
-    """Restore only ``[q0:q1]`` along axis 0 onto ``spill.sharding`` (zero collectives for RAM)."""
+def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int, *, agree: bool = False):
+    """Restore only ``[q0:q1]`` along axis 0 onto ``spill.sharding`` (zero per-q collectives unless ``agree=True``)."""
     import jax
     import numpy as np
 
@@ -2797,7 +2799,7 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
             total_bytes = (q1_i - q0_i) * int(spill.dev_slot_bytes) * max(1, len(local_devices))
         mesh = getattr(sh, "mesh", None)
         if mesh is not None and not is_cpu_devs(local_devices) and total_bytes > eff_cap and ((q1_i - q0_i) > 1 or len(out_shape) >= 2):
-            return _stream_q_slice_to_device(spill, q0_i, q1_i, local_devices=local_devices, consume=False)
+            return _stream_q_slice_to_device(spill, q0_i, q1_i, local_devices=local_devices, consume=False, agree=agree)
 
         def _load_slice():
             pairs = (
@@ -2807,7 +2809,7 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
             )
             return _put_local_device_shards(out_shape, sh, pairs)
 
-        return _run_agreed_disk_read(spill, "slice", "q_disk_spill.slice", _load_slice) if disk else _load_slice()
+        return _run_agreed_disk_read(spill, "slice", "q_disk_spill.slice", _load_slice) if (disk and agree) else _load_slice()
 
     if isinstance(spill, HostSpill):
         if spill.shards and all(not isinstance(buf, jax.Array) for _, buf in spill.shards):
@@ -2880,9 +2882,12 @@ def _restore_q_region_to_device(spill, *, streaming: bool, consume: bool):
         if (not streaming) and use_stream:
             return _coll_attr("restore_q_host_spill_streaming", restore_q_host_spill_streaming)(spill, consume=consume)
         out, err = None, None
+        used_stream = bool(streaming and mesh is not None and not is_cpu)
         try:
-            if streaming and mesh is not None and not is_cpu:
-                out = _stream_q_slice_to_device(spill, 0, nq, local_devices=local_devices, consume=consume)
+            if used_stream:
+                out = _stream_q_slice_to_device(
+                    spill, 0, nq, local_devices=local_devices, consume=consume, agree=(not consume),
+                )
             else:
                 out = _coll_attr("slice_host_spill", slice_host_spill)(spill, 0, nq)
                 if not is_cpu:
@@ -2895,6 +2900,12 @@ def _restore_q_region_to_device(spill, *, streaming: bool, consume: bool):
             if consume:
                 try:
                     _close_disk_spill(spill, context_error=err, suppress_error=False, agree=True)
+                except BaseException:
+                    _safe_delete(out)
+                    raise
+            elif not used_stream:
+                try:
+                    _agree_disk_spill_io(spill, "restore", context_error=err, full_stage="q_disk_spill.restore")
                 except BaseException:
                     _safe_delete(out)
                     raise

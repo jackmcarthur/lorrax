@@ -590,10 +590,14 @@ class _SpillQStoreBase(QStoreBase):
         if q1_i > q0_i:
             collectives.release_q_slice(self._spill, q0_i, q1_i)
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
         del mesh_xy, copy_if_resident
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        out = collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
+        out = (
+            collectives.slice_host_spill(self._read_target(), q0_i, q1_i, agree=True)
+            if agree
+            else collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
+        )
         if consume:
             try:
                 jax.block_until_ready(out)
