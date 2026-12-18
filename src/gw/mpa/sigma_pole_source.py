@@ -1174,10 +1174,20 @@ class MemoryPoleSource:
 
         if not self.host_staged:
             raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
-        om_st = self._omega_store if self._omega_store is not None else wrap_q_store(self.Omega, mesh_xy=self.mesh_xy)
-        b_st = self._b_store if self._b_store is not None else wrap_q_store(self.B, mesh_xy=self.mesh_xy)
-        d_st = self._b_odd_store if self._b_odd_store is not None else (
-            None if self.B_odd is None else wrap_q_store(self.B_odd, mesh_xy=self.mesh_xy)
+        om_st = (
+            self._omega_store
+            if (self._omega_store is not None and self._omega_store.raw is self.Omega)
+            else wrap_q_store(self.Omega, mesh_xy=self.mesh_xy)
+        )
+        b_st = (
+            self._b_store
+            if (self._b_store is not None and self._b_store.raw is self.B)
+            else wrap_q_store(self.B, mesh_xy=self.mesh_xy)
+        )
+        d_st = (
+            self._b_odd_store
+            if (self._b_odd_store is not None and self._b_odd_store.raw is self.B_odd)
+            else (None if self.B_odd is None else wrap_q_store(self.B_odd, mesh_xy=self.mesh_xy))
         )
         nq = int(om_st.shape[0])
         if _coll.can_stream_host_disjoint(

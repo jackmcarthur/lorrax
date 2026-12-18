@@ -72,8 +72,6 @@ _CANONICAL_PLACEMENT_OWNERS = frozenset({
 #: Zero new files or increased counts may ever be added; counts may only shrink.
 _RAW_MAKE_ARRAY_RATCHET: dict[str, int] = {
     "services/wfn_loader/src/wfn_loader/loader.py": 1,
-    "src/centroid/refine_probes.py": 3,
-    "src/gw/isdf_fitting.py": 5,
     "src/gw/mpa/sigma_pole_source.py": 1,
     "src/gw/qsgw_utils.py": 1,
     "src/gw/tangential_local.py": 1,

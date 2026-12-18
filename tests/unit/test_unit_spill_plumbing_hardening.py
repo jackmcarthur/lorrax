@@ -614,7 +614,7 @@ def test_p1_2_no_leaks_on_subtile_error_device_put_failure_and_capture_scope(tmp
             n_rmu_logical=4, q_irr_frac=np.zeros((2, 3)),
             irr_idx_q=np.arange(2), sym_idx_q=np.zeros(2, dtype=np.int32),
             sym_perm=np.zeros((1, 4), dtype=np.int32), L_table=np.zeros((1, 2, 3)),
-            n_sym_spatial=1,
+            n_sym_spatial=1, owns_x_ibz=True,
         )
     assert qsp.is_deleted(), "Unconsumed PreUnfoldCapture.X_ibz leaked on capture_scope exit!"
 

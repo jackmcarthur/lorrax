@@ -276,6 +276,9 @@ class PreUnfoldCapture:
     #: The run's packed centroid order the block and its tables are in
     #: (``common.centroid_basis``); ``None`` means canonical already.
     mu_basis: object = None
+    #: Whether this capture owns ``X_ibz`` (True only when the caller transferred
+    #: exclusive ownership; False for borrowed live spills like ``W0_host``).
+    owns_x_ibz: bool = False
 
     def canonical(self) -> "PreUnfoldCapture":
         """This capture in the canonical centroid order the file stores:
@@ -336,7 +339,11 @@ class _CaptureScope:
         if dropped:
             from common import collectives
             for cap in dropped.values():
-                if isinstance(cap, PreUnfoldCapture) and cap.X_ibz is not None:
+                if (
+                    isinstance(cap, PreUnfoldCapture)
+                    and cap.owns_x_ibz
+                    and cap.X_ibz is not None
+                ):
                     collectives.release_host_spill(cap.X_ibz)
         return False
 
@@ -348,7 +355,7 @@ def capture_scope():
 
 def deposit_pre_unfold(name, X_ibz, *, n_rmu_logical,
                        q_irr_frac, irr_idx_q, sym_idx_q, sym_perm, L_table,
-                       n_sym_spatial, mu_basis=None):
+                       n_sym_spatial, mu_basis=None, owns_x_ibz: bool = False):
     """Offer the pre-unfold block for whoever is writing the restart file.
 
     Called from the unfold sites, which do not know and MUST NOT know
@@ -364,7 +371,7 @@ def deposit_pre_unfold(name, X_ibz, *, n_rmu_logical,
         n_rmu_logical=int(n_rmu_logical), q_irr_frac=q_irr_frac,
         irr_idx_q=irr_idx_q, sym_idx_q=sym_idx_q, sym_perm=sym_perm,
         L_table=L_table, n_sym_spatial=int(n_sym_spatial),
-        mu_basis=mu_basis)
+        mu_basis=mu_basis, owns_x_ibz=bool(owns_x_ibz))
 
 
 def take_pre_unfold(name):
