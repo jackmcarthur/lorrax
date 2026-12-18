@@ -452,6 +452,8 @@ def compute_q0_averages(
     analytic_sphere: bool = False,
     certificate_fn=None,
     extra_chi=None,
+    pade_lambda=None,
+    pade_model: str | None = None,
 ):
     """Compute q=0 Coulomb averages ``(vc0_mean, wcoul0)`` via :mod:`vcoul`."""
     from vcoul import CoulombGeometry, get_kernel
@@ -460,6 +462,10 @@ def compute_q0_averages(
     kwargs = {}
     if sys_dim == 2:
         kwargs["certificate_fn"] = certificate_fn
+        if pade_lambda is not None:
+            kwargs["pade_lambda"] = pade_lambda
+        if pade_model is not None:
+            kwargs["pade_model"] = pade_model
     if extra_chi is not None:
         if sys_dim != 3:
             raise NotImplementedError(
@@ -487,6 +493,8 @@ def compute_q0_averages_screened(
     S_carts,
     *,
     extra_chi_rows=None,
+    pade_lambda=None,
+    pade_model: str | None = None,
     nsamples: int = 2**18,
     method: str = "auto",
     qmc_reps: int = 10,
@@ -520,6 +528,8 @@ def compute_q0_averages_screened(
             CoulombGeometry.from_wfn(wfn),
             (meta.nkx, meta.nky, meta.nkz),
             S_carts=S_carts,
+            pade_lambda=pade_lambda,
+            pade_model=pade_model,
             nsamples=nsamples,
             method=method,
             qmc_reps=qmc_reps,
