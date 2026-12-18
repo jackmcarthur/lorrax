@@ -1712,6 +1712,59 @@ def _orbit_interior_bool_full(mask, *, xy_mesh, q_partner):
     )
 
 
+def _valid_q_indices(store) -> list[int]:
+    """Return sorted valid leading-q indices across any :class:`common.q_store.QStore` tier."""
+    from common import q_store
+
+    if store.is_deleted():
+        return []
+    nq = int(store.n_q)
+    if isinstance(store, q_store.QStoreRowView):
+        fn = getattr(store.backing.raw, "slot_valid", None)
+        if callable(fn):
+            return [q for q, raw_q in enumerate(store.rows) if fn(raw_q)]
+        return list(range(nq))
+    fn = getattr(store.raw, "slot_valid", None)
+    if callable(fn):
+        return [q for q in range(nq) if fn(q)]
+    return list(range(nq))
+
+
+def _unwrap_store_like(orig, store):
+    """Return ``store`` if caller passed a ``QStore``, updated array for ``jax.Array``, else ``orig``."""
+    from common import q_store
+
+    if q_store.is_q_store(orig):
+        return store
+    if isinstance(orig, jax.Array):
+        return store.raw
+    return orig
+
+
+def _as_c_contiguous_f64(buf) -> np.ndarray:
+    """Zero-copy C-contiguous float64 view, falling back to threaded copy if strided."""
+    from common import collectives
+
+    arr = np.asarray(buf, dtype=np.float64)
+    if arr.flags.c_contiguous:
+        return arr
+    out = np.empty(arr.shape, dtype=np.float64, order="C")
+    collectives._parallel_copy_2d(out, arr)
+    return out
+
+
+def _ensure_writable_c(buf) -> np.ndarray:
+    """Return ``buf`` unchanged if writable & C-contiguous, else threaded C-contiguous copy."""
+    from common import collectives
+
+    if isinstance(buf, np.ndarray) and buf.flags.writeable and buf.flags.c_contiguous:
+        return buf
+    arr = np.asarray(buf)
+    out = np.empty(arr.shape, dtype=arr.dtype, order="C")
+    collectives._parallel_copy_2d(out, arr)
+    return out
+
+
 def _host_radix_tail_boundaries(
     Omega_host,
     valid_host,
@@ -1724,7 +1777,7 @@ def _host_radix_tail_boundaries(
     min_key_global: int | None = None,
     max_key_global: int | None = None,
 ):
-    """Exact global order-statistic tail keys directly on host ``QHostSpill``s (0 B GPU HBM).
+    """Exact global order-statistic tail keys over any ``QStore`` / spill tier (0 B GPU HBM).
 
     Uses 16-bit top-prefix radix selection on IEEE-754 positive-float64 ``int64``
     bit patterns, recovering the bit-exact same ``(lower_key, upper_key)`` and
@@ -1734,36 +1787,60 @@ def _host_radix_tail_boundaries(
     completely and only ONE zero-copy extraction scan of ``Omega_host`` is
     needed; when ``hist16_loc is None``, falls back cleanly to a 16-bit host
     Pass 0 (2 scans total instead of 3, with zero ``om_c[elig]`` 8-byte copies).
+    RAM-tier stores index all local slots once with zero copies; disk/device
+    stores stream 1 ``q`` at a time via :func:`common.q_store.iter_q_store_slots`
+    with 1-slot async prefetch so peak host RAM stays bounded to 1 ``q``.
     """
-    from common import collectives
+    from common import collectives, q_store
 
     if tail_divisor < 2:
         raise ValueError("tail_divisor must be an integer >= 2")
 
-    nq = int(Omega_host.shape[0])
+    om_store = q_store.wrap_q_store(Omega_host)
+    val_store = q_store.wrap_q_store(valid_host)
     i64_max = int(np.iinfo(np.int64).max)
 
-    # Pre-index local 2D shard views and row chunk tasks once.
-    chunk_tasks: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []
-    total_local_bytes = 0
-    for q in range(nq):
-        w_q = int(star[q])
-        om_slot = Omega_host.q_shards[q]
-        val_slot = valid_host.q_shards[q]
-        if not om_slot:
-            continue
+    val_valid = set(_valid_q_indices(val_store))
+    valid_qs = [q for q in _valid_q_indices(om_store) if q in val_valid]
+    both_host = (om_store.tier == "host" and val_store.tier == "host")
+
+    def _append_slot_tasks(tasks: list, w_q: int, om_slot: dict, val_slot: dict) -> int:
+        nbytes = 0
         for dev, om_buf in om_slot.items():
-            om_raw = np.asarray(om_buf, dtype=np.float64)
-            if not om_raw.flags.c_contiguous:
-                om_raw = np.ascontiguousarray(om_raw)
-            om_2d = om_raw[0]
+            om_2d = _as_c_contiguous_f64(om_buf)[0]
             val_2d = np.asarray(val_slot[dev], dtype=bool)[0]
             m_loc, n_loc = int(om_2d.shape[0]), int(om_2d.shape[1])
-            total_local_bytes += m_loc * n_loc * 8
+            nbytes += m_loc * n_loc * 8
             for r0, r1 in _row_chunk_ranges(m_loc, n_loc, 8, chunk_bytes):
-                chunk_tasks.append((w_q, om_2d, val_2d, r0, r1))
+                tasks.append((w_q, om_2d, val_2d, r0, r1))
+        return nbytes
 
-    use_par = (workers > 1) and (total_local_bytes >= 2 * 1024 * 1024 or len(chunk_tasks) >= 4)
+    chunk_tasks: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []
+    use_par = False
+    if both_host:
+        total_local_bytes = 0
+        for q, (om_slot, val_slot) in q_store.iter_q_store_slots(
+            om_store, val_store, q_indices=valid_qs, flush_in=True, agree=True,
+        ):
+            if om_slot:
+                total_local_bytes += _append_slot_tasks(chunk_tasks, int(star[q]), om_slot, val_slot)
+        use_par = (workers > 1) and (total_local_bytes >= 2 * 1024 * 1024 or len(chunk_tasks) >= 4)
+
+    def _run_chunk_pass(chunk_fn) -> list:
+        if both_host:
+            return _map_host_chunks(chunk_fn, chunk_tasks, workers=workers, parallel=use_par)
+        results: list = []
+        for q, (om_slot, val_slot) in q_store.iter_q_store_slots(
+            om_store, val_store, q_indices=valid_qs, flush_in=True, agree=True,
+        ):
+            if not om_slot:
+                continue
+            q_tasks: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []
+            q_bytes = _append_slot_tasks(q_tasks, int(star[q]), om_slot, val_slot)
+            if q_tasks:
+                q_par = (workers > 1) and (q_bytes >= 2 * 1024 * 1024 or len(q_tasks) >= 4)
+                results.extend(_map_host_chunks(chunk_fn, q_tasks, workers=workers, parallel=q_par))
+        return results
 
     def _scan_min_max_keys() -> tuple[int, int]:
         def _mm_chunk(_w_q: int, om_2d: np.ndarray, val_2d: np.ndarray, r0: int, r1: int):
@@ -1776,7 +1853,7 @@ def _host_radix_tail_boundaries(
                 int(k_view.max(initial=0, where=elig)),
             )
 
-        mm_res = _map_host_chunks(_mm_chunk, chunk_tasks, workers=workers, parallel=use_par)
+        mm_res = _run_chunk_pass(_mm_chunk)
         mn_l = i64_max
         mx_l = 0
         for mn, mx in mm_res:
@@ -1834,7 +1911,7 @@ def _host_radix_tail_boundaries(
             h = np.bincount(top16_el, minlength=65536).astype(np.int64, copy=False) * w_q
             return cnt_raw * w_q, mn, mx, h
 
-        res0 = _map_host_chunks(_pass0_chunk, chunk_tasks, workers=workers, parallel=use_par)
+        res0 = _run_chunk_pass(_pass0_chunk)
         n_valid_loc = 0
         min_key_loc = i64_max
         max_key_loc = 0
@@ -1948,7 +2025,7 @@ def _host_radix_tail_boundaries(
                                 ex1 = (km1, w_q)
                 return lh0, lh1, ex0, ex1
 
-            res_p = _map_host_chunks(_scan_pass_chunk, chunk_tasks, workers=workers, parallel=use_par)
+            res_p = _run_chunk_pass(_scan_pass_chunk)
             for lh0, lh1, ex0, ex1 in res_p:
                 if lh0 is not None:
                     h0_loc += lh0
@@ -2196,108 +2273,139 @@ def _inplace_b_odd_cpu_host(
 ):
     """Compute ``B_odd = where(Omega > 0, (1j * a_odd) * (wp^2 + Omega^2)/(2*wp), 0)`` in place.
 
-    Mutates writable ``a_odd_host`` buffers directly in ``<= 16 MiB`` row chunks
-    across ``ThreadPoolExecutor`` workers (0 B extra full-tile RAM) and computes
-    ``max|B|`` / ``max|D|`` from squared magnitudes with one ``math.sqrt`` at the end.
+    Tier-agnostic via :mod:`common.q_store` (``HostQStore`` / ``DiskQStore`` /
+    ``DeviceQStore``). Mutates writable C-contiguous ``a_odd`` host buffers
+    directly in ``<= 16 MiB`` row chunks across ``ThreadPoolExecutor`` workers
+    (0 B extra full-tile RAM; read-only buffers stream directly into a fresh
+    output buffer with zero single-threaded pre-copy) and computes
+    ``max|B|`` / ``max|D|`` from squared magnitudes.
     """
-    from common import collectives
+    from common import collectives, q_store
 
-    nq = int(a_odd_host.shape[0])
+    a_was_qstore = q_store.is_q_store(a_odd_host)
+    a_store = q_store.wrap_q_store(a_odd_host)
+    om_store = q_store.wrap_q_store(Omega_host)
+    b_store = q_store.wrap_q_store(B_host)
+
     omega_p = float(abs(complex(z_probe).imag))
     wp2 = omega_p * omega_p
     two_wp = 2.0 * omega_p
     n_workers = _host_cpu_workers() if workers is None else max(1, int(workers))
 
-    B_odd_host = collectives.allocate_q_host_spill(
-        a_odd_host.shape, np.complex128, a_odd_host.sharding,
+    b_odd_store = q_store.allocate_q_store(
+        a_store.shape,
+        np.complex128,
+        a_store.sharding,
+        tier=a_store.tier,
+        scratch_dir=a_store.scratch_dir,
+        tag="gn_ppm_b_odd",
     )
     b_max_loc = 0.0
     d_max_loc = 0.0
 
-    for q in range(nq):
-        b_slot = B_host.q_shards[q]
-        om_slot = Omega_host.q_shards[q]
-        a_slot = a_odd_host.q_shards[q]
-        d_slot = {}
-        if a_slot:
-            for dev, a_buf in a_slot.items():
-                if (isinstance(a_buf, np.ndarray)
-                        and a_buf.dtype == np.complex128
-                        and a_buf.flags.writeable
-                        and a_buf.flags.c_contiguous):
-                    d_buf = a_buf
-                else:
-                    d_buf = np.array(a_buf, dtype=np.complex128, copy=True, order="C")
-                b_buf = b_slot[dev]
-                om_buf = om_slot[dev]
+    valid_qs = _valid_q_indices(a_store)
+    try:
+        for q, (a_slot, om_slot, b_slot) in q_store.iter_q_store_slots(
+            a_store, om_store, b_store, q_indices=valid_qs, flush_in=True, agree=True,
+        ):
+            d_slot = {}
+            if a_slot:
+                for dev, a_buf in a_slot.items():
+                    if (isinstance(a_buf, np.ndarray)
+                            and a_buf.dtype == np.complex128
+                            and a_buf.flags.writeable
+                            and a_buf.flags.c_contiguous):
+                        d_buf = a_buf
+                        a_src = a_buf
+                    else:
+                        a_src = np.asarray(a_buf, dtype=np.complex128)
+                        d_buf = np.empty(a_src.shape, dtype=np.complex128, order="C")
+                    b_buf = b_slot[dev]
+                    om_buf = om_slot[dev]
 
-                if d_buf.size == 0:
+                    if d_buf.size == 0:
+                        d_slot[dev] = d_buf
+                        continue
+
+                    n_cols = int(d_buf.shape[-1])
+                    _to_2d = lambda x: x[0] if (x.ndim == 3 and int(x.shape[0]) == 1) else x.reshape(-1, n_cols)
+                    a_2d, d_2d = _to_2d(a_src), _to_2d(d_buf)
+                    om_2d = _to_2d(np.asarray(om_buf, dtype=np.float64))
+                    b_2d = _to_2d(np.asarray(b_buf, dtype=np.complex128))
+                    m_rows = int(d_2d.shape[0])
+
+                    # Keep per-chunk working set (d + temps) <= chunk_bytes (<= 16 MiB).
+                    eff_chunk = max(16, int(chunk_bytes) // 2)
+                    ranges = _row_chunk_ranges(m_rows, n_cols, 16, eff_chunk)
+                    use_par = (n_workers > 1) and (len(ranges) > 1) and (d_buf.nbytes >= 2 * 1024 * 1024 or len(ranges) >= 4)
+
+                    def _chunk_b_odd(
+                        r0: int,
+                        r1: int,
+                        _a2=a_2d,
+                        _d2=d_2d,
+                        _om2=om_2d,
+                        _b2=b_2d,
+                    ):
+                        b_c = _b2[r0:r1]
+                        b_re = b_c.real
+                        b_im = b_c.imag
+                        b_sq = np.square(b_re)
+                        b_sq += np.square(b_im)
+                        idx_b = int(np.argmax(b_sq))
+                        b_sq_m = float(b_sq.reshape(-1)[idx_b])
+                        if (not math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_c != 0)):
+                            b_max_c = float(np.max(np.abs(b_c)))
+                        else:
+                            b_max_c = float(np.abs(b_c.reshape(-1)[idx_b]))
+                        del b_sq
+
+                        om_c = _om2[r0:r1]
+                        a_c = _a2[r0:r1]
+                        d_c = _d2[r0:r1]
+                        pos = om_c > 0.0
+                        scale = np.square(om_c)
+                        scale += wp2
+                        scale /= two_wp
+
+                        a_re = a_c.real
+                        a_im = a_c.imag
+                        d_re = d_c.real
+                        d_im = d_c.imag
+                        # 1j * (re + 1j * im) * scale = (-im * scale) + 1j * (re * scale)
+                        new_im = np.multiply(a_re, scale)
+                        new_im[~pos] = 0.0
+                        np.multiply(a_im, scale, out=d_re)
+                        np.negative(d_re, out=d_re)
+                        d_re[~pos] = 0.0
+                        d_im[:] = new_im
+                        del new_im, scale, pos
+
+                        d_sq = np.square(d_re)
+                        d_sq += np.square(d_im)
+                        idx_d = int(np.argmax(d_sq))
+                        d_sq_m = float(d_sq.reshape(-1)[idx_d])
+                        if (not math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_c != 0)):
+                            d_max_c = float(np.max(np.abs(d_c)))
+                        else:
+                            d_max_c = float(np.abs(d_c.reshape(-1)[idx_d]))
+                        return b_max_c, d_max_c
+
+                    chunk_res = _map_host_chunks(
+                        _chunk_b_odd, ranges, workers=n_workers, parallel=use_par,
+                    )
+                    for b_max_c, d_max_c in chunk_res:
+                        if b_max_c > b_max_loc:
+                            b_max_loc = b_max_c
+                        if d_max_c > d_max_loc:
+                            d_max_loc = d_max_c
                     d_slot[dev] = d_buf
-                    continue
-
-                d_2d = d_buf.reshape(-1, int(d_buf.shape[-1]))
-                om_2d = np.asarray(om_buf, dtype=np.float64).reshape(-1, int(d_buf.shape[-1]))
-                b_2d = np.asarray(b_buf, dtype=np.complex128).reshape(-1, int(d_buf.shape[-1]))
-                m_rows, n_cols = int(d_2d.shape[0]), int(d_2d.shape[1])
-
-                # Keep per-chunk working set (d + temps) <= chunk_bytes (<= 16 MiB).
-                eff_chunk = max(16, int(chunk_bytes) // 2)
-                ranges = _row_chunk_ranges(m_rows, n_cols, 16, eff_chunk)
-                use_par = (n_workers > 1) and (len(ranges) > 1) and (d_buf.nbytes >= 2 * 1024 * 1024 or len(ranges) >= 4)
-
-                def _chunk_b_odd(r0: int, r1: int):
-                    b_c = b_2d[r0:r1]
-                    b_re = b_c.real
-                    b_im = b_c.imag
-                    b_sq = np.square(b_re)
-                    b_sq += np.square(b_im)
-                    idx_b = int(np.argmax(b_sq))
-                    b_sq_m = float(b_sq.reshape(-1)[idx_b])
-                    if (not math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_c != 0)):
-                        b_max_c = float(np.max(np.abs(b_c)))
-                    else:
-                        b_max_c = float(np.abs(b_c.reshape(-1)[idx_b]))
-                    del b_sq
-
-                    om_c = om_2d[r0:r1]
-                    d_c = d_2d[r0:r1]
-                    pos = om_c > 0.0
-                    scale = np.square(om_c)
-                    scale += wp2
-                    scale /= two_wp
-
-                    d_re = d_c.real
-                    d_im = d_c.imag
-                    # 1j * (re + 1j * im) * scale = (-im * scale) + 1j * (re * scale)
-                    new_im = np.multiply(d_re, scale)
-                    new_im[~pos] = 0.0
-                    np.multiply(d_im, scale, out=d_re)
-                    np.negative(d_re, out=d_re)
-                    d_re[~pos] = 0.0
-                    d_im[:] = new_im
-                    del new_im, scale, pos
-
-                    d_sq = np.square(d_re)
-                    d_sq += np.square(d_im)
-                    idx_d = int(np.argmax(d_sq))
-                    d_sq_m = float(d_sq.reshape(-1)[idx_d])
-                    if (not math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_c != 0)):
-                        d_max_c = float(np.max(np.abs(d_c)))
-                    else:
-                        d_max_c = float(np.abs(d_c.reshape(-1)[idx_d]))
-                    return b_max_c, d_max_c
-
-                chunk_res = _map_host_chunks(
-                    _chunk_b_odd, ranges, workers=n_workers, parallel=use_par,
-                )
-                for b_max_c, d_max_c in chunk_res:
-                    if b_max_c > b_max_loc:
-                        b_max_loc = b_max_c
-                    if d_max_c > d_max_loc:
-                        d_max_loc = d_max_c
-                d_slot[dev] = d_buf
-        B_odd_host.q_shards[q] = d_slot
-        a_odd_host.q_shards[q] = None
+            b_odd_store.put_host(q, d_slot)
+            a_store.release_slot(q, q + 1)
+        b_odd_store.flush(agree=True)
+    except BaseException:
+        b_odd_store.release()
+        raise
 
     gathered = collectives.all_gather_processes(
         np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
@@ -2305,7 +2413,8 @@ def _inplace_b_odd_cpu_host(
     b_max = float(np.max(gathered[:, 0]))
     d_max = float(np.max(gathered[:, 1]))
     odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
-    return B_odd_host, odd_even_residue_ratio
+    b_odd_out = b_odd_store if a_was_qstore else b_odd_store.raw
+    return b_odd_out, odd_even_residue_ratio
 
 
 def finalize_host_staged_gn_ppm_fit(
@@ -2329,28 +2438,38 @@ def finalize_host_staged_gn_ppm_fit(
     hist16_loc: np.ndarray | None = None,
     _chunk_bytes: int = _HOST_CHUNK_BYTES,
 ):
-    """Run exact global tail coarsening + in-place CPU odd residue on host-staged ``QHostSpill`` poles.
+    """Run exact global tail coarsening + in-place CPU odd residue on staged ``QStore`` / spill poles.
 
-    Quantile order-statistic boundaries run directly on ``Omega_host`` + ``valid_host``
-    in threaded ``<= 16 MiB`` row chunks (0 B GPU HBM; zero monolithic restore).
-    Orbit-interior pairing runs 1-``q`` at a time (0 B GPU on single-process/emulated
-    meshes, ``<= 0.25 * M`` GPU on multi-process runs), tail lanes update in place on
-    CPU, and ``B_odd_host`` (when ``ordered=True``) mutates ``a_odd_host`` in place
-    in ``<= 16 MiB`` threaded row chunks (0 B extra full-tile host RAM).
+    Tier-agnostic across ``HostQStore``/``QHostSpill``, ``DiskQStore``/``QDiskSpill``,
+    and ``DeviceQStore``/``jax.Array`` via :mod:`common.q_store`.
+    Quantile order-statistic boundaries run directly in threaded ``<= 16 MiB`` row
+    chunks (0 B GPU HBM; zero monolithic restore). Orbit-interior pairing runs
+    1-``q`` at a time (0 B GPU on single-process/emulated meshes, ``<= 0.25 * M``
+    GPU on multi-process runs), tail lanes update in place on CPU (with writeback
+    for disk/device tiers), and ``B_odd_host`` (when ``ordered=True``) mutates
+    ``a_odd_host`` in place in ``<= 16 MiB`` threaded row chunks (0 B extra
+    full-tile host RAM).
 
     Returns ``(Omega_host, B_host, B_odd_host, stats_dict)`` where ``stats_dict``
     carries ``n_tail_low``, ``n_tail_high``, ``omega_min_after``, ``omega_max_after``,
     ``tail_anchor_omega``, and ``odd_even_residue_ratio`` (when ``ordered``).
     """
-    from common import collectives, timing
+    from common import collectives, q_store, timing
 
-    nq = int(Omega_host.shape[0])
-    n_mu = int(Omega_host.shape[1])
-    if len(Omega_host.shape) != 3 or int(Omega_host.shape[2]) != n_mu:
+    om_store = q_store.wrap_q_store(Omega_host, mesh_xy=xy_mesh)
+    b_store = q_store.wrap_q_store(B_host, mesh_xy=xy_mesh)
+    val_store = q_store.wrap_q_store(valid_host, mesh_xy=xy_mesh)
+
+    nq = int(om_store.shape[0])
+    n_mu = int(om_store.shape[1])
+    if len(om_store.shape) != 3 or int(om_store.shape[2]) != n_mu:
         raise ValueError(
             "GN tail policy requires flat-q square matrix tiles; got "
-            f"shape={Omega_host.shape}."
+            f"shape={om_store.shape}."
         )
+    om_store.flush(agree=True)
+    b_store.flush(agree=True)
+    val_store.flush(agree=True)
     star_np = (
         np.ones(nq, dtype=np.int64) if q_star is None
         else np.asarray(q_star, dtype=np.int64).reshape(-1)
@@ -2387,7 +2506,7 @@ def finalize_host_staged_gn_ppm_fit(
             if p_rows.shape != (nq,):
                 raise ValueError(
                     "GN tail policy q_neg_index extent must equal flat q extent; "
-                    f"got {p_rows.shape} for shape={Omega_host.shape}."
+                    f"got {p_rows.shape} for shape={om_store.shape}."
                 )
             p_perm = None
         else:
@@ -2397,7 +2516,7 @@ def finalize_host_staged_gn_ppm_fit(
         tail_records: list[dict] = [{} for _ in range(nq)]
         with timing.section("gn_ppm.fit.tail_mask"):
             binfo = _host_radix_tail_boundaries(
-                Omega_host, valid_host, star_np,
+                om_store, val_store, star_np,
                 tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
                 workers=workers,
                 chunk_bytes=_chunk_bytes,
@@ -2427,15 +2546,12 @@ def finalize_host_staged_gn_ppm_fit(
 
                 def _build_flags_1q(q_idx: int) -> tuple[dict, dict]:
                     """Build candidate tail flags AND capture central min/max + sparse candidates in ONE scan."""
-                    om_slot = Omega_host.q_shards[q_idx]
-                    val_slot = valid_host.q_shards[q_idx]
+                    om_slot = om_store.get_host(q_idx, agree=True)
+                    val_slot = val_store.get_host(q_idx, agree=True)
                     out_f: dict = {}
                     out_info: dict = {}
                     for dev, om_buf in om_slot.items():
-                        om_raw = np.asarray(om_buf, dtype=np.float64)
-                        if not om_raw.flags.c_contiguous:
-                            om_raw = np.ascontiguousarray(om_raw)
-                        om_2d = om_raw[0]
+                        om_2d = _as_c_contiguous_f64(om_buf)[0]
                         val_2d = np.asarray(val_slot[dev], dtype=bool)[0]
                         m_loc, n_loc = int(om_2d.shape[0]), int(om_2d.shape[1])
                         flags_3d = np.zeros((1, m_loc, n_loc), dtype=np.uint8, order="C")
@@ -2573,100 +2689,126 @@ def finalize_host_staged_gn_ppm_fit(
                         p_perm is None
                         and bool(np.array_equal(p_rows[p_rows], np.arange(nq, dtype=np.int32)))
                     )
-                    if is_involution:
-                        for q in range(nq):
-                            mq = int(p_rows[q])
-                            if mq < q:
-                                continue
-                            fq, info_q = _build_flags_1q(q)
-                            if mq == q:
-                                fmq, info_mq = fq, info_q
-                            else:
-                                fmq, info_mq = _build_flags_1q(mq)
-                            inter = _orbit_interior_1q_host_or_stream(
-                                fq, fmq, is_self=(mq == q), perm=None,
-                                xy_mesh=xy_mesh, sharding_3d=Omega_host.sharding, n_mu=n_mu,
-                            )
-                            _absorb_q(q, inter, info_q)
-                            if mq != q:
-                                _absorb_q(mq, inter, info_mq)
-                            del fq, fmq, info_q, info_mq, inter
-                    else:
-                        for q in range(nq):
-                            mq = int(p_rows[q])
-                            perm_q = None if p_perm is None else p_perm[q]
-                            fq, info_q = _build_flags_1q(q)
-                            if mq == q:
-                                fmq = fq
-                            else:
-                                fmq, _ = _build_flags_1q(mq)
-                            inter = _orbit_interior_1q_host_or_stream(
-                                fq, fmq, is_self=(mq == q), perm=perm_q,
-                                xy_mesh=xy_mesh, sharding_3d=Omega_host.sharding, n_mu=n_mu,
-                            )
-                            _absorb_q(q, inter, info_q)
-                            del fq, fmq, info_q, inter
+                    q_order = [q for q in range(nq) if (not is_involution) or int(p_rows[q]) >= q]
+                    if q_order:
+                        om_store.prefetch(q_order[0])
+                        val_store.prefetch(q_order[0])
+                    for idx_q, q in enumerate(q_order):
+                        mq = int(p_rows[q])
+                        perm_q = None if p_perm is None else p_perm[q]
+                        fq, info_q = _build_flags_1q(q)
+                        fmq, info_mq = (fq, info_q) if mq == q else _build_flags_1q(mq)
+                        if idx_q + 1 < len(q_order):
+                            om_store.prefetch(q_order[idx_q + 1])
+                            val_store.prefetch(q_order[idx_q + 1])
+                        inter = _orbit_interior_1q_host_or_stream(
+                            fq, fmq, is_self=(mq == q), perm=perm_q,
+                            xy_mesh=xy_mesh, sharding_3d=om_store.sharding, n_mu=n_mu,
+                        )
+                        _absorb_q(q, inter, info_q)
+                        if is_involution and mq != q:
+                            _absorb_q(mq, inter, info_mq)
+                        del fq, fmq, info_q, info_mq, inter
                 else:
                     # Opaque custom q_partner callable fallback: zero Omega/valid GPU restore,
                     # evaluates bool-only lower and upper masks sequentially (0.0625 * QM each).
-                    sh_3d = Omega_host.sharding
-                    built_all = [_build_flags_1q(q) for q in range(nq)]
-                    cand_all = [b[0] for b in built_all]
-                    info_all = [b[1] for b in built_all]
-                    del built_all
+                    sh_3d = om_store.sharding
+                    mask_tier = "disk" if om_store.tier == "disk" else "host"
+                    if nq > 0:
+                        om_store.prefetch(0)
+                        val_store.prefetch(0)
+                    cand_all: list[dict] = []
+                    info_all: list[dict | None] = []
+                    for q in range(nq):
+                        fq, info_q = _build_flags_1q(q)
+                        if q + 1 < nq:
+                            om_store.prefetch(q + 1)
+                            val_store.prefetch(q + 1)
+                        cand_all.append(fq)
+                        info_all.append(info_q)
 
-                    def _run_bit_mask(bit_val: int) -> dict:
-                        sp_b = collectives.allocate_q_host_spill(Omega_host.shape, bool, sh_3d)
-                        for q in range(nq):
-                            slot_b = {}
-                            for d, a in cand_all[q].items():
-                                m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
-                                dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
-                                rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
-                                par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+                    def _run_bit_mask(bit_val: int):
+                        sp_b_store = q_store.allocate_q_store(
+                            om_store.shape, bool, sh_3d,
+                            tier=mask_tier,
+                            scratch_dir=om_store.scratch_dir,
+                            tag=f"gn_ppm_tail_bit{bit_val}",
+                        )
+                        try:
+                            for q in range(nq):
+                                slot_b = {}
+                                for d, a in cand_all[q].items():
+                                    m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
+                                    dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
+                                    rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                                    par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
 
-                                def _extract_bit(r0: int, r1: int, _src=a[0], _dst=dst_b[0], _bv=bit_val):
-                                    np.not_equal(_src[r0:r1] & _bv, 0, out=_dst[r0:r1])
+                                    def _extract_bit(r0: int, r1: int, _src=a[0], _dst=dst_b[0], _bv=bit_val):
+                                        np.not_equal(_src[r0:r1] & _bv, 0, out=_dst[r0:r1])
 
-                                _map_host_chunks(_extract_bit, rngs_i, workers=workers, parallel=par_i)
-                                slot_b[d] = dst_b
-                            sp_b.q_shards[q] = slot_b
-                        m_dev = collectives.restore_q_host_spill_streaming(sp_b, consume=True)
+                                    _map_host_chunks(_extract_bit, rngs_i, workers=workers, parallel=par_i)
+                                    slot_b[d] = dst_b
+                                sp_b_store.put_host(q, slot_b)
+                            sp_b_store.flush(agree=True)
+                            m_dev = sp_b_store.materialize_device(consume=True)
+                        except BaseException:
+                            sp_b_store.release()
+                            raise
                         inter_dev = None
+                        out_store = None
                         try:
                             inter_dev = _orbit_interior_bool_full(
                                 m_dev, xy_mesh=xy_mesh, q_partner=q_partner,
                             )
-                            sp_out = collectives.spill_to_q_host(inter_dev, delete=True)
+                            out_store = q_store.allocate_q_store(
+                                om_store.shape, bool, sh_3d,
+                                tier=mask_tier,
+                                scratch_dir=om_store.scratch_dir,
+                                tag=f"gn_ppm_tail_inter{bit_val}",
+                            )
+                            out_store.put_device(0, inter_dev, delete=True)
                             inter_dev = None
-                            return sp_out
+                            out_store.flush(agree=True)
+                            return out_store
+                        except BaseException:
+                            if out_store is not None:
+                                out_store.release()
+                            raise
                         finally:
                             for _a in (inter_dev, m_dev):
                                 if isinstance(_a, jax.Array) and not _a.is_deleted():
                                     _a.delete()
 
-                    lo_spill = _run_bit_mask(1)
-                    hi_spill = _run_bit_mask(2)
-                    del cand_all
-                    for q in range(nq):
-                        inter_q = {}
-                        for d in lo_spill.q_shards[q]:
-                            lo_a = lo_spill.q_shards[q][d]
-                            hi_a = hi_spill.q_shards[q][d]
-                            m_loc_i, n_loc_i = int(lo_a.shape[1]), int(lo_a.shape[2])
-                            comb = np.empty((1, m_loc_i, n_loc_i), dtype=np.uint8, order="C")
-                            rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
-                            par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+                    lo_store = hi_store = None
+                    try:
+                        lo_store = _run_bit_mask(1)
+                        hi_store = _run_bit_mask(2)
+                        del cand_all
+                        for q, (lo_slot, hi_slot) in q_store.iter_q_store_slots(
+                            lo_store, hi_store, flush_in=True, agree=True,
+                        ):
+                            inter_q = {}
+                            for d, lo_a in lo_slot.items():
+                                hi_a = hi_slot[d]
+                                m_loc_i, n_loc_i = int(lo_a.shape[1]), int(lo_a.shape[2])
+                                comb = np.empty((1, m_loc_i, n_loc_i), dtype=np.uint8, order="C")
+                                rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                                par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
 
-                            def _comb_bits(r0: int, r1: int, _lo=lo_a[0], _hi=hi_a[0], _dst=comb[0]):
-                                _dst[r0:r1] = _lo[r0:r1].astype(np.uint8) | (_hi[r0:r1].astype(np.uint8) << 1)
+                                def _comb_bits(r0: int, r1: int, _lo=lo_a[0], _hi=hi_a[0], _dst=comb[0]):
+                                    _dst[r0:r1] = _lo[r0:r1].astype(np.uint8) | (_hi[r0:r1].astype(np.uint8) << 1)
 
-                            _map_host_chunks(_comb_bits, rngs_i, workers=workers, parallel=par_i)
-                            inter_q[d] = comb
-                        _absorb_q(q, inter_q, info_all[q])
-                        info_all[q] = None
-                        collectives.release_q_slice(lo_spill, q, q + 1)
-                        collectives.release_q_slice(hi_spill, q, q + 1)
+                                _map_host_chunks(_comb_bits, rngs_i, workers=workers, parallel=par_i)
+                                inter_q[d] = comb
+                            _absorb_q(q, inter_q, info_all[q])
+                            info_all[q] = None
+                            lo_store.release_slot(q, q + 1)
+                            hi_store.release_slot(q, q + 1)
+                    finally:
+                        if lo_store is not None:
+                            lo_store.release()
+                        if hi_store is not None:
+                            hi_store.release()
 
                 g_i = collectives.all_gather_processes(
                     np.asarray(
@@ -2720,21 +2862,27 @@ def finalize_host_staged_gn_ppm_fit(
         if n_tail_low > 0 or n_tail_high > 0:
             with timing.section("gn_ppm.fit.tail_cpu_apply"):
                 anchor_f64 = np.float64(tail_anchor)
-                for q in range(nq):
+                dirty_local = np.asarray(
+                    [bool(tail_records[q]) for q in range(nq)], dtype=np.uint8,
+                )
+                dirty_global = np.any(
+                    collectives.all_gather_processes(dirty_local), axis=0,
+                )
+                dirty_qs = [q for q in range(nq) if bool(dirty_global[q])]
+                need_all_ranks_put = (om_store.tier == "device" or b_store.tier == "device")
+                for q, (om_slot, b_slot) in q_store.iter_q_store_slots(
+                    om_store, b_store, q_indices=dirty_qs, flush_in=True, agree=True,
+                ):
                     rec = tail_records[q]
-                    if not rec:
+                    if not rec and not need_all_ranks_put:
                         continue
-                    om_slot = Omega_host.q_shards[q]
-                    b_slot = B_host.q_shards[q]
+                    om_out_slot = dict(om_slot)
+                    b_out_slot = dict(b_slot)
                     for dev, sel in rec.items():
-                        om_buf = om_slot[dev]
-                        b_buf = b_slot[dev]
-                        if not om_buf.flags.writeable:
-                            om_buf = np.array(om_buf, copy=True, order="C")
-                            om_slot[dev] = om_buf
-                        if not b_buf.flags.writeable:
-                            b_buf = np.array(b_buf, copy=True, order="C")
-                            b_slot[dev] = b_buf
+                        om_buf = _ensure_writable_c(om_out_slot[dev])
+                        b_buf = _ensure_writable_c(b_out_slot[dev])
+                        om_out_slot[dev] = om_buf
+                        b_out_slot[dev] = b_buf
                         if sel.dtype == bool:
                             m_loc_i, n_loc_i = int(om_buf.shape[1]), int(om_buf.shape[2])
                             rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 24, _chunk_bytes)
@@ -2753,24 +2901,20 @@ def finalize_host_staged_gn_ppm_fit(
                             _map_host_chunks(_apply_bool_chunk, rngs_i, workers=workers, parallel=par_i)
                         else:
                             nz = sel
-                            if om_buf.flags.c_contiguous and b_buf.flags.c_contiguous:
-                                om_flat = om_buf.reshape(-1)
-                                b_flat = b_buf.reshape(-1)
-                                scale = anchor_f64 / np.asarray(om_flat[nz], dtype=np.float64)
-                                b_flat[nz] *= scale
-                                om_flat[nz] = anchor_f64
-                            else:
-                                mask_b = np.zeros(om_buf.size, dtype=bool)
-                                mask_b[nz] = True
-                                mask_b = mask_b.reshape(om_buf.shape)
-                                scale = anchor_f64 / np.asarray(om_buf[mask_b], dtype=np.float64)
-                                b_buf[mask_b] *= scale
-                                om_buf[mask_b] = anchor_f64
+                            om_flat = om_buf.reshape(-1)
+                            b_flat = b_buf.reshape(-1)
+                            scale = anchor_f64 / np.asarray(om_flat[nz], dtype=np.float64)
+                            b_flat[nz] *= scale
+                            om_flat[nz] = anchor_f64
+                    om_store.put_host(q, om_out_slot)
+                    b_store.put_host(q, b_out_slot)
+                om_store.flush(agree=True)
+                b_store.flush(agree=True)
 
     if ordered and a_odd_host is not None:
         with timing.section("gn_ppm.fit.b_odd_cpu"):
             B_odd_host, odd_even_residue_ratio = _inplace_b_odd_cpu_host(
-                a_odd_host, Omega_host, B_host,
+                a_odd_host, om_store, b_store,
                 z_probe=z_probe, workers=workers, chunk_bytes=_chunk_bytes,
             )
 
@@ -2782,7 +2926,12 @@ def finalize_host_staged_gn_ppm_fit(
         tail_anchor_omega=tail_anchor,
         odd_even_residue_ratio=odd_even_residue_ratio,
     )
-    return Omega_host, B_host, B_odd_host, stats
+    return (
+        _unwrap_store_like(Omega_host, om_store),
+        _unwrap_store_like(B_host, b_store),
+        B_odd_host,
+        stats,
+    )
 
 
 def solve_laplace_minimax_interval(
