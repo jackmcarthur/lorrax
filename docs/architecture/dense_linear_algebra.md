@@ -18,7 +18,7 @@ donation & LU block sizing, 3-leg portability, and per-stage plans. Caller APIs:
 | Resident-factor Gram (`b diag(w) c†`) | `batch_gram` | `distrib_la._panel_matmul` | Batch `P(('x','y'),None,...)` → face `P(None,'x','y')` | Zero factor exchange; device active-range kernel on GPU |
 | Flattened-mesh projection & Gram | `project_out`, `column_norms`, `replicated_gram` | `distrib_la._column_panels` | Column face `P(None,None,flat)`; row slab `P(flat,None)` | In-place column-panel MGS (`Y` donated); `ordered_psum` Gram |
 | Face ↔ batch / slab reshards | `_face_to_batch`, `_face_to_batch_pair`, `reshard_rounds_call`, `_reindex_sharded_axis` | `distrib_la._batch_reshard`, `common.staged_reshard` | `P(None,'x','y')` ↔ `P(('x','y'),None,None)` or `P(None,('x','y'),None)` | Single `all_to_all` each way; 1-stage pipelined `lax.scan` for multi-round stacks |
-| Tall-skinny QR & low-rank subspace eigh | `chol_qr2`, `batched_chol_qr2`, `distributed_chol_qr2`, `batched_gram_right_svd`, `batched_hermitian_subspace_eigh` | `distrib_la.chol_qr` | Local `(..., m, n)` or `shard_map` row blocks | Two-pass CholQR2 with Householder/TSQR fallback; $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$ |
+| Tall-skinny QR & low-rank subspace eigh | `chol_qr2`, `batched_chol_qr2`, `distributed_chol_qr2`, `face_chol_qr2`, `batched_gram_right_svd`, `batched_hermitian_subspace_eigh` | `distrib_la.chol_qr` | Local `(..., m, n)`, row blocks, or 2-D face `P(None,'x','y')` | Two-pass CholQR2 + Shifted-CholQR3 ($\kappa \le 10^{12}$) with Householder/TSQR/rank-0 `eigh` fallback; $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$ |
 | Inverse square root of near-identity metric | `_metric_inverse_root` | `gw.tangential_reduction` | Face `P(None,'x','y')` | Coupled Newton–Schulz (3 `panel_matmul`s/step); static trip count |
 | Deck layout resolution | `resolve_linalg` → `LinalgResolution` | `gw.gw_config` | `linalg = local \| distributed \| auto` | Single deck key governing every dense-solve stage |
 
@@ -196,3 +196,91 @@ round-off ($\kappa\varepsilon$). Platform legs come from `lxkit.device_vendor`
 payloads. For a complete worked CrI₃ 24×24 `P = 64` byte budget across CC/TT/CT
 pencils, route-(c) eigh stacks, and `panel_matmul` stages, see
 [bispinor tangential W §8](bispinor_tangential_w.md#sector-byte-budget).
+
+## 6 Dense-LA Meta & Algorithmic Doctrine {#dense-la-meta}
+
+Full $O(N^3)$ distributed eigensolves (`cuSOLVERMp`/`ELPA`/`ScaLAPACK`) and
+general LU factorizations are **last resorts**, never defaults. Before adding or
+modifying any dense linear algebra in GW, BSE, bandstructure, ISDF, or solvers,
+apply these seven rules in order:
+
+1. **Never use `eigh` purely for orthonormalization:** use 2-pass CholQR2 with
+   Shifted-CholQR3 (`s = 11(n + \ell)\varepsilon\,\mathrm{tr}(G_1)`) for
+   $\kappa \le 10^{11}$ (`distrib_la.batched_chol_qr2`, `distributed_chol_qr2`,
+   `face_chol_qr2`), falling back to rank-revealing `eigh` or TSQR *only* when
+   Cholesky fails on genuine rank deficiency.
+2. **Never run full $O(N^3)$ `eigh` when only $k \ll N$ leading modes or a
+   norm bound are needed:**
+   - **Spectral norm / passivity bounds** ($\lVert A \rVert_2$, $\lambda_{\max}/\lambda_{\min}$):
+     use matrix-free Lanczos ($O(20\,N^2)$, zero $N \times N$ materialization),
+     never full `eigh` with discarded eigenvectors.
+   - **Top-$k$ Hermitian / SVD directions** ($k \ll N$): use self-certified
+     subspace iteration / rSVD (`batched_hermitian_subspace_eigh`,
+     `_leading_subspace_face_kernel`, `_rsvd_face_*`) with **flop-breakeven**
+     iteration caps, **per-row** exact fallback (never discard $B - 1$ converged
+     rows when 1 row fails), and **orthogonal-complement zero-action
+     certification** whenever rank-revealing fallback drops columns (prevents
+     silent mode loss on multi-scale / $q = \Gamma$ head–body spectra).
+3. **Never form dense $N \times N$ outer products $O O^\dagger$ or $R R^\dagger$
+   from tall-skinny panels $O, R \in \mathbb{C}^{N \times r}$ ($r \ll N$):**
+   work in the thin $r \times r$ basis ($O^\dagger O$ for scale; thin QR
+   $R = Q_r R_r$ + $r \times r$ `eigh(R_r R_r^\dagger)` $\to U = Q_r W$ for
+   exact $10^{-15}$-orthonormal left singular vectors without $1/\sqrt{\lambda}$
+   division).
+4. **Never factor the same operator twice across stages:** when a stage already
+   diagonalizes $V_q$ or $C_q$, emit every needed power ($V_q^{1/2}$ **and**
+   $V_q^{-1/2}$ via `cache_inv=True` in `_bank_coulomb.py`) or reuse cached
+   factors before discarding `(vectors, lam)`, staying within the same peak HBM
+   via host/disk `QStore` staging.
+5. **Exploit structure — Cholesky & rational shifts over general `solve_lu` /
+   full `eigh`:**
+   - Strictly HPD/SPD systems (e.g. imaginary-axis Dyson $I - X \succeq I$,
+     SPD active-set quadratic subproblems in `distrib_la.nonnegative`) prefer
+     Cholesky (`potrf + potrs`, half the flops, zero pivoting comm) with
+     automatic LU fallback on non-PD inputs.
+   - Smooth rational spectral filters $C^2(C^2 + \alpha^2 I)^{-1}$ (e.g.
+     `bse.vq_interp`) evaluate via one shifted linear solve
+     $(C + i\alpha I)X = C \Rightarrow \tfrac12(X + X^\dagger)$ instead of full
+     `eigh` + reconstruction GEMM.
+   - Well-conditioned polar factors ($\sigma_{\min} \ge 10^{-2}\sigma_{\max}$,
+     $\kappa \le 100$, e.g. Bloch overlaps in `distrib_la.polar`) use $n \times n$
+     `eigh(A^\dagger A)` ($8\times$ fewer flops, $4\times$ less HBM, $< 10^{-13}$
+     parity with Rayleigh refit + partial-isometry probe) and fall back to
+     $2n \times 2n$ Hermitian dilation on ill-conditioned inputs.
+6. **Batch small/medium solves in $B_q = k \cdot P$ waves (`staged_q_sweep` /
+   `ROUTE_BATCH_RESHARD`):** never serialize 1-$q$-at-a-time solves on
+   `one_device` leaving $P - 1$ GPUs idle when $B_q$ matrices fit device room.
+7. **Zero pinned device constants & strict SPMD consensus inside dense-LA JITs:**
+   construct `jnp.eye(ell)` and `jnp.arange(ell)` *inside* the traced function
+   (never outside `@jit` / `@lru_cache`, which pins 70–268 MiB per cache entry
+   and bloats StableHLO with hex constants); gather small replicated Grams via
+   leading `axis=0` `all_gather` (Rule 5.2B); and broadcast rank-`(0,0)`
+   local `cholesky`/`eigh` outputs and `pmin`-agree every loop/fallback predicate
+   across `('x', 'y')` so ranks never diverge.
+
+## 7. Shardy & Panel-Sharding Invariants {#shardy-invariants}
+
+JAX's Shardy partitioner enforces strict batching and sharding contracts that can
+pass single-`q` (`b == 1`) tests while crashing on multi-`q` (`b > 1`), magnetic,
+or higher-memory runs. Every distributed panel/LA kernel must satisfy all five
+invariants (mechanically enforced by `tools/lint/test_dense_la_and_shardy_lint.py`
+and `tests/stress/test_stress_services_la.py::test_stress_shardy_batch_layout_and_dtype_matrix`):
+
+1. **Explicit batch broadcasting before `lax.linalg` / `tri_solve_local`:**
+   never pass a size-1 leading operand (e.g. `jnp.eye(ell)[None]`) against a
+   `(b, ell, ell)` operand into `triangular_solve` / `tri_solve_local` — always
+   `jnp.broadcast_to(eye_ell, g.shape)` (Rule LA-1B).
+2. **All left-side lower triangular solves route through `distrib_la.tri_solve_local`:**
+   never invoke raw `jax.lax.linalg.triangular_solve(..., left_side=True, lower=True)`
+   outside `local_lu.py` (Rule LA-1A; guards ROCm's `> 2^31`-byte `trsm` bug).
+3. **Explicit `out_shardings=` on `@distrib_la.cuda_lhs_jit` / `@jax.jit` wrappers:**
+   never rely on XLA/Shardy to preserve `P(None, 'x', 'y')` across plain `@jit`
+   wrappers without `out_shardings=` (Rule LA-2).
+4. **Zero pinned `jnp.eye` / `jnp.arange` outside traced functions in `@lru_cache`:**
+   build identity/index arrays inside the traced body so cache entries never pin
+   HBM or emit hex constants into StableHLO (Rule LA-3).
+5. **Mandatory `{b=1, b>1, ragged real_rows<b} × {3D, 4D} × {float64, complex128} × {face, batch}` testing:**
+   every new or modified panel/sharded LA primitive must preserve exact output
+   `NamedSharding` and pass Shardy lowering across all combinations in the
+   stress matrix, with rank-`(0,0)` broadcast / `pmin` consensus on every host
+   or control-flow branch.

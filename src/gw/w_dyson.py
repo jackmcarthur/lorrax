@@ -2,6 +2,7 @@
 from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
+import math
 import sys
 from functools import lru_cache, partial
 
@@ -30,6 +31,62 @@ _w_solve_cache: dict = {}
 # Shared symmetric-H Dyson primitives & unified W solve (local / distributed)
 # ============================================================================
 
+def solve_local_hpd_or_lu(a, b):
+    """Solve ``a @ x = b`` locally via HPD Cholesky when Hermitian-PD, else exact LU.
+
+    Checks Hermiticity in ``O(n^2)`` first (fused reduction, zero extra matrix
+    buffer) so non-Hermitian real-axis / complex-frequency Dyson operators
+    (``Re(z) != 0``) skip Cholesky completely and incur zero wasted ``O(n^3)``
+    work or extra HBM.  Static (``z = 0``) and pure imaginary-axis (``z = i w``)
+    symmetric-root Dyson operators ``I - pref * H chi0 H >= I`` are strictly HPD
+    and run ``cholesky`` + 2x ``tri_solve_local`` (~2x fewer flops, zero
+    pivoting), with automatic ``lax.cond`` fallback to ``solve_local`` (LU) on
+    indefinite or near-singular Hermitian inputs.
+    """
+    from distrib_la import solve_local, tri_solve_local
+
+    if a.dtype != b.dtype:
+        dt = jnp.result_type(a, b)
+        a = a.astype(dt)
+        b = b.astype(dt)
+    n = int(a.shape[-1])
+    real_dtype = a.real.dtype
+    eps = float(jnp.finfo(real_dtype).eps)
+    a_scale = jnp.max(jnp.abs(a), axis=(-2, -1))
+    herm_err = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))), axis=(-2, -1))
+    tol = (16.0 * math.sqrt(float(max(1, n))) * eps) * a_scale
+    is_herm = jnp.all(jnp.isfinite(a_scale) & (a_scale > 0.0) & (herm_err <= tol))
+    is_complex = bool(jnp.iscomplexobj(a))
+
+    def _try_hpd(_):
+        a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
+        chol = jnp.linalg.cholesky(a_h)
+        diag_l = jnp.real(jnp.diagonal(chol, axis1=-2, axis2=-1))
+        min_diag = (
+            jnp.asarray(1e-10, dtype=real_dtype)
+            * jnp.sqrt(a_scale)[..., None]
+        )
+        chol_ok = jnp.all(jnp.isfinite(chol)) & jnp.all(diag_l > min_diag)
+
+        def _tri(_):
+            y = tri_solve_local(chol, b, transpose=False, conjugate=False)
+            return tri_solve_local(chol, y, transpose=True, conjugate=is_complex)
+
+        return jax.lax.cond(
+            chol_ok,
+            _tri,
+            lambda _: solve_local(a, b),
+            operand=None,
+        )
+
+    return jax.lax.cond(
+        is_herm,
+        _try_hpd,
+        lambda _: solve_local(a, b),
+        operand=None,
+    )
+
+
 def dyson_sym_wc(h, chi_raw, *, n: int, pref, mm, solve, eye=None):
     """Symmetric-root Dyson correlation ``W_c = H (I - X)^-1 X H``, ``X = pref * H chi H``.
 
@@ -41,10 +98,14 @@ def dyson_sym_wc(h, chi_raw, *, n: int, pref, mm, solve, eye=None):
     return mm(mm(h, solve(ident - x, x)), h)
 
 
-def dyson_sym_pair(h, chi_raw, dchi_raw, *, n: int, pref, mm, solve, eye=None):
-    """``(W_c, dW_c/ds = W (pref dchi) W)`` with ``W = W_c + H H``."""
+def dyson_sym_pair(h, chi_raw, dchi_raw, *, n: int, pref, mm, solve, eye=None, v=None):
+    """``(W_c, dW_c/ds = W (pref dchi) W)`` with ``W = W_c + V`` (``V = H H``).
+
+    Passing precomputed ``v = H @ H`` skips recomputing ``mm(h, h)`` on every
+    frequency sample without altering the default signature or HBM footprint.
+    """
     wc = dyson_sym_wc(h, chi_raw, n=n, pref=pref, mm=mm, solve=solve, eye=eye)
-    w = wc + mm(h, h)
+    w = wc + (mm(h, h) if v is None else v)
     return wc, mm(mm(w, pref * dchi_raw), w)
 
 
@@ -179,12 +240,10 @@ def _fused_batch_sym_dyson_program(
 
     Replaces 7 distributed SUMMA ``panel_matmul`` calls + resharded LU solve with
     ONE fused ``all_to_all`` over ``('x', 'y')``, rank-local ``dyson_sym_wc`` /
-    ``dyson_sym_pair`` (using ``jnp.matmul`` + ``distrib_la.solve_local``), and
+    ``dyson_sym_pair`` (using ``jnp.matmul`` + :func:`solve_local_hpd_or_lu`), and
     ONE fused return ``all_to_all`` (or zero return collective when
     ``output_layout == 'batch'``).
     """
-    from distrib_la import solve_local
-
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     p_size = px * py
     face_spec = P(None, "x", "y")
@@ -243,12 +302,12 @@ def _fused_batch_sym_dyson_program(
         if has_dchi:
             wc_loc, dwc_loc = dyson_sym_pair(
                 mats[0], mats[1], mats[2],
-                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
             )
             return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
         wc_loc = dyson_sym_wc(
             mats[0], mats[1],
-            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
         )
         return _to_face((wc_loc,))[0] if on_face else wc_loc
 
@@ -341,6 +400,18 @@ def _sym_dyson_add_hh_1q_program(
 
 
 @lru_cache(maxsize=32)
+def _sym_dyson_add_v_1q_program(mesh_xy: Mesh, donate_v: bool = False):
+    """Compute ``W = W_c + V`` elementwise on ``P(None, 'x', 'y')`` (skips ``H @ H``)."""
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @partial(jax.jit, donate_argnums=(1,) if donate_v else (), out_shardings=nat)
+    def _add_v(wc_1q, v_1q):
+        return wc_1q + v_1q
+
+    return _add_v
+
+
+@lru_cache(maxsize=32)
 def _sym_dyson_slope_1q_program(
     mesh_xy: Mesh, n_ext: int, donate_w: bool = True, donate_dchi: bool = True,
     batch_width: int = 1,
@@ -372,16 +443,29 @@ def dyson_sym_slope_1q(
     mesh_xy: Mesh,
     donate_dchi: bool = True,
     consume_h: bool = False,
+    v_1q=None,
+    donate_v: bool = False,
 ):
-    """1-q symmetric slope ``dW_c/ds = (W_c + H H) (pref dchi) (W_c + H H)`` at ``<= 3M``."""
+    """1-q symmetric slope ``dW_c/ds = (W_c + V) (pref dchi) (W_c + V)`` at ``<= 3M``.
+
+    When precomputed ``v_1q = H @ H`` is supplied, adds ``W_c + v_1q`` elementwise
+    and skips the ``panel_matmul(h_1q, h_1q)`` GEMM completely.
+    """
     from common import collectives
 
     n_ext = int(n)
     rep0 = NamedSharding(mesh_xy, P())
     pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
-    w_1q = _sym_dyson_add_hh_1q_program(mesh_xy, n_ext, consume_h=bool(consume_h))(h_1q, wc_1q)
-    if consume_h and w_1q is not h_1q:
-        collectives.release_host_spill(h_1q)
+    if v_1q is not None:
+        w_1q = _sym_dyson_add_v_1q_program(mesh_xy, donate_v=bool(donate_v))(wc_1q, v_1q)
+        if donate_v and w_1q is not v_1q:
+            collectives.release_host_spill(v_1q)
+        if consume_h and h_1q is not None and w_1q is not h_1q:
+            collectives.release_host_spill(h_1q)
+    else:
+        w_1q = _sym_dyson_add_hh_1q_program(mesh_xy, n_ext, consume_h=bool(consume_h))(h_1q, wc_1q)
+        if consume_h and w_1q is not h_1q:
+            collectives.release_host_spill(h_1q)
     try:
         dwc = _sym_dyson_slope_1q_program(
             mesh_xy, n_ext, donate_w=True, donate_dchi=bool(donate_dchi),
@@ -407,12 +491,15 @@ def dyson_sym_1q_donated(
     mesh_xy: Mesh,
     dchi_1q=None,
     dchi_1q_fn=None,
+    v_1q=None,
+    v_1q_fn=None,
     backend: str = "auto",
     batched_route: str = "auto",
     room: int | None = None,
     lu_plan=None,
     donate_chi: bool = True,
     donate_dchi: bool = True,
+    donate_v: bool | None = None,
     consume_h: bool = False,
     post_chunk_room: bool = True,
     room_bytes: int | None = None,
@@ -421,8 +508,10 @@ def dyson_sym_1q_donated(
     """Donated 1-q symmetric Dyson ``W_c`` (and optional ``dW_c/ds``) sharing cuSOLVERMp LU.
 
     Peak HBM during LU is ``3M + lu_ws`` on CUDA (``H`` + donated ``(A, B)``;
-    ``dchi_1q_fn`` defers loading ``dchi`` until after ``W_c`` finishes), with
-    safe fallback on ROCm/CPU/native/``batch_reshard`` via ``distrib_la.Plan.batched(..., donate=True)``.
+    ``dchi_1q_fn`` and optional ``v_1q_fn`` defer loading ``dchi`` / ``V = H @ H``
+    until after ``W_c`` finishes, preserving ``<= 3M`` HBM while skipping the
+    ``H @ H`` GEMM), with safe fallback on ROCm/CPU/native/``batch_reshard`` via
+    ``distrib_la.Plan.batched(..., donate=True)``.
     """
     from common import collectives
     from distrib_la import Plan as _DlaPlan, ROUTE_BATCH_RESHARD, plan as linalg_plan
@@ -454,11 +543,13 @@ def dyson_sym_1q_donated(
     rep0 = NamedSharding(mesh_xy, P())
     pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
     need_slope = (dchi_1q is not None) or (dchi_1q_fn is not None)
+    has_v = (v_1q is not None) or (v_1q_fn is not None)
     _batched_route_override = (
         ROUTE_BATCH_RESHARD if (isinstance(p, _DlaPlan) and p.is_native) else None
     )
 
-    A_c = B_c = Y_c = wc_1q = w_1q = dchi_cur = dwc_1q = None
+    A_c = B_c = Y_c = wc_1q = w_1q = v_cur = dchi_cur = dwc_1q = None
+    owns_v = (v_1q_fn is not None) if donate_v is None else bool(donate_v)
     try:
         A_c, B_c = _sym_dyson_prep_1q_program(
             mesh_xy, n_ext, donate_chi=bool(donate_chi),
@@ -479,7 +570,7 @@ def dyson_sym_1q_donated(
         if wc_1q is not Y_c:
             collectives.release_host_spill(Y_c)
         Y_c = None
-        if consume_h and not need_slope and wc_1q is not h_1q:
+        if consume_h and (not need_slope or has_v) and wc_1q is not h_1q:
             collectives.release_host_spill(h_1q)
         if not need_slope:
             out = wc_1q
@@ -487,11 +578,18 @@ def dyson_sym_1q_donated(
                 jax.block_until_ready(out)
             return out
 
-        w_1q = _sym_dyson_add_hh_1q_program(
-            mesh_xy, n_ext, consume_h=bool(consume_h),
-        )(h_1q, wc_1q)
-        if consume_h and w_1q is not h_1q:
-            collectives.release_host_spill(h_1q)
+        if has_v:
+            v_cur = v_1q_fn() if v_1q_fn is not None else v_1q
+            w_1q = _sym_dyson_add_v_1q_program(mesh_xy, donate_v=owns_v)(wc_1q, v_cur)
+            if owns_v and w_1q is not v_cur:
+                collectives.release_host_spill(v_cur)
+            v_cur = None
+        else:
+            w_1q = _sym_dyson_add_hh_1q_program(
+                mesh_xy, n_ext, consume_h=bool(consume_h),
+            )(h_1q, wc_1q)
+            if consume_h and w_1q is not h_1q:
+                collectives.release_host_spill(h_1q)
         dchi_cur = dchi_1q_fn() if dchi_1q_fn is not None else dchi_1q
         dwc_1q = _sym_dyson_slope_1q_program(
             mesh_xy, n_ext, donate_w=True, donate_dchi=bool(donate_dchi),
@@ -508,6 +606,8 @@ def dyson_sym_1q_donated(
     except BaseException:
         for _buf in (A_c, B_c, Y_c, wc_1q, w_1q, dwc_1q):
             collectives.release_host_spill(_buf)
+        if v_cur is not None and owns_v:
+            collectives.release_host_spill(v_cur)
         if dchi_cur is not None and (dchi_1q_fn is not None or donate_dchi):
             collectives.release_host_spill(dchi_cur)
         raise

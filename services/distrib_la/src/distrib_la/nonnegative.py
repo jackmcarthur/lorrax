@@ -11,7 +11,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from lxkit import (device_put_process_local, device_put_process_local_cached,
                    memory, ordered_psum)
 from distrib_la._result_check import _DeferredContextJit, checked_program
-from distrib_la.local_lu import solve_local
+from distrib_la.local_lu import solve_local, tri_solve_local
 from distrib_la.plan import plan, _exchange, ensure_sharding
 from distrib_la.resolve import resolve_backend, mesh_platform
 from distrib_la.workspace import local_lu_workspace, lu_workspace_query, provider_contexts
@@ -23,6 +23,36 @@ _LOWER_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 #: which ``solve_nonnegative_quadratic`` routes to ``_local_fused`` on every
 #: platform (CUDA, ROCm, CPU) unless ``LORRAX_FORCE_DISTRIBUTED_LA`` is set.
 _LOCAL_FUSED_MAX_N = 64
+
+#: Minimum diagonal pivot accepted from Cholesky on unit-diagonal scaled SPD
+#: principal blocks before falling back to pivoted LU inside ``lax.cond``.
+_CHOL_DIAG_MIN = 1e-12
+
+
+def _solve_spd_local(system, rhs):
+    """Cholesky-first solve for unit-diagonal SPD ``system @ x = rhs`` with LU fallback.
+
+    Uses ``jnp.linalg.cholesky`` (1/3 n^3, zero pivoting) + ``tri_solve_local``
+    (ROCm >2^31-byte span safe) and falls back inside ``lax.cond`` to
+    :func:`solve_local` whenever Cholesky produces non-finite entries or a
+    near-singular diagonal pivot.
+    """
+    chol = jnp.linalg.cholesky(system)
+    chol_ok = (
+        jnp.all(jnp.isfinite(chol))
+        & jnp.all(jnp.diag(chol) > jnp.asarray(_CHOL_DIAG_MIN, dtype=system.dtype))
+    )
+
+    def _from_chol(_):
+        y = tri_solve_local(chol, rhs, transpose=False)
+        return tri_solve_local(chol, y, transpose=True)
+
+    return jax.lax.cond(
+        chol_ok,
+        _from_chol,
+        lambda _: solve_local(system, rhs),
+        operand=None,
+    )
 
 
 def _operand_sig(operands):
@@ -163,6 +193,47 @@ def _raw_batched_solve_lu(linear, mesh, n: int, one_tile: bool):
     return lambda a3, b3: linear.batched(a3, b3)
 
 
+def _raw_batched_solve_spd(linear, mesh, n: int, one_tile: bool):
+    """Cholesky-first trace-safe distributed SPD solve with automatic LU fallback.
+
+    On ``native2d`` (pure-JAX 2D blocked Cholesky + ``potrs``, which returns NaN
+    rather than throwing on non-PD blocks), factors ``L L^T = A`` with 2x fewer
+    flops and O(n/b) vs O(n) collectives, falling back inside ``lax.cond`` to
+    :func:`_raw_batched_solve_lu` if any entry of ``L`` is non-finite or near
+    singular.  Vendor FFI LU plans (``cusolvermp`` / ``scalapack``) remain on
+    ``solve_lu`` because ``cusolverMpPotrf`` aborts with an FFI error on
+    ``info != 0`` rather than returning NaN and carries separate workspace pricing.
+    """
+    raw_lu = _raw_batched_solve_lu(linear, mesh, n, one_tile)
+    if getattr(linear, "backend", None) != "native2d":
+        return raw_lu
+    from distrib_la._native2d import (
+        batched_distributed_potrs as native2d_potrs,
+        cholesky as native2d_cholesky,
+    )
+
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    replicated = NamedSharding(mesh, P())
+
+    def _solve_native2d_spd(a3, b3):
+        a3_sh = ensure_sharding(a3, face3)
+        b3_sh = ensure_sharding(b3, face3)
+        chol3 = native2d_cholesky(a3_sh, mesh=mesh)
+        chol_ok = jax.lax.with_sharding_constraint(
+            jnp.all(jnp.isfinite(chol3))
+            & jnp.all(jnp.diagonal(chol3, axis1=-2, axis2=-1) > jnp.asarray(_CHOL_DIAG_MIN, dtype=chol3.dtype)),
+            replicated,
+        )
+        return jax.lax.cond(
+            chol_ok,
+            lambda _: native2d_potrs(chol3, b3_sh, mesh=mesh),
+            lambda _: raw_lu(a3_sh, b3_sh),
+            operand=None,
+        )
+
+    return _solve_native2d_spd
+
+
 @lru_cache(maxsize=8)
 def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: bool = False):
     """Single cached active-set NNLS executable (``normalize -> while_loop -> finish``).
@@ -225,7 +296,7 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
                     system = jnp.where(free[:, None] & free[None, :], h, 0.0)
                     system = jnp.where(eye_mask & (~free[:, None]), jnp.ones((), h.dtype), system)
                     rhs = jnp.where(free, c, 0.0)
-                    z_new = solve_local(system, rhs)
+                    z_new = _solve_spd_local(system, rhs)
                     hz = h @ z_new
                     gradient = hz - c
                     xtol = 64 * n_logical * eps * jnp.maximum(tiny, jnp.max(jnp.abs(z_new)))
@@ -321,7 +392,7 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
         )
 
     face3 = NamedSharding(mesh, P(None, "x", "y"))
-    raw_solve = _raw_batched_solve_lu(linear, mesh, n, bool(one_tile))
+    raw_solve = _raw_batched_solve_spd(linear, mesh, n, bool(one_tile))
 
     def _dist_fused(a, b, maxiter_i32):
         idx_n = jnp.arange(n, dtype=jnp.int32)

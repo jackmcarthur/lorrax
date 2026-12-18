@@ -590,6 +590,7 @@ For any new distributed-physics code, in order:
 8. Under what conditions were performance claims measured? Record them. (#9)
 9. What artifacts could postdate their config? Stamp and assert. (#10)
 10. Does it clear all 10 systemic bug classes and all 31 AST lint suites (`bash tools/release_check.sh`)? ([#12](#systemic-bug-classes))
+11. Does any dense LA follow the [Dense-LA Meta](../architecture/dense_linear_algebra.md#dense-la-meta) (CholQR2/sCholQR3 over `eigh` orthonormalizers, Lanczos/subspace-eigh/thin-$r$ basis over full $O(N^3)$ `eigh`, Cholesky on HPD/SPD, single-pass $V^{\pm 1/2}$ caching, per-row fallback, zero pinned constants)?
 
 ## Refusal-gate rubric
 

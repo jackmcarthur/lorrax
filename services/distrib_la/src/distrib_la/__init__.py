@@ -232,6 +232,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "batch_layout": ("distrib_la._batch_reshard", "batch_layout"),
     "is_batch_layout": ("distrib_la._batch_reshard", "is_batch_layout"),
     "local_batch": ("distrib_la._batch_reshard", "local_batch"),
+    "all_ranks_agree": ("distrib_la._result_check", "_all_ranks"),
     "checked_local_eigh": ("distrib_la._result_check", "checked_local_eigh"),
     "checked_program": ("distrib_la._result_check", "checked_program"),
     "checked_shapes": ("distrib_la._result_check", "checked_shapes"),
@@ -255,6 +256,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "batched_hermitian_subspace_eigh": ("distrib_la.chol_qr", "batched_hermitian_subspace_eigh"),
     "chol_qr2": ("distrib_la.chol_qr", "chol_qr2"),
     "distributed_chol_qr2": ("distrib_la.chol_qr", "distributed_chol_qr2"),
+    "face_chol_qr2": ("distrib_la.chol_qr", "face_chol_qr2"),
     # distributed face Cholesky factor + repeated triangular solves
     "cholesky_factor": ("distrib_la._cholesky_face", "cholesky_factor"),
     "cholesky_handle_raw": ("distrib_la._cholesky_face", "cholesky_handle_raw"),
@@ -321,7 +323,7 @@ __all__ = [
     "record_routing_decision", "routing_decisions", "reset_routing_decisions",
     "eigh_rounds", "RoomExhausted", "room_class", "room_or_exhausted", "room_test",
     "new_stack_routes", "ensure_sharding", "DONATES",
-    "checked_local_eigh", "checked_program", "checked_shapes", "native_eigh_jacobi",
+    "all_ranks_agree", "checked_local_eigh", "checked_program", "checked_shapes", "native_eigh_jacobi",
     # native dense workspace queries (no allocation)
     "workspace_bytes_per_rank", "matmul_workspace_bytes_per_rank", "local_eigh_workspace", "local_lu_workspace", "eigh_stack_bytes", "eigh_stack_proposal", "resharded_eigh_scratch", "lu_workspace_bytes", "lu_workspace_model", "lu_workspace_query", "route_bytes", "staged_fits", "provider_contexts",
     "pricing_only", "record_traced_contexts", "ensure_traced_contexts",
@@ -354,7 +356,7 @@ __all__ = [
     "roundoff_tol", "ROUNDOFF_MARGIN",
     # backend-neutral batched and distributed 2-pass Cholesky-QR
     "chol_qr2", "batched_chol_qr2", "batched_gram_right_svd",
-    "batched_hermitian_subspace_eigh", "distributed_chol_qr2",
+    "batched_hermitian_subspace_eigh", "distributed_chol_qr2", "face_chol_qr2",
     # distributed face Cholesky factor + repeated triangular solves (potrf + potrs)
     "cholesky_factor", "cholesky_solve", "cholesky_workspace_bytes",
     "cholesky_handle_raw", "wrap_cholesky_handle", "resolve_cholesky_face_backend",

@@ -33,6 +33,15 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
 > 3. **One $\psi$ face, never two:** keep `1× psi_nmu` on square non-bispinor meshes and derive transposed slices on demand via `to_transpose_partner`.
 > 4. **Bounded strips (`<= 256–512 MiB`):** chunk all H2D/D2H transfers, WFN slabs, and collectives — never stage monolithic $N_q \cdot M$ or $N_G \cdot N_\mu$ slabs on GPU.
 > 5. **Square meshes (`P = p²`) & optional `zeta_q.h5`:** enforce perfect-square GPU grids and support `[gw] write_zeta_file = false` via embedded `W0_lr_bare` in `isdf_tensors_<N>.h5` (saving ~0.4–5 TB).
+>
+> **Dense Linear Algebra Meta ([`docs/architecture/dense_linear_algebra.md#dense-la-meta`](docs/architecture/dense_linear_algebra.md#dense-la-meta)):**
+> Treat full $O(N^3)$ distributed `eigh` and general `solve_lu` as last resorts:
+> (1) **Orthonormalization** uses CholQR2 / Shifted-CholQR3 (`distrib_la.batched_chol_qr2`, `distributed_chol_qr2`, `face_chol_qr2`), never `eigh` loops;
+> (2) **Norm bounds / passivity** use matrix-free Lanczos, **top-$k$ ($k \ll N$)** uses self-certified subspace-eigh/rSVD with flop-breakeven caps, **per-row** fallback, and orthogonal-complement zero-action certification (preventing silent mode loss on $q=\Gamma$ head–body spectra);
+> (3) **Tall-skinny outer products** ($O O^\dagger$, $R R^\dagger$) work in the thin $r \times r$ basis (zero $N \times N$ materialization);
+> (4) **Never factor the same operator twice** (emit $V^{1/2}$ & $V^{-1/2}$ together via staged `cache_inv=True`);
+> (5) **Exploit structure** (Cholesky on HPD/SPD with LU fallback, complex-shift solve for smooth Tikhonov filters, $n \times n$ `A^H A` polar fast path);
+> (6) **Shardy & SPMD safety ([`#shardy-invariants`](docs/architecture/dense_linear_algebra.md#shardy-invariants)):** never pin `jnp.eye`/`jnp.arange` outside `@jit`/`@lru_cache`, always `jnp.broadcast_to` size-1 `eye` before batched `tri_solve_local` (never raw left-side `triangular_solve`), pass explicit `out_shardings=` on `cuda_lhs_jit`, use leading `axis=0` `all_gather` + rank-`(0,0)` broadcast / `pmin` consensus across `("x","y")`, and verify `{b=1, b>1, ragged} × {3D, 4D} × {f64, c128} × {face, batch}` (*Guard:* `tools/lint/test_dense_la_and_shardy_lint.py`).
 
 1. **No single-threaded NumPy scans on large host spills**
    ([`#12.1`](docs/dev/QUALITY_PATTERNS.md#bug-class-1)) — compute stats, masks,
@@ -165,6 +174,7 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
 | Symmetry $k-q$ & trivial view | `SymMaps.kminq_column`, `SymMaps.trivial_view()` (`services/symmetry_maps/src/symmetry_maps/maps.py`) | Single owner for $(k-q)$ indexing and unreduced parent fallback |
 | Logical band-edge provenance | `BandSlices.b4_logical`, `Meta.b_id_4_user` (`b_id_4_{chi,sigma}_user`) | Never stamp mesh-padded `b4` into `ArtifactIdentity` or restart dicts (10D) |
 | Internal imports & shard placement | `lxkit.placement`, `common.collectives.put_local_device_shards` | Zero broken internal lazy imports/exports/`__all__` & zero raw `make_array_from_callback` slice-dict lookups (`test_internal_imports_and_callbacks_lint.py`, Rule 10M) |
+| Dense-LA orthonormalization & top-$k$ | `distrib_la.batched_chol_qr2`, `distributed_chol_qr2`, `face_chol_qr2`, `batched_hermitian_subspace_eigh` (`services/distrib_la/src/distrib_la/chol_qr.py`) | CholQR2 / Shifted-CholQR3 over `eigh` orthonormalizers; zero pinned `eye`/`arange` outside `@jit`; leading `axis=0` `all_gather` + rank-`(0,0)` consensus (`dense_linear_algebra.md#dense-la-meta`) |
 
 ## Read first (where things are)
 

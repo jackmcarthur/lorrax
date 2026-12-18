@@ -658,9 +658,10 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
     if previous is None:
         _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
         header["direct_extent"] = extent
+        est_cols = max(1, int(extent or 0), int(width or 0), int(live or 0))
         expected_bytes = (
             int(header["n_q_irr"]) * int(header["n_mu_logical"]) * int(components)
-            * max(1, int(extent or 1)) * 16
+            * est_cols * 16
         )
         with SlabIO(path, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
             _write_metadata(io, header)

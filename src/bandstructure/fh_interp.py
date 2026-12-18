@@ -2177,28 +2177,136 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
     return y @ transform
 
 
-def _batched_svqb(a, *, reduce_axis: str | None = None):
-    """Rank-local or row-sharded null-safe 2-pass panel SVQB replacing unblocked BLAS-2 ``geqr2`` QR.
+def _cholqr2_panel_or_svqb(blk, *, ref_scale=None, col_eps: float = 1.0e-14,
+                           eig_eps_1: float = 1.0e-13, eig_eps_2: float = 1.0e-12,
+                           reduce_axis: str | None = None,
+                           agree_axes: str | tuple[str, ...] | None = None,
+                           proj_fn=None):
+    """2-pass CholQR2 fast path per panel with exact ``_svqb_polar_pass`` fallback.
 
-    Uses FP64 Tensor-Core GEMMs (``Y^H Y`` and CGS2 panel deflation) plus tiny
-    panel ``distrib_la.eigh_local`` solves instead of ``vmap(jnp.linalg.qr)``.
+    Column-equilibrates active columns so panels spanning wide Ritz dynamic
+    ranges (e.g. ``1e-12``) stay well-conditioned in ``G1 = Y^H Y``, then runs
+    two Cholesky-QR passes (``L = cholesky(G)``, ``Q = X L^{-H}``) with zero
+    ``eigh_local`` calls and zero ``geqr2``/``geqrf`` launches.  When
+    ``reduce_axis``/``agree_axes`` is set, every predicate ``ok1``/``ok2`` is
+    explicitly ``lax.pmin``-agreed across ``agree_axes`` (default ``reduce_axis``)
+    so every rank selects the exact same CholQR2 vs Loewdin-polar gauge and
+    enters ``lax.cond`` synchronously.  Any rank-deficient, zero-padded, or
+    ill-conditioned panel falls back cleanly inside ``lax.cond`` to the exact
+    null-safe symmetric Loewdin SVQB pass, blending per-batch-element outputs
+    so each matrix stays independent of batch peers.
+    """
+    _agree = reduce_axis if agree_axes is None else agree_axes
+    herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
+    p_w = int(blk.shape[-1])
+    real_dtype = jnp.real(jnp.zeros((), dtype=blk.dtype)).dtype
+    eps_f = float(jnp.finfo(real_dtype).eps)
+    tol1 = min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p_w, 1) * eps_f)))
+    eye_p = jnp.eye(p_w, dtype=blk.dtype)
+
+    if reduce_axis is not None:
+        col_sq = jnp.sum(blk.real * blk.real + blk.imag * blk.imag, axis=-2)
+        col_norm = jnp.sqrt(ordered_psum(col_sq, reduce_axis))
+    else:
+        col_norm = jnp.linalg.norm(blk, axis=-2)
+    max_col = jnp.max(col_norm, axis=-1, keepdims=True)
+    scale = max_col if ref_scale is None else jnp.maximum(max_col, ref_scale)
+    col_cut = jnp.maximum(col_eps * scale, 1.0e-300)
+    col_active = col_norm > col_cut
+    all_cols_active = jnp.all(col_active, axis=-1)
+    inv_col = jnp.where(col_active, 1.0 / jnp.where(col_active, col_norm, 1.0), 0.0)
+    y = blk * inv_col[..., None, :]
+
+    # Pass 1: G1 = Y^H Y = L1 L1^H, Q1 = Y L1^{-H}.
+    g1 = herm(y) @ y
+    if reduce_axis is not None:
+        g1 = ordered_psum(g1, reduce_axis)
+    g1 = 0.5 * (g1 + herm(g1))
+    l1 = jnp.linalg.cholesky(g1)
+    d1 = jnp.real(jnp.diagonal(l1, axis1=-2, axis2=-1))
+    d1_max = jnp.max(d1, axis=-1)
+    d1_min = jnp.min(d1, axis=-1)
+    ok1 = (
+        all_cols_active
+        & jnp.all(jnp.isfinite(l1), axis=(-2, -1))
+        & (d1_max > 0.0)
+        & (d1_min > tol1 * d1_max)
+    )
+    if _agree is not None:
+        ok1 = lax.pmin(ok1.astype(jnp.int32), _agree) != 0
+    l1_safe = jnp.where(ok1[..., None, None], l1, eye_p)
+    q1 = lax.linalg.triangular_solve(
+        l1_safe, y, left_side=False, lower=True,
+        transpose_a=True, conjugate_a=True,
+    )
+    if proj_fn is not None:
+        q1 = proj_fn(q1)
+
+    # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
+    g2 = herm(q1) @ q1
+    if reduce_axis is not None:
+        g2 = ordered_psum(g2, reduce_axis)
+    g2 = 0.5 * (g2 + herm(g2))
+    l2 = jnp.linalg.cholesky(g2)
+    d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
+    d2_min = jnp.min(d2, axis=-1)
+    ortho_defect = jnp.max(jnp.abs(g2 - eye_p), axis=(-2, -1))
+    ok2 = (
+        ok1
+        & jnp.all(jnp.isfinite(l2), axis=(-2, -1))
+        & (d2_min > 0.5)
+        & (ortho_defect < 1.0e-2)
+    )
+    if _agree is not None:
+        ok2 = lax.pmin(ok2.astype(jnp.int32), _agree) != 0
+    l2_safe = jnp.where(ok2[..., None, None], l2, eye_p)
+    q2 = lax.linalg.triangular_solve(
+        l2_safe, q1, left_side=False, lower=True,
+        transpose_a=True, conjugate_a=True,
+    )
+
+    def _svqb_fallback(_):
+        q_fb = _svqb_polar_pass(
+            blk, normalize_cols=True, ref_scale=ref_scale,
+            col_eps=col_eps, eig_eps=eig_eps_1, reduce_axis=reduce_axis)
+        q_fb = _svqb_polar_pass(
+            q_fb, normalize_cols=False, eig_eps=eig_eps_2,
+            reduce_axis=reduce_axis)
+        if proj_fn is not None:
+            q_fb = proj_fn(q_fb)
+            q_fb = _svqb_polar_pass(
+                q_fb, normalize_cols=False, eig_eps=eig_eps_2,
+                reduce_axis=reduce_axis)
+        return jnp.where(ok2[..., None, None], q2, q_fb)
+
+    return lax.cond(jnp.all(ok2), lambda _: q2, _svqb_fallback, None)
+
+
+def _batched_svqb(a, *, reduce_axis: str | None = None,
+                  agree_axes: str | tuple[str, ...] | None = None):
+    """Rank-local or row-sharded null-safe 2-pass panel CholQR2/SVQB replacing unblocked ``geqr2`` QR.
+
+    Uses FP64 Tensor-Core GEMMs (``Y^H Y`` and CGS2 panel deflation) plus a
+    2-pass CholQR2 fast path (``cholesky`` + ``triangular_solve``, zero
+    ``eigh_local`` calls on well-conditioned panels) with automatic exact
+    ``lax.cond`` fallback to :func:`_svqb_polar_pass` on rank-deficient or
+    ill-conditioned panels (e.g. null guard or zero-padded trailing panels).
     Processes columns in at most 4 BLAS-3 panels in deterministic order (matching
     coarse-band / Ritz ordering so dominant modes deflate trailing panels before
     Gram squaring, resolving eigenvalue dynamic ranges down to ``1e-12``).
     Produces an exact rank-``r`` orthogonal projector ``Q^H Q = Pi_r`` (``I_b``
     when full rank) to ``~1e-15`` with zero ``NaN``/``Inf`` on rank-deficient
-    ``-(K @ X)`` blocks and canonical eigenvector phases across routes.
+    ``-(K @ X)`` blocks and canonical determinism across ``q-batched`` and
+    ``face`` routes.
     """
     b = int(a.shape[-1])
     if b == 0:
         return a
     panel_size = max(16, (b + 3) // 4)
     if b <= panel_size:
-        q1 = _svqb_polar_pass(
-            a, normalize_cols=True, col_eps=1.0e-14, eig_eps=1.0e-13,
-            reduce_axis=reduce_axis)
-        return _svqb_polar_pass(
-            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
+        return _cholqr2_panel_or_svqb(
+            a, col_eps=1.0e-14, eig_eps_1=1.0e-13, eig_eps_2=1.0e-12,
+            reduce_axis=reduce_axis, agree_axes=agree_axes)
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     if reduce_axis is not None:
         col_norm0 = jnp.sqrt(ordered_psum(
@@ -2220,8 +2328,7 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
     q_init = jnp.zeros_like(a_pad)
     col_axis = a_pad.ndim - 1
 
-    # Fold panels via lax.fori_loop instead of Python-unrolling 4x (cuts 11
-    # unrolled eigh_local calls inside top_block_eigh's while_loop down to 3).
+    # Fold panels via lax.fori_loop instead of Python-unrolling 4x.
     # Columns >= start of q_acc are identically zero, so _proj(q_acc, blk) is
     # mathematically identical to projecting onto panels[:p] (and a no-op at p=0).
     def _panel_body(p_idx, q_acc):
@@ -2229,14 +2336,11 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
         blk = jax.lax.dynamic_slice_in_dim(a_pad, start, panel_size, axis=col_axis)
         blk = _proj(q_acc, blk)
         blk = _proj(q_acc, blk)
-        q1 = _svqb_polar_pass(
-            blk, normalize_cols=True, ref_scale=ref_scale,
-            col_eps=1.0e-14, eig_eps=1.0e-13, reduce_axis=reduce_axis)
-        q_blk = _svqb_polar_pass(
-            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
-        q_blk = _proj(q_acc, q_blk)
-        q_blk = _svqb_polar_pass(
-            q_blk, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
+        q_blk = _cholqr2_panel_or_svqb(
+            blk, ref_scale=ref_scale, col_eps=1.0e-14, eig_eps_1=1.0e-13,
+            eig_eps_2=1.0e-12, reduce_axis=reduce_axis, agree_axes=agree_axes,
+            proj_fn=lambda x: _proj(q_acc, x),
+        )
         return jax.lax.dynamic_update_slice_in_dim(q_acc, q_blk, start, axis=col_axis)
 
     q_all = jax.lax.fori_loop(0, n_panels, _panel_body, q_init)
@@ -2286,7 +2390,7 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
 
             def step(carry):
                 it, raw_V, _X_prev, mu_prev, U_prev, _res_prev, _done = carry
-                X = _batched_svqb(raw_V, reduce_axis="y")
+                X = _batched_svqb(raw_V, reduce_axis="y", agree_axes=("x", "y"))
                 Y = _apply_neg_k(X)
 
                 def _power_branch(_):

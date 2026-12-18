@@ -272,15 +272,15 @@ def test_opt_b_subspace_face_bucket_sizing():
     mesh = _mesh2x2()
     # Production L6-scale widths on 40 GB GPU (budget ~34 GB)
     assert td._subspace_face_bucket(mesh, 11280, 705, room_bytes=34e9) == (705, 1058)
-    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) == (1410, 2116)
-    # 8x8 supercell scale (n=56000, w=3000 -> over capped at 768 -> ell=3768 <= 4096)
-    assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=34e9) == (3000, 3768)
+    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) == (1410, 1794)
+    # 8x8 supercell scale (n=56000, w=3000 -> over capped at 384 -> ell=3384 <= 4096)
+    assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=34e9) == (3000, 3384)
     # Below minimum N_mu -> None
     assert td._subspace_face_bucket(mesh, 512, 32, room_bytes=34e9) is None
     # ell >= n // 2 -> None
     assert td._subspace_face_bucket(mesh, 1024, 400, room_bytes=34e9) is None
-    # Tiny budget rejects large ell=2116 (71.6 MB > max(64 MiB, 5% of 100 MB))
-    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=100e6) is None
+    # Tiny budget rejects large ell=3384 (183 MB > max(64 MiB, 5% of 100 MB))
+    assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=100e6) is None
     # Rectangular mesh (px != py) must return None (panel_matmul requires square mesh)
     devs = np.asarray(jax.devices())
     if devs.size >= 2:
@@ -580,3 +580,175 @@ def test_opt_a_partial_cover_cache_inv_populates_hi_once(tmp_path, monkeypatch):
         collectives.release_host_spill(v_host)
         if not v_dev.is_deleted():
             v_dev.delete()
+
+
+def test_opt_c_face_chol_qr2_scholqr3_and_rsvd_distributed_zero_ortho_eigh(monkeypatch):
+    """face_chol_qr2 handles well-conditioned (CholQR2), kappa=1e9 (sCholQR3), and rank-deficient;
+    _rsvd_face_distributed calls eigh_plan.batched ONLY for 2*ell dilation (0 ortho eighs)."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    n, ell = 64, 16
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_no_fb(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=False, return_ok=True, shifted=True)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def _qr_with_fb(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)
+
+    rng = np.random.default_rng(4701)
+    u_base, _ = np.linalg.qr(rng.standard_normal((n, ell)) + 1j * rng.standard_normal((n, ell)))
+    v_base, _ = np.linalg.qr(rng.standard_normal((ell, ell)) + 1j * rng.standard_normal((ell, ell)))
+
+    # (a) Well-conditioned (kappa=10) AND ill-conditioned (kappa=1e9 -> sCholQR3) succeed with 0 eigh!
+    for kappa in (10.0, 1e9):
+        sv = np.geomspace(1.0, 1.0 / kappa, ell)
+        y_np = ((u_base * sv[None, :]) @ v_base.conj().T)[None]
+        q_dev, ok_dev = _qr_no_fb(device_put_process_local(y_np, face))
+        assert bool(jax.device_get(ok_dev)) is True, f"sCholQR3 failed at kappa={kappa}"
+        q_h = np.asarray(jax.device_get(q_dev))[0]
+        np.testing.assert_allclose(q_h.conj().T @ q_h, np.eye(ell), atol=1e-12)
+        # Span preservation: Q Q^H Y == Y
+        np.testing.assert_allclose(q_h @ (q_h.conj().T @ y_np[0]), y_np[0], rtol=1e-11, atol=1e-11)
+
+    # (b) Rank-deficient (rank=8 < ell=16) returns ok=False without fallback, and exact rank-8 with fallback
+    sv_rd = np.concatenate([np.geomspace(1.0, 0.1, 8), np.zeros(ell - 8)])
+    y_rd = ((u_base * sv_rd[None, :]) @ v_base.conj().T)[None]
+    _, ok_rd = _qr_no_fb(device_put_process_local(y_rd, face))
+    assert bool(jax.device_get(ok_rd)) is False
+    q_rd = np.asarray(jax.device_get(_qr_with_fb(device_put_process_local(y_rd, face))))[0]
+    gram_rd = q_rd.conj().T @ q_rd
+    eig_rd = np.sort(np.linalg.eigvalsh(gram_rd))
+    np.testing.assert_allclose(eig_rd[:ell - 8], 0.0, atol=1e-12)
+    np.testing.assert_allclose(eig_rd[ell - 8:], 1.0, atol=1e-12)
+
+    # (c) _rsvd_face_distributed runs ZERO ell x ell ortho eighs (only 2*ell dilation eigh)!
+    w_full = _make_decay_herm(n, seed=4702)
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="auto")
+    eigh_sizes: list[int] = []
+    plan_cls = type(eigh_plan)
+    orig_batched_fn = plan_cls.batched
+
+    def _spy_batched(self, a, *args, **kwargs):
+        eigh_sizes.append(int(a.shape[-1]))
+        return orig_batched_fn(self, a, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(plan_cls, "batched", _spy_batched)
+        s_d, v_d = td._rsvd_face_distributed(
+            device_put_process_local(w_full[None], face), mesh, n, ell, eigh_plan=eigh_plan, k_cert=8
+        )
+    assert all(sz == 2 * ell for sz in eigh_sizes) and len(eigh_sizes) >= 1, (
+        f"Expected ONLY 2*ell={2*ell} dilation eighs (0 ell={ell} ortho eighs), got {eigh_sizes}"
+    )
+    s_ref = np.linalg.svd(w_full, compute_uv=False)
+    np.testing.assert_allclose(np.asarray(jax.device_get(s_d))[0, :8], s_ref[:8], rtol=1e-11, atol=1e-11)
+
+
+def test_opt_c_face_per_row_fallback_and_thin_partner_dedupe(monkeypatch):
+    """Per-row face fallback preserves converged rows; thin partner dedupe matches dense (<1e-12)."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    n, width = 128, 16
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    batch3 = NamedSharding(mesh, P(("x", "y"), None, None))
+    eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(4, -(-int(w) // 4) * 4)
+
+    # (a) Per-row face fallback: 4D (1, 2, n, n) where sample 0 converges and sample 1 is indefinite
+    m_good = _make_decay_herm(n, seed=4801, sign=1.0)
+    m_bad = _make_decay_herm(n, seed=4802, sign=1.0, indefinite=True)
+    w4 = np.stack([m_good, m_bad], axis=0)[None]
+    fb_shapes: list[tuple[int, ...]] = []
+    orig_le = distrib_la.leading_eigenvectors
+
+    def _spy_le(mat, *args, **kwargs):
+        fb_shapes.append(tuple(int(d) for d in mat.shape))
+        return orig_le(mat, *args, **kwargs)
+
+    td._leading_subspace_face_kernel.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
+        q4, s4 = td.leading_response_directions(
+            device_put_process_local(w4, face4), width, herm_sign=0.0,
+            eigh_plan=eigh_plan, column_extent=extent, multiplet_tol=1e-6,
+        )
+    # ONLY the single bad row (1, n, n) fell back (NOT the whole (1, 2, n, n) stack)!
+    assert fb_shapes == [(1, n, n)], f"Expected per-row (1,n,n) fallback only, got {fb_shapes}"
+    for s_idx, mat in enumerate((m_good, m_bad)):
+        w_ref = np.linalg.eigh(mat)[0][::-1][:width]
+        np.testing.assert_allclose(s4[0][s_idx], w_ref, rtol=1e-12, atol=1e-12)
+
+    # (b) Thin partner dedupe parity vs dense leading_eigenvectors_above on BOTH batch and face!
+    n_p, r_p, b_p = 64, 8, 4
+    rng = np.random.default_rng(4810)
+    q_np = np.zeros((b_p, n_p, r_p), dtype=np.complex128)
+    o_np = np.zeros((b_p, n_p, r_p), dtype=np.complex128)
+    for i in range(b_p):
+        u_q, _ = np.linalg.qr(rng.standard_normal((n_p, r_p)) + 1j * rng.standard_normal((n_p, r_p)))
+        q_np[i] = u_q
+        if i == 0:
+            # TRS row: O lies strictly in span(Q) -> partner count == 0
+            o_np[i] = u_q @ (rng.standard_normal((r_p, r_p)) + 1j * rng.standard_normal((r_p, r_p)))
+        else:
+            # Magnetic / non-TRS row: orthogonal component with distinct + degenerate modes
+            u_perp, _ = np.linalg.qr(
+                (np.eye(n_p) - u_q @ u_q.conj().T)
+                @ (rng.standard_normal((n_p, 4)) + 1j * rng.standard_normal((n_p, 4)))
+            )
+            c_in = rng.standard_normal((r_p, r_p)) + 1j * rng.standard_normal((r_p, r_p))
+            o_np[i] = u_q @ c_in + u_perp @ np.diag([2.0, 0.8, 0.8, 1e-5]) @ rng.standard_normal((4, r_p))
+
+    eigh_p = distrib_la.plan("eigh", mesh, n=n_p, backend="off")
+    for layout_name, sh in (("batch", batch3), ("face", face3)):
+        k_ops = td._round_kernels(mesh, layout_name)
+        q_dev = device_put_process_local(q_np, sh)
+        o_dev = device_put_process_local(o_np, sh)
+        real_arg = 3 if layout_name == "batch" else 4
+        # Dense reference via kernels.dedupe + distrib_la.leading_eigenvectors_above
+        top_ref, perp_ref = k_ops.dedupe(q_dev, o_dev)
+        q_ref, c_ref = distrib_la.leading_eigenvectors_above(
+            perp_ref, top_ref, 1e-2, real=real_arg, eigh_plan=eigh_p,
+            column_extent=extent, multiplet_tol=1e-6,
+            real_rows=(None if layout_name == "face" else real_arg),
+        )
+        dense_calls: list[int] = []
+        orig_above = distrib_la.leading_eigenvectors_above
+
+        def _spy_above(*a, **kw):
+            dense_calls.append(1)
+            return orig_above(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(distrib_la, "leading_eigenvectors_above", _spy_above)
+            q_thin, c_thin = td._round_partner_directions(
+                q_dev, o_dev, 1e-2, real=real_arg, kernels=k_ops,
+                eigh_plan=eigh_p, column_extent=extent, tol=1e-6,
+            )
+        assert dense_calls == [], f"{layout_name} thin partner dedupe fell back to dense O(n^3) eigh!"
+        assert c_thin == c_ref, f"{layout_name} counts mismatch: {c_thin} vs {c_ref}"
+        assert c_thin[0] == 0
+        if layout_name == "batch":
+            assert c_thin[3] == 0  # synthetic row masked
+        q_thin_h = np.asarray(jax.device_get(q_thin))
+        q_ref_h = np.asarray(jax.device_get(q_ref))
+        for i, ci in enumerate(c_thin):
+            if ci > 0:
+                qt = q_thin_h[i, :, :ci]
+                qr = q_ref_h[i, :, :ci]
+                np.testing.assert_allclose(qt.conj().T @ qt, np.eye(ci), atol=1e-12)
+                assert np.linalg.norm(qt @ qt.conj().T - qr @ qr.conj().T) < 1e-11
+            else:
+                assert float(np.max(np.abs(q_thin_h[i]))) == 0.0
+

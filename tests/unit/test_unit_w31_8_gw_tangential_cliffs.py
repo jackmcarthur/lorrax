@@ -423,9 +423,9 @@ def test_w31_8_c1_rsvd_zero_rep_probe_and_distributed_dilation_p4():
     face = NamedSharding(mesh, P(None, "x", "y"))
     b, n, ell = 2, 32, 8
 
-    # (a) Threshold check: routes to distributed whenever 2*ell > 2048 OR 16*nb*(2*ell)^2 > max(64M, 5% room).
-    assert _should_use_distributed_rsvd_dilation(1, 1025, room_bytes=64e9) is True
-    assert _should_use_distributed_rsvd_dilation(1, 1024, room_bytes=64e9) is False
+    # (a) Threshold check: routes to distributed whenever 2*ell > 3072 OR 16*nb*(2*ell)^2 > max(64M, 5% room).
+    assert _should_use_distributed_rsvd_dilation(1, 1537, room_bytes=64e9) is True
+    assert _should_use_distributed_rsvd_dilation(1, 1536, room_bytes=64e9) is False
     # 16 * 8 * (2*512)^2 = 134 MB > max(64 MiB, 0.05 * 1 GB = 50 MB) -> True!
     assert _should_use_distributed_rsvd_dilation(8, 512, room_bytes=1e9) is True
     assert _should_use_distributed_rsvd_dilation(2, 8, room_bytes=10e9) is False

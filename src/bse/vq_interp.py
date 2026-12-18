@@ -99,11 +99,12 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
-from jax import lax
+from jax import lax, shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (agree_io_error, device_put_process_local,
-                                device_put_process_tiles, transpose_xy)
+                                device_put_process_tiles,
+                                to_transpose_partner, transpose_xy)
 from ffi import _services      # noqa: F401  (path bootstrap; dies with the
                                  # owner's workspace fix -- see _services.py)
 
@@ -1847,6 +1848,177 @@ def _prepare_coarse_q_chunk_work(
 _FIT_COL_COMPILED_CACHE: dict = {}
 
 
+_TIKHONOV_LANCZOS_STEPS = 48
+
+
+def _build_face_lanczos_lam_max(mesh_xy: Mesh, n_mu: int,
+                                max_steps: int = _TIKHONOV_LANCZOS_STEPS):
+    """Build jitted 2D-face deterministic CGS2 Lanczos ``lam_max`` estimator.
+
+    Runs directly on ``C_h: P(None, 'x', 'y')`` with ``O(nb * n_mu / py)``
+    vectors per rank (zero ``O(n_mu^2)`` replication).  Every inner product
+    uses ``lxkit.ordered_psum(..., 'y')`` so all ranks agree bit-for-bit on
+    ``(lam_max, converged)``.
+    """
+    from distrib_la import eigh_local
+    from lxkit import ordered_psum
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    m = min(int(max_steps), int(n_mu))
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+
+    def _local_lanczos(C_loc):
+        nb_loc, n_y = int(C_loc.shape[0]), int(C_loc.shape[2])
+        real_dtype = jnp.real(jnp.zeros((), dtype=C_loc.dtype)).dtype
+        if m <= 0:
+            return jnp.zeros((nb_loc,), dtype=real_dtype), jnp.zeros((nb_loc,), dtype=jnp.bool_)
+
+        # Deterministic non-periodic positive-DC probe constructed inside trace.
+        y_idx = lax.axis_index("y") * n_y + jnp.arange(n_y, dtype=jnp.int32)
+        y_f = y_idx.astype(real_dtype)
+        v0_r = 1.0 + 0.5 * jnp.cos(0.713 * y_f + 0.3) + 0.37 * jnp.sin(1.6180339887 * y_f + 0.7)
+        v0_sq = ordered_psum(jnp.sum(v0_r * v0_r), "y")
+        v0_1d = (v0_r / jnp.sqrt(jnp.maximum(v0_sq, 1.0e-300))).astype(C_loc.dtype)
+        v0_loc = jnp.broadcast_to(v0_1d[None, :], (nb_loc, n_y))
+
+        def _matvec(v_loc):
+            y_x = ordered_psum(jnp.einsum("bxy,by->bx", C_loc, v_loc), "y")
+            if px == 1 and py == 1:
+                return y_x
+            if px == py:
+                return to_transpose_partner(y_x, px)
+            # Non-square fallback: leading axis=0 all_gather (nonnegative axis).
+            y_t = jnp.swapaxes(y_x, 0, 1)
+            y_full = lax.all_gather(y_t, "x", axis=0, tiled=True)
+            y_sl = lax.dynamic_slice_in_dim(y_full, lax.axis_index("y") * n_y, n_y, axis=0)
+            return jnp.swapaxes(y_sl, 0, 1)
+
+        V_init = jnp.zeros((m, nb_loc, n_y), dtype=C_loc.dtype)
+        al_init = jnp.zeros((m, nb_loc), dtype=real_dtype)
+        be_init = jnp.zeros((m, nb_loc), dtype=real_dtype)
+        scale_init = jnp.zeros((nb_loc,), dtype=real_dtype)
+
+        def _step(j, carry):
+            v_cur, V_acc, al_acc, be_acc, scale_acc = carry
+            V_acc = V_acc.at[j].set(v_cur)
+            w = _matvec(v_cur)
+            c1 = ordered_psum(jnp.einsum("kby,by->kb", jnp.conj(V_acc), w), "y")
+            al_j = jnp.real(c1[j])
+            w = w - jnp.einsum("kb,kby->by", c1, V_acc)
+            c2 = ordered_psum(jnp.einsum("kby,by->kb", jnp.conj(V_acc), w), "y")
+            w = w - jnp.einsum("kb,kby->by", c2, V_acc)
+            be_sq = ordered_psum(jnp.sum(w.real * w.real + w.imag * w.imag, axis=-1), "y")
+            be_j = jnp.sqrt(jnp.maximum(be_sq, 0.0))
+            scale_new = jnp.maximum(scale_acc, jnp.abs(al_j))
+            active = be_j > jnp.maximum(1.0e-14 * scale_new, 1.0e-300)
+            v_next = jnp.where(
+                active[:, None],
+                w / jnp.where(active, be_j, 1.0)[:, None],
+                0.0,
+            )
+            al_acc = al_acc.at[j].set(al_j)
+            be_acc = be_acc.at[j].set(jnp.where(active, be_j, 0.0))
+            return v_next, V_acc, al_acc, be_acc, scale_new
+
+        _, V_fin, al_fin, be_fin, _ = lax.fori_loop(
+            0, m, _step, (v0_loc, V_init, al_init, be_init, scale_init),
+        )
+        idx_m = jnp.arange(m, dtype=jnp.int32)
+        T = jnp.zeros((nb_loc, m, m), dtype=real_dtype)
+        T = T.at[:, idx_m, idx_m].set(al_fin.T)
+        if m > 1:
+            idx_o = jnp.arange(m - 1, dtype=jnp.int32)
+            off = be_fin[:-1].T
+            T = T.at[:, idx_o, idx_o + 1].set(off)
+            T = T.at[:, idx_o + 1, idx_o].set(off)
+
+        th, U = eigh_local(T)
+        th_max = th[:, -1]
+        th_min = th[:, 0]
+        if m > 1:
+            th_prev, _ = eigh_local(T[:, :-1, :-1])
+            d_th = jnp.abs(th_max - th_prev[:, -1]) / jnp.maximum(jnp.abs(th_max), 1.0e-300)
+        else:
+            d_th = jnp.zeros_like(th_max)
+
+        u_top = U[:, :, -1].astype(C_loc.dtype)
+        v_top = jnp.einsum("bm,mby->by", u_top, V_fin)
+        v_top_sq = ordered_psum(
+            jnp.sum(v_top.real * v_top.real + v_top.imag * v_top.imag, axis=-1), "y",
+        )
+        r_vec = _matvec(v_top) - th_max[:, None] * v_top
+        r_sq = ordered_psum(
+            jnp.sum(r_vec.real * r_vec.real + r_vec.imag * r_vec.imag, axis=-1), "y",
+        )
+        res = jnp.sqrt(jnp.maximum(r_sq, 0.0)) / jnp.maximum(
+            jnp.abs(th_max) * jnp.sqrt(jnp.maximum(v_top_sq, 1.0e-300)), 1.0e-300,
+        )
+        conv_ok = (res <= 1.0e-11)
+        ok = (
+            jnp.isfinite(th_max)
+            & jnp.isfinite(th_min)
+            & jnp.isfinite(res)
+            & jnp.isfinite(d_th)
+            & (th_max > 1.0e-140)
+            & (v_top_sq > 0.5)
+            & conv_ok
+            & (th_min >= -2.0 * th_max)
+        )
+        if px * py > 1:
+            is_r0 = (lax.axis_index("x") == 0) & (lax.axis_index("y") == 0)
+            th_max = lax.psum(
+                jnp.where(is_r0, th_max, jnp.zeros_like(th_max)),
+                ("x", "y"),
+            )  # exact-reduce: rank-(0,0) lam_max broadcast
+            ok = lax.pmin(ok.astype(jnp.int32), ("x", "y")) != 0
+        return th_max, ok
+
+    _sh = shard_map(
+        _local_lanczos, mesh=mesh_xy,
+        in_specs=P(None, "x", "y"), out_specs=(P(), P()),
+        check_vma=False,
+    )
+    return jax.jit(_sh, in_shardings=face3, out_shardings=(rep, rep))
+
+
+def _build_face_shift_diag(mesh_xy: Mesh, eps_tik: float):
+    """Build jitted 2D-face complex diagonal shift ``(C + i*eps_tik*lam_max*I, C)``."""
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+    eps_f = float(eps_tik)
+
+    def _shift_local(c_loc, lam_max):
+        n_x, n_y = int(c_loc.shape[1]), int(c_loc.shape[2])
+        x_idx = lax.axis_index("x") * n_x + jnp.arange(n_x, dtype=jnp.int32)
+        y_idx = lax.axis_index("y") * n_y + jnp.arange(n_y, dtype=jnp.int32)
+        diag_mask = (x_idx[:, None] == y_idx[None, :])
+        c_dtype = jnp.result_type(c_loc.dtype, jnp.complex64)
+        c_c = c_loc.astype(c_dtype)
+        shift = (1j * (eps_f * lam_max).astype(c_dtype))[:, None, None]
+        return jnp.where(diag_mask[None, :, :], c_c + shift, c_c), c_c
+
+    _sh = shard_map(
+        _shift_local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=(P(None, "x", "y"), P(None, "x", "y")),
+        check_vma=False,
+    )
+    return jax.jit(_sh, in_shardings=(face3, rep), out_shardings=(face3, face3))
+
+
+def _build_face_all_finite(mesh_xy: Mesh):
+    """Build jitted all-rank finiteness check on ``P(None, 'x', 'y')`` returning ``P()``."""
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+
+    @partial(jax.jit, in_shardings=face3, out_shardings=rep)
+    def _all_finite(x):
+        return jnp.all(jnp.isfinite(x))
+
+    return _all_finite
+
+
 @lru_cache(maxsize=32)
 def _prepare_coarse_split_kernel(
     mesh_xy: Mesh,
@@ -1862,8 +2034,19 @@ def _prepare_coarse_split_kernel(
     room_eigh_b: int,
     room_gemm_b: int,
 ):
-    """Module-cached ``(fplan, herm, split)`` kernels for :func:`prepare_coarse`."""
-    from distrib_la import cuda_lhs_jit, matmul as _face_mm
+    """Module-cached ``(compute_S, herm, split)`` kernels for :func:`prepare_coarse`.
+
+    Computes the smooth rational Tikhonov filter
+    ``S_q = C_q^2 (C_q^2 + alpha^2 I)^{-1}`` (``alpha = eps_tik * lam_max``)
+    via one complex-shifted LU solve ``(C_q + i alpha I) X = C_q`` followed by
+    ``S_q = 0.5 * (X + X^H)`` (exact algebraic identity with
+    ``kappa(C_q + i alpha I) ~ 1 / eps_tik``, avoiding both ``O(N_mu^3)``
+    ``eigh(C_q)`` and the ``R diag(g) R^H`` GEMM), with automatic exact
+    fallback to ``eigh`` whenever Lanczos does not certify ``lam_max``,
+    ``eps_tik <= 0``, ``solve_lu`` is unavailable, or ``S_q`` is non-finite.
+    """
+    from distrib_la import (analytic_op_bytes, cuda_lhs_jit,
+                            matmul as _face_mm, mesh_platform)
 
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
     zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
@@ -1876,9 +2059,106 @@ def _prepare_coarse_split_kernel(
     out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu),
               "prepare_coarse.face_S")
 
+    # Resolve optional solve_lu fast path (preserving exact eigh fallback).
+    lu_plan = None
+    be_req = str(eigh_backend).strip().lower()
+    rt_req = str(distrib_la_batched_route).strip().lower()
+    if float(eps_tik) >= 1.0e-6 and be_req != "elpa":
+        try:
+            if be_req in ("auto", "off", "native"):
+                local_lu_need = analytic_op_bytes(
+                    "solve_lu", n_mu, np.complex128, nb=nb,
+                    mesh=mesh_xy, include_face=True,
+                )
+                _room_int = int(room_eigh_b)
+                if rt_req == "batch_reshard" or (
+                    rt_req == "auto"
+                    and _room_int > 0
+                    and local_lu_need <= int(0.84 * _room_int)
+                ):
+                    lu_plan = linalg_plan(
+                        "solve_lu", mesh_xy, backend="off", n=n_mu,
+                        batched_route="batch_reshard", budget_bytes=room_eigh_b,
+                    )
+                else:
+                    cand = linalg_plan(
+                        "solve_lu", mesh_xy, backend=("off" if be_req == "native" else be_req),
+                        n=n_mu, batched_route=rt_req, budget_bytes=room_eigh_b,
+                    )
+                    if cand.is_native and cand.batched_route != "batch_reshard":
+                        lu_plan = linalg_plan(
+                            "solve_lu", mesh_xy, backend="native2d", n=n_mu,
+                            batched_route="auto", budget_bytes=room_eigh_b,
+                        )
+                    else:
+                        lu_plan = cand
+            elif be_req in ("distributed", "cusolvermp", "scalapack", "one_device"):
+                try:
+                    lu_plan = linalg_plan(
+                        "solve_lu", mesh_xy, backend=be_req, n=n_mu,
+                        batched_route=rt_req, budget_bytes=room_eigh_b,
+                    )
+                except RuntimeError:
+                    if be_req == "distributed" and mesh_platform(mesh_xy) == "cpu":
+                        lu_plan = linalg_plan(
+                            "solve_lu", mesh_xy, backend="native2d", n=n_mu,
+                            batched_route=rt_req, budget_bytes=room_eigh_b,
+                        )
+                    else:
+                        lu_plan = None
+        except (ValueError, RuntimeError):
+            lu_plan = None
+
+    lanczos_lam_max = (
+        _build_face_lanczos_lam_max(mesh_xy, n_mu)
+        if lu_plan is not None else None
+    )
+    shift_diag = (
+        _build_face_shift_diag(mesh_xy, float(eps_tik))
+        if lu_plan is not None else None
+    )
+    all_finite_face = (
+        _build_face_all_finite(mesh_xy)
+        if lu_plan is not None else None
+    )
+
+    @cuda_lhs_jit(mesh_xy, out_shardings=out)
+    def eigh_to_S(lam, R):
+        # S_q = R g_ε(Λ) R^H  (exact eigh fallback; §12.3)
+        lam_max = lam.max(axis=1, keepdims=True)
+        denom = lam ** 2 + (eps_tik * lam_max) ** 2
+        g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
+        return mm(R * g[:, None, :], R, transb="C")
+
+    @partial(jax.jit, in_shardings=face3, out_shardings=face3)
+    def _real_part_face(x):
+        return jnp.real(x)
+
+    def compute_S(c_h):
+        if lu_plan is not None:
+            lam_max, ok_lancz = lanczos_lam_max(c_h)
+            if bool(jnp.all(ok_lancz)):
+                a_shift, rhs = shift_diag(c_h, lam_max)
+                x_sol = lu_plan.batched(a_shift, rhs, donate=True)
+                del a_shift, rhs
+                s_mat = herm(x_sol)
+                del x_sol
+                if not jnp.iscomplexobj(c_h):
+                    s_real = _real_part_face(s_mat)
+                    del s_mat
+                    s_mat = s_real
+                if bool(all_finite_face(s_mat)):
+                    return s_mat
+                del s_mat
+        lam, R = fplan.batched(c_h)
+        return eigh_to_S(lam, R)
+
+    compute_S.fplan = fplan
+    compute_S.lu_plan = lu_plan
+
     if use_bundle_vq_lr:
-        @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
-        def split(lam, R, ZGq, V_ref_b, v_lr, idx, qfr_b, GS_f, rmu):
+        @cuda_lhs_jit(mesh_xy, out_shardings=(out, zg_sh))
+        def split(S, ZGq, V_ref_b, v_lr, idx, qfr_b, GS_f, rmu):
             if gpad > ngkmax:
                 ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
                 v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
@@ -1889,11 +2169,6 @@ def _prepare_coarse_split_kernel(
                 live_mu[None, :, None] & live_mu[None, None, :],
                 V_ref_b.astype(ZG.dtype), 0,
             )
-            # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-            lam_max = lam.max(axis=1, keepdims=True)
-            denom = lam ** 2 + (eps_tik * lam_max) ** 2
-            g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
-            S = mm(R * g[:, None, :], R, transb="C")
             Sc = jnp.conj(S)
             # Exact bare V_qmunu minus low-G slab shell V_LR (q=0 G=0 already 0 in both).
             V_lr = mm(jnp.conj(ZG) * v_lr[:, None, :], ZG, transb="T")
@@ -1905,21 +2180,16 @@ def _prepare_coarse_split_kernel(
             ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
             qG = qfr_b[:, None, :] + GS_f[None, :, :]
             ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
-            return S, V_SRc, ph * ztg
+            return V_SRc, ph * ztg
     else:
-        @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
-        def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b, GS_f, rmu):
+        @cuda_lhs_jit(mesh_xy, out_shardings=(out, zg_sh))
+        def split(S, ZGq, v_ref, v_lr, idx, qfr_b, GS_f, rmu):
             if gpad > ngkmax:
                 ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
                 v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
                 v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
             ZG = jax.lax.with_sharding_constraint(ZGq, face3)
             ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
-            # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-            lam_max = lam.max(axis=1, keepdims=True)
-            denom = lam ** 2 + (eps_tik * lam_max) ** 2
-            g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
-            S = mm(R * g[:, None, :], R, transb="C")
             Sc = jnp.conj(S)
             # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
             V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
@@ -1930,9 +2200,9 @@ def _prepare_coarse_split_kernel(
             ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
             qG = qfr_b[:, None, :] + GS_f[None, :, :]
             ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
-            return S, V_SRc, ph * ztg
+            return V_SRc, ph * ztg
 
-    return fplan, herm, split
+    return compute_S, herm, split
 
 
 @lru_cache(maxsize=32)
@@ -2101,7 +2371,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         _coarse_room_chunk,
     )
     batch_q = min(int(q_chunk_work), int(nq_work))
-    fplan, herm, split = _prepare_coarse_split_kernel(
+    compute_S, herm, split = _prepare_coarse_split_kernel(
         mesh_xy, batch_q, int(n_mu), int(n_mu_logical), int(ngkmax), int(gpad),
         bool(use_bundle_vq_lr), float(eps_tik), str(eigh_backend),
         str(distrib_la_batched_route),
@@ -2276,9 +2546,9 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                 v_lr_np = np.pad(v_lr_np, ((0, pad_q), (0, 0)), mode="edge")
                 idx_np = np.pad(idx_np, ((0, pad_q), (0, 0)), mode="edge")
                 qfr_np = np.pad(qfr_np, ((0, pad_q), (0, 0)), mode="edge")
-            lam, R = fplan.batched(herm(c_in))
-            S_b, V_b, F_b = split(
-                lam, R, zg_b,
+            S_b = compute_S(herm(c_in))
+            V_b, F_b = split(
+                S_b, zg_b,
                 v_ref_arg,
                 device_put_process_local(v_lr_np, rep),
                 device_put_process_local(idx_np, rep),

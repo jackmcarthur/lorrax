@@ -19,6 +19,7 @@ true`` with ``full_bse_solver = davidson`` solves the full BSE.
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 import numpy as np
 
 import jax
@@ -1742,6 +1743,123 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
     return (out_x, iters_final) if is_batched else (out_x, iters_final[0])
 
 
+def _block_qr_row_block(W_blk):
+    """2-pass CholQR2 for row-block ``W_blk (p, *vec_shape)`` with exact SVQB fallback.
+
+    Computes ``(Q_blk, R)`` with ``Q_blk`` orthonormal on ``vec_axes`` and
+    ``W_blk = R^T Q_blk`` (equivalently ``A = Q_col R`` for ``A = W_blk^T``).
+    Column-equilibrates active columns so multi-RHS blocks whose residuals
+    converge at different rates stay on the fast Cholesky-QR path with zero
+    ``eigh_local`` calls and zero all-gather on sharded ``W_blk``.  Falls back
+    cleanly inside ``lax.cond`` to null-safe 2-pass SVQB (``eigh_local``) on
+    rank-deficient, zero, or ill-conditioned lucky breakdowns.
+    """
+    p = int(W_blk.shape[0])
+    vec_axes = tuple(range(1, W_blk.ndim))
+    real_dtype = jnp.finfo(W_blk.dtype).dtype
+    zero = jnp.asarray(0.0, dtype=real_dtype)
+    eps_f = float(jnp.finfo(real_dtype).eps)
+    eps = jnp.asarray(eps_f, dtype=real_dtype)
+    tol1 = jnp.asarray(
+        min(0.25, max(1.0e-6, 10.0 * math.sqrt(max(p, 1) * eps_f))),
+        dtype=real_dtype,
+    )
+    tiny_norm = jnp.asarray(
+        math.sqrt(float(jnp.finfo(real_dtype).tiny)) * 100.0,
+        dtype=real_dtype,
+    )
+    eye_p = jnp.eye(p, dtype=W_blk.dtype)
+
+    # Pass 1: column-equilibrated Gram G_Y = D^{-1} (A^H A) D^{-1} = L1 L1^H.
+    g_raw = jnp.tensordot(jnp.conj(W_blk), W_blk, axes=(vec_axes, vec_axes))
+    g_raw = 0.5 * (g_raw + jnp.conj(g_raw.T))
+    d_sq = jnp.maximum(jnp.real(jnp.diag(g_raw)).astype(real_dtype), zero)
+    d_col = jnp.sqrt(d_sq)
+    d_max = jnp.max(d_col)
+    col_cut = jnp.maximum(jnp.asarray(100.0 * eps_f, dtype=real_dtype) * d_max, tiny_norm)
+    col_active = d_col > col_cut
+    all_cols_active = jnp.all(col_active)
+    inv_d = jnp.where(
+        col_active,
+        jnp.asarray(1.0, dtype=real_dtype) / jnp.where(col_active, d_col, jnp.asarray(1.0, dtype=real_dtype)),
+        zero,
+    )
+    g1 = (inv_d[:, None] * g_raw) * inv_d[None, :]
+    g1 = 0.5 * (g1 + jnp.conj(g1.T))
+    l1 = jnp.linalg.cholesky(g1)
+    d1 = jnp.real(jnp.diag(l1)).astype(real_dtype)
+    d1_max = jnp.max(d1)
+    d1_min = jnp.min(d1)
+    ok1 = (
+        all_cols_active
+        & jnp.all(jnp.isfinite(l1))
+        & (d1_max > zero)
+        & (d1_min > tol1 * d1_max)
+    )
+    from distrib_la import tri_solve_local
+
+    l1_safe = jnp.where(ok1, l1, eye_p)
+    inv_l1_conj = tri_solve_local(
+        jnp.conj(l1_safe), eye_p, transpose=False, conjugate=False,
+    )
+    t1 = (inv_l1_conj * inv_d[None, :]).astype(W_blk.dtype)
+    q1 = jnp.tensordot(t1, W_blk, axes=(1, 0))
+
+    # Pass 2: G2 = Q1_col^H Q1_col = L2 L2^H, Q2 = (L2^*)^{-1} Q1, R = L2^H L1^H D.
+    g2 = jnp.tensordot(jnp.conj(q1), q1, axes=(vec_axes, vec_axes))
+    g2 = 0.5 * (g2 + jnp.conj(g2.T))
+    l2 = jnp.linalg.cholesky(g2)
+    d2 = jnp.real(jnp.diag(l2)).astype(real_dtype)
+    d2_min = jnp.min(d2)
+    ortho_defect = jnp.max(jnp.abs(g2 - eye_p)).astype(real_dtype)
+    ok2 = (
+        ok1
+        & jnp.all(jnp.isfinite(l2))
+        & (d2_min > jnp.asarray(0.5, dtype=real_dtype))
+        & (ortho_defect < jnp.asarray(1.0e-2, dtype=real_dtype))
+    )
+    l2_safe = jnp.where(ok2, l2, eye_p)
+    inv_l2_conj = tri_solve_local(
+        jnp.conj(l2_safe), eye_p, transpose=False, conjugate=False,
+    )
+    q2 = jnp.tensordot(inv_l2_conj.astype(W_blk.dtype), q1, axes=(1, 0))
+    r_fast = (
+        jnp.matmul(jnp.conj(l2_safe.T), jnp.conj(l1_safe.T))
+        * d_col[None, :]
+    ).astype(W_blk.dtype)
+
+    def _svqb_once(w_in):
+        g = jnp.tensordot(jnp.conj(w_in), w_in, axes=(vec_axes, vec_axes))
+        g = 0.5 * (g + jnp.conj(g.T))
+        lam, u = eigh_local(g)
+        lam_r = jnp.real(lam).astype(real_dtype)
+        lam_max = jnp.max(lam_r)
+        tol_r = jnp.asarray(max(p, 1), dtype=real_dtype) * eps * jnp.maximum(lam_max, zero)
+        keep = lam_r > tol_r
+        safe_lam = jnp.where(keep, lam_r, jnp.asarray(1.0, dtype=real_dtype))
+        inv_sqrt = jnp.where(keep, jnp.asarray(1.0, dtype=real_dtype) / jnp.sqrt(safe_lam), zero)
+        sqrt_lam = jnp.where(keep, jnp.sqrt(jnp.where(keep, lam_r, zero)), zero)
+        tr = (u * inv_sqrt[None, :]).astype(W_blk.dtype)
+        r_f = (sqrt_lam[:, None] * jnp.conj(u.T)).astype(W_blk.dtype)
+        q_blk = jnp.tensordot(tr, w_in, axes=(0, 0))
+        return q_blk, r_f
+
+    def _svqb_fallback(_):
+        qa, ra = _svqb_once(W_blk)
+        qb, rb = _svqb_once(qa)
+        return qb, rb @ ra
+
+    # Cross-rank consensus when W_blk is sharded across a concrete multi-device mesh
+    # so 1-ULP potrf differences on ROCm/CUDA can never split ranks into _svqb_fallback.
+    _sh = getattr(getattr(W_blk, "aval", None), "sharding", None)
+    _mesh = getattr(_sh, "mesh", None)
+    if isinstance(_mesh, Mesh) and int(_mesh.size) > 1:
+        from distrib_la import all_ranks_agree
+        ok2 = all_ranks_agree(ok2, _mesh)
+
+    return jax.lax.cond(ok2, lambda _: (q2, r_fast), _svqb_fallback, None)
+
+
 @jax.jit(static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to"))
 def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
                       rhs_axis: int = 0, x0=None,
@@ -1811,31 +1929,12 @@ def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
     k_vec_axes = tuple(range(2, 2 + len(vec_shape)))
     real_dtype = jnp.finfo(b.dtype).dtype
     zero = jnp.asarray(0.0, dtype=real_dtype)
-    eps = jnp.asarray(jnp.finfo(real_dtype).eps, dtype=real_dtype)
 
     def _col_norms(arr):
         return jnp.sqrt(jnp.sum(jnp.abs(arr) ** 2, axis=vec_axes)).astype(real_dtype)
 
-    def _block_qr_once(W_blk):
-        G = jnp.tensordot(jnp.conj(W_blk), W_blk, axes=(vec_axes, vec_axes))
-        G = 0.5 * (G + jnp.conj(G.T))
-        lam, U = eigh_local(G)
-        lam_r = jnp.real(lam).astype(real_dtype)
-        lam_max = jnp.max(lam_r)
-        tol_r = jnp.asarray(max(p, 1), dtype=real_dtype) * eps * jnp.maximum(lam_max, zero)
-        keep = lam_r > tol_r
-        safe_lam = jnp.where(keep, lam_r, jnp.asarray(1.0, dtype=real_dtype))
-        inv_sqrt = jnp.where(keep, jnp.asarray(1.0, dtype=real_dtype) / jnp.sqrt(safe_lam), zero)
-        sqrt_lam = jnp.where(keep, jnp.sqrt(jnp.where(keep, lam_r, zero)), zero)
-        Tr = (U * inv_sqrt[None, :]).astype(b.dtype)
-        R_f = (sqrt_lam[:, None] * jnp.conj(U.T)).astype(b.dtype)
-        Q_blk = jnp.tensordot(Tr, W_blk, axes=(0, 0))
-        return Q_blk, R_f
-
     def _block_qr(W_blk):
-        Q1, R1 = _block_qr_once(W_blk)
-        Q2, R2 = _block_qr_once(Q1)
-        return Q2, R2 @ R1
+        return _block_qr_row_block(W_blk)
 
     def _apply_deflation_blk(V_blk):
         if deflation is None:

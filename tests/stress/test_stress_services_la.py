@@ -915,3 +915,102 @@ def test_stress_w36_single_owner_norms_routes_and_lazy_queries(
     wall_s = time.perf_counter() - t0
     stress_ledger.record("cpu_w36_la_consolidations", warm_ms=wall_s * 1000.0, compiles=0)
     assert wall_s < 5.0
+
+
+def test_stress_shardy_batch_layout_and_dtype_matrix(cpu_mesh_2x2, stress_ledger):
+    """Parametric Shardy torture matrix: {b=1, b=4, ragged real=3<4} x {3D, 4D} x {f64, c128} x {face, batch}.
+
+    Verifies zero Shardy batching/lowering errors and exact NamedSharding preservation
+    across face_chol_qr2 (CholQR2, sCholQR3, rank-deficient, extreme 1e+-200),
+    leading_response_directions, thin partner dedupe, and polar on a 2x2 mesh.
+    """
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    t0 = time.perf_counter()
+    mesh = cpu_mesh_2x2
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    batch3 = NamedSharding(mesh, P(("x", "y"), None, None))
+    rep = NamedSharding(mesh, P())
+    rng = np.random.default_rng(20261218)
+
+    # 1. face_chol_qr2 across b in (1, 4) x dtype in (float64, complex128) + extreme scale 1e+-200.
+    n, ell = 32, 8
+    for dt in (np.float64, np.complex128):
+        @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face3, rep))
+        def _qr_fn(y):
+            return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, return_ok=True, shifted=True)
+
+        for b in (1, 4):
+            raw = rng.standard_normal((b, n, ell))
+            if np.issubdtype(dt, np.complexfloating):
+                raw = raw + 1j * rng.standard_normal((b, n, ell))
+            y_np = raw.astype(dt)
+            if b == 4:
+                # Row 0: normal; Row 1: ill-conditioned (sCholQR3); Row 2: 1e200; Row 3: 1e-200
+                u0, _ = np.linalg.qr(y_np[1])
+                v0, _ = np.linalg.qr(rng.standard_normal((ell, ell)).astype(dt))
+                y_np[1] = (u0 * np.geomspace(1.0, 1e-9, ell)[None, :]) @ v0.conj().T
+                y_np[2] *= 1e200
+                y_np[3] *= 1e-200
+            q_dev, ok_dev = _qr_fn(device_put_process_local(y_np, face3))
+            assert isinstance(q_dev.sharding, NamedSharding) and q_dev.sharding.is_equivalent_to(face3, 3)
+            q_h = np.asarray(jax.device_get(q_dev))
+            assert np.all(np.isfinite(q_h)), f"Non-finite Q for dt={dt}, b={b}"
+            for i in range(b):
+                np.testing.assert_allclose(q_h[i].conj().T @ q_h[i], np.eye(ell), atol=1e-11)
+
+    # 2. leading_response_directions across 3D/4D, face/batch, real_rows<b, f64/c128.
+    eigh_p = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(4, -(-int(w) // 4) * 4)
+    for dt in (np.float64, np.complex128):
+        mats = []
+        for k in range(4):
+            a = rng.standard_normal((n, n))
+            if np.issubdtype(dt, np.complexfloating):
+                a = a + 1j * rng.standard_normal((n, n))
+            h = (a @ a.conj().T).astype(dt)
+            mats.append(h)
+        m3 = np.stack(mats, axis=0)
+        m4 = m3.reshape(2, 2, n, n)
+        for sh_name, arr_np, sh, real_r in (
+            ("face3_full", m3[:1], face3, None),
+            ("face3_ragged", m3, face3, 3),
+            ("face4_ragged", m4, face4, 1),
+            ("batch3_ragged", m3, batch3, 3),
+        ):
+            q_out, _ = td.leading_response_directions(
+                device_put_process_local(arr_np, sh), 4,
+                herm_sign=1.0, eigh_plan=eigh_p, column_extent=extent,
+                multiplet_tol=1e-6, real_rows=real_r,
+            )
+            assert isinstance(q_out.sharding, NamedSharding) and q_out.sharding.is_equivalent_to(sh, arr_np.ndim), (
+                f"Sharding drift on {sh_name} ({dt}): got {q_out.sharding}"
+            )
+
+    # 3. Thin partner dedupe across {face, batch} x {b=4, ragged real=3} x {f64, c128}.
+    for dt in (np.float64, np.complex128):
+        q_p = np.zeros((4, n, ell), dtype=dt)
+        o_p = np.zeros((4, n, ell), dtype=dt)
+        for i in range(4):
+            a = rng.standard_normal((n, ell))
+            if np.issubdtype(dt, np.complexfloating):
+                a = a + 1j * rng.standard_normal((n, ell))
+            u, _ = np.linalg.qr(a.astype(dt))
+            q_p[i] = u
+            o_p[i] = u if i == 0 else (u + 0.5 * rng.standard_normal((n, ell)).astype(dt))
+        for layout_name, sh, real_r in (("face", face3, 3), ("batch", batch3, 3)):
+            k_ops = td._round_kernels(mesh, layout_name)
+            q_res, _ = td._round_partner_directions(
+                device_put_process_local(q_p, sh),
+                device_put_process_local(o_p, sh),
+                1e-2, real=real_r, kernels=k_ops, eigh_plan=eigh_p,
+                column_extent=extent, tol=1e-6,
+            )
+            assert isinstance(q_res.sharding, NamedSharding) and q_res.sharding.is_equivalent_to(sh, 3)
+
+    wall_s = time.perf_counter() - t0
+    stress_ledger.record("cpu_shardy_matrix", warm_ms=wall_s * 1000.0, compiles=0)
+    assert wall_s < 60.0

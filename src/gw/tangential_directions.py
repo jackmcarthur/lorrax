@@ -363,8 +363,8 @@ def _subspace_face_bucket(
 ) -> tuple[int, int] | None:
     """Return ``(cert_width, ell)`` for 2D-face Hermitian subspace iteration, or ``None``.
 
-    Requires ``n >= _SUBSPACE_EIGH_MIN_N``, mesh divisibility on ``n`` and ``ell``,
-    ``ell < n // 2``, and a modest replicated ``(1, ell, ell)`` Gram/Ritz buffer
+    Requires ``n >= _SUBSPACE_EIGH_MIN_N``, square mesh with divisibility on ``n`` and
+    ``ell``, ``ell < n // 2``, and a modest replicated ``(1, ell, ell)`` Gram/Ritz buffer
     (``ell <= _SUBSPACE_FACE_MAX_ELL`` and ``<= max(64 MiB, 5% device budget)``).
     """
     n, max_w = int(n), int(max_w)
@@ -372,7 +372,7 @@ def _subspace_face_bucket(
     if n < _SUBSPACE_EIGH_MIN_N or max_w < 1 or max_w > n or px != py or (n % px) or (n % py):
         return None
     step = math.lcm(px, py)
-    over = max(32, min(max_w // 2, 768))
+    over = max(32, min(max_w // 2, 384))
     ell = -(-(max_w + over) // step) * step
     if ell <= max_w or ell >= n // 2 or ell > _SUBSPACE_FACE_MAX_ELL:
         return None
@@ -455,11 +455,19 @@ def _leading_subspace_face_kernel(
     tiny = float(np.finfo(np.float64).tiny)
     tol_val = float(_SUBSPACE_FACE_TOL)
     tol_herm = float(distrib_la.roundoff_tol(n, dtype=np.dtype(dtype_name)))
-    tol1 = max(1e-6, 10.0 * math.sqrt(max(ell, 1) * eps))
     margin = max(1e-3, 100.0 * float(multiplet_tol))
     rcond_gate = 0.25 * float(rcond)
     denom_floor = max(100.0 * eps, float(rcond))
     comp_tol = max(64.0 * eps, 0.25 * float(rcond) / math.sqrt(float(max(n, 1))))
+    # Flop-breakeven cap on Ritz rounds so slow-decay matrices bail out before
+    # exceeding distributed O(n^3) eigh wall time.
+    max_rounds = max(
+        4,
+        min(
+            _SUBSPACE_FACE_MAX_ROUNDS,
+            int(round(1.4 * float(n) / max(1.0, float(ell)) / float(_SUBSPACE_FACE_STRIDE))),
+        ),
+    )
 
     mm = lambda a, b, **kw: distrib_la.matmul(
         a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw
@@ -526,38 +534,6 @@ def _leading_subspace_face_kernel(
         v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
         return w_b, v_b
 
-    def _make_chol_inv_r0(check_pass2: bool):
-        def _local_chol(g):
-            # Construct eye inside trace so XLA lowers as iota/compare (0 pinned device arrays / 0 HLO hex bloat).
-            eye_ell = jnp.eye(ell, dtype=dt)[None]
-            l = jnp.linalg.cholesky(g)
-            d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
-            d_max = jnp.max(d, axis=-1)
-            d_min = jnp.min(d, axis=-1)
-            if check_pass2:
-                defect = jnp.max(jnp.abs(g - eye_ell), axis=(-2, -1))
-                ok = jnp.all(jnp.isfinite(l), axis=(-2, -1)) & (d_min > 0.5) & (defect < 1e-2)
-            else:
-                ok = jnp.all(jnp.isfinite(l), axis=(-2, -1)) & (d_max > 0.0) & (d_min > tol1 * d_max)
-            l_safe = jnp.where(ok[:, None, None], l, eye_ell)
-            # L^H @ X = I -> X = L^{-H}, so (Y @ X)^H (Y @ X) = L^{-1} L L^H L^{-H} = I.
-            x = jax.lax.linalg.triangular_solve(
-                l_safe, eye_ell, left_side=True, lower=True, transpose_a=True, conjugate_a=True,
-            )
-            ok = ok & jnp.all(jnp.isfinite(x), axis=(-2, -1))
-            x = jnp.where(ok[:, None, None], x, eye_ell)
-            if px * py == 1:
-                return x, ok
-            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-            x_b = jax.lax.psum(jnp.where(is_r0, x, jnp.zeros_like(x)), ("x", "y"))  # exact-reduce: rank-(0,0) chol broadcast
-            ok_b = jax.lax.psum(
-                jnp.where(is_r0, ok.astype(jnp.int32), jnp.zeros(ok.shape, dtype=jnp.int32)),
-                ("x", "y"),
-            ).astype(jnp.bool_)  # exact-reduce: rank-(0,0) chol ok broadcast
-            return x_b, ok_b
-
-        return shard_map(_local_chol, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False)
-
     _gather_small_fn = shard_map(
         _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
     )
@@ -582,8 +558,6 @@ def _leading_subspace_face_kernel(
     _eigh_r0_bcast = shard_map(
         _solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False
     )
-    _chol_p1 = _make_chol_inv_r0(False)
-    _chol_p2 = _make_chol_inv_r0(True)
 
     def _agree_bool(flag):
         return shard_map(
@@ -591,45 +565,8 @@ def _leading_subspace_face_kernel(
             mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
         )(flag.astype(jnp.int32)).astype(jnp.bool_)
 
-    def _ortho_eigh_fallback(cur_y):
-        def _ortho_pass(_, cur):
-            gram = _gather_small_fn(mm(cur, cur, transa="C"))
-            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            lam, u = _eigh_r0_bcast(gram)
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            keep = lam > (ell * eps) * scale
-            inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
-            t_rep = u * inv_rt[:, None, :]
-            return mm(cur, _tile_small_fn(t_rep))
-
-        return jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _ortho_pass, cur_y)
-
     def _face_cholqr2(cur_y):
-        g1 = _gather_small_fn(mm(cur_y, cur_y, transa="C"))
-        g1 = 0.5 * (g1 + jnp.conj(jnp.swapaxes(g1, -1, -2)))
-        x1, ok1 = _chol_p1(g1)
-
-        def _pass2(_):
-            q1 = mm(cur_y, _tile_small_fn(x1))
-            g2 = _gather_small_fn(mm(q1, q1, transa="C"))
-            g2 = 0.5 * (g2 + jnp.conj(jnp.swapaxes(g2, -1, -2)))
-            x2, ok2 = _chol_p2(g2)
-            ok2_all = jnp.all(ok2)
-            q2 = jax.lax.cond(
-                ok2_all,
-                lambda _: mm(q1, _tile_small_fn(x2)),
-                lambda _: q1,
-                None,
-            )
-            return q2, ok2_all
-
-        q_cand, fast_ok = jax.lax.cond(
-            jnp.all(ok1),
-            _pass2,
-            lambda _: (cur_y, jnp.bool_(False)),
-            None,
-        )
-        return jax.lax.cond(fast_ok, lambda _: q_cand, lambda _: _ortho_eigh_fallback(q_cand), None)
+        return distrib_la.face_chol_qr2(cur_y, mesh, fallback_eigh=True, shifted=True)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, rep))
     def _run(a, herm_sign):
@@ -732,7 +669,7 @@ def _leading_subspace_face_kernel(
             first_go = (it == jnp.int32(0)) & jnp.all(can_iter)
             rnd = jnp.maximum(jnp.int32(0), it - jnp.int32(1))
             rem_steps = (
-                jnp.maximum(0, _SUBSPACE_FACE_MAX_ROUNDS - 1 - rnd).astype(jnp.float64)
+                jnp.maximum(0, max_rounds - 1 - rnd).astype(jnp.float64)
                 * float(_SUBSPACE_FACE_STRIDE)
             )
             obs_ratio = jnp.where(
@@ -747,9 +684,9 @@ def _leading_subspace_face_kernel(
                 ),
                 0.0,
             )
-            eff_rho = jnp.minimum(rho, obs_ratio)
+            eff_rho = jnp.where(it >= jnp.int32(2), jnp.minimum(rho, obs_ratio), rho)
             can_reach = (
-                (it < jnp.int32(2))
+                (it < jnp.int32(1))
                 | (
                     (eff_rho < 0.995)
                     & (row_res * jnp.power(jnp.maximum(eff_rho, 1e-30), rem_steps) <= 1000.0 * tol_val)
@@ -759,7 +696,7 @@ def _leading_subspace_face_kernel(
                 (it > jnp.int32(0))
                 & (~jnp.all(row_ok))
                 & jnp.all(can_iter)
-                & (it < jnp.int32(_SUBSPACE_FACE_MAX_ROUNDS))
+                & (it < jnp.int32(max_rounds))
                 & jnp.all(can_reach)
             )
             return _agree_bool(first_go | more_go)
@@ -1176,33 +1113,67 @@ def leading_response_directions(matrix, width, **kwargs):
                     arr.delete()
             sel_rows.clear()
 
+        def _solve_face_fallback_row(slab_1q, w_i):
+            fb_kw = dict(kwargs)
+            fb_kw.pop("real_rows", None)
+            if min_extent is not None and fb_kw.get("column_extent") is not None:
+                orig_ce = fb_kw["column_extent"]
+                fb_kw["column_extent"] = lambda w: max(int(orig_ce(w)), int(min_extent))
+            mat_fb = slab_1q
+            if herm_sign != 0.0:
+                if herm_fallback is not None:
+                    mat_fb = herm_fallback(mat_fb)
+                else:
+                    mat_fb = _herm_sign_jit(getattr(mat_fb, "sharding", None))(
+                        mat_fb, herm_dev
+                    )
+            try:
+                return distrib_la.leading_eigenvectors(
+                    mat_fb, int(w_i), rcond=rcond, real_rows=None, **fb_kw
+                )
+            finally:
+                if mat_fb is not slab_1q and isinstance(mat_fb, jax.Array) and not mat_fb.is_deleted():
+                    mat_fb.delete()
+
+        row_is_fb: list[bool] = []
         try:
             for i in range(n_flat):
                 slab_i = matrix if slicer is None else slicer(matrix, device_index(mesh, i))
+                need_row_fb = False
                 try:
                     mu_i, v_i, ok_i = kernel(slab_i, herm_dev)
+                    mu_h, ok_h = jax.device_get((mu_i, ok_i))
+                    row = np.asarray(mu_h, dtype=np.float64).reshape(-1)
+                    if not bool(np.asarray(ok_h).reshape(-1)[0]) or not np.all(np.isfinite(row)):
+                        need_row_fb = True
+                    else:
+                        scale = float(np.max(np.abs(row)))
+                        above = int(np.count_nonzero(row > rcond * scale)) if scale > 0.0 else 0
+                        c = min(widths_flat[i], above)
+                        c = _close_hermitian_cut(row, c, multiplet_tol)
+                        if c >= ell:
+                            need_row_fb = True
+                    if need_row_fb:
+                        if isinstance(v_i, jax.Array) and not v_i.is_deleted():
+                            v_i.delete()
+                        if n_flat == 1:
+                            _cleanup_face_temps()
+                            return fallback()
+                        # Per-row fallback: keep all already-converged slabs intact!
+                        q_fb, s_fb = _solve_face_fallback_row(slab_i, widths_flat[i])
+                        row_fb = np.asarray(s_fb[0], dtype=np.float64)
+                        v_rows.append(q_fb)
+                        lam_rows.append(row_fb)
+                        counts.append(int(row_fb.size))
+                        row_is_fb.append(True)
+                    else:
+                        v_rows.append(v_i)
+                        lam_rows.append(row)
+                        counts.append(int(c))
+                        row_is_fb.append(False)
                 finally:
                     if slab_i is not matrix and isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
                         slab_i.delete()
-                mu_h, ok_h = jax.device_get((mu_i, ok_i))
-                row = np.asarray(mu_h, dtype=np.float64).reshape(-1)
-                if not bool(np.asarray(ok_h).reshape(-1)[0]) or not np.all(np.isfinite(row)):
-                    if isinstance(v_i, jax.Array) and not v_i.is_deleted():
-                        v_i.delete()
-                    _cleanup_face_temps()
-                    return fallback()
-                scale = float(np.max(np.abs(row)))
-                above = int(np.count_nonzero(row > rcond * scale)) if scale > 0.0 else 0
-                c = min(widths_flat[i], above)
-                c = _close_hermitian_cut(row, c, multiplet_tol)
-                if c >= ell:
-                    if isinstance(v_i, jax.Array) and not v_i.is_deleted():
-                        v_i.delete()
-                    _cleanup_face_temps()
-                    return fallback()
-                v_rows.append(v_i)
-                lam_rows.append(row)
-                counts.append(int(c))
 
             largest = max(counts) if counts else 0
             extent = int(column_extent(largest))
@@ -1217,10 +1188,13 @@ def leading_response_directions(matrix, width, **kwargs):
             for i in range(n_flat):
                 v_i = v_rows[i]
                 v_rows[i] = None
-                c_dev = device_put_process_local(np.asarray([counts[i]], dtype=np.int64), rep_sh)
-                sel_rows.append(selector(v_i, c_dev))
-                if isinstance(v_i, jax.Array) and not v_i.is_deleted():
-                    v_i.delete()
+                if row_is_fb[i] and int(v_i.shape[-1]) == extent:
+                    sel_rows.append(v_i)
+                else:
+                    c_dev = device_put_process_local(np.asarray([counts[i]], dtype=np.int64), rep_sh)
+                    sel_rows.append(selector(v_i, c_dev))
+                    if isinstance(v_i, jax.Array) and not v_i.is_deleted():
+                        v_i.delete()
             if matrix.ndim == 3 and n_flat == 1:
                 q_out = sel_rows.pop()
             else:
@@ -1962,20 +1936,8 @@ def _rsvd_face_kernel(
         out_specs=P(), check_vma=False)
 
     def _ortho(y):
-        # Two-pass Cholesky/eig orthogonalization on the tiny [b, ell, ell] Gram matrix,
-        # folded into a 2-step fori_loop to avoid duplicating eigh/SUMMA HLO per call.
-        def _ortho_pass(_, cur):
-            gram = _gather_small_fn(mm(cur, cur, transa="C"))
-            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            lam, u = _eigh_r0_bcast(gram)
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            keep = lam > (ell * np.finfo(np.float64).eps) * scale
-            inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
-            t_rep = u * inv_rt[:, None, :]
-            t_face = _tile_small_fn(t_rep)
-            return mm(cur, t_face)
-
-        return jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _ortho_pass, y)
+        # Shared 2D-face CholQR2 / Shifted-CholQR3 with rank-revealing eigh fallback.
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, shifted=True)
 
     max_extra = _rsvd_max_extra(n, ell)
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
@@ -2123,7 +2085,7 @@ def _should_use_distributed_rsvd_dilation(
 ) -> bool:
     """True when ``(n_b, 2*ell, 2*ell)`` dilation ``eigh`` should route to distributed face ``eigh_plan.batched``."""
     two_ell = 2 * int(ell)
-    if two_ell > 2048:
+    if two_ell > 3072:
         return True
     dil_bytes = 16 * max(1, int(n_b)) * two_ell * two_ell
     budget = room_bytes
@@ -2306,16 +2268,50 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
     )
 
 
+@lru_cache(maxsize=32)
+def _rsvd_face_chol_ortho(mesh, n: int, ell: int):
+    """Cached 2D-face CholQR2 / sCholQR3 orthonormalizer for distributed rSVD (0 local eigh)."""
+    del n, ell
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _chol_ortho(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=False, return_ok=True, shifted=True)
+
+    return _chol_ortho
+
+
 def _rsvd_face_distributed(
     w, mesh, n: int, ell: int, *, eigh_plan, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
 ):
-    """Distributed face-sharded rSVD routing ``(ell, ell)`` & ``(2*ell, 2*ell)`` ``eigh`` to ``eigh_plan.batched``."""
+    """Distributed face-sharded rSVD using fast sCholQR3 orthonormalization and distributed dilation ``eigh``."""
     (
         probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
         build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
     ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    n_b = int(w.shape[0])
+    try:
+        from common.gpu_utils import device_budget_bytes
+        _bud = float(device_budget_bytes())
+    except Exception:
+        _bud = 0.0
+    _rep_gram_bytes = 16 * max(1, n_b) * int(ell) * int(ell)
+    _use_chol_ortho = (
+        px == py
+        and int(ell) <= 2560
+        and (_bud <= 0.0 or _rep_gram_bytes <= max(64 << 20, int(0.05 * _bud)))
+    )
+    _chol_ortho = _rsvd_face_chol_ortho(mesh, int(n), int(ell)) if _use_chol_ortho else None
 
     def _ortho_dist(y):
+        if _chol_ortho is not None:
+            q_c, ok_c = _chol_ortho(y)
+            if bool(jax.device_get(ok_c)):
+                return q_c
+            if q_c is not y and isinstance(q_c, jax.Array) and not q_c.is_deleted():
+                q_c.delete()
         for _ in range(2):
             g = gram_fn(y)
             lam, u_face = eigh_plan.batched(g)
@@ -3105,22 +3101,245 @@ def _prepare_partners(k, W, dW, recipe, kinds, selected, index, *, real, ordered
     return {key: (state, partner) for (key, state), partner in zip(jobs, partners)}
 
 
-def _round_partner_directions_many(pairs, cutoff, *, real, kernels, eigh_plan, column_extent, tol):
-    """:func:`_round_partner_directions` of several (Q, O) pairs, each result the same arrays.
+@lru_cache(maxsize=32)
+def _partner_dedupe_batch_kernel(mesh, n: int, r: int, dtype_name: str = "complex128"):
+    """Thin-basis O(b n r^2 + b r^3) batch-layout partner dedupe (zero [b, n, n] matrices)."""
+    del n, r, dtype_name
+    from jax import shard_map
+    py = int(mesh.shape["y"])
+    batch = P(("x", "y"), None, None)
+    rep = NamedSharding(mesh, P())
+    out_u = NamedSharding(mesh, batch)
 
-    The pairs' Hermitian dedupe products are stacked slot-major ([P x E] rows, each
-    rank its own slots' rows) so the leading eigensystems of all pairs are TWO
-    batch-layout eigh calls (the scale ``top`` and the complement ``perp``), on the
-    leg's batched route where its row covers the stack (``distrib_la.local_eigh``),
-    and only every row's count reaches the host, in one read (``leading_eigenvectors_above``). Each pair's retained
-    directions are then cut back to its own carrier, the column extent of its own
-    largest count (the stacked carrier's further columns are the exact zero tail),
-    so the shapes are the per-pair call's. Face stacks, a single pair and pairs of
-    unequal shape take the per-pair call.
-    """
+    def _local(q_loc, o_loc, real_rows):
+        local_b = int(q_loc.shape[0])
+        rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        live = (rank * local_b + jnp.arange(local_b)) < real_rows
+        q = jnp.where(live[:, None, None], q_loc, jnp.zeros((), q_loc.dtype))
+        o = jnp.where(live[:, None, None], o_loc, jnp.zeros((), o_loc.dtype))
+        oh_o = jnp.matmul(jnp.conj(jnp.swapaxes(o, -1, -2)), o)
+        g_top = 0.5 * (oh_o + jnp.conj(jnp.swapaxes(oh_o, -1, -2)))
+        lam_top_asc, _ = distrib_la.checked_local_eigh(g_top)
+        lam_top_max = lam_top_asc[:, -1]
+
+        qh_o = jnp.matmul(jnp.conj(jnp.swapaxes(q, -1, -2)), o)
+        rest = o - jnp.matmul(q, qh_o)
+        q_r, r_r = distrib_la.batched_chol_qr2(rest, return_r=True)
+        rr_h = jnp.matmul(r_r, jnp.conj(jnp.swapaxes(r_r, -1, -2)))
+        h_r = 0.5 * (rr_h + jnp.conj(jnp.swapaxes(rr_h, -1, -2)))
+        lam_asc, w_asc = distrib_la.checked_local_eigh(h_r)
+        lam_desc = lam_asc[:, ::-1]
+        w_desc = w_asc[:, :, ::-1]
+        u_loc = jnp.matmul(q_r, w_desc)
+
+        ok_loc = (~live) | (
+            jnp.isfinite(lam_top_max)
+            & jnp.all(jnp.isfinite(lam_desc), axis=-1)
+            & jnp.all(jnp.isfinite(u_loc), axis=(-2, -1))
+        )
+        lam_top_max = jnp.where(live, lam_top_max, 0.0)
+        lam_desc = jnp.where(live[:, None], lam_desc, 0.0)
+        u_loc = jnp.where(live[:, None, None], u_loc, jnp.zeros((), u_loc.dtype))
+        top_all = jax.lax.all_gather(lam_top_max, ("x", "y"), axis=0, tiled=True)
+        lam_all = jax.lax.all_gather(lam_desc, ("x", "y"), axis=0, tiled=True)
+        ok_all = jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
+        return top_all, lam_all, u_loc, ok_all
+
+    mapped = shard_map(
+        _local, mesh=mesh, in_specs=(batch, batch, P()), out_specs=(P(), P(), batch, P()),
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=(rep, rep, out_u, rep))
+
+
+@lru_cache(maxsize=32)
+def _partner_dedupe_face_kernel(mesh, n: int, r: int, dtype_name: str = "complex128"):
+    """Thin-basis O(b n r^2 + b r^3) face-layout partner dedupe (zero [b, n, n] matrices)."""
+    del n, dtype_name
+    from jax import shard_map
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r = int(r)
+    rl, cl = r // px, r // py
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw
+    )
+
+    def _gather_small(mat_face):
+        gx = jax.lax.all_gather(mat_face, "x", axis=0)
+        gxy = jax.lax.all_gather(gx, "y", axis=0)
+        return jnp.transpose(gxy, (2, 1, 3, 0, 4)).reshape((mat_face.shape[0], r, r))
+
+    def _tile_small(mat_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        return jax.lax.dynamic_slice(
+            mat_rep, (jnp.int32(0), ix * rl, iy * cl), (mat_rep.shape[0], rl, cl)
+        )
+
+    def _solve_eigh_r0(g):
+        w, v = distrib_la.checked_local_eigh(g)
+        if px * py == 1:
+            return w, v
+        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+        return w_b, v_b
+
+    def _face_finite_local(loc):
+        return jax.lax.pmin(
+            jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
+        ).astype(jnp.bool_)
+
+    _gather_fn = shard_map(_gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False)
+    _tile_fn = shard_map(_tile_small, mesh=mesh, in_specs=(P(),), out_specs=P(None, "x", "y"), check_vma=False)
+    _eigh_fn = shard_map(_solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False)
+    _fin_fn = shard_map(_face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, rep, face, rep))
+    def _run(q, o):
+        g_top = _gather_fn(mm(o, o, transa="C"))
+        g_top = 0.5 * (g_top + jnp.conj(jnp.swapaxes(g_top, -1, -2)))
+        lam_top_asc, _ = _eigh_fn(g_top)
+        lam_top_max = lam_top_asc[:, -1]
+
+        rest = o - mm(q, mm(q, o, transa="C"))
+        q_r = distrib_la.face_chol_qr2(rest, mesh, fallback_eigh=True, shifted=True)
+        r_r = _gather_fn(mm(q_r, rest, transa="C"))
+        rr_h = jnp.matmul(r_r, jnp.conj(jnp.swapaxes(r_r, -1, -2)))
+        h_r = 0.5 * (rr_h + jnp.conj(jnp.swapaxes(rr_h, -1, -2)))
+        lam_asc, w_asc = _eigh_fn(h_r)
+        lam_desc = lam_asc[:, ::-1]
+        w_desc = w_asc[:, :, ::-1]
+        u_face = mm(q_r, _tile_fn(w_desc))
+        ok = (
+            jnp.isfinite(lam_top_max)
+            & jnp.all(jnp.isfinite(lam_desc), axis=-1)
+            & _fin_fn(u_face)
+        )
+        ok_ag = shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(ok.astype(jnp.int32)).astype(jnp.bool_)
+        return lam_top_max, lam_desc, u_face, ok_ag
+
+    return _run
+
+
+def _try_thin_partner_directions(q, output, cutoff, *, real, eigh_plan, column_extent, tol):
+    """Exact thin-basis ``O(b n r^2 + b r^3)`` partner dedupe; returns ``None`` to fall back."""
+    from gw.tangential_execution import is_face
+    if (isinstance(q, jax.core.Tracer) or isinstance(output, jax.core.Tracer)
+            or q.ndim != 3 or output.ndim != 3 or q.shape != output.shape
+            or q.dtype not in (jnp.complex128, jnp.float64) or output.dtype != q.dtype):
+        return None
+    b, n, r = (int(d) for d in q.shape)
+    if (r < 1 or r > n // 2 or n < 2
+            or not (math.isfinite(float(cutoff)) and float(cutoff) >= 0.0)
+            or not (math.isfinite(float(tol)) and 0.0 <= float(tol) < 1.0)):
+        return None
+    mesh = eigh_plan.mesh
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ndev = px * py
+    face_mode = is_face(q)
+    if face_mode:
+        if px != py or (n % px) or (r % px) or r > 2560:
+            return None
+        face_sh = NamedSharding(mesh, P(None, "x", "y"))
+        if not (isinstance(q.sharding, NamedSharding) and q.sharding.is_equivalent_to(face_sh, 3)
+                and isinstance(output.sharding, NamedSharding) and output.sharding.is_equivalent_to(face_sh, 3)):
+            return None
+        try:
+            from common.gpu_utils import device_budget_bytes
+            bud = float(device_budget_bytes())
+        except Exception:
+            bud = 0.0
+        if bud > 0.0 and 16 * b * r * r > max(64 << 20, int(0.05 * bud)):
+            return None
+        top_dev, lam_dev, u_dev, ok_dev = _partner_dedupe_face_kernel(
+            mesh, n, r, str(np.dtype(q.dtype))
+        )(q, output)
+    else:
+        if b % ndev != 0:
+            return None
+        batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+        if not (isinstance(q.sharding, NamedSharding) and q.sharding.is_equivalent_to(batch_sh, 3)
+                and isinstance(output.sharding, NamedSharding) and output.sharding.is_equivalent_to(batch_sh, 3)):
+            return None
+        top_dev, lam_dev, u_dev, ok_dev = _partner_dedupe_batch_kernel(
+            mesh, n, r, str(np.dtype(q.dtype))
+        )(q, output, device_index(mesh, int(real)))
+
+    top_h, lam_h, ok_h = jax.device_get((top_dev, lam_dev, ok_dev))
+    top_h = np.asarray(top_h, dtype=np.float64).reshape(-1)
+    lam_h = np.asarray(lam_h, dtype=np.float64).reshape((b, r))
+    ok_h = np.asarray(ok_h, dtype=bool).reshape(-1)
+    if not np.all(ok_h) or not np.all(np.isfinite(top_h)) or not np.all(np.isfinite(lam_h)):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    thresh_mult = float(cutoff) ** 2
+    n_live = min(b, int(real))
+    counts: list[int] = []
+    for i in range(b):
+        if i >= n_live:
+            counts.append(0)
+            continue
+        t_i = float(top_h[i])
+        row = lam_h[i]
+        # Preserve leading_eigenvectors_above GATE partner_cut_check_cover when perp > top.
+        if t_i > 0.0 and float(row[0]) > (1.0 + 1e-6) * t_i:
+            if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+                u_dev.delete()
+            return None
+        if t_i <= 0.0:
+            if float(row[0]) > 0.0:
+                if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+                    u_dev.delete()
+                return None
+            counts.append(0)
+            continue
+        above = int(np.count_nonzero(row > thresh_mult * t_i))
+        c = _close_hermitian_cut(row, above, float(tol))
+        counts.append(int(c))
+    counts_t = tuple(counts)
+    largest = max(counts_t) if counts_t else 0
+    if largest == 0:
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return _times_zero(q), counts_t
+    ext = int(column_extent(largest))
+    if ext < largest or ext < 1 or (face_mode and ext % py != 0):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    target = max(ext, r)
+    if target < largest or (face_mode and target % py != 0):
+        if isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+            u_dev.delete()
+        return None
+    from common.collectives import device_put_process_local
+    counts_dev = device_put_process_local(np.asarray(counts_t, dtype=np.int64), NamedSharding(mesh, P()))
+    if face_mode:
+        q_out = _rsvd_select_face_columns(mesh, target)(u_dev, counts_dev)
+    else:
+        q_out = _rsvd_select_batch_columns(mesh, target, 3)(u_dev, counts_dev)
+    if u_dev is not q_out and isinstance(u_dev, jax.Array) and not u_dev.is_deleted():
+        u_dev.delete()
+    return q_out, counts_t
+
+
+def _round_partner_directions_many(pairs, cutoff, *, real, kernels, eigh_plan, column_extent, tol):
+    """:func:`_round_partner_directions` of several (Q, O) pairs, each result the same arrays."""
     from gw.tangential_execution import is_face
     from gw.tangential_local import _pad_columns
     count = len(pairs)
+    if count >= 1 and all(
+        not isinstance(q, jax.core.Tracer) and q.ndim == 3 and int(q.shape[-1]) <= int(q.shape[-2]) // 2
+        for q, _ in pairs
+    ):
+        return [_round_partner_directions(q, o, cutoff, real=real, kernels=kernels, eigh_plan=eigh_plan,
+                                          column_extent=column_extent, tol=tol) for q, o in pairs]
     if (count < 2 or any(is_face(q) for q, _ in pairs)
             or len({(tuple(q.shape), tuple(o.shape)) for q, o in pairs}) != 1):
         return [_round_partner_directions(q, o, cutoff, real=real, kernels=kernels, eigh_plan=eigh_plan,
@@ -3187,6 +3406,11 @@ def _round_partner_directions(q, output, cutoff, *, real, kernels, eigh_plan, co
     round, empty slots included, so a round's state list and panel widths (and
     every program keyed on them) repeat from round to round.
     """
+    thin = _try_thin_partner_directions(
+        q, output, cutoff, real=real, eigh_plan=eigh_plan, column_extent=column_extent, tol=tol
+    )
+    if thin is not None:
+        return thin
     from gw.tangential_execution import is_face
     spectral_rows = None if is_face(q) else real
     top, perp = kernels.dedupe(q, output)
