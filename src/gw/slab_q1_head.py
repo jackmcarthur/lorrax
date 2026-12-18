@@ -404,22 +404,18 @@ def _q1_stabilizer_tables(meta, header, q1_frac: np.ndarray):
 
 
 def _extract_bare_f0_for_q(bare_payload: dict, q1_frac: np.ndarray, meta, mesh_xy) -> np.ndarray | None:
-    """Extract packed 1D ``F_0(q1)_mu = zeta_{q1}(mu, G=0) / sqrt(Omega)`` on host."""
+    """Extract packed 1D ``F_0(q1)_mu = zeta_{q1}(mu, G_ws) / sqrt(Omega)`` on host.
+
+    Handles both canonical 3D ``vcoul.lr_channels`` ``gvec`` of shape
+    ``(n_q, n_L, 3)`` (where the middle channel ``a0 = n_L // 2`` is the
+    in-plane Wigner-Seitz head ``G_z = 0`` for each ``q``) and legacy 2D
+    ``(n_L, 3)`` tables.
+    """
     from common.collectives import gather_to_host, restore_from_host
     if bare_payload is None or bare_payload.get("F_spill") is None:
         return None
     q_cap = np.asarray(bare_payload["q_frac"], dtype=np.float64).reshape(-1, 3)
     gvec = np.asarray(bare_payload["gvec"], dtype=np.int64)
-    # ch.gvec has shape (n_L, 3)
-    if gvec.ndim != 2 or gvec.shape[1] != 3:
-        if gvec.ndim == 2 and gvec.shape[0] == 3:
-            gvec = gvec.T
-        else:
-            return None
-    g0_hits = np.flatnonzero(np.all(gvec == 0, axis=1))
-    if g0_hits.size != 1:
-        return None
-    a0 = int(g0_hits[0])
 
     # Match q1_frac mod integer reciprocal lattice vectors
     qf = np.asarray(q1_frac, dtype=np.float64).reshape(3)
@@ -428,6 +424,27 @@ def _extract_bare_f0_for_q(bare_payload: dict, q1_frac: np.ndarray, meta, mesh_x
     if q_hits.size == 0:
         return None
     iq_bare = int(q_hits[0])
+
+    if gvec.ndim == 3 and gvec.shape[0] == q_cap.shape[0] and gvec.shape[2] == 3:
+        # vcoul.lr_channels: gvec[q, a] = g0[q] + (a - n_z) * e_z; middle slot is G_z = 0.
+        g_q = gvec[iq_bare]
+        a0 = int(g_q.shape[0]) // 2
+        if int(g_q[a0, 2]) != 0:
+            z0_hits = np.flatnonzero(g_q[:, 2] == 0)
+            if z0_hits.size != 1:
+                return None
+            a0 = int(z0_hits[0])
+    elif gvec.ndim == 2:
+        if gvec.shape[1] != 3 and gvec.shape[0] == 3:
+            gvec = gvec.T
+        if gvec.shape[1] != 3:
+            return None
+        g0_hits = np.flatnonzero(np.all(gvec == 0, axis=1))
+        if g0_hits.size != 1:
+            return None
+        a0 = int(g0_hits[0])
+    else:
+        return None
 
     F_dev = restore_from_host(bare_payload["F_spill"])
     try:

@@ -268,3 +268,35 @@ def test_slab2d_negative_pade_lambda_refused():
     S0 = np.diag([-0.2, -0.2, 0.0]).astype(np.complex128)
     with pytest.raises(ValueError, match="GATE slab_q0_pade_lambda_nonnegative"):
         Slab2D().q0_average(geom, (6, 6, 1), S_cart=S0, pade_lambda=-1.0)
+
+
+def test_extract_bare_f0_handles_3d_vcoul_lr_channels_gvec():
+    """_extract_bare_f0_for_q handles canonical (n_q, n_L, 3) gvec from vcoul.lr_channels."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.collectives import spill_to_host
+    from gw.slab_q1_head import _extract_bare_f0_for_q
+    from vcoul import lr_channels
+
+    geom = _mos2_geometry(15.0)
+    q_frac = np.array([[0.0, 0.0, 0.0], [1.0 / 6.0, 0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0, 0.0]])
+    ch = lr_channels(q_frac, bvec=geom.bvec, sys_dim=2, n_z=3)
+    assert ch.gvec.shape == (3, 7, 3)
+
+    n_mu = 8
+    rng = np.random.default_rng(123)
+    F_raw = rng.normal(size=(3, 7, n_mu)) + 1j * rng.normal(size=(3, 7, n_mu))
+    devs = np.array(jax.devices()[:1]).reshape(1, 1)
+    mesh = Mesh(devs, ("x", "y"))
+    F_dev = jax.device_put(jnp.asarray(F_raw, dtype=jnp.complex128), NamedSharding(mesh, P(None, None, ("x", "y"))))
+    payload = {
+        "F_spill": spill_to_host(F_dev),
+        "q_frac": q_frac,
+        "gvec": ch.gvec,
+    }
+    class _DummyMeta:
+        mu_basis = None
+    f0 = _extract_bare_f0_for_q(payload, q_frac[1], _DummyMeta(), mesh)
+    assert f0 is not None
+    assert np.allclose(f0, F_raw[1, 3, :], rtol=1e-14, atol=1e-14)
