@@ -1175,6 +1175,13 @@ def _coulomb_keep_mask_kernel(mesh_xy, width_or_q0: int, q1: int | None = None):
 def _coulomb_canonical_pack(basis, mesh_xy, q0, q1):
     """Non-cached callable applying the cached ``(mesh_xy, width)`` keep-mask with zero pinned device arrays."""
     q0_i, q1_i = int(q0), int(q1)
+    if basis.n_packed <= basis.n_canonical:
+        q_slice_fn = _rb_attr("_q_span_slice")
+
+        def _slice_only(v):
+            return v if (q0_i == 0 and q1_i == int(v.shape[0])) else q_slice_fn(v, q0_i, q1_i, mesh_xy)
+
+        return _slice_only
     prog = _coulomb_keep_mask_program(mesh_xy, q1_i - q0_i)
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     keep_x = basis.packed_roundtrip_keep_mask(px)

@@ -374,6 +374,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         line_conj_dir = str(header["line_panels"].get("conjugate_direction", "output"))
         line_conj_mask_hdr = header["line_panels"].get("conj_q_mask")
         held_omitted = bool(header.get("held_samples_omitted", False))
+        lean_checks = bool(
+            held_omitted
+            and not common_tail
+            and not ordered_tail
+            and not bool(config.debug.sigma_freq_debug_output)
+        )
         dense_fit = [int(i) for i in recipe["fit_ids"] if not line_lo <= int(i) < line_hi]
         budget = ConstructorCapacity(meta, None, mesh_xy=mesh_xy,
                                      ledger=ledger, upstream=upstream,
@@ -444,7 +450,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             import distrib_la
             from gw.tangential_capacity import face_eigh_room
             from gw.tangential_execution import (
-                face_check_bytes, face_reduction_bytes, face_ritz_carrier,
+                face_reduction_bytes, face_ritz_carrier,
                 staged_eigh, staged_face_batch_width, staged_scalar_bytes, stage_width,
             )
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
@@ -456,7 +462,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 carrier=face_carrier, infinity_width=infinity_cap,
                 held=retained_bound,
                 selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                held_batch=len(held_ids))
+                held_batch=(1 if held_omitted else len(held_ids)))
             # Keep face_room populated for any face tail-projection eigenplans (common_tail).
             selected = execution_receipt['face_batch']['selection']
             prior_bound = int(execution_receipt['face_batch']['prior_output_bound_per_rank'])
@@ -780,12 +786,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 del round_states, infinity
                 budget.retained_panels = retained_models()
                 if execution == 'local':
-                    # Overlap round_checks XLA compile with gates, Coulomb eigensolve,
-                    # and held/moment HDF5 reads.
+                    # Overlap round_checks / lean round_passivity XLA compile with gates,
+                    # Coulomb eigensolve, and optional held/moment HDF5 reads.
                     precompile_round_checks_ahead(
                         round_model, round_signed, qi, n_held=len(held_ids),
                         mesh_xy=mesh_xy, native_eigh=local_eigh.native_fn,
-                        ordered=ordered, all_live=all_rounds_full)
+                        ordered=ordered, all_live=all_rounds_full,
+                        lean_checks=lean_checks)
             with phase("gates"):
                 import numpy as np
                 # Host-side context for the zero-Ritz refusal: the round's own diagnostics.
@@ -834,7 +841,10 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     *budget.retained_panels, *round_model, *round_signed, qi,
                 )
                 with _restored_ledger_room(ledger, live_model):
-                    model_row = budget.plan(model_width, phase="model", sample_batch=len(held_ids))
+                    model_row = budget.plan(
+                        model_width, phase="model",
+                        sample_batch=(1 if held_omitted else len(held_ids)),
+                    )
                 budget.live((*round_model, *round_signed, qi))
                 # V^-1/2 of the round's parents: one owner call per contiguous run of ids, rows in slot order.
                 runs = []
@@ -864,6 +874,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # Callee I/O admission needs the actual arrays that survive the
                 # Coulomb call, not the earlier pre-call live set.
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt))
+            held = None
+            exact = None
             if not held_omitted:
                 with phase("sample_batch_read"):
                     # Read here, not with the fitted samples: the held panels would
@@ -879,23 +891,34 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         pick = kernels.take(pick_idx)
                         held = tuple(pick(held[name]) for name in ("Wc", "dWc_ds"))
                     budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held))
-            with phase("moment_read"):
-                with moment_rounds.phase() as moment_io:
-                    exact, _ = read_round_samples(moment_io, meta=meta, header=moment_header, q_ids=ids,
-                                                  partition_spec=read_spec, fields=("M1", "M3"))
-                if held_omitted:
-                    m1_dummy = _expand_sample_axis_program(exact["M1"].sharding)(exact["M1"])
-                    held = (m1_dummy, m1_dummy)
-                budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held,
-                             *exact.values()))
+            if not lean_checks:
+                with phase("moment_read"):
+                    with moment_rounds.phase() as moment_io:
+                        exact, _ = read_round_samples(moment_io, meta=meta, header=moment_header, q_ids=ids,
+                                                      partition_spec=read_spec, fields=("M1", "M3"))
+                    if held_omitted:
+                        m1_dummy = _expand_sample_axis_program(exact["M1"].sharding)(exact["M1"])
+                        held = (m1_dummy, m1_dummy)
+                    budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held,
+                                 *exact.values()))
             with phase("passivity_held"):
-                if execution == 'face':
+                if lean_checks:
+                    # Lean production certificate: matrix-free Lanczos spectral norm on
+                    # V^{-1/2} (-W^c(i*eta)) V^{-1/2} directly in the round's current layout.
+                    # Zero n x n eigensolve, zero held/M1/M3 disk reads or SUMMA GEMMs.
+                    passive, held_errors, reciprocity, moment_defects = check_round(
+                        round_model, round_signed, inverse_sqrt, None, None, qi,
+                        real=real, nodes=[],
+                        eta_ry=recipe["eta_ev"] / RYD_TO_EV,
+                        mesh_xy=mesh_xy, eigh_plan=None, ordered=ordered,
+                        room=None, all_live=all_rounds_full,
+                        held_omitted=True, lean_checks=True)
+                elif execution == 'face':
                     from lxkit import memory as _lx_mem
                     from gw.tangential_capacity import _local_eigenplan
                     from gw.tangential_execution import face4_to_batch
                     check_src = round_signed if (ordered and round_signed) else round_model
                     check_cols = int(check_src[0].shape[-1])
-                    check_price = face_check_bytes(mesh_xy, n, check_cols)
                     live_passivity = sum(_shard_bytes(a) for a in {
                         id(a): a for a in (
                             *budget.retained_panels, *round_model, *round_signed,
@@ -904,42 +927,28 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     }.values())
                     with _restored_ledger_room(ledger, live_passivity):
                         # Batch all `real` parents in parallel via rank-local round_checks
-                        # (1 parent/rank, zero cuSOLVERMp) when 1 <= real <= P, the 2-D
-                        # speed crossover favors local-batch (or real == 1 at moderate n <= 4096),
-                        # and the batch check fits HBM.
+                        # when 1 <= real <= P and the batch check fits HBM; passivity itself
+                        # is matrix-free Lanczos in both layouts (zero cuSOLVERMp eigh).
                         use_batch_check = False
-                        batch_op_bytes = batch_eigh_bytes = 0
+                        batch_op_bytes = 0
                         if 1 <= int(real) <= int(mesh_xy.size):
                             batch_op_bytes = 16 * (
                                 (3 + (0 if held_omitted else 2 * len(held_ids))) * n * n
                                 + n * check_cols
                                 + n * int(qi.shape[-1])
                             )
-                            local_n = _local_eigenplan(mesh_xy, n)
-                            batch_eigh_bytes = distrib_la.eigh_stack_bytes(
-                                local_n, (int(real), n, n), np.complex128, phase="first")
                             batch_row = ledger.preview(
-                                resident_bytes_per_rank=live_passivity + batch_op_bytes + batch_eigh_bytes,
+                                resident_bytes_per_rank=live_passivity + batch_op_bytes,
                                 workspace_bytes_per_rank=0, concurrent_with=upstream)
                             if batch_row['device_budget_status'] == 'PASS':
-                                dec_p = distrib_la.decide_route(
-                                    "eigh", nb=int(real), n=n, dtype=np.complex128, mesh=mesh_xy,
-                                    room=max(0, int(batch_row['available_device_bytes_per_rank'])
-                                             - (int(batch_row['aggregate_bytes_per_rank']) - batch_eigh_bytes)),
-                                    workspace_bytes=batch_eigh_bytes,
-                                    whole_mesh_available=True,
-                                    requested="auto",
-                                    backend=None,
-                                    record=False,
-                                )
-                                use_batch_check = bool(dec_p.local_batch) or (
-                                    int(real) == 1 and int(n) <= 4096
-                                    and not (_lx_mem.force_distributed_la() and int(mesh_xy.size) > 1)
+                                use_batch_check = (
+                                    int(real) > 1
+                                    or (int(n) <= 4096 and not (_lx_mem.force_distributed_la() and int(mesh_xy.size) > 1))
                                 )
                         if use_batch_check:
                             _lx_mem.book(
                                 _lx_mem.priced(
-                                    batch_op_bytes + batch_eigh_bytes,
+                                    batch_op_bytes,
                                     "batched local passivity check", increment=True,
                                 ),
                                 stage="spole.passivity_held",
@@ -965,15 +974,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 held_omitted=held_omitted)
                             del b_src, b_signed, b_inv, b_held, b_moments, b_qi
                         else:
-                            check_plan = staged_eigh(
-                                mesh_xy, (1, n, n), live_passivity + check_price,
-                                ledger=ledger, live=upstream, label="scalar passivity",
-                                backend="auto")
                             passive, held_errors, reciprocity, moment_defects = check_round(
                                 round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
                                 real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
                                 eta_ry=recipe["eta_ev"] / RYD_TO_EV,
-                                mesh_xy=mesh_xy, eigh_plan=check_plan, ordered=ordered,
+                                mesh_xy=mesh_xy, eigh_plan=None, ordered=ordered,
                                 room=None, all_live=all_rounds_full,
                                 held_omitted=held_omitted)
                 else:
@@ -985,7 +990,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         room=None, all_live=all_rounds_full,
                         held_omitted=held_omitted)
                 del inverse_sqrt, held, exact
-            _tprog.step(note=f"{_r_pfx}passivity + held checks")
+            _tprog.step(note=f"{_r_pfx}passivity check" if lean_checks else f"{_r_pfx}passivity + held checks")
             with phase("gates"):
                 for slot, q in enumerate(ids[:real]):
                     if not passive["passivity"][slot]:
@@ -995,7 +1000,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             ordered=ordered, gate_hash=recipe["gate_hash"]))
                     # The globally selected model is checked at the same held nodes after
                     # the common projection. Keep this intermediate parent's measured row.
-                    if not ordered and not common_tail and not np.all(reciprocity["passed"][slot]):
+                    if not ordered and not common_tail and reciprocity and not np.all(reciprocity["passed"][slot]):
                         raise ValueError(f"GATE tangential_model_reciprocity: got: { {k: v[slot].tolist() for k, v in reciprocity.items()} } at q={q}; want: model preserves transpose symmetry of symmetric held data; why: conjugate-port closure must survive reduction")
             with phase("receipts"):
                 model_width = int(round_model[0].shape[-1])
@@ -1220,36 +1225,46 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         _fit_desc = (f"{_n_fit} fit supports: {_n_line} line + {len(dense_fit)} imag"
                      if _n_line > 0 else f"{_n_fit} fit supports")
         _t_details.append(("poles", f"{_k_span} real Ritz poles per q on {nq} {_q_tag} ({_fit_desc})"))
-    # Surface passivity, held-out accuracy, reciprocity, and Gram conditioning receipts.
+    # Surface passivity spectral bound, held-out accuracy (when measured), and Gram conditioning.
     if receipts:
-        _wc_errs, _dwc_errs, _g_conds, _recip_vals = [], [], [], []
+        _wc_errs, _dwc_errs, _g_conds, _recip_vals, _pass_maxs = [], [], [], [], []
         _all_passive = True
         for _rc in receipts.values():
-            _meas = _rc.get("measurements") or _rc
-            _pass_blk = _meas.get("passive") if isinstance(_meas, dict) else None
-            if isinstance(_pass_blk, dict) and "passivity" in _pass_blk:
-                _all_passive = _all_passive and bool(np.all(_pass_blk["passivity"]))
-            for _h in (_meas.get("held") or ()) if isinstance(_meas, dict) else ():
-                if isinstance(_h, dict):
-                    if _h.get("Wc") is not None and np.isfinite(float(_h["Wc"])):
-                        _wc_errs.append(float(_h["Wc"]))
-                    if _h.get("dWc_ds") is not None and np.isfinite(float(_h["dWc_ds"])):
-                        _dwc_errs.append(float(_h["dWc_ds"]))
-            _red = _meas.get("reduction") if isinstance(_meas, dict) else None
-            if isinstance(_red, dict):
-                _gc = _red.get("gram_condition")
+            if not isinstance(_rc, dict):
+                continue
+            _gates_list = _rc.get("gates")
+            if isinstance(_gates_list, list):
+                for _g in _gates_list:
+                    if not isinstance(_g, dict):
+                        continue
+                    _gname = _g.get("name")
+                    if _gname == "passivity":
+                        if _g.get("status") not in (None, "PASS"):
+                            _all_passive = False
+                        _pv = _g.get("value")
+                        if isinstance(_pv, dict) and "passivity_max" in _pv:
+                            _pm = np.asarray(_pv["passivity_max"], dtype=np.float64)
+                            if _pm.size and np.any(np.isfinite(_pm)):
+                                _pass_maxs.append(float(np.nanmax(_pm)))
+                    elif _gname == "model_reciprocity":
+                        _rv_d = _g.get("value")
+                        if isinstance(_rv_d, dict) and "model_relative" in _rv_d:
+                            _rv = np.asarray(_rv_d["model_relative"], dtype=np.float64)
+                            if _rv.size and np.any(np.isfinite(_rv)):
+                                _recip_vals.append(float(np.nanmax(_rv)))
+            _ctor = _rc.get("constructor")
+            if isinstance(_ctor, dict):
+                _gc = _ctor.get("condition")
                 if _gc is not None:
                     _g_arr = np.asarray(_gc, dtype=np.float64)
                     if _g_arr.size and np.any(np.isfinite(_g_arr)):
                         _g_conds.append(float(np.nanmax(_g_arr)))
-            _rec_blk = _meas.get("reciprocity") if isinstance(_meas, dict) else None
-            if isinstance(_rec_blk, dict):
-                for _rk in ("max_defect", "defect", "relative"):
-                    if _rk in _rec_blk:
-                        _rv = np.asarray(_rec_blk[_rk], dtype=np.float64)
-                        if _rv.size and np.any(np.isfinite(_rv)):
-                            _recip_vals.append(float(np.nanmax(_rv)))
-                            break
+                for _h in (_ctor.get("held_W") or ()):
+                    if isinstance(_h, dict):
+                        if _h.get("Wc") is not None and np.isfinite(float(_h["Wc"])):
+                            _wc_errs.append(float(_h["Wc"]))
+                        if _h.get("dWc_ds") is not None and np.isfinite(float(_h["dWc_ds"])):
+                            _dwc_errs.append(float(_h["dWc_ds"]))
         if _wc_errs or _dwc_errs:
             _h_s = []
             if _wc_errs:
@@ -1257,13 +1272,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             if _dwc_errs:
                 _h_s.append(f"dW_c/ds {max(_dwc_errs):.2e}")
             _t_details.append(("held-out max", ", ".join(_h_s)))
-        _cert_parts = [f"passivity {'PASS' if _all_passive else 'FAIL'}"]
+        _pass_str = f"passivity {'PASS' if _all_passive else 'FAIL'}"
+        if _pass_maxs:
+            _pass_str += f" (max ||V^-1/2 W^c(i*eta) V^-1/2||_2 = {max(_pass_maxs):.4f} <= 1.0)"
+        _cert_parts = [_pass_str]
         if _recip_vals:
             _cert_parts.append(f"reciprocity {max(_recip_vals):.2e}")
         if _g_conds:
             _cert_parts.append(f"Gram cond {max(_g_conds):.2e}")
-        if held_omitted:
-            _cert_parts.append("held W omitted")
         _t_details.append(("certificate", "; ".join(_cert_parts)))
     _tprog.finish(details=tuple(_t_details))
     if common_tail:

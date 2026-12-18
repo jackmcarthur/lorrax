@@ -1394,7 +1394,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     return _solve_dist
 
 
-def produce_w_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io, print_fn=print):
+def produce_w_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io, print_fn=print,
+                   omit_held: bool | None = None):
     """Produce physical Wc/dWc_ds in the current-map scratch transaction.
 
     ``sample_plan`` is the resolved flat point/role plan. ``bank_io`` names the
@@ -1405,7 +1406,8 @@ def produce_w_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io, pr
     """
     from .response_bank import produce_sample_bank
     return produce_sample_bank(wfns, meta, config, mesh_xy=mesh_xy, sym=sym,
-                               sample_plan=sample_plan, bank_io=bank_io, print_fn=print_fn)
+                               sample_plan=sample_plan, bank_io=bank_io, print_fn=print_fn,
+                               omit_held=omit_held)
 
 
 def compute_response_moments(wfns, meta, config, *, mesh_xy, sym, bank_io):

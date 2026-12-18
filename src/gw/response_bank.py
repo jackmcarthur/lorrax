@@ -1979,8 +1979,33 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     return tuple(max(p[i] for p in phases) for i in (0, 1))
 
 
+def _drop_held_from_groups(groups_in, skip_ids):
+    """Return quadrature groups with omitted held sample IDs removed (non-mutating)."""
+    if not skip_ids:
+        return groups_in
+    out = []
+    for g in groups_in:
+        keep = [i for i, m in enumerate(g["members"]) if int(m) not in skip_ids]
+        if not keep:
+            continue
+        if len(keep) == len(g["members"]):
+            out.append(g)
+        else:
+            idx = np.asarray(keep, dtype=np.int64)
+            out.append(dict(
+                g,
+                members=[g["members"][i] for i in keep],
+                value=g["value"][idx],
+                derivative=g["derivative"][idx],
+                sampled_error=g["sampled_error"][idx],
+                coefficient_mass=g["coefficient_mass"][idx],
+            ))
+    return out
+
+
 def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io,
-                        vertex=None, contact=None, direct_head=None, print_fn=print):
+                        vertex=None, contact=None, direct_head=None, print_fn=print,
+                        omit_held: bool | None = None):
     """Stage A: integrate value and derivative together, one frequency at a time."""
     _sb_holder = [None]
     try:
@@ -1988,6 +2013,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
             wfns, meta, config, mesh_xy=mesh_xy, sym=sym, sample_plan=sample_plan,
             bank_io=bank_io, vertex=vertex, contact=contact,
             direct_head=direct_head, print_fn=print_fn, _sb_holder=_sb_holder,
+            omit_held=omit_held,
         )
     finally:
         if _sb_holder[0] is not None:
@@ -1996,7 +2022,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
 
 def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io,
                               vertex=None, contact=None, direct_head=None, print_fn=print,
-                              _sb_holder=None):
+                              _sb_holder=None, omit_held: bool | None = None):
     _prewarm_response_imports()
     with timing.section('bank.setup', announce=True):
         header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy)
@@ -2007,11 +2033,36 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         tr_odd_census = bool(config.debug.sigma_freq_debug_output)
         certify_trim = (not ordered and sample_plan.get("tail_compression", {}).get("trim_closure")
                         == "verified-real-charge-v1")
+        _tail_policy = (sample_plan.get("tail_compression") or {}).get("policy")
 
         if ordered != bool(header.get("ordered")):
             raise ValueError("GATE response_representation: got: a bank whose ordered layout disagrees "
                              "with the measured time reversal; fix: rebuild the bank")
         p0, p1 = (int(v) for v in header["line_panels"]["sample_span"])
+        from file_io.tangential_store import dense_sample_rows
+        held_ids_plan = tuple(int(i) for i in sample_plan.get("held_ids", ()))
+        held_dense_raw = {i for i in held_ids_plan if not (p0 <= i < p1)}
+        if omit_held is None:
+            _held_already = bool(
+                held_dense_raw
+                and np.asarray(header["sample_written"], bool)[
+                    :, dense_sample_rows(header, sorted(held_dense_raw))
+                ].any()
+            )
+            omit_held = bool(
+                vertex is None
+                and bool(held_dense_raw)
+                and not certify_trim
+                and _tail_policy not in ("common_trace", "ordered_nested")
+                and getattr(meta, "tangential_response_blocks", None) is None
+                and not _bank_strict_diagnostics(config)
+                and not bool(header.get("complete"))
+                and not _held_already
+            )
+        else:
+            omit_held = bool(omit_held) and bool(held_dense_raw)
+        held_skip = frozenset(held_dense_raw) if omit_held else frozenset()
+        receipt["held_samples_omitted"] = bool(omit_held)
         partnered = ordered and p1 > p0
         if partnered:
             from symmetry_maps import q_negation_index
@@ -2047,6 +2098,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             return tuple(rows)
 
         def committed(sample):
+            if sample in held_skip:
+                return True
             if p0 <= sample < p1:
                 return bool(np.asarray(header["line_written"], bool)[:, sample - p0].all())
             row = dense_sample_rows(header, (sample,))[0]
@@ -2187,9 +2240,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     _streamable_line = bool(vertex is not None or getattr(wfns, "green_parent", None) is not None)
     _held_rule_pre = (getattr(meta, "tangential_response_rules", None) or {}).get("frequency")
     _est_plan_cap = (
-        max(len(g["members"]) for g in _held_rule_pre["rule_groups"])
+        max(
+            (sum(1 for m in g["members"] if int(m) not in held_skip)
+             for g in _held_rule_pre["rule_groups"]),
+            default=1,
+        )
         if (_held_rule_pre is not None and _held_rule_pre.get("rule_groups"))
-        else len(z)
+        else max(1, len(z) - len(held_skip))
     )
     _defer_line_route = _should_defer_line_route(
         p0=p0, p1=p1, carry_per_sample=carry_per_sample,
@@ -2207,7 +2264,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         _force_2d = bank_io.get("_force_chi_subtile_2d") if isinstance(bank_io, dict) else None
         _ordered_pair_ok = bool(partnered and vertex is None and direct_head is None
                                 and not certify_trim and not tr_odd_census)
-        _has_dense_samples = bool(p0 > 0 or p1 < len(z))
+        _has_dense_samples = any(
+            not (p0 <= i < p1) and i not in held_skip for i in range(len(z))
+        )
         tables_reserved = []
 
         def reserve_kconv_tables():
@@ -2229,8 +2288,20 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         rules_pre = (None if "blocks" in support else
                      response_quadrature(meta, sample_plan, receipt, support,
                                          group_size=len(z), print_fn=print_fn))
-        plan_cap = (len(z) if rules_pre is None else
-                    max(len(g["members"]) for g in rules_pre["groups"]))
+        _base_rule_groups = None
+        if rules_pre is not None and held_skip:
+            _base_rule_groups = _drop_held_from_groups(rules_pre["plan"]["rule_groups"], held_skip)
+            rules_pre = dict(rules_pre, groups=_drop_held_from_groups(rules_pre["groups"], held_skip))
+            receipt["rule"]["groups"] = [
+                dict(members=[int(m) for m in g["members"]], count=int(g["count"]),
+                     sampled_error=g["sampled_error"].tolist(),
+                     coefficient_mass=g["coefficient_mass"].tolist(),
+                     **({"causal_orders": g["causal_orders"]} if "causal_orders" in g else {}))
+                for g in rules_pre["groups"]
+            ]
+            receipt["nodes"] = int(sum(g["count"] for g in rules_pre["groups"]))
+        plan_cap = (max(1, len(z) - len(held_skip)) if rules_pre is None else
+                    max((len(g["members"]) for g in rules_pre["groups"]), default=1))
         if (p1 > p0 and selection is None
                 and not _should_defer_line_route(
                     p0=p0, p1=p1, carry_per_sample=carry_per_sample,
@@ -2326,7 +2397,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             def _rule_passes(g_val: int) -> int:
                 g_i = max(1, int(g_val))
                 if rules_pre is not None:
-                    return sum(-(-len(r["members"]) // g_i) for r in rules_pre["plan"]["rule_groups"])
+                    src_groups = _base_rule_groups if _base_rule_groups is not None else rules_pre["plan"]["rule_groups"]
+                    return sum(-(-len(r["members"]) // g_i) for r in src_groups)
                 return -(-plan_cap // g_i)
 
             _orig_passes = _rule_passes(plan_cap)
@@ -2424,11 +2496,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         else:
             rules = rules_pre
             if group_size < plan_cap:
+                src_groups = _base_rule_groups if _base_rule_groups is not None else rules["plan"]["rule_groups"]
                 rules["groups"] = [
                     dict(rule, **{key: rule[key][a:a + group_size] for key in
                                   ("members", "value", "derivative",
                                    "sampled_error", "coefficient_mass")})
-                    for rule in rules["plan"]["rule_groups"]
+                    for rule in src_groups
                     for a in range(0, len(rule["members"]), group_size)]
                 receipt["rule"]["group_size"] = group_size
                 receipt["rule"]["groups"] = [
@@ -2496,9 +2569,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             finish = segments[2]
             receipt["bank_residence"].update(stream_bank.receipt(),
                 device_bytes_per_rank=max(stream_bank.in_flight * pass_carry, 3 * carry_per_sample))
-    progress = LoopProgress(len(z), title="polarizability chi0(z) and W(q, z) sweep",
+    n_live_samples = sum(1 for i in range(len(z)) if i not in held_skip)
+    progress = LoopProgress(max(1, n_live_samples), title="polarizability chi0(z) and W(q, z) sweep",
                             item_name="frequency",
-                            max_updates=min(len(z), 10)).start()
+                            max_updates=min(max(1, n_live_samples), 10)).start()
 
     def read_constant(span, bank_handle):
         if vertex is None:
@@ -3100,7 +3174,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 stage_label="tangential sample Dyson",
                 _force=bank_io.get("_force_vacate_dyson") if isinstance(bank_io, dict) else None,
             ), timing.section("spole.dyson"), tangential_bank_writer(bank_io["path"], meta=meta,
-                    expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (bank_handle, header, write):
+                    expected_identity=bank_io["identity"], mesh_xy=mesh_xy,
+                    omit_held=omit_held) as (bank_handle, header, write):
                 receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
                 last = ([row for row, sample in order if not committed(sample)] or [None])[-1]
                 for row, sample in order:

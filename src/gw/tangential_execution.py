@@ -601,19 +601,52 @@ def plan_room(room):
 def face_round_check_program(mesh, ordered, eigh_plan, room=None, *, held_omitted: bool = False):
     """Whole-mesh adapter for the scalar model's existing gate equations.
 
-    ``eigh_plan`` is the n x n plan (``face_eigh``); distrib_la decides from
-    its room whether the passivity eighs run on the mesh or one per rank;
-    ``room`` (:func:`plan_room`) keys the program with it.
+    Passivity is certified matrix-free via Lanczos (zero ``n x n`` eigensolve);
+    ``eigh_plan`` and ``room`` are retained in the signature for compatibility
+    with callers passing a face plan.
     """
     from gw.tangential_local import _round_check_equations
     from gw.tangential_recipe import (shared_real_pole_gates_ordered_v1,
                                        shared_real_pole_gates_v1_r3b)
     gates = (shared_real_pole_gates_ordered_v1 if ordered else
              shared_real_pole_gates_v1_r3b)
+    eigh_fn = None if eigh_plan is None else eigh_plan.batched
     return face_program(partial(_round_check_equations, matmul=face_matmul(mesh),
-                                eigh=eigh_plan.batched, gates=gates, ordered=ordered,
-                                held_omitted=bool(held_omitted)),
+                                eigh=eigh_fn, gates=gates, ordered=ordered,
+                                held_omitted=bool(held_omitted), mesh=mesh),
                         mesh, outputs='scalars')
+
+
+@lru_cache(maxsize=None)
+def face_passivity_program(mesh, ordered):
+    """Lean whole-mesh matrix-free Lanczos passivity program (zero ``eigh``, zero held/moment GEMMs)."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_gates import signed_tangential_passivity, tangential_passivity
+    from gw.tangential_recipe import (shared_real_pole_gates_ordered_v1,
+                                       shared_real_pole_gates_v1_r3b)
+    gates = (shared_real_pole_gates_ordered_v1 if ordered else
+             shared_real_pole_gates_v1_r3b)
+    rep = NamedSharding(mesh, P())
+    out_sh = {
+        "passivity": rep,
+        "passivity_min": rep,
+        "passivity_max": rep,
+        "passivity_antihermitian_relative": rep,
+    }
+
+    def _run(check_model, inverse_coulomb_sqrt, eta_ry):
+        if ordered:
+            return signed_tangential_passivity(
+                check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
+                gates=gates, mesh=mesh,
+            )
+        return tangential_passivity(
+            check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
+            gates=gates, mesh=mesh,
+        )
+
+    return jax.jit(_run, out_shardings=out_sh)
 
 
 #: A face program holds each dense operand twice at its peak: the tile the
@@ -1103,9 +1136,10 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         model_res = budget.resident_quote(
             model_side, phase='model', sample_batch=n_held,
         )['resident_bytes_per_rank']
+        # Passivity is certified matrix-free via Lanczos (zero n x n eigh workspace).
         model_row = ledger.preview(
             resident_bytes_per_rank=model_res + prior_outputs,
-            workspace_bytes_per_rank=model_ws, concurrent_with=upstream)
+            workspace_bytes_per_rank=0, concurrent_with=upstream)
         stacks_b, bounds = staged_scalar_bytes(
             parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
             ordered=ordered, infinity_width=infinity_width)

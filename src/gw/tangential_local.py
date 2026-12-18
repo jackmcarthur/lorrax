@@ -1096,9 +1096,9 @@ def precompile_reduce_round_ahead(
 
 def precompile_round_checks_ahead(
     model, signed, qi, *, n_held: int, mesh_xy, native_eigh,
-    ordered: bool, all_live: bool = False,
+    ordered: bool, all_live: bool = False, lean_checks: bool = False,
 ):
-    """Overlap ``round_checks`` XLA compile with Coulomb + held/moment HDF5 reads."""
+    """Overlap ``round_checks`` (or lean ``round_passivity``) XLA compile with Coulomb + HDF5 reads."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1107,11 +1107,20 @@ def precompile_round_checks_ahead(
     S = jax.ShapeDtypeStruct
     bsh = NamedSharding(mesh_xy, P(BATCH))
     rep = NamedSharding(mesh_xy, P())
-    prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
     check_model = signed if (ordered and signed) else model
     model_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), check_model)
-    signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
     mat_abs = S((slots, n, n), jnp.complex128, sharding=bsh)
+    if lean_checks:
+        prog = round_passivity(mesh_xy, bool(ordered), bool(all_live))
+        return _local_compile_ahead_once(
+            prog,
+            S((slots,), jnp.bool_, sharding=bsh),
+            model_abs,
+            mat_abs,
+            S((), jnp.float64, sharding=rep),
+        )
+    prog = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live))
+    signed_abs = jax.tree.map(lambda a: S(a.shape, a.dtype, sharding=a.sharding), signed)
     held_abs = S((slots, int(n_held), n, n), jnp.complex128, sharding=bsh)
     qi_abs = S(qi.shape, qi.dtype, sharding=qi.sharding)
     return _local_compile_ahead_once(
@@ -1327,14 +1336,17 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False,
-                held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None):
-    """Run ``round_checks`` through the plan matching the arrays' layout.
+                mesh_xy, eigh_plan=None, ordered, room=None, admit_local=None, all_live=False,
+                held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None,
+                lean_checks: bool = False):
+    """Run ``round_checks`` (or lean matrix-free Lanczos passivity) matching the arrays' layout.
 
-    A face round given ``room`` (or a stage-entry ``stage_plan``/``room_bytes``
-    snapshot) decides its eighs once outside the per-slot loop against the room
-    beside ``face_check_bytes`` (a proposal); the program compiled for the
-    parent is what is booked (:func:`book_check_eighs`) and runs."""
+    When ``lean_checks=True`` (standard production GW with omitted held samples),
+    runs ONLY the matrix-free Lanczos spectral-norm passivity certificate — zero
+    ``n x n`` eigensolve, zero held-frequency GEMMs, and zero full-moment GEMMs.
+    Even with ``lean_checks=False``, passivity uses matrix-free Lanczos so no
+    ``n x n`` distributed eigensolve is ever invoked.
+    """
     import jax
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1344,18 +1356,42 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     # substituting ``signed`` keeps the check program's input signature fixed at ``2 * carrier``
     # even when the pencil side grows across rounds.
     check_model = signed if (ordered and signed) else model
+    replicated = NamedSharding(mesh_xy, P())
+    if lean_checks:
+        from common.collectives import device_put_process_local_cached
+        eta = device_put_process_local_cached(np.float64(eta_ry), replicated)
+        if is_face(check_model[0]):
+            from gw.tangential_execution import face_passivity_program
+            prog = face_passivity_program(mesh_xy, bool(ordered))
+            rows = []
+            for slot in range(int(real)):
+                pick = partial(_leading_row, slot=slot)
+                out = prog(jax.tree.map(pick, check_model), pick(inverse_coulomb_sqrt), eta)
+                rows.append(jax.tree.map(np.asarray, out))
+            passive = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+        else:
+            prog = round_passivity(mesh_xy, bool(ordered), bool(all_live))
+            live = _live_mask(mesh_xy, int(check_model[0].shape[0]), int(real))
+            args = (live, check_model, inverse_coulomb_sqrt, eta)
+            if admit_local is not None:
+                from gw.tangential_execution import compiled_for
+                prog = compiled_for(prog, args)
+                admit_local(prog)
+            passive = host_tree(prog(*args))
+        return passive, np.full((int(real), 2, 0), np.nan, dtype=np.float64), {}, {}
+
     if is_face(check_model[0]):
         # A face round holds ``real`` physical parents in its leading slots;
         # the gate equations are per parent, so each is checked on its own
         # leading row (no data moves) and the replicated rows are stacked.
         from gw.tangential_execution import (face_check_bytes, face_compiled, face_eigh,
                                               face_round_check_program, plan_room)
-        if eigh_plan.n not in (None, int(check_model[0].shape[-2])):
+        if eigh_plan is not None and eigh_plan.n not in (None, int(check_model[0].shape[-2])):
             raise ValueError('whole-mesh tangential checks need the n x n eigh plan')
         program = lambda plan: face_round_check_program(
             mesh_xy, bool(ordered), plan, plan_room(plan), held_omitted=bool(held_omitted))
         n, rows = int(check_model[0].shape[-2]), []
-        if int(real) > 0:
+        if int(real) > 0 and eigh_plan is not None:
             check_price = int(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1])))
             if stage_plan is not None or room_bytes is not None:
                 from common.stage_plan import resolve_room
@@ -1369,23 +1405,23 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
             elif callable(room):
                 # The same deck eigh request as the round's own face plan, hoisted out of the slot loop.
                 eigh_plan, room = face_eigh(mesh_xy, n, room=room(check_price), backend=eigh_plan.requested), None
+        plan_budget = None if eigh_plan is None else eigh_plan.budget_bytes
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
             args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),
                     pick(inverse_coulomb_sqrt), *(pick(h) for h in held),
                     np.asarray(nodes, np.complex128), np.float64(eta_ry),
                     *(pick(m) for m in moments), pick(infinity_directions))
-            executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), eigh_plan.budget_bytes,
+            executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), plan_budget,
                                             lambda _, plan=eigh_plan: program(plan), args)
-            book_check_eighs(eigh_plan, n, executable)
             rows.append(jax.tree.map(np.asarray, run(*args)))
         return jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
 
-    replicated = NamedSharding(mesh_xy, P())
     # Batch-layout equations run inside shard_map and therefore require the
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
-    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live),
+    native_eigh = None if eigh_plan is None else eigh_plan.native_fn
+    program = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live),
                            held_omitted=bool(held_omitted))
     from common.collectives import device_put_process_local_cached
     from gw.tangential_directions import device_points
@@ -1496,8 +1532,8 @@ def _leading_row_program(sharding):
 
 
 def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
-                           *, matmul, eigh, gates, ordered, return_samples=False,
-                           held_omitted: bool = False):
+                           *, matmul, eigh=None, gates, ordered, return_samples=False,
+                           held_omitted: bool = False, mesh=None):
     """Shared gate equations; optionally return the samples already evaluated.
 
     The default four-result API is unchanged. Scalar-head support selection
@@ -1511,11 +1547,16 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
                                       tangential_reciprocity,
                                       signed_tangential_passivity)
 
+    # Face programs pass ``mesh`` (or a bound Plan.batched carrying the 2D mesh);
+    # local batch checks pass a plain rank-local function inside shard_map (mesh is None).
+    face_mesh = mesh if mesh is not None else getattr(getattr(eigh, "__self__", None), "mesh", None)
+
     factor, poles, active = model
     if ordered:
         factor, mu, kept = signed
         passive = signed_tangential_passivity(
-            signed, inverse, eta_ry=eta, matmul=matmul, eigh=eigh, gates=gates)
+            signed, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
+            gates=gates, mesh=face_mesh)
         node = z[:, None]
         weights = jnp.where(kept, 1 / (node * mu - 1), 0)
         slopes = jnp.where(kept, -mu / (node * mu - 1) ** 2 / (2 * node), 0)
@@ -1523,14 +1564,11 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         moment_model = (factor * scale[:, None, :], scale ** 2, kept)
     else:
         passive = tangential_passivity(
-            model, inverse, eta_ry=eta, matmul=matmul, eigh=eigh, gates=gates)
+            model, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
+            gates=gates, mesh=face_mesh)
         weights = jnp.where(active, 1 / ((z ** 2)[:, None] - poles), 0)
         slopes = -weights ** 2
         moment_model = model
-
-    # Face programs pass a bound Plan.batched carrying the 2D mesh; local batch
-    # checks pass a plain rank-local function inside shard_map (mesh is None).
-    face_mesh = getattr(getattr(eigh, "__self__", None), "mesh", None)
 
     n_held = int(weights.shape[0])
     coeffs = jnp.concatenate((weights, slopes), axis=0)
@@ -1565,6 +1603,44 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         predicted = jnp.swapaxes(result[2].reshape((2, n_held) + result[2].shape[1:]), 0, 1)
         return (*checked, predicted)
     return checked
+
+
+@lru_cache(maxsize=None)
+def round_passivity(mesh_xy, ordered, all_live=False):
+    """Lean rank-local matrix-free Lanczos passivity check (zero ``eigh``, zero held/moment GEMMs)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from jax import shard_map
+    from gw.tangential_gates import signed_tangential_passivity, tangential_passivity
+    from gw.tangential_recipe import shared_real_pole_gates_ordered_v1, shared_real_pole_gates_v1_r3b
+
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    batch, rep = P(BATCH), P()
+
+    def _one(check_model, inverse, eta):
+        if ordered:
+            return signed_tangential_passivity(
+                check_model, inverse, eta_ry=eta, gates=gates, mesh=None)
+        return tangential_passivity(
+            check_model, inverse, eta_ry=eta, gates=gates, mesh=None)
+
+    def body(live, check_model, inverse, eta):
+        args = (check_model, inverse, eta)
+        if all_live:
+            return _one(*args)
+
+        def skip(a):
+            return jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), jax.eval_shape(_one, *a))
+        return jax.lax.cond(live[0], lambda a: _one(*a), skip, args)
+
+    mapped = shard_map(body, mesh=mesh_xy, in_specs=(batch, batch, batch, rep),
+                       out_specs=batch, check_vma=False)
+    replicated = NamedSharding(mesh_xy, rep)
+
+    def run_passivity(*args):
+        return _gather(replicated, mapped(*args))
+    return jax.jit(run_passivity)
 
 
 @lru_cache(maxsize=None)
