@@ -221,6 +221,15 @@ def get_host_memory_available_gb() -> float | None:
     return _meminfo_gb('MemAvailable')
 
 
+def get_host_memory_available_bytes() -> int | None:
+    """This node's rank-local ``MemAvailable`` in bytes (zero collectives; node-local tmpfs guards)."""
+    avail_gb = get_host_memory_available_gb()
+    if avail_gb is None:
+        return None
+    avail_bytes = int(float(avail_gb) * 1e9)
+    return avail_bytes if avail_bytes > 0 else None
+
+
 def statvfs_free_bytes(directory) -> int | None:
     """Available non-root bytes (``f_bavail * f_frsize``) on ``directory``'s filesystem."""
     probe = os.path.abspath(os.fspath(directory))

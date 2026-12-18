@@ -1011,20 +1011,13 @@ def statvfs_free_bytes(directory) -> int | None:
 
 
 def _read_mem_available_bytes() -> int | None:
-    """Return this node's rank-local ``MemAvailable`` in bytes via :func:`common.gpu_utils.get_host_memory_available_gb`.
+    """Return this node's rank-local ``MemAvailable`` in bytes via :mod:`common.gpu_utils`.
 
     Strictly rank-local (zero cross-rank collectives) so lazy ``validate_scratch_dir()`` /
     ``ensure_open()`` under ``_fd_lock`` can never deadlock waiting on peer ranks.
     """
-    from common.gpu_utils import get_host_memory_available_gb
-
-    avail_gb = get_host_memory_available_gb()
-    if avail_gb is None:
-        return None
-    avail_bytes = int(float(avail_gb) * 1e9)
-    if avail_bytes <= 0:
-        return None
-    return avail_bytes
+    from common.gpu_utils import get_host_memory_available_bytes
+    return get_host_memory_available_bytes()
 
 
 def _world_size() -> int:
