@@ -1583,7 +1583,10 @@ def prune_candidates_by_sketch(
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
     raw_room = int(memory.room(bucketed=False))
-    live_room = memory.bucket(raw_room) if "budget" in memory.run() else None
+    if "budget" in memory.run():
+        live_room = memory.room(bucketed=True)
+    else:
+        live_room = None
     n_slots = (int(sketch_block) if int(sketch_block) > 0
                else sketch_block_default(s_max, n_rows_pad, room_bytes=live_room))
     n_slots = max(1, min(n_slots, n_groups))
