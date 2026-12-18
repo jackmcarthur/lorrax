@@ -1,7 +1,6 @@
 """Unified 3-tier ``QStore`` abstraction (L3) for leading-q sharded tensors.
 
 Provides one backend-agnostic contract across all four storage tiers:
-
 * :class:`DeviceQStore` (``tier="device"``) — resident sharded ``jax.Array``
 * :class:`HostQStore` (``tier="host"``) — RAM-backed :class:`QHostSpill` / :class:`HostSpill`
 * :class:`DiskQStore` (``tier="disk"``) — POSIX scratch-backed :class:`QDiskSpill`
@@ -9,8 +8,7 @@ Provides one backend-agnostic contract across all four storage tiers:
   read-only HDF5 source (e.g. ``DiskVStaticSource``) with zero L1 imports
 
 All D2H/H2D transfers and POSIX I/O delegate strictly to :mod:`common.collectives`.
-Also owns the cached L3 zero-collective sharded array primitives shared downhill by
-:mod:`common.q_sweep` and :mod:`gw.v_source`.
+Also owns cached L3 zero-collective sharded array primitives for ``q_sweep`` & ``v_source``.
 """
 from __future__ import annotations
 
@@ -29,113 +27,69 @@ from common import collectives, host_spill as _hs
 
 Tier = Literal["device", "host", "disk"]
 _VALID_TIERS = frozenset({"device", "host", "disk"})
-_FACE_SPEC_3D = P(None, "x", "y")
-_FACE_SPEC_4D = P(None, None, "x", "y")
+_FACE_SPEC_3D, _FACE_SPEC_4D = P(None, "x", "y"), P(None, None, "x", "y")
 
 
 # ---------------------------------------------------------------------------
 # L3 cached zero-collective sharded array primitives (3D, 4D, replicated)
 # ---------------------------------------------------------------------------
 
-def _resolve_mesh(sharding, mesh_xy=None):
-    return mesh_xy if mesh_xy is not None else getattr(sharding, "mesh", None)
-
+def _resolve_mesh(sharding, mesh_xy=None): return mesh_xy if mesh_xy is not None else getattr(sharding, "mesh", None)
+def _spec_axis_factor(mesh, spec: P | None, axis: int) -> int: return 1 if mesh is None else _hs._spec_axis_factor(mesh, spec, axis)
+def _local_shard_shape(shape: tuple[int, ...], sharding) -> tuple[int, ...]: return tuple(int(s) for s in shape) if sharding is None else _hs._local_shape_for_sharding(shape, sharding)
+def _rep_dev(mesh, val): return collectives.device_put_process_local_cached(val, NamedSharding(mesh, P()))
 
 def _spec_from_sharding(sharding, default: P | None = P()) -> P | None:
     if sharding is None:
         return default
     if getattr(sharding, "is_fully_replicated", False):
         return P()
-    raw = getattr(sharding, "spec", None)
-    return P(*raw) if raw is not None else default
-
+    return P(*raw) if (raw := getattr(sharding, "spec", None)) is not None else default
 
 def _is_replicated_ragged(arr, mesh_xy) -> bool:
     sh = getattr(arr, "sharding", None)
-    if not getattr(sh, "is_fully_replicated", False) or int(getattr(arr, "ndim", 0)) < 3:
-        return False
-    return bool((int(arr.shape[-2]) % int(mesh_xy.shape["x"])) or (int(arr.shape[-1]) % int(mesh_xy.shape["y"])))
-
+    return bool(getattr(sh, "is_fully_replicated", False)) and int(getattr(arr, "ndim", 0)) >= 3 and bool((int(arr.shape[-2]) % int(mesh_xy.shape["x"])) or (int(arr.shape[-1]) % int(mesh_xy.shape["y"])))
 
 def _spec_for_array(arr, mesh_xy=None) -> P:
-    spec = _spec_from_sharding(getattr(arr, "sharding", None), default=None)
-    if spec is not None:
+    if (spec := _spec_from_sharding(getattr(arr, "sharding", None), default=None)) is not None:
         return spec
     if mesh_xy is not None and _is_replicated_ragged(arr, mesh_xy):
         return P()
-    ndim = int(getattr(arr, "ndim", 3))
-    return _FACE_SPEC_3D if ndim == 3 else (_FACE_SPEC_4D if ndim == 4 else P())
-
-
-def _spec_axis_factor(mesh, spec: P | None, axis: int) -> int:
-    return 1 if mesh is None else _hs._spec_axis_factor(mesh, spec, axis)
-
-
-def _local_shard_shape(shape: tuple[int, ...], sharding) -> tuple[int, ...]:
-    return tuple(int(s) for s in shape) if sharding is None else _hs._local_shape_for_sharding(shape, sharding)
-
+    return _FACE_SPEC_3D if (nd := int(getattr(arr, "ndim", 3))) == 3 else (_FACE_SPEC_4D if nd == 4 else P())
 
 def _local_devices_for(sharding, mesh_xy=None) -> list[Any]:
     mesh = _resolve_mesh(sharding, mesh_xy)
-    fb = list(mesh.local_devices) if (mesh is not None and hasattr(mesh, "local_devices")) else list(jax.local_devices())
-    return _hs._ordered_local_devices(sharding, fb)
-
-
-def _rep_dev(mesh, val):
-    return collectives.device_put_process_local_cached(val, NamedSharding(mesh, P()))
-
+    return _hs._ordered_local_devices(sharding, list(mesh.local_devices) if (mesh is not None and hasattr(mesh, "local_devices")) else list(jax.local_devices()))
 
 def _sharded_jit(fn, mesh, in_specs, out_spec: P, *, donate: tuple[int, ...] = ()):
     kw = {"donate_argnums": donate} if donate else {}
-    return jax.jit(
-        jax.shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_spec, check_vma=False),
-        out_shardings=NamedSharding(mesh, out_spec),
-        **kw,
-    )
-
+    return jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_spec, check_vma=False), out_shardings=NamedSharding(mesh, out_spec), **kw)
 
 @lru_cache(maxsize=64)
 def _slice_q_program(mesh, spec: P, width: int):
-    w_i = int(width)
-    return _sharded_jit(lambda a, q0: jax.lax.dynamic_slice_in_dim(a, q0, w_i, axis=0), mesh, (spec, P()), spec)
-
+    return _sharded_jit(lambda a, q0, _w=int(width): jax.lax.dynamic_slice_in_dim(a, q0, _w, axis=0), mesh, (spec, P()), spec)
 
 def slice_q_span(arr, q0: int, width: int, mesh_xy=None):
     """Cached zero-comm axis-0 slice ``arr[q0:q0 + width]`` on 3D/4D/replicated arrays."""
-    q0_i, w_i = int(q0), int(width)
-    mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
-    if mesh is None:
-        return jax.lax.dynamic_slice_in_dim(arr, q0_i, w_i, axis=0)
-    return _slice_q_program(mesh, _spec_for_array(arr, mesh), w_i)(arr, _rep_dev(mesh, np.int32(q0_i)))
-
+    q0_i, w_i, mesh = int(q0), int(width), _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
+    return jax.lax.dynamic_slice_in_dim(arr, q0_i, w_i, axis=0) if mesh is None else _slice_q_program(mesh, _spec_for_array(arr, mesh), w_i)(arr, _rep_dev(mesh, np.int32(q0_i)))
 
 @lru_cache(maxsize=32)
 def _update_q_program(mesh, spec: P):
-    return _sharded_jit(
-        lambda a, sl, q0: jax.lax.dynamic_update_slice_in_dim(a, sl, q0, axis=0),
-        mesh, (spec, spec, P()), spec, donate=(0,),
-    )
-
+    return _sharded_jit(lambda a, sl, q0: jax.lax.dynamic_update_slice_in_dim(a, sl, q0, axis=0), mesh, (spec, spec, P()), spec, donate=(0,))
 
 def update_q_span(arr, slice_q, q0: int, mesh_xy=None):
     """Cached donated in-place axis-0 update ``arr[q0:q0 + w] = slice_q``."""
-    q0_i = int(q0)
-    mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
-    if mesh is None:
-        return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q0_i, axis=0)
-    return _update_q_program(mesh, _spec_for_array(arr, mesh))(arr, slice_q, _rep_dev(mesh, np.int32(q0_i)))
-
+    q0_i, mesh = int(q0), _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
+    return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q0_i, axis=0) if mesh is None else _update_q_program(mesh, _spec_for_array(arr, mesh))(arr, slice_q, _rep_dev(mesh, np.int32(q0_i)))
 
 @lru_cache(maxsize=32)
-def _copy_q_program(mesh, spec: P):
-    return _sharded_jit(lambda a: jnp.copy(a), mesh, spec, spec)
-
+def _copy_q_program(mesh, spec: P): return _sharded_jit(lambda a: jnp.copy(a), mesh, spec, spec)
 
 def copy_q_array(arr, mesh_xy=None):
     """Cached zero-comm sharded copy of an array along its current sharding."""
     mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
     return jnp.copy(arr) if mesh is None else _copy_q_program(mesh, _spec_for_array(arr, mesh))(arr)
-
 
 @lru_cache(maxsize=64)
 def _pad_q_program(mesh, spec: P, pad_n: int, mode: str):
@@ -144,44 +98,35 @@ def _pad_q_program(mesh, spec: P, pad_n: int, mode: str):
     p_i, pad_mode = int(pad_n), ("constant" if mode == "zero" else "edge")
     return _sharded_jit(lambda a: jnp.pad(a, ((0, p_i),) + ((0, 0),) * (a.ndim - 1), mode=pad_mode), mesh, spec, spec)
 
-
 def pad_q_array(arr, target_b: int, mesh_xy=None, *, mode: str = "zero"):
     """Cached zero-comm axis-0 padding of ``arr`` to ``target_b`` (``'zero'`` or ``'edge'``)."""
-    pad_n = int(target_b) - int(arr.shape[0])
-    if pad_n <= 0:
+    if (pad_n := int(target_b) - int(arr.shape[0])) <= 0:
         return arr
     mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
     if mesh is None:
         return jnp.pad(arr, ((0, pad_n),) + ((0, 0),) * (arr.ndim - 1), mode=("constant" if mode == "zero" else "edge"))
     return _pad_q_program(mesh, _spec_for_array(arr, mesh), pad_n, str(mode))(arr)
 
-
 @lru_cache(maxsize=64)
 def _concat_q_program(mesh, spec: P, n_parts: int):
     del n_parts
     return _sharded_jit(lambda *parts: jnp.concatenate(parts, axis=0), mesh, spec, spec)
 
-
 def concat_q_arrays(parts, mesh_xy=None, *, release_parts: bool = False):
     """Cached sharded axis-0 concatenation (fan-in bounded to <= 16 args)."""
-    cur = list(parts)
-    if not cur:
+    if not (cur := list(parts)):
         raise ValueError("concat_q_arrays requires at least one array")
     mesh = _resolve_mesh(getattr(cur[0], "sharding", None), mesh_xy)
     if len(cur) == 1:
         return cur[0] if release_parts else copy_q_array(cur[0], mesh)
-    spec = None if mesh is None else _spec_for_array(cur[0], mesh)
-    owns_cur = bool(release_parts)
+    spec, owns_cur = (None if mesh is None else _spec_for_array(cur[0], mesh)), bool(release_parts)
     while len(cur) > 1:
         nxt: list[Any] = []
         try:
             for i in range(0, len(cur), 16):
                 grp = cur[i : i + 16]
-                if len(grp) == 1:
-                    nxt.append(grp[0])
-                    continue
-                merged = jnp.concatenate(grp, axis=0) if mesh is None else _concat_q_program(mesh, spec, len(grp))(*grp)
-                if owns_cur:
+                merged = grp[0] if len(grp) == 1 else (jnp.concatenate(grp, axis=0) if mesh is None else _concat_q_program(mesh, spec, len(grp))(*grp))
+                if owns_cur and len(grp) > 1:
                     for el in grp:
                         if el is not merged:
                             collectives.release_host_spill(el)
@@ -193,110 +138,80 @@ def concat_q_arrays(parts, mesh_xy=None, *, release_parts: bool = False):
         cur, owns_cur = nxt, True
     return cur[0]
 
-
 @lru_cache(maxsize=64)
-def _take_q_rows_program(mesh, spec: P):
-    return _sharded_jit(lambda a, idx: jnp.take(a, idx, axis=0), mesh, (spec, P()), spec)
-
+def _take_q_rows_program(mesh, spec: P): return _sharded_jit(lambda a, idx: jnp.take(a, idx, axis=0), mesh, (spec, P()), spec)
 
 def take_q_rows(arr, rows: Sequence[int], mesh_xy=None):
     """Cached zero-comm axis-0 row selection ``arr[rows]``."""
-    row_list = list(_normalize_row_indices(int(arr.shape[0]), rows))
-    if not row_list:
+    if not (row_list := list(_normalize_row_indices(int(arr.shape[0]), rows))):
         return slice_q_span(arr, 0, 0, mesh_xy)
     if row_list == list(range(row_list[0], row_list[0] + len(row_list))):
         return slice_q_span(arr, row_list[0], len(row_list), mesh_xy)
-    mesh = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy)
-    idx_np = np.asarray(row_list, dtype=np.int32)
-    if mesh is None:
-        return jnp.take(arr, idx_np, axis=0)
-    return _take_q_rows_program(mesh, _spec_for_array(arr, mesh))(arr, _rep_dev(mesh, idx_np))
-
+    mesh, idx_np = _resolve_mesh(getattr(arr, "sharding", None), mesh_xy), np.asarray(row_list, dtype=np.int32)
+    return jnp.take(arr, idx_np, axis=0) if mesh is None else _take_q_rows_program(mesh, _spec_for_array(arr, mesh))(arr, _rep_dev(mesh, idx_np))
 
 @lru_cache(maxsize=64)
 def _slice_subtile_program(mesh, in_spec: P, out_spec: P, s_mu: int, s_nu: int, expand_lead: bool, has_rows: bool):
     sm_i, sn_i = int(s_mu), int(s_nu)
-
     def _crop(a, r0, c0):
         a = jax.lax.dynamic_slice_in_dim(jax.lax.dynamic_slice_in_dim(a, r0, sm_i, axis=a.ndim - 2), c0, sn_i, axis=a.ndim - 1)
         return a[None, ...] if expand_lead else a
+    return (_sharded_jit(lambda a, r0, c0, idx: _crop(jnp.take(a, idx, axis=0), r0, c0), mesh, (in_spec, P(), P(), P()), out_spec)
+            if has_rows else _sharded_jit(_crop, mesh, (in_spec, P(), P()), out_spec))
 
-    if has_rows:
-        return _sharded_jit(lambda a, r0, c0, idx: _crop(jnp.take(a, idx, axis=0), r0, c0), mesh, (in_spec, P(), P(), P()), out_spec)
-    return _sharded_jit(_crop, mesh, (in_spec, P(), P()), out_spec)
-
+def _check_intervals(checks: Sequence[tuple[int, int, int, str]], label: str) -> None:
+    for lo, hi, lim, nm in checks:
+        if not (0 <= lo <= hi <= lim):
+            raise IndexError(f"{label} {nm} [{lo}:{hi}) out of bounds for limit={lim}")
 
 def _validate_subtile_window(shape: tuple[int, ...], sharding, r0: int, s_mu: int, c0: int, s_nu: int, label: str):
-    r0_i, sm_i, c0_i, sn_i = int(r0), int(s_mu), int(c0), int(s_nu)
-    loc = _local_shard_shape(shape, sharding)
-    mu_loc, nu_loc = int(loc[-2]), int(loc[-1])
-    if not (0 <= r0_i and 0 <= sm_i and r0_i + sm_i <= mu_loc):
-        raise IndexError(f"{label} rows [{r0_i}:{r0_i + sm_i}) out of bounds for local_rows={mu_loc}")
-    if not (0 <= c0_i and 0 <= sn_i and c0_i + sn_i <= nu_loc):
-        raise IndexError(f"{label} cols [{c0_i}:{c0_i + sn_i}) out of bounds for local_cols={nu_loc}")
+    r0_i, sm_i, c0_i, sn_i, loc = int(r0), int(s_mu), int(c0), int(s_nu), _local_shard_shape(shape, sharding)
+    _check_intervals(((r0_i, r0_i + sm_i, int(loc[-2]), "rows"), (c0_i, c0_i + sn_i, int(loc[-1]), "cols")), label)
     return r0_i, sm_i, c0_i, sn_i, loc
-
 
 def slice_subtile(arr, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out=None, *, q_rows: Sequence[int] | None = None):
     """Cached zero-comm local-shard 2D sub-tile slice for 3D ``(nq, mu, nu)`` & 4D ``(nq, p, mu, nu)``."""
     sh_in = getattr(arr, "sharding", None)
     r0_i, sm_i, c0_i, sn_i, _ = _validate_subtile_window(tuple(int(s) for s in arr.shape), sh_in, r0, s_mu, c0, s_nu, "slice_subtile")
     row_list = None if q_rows is None else list(_normalize_row_indices(int(arr.shape[0]), q_rows))
-    mesh = _resolve_mesh(sharding_out, _resolve_mesh(sh_in))
-    in_spec = _spec_for_array(arr, mesh)
-    out_spec_raw = getattr(sharding_out, "spec", None) if sharding_out is not None else None
-    expand_lead = bool(int(arr.ndim) == 3 and out_spec_raw is not None and len(out_spec_raw) == 4)
+    mesh, out_spec_raw = _resolve_mesh(sharding_out, _resolve_mesh(sh_in)), (getattr(sharding_out, "spec", None) if sharding_out is not None else None)
+    in_spec, expand_lead = _spec_for_array(arr, mesh), bool(int(arr.ndim) == 3 and out_spec_raw is not None and len(out_spec_raw) == 4)
     out_spec = _spec_from_sharding(sharding_out, default=in_spec) if out_spec_raw is not None else in_spec
     if mesh is None:
         a = arr if row_list is None else jnp.take(arr, np.asarray(row_list, dtype=np.int32), axis=0)
         a = jax.lax.dynamic_slice_in_dim(jax.lax.dynamic_slice_in_dim(a, r0_i, sm_i, axis=a.ndim - 2), c0_i, sn_i, axis=a.ndim - 1)
         return a[None, ...] if expand_lead else a
-    args = (arr, _rep_dev(mesh, np.int32(r0_i)), _rep_dev(mesh, np.int32(c0_i)))
-    if row_list is not None:
-        args = (*args, _rep_dev(mesh, np.asarray(row_list, dtype=np.int32)))
+    args = (arr, _rep_dev(mesh, np.int32(r0_i)), _rep_dev(mesh, np.int32(c0_i))) + (() if row_list is None else (_rep_dev(mesh, np.asarray(row_list, dtype=np.int32)),))
     return _slice_subtile_program(mesh, in_spec, out_spec, sm_i, sn_i, expand_lead, row_list is not None)(*args)
-
 
 @lru_cache(maxsize=64)
 def _update_subtile_program(mesh, spec: P, ndim: int, rlo: int, rhi: int, clo: int, chi: int):
     rlo_i, rhi_i, clo_i, chi_i = int(rlo), int(rhi), int(clo), int(chi)
-
-    def _local(arr, sub, q0, dr0, dc0):
-        starts = (q0, dr0, dc0) if ndim == 3 else (q0,) + (jnp.int32(0),) * (ndim - 3) + (dr0, dc0)
-        return jax.lax.dynamic_update_slice(arr, sub[..., rlo_i:rhi_i, clo_i:chi_i], starts)
-
-    return _sharded_jit(_local, mesh, (spec, spec, P(), P(), P()), spec, donate=(0,))
-
+    return _sharded_jit(
+        lambda arr, sub, q0, dr0, dc0: jax.lax.dynamic_update_slice(
+            arr, sub[..., rlo_i:rhi_i, clo_i:chi_i], (q0, dr0, dc0) if ndim == 3 else (q0,) + (jnp.int32(0),) * (ndim - 3) + (dr0, dc0),
+        ), mesh, (spec, spec, P(), P(), P()), spec, donate=(0,),
+    )
 
 def _validate_put_subtile(dst_shape: tuple[int, ...], dst_sh, sub_arr, q0: int, r0: int, c0: int, rlo: int, rhi, clo: int, chi, label: str):
     q0_i, r0_i, c0_i, ndim, nq_sub = int(q0), int(r0), int(c0), len(dst_shape), int(sub_arr.shape[0])
     if int(sub_arr.ndim) != ndim:
         raise ValueError(f"{label} ndim mismatch: target={ndim}, sub_arr={sub_arr.ndim}")
-    if q0_i < 0 or q0_i + nq_sub > int(dst_shape[0]):
+    if not (0 <= q0_i and q0_i + nq_sub <= int(dst_shape[0])):
         raise IndexError(f"{label} q=[{q0_i}:{q0_i + nq_sub}) out of bounds for n_q={dst_shape[0]}")
     if ndim == 4 and int(sub_arr.shape[1]) != int(dst_shape[1]):
         raise ValueError(f"{label} axis-1 mismatch: target={dst_shape[1]}, sub_arr={sub_arr.shape[1]}")
-    loc_dst = _local_shard_shape(dst_shape, dst_sh)
-    loc_sub = _local_shard_shape(tuple(int(s) for s in sub_arr.shape), getattr(sub_arr, "sharding", None))
-    mu_loc, nu_loc, s_mu, s_nu = int(loc_dst[-2]), int(loc_dst[-1]), int(loc_sub[-2]), int(loc_sub[-1])
-    rlo_i, rhi_i = int(rlo), (s_mu if rhi is None else int(rhi))
-    clo_i, chi_i = int(clo), (s_nu if chi is None else int(chi))
+    loc_dst, loc_sub = _local_shard_shape(dst_shape, dst_sh), _local_shard_shape(tuple(int(s) for s in sub_arr.shape), getattr(sub_arr, "sharding", None))
+    rlo_i, rhi_i, clo_i, chi_i = int(rlo), (int(loc_sub[-2]) if rhi is None else int(rhi)), int(clo), (int(loc_sub[-1]) if chi is None else int(chi))
     dr0, dr1, dc0, dc1 = r0_i + rlo_i, r0_i + rhi_i, c0_i + clo_i, c0_i + chi_i
-    for lo, hi, lim, nm in (
-        (rlo_i, rhi_i, s_mu, "row live"), (clo_i, chi_i, s_nu, "col live"),
-        (dr0, dr1, mu_loc, "dest rows"), (dc0, dc1, nu_loc, "dest cols"),
-    ):
-        if not (0 <= lo <= hi <= lim):
-            raise IndexError(f"{label} {nm} [{lo}:{hi}) out of bounds for limit={lim}")
+    _check_intervals(((rlo_i, rhi_i, int(loc_sub[-2]), "row live"), (clo_i, chi_i, int(loc_sub[-1]), "col live"),
+                      (dr0, dr1, int(loc_dst[-2]), "dest rows"), (dc0, dc1, int(loc_dst[-1]), "dest cols")), label)
     return q0_i, nq_sub, rlo_i, rhi_i, clo_i, chi_i, dr0, dr1, dc0, dc1, loc_dst
-
 
 def update_subtile(arr, sub_arr, q0: int, r0: int, c0: int, *, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None):
     """Cached donated in-place local-shard 2D sub-tile update for 3D & 4D sharded arrays."""
     dst_shape = tuple(int(s) for s in arr.shape)
-    q0_i, nq_sub, rlo_i, rhi_i, clo_i, chi_i, dr0, _, dc0, _, _ = _validate_put_subtile(
-        dst_shape, getattr(arr, "sharding", None), sub_arr, q0, r0, c0, rlo, rhi, clo, chi, "update_subtile",
-    )
+    q0_i, nq_sub, rlo_i, rhi_i, clo_i, chi_i, dr0, _, dc0, _, _ = _validate_put_subtile(dst_shape, getattr(arr, "sharding", None), sub_arr, q0, r0, c0, rlo, rhi, clo, chi, "update_subtile")
     if nq_sub == 0 or rhi_i == rlo_i or chi_i == clo_i:
         return arr
     ndim, mesh = len(dst_shape), _resolve_mesh(getattr(arr, "sharding", None))
@@ -306,62 +221,72 @@ def update_subtile(arr, sub_arr, q0: int, r0: int, c0: int, *, rlo: int = 0, rhi
         arr, sub_arr, _rep_dev(mesh, np.int32(q0_i)), _rep_dev(mesh, np.int32(dr0)), _rep_dev(mesh, np.int32(dc0)),
     )
 
-
 @lru_cache(maxsize=64)
 def _axis0_reshape_program(mesh, in_spec: P, out_spec: P, expand: bool):
     return _sharded_jit((lambda a: a[None, ...]) if expand else (lambda a: a[0]), mesh, in_spec, out_spec, donate=(0,))
 
-
 def _reshape_lead_axis0(arr, sharding_out, *, expand: bool):
     mesh = _resolve_mesh(sharding_out, _resolve_mesh(getattr(arr, "sharding", None)))
-    if mesh is None:
-        return arr[None, ...] if expand else arr[0]
-    return _axis0_reshape_program(mesh, _spec_for_array(arr, mesh), _spec_from_sharding(sharding_out), bool(expand))(arr)
-
+    return (arr[None, ...] if expand else arr[0]) if mesh is None else _axis0_reshape_program(mesh, _spec_for_array(arr, mesh), _spec_from_sharding(sharding_out), bool(expand))(arr)
 
 def _zeros_sharded(shape: tuple[int, ...], dtype, sharding):
     shape_t, j_dt, mesh = tuple(int(s) for s in shape), jnp.dtype(dtype), _resolve_mesh(sharding)
     if mesh is None:
         return jnp.zeros(shape_t, dtype=j_dt)
-    sh = sharding if isinstance(sharding, NamedSharding) else NamedSharding(mesh, _spec_from_sharding(sharding))
-    return _hs._get_stream_restore_zeros_fn(mesh, shape_t, j_dt, sh)()
+    return _hs._get_stream_restore_zeros_fn(mesh, shape_t, j_dt, sharding if isinstance(sharding, NamedSharding) else NamedSharding(mesh, _spec_from_sharding(sharding)))()
 
+def _stream_rows_into_buffer(rows, fetch_row, out_shape: tuple[int, ...], dtype, sharding, mesh_xy=None, *, owned_check=None) -> jax.Array:
+    """Stream 1-q rows lazily into a preallocated sharded buffer (1x HBM peak; zero concat list)."""
+    out = mesh = None
+    try:
+        for out_i, r in enumerate(rows):
+            sl = fetch_row(r)
+            try:
+                if out is None:
+                    out_sh = sharding if sharding is not None else getattr(sl, "sharding", None)
+                    mesh, out = _resolve_mesh(out_sh, mesh_xy), _zeros_sharded(out_shape, dtype, out_sh)
+                out = update_q_span(out, sl, out_i, mesh)
+            finally:
+                if sl is not out and (owned_check is None or sl is not owned_check):
+                    collectives.release_host_spill(sl)
+        return _zeros_sharded(out_shape, dtype, sharding) if out is None else out
+    except BaseException:
+        if out is not None:
+            collectives.release_host_spill(out)
+        raise
 
 def _sharding_shift_4d(sharding, mesh_xy=None, *, to_4d: bool):
-    mesh = _resolve_mesh(sharding, mesh_xy)
-    if mesh is None:
+    if (mesh := _resolve_mesh(sharding, mesh_xy)) is None:
         return sharding
     if getattr(sharding, "is_fully_replicated", False):
         return NamedSharding(mesh, P())
-    spec = getattr(sharding, "spec", None)
-    if spec is None:
+    if (spec := getattr(sharding, "spec", None)) is None:
         return NamedSharding(mesh, _FACE_SPEC_4D if to_4d else _FACE_SPEC_3D)
     if to_4d:
         return sharding if len(spec) == 4 else NamedSharding(mesh, P(None, *(tuple(spec) + (None,) * max(0, 3 - len(spec)))))
     return sharding if len(spec) <= 3 else NamedSharding(mesh, P(*spec[1:4]))
 
-
-def _empty_subtile(shape: tuple[int, ...], dtype, sharding_out, fallback_sh, mesh_xy, s_mu: int, s_nu: int):
-    sh_out = sharding_out if sharding_out is not None else fallback_sh
+def _subtile_tail_shape(shape: tuple[int, ...], sh_out, mesh_xy, s_mu: int, s_nu: int) -> tuple[bool, tuple[int, int]]:
     mesh, spec_out, ndim = _resolve_mesh(sh_out, mesh_xy), getattr(sh_out, "spec", None), len(shape)
     want_4d = bool(ndim == 3 and spec_out is not None and len(spec_out) == 4)
     ax_r = 2 if (want_4d or ndim == 4) else 1
-    tail = (_spec_axis_factor(mesh, spec_out, ax_r) * int(s_mu), _spec_axis_factor(mesh, spec_out, ax_r + 1) * int(s_nu))
-    empty_shape = (0, int(shape[1]), *tail) if ndim == 4 else ((1, 0, *tail) if want_4d else (0, *tail))
-    return _zeros_sharded(empty_shape, dtype, sh_out)
+    return want_4d, (_spec_axis_factor(mesh, spec_out, ax_r) * int(s_mu), _spec_axis_factor(mesh, spec_out, ax_r + 1) * int(s_nu))
 
+def _empty_subtile(shape: tuple[int, ...], dtype, sharding_out, fallback_sh, mesh_xy, s_mu: int, s_nu: int):
+    sh_out = sharding_out if sharding_out is not None else fallback_sh
+    want_4d, tail = _subtile_tail_shape(shape, sh_out, mesh_xy, s_mu, s_nu)
+    return _zeros_sharded((0, int(shape[1]), *tail) if len(shape) == 4 else ((1, 0, *tail) if want_4d else (0, *tail)), dtype, sh_out)
 
 def _normalize_q_span(n_q: int, q0: int, q1: int | None) -> tuple[int, int]:
     q0_i, q1_i = int(q0), (int(q0) + 1 if q1 is None else int(q1))
-    if q0_i < 0 or q1_i <= q0_i or q1_i > int(n_q):
+    if not (0 <= q0_i < q1_i <= int(n_q)):
         raise IndexError(f"q span [{q0_i}:{q1_i}) out of bounds for n_q={n_q}")
     return q0_i, q1_i
-
 
 def _normalize_row_indices(n_q: int, rows: Sequence[int]) -> tuple[int, ...]:
     out = tuple(int(r) for r in np.asarray(rows).reshape(-1))
     for r in out:
-        if r < 0 or r >= int(n_q):
+        if not (0 <= r < int(n_q)):
             raise IndexError(f"row index {r} out of bounds for n_q={n_q}")
     return out
 
@@ -374,14 +299,8 @@ def _normalize_row_indices(n_q: int, rows: Sequence[int]) -> tuple[int, ...]:
 class QStore(Protocol):
     """Uniform 3-tier protocol over ``device``, ``host``, and ``disk`` q-tensors."""
 
-    tier: Tier
-    shape: tuple[int, ...]
-    dtype: np.dtype
-    sharding: Any
-    is_resident: bool
-    writable: bool
-    raw: Any
-    scratch_dir: str | None
+    tier: Tier; shape: tuple[int, ...]; dtype: np.dtype; sharding: Any
+    is_resident: bool; writable: bool; raw: Any; scratch_dir: str | None
 
     def open_session(self, q_order: Sequence[int] | None = None) -> contextlib.AbstractContextManager: ...
     def prefetch(self, q: int | Sequence[int]) -> None: ...
@@ -389,7 +308,7 @@ class QStore(Protocol):
     def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: ...
     def release_slot(self, q0: int, q1: int | None = None) -> None: ...
     def release(self) -> None: ...
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array: ...
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array: ...
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None: ...
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array: ...
     def put_subtile(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool = True, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None) -> None: ...
@@ -408,29 +327,17 @@ class QStoreBase(abc.ABC):
     writable: bool = True
 
     def _init_meta(self, shape: Sequence[int], dtype, sharding, mesh_xy=None) -> None:
-        self._shape = tuple(int(s) for s in shape)
-        self._dtype = np.dtype(dtype)
-        self._sharding = sharding
-        self._mesh_xy = _resolve_mesh(sharding, mesh_xy)
+        self._shape, self._dtype, self._sharding, self._mesh_xy = tuple(int(s) for s in shape), np.dtype(dtype), sharding, _resolve_mesh(sharding, mesh_xy)
 
-    shape = property(lambda self: self._shape)
-    dtype = property(lambda self: self._dtype)
-    sharding = property(lambda self: self._sharding)
-    mesh_xy = property(lambda self: self._mesh_xy)
-    is_resident = property(lambda self: self.tier == "device")
-    scratch_dir = property(lambda self: None)
-    ndim = property(lambda self: len(self.shape))
-    size = property(lambda self: int(math.prod(int(s) for s in self.shape)))
-    n_q = property(lambda self: int(self.shape[0]) if self.shape else 0)
+    shape, dtype, sharding, mesh_xy = property(lambda s: s._shape), property(lambda s: s._dtype), property(lambda s: s._sharding), property(lambda s: s._mesh_xy)
+    is_resident, scratch_dir = property(lambda s: s.tier == "device"), property(lambda s: None)
+    ndim, size, n_q = property(lambda s: len(s.shape)), property(lambda s: int(math.prod(int(x) for x in s.shape))), property(lambda s: int(s.shape[0]) if s.shape else 0)
 
     @property
     @abc.abstractmethod
     def raw(self) -> Any: ...
 
-    def open_session(self, q_order: Sequence[int] | None = None):
-        del q_order
-        return contextlib.nullcontext(self)
-
+    def open_session(self, q_order: Sequence[int] | None = None): del q_order; return contextlib.nullcontext(self)
     def prefetch(self, q: int | Sequence[int]) -> None: del q
     def flush(self, *, agree: bool = False) -> None: del agree
     def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: del agree, stage
@@ -450,28 +357,16 @@ class QStoreBase(abc.ABC):
         finally:
             collectives.release_host_spill(tmp)
 
-    def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
-        del q0, arr, delete, writer, overlap
-        raise TypeError(f"{type(self).__name__} is read-only")
-
-    def put_subtile(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool = True, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None) -> None:
-        del q0, r0, c0, arr, delete, rlo, rhi, clo, chi
-        raise TypeError(f"{type(self).__name__} is read-only")
-
-    def put_host(self, q: int, slot_map) -> None:
-        del q, slot_map
-        raise TypeError(f"{type(self).__name__} is read-only")
-
-    def materialize_device(self, *, consume: bool = False) -> jax.Array:
-        del consume
-        return _zeros_sharded(self.shape, self.dtype, self.sharding) if self.n_q == 0 else self.get_device(0, self.n_q)
+    def _refuse_ro(self, *a, **kw) -> None: del a, kw; raise TypeError(f"{type(self).__name__} is read-only")
+    put_device = put_subtile = put_host = _refuse_ro
+    def materialize_device(self, *, consume: bool = False) -> jax.Array: del consume; return _zeros_sharded(self.shape, self.dtype, self.sharding) if self.n_q == 0 else self.get_device(0, self.n_q)
 
     @abc.abstractmethod
     def release(self) -> None: ...
     @abc.abstractmethod
     def is_deleted(self) -> bool: ...
     @abc.abstractmethod
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array: ...
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array: ...
     @abc.abstractmethod
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array: ...
 
@@ -493,13 +388,11 @@ class DeviceQStore(QStoreBase):
         self._init_meta(arr.shape, arr.dtype, getattr(arr, "sharding", None), mesh_xy)
 
     raw = property(lambda self: self._arr)
-
-    def is_deleted(self) -> bool:
-        return self._arr is None or bool(self._arr.is_deleted())
+    def is_deleted(self) -> bool: return self._arr is None or bool(self._arr.is_deleted())
 
     def release(self) -> None:
-        arr, self._arr = self._arr, None
-        if arr is not None:
+        if (arr := self._arr) is not None:
+            self._arr = None
             collectives.release_host_spill(arr)
 
     def _require_live(self) -> jax.Array:
@@ -507,19 +400,15 @@ class DeviceQStore(QStoreBase):
             raise RuntimeError("DeviceQStore has already been released")
         return self._arr
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array:
-        del consume
-        arr = self._require_live()
-        q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        mesh = mesh_xy if mesh_xy is not None else self._mesh_xy
-        if q0_i == 0 and q1_i == self.n_q:
-            return copy_q_array(arr, mesh) if copy_if_resident else arr
-        return slice_q_span(arr, q0_i, q1_i - q0_i, mesh)
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+        del consume, agree
+        arr, (q0_i, q1_i), mesh = self._require_live(), _normalize_q_span(self.n_q, q0, q1), (mesh_xy if mesh_xy is not None else self._mesh_xy)
+        return (copy_q_array(arr, mesh) if copy_if_resident else arr) if (q0_i == 0 and q1_i == self.n_q) else slice_q_span(arr, q0_i, q1_i - q0_i, mesh)
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
         del writer, overlap
         cur, q0_i, w = self._require_live(), int(q0), int(arr.shape[0])
-        if q0_i < 0 or q0_i + w > self.n_q:
+        if not (0 <= q0_i and q0_i + w <= self.n_q):
             raise IndexError(f"DeviceQStore.put_device [{q0_i}:{q0_i + w}) out of bounds for n_q={self.n_q}")
         if tuple(int(s) for s in arr.shape[1:]) != self._shape[1:]:
             raise ValueError(f"DeviceQStore.put_device tail shape {arr.shape[1:]} != {self._shape[1:]}")
@@ -547,11 +436,9 @@ class DeviceQStore(QStoreBase):
     def put_host(self, q: int, slot_map) -> None:
         self._require_live()
         q_i, _ = _normalize_q_span(self.n_q, q, int(q) + 1)
-        items = slot_map.items() if isinstance(slot_map, dict) else list(slot_map)
-        by_dev = {dev: np.ascontiguousarray(buf, dtype=self._dtype) for dev, buf in items}
+        by_dev = {dev: np.ascontiguousarray(buf, dtype=self._dtype) for dev, buf in (slot_map.items() if isinstance(slot_map, dict) else list(slot_map))}
         ordered = [(dev, by_dev[dev]) for dev in _local_devices_for(self._sharding, self._mesh_xy) if dev in by_dev] or list(by_dev.items())
-        arr_1q = collectives.restore_from_host(collectives.HostSpill(shape=(1, *self._shape[1:]), sharding=self._sharding, shards=ordered), consume=True)
-        self.put_device(q_i, arr_1q, delete=True)
+        self.put_device(q_i, collectives.restore_from_host(collectives.HostSpill((1, *self._shape[1:]), self._sharding, ordered), consume=True), delete=True)
 
     def materialize_device(self, *, consume: bool = False) -> jax.Array:
         arr = self._require_live()
@@ -575,7 +462,6 @@ class _SpillQStoreBase(QStoreBase):
 
     raw = property(lambda self: self._spill)
     def _read_target(self): return self._spill
-    def _iter_target(self): return self._spill
     def is_deleted(self) -> bool: return bool(self._spill.is_deleted())
     def flush(self, *, agree: bool = False) -> None: self._spill.flush(agree=agree)
     def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: self._spill.check_errors(agree=agree, stage=stage)
@@ -586,18 +472,21 @@ class _SpillQStoreBase(QStoreBase):
 
     def release_slot(self, q0: int, q1: int | None = None) -> None:
         q0_i = max(0, int(q0))
-        q1_i = min(self.n_q, (q0_i + 1) if q1 is None else int(q1))
-        if q1_i > q0_i:
+        if (q1_i := min(self.n_q, (q0_i + 1) if q1 is None else int(q1))) > q0_i:
             collectives.release_q_slice(self._spill, q0_i, q1_i)
+
+    def _consume_rows(self, out, rows: Sequence[int]) -> None:
+        jax.block_until_ready(out)
+        if getattr(self, "_legacy_host_spill", None) is not None:
+            self.release()
+        else:
+            for q_idx in dict.fromkeys(rows):
+                self.release_slot(q_idx, q_idx + 1)
 
     def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
         del mesh_xy, copy_if_resident
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        out = (
-            collectives.slice_host_spill(self._read_target(), q0_i, q1_i, agree=True)
-            if agree
-            else collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
-        )
+        out = collectives.slice_host_spill(self._read_target(), q0_i, q1_i, agree=True) if agree else collectives.slice_host_spill(self._read_target(), q0_i, q1_i)
         if consume:
             try:
                 jax.block_until_ready(out)
@@ -624,45 +513,34 @@ class _SpillQStoreBase(QStoreBase):
         r0_i, sm_i, c0_i, sn_i, _ = _validate_subtile_window(self._shape, self._sharding, r0, s_mu, c0, s_nu, "get_subtile")
         rows = list(range(self.n_q)) if q_rows is None else list(_normalize_row_indices(self.n_q, q_rows))
         sh_out = sharding_out if sharding_out is not None else self._sharding
-        mesh, spec_out = _resolve_mesh(sh_out, self._mesh_xy), getattr(sh_out, "spec", None)
-        px, py = _spec_axis_factor(mesh, spec_out, 2), _spec_axis_factor(mesh, spec_out, 3)
-        out = _zeros_sharded((len(rows), int(self._shape[1]), px * sm_i, py * sn_i), self._dtype, sh_out)
+        mesh, (_, tail) = _resolve_mesh(sh_out, self._mesh_xy), _subtile_tail_shape(self._shape, sh_out, self._mesh_xy, sm_i, sn_i)
+        out_shape = (len(rows), int(self._shape[1]), *tail)
         if not rows or sm_i == 0 or sn_i == 0:
+            out = _zeros_sharded(out_shape, self._dtype, sh_out)
+            if consume and rows:
+                self._consume_rows(out, rows)
             return out
-        loc_devices = _local_devices_for(sh_out, mesh)
-        try:
-            for out_i, (_q_idx, (slot_map,)) in enumerate(collectives.iter_q_spill_slots(self._iter_target(), q_indices=rows, flush_in=True, agree=True)):
-                local_shards = [(dev, np.ascontiguousarray(slot_map[dev][:, :, r0_i : r0_i + sm_i, c0_i : c0_i + sn_i])) for dev in loc_devices]
-                sl_dev = collectives.restore_from_host(
-                    collectives.HostSpill(shape=(1, int(self._shape[1]), px * sm_i, py * sn_i), sharding=sh_out, shards=local_shards), consume=True,
-                )
-                try:
-                    out = update_q_span(out, sl_dev, out_i, mesh)
-                finally:
-                    if sl_dev is not out:
-                        collectives.release_host_spill(sl_dev)
-            if consume:
-                jax.block_until_ready(out)
-                for q_idx in dict.fromkeys(rows):
-                    self.release_slot(q_idx, q_idx + 1)
-            return out
-        except BaseException:
-            collectives.release_host_spill(out)
-            raise
+        loc_devices, row_shape = _local_devices_for(sh_out, mesh), (1, int(self._shape[1]), *tail)
+        slot_gen = (sm for _, (sm,) in collectives.iter_q_spill_slots(self._spill, q_indices=rows, flush_in=True, agree=True))
+        out = _stream_rows_into_buffer(
+            slot_gen,
+            lambda sm: collectives.restore_from_host(collectives.HostSpill(row_shape, sh_out, [(d, np.ascontiguousarray(sm[d][:, :, r0_i : r0_i + sm_i, c0_i : c0_i + sn_i])) for d in loc_devices]), consume=True),
+            out_shape, self._dtype, sh_out, mesh,
+        )
+        if consume:
+            self._consume_rows(out, rows)
+        return out
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
         if self.ndim == 3:
             if q_rows is not None:
-                rows = _normalize_row_indices(self.n_q, q_rows)
-                if not rows:
+                if not (rows := _normalize_row_indices(self.n_q, q_rows)):
                     return _empty_subtile(self._shape, self._dtype, sharding_out, self._sharding, self._mesh_xy, s_mu, s_nu)
                 out = self._get_subtile_3d(collectives.view_q_spill_rows(self._read_target(), list(rows)), r0, s_mu, c0, s_nu, sharding_out, consume=False)
                 if consume:
-                    jax.block_until_ready(out)
-                    for r in dict.fromkeys(rows):
-                        self.release_slot(r, r + 1)
+                    self._consume_rows(out, rows)
                 return out
-            out = self._get_subtile_3d(self._iter_target(), r0, s_mu, c0, s_nu, sharding_out, consume=consume)
+            out = self._get_subtile_3d(self._spill, r0, s_mu, c0, s_nu, sharding_out, consume=consume)
             if consume and getattr(self, "_legacy_host_spill", None) is not None:
                 jax.block_until_ready(out)
                 self.release()
@@ -671,26 +549,26 @@ class _SpillQStoreBase(QStoreBase):
             return self._get_subtile_4d(r0, s_mu, c0, s_nu, sharding_out, q_rows=q_rows, consume=consume)
         raise ValueError(f"get_subtile supports 3D and 4D stores; got shape={self._shape}")
 
-    def _put_subtile_host_slots(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool, rlo: int, rhi, clo: int, chi) -> None:
-        q0_i, nq_sub, rlo_i, rhi_i, clo_i, chi_i, dr0, dr1, dc0, dc1, loc_dst = _validate_put_subtile(
-            self._shape, self._sharding, arr, q0, r0, c0, rlo, rhi, clo, chi, "put_subtile",
-        )
+    def _put_subtile_host_slots(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool, rlo: int, rhi, clo: int, chi, agree: bool = True) -> None:
+        q0_i, nq_sub, rlo_i, rhi_i, clo_i, chi_i, dr0, dr1, dc0, dc1, loc_dst = _validate_put_subtile(self._shape, self._sharding, arr, q0, r0, c0, rlo, rhi, clo, chi, "put_subtile")
         if nq_sub == 0 or rhi_i == rlo_i or chi_i == clo_i:
             if delete:
                 collectives.release_host_spill(arr)
             return
-        slot_shape, has_valid = (1, *loc_dst[1:]), getattr(self._spill, "slot_valid", None)
-        tmp = collectives.spill_to_q_host(arr, delete=delete)
+        slot_shape, has_valid, tmp = (1, *loc_dst[1:]), getattr(self._spill, "slot_valid", None), collectives.spill_to_q_host(arr, delete=delete)
         try:
             for iq in range(nq_sub):
                 q_idx, src_slot = q0_i + iq, tmp.get_slot_host(iq, agree=False)
-                dst_slot = self.get_host(q_idx, agree=False) if (not callable(has_valid) or has_valid(q_idx)) else {}
+                if (not callable(has_valid)) or has_valid(q_idx):
+                    dst_slot = self.get_host(q_idx, agree=agree)
+                else:
+                    if agree and getattr(self._spill, "worker_err", None) is not None:
+                        self.check_errors(agree=True, stage="q_disk_spill.read")
+                    dst_slot = {}
                 out_slot: dict[Any, np.ndarray] = {}
                 for dev, src_buf in src_slot.items():
                     buf = dst_slot.get(dev)
-                    buf = np.zeros(slot_shape, dtype=self._dtype, order="C") if buf is None else (
-                        buf if buf.flags.writeable else np.array(buf, copy=True, order="C")
-                    )
+                    buf = np.zeros(slot_shape, dtype=self._dtype, order="C") if buf is None else (buf if buf.flags.writeable else np.array(buf, copy=True, order="C"))
                     buf[..., dr0:dr1, dc0:dc1] = src_buf[..., rlo_i:rhi_i, clo_i:chi_i]
                     out_slot[dev] = buf
                 self.put_host(q_idx, out_slot)
@@ -698,16 +576,14 @@ class _SpillQStoreBase(QStoreBase):
             collectives.release_host_spill(tmp)
 
     def put_subtile(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool = True, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None) -> None:
-        if self.ndim == 3:
-            loc_sub = _local_shard_shape(tuple(int(s) for s in arr.shape), getattr(arr, "sharding", None))
-            rlo_i, rhi_i = int(rlo), (int(loc_sub[1]) if rhi is None else int(rhi))
-            clo_i, chi_i = int(clo), (int(loc_sub[2]) if chi is None else int(chi))
-            collectives.write_q_host_subtile(self._spill, arr, int(r0), rlo_i, rhi_i, int(c0), clo_i, chi_i, q0=int(q0), delete=bool(delete))
-            return
-        if self.ndim == 4:
+        if self.ndim == 4 or getattr(self, "_legacy_host_spill", None) is not None:
             self._put_subtile_host_slots(q0, r0, c0, arr, delete=delete, rlo=rlo, rhi=rhi, clo=clo, chi=chi)
-            return
-        raise ValueError(f"put_subtile supports 3D and 4D stores; got shape={self._shape}")
+        elif self.ndim == 3:
+            loc_sub = _local_shard_shape(tuple(int(s) for s in arr.shape), getattr(arr, "sharding", None))
+            collectives.write_q_host_subtile(self._spill, arr, int(r0), int(rlo), (int(loc_sub[1]) if rhi is None else int(rhi)),
+                                             int(c0), int(clo), (int(loc_sub[2]) if chi is None else int(chi)), q0=int(q0), delete=bool(delete))
+        else:
+            raise ValueError(f"put_subtile supports 3D and 4D stores; got shape={self._shape}")
 
 
 class HostQStore(_SpillQStoreBase):
@@ -718,45 +594,25 @@ class HostQStore(_SpillQStoreBase):
     def __init__(self, spill, *, mesh_xy=None) -> None:
         self._legacy_host_spill: collectives.HostSpill | None = None
         if isinstance(spill, collectives.HostSpill):
-            self._legacy_host_spill = spill
-            super().__init__(collectives._HostSpillQView(spill), mesh_xy=mesh_xy)
+            self._legacy_host_spill, spill = spill, collectives._HostSpillQView(spill)
         elif isinstance(spill, collectives._HostSpillQView):
             self._legacy_host_spill = spill._host_spill
-            super().__init__(spill, mesh_xy=mesh_xy)
-        elif isinstance(spill, collectives.QHostSpill):
-            super().__init__(spill, mesh_xy=mesh_xy)
-        else:
+        elif not isinstance(spill, collectives.QHostSpill):
             raise TypeError(f"HostQStore requires QHostSpill, HostSpill, or _HostSpillQView; got {type(spill).__name__}")
+        super().__init__(spill, mesh_xy=mesh_xy)
 
     q_shards = property(lambda self: getattr(self._spill, "q_shards", None))
-
-    def _read_target(self):
-        return self._legacy_host_spill if self._legacy_host_spill is not None else self._spill
-
-    def _iter_target(self):
-        if self._legacy_host_spill is None:
-            return self._spill
-        return collectives.QHostSpill(
-            shape=self._shape, dtype=self._dtype, sharding=self._sharding,
-            q_shards=[self._spill.get_slot_host(q, agree=False) for q in range(self.n_q)],
-        )
+    def _read_target(self): return self._legacy_host_spill if self._legacy_host_spill is not None else self._spill
 
     def put_device(self, q0: int, arr: jax.Array, *, delete: bool = True, writer=None, overlap: bool = True) -> None:
-        if self._legacy_host_spill is not None:
-            tmp = collectives.spill_to_q_host(arr, delete=delete)
-            try:
-                for iq in range(int(arr.shape[0])):
-                    self._spill.put_slot_host(int(q0) + iq, tmp.get_slot_host(iq, agree=False))
-            finally:
-                collectives.release_host_spill(tmp)
-            return
-        super().put_device(q0, arr, delete=delete, writer=writer, overlap=overlap)
-
-    def put_subtile(self, q0: int, r0: int, c0: int, arr: jax.Array, *, delete: bool = True, rlo: int = 0, rhi: int | None = None, clo: int = 0, chi: int | None = None) -> None:
-        if self._legacy_host_spill is not None:
-            self._put_subtile_host_slots(q0, r0, c0, arr, delete=delete, rlo=rlo, rhi=rhi, clo=clo, chi=chi)
-            return
-        super().put_subtile(q0, r0, c0, arr, delete=delete, rlo=rlo, rhi=rhi, clo=clo, chi=chi)
+        if self._legacy_host_spill is None:
+            return super().put_device(q0, arr, delete=delete, writer=writer, overlap=overlap)
+        tmp = collectives.spill_to_q_host(arr, delete=delete)
+        try:
+            for iq in range(int(arr.shape[0])):
+                self._spill.put_slot_host(int(q0) + iq, tmp.get_slot_host(iq, agree=False))
+        finally:
+            collectives.release_host_spill(tmp)
 
     def host_resident_bytes(self) -> int:
         if self.is_deleted():
@@ -786,13 +642,15 @@ class DiskQStore(_SpillQStoreBase):
         if isinstance(q, (int, np.integer)):
             self._spill.prefetch(int(q))
             return
-        qs = [int(x) for x in q]
-        if not qs:
+        if not (qs := [int(x) for x in q]):
             return
         if len(qs) > 1:
             scratch, stride = getattr(self._spill, "_scratch", None), int(getattr(self._spill, "slot_stride_bytes", 0) or 0)
             if scratch is not None and stride > 0 and hasattr(scratch, "advise_willneed") and not getattr(scratch, "closed", False) and getattr(scratch, "fd", None) is not None:
-                scratch.advise_willneed(tuple((q_i * stride, stride) for q_i in qs[1:]), max_bytes=int(collectives.PINNED_BURST_FLUSH_BYTES))
+                sv_fn, sv_arr = getattr(self._spill, "slot_valid", None), getattr(self._spill, "_slot_valid", None)
+                ranges = tuple((q_i * stride, stride) for q_i in qs[1:] if 0 <= q_i < self.n_q and (sv_fn(q_i) if callable(sv_fn) else (bool(sv_arr[q_i]) if sv_arr is not None else True)))
+                if ranges:
+                    scratch.advise_willneed(ranges, max_bytes=int(collectives.PINNED_BURST_FLUSH_BYTES))
         self._spill.prefetch(qs[0])
 
 
@@ -807,72 +665,46 @@ class Hdf5ReadOnlyQStore(QStoreBase):
     writable: bool = False
 
     def __init__(self, source, *, mesh_xy=None) -> None:
-        self._source = source
-        sh = getattr(source, "sharding", None)
-        mesh = _resolve_mesh(sh, mesh_xy if mesh_xy is not None else getattr(source, "mesh_xy", None))
-        shape_t = tuple(int(s) for s in source.shape)
+        self._source, sh = source, getattr(source, "sharding", None)
+        mesh, shape_t = _resolve_mesh(sh, mesh_xy if mesh_xy is not None else getattr(source, "mesh_xy", None)), tuple(int(s) for s in source.shape)
         if sh is None and mesh is not None:
             sh = NamedSharding(mesh, _FACE_SPEC_3D if len(shape_t) == 3 else (_FACE_SPEC_4D if len(shape_t) == 4 else P()))
         self._init_meta(shape_t, source.dtype, sh, mesh)
 
-    raw = property(lambda self: self._source)
-    scratch_dir = property(lambda self: getattr(self._source, "scratch_dir", None))
-
-    def is_deleted(self) -> bool:
-        fn = getattr(self._source, "is_deleted", None)
-        return bool(fn()) if callable(fn) else False
-
-    def open_session(self, q_order: Sequence[int] | None = None):
-        fn = getattr(self._source, "open_session", None)
-        return fn(q_order=q_order) if callable(fn) else contextlib.nullcontext(self)
-
-    def prefetch(self, q: int | Sequence[int]) -> None:
-        fn = getattr(self._source, "prefetch", None)
-        if not callable(fn):
-            return
-        qs = [int(q)] if isinstance(q, (int, np.integer)) else [int(x) for x in q]
-        if qs:
-            fn(qs[0])
-
+    raw, scratch_dir = property(lambda self: self._source), property(lambda self: getattr(self._source, "scratch_dir", None))
+    def is_deleted(self) -> bool: return bool(fn()) if callable(fn := getattr(self._source, "is_deleted", None)) else False
+    def open_session(self, q_order: Sequence[int] | None = None): return fn(q_order=q_order) if callable(fn := getattr(self._source, "open_session", None)) else contextlib.nullcontext(self)
     def release(self) -> None:
-        fn = getattr(self._source, "release", None) or getattr(self._source, "delete", None)
-        if callable(fn):
+        if callable(fn := (getattr(self._source, "release", None) or getattr(self._source, "delete", None))):
             fn()
+    def prefetch(self, q: int | Sequence[int]) -> None:
+        if callable(fn := getattr(self._source, "prefetch", None)) and (qs := ([int(q)] if isinstance(q, (int, np.integer)) else [int(x) for x in q])):
+            fn(qs[0])
 
     def _read_one_q(self, q_idx: int, mesh_xy=None) -> jax.Array:
         src, q_i, mesh = self._source, int(q_idx), (mesh_xy if mesh_xy is not None else self._mesh_xy)
-        if hasattr(src, "read_1q_3d"):
-            arr = src.read_1q_3d(q_i, self._sharding)
-        elif hasattr(src, "read_q"):
-            arr = src.read_q(q_i)
-        elif hasattr(src, "read_1q"):
-            arr = src.read_1q(q_i, mesh)
-        elif hasattr(src, "read_q_span"):
-            arr = src.read_q_span(q_i, q_i + 1, mesh)
-        else:
-            raise TypeError(f"Hdf5ReadOnlyQStore source {type(src).__name__} lacks a q-read method")
-        return _reshape_lead_axis0(arr, self._sharding, expand=True) if int(arr.ndim) == self.ndim - 1 else arr
+        for name, args in (("read_1q_3d", (q_i, self._sharding)), ("read_q", (q_i,)), ("read_1q", (q_i, mesh)), ("read_q_span", (q_i, q_i + 1, mesh))):
+            if hasattr(src, name):
+                arr = getattr(src, name)(*args)
+                return _reshape_lead_axis0(arr, self._sharding, expand=True) if int(arr.ndim) == self.ndim - 1 else arr
+        raise TypeError(f"Hdf5ReadOnlyQStore source {type(src).__name__} lacks a q-read method")
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array:
-        del consume, copy_if_resident
-        q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        mesh = mesh_xy if mesh_xy is not None else self._mesh_xy
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
+        del consume, copy_if_resident, agree
+        (q0_i, q1_i), mesh = _normalize_q_span(self.n_q, q0, q1), (mesh_xy if mesh_xy is not None else self._mesh_xy)
         if hasattr(self._source, "read_q_span"):
             return self._source.read_q_span(q0_i, q1_i, mesh)
         if q1_i - q0_i == 1:
             return self._read_one_q(q0_i, mesh)
-        return concat_q_arrays([self._read_one_q(q_i, mesh) for q_i in range(q0_i, q1_i)], mesh, release_parts=True)
+        return _stream_rows_into_buffer(range(q0_i, q1_i), lambda q_i: self._read_one_q(q_i, mesh), (q1_i - q0_i, *self._shape[1:]), self._dtype, self._sharding, mesh)
 
     def _read_subtile_from_source(self, src, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out) -> jax.Array:
         out_spec = getattr(sharding_out, "spec", None) if sharding_out is not None else None
         want_4d = bool(self.ndim == 3 and out_spec is not None and len(out_spec) == 4)
         sh_3d = _sharding_shift_4d(sharding_out, self._mesh_xy, to_4d=False) if want_4d else (sharding_out or self._sharding)
         if hasattr(src, "read_subtile_3d") or hasattr(src, "read_subtile_2d"):
-            arr = (
-                src.read_subtile_3d(int(r0), int(s_mu), int(c0), int(s_nu), sh_3d)
-                if hasattr(src, "read_subtile_3d")
-                else src.read_subtile_2d(int(r0), int(s_mu), int(c0), int(s_nu), sharding_out or self._sharding)
-            )
+            arr = (src.read_subtile_3d(int(r0), int(s_mu), int(c0), int(s_nu), sh_3d) if hasattr(src, "read_subtile_3d")
+                   else src.read_subtile_2d(int(r0), int(s_mu), int(c0), int(s_nu), sharding_out or self._sharding))
             if want_4d and int(arr.ndim) == 3:
                 return _reshape_lead_axis0(arr, sharding_out, expand=True)
             if (not want_4d) and self.ndim == 3 and int(arr.ndim) == 4 and int(arr.shape[0]) == 1:
@@ -888,25 +720,38 @@ class Hdf5ReadOnlyQStore(QStoreBase):
         del consume
         if q_rows is None:
             return self._read_subtile_from_source(self._source, r0, s_mu, c0, s_nu, sharding_out)
-        rows = _normalize_row_indices(self.n_q, q_rows)
-        if not rows:
+        if not (rows := _normalize_row_indices(self.n_q, q_rows)):
             return _empty_subtile(self._shape, self._dtype, sharding_out, self._sharding, self._mesh_xy, s_mu, s_nu)
         if hasattr(self._source, "select_rows"):
             return self._read_subtile_from_source(self._source.select_rows(list(rows)), r0, s_mu, c0, s_nu, sharding_out)
-        sh_part = _sharding_shift_4d(sharding_out, self._mesh_xy, to_4d=False) if self.ndim == 3 else sharding_out
-        merged = concat_q_arrays([slice_subtile(self._read_one_q(r), r0, s_mu, c0, s_nu, sh_part) for r in rows], self._mesh_xy, release_parts=True)
+        sh_part = (_sharding_shift_4d(sharding_out, self._mesh_xy, to_4d=False) if self.ndim == 3 else sharding_out) or self._sharding
+        _, tail = _subtile_tail_shape(self._shape, sh_part, self._mesh_xy, s_mu, s_nu)
+        sub_shape = (len(rows), int(self._shape[1]), *tail) if self.ndim == 4 else (len(rows), *tail)
+
+        def _fetch_sub(r: int):
+            one, sub = self._read_one_q(r), None
+            try:
+                sub = slice_subtile(one, r0, s_mu, c0, s_nu, sh_part)
+                return sub
+            finally:
+                if sub is not one:
+                    collectives.release_host_spill(one)
+
+        merged = _stream_rows_into_buffer(rows, _fetch_sub, sub_shape, self._dtype, sh_part, self._mesh_xy)
         out_spec = getattr(sharding_out, "spec", None) if sharding_out is not None else None
         return _reshape_lead_axis0(merged, sharding_out, expand=True) if (self.ndim == 3 and out_spec is not None and len(out_spec) == 4) else merged
 
     def materialize_device(self, *, consume: bool = False) -> jax.Array:
         del consume
-        fn = getattr(self._source, "materialize_device", None)
-        return fn() if callable(fn) else super().materialize_device()
+        return fn() if callable(fn := getattr(self._source, "materialize_device", None)) else super().materialize_device()
 
 
 # ---------------------------------------------------------------------------
 # Unified zero-copy QStoreRowView across all 4 backends
 # ---------------------------------------------------------------------------
+
+def _base_prop(attr: str): return property(lambda self: getattr(self._base, attr))
+
 
 class QStoreRowView(QStoreBase):
     """Zero-copy read-only row-subset view over any :class:`QStoreBase` (flattens nested views)."""
@@ -918,52 +763,47 @@ class QStoreRowView(QStoreBase):
         self._base, self._rows = (base._base, tuple(base._rows[r] for r in norm)) if isinstance(base, QStoreRowView) else (base, norm)
         self._shape = (len(self._rows), *self._base.shape[1:])
 
-    tier = property(lambda self: self._base.tier)
-    dtype = property(lambda self: self._base.dtype)
-    sharding = property(lambda self: self._base.sharding)
-    mesh_xy = property(lambda self: self._base.mesh_xy)
-    raw = property(lambda self: self._base.raw)
-    scratch_dir = property(lambda self: self._base.scratch_dir)
-    rows = property(lambda self: self._rows)
-    backing = property(lambda self: self._base)
+    tier, dtype, sharding, mesh_xy, raw, scratch_dir = (_base_prop(k) for k in ("tier", "dtype", "sharding", "mesh_xy", "raw", "scratch_dir"))
+    rows, backing = property(lambda self: self._rows), property(lambda self: self._base)
 
     def is_deleted(self) -> bool: return self._base.is_deleted()
     def flush(self, *, agree: bool = False) -> None: self._base.flush(agree=agree)
     def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None: self._base.check_errors(agree=agree, stage=stage)
     def release(self) -> None: return  # non-owning view
-
-    def open_session(self, q_order: Sequence[int] | None = None):
-        return self._base.open_session(q_order=self._rows if q_order is None else [self._rows[int(q)] for q in q_order])
+    def open_session(self, q_order: Sequence[int] | None = None): return self._base.open_session(q_order=self._rows if q_order is None else [self._rows[int(q)] for q in q_order])
 
     def prefetch(self, q: int | Sequence[int]) -> None:
         if isinstance(q, (int, np.integer)):
             if 0 <= int(q) < len(self._rows):
                 self._base.prefetch(self._rows[int(q)])
-            return
-        mapped = [self._rows[int(i)] for i in q if 0 <= int(i) < len(self._rows)]
-        if mapped:
+        elif (mapped := [self._rows[int(i)] for i in q if 0 <= int(i) < len(self._rows)]):
             self._base.prefetch(mapped)
 
-    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False) -> jax.Array:
+    def get_device(self, q0: int, q1: int | None = None, *, mesh_xy=None, consume: bool = False, copy_if_resident: bool = False, agree: bool = False) -> jax.Array:
         del consume
         q0_i, q1_i = _normalize_q_span(self.n_q, q0, q1)
-        sub_rows = self._rows[q0_i:q1_i]
-        mesh = mesh_xy if mesh_xy is not None else self._base.mesh_xy
+        sub_rows, mesh = self._rows[q0_i:q1_i], (mesh_xy if mesh_xy is not None else self._base.mesh_xy)
         if isinstance(self._base, DeviceQStore):
             arr = self._base._require_live()
             return arr if ((not copy_if_resident) and sub_rows == tuple(range(self._base.n_q))) else take_q_rows(arr, sub_rows, mesh)
         if len(sub_rows) == 1 or sub_rows == tuple(range(sub_rows[0], sub_rows[0] + len(sub_rows))):
-            return self._base.get_device(sub_rows[0], sub_rows[-1] + 1, mesh_xy=mesh, copy_if_resident=copy_if_resident)
-        return concat_q_arrays([self._base.get_device(r, r + 1, mesh_xy=mesh) for r in sub_rows], mesh, release_parts=True)
+            return self._base.get_device(sub_rows[0], sub_rows[-1] + 1, mesh_xy=mesh, copy_if_resident=copy_if_resident, agree=agree)
+        out_shape, disk_agree = (len(sub_rows), *self._shape[1:]), bool(agree and collectives.is_disk_spill(self._base.raw))
+
+        def _stream():
+            return _stream_rows_into_buffer(
+                sub_rows, lambda r: self._base.get_device(r, r + 1, mesh_xy=mesh, agree=(False if disk_agree else agree)),
+                out_shape, self.dtype, self.sharding, mesh, owned_check=self._base.raw,
+            )
+
+        return _hs._run_agreed_disk_read(self._base.raw, "slice", "q_disk_spill.slice", _stream) if disk_agree else _stream()
 
     def get_subtile(self, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out, *, q_rows: Sequence[int] | None = None, consume: bool = False) -> jax.Array:
         del consume
-        mapped = self._rows if q_rows is None else tuple(self._rows[r] for r in _normalize_row_indices(self.n_q, q_rows))
-        return self._base.get_subtile(r0, s_mu, c0, s_nu, sharding_out, q_rows=mapped, consume=False)
+        return self._base.get_subtile(r0, s_mu, c0, s_nu, sharding_out, q_rows=(self._rows if q_rows is None else tuple(self._rows[r] for r in _normalize_row_indices(self.n_q, q_rows))), consume=False)
 
     def get_host(self, q: int, *, agree: bool = True) -> dict[Any, np.ndarray]:
-        q_i, _ = _normalize_q_span(self.n_q, q, int(q) + 1)
-        return self._base.get_host(self._rows[q_i], agree=agree)
+        return self._base.get_host(self._rows[_normalize_q_span(self.n_q, q, int(q) + 1)[0]], agree=agree)
 
     def host_resident_bytes(self) -> int:
         if self._base.tier != "host" or self._base.is_deleted():
@@ -981,21 +821,14 @@ class QStoreRowView(QStoreBase):
 class AsyncQStoreWriter:
     """Uniform async writer context manager across ``device``, ``host``, and ``disk`` stores."""
 
-    def __init__(
-        self,
-        stores: QStoreBase | Sequence[QStoreBase | None] | None = None,
-        *,
-        disk_spills: Sequence[Any] | None = None,
-    ) -> None:
+    def __init__(self, stores: QStoreBase | Sequence[QStoreBase | None] | None = None, *, disk_spills: Sequence[Any] | None = None) -> None:
         self._inner: collectives.AsyncQHostWriter | None = None
         self._entered, self._disk_spills, self._needs_async = False, [], False
         if stores is not None:
-            single = isinstance(stores, QStoreBase) or collectives.is_q_spill(stores)
-            for st in ((stores,) if single else tuple(stores)):
+            for st in ((stores,) if (isinstance(stores, QStoreBase) or collectives.is_q_spill(stores)) else tuple(stores)):
                 self.register_store(st)
-        if disk_spills is not None:
-            for sp in disk_spills:
-                self.register_disk_spill(sp)
+        for sp in (disk_spills or ()):
+            self.register_disk_spill(sp)
 
     def _ensure_inner(self) -> collectives.AsyncQHostWriter:
         if self._inner is None:
@@ -1005,14 +838,12 @@ class AsyncQStoreWriter:
         return self._inner
 
     def register_store(self, store) -> None:
-        if store is None:
-            return
         if isinstance(store, QStoreBase):
             if store.tier != "device":
                 self._needs_async = True
                 if store.tier == "disk" and store.writable:
                     self.register_disk_spill(store.raw)
-        elif collectives.is_q_spill(store):
+        elif store is not None and collectives.is_q_spill(store):
             self._needs_async = True
             if collectives.is_disk_spill(store):
                 self.register_disk_spill(store)
@@ -1024,13 +855,12 @@ class AsyncQStoreWriter:
         self._needs_async = True
         if not any(existing is raw for existing in self._disk_spills):
             self._disk_spills.append(raw)
-        # Eagerly initialize inner AsyncQHostWriter whenever a disk spill is registered so
-        # __exit__ always runs collective agree_io even on early failure before first submit().
+        # Eagerly initialize inner AsyncQHostWriter so __exit__ always agrees even before first submit().
         self._ensure_inner().register_disk_spill(raw)
 
-    d2h_done_on_submit = property(lambda self: True if self._inner is None else bool(self._inner.d2h_done_on_submit))
-    has_pending = property(lambda self: False if self._inner is None else bool(self._inner.has_pending))
-    supports_strip_overlap = property(lambda self: False if self._inner is None else bool(getattr(self._inner, "supports_strip_overlap", False)))
+    d2h_done_on_submit = property(lambda s: True if s._inner is None else bool(s._inner.d2h_done_on_submit))
+    has_pending = property(lambda s: False if s._inner is None else bool(s._inner.has_pending))
+    supports_strip_overlap = property(lambda s: False if s._inner is None else bool(getattr(s._inner, "supports_strip_overlap", False)))
 
     def __enter__(self) -> "AsyncQStoreWriter":
         self._entered = True
@@ -1053,10 +883,7 @@ class AsyncQStoreWriter:
             if store.tier == "device" or (isinstance(store, HostQStore) and store._legacy_host_spill is not None):
                 store.put_device(q0, arr, delete=delete)
                 return
-            if store.tier == "disk":
-                self.register_disk_spill(store.raw)
-            self._ensure_inner().submit(store.raw, q0, arr, delete=delete, overlap=overlap, flush_prior=flush_prior)
-            return
+            store = store.raw
         if collectives.is_disk_spill(store):
             self.register_disk_spill(store)
         self._ensure_inner().submit(store, q0, arr, delete=delete, overlap=overlap, flush_prior=flush_prior)
@@ -1074,10 +901,7 @@ class AsyncQStoreWriter:
 # Factories, predicates & shared slot helpers
 # ---------------------------------------------------------------------------
 
-def is_q_store(obj: Any) -> bool:
-    """True when ``obj`` is a :class:`QStoreBase` instance."""
-    return isinstance(obj, QStoreBase)
-
+def is_q_store(obj: Any) -> bool: return isinstance(obj, QStoreBase)
 
 def allocate_q_store(
     shape: Sequence[int], dtype, sharding, *, tier: Tier,
@@ -1085,8 +909,7 @@ def allocate_q_store(
 ) -> QStoreBase:
     """Allocate a writable :class:`QStore` on ``'device'``, ``'host'``, or ``'disk'``."""
     del expected_bytes
-    tier_s = str(tier).strip().lower()
-    if tier_s not in _VALID_TIERS:
+    if (tier_s := str(tier).strip().lower()) not in _VALID_TIERS:
         raise ValueError(f"allocate_q_store: invalid tier {tier!r}; expected one of {sorted(_VALID_TIERS)}")
     shape_t, dt = tuple(int(s) for s in shape), np.dtype(dtype)
     if tier_s == "device":
@@ -1094,7 +917,6 @@ def allocate_q_store(
     if tier_s == "host":
         return HostQStore(collectives.allocate_q_host_spill(shape_t, dt, sharding, preallocate=bool(preallocate)))
     return DiskQStore(collectives.allocate_q_disk_spill(shape_t, dt, sharding, scratch_dir=collectives.resolve_scratch_dir(scratch_dir), tag=str(tag)))
-
 
 def wrap_q_store(obj: Any, *, mesh_xy=None) -> QStoreBase:
     """Idempotently wrap any array, spill, or duck-typed HDF5 source into a :class:`QStore`."""
@@ -1112,16 +934,13 @@ def wrap_q_store(obj: Any, *, mesh_xy=None) -> QStoreBase:
         return Hdf5ReadOnlyQStore(obj, mesh_xy=mesh_xy)
     raise TypeError(f"wrap_q_store: unsupported object type {type(obj).__name__}")
 
-
 def try_wrap_q_store(obj: Any, *, mesh_xy=None) -> QStoreBase | None:
-    """Wrap ``obj`` as a :class:`QStoreBase`, returning ``None`` for ``None`` or unsupported objects."""
     if obj is None:
         return None
     try:
         return wrap_q_store(obj, mesh_xy=mesh_xy)
     except TypeError:
         return None
-
 
 def release_non_resident(obj: Any, *, mesh_xy=None) -> bool:
     """Release a non-resident writable :class:`QStore` / spill or non-resident source; return True if released."""
@@ -1132,46 +951,17 @@ def release_non_resident(obj: Any, *, mesh_xy=None) -> bool:
             obj.release()
             return True
         return False
-    st = try_wrap_q_store(obj, mesh_xy=mesh_xy)
-    if st is not None and (not st.is_resident) and st.writable:
+    if (st := try_wrap_q_store(obj, mesh_xy=mesh_xy)) is not None and (not st.is_resident) and st.writable:
         st.release()
         return True
     return False
-
 
 def iter_q_store_slots(
     *stores: QStoreBase | None, q_indices: Sequence[int] | None = None,
     flush_in: bool = True, agree: bool = True, names: tuple[str, ...] | None = None,
 ):
     """Yield ``(q, (slot_0, ...))`` across any mix of :class:`QStore` / ``None`` with 1-slot prefetch."""
-    unique_live = list({id(st): st for st in stores if st is not None}.values())
-    if not unique_live:
-        return
-    if flush_in:
-        for st in unique_live:
-            st.flush(agree=True)
-    qs = list(range(int(unique_live[0].n_q))) if q_indices is None else [int(q) for q in q_indices]
-    if not qs:
-        return
-    for st in unique_live:
-        st.prefetch(qs[0])
-    for i, q in enumerate(qs):
-        slot_list = []
-        for idx_s, st in enumerate(stores):
-            if st is None:
-                slot_list.append(None)
-                continue
-            try:
-                slot_list.append(st.get_host(q, agree=agree))
-            except RuntimeError as exc:
-                if names is not None and idx_s < len(names) and names[idx_s] and names[idx_s] not in str(exc):
-                    raise RuntimeError(f"{names[idx_s]} {exc}") from exc
-                raise
-        if i + 1 < len(qs):
-            for st in unique_live:
-                st.prefetch(qs[i + 1])
-        yield q, tuple(slot_list)
-
+    return _hs._iter_prefetched_slots(stores, q_indices=q_indices, flush_in=flush_in, agree=agree, get_fn=lambda st, q, ag: st.get_host(q, agree=ag), names=names)
 
 __all__ = [
     "AsyncQStoreWriter", "DeviceQStore", "DiskQStore", "Hdf5ReadOnlyQStore", "HostQStore",
