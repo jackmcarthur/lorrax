@@ -162,9 +162,13 @@ def _head_source_filename(config) -> str:
     return "dipole.h5"
 
 
-def method_rows(config) -> list[tuple[str, str]]:
+def method_rows(config, *, material_class: str | None = None) -> list[tuple[str, str]]:
     """The METHOD block: terse QE-style summary of what calculation is running."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
+    mat_cls = str(material_class or "").strip().lower()
+    if not mat_cls and getattr(config, "occ_smearing_width_ry", None) is not None:
+        mat_cls = "metal"
+    is_metal = (mat_cls == "metal")
     short, _what = _MODE_METHOD.get(mode, (mode, mode))
     is_cd = (mode == "cd")
     if is_cd:
@@ -223,7 +227,19 @@ def method_rows(config) -> list[tuple[str, str]]:
     if head == "off":
         head_text = "off"
     elif head == "direct":
-        if source == "s_tensor":
+        if is_metal:
+            m_model = str(getattr(config.head, "metal_head_model", "drude") or "drude").strip().lower()
+            gamma0 = float(getattr(config.head, "drude_gamma0_ev", 0.0) or 0.0)
+            intra_dyn = (
+                "anisotropic Lindhard (q\u21920)" if m_model == "lindhard"
+                else ("damped Drude (q\u21920)" if gamma0 > 0.0 else "Drude (q\u21920)")
+            )
+            head_text = (
+                "\u03c7_head(q,\u03c9) = \u03c7_inter(q,\u03c9) + \u03c7_intra(q,\u03c9)\n"
+                f"interband: \u03c7\u2070 head ({src_desc})\n"
+                f"intraband: Thomas-Fermi (\u03c9\u21920) \u2194 {intra_dyn}"
+            )
+        elif source == "s_tensor":
             head_text = f"\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) from DFT velocity mtx. els. ({src_desc})"
         else:
             head_text = f"\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) ({src_desc})"
@@ -242,6 +258,20 @@ def method_rows(config) -> list[tuple[str, str]]:
             head_text = (
                 "4x4 photon Dyson head (charge + transverse)\n"
                 f"DFT velocity mtx. els. ({src_desc}); coupled 4x4 \u0393 photon body"
+            )
+            if is_metal:
+                head_text += "\nintraband: 4x4 anisotropic Lindhard (tetrahedron atoms)"
+        elif is_metal:
+            m_model = str(getattr(config.head, "metal_head_model", "drude") or "drude").strip().lower()
+            gamma0 = float(getattr(config.head, "drude_gamma0_ev", 0.0) or 0.0)
+            intra_dyn = (
+                "anisotropic Lindhard (q\u21920)" if m_model == "lindhard"
+                else ("damped Drude (q\u21920)" if gamma0 > 0.0 else "Drude (q\u21920)")
+            )
+            head_text = (
+                "\u03c7_head(q,\u03c9) = \u03c7_inter(q,\u03c9) + \u03c7_intra(q,\u03c9)\n"
+                f"interband: \u03c7\u2070 head & wings ({src_desc}) + W_body(\u0393,\u03c9)\n"
+                f"intraband: Thomas-Fermi (\u03c9\u21920) \u2194 {intra_dyn}"
             )
         else:
             if getattr(config.screening, "source", "compute") == "bgw_epsmat":
@@ -271,6 +301,17 @@ def method_rows(config) -> list[tuple[str, str]]:
         val = getattr(config.head, attr, None)
         if val is not None:
             overrides.append(f"{lbl}={float(val):.4g}")
+    for attr, lbl, unit in (
+        ("metal_drude_omega_p_ev", "\u03c9_p", " eV"),
+        ("metal_thomas_fermi_kappa_bohr", "\u03ba_TF", " bohr\u207b\u00b9"),
+    ):
+        val = getattr(config.head, attr, None)
+        if val is not None:
+            overrides.append(f"{lbl}={float(val):.4g}{unit}")
+    gamma0_ov = getattr(config.head, "drude_gamma0_ev", 0.0)
+    if gamma0_ov and float(gamma0_ov) > 0.0:
+        gwidth_ov = float(getattr(config.head, "drude_gamma_width_ev", 1.0) or 1.0)
+        overrides.append(f"\u03b3\u2080={float(gamma0_ov):.4g} eV (\u0393={gwidth_ov:.4g} eV)")
     if overrides:
         ov_str = "[override: " + ", ".join(overrides) + "]"
         if "\n" in head_text:
@@ -477,6 +518,28 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
             ))
 
     if head is not None:
+        m_model = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
+        wp_ov = getattr(head, "metal_drude_omega_p_ev", None)
+        kp_ov = getattr(head, "metal_thomas_fermi_kappa_bohr", None)
+        g0_ov = float(getattr(head, "drude_gamma0_ev", 0.0) or 0.0)
+        if m_model != "drude" or "metal_head_model" in raw_keys:
+            rows.append(ParameterRow("metal head model", m_model, src("metal_head_model")))
+        if wp_ov is not None:
+            rows.append(ParameterRow(
+                "metal omega_p", f"{float(wp_ov):.4g} eV (deck override)",
+                src("metal_drude_omega_p_ev"),
+            ))
+        if kp_ov is not None:
+            rows.append(ParameterRow(
+                "metal kappa_TF", f"{float(kp_ov):.4g} bohr^-1 (deck override)",
+                src("metal_thomas_fermi_kappa_bohr"),
+            ))
+        if g0_ov > 0.0:
+            gw_ov = float(getattr(head, "drude_gamma_width_ev", 1.0) or 1.0)
+            rows.append(ParameterRow(
+                "Drude damping", f"gamma0={g0_ov:.4g} eV, Gamma={gw_ov:.4g} eV",
+                src("head_drude_gamma0_ev", "head_drude_gamma_width_ev"),
+            ))
         mc_body = bool(getattr(head, "mc_average_vcoul_body", True))
         mc_place = str(getattr(head, "mc_average_placement", "off") or "off")
         mc_v = ("on" if mc_body else "off") + (f", placement={mc_place}" if mc_place != "off" else "")
@@ -1089,9 +1152,20 @@ def emit_head_dft_summary(
             try:
                 d_arr = np.real(np.diag(np.asarray(drude, dtype=np.complex128))) * (8.0 * np.pi)
                 if d_arr.size == 3 and np.all(np.isfinite(d_arr)):
-                    details.append(("Drude", "(" + ", ".join(f"{float(v):.2f}" for v in d_arr) + ") Ry^2"))
+                    ov_tag = (
+                        " (deck override)"
+                        if getattr(response, "drude_omega_p_override_ev", None) is not None
+                        else ""
+                    )
+                    details.append(("Drude", "(" + ", ".join(f"{float(v):.2f}" for v in d_arr) + f") Ry^2{ov_tag}"))
             except (TypeError, ValueError, IndexError):
                 pass
+            kp_ov_r = getattr(response, "static_kappa_override_bohr", None)
+            if kp_ov_r is not None:
+                details.append((
+                    "Thomas-Fermi",
+                    f"kappa_TF = {float(kp_ov_r):.4f} bohr^-1 (deck override)",
+                ))
         elif not is_metal:
             s_dir = getattr(response, "S_direct", None)
             if s_dir is not None and omegas is not None and len(omegas) > 0:
@@ -2585,7 +2659,23 @@ def _format_ffi_routes_value(
         else {"CUDA": "device", "ROCM": "device", "cpu": "interval"}.get(platform)
     )
 
-    trivial_dense = frozenset({"local", "local-batch", "replicated"})
+    trivial_dense = frozenset({
+        "local", "local-batch", "replicated", "batch_reshard",
+        "first", "scan", "backend_batched",
+    })
+
+    def _is_nontrivial_dense_la_route(tok: str) -> bool:
+        rl = str(tok or "").strip().lower()
+        if not rl or rl in trivial_dense:
+            return False
+        return (
+            rl == "distributed-face"
+            or rl == "distributed"
+            or rl.startswith("distributed-")
+            or rl.startswith("host-staged")
+            or rl in {"cusolvermp", "scalapack", "elpa", "rocsolver"}
+        )
+
     dense_seen: list[str] = []
     for d in decisions or ():
         r = str(getattr(d, "route", "") or "").strip()
@@ -2597,9 +2687,8 @@ def _format_ffi_routes_value(
         site = str(row.get("site", "") or "").lower()
         r = str(row.get("route", "") or "").strip()
         if (
-            r
-            and r.lower() not in trivial_dense
-            and ("distrib_la" in site or not dense_seen)
+            "distrib_la" in site
+            and _is_nontrivial_dense_la_route(r)
             and r not in dense_seen
         ):
             dense_seen.append(r)
@@ -2913,7 +3002,7 @@ class GWProductionReport(ProductionReport):
         self._quadrature_heading = False
 
     def settings_block(self, *, config, n_mu: int, n_q_irr: int, processes: int,
-                       resolved=(), tensors_file=None) -> None:
+                       resolved=(), tensors_file=None, material_class=None) -> None:
         """METHOD + compact PARAMETERS (full INPUT FLAGS & internal defaults in verbose)."""
         from common.log import block, get_logger
         log = get_logger(__name__)
@@ -2922,7 +3011,7 @@ class GWProductionReport(ProductionReport):
         if verbose:
             self.flags(deck_flags(getattr(config, "input_file", "") or ""))
         self.heading("Method")
-        m_rows = list(method_rows(config))
+        m_rows = list(method_rows(config, material_class=material_class))
         if bool(getattr(config, "restart", False)):
             m_rows.append(("ISDF basis", restart_line(config, tensors_file)))
         for label, value in m_rows:

@@ -61,6 +61,8 @@ _GW_TOML_KEYS = frozenset({
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
     "broadening", "band_extrapolation", "head_correction",
+    "metal_head_model", "metal_drude_omega_p_ev", "metal_thomas_fermi_kappa_bohr",
+    "head_drude_gamma0_ev", "head_drude_gamma_width_ev",
     "smearing", "restart",
     "screening", "relativity", "bispinor_route",
     "sc",
@@ -826,6 +828,46 @@ def flatten_gw_bse_toml(
     if "smearing" in gw_tbl:
         sm_ev = float(gw_tbl["smearing"])
         _set_unique(flat, "occ_smearing_width_ry", sm_ev / RY_TO_EV, "[gw] smearing", origins)
+
+    if "metal_head_model" in gw_tbl:
+        mhm = str(gw_tbl["metal_head_model"]).strip().lower()
+        if mhm not in ("drude", "lindhard"):
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] metal_head_model = {gw_tbl['metal_head_model']!r}; "
+                "want 'drude' or 'lindhard'."
+            )
+        _set_unique(flat, "metal_head_model", mhm, "[gw] metal_head_model", origins)
+
+    for mk, unit_lbl in (
+        ("metal_drude_omega_p_ev", "eV"),
+        ("metal_thomas_fermi_kappa_bohr", "bohr^-1"),
+        ("head_drude_gamma_width_ev", "eV"),
+    ):
+        if mk in gw_tbl:
+            raw_v = gw_tbl[mk]
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] {mk} expects a positive number ({unit_lbl}), got {raw_v!r}."
+                )
+            fv = float(raw_v)
+            if not (math.isfinite(fv) and fv > 0.0):
+                raise ValueError(
+                    f"GATE toml_invalid_value: [gw] {mk} must be finite and > 0 ({unit_lbl}), got {raw_v!r}."
+                )
+            _set_unique(flat, mk, fv, f"[gw] {mk}", origins)
+
+    if "head_drude_gamma0_ev" in gw_tbl:
+        raw_g0 = gw_tbl["head_drude_gamma0_ev"]
+        if isinstance(raw_g0, bool) or not isinstance(raw_g0, (int, float)):
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] head_drude_gamma0_ev expects a number >= 0 (eV), got {raw_g0!r}."
+            )
+        fg0 = float(raw_g0)
+        if not (math.isfinite(fg0) and fg0 >= 0.0):
+            raise ValueError(
+                f"GATE toml_invalid_value: [gw] head_drude_gamma0_ev must be finite and >= 0 (eV), got {raw_g0!r}."
+            )
+        _set_unique(flat, "head_drude_gamma0_ev", fg0, "[gw] head_drude_gamma0_ev", origins)
 
     if "screening" in gw_tbl:
         scr = str(gw_tbl["screening"]).strip().lower()

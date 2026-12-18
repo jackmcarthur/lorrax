@@ -931,7 +931,8 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
         config=config, n_mu=n_rmu, n_q_irr=_n_q_irr,
         processes=(RUNTIME if RUNTIME is not None else _ensure_runtime()).process_count,
         resolved=_config_provenance,
-        tensors_file=tensors_filename)
+        tensors_file=tensors_filename,
+        material_class=material_class)
     # The QP request (number_bands_protected) resolves against the WFN here.
     config = config.with_band_request(wfn, print0)
     return (config, wfn, material_class, sym, centroid_basis, centroid_indices, n_rmu, tmp_dir, tensors_filename)
