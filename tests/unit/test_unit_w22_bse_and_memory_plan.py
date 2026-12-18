@@ -668,9 +668,9 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     by_name = {s.name: s for s in plan_2d.stages}
     # Stage 2 ISDF ~35 GB (honest z_plan.hwm_bytes matching live Wave 23 38.8 GB anchor).
     assert 20e9 <= by_name["2. ISDF zeta & V(q)"].peak_bytes <= 40e9
-    # Stage 3 Screening ~45.4 GB (Wave 27 calibrated resident distributed Dyson jit(_prep)
-    # 41.76 GB + 3.60 GB lazy cuSOLVERMp ctx1_pending against the 66.36 GB pre-ctx budget).
-    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 47e9
+    # Stage 3 Screening ~60.3 GB (Wave 31.8 donated-LU dyson_q_chunk selects qc=3/5, qb=2
+    # inside comfort_frac=0.55 on the 66.36 GB pre-ctx budget: 3*QM + F + (2*3+3.3*2)*M + 3.6 GB).
+    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 64e9
     # Stage 4 Sigma ~33-36 GB (Wave 23 donated GN-PPM fit & clean axis/face tau sweep).
     assert 25e9 <= by_name["4. Self-energy Sigma"].peak_bytes <= 42e9
 

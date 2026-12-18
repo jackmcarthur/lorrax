@@ -7,13 +7,16 @@ This tutorial walks through a complete relativistic calculation of monolayer MoS
 
 ## 1. Mean field and `lorrax qe2wfn` {: #mean-field }
 
-In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`—copied, not symlinked; needed by LORRAX for kinetic, ionic, and dipole matrix elements) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` using standard QE `K_POINTS automatic` ($6\times 6\times 1$, full symmetries kept, `nbnd = 616` for 600 GW bands with spare states—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so no `kgrid.x`, `nosym`, or `noinv` is needed). Then convert `MoS2.save/` on a login node (`lorrax qe2wfn` automatically copies `data-file-schema.xml` beside `WFN.h5`, carrying symmetry and spin–orbit metadata):
+In a `$PSCRATCH` directory with the exact **norm-conserving** fully relativistic ONCV pseudopotentials (`Mo_ONCV_PBE_FR-1.0.upf`, `S_ONCV_PBE_FR-1.1.upf`—symlinks or `[system] pseudo_dir` are fine; needed by LORRAX for kinetic, ionic, and dipole matrix elements) and `examples/MoS2_SOC_2026/qe/`, run QE `scf.in` (50 Ry, 15 Å slab, $12\times 12\times 1$, `assume_isolated = '2D'`, `noncolin = .true.`, `lspinorb = .true.`) followed by unshifted `nscf.in` using standard QE `K_POINTS automatic` ($6\times 6\times 1$, full symmetries kept, `nbnd = 616` for 600 GW bands with spare states—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so no `kgrid.x`, `nosym`, or `noinv` is needed).
+
+To convert `MoS2.save/` to `WFN.h5`, standard **`pw2bgw.x` + `wfn2hdf.x`** works identically (just copy or symlink `data-file-schema.xml` beside `WFN.h5`). Optionally, [`lorrax qe2wfn`](../utilities/qe2wfn.md) provides a faster, simpler single-step alternative that runs on a login node and copies `data-file-schema.xml` automatically:
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
 module load lorrax
 
-lorrax qe2wfn   # MoS2.save/ -> WFN.h5 (0.73 GB) + data-file-schema.xml
+# Optional (faster, simpler alternative to pw2bgw.x + wfn2hdf.x; standard pw2bgw.x works too):
+lorrax qe2wfn -i gw_ff/lorrax_ff.in   # or bare `lorrax qe2wfn` -> WFN.h5 (0.73 GB) + data-file-schema.xml
 ```
 
 ## 2. Input decks (`gw_gnppm/` and `gw_ff/`) {: #deck }
@@ -26,9 +29,13 @@ Copy `gw_gnppm/` and `gw_ff/` alongside `WFN.h5` and the `.upf` files. Both shar
 ```toml
 [system]
 wfn_file           = "../WFN.h5"
-pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements
+pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements (symlinks fine)
 coulomb_truncation = "slab"
 kgrid              = [6, 6, 1]
+
+[qe2wfn]                                    # optional: faster, simpler alternative to pw2bgw.x + wfn2hdf.x
+save_dir = "../MoS2.save"                   # omit this table if you convert with standard pw2bgw.x + wfn2hdf.x
+out      = "../WFN.h5"
 
 [gw]
 calculation          = "g0w0"
@@ -69,7 +76,7 @@ qpath                    = [                # for exciton-bands
 ]
 ```
 
-Omitting `sigma_omega_range` auto-sizes the frequency grid to the requested QP span $\pm 2\;\text{eV}$ (for other GW defaults, see [GW keywords](../drivers/gw/keywords.md)). For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap and pad the top conduction window by a couple eV (`number_cond_bands_coarse >= ncond + 4`) so the smooth upper filter shoulder stays well above the target bands.
+Omitting `sigma_omega_range` auto-sizes the frequency grid to the requested QP span $\pm 2\;\text{eV}$ (for other GW defaults, see [GW keywords](../drivers/gw/keywords.md)). The `[qe2wfn]` table is purely optional—used only if you run `lorrax qe2wfn`; you can omit it and use standard `pw2bgw.x` + `wfn2hdf.x` instead. For H-transform `bands` and fine-grid `bse`, keep all valence bands above any semicore gap and pad the top conduction window by a couple eV (`number_cond_bands_coarse >= ncond + 4`) so the smooth upper filter shoulder stays well above the target bands.
 
 ## 3. Run the pipeline {: #run }
 

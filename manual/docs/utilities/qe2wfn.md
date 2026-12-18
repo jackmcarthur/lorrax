@@ -5,19 +5,19 @@
 
 <div class="workflow-map" data-driver="qe2wfn" data-page="files"></div>
 
-`lorrax qe2wfn` replaces both `pw2bgw.x` and `wfn2hdf.x` in a single parallel streaming pass, without JAX, GPUs, or parallel HDF5. Invoke `lorrax qe2wfn` bare inside a QE run directory on either a login or compute node: it locates the sole `*.save/` directory, writes complex BerkeleyGW `WFN.h5`, and atomically copies `data-file-schema.xml` beside it.
+`lorrax qe2wfn` is an **optional**, faster, simpler alternative to `pw2bgw.x` + `wfn2hdf.x`—standard BerkeleyGW `WFN.h5` files produced by `pw2bgw.x` + `wfn2hdf.x` work identically (just copy or symlink `data-file-schema.xml` beside `WFN.h5`). It converts a QE `prefix.save/` directly to complex BerkeleyGW `WFN.h5` in a single parallel streaming pass—without JAX, GPUs, or parallel HDF5. Invoke `lorrax qe2wfn` bare inside a QE run directory on either a login or compute node: it locates the sole `*.save/` directory, writes `WFN.h5`, and atomically copies `data-file-schema.xml` beside it.
 {: .lead }
 
 ## How it works {: #what }
 
-A single parallel streaming writer handles both single-node and MPI runs using only `numpy` and `h5py` (plus optional `mpi4py`). Rank 0 validates `data-file-schema.xml`, `charge-density.{hdf5,dat}`, and every `wfc*.{hdf5,dat}` (either HDF5 or Fortran `.dat`), prestripes Lustre, and allocates `wfns/coeffs`. Workers then stream disjoint band slabs directly to disk, sustaining 5–14 GB/s on a single Perlmutter node. Once every wavefunction passes finiteness and optional unit-norm checks, rank 0 publishes `WFN.h5` atomically.
+A single parallel streaming writer handles both single-node and MPI runs using only `numpy` and `h5py` (plus optional `mpi4py`). Rank 0 validates `data-file-schema.xml`, `charge-density.{hdf5,dat}`, and every `wfc*.{hdf5,dat}` (either HDF5 or Fortran `.dat`), prestripes Lustre automatically, and allocates `wfns/coeffs`. Workers then stream disjoint band slabs directly to disk, sustaining 5–14 GB/s on a single Perlmutter node. Every band is checked for finiteness and unit norm before rank 0 publishes `WFN.h5` atomically.
 
 Scalar, noncollinear spinor (`nspinor = 2`), `gamma_only`, DFT+$U$, and hybrid-functional (e.g. HSE06) saves convert natively. Collinear spin-polarized (`nspin = 2`) saves also convert for BerkeleyGW interoperability, though LORRAX itself requires `nspin = 1` (use `nspinor = 2` for magnetic systems). One-body operators come from [`lorrax onebody`](onebody.md) rather than `pw2bgw.x`.
 
 ## Quantum ESPRESSO requirements {: #dft-requirements }
 
 - <span id="schema"></span>**Use QE `K_POINTS automatic` and keep full symmetries + `data-file-schema.xml`:** Unlike BerkeleyGW—which does not use time-reversal symmetry for $\bk$-grid reduction and therefore requires `kgrid.x`—LORRAX exploits full spatial and time-reversal symmetry natively. Run NSCF on a standard unshifted `K_POINTS automatic` grid and **never** set `nosym`, `noinv`, or `no_t_rev`. Keep `data-file-schema.xml` beside `WFN.h5` (`lorrax qe2wfn` copies it automatically)—it carries time-reversal (`t_rev`) and `<spinorbit>` metadata absent from `WFN.h5`.
-- <span id="pseudopotentials"></span>**Norm-conserving UPFs (copied, not symlinked):** Use norm-conserving UPF v2 pseudopotentials only (ONCV, SG15, or PseudoDojo; fully relativistic ONCV with `noncolin = .true., lspinorb = .true.` for SOC; USPP/PAW are unsupported). Stage the exact `*.upf` files in your run directory or `[system] pseudo_dir`—LORRAX needs them for kinetic, ionic, and dipole matrix elements (`onebody.h5`). Copy rather than symlink UPFs into QE directories so `pw.x` cannot truncate shared files.
+- <span id="pseudopotentials"></span>**Norm-conserving UPFs:** Use norm-conserving UPF v2 pseudopotentials only (ONCV, SG15, or PseudoDojo; fully relativistic ONCV with `noncolin = .true., lspinorb = .true.` for SOC; USPP/PAW are unsupported). Place or symlink the exact `*.upf` files in your run directory (or point `[system] pseudo_dir` at them)—LORRAX needs them for kinetic, ionic, and dipole matrix elements (`onebody.h5`).
 - <span id="magnets"></span>**Magnets and metals:** Collinear `nspin = 2` is unsupported—run magnetic crystals noncollinear (`nspinor = 2`) with full symmetries and keep the SCF `*.save/` accessible so LORRAX can check time-reversal symmetry (TRS holds below $10^{-4}\,\mu_B$/cell). Metals require Fermi–Dirac smearing (`smearing = 'fd'`) in QE and `[gw] smearing` (eV) with `frequency_dependence = "tangential"`.
 - <span id="bands"></span>**Spare bands and 2D slabs:** Request spare bands in NSCF (`nbnd >= number_bands + 4`) so band cutoffs never bisect a degenerate set of bands. For 2D slabs, match QE's `assume_isolated = '2D'` with `[system] coulomb_truncation = "slab"`. For hybrid-functional (HSE06) starting points, see [HSE06 references](../using/hse06-reference.md).
 
@@ -26,15 +26,15 @@ On NERSC Perlmutter (`m4598`), `module load louiegroup_qe7.6_env` provides a GPU
 ## Running {: #run }
 
 ```bash
-lorrax qe2wfn                              # sole *.save/ -> WFN.h5
-lorrax qe2wfn -i lorrax.in                 # read [qe2wfn] table
-srun -N 2 -n 64 lorrax qe2wfn --workers 1  # multi-node MPI
+lorrax qe2wfn                    # sole *.save/ -> WFN.h5
+lorrax qe2wfn -i lorrax.in       # read [qe2wfn] table
+srun -N 2 -n 64 lorrax qe2wfn    # multi-node MPI (auto-sets 1 worker/rank)
 ```
 
-Single-node invocations auto-scale to `min(16, cpus)` workers—never mix `--workers > 1` with MPI—and large wavefunctions belong on `$PSCRATCH`. When `lorrax.in` in the working directory contains a `[qe2wfn]` table, `lorrax qe2wfn` picks it up automatically; omitted `out`, `kgrid`, and `kshift` keys inherit from `[system]`:
+Single-node runs auto-scale to `min(16, cpus)` workers, multi-rank `srun` runs automatically use one worker per MPI rank, and large wavefunctions belong on `$PSCRATCH`. Both the command and the `[qe2wfn]` table are optional—if you prefer `pw2bgw.x` + `wfn2hdf.x`, simply omit `[qe2wfn]` and point `[system] wfn_file` at your existing `WFN.h5`. When `lorrax.in` contains a `[qe2wfn]` table, `lorrax qe2wfn` picks it up automatically; omitted `out`, `kgrid`, and `kshift` keys inherit from `[system]`:
 
 ```toml
-[qe2wfn]
+[qe2wfn]              # optional: omit if converting with standard pw2bgw.x + wfn2hdf.x
 save_dir     = "Si.save"
 out          = "WFN.h5"
 number_bands = 200
@@ -54,16 +54,21 @@ Output wavefunction path (inherits `[system] wfn_file`).
 ### `number_bands` / `--nbnd` {: .kw data-type="int" data-default="all" #qe_nbnd }
 Truncate output to $N \le N_b^{\mathrm{xml}}$ bands.
 
-### `workers` / `--workers` {: .kw data-type="int" data-default="min(16, cpus)" #qe_workers }
-Local worker processes on a single node (set `1` under MPI).
+### `workers` / `--workers` {: .kw data-type="int" data-default="auto" #qe_workers }
+Local worker processes on a single node (`min(16, cpus)` locally; automatically `1` under MPI).
 
-### `kgrid`, `kshift` / `--kgrid`, `--kshift` {: .kw data-type="int[3], float[3]" data-default="from XML" #qe_kgrid }
-Override the mesh or shift when QE used `K_POINTS crystal`.
+<details class="expert-keywords" markdown="1">
+<summary>Optional &amp; BerkeleyGW-interop flags</summary>
 
-### `verify_norm`, `copy_schema` / `--verify-norm`, `--no-copy-schema` {: .kw data-type="bool, bool" data-default="false, true" #qe_checks }
-Verify unit wavefunction norm; copy `data-file-schema.xml` beside `WFN.h5`.
+- `kgrid`, `kshift` / `--kgrid`, `--kshift` *(from XML)* — Override the mesh or shift only when QE used an explicit `K_POINTS crystal` list.
+- `verify_norm` / `--no-verify-norm` *(`true`)* — Unit-norm check on every band and $\bk$-point (always on by default at zero extra cost).
+- `copy_schema` / `--no-copy-schema` *(`true`)* — Atomically copy `data-file-schema.xml` beside `WFN.h5`.
+- `real_or_complex` / `--real-or-complex` *(`2`)* — `2` = complex (required by LORRAX); `1` = real-flavor BerkeleyGW export (requires origin inversion).
+- `symm_type` / `--symm-type` *(`"cubic"`)* — BerkeleyGW `cell_symmetry` class (`cubic` or `hexagonal`) when `ibrav = 0`.
+- `chunk_mb` / `--chunk-mb` *(auto, $\le 256$ MiB)* — Per-rank streaming buffer budget in MiB.
+- `log_file` / `--log-file`, `quiet` / `--quiet` — Tee progress to a log file or suppress rank-0 output.
 
-Additional flags: `--real-or-complex` (`2`, required by LORRAX), `--symm-type` (`cubic` or `hexagonal` when `ibrav = 0`), `--chunk-mb`, `--log-file`, and `--quiet`.
+</details>
 
 ## Outputs and checks {: #output }
 

@@ -330,7 +330,11 @@ def test_orbital_grid_moments_ws_box_guard_and_distributed_parity(mesh2x2, monke
     )
 
     def _run_case(room_val: int, force_dist: bool):
-        monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: int(room_val))
+        monkeypatch.setattr(
+            gpu_utils,
+            "shared_device_room",
+            lambda tag: int(room_val) if str(tag).startswith("grid_moments.") else int(16e9),
+        )
         if force_dist:
             monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
         else:
@@ -521,7 +525,11 @@ def test_h_transform_sequential_active_and_force_face(mesh2x2, monkeypatch):
 
     # Tight room -> _force_face pre-check forces ("face",) before compiling q-batched!
     seen_routes.clear()
-    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: 1024)
+    monkeypatch.setattr(
+        gpu_utils,
+        "shared_device_room",
+        lambda tag: 1024 if "path q-batch" in str(tag) else int(16e9),
+    )
     res_tight = fh_interp.h_transform(
         meta, basis.ctilde, energies.T, loader, kpath_data, lambda *_: None, mesh2x2,
         band_start=0, n_return_bands=6, B_at_mu=basis.basis_at_nodes, sym=sym,
@@ -952,7 +960,12 @@ def test_downfold_cached_wfn_window_h2d_strip_cap(mesh2x2, monkeypatch):
 
         def load(self, *, bands, k, sharding, bispinor=False, bispinor_lift=None):
             lo, hi = int(bands[0]), int(bands[1])
-            arr = data_np[:, lo:hi]
+            if k == "ibz":
+                arr = data_np[:, lo:hi]
+            elif hasattr(k, "rows"):
+                arr = data_np[np.asarray(k.rows, dtype=np.int64), lo:hi]
+            else:
+                arr = data_np[np.asarray(k, dtype=np.int64), lo:hi]
             return jax.make_array_from_callback(
                 arr.shape, NamedSharding(mesh2x2, sharding), lambda idx: arr[idx]
             )

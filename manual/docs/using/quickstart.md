@@ -3,7 +3,7 @@
 `lorrax.in` End-to-end GW, bands, and BSE on Perlmutter from a single `WFN.h5`.
 {: .page-summary }
 
-Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (standard unshifted `K_POINTS automatic` coarse GW $\bk$-grid with full symmetries—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so never use `kgrid.x`, `nosym`, or `noinv`—and spare empty bands) and the exact **norm-conserving `*.upf` pseudopotentials**. Running `lorrax qe2wfn` writes the single `WFN.h5` and copies `data-file-schema.xml` beside it—no `WFNq`, `WFN_fi`, `vxc.dat`, or $\bk$-path wavefunctions are needed (see [QE requirements](../utilities/qe2wfn.md#dft-requirements) for symmetries, UPFs, magnets, and metals, or [For BerkeleyGW users](berkeleygw-users.md) if migrating from BerkeleyGW).
+Work in a `$PSCRATCH` directory containing a converged Quantum ESPRESSO `prefix.save/` (standard unshifted `K_POINTS automatic` coarse GW $\bk$-grid with full symmetries—unlike BerkeleyGW, LORRAX uses time-reversal symmetry natively, so never use `kgrid.x`, `nosym`, or `noinv`—and spare empty bands) and the exact **norm-conserving `*.upf` pseudopotentials** (symlinks or `[system] pseudo_dir` are fine). Standard `pw2bgw.x` + `wfn2hdf.x` produces a `WFN.h5` that works directly (just keep `data-file-schema.xml` beside it); optionally, [`lorrax qe2wfn`](../utilities/qe2wfn.md) offers a faster, simpler single-step alternative that converts `prefix.save/` directly to `WFN.h5` and copies `data-file-schema.xml` automatically. No `WFNq`, `WFN_fi`, `vxc.dat`, or $\bk$-path wavefunctions are needed (see [QE requirements](../utilities/qe2wfn.md#dft-requirements) for symmetries, UPFs, magnets, and metals, or [For BerkeleyGW users](berkeleygw-users.md) if migrating from BerkeleyGW).
 
 ## 1. Load and launch {: #launch }
 
@@ -26,9 +26,12 @@ See [Running on clusters](clusters.md) for Slurm scripts and GPU sizing, or [Ins
 
 ```toml
 [system]
-pseudo_dir         = "."            # UPFs needed for kinetic, ionic, and dipole matrix elements
+pseudo_dir         = "."            # UPFs needed for kinetic, ionic, and dipole matrix elements (symlinks fine)
 coulomb_truncation = "none"         # "none" (3D) or "slab" (2D)
 kgrid              = [4, 4, 4]
+
+[qe2wfn]                            # optional: faster, simpler alternative to pw2bgw.x + wfn2hdf.x
+save_dir = "Si.save"                # omit this table if using WFN.h5 from pw2bgw.x + wfn2hdf.x
 
 [gw]
 calculation          = "g0w0"       # or "qsgw"
@@ -67,10 +70,10 @@ Defaults target 5 meV ISDF accuracy (`eqp_tolerance = 5.0`) with full $\bq \to 0
 
 ## 3. Run the workflow {: #workflow }
 
-Convert `*.save/` on a login node, then run inside your GPU allocation:
+Convert `*.save/` on a login node (using optional `lorrax qe2wfn`, or standard `pw2bgw.x` + `wfn2hdf.x`), then run inside your GPU allocation:
 
 ```bash
-lorrax qe2wfn                                             # login node -> WFN.h5 + data-file-schema.xml
+lorrax qe2wfn                                             # optional (or use pw2bgw.x + wfn2hdf.x) -> WFN.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax gw                # -> eqp0.dat, eqp1.dat, sigma_mnk.h5, tmp/interactions.h5
 srun -N 1 -n 4 --gpus-per-node=4 lorrax bands             # -> bandstructure.dat
 srun -N 1 -n 4 --gpus-per-node=4 lorrax bse               # -> eigenvalues_b*.dat, absorption_b*_eh.dat

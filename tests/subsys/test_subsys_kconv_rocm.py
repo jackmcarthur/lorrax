@@ -1694,10 +1694,12 @@ def test_shared_prewarm_pool_hoisted_and_rocm_portable():
         hip.mkdir()
         (hip / "hip_runtime_api.h").write_text(
             "#pragma once\n#define HIP_VERSION_MAJOR 6\n"
-            "enum hipError_t { hipSuccess = 0 };\n"
+            "enum hipError_t { hipSuccess = 0, hipErrorOutOfMemory = 2, "
+            "hipErrorNotInitialized = 3, hipErrorDeinitialized = 4, hipErrorInvalidContext = 201 };\n"
             "typedef void* hipModule_t; typedef void* hipFunction_t; typedef void* hipStream_t;\n"
             "extern \"C\" {\n"
             "hipError_t hipModuleLoadData(hipModule_t*, const void*);\n"
+            "hipError_t hipModuleUnload(hipModule_t);\n"
             "hipError_t hipModuleGetFunction(hipFunction_t*, hipModule_t, const char*);\n"
             "hipError_t hipModuleLaunchKernel(hipFunction_t, unsigned, unsigned, unsigned, "
             "unsigned, unsigned, unsigned, unsigned, hipStream_t, void**, void**);\n"

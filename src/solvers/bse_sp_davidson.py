@@ -813,12 +813,12 @@ def _operator_kernels(alg, apply_pair, precondition, n_block, vector_shape, shar
         HX, HY = kcomb[:nb, 0], -kcomb[:nb, 1]
         om = omega.reshape((nb,) + tail)
         RX, RY = HX - om * X, HY - om * Y
-        # Pack r2 and z2 into one complex128 reduction (1 all-reduce instead of 4;
-        # lax.complex avoids 1j*inf -> NaN cross-channel pollution).
+        # Stack r2 and z2 as float64 so XLA combines them with n2 (also float64)
+        # into 2 all-reduces instead of 4 (mixing complex128 + float64 prevents combining).
         r2_loc = RX.real * RX.real + RX.imag * RX.imag + RY.real * RY.real + RY.imag * RY.imag
         z2_loc = X.real * X.real + X.imag * X.imag + Y.real * Y.real + Y.imag * Y.imag
-        rz = jnp.sum(jax.lax.complex(r2_loc, z2_loc), axis=axes)
-        r2, z2 = rz.real, rz.imag
+        rz = jnp.sum(jnp.stack([r2_loc, z2_loc], axis=0), axis=tuple(a + 1 for a in axes))
+        r2, z2 = rz[0], rz[1]
         resid = jnp.where(z2 > 0, jnp.sqrt(r2 / jnp.where(z2 > 0, z2, 1.0)), jnp.inf)
         tX, tY = correct(data, RX, RY, omega, X, Y)
         n2 = jnp.sum(
@@ -840,8 +840,8 @@ def _operator_kernels(alg, apply_pair, precondition, n_block, vector_shape, shar
         RX, RY = HX - om * X, HY - om * Y                        # Eq. (5)
         r2_loc = RX.real * RX.real + RX.imag * RX.imag + RY.real * RY.real + RY.imag * RY.imag
         z2_loc = X.real * X.real + X.imag * X.imag + Y.real * Y.real + Y.imag * Y.imag
-        rz = jnp.sum(jax.lax.complex(r2_loc, z2_loc), axis=axes)
-        r2, z2 = rz.real, rz.imag
+        rz = jnp.sum(jnp.stack([r2_loc, z2_loc], axis=0), axis=tuple(a + 1 for a in axes))
+        r2, z2 = rz[0], rz[1]
         resid = jnp.where(z2 > 0, jnp.sqrt(r2 / jnp.where(z2 > 0, z2, 1.0)), jnp.inf)
         tX, tY = correct(data, RX, RY, omega, X, Y)
         # Eq. (6): the two real-form components of [t_X; t_Y].  One real scale

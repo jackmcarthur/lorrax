@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
     paths: ["manual/**", ".github/workflows/manual.yml"]
+  pull_request:
+    paths: ["manual/**", ".github/workflows/manual.yml"]
   workflow_dispatch:
 
 permissions:
@@ -29,11 +31,13 @@ jobs:
       - run: pip install -r manual/requirements.txt
       - run: mkdocs build --strict -f manual/mkdocs.yml -d "$GITHUB_WORKSPACE/_site"
       - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
         with:
           path: _site
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

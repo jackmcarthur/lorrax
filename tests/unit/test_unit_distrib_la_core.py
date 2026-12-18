@@ -1006,15 +1006,18 @@ def test_non_square_one_tile_priced_from_its_own_row():
 
 def test_w_dyson_distributed_route_prices_lu_workspace_and_both_contexts():
     from distrib_la.workspace import GETRS_DEFAULT_ROOM
-    from gw.stage_inventory import CONTEXT, SECOND_CONTEXT, Deck, stage_prices
+    from gw.stage_inventory import (CONTEXT, SECOND_CONTEXT, Deck,
+                                    _platform_contexts, stage_prices)
     # 60k slab (N_mu 60000 -> 60012 on 6x6, relabeled): the planner's distributed W carries the
-    # getrs-room floor and both cuSOLVERMp grids' contexts; on 2x4 only the local route is left.
+    # getrs-room floor and cuSOLVERMp contexts (base CONTEXT + P>4 provider peer overhead + SECOND_CONTEXT);
+    # on 2x4 only the local route is left.
     deck = Deck(nk=4, n_parent=2, nq=2, ns=2, nb=9010, nb_qp=832, ng=229376, fft=(128, 128, 250),
                 nmu=60000, kgrid=(2, 2, 1), sys_dim=2)
     dist = dict(stage_prices(deck, 36)["W"])["distributed"]
+    ctx1, ctx2 = _platform_contexts("CUDA", ranks=36)
     assert dist.vendor.fixed == GETRS_DEFAULT_ROOM
-    assert dist.outside.fixed == pytest.approx(CONTEXT + SECOND_CONTEXT)
-    assert SECOND_CONTEXT == 0.0
+    assert ctx1 > CONTEXT and ctx2 == SECOND_CONTEXT == 0.0
+    assert dist.outside.fixed == pytest.approx(ctx1 + ctx2)
     assert [r for r, _ in stage_prices(deck, 8)["W"]] == ["local"]
 
 

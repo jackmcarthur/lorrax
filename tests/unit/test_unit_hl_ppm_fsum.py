@@ -279,10 +279,9 @@ def _bgw_gspace_hl_sigma_c(crys: dict, ops: dict, *, invalid_mode: str = "static
         live_2d = live[:, None] & live[None, :]
         I_eps = np.where(live_2d, np.eye(ng) - epsinv, 0.0 + 0.0j)
         Wc0 = np.where(live_2d, -I_eps * v[None, :], 0.0 + 0.0j)
-        inv_qG2 = np.where(live, 1.0 / np.where(live, qG2, 1.0), 0.0)
         Omega2 = np.where(
             live_2d,
-            (16.0 * np.pi / vol) * ((qG @ qG.T) * inv_qG2[:, None]) * rho_diff,
+            (2.0 * v[:, None]) * (qG @ qG.T) * rho_diff,
             0.0 + 0.0j,
         )
         safe = live_2d & (np.abs(I_eps) > HL_GPP_IEPS_TOL)
@@ -1054,7 +1053,7 @@ def test_hl_ppm_real_wfn_live_zeta_vs_disk_exact_parity(tmp_path):
                     f'broadening = 0.25\n\n'
                     f'[expert]\nhead_correction = "off"\nwrite_restart_tensors = true\n'
                     f'sigma_freq_debug_output = false\nhighest_occupied_band = 3\n'
-                    f'band_degeneracy = "off"\n'
+                    f'band_degeneracy = "off"\nmemory_per_device_gb = 2.0\n'
                 )
                 return LorraxConfig.from_input_file(str(deck), print_fn=noop)
 
@@ -1158,4 +1157,359 @@ def test_hl_ppm_real_wfn_live_zeta_vs_disk_exact_parity(tmp_path):
             )
             sig_xc_disk = np.asarray(gather_to_host(sig_d.sigma_xc_kij_ry))
             assert float(np.max(np.abs(sig_xc_live - sig_xc_disk))) < 1e-13
+
+
+def _build_2d_slab_epm_crystal(
+    kgrid: tuple[int, int, int] = (2, 2, 1),
+    a: float = 7.5,
+    Lz: float = 20.0,
+    ecutwfc_ry: float = 3.5,
+    n_bands: int = 8,
+) -> dict:
+    """Self-contained 2D slab EPM insulator (localized sheet in vacuum, Ismail-Beigi slab)."""
+    avec = np.diag([a, a, Lz]).astype(np.float64)
+    cell_volume = float(a * a * Lz)
+    bvec = 2.0 * np.pi * np.linalg.inv(avec).T
+    zc = 0.5 * Lz
+
+    nkx, nky, nkz = kgrid
+    k_frac = np.array(
+        [[ix / nkx, iy / nky, iz / nkz]
+         for ix in range(nkx) for iy in range(nky) for iz in range(nkz)],
+        dtype=np.float64,
+    )
+    nk = len(k_frac)
+
+    gmax_xy = int(np.ceil(np.sqrt(ecutwfc_ry) / bvec[0, 0])) + 1
+    gmax_z = int(np.ceil(np.sqrt(ecutwfc_ry) / bvec[2, 2])) + 1
+    fft_grid = (2 * gmax_xy + 2, 2 * gmax_xy + 2, 2 * gmax_z + 2)
+    miller_all = np.array(
+        [[gx, gy, gz]
+         for gx in range(-gmax_xy, gmax_xy + 1)
+         for gy in range(-gmax_xy, gmax_xy + 1)
+         for gz in range(-gmax_z, gmax_z + 1)],
+        dtype=np.int64,
+    )
+    g_cart_all = miller_all @ bvec
+    g2_all = np.sum(g_cart_all ** 2, axis=1)
+    keep = g2_all <= ecutwfc_ry + 1e-12
+    order = np.argsort(g2_all[keep], kind="stable")
+    gvecs = miller_all[keep][order].astype(np.int32)
+    ng = len(gvecs)
+
+    # Localized 2D sheet potential V(x,y,z) = [-0.65 - 0.30*(cos(2pi x/a) + cos(2pi y/a))] * exp(-z^2/(2*w^2))
+    nx, ny, nz = fft_grid
+    xg = np.arange(nx) / nx
+    yg = np.arange(ny) / ny
+    zg = (np.arange(nz) / nz)
+    zg = np.where(zg > 0.5, zg - 1.0, zg) * Lz
+    w_sheet = 1.6
+    v_xy = -0.75 - 0.35 * (np.cos(2.0 * np.pi * xg)[:, None] + np.cos(2.0 * np.pi * yg)[None, :])
+    v_r = v_xy[:, :, None] * np.exp(-0.5 * (zg / w_sheet) ** 2)[None, None, :]
+    v_G_box = np.fft.fftn(v_r) / float(nx * ny * nz)
+
+    dG = gvecs[:, None, :] - gvecs[None, :, :]
+    V_loc = v_G_box[dG[..., 0] % nx, dG[..., 1] % ny, dG[..., 2] % nz]
+    V_loc = 0.5 * (V_loc + V_loc.conj().T)
+
+    n_occ = 1
+    nb = min(n_bands, ng)
+    enk = np.zeros((nk, nb), dtype=np.float64)
+    psi_G = np.zeros((nk, nb, ng), dtype=np.complex128)
+    for ik in range(nk):
+        kG = (k_frac[ik][None, :] + gvecs) @ bvec
+        H = V_loc.copy()
+        H[np.arange(ng), np.arange(ng)] += np.sum(kG ** 2, axis=1)
+        evals, evecs = np.linalg.eigh(H)
+        enk[ik] = evals[:nb]
+        psi_G[ik] = evecs[:, :nb].T
+
+    # Ensure finite gap between valence and conduction manifolds.
+    assert float(np.min(enk[:, n_occ:]) - np.max(enk[:, :n_occ])) > 0.05
+
+    nr = int(np.prod(fft_grid))
+    u_r = np.zeros((nk, nb, nr), dtype=np.complex128)
+    gx_i = gvecs[:, 0] % nx
+    gy_i = gvecs[:, 1] % ny
+    gz_i = gvecs[:, 2] % nz
+    for ik in range(nk):
+        for n in range(nb):
+            box = np.zeros(fft_grid, dtype=np.complex128)
+            box[gx_i, gy_i, gz_i] = psi_G[ik, n]
+            u_r[ik, n] = (nr / np.sqrt(cell_volume)) * np.fft.ifftn(box).ravel()
+
+    f_spin = 2.0
+    rho_r = (f_spin / nk) * np.sum(np.abs(u_r[:, :n_occ, :]) ** 2, axis=(0, 1)).reshape(fft_grid)
+    n_elec = float(np.sum(rho_r) * cell_volume / nr)
+    rho_G_box = (cell_volume / nr) * np.fft.fftn(rho_r)
+
+    return dict(
+        name="slab2d_epm",
+        avec=avec, bvec=bvec, cell_volume=cell_volume, zc=zc,
+        kgrid=kgrid, k_frac=k_frac, nk=nk,
+        fft_grid=fft_grid, nr=nr,
+        gvecs=gvecs, ng=ng,
+        enk=enk, psi_G=psi_G, u_r=u_r,
+        n_occ=n_occ, nb=nb, f_spin=f_spin, n_elec=n_elec,
+        rho_r=rho_r, rho_G_box=rho_G_box,
+    )
+
+
+def test_hl_ppm_2d_slab_body_wing_matches_exact_bgw_gspace():
+    """2D slab HL-PPM body/wing uses truncated Ismail-Beigi v_2D(q+G) in Omega^2_{GG'}(q),
+    matching exact BerkeleyGW 2D wpeff.f90 G-space HL-GPP to < 2 meV (unlike untruncated 3D)."""
+    from scipy.linalg import qr
+    from common.collectives import device_put_process_local, gather_to_host
+    from gw.epsmat_export import eigh_plan
+    from gw.hl_ppm import default_hl_pole_nodes_ry, project_hl_ppm_1q_tiled
+
+    mesh = _mesh_2x2()
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    mush = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rep = NamedSharding(mesh, P())
+
+    crys = _build_2d_slab_epm_crystal(kgrid=(2, 2, 1), a=7.5, Lz=20.0, ecutwfc_ry=3.0, n_bands=8)
+    nk, nb, nr = crys["u_r"].shape
+    ng = crys["ng"]
+    n_mu = ((max(ng + 24, 96) + 3) // 4) * 4
+
+    # Build ISDF basis + exact 2D slab truncated Coulomb operators.
+    u_r = crys["u_r"]
+    gvecs = crys["gvecs"]
+    bvec = crys["bvec"]
+    vol = crys["cell_volume"]
+    zc = crys["zc"]
+    fft_grid = crys["fft_grid"]
+    kgrid = crys["kgrid"]
+    k_frac = crys["k_frac"]
+    enk = crys["enk"]
+    n_occ = crys["n_occ"]
+    f_spin = crys["f_spin"]
+
+    rng = np.random.default_rng(7)
+    n_sketch = min(max(2 * n_mu, 192), nk * nb * nb)
+    rows = np.empty((n_sketch, nr), dtype=np.complex128)
+    for s in range(n_sketch):
+        ik = s % nk
+        c1 = rng.standard_normal(nb) + 1j * rng.standard_normal(nb)
+        c2 = rng.standard_normal(nb) + 1j * rng.standard_normal(nb)
+        rows[s] = np.tensordot(c1, np.conj(u_r[ik]), axes=(0, 0)) * np.tensordot(c2, u_r[ik], axes=(0, 0))
+    _, _, piv = qr(rows, pivoting=True, mode="economic")
+    centroids = np.sort(piv[:n_mu])
+
+    nx, ny, nz = fft_grid
+    ix = centroids // (ny * nz)
+    iy = (centroids // nz) % ny
+    iz = centroids % nz
+    r_frac = np.stack([ix / nx, iy / ny, iz / nz], axis=-1)
+    k_phase = np.exp(2j * np.pi * (k_frac @ r_frac.T))
+    phi_mu = u_r[:, :, centroids] * k_phase[:, None, :]
+
+    Z_all = np.zeros((nk, ng, n_mu), dtype=np.complex128)
+    M_cache = {}
+    for iq in range(nk):
+        Y_list, C_list = [], []
+        for ik in range(nk):
+            ik_mq, M_nm = _pair_density_G(u_r, k_frac, ik, iq, gvecs, fft_grid, vol, kgrid)
+            M_cache[(ik, iq)] = (ik_mq, M_nm)
+            Y_list.append(np.conj(M_nm).reshape(nb * nb, ng).T)
+            C_nm = phi_mu[ik, :, None, :] * np.conj(phi_mu[ik_mq, None, :, :])
+            C_list.append(C_nm.reshape(nb * nb, n_mu).T)
+        Y = np.concatenate(Y_list, axis=1)
+        C = np.concatenate(C_list, axis=1)
+        evals, evecs = np.linalg.eigh(C @ C.conj().T)
+        keep = evals > 1e-12 * evals.max()
+        CCt_pinv = (evecs[:, keep] / evals[keep]) @ evecs[:, keep].conj().T
+        Z_all[iq] = (Y @ C.conj().T) @ CCt_pinv
+
+    def _v_2d_q(iq):
+        qG = (k_frac[iq][None, :] + gvecs) @ bvec
+        qG2 = np.sum(qG * qG, axis=1)
+        kxy = np.sqrt(qG[:, 0] ** 2 + qG[:, 1] ** 2)
+        kz = qG[:, 2]
+        f2d = 1.0 - np.exp(-zc * kxy) * np.cos(kz * zc)
+        return np.where(qG2 > 1e-12, (8.0 * np.pi / (vol * np.where(qG2 > 1e-12, qG2, 1.0))) * f2d, 0.0)
+
+    def _chi0_G(iq, z):
+        chi = np.zeros((ng, ng), dtype=np.complex128)
+        for ik in range(nk):
+            ik_mq, M_nm = M_cache[(ik, iq)]
+            M_vc = np.conj(M_nm[:n_occ, n_occ:, :])
+            dE = enk[ik, :n_occ, None] - enk[ik_mq, None, n_occ:]
+            denom = (1.0 / (z + dE) - 1.0 / (z - dE)).ravel()
+            M_flat = M_vc.reshape(-1, ng)
+            chi += (f_spin / nk) * ((M_flat * denom[:, None]).T @ np.conj(M_flat))
+        return chi
+
+    v_all = np.stack([_v_2d_q(iq) for iq in range(nk)], axis=0)
+    V_all = np.empty((nk, n_mu, n_mu), dtype=np.complex128)
+    W0_all = np.empty((nk, n_mu, n_mu), dtype=np.complex128)
+    epsinv_exact_all = np.empty((nk, ng, ng), dtype=np.complex128)
+    for iq in range(nk):
+        v = v_all[iq]
+        Z = Z_all[iq]
+        V = 0.5 * (Z.conj().T @ (v[:, None] * Z) + (Z.conj().T @ (v[:, None] * Z)).conj().T)
+        V_all[iq] = V
+        epsinv_0 = np.linalg.inv(np.eye(ng, dtype=np.complex128) - v[:, None] * _chi0_G(iq, 0.0 + 0.0j))
+        epsinv_exact_all[iq] = epsinv_0
+        Wc0_G = (epsinv_0 - np.eye(ng)) * v[None, :]
+        W0_all[iq] = V + 0.5 * (Z.conj().T @ Wc0_G @ Z + (Z.conj().T @ Wc0_G @ Z).conj().T)
+
+    ops = dict(
+        Z_all=Z_all, phi_mu=phi_mu, M_cache=M_cache,
+        v_all=v_all, V_all=V_all, W0_all=W0_all, epsinv_exact_all=epsinv_exact_all,
+    )
+    sig_bgw_2d = _bgw_gspace_hl_sigma_c(crys, ops, invalid_mode="static_limit")
+
+    w_nodes = default_hl_pole_nodes_ry(crys["n_elec"], crys["cell_volume"], n_poles=24)
+    assert float(w_nodes[-1]) >= 40.0  # vacuum-safe upper pole ceiling
+    rho_G_dev = device_put_process_local(np.asarray(crys["rho_G_box"], dtype=np.complex128), rep)
+    eigh_op = eigh_plan(mesh, n_mu)
+    mu_mask = np.ones(n_mu, dtype=bool)
+    K = len(w_nodes)
+    R_all = np.empty((nk, K, n_mu, n_mu), dtype=np.complex128)
+    Wst_all = np.empty((nk, n_mu, n_mu), dtype=np.complex128)
+    for iq in range(nk):
+        R_1q, Wst_1q, _, _ = project_hl_ppm_1q_tiled(
+            V_1q=device_put_process_local(V_all[iq : iq + 1], face_sh),
+            Wc0_1q=device_put_process_local((W0_all - V_all)[iq : iq + 1], face_sh),
+            zeta_1q=device_put_process_local(Z_all[iq].T[None], mush),
+            gvecs_q=gvecs,
+            q_frac=k_frac[iq],
+            bvec=bvec,
+            v_q=v_all[iq],
+            rho_G_box=rho_G_dev,
+            cell_volume=vol,
+            w_nodes_ry=w_nodes,
+            mesh_xy=mesh,
+            eigh_op=eigh_op,
+            mu_active_mask=mu_mask,
+            invalid_mode="static_limit",
+            g_tile_size=32,
+        )
+        R_all[iq] = np.asarray(gather_to_host(R_1q))
+        Wst_all[iq] = np.asarray(gather_to_host(Wst_1q))
+
+    sig_new = _eval_shared_poles_sigma_c(crys, ops, w_nodes, R_all, Wst_all)
+    d_vbm = abs(float(np.real(sig_new[0, n_occ - 1] - sig_bgw_2d[0, n_occ - 1]))) * RYD_TO_EV * 1e3
+    d_cbm = abs(float(np.real(sig_new[0, n_occ] - sig_bgw_2d[0, n_occ]))) * RYD_TO_EV * 1e3
+    d_gap = abs(float(np.real(
+        (sig_new[0, n_occ] - sig_new[0, n_occ - 1]) - (sig_bgw_2d[0, n_occ] - sig_bgw_2d[0, n_occ - 1])
+    ))) * RYD_TO_EV * 1e3
+    assert d_vbm < 2.0, f"2D slab HL-PPM VBM err {d_vbm:.2f} meV >= 2.0 meV"
+    assert d_cbm < 2.0, f"2D slab HL-PPM CBM err {d_cbm:.2f} meV >= 2.0 meV"
+    assert d_gap < 2.0, f"2D slab HL-PPM gap err {d_gap:.2f} meV >= 2.0 meV"
+
+
+def test_hl_ppm_2d_slab_head_ws_cubature_and_vacuum_invariance():
+    """2D slab HL-PPM head integrates the truncated 2D f-sum rule on the exact WS cubature,
+    matches brute-force WS cubature to < 0.05 meV, preserves the static head to 1e-13, and
+    keeps its q->0 plasmon limit invariant under doubling vacuum height L_z."""
+    import math
+    from vcoul import CoulombGeometry, Slab2D, slab_minibz_photon_cubature
+    from gw.head_correction import (
+        HeadSample,
+        HeadSigmaDiag,
+        compute_ppm_head_sigma_diag,
+        fit_head_hl_analytic_from_sample,
+        on_shell_occupied_head_sigma_ry,
+    )
+
+    a = 6.02  # monolayer MoS2 in-plane lattice constant (bohr)
+    kgrid = (6, 6, 1)
+    nelec = 26.0
+    alpha_2d_ha = 5.5
+    nk_tot = 36
+    A_2d = (math.sqrt(3.0) / 2.0) * a * a
+    wt_q0_analytic = math.sqrt((2.0 * (nelec / A_2d)) / (0.5 * alpha_2d_ha))
+
+    q0_min_poles = []
+    for Lz in (24.0, 48.0):
+        avec = np.array([
+            [a, 0.0, 0.0],
+            [-0.5 * a, 0.5 * math.sqrt(3.0) * a, 0.0],
+            [0.0, 0.0, Lz],
+        ], dtype=np.float64)
+        vol = abs(float(np.linalg.det(avec)))
+        bvec = 2.0 * np.pi * np.linalg.inv(avec).T
+        geom = CoulombGeometry(bvec=bvec, cell_volume=vol)
+        # Physical 2D sheet polarizability: S_cart scales as 1/L_z.
+        S_cart = np.diag([-(alpha_2d_ha / (2.0 * Lz)), -(alpha_2d_ha / (2.0 * Lz)), 0.0]).astype(np.complex128)
+        vc0, wcoul0 = Slab2D().q0_average(geom, kgrid, S_cart=S_cart)
+        sample = HeadSample(
+            vc0=complex(vc0), wcoul0=complex(wcoul0),
+            source="s_tensor", omega=0.0j, S_cart=S_cart, sys_dim=2,
+        )
+        wp2 = 16.0 * math.pi * nelec / vol
+        head = fit_head_hl_analytic_from_sample(
+            sample, omega_p_sq_ry=wp2, geometry=geom, kgrid=kgrid,
+        )
+        assert head.poles_ry is not None and head.residues_ry is not None
+        assert len(head.poles_ry) >= 8
+        assert all(p > 0.0 for p in head.poles_ry)
+        assert all(r > 0.0 for r in head.residues_ry)
+
+        # 1. Exact static COHSEX head sum rule: sum_p (-2 R_p / Omega_p) == W^c_head(0).
+        wc_reconstructed = sum(-2.0 * r / p for p, r in zip(head.poles_ry, head.residues_ry))
+        assert wc_reconstructed == pytest.approx(float(np.real(wcoul0 - vc0)), rel=1e-13, abs=1e-13)
+
+        # 2. Exact match against brute-force WS cubature on-shell AND off-shell (delta = -0.3 Ry).
+        receipt = slab_minibz_photon_cubature(Slab2D(), geom, kgrid)
+        chunk = receipt.chunks[-1]
+        nv = int(chunk.physical_count)
+        w = np.asarray(chunk.sample_weight[:nv], dtype=np.float64)
+        w = w / np.sum(w)
+        qc = np.asarray(chunk.q_cart[:nv], dtype=np.float64)
+        q2 = np.sum(qc * qc, axis=1)
+        v = np.asarray(chunk.D_raw[:nv, 0, 0], dtype=np.float64)
+        neg_qSq = -np.real(np.einsum("qi,ij,qj->q", qc, S_cart, qc))
+        eps = 1.0 + v * neg_qSq
+        wc_q = v / eps - v
+        wt_q = np.sqrt((wp2 / (8.0 * np.pi)) * (q2 / neg_qSq) * eps)
+        R_q = -0.5 * wc_q * wt_q
+
+        omega_grid = np.array([-0.3, 0.0, +0.3], dtype=np.float64)
+        enk = np.array([[0.0, 0.2]], dtype=np.float64)
+        eta = 1.0e-6
+        sig_got = compute_ppm_head_sigma_diag(
+            head, omega_grid_ry=omega_grid, enk_ry=enk, efermi_ry=0.0,
+            n_occ=1, cell_volume=vol, nk_tot=nk_tot, eta=eta,
+        )
+        # HeadSigmaDiag matches compute_ppm_head_sigma_diag to machine precision.
+        hsd = HeadSigmaDiag.build(
+            omega_grid_ry=omega_grid, enk_ry=enk, efermi_ry=0.0,
+            occupations=np.array([1.0, 0.0]),
+            poles_ry=np.asarray(head.poles_ry, dtype=np.complex128) - 1j * eta,
+            residues_ry=np.asarray(head.residues_ry, dtype=np.float64),
+            cell_volume=vol, nk_tot=nk_tot,
+        )
+        np.testing.assert_allclose(np.asarray(hsd), sig_got, rtol=1e-14, atol=1e-14)
+        assert on_shell_occupied_head_sigma_ry(head, cell_volume=vol, nk_tot=nk_tot, eta=eta) == pytest.approx(
+            float(np.real(sig_got[1, 0, 0])), rel=1e-13
+        )
+
+        # Brute-force reference at delta = -0.3 Ry for occupied state (n=0) and empty state (n=1).
+        pref = 1.0 / (vol * nk_tot)
+        ref_occ = pref * np.sum(w * R_q / (-0.3 + wt_q - 1j * eta))
+        ref_emp = pref * np.sum(w * R_q / ((-0.3 - 0.2) - (wt_q - 1j * eta)))
+        assert abs(float(np.real(sig_got[0, 0, 0] - ref_occ))) * RYD_TO_EV * 1e3 < 0.05
+        assert abs(float(np.real(sig_got[0, 0, 1] - ref_emp))) * RYD_TO_EV * 1e3 < 0.05
+
+        # 3. q->0 plasmon limit is L_z-independent and matches sqrt(2 n_2D / alpha_2D).
+        q0_min_poles.append(min(head.poles_ry))
+        assert min(head.poles_ry) == pytest.approx(wt_q0_analytic, rel=0.02)
+
+        # 4. S_cart=None fallback uses exact moment-matched effective 2D pole.
+        sample_nos = HeadSample(
+            vc0=complex(vc0), wcoul0=complex(wcoul0),
+            source="epshead", omega=0.0j, S_cart=None, sys_dim=2,
+        )
+        head_nos = fit_head_hl_analytic_from_sample(
+            sample_nos, omega_p_sq_ry=wp2, geometry=geom, kgrid=kgrid,
+        )
+        assert head_nos.poles_ry is None
+        assert head_nos.omega_h == pytest.approx(head.omega_h, rel=1e-12)
+
+    assert q0_min_poles[0] == pytest.approx(q0_min_poles[1], rel=1e-3)
+
 

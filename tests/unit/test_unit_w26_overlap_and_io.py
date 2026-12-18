@@ -342,6 +342,9 @@ def test_w26_tier2_async_d2h_parity_and_overlap_ordering(monkeypatch):
         def __init__(self, orig_fut):
             self._orig = orig_fut
 
+        def __getattr__(self, name):
+            return getattr(self._orig, name)
+
         def result(self):
             ex = self._orig.result()
             return _ExecProxyRagged(ex)
@@ -642,7 +645,8 @@ def test_w26_deferred_restart_session_ordering_emit_and_exception_safety(monkeyp
     fake_stages = SimpleNamespace(one_shot=False, current=None)
     gw_jax._prepare_oneshot_response(
         config=cfg_res, do_screened=True, input_dir=str(tmp_path),
-        material_class="semiconductor", mesh_xy=mesh, meta=SimpleNamespace(),
+        material_class="semiconductor", mesh_xy=mesh,
+        meta=SimpleNamespace(b_id_4_chi_user=4, b_id_0=0),
         mode=ComputeMode.GN_PPM, print0=lambda *_a: None,
         qp_solver=QPSolver.ONE_SHOT_DFT, wfn=None, wfns=None, wfns_sigma=None,
         stages=fake_stages,

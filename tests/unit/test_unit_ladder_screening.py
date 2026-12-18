@@ -239,7 +239,7 @@ def test_no_rung_facades_load_bare_only_restart_without_screened_reads(monkeypat
         assert data['W_q'].shape==(1,1,1,1,1) and np.all(np.asarray(data['W_q'])==0)
         loaded.append((data,k));return data
     monkeypatch.setattr(w_ladder,'load_bse_data_from_restart_sharded',load)
-    deck=tmp_path/'gw.in';deck.write_text('[cohsex]\nwfn_file = WFN.h5\n')
+    deck=tmp_path/'gw.in';deck.write_text('[cohsex]\nsys_dim = 3\nwfn_file = WFN.h5\n')
     if facade=='head':
         def dipoles(*a,**kw):
             assert kw['band_rows']==(1,2) and kw['band_cols']==(0,1)

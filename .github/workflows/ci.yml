@@ -8,7 +8,11 @@ name: ci
 on:
   push:
     branches: [main, "ag/**"]
+    paths-ignore:
+      - "manual/**"
   pull_request:
+    paths-ignore:
+      - "manual/**"
   workflow_dispatch:
 
 permissions:
@@ -46,8 +50,12 @@ jobs:
           bash tools/release_check.sh
 
   cpu-tests:
-    name: CPU unit & subsystem tests (P=4 host mesh)
+    name: CPU tests shard ${{ matrix.shard }}/4 (P=4 host mesh)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -58,7 +66,7 @@ jobs:
           python-version: "3.12"
       - name: Sync CPU environment
         run: uv sync --frozen --group dev --group jax
-      - name: Run CPU tests (P=4 emulated 2x2 mesh)
+      - name: Run CPU tests shard ${{ matrix.shard }}/4 (P=4 emulated 2x2 mesh)
         env:
           JAX_PLATFORMS: cpu
           XLA_FLAGS: "--xla_force_host_platform_device_count=4"
@@ -68,14 +76,16 @@ jobs:
           HDF5_USE_FILE_LOCKING: "FALSE"
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          if [ -d tests/unit ] || [ -d tests/subsys ]; then
-            TARGETS=()
-            [ -d tests/unit ] && TARGETS+=(tests/unit)
-            [ -d tests/subsys ] && TARGETS+=(tests/subsys)
-            uv run --no-sync pytest -q -p no:cacheprovider "${TARGETS[@]}"
-          else
-            uv run --no-sync pytest -q -p no:cacheprovider tests --ignore=tests/hsuite -k "not gate"
-          fi
+          mapfile -t TARGETS < <(python3 -c '
+          import glob, sys
+          s, n = int(sys.argv[1]), 4
+          unit = sorted(glob.glob("tests/unit/**/test_*.py", recursive=True))
+          sub = sorted(glob.glob("tests/subsys/**/test_*.py", recursive=True))
+          for f in unit[s::n] + sub[s::n]:
+              print(f)
+          ' "${{ matrix.shard }}")
+          echo "Running ${#TARGETS[@]} test file(s) in shard ${{ matrix.shard }}/4"
+          uv run --no-sync pytest -q -p no:cacheprovider "${TARGETS[@]}"
 
   docs:
     name: Docs build (mkdocs --strict)

@@ -211,11 +211,11 @@ def test_w30e_3_member_pair_copy_and_broken_trs_mirror_no_use_after_donation():
     assert not mp._pair[0].is_deleted()
     np.testing.assert_allclose(np.asarray(mp.take(0, q_sel)), carry_np[0], rtol=0, atol=0)
 
-    # Also verify _produce_sample_bank_impl passes preserve_raw=bool(ordered) and guards staged donation.
+    # Also verify _produce_sample_bank_impl preserves raw buffers whenever ordered=True and guards staged donation.
     import inspect
     from gw import response_bank
     src = inspect.getsource(response_bank._produce_sample_bank_impl)
-    assert "preserve_raw=bool(ordered)" in src
+    assert "preserve_raw=bool(ordered" in src
     assert "_preserved_ids" in src
     assert "copy_pair_for_donate" in src
 

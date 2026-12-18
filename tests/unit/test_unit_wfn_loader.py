@@ -220,3 +220,47 @@ def test_wfn_loader_del_never_calls_collective_slab_io_close():
     assert loader._file_handle is None
     assert loader._gvecs_cache == {} and loader._ngk_valid_cache == {}
     loader._slab_io = None
+
+
+def test_wfn_loader_refuses_stochastic_pseudobands(tmp_path):
+    """WfnLoader refuses non-unit-norm BerkeleyGW stochastic pseudobands at load."""
+    import shutil
+    import h5py
+
+    src = Path(__file__).parents[1] / "hsuite" / "fixture_na" / "WFN.h5"
+
+    # 1. Exact unit-norm WFN loads cleanly.
+    exact = tmp_path / "WFN_exact.h5"
+    shutil.copy2(src, exact)
+    with WfnLoader(exact, backend="eager") as w:
+        assert w.nbands >= 4
+
+    # 2. BGW-style pseudobands (unit norm on band 0, norm >= 2 on upper bands) refused.
+    pb = tmp_path / "WFN_pb.h5"
+    shutil.copy2(src, pb)
+    with h5py.File(pb, "r+") as f:
+        nb = int(f["wfns/coeffs"].shape[0])
+        ng0 = int(f["mf_header/kpoints/ngk"][0])
+        f["wfns/coeffs"][nb // 2 :, :, :ng0, :] *= 2.0  # norm^2 = 4.0
+    with pytest.raises(ValueError, match="GATE wfn_pseudobands_unsupported"):
+        WfnLoader(pb, backend="eager")
+
+    # 3. BGW-style pseudobands with 2 exact spare bands appended at the top still refused.
+    pb_spare = tmp_path / "WFN_pb_spare.h5"
+    shutil.copy2(src, pb_spare)
+    with h5py.File(pb_spare, "r+") as f:
+        nb = int(f["wfns/coeffs"].shape[0])
+        ng0 = int(f["mf_header/kpoints/ngk"][0])
+        f["wfns/coeffs"][nb // 2 : max(nb // 2 + 1, nb - 2), :, :ng0, :] *= 1.5  # norm^2 = 2.25
+    with pytest.raises(ValueError, match="GATE wfn_pseudobands_unsupported"):
+        WfnLoader(pb_spare, backend="eager")
+
+    # 4. Synthetic unnormalized fixture (all bands scaled together, band 0 norm != 1) is NOT refused.
+    unnorm = tmp_path / "WFN_unnorm.h5"
+    shutil.copy2(src, unnorm)
+    with h5py.File(unnorm, "r+") as f:
+        ng0 = int(f["mf_header/kpoints/ngk"][0])
+        f["wfns/coeffs"][:, :, :ng0, :] *= 3.0  # band 0 norm^2 = 9.0
+    with WfnLoader(unnorm, backend="eager") as w:
+        assert w.nbands >= 4
+

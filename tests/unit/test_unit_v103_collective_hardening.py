@@ -412,35 +412,51 @@ def test_p2_failfast_and_ordered_exit_publish_abort_sentinel(monkeypatch):
 
 
 def test_p2_live_jax_kv_abort_sentinel_roundtrip():
-    """Live single-process JAX DistributedRuntimeClient round-trips publish_abort_sentinel + check_abort_sentinel."""
-    from jax._src import distributed as jax_dist
-    from ffi.common import broadcast as bc
+    """Live single-process JAX DistributedRuntimeClient round-trips publish_abort_sentinel + check_abort_sentinel.
 
-    if jax.distributed.is_initialized():
-        pytest.skip("jax.distributed already initialized in this process")
+    Runs in an isolated child process so ``jax.distributed.initialize()`` executes
+    before any prior pytest test initializes the JAX backend.
+    """
+    import subprocess
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
+    script = """
+import socket
+import jax
+from jax._src import distributed as jax_dist
+from ffi.common import broadcast as bc
 
-    jax.distributed.initialize(
-        coordinator_address=f"127.0.0.1:{port}",
-        num_processes=1,
-        process_id=0,
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.close()
+
+jax.distributed.initialize(
+    coordinator_address=f"127.0.0.1:{port}",
+    num_processes=1,
+    process_id=0,
+)
+try:
+    client = jax_dist.global_state.client
+    assert client is not None
+    assert bc.check_abort_sentinel(client) is None
+    assert bc.publish_abort_sentinel("live kv test boom", client=client, rank=0) is True
+    got = bc.check_abort_sentinel(client)
+    assert got is not None and "live kv test boom" in got and "rank=0" in got
+    assert bc.publish_abort_sentinel("second boom", client=client, rank=0) is False
+    assert "live kv test boom" in (bc.check_abort_sentinel(client) or "")
+finally:
+    jax.distributed.shutdown()
+"""
+    env = dict(os.environ)
+    env["JAX_PLATFORMS"] = "cpu"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
-    try:
-        client = jax_dist.global_state.client
-        assert client is not None
-        assert bc.check_abort_sentinel(client) is None
-        assert bc.publish_abort_sentinel("live kv test boom", client=client, rank=0) is True
-        got = bc.check_abort_sentinel(client)
-        assert got is not None and "live kv test boom" in got and "rank=0" in got
-        # Second publish hits ALREADY_EXISTS and returns False without raising.
-        assert bc.publish_abort_sentinel("second boom", client=client, rank=0) is False
-        assert "live kv test boom" in (bc.check_abort_sentinel(client) or "")
-    finally:
-        jax.distributed.shutdown()
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 # ===========================================================================

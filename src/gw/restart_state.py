@@ -610,7 +610,19 @@ def probe_preprocessing_state(
                 ))
                 continue
             req_ob.append(comp)
-            comp_exp = (getattr(config.paths, exp_attr, None) if exp_attr else None) or explicit_ob
+            raw_comp_exp = getattr(config.paths, exp_attr, None) if exp_attr else None
+            if raw_comp_exp and explicit_ob:
+                _raw_keys = getattr(config, "raw_input_keys", None)
+                if _raw_keys is not None:
+                    _is_explicit_comp = exp_attr in _raw_keys
+                else:
+                    _is_explicit_comp = (
+                        os.path.normpath(str(raw_comp_exp))
+                        != os.path.normpath(os.path.join(run_dir, leg_name))
+                    )
+                comp_exp = raw_comp_exp if _is_explicit_comp else explicit_ob
+            else:
+                comp_exp = raw_comp_exp or explicit_ob
             cand_p, _ = resolve_onebody_path(
                 run_dir, comp_exp, component=comp, legacy_name=leg_name, mesh=None,
             )

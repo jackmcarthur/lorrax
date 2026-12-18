@@ -104,10 +104,11 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     assert len(put_nbytes) == 0
     assert len(sync_calls) == 0
 
-    # 1b. Simulated accelerator: single-q slice > _H2D_CHUNK_BYTES streams in <= chunk_cap strips
-    #     and does NOT consume/release the spill.
+    # 1b. Simulated accelerator: single-q slice > _H2D_CHUNK_BYTES streams in <= strip_cap strips
+    #     (double-buffered 2 * strip_cap <= chunk_cap) and does NOT consume/release the spill.
     monkeypatch.setattr(collectives, "_is_cpu_devices", lambda _devs: False)
-    chunk_cap = 2 * row_bytes
+    chunk_cap = 4 * row_bytes
+    strip_cap = chunk_cap // 2
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", chunk_cap)
     for q in range(nq):
         put_nbytes.clear()
@@ -117,7 +118,8 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
         # 7 local rows / 2 -> 4 strips (2, 2, 2, 1) * 4 local devices = 16 puts, 4 syncs.
         assert len(sync_calls) == 4
         assert len(put_nbytes) == 16
-        assert max(put_nbytes) <= chunk_cap
+        assert max(put_nbytes) <= strip_cap
+        assert 2 * max(put_nbytes) <= chunk_cap
         assert min(put_nbytes) == row_bytes
     assert collectives.q_host_spill_nbytes(spill) == arr_np.nbytes
 
@@ -127,7 +129,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     sl_multi_a = collectives.slice_host_spill(spill, 1, 3)
     np.testing.assert_array_equal(np.asarray(sl_multi_a), arr_np[1:3])
     assert len(sync_calls) == 8
-    assert max(put_nbytes) <= chunk_cap
+    assert max(put_nbytes) <= strip_cap
     assert collectives.q_host_spill_nbytes(spill) == arr_np.nbytes
 
     # 1d. Multi-q slice [1:3) when shard_1q_bytes <= chunk_cap < 2 * shard_1q_bytes
@@ -160,19 +162,19 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     sl_hs = collectives.slice_host_spill(h_spill, 1, 2)
     np.testing.assert_array_equal(np.asarray(sl_hs), arr_np[1:2])
     assert len(sync_calls) == 4
-    assert max(put_nbytes) <= chunk_cap
+    assert max(put_nbytes) <= strip_cap
 
     # 1g. M2: Axis-2 split when axis 1 has local_len == 1, and direct fallback when unsplittable!
     arr_thin = rng.normal(size=(2, 2, 10)) + 1j * rng.normal(size=(2, 2, 10))
     spill_thin = _make_qspill(arr_thin, sh)  # local shape per dev = (1, 1, 5), 16 B/elem
-    col_cap = 2 * 16  # 2 cols per strip -> 3 strips (2, 2, 1) along axis 2!
+    col_cap = 4 * 16  # double-buf strip_cap = 2 * 16 -> 2 cols per strip -> 3 strips (2, 2, 1) along axis 2!
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", col_cap)
     put_nbytes.clear()
     sync_calls.clear()
     sl_thin = collectives.slice_host_spill(spill_thin, 0, 1)
     np.testing.assert_array_equal(np.asarray(sl_thin), arr_thin[0:1])
     assert len(sync_calls) == 3
-    assert max(put_nbytes) <= col_cap
+    assert max(put_nbytes) <= col_cap // 2
 
     # Unsplittable 1x1 local shard (shape (1, 2, 2) on 2x2 mesh -> local (1, 1, 1) = 16 B > cap 8 B):
     # falls back to direct device_put (0 zero_fn / strip puts, avoiding 2x HBM doubling!).
@@ -377,7 +379,8 @@ def test_w25_disk_backed_v_planning_thresholds():
     assert plan_73k_ram.disk_backed_poles is False
     assert plan_73k_ram.host_bytes == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
 
-    # Without persist_v, disk_backed_v stays False and host_bytes stays 2.0*QM + 2*M.
+    # Without persist_v, disk_backed_v stays False; QDiskSpill (disk_backed_chi0) auto-engages
+    # because V + chi0 + 2*M = 64.33 GB > 51.2 GB, dropping host_bytes to V + (M + 0.5 GB) + 2*M.
     plan_no_pv = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
@@ -385,7 +388,18 @@ def test_w25_disk_backed_v_planning_thresholds():
         host_budget_bytes=51.2e9,
     )
     assert plan_no_pv.disk_backed_v is False
-    assert plan_no_pv.host_bytes == pytest.approx(2.0 * qm_73k + 2.0 * m_73k)
+    assert plan_no_pv.disk_backed_chi0 is True
+    assert plan_no_pv.host_bytes == pytest.approx(1.0 * qm_73k + min(qm_73k, m_73k + 0.5e9) + 2.0 * m_73k)
+    # With disk_backed_chi0 explicitly disabled, retains 2.0*QM + 2*M.
+    plan_no_pv_ram_chi = screening_host_staging_plan(
+        n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
+        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=True, persist_v=False,
+        host_budget_bytes=51.2e9, _force_disk_chi0=False,
+    )
+    assert plan_no_pv_ram_chi.disk_backed_v is False
+    assert plan_no_pv_ram_chi.disk_backed_chi0 is False
+    assert plan_no_pv_ram_chi.host_bytes == pytest.approx(2.0 * qm_73k + 2.0 * m_73k)
 
     # On Frontier ROCm (54.98 GB host share): 2*QM + 2*M = 64.33 GB > 54.98 GB, so
     # BOTH disk_backed_w0 and disk_backed_v trigger (Wave 27F +2*M Gamma-row safety fix).
@@ -544,24 +558,26 @@ def test_w25_disk_backed_v_end_to_end_parity_p4(monkeypatch, tmp_path, disk_w0):
 
         # Verify V_op_host is released BEFORE static & probe solve_w calls run,
         # AND H3: probe Dyson reuses V_c via pass_v_to_callback (ONLY 1 disk read per q per Dyson)!
+        from file_io.slab_io import SlabPrefetcher
+
         V_dv_spill = dataclasses.replace(
             V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
         live_v_at_solve: list[int] = []
         v_reads: list[int] = []
         orig_solve_w = w_isdf.solve_w
-        orig_read_1q = restart_bundle.read_1q_face_sharded
+        orig_pf_submit = SlabPrefetcher.submit
 
         def _spy_solve_w(*args, **kwargs):
             live_v_at_solve.append(collectives.q_host_spill_nbytes(V_dv_spill.values))
             return orig_solve_w(*args, **kwargs)
 
-        def _spy_read_1q(sio, name, row_idx, **kwargs):
-            if name == "V_qmunu":
-                v_reads.append(int(row_idx))
-            return orig_read_1q(sio, name, row_idx, **kwargs)
+        def _spy_pf_submit(self, offset, shape=None, **kwargs):
+            if getattr(self, "_name", None) == "V_qmunu":
+                v_reads.append(int(offset[0]))
+            return orig_pf_submit(self, offset, shape, **kwargs)
 
         monkeypatch.setattr(w_isdf, "solve_w", _spy_solve_w)
-        monkeypatch.setattr(restart_bundle, "read_1q_face_sharded", _spy_read_1q)
+        monkeypatch.setattr(SlabPrefetcher, "submit", _spy_pf_submit)
         W_dv = compute_screening_host_staged(
             wfns, V_dv_spill, reqs,
             quad=quad, e_ref=e_ref, sym=sym, centroid_indices=cidx,
@@ -613,7 +629,7 @@ def test_w25_disk_backed_v_end_to_end_parity_p4(monkeypatch, tmp_path, disk_w0):
         V_dv_full = dataclasses.replace(
             V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
         monkeypatch.setattr(w_isdf, "solve_w", orig_solve_w)
-        monkeypatch.setattr(restart_bundle, "read_1q_face_sharded", orig_read_1q)
+        monkeypatch.setattr(SlabPrefetcher, "submit", orig_pf_submit)
         with F.xla_reference():
             W_dv_full = compute_screening_host_staged(
                 wfns, V_dv_full, reqs,
@@ -632,7 +648,7 @@ def test_w25_disk_backed_v_end_to_end_parity_p4(monkeypatch, tmp_path, disk_w0):
     # H1: Stale isdf_tensors.h5 MUST be rejected when write_restart_tensors=False & restart=False!
     cfg_no_write = _make_gn_ppm_config(write_restart_tensors=False)
     monkeypatch.setattr(w_isdf, "solve_w", orig_solve_w)
-    monkeypatch.setattr(restart_bundle, "read_1q_face_sharded", orig_read_1q)
+    monkeypatch.setattr(SlabPrefetcher, "submit", orig_pf_submit)
     assert screening._disk_v_restart_allowed(cfg_no_write, str(tensors_h5)) is False
     V_stale = dataclasses.replace(
         V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
@@ -750,15 +766,17 @@ def test_w25_unfold_1q_packed_row_nontrivial_sym_and_trs_false_disk_v(monkeypatc
             release_v=True, release_w0=False, tensors_filename=str(tensors_h5),
             print_fn=lambda *a, **k: None,
         )
+        from file_io.slab_io import SlabPrefetcher
+
         v_reads: list[int] = []
-        orig_read_1q = restart_bundle.read_1q_face_sharded
+        orig_pf_submit = SlabPrefetcher.submit
 
-        def _spy_read_1q(sio, name, row_idx, **kw):
-            if name == "V_qmunu":
-                v_reads.append(int(row_idx))
-            return orig_read_1q(sio, name, row_idx, **kw)
+        def _spy_pf_submit(self, offset, shape=None, **kw):
+            if getattr(self, "_name", None) == "V_qmunu":
+                v_reads.append(int(offset[0]))
+            return orig_pf_submit(self, offset, shape, **kw)
 
-        monkeypatch.setattr(restart_bundle, "read_1q_face_sharded", _spy_read_1q)
+        monkeypatch.setattr(SlabPrefetcher, "submit", _spy_pf_submit)
         V_dv = dataclasses.replace(V_ibz, values=collectives.spill_to_q_host(V_ibz.values, delete=False))
         W_dv = compute_screening_host_staged(
             ibz_fx["wfns"], V_dv, reqs_hl,

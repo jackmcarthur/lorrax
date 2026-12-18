@@ -202,10 +202,16 @@ def test_bse_stack_matvec_exchange_occ_real_wr_d_head_haydock_and_applier(mesh2x
     np.testing.assert_allclose(exciton_dipoles_distributed(wf.put(XY_e, mesh2x2, P(None, None, "x", "y", None)), db0, n_states=4), exciton_dipole_projections(XY_e[:, 0], wf.gather(db0), Y=XY_e[:, 1]), atol=1e-13)
     ap = B._BseApplier(lambda w: w, mesh2x2, w_arg_idx=0)
     w_rc = wf.put(np.ones((4, 4, 2, 2, 2), np.complex128), mesh2x2, P("x", "y", None, None, None))
-    o1 = ap(w_rc); assert o1.dtype == jnp.float64 and ap(w_rc) is o1
-    del w_rc, o1; gc.collect(); assert ap._cached_w_eff is None
-    w_cp = wf.put(np.ones((4, 4, 2, 2, 2), np.complex128) * (1 + 0.5j), mesh2x2, P("x", "y", None, None, None))
-    assert ap(w_cp) is w_cp and ap(w_cp) is w_cp
+    with wf.patched(B, _agreed_w_room_limit=lambda _b: 1 << 20):
+        o1 = ap(w_rc); assert o1.dtype == jnp.float64 and ap(w_rc) is o1
+        del w_rc, o1; gc.collect(); assert ap._cached_w_eff is None
+        w_cp = wf.put(np.ones((4, 4, 2, 2, 2), np.complex128) * (1 + 0.5j), mesh2x2, P("x", "y", None, None, None))
+        assert ap(w_cp) is w_cp and ap(w_cp) is w_cp
+    # Room-exhausted guard: skips allocating a second float64 copy when agreed room is 0.
+    ap0 = B._BseApplier(lambda w: w, mesh2x2, w_arg_idx=0)
+    w_rc0 = wf.put(np.ones((4, 4, 2, 2, 2), np.complex128), mesh2x2, P("x", "y", None, None, None))
+    with wf.patched(B, _agreed_w_room_limit=lambda _b: 0):
+        assert ap0(w_rc0) is w_rc0
 
 
 # ---------------------------------------------------------------------------

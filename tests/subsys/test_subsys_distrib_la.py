@@ -1143,6 +1143,7 @@ def test_cusolvermp_cpp_wins_a_b_c_d_compile_and_execute(tmp_path: Path):
 
     driver = tmp_path / "test_cusolvermp_driver.cc"
     driver.write_text(r"""
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -1162,6 +1163,18 @@ namespace lorrax_ffi::cusolvermp {
 int64_t create_context(int rank, int world_size, uintptr_t nccl_unique_id_addr,
                        int nccl_unique_id_nbytes, int p, int q, bool grid_layout_col_major);
 void destroy_context(int64_t ctx_handle);
+cudaError_t transpose_inplace_square_f64(int64_t n, double* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
+cudaError_t transpose_inplace_square_c128(int64_t n, std::complex<double>* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
 }
 
 extern "C" void lrx_cusolvermp_release_workspace();
@@ -1235,8 +1248,9 @@ int main() {
         &k_out, &ch);
     assert(err.success());
     assert(k_out == 3 && ch != nullptr);
-    // EXACTLY 1 collective agreement on cold miss (NOT 3..4 per bisection step)!
-    assert(g_mock_cuda.nccl_allreduce_calls == 1);
+    // EXACTLY 2 collective agreements on cold miss (k agreement + post-setup error guard),
+    // NOT 3..4 per bisection step!
+    assert(g_mock_cuda.nccl_allreduce_calls == 2);
 
     // Warm hit for same cap: ZERO queries, ZERO collectives!
     int q_before = query_count;
@@ -1307,6 +1321,7 @@ def test_cusolvermp_row_major_solve_lu_cpp_numerical_parity(tmp_path: Path):
 
     harness = tmp_path / "test_rm_lu.cc"
     harness.write_text(r"""
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -1324,6 +1339,18 @@ namespace lorrax_ffi::cusolvermp {
 int64_t create_context(int rank, int world_size, uintptr_t nccl_unique_id_addr,
                        int nccl_unique_id_nbytes, int p, int q, bool grid_layout_col_major);
 void destroy_context(int64_t ctx_handle);
+cudaError_t transpose_inplace_square_f64(int64_t n, double* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
+cudaError_t transpose_inplace_square_c128(int64_t n, std::complex<double>* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
 }
 
 template <typename T>
@@ -1461,6 +1488,7 @@ def test_cusolvermp_python_release_workspace_and_rm_dispatch(monkeypatch):
     # Verify batched_distributed_solve_lu selects row-major target for nq >= 1 (zero batch transpose)
     # and falls back to col-major target only when row-major target is unavailable.
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    monkeypatch.setattr(mp, "mesh_platform", lambda _m: "CUDA")
     monkeypatch.setattr(loader, "get_lib", lambda _p: SimpleNamespace())
     monkeypatch.setattr(mp, "context_key", lambda _m, col_major=False: 42)
     captured = []
@@ -1547,7 +1575,11 @@ void check_eigh(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t g
     }
     // Call twice to exercise both cache miss (query + pool grow) and cache hit (cached WorkSizes + pool reuse).
     for (int iter = 0; iter < 2; ++iter) {
-        auto err = lorrax_ffi::scalapack_eigh::EighImpl<T>(nq, n, g, ctx, A.data(), W.data(), Z.data());
+        auto err = lorrax_ffi::scalapack_eigh::EighImpl<T>(
+            nq, n, g, ctx,
+            A.data(), int64_t(A.size()),
+            W.data(), int64_t(W.size()),
+            Z.data(), int64_t(Z.size()));
         assert(err.success());
         for (int64_t q = 0; q < nq; ++q) {
             for (int64_t i = 1; i < n; ++i) assert(W[q * n + i] >= W[q * n + i - 1] - 1e-14);
@@ -1599,13 +1631,20 @@ void check_lu(lorrax_ffi::mesh::MeshCtx* ctx, int64_t nq, int64_t n, int64_t nrh
         }
     }
     auto e1 = lorrax_ffi::scalapack_getrf_getrs::GetrfImpl<T>(
-        nq, n, g, ipiv_len, ctx, A.data(), LU.data(), ipiv.data());
+        nq, n, g, ipiv_len, ctx,
+        A.data(), int64_t(A.size()),
+        LU.data(), int64_t(LU.size()),
+        ipiv.data(), int64_t(ipiv.size()));
     assert(e1.success());
     for (int64_t q = 0; q < nq; ++q)
         for (int64_t i = n + g; i < ipiv_len; ++i)
             assert(ipiv[q * ipiv_len + i] == 0);
     auto e2 = lorrax_ffi::scalapack_getrf_getrs::GetrsImpl<T>(
-        nq, n, nrhs, g, nrhs, ipiv_len, ctx, LU.data(), ipiv.data(), B.data(), X.data());
+        nq, n, nrhs, g, nrhs, ipiv_len, ctx,
+        LU.data(), int64_t(LU.size()),
+        ipiv.data(), int64_t(ipiv.size()),
+        B.data(), int64_t(B.size()),
+        X.data(), int64_t(X.size()));
     assert(e2.success());
     double max_res = 0.0;
     for (int64_t q = 0; q < nq; ++q) {
@@ -2373,6 +2412,7 @@ using cudaDataType = cudaDataType_t;
 
 struct MockW17Cuda {
     int sync_calls = 0;
+    int event_sync_calls = 0;
     int geam_calls = 0;
     int syevd_calls = 0;
     int event_wait_calls = 0;
@@ -2398,7 +2438,7 @@ inline cudaError_t cudaEventCreate(cudaEvent_t* e) { *e = std::malloc(8); return
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { *e = std::malloc(8); return cudaSuccess; }
 inline cudaError_t cudaEventDestroy(cudaEvent_t e) { std::free(e); return cudaSuccess; }
 inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
-inline cudaError_t cudaEventSynchronize(cudaEvent_t) { ++g_w17_cuda.sync_calls; return cudaSuccess; }
+inline cudaError_t cudaEventSynchronize(cudaEvent_t) { ++g_w17_cuda.event_sync_calls; return cudaSuccess; }
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 0.0f; return cudaSuccess; }
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) {
     ++g_w17_cuda.event_wait_calls;
@@ -2616,6 +2656,7 @@ def test_cusolvermp_batched_eigh_cpp_async_infos_and_host_ws_isolation(tmp_path:
 
     harness = tmp_path / "test_batched_eigh.cc"
     harness.write_text(r"""
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -2634,6 +2675,18 @@ namespace lorrax_ffi::cusolvermp {
 int64_t create_context(int rank, int world_size, uintptr_t nccl_unique_id_addr,
                        int nccl_unique_id_nbytes, int p, int q, bool grid_layout_col_major);
 void destroy_context(int64_t ctx_handle);
+cudaError_t transpose_inplace_square_f64(int64_t n, double* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
+cudaError_t transpose_inplace_square_c128(int64_t n, std::complex<double>* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
 }
 
 int main() {
@@ -2668,13 +2721,14 @@ int main() {
     assert(infos[0] == 0 && infos[1] == 3 && infos[2] == -5 && infos[3] == 0);
     // Verify ONE reusable d_A_col scratch tile across all q!
     for (int64_t q = 1; q < nq; ++q) assert(g_w17_cuda.seen_d_a[q] == g_w17_cuda.seen_d_a[0]);
-    // Verify per-q distinct 64B-aligned host workspace slices (align64(100) == 128)!
+    // Verify per-q distinct 64B-aligned host workspace strides (align64(100) == 128)!
     assert(ctx->h_workspace_bytes >= size_t(nq) * 128);
+    const uintptr_t h_base = reinterpret_cast<uintptr_t>(ctx->h_workspace);
     std::set<uintptr_t> h_ptrs;
     for (int64_t q = 0; q < nq; ++q) {
         uintptr_t p = reinterpret_cast<uintptr_t>(g_w17_cuda.seen_h_ws[q]);
-        assert(p % 64 == 0);
-        assert(p == reinterpret_cast<uintptr_t>(ctx->h_workspace) + size_t(q) * 128);
+        assert((p - h_base) % 64 == 0);
+        assert(p == h_base + size_t(q) * 128);
         h_ptrs.insert(p);
     }
     assert(h_ptrs.size() == size_t(nq));
@@ -2700,7 +2754,8 @@ int main() {
     err = BatchedEighImpl<std::complex<double>>(nq, n, n, n, true, ctx->stream, scratch, ctx,
                                                 A_c.data(), W_f64.data(), Q_c.data(), infos.data());
     assert(err.success());
-    assert(g_w17_cuda.sync_calls == 0);
+    assert(g_w17_cuda.sync_calls == 0);          // ZERO cudaStreamSynchronize!
+    assert(g_w17_cuda.event_sync_calls == 1);    // 1 h_workspace reuse guard from F64 call
     assert(A_c == A_c_orig);
 
     // 3) nq == 0 is a clean no-op
@@ -2776,7 +2831,7 @@ inline int MPI_Allreduce(const void* sendbuf, void* recvbuf, int count, MPI_Data
     int* out = static_cast<int*>(recvbuf);
     const int* in = (sendbuf == MPI_IN_PLACE) ? out : static_cast<const int*>(sendbuf);
     for (int i = 0; i < count; ++i) {
-        int remote = (g_elpa.fail_remote_at_q == g_elpa.elpa_calls - 1) ? 1 : 0;
+        int remote = (g_elpa.fail_remote_at_q >= 0 && g_elpa.fail_remote_at_q == g_elpa.elpa_calls - 1) ? 1 : 0;
         out[i] = (in[i] || remote) ? 1 : 0;
     }
     return MPI_SUCCESS;
@@ -2897,7 +2952,8 @@ def test_elpa_batched_eigh_cpp_amortization_and_multirank_deadlock_guard(tmp_pat
     """Compile & run ELPA EighImpl(nq) under -Wall -Wextra -Werror + verify multi-rank MPI_Allreduce break."""
     src = (ROOT__w17_batched_eigh_and_pipeline / "src/ffi/cpp/elpa/eigh_ffi.cc").read_text()
     assert "ElpaBatchedEighFfi" in src
-    assert "MPI_Allreduce(MPI_IN_PLACE, &fail, 1, MPI_INT, MPI_LOR, H->comm);" in src
+    assert "agree_any_error(" in src
+    assert "MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_LOR, comm);" in src
 
     if CXX__w17_batched_eigh_and_pipeline is None:
         pytest.skip("g++ not available")
@@ -2953,15 +3009,17 @@ int main() {
 
     // First call creates the cached ELPA handle (detaches 2 handles at setup).
     g_elpa = MockElpaState{};
-    auto e1 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx, A.data(), A.data(),
-                               W.data(), Q.data(), ws.data(), ws.size(), wa);
+    auto e1 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
+                               A.data(), A.size(), A.data(), A.size(),
+                               W.data(), W.size(), Q.data(), Q.size(),
+                               ws.data(), ws.size(), wa);
     assert(e1.success());
     assert(g_elpa.elpa_calls == nq);
     assert(g_elpa.stream_syncs == 1);           // ONCE outside loop!
     assert(g_elpa.device_syncs == 1);           // ONCE after loop!
     assert(g_elpa.alloc_hook_sets == 1);        // ONE PoolScope for the batch!
     assert(g_elpa.rb_attach_calls == 2);        // 2 handles attached ONCE, not 2*nq!
-    assert(g_elpa.mpi_allreduce_calls == nq - 1);
+    assert(g_elpa.mpi_allreduce_calls == nq + 4);  // 3 pre/handle/setup + per-slice + post-solve
     for (int64_t q = 0; q < nq; ++q)
         for (int64_t i = 0; i < n; ++i)
             assert(std::abs(W[q * n + i] - double(10 * q + i + 1)) < 1e-14);
@@ -2969,8 +3027,10 @@ int main() {
     // 2) Unaliased copy copies nq * abytes ONCE!
     std::vector<double> A_io(nq * n * n, 0.0);
     g_elpa = MockElpaState{};
-    auto e2 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx, A.data(), A_io.data(),
-                               W.data(), Q.data(), ws.data(), ws.size(), wa);
+    auto e2 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
+                               A.data(), A.size(), A_io.data(), A_io.size(),
+                               W.data(), W.size(), Q.data(), Q.size(),
+                               ws.data(), ws.size(), wa);
     assert(e2.success());
     assert(g_elpa.memcpy_calls == 1);
     assert(g_elpa.last_memcpy_bytes == size_t(nq * n * n) * sizeof(double));
@@ -2979,18 +3039,22 @@ int main() {
     // 3) Multi-rank deadlock guard: peer rank fails at q=1 -> local rank breaks cleanly after q=1!
     g_elpa = MockElpaState{};
     g_elpa.fail_remote_at_q = 1;
-    auto e3 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx, A.data(), A.data(),
-                               W.data(), Q.data(), ws.data(), ws.size(), wa);
+    auto e3 = EighImpl<double>(nq, n, nb, true, nullptr, &ctx,
+                               A.data(), A.size(), A.data(), A.size(),
+                               W.data(), W.size(), Q.data(), Q.size(),
+                               ws.data(), ws.size(), wa);
     assert(e3.failure());
     assert(g_elpa.elpa_calls == 2);             // executed q=0, q=1 then broke before q=2,3!
-    assert(g_elpa.mpi_allreduce_calls == 2);    // checked q=0 (ok) and q=1 (remote fail -> break)
+    assert(g_elpa.mpi_allreduce_calls == 6);    // 3 pre/handle/setup + q=0 (ok) + q=1 (remote fail -> break) + post-solve
     assert(g_elpa.rb_detach_calls == 2);        // rocBLAS handles cleanly detached!
 
-    // 4) Single-matrix nq=1 skips MPI_Allreduce (ABI-15 compatible).
+    // 4) Single-matrix nq=1 also agrees pre/handle/setup, slice, and post-solve across ranks.
     g_elpa = MockElpaState{};
-    auto e4 = EighImpl<double>(1, n, nb, true, nullptr, &ctx, A.data(), A.data(),
-                               W.data(), Q.data(), ws.data(), ws.size(), wa);
-    assert(e4.success() && g_elpa.elpa_calls == 1 && g_elpa.mpi_allreduce_calls == 0);
+    auto e4 = EighImpl<double>(1, n, nb, true, nullptr, &ctx,
+                               A.data(), size_t(n * n), A.data(), size_t(n * n),
+                               W.data(), size_t(n), Q.data(), size_t(n * n),
+                               ws.data(), ws.size(), wa);
+    assert(e4.success() && g_elpa.elpa_calls == 1 && g_elpa.mpi_allreduce_calls == 5);
 
     std::printf("ELPA_BATCHED_EIGH_CPP_OK\n");
     return 0;
@@ -3829,8 +3893,11 @@ def test_w18_tangential_directions_unified_dense_and_subspace(mesh2x2, monkeypat
             np.testing.assert_allclose(s3[i], ev, rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(q3_h[i, :, :6].conj().T @ m8_np[i] @ q3_h[i, :, :6], np.diag(ev), rtol=1e-12, atol=1e-12)
 
-    # 2b. Subspace regime (n=512): 3D (+1.0), 4D (-1.0), (8,512,512) (0.0) at same native width -> 1 compile
+    # 2b. Subspace regime (n=512 with _SUBSPACE_EIGH_MIN_N lowered from Wave 36.3's 1024):
+    #     3D (+1.0), 4D (-1.0), (8,512,512) (0.0) at same native width -> 2 compiles (n_flat=4, 8)
     #     (no coarse cert_w inflation that would add extra ROCm subspace iterations!).
+    assert td._SUBSPACE_EIGH_MIN_N == 1024
+    monkeypatch.setattr(td, "_SUBSPACE_EIGH_MIN_N", 512)
     td._leading_subspace_batch_kernel.cache_clear()
     n_sub = 512
     ep_sub = distrib_la.plan("eigh", mesh2x2, backend="off", n=n_sub)
@@ -4032,18 +4099,21 @@ def test_w18_response_pencil_pow2_buckets_and_parity(monkeypatch):
     assert rp._bucket_extent(2400) == 4096
     assert rp._bucket_extent(3000) == 4096
 
-    monkeypatch.setattr(lxkit, "device_vendor", lambda _dev: "cuda")
-    shapes = [(1200, 12, 100), (1500, 16, 120), (1800, 16, 110), (2400, 16, 160), (3000, 16, 200)]
-    keys = list(dict.fromkeys(rp._compile_key(s) for s in shapes))
-    assert keys == [("bucket", 2048, 2048), ("bucket", 4096, 4096)]
+    with monkeypatch.context() as mp:
+        mp.setattr(lxkit, "device_vendor", lambda _dev: "cuda")
+        shapes = [(1200, 12, 100), (1500, 16, 120), (1800, 16, 110), (2400, 16, 160), (3000, 16, 200)]
+        keys = list(dict.fromkeys(rp._compile_key(s) for s in shapes))
+        assert keys == [("bucket", 2048, 2048), ("bucket", 4096, 4096)]
 
-    # Verify numerical parity of padded power-of-2 bucket (size=300 -> size_buck=512).
+    # Verify numerical parity of padded power-of-2 bucket (size=300 -> size_buck=512)
+    # on the active backend (non-ROCm CPU also uses bucketed pencils without GPU-only Jacobi).
     rng = np.random.default_rng(1805)
     size, n_p, n_c = 300, 4, 8
     zps = rng.uniform(0.15, 1.4, n_p) + 1j * rng.uniform(0.5, 2.2, n_p)
     cols = np.arange(n_c, dtype=np.int64) * 3
     steps = ((0.2, 0.25), (0.35, 0.18))
 
+    assert rp._compile_key((size, n_p, n_c)) == ("bucket", 512, 512)
     dp = rp.DevicePencils()
     got = list(dp(zps, size, cols, steps))
     # Independent SVD oracle

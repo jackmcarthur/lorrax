@@ -78,10 +78,16 @@ whose $\operatorname{Re}\widetilde\omega^2$ is not positive and finite takes
 COHSEX term). HL keeps every fitted pole; the GN-only 0.2 % tail coarsening is
 never applied.
 
-**Head.** The $q\to0$ head uses the bulk plasma frequency,
-$\omega_p^2=16\pi n_e/V_{\rm cell}$ (Ry²), and the $f$-sum form
+**Head.** For 3D bulk cells (`sys_dim = 3`), the $q\to0$ head uses the bulk
+plasma frequency $\omega_p^2=16\pi N_e/V_{\rm cell}$ (Ry²) and the $f$-sum form
 $\widetilde\omega_h^2=\omega_p^2/[1-\epsilon^{-1}_{00}(0)]$
-(`gw.head_correction.fit_head_hl_analytic`), as BerkeleyGW does.
+(`gw.head_correction.fit_head_hl_analytic`), as BerkeleyGW does. For 2D slabs
+(`sys_dim = 2`), `gw.head_correction.fit_head_hl_slab_2d` integrates the
+truncated 2D $f$-sum dispersion
+$\widetilde\omega^2(\mathbf{q})=(\omega_p^2/8\pi)[q^2/(-\mathbf{q}^T S\mathbf{q})][1-v_{\rm 2D}(\mathbf{q})\mathbf{q}^T S\mathbf{q}]$
+over the exact Wigner–Seitz mini-BZ cubature (matching BerkeleyGW 2D NNS
+subsampling without vacuum-height drift) and compresses it onto $K_h=24$
+positive real poles.
 
 **Cost.** Two screened interactions ($\omega=0$ and $\omega_p$), elementwise
 algebra, and the shared one-pole route through

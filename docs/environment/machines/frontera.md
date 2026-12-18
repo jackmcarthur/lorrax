@@ -2,7 +2,7 @@
 
 Frontera is LORRAX's CPU target: Cascade Lake nodes, apptainer, Intel MPI and
 the layered CPU stack of [the overview](../overview.md#layer-stack). Build
-scripts live in [`config/frontera/`](../../../config/frontera/README.md); that
+scripts live in `config/frontera/` (`config/frontera/README.md`); that
 README is the per-script inventory, this page the machine reference.
 
 ## 1. Machine facts

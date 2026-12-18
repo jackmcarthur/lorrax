@@ -279,7 +279,8 @@ def test_w27f_1_memory_plan_restart_host_staged_and_c_host_stream_peak():
         self_consistent=False, write_zeta_file=False,
     )
     by_stage = {s.name: s for s in plan_restart.stages}
-    assert "host" in by_stage["2. ISDF zeta & V(q)"].bottleneck
+    s2_bn = by_stage["2. ISDF zeta & V(q)"].bottleneck
+    assert ("host" in s2_bn) or ("disk-V" in s2_bn), f"unexpected restart bottleneck: {s2_bn!r}"
     assert by_stage["1. Resident psi & V(q)"].peak_bytes < 25.0e9
     assert by_stage["2. ISDF zeta & V(q)"].peak_bytes < 30.0e9
 
@@ -392,19 +393,23 @@ def test_w27f_2_ppm_invalid_static_cpu_multistrip_parity(monkeypatch):
 def test_w27f_2_route_g_host_pipeline_persistent_executor_and_preresolve():
     from isdf.zeta_mubatch import RouteGHostPipeline
 
-    # Lightweight check on persistent _get_executor() + close() lifecycle.
+    # Lightweight check on persistent SerialLane _get_executor() + CollectiveIOGuard close() lifecycle.
     pipe = object.__new__(RouteGHostPipeline)
     pipe._executor = None
-    pipe._executor_finalizer = None
     pipe._active_executor = None
     pipe._rings = {}
+    pipe._init_io_guard(
+        io_path="route_g_host_pipeline",
+        io_stage_prefix="route_g",
+        collective_close=False,
+    )
     ex1 = pipe._get_executor()
     ex2 = pipe._get_executor()
     assert ex1 is ex2
     assert ex1.submit(lambda: 42).result() == 42
     pipe.close()
     assert pipe._executor is None
-    assert pipe._executor_finalizer is None
+    assert pipe._io_closed is True
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +811,8 @@ def test_w27f_5_bse_real_w_r_agreed_room_guard_and_shrinking_trials(monkeypatch)
     tile_b = 16 * nk * (ns * ns + 1) * 16 * 16
     monkeypatch.setattr(tiles, "TILE_BYTES", tile_b)
     monkeypatch.setattr(bsm, "klead_outer_refusal", lambda *a, **k: "forced xla for room guard test")
+    monkeypatch.setattr(lx_memory, "_RUN", dict(lx_memory._RUN))
+    lx_memory.set_budget(4 << 30)
     prev_guard = lx_coll._GUARD["mode"]
     lx_coll.install_reduction_guard("raise")
 

@@ -61,7 +61,7 @@ class HeadSample:
 
 @dataclass(frozen=True)
 class HeadGNParams:
-    """Fitted GN parameters for the scalar Coulomb head."""
+    """Fitted GN/HL parameters for the scalar Coulomb head."""
 
     omega_h_sq: float
     omega_h: float
@@ -71,6 +71,14 @@ class HeadGNParams:
     wc_head_iwp: float
     vc0: float
     omega_p: float
+    #: Optional multi-pole spectrum ``(poles_ry, residues_ry)`` (real positive
+    #: poles in Ry and real positive residues in Ry·bohr³) produced by the exact
+    #: 2D slab HL-PPM Wigner–Seitz mini-BZ integral so the 2D √q plasmon
+    #: dispersion across the mini-BZ is integrated accurately (BGW 2D NNS parity).
+    #: ``None`` on 3D HL-PPM, GN-PPM, and fixed-omega overrides (uses single pole
+    #: ``(omega_h, R_h)``).
+    poles_ry: tuple[float, ...] | None = None
+    residues_ry: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1718,6 +1726,197 @@ def fit_head_ppm_from_samples(
     )
 
 
+#: Default shared real pole count used to compress the exact 2D slab HL-PPM
+#: Wigner-Seitz mini-BZ plasmon dispersion (< 0.03 meV error vs full cubature).
+HL_HEAD_2D_N_POLES = 24
+
+
+def _compress_hl_head_poles_2d(
+    wt: np.ndarray,
+    wc0: np.ndarray,
+    weights: np.ndarray,
+    *,
+    n_poles: int = HL_HEAD_2D_N_POLES,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Compress 2D mini-BZ HL-PPM head poles ``(wt_i, wc0_i, w_i)`` onto shared positive real poles.
+
+    Uses the same non-negative 2-node rational interpolation weights as
+    :func:`gw.hl_ppm._hl_tile_weights_core` (exact at ``z = 0`` and ``z = i*wt_i``),
+    preserving the exact static head ``sum_p (-2 R_p / Omega_p) == sum_i w_i * wc0_i``
+    to machine precision and reproducing off-shell ``Sigma_head(omega)`` and
+    ``dSigma_head/domega`` to < 0.03 meV.
+    """
+    wt_arr = np.asarray(wt, dtype=np.float64).reshape(-1)
+    wc0_arr = np.asarray(wc0, dtype=np.float64).reshape(-1)
+    w_arr = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if wt_arr.size == 0:
+        return (), ()
+    w_min = float(np.min(wt_arr))
+    w_max = float(np.max(wt_arr))
+    if w_max <= w_min * (1.0 + 1.0e-10) or int(n_poles) < 2:
+        r_single = float(-0.5 * float(np.sum(w_arr * wc0_arr)) * w_min)
+        if r_single <= 0.0:
+            return (), ()
+        return (w_min,), (r_single,)
+
+    k = int(n_poles)
+    w_nodes = np.geomspace(w_min, w_max, k, dtype=np.float64)
+    idx = np.clip(np.searchsorted(w_nodes, wt_arr, side="right") - 1, 0, k - 2)
+    w_a = w_nodes[idx]
+    w_b = w_nodes[idx + 1]
+    wt2 = wt_arr * wt_arr
+    a_lo = (w_a * w_a) / (w_a * w_a + wt2)
+    a_hi = (w_b * w_b) / (w_b * w_b + wt2)
+    t = np.clip((0.5 - a_lo) / np.maximum(a_hi - a_lo, 1.0e-30), 0.0, 1.0)
+    residues = np.zeros(k, dtype=np.float64)
+    np.add.at(residues, idx, w_arr * (-0.5 * wc0_arr * w_a) * (1.0 - t))
+    np.add.at(residues, idx + 1, w_arr * (-0.5 * wc0_arr * w_b) * t)
+    live = residues > 1.0e-30
+    return (
+        tuple(float(x) for x in w_nodes[live]),
+        tuple(float(x) for x in residues[live]),
+    )
+
+
+def fit_head_hl_slab_2d(
+    head_static: HeadSample,
+    *,
+    geometry,
+    kgrid: tuple[int, int, int],
+    omega_p_sq_ry: float,
+    n_poles: int = HL_HEAD_2D_N_POLES,
+) -> HeadGNParams:
+    """Exact 2D slab (``sys_dim = 2``) HL-PPM q->0 head via Wigner-Seitz mini-BZ cubature.
+
+    Evaluates the truncated 2D f-sum rule at every node ``q_i`` of the exact
+    :func:`vcoul.minibz.slab_minibz_photon_cubature` ladder (matching BerkeleyGW 2D NNS):
+
+        Omega^2_{00}(q_i) = omega_p^2 * [v_2D(q_i) * |q_i|^2 / (8*pi)]
+                          = (16*pi*N_e / V_cell) * (1 - exp(-z_c * |q_i|))
+        eps(q_i, 0)       = 1 - v_2D(q_i) * (q_i^T S_cart q_i)
+        wtilde^2(q_i)     = Omega^2_{00}(q_i) / (1 - eps(q_i, 0)^{-1})
+                          = (omega_p^2 / 8*pi) * (|q_i|^2 / (-q_i^T S_cart q_i)) * eps(q_i, 0)
+
+    Notice ``(omega_p^2 / 8*pi) / (-q_hat^T S_cart q_hat) = 2 n_2D / alpha_2D(q_hat)``
+    is strictly finite and vacuum-height (L_z) independent as ``q -> 0``, avoiding the
+    naive 3D bulk-plasmon collapse (``omega_p^2 ~ 1/L_z``).  When ``head_static.S_cart``
+    is present (all standard LORRAX runs), compresses the exact 2D mini-BZ plasmon
+    dispersion onto ``n_poles`` shared positive real poles; when ``S_cart`` is absent
+    (e.g. ``epshead`` / override), returns the exact moment-matched effective pole
+    ``Omega_h^2 = <v_2D(q) Omega^2_{00}(q)>_mBZ / (-W^c_head(0))``.
+    """
+    from vcoul import Slab2D, slab_minibz_photon_cubature
+
+    if not np.isfinite(omega_p_sq_ry) or float(omega_p_sq_ry) <= 0.0:
+        raise ValueError(
+            "GATE hl_head_omega_p_invalid: omega_p_sq_ry must be finite and "
+            f"positive, got {omega_p_sq_ry!r}."
+        )
+    vc0 = float(head_static.vc0.real)
+    wcoul0_static = float(head_static.wcoul0.real)
+    w1 = wcoul0_static - vc0
+    if abs(w1) < 1.0e-30 or abs(vc0) < 1.0e-30:
+        return HeadGNParams(
+            omega_h_sq=1.0, omega_h=1.0, B_h=0.0, R_h=0.0,
+            wc_head_0=w1, wc_head_iwp=0.0, vc0=vc0,
+            omega_p=float(omega_p_sq_ry) ** 0.5,
+        )
+    if not np.isfinite(w1) or w1 >= 0.0:
+        raise ValueError(
+            "GATE hl_head_antiscreened: 2D slab HL-PPM head requires W^c(0) < 0; "
+            f"got W^c(0)={w1!r} (vc0={vc0!r}, wcoul0_static={wcoul0_static!r}).  "
+            "Fix: check static head screening or use gn_ppm / real-axis GW."
+        )
+
+    receipt = slab_minibz_photon_cubature(
+        Slab2D(), geometry, tuple(int(s) for s in kgrid),
+    )
+    chunk = receipt.chunks[-1]
+    n_valid = int(chunk.physical_count)
+    weight = np.asarray(chunk.sample_weight[:n_valid], dtype=np.float64)
+    measure = float(np.sum(weight))
+    if not np.isfinite(measure) or measure <= 0.0:
+        raise ValueError(
+            f"GATE slab_q0_polygon_measure: non-positive cubature measure {measure!r}."
+        )
+    w_norm = weight / measure
+    q_cart = np.asarray(chunk.q_cart[:n_valid], dtype=np.float64)
+    q2 = np.sum(q_cart * q_cart, axis=1)
+    v = np.asarray(chunk.D_raw[:n_valid, 0, 0], dtype=np.float64)
+    wp2 = float(omega_p_sq_ry)
+
+    # Exact mini-BZ first moment M_1 = <v_2D(q) * Omega^2_{00}(q)>_mBZ (Ry^2 * a.u.).
+    Omega2 = wp2 * (v * q2) / (8.0 * np.pi)
+    M1 = float(np.sum(w_norm * v * Omega2))
+    if not np.isfinite(M1) or M1 <= 0.0:
+        raise ValueError(
+            f"GATE hl_head_omega_p_invalid: 2D HL-PPM first moment M1={M1!r} is non-positive."
+        )
+
+    if head_static.S_cart is not None:
+        S2 = np.asarray(head_static.S_cart, dtype=np.complex128)
+        qSq = np.real(np.einsum("qi,ij,qj->q", q_cart, S2, q_cart, optimize=True))
+        neg_qSq = -qSq
+        eps = 1.0 + v * neg_qSq
+        if np.any(eps <= 0.0) or not np.any(neg_qSq > 1.0e-30):
+            raise ValueError(
+                "GATE hl_head_antiscreened: 2D slab HL-PPM head requires static "
+                "insulator screening (-q^T S q > 0, eps > 1) on the mini-BZ; "
+                f"got min(eps)={float(np.min(eps)):.6g}, max(-q^T S q)={float(np.max(neg_qSq)):.6g}."
+            )
+        live = (neg_qSq > 1.0e-30) & (v > 0.0) & (q2 > 1.0e-30)
+        wc0_q = np.where(live, v / eps - v, 0.0)
+        wc0_mean = float(np.sum(w_norm * wc0_q))
+        if not np.isfinite(wc0_mean) or wc0_mean >= 0.0:
+            raise ValueError(
+                f"GATE hl_head_antiscreened: 2D slab HL-PPM WS static W^c={wc0_mean!r} >= 0."
+            )
+        # Cancellation-free per-node 2D plasmon pole:
+        # wtilde^2(q) = (wp^2 / (8*pi)) * (q^2 / (-q^T S q)) * (1 - v * q^T S q).
+        wt2_q = np.where(
+            live,
+            (wp2 / (8.0 * np.pi)) * (q2 / np.where(live, neg_qSq, 1.0)) * eps,
+            0.0,
+        )
+        wt_q = np.sqrt(np.maximum(wt2_q, 0.0))
+        poles_ry, residues_ry = _compress_hl_head_poles_2d(
+            wt_q[live], wc0_q[live], w_norm[live], n_poles=int(n_poles),
+        )
+        omega_h_sq = M1 / (-wc0_mean)
+        omega_h = omega_h_sq ** 0.5
+        B_h = M1
+        R_h = B_h / (2.0 * omega_h)
+        return HeadGNParams(
+            omega_h_sq=omega_h_sq,
+            omega_h=omega_h,
+            B_h=B_h,
+            R_h=R_h,
+            wc_head_0=wc0_mean,
+            wc_head_iwp=0.0,
+            vc0=vc0,
+            omega_p=wp2 ** 0.5,
+            poles_ry=poles_ry,
+            residues_ry=residues_ry,
+        )
+
+    # S_cart-free fallback (epshead / BGW eps0mat import / head override):
+    # exact moment-matched effective 2D head pole Omega_h^2 = M_1 / (-W^c(0)).
+    omega_h_sq = M1 / (-w1)
+    omega_h = omega_h_sq ** 0.5
+    B_h = M1
+    R_h = B_h / (2.0 * omega_h)
+    return HeadGNParams(
+        omega_h_sq=omega_h_sq,
+        omega_h=omega_h,
+        B_h=B_h,
+        R_h=R_h,
+        wc_head_0=w1,
+        wc_head_iwp=0.0,
+        vc0=vc0,
+        omega_p=wp2 ** 0.5,
+    )
+
+
 def fit_head_hl_analytic(
     vc0: float,
     wcoul0_static: float,
@@ -1725,15 +1924,22 @@ def fit_head_hl_analytic(
     *,
     sys_dim: int | None = None,
 ) -> HeadGNParams:
-    """Set the HL-PPM head pole analytically from the bulk plasmon, BGW-style; see docs/theory/four-current-head-corrections.md#ppm-head."""
+    """Set the 3D HL-PPM head pole analytically from the bulk plasmon, BGW-style; see docs/theory/four-current-head-corrections.md#ppm-head."""
     if sys_dim is not None and int(sys_dim) != 3:
+        if int(sys_dim) == 2:
+            raise ValueError(
+                "GATE hl_head_2d_needs_geometry: 2D slab (sys_dim=2) HL-PPM head "
+                "uses the truncated 2D f-sum rule over the Wigner-Seitz mini-BZ "
+                "(fit_head_hl_slab_2d / fit_head_hl_analytic_from_sample with "
+                "geometry and kgrid); the scalar 3D bulk formula omega_p^2/(1-eps^-1) "
+                "is vacuum-height dependent in 2D.  Fix: pass geometry and kgrid to "
+                "fit_head_hl_analytic_from_sample, or set ppm_head_omega_h_ry explicitly."
+            )
         raise ValueError(
-            "GATE hl_head_3d_only: analytic Hybertsen-Louie bulk-plasmon head "
-            f"fit requires sys_dim=3, got sys_dim={int(sys_dim)}.  The 3D bulk "
-            "plasmon relation omega_h^2 = omega_p^2 / (1 - eps_head^-1) is "
-            "undefined for truncated 2D/0D cells (omega_p^2 ~ 1/L_z and "
-            "1 - W(0)/v(0) depends on vacuum height).  Fix: use compute_mode = "
-            "gn_ppm, set ppm_head_omega_h_ry explicitly, or use real-axis GW."
+            "GATE hl_head_dim_unsupported: analytic Hybertsen-Louie plasmon-pole head "
+            f"requires sys_dim in (2, 3), got sys_dim={int(sys_dim)}.  "
+            "Fix: use compute_mode = gn_ppm, set ppm_head_omega_h_ry explicitly, "
+            "or use real-axis GW."
         )
     if not np.isfinite(omega_p_sq_ry) or float(omega_p_sq_ry) <= 0.0:
         raise ValueError(
@@ -1779,9 +1985,27 @@ def fit_head_hl_analytic_from_sample(
     *,
     omega_p_sq_ry: float,
     sys_dim: int | None = None,
+    geometry=None,
+    kgrid: tuple[int, int, int] | None = None,
 ) -> HeadGNParams:
-    """Wrapper for :func:`fit_head_hl_analytic` using a resolved head sample."""
+    """Resolve the analytic HL-PPM head for 3D bulk (``sys_dim=3``) or 2D slab (``sys_dim=2``)."""
     dim = head_static.sys_dim if sys_dim is None else sys_dim
+    if dim is not None and int(dim) == 2:
+        vc0 = float(head_static.vc0.real)
+        w1 = float(head_static.wcoul0.real) - vc0
+        if abs(w1) < 1.0e-30 or abs(vc0) < 1.0e-30:
+            return HeadGNParams(
+                omega_h_sq=1.0, omega_h=1.0, B_h=0.0, R_h=0.0,
+                wc_head_0=w1, wc_head_iwp=0.0, vc0=vc0,
+                omega_p=(float(omega_p_sq_ry) ** 0.5 if float(omega_p_sq_ry) > 0.0 else 1.0),
+            )
+        if geometry is not None and kgrid is not None:
+            return fit_head_hl_slab_2d(
+                head_static,
+                geometry=geometry,
+                kgrid=kgrid,
+                omega_p_sq_ry=omega_p_sq_ry,
+            )
     return fit_head_hl_analytic(
         vc0=float(head_static.vc0.real),
         wcoul0_static=float(head_static.wcoul0.real),
@@ -1960,8 +2184,16 @@ def compute_ppm_head_sigma_diag(
         raise ValueError("enk_ry must be 2D (nk, nb)")
     n_omega = int(omega.size)
     nk, nb = enk.shape
-    if abs(head.R_h) < 1.0e-30 or abs(head.omega_h) < 1.0e-30:
-        return np.zeros((n_omega, nk, nb), dtype=np.complex128)
+    if head.poles_ry is not None and head.residues_ry is not None:
+        if len(head.poles_ry) == 0:
+            return np.zeros((n_omega, nk, nb), dtype=np.complex128)
+        poles_arr = np.asarray(head.poles_ry, dtype=np.complex128) - 1j * eta
+        residues_arr = np.asarray(head.residues_ry, dtype=np.float64)
+    else:
+        if abs(head.R_h) < 1.0e-30 or abs(head.omega_h) < 1.0e-30:
+            return np.zeros((n_omega, nk, nb), dtype=np.complex128)
+        poles_arr = np.asarray([head.omega_h - 1j * eta], dtype=np.complex128)
+        residues_arr = np.asarray([head.R_h], dtype=np.float64)
 
     if occupations is None:
         f = np.zeros((nb,), dtype=np.float64)
@@ -1973,8 +2205,8 @@ def compute_ppm_head_sigma_diag(
         enk_ry=enk,
         efermi_ry=efermi_ry,
         occupations=f,
-        poles_ry=np.asarray([head.omega_h - 1j * eta]),
-        residues_ry=np.asarray([head.R_h]),
+        poles_ry=poles_arr,
+        residues_ry=residues_arr,
         cell_volume=cell_volume,
         nk_tot=nk_tot,
     )
@@ -2224,6 +2456,13 @@ def format_head_diagnostics(head: HeadGNParams, cell_volume: float) -> str:
         f"  B_h                = {head.B_h:12.6f} Ry² · a.u.",
         f"  R_h                = {head.R_h:12.6f} Ry · a.u.",
     ]
+    if head.poles_ry is not None and len(head.poles_ry) > 0:
+        p_lo = min(head.poles_ry)
+        p_hi = max(head.poles_ry)
+        lines.append(
+            f"  2D WS poles        = {len(head.poles_ry)} poles "
+            f"[{p_lo:.4f}..{p_hi:.4f}] Ry ({p_lo * RYD_TO_EV:.2f}..{p_hi * RYD_TO_EV:.2f} eV)"
+        )
     if abs(head.omega_h) > 1.0e-30:
         lines.append(
             f"  R_h / (Ω_h · vol)  = {head.R_h / (head.omega_h * cell_volume):12.6e} (Ry)"

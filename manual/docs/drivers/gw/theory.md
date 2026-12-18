@@ -74,7 +74,7 @@ $$
 <figcaption markdown="span"><strong>Fig. G6.</strong> Causal branches of $\Sigma^c(\omega)$ split into product windows with minimax time rules.</figcaption>
 </figure>
 
-<span id="sig-treat"></span>`[gw] frequency_dependence` selects `"tangential"`, `"gn_ppm"`, `"hl_ppm"` [2] (BerkeleyGW's default; one-shot 3D $G_0W_0$ via the $\bG$-space $f$-sum rule, [Hybertsen–Louie PPM](../../theory/frequency-treatments.md#hl-ppm)), `"cohsex"`, `"hf"`, or `"cd"` ([Frequency treatments](../../theory/frequency-treatments.md#compare), [Contour deformation](../../theory/contour-deformation.md)).
+<span id="sig-treat"></span>`[gw] frequency_dependence` selects `"tangential"`, `"gn_ppm"`, `"hl_ppm"` [2] (BerkeleyGW's default; one-shot 2D/3D $G_0W_0$ via the $\bG$-space $f$-sum rule, [Hybertsen–Louie PPM](../../theory/frequency-treatments.md#hl-ppm)), `"cohsex"`, `"hf"`, or `"cd"` ([Frequency treatments](../../theory/frequency-treatments.md#compare), [Contour deformation](../../theory/contour-deformation.md)).
 
 ## 4. Quasiparticles, q → 0 head, and band extrapolation {: #qp }
 

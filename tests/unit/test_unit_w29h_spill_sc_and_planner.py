@@ -598,10 +598,12 @@ def test_planner_drifts_1_through_7():
     # Without phantom +3.6 GB ctx1, tiny n_mu=256 Stage 3 must be << 1 GB!
     assert s3_p1.peak_bytes < 1.0e9
 
-    # Drift #3: Tangential Stage 5 2D sub-tile route prices 9.3x _W_PAIR_TILES per tile column (via row_w_extra_col).
+    # Drift #3: Tangential Stage 5 2D sub-tile route honors row_w_extra_col cleanly
+    # (Wave 34 native FFI lg_project reduced _W_PAIR_TILES to 2.0 tiles; verify both
+    # the >= 2.0 floor and that nonzero row_w_extra_col tightens pass_new / R / subtile_2d).
     from gw.mpa.sigma import _W_PAIR_TILES
     from gw.stage_inventory import sigma_subtile_2d_route
-    assert float(_W_PAIR_TILES) > 2.0
+    assert float(_W_PAIR_TILES) >= 2.0
     d_tan = Deck(
         nk=16, nq=5, nb=256, nb_qp=64, nmu=8192, ng=10000,
         ns=1, n_parent=5, fft=(32, 32, 32), kgrid=(4, 4, 1),
@@ -612,18 +614,19 @@ def test_planner_drifts_1_through_7():
         platform="CUDA", mesh_shape=(2, 2),
         row_w_extra_col=0.0, row_w_extra_const=0.0,
     )
-    sub_tan93 = sigma_subtile_2d_route(
+    extra_tiles = max(float(_W_PAIR_TILES) - 2.0, 7.3)
+    sub_tan_extra = sigma_subtile_2d_route(
         d_tan, 4, base_no_poles=1.0e9, pole_store=0.0, budget=6.0e9,
         platform="CUDA", mesh_shape=(2, 2),
-        row_w_extra_col=(float(_W_PAIR_TILES) - 2.0) * 16.0 * 5.0,
+        row_w_extra_col=extra_tiles * 16.0 * 5.0,
         row_w_extra_const=0.0,
     )
-    assert sub_base is not None and sub_tan93 is not None
-    # Extra 7.3x W_pair columns strictly increase pass_new or tighten row window R / sub-tile grid!
+    assert sub_base is not None and sub_tan_extra is not None
+    # Extra W_pair columns strictly increase pass_new or tighten row window R / sub-tile grid!
     assert (
-        sub_tan93["pass_new"] > sub_base["pass_new"]
-        or sub_tan93["R"] < sub_base["R"]
-        or sub_tan93["subtile_2d"] > sub_base["subtile_2d"]
+        sub_tan_extra["pass_new"] > sub_base["pass_new"]
+        or sub_tan_extra["R"] < sub_base["R"]
+        or sub_tan_extra["subtile_2d"] > sub_base["subtile_2d"]
     )
 
     # Drift #5: Bispinor Stage 2 & Stage 3 include bisp_extra_f (strictly larger than scalar).
@@ -729,7 +732,7 @@ def test_7c_gw_config_sys_dim_and_material_class_and_2d_metal_gate():
     validate_material_inputs(_mk_cfg(sys_dim=2, mode=ComputeMode.TANGENTIAL, hc=HeadCorrection.FULL, bispinor_gw="full_tangential"), "metal")
     validate_material_inputs(_mk_cfg(sys_dim=3, mode=ComputeMode.TANGENTIAL, hc=HeadCorrection.FULL), "metal")
 
-    # 4. GATE hl_head_3d_only caught at preflight
+    # 4. HL-PPM is admitted on 2D slabs (WS-cubature 2D HL head) and refused on 0D cells.
     cfg_hl_2d = SimpleNamespace(
         sys_dim=2,
         compute_mode=ComputeMode.HL_PPM,
@@ -745,8 +748,10 @@ def test_7c_gw_config_sys_dim_and_material_class_and_2d_metal_gate():
         occ_smearing_width_ry=None,
         mpa=SimpleNamespace(metal_origin_shift_ry=None),
     )
-    with pytest.raises(ValueError, match="GATE hl_head_3d_only"):
-        validate_material_inputs(cfg_hl_2d, "insulator")
+    validate_material_inputs(cfg_hl_2d, "insulator")
+    cfg_hl_0d = SimpleNamespace(**{**cfg_hl_2d.__dict__, "sys_dim": 0})
+    with pytest.raises(ValueError, match="GATE hl_head_dim_unsupported"):
+        validate_material_inputs(cfg_hl_0d, "insulator")
 
 
 def test_efermi_erfc_narrow_broadening_and_mp1_clamp_jump():

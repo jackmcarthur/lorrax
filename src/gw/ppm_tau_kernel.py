@@ -1185,11 +1185,15 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                 return jax.lax.scan(body, acc, out_idx_tbl, unroll=1)[0]
 
             if n_br == 1:
+                sel0 = selectors[0]
+                if sel0 is not None and sel0[1] is not None and sel0[0] >= sel0[1]:
+                    return accs
                 bounds_0 = (live_lo[0], live_hi[0])
                 if brackets is None:
                     return _eval_bracket(accs, bounds_0)
                 return jax.lax.cond(
-                    n_live > 0, lambda a: _eval_bracket(a, bounds_0), lambda a: a, accs)
+                    jax.lax.optimization_barrier(n_live) > 0,
+                    lambda a: _eval_bracket(a, bounds_0), lambda a: a, accs)
 
             def _bracket_step(j, accs_cur):
                 b_id, lo_b, hi_b = jax.lax.optimization_barrier((
@@ -1263,6 +1267,17 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                                 jnp.stack([lo, hi]).astype(jnp.int32),
                                 pass_left_nmu=g_nmu)
             accs = scan_passes(windows if pass_windows is None else pass_windows, step, accs)
+        all_static_empty = (
+            brackets is not None
+            and all(sel is not None and sel[1] is not None and sel[0] >= sel[1] for sel in selectors)
+        )
+        if all_static_empty:
+            if defer_finish:
+                return jax.lax.with_sharding_constraint(
+                    accs, NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+            return jax.lax.with_sharding_constraint(
+                jnp.zeros((n_br, n_parent, nb_sig, nb_sig), jnp.complex128),
+                NamedSharding(mesh_xy, P(None, None, "x", "y")))
         if defer_finish:
             if brackets is None:
                 return jax.lax.with_sharding_constraint(

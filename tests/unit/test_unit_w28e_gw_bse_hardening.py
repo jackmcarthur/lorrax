@@ -73,9 +73,9 @@ def test_w28e_2_1x1_axis_headroom_pre_gates_and_verify_cap():
     from gw.subtile_stream import select_subtile_2d_grid
 
     # A) select_subtile_2d_grid caps verify_cap at min(room, ht), NOT ht / safety.
-    # Construct a case where (2, 1) passes need_bytes_fn <= ht (est=80),
-    # fails verify_need_fn <= ht (act=85, which would have passed ht/0.9=88.9!),
-    # while (3, 1) passes both (est=70, act=72 <= ht=80).
+    # Construct a case where all area-2 grids ((2, 1) and Wave 32 asymmetric (1, 2))
+    # pass need_bytes_fn <= ht (est=80), fail verify_need_fn <= ht (act=85, which
+    # would have passed ht/0.9=88.9!), while (3, 1) passes both (est=70, act=72 <= ht=80).
     def _need_est(sm, sn):
         return 80.0 if sm > 4 else 70.0
 
@@ -83,7 +83,7 @@ def test_w28e_2_1x1_axis_headroom_pre_gates_and_verify_cap():
         return SimpleNamespace(nr=nr, nc=nc)
 
     def _verify(cand):
-        return 85.0 if (cand.nr, cand.nc) == (2, 1) else 72.0
+        return 85.0 if (cand.nr * cand.nc) == 2 else 72.0
 
     chosen = select_subtile_2d_grid(
         local_rows=12,

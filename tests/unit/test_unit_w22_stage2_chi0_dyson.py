@@ -365,7 +365,8 @@ def test_run_minimax_chi_deletes_axis_prepared_and_preserves_borrowed_faces(mesh
 
 
 def test_screening_releases_cusolvermp_workspace_between_roles_only(mesh2x2, monkeypatch):
-    """compute_screening calls release_cusolvermp_workspace after non-final roles, never after the last."""
+    """compute_screening calls release_cusolvermp_workspace after non-final roles when spilling, never after the last."""
+    from common import gpu_utils
     from common.collectives import device_put_process_local
     from gw import ppm_pipeline, screening
     from symmetry_maps import QirrOperator
@@ -399,11 +400,21 @@ def test_screening_releases_cusolvermp_workspace_between_roles_only(mesh2x2, mon
     cfg = SimpleNamespace(minimax_config=SimpleNamespace(target_error=1e-6))
     quad = SimpleNamespace(tau=np.array([0.1]), alpha=np.array([1.0]))
 
-    # Two roles (static + probe): release called once (after static, before probe).
+    # 1. Generous GPU budget (multi-role peak <= 0.85 * budget): keeps Tier-1 GPU residency,
+    #    skipping unnecessary host spill and cuSOLVERMp workspace teardown.
     reqs_two = [
         screening.ScreeningRequest(role="static", omega_ry=0.0j),
         screening.ScreeningRequest(role="probe_imag", omega_ry=1.0j),
     ]
+    out_fit = screening.compute_screening(
+        None, None, reqs_two, quad=quad, e_ref=0.0, sym=sym,
+        centroid_indices=None, config=cfg, meta=meta, mesh_xy=mesh2x2,
+    )
+    assert set(out_fit) == {"static", "probe_imag"}
+    assert release_calls == []
+
+    # 2. Tight GPU budget (forces inter-role host spill): release called once (after static, before probe).
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda *_a, **_k: 1.0)
     out_two = screening.compute_screening(
         None, None, reqs_two, quad=quad, e_ref=0.0, sym=sym,
         centroid_indices=None, config=cfg, meta=meta, mesh_xy=mesh2x2,
@@ -412,7 +423,7 @@ def test_screening_releases_cusolvermp_workspace_between_roles_only(mesh2x2, mon
     assert len(release_calls) == 1
     assert release_calls[0] is mesh2x2
 
-    # Single role (e.g. COHSEX): no spill and no intermediate release.
+    # 3. Single role (e.g. COHSEX) even under tight budget: no spill and no intermediate release.
     release_calls.clear()
     reqs_one = [screening.ScreeningRequest(role="static", omega_ry=0.0j)]
     out_one = screening.compute_screening(

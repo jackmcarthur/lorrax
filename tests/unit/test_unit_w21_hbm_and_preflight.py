@@ -50,6 +50,10 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     assert "npar=9" in "\n".join(lines_full)
 
     # Verify calibrated MoS2 8x8 A100-80GB & CrI3 T2r MI250X predictions and min_square_p.
+    # Post-W25/W31 disk/host staging (DiskPoleSource + disk-V + direct-W0 + disk-ZStore +
+    # 2D Sigma sub-tiling) fits MoS2 8x8 at P=4 (~50.5 GB <= 66.23 GB), while P=1 overflows
+    # (~130.3 GB > 75 GB). At P=16, W31.8 donated-LU dyson_q_chunk selects qc=3/5, qb=2
+    # (~60.3 GB <= 66.23 GB budget).
     mos2_p16 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
@@ -57,18 +61,18 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
         sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
-    assert mos2_p16.min_square_p == 9
-    assert 30e9 <= mos2_p16.peak_bytes <= 50e9
-    mos2_p4 = mp.build_gw_memory_plan(
+    assert mos2_p16.min_square_p == 4
+    assert 30e9 <= mos2_p16.peak_bytes <= 65e9
+    mos2_p1 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
-        mesh_shape=(2, 2), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        mesh_shape=(1, 1), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
         backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
-    assert mos2_p4.min_square_p == 9
-    warn_p4 = mp.memory_plan_warning(mos2_p4)
-    assert warn_p4 is not None and "P = 9" in (warn_p4.fix or "")
+    assert mos2_p1.min_square_p == 4
+    warn_p1 = mp.memory_plan_warning(mos2_p1)
+    assert warn_p1 is not None and "P = 4" in (warn_p1.fix or "")
     cri3_t2r = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=9, nb_sigma=144, nb_chi=3009, n_mu=11424, nspinor=2,
         mesh_shape=(2, 2), budget_bytes=49.01e9, limit_bytes=60.18e9, total_bytes=68.70e9,

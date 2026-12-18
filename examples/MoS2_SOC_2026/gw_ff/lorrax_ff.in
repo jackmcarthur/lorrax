@@ -3,9 +3,13 @@
 
 [system]
 wfn_file           = "../WFN.h5"
-pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements
+pseudo_dir         = ".."                   # UPFs needed for kinetic, ionic, and dipole matrix elements (symlinks fine)
 coulomb_truncation = "slab"
 kgrid              = [6, 6, 1]
+
+[qe2wfn]                                    # optional: faster, simpler alternative to pw2bgw.x + wfn2hdf.x
+save_dir = "../MoS2.save"                   # omit if converting with standard pw2bgw.x + wfn2hdf.x
+out      = "../WFN.h5"
 
 [gw]
 calculation          = "g0w0"

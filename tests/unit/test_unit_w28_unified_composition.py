@@ -949,6 +949,7 @@ def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
     from file_io._slab_io_contig import (
         commit_posix_h5_file,
         create_contiguous_3d_dataset_early_alloc,
+        create_contiguous_datasets_early_alloc,
     )
 
     mesh = _mesh4()
@@ -995,23 +996,43 @@ def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
         assert int(f["W0_qmunu"].attrs["version"]) == 2
         assert str(f["W0_qmunu"].attrs["tag"]) == "reused"
 
-    # 3) Shape mismatch cleanly replaces the dataset
-    off3 = create_contiguous_3d_dataset_early_alloc(
-        h5_path, "W0_qmunu", shape=(6, 32, 32), dtype=np.complex128,
-        attrs={"version": 3}, mesh=mesh,
-    )
+    # 3) Wave 36 safety contract: shape mismatch refuses to delete existing data by default
+    #    (overwrite_mismatch=False), and replaces cleanly only when overwrite_mismatch=True.
+    with pytest.raises(ValueError, match="refusing to delete existing data"):
+        create_contiguous_3d_dataset_early_alloc(
+            h5_path, "W0_qmunu", shape=(6, 32, 32), dtype=np.complex128,
+            attrs={"version": 3}, mesh=mesh,
+        )
+    with h5py.File(h5_path, "r") as f:
+        assert tuple(f["W0_qmunu"].shape) == (5, 32, 32)
+    off3 = create_contiguous_datasets_early_alloc(
+        h5_path, {"W0_qmunu": ((6, 32, 32), np.complex128)},
+        attrs_by_name={"W0_qmunu": {"version": 3}}, mesh=mesh,
+        mode="a", reuse_matching=True, overwrite_mismatch=True, require_committed=False,
+    )["W0_qmunu"]
     assert off3 >= 0
     with h5py.File(h5_path, "r") as f:
         assert tuple(f["W0_qmunu"].shape) == (6, 32, 32)
         assert int(f["W0_qmunu"].attrs["version"]) == 3
 
-    # 4) Pre-existing chunked dataset is NOT reused; replaced with raw contiguous dataset
+    # 4) Pre-existing chunked dataset is NOT silently deleted (default refuses; allow_non_contig
+    #    signals -1 PHDF5 fallback; explicit overwrite_mismatch=True replaces with raw contiguous).
     chunk_path = str(tmp_path / "w0_chunked.h5")
     with h5py.File(chunk_path, "w") as f:
         f.create_dataset("W0_qmunu", shape=(5, 16, 16), dtype=np.complex128, chunks=(1, 16, 16))
-    off4 = create_contiguous_3d_dataset_early_alloc(
-        chunk_path, "W0_qmunu", shape=(5, 16, 16), dtype=np.complex128, mesh=mesh,
-    )
+    with pytest.raises(ValueError, match="non-contiguous/filtered storage; refusing to delete"):
+        create_contiguous_3d_dataset_early_alloc(
+            chunk_path, "W0_qmunu", shape=(5, 16, 16), dtype=np.complex128, mesh=mesh,
+        )
+    off_nc = create_contiguous_datasets_early_alloc(
+        chunk_path, {"W0_qmunu": ((5, 16, 16), np.complex128)}, mesh=mesh,
+        mode="a", reuse_matching=True, allow_non_contig=True, require_committed=False,
+    )["W0_qmunu"]
+    assert off_nc == -1
+    off4 = create_contiguous_datasets_early_alloc(
+        chunk_path, {"W0_qmunu": ((5, 16, 16), np.complex128)}, mesh=mesh,
+        mode="a", reuse_matching=True, overwrite_mismatch=True, require_committed=False,
+    )["W0_qmunu"]
     assert off4 >= 0
     with h5py.File(chunk_path, "r") as f:
         assert f["W0_qmunu"].chunks is None

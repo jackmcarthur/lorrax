@@ -805,7 +805,8 @@ def test_degen_average_occ_kn_galerkin_2d_sharding_and_restart_io(mesh2x2, mesh1
     blk = wf.gather(head_band_block(A_s, nb_head=5, mesh=mesh2x2, nb_outer=8))
     np.testing.assert_allclose(blk[:, :5, :5], A_h[:, :5, :5], atol=1e-15); assert np.max(np.abs(blk[:, 5:, :])) == 0.0
     S_ss = np.stack([x @ x.conj().T + 0.5 * np.eye(6) for x in wf.cgrand(rng, 2, 6, 6)]); S_cr = wf.cgrand(rng, 2, 6, 8)
-    Tx, Ty, _, _ = build_transfer(wf.put(S_ss, mesh2x2, P(None, "x", "y")), wf.put(S_cr, mesh2x2, P(None, "x", "y")), mesh2x2, rcond=1e-4, announce=False)
+    with patch("common.gpu_utils.shared_device_room", return_value=1 << 30):
+        Tx, Ty, _, _ = build_transfer(wf.put(S_ss, mesh2x2, P(None, "x", "y")), wf.put(S_cr, mesh2x2, P(None, "x", "y")), mesh2x2, rcond=1e-4, announce=False)
     Tref = np.stack([np.linalg.solve(S_ss[q], S_cr[q]) for q in range(2)])
     np.testing.assert_allclose(wf.gather(Tx), Tref, atol=1e-12); np.testing.assert_allclose(wf.gather(Ty), Tref, atol=1e-12)
 
@@ -2033,10 +2034,11 @@ def test_w17_tangential_directions_act_collapse_and_fused_selection(mesh2x2, mon
     )
     assert len(futs) == 2 and all(f.result() is not None for f in futs)
 
-    # 2e. _rsvd_batch_kernel deduplicates unused (cap, tau, multiplet_tol)
+    # 2e. _rsvd_batch_kernel deduplicates unused (tau, multiplet_tol) and specializes on k_cert=min(cap, ell-1)
     fn1 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-3, multiplet_tol=1e-6)
-    fn2 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=8, tau=1e-4, multiplet_tol=1e-5)
-    assert fn1 is fn2
+    fn2 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-4, multiplet_tol=1e-5)
+    fn3 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=8, tau=1e-4, multiplet_tol=1e-5)
+    assert fn1 is fn2 and fn3 is not fn1
 
     # 2f. Self-certified rSVD preserves complex-symmetric Takagi conjugate-port closure
     #     span(W V) == span(conj(V)) to < 1e-12 even on slowly decaying spectra.

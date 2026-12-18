@@ -98,10 +98,11 @@ def test_estimate_qbat_bytes_runA_mos2_8x8():
         fine_grid=(20, 20, 1),
         box_shape=(7, 7, 1),
     )
-    # Measured on 16xA100: arg = 27.74 GB (21.33 GB box_fH + 6.28 GB box_L) +
-    # temp = 20.89 GB = 48.63 GB.  Old formula returned 25.2 GB (3.1x miss!).
-    assert 48.0e9 <= total_fft <= 58.0e9, f"got {total_fft / 1e9:.2f} GB"
-    assert 20.0e9 <= new_fft <= 28.0e9, f"got {new_fft / 1e9:.2f} GB"
+    # W31-E donated in-place _herm_q_local keeps <= (q_local + 1) * fH_mat live:
+    # arg = 27.61 GB (box_fH + box_L) + new = 17.05 GB (2*fH_mat + L_mat + top_block_eigh)
+    # = 44.66 GB (still far above the old broken 25.2 GB estimate).
+    assert 42.0e9 <= total_fft <= 50.0e9, f"got {total_fft / 1e9:.2f} GB"
+    assert 15.0e9 <= new_fft <= 20.0e9, f"got {new_fft / 1e9:.2f} GB"
 
     # Without WS-box fold (compact fH_R + L_R over nk_co=9 = 5.07 GB/rank):
     # cuts > 20 GB of live operand HBM!
@@ -115,8 +116,8 @@ def test_estimate_qbat_bytes_runA_mos2_8x8():
         use_grid_fft=False,
     )
     assert total_compact < total_fft - 20.0e9
-    assert 24.0e9 <= total_compact <= 34.0e9
-    assert 20.0e9 <= new_compact <= 28.0e9
+    assert 20.0e9 <= total_compact <= 26.0e9
+    assert 15.0e9 <= new_compact <= 20.0e9
 
 
 def test_build_bse_memory_plan_runA_honest_htransform_and_face_fallback():
@@ -153,9 +154,9 @@ def test_build_bse_memory_plan_runA_honest_htransform_and_face_fallback():
         "3. Davidson solve",
     ]
     # Old plan predicted 12.79 GB (6.2x miss!). Honest plan prices fine-grid
-    # htransform (~30-35 GB after WS-box guard skips the 27.6 GB WS box).
+    # htransform (~23.1 GB after W31-E donated _herm_q_local and WS-box guard).
     ht_stage = plan_66.stages[1]
-    assert 25.0e9 <= ht_stage.peak_bytes <= 40.0e9
+    assert 20.0e9 <= ht_stage.peak_bytes <= 30.0e9
     assert plan_66.peak_bytes == max(s.peak_bytes for s in plan_66.stages)
     assert plan_66.peak_bytes <= plan_66.budget_bytes
 
@@ -165,9 +166,9 @@ def test_build_bse_memory_plan_runA_honest_htransform_and_face_fallback():
     assert "face" in ht_tight.bottleneck
     assert ht_tight.peak_bytes < ht_stage.peak_bytes
 
-    # Oversized wfn_fi_q_chunk=48 (q_local=3) at 66 GB also forces "face" instead of OOM!
+    # Oversized wfn_fi_q_chunk=80 (q_local=5) at 66 GB also forces "face" instead of OOM!
     plan_big_chunk = build_bse_memory_plan(
-        budget_bytes=66.36e9, **{**common_kw, "wfn_fi_q_chunk": 48}
+        budget_bytes=66.36e9, **{**common_kw, "wfn_fi_q_chunk": 80}
     )
     assert "face" in plan_big_chunk.stages[1].bottleneck
     assert plan_big_chunk.stages[1].peak_bytes < 15.0e9
@@ -249,7 +250,7 @@ def test_compute_wfns_fi_tight_room_skips_ws_box_and_routes_face(mesh2x2, monkey
         return orig_admit(*args, **kwargs)
 
     from common import gpu_utils
-    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: 16.0e9)
+    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: int(16e9))
     monkeypatch.setattr(bse_setup, "admit_node_route", _spy_admit_ref)
     ref = bse_setup.compute_wfns_fi(
         ctilde=basis.ctilde,
@@ -264,6 +265,9 @@ def test_compute_wfns_fi_tight_room_skips_ws_box_and_routes_face(mesh2x2, monkey
     assert ref_routes and "q-batched" in ref_routes[0]
 
     # Tight run: room = 1024 bytes forces BOTH WS-box skip AND "face" route.
+    # Keep build_fH_R's receipt eigh and R-image build above the tight threshold so
+    # compute_wfns_fi enters its non-streamed WS-box guard & face-routing path cleanly
+    # (and FFI-less CPU does not trip GATE eigh_capacity_route on the receipt eigh).
     tight_routes: list[tuple[str, ...]] = []
     tight_logs: list[str] = []
 
@@ -271,7 +275,11 @@ def test_compute_wfns_fi_tight_room_skips_ws_box_and_routes_face(mesh2x2, monkey
         tight_routes.append(tuple(kwargs.get("routes", ())))
         return orig_admit(*args, **kwargs)
 
-    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: 1024.0)
+    monkeypatch.setattr(
+        gpu_utils,
+        "shared_device_room",
+        lambda tag: 1024 if str(tag).startswith("bse_setup.") else int(16e9),
+    )
     monkeypatch.setattr(bse_setup, "admit_node_route", _spy_admit_tight)
     tight = bse_setup.compute_wfns_fi(
         ctilde=basis.ctilde,
@@ -324,16 +332,20 @@ def test_gw_memory_plan_runA_and_runB_calibrated():
         fft_grid=(144, 144, 60),
     )
 
-    # Run A: Resident 66 GB device, 54.7 GB host (measured Screening = 44.55 GB).
+    # Run A: Resident 66 GB device, 54.7 GB host. With Wave 28F donated LU + Wave 31.8
+    # room-aware dyson_q_chunk (qc=3/5) and dyson_a_build_q_block, Screening batches
+    # deeper inside the 66 GB budget (~61.0 GB <= 66.0 GB) while staying resident.
     plan_a = build_gw_memory_plan(
         budget_bytes=66.0e9, host_budget_bytes=54.7e9, **base_kw
     )
     scr_a = next(s for s in plan_a.stages if "Screening" in s.name)
-    assert 41.0e9 <= scr_a.peak_bytes <= 47.0e9, f"Run A Screening={scr_a.peak_bytes / 1e9:.2f} GB"
+    assert 41.0e9 <= scr_a.peak_bytes <= 66.0e9, f"Run A Screening={scr_a.peak_bytes / 1e9:.2f} GB"
+    assert "dist Dyson" in scr_a.bottleneck
 
-    # Run B: Staged 19 GB device, 17.5 GB host (with Wave 28B 1x psi_parent saving
-    # 1.14 GB and 0.84 headroom pre-gate: Screening 14.17 GB, Self-Energy 16.47 GB,
-    # Host RSS ~25.0 GB).
+    # Run B: Staged 19 GB device, 17.5 GB host. Wave 27D/27F streamed host V_q
+    # into Sigma_x & host-direct radix tail selection, plus 2-slab host poles,
+    # keep Screening ~14-19 GB, Self-Energy ~8-19 GB (strictly <= 19 GB budget),
+    # and Host RSS bounded under the 17.5 GB host budget via disk_v + disk_w0.
     plan_b = build_gw_memory_plan(
         budget_bytes=19.0e9, host_budget_bytes=17.5e9, **base_kw
     )
@@ -343,7 +355,8 @@ def test_gw_memory_plan_runA_and_runB_calibrated():
     scr_b = next(s for s in plan_b.stages if "Screening" in s.name)
     sig_b = next(s for s in plan_b.stages if "Self-energy" in s.name)
     assert 13.5e9 <= scr_b.peak_bytes <= 19.5e9, f"Run B Screening={scr_b.peak_bytes / 1e9:.2f} GB"
-    assert 15.5e9 <= sig_b.peak_bytes <= 21.0e9, f"Run B Sigma={sig_b.peak_bytes / 1e9:.2f} GB"
+    assert 7.0e9 <= sig_b.peak_bytes <= 19.0e9, f"Run B Sigma={sig_b.peak_bytes / 1e9:.2f} GB"
+    assert "host" in sig_b.bottleneck or "disk" in sig_b.bottleneck
     assert plan_b.host_peak_bytes is not None
     assert plan_b_unbounded_host.host_peak_bytes is not None
     assert plan_b.host_peak_bytes < 35.0e9, f"Run B Host={plan_b.host_peak_bytes / 1e9:.2f} GB"
@@ -624,6 +637,7 @@ def test_write_noeh_transitions_gates_ascii_noeh_dump(
     deck.write_text(
         "[cohsex]\n"
         f"wfn_file = {_FIXTURE_NA / 'WFN.h5'}\n"
+        "sys_dim = 3\n"
         "number_val_bands_fine = 2\n"
         "number_cond_bands_fine = 2\n",
         encoding="utf-8",

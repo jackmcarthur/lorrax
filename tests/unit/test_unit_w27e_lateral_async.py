@@ -500,10 +500,12 @@ def test_w27e_4_route_g_host_pipeline_threaded_h2d_parity_and_exception_cleanup(
         )
         main_tid = threading.get_ident()
         put_tids: set[int] = set()
+        put_names: set[str] = set()
         orig_put = pipe._put_chunk
 
         def _spy_put(*args, **kwargs):
             put_tids.add(threading.get_ident())
+            put_names.add(threading.current_thread().name)
             return orig_put(*args, **kwargs)
 
         monkeypatch.setattr(pipe, "_put_chunk", _spy_put)
@@ -512,25 +514,26 @@ def test_w27e_4_route_g_host_pipeline_threaded_h2d_parity_and_exception_cleanup(
         )
         assert pipe._active_executor is None
         first_exec = pipe._executor
-        assert first_exec is not None, "Expected persistent 1-thread executor to stay alive across batches"
-        assert any(t.name.startswith("route_g_h2d") and t.is_alive() for t in threading.enumerate())
-        assert len(put_tids) == 1 and main_tid not in put_tids, (
-            f"Expected dedicated 1-thread H2D producer off main thread; got {put_tids} vs main {main_tid}"
+        assert first_exec is not None, "Expected persistent FIFO SerialLane to stay alive across batches"
+        assert any(t.name.startswith("lorrax-io-lane") and t.is_alive() for t in threading.enumerate())
+        assert put_tids and main_tid not in put_tids, (
+            f"Expected off-main-thread H2D producer on shared IO lane; got {put_tids} vs main {main_tid}"
         )
+        assert all(n.startswith("lorrax-io-lane") for n in put_names), f"unexpected worker threads: {put_names}"
 
-        # Second batch must reuse the exact same persistent executor and worker thread.
+        # Second batch must reuse the exact same persistent SerialLane without spawning bespoke threads.
         out_pipe_2 = pipe.run_batch(
             p_host.host_tiles, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf, lt,
         )
         assert pipe._active_executor is None
         assert pipe._executor is first_exec
-        assert len(put_tids) == 1
+        assert main_tid not in put_tids
         np.testing.assert_array_equal(np.asarray(out_pipe_2[0]), np.asarray(out_pipe[0]))
 
-        # Closing the pipeline tears down the persistent route_g_h2d worker thread cleanly.
+        # Closing the pipeline drains & clears the SerialLane cleanly.
         pipe.close()
         assert pipe._executor is None
-        assert not any(t.name.startswith("route_g_h2d") and t.is_alive() for t in threading.enumerate())
+        assert not first_exec._running and not first_exec._queue
 
         ref_k = zmb.make_route_g_kernel(
             mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=2, b=int(mb.b),

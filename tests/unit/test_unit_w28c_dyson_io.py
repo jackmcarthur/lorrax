@@ -46,6 +46,15 @@ from tests.unit.test_unit_w24_host_staged_screening import (  # noqa: E402
 from tests.unit.test_unit_w25_host_ram_and_rocm import _write_v_qmunu_h5  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _clean_memory_budget(monkeypatch):
+    """Pin a stable CPU device budget so WSL MemAvailable jitter cannot flip chi0 axis->face mid-test."""
+    from lxkit import memory
+
+    monkeypatch.setattr(memory, "_RUN", dict(memory._RUN))
+    memory.set_budget(4 << 30)
+
+
 # ---------------------------------------------------------------------------
 # 1. Decoupled solve_lu block sizing, workspace accounting, and <1e-13 parity
 # ---------------------------------------------------------------------------

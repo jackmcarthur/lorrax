@@ -1782,7 +1782,7 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 mesh_xy, 1, int(chi0_q.shape[1]), int(n_logical), mode="local")
             b_q_loc = 1
             ranks_loc = int(mesh_xy.size)
-            if v_slice_fn is None and ranks_loc > 1 and nq_arg >= ranks_loc:
+            if v_slice_fn is None and not (write_output and async_writer is not None) and ranks_loc > 1 and nq_arg >= ranks_loc:
                 _r_loc = _lx_mem.room_or_none(bucketed=True)
                 if _r_loc is None:
                     try:

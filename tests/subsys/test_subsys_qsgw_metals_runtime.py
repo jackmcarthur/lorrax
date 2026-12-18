@@ -221,25 +221,32 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
 
     # 3. response_bank local-batch Dyson/slope/moments (zero all-gather) + tangential_reduction zero face_matmul
     rng = np.random.default_rng(17)
-    with monkeypatch.context() as mp:
-        mp.setattr(resolver, "mesh_platform", lambda _m: "ROCM")
-        mp.setattr(od, "mesh_platform", lambda _m: "ROCM")
-        memory.set_budget(128 << 20); pm.reset_routing_decisions()
-        led = SimpleNamespace(live_stages=(), cap=64 << 20, at_phase=lambda: None)
-        led.room_bytes_per_rank = lambda concurrent_with=(): led.cap
-        h = np.broadcast_to(np.diag(1.0 + 0.1 * np.arange(8)), (3, 8, 8)).astype(np.complex128).copy()
-        chi, dchi = wf.cgrand(rng, 3, 8, 8) * 0.04, wf.cgrand(rng, 3, 8, 8) * 0.03
-        H, C, D = (wf.put(a, mesh2x2, P(None, "x", "y")) for a in (h, chi, dchi))
-        built = rb._response_programs(mesh2x2, 8, "distributed", "auto", 0.25, False, None)
-        dys, mom, _ = built.bind(led); slp = built.bind_slope(led)
-        p_d = dys.value.resolve(H, C); ex_d = p_d.lower(H, C).compile()
-        assert isinstance(p_d, rb._LocalDysonVariant) and "all-gather" not in ex_d.as_text() and "all-to-all" in ex_d.as_text()
-        wc_g = p_d.finish((H, C), ex_d(H, C)); x_ = 0.25 * (h @ chi @ h); wc_r = h @ np.linalg.solve(np.eye(8)[None] - x_, x_) @ h
-        np.testing.assert_allclose(wf.gather(wc_g), wc_r, rtol=1e-12, atol=1e-13)
-        p_s = slp.resolve(H, wc_g, D); ex_s = p_s.lower(H, wc_g, D).compile()
-        assert "all-gather" not in ex_s.as_text()
-        np.testing.assert_allclose(wf.gather(p_s.finish((H, wc_g, D), ex_s(H, wc_g, D))), (wc_r + h @ h) @ (0.25 * dchi) @ (wc_r + h @ h), rtol=1e-12, atol=1e-13)
-        led.cap = 0; assert not isinstance(mom.resolve(H, C, D), rb._LocalDysonVariant)
+    _saved_run, _saved_hook = dict(memory._RUN), dict(memory._HOOK)
+    try:
+        with monkeypatch.context() as mp:
+            # Patch mesh_ffi_platform (not resolver.mesh_platform) so any lazily imported
+            # distrib_la module (e.g. _panel_matmul) binds the real mesh_platform function
+            # and never retains a stale ROCM lambda after this context exits.
+            mp.setattr(resolver, "mesh_ffi_platform", lambda _m, _tab=None: "ROCM")
+            memory.set_budget(128 << 20); pm.reset_routing_decisions()
+            led = SimpleNamespace(live_stages=(), cap=64 << 20, at_phase=lambda: None)
+            led.room_bytes_per_rank = lambda concurrent_with=(): led.cap
+            h = np.broadcast_to(np.diag(1.0 + 0.1 * np.arange(8)), (3, 8, 8)).astype(np.complex128).copy()
+            chi, dchi = wf.cgrand(rng, 3, 8, 8) * 0.04, wf.cgrand(rng, 3, 8, 8) * 0.03
+            H, C, D = (wf.put(a, mesh2x2, P(None, "x", "y")) for a in (h, chi, dchi))
+            built = rb._response_programs(mesh2x2, 8, "distributed", "auto", 0.25, False, None)
+            dys, mom, _ = built.bind(led); slp = built.bind_slope(led)
+            p_d = dys.value.resolve(H, C); ex_d = p_d.lower(H, C).compile()
+            assert isinstance(p_d, rb._LocalDysonVariant) and "all-gather" not in ex_d.as_text() and "all-to-all" in ex_d.as_text()
+            wc_g = p_d.finish((H, C), ex_d(H, C)); x_ = 0.25 * (h @ chi @ h); wc_r = h @ np.linalg.solve(np.eye(8)[None] - x_, x_) @ h
+            np.testing.assert_allclose(wf.gather(wc_g), wc_r, rtol=1e-12, atol=1e-13)
+            p_s = slp.resolve(H, wc_g, D); ex_s = p_s.lower(H, wc_g, D).compile()
+            assert "all-gather" not in ex_s.as_text()
+            np.testing.assert_allclose(wf.gather(p_s.finish((H, wc_g, D), ex_s(H, wc_g, D))), (wc_r + h @ h) @ (0.25 * dchi) @ (wc_r + h @ h), rtol=1e-12, atol=1e-13)
+            led.cap = 0; assert not isinstance(mom.resolve(H, C, D), rb._LocalDysonVariant)
+    finally:
+        memory._RUN.clear(); memory._RUN.update(_saved_run)
+        memory._HOOK.clear(); memory._HOOK.update(_saved_hook)
 
     # Even tangential reduction zero face_matmul
     a_ev = wf.cgrand(rng, 3, 24, 24)
@@ -272,7 +279,7 @@ def test_byte_driven_routing_local_batch_qp_fastpath_qc_tables_and_pruning(mesh2
     assert _qp_calls[0] == 1
     np.testing.assert_allclose(Eg, np.linalg.eigvalsh(0.5 * ((kin + sig) + (kin + sig).conj().transpose(0, 2, 1))), rtol=1e-13, atol=1e-13)
     l_si, r_si = pr.memory_budget_table_lines(nk=64, nq_irr=10, nb_sigma=16, nb_chi=200, n_mu=1104, nspinor=2, mesh_shape=(2, 2), budget_bytes=31.58 * (1 << 30), platform="CUDA", ngkmax=4000)
-    l_10k, r_10k = pr.memory_budget_table_lines(nk=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=12000, nspinor=2, mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), platform="ROCM", ngkmax=20000)
+    l_10k, r_10k = pr.memory_budget_table_lines(nk=64, nq_irr=16, nb_sigma=512, nb_chi=10000, n_mu=20000, nspinor=2, mesh_shape=(4, 4), budget_bytes=31.58 * (1 << 30), platform="ROCM", ngkmax=20000)
     assert all(len(ln) <= WIDTH for ln in l_si + l_10k) and all(r["route"] in ("local-batch", "replicated") for r in r_si) and all(r["route"] == "distributed-face" for r in r_10k)
     assert not (REPO_ROOT / "src/file_io/host_tile_store.py").exists() and callable(file_io.read_bgw_vcoul) and hasattr(head_correction, "_fold_photon_q0_from_yw") and not hasattr(head_correction, "_fold_photon_q0_response")
     assert hasattr(minimax, "serve") and not hasattr(minimax, "response_bank_rule")
@@ -363,13 +370,15 @@ def test_multinode_cache_readiness_stamp_budget_forwarding_and_sync_guards(mesh2
     with patch("vcoul.build_miniBZ_dq_cart", side_effect=AssertionError("cache miss")):
         assert v_q_g_flat._cached_v_head_miniBZ_fn_3d((4, 4, 4), bvec, 180.5, sys_dim=3) is cfn
     # _flush_zeta_files_if_disk skips os.sync & in-memory zeta
+    from common import collectives as _coll
     dz = tmp_path / "zeta_q.h5"; dz.write_bytes(b"x")
-    with patch.object(os, "sync", side_effect=AssertionError("os.sync forbidden")), patch.object(os, "fsync") as fm, patch.object(gw_init, "barrier") as bm:
+    with patch.object(os, "sync", side_effect=AssertionError("os.sync forbidden")), patch.object(os, "fsync") as fm, patch.object(_coll, "rank0_transaction", wraps=_coll.rank0_transaction) as txm:
         gw_init._flush_zeta_files_if_disk(SimpleNamespace(contract_v=lambda *a, **k: None), SimpleNamespace(bispinor=False))
-        assert fm.call_count == 0 and bm.call_count == 0
+        assert fm.call_count == 0 and txm.call_count == 0
         gw_init._flush_zeta_files_if_disk(str(dz), SimpleNamespace(bispinor=False))
-        assert fm.call_count == 1 and bm.call_count == 1
+        assert fm.call_count == 1 and txm.call_count == 1
     assert "os.sync(" not in (REPO_ROOT / "src/gw/gw_init.py").read_text()
+    assert "os.sync(" not in (REPO_ROOT / "src/gw/gw_init_vcoul.py").read_text()
     # stage_sync default False
     saved_ss = timing._STAGE_SYNC
     try:
@@ -521,7 +530,7 @@ def test_qsgw_eigensolve_reuse_anderson_fixed_shape_sc_hold_and_fused_sanity(mes
     assert H0.sharding == face_sh and sc_iteration._exact_real_diag_check(H0)[0] is True
     H_tgt = wf.put(_rand_herm(rng, nk, nb, 0.15), mesh2x2, P(None, "x", "y"))
     part = sc_iteration.BandPartition.all_protected(nb)
-    inps = SimpleNamespace(mesh_xy=mesh2x2, meta=SimpleNamespace(nelec=4), config=SimpleNamespace(sc=SimpleNamespace(eigh="native", dump_dir=None), density_self_consistent=False), kstar=None, kin_ion_dft=H0, input_dir="/tmp/w9_u", fixed_quadrature_session={}, print_fn=lambda *a, **k: None, record_fn=None, initial_state_role="dft_seed", band_slices=SimpleNamespace(sigma=slice(0, nb)))
+    inps = SimpleNamespace(mesh_xy=mesh2x2, meta=SimpleNamespace(nelec=4), config=SimpleNamespace(sc=SimpleNamespace(eigh="native", dump_dir=None), density_self_consistent=False), kstar=None, kin_ion_dft=H0, V_q=None, input_dir="/tmp/w9_u", fixed_quadrature_session={}, print_fn=lambda *a, **k: None, record_fn=None, initial_state_role="dft_seed", band_slices=SimpleNamespace(sigma=slice(0, nb)))
     real_eigh, real_prn = qsgw_density.distributed_eigh_bands, sc_iteration._protected_residual_norms
     per_map, cur_cnt, in_rn = [], [0], [False]
     def c_eigh(H_, *a, **k):

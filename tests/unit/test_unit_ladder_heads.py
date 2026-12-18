@@ -910,7 +910,9 @@ def test_head_reuses_micro_samples_and_refuses_off_policy():
 def test_temporary_operator_digest_does_not_retain_static_rung():
     import gc
     import weakref
-    ns = dict(np=np, hashlib=hashlib, _OPERATOR_DIGESTS={},
+    class _JaxArray:
+        pass
+    ns = dict(np=np, hashlib=hashlib, jax=NS(Array=_JaxArray), _OPERATOR_DIGESTS={},
               _operator_digest_program=lambda _mesh, _shape: lambda value: np.array([np.sum(value), 0]))
     _definitions("src/gw/response_bank.py", {"operator_digest"}, ns)
     operator = np.eye(2)[None]
@@ -944,11 +946,13 @@ def test_registered_restart_publishes_current_head_through_common_receipt_owner(
         calls.append((Path(path), stage))
         return write()
     handle = dict(path=str(model), identity=identity, digest='same-body')
+    from file_io.tangential_store import atomic_write_text
     modules = {
         'gw_config': NS(uses_full_bispinor_tangential=lambda _c: False,
                         HeadCorrection=enums['HeadCorrection']),
         'ppm_pipeline': NS(observing_window_source=lambda: False,publish_window_source=None),
-        'file_io.tangential_store': NS(initialize_tangential_bank=None),
+        'file_io.tangential_store': NS(initialize_tangential_bank=None,
+                                       atomic_write_text=atomic_write_text),
         'file_io.tagged_arrays': NS(register_tangential_restart_member=None),
         'tangential_recipe': NS(tangential_restart_handle=lambda *a, **k: handle),
         'tangential_constructor': NS(construct_tangential_poles=None),

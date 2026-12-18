@@ -637,6 +637,7 @@ class ZetaLoader:
         q: QSpec = "ibz",
         mu: Sequence[int] | tuple[int, int] | slice | None = None,
         sharding: P | None = None,
+        allow_pad: bool = False,
     ) -> jax.Array:
         """Read a ζ window.  ``(Q, μ, ngkmax)`` complex128, G-flat only.
 
@@ -690,7 +691,7 @@ class ZetaLoader:
         # so at ``mesh=None`` a strided μ slice reported the TRANSPORT
         # refusal instead of the stride — found by the suite's own
         # documents-current-behaviour cell, which now pins this order.
-        mu_lo, mu_hi = self._resolve_mu(mu)
+        mu_lo, mu_hi = self._resolve_mu(mu, allow_pad=allow_pad)
         mu_count = mu_hi - mu_lo
 
         _ = self.slab_io  # refuse now, naming header-only vs closed
@@ -738,7 +739,7 @@ class ZetaLoader:
                 f"min={int(arr.min())}, max={int(arr.max())}")
         return arr, False
 
-    def _resolve_mu(self, mu) -> tuple[int, int]:
+    def _resolve_mu(self, mu, *, allow_pad: bool = False) -> tuple[int, int]:
         # μ extent on disk: r-space layout puts μ at axis 2,
         # G-flat layout puts μ at axis 1; both use ``self.n_rmu_disk``
         # which is set layout-aware in __init__.
@@ -753,7 +754,11 @@ class ZetaLoader:
         else:
             lo, hi = mu
             lo, hi = int(lo), int(hi)
-        if not (0 <= lo < hi <= n_rmu_disk):
+        if allow_pad:
+            if not (0 <= lo < hi):
+                raise ValueError(
+                    f"mu range ({lo}, {hi}) must satisfy 0 <= mu_lo < mu_hi")
+        elif not (0 <= lo < hi <= n_rmu_disk):
             raise ValueError(
                 f"mu range ({lo}, {hi}) must satisfy 0 <= mu_lo < mu_hi <= {n_rmu_disk}")
         return lo, hi

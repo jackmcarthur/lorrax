@@ -5,7 +5,7 @@ Optional Perlmutter GPU build of Quantum ESPRESSO 7.6 (`louiegroup_qe7.6_env`, `
 
 Standard QE workflows for BGW work perfectly well with LORRAX. For Perlmutter GPU users (`m4598`), we also provide an improved GPU module (`louiegroup_qe7.6_env`) that uses NVIDIA `cuSOLVERMp` routines to accelerate large-band NSCF calculations, fixes several GPU exact-exchange (EXX) bottlenecks and bugs, and fixes a bug in QE's noncollinear SOC GGA path that caused very slow SCF convergence.
 
-Because LORRAX recommends exact bands with `band_extrapolation = true` rather than stochastic pseudobands ([For BerkeleyGW users](berkeleygw-users.md#concepts)), fast large-band NSCF is especially valuable on large supercells. After `pw.x`, use [`lorrax qe2wfn`](../utilities/qe2wfn.md) instead of `pw2bgw.x`: it converts QE wavefunctions much faster and automatically stripes `WFN.h5` for parallel GW I/O.
+Because LORRAX recommends exact bands with `band_extrapolation = true` rather than stochastic pseudobands ([For BerkeleyGW users](berkeleygw-users.md#concepts)), fast large-band NSCF is especially valuable on large supercells. After `pw.x`, standard `pw2bgw.x` + `wfn2hdf.x` works as usual, or you can use the optional [`lorrax qe2wfn`](../utilities/qe2wfn.md) utility—a faster, simpler single-step alternative that converts `prefix.save/` directly to `WFN.h5` and automatically stripes `WFN.h5` for parallel GW I/O.
 
 ## Measured Perlmutter speedups {: #benchmarks }
 
@@ -146,8 +146,8 @@ On insulators (`occupations = 'fixed'`) with `-nb 1`, occupied-only `exxbuff` bu
 
 - **Use `K_POINTS automatic` for SCF and NSCF (no `kgrid.x`):** Unlike BerkeleyGW, LORRAX uses full spatial and time-reversal symmetry natively. Using an unshifted `K_POINTS automatic` grid with symmetries on (never `nosym`, `noinv`, or `no_t_rev`) is faster—up to 2× fewer IBZ $\bk$-points—and avoids symmetry mismatches.
 - **One coarse NSCF only:** No `WFNq`, `WFN_fi`, `vxc.dat`, `kih.dat`, or `RHO` runs are needed; keep $\ge 1$ spare band above LORRAX's `number_bands` so the cutoff never splits a degenerate multiplet.
-- **Norm-conserving UPFs (e.g. PseudoDojo) + `data-file-schema.xml`:** Use norm-conserving UPF v2 pseudopotentials only (no USPP or PAW) and keep both the exact `*.upf` files and `data-file-schema.xml` (copied automatically by `lorrax qe2wfn`) accessible to LORRAX.
-- **Magnets and metals:** Run magnetic systems as noncollinear spinors (`noncolin = .true.`, since collinear `nspin = 2` is not yet supported), and use Fermi–Dirac smearing (`smearing = 'fd'`) on metals.
+- **Norm-conserving UPFs (e.g. PseudoDojo) + `data-file-schema.xml`:** Use norm-conserving UPF v2 pseudopotentials only (no USPP or PAW) and keep both the exact `*.upf` files (copies or symlinks) and `data-file-schema.xml` (copied automatically by optional `lorrax qe2wfn`, or copy/symlink it from `prefix.save/` when using `pw2bgw.x`) accessible to LORRAX.
+- **Magnets and metals:** Run magnetic systems as noncollinear spinors (`noncolin = .true.`, since collinear `nspin = 2` is unsupported), and use Fermi–Dirac smearing (`smearing = 'fd'`) on metals.
 
 ## Caveats {: #fixes }
 

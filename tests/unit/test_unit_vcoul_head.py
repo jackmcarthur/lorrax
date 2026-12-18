@@ -139,12 +139,20 @@ def test_slab2d_metallic_gate_and_hl_head_3d_guard():
             extra_chi_rows=[lambda q: np.zeros(q.shape[0])],
         )
 
-    # HL-PPM head guard: 2D slab must fail with GATE hl_head_3d_only.
-    with pytest.raises(ValueError, match="GATE hl_head_3d_only"):
+    # HL-PPM head guards: bare 2D call without geometry asks for slab geometry; 0D refused cleanly.
+    with pytest.raises(ValueError, match="GATE hl_head_2d_needs_geometry"):
         fit_head_hl_analytic(vc0=10.0, wcoul0_static=2.0, omega_p_sq_ry=1.0, sys_dim=2)
     sample_2d = HeadSample(vc0=10.0, wcoul0=2.0, source="test", omega=0.0j, sys_dim=2)
-    with pytest.raises(ValueError, match="GATE hl_head_3d_only"):
+    with pytest.raises(ValueError, match="GATE hl_head_2d_needs_geometry"):
         fit_head_hl_analytic_from_sample(sample_2d, omega_p_sq_ry=1.0)
+    # 2D slab HL-PPM head with geometry and kgrid succeeds cleanly!
+    hl_2d = fit_head_hl_analytic_from_sample(
+        sample_2d, omega_p_sq_ry=1.0, geometry=geom, kgrid=(4, 4, 1),
+    )
+    assert hl_2d.omega_h > 0.0 and hl_2d.R_h > 0.0 and hl_2d.wc_head_0 < 0.0
+    # 0D box has no macroscopic head -> refused.
+    with pytest.raises(ValueError, match="GATE hl_head_dim_unsupported"):
+        fit_head_hl_analytic(vc0=10.0, wcoul0_static=2.0, omega_p_sq_ry=1.0, sys_dim=0)
     with pytest.raises(ValueError, match="GATE hl_head_omega_p_invalid"):
         fit_head_hl_analytic(vc0=10.0, wcoul0_static=2.0, omega_p_sq_ry=0.0, sys_dim=3)
     with pytest.raises(ValueError, match="GATE hl_head_antiscreened"):

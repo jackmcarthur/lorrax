@@ -777,7 +777,14 @@ def test_p3_class2_1r_stream_build_and_fourier_bit_exact_parity(
             kgrid_co=kgrid, q_list=q_ex, band_window_fi=(0, 5), mesh_xy=mesh2x2,
             batch_size=4, return_coeffs=True,
         )
-        monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: 1024)
+        # Keep tight 1 KiB room on R-image / WS-table / bse_setup / orbital routing
+        # to force Tier-2 1-R streaming, while leaving room for the tiny 8x8 diagnostic
+        # receipt eigh on FFI-less CPU (where ScaLAPACK is absent and route (c) must fit).
+        monkeypatch.setattr(
+            gpu_utils,
+            "shared_device_room",
+            lambda tag: int(16e9) if "receipt eigh" in str(tag) else 1024,
+        )
         out_t2 = bse_setup.compute_wfns_fi(
             ctilde=basis.ctilde, B_at_mu=basis.basis_at_nodes, enk_sigma=energies.T,
             kgrid_co=kgrid, q_list=q_ex, band_window_fi=(0, 5), mesh_xy=mesh2x2,

@@ -64,7 +64,7 @@ the production defaults: 21 driver stages, 84 rank records at P4. Each stage
 is checked on its outputs (eqp columns, the numeric members of the h5 files it
 writes, eigenvalue tables) against the stored
 references in `tests/hsuite/reference/`, and every rank log is scanned for
-failure signatures. [`tests/hsuite/README.md`](../tests/hsuite/README.md) owns
+failure signatures. `tests/hsuite/README.md` owns
 the fixture, the coverage table and the tolerances.
 
 ```bash
@@ -82,7 +82,7 @@ nothing in the source tree, so it also runs from a read-only install. Its run
 directories (about 25 MB each, kept) are under `$SCRATCH/.cache/lorrax/hsuite`,
 or `~/.cache/lorrax/hsuite` where the site defines no `SCRATCH`. Its compile
 cache is the runtime's own, and `HSUITE_CACHE_DIR` moves it. The suite's
-[README](../tests/hsuite/README.md#wall-time-and-caches) says what a warm run
+`tests/hsuite/README.md` (§Wall time and caches) says what a warm run
 needs and how `summary.json` splits each stage's wall; where that wall goes is
 [compilation §4](architecture/compilation.md#4-where-the-time-goes).
 
@@ -102,7 +102,7 @@ change:
   default `pytest` (`norecursedirs`). Run periodically after LA, `SlabIO`/spill,
   tiling, planner, or memory changes — not on every commit — to catch numerical
   edge cases and HBM/latency/compile creep (`WARN` / `FAIL` against locked
-  baselines). Owner page: [`tests/stress/README.md`](../tests/stress/README.md).
+  baselines). Owner page: `tests/stress/README.md`.
 - **A small unit layer**, `tests/{unit,subsys,gates}/`: only checks the hsuite cannot
   reach, each one protecting a physical or contractual invariant: an exact
   identity against an independent reference, a refusal that must fire, two

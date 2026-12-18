@@ -12,7 +12,7 @@ LORRAX computes quasiparticle energies ($G_0W_0$, QSGW, and vertex-corrected $W$
 
 <div class="stages" markdown>
 
-1. **[`lorrax qe2wfn`](utilities/qe2wfn.md)** — Converts QE `prefix.save/` to `WFN.h5` and `data-file-schema.xml` (login node).
+1. **[`lorrax qe2wfn`](utilities/qe2wfn.md)** — Faster, simpler alternative to `pw2bgw.x` + `wfn2hdf.x`; converts QE `prefix.save/` to `WFN.h5` and `data-file-schema.xml` (login node).
 2. **[`lorrax gw`](drivers/gw/index.md)** — Auto-builds `interp_points.dat` and `onebody.h5` (`restart = "do_preprocessing"`), then computes $V_\bq$, $W_\bq$, $\Sigma(\omega)$, and QP states (`eqp0.dat`, `eqp1.dat`, `sigma_mnk.h5`, `tmp/interactions.h5`).
 3. **[`lorrax bands`](utilities/bands.md)** — Interpolates DFT or GW bands (including rotated QSGW states) via the H-transform.
 4. **[`lorrax downfold`](utilities/downfold.md)** — Compresses static $V_\bq$ and $W_\bq(0)$ from the large GW basis onto the smaller BSE band window so large fine-grid BSEs run with low memory (`downfold/tmp/interactions.h5`, `downfold/lorrax.in`).

@@ -2015,7 +2015,7 @@ def test_w24h_5_slice_1q_axis0_single_compile_and_ppm_sigma_guards_p4(monkeypatc
             host_staged=True,
         )
         collectives.release_q_slice(ppm_missing_om.Omega_q, 0, 1)
-        with pytest.raises(RuntimeError, match="Omega_q QHostSpill slot q=0"):
+        with pytest.raises(RuntimeError, match="QHostSpill slot q=0"):
             compute_sigma_c_ppm_omega_grid(
                 wfns, ppm_missing_om, meta, mesh,
                 ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
@@ -2036,7 +2036,7 @@ def test_w24h_5_slice_1q_axis0_single_compile_and_ppm_sigma_guards_p4(monkeypatc
             host_staged=True,
         )
         collectives.release_q_slice(ppm_missing_b.B_q, 0, 1)
-        with pytest.raises(RuntimeError, match="B_q QHostSpill slot q=0"):
+        with pytest.raises(RuntimeError, match="QHostSpill slot q=0"):
             compute_sigma_c_ppm_omega_grid(
                 wfns, ppm_missing_b, meta, mesh,
                 ppm_cfg=cfg_zero.ppm, sigma_cfg=cfg_zero.sigma, mpa_cfg=cfg_zero.mpa,

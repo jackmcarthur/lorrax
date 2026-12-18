@@ -41,7 +41,7 @@ with gradients kept on the density sphere $|G|^2 \le E_\mathrm{rho}$.
 
 - **Patched `jax_xc`.** `psp.xc` imports `jax_xc` for PBE. The sealed runtime
   has no `jax_xc`, so `psp.run_dense_h` and `psp.run_nscf` need the
-  patched install of [`config/xc/README.md`](../../config/xc/README.md) on the
+  patched install of `config/xc/README.md` on the
   import path.
 - **Inputs.** The QE `.save` with `charge-density.hdf5`, the UPF files the QE
   run used, and the source `WFN.h5` of the same run.

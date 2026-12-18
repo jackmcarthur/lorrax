@@ -722,10 +722,11 @@ def test_w27c_cuda_lhs_scan_indices_avoid_hlo_evaluator_opt_barrier():
     assert "total, j, bounds = jax.lax.optimization_barrier(" in tau_src
     assert "jax.lax.scan(body, acc, out_idx_tbl" in tau_src
 
+    # W31-C unified _build_scalar_windowed_synthesis_tau into _build_scalar_synthesis_tau,
+    # delegating the output_blocks scan to ppm_tau_kernel._sigma_subtile_kernel (checked above).
     mpa_src = inspect.getsource(mpa_sigma._build_scalar_windowed_synthesis_tau)
-    assert "out_idx_tbl = jax.lax.optimization_barrier(\n                        jnp.arange(len(output_blocks)" in mpa_src
-    assert "total, j, bounds = jax.lax.optimization_barrier(" in mpa_src
-    assert "jax.lax.scan(_obody, acc, out_idx_tbl" in mpa_src
+    assert "jax.lax.scan(" not in mpa_src
+    assert "W_slab, Wt_slab = jax.lax.optimization_barrier((W_slab, Wt_slab))" in mpa_src
 
     pm_src = inspect.getsource(_panel_matmul)
     assert "panel_idx_tbl = lax.optimization_barrier(\n                jnp.arange(1, n_panel - 1" in pm_src

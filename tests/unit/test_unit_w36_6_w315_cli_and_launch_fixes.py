@@ -512,7 +512,7 @@ def test_lorrax_doctor_toml_kgrid_and_do_preprocessing(tmp_path, monkeypatch, ca
     rc = lxcli.main(["doctor", "--source-root", str(_REPO)])
     out = capsys.readouterr()
     assert rc == 0, f"doctor failed: stdout={out.out}\nstderr={out.err}"
-    assert "LORRAX doctor (v1.0.0)" in out.out
+    assert f"LORRAX doctor (v{lxcli._lorrax_version(_REPO)})" in out.out
     assert "INPUT_FILE WILL_BUILD role='ISDF centroids'" in out.out
     assert "DECK_DOCTOR_OK" in out.out
 

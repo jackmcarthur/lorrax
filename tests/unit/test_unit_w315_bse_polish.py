@@ -369,8 +369,9 @@ def test_bse_jax_stage_rows_and_exciton_bands_banner_timing(tmp_path, monkeypatc
     # 1. Zero stray log.info() calls inside bse_jax._preview_lanczos; stage_row("problem"/"solver") used instead.
     src = inspect.getsource(bse_jax._preview_lanczos)
     assert "log.info(" not in src
-    assert 'stage_row(\n            "problem",' in src
-    assert 'stage_row(\n                "solver",' in src
+    assert "stage_row(" in src
+    assert '"problem"' in src
+    assert '"solver"' in src
 
     # 2. exciton_bands banner aligns to driver="exciton-bands" and declarative _EXB_STAGES on common.timing.
     fake_rt = types.SimpleNamespace(process_index=0, process_count=1, facts={})

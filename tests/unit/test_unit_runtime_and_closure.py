@@ -1072,6 +1072,7 @@ import pytest
 
 @pytest.mark.parametrize('small_deck', [False, True])
 def test_cpu_room_accounts_for_host_pressure_without_charging_deck_as_reserve(monkeypatch, small_deck):
+    import gc
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -1081,8 +1082,11 @@ def test_cpu_room_accounts_for_host_pressure_without_charging_deck_as_reserve(mo
     from runtime.aot_memory import compiled_new_bytes
 
     jax.config.update('jax_enable_x64', True)
+    gc.collect()
     monkeypatch.setattr(memory, '_HOOK', dict(memory._HOOK))
-    devices, processes, limit = jax.local_device_count(), 64, 256 << 20
+    baseline = memory._in_use()
+    devices, processes = jax.local_device_count(), 64
+    limit = max(256 << 20, int(baseline) + (256 << 20))
     physical_reserve = limit * HOST.memory_reserve + ordered_transient_bytes()
     state = {'available': physical_reserve + (4 << 20)}
     reads, agreements = [], []
@@ -1096,7 +1100,7 @@ def test_cpu_room_accounts_for_host_pressure_without_charging_deck_as_reserve(mo
     monkeypatch.setattr(gpu_utils, '_meminfo_gb', meminfo)
     monkeypatch.setattr(gpu_utils, '_processes_on_this_node', lambda: processes)
     monkeypatch.setattr(gpu_utils, 'minimum_process_budget_gb', agree)
-    deck = (2 << 20) / 1e9 if small_deck else 0.
+    deck = (baseline + (2 << 20)) / 1e9 if small_deck else 0.
     gpu_utils.resolve_device_budget_gb(deck)
     mesh = Mesh(np.array(jax.devices('cpu')), ('rank',))
     prior = jax.device_put(np.ones((64, 64), complex), NamedSharding(mesh, P()))

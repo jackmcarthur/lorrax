@@ -946,8 +946,9 @@ def _compute_scalar_vq(
                 if _cent_idx_np is not None:
                     from file_io.wfn_basis import centroid_table_md5 as _vc_cent_md5
                     _lr_cent_md5 = _vc_cent_md5(_cent_idx_np, meta.mu_basis.lattice, meta.fft_grid)
+                _zeta_cut = getattr(cfg.head, "zeta_cutoff", None)
                 _lr_zcut_ry = (
-                    float(cfg.head.zeta_cutoff) if cfg.head.zeta_cutoff is not None
+                    float(_zeta_cut) if _zeta_cut is not None
                     else (float(wfn.ecutwfc) if getattr(wfn, "ecutwfc", None) is not None else None)
                 )
                 _lr_wfn_id = None

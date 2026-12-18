@@ -1709,11 +1709,7 @@ def test_target3_isdf_close_cut_bitwise_parity_and_no_sort_in_charge_factor():
 
     _, prog_eq, get_phase_eq = isdf_core._charge_factor_program(
         A_sh, mesh, n_mu, 1e-12, 1 << 30)
-    first_jit = next(
-        c.cell_contents for c in (prog_eq.compiled.__closure__ or ())
-        if hasattr(c.cell_contents, "lower") and callable(c.cell_contents) and c.cell_contents is not prog_eq
-    )
-    hlo_text = first_jit.lower(A_sh).as_text()
+    hlo_text = prog_eq.lower(A_sh).as_text()
     main_start = hlo_text.find("func.func public @main")
     assert main_start >= 0
     next_fn = hlo_text.find("\n  func.func ", main_start + 1)

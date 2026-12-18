@@ -82,18 +82,18 @@ def test_w27_screening_host_staging_plan_build_over_exact_parity():
             memory.Term(lu_res, source="lu_res"),
             q_chunk=qc, host_staged_tier=0,
         )
-        _, p_t2 = dyson_route_prices(
+        _, p_t2_cuda = dyson_route_prices(
             n_mu, n_q, ranks,
             memory.Term(ctx, source="ctx"),
             memory.Term(lu_t2, source="lu_t2"),
-            q_chunk=1, host_staged_tier=2,
+            q_chunk=1, host_staged_tier=2, keep_v_live=True, donate_cuda=True,
         )
         # In COHSEX with persist_w0=False, resident_peak == resident_dyson, and
-        # Tier 2 static matches dyson_route_prices(host_staged_tier=2, keep_v_live=False) to 0.0 B.
+        # CUDA Tier 2 uses in-place donated solve_lu (3*M + max(lu_t2, panel_cap)).
         assert plan.resident_peak_bytes == pytest.approx(float(p_res.bytes()) + F)
-        assert plan.dyson_t2_bytes == pytest.approx(float(p_t2.bytes()) + F)
+        assert plan.dyson_t2_bytes == pytest.approx(float(p_t2_cuda.bytes()) + F)
 
-        # In GN_PPM (probe keep_v_live=True), Tier 2 matches dyson_route_prices(keep_v_live=True) to 0.0 B.
+        # In GN_PPM on CUDA, Tier 2 matches the same donated CUDA price to 0.0 B.
         plan_ppm = screening_host_staging_plan(
             n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F,
             budget_bytes=1.0,
@@ -101,13 +101,39 @@ def test_w27_screening_host_staging_plan_build_over_exact_parity():
             persist_w0=False, contexts_bytes=ctx,
             lu_ws_res_bytes=lu_res, lu_ws_t2_bytes=lu_t2, qc_res=qc,
         )
-        _, p_t2_probe = dyson_route_prices(
+        assert plan_ppm.dyson_t2_bytes == pytest.approx(float(p_t2_cuda.bytes()) + F)
+
+        # On non-donated ROCM, Tier 2 matches dyson_route_prices(donate_cuda=False)
+        # for both COHSEX (keep_v_live=False) and GN_PPM (keep_v_live=True) to 0.0 B.
+        plan_rocm = screening_host_staging_plan(
+            n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F,
+            budget_bytes=1.0,
+            platform="ROCM", mode=ComputeMode.COHSEX,
+            persist_w0=False, contexts_bytes=ctx,
+            lu_ws_res_bytes=lu_res, lu_ws_t2_bytes=lu_t2, qc_res=qc,
+        )
+        _, p_t2_rocm = dyson_route_prices(
             n_mu, n_q, ranks,
             memory.Term(ctx, source="ctx"),
             memory.Term(lu_t2, source="lu_t2"),
-            q_chunk=1, host_staged_tier=2, keep_v_live=True,
+            q_chunk=1, host_staged_tier=2, keep_v_live=False, donate_cuda=False,
         )
-        assert plan_ppm.dyson_t2_bytes == pytest.approx(float(p_t2_probe.bytes()) + F)
+        assert plan_rocm.dyson_t2_bytes == pytest.approx(float(p_t2_rocm.bytes()) + F)
+
+        plan_rocm_ppm = screening_host_staging_plan(
+            n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F,
+            budget_bytes=1.0,
+            platform="ROCM", mode=ComputeMode.GN_PPM,
+            persist_w0=False, contexts_bytes=ctx,
+            lu_ws_res_bytes=lu_res, lu_ws_t2_bytes=lu_t2, qc_res=qc,
+        )
+        _, p_t2_rocm_probe = dyson_route_prices(
+            n_mu, n_q, ranks,
+            memory.Term(ctx, source="ctx"),
+            memory.Term(lu_t2, source="lu_t2"),
+            q_chunk=1, host_staged_tier=2, keep_v_live=True, donate_cuda=False,
+        )
+        assert plan_rocm_ppm.dyson_t2_bytes == pytest.approx(float(p_t2_rocm_probe.bytes()) + F)
 
 
 def test_w27_mos2_8x8_80ry_p36_and_16x16_p64_stay_host_staged():
@@ -154,38 +180,41 @@ def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
 
     # n_mu=4096, P=4 -> M = 16 * 4096^2 / 4 = 64 MiB (2*M = 128 MiB <= 256 MiB panel_cap).
     # lu_t2 = 0, F = 0, ctx = 0:
-    #   Wave 27G dyson_t2 = max(4*M + min(2*M, 256 MiB), 5*M) = 6*M -> dyson_t2 + M = 7*M.
-    # Set budget = 6.5 * M: 6*M + M = 7*M > 6.5*M -> overlap_dyson MUST be False!
+    #   Wave 28F CUDA donated dyson_t2 = max(3*M + 0, 3*M + min(2*M, 256 MiB)) = 5*M
+    #   -> dyson_t2 + M = 6*M.
+    # Set budget = 5.5 * M: 5*M + M = 6*M > 5.5*M -> SlabIO overlap_dyson MUST be False!
+    # (POSIX pwrite frees GPU W0_q immediately after <=256 MiB host staging, so pass
+    # _force_posix_io=False to exercise the SlabIO HBM overlap guard.)
     n_mu = 4096
     m_bytes = 16.0 * n_mu * n_mu / 4.0
     plan = screening_host_staging_plan(
         n_mu=n_mu, n_q=4, ranks=4, F_bytes=0.0,
-        budget_bytes=6.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
+        budget_bytes=5.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
         persist_w0=True, contexts_bytes=0.0, lu_ws_res_bytes=0.0, lu_ws_t2_bytes=0.0,
     )
-    assert plan.dyson_t2_bytes == pytest.approx(6.0 * m_bytes)
+    assert plan.dyson_t2_bytes == pytest.approx(5.0 * m_bytes)
 
     cfg = NS(write_restart_tensors=True, restart_q_storage="full")
     meta = NS(n_rmu=n_mu, mu_basis=None)
     spec_tight = _resolve_direct_w0_spec(
         str(h5_path), chi0_shape=(4, n_mu, n_mu), use_ibz_w=False, tables=None,
         config=cfg, sym=None, centroid_indices=None, meta=meta, mesh_xy=mesh,
-        disk_v=None, host_plan=plan,
+        disk_v=None, host_plan=plan, _force_posix_io=False,
     )
     assert spec_tight is not None
     assert spec_tight.overlap_dyson is False
 
-    # With budget = 7.5 * M (>= 6*M + M): overlap_dyson is safely enabled.
+    # With budget = 6.5 * M (>= 5*M + M): SlabIO overlap_dyson is safely enabled.
     plan_room = screening_host_staging_plan(
         n_mu=n_mu, n_q=4, ranks=4, F_bytes=0.0,
-        budget_bytes=7.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
+        budget_bytes=6.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
         persist_w0=True, contexts_bytes=0.0, lu_ws_res_bytes=0.0, lu_ws_t2_bytes=0.0,
         _force_host_staged=True,
     )
     spec_room = _resolve_direct_w0_spec(
         str(h5_path), chi0_shape=(4, n_mu, n_mu), use_ibz_w=False, tables=None,
         config=cfg, sym=None, centroid_indices=None, meta=meta, mesh_xy=mesh,
-        disk_v=None, host_plan=plan_room,
+        disk_v=None, host_plan=plan_room, _force_posix_io=False,
     )
     assert spec_room is not None
     assert spec_room.overlap_dyson is True
@@ -257,7 +286,8 @@ def test_w27_bse_and_exciton_bands_memory_plan_use_padded_extents():
         [s.peak_bytes for s in p_bse_25_ref.stages]
     )
 
-    # exciton_bands: nv=4 -> 8, nc=3 -> 8, mu=257 -> 320 on 8x8 (P=64).
+    # exciton_bands: on 8x8 (P=64, lcm(8,8)=8), nv=4 -> 8, nc=3 -> 8, mu=257 -> mu_pad=320
+    # while Stage 2 Path htransform pads target carrier t_carrier = round_up(mu*ns, lcm(8,8)) = 264.
     for tda in (True, False):
         e_unpadded = build_exciton_bands_memory_plan(
             nk_bse=16, nk_coarse=4, n_val=4, n_cond=3, n_mu=257, nspinor=1,
@@ -267,8 +297,17 @@ def test_w27_bse_and_exciton_bands_memory_plan_use_padded_extents():
             nk_bse=16, nk_coarse=4, n_val=8, n_cond=8, n_mu=320, nspinor=1,
             n_q_path=5, tda=tda, mesh_shape=(8, 8), budget_bytes=63.4e9, backend="CUDA",
         )
+        e_padded_tcar = build_exciton_bands_memory_plan(
+            nk_bse=16, nk_coarse=4, n_val=8, n_cond=8, n_mu=264, nspinor=1,
+            n_q_path=5, tda=tda, mesh_shape=(8, 8), budget_bytes=63.4e9, backend="CUDA",
+        )
+        # W_R/V_q/psi/V_stack/Davidson stages (0, 2, 3) pad mu -> P (257 -> 320).
+        assert [e_unpadded.stages[i].peak_bytes for i in (0, 2, 3)] == pytest.approx(
+            [e_padded.stages[i].peak_bytes for i in (0, 2, 3)]
+        )
+        # All 4 stages match mu=264 (same mu_pad=320 and same lcm(8,8) t_carrier=264).
         assert [s.peak_bytes for s in e_unpadded.stages] == pytest.approx(
-            [s.peak_bytes for s in e_padded.stages]
+            [s.peak_bytes for s in e_padded_tcar.stages]
         )
 
 
@@ -728,9 +767,5 @@ def test_w27_docs_cover_p1_odd_square_and_full_square_mesh_range():
     assert "--gpus-per-node=1" in pm_text
     assert "P = 9" in pm_text and "P = 25" in pm_text
 
-    for rel in (
-        "docs/architecture/gw_async_offload_gantt.md",
-        "manual/docs/developers/gw_async_offload_gantt.md",
-    ):
-        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "P = 1..256" in txt
+    gantt_txt = (REPO_ROOT / "docs/architecture/gw_async_offload_gantt.md").read_text(encoding="utf-8")
+    assert "P = 1..256" in gantt_txt

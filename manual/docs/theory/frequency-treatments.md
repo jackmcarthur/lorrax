@@ -10,14 +10,14 @@ Every GW run in LORRAX shares the same bare exchange $\Sigma^x$, analytic $\bq \
 | Option | $W$ solves | Model of $W^c_\bq(\mu,\nu;z)$ | Metals | Typical use |
 |---|---|---|---|---|
 | `"gn_ppm"` *(default)* | 2 ($0, i\omega_p$) | $\dfrac{2\Omega_{\mu\nu}\,R(\mu,\nu)}{z^2 - \Omega_{\mu\nu}^2}$ | No | Fast insulator GW and QSGW |
-| `"hl_ppm"` | 1 ($z = 0$) + $f$-sum | $\sum_{p=1}^{24}\dfrac{2\Omega_p\,R_p(\mu,\nu)}{z^2 - \Omega_p^2} + W^{\mathrm{st}}$ | No | BerkeleyGW-compatible 3D $G_0W_0$ |
+| `"hl_ppm"` | 1 ($z = 0$) + $f$-sum | $\sum_{p=1}^{24}\dfrac{2\Omega_p\,R_p(\mu,\nu)}{z^2 - \Omega_p^2} + W^{\mathrm{st}}$ | No | BerkeleyGW-compatible 2D/3D $G_0W_0$ |
 | `"tangential"` | 18–40 complex + moments | $\sum_{p=1}^{K_\bq}\dfrac{2\Omega_p\,b_p(\mu)b_p^*(\nu)}{z^2 - \Omega_p^2}$ ($K_\bq \le N_\mu$) | Yes | Production full-frequency GW and QSGW |
 | `"hf"` | 0 | $0$ | Yes | Bare exchange only |
 | `"cohsex"` | 1 ($z = 0$) | $W^c_\bq(\mu,\nu;0)$ | No | Static screening reference |
 | `"cd"` | 100s | Exact ISDF $W^c_\bq(\mu,\nu;z)$ ($O(N^4)$) | Yes | Pole-free benchmark (`[expert]`) |
 
 !!! note "Versus BerkeleyGW"
-    - **Plasmon-pole default:** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`). LORRAX provides that exact $\bG$-space model via `"hl_ppm"` for one-shot 3D $G_0W_0$, and defaults to Godby–Needs (`"gn_ppm"`) on insulators so 2D slabs, broken-TRS magnets, and QSGW work out of the box.
+    - **Plasmon-pole default:** BerkeleyGW defaults to Hybertsen–Louie GPP (`frequency_dependence 1`). LORRAX provides that exact $\bG$-space model via `"hl_ppm"` for one-shot 2D and 3D $G_0W_0$, and defaults to Godby–Needs (`"gn_ppm"`) on insulators so QSGW also works out of the box.
     - **Full frequency:** Instead of real-axis grids or $O(N^4)$ contour deformation (`frequency_dependence 2`), LORRAX uses `"tangential"`—sampling $W^c$ at 18–40 complex frequencies and integrating directly on the real axis at $O(N^3)$ scaling.
     - **Metals:** Static and plasmon-pole routes refuse metallic occupations; use `"tangential"` ([metals](metals.md#refusals)).
 
@@ -87,15 +87,15 @@ $$
 
 ### Hybertsen–Louie (`"hl_ppm"`) {: #hl-ppm }
 
-`"hl_ppm"` [1, 4] reproduces BerkeleyGW's generalized plasmon-pole model (`frequency_dependence 1` [3]) for one-shot 3D $G_0W_0$ on insulators. From static $W_\bq(0)$ and the valence charge density $\rho(\bG)$, LORRAX reconstructs $\varepsilon^{-1}_{\bG\bG'}(\bq, 0)$ on bounded $\bG$-tiles (streaming live $\zeta_{\bq\mu}(\bG)$ in $O(N_q^0)$ memory) and evaluates the plane-wave $f$-sum-rule plasma frequency (in Ry):
+`"hl_ppm"` [1, 4] reproduces BerkeleyGW's generalized plasmon-pole model (`frequency_dependence 1` [3]) for one-shot 2D and 3D $G_0W_0$ on insulators. From static $W_\bq(0)$ and the valence charge density $\rho(\bG)$, LORRAX reconstructs $\varepsilon^{-1}_{\bG\bG'}(\bq, 0)$ on bounded $\bG$-tiles (streaming live $\zeta_{\bq\mu}(\bG)$ in $O(N_q^0)$ memory) and evaluates the plane-wave $f$-sum-rule plasma frequency (in Ry):
 
 $$
-\Omega_{\bG\bG'}^2(\bq) = \omega_p^2\,\frac{(\bq+\bG)\cdot(\bq+\bG')}{|\bq+\bG|^2}\,\frac{\rho(\bG-\bG')}{\rho(\mathbf{0})},
+\Omega_{\bG\bG'}^2(\bq) = \omega_p^2\,\frac{v(\bq+\bG)}{8\pi}\,(\bq+\bG)\cdot(\bq+\bG')\,\frac{\rho(\bG-\bG')}{\rho(\mathbf{0})},
 \qquad
-\omega_p^2 = \frac{16\pi N_e}{V_{\mathrm{cell}}}.
+\omega_p^2 = \frac{16\pi N_e}{V_{\mathrm{cell}}},
 $$
 
-Combining $\Omega_{\bG\bG'}^2(\bq)$ with static screening gives the generalized plasmon-pole mode frequency [4]:
+where $v(\bq+\bG)$ is the bare ($8\pi/|\bq+\bG|^2$ in 3D) or Ismail–Beigi slab-truncated (2D) Coulomb interaction. Combining $\Omega_{\bG\bG'}^2(\bq)$ with static screening gives the generalized plasmon-pole mode frequency [4]:
 
 $$
 \lambda_{\bG\bG'}(\bq) = \frac{\Omega_{\bG\bG'}^2(\bq)}{\delta_{\bG\bG'} - \varepsilon^{-1}_{\bG\bG'}(\bq, 0)},
@@ -112,7 +112,7 @@ W^{\mathrm{st}}_\bq(\mu,\nu) &= \frac{1}{V_{\mathrm{cell}}}\sum_{\bG,\bG'} \zeta
 \end{aligned}
 $$
 
-Evaluating the $f$-sum rule in $\bG$-space matches BerkeleyGW $\Sigma^c$ within ~4–10 meV (whereas an ISDF-basis approximation introduces 15–45 meV error). Because this plane-wave step is tailored to 3D bulk one-shot screening, `"hl_ppm"` is restricted to one-shot 3D $G_0W_0$ (use `"gn_ppm"` or `"tangential"` for 2D slabs or QSGW).
+For the $\bq \to 0$ head, 3D cells use $\Omega_h^2 = \omega_p^2 / [1 - \varepsilon^{-1}_{00}(0)]$, while 2D slabs integrate the truncated 2D $f$-sum dispersion $\tilde\omega^2(\bq) = (\omega_p^2/8\pi)\,[q^2/(-\bq^{\mathsf T} S\bq)]\,[1 - v_{\mathrm{2D}}(\bq)\,\bq^{\mathsf T} S\bq]$ over the exact Wigner–Seitz mini-BZ cubature—reproducing BerkeleyGW's 2D NNS subsampling without vacuum-height drift. Evaluating the $f$-sum rule in $\bG$-space matches BerkeleyGW $\Sigma^c$ within ~4–10 meV (whereas an ISDF-basis approximation introduces 15–45 meV error). `"hl_ppm"` is restricted to one-shot $G_0W_0$ (use `"gn_ppm"` or `"tangential"` for QSGW).
 
 ## Full-frequency GW and quasiparticle energies {: #sigma }
 

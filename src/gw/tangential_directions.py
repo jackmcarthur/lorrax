@@ -1854,9 +1854,16 @@ def _randomized_right_singular_vectors(
         above = int(np.count_nonzero(row > tau * row[0]))
         c = min(above, cap)
         c = _close_rsvd_cut(row, c, multiplet_tol)
-        # Never keep any vector past the certified width k_cert or hit the end of
-        # the oversampled subspace; fall back to exact full eigh cleanly.
-        if c > k_cert or c >= ell or (c < cap and above >= ell):
+        # Allow boundary-multiplet extension up to the certified multiplet edge
+        # matched by _rsvd_certify_residuals, while refusing anything past it or
+        # hitting the end of the oversampled subspace.
+        ref_s = row[k_cert - 1]
+        near = np.nonzero(
+            (np.arange(ell) >= k_cert - 1)
+            & (np.abs(row - ref_s) <= 1e-3 * np.maximum(ref_s, row))
+        )[0]
+        cert_end = int(near[-1]) + 1 if near.size else k_cert
+        if c > cert_end or c >= ell or (c < cap and above >= ell):
             return fallback()
         counts.append(int(c))
     largest = max(counts) if counts else 0

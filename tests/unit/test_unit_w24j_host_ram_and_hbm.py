@@ -100,9 +100,12 @@ def test_restore_q_host_spill_streaming_and_auto_delegate_p4(monkeypatch):
     monkeypatch.setattr(collectives, "restore_q_host_spill_streaming", orig_streaming)
 
     # 3. Row-strip sub-chunked path (non-divisible tail rows: local_rows=7, strip_rows=2 -> 2+2+2+1).
+    #    Double-buffered H2D caps each strip at strip_cap = _double_buf_strip_cap(chunk_cap) = chunk_cap // 2
+    #    so 2 in-flight strips stay <= chunk_cap; set chunk_cap = 4 * row_bytes -> strip_cap = 2 * row_bytes.
     local_cols = n_cols // 2
     row_bytes = local_cols * 16  # complex128
-    chunk_cap = 2 * row_bytes
+    chunk_cap = 4 * row_bytes
+    strip_cap = chunk_cap // 2
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", chunk_cap)
 
     put_nbytes: list[int] = []
@@ -120,10 +123,11 @@ def test_restore_q_host_spill_streaming_and_auto_delegate_p4(monkeypatch):
     spill_3 = _make_qspill(arr_np, sh)
     restored_3 = collectives.restore_q_host_spill_streaming(spill_3, consume=True)
     np.testing.assert_array_equal(np.asarray(restored_3), arr_np)
-    # 4 strips per q (2, 2, 2, 1) * 4 q = 16 synced strips; every single transfer <= chunk_cap!
+    # 4 strips per q (2, 2, 2, 1) * 4 q = 16 synced strips; every strip <= strip_cap (2*strip <= chunk_cap)!
     assert len(sync_calls) == nq * 4
     assert len(put_nbytes) == nq * 4 * 4  # 4 local devices per strip
-    assert max(put_nbytes) <= chunk_cap
+    assert max(put_nbytes) <= strip_cap
+    assert 2 * max(put_nbytes) <= chunk_cap
     assert min(put_nbytes) == row_bytes  # tail strip height 1
     assert release_live_bytes == [arr_np[q + 1:].nbytes for q in range(nq)]
     assert collectives.q_host_spill_nbytes(spill_3) == 0
@@ -136,7 +140,7 @@ def test_restore_q_host_spill_streaming_and_auto_delegate_p4(monkeypatch):
     restored_1q = collectives.restore_q_host_spill(spill_1q, consume=True)
     np.testing.assert_array_equal(np.asarray(restored_1q), arr_1q)
     assert len(sync_calls) == 4
-    assert max(put_nbytes) <= chunk_cap
+    assert max(put_nbytes) <= strip_cap
     assert collectives.q_host_spill_nbytes(spill_1q) == 0
 
 

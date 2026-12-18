@@ -33,13 +33,19 @@ def test_host_spill_cpu_zero_copy_and_gpu_copy_delete(monkeypatch):
     rng = np.random.default_rng(2401)
     arr_np = rng.normal(size=(3, 8, 8)) + 1j * rng.normal(size=(3, 8, 8))
 
-    # 1. CPU backend: zero-copy pass-through (same buffer pointer, never deletes).
+    # 1. CPU backend: spill_to_host is zero-copy (never deletes); restore_from_host(consume=False)
+    #    returns a safe non-aliased copy (Wave 28E UAD guard), while consume=True is zero-copy.
     arr_cpu = collectives.device_put_process_local(arr_np, sh)
     ptrs_before = [s.data.unsafe_buffer_pointer() for s in arr_cpu.addressable_shards]
     spill_cpu = collectives.spill_to_host(arr_cpu)
     assert isinstance(spill_cpu, collectives.HostSpill)
     assert not arr_cpu.is_deleted()
-    restored_cpu = collectives.restore_from_host(spill_cpu)
+    assert [buf.unsafe_buffer_pointer() for _, buf in spill_cpu.shards] == ptrs_before
+    restored_copy = collectives.restore_from_host(spill_cpu, consume=False)
+    np.testing.assert_array_equal(np.asarray(restored_copy), arr_np)
+    restored_copy.delete()
+    assert not arr_cpu.is_deleted()
+    restored_cpu = collectives.restore_from_host(spill_cpu, consume=True)
     ptrs_after = [s.data.unsafe_buffer_pointer() for s in restored_cpu.addressable_shards]
     assert ptrs_before == ptrs_after
     np.testing.assert_array_equal(np.asarray(restored_cpu), arr_np)

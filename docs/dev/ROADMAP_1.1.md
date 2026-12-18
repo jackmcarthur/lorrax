@@ -47,7 +47,7 @@ Tracked engineering backlog following the LORRAX `v1.0.0` (`898cd9848`), `v1.0.1
    - **2D metallic slabs (graphene, metallic TMDs):** Implement 2D metallic/Thomas–Fermi screening and 2D $\sqrt{q}$ plasmon head quadrature in `Slab2D.q0_average_screened` to lift `GATE slab_2d_scalar_metal_unsupported` (`src/gw/gw_config.py:4490-4505`).
    - **Dense / H-transform Fermi-surface interpolation:** Lift `GATE head_dense_metal` (`src/gw/qsgw_head.py:6989`) so sharp Fermi pockets do not rely strictly on coarse GW $\mathbf{k}$-grid tetrahedra (eliminating $N_k^{-1/3}$ coarse-grid Padé plasmon bias and $T=0$/finite-$T$ weight mismatch).
    - **Scalar dynamic anisotropic Lindhard head:** Extend per-sample $\mathbf{q}$-resolved anisotropic Lindhard Landau-continuum quadrature (currently 4c `photon_direct_head` only) to the bulk scalar metallic head (currently generalized Drude $D\,r(z)/z^2$).
-   - **Collinear `nspin = 2`, metallic/doped BSE & QSGW checks:** Evaluate collinear spin-polarized metal support, fractional-occupation Pauli-blocked metallic/doped BSE (`GATE bse_metal_unsupported`) & `bse_ladder`, and QSGW metallic Luttinger-volume / Fermi-surface drift checks.
+   - **Metallic/doped BSE & QSGW checks:** Evaluate fractional-occupation Pauli-blocked metallic/doped BSE (`GATE bse_metal_unsupported`) & `bse_ladder`, and QSGW metallic Luttinger-volume / Fermi-surface drift checks. (Collinear spin-polarized `nspin = 2` is permanently out of scope; magnetic runs always use noncollinear `noncolin = .true.` spinors.)
 
 6. **HSE06 TRS noise and DFT+U scalar support**
    - **HSE06:** address QE nonmagnetic SOC HSE06 Kramers noise (`~2e-6` vs `1e-6` TRS gate). (Exact-exchange velocity commutator shipped in `v1.0.1`.)

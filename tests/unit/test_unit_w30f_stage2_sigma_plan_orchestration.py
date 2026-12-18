@@ -224,6 +224,7 @@ def test_p0_3_compute_photon_vq_opens_zeta_c_path_for_bispinor_fit_v(monkeypatch
 
     from gw import gw_init_vcoul as _gw_init_vcoul
     monkeypatch.setattr(fic, "load_centroids", lambda *a, **kw: (None, np.arange(8, dtype=np.int32), None))
+    monkeypatch.setattr(fic, "read_centroid_table", lambda *a, **kw: (None, np.arange(8, dtype=np.int32), (4, 4, 4), 8))
     monkeypatch.setattr(_gw_init_vcoul, "ZetaLoader", _spy_loader)
     monkeypatch.setattr(_gw_init_vcoul, "_bispinor_tt_head", lambda c: "off")
     monkeypatch.setattr(_gw_init_vcoul, "_bispinor_v_policy", lambda c, m: "bare")
@@ -628,13 +629,20 @@ def test_p1_8_p1_9_gw_jax_clears_isdf_carriers_and_finally_releases_spills(monke
 
 
 def test_p0_4_scalar_windowed_synthesis_respects_axis_layout():
-    """P0-4: _build_scalar_windowed_synthesis_tau respects in_layout == 'axis' (not hardcoded face)."""
+    """P0-4: unified scalar synthesis + subtile_stream gather respect in_layout == 'axis' (not hardcoded face)."""
+    from gw import subtile_stream as ss
     from gw.mpa import sigma as mpa_sigma
 
-    src = inspect.getsource(mpa_sigma._build_scalar_windowed_synthesis_tau)
-    assert 'in_layout == "axis"' in src
-    assert 'input_layout=in_layout' in src
-    assert 'P(None, None, None, "y") if in_layout == "axis"' in src
+    assert mpa_sigma._build_scalar_windowed_synthesis_tau is mpa_sigma._build_scalar_synthesis_tau
+    src_tau = inspect.getsource(mpa_sigma._build_scalar_windowed_synthesis_tau)
+    assert 'eff_sum_layout = "axis" if is_slab else sum_layout' in src_tau
+    assert 'pole_slab_spec=(slab_plan.spec if is_slab else None)' in src_tau
+
+    src_gather = inspect.getsource(ss.prepare_subtile_2d_gather_programs)
+    assert 'in_layout == "axis"' in src_gather
+    assert 'input_layout=in_layout' in src_gather
+    src_col = inspect.getsource(ss.gather_col_slab_program)
+    assert 'P(None, None, None, "y")' in src_col
 
 
 def test_p0_5_amortized_slab_accumulation_atomic_cap_and_rollback():
@@ -795,13 +803,14 @@ def test_p0_8_ppm_sigma_passes_wfns_layout_to_nmu_to_mun_face():
 
 
 def test_p1_1_p1_2_rocm_window_ahead_is_cuda_and_cleanup():
-    """P1-1/P1-2: ROCm _WINDOW_AHEAD matches target._is_cuda and _clear_window_ahead empties cache."""
+    """P1-1/P1-2: ROCm _WINDOW_AHEAD matches target._is_cuda, pre-gates via choose_sigma_pole_slabs, and clears cache."""
     from gw.mpa import sigma as mpa_sigma
 
     src = inspect.getsource(mpa_sigma.compute_sigma_c_mpa_omega_grid)
     assert "device_vendor" in src
     assert '== "cuda"' in src
-    assert "w_1x1_extra" in src
+    assert "choose_sigma_pole_slabs" in src
+    assert "is_tangential_synth=True" in src
 
     cancelled = []
 
@@ -870,14 +879,17 @@ def test_p1_3_all_five_sigma_sizing_fixes(monkeypatch):
         mesh_xy=mesh,
     ) is False
 
-    # (2), (3), (4), (5) Verify exact sizing logic in mpa/sigma.py & cohsex_sigma.py.
+    # (2), (3), (4), (5) Verify exact unified sizing logic in choose_sigma_subtile_plan & cohsex_sigma.
+    from gw import ppm_tau_kernel as ptk
+    assert mpa_sigma.choose_sigma_pole_slabs is ptk.choose_sigma_subtile_plan
     src_choose = inspect.getsource(mpa_sigma.choose_sigma_pole_slabs)
-    assert "(poles_on_host or is_tangential_synth) and budget_bytes is None" in src_choose
     assert "max(float(F_bytes), float(budget) - live_room)" in src_choose
-    assert "_W_PAIR_TILES" in src_choose
+    assert "m_w_1x1" in src_choose
+    assert "live_room_bytes is not None and not is_tangential_synth" in src_choose
 
     src_coh = inspect.getsource(cohsex_sigma)
-    assert "effective_live = max(f_bytes, budget - live)" in src_coh
+    assert "choose_sigma_subtile_plan(" in src_coh
+    assert "live_room_bytes=live_room" in src_coh
 
     # (5) Verify Stage-1 memory_plan tangential tau_res uses _W_PAIR_TILES * QM when row_win is None!
     from common.memory_plan import _evaluate_gw_stage_model

@@ -41,9 +41,12 @@ Metals require **Fermi–Dirac smearing** in both Quantum ESPRESSO and LORRAX, a
     ```toml
     [system]
     wfn_file           = "WFN.h5"
-    pseudo_dir         = "."            # copy exact UPFs here
+    pseudo_dir         = "."            # exact UPFs (copies or symlinks fine)
     coulomb_truncation = "none"         # 3D bulk metal (2D metallic slabs unsupported in 1.0)
     kgrid              = [12, 12, 12]   # match NSCF (20x20x20 = 8,000 k fits in 5.9 GB/GPU on 4 nodes)
+
+    [qe2wfn]                            # optional: faster, simpler alternative to pw2bgw.x + wfn2hdf.x
+    save_dir = "Fe.save"                # omit if using WFN.h5 from pw2bgw.x + wfn2hdf.x
 
     [gw]
     calculation          = "g0w0"
@@ -65,7 +68,7 @@ Metals require **Fermi–Dirac smearing** in both Quantum ESPRESSO and LORRAX, a
     module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
     module load lorrax
 
-    lorrax qe2wfn                                    # login node: Fe.save/ -> WFN.h5
+    lorrax qe2wfn                                    # optional (or use pw2bgw.x + wfn2hdf.x) -> WFN.h5
     srun -N 1 -n 4 --gpus-per-node=4 lorrax gw       # 12^3; use -N 4 -n 16 for 20^3
     ```
 
@@ -107,9 +110,12 @@ Because LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + 
     ```toml
     [system]
     wfn_file           = "WFN.h5"     # qe2wfn stamps exx_fraction = 0.25, mu = 0.106
-    pseudo_dir         = "."          # exact Ni.upf and O.upf
+    pseudo_dir         = "."          # exact Ni.upf and O.upf (copies or symlinks fine)
     coulomb_truncation = "none"
     kgrid              = [4, 4, 4]
+
+    [qe2wfn]                          # optional: faster, simpler alternative to pw2bgw.x + wfn2hdf.x
+    save_dir = "NiO.save"             # omit if converting with standard pw2bgw.x + wfn2hdf.x
 
     [gw]
     calculation          = "g0w0"     # or "qsgw"
@@ -138,9 +144,9 @@ Because LORRAX builds $H^{\mathrm{QP}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + 
     srun -N 1 -n 4 -c 32 --cpu-bind=cores --gpus-per-node=4 --gpu-bind=none \
       pw.x -nk 4 -in nscf.in
 
-    # 2. Convert and run LORRAX GW (no --gpu-bind=single:1 for lorrax)
+    # 2. Convert (optional lorrax qe2wfn, or standard pw2bgw.x + wfn2hdf.x) and run LORRAX GW
     module load lorrax
-    lorrax qe2wfn
+    lorrax qe2wfn                     # optional: reads [qe2wfn] or sole *.save/
     srun -N 1 -n 4 --gpus-per-node=4 lorrax gw
     ```
 

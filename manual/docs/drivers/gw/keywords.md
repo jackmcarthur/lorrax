@@ -20,7 +20,7 @@ kgrid              = [4, 4, 4]
 
 [gw]
 calculation          = "g0w0"       # "g0w0" or "qsgw"
-frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 3D), "tangential" (full-freq)
+frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 2D/3D), "tangential" (full-freq)
 restart              = "do_preprocessing"
 number_bands         = 200
 nval                 = 8
@@ -60,7 +60,7 @@ Optional
 Frequency model for the dynamically screened interaction $W^c(\omega)$:
 
 - **`"gn_ppm"`** *(default on insulators)* — Godby–Needs plasmon-pole model; fast, native ISDF, works for both $G_0W_0$ and QSGW (2D/3D and broken-TRS magnets).
-- **`"hl_ppm"`** *(one-shot $G_0W_0$ only, 3D bulk insulators)* — Hybertsen–Louie generalized plasmon-pole model, **BerkeleyGW's default** (`frequency_dependence 1`). Evaluates the plane-wave $\bG$-space $f$-sum rule from static screening and valence $\rho(\bG - \bG')$ and projects into ISDF ($K = 24$ shared real poles plus the exact static remainder), matching BerkeleyGW $\Sigma^c$ within ~4–10 meV without requiring `write_zeta = true`. Refused on 2D slabs (`hl_head_3d_only`) and QSGW (`hl_ppm_one_shot_only`); see [Hybertsen–Louie PPM theory](../../theory/frequency-treatments.md#hl-ppm).
+- **`"hl_ppm"`** *(one-shot $G_0W_0$ only, 2D and 3D insulators)* — Hybertsen–Louie generalized plasmon-pole model, **BerkeleyGW's default** (`frequency_dependence 1`). Evaluates the plane-wave $\bG$-space $f$-sum rule from static screening and valence $\rho(\bG - \bG')$ (using the truncated Ismail–Beigi kernel and Wigner–Seitz mini-BZ head on 2D slabs) and projects into ISDF ($K = 24$ shared real poles plus the exact static remainder), matching BerkeleyGW $\Sigma^c$ within ~4–10 meV without requiring `write_zeta = true`. Refused on QSGW (`hl_ppm_one_shot_only`); see [Hybertsen–Louie PPM theory](../../theory/frequency-treatments.md#hl-ppm).
 - **`"tangential"`** — full-frequency real-axis tangential interpolation model (~5 meV accuracy; insulators, metals, magnets, and QSGW).
 
 ??? note "Advanced frequency models (`cohsex`, `cd`, `hf`)"

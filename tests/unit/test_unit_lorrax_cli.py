@@ -23,9 +23,10 @@ def test_lorrax_cli_help_and_version(capsys):
     for hidden in ("centroids", "htransform", "prep", "kin-ion", "dipole", "chain", "doctor"):
         assert hidden not in out.lower(), f"unexpected legacy/hidden token {hidden!r} in --help:\n{out}"
 
+    import re
     assert cli.main(["--version"]) == 0
     ver = capsys.readouterr().out.strip()
-    assert ver.startswith("lorrax 1.0.0")
+    assert re.match(r"^lorrax 1\.\d+\.\d+\b", ver), ver
 
     assert cli.main(["-V"]) == 0
     ver_short = capsys.readouterr().out.strip()
@@ -40,12 +41,13 @@ def test_lorrax_cli_version_git_rev_and_pyproject(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     doc = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
-    assert doc["project"]["version"] == "1.0.0"
+    proj_ver = doc["project"]["version"]
+    assert re.fullmatch(r"1\.\d+\.\d+", proj_ver), proj_ver
     assert doc["project"]["scripts"] == {"lorrax": "cli:main"}
 
-    # Live checkout reports `lorrax 1.0.0 (<8-hex>)` via pure-stdlib .git/HEAD read
+    # Live checkout reports `lorrax <version> (<8-hex>)` via pure-stdlib .git/HEAD read
     live = cli._format_version(str(repo))
-    assert re.fullmatch(r"lorrax 1\.0\.0 \([0-9a-f]{8}\)", live), live
+    assert re.fullmatch(rf"lorrax {re.escape(proj_ver)} \([0-9a-f]{{8}}\)", live), live
 
     # Detached HEAD in a synthetic checkout
     det = tmp_path / "detached"

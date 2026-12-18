@@ -9,7 +9,7 @@ onto ``K`` shared real poles plus an exact static invalid/tail interaction in IS
 
     epsinv_{G,G'}(q, 0) - delta_{G,G'} = v(q+G) [Z_q chi^mu(q) Z_q^H]_{G,G'}
     chi^mu(q) = V_q^+ (W_0(q) - V_q) V_q^+ = B_q K_q B_q^H
-    Omega^2_{G,G'}(q) = (16 pi / V_cell) * [(q+G).(q+G') / |q+G|^2] * rho_phys(G - G')
+    Omega^2_{G,G'}(q) = 2 * v(q+G) * [(q+G).(q+G')] * rho_phys(G - G')
     lambda_{G,G'}(q) = Omega^2_{G,G'}(q) / (delta_{G,G'} - epsinv_{G,G'}(q, 0))
     cos(phi) = Re(lambda) / |lambda| > 1e-4  =>  wtilde^2 = |lambda| / cos(phi)
 
@@ -125,7 +125,9 @@ def default_hl_pole_nodes_ry(
         wp = 1.0
     wp = max(wp, 0.1)
     w_lo = max(0.05 * wp, 0.02)
-    w_hi = max(35.0 * wp, w_lo * 100.0)
+    # Keep upper pole ceiling >= 40 Ry so large-vacuum 2D slabs (where bulk wp ~ 1/sqrt(Lz)
+    # shrinks) never clip physical in-layer / atomic plasmon modes (~20-40 Ry).
+    w_hi = max(35.0 * wp, 40.0, w_lo * 100.0)
     return np.ascontiguousarray(np.geomspace(w_lo, w_hi, k), dtype=np.float64)
 
 
@@ -568,13 +570,17 @@ def _hl_accum_j_tile_core(
         jnp.mod(dG[..., 1], ny),
         jnp.mod(dG[..., 2], nz),
     ]
-    qG_I2 = jnp.sum(qG_I * qG_I, axis=1)
-    inv_qG_I2 = jnp.where(live_I, 1.0 / jnp.where(live_I, qG_I2, 1.0), 0.0)
+    del cell_volume
+    # Exact BerkeleyGW Sigma/wpeff.f90 f-sum rule for both 3D bulk and 2D slab
+    # truncated Coulomb interactions:
+    #   Omega^2_{G,G'}(q) = (16 pi / V) * (v_bare(q+G) / (8 pi)) * (q+G).(q+G') * rho(G-G')
+    #                     = 2 * v_I * [(q+G).(q+G')] * rho_phys(G - G')
+    # where v_I = v_bare_Ry(q+G) / V_cell includes the Ismail-Beigi slab factor in 2D
+    # and reduces identically to (16 pi / V) * ((q+G).(q+G') / |q+G|^2) * rho in 3D.
     dot_qG = qG_I @ qG_J.T
-    pref = 16.0 * jnp.pi / cell_volume
     Omega2_IJ = jnp.where(
         live_IJ,
-        pref * (dot_qG * inv_qG_I2[:, None]) * rho_diff,
+        (2.0 * v_I[:, None]) * dot_qG * rho_diff,
         0.0 + 0.0j,
     )
     idx_lo, wt_lo, wt_hi, c_st, cnt = _hl_tile_weights_core(

@@ -639,7 +639,7 @@ def test_inprocess_bispinor_v_cache_keys_distinguish_basis_lattice(monkeypatch, 
         return _FakeArray()
 
     monkeypatch.setattr(rb, "_read_photon_bare_operator", _fake_read)
-    monkeypatch.setattr("common.collectives.spill_to_host", lambda v: ("spilled", v))
+    monkeypatch.setattr("common.collectives.spill_to_host", lambda v, **_k: ("spilled", v))
     monkeypatch.setattr("common.collectives.restore_from_host", lambda h: h[1])
     monkeypatch.setattr("common.gpu_utils.record_host_hold", lambda *a, **k: None)
 
@@ -723,7 +723,7 @@ def test_downfold_run_overlap_passes_bispinor_lift_for_ns4(
             return np.zeros((1, 3), dtype=np.float64)
 
     monkeypatch.setattr(wfn_loader, "WfnLoader", _FakeWfn)
-    monkeypatch.setattr(dr, "resolve_restart_file", lambda p: str(tmp_path / "src.h5"))
+    monkeypatch.setattr(dr, "resolve_restart_file", lambda p, **_k: str(tmp_path / "src.h5"))
     monkeypatch.setattr("common.gpu_utils.device_budget_bytes", lambda: 1 << 30)
     monkeypatch.setattr(
         "gw.gw_config.LorraxConfig.from_input_file",

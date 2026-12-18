@@ -29,8 +29,8 @@ def test_input_preflight_remedies_and_fused_semicore_eqp(tmp_path):
         validate_input_files,
     )
 
-    assert "write_zeta_file = true" in _REMEDIES["zeta"]
-    assert "write_zeta = true" not in _REMEDIES["zeta"]
+    assert "write_zeta = true" in _REMEDIES["zeta"]
+    assert "write_zeta_file = true" not in _REMEDIES["zeta"]
     assert "python -m file_io.qe2wfn" in _REMEDIES["wfn"]
     assert "pw2bgw" in _REMEDIES["wfn"]
 
@@ -138,9 +138,10 @@ def test_input_preflight_need_W_rejects_vq_only_and_checks_kin_ion_prov(tmp_path
 def test_head_correction_hl_analytic_remedy_key():
     from gw.head_correction import fit_head_hl_analytic
 
-    with pytest.raises(ValueError, match="ppm_head_omega_h_ry") as exc_info:
-        fit_head_hl_analytic(vc0=1.0, wcoul0_static=0.5, omega_p_sq_ry=1.0, sys_dim=2)
-    assert "set head_omega_h_ry" not in str(exc_info.value)
+    for dim in (0, 2):
+        with pytest.raises(ValueError, match="ppm_head_omega_h_ry") as exc_info:
+            fit_head_hl_analytic(vc0=1.0, wcoul0_static=0.5, omega_p_sq_ry=1.0, sys_dim=dim)
+        assert "set head_omega_h_ry" not in str(exc_info.value)
 
 
 # ---------------------------------------------------------------------------

@@ -516,6 +516,7 @@ def test_cusolvermp_prime_blk_eigh_race_and_workspace_agree_cpp(tmp_path: Path):
 
     driver = tmp_path / "test_w21_cusolvermp.cc"
     driver.write_text(r"""
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -540,6 +541,18 @@ namespace lorrax_ffi::cusolvermp {
 int64_t create_context(int rank, int world_size, uintptr_t nccl_unique_id_addr,
                        int nccl_unique_id_nbytes, int p, int q, bool grid_layout_col_major);
 void destroy_context(int64_t ctx_handle);
+cudaError_t transpose_inplace_square_f64(int64_t n, double* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
+cudaError_t transpose_inplace_square_c128(int64_t n, std::complex<double>* data, cudaStream_t) {
+    for (int64_t i = 0; i < n; ++i)
+        for (int64_t j = i + 1; j < n; ++j)
+            std::swap(data[i * n + j], data[j * n + i]);
+    return cudaSuccess;
+}
 }
 
 using namespace lorrax_ffi::cusolvermp;
@@ -685,6 +698,8 @@ int main() {
         std::vector<int> infos(1, 0);
         TestScratch ts;
         auto sc = ts.make();
+        // Drain any h_workspace event left in-flight by Section 2's async LU/Potrs calls.
+        assert(ensure_host_workspace(ctx, 64).success());
         int rec_before = g_mock_cuda.event_record_calls;
         int sync_before = g_mock_cuda.event_sync_calls;
         auto err = BatchedEighImpl<double>(
@@ -930,6 +945,7 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
     """Distributed _get_w_solve_fn posts real getrs chunk_room and withdraws it even on error."""
     import distrib_la
     from gw import w_isdf
+    from lxkit import memory as _lx_mem
 
     mesh = _mesh2x2()
     sh = NamedSharding(mesh, P(None, "x", "y"))
@@ -940,6 +956,7 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
 
     events = []
     should_fail = [False]
+    hi_query_bytes = [3 << 30]
 
     class FakePlan:
         backend = "cusolvermp"
@@ -954,21 +971,44 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
                 raise RuntimeError("boom")
             return B
 
+    monkeypatch.setattr(_lx_mem, "_RUN", {})
     monkeypatch.setattr(distrib_la, "plan", lambda *a, **kw: FakePlan())
     monkeypatch.setattr(
         distrib_la, "lu_workspace_query",
-        lambda m, n, nrhs, dt, cap, budget=None: (events.append(("query", n, nrhs, cap)), 3 << 30)[1],
+        lambda m, n, nrhs, dt, cap, budget=None: (
+            events.append(("query", n, nrhs, cap)),
+            (3 << 30) if cap == 0 else hi_query_bytes[0],
+        )[1],
     )
     w_isdf._w_solve_cache.clear()
     try:
         solve_fn = w_isdf._get_w_solve_fn(
             mesh, 1, n_ext, n_ext, mode="distributed", room=20 << 30)
-        out = solve_fn(V, chi, pref)
-        out.block_until_ready()
         tile_bytes = (n_ext * n_ext * 16) // 4
         rm_scratch = 2 * tile_bytes
-        expected_cap = (((17 << 30) - rm_scratch) >> 30) << 30
+        avail_room = (20 << 30) - rm_scratch
+        hi_cap = _lx_mem.bucket(avail_room, step=64 << 20, zero_below=True)
+
+        # Fast path: single hi_cap query fits inside avail_room -> no cap=0 re-probe.
+        out = solve_fn(V, chi, pref)
+        out.block_until_ready()
         assert events == [
+            ("chunk_room", 8, 8, hi_cap),
+            ("query", 8, 8, hi_cap),
+            ("batched", (1, 8, 8)),
+            ("chunk_room", 8, 8, None),
+        ]
+
+        # Fallback path: hi_cap query exceeds avail_room -> probes cap=0 base and re-posts reduced cap.
+        events.clear()
+        hi_query_bytes[0] = 25 << 30
+        chi_fb = jax.device_put(jnp.zeros((1, n_ext, n_ext), dtype=jnp.complex128), sh)
+        out_fb = solve_fn(V, chi_fb, pref)
+        out_fb.block_until_ready()
+        expected_cap = _lx_mem.bucket(avail_room - (3 << 30), step=64 << 20, zero_below=True)
+        assert events == [
+            ("chunk_room", 8, 8, hi_cap),
+            ("query", 8, 8, hi_cap),
             ("chunk_room", 8, 8, 0),
             ("query", 8, 8, 0),
             ("chunk_room", 8, 8, expected_cap),
@@ -978,6 +1018,7 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
 
         # Exception during solve must still retract chunk_room(None).
         events.clear()
+        hi_query_bytes[0] = 3 << 30
         should_fail[0] = True
         chi2 = jax.device_put(jnp.zeros((1, n_ext, n_ext), dtype=jnp.complex128), sh)
         with pytest.raises(RuntimeError, match="boom"):
@@ -1129,7 +1170,10 @@ def test_persist_w0_and_head_coalesces_rank0_h5_reopens(tmp_path: Path, monkeypa
         "R": np.ones((n_log, 3), dtype=np.complex128) * 0.2,
     }
 
-    # Count open_h5_settled(..., "a") opens after SlabIO finishes writing W0_qmunu.
+    # Count open_h5_settled(..., "a") opens across both SlabIO and rank-0 metadata commit
+    # (patch imported module bindings too so the count is independent of test execution order).
+    import file_io._slab_io_contig as _sio_contig
+    import file_io._slab_io_serial as _sio_serial
     opens = []
     orig_open = cs.open_h5_settled
 
@@ -1138,6 +1182,8 @@ def test_persist_w0_and_head_coalesces_rank0_h5_reopens(tmp_path: Path, monkeypa
         return orig_open(path, mode, *a, **kw)
 
     monkeypatch.setattr(cs, "open_h5_settled", counting_open)
+    monkeypatch.setattr(_sio_serial, "open_h5_settled", counting_open)
+    monkeypatch.setattr(_sio_contig, "open_h5_settled", counting_open)
     persist_w0_and_head(
         w0, tensors_filename=h5_path, head_resolver=head_resolver,
         config=config, meta=meta, mesh_xy=mesh, sym=None,

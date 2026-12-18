@@ -4546,14 +4546,13 @@ def validate_material_inputs(config, material_class):
         raise ValueError(f"unknown inferred material class {material_class!r}")
     sys_dim = int(getattr(config, "sys_dim", 3))
     if (config.compute_mode is ComputeMode.HL_PPM
-            and sys_dim != 3
+            and sys_dim not in (2, 3)
             and config.head.correction is HeadCorrection.FULL
             and getattr(getattr(config, "ppm", None), "head_omega_h_ry", None) is None):
         raise ValueError(
-            "GATE hl_head_3d_only: analytic Hybertsen-Louie bulk-plasmon head "
-            f"fit requires sys_dim=3, got sys_dim={sys_dim}.  The 3D bulk "
-            "plasmon relation omega_h^2 = omega_p^2 / (1 - eps_head^-1) is "
-            "undefined for truncated 2D/0D cells.\n"
+            "GATE hl_head_dim_unsupported: analytic Hybertsen-Louie plasmon-pole head "
+            f"requires sys_dim in (2, 3) (3D bulk or 2D slab), got sys_dim={sys_dim}.  "
+            "Truncated 0D cells have no macroscopic q->0 plasmon head.\n"
             "  fix:  use compute_mode = gn_ppm, set ppm_head_omega_h_ry "
             "explicitly, set head_correction = off (debug), or use real-axis GW.")
     family = config.occ_smearing_family

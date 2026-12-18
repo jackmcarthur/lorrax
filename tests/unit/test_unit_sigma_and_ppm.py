@@ -1330,6 +1330,7 @@ jax.config.update('jax_enable_x64', True)
 
 @pytest.mark.parametrize('side,projection', [(2, False), (3, True)])
 def test_admission_execution_and_no_payload_cache(monkeypatch, side, projection):
+    from gw import greens_function_kernel as GFK
     from gw import subtile_stream as S
     from gw.greens_function_kernel import build_G_parents
     from distrib_la import gemm_plan
@@ -1341,6 +1342,16 @@ def test_admission_execution_and_no_payload_cache(monkeypatch, side, projection)
     if jax.device_count() < side * side:
         pytest.skip('requires nine virtual CPU devices')
     mesh = Mesh(np.asarray(jax.devices()[:side * side]).reshape(side, side), ('x', 'y'))
+    # Wave 34 raised green_panel_bytes to a 64 MiB floor for GPU efficiency (preventing
+    # narrow-window SUMMA collapse). Cap panels to one Green output tile on this tiny
+    # ~230 KB CPU fixture so face stays in the production panel-streaming regime
+    # (panel_bytes < retained axis banks) exercised by the axis->face admission test.
+    def _toy_panel_bytes(*, n_rows, m, n, mesh, room=None):
+        px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+        col = 16 * int(n_rows) * (int(m) // px + int(n) // py)
+        tile = 16 * int(n_rows) * (int(m) // px) * (int(n) // py)
+        return int(max(col, tile))
+    monkeypatch.setattr(GFK, 'green_panel_bytes', _toy_panel_bytes)
     grid, plan, psi, e, _, _ = fixture(mesh, 2, True)
     # A substantial sum-band carrier makes the two retained placement sizes
     # distinct, while the ragged μ geometry and zero carrier tails stay real.
@@ -2034,6 +2045,7 @@ def test_tangential_schedule_nq_local_guard_and_padded_gamma_supercell(monkeypat
             self.entries = []
             self.geometry = dict(nq=nq_full, nspinor=1, nmu=nmu, px=px, py=py)
             self.U_bytes_per_rank = 16 * nq_full * nmu * nmu // (px * py)
+            self.baseline_bytes_per_rank = 0
             self._avail = int(avail)
 
         def preview(self, *, resident_bytes_per_rank, workspace_bytes_per_rank, concurrent_with=()):
@@ -2060,9 +2072,9 @@ def test_tangential_schedule_nq_local_guard_and_padded_gamma_supercell(monkeypat
 
     monkeypatch.setattr(memory, "_WARNED", {})
 
-    # 1. nq >= (px * py) // 2 guard on layout='local'
+    # 1. nq >= (px * py) guard on layout='local' (Wave 35 S4: all ranks stay busy)
     nmu, kmax = 64, 8192
-    for nq_irr, expect_local in ((1, False), (2, True), (4, True)):
+    for nq_irr, expect_local in ((1, False), (2, False), (4, True)):
         hdr = dict(n_mu_logical=nmu, nspinor=1, n_q_full=nq_irr, n_q_irr=nq_irr,
                    Kmax=kmax, factor_components=1)
         meta = SimpleNamespace(n_rmu=nmu, mu_basis=SimpleNamespace(n_packed=nmu), tangential_capacity=None)

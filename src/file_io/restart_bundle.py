@@ -6667,7 +6667,7 @@ class _ZetaGTiles:
         # reading the odd disk extent first cannot shard its centroid axis.
         return self._loader.load(
             q=np.arange(q_offset, q_offset + q_count, dtype=np.int32),
-            mu=(0, self._mu), sharding=sharding.spec)
+            mu=(0, self._mu), sharding=sharding.spec, allow_pad=True)
 
     # -- ownership -----------------------------------------------------
     def close(self) -> None:

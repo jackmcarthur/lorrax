@@ -469,15 +469,26 @@ def test_w24l_choose_sigma_pole_slabs_mos2_operating_points_and_live_room():
         f"MoS2 4x4 @ 6.2 GB must pick K=2 under Wave 30F 0.84*budget headroom gate, got {k_4x4_tight}"
     )
 
-    # Case 2b: MoS2 4x4 @ 7.2 GB (gate_1x1 = min(0.90*6.44, 0.84*7.20 - 0.76) = 5.288 GB >= 5.136 GB
-    # -> MUST keep K=1; double-counting F_bytes=0.708 GB would push need to 5.844 GB > 5.288 GB!).
+    # Case 2b: MoS2 4x4 @ 7.2 GB (Wave 34 warm-cache invariant: static budget without
+    # unbucketed live_room_bytes gives gate_1x1 = min(0.90*(7.20-0.708), 0.85*7.20-0.708)
+    # = 5.412 GB >= 5.136 GB -> MUST keep K=1; double-counting F_bytes=0.708 GB would push
+    # need to 5.844 GB > 5.412 GB! Meanwhile passing live_room_bytes=6.44e9 quantizes down
+    # via memory.bucket to 5 GiB = 5.369 GB -> gate_1x1 = 4.289 GB < 5.136 GB -> K=2).
     res_4x4_fit, k_4x4_fit = _run_case(
+        mesh_xy=mesh_4, n_rmu=11280, nb=1264, nb_sig=304, n_q_pole=5,
+        F_bytes=0.708e9, budget=7.2e9,
+        live_room_bytes=None, poles_on_host=True,
+    )
+    assert res_4x4_fit is None and k_4x4_fit == [], (
+        f"MoS2 4x4 @ 7.2 GB must keep K=1 without double-counting green_face, got {k_4x4_fit}"
+    )
+    res_4x4_bucket, k_4x4_bucket = _run_case(
         mesh_xy=mesh_4, n_rmu=11280, nb=1264, nb_sig=304, n_q_pole=5,
         F_bytes=0.708e9, budget=7.2e9,
         live_room_bytes=7.2e9 - 0.76e9, poles_on_host=True,
     )
-    assert res_4x4_fit is None and k_4x4_fit == [], (
-        f"MoS2 4x4 @ 7.2 GB must keep K=1 without double-counting green_face, got {k_4x4_fit}"
+    assert res_4x4_bucket is not None and k_4x4_bucket == [2], (
+        f"MoS2 4x4 @ 7.2 GB with live_room_bytes=6.44 GB quantized to 5 GiB must pick K=2, got {k_4x4_bucket}"
     )
 
     # Case 3: MoS2 8x8 @ 22.0 GB (unmocked sigma_pass_bytes ~3.263 GB, poles=15.269 GB, live=3.50 GB)
@@ -499,7 +510,9 @@ def test_w24l_choose_sigma_pole_slabs_mos2_operating_points_and_live_room():
     )
     assert res_8x8_big is None and k_8x8_big == [], f"MoS2 8x8 @ 63.4 GB must keep K=1, got {k_8x8_big}"
 
-    # Case 5: Automatic memory.room(bucketed=False) query when poles_on_host=True and budget_bytes=None
+    # Case 5: Wave 34 warm-cache invariant — when budget_bytes=None and live_room_bytes=None,
+    # choose_sigma_pole_slabs uses static device_budget_bytes() and NEVER queries unbucketed
+    # memory.room(bucketed=False), while still selecting K=2 at MoS2 8x8 @ 22.0 GB.
     captured_auto: list[int] = []
     stub_tables = types.SimpleNamespace(lsrc=np.zeros((1, 1), dtype=np.int32), n_parent=5)
     stub_kunf = types.SimpleNamespace(
@@ -532,7 +545,7 @@ def test_w24l_choose_sigma_pole_slabs_mos2_operating_points_and_live_room():
             n_q_pole=5, n_p_batch=1, has_odd=False, omega_is_complex=False,
             F_bytes=2.83e9, poles_on_host=True,
         )
-    assert mock_room.called and res_auto is not None and captured_auto == [2]
+    assert not mock_room.called and res_auto is not None and captured_auto == [2]
 
 
 def test_w24l_sigma_kslab_ordering_and_admit_driven_layout():

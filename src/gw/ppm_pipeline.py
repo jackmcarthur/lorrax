@@ -311,8 +311,9 @@ def _fit_head_correction(
     probe_omega: complex,
     print_fn,
     iteration_head=None,
+    wfn=None,
 ):
-    """Fit the GN-PPM scalar head from the user-selected source."""
+    """Fit the GN/HL-PPM scalar head from the user-selected source."""
     from .head_correction import (
         fit_head_hl_analytic_from_sample,
         fit_head_ppm_from_samples,
@@ -340,18 +341,46 @@ def _fit_head_correction(
             f"({float(omega_h_override) * RYD_TO_EV:.4f} eV)"
         )
     elif is_hl:
-        # BGW-style analytic head pole: Ω_h² = ω_p² / (1 − ε_head⁻¹).
-        # ω_p² = 16π · N_e / V_cell in Ry² (Hartree-AU energies → Ry²
-        # has factor 4 → 16π).  N_e is the WFN's electron count, not
-        # meta.nelec: that counts occupied bands, N_e/2 on a scalar WFN.
+        # Analytic HL-PPM head:
+        #   3D bulk: Ω_h² = ω_p² / (1 − ε_head⁻¹), ω_p² = 16π · N_e / V_cell (Ry²).
+        #   2D slab: exact truncated 2D f-sum rule integrated on the Wigner-Seitz
+        #            mini-BZ cubature (BGW 2D NNS parity, L_z-independent).
+        # N_e is the WFN's electron count, not meta.nelec (which counts occupied
+        # bands, N_e/2 on a scalar WFN).
         omega_p_sq_ry = 16.0 * float(np.pi) * float(num_electrons) / float(meta.cell_volume)
+        dim = head_static.sys_dim if head_static.sys_dim is not None else int(getattr(meta, "sys_dim", 3))
+        geom = None
+        kgrid = None
+        if int(dim) == 2:
+            from vcoul import CoulombGeometry
+            wfn_src = wfn if wfn is not None else getattr(head_resolver, "_wfn", None)
+            if wfn_src is not None and hasattr(wfn_src, "blat") and hasattr(wfn_src, "bvec"):
+                geom = CoulombGeometry.from_wfn(wfn_src)
+            elif getattr(meta, "bvec", None) is not None:
+                geom = CoulombGeometry(bvec=meta.bvec, cell_volume=float(meta.cell_volume))
+            if getattr(meta, "kgrid", None) is not None:
+                kgrid = tuple(int(x) for x in meta.kgrid)
         head_gn = fit_head_hl_analytic_from_sample(
-            head_static, omega_p_sq_ry=omega_p_sq_ry)
-        log.info(
-            f"  HL head: ω_p (analytic, BGW-style) = "
-            f"{omega_p_sq_ry**0.5:.6f} Ry "
-            f"({(omega_p_sq_ry**0.5) * RYD_TO_EV:.4f} eV)"
+            head_static,
+            omega_p_sq_ry=omega_p_sq_ry,
+            sys_dim=int(dim),
+            geometry=geom,
+            kgrid=kgrid,
         )
+        if head_gn.poles_ry is not None and len(head_gn.poles_ry) > 0:
+            p_lo = min(head_gn.poles_ry) * RYD_TO_EV
+            p_hi = max(head_gn.poles_ry) * RYD_TO_EV
+            log.info(
+                f"  HL head (2D slab WS-cubature): {len(head_gn.poles_ry)} poles "
+                f"[{p_lo:.2f}..{p_hi:.2f}] eV, eff Ω_h = "
+                f"{head_gn.omega_h * RYD_TO_EV:.4f} eV"
+            )
+        else:
+            log.info(
+                f"  HL head: ω_p (analytic, BGW-style) = "
+                f"{omega_p_sq_ry**0.5:.6f} Ry "
+                f"({(omega_p_sq_ry**0.5) * RYD_TO_EV:.4f} eV)"
+            )
     else:
         head_probe = head_source.at(probe_omega)
         head_gn = fit_head_ppm_from_samples(
@@ -434,12 +463,18 @@ def _compute_analytic_head_diag(
         n_occ = min(meta.nelec, enk_full_np.shape[1])
         occupations = np.zeros((enk_full_np.shape[1],), dtype=np.float64)
         occupations[: max(0, min(int(n_occ), enk_full_np.shape[1]))] = 1.0
-    live = abs(head_gn.R_h) >= 1.0e-30 and abs(head_gn.omega_h) >= 1.0e-30
+    if head_gn.poles_ry is not None and head_gn.residues_ry is not None:
+        poles_head = np.asarray(head_gn.poles_ry, dtype=np.complex128) - 1j * 1.0e-6
+        residues_head = np.asarray(head_gn.residues_ry, dtype=np.float64)
+    else:
+        live = abs(head_gn.R_h) >= 1.0e-30 and abs(head_gn.omega_h) >= 1.0e-30
+        poles_head = np.asarray([head_gn.omega_h - 1j * 1.0e-6] if live else [], np.complex128)
+        residues_head = np.asarray([head_gn.R_h] if live else [], np.float64)
     head_sigma_diag_ry = HeadSigmaDiag.build(
         omega_grid_ry=np.asarray(config.omega_grid_ry, dtype=np.float64),
         enk_ry=enk_full_np, efermi_ry=efermi_ry, occupations=occupations,
-        poles_ry=np.asarray([head_gn.omega_h - 1j * 1.0e-6] if live else [], np.complex128),
-        residues_ry=np.asarray([head_gn.R_h] if live else [], np.float64),
+        poles_ry=poles_head,
+        residues_ry=residues_head,
         cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot))
 
     # max|dense| == max|diag| (off-diagonals are exact zeros; |diag| >= 0),
@@ -464,11 +499,22 @@ def _compute_analytic_head_diag(
         f"  Σ_c head shift: max|Σ^head_diag| = {head_max_ev:.4f} eV "
         f"(on-shell occ band → {on_shell_occ:+.4f} eV)"
     )
+    if head_gn.poles_ry is not None and len(head_gn.poles_ry) > 0:
+        _p_lo = min(head_gn.poles_ry) * RYD_TO_EV
+        _p_hi = max(head_gn.poles_ry) * RYD_TO_EV
+        _pole_txt = (
+            f"eff omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
+            f"({len(head_gn.poles_ry)} 2D WS poles [{_p_lo:.2f}..{_p_hi:.2f}] eV)"
+        )
+    else:
+        _pole_txt = (
+            f"omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
+            f"({float(head_gn.omega_h):.4f} Ry)"
+        )
     _emit_ms(
         "Evaluated analytic PPM q->0 head self-energy",
         details=(
-            ("pole", f"omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
-                     f"({float(head_gn.omega_h):.4f} Ry)"),
+            ("pole", _pole_txt),
             ("shift", f"max|Sigma_head| = {head_max_ev:.4f} eV "
                       f"(on-shell occ {on_shell_occ:+.4f} eV)"),
         ),
@@ -1442,6 +1488,7 @@ def compute_ppm_sigma_pipeline(
             num_electrons=float(wfn.num_electrons),
             probe_omega=probe_omega, print_fn=print_fn,
             iteration_head=iteration_head,
+            wfn=wfn,
         )
         head_sigma_diag_w_kn_ry = _compute_analytic_head_diag(
             head_gn,

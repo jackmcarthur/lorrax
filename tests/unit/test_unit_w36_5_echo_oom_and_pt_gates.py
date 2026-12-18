@@ -321,7 +321,9 @@ def test_restart_bundle_unfold_and_apply_eqp_forward_mesh_and_close(cpu_mesh_2x2
     monkeypatch.setattr(wfn_loader, "WfnLoader", _FakeEqpWfn)
     monkeypatch.setattr(
         restart_bundle, "_eqp_on_full_bz",
-        lambda sym, eqp_file, enk_ev, wfn_fingerprint=None: enk_ev + 1.0,
+        lambda sym, eqp_file, enk_ev, wfn_fingerprint=None, band_base=0, return_band_offset=False: (
+            (enk_ev + 1.0, band_base) if return_band_offset else enk_ev + 1.0
+        ),
     )
 
     enk = np.zeros((2, 3), dtype=np.float64)

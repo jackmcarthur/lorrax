@@ -930,10 +930,13 @@ def test_driver_writes_both_halves_and_says_what_runs(ops, monkeypatch, tmp_path
     overlap = np.abs(np.sum(flat(Xd).conj() * flat(X), axis=1) - np.sum(flat(Yd).conj() * flat(Y), axis=1))
     assert np.max(np.abs(overlap - 1.0)) <= 1e-6                             # the same states as the dense file
     # the run header and the stop line name the solver that ran
-    assert "Full BSE: structure-preserving Davidson on the 128-state window" in text
+    assert "Structure-preserving Davidson diagonalization" in text
+    assert "structure-preserving Davidson: 8 roots (+8 margin)" in text
+    assert "128 states (mesh 2x2)" in text
     assert "full-BSE Davidson converged: 8/8 roots with residual < 0.01 meV" in text
-    assert "pair calls" in text and "dense structure-preserving solve" not in text
-    assert "Full BSE: dense structure-preserving solve of the 128-state window" in text_dense
+    assert "pair calls" in text and "dense full-BSE solve" not in text
+    assert "Dense full-BSE diagonalization" in text_dense
+    assert "dense full-BSE solve (128 states, K z = omega Sigma z)" in text_dense
     assert "Davidson" not in text_dense.replace("the Davidson settings are not read", "")
     line, rows = bse_jax._full_davidson_report()
     assert line.startswith("full-BSE Davidson converged") and rows[0][0] == "stability"

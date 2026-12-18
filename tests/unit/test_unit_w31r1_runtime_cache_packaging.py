@@ -521,7 +521,8 @@ def test_pyproject_packaging_and_renames_console_script_mapping(monkeypatch):
     assert doc["tool"]["setuptools"]["packages"]["find"] == {"where": ["src"]}
     assert "package-data" not in doc["tool"]["setuptools"]
 
-    assert doc["project"]["version"] == "1.0.0"
+    import re
+    assert re.fullmatch(r"1\.\d+\.\d+", doc["project"]["version"]), doc["project"]["version"]
     assert doc["project"]["scripts"] == {"lorrax": "cli:main"}
 
     # main_program() maps every console script basename (including legacy aliases) to its canonical driver module

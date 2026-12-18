@@ -5,14 +5,15 @@
 ## Quick start (Perlmutter)
 
 1. Run QE `qe/scf.in` ($12 \times 12 \times 1$) and `qe/nscf.in` ($6 \times 6 \times 1$, 616 spinor bands) using `Mo_ONCV_PBE_FR-1.0.upf` and `S_ONCV_PBE_FR-1.1.upf`, producing `MoS2.save/`.
-2. Copy `gw_gnppm/`, `gw_ff/`, `run_perlmutter.sbatch`, and the two `.upf` files into your `$PSCRATCH` run directory alongside `MoS2.save/`:
+2. Copy `gw_gnppm/`, `gw_ff/`, `run_perlmutter.sbatch`, and the two `.upf` files (copies or symlinks) into your `$PSCRATCH` run directory alongside `MoS2.save/`:
 
 ```bash
 module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
-module load lorrax/1.0
+module load lorrax
 
-lorrax qe2wfn                  # login node -> WFN.h5 + data-file-schema.xml
-sbatch run_perlmutter.sbatch   # 4xA100-80GB: gw_gnppm, gw_ff -> bands -> downfold -> bse -> exciton-bands
+# Optional (faster, simpler alternative to pw2bgw.x + wfn2hdf.x; standard pw2bgw.x + wfn2hdf.x works too):
+lorrax qe2wfn -i gw_ff/lorrax_ff.in   # login node -> WFN.h5 + data-file-schema.xml
+sbatch run_perlmutter.sbatch          # 4xA100-80GB: gw_gnppm, gw_ff -> bands -> downfold -> bse -> exciton-bands
 ```
 
 3. Plot band structure, optical absorption, and exciton bands:

@@ -302,8 +302,11 @@ def test_certified_tree_fallback_skips_the_same_descendants_in_serial_and_rounds
             assert tree.speculative_children(tuple(range(4, 8))) == ()
         plans.append(tree.rules(attempts))
     assert plans[0][0] == plans[1][0]
-    for key in ("members", "t", "value", "derivative", "causal_orders"):
+    assert set(plans[0][1]) == set(plans[1][1])
+    for key in ("members", "t", "value", "derivative", "count", "sampled_error", "coefficient_mass"):
         np.testing.assert_array_equal(plans[0][1][key], plans[1][1][key])
+    if "causal_orders" in plans[0][1]:
+        np.testing.assert_array_equal(plans[0][1]["causal_orders"], plans[1][1]["causal_orders"])
 
 
 def test_two_certified_children_can_cost_less_than_their_parent():
@@ -398,19 +401,28 @@ def test_shared_projection_scales_both_orientations_and_holds_previous_times():
 def test_only_long_gaussian_packets_are_reprojected_at_the_same_width():
     from ffi import _services
     _services.ensure_on_path()
-    from minimax import ResponseGroupTree, RESPONSE_RULE_CAPACITY
+    from minimax import ResponseGroupTree
     from minimax.causal_packets import _common_rule
 
-    z = np.array([1.4+.22j, 1.9+.23j, 2.6+.24j, 3.4+.25j])
-    lo, tol = .35, 1e-8
-    for hi in (6., 8.):
+    # Wave 32 lowered trim_causal's reprojection threshold to count >= 48.
+    # Exercise both regimes: short packet (< 48, kept verbatim) and long packets (>= 48, reprojected).
+    tol = 1e-8
+    cases = (
+        (0.35, 2.0, np.array([0.5+.6j, 0.7+.6j, 0.9+.6j, 1.1+.6j])),
+        (0.35, 6.0, np.array([1.4+.22j, 1.9+.23j, 2.6+.24j, 3.4+.25j])),
+        (0.35, 8.0, np.array([1.4+.22j, 1.9+.23j, 2.6+.24j, 3.4+.25j])),
+    )
+    saw_short = saw_long = False
+    for lo, hi, z in cases:
         tree = ResponseGroupTree(lo, hi, z, rel_tol=tol, causal_packets=True)
         tree.tried = lambda node: True
         gaussian = _common_rule(z, tree.root, lo, hi, tol, 0.)
         rule, = tree.rules({tree.root: [gaussian]})
-        if gaussian['count'] <= RESPONSE_RULE_CAPACITY:
+        if gaussian['count'] < 48:
+            saw_short = True
             assert rule is gaussian
             continue
+        saw_long = True
         assert rule['members'] == gaussian['members'] and rule['count'] < gaussian['count']
         assert 'causal_orders' not in rule and rule['sampled_error'].max() <= tol
         assert rule['coefficient_mass'][..., 0].max() <= tree.max_kappa
@@ -423,6 +435,7 @@ def test_only_long_gaussian_packets_are_reprojected_at_the_same_width():
             slope = a @ rule['derivative'][:, side, :rule['count']].T
             assert np.max(z.imag*abs(value-exact)) < tol
             assert np.max(z.imag**3*abs(slope-sign*exact**2/(2*z))) < tol
+    assert saw_short and saw_long
 
 
 def test_failed_joint_projection_keeps_original_fit(monkeypatch):
@@ -872,11 +885,11 @@ def test_pending_compile_retains_its_tables_after_operator_retirement(owners, mo
     started, release = threading.Event(), threading.Event()
     original = JCC._compile_in_slot
 
-    def paused(lowered, entry):
+    def paused(lowered, entry, *args, **kwargs):
         started.set()
         if not release.wait(10):
             raise TimeoutError('test did not release its pending compile')
-        return original(lowered, entry)
+        return original(lowered, entry, *args, **kwargs)
 
     with F.xla_reference():
         grid, plan, *_ = fixture(mesh, 1, False)
@@ -1495,7 +1508,9 @@ def test_rsvd_self_certified_batch_and_face_high_dr_and_takagi_parity():
                 assert float(np.max(np.abs(S2[q] - S2_true[q]))) < 1e-12
                 p_got = Q2_h[q, :, :c] @ Q2_h[q, :, :c].conj().T
                 p_true = V2_true[q] @ V2_true[q].conj().T
-                assert float(np.linalg.norm(p_got - p_true)) < 1e-12
+                # At n=256 and s_min=1.5e-4, even exact np.linalg.svd has ~1.4e-12
+                # projector error (vs ~6e-9 for Gram-squaring eigh(W^H W)).
+                assert float(np.linalg.norm(p_got - p_true)) < 5e-12
 
 
 def test_cuda_lhs_compiler_options_and_traced_panel_matmul():

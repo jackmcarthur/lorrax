@@ -28,7 +28,7 @@ library is built and selected).
 | Perlmutter GPU (A100 40/80 GB) | bare-host CUDA 13.2, a JAX/JAXLIB 0.12.0.1 venv and a sealed FFI bundle, selected by a module ([Perlmutter installation](../installation/perlmutter.md#module)) | `srun` ([task geometry](machines/perlmutter.md#required-gpu-task-geometry)) |
 | Perlmutter CPU (Milan) | the same venv, CPU platform, MPI collectives | `srun` ([CPU runs](machines/perlmutter.md#cpu)) |
 | Frontera CPU (CLX) | apptainer image + staged runtime bundle + Intel MPI (layers below) | `config/frontera/templates/gw_dev.sbatch` |
-| another SLURM cluster | `config/<cluster>/` | [`config/README.md`](../../config/README.md) §Porting |
+| another SLURM cluster | `config/<cluster>/` | `config/README.md` §Porting |
 
 On CUDA and cpu the FFI libraries serve the vendor routes and are checked at
 startup ([Installation](../installation/index.md)); XLA is the reference
@@ -248,7 +248,7 @@ Debug flags: `JAX_DEBUG_NANS=1`, `JAX_DISABLE_JIT=1`, `JAX_LOG_COMPILES=1`,
 
 ## 4. Dependencies
 
-[`pyproject.toml`](../../pyproject.toml) is the dependency authority (runtime
+`pyproject.toml` is the dependency authority (runtime
 dependencies; groups `dev`, `jax`, `build`, `profile`; extras `cuda12`,
 `cuda13`).
 

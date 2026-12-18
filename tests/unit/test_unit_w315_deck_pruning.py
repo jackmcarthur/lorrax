@@ -379,7 +379,9 @@ def test_lorrax_toml_1_0_keys_interp_points_and_auto_discovery(tmp_path):
     (tmp_path / "centroids_frac_999.txt").write_text("0.0 0.0 0.0\n", encoding="utf-8")
     (tmp_path / "interp_points_current.dat").write_text("0.0 0.0 0.0\n", encoding="utf-8")
     (tmp_path / "centroids_frac_999_current.txt").write_text("0.0 0.0 0.0\n", encoding="utf-8")
-    (tmp_path / "onebody.h5").write_bytes(b"stub")
+    import h5py
+    with h5py.File(tmp_path / "onebody.h5", "w") as _h5:
+        _h5.create_group("dipole")
     (tmp_path / "dipole.h5").write_bytes(b"stub")
     (tmp_path / "sigma_mnk.h5").write_bytes(b"stub")
 

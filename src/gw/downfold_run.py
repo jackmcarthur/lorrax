@@ -20,7 +20,6 @@ long-range ``G_z`` plane waves (zero full-sphere Route-G FFTs).
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 from functools import lru_cache, partial
 import glob
 import hashlib
@@ -331,6 +330,7 @@ def resolve_restart_file(path: str, *, mesh=None, local_only: bool = False) -> s
 
 def _read_recorded_isdf_header_rank0(path: str, *, mesh=None, mesh_xy=None):
     """Read ``isdf_header`` on rank 0 only and broadcast to all ranks (no P-rank MDS storm)."""
+    import dataclasses
     _load_deps()
     from file_io.isdf_header import IsdfHeader
     from file_io.restart_bundle import read_recorded_isdf_header

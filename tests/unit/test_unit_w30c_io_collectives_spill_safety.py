@@ -66,6 +66,7 @@ def test_p0_1_stage_bse_deck_rank_symmetry_and_rank0_transaction(tmp_path, monke
     from gw import downfold_run as dr
     from gw.downfold import BandWindow
     import file_io.commit_state as cs
+    import file_io.onebody as ob
 
     dr._load_deps()
     parent_dir = tmp_path / "parent"
@@ -78,8 +79,8 @@ def test_p0_1_stage_bse_deck_rank_symmetry_and_rank0_transaction(tmp_path, monke
     child_cent = tmp_path / "centroids_small.txt"
     child_cent.write_text("# centroids\n", encoding="utf-8")
 
-    # Simulate rank 0 and rank 1 separately: BOTH must call agreed_path_exists for the
-    # exact same 3 default files BEFORE rank0_transaction runs (zero asymmetric deadlock).
+    # Simulate rank 0 and rank 1 separately: BOTH must call agreed_path_exists for every
+    # default parent / onebody file symmetrically BEFORE rank0_transaction runs (zero asymmetric deadlock).
     calls_by_rank: dict[int, list[tuple[str, str]]] = {0: [], 1: []}
 
     for rank in (0, 1):
@@ -98,6 +99,7 @@ def test_p0_1_stage_bse_deck_rank_symmetry_and_rank0_transaction(tmp_path, monke
             return None
 
         monkeypatch.setattr(cs, "agreed_path_exists", _fake_agreed_exists)
+        monkeypatch.setattr(ob, "agreed_path_exists", _fake_agreed_exists)
         monkeypatch.setattr(dr, "rank0_transaction", _fake_rank0_tx)
         monkeypatch.setattr(dr, "process_rank", lambda r=rank: r)
         monkeypatch.setattr(
@@ -115,12 +117,11 @@ def test_p0_1_stage_bse_deck_rank_symmetry_and_rank0_transaction(tmp_path, monke
         assert out_deck == str(out_dir / "bse.in")
 
     assert calls_by_rank[0] == calls_by_rank[1]
-    assert [op for op, _ in calls_by_rank[0]] == [
-        "agreed_path_exists",
-        "agreed_path_exists",
-        "agreed_path_exists",
-        "rank0_transaction",
-    ]
+    ops = [op for op, _ in calls_by_rank[0]]
+    assert ops[-1] == "rank0_transaction"
+    assert len(ops) >= 5 and all(op == "agreed_path_exists" for op in ops[:-1])
+    checked_files = {name for op, name in calls_by_rank[0] if op == "agreed_path_exists"}
+    assert {"WFN.h5", "onebody.h5", "dipole.h5", "kin_ion.h5"}.issubset(checked_files)
     text = (out_dir / "bse.in").read_text(encoding="utf-8")
     assert "wfn_file =" in text and "WFN.h5" in text
     assert "dipole_file =" in text and "dipole.h5" in text

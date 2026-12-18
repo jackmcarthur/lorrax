@@ -758,6 +758,54 @@ def uniform_band_windows(b_lo: int, b_hi: int, width: int) -> list:
     return out
 
 
+def _probe_pseudobands_norm(handle, hdr) -> tuple[float, int, float] | None:
+    """Bounded rank-0 check for non-unit-norm BerkeleyGW stochastic pseudobands.
+
+    Returns ``(norm0, band_idx_0based, bad_norm)`` when band 0 at ``k = 0`` is
+    unit-normalized (``|norm0 - 1| <= 0.05``) while a sampled upper band has
+    squared L2 norm ``> 1.10`` (matching BerkeleyGW stochastic pseudobands,
+    whose compressed empty slices carry norm ``|S_m| / N_xi >= 1.5``).  Reads at
+    most 7 contiguous single-band slices at ``k = 0`` (a few MB even on 1 TB
+    wavefunctions) and skips stub or non-complex/non-``nspin=1`` fixtures cleanly.
+    """
+    if int(hdr.flavor) != 2 or int(hdr.nspin) != 1:
+        return None
+    if "wfns/coeffs" not in handle:
+        return None
+    ds = handle["wfns/coeffs"]
+    if ds.ndim != 4:
+        return None
+    mnband = int(ds.shape[0])
+    if mnband < 2 or len(hdr.ngk) == 0:
+        return None
+    ng0 = int(hdr.ngk[0])
+    if ng0 <= 0 or int(ds.shape[2]) < ng0 or int(ds.shape[3]) != 2:
+        return None
+
+    def _band_norm_sq(b: int) -> float:
+        blk = np.asarray(ds[b, :, :ng0, :], dtype=np.float64)
+        return float(np.sum(blk * blk))
+
+    norm0 = _band_norm_sq(0)
+    if not np.isfinite(norm0) or abs(norm0 - 1.0) > 0.05:
+        return None
+
+    raw_upper = (
+        mnband // 2,
+        (3 * mnband) // 4,
+        (7 * mnband) // 8,
+        (15 * mnband) // 16,
+        mnband - 3,
+        mnband - 1,
+    )
+    upper = sorted({min(mnband - 1, max(1, int(b))) for b in raw_upper})
+    for b in upper:
+        nb_norm = _band_norm_sq(b)
+        if np.isfinite(nb_norm) and nb_norm > 1.10:
+            return (norm0, b, nb_norm)
+    return None
+
+
 class WfnLoader:
     """Reader for a BerkeleyGW ``WFN.h5``: header, G tables and ψ(G).
 
@@ -891,10 +939,11 @@ class WfnLoader:
                         gds = handle["wfns/gvecs"]
                         g_shape = tuple(int(s) for s in gds.shape)
                         g_dtype = np.dtype(gds.dtype)
-                    return hdr_local._asdict(), src, hyb_attrs, g_shape, g_dtype
+                        pb_hit = _probe_pseudobands_norm(handle, hdr_local)
+                    return hdr_local._asdict(), src, hyb_attrs, g_shape, g_dtype, pb_hit
 
                 (hdr_dict, self._qp_wfn_source, self._hybrid_wfn_attrs,
-                 self._gvecs_shape, self._gvecs_dtype) = rank0_read_payload(
+                 self._gvecs_shape, self._gvecs_dtype, pseudoband_hit) = rank0_read_payload(
                     self._path, stage="wfn_loader.init/header",
                     read=_read_header, mesh=mesh)
                 hdr = MfHeader(**hdr_dict)
@@ -913,6 +962,7 @@ class WfnLoader:
                 self._gvecs_raw_override = self._file_handle["wfns/gvecs"]
                 self._gvecs_shape = tuple(int(s) for s in self._gvecs_raw_override.shape)
                 self._gvecs_dtype = np.dtype(self._gvecs_raw_override.dtype)
+                pseudoband_hit = _probe_pseudobands_norm(self._file_handle, hdr)
 
             # mf_header surface — same names WFNReader exposes (drop-in compat).
             bind_mf_attrs(self, hdr)
@@ -943,6 +993,18 @@ class WfnLoader:
                     "the SPINOR axis alone, so an nspin=2 file would silently "
                     "read only the spin-up channel.  Fix: produce an nspin=1 "
                     "WFN (non-spin-polarized, or noncollinear for magnetism).")
+            if pseudoband_hit is not None:
+                norm0, bad_b, bad_norm = pseudoband_hit
+                raise ValueError(
+                    f"GATE wfn_pseudobands_unsupported: {self._path} has non-unit-norm "
+                    f"upper bands at k=0 (band 1 norm={norm0:.4f}, band {bad_b + 1} "
+                    f"norm={bad_norm:.4f}), matching BerkeleyGW stochastic pseudobands. "
+                    "LORRAX does not support stochastic pseudobands: random band mixing "
+                    "defeats ISDF compression, biases the Weyl band-extrapolation fit, "
+                    "adds self-correlation bias, and breaks time-reversal symmetry in "
+                    "tangential GW. Fix: supply exact DFT wavefunctions (from QE + "
+                    "lorrax qe2wfn) and rely on band_extrapolation = true (default)."
+                )
             # Cartesian-→-crystal: same expression legacy WFNReader exposed.
             self.atom_crys = np.einsum(
                 'ij,kj->ki', np.linalg.inv(self.avec).T, self.atom_positions)

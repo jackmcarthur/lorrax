@@ -42,7 +42,7 @@ kgrid              = [4, 4, 4]
 
 [gw]
 calculation          = "g0w0"       # or "qsgw" (with sc = { max_iter = 6, tol_ev = 0.005 })
-frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 3D), "tangential" (full-freq)
+frequency_dependence = "tangential" # "gn_ppm" default; "hl_ppm" (one-shot 2D/3D), "tangential" (full-freq)
 restart              = "do_preprocessing"   # auto-builds interp_points.dat and onebody.h5
 number_bands         = 200
 nval                 = 8
@@ -58,7 +58,7 @@ broadening           = 0.25         # eV
 |---|---|---|
 | `"tangential"` | Shared real poles | Production full-frequency (insulators, metals, magnets, QSGW) |
 | `"gn_ppm"` *(default)* | Godby–Needs pole (native ISDF) | Fast insulators (2D/3D, broken TRS, QSGW) |
-| `"hl_ppm"` | Hybertsen–Louie $\bG$-space $f$-sum $\to$ $K = 24$ poles | One-shot $G_0W_0$ on 3D bulk insulators (BerkeleyGW default; `hl_ppm_one_shot_only`) |
+| `"hl_ppm"` | Hybertsen–Louie $\bG$-space $f$-sum $\to$ $K = 24$ poles | One-shot $G_0W_0$ on 2D/3D insulators (BerkeleyGW default; `hl_ppm_one_shot_only`) |
 
 ??? note "Advanced Σ treatments (`cohsex`, `cd`, `hf`)"
     - `"cohsex"` — static $W(0)$ COHSEX reference on insulators.

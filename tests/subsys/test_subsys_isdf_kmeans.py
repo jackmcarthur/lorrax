@@ -716,15 +716,23 @@ def test_sampling_metric_disjoint_segments_zero_redundant_ifft_and_stash(monkeyp
     sym = wfn.symmetry()
 
     calls: list[tuple[int, int]] = []
-    orig_rho = qd.rho_from_wfns
+    carriers: set[int] = set()
+    orig_rho = qd.rho_from_wfns_local
 
     def _spy_rho(psi_g, occ, *a, **kw):
         occ_np = np.asarray(occ, dtype=np.float64)
-        assert np.all(occ_np == 1.0), "segment-aligned chunks must have zero masked-out 0-weight bands!"
-        calls.append((int(occ_np.shape[0]), int(occ_np.shape[1])))
+        # Segment-aligned chunks pad only the uniform band-shard carrier tail with 0.0;
+        # every active band prefix has weight 1.0 and every k-row shares the same active count.
+        assert np.all((occ_np == 0.0) | (occ_np == 1.0)), f"unexpected occ weights: {occ_np}"
+        active_per_k = np.sum(occ_np == 1.0, axis=1)
+        n_active = int(active_per_k[0])
+        assert np.all(active_per_k == n_active) and n_active > 0
+        assert np.all(occ_np[:, :n_active] == 1.0) and np.all(occ_np[:, n_active:] == 0.0)
+        carriers.add(int(occ_np.shape[1]))
+        calls.append((int(occ_np.shape[0]), n_active))
         return orig_rho(psi_g, occ, *a, **kw)
 
-    monkeypatch.setattr(qd, "rho_from_wfns", _spy_rho)
+    monkeypatch.setattr(qd, "rho_from_wfns_local", _spy_rho)
     stash: dict = {}
     diag, (rho_l, rho_r) = build_feature_metric_diagonal(
         wfn, sym, (0, 3), (0, 3), gamma_mode="charge", dist_mesh=four,
@@ -736,6 +744,7 @@ def test_sampling_metric_disjoint_segments_zero_redundant_ifft_and_stash(monkeyp
     total_k_bands = sum(k * b for k, b in calls)
     assert total_k_bands == n_parents * 7, f"redundant IFFTs detected: {calls} (n_parents={n_parents})"
     assert sorted({b for _, b in calls}) == [2, 3]
+    assert len(carriers) == 1, f"expected single uniform padded carrier across segments, got {carriers}"
 
     # Exact parity against separate single-window calls
     monkeypatch.undo()

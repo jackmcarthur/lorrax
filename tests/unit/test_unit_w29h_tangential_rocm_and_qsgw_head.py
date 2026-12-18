@@ -664,7 +664,7 @@ def test_qsgw_head_2d_sys_dim_closes_hl_head_3d_only_bypass():
     )
     assert all(s.sys_dim == 2 for s in out_off.samples)
 
-    # 3. head_samples_from_s (live full head path) -> must propagate sys_dim=2 AND trigger GATE hl_head_3d_only!
+    # 3. head_samples_from_s (live full head path) -> must propagate sys_dim=2 AND refuse bare 3D bulk fallback!
     cfg_full = SimpleNamespace(
         head=SimpleNamespace(
             correction=HeadCorrection.FULL,
@@ -684,8 +684,8 @@ def test_qsgw_head_2d_sys_dim_closes_hl_head_3d_only_bypass():
     assert len(samples_2d) == 1
     assert samples_2d[0].sys_dim == 2
 
-    # Feeding that 2D HeadSample to HL-PPM MUST fire GATE hl_head_3d_only (no silent 3D bulk fallback!).
-    with pytest.raises(ValueError, match="GATE hl_head_3d_only"):
+    # Feeding a 2D HeadSample without slab geometry MUST refuse silent 3D bulk fallback!
+    with pytest.raises(ValueError, match="GATE hl_head_2d_needs_geometry"):
         hc.fit_head_hl_analytic_from_sample(samples_2d[0], omega_p_sq_ry=0.5)
 
 

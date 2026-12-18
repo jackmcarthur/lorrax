@@ -3176,7 +3176,7 @@ def qe_save_to_wfn_h5(
     real_or_complex: int = 2,
     symm_type: str = "cubic",
     chunk_mb: float | None = None,
-    verify_norm: bool = False,
+    verify_norm: bool = True,
     copy_schema: bool = True,
     require_charge_density: bool = True,
     backend: str = "auto",
@@ -3202,7 +3202,8 @@ def qe_save_to_wfn_h5(
     chunk_mb : per-rank streaming buffer budget in MiB. When ``None`` (default),
         uses 256 MiB auto-clamped safely to ``MemAvailable / (6 * local_ranks)``
         (floored at 16 MiB) and agreed across all MPI ranks.
-    verify_norm : if True, verify ``sum_G |c_{nk}(G)|^2 == 1`` and non-zero norms.
+    verify_norm : if True (default), verify ``sum_G |c_{nk}(G)|^2 == 1`` and non-zero norms
+        (zero extra pass since block norms are already computed for finiteness).
     copy_schema : if True, copy ``data-file-schema.xml`` alongside ``out_path`` when absent.
     require_charge_density : if True (default), preflight requires valid ``charge-density.{hdf5,dat}``.
     backend : ``'auto'`` (default) or ``'posix-direct'`` (single unified engine).
@@ -3274,15 +3275,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=BACKENDS,
         default="auto",
-        help="Write engine: auto or posix-direct (unified aligned HDF5 + O_DIRECT engine).",
+        help=argparse.SUPPRESS,
     )
     p.add_argument(
         "--workers",
         type=int,
         default=None,
         help=(
-            "Local parallel worker processes for single-node posix-direct O_DIRECT "
-            "(default: auto = min(16, cpu_count) without MPI, or 1 under multi-rank MPI)."
+            "Local parallel worker processes on a single node "
+            "(default: auto = min(16, cpu_count) without MPI, 1 under multi-rank MPI)."
         ),
     )
     p.add_argument(
@@ -3328,8 +3329,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--verify-norm",
-        action="store_true",
-        help="Verify sum_G |c_nk(G)|^2 == 1 and non-zero norms for every band, k-point, and spin.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Verify sum_G |c_nk(G)|^2 == 1 and non-zero norms for every band, k-point, and spin (default: enabled; pass --no-verify-norm to disable).",
     )
     p.add_argument(
         "--copy-schema",

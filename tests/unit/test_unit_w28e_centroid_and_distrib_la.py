@@ -38,7 +38,8 @@ def test_w28e_rank_hbm_budget_bytes_collective_agreement_and_host_fallback(monke
 
     mesh = _mesh22()
 
-    # 1. Heterogeneous rank limits -> returns global min via all_gather_processes
+    # 1. Heterogeneous rank limits -> returns global min via one all_gather_processes call
+    #    (isolate from Wave 35 device_budget_bytes() auto-resolution, which runs its own collectives).
     seen = []
 
     def _fake_gather(arr, **kw):
@@ -46,12 +47,19 @@ def test_w28e_rank_hbm_budget_bytes_collective_agreement_and_host_fallback(monke
         return np.array([[80e9], [64e9], [72e9], [80e9]], dtype=np.float64)
 
     monkeypatch.setattr(collectives, "all_gather_processes", _fake_gather)
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 0)
     monkeypatch.setattr(gpu_utils, "get_host_memory_total_gb", lambda: 128.0)
     bud = ro._rank_hbm_budget_bytes(mesh)
     assert bud == int(64e9)
     assert len(seen) == 1
 
-    # 2. Fallback when memory_stats() has bytes_limit == 0 -> uses gpu_utils.get_host_memory_total_gb() / n_local
+    # 1b. Explicit device_budget_bytes() caps local_lim cleanly (single collective).
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 48e9)
+    monkeypatch.setattr(collectives, "all_gather_processes", lambda a, **kw: np.asarray(a))
+    assert ro._rank_hbm_budget_bytes(mesh) <= int(48e9)
+
+    # 2. Fallback when device_budget_bytes() == 0 and memory_stats() has bytes_limit == 0
+    #    -> uses gpu_utils.get_host_memory_total_gb() / n_local.
     class _FakeDev:
         process_index = 0
 
@@ -59,6 +67,7 @@ def test_w28e_rank_hbm_budget_bytes_collective_agreement_and_host_fallback(monke
             return {"bytes_limit": 0}
 
     fake_mesh = type("M", (), {"devices": np.array([[_FakeDev(), _FakeDev()]])})()
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 0)
     monkeypatch.setattr(collectives, "all_gather_processes", lambda a, **kw: np.asarray(a))
     monkeypatch.setattr(gpu_utils, "get_host_memory_total_gb", lambda: 64.0)
     assert ro._rank_hbm_budget_bytes(fake_mesh) == int(64.0 * 1e9) // 2

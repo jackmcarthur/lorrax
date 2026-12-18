@@ -505,7 +505,8 @@ def test_kernels_keep_vectors_sharded_and_reduce_coefficients_only():
     cplx = lambda *s: rng.standard_normal(s) + 1j * rng.standard_normal(s)   # noqa: E731
     W, MW = (device_put_process_local(cplx(cap, *vs), sh) for _ in range(2))
     Pb, X0 = device_put_process_local(cplx(2 * nb, *vs), sh), device_put_process_local(cplx(nb, *vs), sh)
-    Cc, om = device_put_process_local(cplx(cap, 2 * nb), rep), device_put_process_local(cplx(nb), rep)
+    Cc = device_put_process_local(cplx(cap, 2 * nb), rep)
+    Cc_om = device_put_process_local(cplx(cap + 1, 2 * nb), rep)
     mask = device_put_process_local(np.ones(2 * nb, bool), rep)
     i32 = np.int32
     cases = {                                       # kernel: (callable, operands, collectives)
@@ -514,7 +515,7 @@ def test_kernels_keep_vectors_sharded_and_reduce_coefficients_only():
         "extend": (alg.extend, (W, MW, Pb, Pb, i32(12), i32(8)), {"all-reduce": 1}),  # 2 panels fused into 1 tuple all-reduce
         "restart": (alg.restart, (W, MW, Cc, i32(12), i32(8), Pb), {}),
         "sigma_gram": (alg.sigma_gram, (X0, X0), {"all-reduce": 1}),
-        "ritz": (ops.ritz, ((), W, MW, Cc, om, i32(12), Pb), {"all-reduce": 2}),     # row norms
+        "ritz": (ops.ritz, ((), W, MW, Cc_om, i32(12), Pb), {"all-reduce": 2}),      # row norms
         "apply": (ops.apply(4), ((), Pb, Pb, i32(2)), {}),                           # the applier's own only
     }
     tile = cap * n // 4

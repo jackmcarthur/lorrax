@@ -1522,8 +1522,14 @@ def test_qe2wfn_zero_flag_defaults_save_dir_autodetect_and_auto_workers(tmp_path
               "SLURM_STEP_NUM_TASKS", "SLURM_STEP_ID", "SLURM_PROCID", "SLURM_NTASKS"):
         monkeypatch.delenv(k, raising=False)
 
-    # Parser default for --workers is None (auto)
-    assert qmod.build_parser().parse_args([]).workers is None
+    # Parser defaults: --workers is None (auto), --verify-norm and --copy-schema are True,
+    # and the retired single-engine --backend flag is hidden from --help.
+    parsed_default = qmod.build_parser().parse_args([])
+    assert parsed_default.workers is None
+    assert parsed_default.verify_norm is True
+    assert parsed_default.copy_schema is True
+    assert "--backend" not in qmod.build_parser().format_help()
+    assert qmod.build_parser().parse_args(["--no-verify-norm"]).verify_norm is False
 
     # 1. Zero *.save/ directories -> clean refusal
     empty_dir = tmp_path / "empty"
@@ -1547,6 +1553,17 @@ def test_qe2wfn_zero_flag_defaults_save_dir_autodetect_and_auto_workers(tmp_path
     assert resolved.save_dir == "si.save"
     assert resolved.out == "WFN.h5"
     assert resolved.workers == expected_auto
+    assert resolved.verify_norm is True
+    assert resolved.copy_schema is True
+
+    # Default qe_save_to_wfn_h5 verifies unit norm without needing verify_norm=True
+    bad_norm_dir = tmp_path / "bad_default_norm.save"
+    _write_synthetic_qe_save(bad_norm_dir, nbnd=4, n_occ=2, seed=1509)
+    with h5py.File(bad_norm_dir / "wfc1.hdf5", "r+") as f:
+        f["evc"][1, :] *= 2.0
+    with pytest.raises(ValueError, match="normalization check failed"):
+        qe_save_to_wfn_h5(bad_norm_dir, tmp_path / "bad_default_norm.h5", verbose=False)
+    assert not (tmp_path / "bad_default_norm.h5").exists()
 
     # Explicit --workers overrides auto; MPI launcher env or multi-rank comm selects 1 worker
     assert qmod.resolve_qe2wfn_args(qmod.build_parser(), ["--workers", "3"]).workers == 3

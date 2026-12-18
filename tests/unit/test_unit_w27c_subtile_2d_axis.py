@@ -978,6 +978,7 @@ def _make_scaling_planner_stubs(
     nk: int,
     orbit_size: int = 8,
     indivisible_cols: bool = False,
+    indivisible_rows: bool = False,
 ):
     """Lightweight analytical stubs for production-scale planner verification.
 
@@ -1011,7 +1012,7 @@ def _make_scaling_planner_stubs(
         return out
 
     g_tables = NS(
-        lsrc=_make_src(px, local_rows, ns, single_orbit=False),
+        lsrc=_make_src(px, local_rows, ns, single_orbit=indivisible_rows),
         rsrc=_make_src(py, local_cols, ns, single_orbit=indivisible_cols),
     )
     w_tables = NS(
@@ -1157,7 +1158,25 @@ def test_w27c_5_planner_scaling_and_face_fallback(monkeypatch):
         complex_contour=False, real_times=True, out_host_spill=True,
         budget_bytes=tight_budget, F_bytes=F_b,
     )
-    assert chi_fb is None, f"Expected chi0 fallback to None (face) when col_cuts == (), got {chi_fb}"
+    # Wave 36 select_finest_subtile_grid keeps chi0 on the finest feasible row-only
+    # split (never falling back to full 1x1 face OOM when row_cuts exist).
+    assert isinstance(chi_fb, ChiSubTile2DPlan)
+    assert chi_fb.n_col_slabs == 1 and chi_fb.n_row_slabs > 1
+
+    # When BOTH row_cuts == () and col_cuts == (), neither axis can split -> None (face fallback).
+    mesh_fb2, k_plan_fb2, _ = _make_scaling_planner_stubs(
+        px=px, py=py, n_rmu=n_rmu, ns=ns, n_parent=n_par, n_q_pole=n_q, nk=8,
+        orbit_size=16, indivisible_cols=True, indivisible_rows=True,
+    )
+    chi_fb_both = choose_chi_subtile_2d(
+        mesh_xy=mesh_fb2, kgrid=(2, 2, 2), k_unfold_plan=k_plan_fb2,
+        face_shape=(n_par, nb, n_rmu, ns), n_out=1, n_q_out=n_q,
+        complex_contour=False, real_times=True, out_host_spill=True,
+        budget_bytes=tight_budget, F_bytes=F_b,
+    )
+    assert chi_fb_both is None, (
+        f"Expected chi0 fallback to None (face) when both row_cuts & col_cuts == (), got {chi_fb_both}"
+    )
 
     # Hard CPU guard: returns None without _force_*
     active_plat["p"] = "CPU"
@@ -1322,9 +1341,9 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
         budget_bytes=63.4e9, F_bytes=F_80,
     )
     # With P1-2's 84% headroom target on 2x F_80 (14.6 GB), Sigma picks (3, 2, 192) to stay < 84% of 63.4 GB,
-    # and floor-rounded plan_windows (Scout #1 #11) keeps chi0 strictly within budget at (2, 2, 176).
+    # and Wave 34's StreamedBank in_flight=2 acc_b pricing keeps chi0 strictly < 84% at (3, 2, 176).
     assert (sp80.n_row_slabs, sp80.n_col_slabs, sp80.R) == (3, 2, 192)
-    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (2, 2, 176)
+    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (3, 2, 176)
 
     # SF-2: MEMORY PLAN models 2D sub-tile "axis" as O(1) with 0.0 B parity vs stage_inventory
     deck80 = inv.Deck(
