@@ -337,27 +337,33 @@ def test_p0_5_agreed_qdiskspill_reads_on_single_rank_failure(tmp_path, monkeypat
         def _fail_get(q_idx, *, agree=True):
             raise OSError(errno.EIO, f"disk_read_boom_q{q_idx}")
 
-        # 1) slice_host_spill (1q direct & multi-q)
+        # 0) Hot-loop default slice_host_spill(ds, 0, 1) avoids per-q collective barriers on healthy reads
+        agreed.clear()
+        ok_arr = coll.slice_host_spill(ds, 0, 1)
+        assert agreed == []
+        ok_arr.delete()
+
+        # 1) slice_host_spill (1q direct & multi-q) with explicit agree=True
         monkeypatch.setattr(ds, "get_slot_host", _fail_get)
         for q0, q1 in ((0, 1), (0, 2)):
             agreed.clear()
             with pytest.raises(OSError, match="disk_read_boom"):
-                coll.slice_host_spill(ds, q0, q1)
+                coll.slice_host_spill(ds, q0, q1, agree=True)
             assert len(agreed) == 1 and isinstance(agreed[0][0], OSError)
 
-        # 2) DiskQStore.get_device
+        # 2) DiskQStore.get_device with explicit agree=True
         store = q_store.wrap_q_store(ds)
         agreed.clear()
         with pytest.raises(OSError, match="disk_read_boom"):
-            store.get_device(0, 1)
+            store.get_device(0, 1, agree=True)
         assert len(agreed) == 1 and isinstance(agreed[0][0], OSError)
 
-        # 3) _stream_q_slice_to_device (1q direct + multi-q whole-slot)
+        # 3) _stream_q_slice_to_device (1q direct + multi-q whole-slot) with explicit agree=True
         monkeypatch.setattr(coll, "_is_cpu_devices", lambda _d: False)
         for q0, q1 in ((0, 1), (0, 2)):
             agreed.clear()
             with pytest.raises(OSError, match="disk_read_boom"):
-                coll._stream_q_slice_to_device(ds, q0, q1)
+                coll._stream_q_slice_to_device(ds, q0, q1, agree=True)
             assert len(agreed) == 1 and isinstance(agreed[0][0], OSError)
 
         # 4) restore_q_host_spill & restore_q_host_spill_streaming (consume=False -> 1 agree_io)
