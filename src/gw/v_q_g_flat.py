@@ -396,11 +396,8 @@ def coulomb_gram_gflat(zeta_G, v, *, mesh_xy, n_mu_logical,
         _GFLAT_GRAM_COMPILED[ckey] = (executable, needed)
     else:
         executable, needed = cached
-    _gram_room = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
-    )
+    from common.stage_plan import resolve_room
+    _gram_room = resolve_room("coulomb_gram_gflat", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
     memory.admit('Coulomb G-flat Gram', (('producer G panels', memory.priced(
         0, 'compiled producer G-flat Gram', spread=needed*int(mesh_xy.size),
         ranks=int(mesh_xy.size))),), _gram_room)
@@ -1440,14 +1437,13 @@ def _compute_V_q_g_flat_tiles(
     # buffer (``ctx->read_buf``); the context retires a buffer above 32 MiB
     # once its H2D completes (3175fbbb), so the staging is one live tile.
     from common.gpu_utils import host_bytes_per_process
+    from common.stage_plan import resolve_room
     host_budget = host_bytes_per_process()
-    _entry_room_bytes: int | None = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else None)
+    _entry_room_bytes = (
+        resolve_room("v_q_g_flat", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
+        if (stage_plan is not None or room_bytes is not None or (budget is None and "budget" in memory.run()))
+        else None
     )
-    if _entry_room_bytes is None and budget is None and "budget" in memory.run():
-        _entry_room_bytes = int(memory.room())
     live_room = float(_entry_room_bytes) if (budget is None and _entry_room_bytes is not None) else None
     q_tile, g_chunk, priced = _plan_vq_group(
         [dict(n_rmu_L=s['nL'], n_rmu_R=s['nR'], same_zeta=s['same_zeta'],
@@ -1519,12 +1515,12 @@ def _compute_V_q_g_flat_tiles(
             if _entry_room_bytes is not None or stage_plan is not None:
                 import inspect as _inspect
                 try:
-                    _cv_params = _inspect.signature(loaders[0].contract_v).parameters
+                    _p = _inspect.signature(loaders[0].contract_v).parameters
                 except (TypeError, ValueError):
-                    _cv_params = {}
-                if "stage_plan" in _cv_params and stage_plan is not None:
+                    _p = {}
+                if stage_plan is not None and "stage_plan" in _p:
                     kw_cv["stage_plan"] = stage_plan
-                elif "room_bytes" in _cv_params and _entry_room_bytes is not None:
+                elif _entry_room_bytes is not None and "room_bytes" in _p:
                     kw_cv["room_bytes"] = _entry_room_bytes
             specs[0]['V'] = loaders[0].contract_v(specs[0]['v'], **kw_cv)
         else:
@@ -1611,12 +1607,9 @@ def _compute_V_q_g_flat_tiles(
                 built.append(ex)
             return max(built, key=compiled_new_bytes)
         resident = priced['priced'] - priced['work'] - q_tile * priced['per_q']   # the accumulators
-        if budget is not None:
-            room = budget - resident
-        elif _entry_room_bytes is not None:
-            room = max(0.0, float(_entry_room_bytes) - float(resident))
-        else:
-            room = float("inf")
+        room = (budget - resident) if budget is not None else (
+            max(0.0, float(_entry_room_bytes) - float(resident)) if _entry_room_bytes is not None else float("inf")
+        )
         check = check_chunk(q_tile, build=build, stage="V(q) q tile", fixed=priced['work'],
                             per_unit=per_q, room=room, extra=lambda c, _: c * per_q)
         q_tile = check.chunk

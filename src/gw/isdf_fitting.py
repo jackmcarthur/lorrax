@@ -310,13 +310,10 @@ def _fit_mubatch(
     b_hi = min(int(band_range_full[1]),
                int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]))
     nb = b_hi - b_lo
-    if stage_plan is None:
-        from common.stage_plan import plan_stage_memory as _plan_stage_memory
-        stage_plan = _plan_stage_memory(
-            "isdf.fit_mubatch",
-            mesh_xy=mesh_xy,
-            entry_room_override=(None if room_bytes is None else int(room_bytes)),
-        )
+    from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
+    stage_plan = _ensure_stage_plan(
+        "isdf.fit_mubatch", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
+    )
     rep = NamedSharding(mesh_xy, P())
     axis = int(np.argmax(fft_grid))
     q_sel_arr = (np.arange(nk, dtype=np.int32) if q_irr_full_idx is None
@@ -1662,14 +1659,9 @@ def fit_zeta_to_h5(
             parent_psi = spill_parent_psi_g(parent_psi)
             _parent_psi_spilled = True
 
-    from common.stage_plan import plan_stage_memory as _plan_stage_memory
-    _fit_stage_plan = (
-        stage_plan if stage_plan is not None
-        else _plan_stage_memory(
-            "isdf.fit_zeta",
-            mesh_xy=mesh_xy,
-            entry_room_override=(None if room_bytes is None else int(room_bytes)),
-        )
+    from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
+    _fit_stage_plan = _ensure_stage_plan(
+        "isdf.fit_zeta", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
     )
 
     channels = []
@@ -2160,13 +2152,10 @@ class _Tier3ChannelRunner:
         from runtime.padding import mesh_divisor, padded_axis
         from common.gpu_utils import device_budget_bytes
         from lxkit import memory
-        if stage_plan is None:
-            from common.stage_plan import plan_stage_memory as _plan_stage_memory
-            stage_plan = _plan_stage_memory(
-                "isdf.tier3_runner",
-                mesh_xy=mesh_xy,
-                entry_room_override=(None if room_bytes is None else int(room_bytes)),
-            )
+        from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
+        stage_plan = _ensure_stage_plan(
+            "isdf.tier3_runner", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
+        )
 
         self.mesh_xy = mesh_xy
         self.meta = meta
@@ -3006,13 +2995,10 @@ def stream_parent_psi_and_zstores(
 
     from common.bispinor_init import LARGE_BLOCK_LIFT
     from gw.gflat_memory_model import _ZSTORE_HOST_FRAC as _T3_ZSTORE_HOST_FRAC
-    if stage_plan is None:
-        from common.stage_plan import plan_stage_memory as _plan_stage_memory
-        stage_plan = _plan_stage_memory(
-            "isdf.tier3_stream",
-            mesh_xy=mesh_xy,
-            entry_room_override=(None if room_bytes is None else int(room_bytes)),
-        )
+    from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
+    stage_plan = _ensure_stage_plan(
+        "isdf.tier3_stream", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
+    )
     _t3_room_bytes = int(stage_plan.entry_room_bytes)
     primary_zero_small = (
         bool(primary_zero_small_spinors)

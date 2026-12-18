@@ -1296,34 +1296,19 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
             mesh_xy, bool(ordered), plan, plan_room(plan), held_omitted=bool(held_omitted))
         n, rows = int(check_model[0].shape[-2]), []
         if int(real) > 0:
+            check_price = int(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1])))
             if stage_plan is not None or room_bytes is not None:
+                from common.stage_plan import resolve_room
                 from distrib_la import room_or_exhausted
-                raw_room = (
-                    int(stage_plan.entry_room_bytes)
-                    if stage_plan is not None
-                    else int(room_bytes)
+                raw_room, _ = resolve_room("tangential passivity/held checks", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
+                eigh_room = room_or_exhausted(
+                    max(0, raw_room - check_price), stage="tangential passivity/held checks",
+                    priced_bytes=check_price, available_bytes=max(0, raw_room),
                 )
-                check_price = int(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1])))
-                eigh_plan = face_eigh(
-                    mesh_xy,
-                    n,
-                    room=room_or_exhausted(
-                        max(0, raw_room - check_price),
-                        stage="tangential passivity/held checks",
-                        priced_bytes=check_price,
-                        available_bytes=max(0, raw_room),
-                    ),
-                    backend=eigh_plan.requested,
-                )
-                room = None
+                eigh_plan, room = face_eigh(mesh_xy, n, room=eigh_room, backend=eigh_plan.requested), None
             elif callable(room):
                 # The same deck eigh request as the round's own face plan, hoisted out of the slot loop.
-                eigh_plan, room = face_eigh(
-                    mesh_xy,
-                    n,
-                    room=room(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1]))),
-                    backend=eigh_plan.requested,
-                ), None
+                eigh_plan, room = face_eigh(mesh_xy, n, room=room(check_price), backend=eigh_plan.requested), None
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
             args = (jax.tree.map(pick, check_model), jax.tree.map(pick, signed),

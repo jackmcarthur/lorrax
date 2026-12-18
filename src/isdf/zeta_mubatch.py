@@ -454,20 +454,8 @@ class ZetaG:
                 f"ZetaG.contract_v: keep must be (Q={self.store.Q}, n) slots; got {keep.shape}.")
         t0 = time.perf_counter()
         if with_v and zeta_io is None:
-            V = _contract_v_group_face(
-                [self], ((0, 0),), [v_table], keep, t0,
-                room_bytes=room_bytes, stage_plan=stage_plan,
-            )[0]
-            if return_host_spill:
-                from common.collectives import spill_to_q_host
-                stats_q6 = np.asarray(
-                    jax.device_get(_vq_per_q_gpu_stats_kernel(self.mesh)(V)),
-                    dtype=np.float64,
-                )
-                V = spill_to_q_host(V, delete=True)
-                _attach_vq_gpu_stats(V, stats_q6)
-                return V
-            return V
+            V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0, room_bytes=room_bytes, stage_plan=stage_plan)[0]
+            return self._maybe_spill_v_host(V, return_host_spill)
         # Write-only (or with_v + zeta_io) path for q-local LU factors.
         st, mesh, Q = self.store, self.mesh, self.store.Q
         from common.collectives import device_put_process_local, device_put_process_local_cached
@@ -517,19 +505,16 @@ class ZetaG:
             self.receipt = (f"  μ-batch ζ pass: {st.n_Gt} G tiles, q-local, "
                             f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s); zeta file written")
             return None
-        V = _contract_v_group_face(
-            [self], ((0, 0),), [v_table], keep, t0,
-            room_bytes=room_bytes, stage_plan=stage_plan,
-        )[0]
-        if return_host_spill:
-            from common.collectives import spill_to_q_host
-            stats_q6 = np.asarray(
-                jax.device_get(_vq_per_q_gpu_stats_kernel(self.mesh)(V)),
-                dtype=np.float64,
-            )
-            V = spill_to_q_host(V, delete=True)
-            _attach_vq_gpu_stats(V, stats_q6)
+        V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0, room_bytes=room_bytes, stage_plan=stage_plan)[0]
+        return self._maybe_spill_v_host(V, return_host_spill)
+
+    def _maybe_spill_v_host(self, V, return_host_spill: bool):
+        if not return_host_spill:
             return V
+        from common.collectives import spill_to_q_host
+        stats_q6 = np.asarray(jax.device_get(_vq_per_q_gpu_stats_kernel(self.mesh)(V)), dtype=np.float64)
+        V = spill_to_q_host(V, delete=True)
+        _attach_vq_gpu_stats(V, stats_q6)
         return V
 
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
@@ -600,23 +585,22 @@ class ZetaG:
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
         need_zt = bool(with_zeta_io)
         use_2gemm = self._use_2gemm_face(with_v=bool(with_v), need_zt=need_zt)
-        l_store = _wrap_factor_store(self.L_q, mesh)
+        from common.q_store import try_wrap_q_store
+        from common.stage_plan import resolve_room
+        l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
         s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, s_spec, (Q, mu, n_keep)))
         s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
-        if direct_face:
-            tile_shape = _shape(mesh, P(None, 'x', 'y'), (Q, mu, int(st.g_tile)))
-        else:
-            tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
-        if stage_plan is not None:
-            raw_room = int(stage_plan.entry_room_bytes)
-        elif room_bytes is not None:
-            raw_room = int(room_bytes)
-        else:
-            from common.gpu_utils import shared_device_room
-            raw_room = int(shared_device_room("isdf zeta face apply"))
+        tile_shape = _shape(
+            mesh,
+            P(None, 'x', 'y') if direct_face else P(_XY, None, None),
+            (Q if direct_face else int(st.Q_pad), mu, int(st.g_tile)),
+        )
+        raw_room, _ = resolve_room(
+            "isdf zeta face apply", mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+        )
         if room_hint is not None:
             from runtime.aot_memory import agreed_chunk
             agreed_raw_room = int(agreed_chunk(min(raw_room, int(room_hint))))
@@ -769,13 +753,11 @@ class ZetaG:
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, s_spec, (Q, mu, n_keep)))
         s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
-        if stage_plan is not None:
-            live_room = int(stage_plan.entry_room_bytes)
-        elif room_bytes is not None:
-            live_room = int(room_bytes)
-        else:
-            from common.gpu_utils import shared_device_room
-            live_room = int(shared_device_room("isdf zeta face apply"))
+        from common.q_store import try_wrap_q_store
+        from common.stage_plan import resolve_room
+        live_room, _ = resolve_room(
+            "isdf zeta face apply", mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+        )
         _, _, tile_shape, read_peak = _read_programs(st)
         is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
         one_q_m = (mu * mu * 16) // _mesh_size(mesh)
@@ -783,7 +765,7 @@ class ZetaG:
         agreed_live_room = live_room
         tile_bytes = _local_bytes(tile_shape)
         resident_need = qm_bytes + one_q_m + tile_bytes
-        l_store = _wrap_factor_store(self.L_q, mesh)
+        l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
         use_1q_host_v = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
@@ -1020,7 +1002,7 @@ class ZetaG:
             spill_to_q_host,
         )
         from common.progress import LoopProgress
-        from common.q_store import wrap_q_store
+        from common.q_store import try_wrap_q_store, wrap_q_store
         from common.q_sweep import allocate_q_spill_output, staged_q_sweep
 
         st, mesh, Q = self.store, self.mesh, self.store.Q
@@ -1029,7 +1011,7 @@ class ZetaG:
         rep = NamedSharding(mesh, P())
         face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
-        l_store = _wrap_factor_store(self.L_q, mesh)
+        l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         b_is_host_spill = bool(l_store is not None and not l_store.is_resident)
         B_store = None
         V_store = None
@@ -1429,7 +1411,8 @@ class ZetaG:
             tile_fn = jax.jit(_apply_tile, out_shardings=mush_sh)
             _kernel_cache[t_key] = tile_fn
 
-        l_store = _wrap_factor_store(self.L_q, mesh)
+        from common.q_store import try_wrap_q_store
+        l_store = try_wrap_q_store(self.L_q, mesh_xy=mesh)
         if l_store is not None:
             F_1q = l_store.get_device(q_i, q_i + 1, mesh_xy=mesh)
             owns_f = (not l_store.is_resident) or (F_1q is not l_store.raw)
@@ -1559,12 +1542,10 @@ class ZetaG:
         (e.g. ``contract_v(..., consume_fit_factor=True)``).  ``QHostSpill`` /
         ``QDiskSpill`` handles owned by ``ZetaG`` are always released.
         """
+        from common.q_store import release_non_resident
         lq, piv = self.L_q, self.lu_piv
         self.L_q = self.lu_piv = None
-        l_store = _wrap_factor_store(lq, getattr(self, "mesh", None))
-        if l_store is not None and not l_store.is_resident:
-            l_store.release()
-        elif delete:
+        if not release_non_resident(lq, mesh_xy=getattr(self, "mesh", None)) and delete:
             _safe_delete_array(lq)
         if delete and piv is not None:
             _safe_delete_array(piv)
@@ -1617,17 +1598,6 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=Non
     eff_budget = None if int(mesh.shape['x']) == int(mesh.shape['y']) else budget_bytes
     return matmul(a, right, acc, beta=1.0, transb="T", mesh=mesh, batched_route="auto",
                   budget_bytes=eff_budget)
-
-
-def _wrap_factor_store(obj, mesh=None):
-    """Wrap a resident or staged fit factor into a :class:`QStore` (or ``None`` if unsupported)."""
-    if obj is None:
-        return None
-    from common.q_store import wrap_q_store
-    try:
-        return wrap_q_store(obj, mesh_xy=mesh)
-    except TypeError:
-        return None
 
 
 def _face_room(room_hint: int | None = None) -> int:
@@ -2230,13 +2200,10 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0, *,
     mesh, Q, mu = z0.mesh, st0.Q, int(st0.mu_pad)
     pairs = tuple((int(a), int(b)) for a, b in pairs)
     from common.collectives import device_put_process_local, device_put_process_local_cached
-    if stage_plan is not None:
-        group_room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        group_room = int(room_bytes)
-    else:
-        from common.gpu_utils import shared_device_room
-        group_room = int(shared_device_room("isdf zeta face apply"))
+    from common.stage_plan import resolve_room
+    group_room, _ = resolve_room(
+        "isdf zeta face apply", mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+    )
     room_q = _face_room(group_room)
     rep = NamedSharding(mesh, P())
     v_padded = []

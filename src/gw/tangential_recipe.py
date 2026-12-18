@@ -393,12 +393,11 @@ class CapacityLedger:
             raise ValueError("capacity device budget must be positive")
         self.baseline_bytes_per_rank = self._bytes(baseline_bytes)
         self._stage_plan = stage_plan
-        if stage_plan is not None:
-            self.room_bytes = int(stage_plan.bucketed_room_bytes)
-        elif room_bytes is not None:
-            self.room_bytes = int(memory.bucket(int(room_bytes)))
-        else:
-            self.room_bytes = None           # the device room at the last agreed phase point
+        from common.stage_plan import resolve_room
+        self.room_bytes = (
+            resolve_room("tangential_ledger", stage_plan=stage_plan, room_bytes=room_bytes)[1]
+            if (stage_plan is not None or room_bytes is not None) else None
+        )
         self.entries = []
         self._accepted = {}
         self._ephemeral_peaks = {}
@@ -509,26 +508,17 @@ class CapacityLedger:
         return copy.deepcopy(row)
 
     def at_phase(self, *, room_bytes: int | None = None, stage_plan=None, refresh: bool = False):
-        """Bind or reuse the quantized device room at an agreed phase point.
-
-        Reuses a stage-entry ``StagePlan`` / ``room_bytes`` snapshot across
-        groups, spans, and rounds without re-probing live ``lxkit.memory.room``
-        inside inner loops. Standalone ledgers with ``room_bytes is None``
-        snapshot once on first call (or when ``refresh=True``)."""
+        """Bind or reuse the quantized device room at an agreed phase point without inner-loop probes."""
+        from common.stage_plan import resolve_room
         from lxkit import memory
         if stage_plan is not None:
             self._stage_plan = stage_plan
-            self.room_bytes = int(stage_plan.bucketed_room_bytes)
-            return
-        if room_bytes is not None:
-            self.room_bytes = int(memory.bucket(int(room_bytes)))
-            return
-        if self._stage_plan is not None and not refresh:
-            self.room_bytes = int(self._stage_plan.bucketed_room_bytes)
-            return
-        if self.room_bytes is not None and not refresh:
-            return
-        if "budget" in memory.run():
+        if stage_plan is not None or room_bytes is not None:
+            self.room_bytes = resolve_room("tangential_ledger", stage_plan=stage_plan, room_bytes=room_bytes)[1]
+        elif not refresh and (self._stage_plan is not None or self.room_bytes is not None):
+            if self._stage_plan is not None:
+                self.room_bytes = int(self._stage_plan.bucketed_room_bytes)
+        elif "budget" in memory.run():
             self.room_bytes = int(memory.bucket(memory.room(bucketed=True)))
 
     def price(self, row):
@@ -1493,28 +1483,13 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
         raise ValueError("GATE tangential_census: got: stale energies; want: census rebound at current bands; why: SC must rebuild geometry")
     # The run's budget in decimal GB (was per_device_gb * 2**30: GiB, 7.4% over the deck).
     from common.gpu_utils import device_budget_bytes
-    from common.stage_plan import plan_stage_memory
+    from common.stage_plan import ensure_stage_plan
     from lxkit import memory
     device_budget = int(device_budget_bytes())
-    # What the allocator holds outside the ledger now (the driver's arrays), the largest over
-    # processes: StagePlan captures one agreed room snapshot at recipe bind.
-    if stage_plan is not None:
-        _recipe_plan = stage_plan
-    elif room_bytes is not None:
-        _recipe_plan = plan_stage_memory(
-            "tangential_recipe",
-            mesh_xy=mesh_xy,
-            entry_room_override=int(room_bytes),
-        )
-    else:
-        _recipe_plan = plan_stage_memory("tangential_recipe", mesh_xy=mesh_xy)
+    _recipe_plan = ensure_stage_plan("tangential_recipe", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
     baseline = max(0, device_budget - int(_recipe_plan.entry_room_bytes))
     meta.tangential_capacity = CapacityLedger(
-        meta,
-        mesh_xy=mesh_xy,
-        device_budget_bytes=device_budget,
-        baseline_bytes=baseline,
-        stage_plan=_recipe_plan,
+        meta, mesh_xy=mesh_xy, device_budget_bytes=device_budget, baseline_bytes=baseline, stage_plan=_recipe_plan,
     )
     meta.tangential_capacity.room_bytes = int(memory.bucket(max(0, device_budget - baseline)))
     log.debug(f"tangential ledger: budget {device_budget / 1e9:.2f} GB/rank, {baseline / 1e9:.2f} GB/rank "

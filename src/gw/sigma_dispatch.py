@@ -2150,14 +2150,10 @@ def _should_spill_idle_w_for_sigma_x(
     )
     if not is_accel:
         return True
-    from common.gpu_utils import device_budget_bytes, shared_device_room
+    from common.gpu_utils import device_budget_bytes
+    from common.stage_plan import resolve_room
     budget = float(device_budget_bytes())
-    if stage_plan is not None:
-        live_room = float(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        live_room = float(room_bytes)
-    else:
-        live_room = float(shared_device_room("sigma.spill_w"))
+    live_room = float(resolve_room("sigma.spill_w", stage_plan=stage_plan, room_bytes=room_bytes, shared=True)[0])
     if budget <= 0.0 or live_room <= 0.0:
         return True
     ranks = max(1, int(getattr(mesh_xy, "size", 1)))
@@ -2240,44 +2236,13 @@ def compute_sigma_xc(
     _builds_static_screened = mode_builds_channels(
         mode, SigmaChannel.SX, SigmaChannel.COH)
     _has_prefitted_ppm = "ppm_prefitted" in W_by_role
-    _sigma_plan = stage_plan
-    if (
-        _sigma_plan is None
-        and room_bytes is None
-        and bool(consume_screening)
-        and not _builds_static_screened
-        and not _has_prefitted_ppm
-        and mode is not ComputeMode.X_ONLY
-        and mode is not ComputeMode.COHSEX
-        and bool(W_by_role)
-        and not (precomputed_sigma_x is not None and bool(omit_v_h))
-        and any(
-            getattr(d, "platform", "cpu") != "cpu"
-            for d in getattr(mesh_xy, "local_devices", ())
-        )
-    ):
-        from common.collectives import tier_pin_policy as _tier_pin_policy
-        if _tier_pin_policy() != "gpu":
-            from common.gpu_utils import shared_device_room as _shared_room_sigma
-            from common.stage_plan import plan_stage_memory
-            _sigma_plan = plan_stage_memory(
-                "sigma_xc",
-                mesh_xy=mesh_xy,
-                entry_room_override=int(_shared_room_sigma("sigma.spill_w")),
-            )
     _should_spill_w = _should_spill_idle_w_for_sigma_x(
         consume_screening=consume_screening,
         builds_static_screened=_builds_static_screened,
         has_prefitted_ppm=_has_prefitted_ppm,
-        mode=mode,
-        W_by_role=W_by_role,
-        V_q=V_q,
-        wfns=wfns,
-        mesh_xy=mesh_xy,
-        precomputed_sigma_x=precomputed_sigma_x,
-        omit_v_h=bool(omit_v_h),
-        room_bytes=room_bytes,
-        stage_plan=_sigma_plan,
+        mode=mode, W_by_role=W_by_role, V_q=V_q, wfns=wfns, mesh_xy=mesh_xy,
+        precomputed_sigma_x=precomputed_sigma_x, omit_v_h=bool(omit_v_h),
+        room_bytes=room_bytes, stage_plan=stage_plan,
     )
     _spilled_w: dict = {}
     try:

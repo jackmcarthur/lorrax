@@ -639,12 +639,9 @@ def restore_channel_rows_from_bare(
             "disagree with vcoul.lr_channels at screening time."
         )
     spill = bare_payload["F_spill"]
+    from common.stage_plan import resolve_room
     device_budget_bytes()
-    _admit_room = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
-    )
+    _admit_room = resolve_room("lr_channels.bare", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
     memory.admit("bare LR rows", (("owned centroid channels", memory.priced(
         0, "placed bare long-range rows", spread=16 * int(np.prod(spill.shape)),
         ranks=int(mesh_xy.size))),), _admit_room)
@@ -806,13 +803,10 @@ def read_channel_rows(zeta_path, q_frac, *, sys_dim, kgrid, mc_average_vcoul_bod
                     value[qi, order, :hi-lo] = np.asarray(block).T
             return value[index[:-1]]/np.sqrt(cell_volume)
         from common.gpu_utils import device_budget_bytes
+        from common.stage_plan import resolve_room
         from lxkit import memory
         device_budget_bytes()
-        _admit_room = (
-            int(stage_plan.entry_room_bytes)
-            if stage_plan is not None
-            else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
-        )
+        _admit_room = resolve_room("lr_channels.read", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
         memory.admit('bare LR rows', (('owned centroid channels', memory.priced(
             0, 'placed bare long-range rows', spread=16*int(np.prod(shape)),
             ranks=int(mesh_xy.size))),), _admit_room)
@@ -955,13 +949,10 @@ def _run_lr_program(name, program, *operands, admit: bool = True,
             _LR_COMPILED.pop(next(iter(_LR_COMPILED)))
         _LR_COMPILED[key] = executable
     if admit:
+        from common.stage_plan import resolve_room
         needed = -agreed_chunk(-compiled_new_bytes(executable))
         ranks = int(operands[0].sharding.mesh.size)
-        _admit_room = (
-            int(stage_plan.entry_room_bytes)
-            if stage_plan is not None
-            else (int(room_bytes) if room_bytes is not None else memory.room(bucketed=False))
-        )
+        _admit_room = resolve_room(name, mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
         memory.admit(name, (('distributed long-range rows', memory.priced(
             0, 'compiled long-range row program', spread=needed*ranks, ranks=ranks)),),
             _admit_room)
@@ -983,9 +974,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from common.collectives import (
-        device_put_process_local_cached, is_host_spill, slice_host_spill,
-    )
+    from common import q_store
+    from common.collectives import device_put_process_local_cached
     from file_io.isdf_header import off_box_lattice
     from file_io.paths import resolve_interactions_path, resolve_zeta_path
     from .restart_q_storage import deposit_bare_lr_channels, peek_bare_lr_channels
@@ -1107,15 +1097,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 ),
             )
         return None
-    from common.stage_plan import plan_stage_memory
-    if stage_plan is not None:
-        _lr_plan = stage_plan
-    elif room_bytes is not None:
-        _lr_plan = plan_stage_memory(
-            "lr_channels.begin", mesh_xy=mesh_xy, entry_room_override=int(room_bytes),
-        )
-    else:
-        _lr_plan = plan_stage_memory("lr_channels.begin", mesh_xy=mesh_xy)
+    from common.stage_plan import ensure_stage_plan
+    _lr_plan = ensure_stage_plan("lr_channels.begin", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, host_budget_override=0)
     _lr_room = int(_lr_plan.entry_room_bytes)
     if _use_bare:
         F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
@@ -1154,68 +1137,46 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
     # W = (1 − pref·Vχ₀)⁻¹V (gw.w_isdf.solve_w).
     from .w_isdf import _w_solve_pref_scalar
     pref = np.float64(_w_solve_pref_scalar(meta))
-    chi_is_spill = is_host_spill(chi0_q)
-    row_spec = P(None, None, ("x", "y"))
-    col_spec = P(None, ("x", "y"), None)
-    face_spec = P(None, "x", "y")
+    chi_st = q_store.wrap_q_store(chi0_q, mesh_xy=mesh_xy)
+    row_spec, col_spec = P(None, None, ("x", "y")), P(None, ("x", "y"), None)
     rep0 = NamedSharding(mesh_xy, P())
     slice_row = _slice_q1_program(mesh_xy, row_spec) if n_q > 1 else None
-    slice_face = (
-        _slice_q1_program(mesh_xy, face_spec)
-        if (not chi_is_spill and n_q > 1) else None
-    )
     from common import timing
     from common.progress import LoopProgress
     owns_f_q = n_q > 1
-    owns_chi_q = chi_is_spill or (n_q > 1)
     prog = None
-    if (n_q > 1 or chi_is_spill) and n_q >= 1:
+    if (n_q > 1 or not chi_st.is_resident) and n_q >= 1:
         prog = LoopProgress(
             n_q, title="long-range W0 channels (F*chi0)",
             item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
         )
         prog.start()
-    fchi_slices = []
-    chif_slices = []
+    fchi_slices, chif_slices = [], []
     try:
-        if chi_is_spill and n_q > 0 and hasattr(chi0_q, "prefetch"):
-            chi0_q.prefetch(0)
+        if n_q > 0:
+            chi_st.prefetch(0)
         for q in range(n_q):
-            F_q = None
-            chi_q = None
+            F_q = chi_q = None
             try:
                 with timing.section("lr_channels.1q_h2d"):
-                    q_dev = device_put_process_local_cached(np.int32(q), rep0) if n_q > 1 else None
-                    F_q = slice_row(F_run, q_dev) if owns_f_q else F_run
-                    if chi_is_spill:
-                        chi_q = slice_host_spill(chi0_q, q, q + 1)
-                        if q + 1 < n_q and hasattr(chi0_q, "prefetch"):
-                            chi0_q.prefetch(q + 1)
-                    elif n_q > 1:
-                        chi_q = slice_face(chi0_q, q_dev)
-                    else:
-                        chi_q = chi0_q
+                    F_q = slice_row(F_run, device_put_process_local_cached(np.int32(q), rep0)) if owns_f_q else F_run
+                    chi_q = chi_st.get_device(q, q + 1, mesh_xy=mesh_xy)
+                    if q + 1 < n_q:
+                        chi_st.prefetch(q + 1)
                 with timing.section("lr_channels.1q_contract"):
-                    fchi_q = _run_lr_program(
-                        "LR F chi", fchi, F_q, chi_q, pref,
-                        admit=(q == 0), room_bytes=_lr_room,
-                    )
-                    chif_q = _run_lr_program(
-                        "LR chi Fh", chif, chi_q, F_q, pref,
-                        admit=(q == 0), room_bytes=_lr_room,
-                    )
+                    fchi_q = _run_lr_program("LR F chi", fchi, F_q, chi_q, pref, admit=(q == 0), room_bytes=_lr_room)
+                    chif_q = _run_lr_program("LR chi Fh", chif, chi_q, F_q, pref, admit=(q == 0), room_bytes=_lr_room)
                     jax.block_until_ready((fchi_q, chif_q))
                 fchi_slices.append(fchi_q)
                 chif_slices.append(chif_q)
             finally:
-                if owns_chi_q and isinstance(chi_q, jax.Array) and not chi_q.is_deleted():
+                if chi_q is not chi_st.raw and isinstance(chi_q, jax.Array) and not chi_q.is_deleted():
                     chi_q.delete()
                 if owns_f_q and isinstance(F_q, jax.Array) and not F_q.is_deleted():
                     F_q.delete()
             if prog is not None:
                 prog.step()
-        if chi_is_spill and hasattr(chi0_q, "check_errors"):
-            chi0_q.check_errors(agree=True, stage="lr_channels.fchi")
+        chi_st.check_errors(agree=True, stage="lr_channels.fchi")
         if prog is not None:
             prog.finish()
         if n_q == 1:
@@ -1266,15 +1227,10 @@ def fchiw_slice(state, q: int, W_q_slice, *, admit: bool = True,
         Fchi_q = _slice_q1_program(mesh_xy, row_spec)(Fchi_all, q_dev)
     else:
         Fchi_q = Fchi_all
-    _sl_room = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
-    )
     try:
         return _run_lr_program(
             "LR F chi W (1-q)", fchi, Fchi_q, W_q_slice, np.float64(1.0),
-            admit=admit, room_bytes=_sl_room,
+            admit=admit, stage_plan=stage_plan, room_bytes=(state.get("room_bytes") if room_bytes is None else room_bytes),
         )
     finally:
         if owns_fchi_q and isinstance(Fchi_q, jax.Array) and not Fchi_q.is_deleted():
@@ -1300,15 +1256,9 @@ def finish_from_fchiw(state, FchiW, *, room_bytes: int | None = None, stage_plan
             FchiW = _concat_q_program(mesh_xy, row_spec, len(FchiW))(tuple(FchiW))
     from common.collectives import device_put_process_local
     v = device_put_process_local(state['ch'].v, NamedSharding(mesh_xy, P()))
-    _fin_room = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
-    )
     Ft, P_device = _run_lr_program(
-        "LR Woodbury dressing", dressed,
-        state['F_run'], state['chiFh'], FchiW, v,
-        room_bytes=_fin_room,
+        "LR Woodbury dressing", dressed, state['F_run'], state['chiFh'], FchiW, v,
+        stage_plan=stage_plan, room_bytes=(state.get("room_bytes") if room_bytes is None else room_bytes),
     )
     # P is small channel-pair metadata and deliberately replicated. Only its
     # local replica leaves the device; no centroid row field is transferred.
@@ -1352,35 +1302,20 @@ def finish_from_fchiw(state, FchiW, *, room_bytes: int | None = None, stage_plan
 def finish(state, W_q, *, room_bytes: int | None = None, stage_plan=None):
     """(F χ) W 1-q at a time, the Woodbury dressing, and the deposit for the restart writer."""
     import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import (
-        device_put_process_local_cached, is_host_spill, slice_host_spill,
-    )
+    from common import q_store, timing
+    from common.progress import LoopProgress
+    from common.stage_plan import resolve_room
 
     mesh_xy = state["mesh_xy"]
-    n_q = int(W_q.shape[0])
-    w_is_spill = is_host_spill(W_q)
-    owns_w_q = w_is_spill or (n_q > 1)
-    face_spec = P(None, "x", "y")
-    rep0 = NamedSharding(mesh_xy, P())
-    slice_face = (
-        _slice_q1_program(mesh_xy, face_spec)
-        if (not w_is_spill and n_q > 1) else None
-    )
+    w_st = q_store.wrap_q_store(W_q, mesh_xy=mesh_xy)
+    n_q = w_st.n_q
     _fin_room = (
-        int(stage_plan.entry_room_bytes)
-        if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else state.get("room_bytes"))
+        resolve_room("lr_channels.finish", mesh_xy=mesh_xy, stage_plan=stage_plan,
+                     room_bytes=(state.get("room_bytes") if room_bytes is None else room_bytes))[0]
+        if (n_q > 0 or stage_plan is not None or room_bytes is not None) else state.get("room_bytes")
     )
-    if _fin_room is None and n_q > 0:
-        from common.stage_plan import plan_stage_memory
-        _fin_room = int(
-            plan_stage_memory("lr_channels.finish", mesh_xy=mesh_xy).entry_room_bytes
-        )
-    from common import timing
-    from common.progress import LoopProgress
     prog = None
-    if (n_q > 1 or w_is_spill) and n_q >= 1:
+    if (n_q > 1 or not w_st.is_resident) and n_q >= 1:
         prog = LoopProgress(
             n_q, title="long-range W0 channels (F*chi0*W)",
             item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
@@ -1388,32 +1323,25 @@ def finish(state, W_q, *, room_bytes: int | None = None, stage_plan=None):
         prog.start()
     fchiw_slices = []
     try:
-        if w_is_spill and n_q > 0 and hasattr(W_q, "prefetch"):
-            W_q.prefetch(0)
+        if n_q > 0:
+            w_st.prefetch(0)
         for q in range(n_q):
             W_q_1 = None
             try:
                 with timing.section("lr_channels.1q_h2d"):
-                    if w_is_spill:
-                        W_q_1 = slice_host_spill(W_q, q, q + 1)
-                        if q + 1 < n_q and hasattr(W_q, "prefetch"):
-                            W_q.prefetch(q + 1)
-                    elif n_q > 1:
-                        q_dev = device_put_process_local_cached(np.int32(q), rep0)
-                        W_q_1 = slice_face(W_q, q_dev)
-                    else:
-                        W_q_1 = W_q
+                    W_q_1 = w_st.get_device(q, q + 1, mesh_xy=mesh_xy)
+                    if q + 1 < n_q:
+                        w_st.prefetch(q + 1)
                 with timing.section("lr_channels.1q_contract"):
                     sl = fchiw_slice(state, q, W_q_1, admit=(q == 0), room_bytes=_fin_room)
                     jax.block_until_ready(sl)
                 fchiw_slices.append(sl)
             finally:
-                if owns_w_q and isinstance(W_q_1, jax.Array) and not W_q_1.is_deleted():
+                if W_q_1 is not w_st.raw and isinstance(W_q_1, jax.Array) and not W_q_1.is_deleted():
                     W_q_1.delete()
             if prog is not None:
                 prog.step()
-        if w_is_spill and hasattr(W_q, "check_errors"):
-            W_q.check_errors(agree=True, stage="lr_channels.fchiw")
+        w_st.check_errors(agree=True, stage="lr_channels.fchiw")
         if prog is not None:
             prog.finish()
         return finish_from_fchiw(state, fchiw_slices, room_bytes=_fin_room)
