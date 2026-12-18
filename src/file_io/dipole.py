@@ -39,6 +39,7 @@ writer wrote them.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import functools
 
 import numpy as np
@@ -61,6 +62,19 @@ DIPOLE_BAND_MIN_ATTR = "band_min"
 DIPOLE_BAND_MAX_ATTR = "band_max"
 #: Optional root attribute on rectangular ``dipole_cart`` files: leading row count.
 DIPOLE_BAND_ROWS_ATTR = "dipole_band_rows"
+#: Dataset & group attribute declaring IBZ vs full-BZ k-axis storage.
+#: Absent reads as :data:`DIPOLE_K_STORAGE_FULL` for 100% backward compatibility.
+DIPOLE_K_STORAGE_ATTR = "k_storage"
+DIPOLE_K_STORAGE_IBZ = "ibz"
+DIPOLE_K_STORAGE_FULL = "full"
+DIPOLE_K_STORAGE_VERSION_ATTR = "k_storage_version"
+DIPOLE_K_STORAGE_VERSION = 1
+#: Self-contained polar time-odd unfolding tables stored beside IBZ ``dipole_cart``.
+STAR_IRR_IDX_DATASET = "star_irr_idx_k"
+STAR_IS_ANTI_DATASET = "star_is_anti_k"
+STAR_ROT_CART_DATASET = "star_rot_cart_k"
+KPOINTS_IBZ_DATASET = "kpoints_ibz"
+KPOINTS_FULL_DATASET = "kpoints"
 
 __all__ = [
     "BAND_ENERGIES_DATASET",
@@ -71,15 +85,35 @@ __all__ = [
     "DIPOLE_DATASET",
     "DIPOLE_FORMAT_ATTR",
     "DIPOLE_FORMAT_VERSION",
+    "DIPOLE_K_STORAGE_ATTR",
+    "DIPOLE_K_STORAGE_FULL",
+    "DIPOLE_K_STORAGE_IBZ",
+    "DIPOLE_K_STORAGE_VERSION",
+    "DIPOLE_K_STORAGE_VERSION_ATTR",
     "FINITE_Q_GROUP",
+    "KPOINTS_FULL_DATASET",
+    "KPOINTS_IBZ_DATASET",
     "LEGACY_DELTA_E_DATASET",
+    "STAR_IRR_IDX_DATASET",
+    "STAR_IS_ANTI_DATASET",
+    "STAR_ROT_CART_DATASET",
     "DipoleSlabWriter",
+    "DipoleStarTables",
     "authenticate_dipole_h5",
     "band_energies_on_full_bz",
+    "band_energies_on_ibz",
+    "dipole_star_tables",
+    "read_dipole_k_storage",
+    "read_dipole_star_tables",
     "require_dipole_bands",
     "require_dipole_basis",
     "require_dipole_format",
     "require_dipole_k_grid",
+    "take_dipole_k_sharded",
+    "unfold_band_energies_np",
+    "unfold_band_energies_sharded",
+    "unfold_dipole_polar_np",
+    "unfold_dipole_polar_sharded",
     "velocity_stamp",
     "wfn_psi_basis",
     "delta_e",
@@ -92,6 +126,399 @@ __all__ = [
     "finite_q_payload",
     "write_dipole",
 ]
+
+
+@dataclass(frozen=True)
+class DipoleStarTables:
+    """Self-contained IBZ -> full-BZ polar time-odd unfolding tables for ``dipole_cart``.
+
+    For each full-BZ k-point ``k`` in ``0..nk_full-1``:
+
+    * ``p = irr_idx_k[k]`` indexes the stored star-wedge row in ``0..nk_ibz-1``.
+    * ``is_anti_k[k]`` is True iff ``k`` is generated from parent ``p`` by an
+      antiunitary operation ``g = Theta R_g`` (conjugating the Hermitian velocity
+      matrix element, with no transpose needed even for rectangular ``nb_rows < nb``).
+    * ``rot_cart_k[k]`` is the ``(3, 3)`` real forward polar time-odd Cartesian
+      rotation matrix ``SymMaps.cartesian_action(sym_idx_k[k], axial=False, time_odd=True)``
+      (which already incorporates the time-odd minus sign ``-R_fwd`` on antiunitary rows).
+    """
+
+    irr_idx_k: np.ndarray
+    is_anti_k: np.ndarray
+    rot_cart_k: np.ndarray
+    kpoints_ibz: np.ndarray | None = None
+    kpoints_full: np.ndarray | None = None
+
+    @property
+    def nk_full(self) -> int:
+        return int(self.irr_idx_k.shape[0])
+
+    @property
+    def nk_ibz(self) -> int:
+        if self.kpoints_ibz is not None:
+            return int(self.kpoints_ibz.shape[0])
+        return int(self.irr_idx_k.max()) + 1 if self.irr_idx_k.size else 0
+
+    def validate(self, nk_ibz: int | None = None, *, dipole_path: str = "<dipole>") -> None:
+        irr = np.asarray(self.irr_idx_k)
+        anti = np.asarray(self.is_anti_k)
+        rot = np.asarray(self.rot_cart_k)
+        if irr.ndim != 1 or irr.size == 0 or not np.issubdtype(irr.dtype, np.integer):
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} has invalid "
+                f"{STAR_IRR_IDX_DATASET} shape={irr.shape} dtype={irr.dtype}")
+        nk_full = int(irr.shape[0])
+        if anti.shape != (nk_full,):
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} {STAR_IS_ANTI_DATASET} "
+                f"shape {anti.shape} != ({nk_full},)")
+        if rot.shape != (nk_full, 3, 3) or not np.all(np.isfinite(rot)):
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} {STAR_ROT_CART_DATASET} "
+                f"must be finite ({nk_full}, 3, 3); got {rot.shape}")
+        if int(irr.min()) < 0:
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} {STAR_IRR_IDX_DATASET} "
+                f"has negative index {int(irr.min())}")
+        if nk_ibz is not None and int(irr.max()) >= int(nk_ibz):
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} {STAR_IRR_IDX_DATASET} "
+                f"reaches {int(irr.max())} >= stored nk_ibz={int(nk_ibz)}")
+        if self.kpoints_ibz is not None:
+            ki = np.asarray(self.kpoints_ibz)
+            if ki.ndim != 2 or ki.shape[1] != 3 or (nk_ibz is not None and ki.shape[0] != int(nk_ibz)):
+                raise ValueError(
+                    f"GATE dipole_star_tables: {dipole_path!s} {KPOINTS_IBZ_DATASET} "
+                    f"shape {ki.shape} inconsistent with nk_ibz={nk_ibz}")
+        if self.kpoints_full is not None:
+            kf = np.asarray(self.kpoints_full)
+            if kf.shape != (nk_full, 3):
+                raise ValueError(
+                    f"GATE dipole_star_tables: {dipole_path!s} {KPOINTS_FULL_DATASET} "
+                    f"shape {kf.shape} != ({nk_full}, 3)")
+
+
+def dipole_star_tables(sym) -> DipoleStarTables:
+    """Build self-contained star-wedge polar time-odd unfolding tables from ``SymMaps``."""
+    from ffi import _services
+    _services.ensure_on_path()
+    import symmetry_maps
+    from .kin_ion import star_wedge_kpoints
+
+    has_kpts = hasattr(sym, "unfolded_kpts") and hasattr(sym, "kirr_fullids")
+    if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
+        nk_full = int(sym.nk_tot)
+        full_kpts = (
+            np.asarray(sym.unfolded_kpts, dtype=np.float64).copy()
+            if has_kpts else None
+        )
+        tables = DipoleStarTables(
+            irr_idx_k=np.arange(nk_full, dtype=np.int32),
+            is_anti_k=np.zeros(nk_full, dtype=np.bool_),
+            rot_cart_k=np.broadcast_to(
+                np.eye(3, dtype=np.float64)[None, :, :], (nk_full, 3, 3)
+            ).copy(),
+            kpoints_ibz=(full_kpts.copy() if full_kpts is not None else None),
+            kpoints_full=full_kpts,
+        )
+        tables.validate(nk_full)
+        return tables
+
+    take, sidx, nss = symmetry_maps.star_wedge_tables(sym)
+    irr_idx_k = np.asarray(take, dtype=np.int32)
+    sidx_arr = np.asarray(sidx, dtype=np.int32)
+    is_anti_k = np.asarray(sidx_arr >= int(nss), dtype=np.bool_)
+    rot_cart_k = np.asarray(
+        sym.cartesian_action(sidx_arr, axial=False, time_odd=True),
+        dtype=np.float64,
+    )
+    if has_kpts:
+        kpts_ibz, kpts_full = star_wedge_kpoints(sym)
+        kpts_ibz = np.asarray(kpts_ibz, dtype=np.float64)
+        kpts_full = np.asarray(kpts_full, dtype=np.float64)
+        n_ibz = int(kpts_ibz.shape[0])
+    else:
+        kpts_ibz = kpts_full = None
+        n_ibz = int(irr_idx_k.max()) + 1 if irr_idx_k.size else 0
+    tables = DipoleStarTables(
+        irr_idx_k=np.ascontiguousarray(irr_idx_k, dtype=np.int32),
+        is_anti_k=np.ascontiguousarray(is_anti_k, dtype=np.bool_),
+        rot_cart_k=np.ascontiguousarray(rot_cart_k, dtype=np.float64),
+        kpoints_ibz=kpts_ibz,
+        kpoints_full=kpts_full,
+    )
+    tables.validate(n_ibz)
+    return tables
+
+
+def read_dipole_k_storage(grp) -> str:
+    """Return ``'ibz'`` or ``'full'`` from ``grp`` / ``grp['dipole_cart']`` attrs.
+
+    Absent ``k_storage`` always reads as ``'full'`` (100% backward compatibility
+    with existing full-BZ ``dipole.h5`` / ``onebody.h5`` files).
+    """
+    raw = None
+    if DIPOLE_DATASET in grp and DIPOLE_K_STORAGE_ATTR in grp[DIPOLE_DATASET].attrs:
+        raw = grp[DIPOLE_DATASET].attrs[DIPOLE_K_STORAGE_ATTR]
+    elif DIPOLE_K_STORAGE_ATTR in grp.attrs:
+        raw = grp.attrs[DIPOLE_K_STORAGE_ATTR]
+    if raw is None:
+        return DIPOLE_K_STORAGE_FULL
+    val = _attr_str(raw, DIPOLE_K_STORAGE_FULL).strip().lower()
+    if val not in (DIPOLE_K_STORAGE_IBZ, DIPOLE_K_STORAGE_FULL):
+        raise ValueError(
+            f"GATE dipole_k_storage: unsupported {DIPOLE_K_STORAGE_ATTR}={val!r}; "
+            f"expected {DIPOLE_K_STORAGE_IBZ!r} or {DIPOLE_K_STORAGE_FULL!r}")
+    return val
+
+
+def read_dipole_star_tables(grp, *, dipole_path="<dipole>") -> DipoleStarTables | None:
+    """Read self-contained IBZ unfolding tables from an open dipole HDF5 group.
+
+    Returns ``None`` for full-BZ files (``k_storage != 'ibz'``).  Refuses loudly
+    if ``k_storage == 'ibz'`` but the unfolding tables are missing or inconsistent.
+    """
+    k_storage = read_dipole_k_storage(grp)
+    if k_storage != DIPOLE_K_STORAGE_IBZ:
+        return None
+    ver_raw = None
+    if DIPOLE_DATASET in grp and DIPOLE_K_STORAGE_VERSION_ATTR in grp[DIPOLE_DATASET].attrs:
+        ver_raw = grp[DIPOLE_DATASET].attrs[DIPOLE_K_STORAGE_VERSION_ATTR]
+    elif DIPOLE_K_STORAGE_VERSION_ATTR in grp.attrs:
+        ver_raw = grp.attrs[DIPOLE_K_STORAGE_VERSION_ATTR]
+    if ver_raw is not None:
+        ver = int(np.asarray(ver_raw).reshape(-1)[0])
+        if ver != DIPOLE_K_STORAGE_VERSION:
+            raise ValueError(
+                f"GATE dipole_k_storage_version: {dipole_path!s} has "
+                f"{DIPOLE_K_STORAGE_VERSION_ATTR}={ver}; want {DIPOLE_K_STORAGE_VERSION}")
+    missing = [
+        name for name in (STAR_IRR_IDX_DATASET, STAR_IS_ANTI_DATASET, STAR_ROT_CART_DATASET)
+        if name not in grp
+    ]
+    if missing:
+        raise ValueError(
+            f"GATE dipole_star_tables: {dipole_path!s} declares k_storage='ibz' "
+            f"but is missing required unfolding table(s): {missing}")
+    irr = np.asarray(grp[STAR_IRR_IDX_DATASET][()], dtype=np.int32)
+    anti = np.asarray(grp[STAR_IS_ANTI_DATASET][()], dtype=np.bool_)
+    rot = np.asarray(grp[STAR_ROT_CART_DATASET][()], dtype=np.float64)
+    k_ibz = (
+        np.asarray(grp[KPOINTS_IBZ_DATASET][()], dtype=np.float64)
+        if KPOINTS_IBZ_DATASET in grp else None
+    )
+    k_full = (
+        np.asarray(grp[KPOINTS_FULL_DATASET][()], dtype=np.float64)
+        if KPOINTS_FULL_DATASET in grp else None
+    )
+    nk_ibz = (
+        int(grp[DIPOLE_DATASET].shape[1])
+        if DIPOLE_DATASET in grp and len(grp[DIPOLE_DATASET].shape) == 4
+        else (int(k_ibz.shape[0]) if k_ibz is not None else None)
+    )
+    tables = DipoleStarTables(
+        irr_idx_k=irr,
+        is_anti_k=anti,
+        rot_cart_k=rot,
+        kpoints_ibz=k_ibz,
+        kpoints_full=k_full,
+    )
+    tables.validate(nk_ibz, dipole_path=str(dipole_path))
+    if "nk" in grp.attrs:
+        attr_nk = int(np.asarray(grp.attrs["nk"]).reshape(-1)[0])
+        if attr_nk != tables.nk_full:
+            raise ValueError(
+                f"GATE dipole_star_tables: {dipole_path!s} attr nk={attr_nk} "
+                f"disagrees with {STAR_IRR_IDX_DATASET} length {tables.nk_full}")
+    return tables
+
+
+def unfold_band_energies_np(
+    energies_ibz,
+    star: DipoleStarTables,
+    *,
+    rows=None,
+) -> np.ndarray:
+    """Unfold scalar time-even ``band_energies`` ``(nk_ibz, nb)`` -> ``(nk_out, nb)``."""
+    e = np.asarray(energies_ibz, dtype=np.float64)
+    take = (
+        np.asarray(star.irr_idx_k, dtype=np.int64)
+        if rows is None
+        else np.asarray(star.irr_idx_k, dtype=np.int64)[np.asarray(rows, dtype=np.int64)]
+    )
+    return np.ascontiguousarray(e[take])
+
+
+def unfold_dipole_polar_np(
+    v_ibz,
+    star: DipoleStarTables,
+    *,
+    rows=None,
+    component_axis: int = 0,
+) -> np.ndarray:
+    """Unfold polar time-odd velocity matrix elements on host NumPy.
+
+    Supports ``component_axis=0`` (HDF5 layout ``(3, nk_ibz, nb_rows, nb)`` ->
+    ``(3, nk_out, nb_rows, nb)``) and ``component_axis=1`` (k-major layout
+    ``(nk_ibz, 3, nb_rows, nb)`` -> ``(nk_out, 3, nb_rows, nb)``).  Works
+    identically for square and rectangular ``nb_rows <= nb``, scalar, SOC
+    (``nspinor=2``), bispinor, and magnetic broken-TRS systems.
+    """
+    arr = np.asarray(v_ibz, dtype=np.complex128)
+    if arr.ndim != 4:
+        raise ValueError(f"unfold_dipole_polar_np: expected 4D velocity, got shape {arr.shape}")
+    sel = slice(None) if rows is None else np.asarray(rows, dtype=np.int64)
+    take = np.asarray(star.irr_idx_k, dtype=np.int64)[sel]
+    anti = np.asarray(star.is_anti_k, dtype=np.bool_)[sel]
+    rot = np.asarray(star.rot_cart_k, dtype=np.float64)[sel]
+    if component_axis == 0:
+        if arr.shape[0] != 3:
+            raise ValueError(f"expected component axis 0 of length 3, got {arr.shape}")
+        v_sel = arr[:, take, :, :]
+        if np.any(anti):
+            v_sel = np.where(anti[None, :, None, None], np.conj(v_sel), v_sel)
+        if np.allclose(rot, np.eye(3, dtype=np.float64)[None], rtol=0.0, atol=1.0e-15):
+            return np.ascontiguousarray(v_sel)
+        return np.ascontiguousarray(np.einsum("kab,bkmn->akmn", rot, v_sel))
+    if component_axis == 1:
+        if arr.shape[1] != 3:
+            raise ValueError(f"expected component axis 1 of length 3, got {arr.shape}")
+        v_sel = arr[take, :, :, :]
+        if np.any(anti):
+            v_sel = np.where(anti[:, None, None, None], np.conj(v_sel), v_sel)
+        if np.allclose(rot, np.eye(3, dtype=np.float64)[None], rtol=0.0, atol=1.0e-15):
+            return np.ascontiguousarray(v_sel)
+        return np.ascontiguousarray(np.einsum("kab,kbmn->kamn", rot, v_sel))
+    raise ValueError(f"component_axis must be 0 or 1, got {component_axis!r}")
+
+
+@functools.lru_cache(maxsize=16)
+def _take_dipole_k_sharded_kernel(mesh):
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def _local(v_loc, take_loc):
+        return jnp.take(v_loc, take_loc, axis=1)
+
+    return jax.jit(shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False,
+    ))
+
+
+def take_dipole_k_sharded(v_src, *, irr_idx, mesh):
+    """Gather k-axis rows of 2D-sharded ``(3, nk_src, rp, cp)`` at ``P(None, None, 'x', 'y')``."""
+    from common.collectives import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    take_np = np.ascontiguousarray(np.asarray(irr_idx, dtype=np.int32).reshape(-1))
+    if int(v_src.shape[1]) == int(take_np.size) and np.array_equal(
+        take_np, np.arange(take_np.size, dtype=np.int32)
+    ):
+        return v_src
+    rep = NamedSharding(mesh, P())
+    take_dev = device_put_process_local(take_np, rep)
+    return _take_dipole_k_sharded_kernel(mesh)(v_src, take_dev)
+
+
+@functools.lru_cache(maxsize=16)
+def _unfold_dipole_polar_sharded_kernel(mesh):
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def _local(v_loc, take_loc, anti_loc, rot_loc):
+        v_sel = jnp.take(v_loc, take_loc, axis=1)
+        v_sel = jnp.where(anti_loc[None, :, None, None], jnp.conj(v_sel), v_sel)
+        return jnp.einsum("kab,bkmn->akmn", rot_loc, v_sel)
+
+    return jax.jit(shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P(), P(), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False,
+    ))
+
+
+def unfold_dipole_polar_sharded(
+    v_ibz,
+    *,
+    irr_idx,
+    is_anti,
+    rot_cart,
+    mesh,
+):
+    """Unfold 2D-sharded ``(3, nk_src, rp, cp)`` at ``P(None, None, 'x', 'y')`` with zero collectives.
+
+    Preserves exact sharding, complex128 dtype, rectangular band shapes, and
+    zero-valued carrier padding.  Short-circuits identity maps and pure
+    permutations without redundant Cartesian GEMMs.
+    """
+    from common.collectives import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    take_np = np.ascontiguousarray(np.asarray(irr_idx, dtype=np.int32).reshape(-1))
+    anti_np = np.ascontiguousarray(np.asarray(is_anti, dtype=np.bool_).reshape(-1))
+    rot_np = np.ascontiguousarray(np.asarray(rot_cart, dtype=np.float64))
+    n_out = int(take_np.size)
+    if anti_np.shape != (n_out,) or rot_np.shape != (n_out, 3, 3):
+        raise ValueError(
+            f"unfold_dipole_polar_sharded: table shape mismatch "
+            f"irr_idx={take_np.shape}, is_anti={anti_np.shape}, rot_cart={rot_np.shape}")
+    is_identity_rot = (
+        not np.any(anti_np)
+        and np.allclose(rot_np, np.eye(3, dtype=np.float64)[None], rtol=0.0, atol=1.0e-15)
+    )
+    if is_identity_rot:
+        return take_dipole_k_sharded(v_ibz, irr_idx=take_np, mesh=mesh)
+    rep = NamedSharding(mesh, P())
+    take_dev = device_put_process_local(take_np, rep)
+    anti_dev = device_put_process_local(anti_np, rep)
+    rot_dev = device_put_process_local(rot_np, rep)
+    return _unfold_dipole_polar_sharded_kernel(mesh)(v_ibz, take_dev, anti_dev, rot_dev)
+
+
+@functools.lru_cache(maxsize=16)
+def _unfold_band_energies_1d_kernel(mesh, axis_name: str):
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    spec = P(None, axis_name)
+
+    def _local(e_loc, take_loc):
+        return jnp.take(e_loc, take_loc, axis=0)
+
+    return jax.jit(shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(spec, P()),
+        out_specs=spec,
+        check_vma=False,
+    ))
+
+
+def unfold_band_energies_sharded(e_ibz, *, irr_idx, mesh, axis_name: str):
+    """Unfold 1D-band-sharded ``(nk_ibz, b_pad)`` at ``P(None, axis_name)`` -> ``(nk_full, b_pad)``."""
+    from common.collectives import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    take_np = np.ascontiguousarray(np.asarray(irr_idx, dtype=np.int32).reshape(-1))
+    if int(e_ibz.shape[0]) == int(take_np.size) and np.array_equal(
+        take_np, np.arange(take_np.size, dtype=np.int32)
+    ):
+        return e_ibz
+    rep = NamedSharding(mesh, P())
+    take_dev = device_put_process_local(take_np, rep)
+    return _unfold_band_energies_1d_kernel(mesh, str(axis_name))(e_ibz, take_dev)
 
 
 def band_energies_on_full_bz(wfn, sym, nb: int) -> np.ndarray:
@@ -119,6 +546,23 @@ def band_energies_on_full_bz(wfn, sym, nb: int) -> np.ndarray:
             "another k's energies; fix: rebuild the symmetry tables from "
             "this WFN (WfnLoader.symmetry()).")
     return np.ascontiguousarray(energies[parent, :int(nb)])
+
+
+def band_energies_on_ibz(wfn, sym, nb: int) -> np.ndarray:
+    """``(nk_ibz, nb)`` WFN eigenvalues on the star wedge (``KStarMap.labels`` order).
+
+    Unfolding with ``star.irr_idx_k`` reproduces :func:`band_energies_on_full_bz`
+    bit-for-bit, including decks whose file wedge contains redundant orbit rows.
+    """
+    full = band_energies_on_full_bz(wfn, sym, nb)
+    if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
+        return full
+    from ffi import _services
+    _services.ensure_on_path()
+    import symmetry_maps
+    irr, sidx, nss = symmetry_maps.star_tables_of(sym)
+    star = symmetry_maps.KStarMap(irr, sidx, nss)
+    return np.ascontiguousarray(full[star.rows])
 
 
 def finite_q_payload(*, rho_cvkq, v_cvkq, kminq_idx, iq_list, n_occ, v_lo,
@@ -307,6 +751,9 @@ def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
         grp, _ = open_onebody_group(h5, "dipole")
         attrs = dict(grp.attrs)
         energies = np.asarray(grp[BAND_ENERGIES_DATASET][()], dtype=np.float64)
+        star = read_dipole_star_tables(grp, dipole_path=path)
+        if star is not None:
+            energies = unfold_band_energies_np(energies, star)
     require_dipole_format(attrs, dipole_path=path)
     require_dipole_basis(attrs, dipole_path=path, wfn_path=wfn_path)
     require_dipole_wfn_fingerprint(attrs, dipole_path=path, wfn_path=wfn_path,
@@ -384,11 +831,24 @@ def authenticate_dipole_h5(
                 tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
                 if DIPOLE_DATASET in grp else ()
             )
-        return attrs, shape, grp_name
+            k_storage = read_dipole_k_storage(grp)
+            star = read_dipole_star_tables(grp, dipole_path=dipole_path)
+            nk_logical = (
+                int(star.nk_full)
+                if star is not None
+                else int(attrs.get("nk", shape[1] if len(shape) == 4 else -1))
+            )
+            nrk = (
+                int(shape[1]) if len(shape) == 4
+                else (int(star.nk_ibz) if star is not None else nk_logical)
+            )
+        return attrs, shape, grp_name, k_storage, nk_logical, nrk
 
-    attrs, shape, grp_name = rank0_read_payload(
+    attrs, shape, grp_name, k_storage, nk_logical, nrk = rank0_read_payload(
         str(dipole_path), stage="dipole.authenticate", read=_read_meta, mesh=mesh,
     )
+    if nk_logical >= 0:
+        attrs.setdefault("nk", int(nk_logical))
     require_dipole_format(attrs, dipole_path=dipole_path)
 
     eff_wfn_path = wfn_path or (getattr(wfn, "_filename", None) if wfn is not None else None)
@@ -480,7 +940,9 @@ def authenticate_dipole_h5(
     return {
         "attrs": attrs,
         "shape": shape,
-        "nk": int(attrs.get("nk", shape[1] if len(shape) == 4 else -1)),
+        "nk": int(nk_logical),
+        "nrk": int(nrk),
+        "k_storage": str(k_storage),
         "nb_rows": nb_rows,
         "nb_cols": nb_cols,
         "skip_vnl": skip_vnl_file,
@@ -508,13 +970,18 @@ def _moveaxis_1_0(mesh):
 
 def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
                  finite_q=None, nb_rows: int | None = None,
-                 io=None, group: str = "") -> None:
+                 io=None, group: str = "",
+                 star: DipoleStarTables | None = None) -> None:
     """Write ``dipole.h5`` (or ``onebody.h5:/dipole``) through SlabIO.  COLLECTIVE over ``mesh``.
 
-    ``velocity_kmajor`` is ``(nk, 3, nb_pad, nb_pad)``: the sweep's sharded
+    ``velocity_kmajor`` is ``(nk_stored, 3, nb_pad, nb_pad)``: the sweep's sharded
     output (band axes on ``('x','y')``) or a replicated host array.  The
-    logical ``nb`` comes from ``band_energies``, ``(nk, nb)``; pad rows past
-    it are dropped by SlabIO.  When ``nb_rows`` is given (``1 <= nb_rows <= nb``),
+    logical ``nb`` comes from ``band_energies``, ``(nk_stored, nb)``; pad rows past
+    it are dropped by SlabIO.  When ``star`` (:class:`DipoleStarTables`) is
+    supplied, stores the symmetry-reduced IBZ slab (``k_storage = "ibz"``)
+    alongside its self-contained polar time-odd unfolding tables; when ``star``
+    is ``None``, writes the full-BZ layout unchanged.
+    When ``nb_rows`` is given (``1 <= nb_rows <= nb``),
     only the leading ``nb_rows`` band rows are written to ``dipole_cart``.
     ``attrs`` are the root attributes.
     ``finite_q`` is ``None`` or ``{"datasets": {name: (array, attrs)},
@@ -533,7 +1000,7 @@ def write_dipole(path, velocity_kmajor, band_energies, *, mesh, attrs,
             f"velocity must be (nk={nk}, 3, >= {nrows}, >= {nb}); got "
             f"{tuple(velocity_kmajor.shape)}")
     with DipoleSlabWriter(path, nk=nk, nb=nb, mesh=mesh, nb_rows=nrows,
-                          io=io, group=group) as writer:
+                          io=io, group=group, star=star) as writer:
         writer.write_k_slab(velocity_kmajor, k_offset=0)
         writer.finalize(energies, attrs=attrs, finite_q=finite_q)
 
@@ -542,13 +1009,17 @@ class DipoleSlabWriter:
     """Collective k-streaming SlabIO writer for ``dipole.h5`` or ``onebody.h5:/dipole``.
 
     Produces the exact same HDF5 layout, dataset shapes, and root attributes as
-    :func:`write_dipole`, while letting the producer stream one IBZ k-tile (and
-    its unfolded star) at a time so full-BZ ``(nk, 3, nb, nb)`` never has to
-    reside in device HBM simultaneously.
+    :func:`write_dipole`, while letting the producer stream one IBZ k-tile at a
+    time so the full ``(nk, 3, nb, nb)`` slab never has to reside in device HBM
+    simultaneously.  When ``star`` (:class:`DipoleStarTables`) is passed, writes
+    ``k_storage = "ibz"`` with ``dipole_cart`` shaped ``(3, nk_ibz, nb_rows, nb)``,
+    ``band_energies`` shaped ``(nk_ibz, nb)``, and the self-contained polar
+    unfolding tables inside the group.
     """
 
     def __init__(self, path, *, nk: int, nb: int, mesh,
-                 nb_rows: int | None = None, io=None, group: str = ""):
+                 nb_rows: int | None = None, io=None, group: str = "",
+                 star: DipoleStarTables | None = None):
         from .slab_io import SlabIO
 
         self.path = str(path)
@@ -558,6 +1029,9 @@ class DipoleSlabWriter:
         if not 1 <= self.nb_rows <= self.nb:
             raise ValueError(
                 f"DipoleSlabWriter: nb_rows={self.nb_rows} must lie in [1, {self.nb}]")
+        self.star = star
+        if self.star is not None:
+            self.star.validate(self.nk, dipole_path=self.path)
         self.mesh = mesh
         self._group = str(group or "").strip("/")
         self._owns_io = io is None
@@ -569,10 +1043,19 @@ class DipoleSlabWriter:
                 self.path, mode="w", mesh=mesh,
                 expected_bytes=expected_bytes, group=self._group,
             )
+        ds_attrs = None
+        if self.star is not None:
+            ds_attrs = {
+                DIPOLE_K_STORAGE_ATTR: DIPOLE_K_STORAGE_IBZ,
+                DIPOLE_K_STORAGE_VERSION_ATTR: int(DIPOLE_K_STORAGE_VERSION),
+                "nk": int(self.star.nk_full),
+                "nrk": int(self.nk),
+                "nk_ibz": int(self.nk),
+            }
         try:
             self._io.create_dataset(
                 DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
-                dtype=np.complex128)
+                dtype=np.complex128, attrs=ds_attrs)
         except BaseException as exc:
             if self._owns_io:
                 self._io._context_error = exc
@@ -627,6 +1110,32 @@ class DipoleSlabWriter:
                 f"DipoleSlabWriter.finalize: band_energies must be "
                 f"({self.nk}, {self.nb}); got {energies.shape}")
         self._io.write_attr(BAND_ENERGIES_DATASET, energies)
+        if self.star is not None:
+            self._io.stamp_dataset_attrs(
+                BAND_ENERGIES_DATASET, {DIPOLE_K_STORAGE_ATTR: DIPOLE_K_STORAGE_IBZ},
+            )
+            self._io.write_attr(
+                STAR_IRR_IDX_DATASET,
+                np.ascontiguousarray(self.star.irr_idx_k, dtype=np.int32),
+            )
+            self._io.write_attr(
+                STAR_IS_ANTI_DATASET,
+                np.ascontiguousarray(self.star.is_anti_k, dtype=np.bool_),
+            )
+            self._io.write_attr(
+                STAR_ROT_CART_DATASET,
+                np.ascontiguousarray(self.star.rot_cart_k, dtype=np.float64),
+            )
+            if self.star.kpoints_ibz is not None:
+                self._io.write_attr(
+                    KPOINTS_IBZ_DATASET,
+                    np.ascontiguousarray(self.star.kpoints_ibz, dtype=np.float64),
+                )
+            if self.star.kpoints_full is not None:
+                self._io.write_attr(
+                    KPOINTS_FULL_DATASET,
+                    np.ascontiguousarray(self.star.kpoints_full, dtype=np.float64),
+                )
         if finite_q is not None:
             for name, (value, ds_attrs) in finite_q["datasets"].items():
                 self._io.write_attr(f"{FINITE_Q_GROUP}/{name}", value)
@@ -640,6 +1149,14 @@ class DipoleSlabWriter:
             DIPOLE_BAND_MIN_ATTR: 0,
             DIPOLE_BAND_MAX_ATTR: self.nb,
         }
+        if self.star is not None:
+            root_attrs.update({
+                DIPOLE_K_STORAGE_ATTR: DIPOLE_K_STORAGE_IBZ,
+                DIPOLE_K_STORAGE_VERSION_ATTR: int(DIPOLE_K_STORAGE_VERSION),
+                "nk": int(self.star.nk_full),
+                "nrk": int(self.nk),
+                "nk_ibz": int(self.nk),
+            })
         if self.nb_rows != self.nb:
             root_attrs[DIPOLE_BAND_ROWS_ATTR] = int(self.nb_rows)
         self._io.stamp_dataset_attrs("/", root_attrs)
@@ -678,21 +1195,29 @@ def _whole_float64(h5, name) -> np.ndarray | None:
 def _band_energies(h5) -> np.ndarray | None:
     from .onebody import open_onebody_group
     grp, _ = open_onebody_group(h5, "dipole")
-    return _whole_float64(grp, BAND_ENERGIES_DATASET)
+    energies = _whole_float64(grp, BAND_ENERGIES_DATASET)
+    if energies is None:
+        return None
+    star = read_dipole_star_tables(grp, dipole_path=getattr(h5, "filename", "dipole.h5"))
+    return unfold_band_energies_np(energies, star) if star is not None else energies
 
 
 def read_band_energies(path) -> np.ndarray:
-    """``(nk, nb)`` float64 ``band_energies`` of a current-format ``dipole.h5`` or ``onebody.h5`` (Ry).
+    """``(nk_full, nb)`` float64 ``band_energies`` of a current-format ``dipole.h5`` or ``onebody.h5`` (Ry).
 
-    The full-BZ eigenvalues the producer wrote beside ``dipole_cart``; a
-    file without the table (written before 2026-09-25) or of an older format
-    refuses.
+    Returns full-BZ eigenvalues, transparently unfolding IBZ-stored
+    ``band_energies`` via the file's star tables.  A file without the table
+    (written before 2026-09-25) or of an older format refuses.
     """
     from .onebody import open_onebody_group
     with open_h5_settled(str(path), "r") as h5:
         grp, _ = open_onebody_group(h5, "dipole")
         require_dipole_format(grp.attrs, dipole_path=path)
         energies = _whole_float64(grp, BAND_ENERGIES_DATASET)
+        if energies is not None:
+            star = read_dipole_star_tables(grp, dipole_path=path)
+            if star is not None:
+                energies = unfold_band_energies_np(energies, star)
     if energies is None:
         raise KeyError(f"{path!s} has no {BAND_ENERGIES_DATASET!r} table; "
                        "regenerate it with python -m psp.get_dipole_mtxels")
@@ -705,12 +1230,13 @@ def delta_e_block(
     row_slice: slice | tuple[int, int] | None = None,
     col_slice: slice | tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """``(nk, nr, nc)`` float64 ``E_m(k) − E_n(k)`` for a selected band block.
+    """``(nk_full, nr, nc)`` float64 ``E_m(k) − E_n(k)`` for a selected band block.
 
     When ``band_energies`` is stored (all current ``dipole.h5`` files), computes
-    the block on the fly from the ``(nk, nb)`` table without materializing the
-    full ``(nk, nb, nb)`` cube.  For legacy files storing ``deltaE``, slices
-    only the requested block from HDF5.
+    the block on the fly from the ``(nk, nb)`` table (unfolding IBZ-stored
+    energies transparently) without materializing the full ``(nk, nb, nb)``
+    cube.  For legacy files storing ``deltaE``, slices only the requested block
+    from HDF5.
     """
     from .onebody import open_onebody_group
     grp, _ = open_onebody_group(h5, "dipole")
@@ -720,6 +1246,9 @@ def delta_e_block(
         slice(None) if col_slice is None else col_slice)
     energies = _whole_float64(grp, BAND_ENERGIES_DATASET)
     if energies is not None:
+        star = read_dipole_star_tables(grp, dipole_path=getattr(h5, "filename", "dipole.h5"))
+        if star is not None:
+            energies = unfold_band_energies_np(energies, star)
         return energies[:, r_sl, None] - energies[:, None, c_sl]
     if LEGACY_DELTA_E_DATASET in grp:
         return np.asarray(grp[LEGACY_DELTA_E_DATASET][:, r_sl, c_sl], dtype=np.float64)
@@ -878,7 +1407,11 @@ def delta_e_sharded(
             grp, grp_name = open_onebody_group(h5, "dipole")
             require_dipole_format(grp.attrs, dipole_path=path)
             if BAND_ENERGIES_DATASET in grp:
-                return True, np.asarray(grp[BAND_ENERGIES_DATASET][:], dtype=np.float64), None, grp_name
+                en = np.asarray(grp[BAND_ENERGIES_DATASET][:], dtype=np.float64)
+                star = read_dipole_star_tables(grp, dipole_path=path)
+                if star is not None:
+                    en = unfold_band_energies_np(en, star)
+                return True, en, None, grp_name
             if LEGACY_DELTA_E_DATASET in grp:
                 sh = tuple(int(s) for s in grp[LEGACY_DELTA_E_DATASET].shape)
                 return False, None, sh, grp_name

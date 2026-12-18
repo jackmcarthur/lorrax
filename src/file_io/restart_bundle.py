@@ -5047,8 +5047,11 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
     Energies are read as two selected vectors, never as a host band square.
     """
     from .dipole import (BAND_ENERGIES_DATASET, DIPOLE_BAND_ROWS_ATTR,
-                         LEGACY_DELTA_E_DATASET, require_dipole_bands,
-                         require_dipole_basis, require_dipole_format)
+                         DIPOLE_K_STORAGE_FULL, DIPOLE_K_STORAGE_IBZ,
+                         LEGACY_DELTA_E_DATASET, read_dipole_star_tables,
+                         require_dipole_bands, require_dipole_basis,
+                         require_dipole_format, unfold_band_energies_sharded,
+                         unfold_dipole_polar_sharded)
     from .onebody import open_onebody_group
     from .slab_io import SlabIO
 
@@ -5069,7 +5072,14 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                     f"1 <= nb_rows <= nb, got {sh}")
-            _, nk_l, nb_rows_l, nb_l = sh
+            _, nk_stored_l, nb_rows_l, nb_l = sh
+            star_l = read_dipole_star_tables(grp, dipole_path=path)
+            nk_logical_l = int(star_l.nk_full) if star_l is not None else int(nk_stored_l)
+            star_payload_l = (
+                None if star_l is None else (
+                    star_l.irr_idx_k, star_l.is_anti_k, star_l.rot_cart_k,
+                )
+            )
             if DIPOLE_BAND_ROWS_ATTR in at:
                 attr_rows = int(np.asarray(at[DIPOLE_BAND_ROWS_ATTR]).reshape(-1)[0])
                 if attr_rows != nb_rows_l:
@@ -5093,14 +5103,14 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                         "directly or by Hermiticity.")
             has_e = BAND_ENERGIES_DATASET in grp
             e_name = BAND_ENERGIES_DATASET if has_e else LEGACY_DELTA_E_DATASET
-            expected = (nk_l, nb_l) if has_e else (nk_l, nb_l, nb_l)
+            expected = (nk_stored_l, nb_l) if has_e else (nk_stored_l, nb_l, nb_l)
             if e_name not in grp or tuple(grp[e_name].shape) != expected:
                 raise ValueError(f"{path}: {e_name} must have shape {expected}")
-            return (at, nk_l, nb_rows_l, nb_l, r_pair, c_pair,
-                    has_e, e_name, herm_transpose, grp_prefix)
+            return (at, nk_stored_l, nk_logical_l, nb_rows_l, nb_l, r_pair, c_pair,
+                    has_e, e_name, herm_transpose, grp_prefix, star_payload_l)
 
-    (attrs, nk, nb_rows_file, nb, rows, cols,
-     has_energies, energy_name, herm_transpose, grp_prefix) = rank0_read_payload(
+    (attrs, nk_stored, nk, nb_rows_file, nb, rows, cols,
+     has_energies, energy_name, herm_transpose, grp_prefix, star_payload) = rank0_read_payload(
         str(path), stage="restart.load_dipole/meta",
         read=_read_dipole_meta, mesh=mesh_xy)
     nr, nc = rows[1] - rows[0], cols[1] - cols[0]
@@ -5118,14 +5128,14 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
         _dip_host_avail = None
     with SlabIO(path, mode="r", mesh=mesh_xy, group=grp_prefix) as io:
         if herm_transpose:
-            dip_shape = (3, nk, cp, rp)
+            dip_shape = (3, nk_stored, cp, rp)
             dip_off = (0, 0, cols[0], rows[0])
-            dip_valid = (3, nk, nc, nr)
+            dip_valid = (3, nk_stored, nc, nr)
             dip_spec = P(None, None, "y", "x")
         else:
-            dip_shape = (3, nk, rp, cp)
+            dip_shape = (3, nk_stored, rp, cp)
             dip_off = (0, 0, rows[0], cols[0])
-            dip_valid = (3, nk, nr, nc)
+            dip_valid = (3, nk_stored, nr, nc)
             dip_spec = spec
         pf_dip = (
             io.open_prefetch(
@@ -5151,26 +5161,50 @@ def load_dipole_h5(path: str | Path, *, wfn_path, mesh_xy,
                 partition_spec=dip_spec,
             )
         if herm_transpose:
-            velocity = _conj_transpose_yx_to_xy_program(mesh_xy)(dip_raw)
+            vel_stored = _conj_transpose_yx_to_xy_program(mesh_xy)(dip_raw)
             if isinstance(dip_raw, jax.Array) and not dip_raw.is_deleted():
                 dip_raw.delete()
             del dip_raw
         else:
-            velocity = dip_raw
+            vel_stored = dip_raw
+        if star_payload is not None:
+            irr_idx, is_anti, rot_cart = star_payload
+            velocity = unfold_dipole_polar_sharded(
+                vel_stored, irr_idx=irr_idx, is_anti=is_anti,
+                rot_cart=rot_cart, mesh=mesh_xy,
+            )
+            if (velocity is not vel_stored
+                    and isinstance(vel_stored, jax.Array)
+                    and not vel_stored.is_deleted()):
+                vel_stored.delete()
+            del vel_stored
+        else:
+            velocity = vel_stored
         if has_energies:
-            er = io.read_slab(energy_name, shape=(nk, rp), offset=(0, rows[0]),
-                valid_shape=(nk, nr), dtype=np.float64, partition_spec=P(None, "x"))
-            ec = io.read_slab(energy_name, shape=(nk, cp), offset=(0, cols[0]),
-                valid_shape=(nk, nc), dtype=np.float64, partition_spec=P(None, "y"))
+            er_s = io.read_slab(energy_name, shape=(nk_stored, rp), offset=(0, rows[0]),
+                valid_shape=(nk_stored, nr), dtype=np.float64, partition_spec=P(None, "x"))
+            ec_s = io.read_slab(energy_name, shape=(nk_stored, cp), offset=(0, cols[0]),
+                valid_shape=(nk_stored, nc), dtype=np.float64, partition_spec=P(None, "y"))
+            if star_payload is not None:
+                irr_idx = star_payload[0]
+                er = unfold_band_energies_sharded(
+                    er_s, irr_idx=irr_idx, mesh=mesh_xy, axis_name="x")
+                ec = unfold_band_energies_sharded(
+                    ec_s, irr_idx=irr_idx, mesh=mesh_xy, axis_name="y")
+            else:
+                er, ec = er_s, ec_s
             delta = _dipole_delta_program(mesh_xy, nr, nc, True)(er, ec)
         else:
-            delta = io.read_slab(energy_name, shape=(nk, rp, cp),
-                offset=(0, rows[0], cols[0]), valid_shape=(nk, nr, nc),
+            delta = io.read_slab(energy_name, shape=(nk_stored, rp, cp),
+                offset=(0, rows[0], cols[0]), valid_shape=(nk_stored, nr, nc),
                 dtype=np.float64, partition_spec=P(None, "x", "y"))
             delta = _dipole_delta_program(mesh_xy, nr, nc, False)(delta, None)
-    attrs.update(nbands=int(attrs["nbands"]), nk=int(nk),
-                 band_rows=rows, band_cols=cols, stored_bands=int(nb),
-                 stored_band_rows=int(nb_rows_file))
+    attrs.update(
+        nbands=int(attrs["nbands"]), nk=int(nk), nrk=int(nk_stored),
+        k_storage=(DIPOLE_K_STORAGE_IBZ if star_payload is not None else DIPOLE_K_STORAGE_FULL),
+        band_rows=rows, band_cols=cols, stored_bands=int(nb),
+        stored_band_rows=int(nb_rows_file),
+    )
     return velocity, delta, attrs
 
 
@@ -6691,8 +6725,16 @@ def open_zeta(path, **kwargs):
 
 
 def read_dipole_metadata(path, *, mesh=None):
-    """Return small dipole provenance and coverage attributes (rank-0 read when distributed)."""
-    from .dipole import require_dipole_format
+    """Return small dipole provenance and coverage attributes (rank-0 read when distributed).
+
+    Always exposes ``nk`` as the full-BZ logical k-count alongside ``nrk``
+    (stored k-count) and ``k_storage`` (``"ibz"`` or ``"full"``).
+    """
+    from .dipole import (
+        read_dipole_k_storage,
+        read_dipole_star_tables,
+        require_dipole_format,
+    )
     from .onebody import open_onebody_group
 
     def _read():
@@ -6700,8 +6742,18 @@ def read_dipole_metadata(path, *, mesh=None):
             grp, _ = open_onebody_group(f, "dipole")
             attrs = dict(grp.attrs)
             sh = tuple(int(s) for s in grp["dipole_cart"].shape)
+            k_storage = read_dipole_k_storage(grp)
+            star = read_dipole_star_tables(grp, dipole_path=path)
             attrs["stored_band_rows"] = int(sh[-2])
             attrs["stored_bands"] = int(sh[-1])
+            attrs["k_storage"] = str(k_storage)
+            if star is not None:
+                attrs["nk"] = int(star.nk_full)
+                attrs["nrk"] = int(sh[1])
+                attrs["nk_ibz"] = int(sh[1])
+            else:
+                attrs.setdefault("nk", int(sh[1]))
+                attrs.setdefault("nrk", int(sh[1]))
         require_dipole_format(attrs, dipole_path=path)
         return attrs
 
@@ -6717,10 +6769,15 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
     Rectangular ``dipole.h5`` files of shape ``(3, nk, nb_rows, nb)`` with
     ``nelec <= nb_rows < nb`` read ``[0:nv, nv:nb]`` and Hermitian-conjugate
     transpose locally to ``(3, nk, nc, nv)`` via :func:`load_dipole_h5`.
+    IBZ-stored dipole files are unfolded transparently to the full BZ.
     The existing basis gate uses the physical operator's WFN reference;
     operator/window provenance stays with the head's admission owner.
     """
-    from .dipole import require_dipole_basis, require_dipole_format
+    from .dipole import (
+        read_dipole_star_tables,
+        require_dipole_basis,
+        require_dipole_format,
+    )
     from .onebody import open_onebody_group
 
     def _read_cv_meta():
@@ -6732,7 +6789,9 @@ def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
                 raise ValueError(
                     f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
                     f"1 <= nb_rows <= nb, got {sh}")
-            _, nk_l, nb_rows_l, nb_l = sh
+            _, nk_stored_l, nb_rows_l, nb_l = sh
+            star_l = read_dipole_star_tables(grp, dipole_path=path)
+            nk_l = int(star_l.nk_full) if star_l is not None else int(nk_stored_l)
             nv_l = max(0, min(int(nelec), int(nb_l)))
             if nv_l == 0 or nv_l == nb_l:
                 require_dipole_basis(grp.attrs, dipole_path=path, wfn_path=wfn_path)
@@ -6818,37 +6877,47 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
       gathers the host ``(n_parent, 3, nb, nb)`` array.  COLLECTIVE over ``mesh``.
     """
     from runtime.padding import padded_axis
-    from .dipole import DIPOLE_DATASET, require_dipole_format
-    from .onebody import detect_slab_group, open_onebody_group
+    from .dipole import (
+        DIPOLE_DATASET,
+        read_dipole_star_tables,
+        require_dipole_format,
+        unfold_dipole_polar_sharded,
+    )
+    from .onebody import open_onebody_group
     from .slab_io import SlabIO
 
     if _dipole_shape is not None:
-        sh = tuple(int(s) for s in _dipole_shape)
-        if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+        sh_hint = tuple(int(s) for s in _dipole_shape)
+        if len(sh_hint) != 4 or sh_hint[0] != 3 or not (1 <= sh_hint[2] <= sh_hint[3]):
             raise ValueError(
                 f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
-                f"1 <= nb_rows <= nb, got {sh}")
-        nk_file, nb_rows_file, nb_file = int(sh[1]), int(sh[2]), int(sh[3])
-        grp_prefix = detect_slab_group(path, "dipole", mesh=mesh)
-    else:
-        def _read_parent_window_meta():
-            with open_h5_settled(path, "r") as f:
-                grp, g_pfx = open_onebody_group(f, "dipole")
-                require_dipole_format(grp.attrs, dipole_path=path)
-                sh = tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
-                if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
-                    raise ValueError(
-                        f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
-                        f"1 <= nb_rows <= nb, got {sh}")
-                return int(sh[1]), int(sh[2]), int(sh[3]), g_pfx
+                f"1 <= nb_rows <= nb, got {sh_hint}")
 
-        nk_file, nb_rows_file, nb_file, grp_prefix = rank0_read_payload(
-            str(path), stage="restart.read_dipole_parent_window/meta",
-            read=_read_parent_window_meta, mesh=mesh)
-    if nk_file != int(nk_full):
+    def _read_parent_window_meta():
+        with open_h5_settled(path, "r") as f:
+            grp, g_pfx = open_onebody_group(f, "dipole")
+            require_dipole_format(grp.attrs, dipole_path=path)
+            sh = tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
+            if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+                raise ValueError(
+                    f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
+                    f"1 <= nb_rows <= nb, got {sh}")
+            star_l = read_dipole_star_tables(grp, dipole_path=path)
+            star_payload_l = (
+                None if star_l is None else (
+                    star_l.irr_idx_k, star_l.is_anti_k, star_l.rot_cart_k,
+                )
+            )
+            return int(sh[1]), int(sh[2]), int(sh[3]), g_pfx, star_payload_l
+
+    nk_stored, nb_rows_file, nb_file, grp_prefix, star_payload = rank0_read_payload(
+        str(path), stage="restart.read_dipole_parent_window/meta",
+        read=_read_parent_window_meta, mesh=mesh)
+    nk_logical = int(star_payload[0].size) if star_payload is not None else int(nk_stored)
+    if nk_logical != int(nk_full):
         raise ValueError(
             "dipole_cart must retain its full-BZ file indexing; "
-            f"got {nk_file} rows, want {nk_full}")
+            f"got {nk_logical} rows, want {nk_full}")
     b0, b1 = int(band_start), int(band_stop)
     if not 0 <= b0 < b1 <= int(nb_file):
         raise ValueError(
@@ -6864,9 +6933,9 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
             f"required square band window [{b0},{b1}); regenerate dipole.h5 "
             f"without --dipole-band-rows (or with --dipole-band-rows >= {b1}).")
     rows = np.asarray(parent_rows, dtype=np.int64).reshape(-1)
-    if rows.size and (int(rows.min()) < 0 or int(rows.max()) >= int(nk_file)):
+    if rows.size and (int(rows.min()) < 0 or int(rows.max()) >= int(nk_logical)):
         raise ValueError(
-            f"dipole parent rows out of range [0, {nk_file}): "
+            f"dipole parent rows out of range [0, {nk_logical}): "
             f"min={int(rows.min())}, max={int(rows.max())}")
     # read_slabs wants disjoint windows in ascending file order.
     order = np.argsort(rows, kind="stable")
@@ -6875,6 +6944,92 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
         raise ValueError("dipole parent rows must be distinct")
     nb = b1 - b0
     nr = min(b1, int(nb_rows_file)) - b0
+
+    if star_payload is not None:
+        irr_all, anti_all, rot_all = star_payload
+        needed_ibz = np.asarray(irr_all, dtype=np.int64)[rows]
+        needed_anti = np.asarray(anti_all, dtype=np.bool_)[rows]
+        needed_rot = np.asarray(rot_all, dtype=np.float64)[rows]
+        uniq_ibz, inv_pos = np.unique(needed_ibz, return_inverse=True)
+        if carrier is not None:
+            cc = int(carrier)
+            if cc < nb:
+                raise ValueError(
+                    f"dipole carrier {cc} smaller than band window width {nb}")
+            if row_carrier is not None:
+                rc = int(row_carrier)
+                if rc < nr or rc % int(mesh.shape["x"]):
+                    raise ValueError(
+                        f"dipole row_carrier {rc} must be >= {nr} and divisible by "
+                        f"px={int(mesh.shape['x'])}")
+            elif nr == nb:
+                rc = cc
+            else:
+                rc = int(padded_axis(
+                    nr, int(mesh.shape["x"]),
+                    name="dipole parent band rows").carrier)
+            if rows.size == 0:
+                return jnp.zeros((3, 0, rc, cc), dtype=np.complex128,
+                                 device=NamedSharding(mesh, P(None, None, "x", "y")))
+            with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
+                if (uniq_ibz.size == int(nk_stored)
+                        and np.array_equal(uniq_ibz, np.arange(nk_stored, dtype=np.int64))):
+                    v_uniq = io.read_slab(
+                        DIPOLE_DATASET,
+                        shape=(3, int(nk_stored), rc, cc),
+                        offset=(0, 0, b0, b0),
+                        valid_shape=(3, int(nk_stored), nr, nb),
+                        partition_spec=P(None, None, "x", "y"),
+                        dtype=np.complex128)
+                else:
+                    offsets = np.asarray([(0, int(r), b0, b0) for r in uniq_ibz], np.int64)
+                    valid = np.asarray([(3, 1, nr, nb)] * len(uniq_ibz), np.int64)
+                    v_raw = io.read_slabs(
+                        DIPOLE_DATASET, shape=(3, 1, rc, cc),
+                        offsets=offsets, valid_shapes=valid,
+                        partition_spec=P(None, None, "x", "y"),
+                        window_axis=1, dtype=np.complex128)
+                    v_uniq = _parent_window_tile_squeeze(mesh)(v_raw)
+                    if isinstance(v_raw, jax.Array) and not v_raw.is_deleted():
+                        v_raw.delete()
+                    del v_raw
+            v_out = unfold_dipole_polar_sharded(
+                v_uniq,
+                irr_idx=inv_pos.astype(np.int32),
+                is_anti=needed_anti,
+                rot_cart=needed_rot,
+                mesh=mesh,
+            )
+            if (v_out is not v_uniq
+                    and isinstance(v_uniq, jax.Array)
+                    and not v_uniq.is_deleted()):
+                v_uniq.delete()
+            return v_out
+        if nr < nb:
+            raise ValueError(
+                f"dipole band window [{b0},{b1}) exceeds rectangular file's "
+                f"{nb_rows_file} stored rows for host parent window read")
+        if rows.size == 0:
+            return np.zeros((0, 3, nb, nb), dtype=np.complex128)
+        xy = tuple(mesh.axis_names)
+        nbp = int(padded_axis(nb, mesh, name="dipole parent band rows").carrier)
+        offsets = np.asarray([(0, int(r), b0, b0) for r in uniq_ibz], np.int64)
+        valid = np.asarray([(3, 1, nb, nb)] * len(uniq_ibz), np.int64)
+        with SlabIO(path, mode="r", mesh=mesh, group=grp_prefix) as io:
+            v = io.read_slabs(DIPOLE_DATASET, shape=(3, 1, nbp, nb),
+                              offsets=offsets, valid_shapes=valid,
+                              partition_spec=P(None, None, xy, None),
+                              window_axis=1, dtype=np.complex128)
+        v = _parent_window_gather(nb, mesh)(v)
+        window = np.asarray(v.addressable_data(0))          # (3, n_uniq, nb, nb)
+        v_sel = window[:, inv_pos, :, :]                    # (3, n_req, nb, nb)
+        if np.any(needed_anti):
+            v_sel = np.where(needed_anti[None, :, None, None], np.conj(v_sel), v_sel)
+        if not np.allclose(needed_rot, np.eye(3, dtype=np.float64)[None], rtol=0.0, atol=1.0e-15):
+            v_sel = np.einsum("kab,bkmn->akmn", needed_rot, v_sel)
+        return np.ascontiguousarray(np.moveaxis(v_sel, 1, 0))
+
+    nk_file = nk_stored
     if carrier is not None:
         cc = int(carrier)
         if cc < nb:
@@ -6922,6 +7077,8 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
         raise ValueError(
             f"dipole band window [{b0},{b1}) exceeds rectangular file's "
             f"{nb_rows_file} stored rows for host parent window read")
+    if rows.size == 0:
+        return np.zeros((0, 3, nb, nb), dtype=np.complex128)
     xy = tuple(mesh.axis_names)
     nbp = int(padded_axis(nb, mesh, name="dipole parent band rows").carrier)
     offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)
@@ -7988,7 +8145,13 @@ def check_dipole_provenance(
         _prov_show,
         wfn_fingerprint,
     )
-    from .dipole import DIPOLE_DATASET, prov_ne as _prov_ne, require_dipole_format
+    from .dipole import (
+        DIPOLE_DATASET,
+        prov_ne as _prov_ne,
+        read_dipole_k_storage,
+        read_dipole_star_tables,
+        require_dipole_format,
+    )
     from .onebody import open_onebody_group
     from common import sanity
     from common.parallel_transport import fingerprint_from_binding
@@ -8008,7 +8171,16 @@ def check_dipole_provenance(
                         grp, wfn=wfn, ncond=ncond, nband=nband)
                 dip_sh = (tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
                           if DIPOLE_DATASET in grp else None)
-                return ("ok", attrs_l, bool(ncond_mis), bool(q0_ok), str(q0_detail), dip_sh)
+                k_storage_l = read_dipole_k_storage(grp)
+                star_l = read_dipole_star_tables(grp, dipole_path=path)
+                nk_logical_l = (
+                    int(star_l.nk_full) if star_l is not None
+                    else (int(dip_sh[1]) if dip_sh and len(dip_sh) == 4 else None)
+                )
+                return (
+                    "ok", attrs_l, bool(ncond_mis), bool(q0_ok),
+                    str(q0_detail), dip_sh, k_storage_l, nk_logical_l,
+                )
         except OSError as exc:
             return ("oserror", type(exc).__name__, str(exc))
 
@@ -8019,11 +8191,18 @@ def check_dipole_provenance(
         print_fn(f"  [dipole provenance] cannot open {path} "
                  f"({payload[1]}: {payload[2]})")
         return False
-    _, attrs, ncond_mismatch, q0_ncond_ok, q0_ncond_detail, dipole_shape = payload
+    (
+        _, attrs, ncond_mismatch, q0_ncond_ok, q0_ncond_detail,
+        dipole_shape, k_storage, nk_logical,
+    ) = payload
     if meta_out is not None and dipole_shape is not None and len(dipole_shape) == 4:
         meta_out["dipole_shape"] = dipole_shape
         meta_out["stored_band_rows"] = int(dipole_shape[2])
         meta_out["stored_bands"] = int(dipole_shape[3])
+        meta_out["k_storage"] = str(k_storage)
+        meta_out["nrk"] = int(dipole_shape[1])
+        if nk_logical is not None:
+            meta_out["nk"] = int(nk_logical)
 
     if "prov_wfn_sha256" not in attrs:
         print_fn(f"  [dipole provenance] {path} carries no provenance stamp "
@@ -8158,7 +8337,11 @@ def _q0_ncond_coverage(h5, *, wfn, ncond, nband) -> tuple[bool, str]:
             problems.append(
                 f"prov_nb_written: file={got} run-resolved={expected}")
 
-    from .dipole import DIPOLE_BAND_ROWS_ATTR, energy_extent
+    from .dipole import (
+        DIPOLE_BAND_ROWS_ATTR,
+        energy_extent,
+        read_dipole_star_tables,
+    )
     velocity = None
     if "dipole_cart" not in h5:
         problems.append("dipole_cart is absent")
@@ -8180,6 +8363,10 @@ def _q0_ncond_coverage(h5, *, wfn, ncond, nband) -> tuple[bool, str]:
                 if attr_rows != velocity[-2]:
                     problems.append(
                         f"{DIPOLE_BAND_ROWS_ATTR}={attr_rows} != dipole_cart rows={velocity[-2]}")
+        try:
+            read_dipole_star_tables(h5, dipole_path=getattr(h5, "filename", "dipole.h5"))
+        except ValueError as exc:
+            problems.append(str(exc))
     energies = energy_extent(h5)
     if energies is None:
         problems.append("band_energies (or a legacy deltaE) is absent")

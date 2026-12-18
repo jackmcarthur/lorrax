@@ -914,11 +914,14 @@ def test_v103_hl_ppm_logging_progress_milestone_timing_and_memory_plan(tmp_path)
 
     prog_txt = "\n".join(prog_msgs)
     card_txt = "\n".join(card_msgs)
-    assert "Starting HL-PPM G-space f-sum rule (K=8 shared poles)" in prog_txt
-    assert "Completed HL-PPM G-space f-sum rule (K=8 shared poles)" in prog_txt
+    assert "Starting Building W(q, omega) via HL-PPM f-sum rule" in prog_txt
+    assert "Completed Building W(q, omega) via HL-PPM f-sum rule" in prog_txt
     assert "tiles" in prog_txt and "valid" in prog_txt and "ETA" in prog_txt
-    assert "Built G-space HL-PPM f-sum-rule poles" in card_txt
-    assert "poles" in card_txt and "storage" in card_txt
+    card_flat = " ".join(card_txt.split())
+    assert "Built W(q, omega) via HL-PPM f-sum rule" in card_flat
+    assert "invalid_freq = static_limit" in card_flat
+    assert "modes" in card_txt and "tiling" in card_txt and "storage" in card_txt
+    assert "shared poles" not in card_txt
 
     # 2. Verify GWProductionReport attributes hl_ppm.build cleanly (not lumped into "other").
     def _rec(name, path, inc, peak=0.0):

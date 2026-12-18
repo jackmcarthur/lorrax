@@ -313,6 +313,9 @@ def _probe_onebody_component_on_rank0(
                     ds = grp["dipole_cart"]
                     nb = int(ds.shape[-1])
                     nk_s = int(ds.shape[1]) if ds.ndim >= 4 else 0
+                    k_mode = _decode_str(
+                        ds.attrs.get("k_storage", grp.attrs.get("k_storage", ""))
+                    ).strip().lower()
                     fp = _probe_h5_group_fp(h5, grp)
                     if wfn_fp and fp and fp != wfn_fp:
                         return path, DiskStatus.STALE, f"bands [1:{nb}] (WFN mismatch)", "WFN fingerprint mismatch"
@@ -331,7 +334,8 @@ def _probe_onebody_component_on_rank0(
                                     f"bands [1:{nb}] ({k_want}={v_got} != {v_want})",
                                     f"{k_want} mismatch ({v_got} != {v_want})",
                                 )
-                    return path, DiskStatus.DONE, f"{nk_s} k, bands [1:{nb}]", None
+                    k_lbl = f"{nk_s} IBZ k" if k_mode == "ibz" else f"{nk_s} k"
+                    return path, DiskStatus.DONE, f"{k_lbl}, bands [1:{nb}]", None
 
                 if component == "parallel_transport":
                     has_pt = any(k in grp for k in ("links_ibz", "velocity_dft_cart", "links", "velocity_dft"))

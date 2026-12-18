@@ -1950,26 +1950,6 @@ class _ShardedVelocityParents:
     nb_fit: int
 
 
-@lru_cache(maxsize=8)
-def _onebody_parent_squeeze_kernel(mesh_xy: Mesh):
-    sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-
-    def _op(v):
-        return jnp.squeeze(v, axis=2)
-
-    return jax.jit(_op, out_shardings=sh)
-
-
-@lru_cache(maxsize=8)
-def _onebody_parent_reorder_kernel(mesh_xy: Mesh):
-    sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-
-    def _op(v, inv):
-        return jnp.take(jnp.squeeze(v, axis=2), inv, axis=1)
-
-    return jax.jit(_op, out_shardings=sh)
-
-
 def _read_dipole_parent_window_onebody(
     path,
     parent_rows,
@@ -1979,92 +1959,22 @@ def _read_dipole_parent_window_onebody(
     nk_full: int,
     mesh: Mesh,
     carrier: int,
-    slab_group: str,
+    slab_group: str = "dipole",
 ):
     """Read parent velocity rows from ``onebody.h5`` (``/dipole``) into ``P(None, None, 'x', 'y')``."""
-    from common.collectives import device_put_process_local
-    from file_io.commit_state import open_h5_settled, rank0_read_payload
-    from file_io.dipole import DIPOLE_DATASET, require_dipole_format
-    from file_io.onebody import open_onebody_group
-    from file_io.slab_io import SlabIO
+    from file_io.restart_bundle import read_dipole_parent_window
 
-    def _read_meta():
-        with open_h5_settled(str(path), "r") as f:
-            grp, _ = open_onebody_group(f, "dipole")
-            require_dipole_format(grp.attrs, dipole_path=path)
-            sh = tuple(int(s) for s in grp[DIPOLE_DATASET].shape)
-            if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
-                raise ValueError(
-                    f"{path}: /dipole/{DIPOLE_DATASET} must be (3, nk, nb_rows, nb) "
-                    f"with 1 <= nb_rows <= nb, got {sh}"
-                )
-            return int(sh[1]), int(sh[2]), int(sh[3])
-
-    nk_file, nb_rows_file, nb_file = rank0_read_payload(
-        str(path), stage="bse_densify.read_dipole_parent_window/meta",
-        read=_read_meta, mesh=mesh,
+    del slab_group
+    return read_dipole_parent_window(
+        path,
+        parent_rows,
+        band_start,
+        band_stop,
+        nk_full=nk_full,
+        mesh=mesh,
+        carrier=carrier,
+        require_square=True,
     )
-    if nk_file != int(nk_full):
-        raise ValueError(
-            "dipole_cart must retain its full-BZ file indexing; "
-            f"got {nk_file} rows, want {nk_full}"
-        )
-    b0, b1 = int(band_start), int(band_stop)
-    if not 0 <= b0 < b1 <= int(nb_file):
-        raise ValueError(
-            f"dipole band window [{b0},{b1}) outside the file's {nb_file} bands"
-        )
-    if b1 > int(nb_rows_file):
-        raise ValueError(
-            f"GATE dipole_band_window: {path!s} stores rectangular rows "
-            f"[0,{nb_rows_file}) x cols [0,{nb_file}), which cannot satisfy "
-            f"required square band window [{b0},{b1})."
-        )
-    rows = np.asarray(parent_rows, dtype=np.int64).reshape(-1)
-    if rows.size and (int(rows.min()) < 0 or int(rows.max()) >= int(nk_file)):
-        raise ValueError(
-            f"dipole parent rows out of range [0, {nk_file}): "
-            f"min={int(rows.min())}, max={int(rows.max())}"
-        )
-    order = np.argsort(rows, kind="stable")
-    sorted_rows = rows[order]
-    if sorted_rows.size and np.any(np.diff(sorted_rows) == 0):
-        raise ValueError("dipole parent rows must be distinct")
-    nb = b1 - b0
-    cc = int(carrier)
-    if cc < nb:
-        raise ValueError(f"dipole carrier {cc} smaller than band window width {nb}")
-    if sorted_rows.size == 0:
-        return jnp.zeros(
-            (3, 0, cc, cc), dtype=np.complex128,
-            device=NamedSharding(mesh, P(None, None, "x", "y")),
-        )
-    with SlabIO(path, mode="r", mesh=mesh, group=slab_group) as io:
-        if (sorted_rows.size == int(nk_file)
-                and np.array_equal(sorted_rows, np.arange(nk_file, dtype=np.int64))
-                and np.array_equal(order, np.arange(nk_file, dtype=np.int64))):
-            return io.read_slab(
-                DIPOLE_DATASET,
-                shape=(3, int(nk_file), cc, cc),
-                offset=(0, 0, b0, b0),
-                valid_shape=(3, int(nk_file), nb, nb),
-                partition_spec=P(None, None, "x", "y"),
-                dtype=np.complex128,
-            )
-        offsets = np.asarray([(0, int(r), b0, b0) for r in sorted_rows], np.int64)
-        valid = np.asarray([(3, 1, nb, nb)] * len(sorted_rows), np.int64)
-        v = io.read_slabs(
-            DIPOLE_DATASET, shape=(3, 1, cc, cc),
-            offsets=offsets, valid_shapes=valid,
-            partition_spec=P(None, None, "x", "y"),
-            window_axis=1, dtype=np.complex128,
-        )
-    if np.array_equal(order, np.arange(len(rows), dtype=np.int64)):
-        return _onebody_parent_squeeze_kernel(mesh)(v)
-    inv = device_put_process_local(
-        np.argsort(order).astype(np.int32), NamedSharding(mesh, P())
-    )
-    return _onebody_parent_reorder_kernel(mesh)(v, inv)
 
 
 def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range):

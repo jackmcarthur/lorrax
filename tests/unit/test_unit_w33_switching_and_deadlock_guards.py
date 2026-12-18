@@ -280,9 +280,14 @@ def test_w33_local_eigh_eager_jacobi_symmetric_lax_cond_compile(monkeypatch, leg
     b2_np, w1_np, v1_np = np.asarray(b2), np.asarray(w1), np.asarray(v1)
     np.testing.assert_allclose(b2_np @ v1_np, v1_np * w1_np[None], atol=1e-13)
 
-    # Non-finite input stays non-finite and executes 0 runtime Jacobi repairs (still 0 extra compiles)
+    # Non-finite input stays non-finite and executes 0 runtime Jacobi repairs (still 0 extra compiles).
+    # Construct via jnp.asarray (matching b2) rather than b2.at[0, 0].set(jnp.nan), because
+    # JAX 0.12's scatter fastpath can inherit a stale AbstractMesh from earlier mesh-sharded
+    # .at[...].set(jnp.nan) calls in the same process and change b2_nan.aval.sharding.
     runtime_calls.clear()
-    b2_nan = b2.at[0, 0].set(jnp.nan)
+    b2_nan_host = np.array(b2, copy=True)
+    b2_nan_host[0, 0] = np.nan
+    b2_nan = jnp.asarray(b2_nan_host)
     wn, vn = le._retry_nonfinite_with_jacobi(b2_nan, w_bad, v_bad, leg=leg)
     jax.block_until_ready((wn, vn))
     jax.effects_barrier()
@@ -294,8 +299,12 @@ def test_w33_local_eigh_eager_jacobi_symmetric_lax_cond_compile(monkeypatch, leg
     runtime_calls.clear()
     b3 = jnp.asarray(_make_hermitian(rng, (3, 6, 6), np.complex128))
     w3_ok, v3_ok = real_eigh(b3)
-    w3_partial = w3_ok.at[1].set(jnp.nan)
-    v3_partial = v3_ok.at[1].set(jnp.nan)
+    w3_partial_host = np.array(w3_ok, copy=True)
+    w3_partial_host[1] = np.nan
+    v3_partial_host = np.array(v3_ok, copy=True)
+    v3_partial_host[1] = np.nan
+    w3_partial = jnp.asarray(w3_partial_host)
+    v3_partial = jnp.asarray(v3_partial_host)
 
     traces_before_3d = trace_calls[0]
     w3_0, v3_0 = le._retry_nonfinite_with_jacobi(b3, w3_ok, v3_ok, leg=leg)

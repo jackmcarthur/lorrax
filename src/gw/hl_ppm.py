@@ -2302,7 +2302,7 @@ def build_hl_ppm_poles(
                 q_domain = "IBZ q" if on_wedge else "full-BZ q"
                 prog = LoopProgress(
                     n_q,
-                    title=f"HL-PPM G-space f-sum rule (K={K} shared poles)",
+                    title="Building W(q, omega) via HL-PPM f-sum rule",
                     item_name=q_domain,
                     item_plural=q_domain,
                     max_updates=min(max(n_q, 1), 4),
@@ -2516,19 +2516,15 @@ def build_hl_ppm_poles(
             val_pct = 100.0 * float(n_val) / float(max(n_tot, 1))
             log.debug(
                 f"  HL-PPM G-space modes: valid={n_val}/{n_tot} ({val_pct:.1f}%), "
-                f"invalid={n_inv} ({100.0 * unfulfilled:.1f}%, policy={invalid_mode}), "
-                f"live shared poles={n_live}/{K}"
+                f"invalid={n_inv} ({100.0 * unfulfilled:.1f}%, invalid_freq={invalid_mode}), "
+                f"live shared poles={n_live}/{K} (batch={K_blk}) "
+                f"[{w_nodes_ry[0]:.3f}..{w_nodes_ry[-1]:.2f}] Ry"
             )
             ms_details: list[tuple[str, str]] = [
                 (
-                    "poles",
-                    f"K={K} shared poles ({n_live}/{K} live, batch={K_blk}), "
-                    f"[{w_nodes_ry[0]:.3f}..{w_nodes_ry[-1]:.2f}] Ry",
-                ),
-                (
                     "modes",
                     f"valid {n_val}/{n_tot} ({val_pct:.1f}%), "
-                    f"invalid {n_inv} ({100.0 * unfulfilled:.1f}%, policy={invalid_mode})",
+                    f"invalid {n_inv} ({100.0 * unfulfilled:.1f}%, invalid_freq = {invalid_mode})",
                 ),
                 (
                     "tiling",
@@ -2541,7 +2537,7 @@ def build_hl_ppm_poles(
                 ),
             ]
             emit_milestone(
-                "Built G-space HL-PPM f-sum-rule poles",
+                "Built W(q, omega) via HL-PPM f-sum rule",
                 elapsed_s=float(time.perf_counter() - t0_build),
                 details=ms_details,
             )

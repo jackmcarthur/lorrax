@@ -103,7 +103,14 @@ H5_UNCOMPARED = ("_w.h5:line_charge_",)
 # before ``/qp_rotations`` (embedded in ``<prefix>_sigma.h5``) and unified
 # ``onebody.h5:/parallel_transport`` existed.  Regenerating references on P4
 # (``--regenerate all``) automatically activates strict comparison for both.
-H5_LEGACY_OPTIONAL = (":qp_rotations/", ":parallel_transport/")
+H5_LEGACY_OPTIONAL = (
+    ":qp_rotations/",
+    ":parallel_transport/",
+    "star_irr_idx_k",
+    "star_is_anti_k",
+    "star_rot_cart_k",
+    "kpoints_ibz",
+)
 
 FAILURE_SIGNATURES = (
     "Traceback (most recent call last)",
@@ -1216,8 +1223,47 @@ def _gauge_free(m, energies, degenerate_ev=1e-5):
     return np.concatenate(out)
 
 
+def _unfold_ibz_dipoles_for_legacy_ref(got: dict, ref: dict) -> dict:
+    """When ``got`` stores IBZ dipoles (``star_irr_idx_k`` present) and a pre-IBZ
+    ``ref`` archive holds full-BZ ``dipole_cart`` / ``band_energies``, unfold
+    ``got`` through the canonical polar time-odd helper so comparison tests
+    exact full-BZ parity against immutable golden references."""
+    out = dict(got)
+    for key in list(got):
+        if not key.endswith("star_irr_idx_k"):
+            continue
+        prefix = key[:-len("star_irr_idx_k")]
+        if key in ref:
+            continue
+        dc_key = prefix + "dipole_cart"
+        if dc_key not in out or dc_key not in ref:
+            continue
+        if out[dc_key].shape == ref[dc_key].shape:
+            continue
+        anti_key = prefix + "star_is_anti_k"
+        rot_key = prefix + "star_rot_cart_k"
+        if anti_key not in out or rot_key not in out:
+            continue
+        from file_io.dipole import (
+            DipoleStarTables, unfold_band_energies_np, unfold_dipole_polar_np,
+        )
+        star = DipoleStarTables(
+            irr_idx_k=np.asarray(out[key], dtype=np.int32),
+            is_anti_k=np.asarray(out[anti_key], dtype=bool),
+            rot_cart_k=np.asarray(out[rot_key], dtype=np.float64),
+            kpoints_ibz=np.asarray(out.get(prefix + "kpoints_ibz", np.zeros((out[dc_key].shape[1], 3))), dtype=np.float64),
+            kpoints_full=np.asarray(out.get(prefix + "kpoints", np.zeros((out[key].shape[0], 3))), dtype=np.float64),
+        )
+        out[dc_key] = unfold_dipole_polar_np(out[dc_key], star)
+        be_key = prefix + "band_energies"
+        if be_key in out and be_key in ref and out[be_key].shape != ref[be_key].shape:
+            out[be_key] = unfold_band_energies_np(out[be_key], star)
+    return out
+
+
 def compare(name, got, ref):
     problems = []
+    got = _unfold_ibz_dipoles_for_legacy_ref(got, ref)
     # Pre-1.0 reference archives lack embedded /qp_rotations and /parallel_transport
     # subgroups; compare them strictly as soon as the reference includes them.
     legacy_skip = tuple(

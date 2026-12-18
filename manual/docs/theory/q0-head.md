@@ -73,6 +73,22 @@ Quadrature matches `[system] coulomb_truncation`:
 - **2D slab (`"slab"`):** Ismail–Beigi $v(\bq) = (8\pi/q^2)(1 - e^{-z_c q}) \to 8\pi z_c/q$ (with half-cell height $z_c = \pi/b_{3z}$ [3]) carries a $1/q$ cusp, integrated deterministically on the exact 2D Wigner–Seitz polygon via Duffy triangulation [4] across a verified 16/24/32-point Gauss–Legendre ladder.
 - **0D box (`"box"`):** Wigner–Seitz FFT truncation gives finite $v(\bG = 0)$ with no singularity ($\bar W_{00} = \bar v_{00}$ in `vcoul`; `lorrax gw` runs `"none"` and `"slab"`).
 
+### 2D vacuum-independent polarizability {: #alpha-2d }
+
+For a 2D slab in a periodic supercell of height $L_z = 2 z_c = 2\pi / b_{3z}$, the supercell dielectric tensor $\varepsilon_{\mathrm{supercell}} = I - 8\pi \operatorname{Re} S_{\mathrm{cart}}$ depends on the vacuum spacing because $S_{\mathrm{cart}} \propto 1/V_{\mathrm{cell}} = 1/(A L_z)$. Multiplying out $L_z$ gives the vacuum-independent 2D polarizability tensor (in bohr, and converted to $\text{\AA}$ in the GW log):
+
+$$
+\alpha_{\mathrm{2D}} = -2 L_z \operatorname{Re} S_{\mathrm{cart}} = \frac{L_z}{4\pi}\big(\varepsilon_{\mathrm{supercell}} - I\big),
+$$
+
+so that the long-wavelength 2D dielectric function takes the standard linear-in-$q_\parallel$ Rytova–Keldysh form with screening length $r_0 = 2\pi \alpha_{\mathrm{2D}}$:
+
+$$
+\varepsilon_{\mathrm{2D}}(\bq_\parallel) = 1 + 2\pi \hat{\bq}_\parallel^\top \alpha_{\mathrm{2D}} \hat{\bq}_\parallel\, q_\parallel = 1 + r_0(\hat{\bq}_\parallel)\, q_\parallel.
+$$
+
+LORRAX reports both the full $3\times 3$ Cartesian supercell dielectric tensor and $\alpha_{\mathrm{2D}}$ for the independent-particle DFT head (`eps_0`) and the local-field-dressed RPA head (`eps_M(0)`).
+
 ## Frequency quadrature and analytic integration {: #poles }
 
 <span id="poles-samples"></span><span id="poles-fit"></span>To perform $\Sigma$'s frequency integral analytically, LORRAX represents $\bar W^c_{00}(z) = \bar W_{00}(z) - \bar v_{00}$ as causal poles $\sum_p R_p[(z - \Omega_p)^{-1} - (z + \Omega_p)^{-1}]$ ($\mathrm{Im}\,\Omega_p \le 0$). On `"tangential"` runs, LORRAX evaluates $\bar W^c_{00}(z)$ on two lines above the real axis alongside a **24-point Gauss–Legendre imaginary-axis quadrature** for the on-shell slope moment $M_{-1} = \frac{1}{\pi}\int_0^\infty d\xi\,[\bar W^c_{00}(i\xi) - \bar W^c_{00}(0^+)]/\xi^2$ (proportional to $-\partial_\omega\Sigma^{\mathrm{head}}|_{E_{n\bk}}$). A compact Loewner solve pins both $\bar W^c_{00}(0)$ and $M_{-1}$ identically, so on-shell $\Sigma^{\mathrm{head}}_{n\bk}(E_{n\bk})$ and $\partial\Sigma^{\mathrm{head}}/\partial\omega$ match exact quadrature to machine precision. Plasmon-pole models fit one pole (`"gn_ppm"` at $0, i\omega_p$; `"hl_ppm"` via the $f$-sum rule $\Omega_h^2 = \omega_{\mathrm{pl}}^2/[1 - \bar W_{00}(0)/\bar v_{00}]$ [2]); `"cohsex"` uses static $\bar W_{00}(0)$.

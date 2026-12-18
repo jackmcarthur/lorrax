@@ -176,7 +176,8 @@ if TYPE_CHECKING:
     band_sphere_spec = resolve_four_current_representation = _LAZY
     ONEBODY_COMPONENTS = ONEBODY_FILENAME = ONEBODY_FORMAT_VERSION = ONEBODY_SCHEMA = _LAZY
     open_onebody_group = SlabIO = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
-    band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = write_dipole = _LAZY
+    band_energies_on_full_bz = band_energies_on_ibz = dipole_star_tables = _LAZY
+    finite_q_payload = wfn_psi_basis = write_dipole = _LAZY
     IRR_IDX_DATASET = K_STORAGE_ATTR = K_STORAGE_IBZ = K_STORAGE_VERSION = _LAZY
     K_STORAGE_VERSION_ATTR = N_SYM_SPATIAL_ATTR = SYM_IDX_DATASET = _LAZY
     queue_star_kpoints = star_wedge_kpoints = write_kin_ion = _LAZY
@@ -255,6 +256,8 @@ def _load_deps():
         DIPOLE_BASIS_ATTR,
         DipoleSlabWriter,
         band_energies_on_full_bz,
+        band_energies_on_ibz,
+        dipole_star_tables,
         finite_q_payload,
         wfn_psi_basis,
         write_dipole,
@@ -1387,8 +1390,9 @@ def run_onebody_in_process(
         if stages is not None:
             stages.begin(2, "One-body matrix sweep", name="onebody.sweep", emit_result=False)
 
+        dip_star = dipole_star_tables(active_sym) if want_dipole else None
         band_energies = (
-            band_energies_on_full_bz(active_wfn, active_sym, nb_head)
+            band_energies_on_ibz(active_wfn, active_sym, nb_head)
             if want_dipole else None
         )
         kin_attrs = (
@@ -1426,7 +1430,7 @@ def run_onebody_in_process(
 
         expected_bytes = (
             (n_wedge * nb_kin * nb_kin * 16 if want_kin_ion else 0)
-            + (3 * nk_full * dipole_nb_rows_eff * nb_head * 16 if want_dipole else 0)
+            + (3 * n_wedge * dipole_nb_rows_eff * nb_head * 16 if want_dipole else 0)
             + (2 * 3 * nk_full * nb_pt * nb_pt * 16 if pt_active else 0)
         )
 
@@ -1487,8 +1491,9 @@ def run_onebody_in_process(
                     )
                 dip_writer = (
                     DipoleSlabWriter(
-                        out_p, nk=nk_full, nb=nb_head, mesh=mesh,
+                        out_p, nk=n_wedge, nb=nb_head, mesh=mesh,
                         nb_rows=dipole_nb_rows_eff, io=io, group="dipole",
+                        star=dip_star,
                     ) if want_dipole else None
                 )
                 pt_io = io.scoped("parallel_transport") if pt_active else None
@@ -1572,22 +1577,22 @@ def run_onebody_in_process(
                                     del h_vloc_t, h_4_t
                             with timing.section("write_h5"):
                                 kin_io.write_slab("kin_ion", h_kin_t, offset=(k0, 0, 0))
+                                dip_writer.write_k_slab(h_v_t, k_offset=k0, sync=True)
                             del h_kin_t
-                            if star is not None:
-                                full_rows, unfolded_v = _unfold_polar_slice(active_sym, h_v_t, ibz_rows)
-                                unfolded_p = (
-                                    _unfold_polar_slice(active_sym, h_p_t, ibz_rows)[1]
-                                    if h_p_t is not None else None
-                                )
-                            else:
-                                full_rows = np.arange(k0, k1, dtype=np.int32)
-                                unfolded_v, unfolded_p = h_v_t, h_p_t
-                            del h_v_t, h_p_t
-                            if unfolded_v is not None:
-                                with timing.section("write_h5"):
-                                    for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
-                                        dip_writer.write_k_slab(unfolded_v[s0:s1], k_offset=dst_k0, sync=True)
-                                        if pt_io is not None and nb_pt == nb_head:
+                            if pt_io is not None and nb_pt == nb_head:
+                                if star is not None:
+                                    full_rows, unfolded_v = _unfold_polar_slice(active_sym, h_v_t, ibz_rows)
+                                    unfolded_p = (
+                                        _unfold_polar_slice(active_sym, h_p_t, ibz_rows)[1]
+                                        if h_p_t is not None else None
+                                    )
+                                else:
+                                    full_rows = np.arange(k0, k1, dtype=np.int32)
+                                    unfolded_v, unfolded_p = h_v_t, h_p_t
+                                del h_v_t, h_p_t
+                                if unfolded_v is not None:
+                                    with timing.section("write_h5"):
+                                        for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
                                             pt_io.write_slab(
                                                 VELOCITY_DFT_DATASET,
                                                 jnp.moveaxis(unfolded_v[s0:s1], 1, 0),
@@ -1599,7 +1604,9 @@ def run_onebody_in_process(
                                                     jnp.moveaxis(unfolded_p[s0:s1], 1, 0),
                                                     offset=(0, dst_k0, 0, 0),
                                                 )
-                                del unfolded_v, unfolded_p
+                                    del unfolded_v, unfolded_p
+                            else:
+                                del h_v_t, h_p_t
                         else:
                             if want_kin_ion:
                                 psi_kin_t = (
@@ -1663,21 +1670,22 @@ def run_onebody_in_process(
                                 else:
                                     hp_d_w = raw_d[0]
                                     hv_d_w = raw_d[0] + raw_d[1]
-                                if star is not None:
-                                    full_rows, unfolded_v = _unfold_polar_slice(active_sym, hv_d_w, ibz_rows)
-                                    unfolded_p = (
-                                        _unfold_polar_slice(active_sym, hp_d_w, ibz_rows)[1]
-                                        if hp_d_w is not None else None
-                                    )
-                                else:
-                                    full_rows = np.arange(k0, k1, dtype=np.int32)
-                                    unfolded_v, unfolded_p = hv_d_w, hp_d_w
-                                del hv_d_w, hp_d_w
-                                if unfolded_v is not None:
-                                    with timing.section("write_h5"):
-                                        for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
-                                            dip_writer.write_k_slab(unfolded_v[s0:s1], k_offset=dst_k0, sync=True)
-                                            if want_kin_here and pt_io is not None:
+                                with timing.section("write_h5"):
+                                    dip_writer.write_k_slab(hv_d_w, k_offset=k0, sync=True)
+                                if want_kin_here and pt_io is not None:
+                                    if star is not None:
+                                        full_rows, unfolded_v = _unfold_polar_slice(active_sym, hv_d_w, ibz_rows)
+                                        unfolded_p = (
+                                            _unfold_polar_slice(active_sym, hp_d_w, ibz_rows)[1]
+                                            if hp_d_w is not None else None
+                                        )
+                                    else:
+                                        full_rows = np.arange(k0, k1, dtype=np.int32)
+                                        unfolded_v, unfolded_p = hv_d_w, hp_d_w
+                                    del hv_d_w, hp_d_w
+                                    if unfolded_v is not None:
+                                        with timing.section("write_h5"):
+                                            for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
                                                 pt_io.write_slab(
                                                     VELOCITY_DFT_DATASET,
                                                     jnp.moveaxis(unfolded_v[s0:s1], 1, 0),
@@ -1689,7 +1697,9 @@ def run_onebody_in_process(
                                                         jnp.moveaxis(unfolded_p[s0:s1], 1, 0),
                                                         offset=(0, dst_k0, 0, 0),
                                                     )
-                                    del unfolded_v, unfolded_p
+                                        del unfolded_v, unfolded_p
+                                else:
+                                    del hv_d_w, hp_d_w
 
                             if pt_active and (not want_dipole or nb_pt != nb_head or dipole_nb_rows_eff != nb_head):
                                 psi_pt_t = (
@@ -1874,9 +1884,9 @@ def run_onebody_in_process(
                         h_p_w = h_tp[:, 1:4]
                         h_v_w = h_p_w + h_nl[:, 1:4]
                         del h_vloc, h_tp, h_nl
-                        H_v_dip = _unfold_polar_vector(active_sym, h_v_w, star=star)
+                        H_v_dip = h_v_w
+                        H_v_pt = _unfold_polar_vector(active_sym, h_v_w, star=star)
                         H_p_pt = _unfold_polar_vector(active_sym, h_p_w, star=star)
-                        H_v_pt = H_v_dip
                         geom_pt = geom_all
                         del h_v_w, h_p_w
                     else:
@@ -1886,10 +1896,8 @@ def run_onebody_in_process(
                             box_index=bidx_wedge, kvecs=kvecs_wedge,
                         )
                         H_kin_ion = h_vloc + h_4[:, 0]
-                        h_v_w = h_4[:, 1:4]
+                        H_v_dip = h_4[:, 1:4]
                         del h_vloc, h_4
-                        H_v_dip = _unfold_polar_vector(active_sym, h_v_w, star=star)
-                        del h_v_w
                     sw.watch(H_kin_ion)
 
                 if pt_active and nb_pt != nb_head:
@@ -2000,14 +2008,16 @@ def run_onebody_in_process(
                             box_index=bidx_wedge, kvecs=kvecs_wedge,
                         )
                         if mode_dp == "p_only":
-                            H_p_pt = _unfold_polar_vector(active_sym, raw_dp[0], star=star)
+                            h_v_w = raw_dp[0]
+                            H_v_dip = h_v_w
+                            H_p_pt = _unfold_polar_vector(active_sym, h_v_w, star=star)
                             H_v_pt = H_p_pt
                         else:
-                            H_p_pt = _unfold_polar_vector(active_sym, raw_dp[0], star=star)
-                            H_v_pt = _unfold_polar_vector(
-                                active_sym, raw_dp[0] + raw_dp[1], star=star,
-                            )
-                        H_v_dip = H_v_pt
+                            h_p_w = raw_dp[0]
+                            h_v_w = raw_dp[0] + raw_dp[1]
+                            H_v_dip = h_v_w
+                            H_p_pt = _unfold_polar_vector(active_sym, h_p_w, star=star)
+                            H_v_pt = _unfold_polar_vector(active_sym, h_v_w, star=star)
                         sw.watch(H_v_dip)
                     if psi_dp is not psi_G:
                         del psi_dp
@@ -2035,7 +2045,7 @@ def run_onebody_in_process(
                                 box_index=bidx_wedge, kvecs=kvecs_wedge,
                                 nb_rows=dipole_nb_rows_eff,
                             )
-                            H_v_dip = _unfold_polar_vector(active_sym, raw_d[0], star=star)
+                            H_v_dip = raw_d[0]
                             sw.watch(H_v_dip)
                         if psi_d is not psi_G:
                             del psi_d
@@ -2150,6 +2160,7 @@ def run_onebody_in_process(
                             out_p, H_v_dip, band_energies, mesh=mesh,
                             attrs=dip_attrs, finite_q=finite_q,
                             nb_rows=dipole_nb_rows_eff, io=io, group="dipole",
+                            star=dip_star,
                         )
                     if pt_active:
                         psi_pt_vel = (
@@ -2468,7 +2479,7 @@ def _emit_report_results(
         rows.append(("kin_ion", f"bands {band_range(0, receipt.nb_kin)}, {receipt.nk_irr} IBZ k"))
         rows.append(("degeneracy test", degeneracy_check_text(receipt.degeneracy_check)))
     if "dipole" in receipt.components_written:
-        rows.append(("dipole", f"bands {band_range(0, receipt.nb_head)}, {receipt.nk_full} full-BZ k"))
+        rows.append(("dipole", f"bands {band_range(0, receipt.nb_head)}, {receipt.nk_irr} IBZ k ({receipt.nk_full} full-BZ)"))
     if "parallel_transport" in receipt.components_requested:
         pt_txt = parallel_transport_text(
             requested=True,

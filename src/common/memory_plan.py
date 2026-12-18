@@ -386,20 +386,29 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     if plan.stages:
         lines.append("")
         show_host_col = (not is_cpu_plan) and any(s.host_peak_bytes is not None for s in plan.stages)
-        nw, bw = (22, 30) if show_host_col else (24, 34)
-        stage_table = [
+        nw = 22 if show_host_col else 24
+        raw_rows = [
             (
                 s.name[:nw],
                 fmt_gb(s.peak_bytes),
                 f"{100.0 * s.peak_bytes / budget:.0f}%" if budget > 0 else "-",
                 fmt_headroom_gb(budget - s.peak_bytes) if budget > 0 else "-",
                 *((fmt_gb(s.host_peak_bytes) if s.host_peak_bytes is not None else "-",) if show_host_col else ()),
-                s.bottleneck[:bw],
+                str(s.bottleneck),
             )
             for s in plan.stages
         ]
         cols = ("Stage", "Est Peak", "% Budget", "Headroom", *(("Host Est",) if show_host_col else ()), "Main Allocation")
-        widths = (nw, 8, 8, 9, *((8,) if show_host_col else ()), bw)
+        min_w = (nw, 8, 8, 9, *((8,) if show_host_col else ()))
+        fixed_w = [
+            max(mw, len(cols[i]), *(len(r[i]) for r in raw_rows))
+            for i, mw in enumerate(min_w)
+        ]
+        # Keep total line width strictly <= blocks.WIDTH (92) even for 3-digit GB peaks/headroom.
+        prefix_w = 2 + sum(fixed_w) + len(fixed_w)
+        bw = max(15, blocks.WIDTH - prefix_w)
+        stage_table = [(*r[:-1], r[-1][:bw]) for r in raw_rows]
+        widths = (*fixed_w, bw)
         lines.extend(blocks.table_lines(cols, stage_table, widths=widths, align="lrrrrl" if show_host_col else "lrrrl"))
 
     if not verbose:
@@ -965,7 +974,7 @@ def _evaluate_gw_stage_model(
             host_extra = max(host_extra, z_stage_host)
             b_host_note = ", B host" if b_host_staged else ""
             if z_plan.source == "resident":
-                mb_lbl = f"zeta mu-batch (route G{b_host_note})"
+                mb_lbl = f"zeta mu-batch (auto-sized{b_host_note})"
             elif z_plan.source == "host":
                 mb_lbl = (
                     f"zeta mu-batch (host psi{b_host_note})"
@@ -986,7 +995,7 @@ def _evaluate_gw_stage_model(
             mb_min_base = PsiG + F + 2.0 * tile
             mubatch_b = mb_min_base
             b_host_note = ""
-            mb_lbl = "zeta mu-batch (route G)"
+            mb_lbl = "zeta mu-batch (auto-sized)"
 
         v_host_staged = bool(
             (not is_cpu)

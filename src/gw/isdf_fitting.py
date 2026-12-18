@@ -616,10 +616,11 @@ def _fit_mubatch(
         for stage in ('source', 'planes', 'kconv'):
             split_kernels[stage] = zmb.make_route_g_kernel(**kern_args, stop_at=stage)
     # Compilation and WFN loading may have consumed the proposal's host headroom.
+    from common.gpu_utils import host_bytes_per_process
     _n_loc_dev = len(mesh_xy.local_devices) if getattr(mesh_xy, "local_devices", None) else 1
     host_budget = min(
         plan.host_budget_bytes,
-        float(stage_plan.host_budget_bytes) * (float(_ZSTORE_HOST_FRAC) / 0.90),
+        host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(_n_loc_dev),
     )
     if jax.default_backend() == 'cpu':
         # NumPy stores share CPU RAM with the pre-admitted batch; their pages
@@ -629,7 +630,7 @@ def _fit_mubatch(
         fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices) / float(_n_loc_dev)
         host_budget = max(
             0.0,
-            min(host_budget, float(room) * devices / float(_n_loc_dev))
+            min(host_budget, memory.room(bucketed=False) * devices / float(_n_loc_dev))
             - fit_host_bytes,
         )
     store_bytes, placement = zstore_layout(
@@ -2443,15 +2444,17 @@ class _Tier3ChannelRunner:
                 )
 
         b = int(mb.b)
+        from common.gpu_utils import host_bytes_per_process
+        n_loc_dev = len(mesh_xy.local_devices) if getattr(mesh_xy, "local_devices", None) else 1
         host_budget = min(
             plan.host_budget_bytes,
-            float(stage_plan.host_budget_bytes) * (float(_ZSTORE_HOST_FRAC) / 0.90),
+            host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(n_loc_dev),
         )
         if host_budget_cap is not None:
             host_budget = max(0.0, min(host_budget, float(host_budget_cap)))
         if jax.default_backend() == 'cpu':
             fit_host_bytes = -agreed_chunk(-int(fit_new_bytes))
-            host_budget = max(0.0, min(host_budget, float(room))
+            host_budget = max(0.0, min(host_budget, memory.room(bucketed=False))
                               - fit_host_bytes)
         store_bytes, placement = zstore_layout(
             Q, int(mb.n_batch) * b, int(self.g_axis.carrier),

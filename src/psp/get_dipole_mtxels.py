@@ -53,7 +53,8 @@ if TYPE_CHECKING:
 	load_pseudopotentials = load_pseudopotentials_agreed = print_atomic_structure = _LAZY
 	padded_gvectors = momentum_matrix_k = _LAZY
 	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
-	band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = _LAZY
+	band_energies_on_full_bz = band_energies_on_ibz = dipole_star_tables = _LAZY
+	finite_q_payload = wfn_psi_basis = _LAZY
 	write_dipole = complete_parallel_transport = publish_dft_velocity = _LAZY
 
 
@@ -105,6 +106,7 @@ def _load_deps():
 	import psp.vnl_ops as vnl_ops
 	from file_io.dipole import (
 		DIPOLE_BASIS_ATTR, DipoleSlabWriter, band_energies_on_full_bz,
+		band_energies_on_ibz, dipole_star_tables,
 		finite_q_payload, wfn_psi_basis, write_dipole,
 	)
 	from file_io.parallel_transport import (
@@ -385,8 +387,8 @@ def _q0_dipole_ops(geom, *, wfn, vnl_setup, hubbard_setup, skip_vnl: bool,
 
 def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
                          k_spec="ibz", star=None, nb_rows: int | None = None,
-                         donate_psi: bool = False):
-    """Run ``sweep_matrix_elements`` once on the star wedge and return ``(H_v, [H_p])`` unfolded."""
+                         donate_psi: bool = False, unfold: bool = True):
+    """Run ``sweep_matrix_elements`` once on the star wedge; return ``(H_v, [H_p])``."""
     mode, ops = ops_spec
     if star is None and getattr(sym, "parent_k_domain", "ibz") != "full_bz":
         _, _, nss = star_tables_of(sym)
@@ -399,17 +401,19 @@ def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
         nb_rows=nb_rows,
         donate_psi=donate_psi)
 
-    def _unfold(x):
-        return (x if star is None else unfold_vector(
-            sym, x, wedge="ibz_star", axial=False, time_odd=True, component_axis=-3))
+    def _maybe_unfold(x):
+        if not unfold or star is None:
+            return x
+        return unfold_vector(
+            sym, x, wedge="ibz_star", axial=False, time_odd=True, component_axis=-3)
 
     if mode == "single":
-        return (_unfold(raw[0]),)
+        return (_maybe_unfold(raw[0]),)
     if mode == "p_only":
-        h_p = _unfold(raw[0])
+        h_p = _maybe_unfold(raw[0])
         return (h_p, h_p)
     h_p_w, h_nl_w = raw[0], raw[1]
-    return (_unfold(h_p_w + h_nl_w), _unfold(h_p_w))
+    return (_maybe_unfold(h_p_w + h_nl_w), _maybe_unfold(h_p_w))
 
 
 #: Hard per-GPU peak ceiling for streamed q=0 dipole construction (16 GiB).
@@ -540,11 +544,11 @@ def stream_q0_dipole_to_h5(
     k_tile: int | None = None,
     budget_bytes: float | None = None,
 ) -> int:
-    """Stream q=0 velocity matrix star-wedge k-tile by k-tile directly into ``dipole.h5``.
+    """Stream q=0 velocity matrix star-wedge k-tile by k-tile directly into IBZ ``dipole.h5``.
 
     Loads only ``k_tile`` star-wedge wavefunctions at a time, runs ``sweep_matrix_elements``
-    on that tile, unfolds its full-BZ star(s), writes contiguous full-BZ slabs to
-    ``dipole.h5`` via :class:`DipoleSlabWriter`, and immediately frees each tile.
+    on that tile, writes the contiguous IBZ slab directly to ``dipole.h5`` via
+    :class:`DipoleSlabWriter` (``k_storage = "ibz"``), and immediately frees each tile.
     """
     _load_deps()
     _, star, wedge_labels = _dipole_wedge_spec(wfn, sym)
@@ -556,6 +560,17 @@ def stream_q0_dipole_to_h5(
     else:
         n_wedge = nk_full
         max_star = 1
+    has_sym_tables = (
+        star is not None
+        or (hasattr(sym, "irr_idx_k") and hasattr(sym, "sym_idx_k"))
+        or (getattr(sym, "parent_k_domain", "ibz") == "full_bz" and hasattr(sym, "unfolded_kpts"))
+    )
+    dip_star = dipole_star_tables(sym) if has_sym_tables else None
+    en_arr = np.asarray(band_energies, dtype=np.float64)
+    if star is not None and int(en_arr.shape[0]) == nk_full and nk_full != n_wedge:
+        en_ibz = np.ascontiguousarray(en_arr[star.rows])
+    else:
+        en_ibz = en_arr
     if k_tile is None:
         if budget_bytes is None:
             from common.gpu_utils import device_budget_bytes
@@ -566,12 +581,13 @@ def stream_q0_dipole_to_h5(
             nb_rows=nb_rows)
     k_tile = max(1, min(int(k_tile), max(1, n_wedge)))
     log.debug(
-        f"  [dipole star-wedge k-stream] streaming {n_wedge} star-wedge k-points "
+        f"  [dipole star-wedge k-stream] streaming {n_wedge} IBZ star-wedge k-points "
         f"({nk_full} full BZ) in tiles of {k_tile} (nb={nb}, max_star={max_star})")
     kvecs_all = np.asarray(gtab_file.kvecs)
     gtab_is_wedge = (int(kvecs_all.shape[0]) == n_wedge)
-    with DipoleSlabWriter(out_path, nk=nk_full, nb=nb, mesh=mesh,
-                          nb_rows=nb_rows) as writer:
+    writer_kw = {"star": dip_star} if dip_star is not None else {}
+    with DipoleSlabWriter(out_path, nk=n_wedge, nb=nb, mesh=mesh,
+                          nb_rows=nb_rows, **writer_kw) as writer:
         for k0 in range(0, n_wedge, k_tile):
             k1 = min(k0 + k_tile, n_wedge)
             if star is not None:
@@ -607,21 +623,11 @@ def stream_q0_dipole_to_h5(
                     nb_rows=nb_rows,
                     donate_psi=True)[0]
                 del psi_tile
-                if star is not None:
-                    full_rows, unfolded = unfold_ibz_k_slice_polar_matrix(
-                        sym, raw_tile, ibz_rows)
-                    del raw_tile
-                else:
-                    full_rows = np.arange(k0, k1, dtype=np.int32)
-                    unfolded = raw_tile
-            if unfolded is not None:
-                with timing.section("write_h5"):
-                    for s0, s1, dst_k0 in _contiguous_k_runs(full_rows):
-                        writer.write_k_slab(
-                            unfolded[s0:s1], k_offset=dst_k0, sync=True)
-                del unfolded
+            with timing.section("write_h5"):
+                writer.write_k_slab(raw_tile, k_offset=k0, sync=True)
+            del raw_tile
         with timing.section("write_h5"):
-            writer.finalize(band_energies, attrs=attrs, finite_q=finite_q)
+            writer.finalize(en_ibz, attrs=attrs, finite_q=finite_q)
     return k_tile
 
 
@@ -1867,29 +1873,39 @@ def _run_analytic_q0_stage(
             hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
             want_kinetic=want_pt_here)
         with timing.section("dipole_sweep") as sweep:
-            H_v, *H_p = _run_q0_dipole_sweep(
+            H_v_w, *H_p_w = _run_q0_dipole_sweep(
                 psi_G, ops_spec=ops, geom=geom, sym=sym,
                 gtab_file=gtab_wedge, wfn=wfn,
                 k_spec=k_spec_wedge, star=star,
                 nb_rows=(None if want_pt_here else dipole_nb_rows),
-                donate_psi=(not want_pt_here))
-            sweep.watch(H_v)
+                donate_psi=(not want_pt_here),
+                unfold=False)
+            sweep.watch(H_v_w)
         if args.parallel_transport_out is not None and not pt_capped:
+            def _unfold_pt(x):
+                return (x if star is None else unfold_vector(
+                    sym, x, wedge="ibz_star", axial=False, time_odd=True,
+                    component_axis=-3))
+
+            H_v_pt = _unfold_pt(H_v_w)
+            H_p_pt = H_v_pt if (H_p_w[0] is H_v_w) else _unfold_pt(H_p_w[0])
+            del H_p_w
             pt_path, pt_collapsed_pos = _publish_dft_velocity(
-                args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
+                args, H_v_pt, psi_G, wfn=wfn, sym=sym, geom=geom,
                 gtab_file=gtab_wedge, mesh=mesh, nbands=nb,
                 effective_nspinor=int(meta.nspinor), bispinor=bispinor,
                 hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
                 vnl_included=not args.skip_vnl,
                 rcond=float(args.parallel_transport_rcond),
                 emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-                velocity_kinetic=H_p[0],
+                velocity_kinetic=H_p_pt,
                 return_collapsed_position=True,
                 k_spec=k_spec_wedge, wedge_labels=wedge_labels)
-            del H_p
-        velocity = H_v
-        pt_velocity = velocity
-        del H_v, psi_G
+            del H_p_pt
+            pt_velocity = H_v_pt
+            del H_v_pt
+        velocity = H_v_w
+        del H_v_w, psi_G
         already_written = False
     if pt_capped:
         pt_path, pt_velocity, pt_collapsed_pos = _run_capped_pt_velocity(
@@ -2291,10 +2307,10 @@ def main(argv=None):
 				input_path=input_path, sym=sym, meta=meta, nb=nb,
 				vnl_setup=vnl_setup, bispinor_gw_mode=bispinor_gw_mode)
 
-		# The eigenvalue each full-BZ k carries (its star parent's row).
-		# ΔE is derived from it on read (file_io.dipole).  dipole.h5 keeps
-		# the deck's own bands when the sweep runs on the PT outer set.
-		band_energies = band_energies_on_full_bz(wfn, sym, head_nbands)
+		# Store band_energies and dipole_cart on the IBZ star wedge alongside
+		# self-contained polar time-odd unfolding tables (k_storage = "ibz").
+		dip_star = dipole_star_tables(sym)
+		band_energies = band_energies_on_ibz(wfn, sym, head_nbands)
 
 		def _dipole_block(i, *, gtab_w, star_w, w_labels):
 			"""⟨mk|v|nk⟩ for ONE star-wedge k (``--vnl-mode=numeric`` direct G-sphere)."""
@@ -2349,14 +2365,11 @@ def main(argv=None):
 		if args.vnl_mode == "numeric":
 			with timing.section("dipole_sweep"):
 				_, star_num, w_labels_num, gtab_num = _wedge_sweep_inputs(wfn, sym)
-				vel_w = gather_k_blocks(
+				velocity = gather_k_blocks(
 					int(len(gtab_num.kvecs)),
 					lambda i: _dipole_block(
 						i, gtab_w=gtab_num, star_w=star_num, w_labels=w_labels_num),
 					item_shape=(3, nb, nb), label="dipole", owner_only=False)
-				velocity = (vel_w if star_num is None else unfold_vector(
-					sym, vel_w, wedge="ibz_star",
-					axial=False, time_odd=True, component_axis=-3))
 		else:
 			velocity, pt_path, already_written = _run_analytic_q0_stage(
 				args, out_path=out_path, wfn=wfn, sym=sym, meta=meta,
@@ -2410,7 +2423,7 @@ def main(argv=None):
 				write_dipole(
 					out_path, velocity, band_energies, mesh=RUNTIME.mesh,
 					attrs=dipole_attrs, finite_q=finite_q,
-					nb_rows=dipole_nb_rows)
+					nb_rows=dipole_nb_rows, star=dip_star)
 		del velocity, finite_q
 		_report_results(report, stages, args=args, out_path=out_path,
 		                pt_path=pt_path, bands=band_range(0, head_nbands), nk=nk,

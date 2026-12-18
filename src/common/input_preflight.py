@@ -347,13 +347,14 @@ def validate_input_files(
 
 
 def input_files_table_lines(rows: Sequence[InputFileRow]) -> list[str]:
-    """Render the upfront ``INPUT FILES`` table (<= 92 cols)."""
+    """Render the upfront ``INPUT FILES`` table (<= 92 cols, 2-space column gaps)."""
     if not rows:
         return []
+    gap = 2
     role_w = min(max(12, *(len(r.role) for r in rows)), 22)
-    file_w = min(max(12, *(len(r.filename) for r in rows)), 26)
-    size_w = min(max(6, *(len(r.size) for r in rows)), 9)
-    det_w = max(20, 92 - 2 - role_w - 1 - file_w - 1 - size_w - 1)
+    file_w = min(max(12, *(len(r.filename) for r in rows)), 24)
+    size_w = min(max(6, *(len(r.size) for r in rows)), 10)
+    det_w = max(16, 92 - 2 - role_w - gap - file_w - gap - size_w - gap)
     body = [
         (
             r.role[:role_w],
@@ -363,7 +364,13 @@ def input_files_table_lines(rows: Sequence[InputFileRow]) -> list[str]:
         )
         for r in rows
     ]
-    return table_lines(("role", "file", "size", "status / details"), body, widths=(role_w, file_w, size_w, det_w), align="llrl")
+    return table_lines(
+        ("role", "file", "size", "status / details"),
+        body,
+        widths=(role_w, file_w, size_w, det_w),
+        align="llrl",
+        gap=gap,
+    )
 
 
 __all__ = ["InputFileRow", "InputFileSpec", "input_files_table_lines", "validate_input_files"]

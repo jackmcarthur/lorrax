@@ -141,6 +141,46 @@ def _format_detail_lines(details: Sequence[str | tuple[str, str]]) -> list[str]:
     return out
 
 
+#: Pending card detail rows keyed by ``(title_prefix, key) -> value``, consumed on
+#: the next matching :meth:`LoopProgress.finish`.
+_PENDING_CARD_DETAILS: dict[tuple[str, str], str] = {}
+
+
+def set_card_detail(title_prefix: str, key: str, value: str) -> None:
+    """Attach a ``(key, value)`` detail row to the next ``LoopProgress.finish``
+    whose title starts with ``title_prefix``."""
+    _PENDING_CARD_DETAILS[(str(title_prefix), str(key))] = str(value)
+
+
+def _consume_card_details(title: str) -> list[tuple[str, str]]:
+    """Pop and return any pending card details matching ``title``."""
+    matched = [k for k in _PENDING_CARD_DETAILS if str(title).startswith(k[0])]
+    return [(key, _PENDING_CARD_DETAILS.pop((pref, key))) for pref, key in matched]
+
+
+def _merge_card_details(
+    details: Sequence[str | tuple[str, str]],
+    extra: Sequence[tuple[str, str]],
+) -> list[str | tuple[str, str]]:
+    """Merge ``extra`` into ``details`` right after ``effective rank`` when present."""
+    merged = list(details)
+    if not extra:
+        return merged
+    existing_keys = {
+        str(item[0]) for item in merged if isinstance(item, tuple) and len(item) == 2
+    }
+    to_add = [(k, v) for k, v in extra if k not in existing_keys]
+    if not to_add:
+        return merged
+    insert_at = next(
+        (i + 1 for i, item in enumerate(merged)
+         if isinstance(item, tuple) and len(item) == 2 and str(item[0]) == "effective rank"),
+        len(merged),
+    )
+    merged[insert_at:insert_at] = to_add
+    return merged
+
+
 # ---------------------------------------------------------------------------
 #  Python for-loop progress (no JAX overhead)
 # ---------------------------------------------------------------------------
@@ -283,15 +323,26 @@ class LoopProgress:
 
     def finish(self, *, details: Sequence[str | tuple[str, str]] = ()):
         """Print the closing ``Completed`` milestone line and optional details."""
+        extra_details = _consume_card_details(self.title)
         if self._start is not None and self.enabled:
             if self.num_steps > 1 or not self.quiet_single:
                 now = time.time()
                 elapsed = max(0.0, now - self._start)
                 left = f"{' ' * _CARD_INDENT}[{_fmt_time(now)}] Completed {self.title}"
-                phase = "finish" if self._bar_shown else "single"
-                _say(_right_align(left, fmt_wall(elapsed)), phase=phase)
-                for line in _format_detail_lines(details):
-                    _say(line, phase="detail")
+                merged = _merge_card_details(details, extra_details)
+                if (
+                    self._min_bar_elapsed_s > 0.0
+                    and not self._bar_shown
+                    and elapsed < self._min_bar_elapsed_s
+                ):
+                    _LOG.debug(_right_align(left, fmt_wall(elapsed)))
+                    for line in _format_detail_lines(merged):
+                        _LOG.debug(line)
+                else:
+                    phase = "finish" if self._bar_shown else "single"
+                    _say(_right_align(left, fmt_wall(elapsed)), phase=phase)
+                    for line in _format_detail_lines(merged):
+                        _say(line, phase="detail")
         self._start = None
         self._bar_shown = False
 

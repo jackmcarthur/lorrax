@@ -416,7 +416,8 @@ def test_gw_report_redesign_contracts(tmp_path):
     txt = out.read_text()
     assert "RESOURCES" in txt and "CPU cores" in txt and "  mesh " not in txt
     assert "PARAMETERS" in txt
-    assert "broadening eta" in txt and "Sigma omega grid" in txt
+    assert "broadening eta" in txt and "band_extrapolation" in txt
+    assert "Sigma omega grid" not in txt
     # Internal numerical defaults stay behind verbose=True so the default preamble stays tight
     assert "zeta_rcond" not in txt and "degeneracy avg" not in txt and "artifact store" not in txt
     assert "INPUT FLAGS" not in txt
@@ -424,7 +425,7 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert txt.index("INPUT FILES") < txt.index("WAVEFUNCTIONS")
     assert "AUXILIARY INPUT FILES" not in txt
     param_pos = txt.index("PARAMETERS")
-    assert txt.index("broadening eta", param_pos) < txt.index("Sigma omega grid", param_pos)
+    assert txt.index("broadening eta", param_pos) < txt.index("band_extrapolation", param_pos)
     assert "shifted (0.50, 0.50, 0.50)" in txt
     assert "  bands            100\n" in txt
     assert "non-collinear two-component" in txt

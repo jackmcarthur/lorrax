@@ -99,8 +99,14 @@ def _card_detail_lines(details: Sequence[str | tuple[str, str]], *,
         if isinstance(item, tuple) and len(item) == 2:
             key, val = str(item[0]), str(item[1])
             val_col = col + key_w + 3
+            # Preserve pre-formatted multi-line values (e.g. 3x3 tensors) verbatim.
+            if "\n" in val:
+                vlines = val.splitlines() or [""]
+                out.append(f"{pad}{key:<{key_w + 2}} {vlines[0]}".rstrip())
+                for extra_ln in vlines[1:]:
+                    out.append((" " * val_col + extra_ln).rstrip())
             # Keep paths (single long tokens containing '/') unwrapped on one line.
-            if "/" in val and " " not in val.strip():
+            elif "/" in val and " " not in val.strip():
                 out.append(f"{pad}{key:<{key_w + 2}} {val}".rstrip())
             else:
                 wrapped = wrap_value(val, first_col=val_col)
@@ -162,13 +168,25 @@ def file_write_card(
         right_parts.append(fmt_bytes(measured))
     if elapsed_s is not None:
         right_parts.append(fmt_wall(elapsed_s))
-    suffix = f" ({note})" if note else ""
-    left = f"{' ' * CARD_INDENT}[{ts}] {verb} {filename}{suffix}"
-    lines = [right_align(left, " · ".join(right_parts))]
+    right_str = " · ".join(right_parts)
+    base_left = f"{' ' * CARD_INDENT}[{ts}] {verb} {filename}"
+    note_in_detail: str | None = None
+    if note:
+        cand_left = f"{base_left} ({note})"
+        if right_str and len(cand_left) + 2 + len(right_str) > WIDTH:
+            left = base_left
+            note_in_detail = str(note)
+        else:
+            left = cand_left
+    else:
+        left = base_left
+    lines = [right_align(left, right_str)]
     rows: list[str | tuple[str, str]] = []
     if path:
         loc_label = "updated at" if str(verb).lower().startswith("update") else "written to"
         rows.append((loc_label, str(path)))
+    if note_in_detail:
+        rows.append(("contents", note_in_detail))
     if dims:
         rows.append(("dimensions", str(dims)))
     rows.extend(details)
@@ -201,8 +219,9 @@ def kv_lines(rows: Sequence[tuple[str, str]], *, indent: int = 2,
 
 def table_lines(header: Sequence[str], rows: Sequence[Sequence[str]], *,
                 widths: Sequence[int], align: str, indent: int = 2,
+                gap: int = 1,
                 legend: Sequence[tuple[str, str]] = ()) -> list[str]:
-    """A fixed-column table: one space between columns, the last column unpadded,
+    """A fixed-column table: ``gap`` space(s) between columns, the last column unpadded,
     the header row underlined (one dash run per column width).
 
     ``align`` holds one ``l`` or ``r`` per column.  A ``legend`` prints below the
@@ -211,6 +230,7 @@ def table_lines(header: Sequence[str], rows: Sequence[Sequence[str]], *,
     if not (len(header) == len(widths) == len(align)):
         raise ValueError("table_lines: header, widths and align differ in length")
     last = len(widths) - 1
+    sep = " " * max(1, int(gap))
 
     def line(cells) -> str:
         parts = []
@@ -220,12 +240,12 @@ def table_lines(header: Sequence[str], rows: Sequence[Sequence[str]], *,
                 parts.append(cell)
             else:
                 parts.append(f"{cell:>{width}}" if side == "r" else f"{cell:<{width}}")
-        return (" " * indent + " ".join(parts)).rstrip()
+        return (" " * indent + sep.join(parts)).rstrip()
 
     cells = [str(cell) for cell in header]
     rule_widths = [max(width, len(cell)) if i < last else len(cell)
                    for i, (cell, width) in enumerate(zip(cells, widths))]
-    rule = (" " * indent + " ".join("-" * w for w in rule_widths)).rstrip()
+    rule = (" " * indent + sep.join("-" * w for w in rule_widths)).rstrip()
     return ([line(header), rule] + [line(row) for row in rows]
             + kv_lines(legend, indent=indent + 2))
 

@@ -21,7 +21,7 @@ from common.report_blocks import (
     LABEL, WIDTH, Message, ParameterRow, TimingRow, dimensionality_text, fixed, fmt_count,
     kv_lines, table_lines, timing_lines, underline, wrap_value)
 from common.scientific_output import band_range as _code_band_range
-from common.units import RYD_TO_EV
+from common.units import BOHR_TO_ANG, RYD_TO_EV
 from . import quadrature_log
 from .gw_config import qp_solver_semantics, sigma_requested_edges_ev
 
@@ -199,7 +199,7 @@ def method_rows(config) -> list[tuple[str, str]]:
             else:
                 suffix = {
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
-                    "hl_ppm": "HL-PPM; z = 0 + G-space f-sum rule",
+                    "hl_ppm": "HL-PPM",
                     "cohsex": "static z = 0",
                     "tangential": "tangential pole model",
                 }.get(mode, mode)
@@ -213,41 +213,89 @@ def method_rows(config) -> list[tuple[str, str]]:
     if getattr(config.screening, "source", "compute") == "bgw_epsmat":
         source = "bgw_eps0mat"
     sys_dim = int(getattr(config, "sys_dim", 3) or 3)
+    src_desc = {
+        "s_tensor": _head_source_filename(config),
+        "epshead": "eps0mat",
+        "bgw_eps0mat": "bgw_eps0mat",
+    }.get(source, source)
+    if getattr(config.head, "dense_file", None):
+        src_desc += " + dense-k"
     if head == "off":
         head_text = "off"
-    else:
-        if diagrams in ("w_bse", "w_rpa_resolvent"):
-            fold_desc = "micro-reducible resolvent"
-        elif config.bispinor and getattr(getattr(config, "bispinor_gw", None), "value", "") == "full_tangential":
-            fold_desc = "direct 4x4 photon Dyson"
+    elif head == "direct":
+        if source == "s_tensor":
+            head_text = f"\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) from DFT velocity mtx. els. ({src_desc})"
         else:
-            fold_desc = "local-field folded"
-        src_desc = {
-            "s_tensor": _head_source_filename(config),
-            "epshead": "eps0mat",
-            "bgw_eps0mat": "bgw_eps0mat",
-        }.get(source, source)
-        if getattr(config.head, "dense_file", None):
-            src_desc += " + dense-k"
-        head_text = f"{fold_desc} ({src_desc})"
+            head_text = f"\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) ({src_desc})"
+    else:
+        if diagrams == "w_bse":
+            head_text = (
+                "\u03c7_head(\u03c9) from implicit BSE ladder dipole resolvent\n"
+                f"DFT velocity mtx. els. ({src_desc}); local fields + e-h ladder"
+            )
+        elif diagrams == "w_rpa_resolvent":
+            head_text = (
+                "\u03c7_head(\u03c9) from implicit RPA dipole resolvent\n"
+                f"DFT velocity mtx. els. ({src_desc}); microscopic local fields"
+            )
+        elif config.bispinor and getattr(getattr(config, "bispinor_gw", None), "value", "") == "full_tangential":
+            head_text = (
+                "4x4 photon Dyson head (charge + transverse)\n"
+                f"DFT velocity mtx. els. ({src_desc}); coupled 4x4 \u0393 photon body"
+            )
+        else:
+            if getattr(config.screening, "source", "compute") == "bgw_epsmat":
+                body_desc = "imported BGW epsmat"
+            elif is_cd:
+                body_desc = "contour deformation"
+            else:
+                body_desc = {
+                    "tangential": "RPA tangential pole fit",
+                    "hl_ppm": "RPA HL-PPM",
+                    "gn_ppm": "RPA GN-PPM",
+                    "cohsex": "static RPA W(0)",
+                    "x_only": "bare Coulomb",
+                }.get(mode, f"RPA ({mode})")
+            chi0_src_line = (
+                f"\u03c7\u2070 head & wings from DFT velocity mtx. els. ({src_desc})"
+                if source == "s_tensor"
+                else f"\u03c7\u2070 head & wings from {src_desc}"
+            )
+            head_text = (
+                "\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) + \u03c7\u2070_wing(\u03c9) W_body(\u0393,\u03c9) \u03c7\u2070_wing(\u03c9)\n"
+                f"{chi0_src_line}\n"
+                f"W_body(\u0393,\u03c9) from {body_desc}"
+            )
     overrides = []
     for attr, lbl in (("vhead", "vhead"), ("whead_0freq", "whead(0)"), ("whead_imfreq", "whead(iw)")):
         val = getattr(config.head, attr, None)
         if val is not None:
             overrides.append(f"{lbl}={float(val):.4g}")
     if overrides:
-        head_text += " [override: " + ", ".join(overrides) + "]"
+        ov_str = "[override: " + ", ".join(overrides) + "]"
+        if "\n" in head_text:
+            last_ln = head_text.rsplit("\n", 1)[-1]
+            if len(last_ln) + 1 + len(ov_str) <= WIDTH - (LABEL + 2):
+                head_text += " " + ov_str
+            else:
+                head_text += "\n" + ov_str
+        else:
+            head_text += " " + ov_str
     rows.append(("q->0 head", head_text))
     if sys_dim == 3:
         mc_body = bool(getattr(config.head, "mc_average_vcoul_body", True))
         mc_place = str(getattr(config.head, "mc_average_placement", "off") or "off")
         if mc_body:
-            qnz = "3D mini-BZ MC avg" + (", BGW post-Dyson rescale" if mc_place == "bgw" else "")
+            dim_desc = "3D bulk (mini-BZ MC avg" + (", BGW post-Dyson rescale)" if mc_place == "bgw" else ")")
         else:
-            qnz = "3D pointwise (MC avg off)"
-        rows.append(("q!=0 Coulomb", qnz))
+            dim_desc = "3D bulk (pointwise)"
+        rows.append(("system dim", dim_desc))
     elif sys_dim == 2:
-        rows.append(("q!=0 Coulomb", "2D truncated"))
+        rows.append(("system dim", "2D slab (Coulomb truncated)"))
+    elif sys_dim == 1:
+        rows.append(("system dim", "1D wire (Coulomb truncated)"))
+    elif sys_dim == 0:
+        rows.append(("system dim", "0D isolated (Coulomb truncated)"))
     if getattr(getattr(config, "paths", None), "hubbard_input", None):
         rows.append(("DFT+U", "Hubbard velocity included"))
     if config.bispinor:
@@ -353,25 +401,31 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
         eta = getattr(sig, "regularization_ev", None)
         if eta is not None:
             rows.append(ParameterRow("broadening eta", f"{float(eta):.2f} eV", src("sigma_regularization_ev", "eta")))
-        omin = getattr(sig, "omega_min_ev", None)
-        omax = getattr(sig, "omega_max_ev", None)
-        ostep = getattr(sig, "omega_step_ev", None)
-        if omin is not None or omax is not None:
-            lo_s = f"{float(omin):+.2f}" if omin is not None else "auto"
-            hi_s = f"{float(omax):+.2f}" if omax is not None else "auto"
-            win_s = f"[{lo_s}, {hi_s}] eV"
-        else:
-            win_s = "auto (protected bands)"
-        if ostep is not None:
-            win_s += f", step {float(ostep):.2f} eV"
-        rows.append(ParameterRow(
-            "Sigma omega grid", win_s,
-            src("sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_omega_step_ev", "sigma_out_of_grid"),
-        ))
+        omega_grid_keys = (
+            "sigma_omega_min_ev", "sigma_omega_max_ev",
+            "sigma_omega_step_ev", "sigma_omega_range", "sigma_out_of_grid",
+        )
+        grid_debug = bool(getattr(getattr(config, "debug", None), "sigma_omega_grid_debug", False))
+        grid_src = src(*omega_grid_keys)
+        if grid_debug or grid_src == "deck":
+            omin = getattr(sig, "omega_min_ev", None)
+            omax = getattr(sig, "omega_max_ev", None)
+            ostep = getattr(sig, "omega_step_ev", None)
+            if omin is not None or omax is not None:
+                lo_s = f"{float(omin):+.2f}" if omin is not None else "auto"
+                hi_s = f"{float(omax):+.2f}" if omax is not None else "auto"
+                win_s = f"[{lo_s}, {hi_s}] eV"
+            else:
+                win_s = "auto (protected bands)"
+            if ostep is not None:
+                win_s += f", step {float(ostep):.2f} eV"
+            rows.append(ParameterRow("Sigma omega grid", win_s, grid_src))
         extrap = bool(getattr(sig, "band_extrapolation", False))
+        est = str(getattr(sig, "band_extrapolation_estimator", "spectral_shell") or "spectral_shell")
+        extrap_val = ("on" if est == "spectral_shell" else f"on ({est})") if extrap else "off"
         rows.append(ParameterRow(
             "band_extrapolation",
-            (f"on ({getattr(sig, 'band_extrapolation_estimator', 'spectral_shell')})" if extrap else "off"),
+            extrap_val,
             src("use_band_extrapolation", "band_extrapolation"),
         ))
 
@@ -398,11 +452,10 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
             src("compute_mode", "cd_imaginary_nodes", "cd_knot_step_ev"),
         ))
     elif mode == "hl_ppm" and ppm is not None:
-        from gw.hl_ppm import HL_PPM_DEFAULT_N_POLES
         inv = getattr(ppm, "invalid_mode", "static_limit")
         rows.append(ParameterRow(
             "HL-PPM f-sum",
-            f"G-space f-sum rule ({HL_PPM_DEFAULT_N_POLES} shared poles -> ISDF), invalid={inv}",
+            f"G-space f-sum rule, invalid_freq = {inv}",
             src("compute_mode", "ppm_invalid_mode"),
         ))
     elif mode == "gn_ppm" and ppm is not None:
@@ -410,7 +463,7 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
         inv = getattr(ppm, "invalid_mode", "static_cohsex")
         if wp is not None:
             rows.append(ParameterRow(
-                "ppm_omega_p", f"{float(wp) * RYD_TO_EV:.2f} eV ({float(wp):.2f} Ry), invalid={inv}",
+                "ppm_omega_p", f"{float(wp) * RYD_TO_EV:.2f} eV ({float(wp):.2f} Ry), invalid_freq = {inv}",
                 src("ppm_omega_p", "ppm_invalid_mode"),
             ))
 
@@ -905,11 +958,94 @@ def format_head_dft_summary(
     return candidates[-1][:WIDTH]
 
 
+def slab_lz_bohr(*, wfn=None, meta=None) -> float | None:
+    """Supercell height ``L_z`` (bohr) along the out-of-plane slab axis, or ``None``."""
+    for obj in (wfn, meta):
+        if obj is None:
+            continue
+        bvec = getattr(obj, "bvec", None)
+        if bvec is not None:
+            try:
+                blat = float(getattr(obj, "blat", 1.0) or 1.0)
+                b_cart = np.asarray(bvec, dtype=np.float64) * blat
+                if b_cart.shape == (3, 3) and np.all(np.isfinite(b_cart)):
+                    b3_norm = float(np.linalg.norm(b_cart[2]))
+                    if b3_norm > 0.0:
+                        return float(2.0 * np.pi / b3_norm)
+            except (TypeError, ValueError):
+                pass
+        avec = getattr(obj, "avec", None)
+        if avec is not None:
+            try:
+                alat = float(getattr(obj, "alat", 1.0) or 1.0)
+                a_cart = np.asarray(avec, dtype=np.float64) * alat
+                if a_cart.shape == (3, 3) and np.all(np.isfinite(a_cart)):
+                    area = float(np.linalg.norm(np.cross(a_cart[0], a_cart[1])))
+                    vol = float(
+                        getattr(obj, "cell_volume", 0.0)
+                        or getattr(meta, "cell_volume", 0.0)
+                        or abs(float(np.dot(a_cart[2], np.cross(a_cart[0], a_cart[1]))))
+                    )
+                    if area > 0.0 and vol > 0.0:
+                        return float(vol / area)
+                    a3_norm = float(np.linalg.norm(a_cart[2]))
+                    if a3_norm > 0.0:
+                        return a3_norm
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def format_dielectric_tensor_details(
+    s_cart,
+    *,
+    label: str,
+    sys_dim: int | None = None,
+    wfn=None,
+    meta=None,
+) -> list[tuple[str, str]]:
+    """Format full 3x3 Cartesian dielectric tensor ``eps = I - 8*pi*Re(S)`` plus
+    vacuum-independent 2D polarizability ``alpha_2D = -2*L_z*Re(S)`` on 2D slabs."""
+    s_arr = np.asarray(s_cart, dtype=np.complex128)
+    if s_arr.shape != (3, 3) or not np.all(np.isfinite(s_arr)):
+        return []
+    s_sym = 0.5 * (np.real(s_arr) + np.real(s_arr).T)
+    eps = np.eye(3, dtype=np.float64) - 8.0 * np.pi * s_sym
+    if not np.all(np.isfinite(eps)):
+        return []
+    eps_clean = np.where(np.abs(eps) < 5e-3, 0.0, eps)
+    fw = max(6, max(len(f"{float(v):.2f}") for v in eps_clean.reshape(-1)))
+    mat_lines = [
+        "[" + ", ".join(f"{float(eps_clean[i, j]):>{fw}.2f}" for j in range(3)) + "]"
+        for i in range(3)
+    ]
+    out: list[tuple[str, str]] = [(label, "\n".join(mat_lines))]
+    if sys_dim is not None and int(sys_dim) == 2:
+        lz = slab_lz_bohr(wfn=wfn, meta=meta)
+        if lz is not None and np.isfinite(lz) and lz > 0.0:
+            alpha = -2.0 * float(lz) * s_sym
+            ax, ay = float(alpha[0, 0]), float(alpha[1, 1])
+            axy = float(alpha[0, 1])
+            if np.isfinite(ax) and np.isfinite(ay):
+                ax_a, ay_a = ax * BOHR_TO_ANG, ay * BOHR_TO_ANG
+                if abs(axy) >= 5e-3:
+                    axy_a = axy * BOHR_TO_ANG
+                    alpha_txt = (
+                        f"xx = {ax:.2f}, yy = {ay:.2f}, xy = {axy:.2f} bohr\n"
+                        f"({ax_a:.2f}, {ay_a:.2f}, {axy_a:.2f} A)"
+                    )
+                else:
+                    alpha_txt = f"xx = {ax:.2f}, yy = {ay:.2f} bohr ({ax_a:.2f}, {ay_a:.2f} A)"
+                out.append(("alpha_2D (-2 L_z S)", alpha_txt))
+    return out
+
+
 def emit_head_dft_summary(
     response,
     *,
     config=None,
     meta=None,
+    wfn=None,
     elapsed_s: float | None = None,
     occupation_state=None,
     skipped_source: str | None = None,
@@ -932,8 +1068,9 @@ def emit_head_dft_summary(
         sys_dim = getattr(getattr(config, "system", None), "sys_dim", None)
         if sys_dim is None:
             sys_dim = getattr(config, "sys_dim", None)
+        dim_int = int(sys_dim) if sys_dim is not None else None
         dim_short = {0: "0D", 1: "1D", 2: "2D", 3: "3D"}.get(
-            int(sys_dim) if sys_dim is not None else -1, "")
+            dim_int if dim_int is not None else -1, "")
         dense_file = getattr(getattr(config, "head", None), "dense_file", None)
         src_tag = os.path.basename(str(dense_file)) if dense_file else _head_source_filename(config)
         omegas = getattr(response, "omegas", None)
@@ -962,12 +1099,10 @@ def emit_head_dft_summary(
                     idx0 = int(np.argmin(np.abs(np.asarray(omegas, dtype=np.complex128))))
                     s0 = np.asarray(s_dir[idx0], dtype=np.complex128)
                     if s0.shape == (3, 3):
-                        eps0 = 1.0 - 8.0 * np.pi * np.real(np.diag(s0))
-                        if np.all(np.isfinite(eps0)):
-                            details.append((
-                                "eps_0 (IP)",
-                                "(" + ", ".join(f"{float(v):.2f}" for v in eps0) + ")",
-                            ))
+                        eps_lbl = "eps_0 (IP, supercell)" if dim_int == 2 else "eps_0 (IP, Cart.)"
+                        details.extend(format_dielectric_tensor_details(
+                            s0, label=eps_lbl, sys_dim=dim_int, wfn=wfn, meta=meta,
+                        ))
                 except (TypeError, ValueError, IndexError):
                     pass
         emit_milestone(
@@ -1034,15 +1169,24 @@ def _fmt_eps_short(eps: float) -> str:
     return re.sub(r"e([+-])0*(\d)", r"e\1\2", f"{float(eps):.0e}")
 
 
-def _fmt_ratio_bound(val: float) -> str:
-    """Compact signed dimensionless bound fitting in 7 chars (``-115.2``, ``+2029``)."""
-    v = float(val)
+def _fmt_ratio_bound(val: float, *, signed: bool = True) -> str:
+    """Compact dimensionless ``Re d / eta`` bound (signed or unsigned magnitude)."""
+    v = float(val) if signed else abs(float(val))
     av = abs(v)
     if av >= 1000.0:
-        return f"{v:+7.0f}"
-    if av >= 100.0:
-        return f"{v:+7.1f}"
-    return f"{v:+7.2f}"
+        return f"{v:+.0f}" if signed else f"{v:.0f}"
+    if av >= 10.0:
+        return f"{v:+.1f}" if signed else f"{v:.1f}"
+    return f"{v:+.2f}" if signed else f"{v:.2f}"
+
+
+def _format_sigma_span(lo: float, hi: float, *, crossing: bool) -> str:
+    """Format ``Re d / eta`` span: signed brackets for crossing (real-time) windows,
+    sorted positive magnitudes ``[small, large]`` for sign-definite (imaginary-time)."""
+    if crossing:
+        return f"[{_fmt_ratio_bound(lo, signed=True)}, {_fmt_ratio_bound(hi, signed=True)}]"
+    a, b = sorted((abs(float(lo)), abs(float(hi))))
+    return f"[{_fmt_ratio_bound(a, signed=False)}, {_fmt_ratio_bound(b, signed=False)}]"
 
 
 def _window_accuracy_cell(w: dict) -> str:
@@ -1116,28 +1260,45 @@ def sigma_rule_detail_lines(geometry: dict, *, energies_ev=None,
 
     w_name = min(max([16] + [len(p[3]) + (2 if p[0] else 0) for p in parts]), 26)
     w_type = 14
-    w_span = 14
     w_eta = 4
-    header = (f"{'window':<{w_name}} {'type':<{w_type}} {'Re d / eta':^{w_span}} "
-              f"{'eta':>{w_eta}} {'nodes':>5} {'accuracy':<10}").rstrip()
-    rule = (f"{'-' * w_name} {'-' * w_type} {'-' * w_span} "
-            f"{'-' * w_eta} {'-' * 5} {'-' * 10}")
+    w_nodes = 5
+    w_acc = 10
+    formatted_spans = []
+    for w in windows:
+        w_eta_val = float(w.get("eta_ry", eta) or eta)
+        lo, hi = (float(v) / w_eta_val for v in w["box_ry"][:2])
+        is_crossing = (_SIGMA_TYPE_NAME.get(w["kind"]) == "real-time")
+        formatted_spans.append(_format_sigma_span(lo, hi, crossing=is_crossing))
+    w_span = max(10, *(len(s) for s in formatted_spans))
+    # Prefer 2 spaces between columns while staying strictly <= 79 chars inside col-13 card.
+    max_inner = WIDTH - 13
+    gaps = [2, 2, 2, 2, 2]
+    fixed_cols = w_name + w_type + w_span + w_eta + w_nodes + w_acc
+    for g_idx in (4, 3, 2, 1, 0):
+        if fixed_cols + sum(gaps) <= max_inner:
+            break
+        gaps[g_idx] = 1
+    if fixed_cols + sum(gaps) > max_inner:
+        w_name = max(14, max_inner - (w_type + w_span + w_eta + w_nodes + w_acc + sum(gaps)))
+    g0, g1, g2, g3, g4 = (" " * g for g in gaps)
+    header = (f"{'window':<{w_name}}{g0}{'type':<{w_type}}{g1}{'Re d / eta':^{w_span}}{g2}"
+              f"{'eta':>{w_eta}}{g3}{'nodes':>{w_nodes}}{g4}{'accuracy':<{w_acc}}").rstrip()
+    rule = (f"{'-' * w_name}{g0}{'-' * w_type}{g1}{'-' * w_span}{g2}"
+            f"{'-' * w_eta}{g3}{'-' * w_nodes}{g4}{'-' * w_acc}")
     rows = [header, rule]
     branch = None
-    for (var, op, bound, name), w in zip(parts, windows):
+    for (var, op, bound, name), w, span_s in zip(parts, windows, formatted_spans):
         if var and (var, op, bound) != branch:
             branch = (var, op, bound)
             rows.append(_BRANCH_LABEL.get(op, f"{var} {op} {bound}"))
         w_eta_val = float(w.get("eta_ry", eta) or eta)
-        lo, hi = (float(v) / w_eta_val for v in w["box_ry"][:2])
         w_type_s = _SIGMA_TYPE_NAME.get(w["kind"], str(w["kind"]))
         label = ("  " + name if var else name)[:w_name]
-        span_s = f"{_fmt_ratio_bound(lo).strip()}..{_fmt_ratio_bound(hi).strip()}"
         eta_ev = w_eta_val * RYD_TO_EV
         acc = _window_accuracy_cell(w)
         rows.append(
-            f"{label:<{w_name}} {w_type_s:<{w_type}} {span_s:^{w_span}} "
-            f"{eta_ev:>{w_eta}.2f} {int(w['node_count']):>5} {acc:<10}".rstrip())
+            f"{label:<{w_name}}{g0}{w_type_s:<{w_type}}{g1}{span_s:^{w_span}}{g2}"
+            f"{eta_ev:>{w_eta}.2f}{g3}{int(w['node_count']):>{w_nodes}}{g4}{acc:<{w_acc}}".rstrip())
     rows.append("(eta in eV)")
     return head, rows
 
@@ -1185,7 +1346,7 @@ def log_sigma_rules(geometry: dict, *, omega_grid_ry=None,
     if elapsed_s is None and "planning_seconds" in geometry:
         elapsed_s = float(geometry["planning_seconds"])
     emit_milestone(
-        "Built self-energy quadrature rules",
+        "Built self-energy quadrature integration rules",
         elapsed_s=elapsed_s,
         details=details,
         raw_lines=rows,
@@ -1252,6 +1413,59 @@ def _same_path(a, b) -> bool:
     return os.path.realpath(str(a)) == os.path.realpath(str(b))
 
 
+_PREFLIGHT_K_RE = re.compile(r"\b(\d+\s+(?:IBZ\s+)?k)\b")
+_PREFLIGHT_BAND_RE = re.compile(r"\bbands\s+(\[\d+:\d+\])")
+
+
+def _merge_onebody_preflight_rows(rows):
+    """Merge validated ``H0 = K + V_ion`` and ``dipole mtx. els.`` rows when both
+    resolve to the same ``onebody.h5`` file (after both passed preflight)."""
+    from common.input_preflight import InputFileRow
+
+    kin_idx = next((i for i, r in enumerate(rows) if r.role == "H0 = K + V_ion"), None)
+    dip_idx = next((i for i, r in enumerate(rows) if r.role == "dipole mtx. els."), None)
+    if kin_idx is None or dip_idx is None:
+        return list(rows)
+    kin_r, dip_r = rows[kin_idx], rows[dip_idx]
+    if kin_r.filename != dip_r.filename:
+        return list(rows)
+
+    def _parts(det: str) -> tuple[str | None, str | None]:
+        km = _PREFLIGHT_K_RE.search(det)
+        bm = _PREFLIGHT_BAND_RE.search(det)
+        return (km.group(1) if km else None), (bm.group(1) if bm else None)
+
+    k_kin, b_kin = _parts(kin_r.details)
+    k_dip, b_dip = _parts(dip_r.details)
+    if b_kin and b_dip:
+        if k_kin and k_dip and k_kin == k_dip:
+            combined = f"H0 {b_kin}, dipoles {b_dip} ({k_kin})"
+        else:
+            kin_s = f"H0 {b_kin}" + (f" ({k_kin})" if k_kin else "")
+            dip_s = f"dipoles {b_dip}" + (f" ({k_dip})" if k_dip else "")
+            combined = f"{kin_s}; {dip_s}"
+            if len(combined) > 40:
+                k_k_s = k_kin.replace(" IBZ k", " IBZ") if k_kin else ""
+                k_d_s = k_dip.replace(" IBZ k", " IBZ") if k_dip else ""
+                combined = (
+                    f"H0 {b_kin}" + (f" ({k_k_s})" if k_k_s else "")
+                    + f", dip {b_dip}" + (f" ({k_d_s})" if k_d_s else "")
+                )
+    else:
+        combined = f"H0: {kin_r.details}; dipoles: {dip_r.details}"
+
+    merged = InputFileRow("H0=K+V_ion, dipoles", kin_r.filename, kin_r.size, combined)
+    out = []
+    for i, r in enumerate(rows):
+        if i == kin_idx:
+            out.append(merged)
+        elif i == dip_idx:
+            continue
+        else:
+            out.append(r)
+    return out
+
+
 def _dft_gap_ev(wfn, band_slices) -> float | None:
     """Fundamental DFT gap in eV from ``wfn.energies`` and ``band_slices.b2``."""
     try:
@@ -1270,6 +1484,90 @@ def _dft_gap_ev(wfn, band_slices) -> float | None:
         return (ec - ev) * RYD_TO_EV
     except Exception:                       # noqa: BLE001
         return None
+
+
+def _wfn_occupations_are_integer(wfn) -> bool | None:
+    """Detect whether WFN occupations are exact integers, fractional, or unknown."""
+    exact = getattr(wfn, "occupations_are_exact_integer", None)
+    if isinstance(exact, (bool, np.bool_)):
+        return bool(exact)
+    for attr in ("occs", "occupations"):
+        raw = getattr(wfn, attr, None)
+        if raw is None:
+            continue
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+            if arr.size > 0 and np.all(np.isfinite(arr)):
+                return bool(float(np.max(np.abs(arr - np.rint(arr)))) < 1e-6)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _qe_smearing_info(wfn) -> str | None:
+    """Read QE ``<smearing degauss="..."/>`` from authenticated ``data-file-schema.xml``."""
+    import xml.etree.ElementTree as ET
+    try:
+        resolve = getattr(wfn, "resolve_qe_symmetry", None)
+        if not callable(resolve):
+            return None
+        binding = resolve()
+        path = None if binding is None else getattr(binding, "schema_path", None)
+        if not path or not os.path.isfile(str(path)):
+            return None
+        root = ET.parse(path).getroot()
+        bands = root.find("output/band_structure")
+        sm = bands.find("smearing") if bands is not None else None
+        if sm is None:
+            sm = root.find("input/bands/smearing")
+        if sm is None:
+            return None
+        kind_raw = (sm.text or "").strip()
+        kind = {
+            "marzari-vanderbilt": "mv",
+            "methfessel-paxton": "mp",
+            "fermi-dirac": "fd",
+            "gaussian": "gauss",
+        }.get(kind_raw.lower(), kind_raw)
+        degauss_raw = sm.attrib.get("degauss")
+        parts = ["QE"]
+        if kind:
+            parts.append(kind)
+        if degauss_raw is not None:
+            # QE data-file-schema.xml stores degauss in Hartree (1 Ha = 2 Ry).
+            dg_ry = 2.0 * float(degauss_raw)
+            if np.isfinite(dg_ry) and dg_ry > 0.0:
+                parts.append(f"{dg_ry:.3f} Ry")
+        return " ".join(parts) if len(parts) > 1 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _electronic_state_text(wfn, band_slices, material_class: str) -> str:
+    """Format the WAVEFUNCTIONS ``electronic`` row with integer/fractional occ & QE smearing."""
+    occ_int = _wfn_occupations_are_integer(wfn)
+    qe_sm = _qe_smearing_info(wfn)
+    if material_class == "metal":
+        ef = getattr(wfn, "efermi", None)
+        ef_s = (
+            f"E_F = {float(ef) * RYD_TO_EV:.3f} eV"
+            if (ef is not None and np.isfinite(float(ef))) else None
+        )
+        occ_tag = "integer occ" if occ_int is True else "fractional occ"
+        if ef_s and qe_sm:
+            return f"metal ({ef_s}, {occ_tag}; {qe_sm})"
+        if ef_s:
+            return f"metal ({ef_s}, {occ_tag})"
+        if qe_sm:
+            return f"metal ({occ_tag}; {qe_sm})"
+        return "metal (integer occupations)" if occ_int is True else "metal (fractional occupations)"
+    gap = _dft_gap_ev(wfn, band_slices)
+    base = f"{material_class}, DFT gap {gap:.3f} eV" if gap is not None else str(material_class)
+    if occ_int is True:
+        return f"{base} (integer occupations)"
+    if occ_int is False:
+        return f"{base} (fractional occ; {qe_sm})" if qe_sm else f"{base} (fractional occupations)"
+    return f"{base} ({qe_sm})" if qe_sm else base
 
 
 def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
@@ -1335,15 +1633,7 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
         from common.log import get_logger
         get_logger(__name__).debug("  [wavefunction_lines] hybrid metadata probe skipped: %s", exc)
     if material_class:
-        if material_class == "metal":
-            ef = getattr(wfn, "efermi", None)
-            state = (f"metal (E_F = {float(ef) * RYD_TO_EV:.3f} eV)"
-                     if ef is not None and np.isfinite(float(ef)) else "metal")
-        else:
-            gap = _dft_gap_ev(wfn, band_slices)
-            state = (f"{material_class}, DFT gap {gap:.3f} eV"
-                     if gap is not None else str(material_class))
-        rows.append(("electronic", state))
+        rows.append(("electronic", _electronic_state_text(wfn, band_slices, str(material_class))))
     return kv_lines(rows)
 
 
@@ -1464,17 +1754,19 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
     zeta_note = "protected x summed"
     if z_right[1] < max(chi_top, sig_top):
         zeta_note = "narrowed via zeta_nband"
-    table_rows = [
-        ("occupied", band_slice(b.b0, b.b2),
-         _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b2))),
-    ]
-    if int(b.b1) > int(b.b0):
+    table_rows: list[tuple[str, str, str]] = []
+    if verbose:
         table_rows.append((
-            "requested val", band_slice(b.b1, b.b2),
-            _window_energy_span(energies_ev, ref_ev, int(b.b1), int(b.b2)),
+            "occupied", band_slice(b.b0, b.b2),
+            _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b2)),
         ))
+        if int(b.b1) > int(b.b0):
+            table_rows.append((
+                "requested val", band_slice(b.b1, b.b2),
+                _window_energy_span(energies_ev, ref_ev, int(b.b1), int(b.b2)),
+            ))
     prot_span = _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b3))
-    if int(b.b1) > int(b.b0):
+    if verbose and int(b.b1) > int(b.b0):
         prot_span += f" (incl. deep {band_slice(b.b0, b.b1)})"
     table_rows.extend([
         ("protected (QP)", band_slice(b.b0, b.b3), prot_span),
@@ -1493,7 +1785,7 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         )
     cc = getattr(meta, "coarse_class", None) if meta is not None else None
     n_coarse = int(getattr(cc, "n_coarse", 0) or 0) if cc is not None else 0
-    if n_coarse > 0:
+    if verbose and n_coarse > 0:
         semi_mode = str(getattr(sc_cfg, "semicore", "dft") or "dft") if sc_cfg is not None else "dft"
         floor_ev = float(getattr(cc, "coarse_floor_ev", -np.inf))
         semi_slice = None
@@ -2293,17 +2585,23 @@ def _format_ffi_routes_value(
         else {"CUDA": "device", "ROCM": "device", "cpu": "interval"}.get(platform)
     )
 
+    trivial_dense = frozenset({"local", "local-batch", "replicated"})
     dense_seen: list[str] = []
     for d in decisions or ():
         r = str(getattr(d, "route", "") or "").strip()
-        if r and r not in dense_seen:
+        if r and r.lower() not in trivial_dense and r not in dense_seen:
             dense_seen.append(r)
     for row in mem_routes or ():
         if not isinstance(row, Mapping):
             continue
         site = str(row.get("site", "") or "").lower()
         r = str(row.get("route", "") or "").strip()
-        if r and ("distrib_la" in site or not dense_seen) and r not in dense_seen:
+        if (
+            r
+            and r.lower() not in trivial_dense
+            and ("distrib_la" in site or not dense_seen)
+            and r not in dense_seen
+        ):
             dense_seen.append(r)
 
     def _join_dense(items: list[str], *, compact: bool) -> str | None:
@@ -2624,9 +2922,18 @@ class GWProductionReport(ProductionReport):
         if verbose:
             self.flags(deck_flags(getattr(config, "input_file", "") or ""))
         self.heading("Method")
-        for label, value in list(method_rows(config)) + [("ISDF basis", restart_line(config, tensors_file))]:
-            wrapped = wrap_value(value, first_col=LABEL + 2)
-            self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
+        m_rows = list(method_rows(config))
+        if bool(getattr(config, "restart", False)):
+            m_rows.append(("ISDF basis", restart_line(config, tensors_file)))
+        for label, value in m_rows:
+            vlines = str(value).splitlines() or [""]
+            first_wrapped = wrap_value(vlines[0], first_col=LABEL + 2)
+            out_lines = kv_lines([(label, first_wrapped[0])]) + first_wrapped[1:]
+            for extra_ln in vlines[1:]:
+                w_extra = wrap_value(extra_ln, first_col=LABEL + 2)
+                out_lines.append(" " * (LABEL + 2) + w_extra[0])
+                out_lines.extend(w_extra[1:])
+            self.emit_lines(out_lines)
         self.parameters(parameter_rows(config, compact=not verbose))
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
@@ -2759,10 +3066,13 @@ class GWProductionReport(ProductionReport):
             ))
 
         kin_ion_exp = getattr(config.paths, "kin_ion_file", None)
+        kin_path = None
+        has_kin_spec = False
         if kin_ion_exp or explicit_ob:
             kin_path, _ = _pick_onebody("kin_ion", kin_ion_exp, "kin_ion.h5")
+            has_kin_spec = True
             specs.append(InputFileSpec(
-                "mean-field H0", str(kin_path), kind="kin_ion",
+                "H0 = K + V_ion", str(kin_path), kind="kin_ion",
                 required=True, min_bands=b_prot, expected_nk=nk_tot, expected_nspinor=nspinor,
             ))
 
@@ -2785,9 +3095,10 @@ class GWProductionReport(ProductionReport):
         need_eps0 = bool(head_on and not head_overridden and wcoul0_src == "epshead" and scr_src != "bgw_epsmat")
         dipole_exp = getattr(config.paths, "dipole_file", None)
         dipole_path, _ = _pick_onebody("dipole", dipole_exp, "dipole.h5")
-        if need_dipole or ("dipole_file" in raw_keys and dipole_exp):
+        has_dip_spec = bool(need_dipole or ("dipole_file" in raw_keys and dipole_exp))
+        if has_dip_spec:
             specs.append(InputFileSpec(
-                "dipole matrix elements", str(dipole_path), kind="dipole",
+                "dipole mtx. els.", str(dipole_path), kind="dipole",
                 required=need_dipole, min_bands=b_prot,
                 expected_nk=nk_tot, expected_nspinor=nspinor,
             ))
@@ -2846,6 +3157,8 @@ class GWProductionReport(ProductionReport):
         rows = validate_input_files(
             specs, strict=bool(strict), collective=bool(strict), stage="gw.input_preflight",
         )
+        if has_kin_spec and has_dip_spec and _same_path(kin_path, dipole_path):
+            rows = _merge_onebody_preflight_rows(rows)
         self.input_files_card(rows)
 
     def input_files(self, *, config, wfn, sym, centroids=None, zeta_ranges=None,

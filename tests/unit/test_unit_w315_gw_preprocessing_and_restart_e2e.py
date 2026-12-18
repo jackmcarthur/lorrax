@@ -383,5 +383,5 @@ def test_published_artifacts_group_check_and_report_file_rows_1_0(tmp_path):
     assert "ISDF interp. points" in by_role
     assert by_role["ISDF interactions (V, W0)"] == ("written", str(bundle))
     assert by_role["ISDF zeta basis"] == ("written", str(zeta))
-    assert by_role["long-wave dipoles"] == ("read", str(tmp_path / "onebody.h5"))
-    assert by_role[f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"][1].endswith("sigma_mnk.h5")
+    assert by_role["one-body H0 & dipoles"] == ("read", str(tmp_path / "onebody.h5"))
+    assert by_role["off-diagonal Sigma & QP rotations"][1].endswith("sigma_mnk.h5")

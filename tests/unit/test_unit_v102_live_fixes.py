@@ -96,6 +96,7 @@ def test_band_window_lines_semicore_uses_band_indices_not_k_state_pair_count():
 
     lines = band_window_lines(
         band_slices, ((0, 28), (0, 100)), wfn=wfn, meta=meta, material_class="metal", config=cfg,
+        verbose=True,
     )
     semi_lines = [ln for ln in lines if ln.strip().startswith("semicore")]
     assert len(semi_lines) == 1
@@ -103,6 +104,12 @@ def test_band_window_lines_semicore_uses_band_indices_not_k_state_pair_count():
     assert "1631" in semi_lines[0]
     assert "[1:1631]" not in semi_lines[0]
     assert "-60" in semi_lines[0] and "-31" in semi_lines[0]
+    # Non-verbose BAND WINDOWS omits semicore clutter.
+    quiet_lines = band_window_lines(
+        band_slices, ((0, 28), (0, 100)), wfn=wfn, meta=meta, material_class="metal", config=cfg,
+        verbose=False,
+    )
+    assert not any(ln.strip().startswith("semicore") for ln in quiet_lines)
 
     # Insulator with 6 k-points and 6 semicore bands -> n_coarse = 36, must display [1:6] (not [1:36]).
     nk2, nb2 = 6, 86
@@ -113,6 +120,7 @@ def test_band_window_lines_semicore_uses_band_indices_not_k_state_pair_count():
     meta2 = SimpleNamespace(coarse_class=CoarseClass(-25.0, 36))
     lines2 = band_window_lines(
         bs2, ((0, 34), (0, 86)), wfn=wfn2, meta=meta2, material_class="insulator", config=cfg,
+        verbose=True,
     )
     semi2 = [ln for ln in lines2 if ln.strip().startswith("semicore")][0]
     assert "[1:6]" in semi2

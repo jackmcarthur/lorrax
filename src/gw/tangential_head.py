@@ -653,10 +653,16 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             log.debug("  tangential head: origin interband 8 pi qhat.S.qhat principal = "
                       + "/".join(f"{x:.6g}" for x in _eigs))
             if material_class != "metal":
-                _eps_m = 1.0 - _eigs
-                _head_details.append((
-                    "eps_M(0)",
-                    "(" + ", ".join(f"{x:.2f}" for x in _eps_m) + ") (RPA w/ local fields)",
+                from .production_report import format_dielectric_tensor_details
+                _sys_dim = getattr(getattr(config, "system", None), "sys_dim", None)
+                if _sys_dim is None:
+                    _sys_dim = getattr(config, "sys_dim", None)
+                _dim_int = int(_sys_dim) if _sys_dim is not None else None
+                _eps_lbl = (
+                    "eps_M(0) (RPA, supercell)" if _dim_int == 2 else "eps_M(0) (RPA, Cart.)"
+                )
+                _head_details.extend(format_dielectric_tensor_details(
+                    s0.S_cart, label=_eps_lbl, sys_dim=_dim_int, wfn=wfn, meta=meta,
                 ))
             else:
                 _head_details.append((

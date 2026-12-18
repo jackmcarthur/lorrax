@@ -513,19 +513,14 @@ def _compute_analytic_head_diag(
     if _poles_ry is not None and len(_poles_ry) > 0:
         _p_lo = min(_poles_ry) * RYD_TO_EV
         _p_hi = max(_poles_ry) * RYD_TO_EV
-        _pole_txt = (
-            f"eff omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
+        log.debug(
+            f"  PPM q->0 head poles: eff omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
             f"({len(_poles_ry)} 2D WS poles [{_p_lo:.2f}..{_p_hi:.2f}] eV)"
-        )
-    else:
-        _pole_txt = (
-            f"omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
-            f"({float(head_gn.omega_h):.4f} Ry)"
         )
     _emit_ms(
         "Evaluated analytic PPM q->0 head self-energy",
         details=(
-            ("pole", _pole_txt),
+            ("pole", f"omega_head = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV"),
             ("shift", f"on-shell occ {on_shell_occ:+.3f} eV, empty {on_shell_unocc:+.3f} eV"),
         ),
     )
@@ -1014,7 +1009,7 @@ def _report_band_extrapolation(
     _n_tgt = getattr(_ladder, "n_target", None) if _ladder is not None else None
     _b_txt = f"{_counts_txt} bands"
     if _n_tgt is not None:
-        _b_txt += f" (Weyl ceiling N_T = {int(_n_tgt)})"
+        log.debug(f"  band-tail extrapolation Weyl ceiling N_T = {int(_n_tgt)}")
     _ext_details.append(("brackets", _b_txt))
     _beta = getattr(fit, "beta", None)
     _om = getattr(fit, "omega_ev", None)
@@ -1033,14 +1028,14 @@ def _report_band_extrapolation(
             _vinf = float(np.real(_s_inf[_k_i, _b_i]))
             _dv = _vinf - _v3
             _ext_details.append((
-                f"{_tag} tail",
+                f"{_tag} extrap",
                 f"{_v3:+.3f} -> {_vinf:+.3f} eV (Delta = {_dv:+.3f} eV)",
             ))
     if fit.n_failed:
         _ext_details.append(("fallbacks", f"{int(fit.n_failed)} state(s) kept S(N3)"))
     _fit_s = getattr(fit, "fit_seconds", None)
     _emit_ms(
-        "Fitted spectral-shell band-tail extrapolation",
+        "Fitted band-tail extrapolation (applied to all Sigma_mnk)",
         elapsed_s=(float(_fit_s) if _fit_s is not None else None),
         details=_ext_details,
     )

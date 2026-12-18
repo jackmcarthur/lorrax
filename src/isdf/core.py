@@ -12,7 +12,7 @@ from jax import shard_map
 from common import rank_criterion
 from common import spectral_closure
 from common import timing
-from common.log import block, get_logger, message as log_message, record
+from common.log import get_logger, message as log_message, record
 from runtime.padding import solve_at_logical
 # Face-layout CCT: the (s,mu) GEMM-seam merge/split the
 # two-face carrier and the face G-build already use.  ``common/`` layer,
@@ -1811,12 +1811,30 @@ def _close_the_cut(spectrum, keep, *, where: str, exclude=None):
     return keep_new, {"closure": (n_pre, n_post)}
 
 
+#: Last certified ISDF Gram summary recorded by :func:`_report_the_cut`.
+_LAST_GRAM_SUMMARY: dict | None = None
+
+
+def last_gram_summary() -> dict | None:
+    """Return the most recent certified ISDF Gram summary dict, or ``None``."""
+    return None if _LAST_GRAM_SUMMARY is None else dict(_LAST_GRAM_SUMMARY)
+
+
+def take_gram_summary() -> dict | None:
+    """Pop and return the most recent certified ISDF Gram summary dict, or ``None``."""
+    global _LAST_GRAM_SUMMARY
+    out = _LAST_GRAM_SUMMARY
+    _LAST_GRAM_SUMMARY = None
+    return None if out is None else dict(out)
+
+
 def _report_the_cut(figures, *, where: str, kappa_certified, rcond: float) -> None:
     """The host half of :func:`_close_the_cut` and :func:`_certify_the_cut`: their notices and findings.
 
     The figures leave the factor program as outputs, so it holds no host
     callback and JAX's persistent cache stores it (claim 3255).
     """
+    global _LAST_GRAM_SUMMARY
     if "closure" in figures:
         n_pre, n_post = figures["closure"]
         # ``!=``, not ``>``: the default direction moves the rank DOWN.  A ``>``
@@ -1843,11 +1861,23 @@ def _report_the_cut(figures, *, where: str, kappa_certified, rcond: float) -> No
         d_max = int(np.max(d_arr)) if d_arr.size else 0
         w_max = float(np.nanmax(w_arr)) if w_arr.size else 0.0
         status = "WARN" if np.any(over) else "PASS"
-        log.info(
-            f"max kappa_eff = {k_max:.2e}, discarded weight = {w_max:.2e}, "
+        gram_text = f"max cond = {k_max:.2e}, discarded weight = {w_max:.2e} [{status}]"
+        _LAST_GRAM_SUMMARY = {
+            "where": str(where),
+            "kappa_max": k_max,
+            "dropped_max": d_max,
+            "dropped_weight": w_max,
+            "rcond": float(rcond),
+            "status": status,
+            "text": gram_text,
+        }
+        log.debug(
+            f"zeta Gram ({where}): max kappa_eff = {k_max:.2e}, discarded weight = {w_max:.2e}, "
             f"max dropped = {d_max}/q (rcond {float(rcond):.1e}) [{status}]",
-            extra=block("detail", label="zeta Gram"),
         )
+        if str(where).startswith("zeta"):
+            from common.progress import set_card_detail
+            set_card_detail("ISDF basis fit", "Gram matrix", gram_text)
         if np.any(over):
             kcert = ("uncertified" if kappa_certified is None
                      else f"{float(kappa_certified):.3e}")

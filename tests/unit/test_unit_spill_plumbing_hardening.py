@@ -605,18 +605,30 @@ def test_p1_2_no_leaks_on_subtile_error_device_put_failure_and_capture_scope(tmp
     caller_existing.delete()
     monkeypatch.setattr(jax, "device_put", orig_put)
 
-    # C) restart_q_storage._CaptureScope.__exit__ releases unconsumed PreUnfoldCapture.X_ibz.
-    qsp = coll.spill_to_q_host(_put_sharded(np.ones((2, 4, 4), dtype=np.float64), sh), delete=True)
-    assert not qsp.is_deleted()
+    # C) restart_q_storage._CaptureScope.__exit__ releases unconsumed OWNED
+    #    PreUnfoldCapture.X_ibz (owns_payload=True) while preserving borrowed
+    #    caller-owned captures (default owns_payload=False, e.g. W0_host / V_q).
+    qsp_owned = coll.spill_to_q_host(_put_sharded(np.ones((2, 4, 4), dtype=np.float64), sh), delete=True)
+    qsp_borrowed = coll.spill_to_q_host(_put_sharded(np.ones((2, 4, 4), dtype=np.float64), sh), delete=True)
+    assert not qsp_owned.is_deleted() and not qsp_borrowed.is_deleted()
     with rqs.capture_scope():
         rqs.deposit_pre_unfold(
-            "V_test", qsp,
+            "V_test_owned", qsp_owned,
+            n_rmu_logical=4, q_irr_frac=np.zeros((2, 3)),
+            irr_idx_q=np.arange(2), sym_idx_q=np.zeros(2, dtype=np.int32),
+            sym_perm=np.zeros((1, 4), dtype=np.int32), L_table=np.zeros((1, 2, 3)),
+            n_sym_spatial=1, owns_payload=True,
+        )
+        rqs.deposit_pre_unfold(
+            "V_test_borrowed", qsp_borrowed,
             n_rmu_logical=4, q_irr_frac=np.zeros((2, 3)),
             irr_idx_q=np.arange(2), sym_idx_q=np.zeros(2, dtype=np.int32),
             sym_perm=np.zeros((1, 4), dtype=np.int32), L_table=np.zeros((1, 2, 3)),
             n_sym_spatial=1,
         )
-    assert qsp.is_deleted(), "Unconsumed PreUnfoldCapture.X_ibz leaked on capture_scope exit!"
+    assert qsp_owned.is_deleted(), "Unconsumed owned PreUnfoldCapture.X_ibz leaked on capture_scope exit!"
+    assert not qsp_borrowed.is_deleted(), "Borrowed PreUnfoldCapture.X_ibz must NOT be destroyed on capture_scope exit!"
+    coll.release_host_spill(qsp_borrowed)
 
 
 # ---------------------------------------------------------------------------

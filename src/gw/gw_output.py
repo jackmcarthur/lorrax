@@ -2043,7 +2043,10 @@ def _persist_w0_and_head_body(
         os.path.basename(tensors_filename),
         os.path.abspath(tensors_filename),
         verb="Updated",
-        note="appended W0_qmunu, W0_lr" if _lr is not None else "appended W0_qmunu",
+        note=(
+            "appended static W(q, 0) + long-range BSE channels"
+            if _lr is not None else "appended static W(q, 0)"
+        ),
         elapsed_s=(_time.perf_counter() - _t_persist_w0) + max(0.0, float(direct_w0_elapsed_s)),
         dims=_w0_dims,
     )
@@ -3354,8 +3357,8 @@ def write_results(
                 _n_out = int(np.count_nonzero((_zf <= 0.0) | (_zf > 1.0)))
                 _out_s = f" ({_n_out} outside (0, 1])" if _n_out else ""
                 _txt_details.append((
-                    "Z factors",
-                    f"[{float(_zf.min()):.2f}, {float(_zf.max()):.2f}] "
+                    "Z linearization",
+                    f"d\u03a3_c/d\u03c9 at E_DFT -> Z in [{float(_zf.min()):.2f}, {float(_zf.max()):.2f}] "
                     f"across {_zf.size} states{_out_s}",
                 ))
                 if _n_out > 0:

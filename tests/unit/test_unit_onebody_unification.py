@@ -712,7 +712,10 @@ def test_onebody_end_to_end_single_wfn_read_and_exact_parity_with_standalone(tmp
 
     auth = authenticate_dipole_h5(ob_path, mesh=mesh)
     assert auth["group"] == "dipole"
-    assert auth["shape"] == (3, 27, 10, 10)
+    assert auth["shape"] == (3, 4, 10, 10)
+    assert auth["nk"] == 27
+    assert auth["nrk"] == 4
+    assert auth["k_storage"] == "ibz"
 
     # Verify exact < 1e-12 parity on every dataset!
     with h5py.File(ob_path, "r") as ob, \
@@ -728,9 +731,10 @@ def test_onebody_end_to_end_single_wfn_read_and_exact_parity_with_standalone(tmp
         np.testing.assert_allclose(
             ob["dipole/band_energies"][:], fd["band_energies"][:], rtol=0, atol=1e-14,
         )
-        np.testing.assert_allclose(
-            read_band_energies(ob_path), fd["band_energies"][:], rtol=0, atol=1e-14,
-        )
+        en_full_ob = read_band_energies(ob_path)
+        en_full_st = read_band_energies(st_dip)
+        assert en_full_ob.shape == (27, 10)
+        np.testing.assert_allclose(en_full_ob, en_full_st, rtol=0, atol=1e-14)
         for ds in (
             VELOCITY_DFT_DATASET,
             VELOCITY_KINETIC_DATASET,
@@ -832,8 +836,11 @@ def test_onebody_nb_kin_less_than_nb_head_exact_shapes_and_parity(tmp_path):
             h5py.File(st_kin, "r") as fk, \
             h5py.File(st_dip, "r") as fd:
         assert ob["kin_ion/kin_ion"].shape == (4, 8, 8)
-        assert ob["dipole/dipole_cart"].shape == (3, 27, 13, 13)
-        assert ob["dipole/band_energies"].shape == (27, 13)
+        assert ob["dipole/dipole_cart"].shape == (3, 4, 13, 13)
+        assert str(ob["dipole/dipole_cart"].attrs["k_storage"]) == "ibz"
+        assert int(ob["dipole"].attrs["nk"]) == 27
+        assert int(ob["dipole"].attrs["nrk"]) == 4
+        assert ob["dipole/band_energies"].shape == (4, 13)
         np.testing.assert_allclose(
             ob["kin_ion/kin_ion"][:], fk["kin_ion"][:], rtol=0, atol=1e-12,
         )

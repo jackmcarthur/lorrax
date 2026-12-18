@@ -523,6 +523,7 @@ def write_sigma_omega(
             os.path.abspath(out_path),
             elapsed_s=_time.perf_counter() - _t_sig_w,
             dims=f"{nk_w} {k_tag}, {nb_w} x {nb_w} bands ({kind_note})",
+            details=(("formula", "Hermitianized \u00bd (\u03a3_mnk + \u03a3\u2020_mnk)"),),
         )
 
     if v_h_scalar is None:

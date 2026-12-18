@@ -2649,10 +2649,10 @@ def _dyson_la_route_label(
             ).strip().lower()
             if resolved == "one_device":
                 return "local-batch"
-        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError) as exc:
+        except (ImportError, AttributeError, KeyError, RuntimeError, ValueError, TypeError) as exc:
             log.debug("  [screening] resolve_backend lookup fallback: %s", exc)
         return "dist-face"
-    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
+    except (ImportError, AttributeError, KeyError, RuntimeError, ValueError, TypeError):
         br_s = str(batched_route or "").strip().lower()
         if br_s == "batch_reshard":
             return "local-batch"

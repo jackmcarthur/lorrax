@@ -276,6 +276,10 @@ class PreUnfoldCapture:
     #: The run's packed centroid order the block and its tables are in
     #: (``common.centroid_basis``); ``None`` means canonical already.
     mu_basis: object = None
+    #: Whether the capture scope owns ``X_ibz`` and should explicitly release
+    #: it if dropped unconsumed on scope exit.  ``False`` (default) marks a
+    #: borrowed reference to a live tensor returned to the producer's caller.
+    owns_payload: bool = False
 
     def canonical(self) -> "PreUnfoldCapture":
         """This capture in the canonical centroid order the file stores:
@@ -336,7 +340,9 @@ class _CaptureScope:
         if dropped:
             from common import collectives
             for cap in dropped.values():
-                if isinstance(cap, PreUnfoldCapture) and cap.X_ibz is not None:
+                if (isinstance(cap, PreUnfoldCapture)
+                        and cap.owns_payload
+                        and cap.X_ibz is not None):
                     collectives.release_host_spill(cap.X_ibz)
         return False
 
@@ -348,7 +354,7 @@ def capture_scope():
 
 def deposit_pre_unfold(name, X_ibz, *, n_rmu_logical,
                        q_irr_frac, irr_idx_q, sym_idx_q, sym_perm, L_table,
-                       n_sym_spatial, mu_basis=None):
+                       n_sym_spatial, mu_basis=None, owns_payload: bool = False):
     """Offer the pre-unfold block for whoever is writing the restart file.
 
     Called from the unfold sites, which do not know and MUST NOT know
@@ -358,13 +364,24 @@ def deposit_pre_unfold(name, X_ibz, *, n_rmu_logical,
     offers, the writer decides.
 
     Costs one dict store on a run that never writes a restart tensor.
+    Pass ``owns_payload=True`` only when ``X_ibz`` was allocated exclusively
+    for this capture and is not returned to the caller; borrowed captures
+    (default ``owns_payload=False``) are never released on scope exit.
     """
-    _SINK[-1][str(name)] = PreUnfoldCapture(
-        name=str(name), X_ibz=X_ibz,
+    key = str(name)
+    prev = _SINK[-1].get(key)
+    if (isinstance(prev, PreUnfoldCapture)
+            and prev.owns_payload
+            and prev.X_ibz is not None
+            and prev.X_ibz is not X_ibz):
+        from common import collectives
+        collectives.release_host_spill(prev.X_ibz)
+    _SINK[-1][key] = PreUnfoldCapture(
+        name=key, X_ibz=X_ibz,
         n_rmu_logical=int(n_rmu_logical), q_irr_frac=q_irr_frac,
         irr_idx_q=irr_idx_q, sym_idx_q=sym_idx_q, sym_perm=sym_perm,
         L_table=L_table, n_sym_spatial=int(n_sym_spatial),
-        mu_basis=mu_basis)
+        mu_basis=mu_basis, owns_payload=bool(owns_payload))
 
 
 def take_pre_unfold(name):

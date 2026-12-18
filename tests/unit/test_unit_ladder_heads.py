@@ -242,7 +242,8 @@ def test_streamed_facade_releases_all_moments_after_first_sample():
 
     namespace['ensure_W_R'] = prepare_owned
 
-    def fake_dyson_close(t, _v, *, dT_ds=None, v_dT_ds=None):
+    def fake_dyson_close(t, _v, *, dT_ds=None, v_dT_ds=None, room_bytes=None):
+        del room_bytes
         if dT_ds is not None:
             return t, dT_ds
         if v_dT_ds is not None:

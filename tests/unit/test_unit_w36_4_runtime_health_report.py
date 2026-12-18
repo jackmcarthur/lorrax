@@ -151,10 +151,8 @@ def test_runtime_health_clean_ok_receipt_in_gw_production_report(tmp_path, monke
     assert "  HEALTH           OK (0 FFI demotions, 0 async/compile warnings)" in rh_block
 
     rh_text = "\n".join(rh_block)
-    assert "kconv=mathdx" in rh_text
-    assert "active_gemm=device" in rh_text
-    assert "dense_la=local-batch" in rh_text
-    assert "demotions: 0" in rh_text
+    assert "kconv=mathdx, active_gemm=device; demotions: 0" in rh_text
+    assert "dense_la=" not in rh_text
     assert "zstore_write 4.5% (15.0% Stg1)" in rh_text
     assert "gslot.read 2.0%" in rh_text
     assert "host_stage0 1.5%" in rh_text
@@ -162,6 +160,16 @@ def test_runtime_health_clean_ok_receipt_in_gw_production_report(tmp_path, monke
     assert "cache: 12 hits, 2 misses, 14 entries" in rh_text
     assert "HBM 24.00/40.00 GB (60%)" in rh_text
     assert "host RSS peak 6.40 GB" in rh_text
+
+    # Non-trivial distributed/host-staged dense_la routes still surface in FFI & routes.
+    dist_lines = runtime_health_lines(
+        records,
+        wall=200.0,
+        runtime_facts=rt.facts,
+        routing_decisions=[SimpleNamespace(route="distributed-face", platform="CUDA")],
+    )
+    assert any("dense_la=distributed-face" in ln for ln in dist_lines)
+    assert all(len(ln) <= blocks.WIDTH for ln in dist_lines)
 
     # Existing TIMING stage-sum regex must remain completely unaffected by RUNTIME HEALTH.
     top_secs = []

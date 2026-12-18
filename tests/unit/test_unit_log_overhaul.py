@@ -247,10 +247,11 @@ def test_bse_htransform_dipole_smoke_and_width(tmp_path):
         process_index=0, mesh=None,
         facts={"process_count": 1, "n_devices": 1, "n_local_devices": 1, "backend": "cpu"},
     )
-    with patch.object(rt_mod, "initialize_communicator_stack", return_value=rt_stub):
-        htransform = importlib.import_module("bandstructure.htransform")
-        bse_jax = importlib.import_module("bse.bse_jax")
-        dipole_mod = importlib.import_module("psp.get_dipole_mtxels")
+    # Import lazily-initialized drivers directly (patching initialize_communicator_stack
+    # around import would bind a mock into each module's global namespace permanently).
+    htransform = importlib.import_module("bandstructure.htransform")
+    bse_jax = importlib.import_module("bse.bse_jax")
+    dipole_mod = importlib.import_module("psp.get_dipole_mtxels")
 
     # 1. BSE: settings_rows + results table stay <= 92 cols; schema defaults preserved.
     p = bse_jax._settings_parser()
@@ -594,12 +595,14 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
     assert tan_m["calculation"] == "G0W0 (tangential)"
     assert tan_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
     assert "tangential" in tan_m["screening"]
-    assert "3D mini-BZ MC avg" in tan_m["q!=0 Coulomb"]
+    assert tan_m["system dim"] == "3D bulk (mini-BZ MC avg)"
+    assert "q!=0 Coulomb" not in tan_m
     cd_m = dict(method_rows(_mk_cfg("cd")))
     assert cd_m["calculation"] == "G0W0 (contour-deformation)" and "tangential" not in cd_m["screening"]
     lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
-    assert lad_m["q->0 head"] == "micro-reducible resolvent (dipole.h5)"
-    assert lad_m["q!=0 Coulomb"] == "2D truncated"
+    assert "BSE ladder dipole resolvent" in lad_m["q->0 head"]
+    assert "DFT velocity mtx. els. (dipole.h5)" in lad_m["q->0 head"]
+    assert lad_m["system dim"] == "2D slab (Coulomb truncated)"
     assert blocks.galerkin_overlap_text(0.0024) == "99.76% fidelity"
     assert blocks.galerkin_overlap_text(1e-5) == ">99.99% fidelity"
 
@@ -609,11 +612,13 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
     assert "charge" in lor_txt and "charge-current" in lor_txt and "transverse" in lor_txt
     assert "(CC)" not in lor_txt and "(TT)" not in lor_txt
 
-    # 3. BAND WINDOWS clips padded zeta_ranges to b4_logical and reports requested val when b1 > 0.
+    # 3. BAND WINDOWS clips padded zeta_ranges to b4_logical; trims occupied/requested val unless verbose.
     bs = types.SimpleNamespace(b0=0, b1=10, b2=20, b3=30, b4=104, b4_logical=100, b4_chi=104, b4_sigma=104)
     bw_txt = "\n".join(band_window_lines(bs, ((0, 30), (0, 104))))
     assert "[1:30] x [1:100]" in bw_txt and "[1:104]" not in bw_txt
-    assert "requested val" in bw_txt and "[11:20]" in bw_txt and "incl. deep [1:10]" in bw_txt
+    assert "occupied" not in bw_txt and "requested val" not in bw_txt and "incl. deep" not in bw_txt
+    bw_verb = "\n".join(band_window_lines(bs, ((0, 30), (0, 104)), verbose=True))
+    assert "requested val" in bw_verb and "[11:20]" in bw_verb and "incl. deep [1:10]" in bw_verb
 
     # 4. BSE bright-dark optical onset & exciton_bands bandwidth / nonanalytic Q->0.
     dip = np.ones((4, 3), dtype=np.complex128)
@@ -1246,27 +1251,41 @@ def test_v105_gw_log_overhaul_sidecar_descriptions_and_fixes(tmp_path, monkeypat
     assert "semicore" not in err_r1.getvalue()
     assert "real warning survives on rank 1" in err_r1.getvalue()
 
-    # 3. LoopProgress(min_bar_elapsed_s=1.5) suppresses fast ETA 0 s bars
-    seen_prog: list[str] = []
+    # 3. LoopProgress(min_bar_elapsed_s=1.5) stays silent at INFO on sub-second loops,
+    #    demoting fast completion to DEBUG, and emits INFO when elapsed >= 1.5 s.
+    seen_info: list[str] = []
+    seen_debug: list[str] = []
 
     class _CapProg(logging.Handler):
         def emit(self, rec):
-            seen_prog.append(rec.getMessage())
+            if rec.levelno >= logging.INFO:
+                seen_info.append(rec.getMessage())
+            else:
+                seen_debug.append(rec.getMessage())
 
     plog = logging.getLogger("lorrax.progress")
     hp = _CapProg()
     prev_lvl = plog.level
-    plog.setLevel(logging.INFO)
+    plog.setLevel(logging.DEBUG)
     plog.addHandler(hp)
     try:
         with LoopProgress(7, title="fast lr channels", item_name="q-point",
                           enabled=True, min_bar_elapsed_s=1.5) as bar:
             for _ in range(7):
                 bar.step()
+        assert seen_info == []
+        assert any("Completed fast lr channels" in m for m in seen_debug)
+
+        with LoopProgress(7, title="slow lr channels", item_name="q-point",
+                          enabled=True, min_bar_elapsed_s=1.5) as bar:
+            bar.start()
+            bar._start -= 2.0
+            for _ in range(7):
+                bar.step()
     finally:
         plog.removeHandler(hp)
         plog.setLevel(prev_lvl)
-    assert len(seen_prog) == 1 and "Completed fast lr channels" in seen_prog[0]
+    assert any("Completed slow lr channels" in m for m in seen_info)
 
     # 4. Zero truncation in MEMORY PLAN & quadrature window names
     plan = mp.build_gw_memory_plan(
@@ -1363,4 +1382,300 @@ def test_v105_gw_log_overhaul_sidecar_descriptions_and_fixes(tmp_path, monkeypat
         paths=types.SimpleNamespace(hubbard_input=None, onebody_file=str(tmp_path / "onebody.h5")),
         write_restart_tensors=False,
     )
-    assert dict(method_rows(cfg_ob))["q->0 head"] == "local-field folded (onebody.h5)"
+    ob_m = dict(method_rows(cfg_ob))
+    assert ob_m["screening"] == "RPA (HL-PPM)"
+    assert ob_m["system dim"] == "2D slab (Coulomb truncated)"
+    assert ob_m["q->0 head"] == (
+        "\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) + \u03c7\u2070_wing(\u03c9) W_body(\u0393,\u03c9) \u03c7\u2070_wing(\u03c9)\n"
+        "\u03c7\u2070 head & wings from DFT velocity mtx. els. (onebody.h5)\n"
+        "W_body(\u0393,\u03c9) from RPA HL-PPM"
+    )
+
+
+def test_v107_gw_log_refinements_and_2d_alpha(tmp_path):
+    """v1.0.7 GW log refinements: METHOD, PARAMETERS, INPUT FILES merge & spacing,
+    WAVEFUNCTIONS occ/smearing, Stage 1 Gram merge, 3x3 eps & 2D alpha_2D,
+    quadrature bracket spans, GPU stage-end label, and <= 92-col closure."""
+    import logging
+    import h5py
+    from common import memory_plan as mp, report_blocks as blocks, timing
+    from common.progress import LoopProgress
+    from common.units import BOHR_TO_ANG
+    from gw.production_report import (
+        GWProductionReport,
+        emit_head_dft_summary,
+        format_dielectric_tensor_details,
+        method_rows,
+        parameter_rows,
+        sigma_rule_detail_lines,
+        slab_lz_bohr,
+        wavefunction_lines,
+    )
+    from isdf import core as isdf_core
+
+    # 1. METHOD fresh vs restart ISDF basis, direct head, and overrides.
+    def _cfg(*, restart=False, mode="hl_ppm", head_corr="full", vhead=None,
+             sigma_debug=False, raw_keys=(), extrap=True, est="spectral_shell"):
+        return types.SimpleNamespace(
+            restart=restart,
+            raw_input_keys=frozenset(raw_keys),
+            compute_mode=types.SimpleNamespace(
+                value=mode, needs_screening=(mode != "x_only"),
+                is_dynamic=(mode in ("hl_ppm", "gn_ppm", "tangential", "cd")),
+                is_pole_route=(mode == "tangential"),
+            ),
+            qp_solver=types.SimpleNamespace(value="one_shot_dft"),
+            screening=types.SimpleNamespace(
+                diagrams=types.SimpleNamespace(value="w_rpa"), source="compute",
+            ),
+            head=types.SimpleNamespace(
+                correction=types.SimpleNamespace(value=head_corr),
+                wcoul0_source="s_tensor", dense_file="", head_minibz_average=False,
+                mc_average_vcoul_body=False, mc_average_placement="off",
+                vhead=vhead, whead_0freq=None, whead_imfreq=None,
+                zeta_cutoff=None, bare_coulomb_cutoff=None,
+            ),
+            sigma=types.SimpleNamespace(
+                regularization_ev=0.1, omega_min_ev=-5.0, omega_max_ev=5.0,
+                omega_step_ev=None, band_extrapolation=extrap,
+                band_extrapolation_estimator=est, w_accuracy="production",
+                quadrature_eps=1e-4,
+            ),
+            ppm=types.SimpleNamespace(omega_p=1.0, invalid_mode="static_limit"),
+            debug=types.SimpleNamespace(sigma_omega_grid_debug=sigma_debug),
+            sys_dim=2, bispinor=False,
+            paths=types.SimpleNamespace(
+                hubbard_input=None, onebody_file=str(tmp_path / "onebody.h5"),
+                dipole_file="", kin_ion_file="",
+            ),
+            write_restart_tensors=True,
+        )
+
+    out_fresh = tmp_path / "fresh.out"
+    rep_f = GWProductionReport(str(out_fresh), runtime=types.SimpleNamespace(process_index=0, facts={}),
+                               debug=False, stdout=lambda *_: None)
+    rep_f.settings_block(config=_cfg(restart=False), n_mu=100, n_q_irr=4, processes=4,
+                         tensors_file=str(tmp_path / "tmp" / "interactions.h5"))
+    rep_f.close()
+    txt_f = out_fresh.read_text(encoding="utf-8")
+    assert "ISDF basis" not in txt_f
+    assert "RPA (HL-PPM)" in txt_f
+    assert "2D slab (Coulomb truncated)" in txt_f
+    assert "\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) + \u03c7\u2070_wing(\u03c9) W_body(\u0393,\u03c9) \u03c7\u2070_wing(\u03c9)" in txt_f
+    assert "W_body(\u0393,\u03c9) from RPA HL-PPM" in txt_f
+    assert "Sigma omega grid" not in txt_f
+    assert "G-space f-sum rule, invalid_freq = static_limit" in txt_f
+    assert "(24 shared poles" not in txt_f
+    assert "spectral_shell" not in txt_f
+    assert all(len(ln) <= blocks.WIDTH for ln in txt_f.splitlines())
+
+    out_rst = tmp_path / "rst.out"
+    rep_r = GWProductionReport(str(out_rst), runtime=types.SimpleNamespace(process_index=0, facts={}),
+                               debug=False, stdout=lambda *_: None)
+    rep_r.settings_block(
+        config=_cfg(restart=True, mode="gn_ppm", head_corr="direct", vhead=12.5,
+                    raw_keys=("sigma_omega_range",)),
+        n_mu=100, n_q_irr=4, processes=4,
+        tensors_file=str(tmp_path / "tmp" / "interactions.h5"),
+    )
+    rep_r.close()
+    txt_r = out_rst.read_text(encoding="utf-8")
+    assert "ISDF basis       reused from tmp/interactions.h5" in txt_r
+    assert "[override: vhead=12.5]" in txt_r
+    assert "\u03c7_head(\u03c9) = \u03c7\u2070_head(\u03c9) from DFT velocity mtx. els. (onebody.h5)" in txt_r
+    assert "Sigma omega grid" in txt_r
+    assert "invalid_freq = static_limit" in txt_r
+    assert all(len(ln) <= blocks.WIDTH for ln in txt_r.splitlines())
+
+    # 2. PARAMETERS shows Sigma omega grid when debug flag is True.
+    p_dbg = {r.name: r.value for r in parameter_rows(_cfg(sigma_debug=True), compact=True)}
+    assert "Sigma omega grid" in p_dbg
+
+    # 3. INPUT FILES: 2-space column gaps + combined onebody.h5 row (IBZ & full-BZ) + legacy separate roles.
+    ob = tmp_path / "onebody.h5"
+    with h5py.File(ob, "w") as f:
+        g_ki = f.create_group("kin_ion")
+        d_ki = g_ki.create_dataset("kin_ion", shape=(7, 48, 48), dtype=np.uint8)
+        d_ki.attrs["nk"] = 36
+        d_ki.attrs["nrk"] = 7
+        d_ki.attrs["nb"] = 48
+        d_ki.attrs["nspinor"] = 2
+        g_dp = f.create_group("dipole")
+        g_dp.attrs["format_version"] = 2
+        g_dp.attrs["prov_nspinor"] = 2
+        d_dp = g_dp.create_dataset("dipole_cart", shape=(3, 7, 48, 600), dtype=np.uint8)
+        d_dp.attrs["k_storage"] = "ibz"
+    cent = tmp_path / "interp_points.dat"
+    cent.write_text("0 0 0\n" * 16)
+    wfn_f = tmp_path / "WFN.h5"
+    wfn_f.write_bytes(b"wfn")
+    deck_f = tmp_path / "lorrax.in"
+    deck_f.write_text("[gw]\n")
+    sym_s = types.SimpleNamespace(nk_tot=36, nk_red=7, trs_allowed=True)
+    wfn_s = types.SimpleNamespace(kgrid=(6, 6, 1), energies=np.zeros((7, 600)), nspinor=2)
+    bs_s = types.SimpleNamespace(b0=0, b1=0, b2=24, b3=48, b4=600, b4_logical=600, b4_chi=600, b4_sigma=600)
+    cfg_ob = types.SimpleNamespace(
+        input_file=str(deck_f), input_dir=str(tmp_path), raw_input_keys=frozenset(),
+        compute_mode=types.SimpleNamespace(needs_screening=True),
+        qp_solver=types.SimpleNamespace(value="one_shot_dft"),
+        head=types.SimpleNamespace(correction=types.SimpleNamespace(value="full"),
+                                   wcoul0_source="s_tensor", vhead=None, whead_0freq=None),
+        screening=types.SimpleNamespace(source="compute"),
+        sc=types.SimpleNamespace(head_update="off", initial_qp_rotations_file=None),
+        restart=False, bispinor=False,
+        paths=types.SimpleNamespace(
+            wfn_file=str(wfn_f), centroids_file=str(cent), centroids_file_current=None,
+            onebody_file=str(ob), kin_ion_file=str(ob), dipole_file=str(ob),
+            parallel_transport_file="", restart_file="", static_gauge_hall_file="",
+            hubbard_input="", hubbard_occupations="",
+        ),
+    )
+    out_in = tmp_path / "infiles.out"
+    rep_in = GWProductionReport(str(out_in), runtime=types.SimpleNamespace(process_index=0, facts={}),
+                                debug=False, stdout=lambda *_: None)
+    rep_in.auxiliary_files(config=cfg_ob, wfn=wfn_s, sym=sym_s, band_slices=bs_s, strict=False)
+    rep_in.close()
+    txt_in = out_in.read_text(encoding="utf-8")
+    assert txt_in.count("onebody.h5") == 1
+    assert "H0=K+V_ion, dipoles" in txt_in
+    assert "H0 [1:48], dipoles [1:600] (7 IBZ k)" in txt_in
+    assert "  role" in txt_in and "  file" in txt_in
+    assert all(len(ln) <= blocks.WIDTH for ln in txt_in.splitlines())
+
+    # 4. WAVEFUNCTIONS: integer occupations vs fractional + QE smearing XML.
+    xml_p = tmp_path / "data-file-schema.xml"
+    xml_p.write_text(
+        "<qes><output><band_structure>"
+        '<smearing degauss="0.010">marzari-vanderbilt</smearing>'
+        "</band_structure></output></qes>",
+        encoding="utf-8",
+    )
+    e_ins = np.tile(np.array([-0.5, 0.0, 0.125, 0.5]), (2, 1))
+    wfn_ins = types.SimpleNamespace(
+        kgrid=(2, 2, 1), shift=(0, 0, 0), energies=e_ins, nspinor=1, nspin=1,
+        fft_grid=(8, 8, 8), num_electrons=2.0, occupations_are_exact_integer=True,
+    )
+    wfn_met = types.SimpleNamespace(
+        kgrid=(2, 2, 1), shift=(0, 0, 0), energies=e_ins, nspinor=1, nspin=1,
+        fft_grid=(8, 8, 8), num_electrons=2.0, occupations_are_exact_integer=False,
+        efermi=0.5,
+        resolve_qe_symmetry=lambda: types.SimpleNamespace(schema_path=str(xml_p)),
+    )
+    bs_small = types.SimpleNamespace(b0=0, b1=0, b2=2, b3=4, b4=4, b4_logical=4, b4_chi=4, b4_sigma=4)
+    ins_txt = "\n".join(wavefunction_lines(wfn=wfn_ins, sym=sym_s, n_bands=4,
+                                           band_slices=bs_small, material_class="insulator"))
+    met_txt = "\n".join(wavefunction_lines(wfn=wfn_met, sym=sym_s, n_bands=4,
+                                           band_slices=bs_small, material_class="metal"))
+    assert "insulator, DFT gap 1.701 eV (integer occupations)" in ins_txt
+    assert "fractional occ; QE mv 0.020 Ry" in met_txt
+
+    # 5. MEMORY PLAN renames 'route G' -> 'auto-sized'.
+    plan_small = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=24, nb_chi=80, n_mu=400, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=32e9, compute_mode="tangential",
+        fft_grid=(16, 16, 32), kgrid=(3, 3, 1), ngkmax=2000, ng_zeta=2000,
+    )
+    mp_txt = "\n".join(mp.memory_plan_lines(plan_small, verbose=False))
+    assert "route G" not in mp_txt
+    assert "auto-sized" in mp_txt
+
+    # 6. Stage 1 Gram merge into Completed ISDF basis fit card + debug demotion on PASS.
+    cap_prog: list[str] = []
+    cap_core: list[tuple[int, str]] = []
+
+    class _HProg(logging.Handler):
+        def emit(self, rec):
+            if rec.levelno >= logging.INFO:
+                cap_prog.append(rec.getMessage())
+
+    class _HCore(logging.Handler):
+        def emit(self, rec):
+            cap_core.append((rec.levelno, rec.getMessage()))
+
+    l_prog = logging.getLogger("lorrax.progress")
+    l_core = logging.getLogger("lorrax.isdf.core")
+    hp2, hc2 = _HProg(), _HCore()
+    prev_lp, prev_lc = l_prog.level, l_core.level
+    l_prog.setLevel(logging.INFO)
+    l_core.setLevel(logging.DEBUG)
+    l_prog.addHandler(hp2)
+    l_core.addHandler(hc2)
+    try:
+        isdf_core._report_the_cut(
+            {"certify": (np.array([9.93e7, 5.1e7]), np.array([30, 36]),
+                         np.array([7.79e-9, 4.0e-9]), np.array([False, False]))},
+            where="zeta rank_truncate", kappa_certified=1e9, rcond=1e-8,
+        )
+        gsum = isdf_core.last_gram_summary()
+        assert gsum is not None and gsum["status"] == "PASS"
+        assert all(lvl == logging.DEBUG for lvl, _ in cap_core)
+        bar = LoopProgress(1, title="ISDF basis fit zeta_q,mu(G)", item_name="mu-batch", enabled=True).start()
+        bar.step()
+        bar.finish(details=(("effective rank", "1109-1115 of 1145 kept per q (rcond 1e-08)"),))
+    finally:
+        l_prog.removeHandler(hp2)
+        l_core.removeHandler(hc2)
+        l_prog.setLevel(prev_lp)
+        l_core.setLevel(prev_lc)
+    joined_prog = "\n".join(cap_prog)
+    assert "effective rank" in joined_prog and "Gram matrix" in joined_prog
+    assert "max cond = 9.93e+07, discarded weight = 7.79e-09 [PASS]" in joined_prog
+    assert all(len(ln) <= blocks.WIDTH for ln in cap_prog)
+
+    # 7. Full 3x3 dielectric tensor + exact 2D vacuum-independent alpha_2D = -2*L_z*S = (L_z/4pi)*(eps - I).
+    lz_bohr = 30.0
+    wfn_2d = types.SimpleNamespace(
+        bvec=np.diag([1.0, 1.0, 2.0 * np.pi / lz_bohr]), blat=1.0,
+    )
+    assert slab_lz_bohr(wfn=wfn_2d) == pytest.approx(lz_bohr, rel=1e-12)
+    s_cart = np.diag([-0.2208, -0.2208, -0.0159])
+    eps_exact = np.eye(3) - 8.0 * np.pi * s_cart
+    alpha_expected = (lz_bohr / (4.0 * np.pi)) * (eps_exact - np.eye(3))
+    np.testing.assert_allclose(alpha_expected, -2.0 * lz_bohr * s_cart, rtol=1e-14)
+    det_2d = dict(format_dielectric_tensor_details(
+        s_cart, label="eps_0 (IP, supercell)", sys_dim=2, wfn=wfn_2d,
+    ))
+    assert "eps_0 (IP, supercell)" in det_2d
+    assert len(det_2d["eps_0 (IP, supercell)"].splitlines()) == 3
+    ax_b = float(alpha_expected[0, 0])
+    assert f"xx = {ax_b:.2f}, yy = {ax_b:.2f} bohr ({ax_b * BOHR_TO_ANG:.2f}, {ax_b * BOHR_TO_ANG:.2f} A)" == det_2d["alpha_2D (-2 L_z S)"]
+    # Verify rendered milestone card is <= 92 cols
+    card_2d = blocks.milestone_card("Built DFT q->0 head (onebody.h5, 2D, nw=2)", elapsed_s=0.8, details=list(det_2d.items()))
+    assert all(len(ln) <= blocks.WIDTH for ln in card_2d), card_2d
+
+    # 8. file_write_card keeps long Updated interactions.h5 note <= 92 cols.
+    fw_int = blocks.file_write_card(
+        "interactions.h5", str(tmp_path / "tmp" / "interactions.h5"),
+        verb="Updated", note="appended static W(q, 0) + long-range BSE channels",
+        size_bytes=55_300_000, elapsed_s=0.6, clock="14:22:01",
+    )
+    assert all(len(ln) <= blocks.WIDTH for ln in fw_int if str(tmp_path) not in ln), fw_int
+    assert any("appended static W(q, 0) + long-range BSE channels" in ln for ln in fw_int)
+
+    # 9. Quadrature table: crossing keeps signs in brackets; sign-definite uses sorted magnitudes.
+    eta_ry = 0.25 / 13.605693
+    geom_v107 = {
+        "eta_ry": eta_ry, "eps": 1e-4, "n_windows": 3, "distinct_tau_count": 60,
+        "branches": [{"windows": [
+            {"name": "\u03c9\u2265E_F cond:resonant", "kind": "crossing",
+             "box_ry": [-88.72 * eta_ry, 40.91 * eta_ry], "eta_ry": eta_ry,
+             "node_count": 40, "sup_error": 5e-5, "eps": 1e-4, "kappa_max": 10.0, "rule_source": "built"},
+            {"name": "\u03c9\u2265E_F cond:state_tail", "kind": "sign_definite_negative",
+             "box_ry": [-448.12 * eta_ry, -3.38 * eta_ry], "eta_ry": eta_ry,
+             "node_count": 10, "sup_error": 5e-5, "eps": 1e-4, "kappa_max": 3.0, "rule_source": "built"},
+            {"name": "\u03c9\u2265E_F cond:pole_tail", "kind": "sign_definite_positive",
+             "box_ry": [7.08 * eta_ry, 2669.4 * eta_ry], "eta_ry": eta_ry,
+             "node_count": 10, "sup_error": 5e-5, "eps": 1e-4, "kappa_max": 3.0, "rule_source": "built"},
+        ]}],
+    }
+    _, q_rows_v107 = sigma_rule_detail_lines(geom_v107, energies_ev=(-5.0, 5.0), verbose=False)
+    q_joined = "\n".join(q_rows_v107)
+    assert "[-88.7, +40.9]" in q_joined
+    assert "[3.38, 448.1]" in q_joined
+    assert "[7.08, 2669]" in q_joined
+    assert all(blocks.CARD_DETAIL_COL + len(r) <= blocks.WIDTH for r in q_rows_v107)
+
+    # 10. Stage-end GPU label.
+    sr = timing.stage_result("QP eigensolve done", wall_s=0.4, device_gb=0.01)
+    assert len(sr) == blocks.WIDTH
+    assert sr.endswith("GPU 0.01 GB \u00b7 0.4 s")

@@ -306,7 +306,8 @@ def photon_charge_for_restart(response, meta):
             sym.q_irr_kgrid_int, policy.kgrid),
         irr_idx_q=sym.irr_idx_q, sym_idx_q=policy.unfold_sym_idx,
         sym_perm=plan.sym_perm, L_table=plan.L_table,
-        n_sym_spatial=policy.n_sym_spatial, mu_basis=meta.mu_basis)
+        n_sym_spatial=policy.n_sym_spatial, mu_basis=meta.mu_basis,
+        owns_payload=True)
 
     restore = _get_photon_charge_restore(
         response.layout, response.family_plans, policy)

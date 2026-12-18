@@ -696,7 +696,7 @@ def test_dead_mpa_strings_scrubbed_and_kpoints_gated_behind_verbose(tmp_path, mo
     monkeypatch.setattr(gw_jax, "get_enk_bandrange", lambda *a, **k: (np.zeros((4, 4)), None))
     monkeypatch.setattr(gw_jax, "zeta_fit_band_ranges", lambda *a, **k: ((2, 6), (0, 8)))
 
-    # Non-verbose: WAVEFUNCTIONS summary present, SYMMETRY present, K POINTS suppressed!
+    # Non-verbose: WAVEFUNCTIONS summary, SYMMETRY, and K POINTS (capped at 20 rows) are all shown!
     out_quiet = tmp_path / "gw_quiet.out"
     rep_quiet = GWProductionReport(str(out_quiet), runtime=None, debug=False, stdout=lambda *a, **k: None)
     monkeypatch.setattr(rep_quiet, "auxiliary_files", lambda *a, **k: None)
@@ -720,7 +720,8 @@ def test_dead_mpa_strings_scrubbed_and_kpoints_gated_behind_verbose(tmp_path, mo
     txt_quiet = out_quiet.read_text(encoding="utf-8")
     assert "WAVEFUNCTIONS" in txt_quiet
     assert "SYMMETRY" in txt_quiet
-    assert "K POINTS" not in txt_quiet
+    assert "K POINTS" in txt_quiet
+    assert txt_quiet.index("SYMMETRY") < txt_quiet.index("K POINTS")
 
     # Verbose: K POINTS table IS emitted!
     out_verb = tmp_path / "gw_verbose.out"

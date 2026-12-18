@@ -974,7 +974,7 @@ def _report_sampling_and_bands(
         consequence=report.trs_consequence(
             config=config, sym=sym, material_class=material_class),
         show_grid_header=False,
-        show_kpoints=bool(getattr(config, "verbose", False)))
+        show_kpoints=True)
     report.bands(
         config=config, wfn=wfn, band_slices=band_slices,
         zeta_ranges=_zeta_ranges, centroids=centroid_basis,
@@ -1293,7 +1293,7 @@ def _prepare_oneshot_response(
                     from .qsgw_head import metal_head_summary
                     log.debug("  " + metal_head_summary(oneshot_head_response, occupation_state))
                 emit_head_dft_summary(
-                    oneshot_head_response, config=config, meta=meta,
+                    oneshot_head_response, config=config, meta=meta, wfn=wfn,
                     elapsed_s=_sec_head.elapsed,
                     occupation_state=(occupation_state
                                       if material_class == "metal" else None))
