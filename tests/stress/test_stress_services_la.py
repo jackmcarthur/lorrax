@@ -531,16 +531,29 @@ def test_stress_polar_chol_qr_and_rsvd_conditioning(cpu_mesh_2x2, stress_ledger)
     sh_bat = NamedSharding(cpu_mesh_2x2, P(("x", "y"), None, None))
     w_dev = device_put_process_local(w_batch, sh_bat)
     rsvd_fn = _rsvd_batch_kernel(cpu_mesh_2x2, n_rsvd, ell, cap=cap)
+    rep_sh = NamedSharding(cpu_mesh_2x2, P())
+
+    def _run_rsvd_two_phase():
+        s_d, v_d = rsvd_fn(w_dev, np.int32(5))
+        s_h = np.asarray(gather_to_host(s_d), dtype=np.float64)
+        if not np.all(np.isfinite(s_h)) and hasattr(rsvd_fn, "_get_fallback_kernel"):
+            row_ok = np.all(np.isfinite(s_h), axis=-1)
+            skip_all = np.ones((w_batch.shape[0],), dtype=bool)
+            skip_all[:5] = row_ok[:5]
+            skip_dev = device_put_process_local(skip_all, rep_sh)
+            s_d, v_d = rsvd_fn._get_fallback_kernel()(w_dev, s_d, v_d, skip_dev)
+            s_h = np.asarray(gather_to_host(s_d), dtype=np.float64)
+        return s_d, v_d, s_h
+
     # Warm call + timed steady-state call (real_rows=5 activates all 5 regimes, masks padded slots 5..7).
-    s_dev, vr_dev = rsvd_fn(w_dev, np.int32(5))
+    s_dev, vr_dev, _ = _run_rsvd_two_phase()
     jax.block_until_ready((s_dev, vr_dev))
     rss_steady0, _ = host_rss_mib()
     t_warm0 = time.perf_counter()
-    s_dev, vr_dev = rsvd_fn(w_dev, np.int32(5))
+    s_dev, vr_dev, s_got = _run_rsvd_two_phase()
     jax.block_until_ready((s_dev, vr_dev))
     warm_ms = (time.perf_counter() - t_warm0) * 1000.0
     rss_steady1, _ = host_rss_mib()
-    s_got = np.asarray(gather_to_host(s_dev), dtype=np.float64)
     vr_got = np.asarray(gather_to_host(vr_dev))
     assert np.all(np.isfinite(s_got)) and np.all(np.isfinite(vr_got))
     for idx, (kind, s_true) in enumerate(rsvd_specs):
