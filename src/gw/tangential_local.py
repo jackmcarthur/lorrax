@@ -37,80 +37,71 @@ def parent_rounds(parents, width):
     return out
 
 
-@lru_cache(maxsize=None)
-def _batch_to_face_full(mesh_xy, width=None):
-    """[B, m, r] at P(('x','y'), None, None) -> full [B, m_X, r_Y] face via y then x all_to_all."""
+@lru_cache(maxsize=64)
+def _batch_to_face_full(mesh_xy, out_width: int):
+    """[B, m, r] at P(('x','y'), None, None) -> full [B, m_X, out_width_Y] face via y then x all_to_all.
+
+    Keyed only on the ``py``-aligned output width ``out_width``; the live prefix
+    column count ``cut_w`` enters as a traced ``int32`` mask so ``width=None``,
+    ``width=r``, and every unaligned width sharing the same ``py``-aligned
+    carrier reuse ONE compiled collective executable.
+    """
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
     from jax import shard_map
-    from runtime.padding import padded_axis
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    cut_w = None if width is None else int(width)
+    out_w = int(out_width)
 
-    def restore(a):
-        if cut_w is not None:
-            a = a[:, :, :cut_w]
-            if a.shape[2] < cut_w:
-                a = jnp.pad(a, ((0, 0), (0, 0), (0, cut_w - a.shape[2])))
+    def restore(a, cut_w):
+        r_in = int(a.shape[2])
+        if r_in > out_w:
+            a = a[:, :, :out_w]
+        elif r_in < out_w:
+            a = jnp.pad(a, ((0, 0), (0, 0), (0, out_w - r_in)))
+        mask = jnp.arange(out_w, dtype=jnp.int32)[None, None, :] < cut_w
+        a = jnp.where(mask, a, jnp.zeros((), dtype=a.dtype))
         if py > 1:
-            pad = padded_axis(a.shape[2], py, name='tangential_factor_width').pad
-            if pad:
-                a = jnp.pad(a, ((0, 0), (0, 0), (0, pad)))
             a = jax.lax.all_to_all(a, 'y', split_axis=2, concat_axis=0, tiled=True)
         if px > 1:
             a = jax.lax.all_to_all(a, 'x', split_axis=1, concat_axis=0, tiled=True)
         return a
 
-    mapped = shard_map(restore, mesh=mesh_xy, in_specs=P(BATCH), out_specs=P(None, 'x', 'y'),
-                       check_vma=False)
+    mapped = shard_map(restore, mesh=mesh_xy, in_specs=(P(BATCH), P()),
+                       out_specs=P(None, 'x', 'y'), check_vma=False)
     return jax.jit(mapped)
-
-
-@lru_cache(maxsize=None)
-def _slice_face_axis0(mesh_xy, cut_r: int):
-    """Zero-comm leading-row slice ``a[:cut_r]`` on a 3D face stack ``P(None, 'x', 'y')``."""
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    r = int(cut_r)
-
-    def slice_face_rows(a):
-        return a[:r]
-    return jax.jit(slice_face_rows, out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
-
-
-@lru_cache(maxsize=None)
-def _batch_to_face_sliced(mesh_xy, width, cut_r: int):
-    full = _batch_to_face_full(mesh_xy, width)
-    slicer = _slice_face_axis0(mesh_xy, cut_r)
-
-    def restore_rows(a):
-        out = full(a)
-        if int(out.shape[0]) == cut_r:
-            return out
-        return slicer(out)
-    return restore_rows
 
 
 def batch_to_face(mesh_xy, real=None, width=None):
     """[B, m, r] at P(('x','y'), None, None) -> the face P(None, 'x', 'y'): y then x all_to_all.
 
-    Optional ``width`` trims columns BEFORE the all_to_all (avoiding wasted
-    NCCL traffic on inactive tail columns), and optional ``real`` slices the
-    leading parent rows after the exchange without recompiling the all_to_all
-    program per ``real`` count.
+    Optional ``width`` trims/zero-masks columns BEFORE the all_to_all (avoiding wasted
+    NCCL traffic on inactive tail columns) while sharing one compiled executable across
+    ``width=None``, ``width=r``, and any widths mapping to the same ``py``-aligned width.
+    Optional ``real`` slices the leading parent rows after the exchange via L3
+    ``common.q_store.slice_q_span`` without recompiling the all_to_all program.
     """
+    from common.device_index import device_index
+    from common.q_store import slice_q_span
+    from runtime.padding import padded_axis
+    py = int(mesh_xy.shape['y'])
     cut_w = None if width is None else int(width)
     cut_r = None if real is None else int(real)
-    if cut_r is None:
-        return _batch_to_face_full(mesh_xy, cut_w)
-    return _batch_to_face_sliced(mesh_xy, cut_w, cut_r)
+
+    def restore_rows(a):
+        target_cut = int(a.shape[2]) if cut_w is None else cut_w
+        out_w = (padded_axis(target_cut, py, name='tangential_factor_width').carrier
+                 if py > 1 else target_cut)
+        out = _batch_to_face_full(mesh_xy, out_w)(a, device_index(mesh_xy, target_cut))
+        if cut_r is not None and int(out.shape[0]) != cut_r:
+            return slice_q_span(out, 0, cut_r, mesh_xy)
+        return out
+
+    return restore_rows
 
 
 def _clear_batch_to_face_caches():
     _batch_to_face_full.cache_clear()
-    _slice_face_axis0.cache_clear()
-    _batch_to_face_sliced.cache_clear()
 
 
 batch_to_face.cache_clear = _clear_batch_to_face_caches
@@ -152,7 +143,7 @@ def batch_stack_to_face(mesh_xy, nq):
                    out_shardings=NamedSharding(mesh_xy, P(None, None, 'x', 'y')))
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _face_rows_kernel(mesh_xy, width=None):
     import jax
     import jax.numpy as jnp
@@ -185,7 +176,6 @@ def face_rows(mesh_xy, rows, width=None):
 
     cut_w = None if width is None else int(width)
     index = tuple(int(r) for r in rows)
-    kernel = _face_rows_kernel(mesh_xy, cut_w)
     idx_np = np.asarray(index, dtype=np.int32)
     rep = NamedSharding(mesh_xy, P())
 
@@ -194,7 +184,8 @@ def face_rows(mesh_xy, rows, width=None):
                 and index == tuple(range(int(parts[0].shape[0])))
                 and (cut_w is None or int(parts[0].shape[-1]) == cut_w)):
             return parts[0]
-        return kernel(device_put_process_local_cached(idx_np, rep), *parts)
+        eff_w = None if (cut_w is not None and all(int(p.shape[-1]) == cut_w for p in parts)) else cut_w
+        return _face_rows_kernel(mesh_xy, eff_w)(device_put_process_local_cached(idx_np, rep), *parts)
     return _select
 
 
@@ -311,25 +302,69 @@ def held_round_width(
     return grown
 
 
-@lru_cache(maxsize=None)
+def _canonical_sharding(sharding, ndim: int):
+    """Normalize a ``NamedSharding`` spec to exact length ``ndim`` so ``P(BATCH)`` and ``P(BATCH, None, None)`` match."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    if not isinstance(sharding, NamedSharding):
+        return sharding
+    spec = tuple(sharding.spec)
+    nd = int(ndim)
+    if len(spec) < nd:
+        spec = spec + (None,) * (nd - len(spec))
+    elif len(spec) > nd:
+        spec = spec[:nd]
+    return NamedSharding(sharding.mesh, P(*spec))
+
+
+@lru_cache(maxsize=64)
 def _pad_columns_by_delta(sharding, ndim: int, pad_right: int):
     import jax
     import jax.numpy as jnp
+    from jax.sharding import NamedSharding
     pad = ((0, 0),) * (int(ndim) - 1) + ((0, int(pad_right)),)
 
     def pad_cols(a):
         return jnp.pad(a, pad)
+
+    if isinstance(sharding, NamedSharding) and len(sharding.spec) == int(ndim) and sharding.spec[-1] is None:
+        mapped = jax.shard_map(
+            pad_cols, mesh=sharding.mesh, in_specs=sharding.spec, out_specs=sharding.spec,
+            check_vma=False,
+        )
+        return jax.jit(mapped, out_shardings=sharding)
     return jax.jit(pad_cols, out_shardings=sharding)
+
+
+@lru_cache(maxsize=64)
+def _pad_face_local_cols(mesh_xy, ndim: int, pad_loc: int):
+    """Zero-comm rank-local trailing pad on each ``y``-shard of a face panel ``P(None, 'x', 'y')``."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    spec = P(None, 'x', 'y') if int(ndim) == 3 else P(*(None,) * (int(ndim) - 2), 'x', 'y')
+    pad = ((0, 0),) * (int(ndim) - 1) + ((0, int(pad_loc)),)
+
+    def pad_local(a):
+        return jnp.pad(a, pad)
+
+    mapped = jax.shard_map(pad_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False)
+    return jax.jit(mapped, out_shardings=NamedSharding(mesh_xy, spec))
 
 
 def _pad_columns(sharding, shape, width):
     pad_right = int(width) - int(shape[-1])
-    if pad_right == 0:
+    if pad_right <= 0:
         return lambda a: a
-    return _pad_columns_by_delta(sharding, len(shape), pad_right)
+    ndim = len(shape)
+    return _pad_columns_by_delta(_canonical_sharding(sharding, ndim), ndim, pad_right)
 
 
-_pad_columns.cache_clear = _pad_columns_by_delta.cache_clear
+def _clear_pad_columns_caches():
+    _pad_columns_by_delta.cache_clear()
+    _pad_face_local_cols.cache_clear()
+
+
+_pad_columns.cache_clear = _clear_pad_columns_caches
 _pad_columns.cache_info = _pad_columns_by_delta.cache_info
 
 
@@ -515,22 +550,17 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
     column, in the panels' ``layout``: ``'batch'`` (whole parents per rank,
     ``P(BATCH)``) or ``'face'`` (``P(None, 'x', 'y')``).
 
-    One program per (layout, panel width, F) places one panel, and the panel
-    count is only the number of calls: the line sites change it from map to
-    map, and no program's shape follows it. ``dest[b, j]``, the packed column
-    of panel column j or F where the round does not take it (the scatter drops
-    it), inverts ``order`` per panel; a source column appears at most once in a
-    slot's table, so the scatter has one writer per column.
-
-    Batch layout: ``order_device`` is the same table on the devices
-    (``P(BATCH)``, :func:`round_operands`), and each panel's program inverts its
-    own rows of it in place from the panel's offset, carried on the device from
-    panel to panel (each program returns ``offset + width``), so neither a table
-    nor an offset crosses to the devices per panel. The face layout inverts on the host.
+    Panel widths > 8 are bucketed onto power-of-2 rungs (aligned to ``py`` in
+    face layout, matching :func:`pack_round`), so one compiled ``_pack_place``
+    executable serves every width in a rung. Face bucketing pads each ``y``-rank's
+    local tile with zero inter-rank communication and maps ``dest`` to the
+    corresponding slab column, dropping padded columns via ``dest == extent``.
     """
     import numpy as np
+    from common.device_index import device_index
     order = np.asarray(order)
     slots, extent = (int(v) for v in order.shape)
+    py = int(mesh_xy.shape['y'])
     offsets = np.concatenate(([0], np.cumsum(widths))).astype(np.int64)
     shapes = tuple((int(panels[0].shape[1]), np.dtype(panels[0].dtype).name) for panels in fields)
     key = (mesh_xy, layout, slots, extent, shapes)
@@ -539,33 +569,63 @@ def pack_panels(fields, order, widths, *, mesh_xy, layout='batch', order_device=
         if order_device is None:
             order_device = _batch_put(mesh_xy, order.astype(np.int32))
         # The panel offset is carried on the device: 0 from a compiled constant,
-        # advanced by each panel program by its (static) width, so the offsets
-        # (sum of the widths before each panel) never cross from the host.
+        # advanced by each panel program by its traced actual width, so the offsets
+        # never cross from the host while bucketed panels share one executable.
         offset = _pack_offset_zero(mesh_xy)()
     for s, width in enumerate(int(w) for w in widths):
         panels = tuple(panels[s] for panels in fields)
         if layout == 'batch':
-            accs, offset = _pack_place(*key, width)(accs, panels, order_device, offset)
+            bwidth = _pack_bucket_width(width)
+            if bwidth > width:
+                panels = tuple(
+                    p if int(p.shape[-1]) == bwidth
+                    else _pad_columns(p.sharding, p.shape, bwidth)(p)
+                    for p in panels
+                )
+            accs, offset = _pack_place(*key, bwidth)(
+                accs, panels, order_device, offset, device_index(mesh_xy, width),
+            )
             continue
-        # dest[b, j]: where column j of panel s lands in slot b's pencil, F (dropped) if nowhere.
+        bwidth = _pack_face_bucket_width(width, py)
+        # dest[b, j]: where slab column j of panel s lands in slot b's pencil, F (dropped) if nowhere.
         b, f = np.nonzero((order >= offsets[s]) & (order < offsets[s] + width))
-        dest = np.full((slots, width), extent, np.int32)
-        dest[b, order[b, f] - offsets[s]] = f
-        accs = _pack_place(*key, width)(accs, panels, dest)
+        dest = np.full((slots, bwidth), extent, np.int32)
+        j_glob = order[b, f] - offsets[s]
+        if bwidth > width:
+            w_loc, bw_loc = width // py, bwidth // py
+            panels = tuple(
+                p if int(p.shape[-1]) == bwidth
+                else _pad_face_local_cols(mesh_xy, p.ndim, bw_loc - w_loc)(p)
+                for p in panels
+            )
+            slab_col = (j_glob // w_loc) * bw_loc + (j_glob % w_loc) if py > 1 else j_glob
+        else:
+            slab_col = j_glob
+        dest[b, slab_col] = f
+        accs = _pack_place(*key, bwidth)(accs, panels, dest)
     return _pack_finish(*key)(accs)
 
 
 def _pack_bucket_width(width: int) -> int:
-    """Bucket panel width for ``_pack_round_place`` to prevent per-multiplet compile storms.
+    """Bucket panel width for ``_pack_round_place`` / ``_pack_place`` to prevent per-multiplet compile storms.
 
     Tiny unit-test widths (<= 8) stay exact; widths > 8 snap up to the next
-    power of 2 so line and imaginary panels share ONE compiled
-    ``_pack_round_place`` executable per power-of-2 rung across every round.
+    power of 2 so line and imaginary panels share ONE compiled placement
+    executable per power-of-2 rung across every round.
     """
     w = int(width)
     if w <= 8:
         return w
     return 1 << (w - 1).bit_length()
+
+
+def _pack_face_bucket_width(width: int, py: int) -> int:
+    """Power-of-2 bucket rung aligned to ``py`` for face-layout ``_pack_place``."""
+    bw = _pack_bucket_width(int(width))
+    py_i = max(1, int(py))
+    if py_i > 1 and bw % py_i != 0:
+        bw = -(-bw // py_i) * py_i
+    return bw
 
 
 def pack_round(fields, widths, nodes, infinity, infinity_width, *, extent, halves, blocks, real,
@@ -737,14 +797,15 @@ def _place_rows(acc, panel, dest, extent):
     return acc.at[index.reshape(-1)].set(update, mode='drop')
 
 
-def _panel_destinations(order, offset, width, extent):
+def _panel_destinations(order, offset, width, extent, actual_width=None):
     """``dest[b, j]`` of one panel on one rank's slots, from its rows of the round's ``order``:
-    the packed column f with ``order[b, f] == offset + j``, else ``extent`` (dropped).
-    The table names each source column at most once per slot, so one writer per entry."""
+    the packed column f with ``order[b, f] == offset + j`` for ``0 <= j < actual_width``,
+    else ``extent`` (dropped). The table names each source column at most once per slot."""
     import jax.numpy as jnp
     b, f = order.shape
     j = order - offset
-    taken = (j >= 0) & (j < width)
+    limit = width if actual_width is None else actual_width
+    taken = (j >= 0) & (j < limit)
     rows = jnp.broadcast_to(jnp.arange(b, dtype=jnp.int32)[:, None], (b, f))
     cols = jnp.where(taken, j, width).astype(jnp.int32)
     column = jnp.broadcast_to(jnp.arange(f, dtype=jnp.int32)[None, :], (b, f))
@@ -807,11 +868,11 @@ def _pack_place(mesh_xy, layout, slots, extent, shapes, width):
     from jax import shard_map
     py = int(mesh_xy.shape['y'])
     if layout == 'batch':
-        def body(accs, panels, order, offset):
-            dest = _panel_destinations(order, offset, width, extent)
+        def body(accs, panels, order, offset, actual_width):
+            dest = _panel_destinations(order, offset, width, extent, actual_width)
             return (tuple(_place_rows(a, p, dest, extent) for a, p in zip(accs, panels)),
-                    offset + jnp.asarray(width, offset.dtype))
-        specs = ((P(BATCH),) * len(shapes), (P(BATCH),) * len(shapes), P(BATCH), P())
+                    offset + actual_width.astype(offset.dtype))
+        specs = ((P(BATCH),) * len(shapes), (P(BATCH),) * len(shapes), P(BATCH), P(), P())
         out = ((P(BATCH),) * len(shapes), P())
     else:
         def body(accs, panels, dest):
@@ -978,7 +1039,6 @@ def precompile_reduce_round_ahead(
     blocks = int(tables["blocks"])
     F = extent * halves
     side = int(tables["active"].shape[-1])
-    column_extent = tables["column_extent"]
     widths_i = [int(w) for w in widths]
     shapes = ((n, "complex128"),) * 3
     key = (mesh_xy, "batch", slots, F, shapes)
@@ -1341,25 +1401,31 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     return host_tree(program(*args))
 
 
-@lru_cache(maxsize=None)
-def _store_pole_rows_kernel(mesh_xy, blocks, width: int):
+@lru_cache(maxsize=64)
+def _store_pole_rows_kernel(mesh_xy, n_blocks: int, width: int):
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     w = int(width)
-    blks = tuple((int(r), int(k)) for r, k in blocks)
+    del n_blocks
 
-    def join_pole_rows(permutation, poles, active):
+    def join_pole_rows(full_perm, keep_cols, poles, active):
         # A local reciprocal factor can be narrower than its mesh-aligned
-        # writer block. Pad from the actual pole row, as face_rows does for b.
-        rows = [p[:r, :k] for p, (r, k) in zip(poles, blks)]
+        # writer block. Resize each block to ``w`` with inert 1.0 padding, gather
+        # selected rows via ``full_perm``, and mask columns >= ``keep_cols`` to 1.0
+        # so per-round (r, k) shifts never recompile this kernel.
         rows = [
-            row if row.shape[-1] == w
-            else jnp.pad(row, ((0, 0), (0, w - row.shape[-1])), constant_values=1.0)
-            for row in rows
+            p[:, :w] if p.shape[-1] >= w
+            else jnp.pad(p, ((0, 0), (0, w - p.shape[-1])), constant_values=1.0)
+            for p in poles
         ]
-        counts = [a[:r].sum(axis=-1, dtype=jnp.int64) for a, (r, _) in zip(active, blks)]
-        return jnp.concatenate(rows)[permutation], jnp.concatenate(counts)[permutation]
+        gathered = jnp.concatenate(rows, axis=0)[full_perm]
+        mask = jnp.arange(w, dtype=jnp.int32)[None, :] < keep_cols[:, None]
+        gathered = jnp.where(mask, gathered, jnp.asarray(1.0, dtype=gathered.dtype))
+        counts = jnp.concatenate(
+            [a.sum(axis=-1, dtype=jnp.int64) for a in active], axis=0
+        )[full_perm]
+        return gathered, counts
     rep = NamedSharding(mesh_xy, P())
     return jax.jit(join_pole_rows, out_shardings=(rep, rep))
 
@@ -1369,20 +1435,39 @@ def store_pole_rows(mesh_xy, blocks, width, order):
     device from each round's sorted pole rows and active flags: round i keeps
     ``blocks[i] = (real, keep)`` rows and columns, padded to ``width`` with 1.0 (the store's
     inert pole), its counts the active flags summed per row, then the parents are put in
-    canonical ``order`` (a dynamic traced permutation so every ordering of the same length
-    shares ONE compiled executable): the host join of the same rows and the host
-    ``active.sum(axis=-1)``, value for value."""
+    canonical ``order`` (a dynamic traced permutation + traced keep mask so every ordering
+    and per-round ``(real, keep)`` table of the same block count and width shares ONE
+    compiled executable): the host join of the same rows and the host ``active.sum(axis=-1)``,
+    value for value."""
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import device_put_process_local_cached
 
     blks = tuple((int(r), int(k)) for r, k in blocks)
-    kernel = _store_pole_rows_kernel(mesh_xy, blks, int(width))
+    kernel = _store_pole_rows_kernel(mesh_xy, len(blks), int(width))
     perm_np = np.asarray(tuple(int(i) for i in order), dtype=np.int32)
     rep = NamedSharding(mesh_xy, P())
 
     def _join(poles, active):
-        return kernel(device_put_process_local_cached(perm_np, rep), poles, active)
+        row_to_full = []
+        row_to_keep = []
+        full_off = 0
+        for p, (r_i, k_i) in zip(poles, blks):
+            n_p = int(p.shape[0])
+            eff_r = min(max(0, r_i), n_p)
+            if eff_r > 0:
+                row_to_full.append(np.arange(full_off, full_off + eff_r, dtype=np.int32))
+                row_to_keep.append(np.full(eff_r, max(0, k_i), dtype=np.int32))
+            full_off += n_p
+        map_full = np.concatenate(row_to_full) if row_to_full else np.empty(0, dtype=np.int32)
+        map_keep = np.concatenate(row_to_keep) if row_to_keep else np.empty(0, dtype=np.int32)
+        full_perm = np.ascontiguousarray(map_full[perm_np], dtype=np.int32)
+        keep_cols = np.ascontiguousarray(map_keep[perm_np], dtype=np.int32)
+        return kernel(
+            device_put_process_local_cached(full_perm, rep),
+            device_put_process_local_cached(keep_cols, rep),
+            poles, active,
+        )
     return _join
 
 

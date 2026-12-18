@@ -271,7 +271,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             )
         from gw.tangential_recipe import (
             build_construction_row, charge4_gates, construction_receipt,
-            shared_real_pole_gates_v1_r3b as gates,
+            shared_real_pole_gates_v1_r3b,
             shared_real_pole_gates_ordered_v1,
         )
         from common.units import RYD_TO_EV
@@ -291,6 +291,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             gates = charge4_gates(ordered)
         elif ordered:
             gates = shared_real_pole_gates_ordered_v1
+        else:
+            gates = shared_real_pole_gates_v1_r3b
         from gw.tangential_recipe import table_hash
         if recipe["gate_hash"] != table_hash(gates):
             raise ValueError("GATE tangential_representation: recipe gate table differs from charge carrier")
@@ -493,8 +495,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         read_spec = batch_spec if execution == 'local' else None
         kernels = _round_kernels(mesh_xy, 'batch' if execution == 'local' else 'face')
         to_batch = face_to_batch_reshard(mesh_xy)
-    # Overlap Round-0 direction-selection XLA compiles (both N < 4096 dense eigh
-    # and N >= 4096 subspace eigh) with RoundReader HDF5 opens and scratch reads.
+    # Overlap Round-0 direction-selection XLA compiles (both N < 1024 dense eigh
+    # and N >= 1024 subspace eigh) with RoundReader HDF5 opens and scratch reads.
     if rounds and execution == 'local':
         from gw.tangential_directions import precompile_constructor_entry_ahead
         precompile_constructor_entry_ahead(
