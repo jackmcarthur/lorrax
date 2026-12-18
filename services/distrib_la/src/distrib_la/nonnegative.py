@@ -442,10 +442,8 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
         fn = _fused_program(mesh, n, n_logical, None, False, use_local=True)
         agree_local = (linear is not None and linear.backend == "one_device")
         run, price = _lower(fn, operands, mesh, label, linear=linear, agree=agree_local)
-        if use_local or linear is None:
-            memory.admit(label, [("local_fused", price)], room)
-            return run
-        held = {linear.backend: run}
+        route_name = "local_fused" if (use_local or linear is None) else linear.backend
+        held = {route_name: run}
 
         def backup():
             backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
@@ -458,7 +456,7 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
             held["distributed face"] = other_run
             return other_price
 
-        routes = [(linear.backend, price), ("distributed face", backup)]
+        routes = [(route_name, price), ("distributed face", backup)]
         if price.bytes() > room:
             routes = [("distributed face", backup())]
         chosen = memory.admit(label, routes, room)
