@@ -1155,7 +1155,7 @@ def test_parallel_transport_zero_readbacks_and_parity(tmp_path):
         # ZERO readbacks of any dataset from pt_fast.h5, and ZERO mode='r' reopens!
         assert read_datasets == [], f"unexpected PT readbacks: {read_datasets}"
         assert "r" not in open_modes, f"unexpected mode='r' reopen: {open_modes}"
-        assert open_modes == ["w", "a", "a"], f"expected [init w, links+conn a, val a], got {open_modes}"
+        assert open_modes == ["w", "a"], f"expected [init w, links+conn+val a], got {open_modes}"
 
         # 2. Reference disk-readback path (no preloads, forced links readback).
         ref_path = tmp_path / "pt_ref.h5"

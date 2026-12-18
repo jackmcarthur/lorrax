@@ -705,6 +705,7 @@ def _run_do_preprocessing_if_needed(
                     mesh=mesh_xy,
                     components=_ob_union,
                     with_hall=("hall" in _ob_union),
+                    pt_explicit=False,
                     sys_dim=int(config.sys_dim),
                     log_fn=print0,
                 )
@@ -1891,6 +1892,7 @@ def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, 
         band_stop=band_slices.b3,
         nspinor=int(wfn.nspinor),
         kpoints_full_crys=wfn.kvecs(),
+        mesh=mesh_xy,
         print_fn=print0,
     )
     kin_ion = load_kin_ion_submatrix(

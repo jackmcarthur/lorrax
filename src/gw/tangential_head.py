@@ -387,6 +387,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                     "b_p_sha256": _array_sha256(scalar.get("B_p")),
                 },
             },
+            mesh=mesh_xy,
         )
         head=dict(scalar,identity=handle['identity'],body_digest=handle['digest'],
                   head_digest=_head_art['digest'])
@@ -724,6 +725,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 "b_p_sha256": _array_sha256(head.get("B_p")),
             },
         },
+        mesh=mesh_xy,
     )
     head.update(
         identity=handle["identity"],

@@ -263,7 +263,7 @@ def _dipole_window_from_params(params, wfn) -> tuple[int, int, int]:
     return (int(params["nval"]), int(params["ncond"]), int(params["nband"]))
 
 
-def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
+def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn, mesh=None) -> None:
     """Authenticate ``dipole.h5`` unconditionally against THIS DFT WFN, band window, and velocity operator.
 
     Closes P0-10: routes through :func:`file_io.dipole.authenticate_dipole_h5`
@@ -289,7 +289,8 @@ def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
     bad = dipole_operator_mismatches(
         dipole_path, hubbard=hubbard,
         bispinor=params.get("_charge_bispinor"),
-        bispinor_run=bool(params.get("_bispinor_run", False)), **operator)
+        bispinor_run=bool(params.get("_bispinor_run", False)),
+        mesh=mesh, **operator)
     if bad:
         detail = "; ".join(f"{k}: file={got!r} run={want!r}"
                            for k, got, want in bad)
@@ -312,12 +313,14 @@ def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
         expected_bispinor=params.get("_charge_bispinor"),
         expected_nspinor=int(getattr(wfn, "nspinor", 0) or 0) or None,
         require_vnl=True,
+        mesh=mesh,
         where="gw.head_correction dipole",
     )
     if sanity.sanity_enabled():
         check_dipole_provenance(
             dipole_path, wfn=wfn, nval=nval, ncond=ncond, nband=nband,
-            bispinor=params.get("_charge_bispinor"), print_fn=print_fn, **operator)
+            bispinor=params.get("_charge_bispinor"), print_fn=print_fn,
+            mesh=mesh, **operator)
 
 
 def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> HeadSample:
@@ -573,14 +576,14 @@ def build_S_cart_omega(wfn, sym, meta, params, dipole_path, omega,
         v_cvk, dE_cv = read_dipole_cv_block(
             dipole_path, nelec=nelec, mesh=mesh, wfn_path=wfn.path)
     nk_file = int(v_cvk.shape[1])
-    nb = int(read_dipole_metadata(dipole_path)["stored_bands"])
+    nb = int(read_dipole_metadata(dipole_path, mesh=mesh)["stored_bands"])
     with _tmg.section("head.checks"):
         _check_dipole_coverage(
             dipole_path, nb_file=nb, nk_file=nk_file,
             nk_run=nk_tot, nb_run=int(getattr(meta, "nb_sigma", 0) or 0),
             nelec=nelec, print_fn=print_fn)
         _check_dipole_provenance(dipole_path, params=params or {}, wfn=wfn,
-                                 print_fn=print_fn)
+                                 print_fn=print_fn, mesh=mesh)
     omega_grid = jnp.asarray([complex(omega)], dtype=jnp.complex128)
     with _tmg.section("head.S_omega"):
         S_cart_omega = compute_S_omega_cv(

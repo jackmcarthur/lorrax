@@ -647,7 +647,7 @@ def _validate_head_artifact_provenance(
     cannot drift and no loader opens the HDF5 file twice.
     """
     from common.four_current_model import resolve_four_current_representation
-    from common.parallel_transport import wfn_fingerprint
+    from common.parallel_transport import wfn_fingerprint_collective
     from file_io.parallel_transport import (
         HUBBARD_PROVENANCE_ATTR,
         SCHEMA_VERSION,
@@ -771,7 +771,7 @@ def _validate_head_artifact_provenance(
         refusals.append(f"kgrid={tuple(kgrid)} != current {tuple(expected_kgrid)}")
     if not np.allclose(reciprocal, expected_reciprocal, rtol=0.0, atol=1.0e-13):
         refusals.append("Cartesian reciprocal lattice differs from the current WFN")
-    if fingerprint != wfn_fingerprint(wfn):
+    if fingerprint != wfn_fingerprint_collective(wfn, mesh=getattr(io, "mesh", None)):
         refusals.append(
             "WFN fingerprint differs (parallel-transport data are stale "
             "or were generated from another DFT solution)"
@@ -7220,7 +7220,7 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
         return mesh_source
     path = name if os.path.isabs(name) else os.path.join(
         getattr(config, "input_dir", "") or input_dir, name)
-    from common.parallel_transport import wfn_fingerprint
+    from common.parallel_transport import wfn_fingerprint_collective
     from file_io.restart_bundle import (
         check_dipole_provenance, dipole_operator_mismatches,
         read_dipole_metadata)
@@ -7233,7 +7233,7 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
             config, wfn=dense_wfn, fallback_dir=os.path.dirname(os.path.abspath(path)),
             caller="head_dense_file")
         bad = [f"{k}: file={g!r} deck={w!r}" for k, g, w in dipole_operator_mismatches(
-            path, hubbard=hubbard, **velocity)]
+            path, hubbard=hubbard, mesh=mesh, **velocity)]
         for label, got, want in (
                 ("prov_bispinor", attrs.get("prov_bispinor"),
                  representation.scalar_head_bispinor),
@@ -7278,7 +7278,8 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
                 f"{text(attrs['prov_wfn_file'])!r})\n"
                 "  want: dipole.h5 regenerated from that WFN\n"
                 "  why:  the dense head must sum the transitions of one DFT solution")
-        if wfn_fingerprint(dense_wfn) == wfn_fingerprint(wfn):
+        if (wfn_fingerprint_collective(dense_wfn, mesh=mesh)
+                == wfn_fingerprint_collective(wfn, mesh=mesh)):
             return dataclasses.replace(mesh_source, velocity_path=path)
         from file_io.dipole import require_dipole_bands
         nb_file = int(attrs["prov_nb_written"])
