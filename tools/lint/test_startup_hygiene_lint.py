@@ -119,7 +119,6 @@ _LEGACY_PROCESS_ALLGATHER_RATCHET: dict[str, int] = {
     "src/centroid/sketch_select.py": 2,
     "src/gw/minimax_screening.py": 1,
     "src/gw/mixed_basis_pair_convolution.py": 1,
-    "src/gw/response_bank.py": 1,
     "src/gw/tangential_sectors.py": 2,
 }
 

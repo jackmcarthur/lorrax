@@ -51,7 +51,6 @@ _LEGACY_RAW_ID_CACHE_KEY_RATCHET: dict[str, int] = {
     "src/gw/ppm_tau_kernel.py": 1,    # _sigma_kij_kernel_cache (id(mesh_xy))
     "src/gw/qsgw_head.py": 19,        # _KERNEL_CACHE (id(mesh) in jit closures)
     "src/gw/qsgw_utils.py": 3,        # _ADD_BAND_DIAG* / _QSGW_BUILD_KERNEL_CACHE
-    "src/gw/response_bank.py": 1,     # _STREAM_KERNELS (id(parent) in jit closure)
     "src/gw/sc_iteration.py": 4,      # _DIAG_HAMILTONIAN / _KSHARD_EIGH / _SIGMA_OMEGA / _EXACT_DIAG
     "src/gw/v_q_g_flat.py": 2,        # _Q_TILE / _Q0_ONE_LEG (_HEAD_UNFOLD_CACHE raw id() removed W31-A)
     "src/gw/wavefunction_bundle.py": 1,  # _FACE_ROTATE_CACHE (id(mesh))
