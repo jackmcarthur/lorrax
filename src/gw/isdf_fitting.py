@@ -270,7 +270,7 @@ def _fit_mubatch(
     """
     from isdf import zeta_mubatch as zmb
     from common.wfn_transforms import psi_cylinder_tables
-    from runtime.padding import mesh_divisor, pad_to_axis, padded_axis
+    from runtime.padding import mesh_divisor, padded_axis
 
     P_ = int(mesh_divisor(mesh_xy))
     nk = int(meta.nk_tot)
@@ -454,7 +454,7 @@ def _fit_mubatch(
     def launch_args(beta, mb):
         slots = mb.mu[beta].astype(np.int32)
         live = (slots >= 0).astype(np.float64)
-        lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+        lt = tuple(_device_put_process_local(a, rank_sh)
                    for a in (mb.left_perm[beta], mb.left_L[beta]))
         if _use_psi_face:
             face_slots = (
@@ -699,7 +699,7 @@ def _fit_mubatch(
             if use_host_psi:
                 slots = mb.mu[beta].astype(np.int32)
                 live = (slots >= 0).astype(np.float64)
-                lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+                lt = tuple(_device_put_process_local(a, rank_sh)
                            for a in (mb.left_perm[beta], mb.left_L[beta]))
                 if _use_psi_face:
                     face_slots = (
@@ -1096,10 +1096,129 @@ def _estimate_live_host_bytes_for_cct(
     return total
 
 
-def _release_fit_channels_and_zstores(channels, precomputed_zstores) -> None:
-    """Best-effort error-unwind cleanup of fitted channels and precomputed ZStores."""
+def _drain_precompiled_futures(precompiled: dict | None) -> None:
+    """Cancel and wait on any unconsumed ``compile_ahead`` futures."""
+    if not isinstance(precompiled, dict) or not precompiled:
+        return
+    pending = []
+    for entry in list(precompiled.values()):
+        fut = entry[-1] if isinstance(entry, tuple) and entry else None
+        if fut is not None and hasattr(fut, "cancel"):
+            try:
+                if not fut.cancel():
+                    pending.append(fut)
+            except BaseException as exc:
+                log.debug("error unwind: precompiled future.cancel() failed: %s", exc)
+    precompiled.clear()
+    if pending:
+        from concurrent.futures import wait as _wait_futs
+        try:
+            _wait_futs(pending)
+        except BaseException as exc:
+            log.debug("error unwind: waiting on precompiled futures failed: %s", exc)
+
+
+def _release_spilled_parent_psi_on_error(parent_psi_obj, *, spilled: bool) -> None:
+    """Release spilled host shards (or restored device ``psi_G`` owned by spill) on error."""
+    if parent_psi_obj is None:
+        return
+    if not (spilled or hasattr(parent_psi_obj, "restore")):
+        return
     from common.collectives import release_host_spill
 
+    if hasattr(parent_psi_obj, "release"):
+        try:
+            parent_psi_obj.release()
+        except BaseException as exc:
+            log.debug("error unwind: parent_psi.release() failed: %s", exc)
+    sp = getattr(parent_psi_obj, "_spill", None)
+    if sp is not None:
+        try:
+            release_host_spill(sp)
+        except BaseException as exc:
+            log.debug("error unwind: release_host_spill(parent_psi._spill) failed: %s", exc)
+        try:
+            parent_psi_obj._spill = None
+        except AttributeError:
+            pass
+    if spilled:
+        psi_g = getattr(parent_psi_obj, "psi_G", None)
+        if psi_g is not None:
+            try:
+                release_host_spill(psi_g)
+            except BaseException as exc:
+                log.debug("error unwind: release_host_spill(parent_psi.psi_G) failed: %s", exc)
+
+
+def _release_tier3_slab(buf, *, keep=()) -> None:
+    """Release a Tier-3 slab (host tile dict, device ``jax.Array``, or nested tuple/list).
+
+    Guards against deleting already-deleted arrays, JAX tracers, duplicate references,
+    or any object explicitly listed in ``keep`` (aliasing guard).
+    """
+    if buf is None:
+        return
+    keep_ids: set[int] = set()
+
+    def _collect_keep(obj) -> None:
+        if obj is None or id(obj) in keep_ids:
+            return
+        keep_ids.add(id(obj))
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _collect_keep(v)
+        elif isinstance(obj, (tuple, list)):
+            for v in obj:
+                _collect_keep(v)
+
+    for k in keep:
+        _collect_keep(k)
+
+    seen: set[int] = set()
+
+    def _walk(obj) -> None:
+        if obj is None or id(obj) in seen or id(obj) in keep_ids:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, dict):
+            vals = list(obj.values())
+            obj.clear()
+            for v in vals:
+                _walk(v)
+            return
+        if isinstance(obj, (tuple, list)):
+            for v in obj:
+                _walk(v)
+            return
+        if isinstance(obj, jax.core.Tracer):
+            return
+        if hasattr(obj, "delete") and callable(obj.delete):
+            is_del = getattr(obj, "is_deleted", None)
+            if callable(is_del):
+                if not is_del():
+                    obj.delete()
+            else:
+                obj.delete()
+
+    _walk(buf)
+
+
+def _release_fit_channels_and_zstores(
+    channels,
+    precomputed_zstores,
+    *,
+    precompiled_route_g: dict | None = None,
+    parent_psi=None,
+    parent_psi_for_fit=None,
+    parent_psi_spilled: bool = False,
+) -> None:
+    """Best-effort error-unwind cleanup of fitted channels, ZStores, spilled parent_psi, and futures."""
+    from common.collectives import release_host_spill
+
+    _drain_precompiled_futures(precompiled_route_g)
+    _release_spilled_parent_psi_on_error(parent_psi, spilled=parent_psi_spilled)
+    if parent_psi_for_fit is not None and parent_psi_for_fit is not parent_psi:
+        _release_spilled_parent_psi_on_error(parent_psi_for_fit, spilled=parent_psi_spilled)
     for ch in channels or ():
         try:
             release_host_spill(getattr(ch, "L_q", None))
@@ -1538,135 +1657,141 @@ def fit_zeta_to_h5(
         _fut_pre = _compile_ahead(_kern_pre, *_abs_args)
         _precompiled_route_g[(int(_c_plan_pre), int(_n_blk_pre))] = (
             _mb_pre, _c_out_pre, _n_blk_pre, _kern_args_pre, _kern_pre, _fut_pre)
-    if vertices == (0,):
-        from .v_q_g_flat import (
-            _resolve_ibz_q_list, _one_leg_columns, _head_slot_table, _head_shell)
-        _ibz_pre = _resolve_ibz_q_list(
-            sym=sym, centroid_indices=_cent_idx_np,
-            kgrid=kgrid, lattice=meta.mu_basis.lattice, context="V_q g-flat precompile")
-        _, _qf_pre, _, _rows_pre, _, _, _red_pre = _ibz_pre
-        _one_leg_pre = (
-            _one_leg_columns(
-                _gflat_gvec_components, sym=sym, sym_idx=_rows_pre,
-                q_irr_frac=q_irr_frac, kgrid=kgrid, fft_grid=meta.fft_grid)[0]
-            if (_red_pre and write_ibz_only) else None)
-        _bvec_pre = CoulombGeometry.from_wfn(wfn).bvec
-        _head_pre = (
-            _head_slot_table(
-                q_irr_frac, _gflat_gvec_components, sys_dim=int(meta.sys_dim),
-                bvec=_bvec_pre,
-                cell_volume=meta.cell_volume,
-                bdot=(np.asarray(wfn.bdot, dtype=np.float64)
-                      if int(meta.sys_dim) == 0 else None),
-                fft_grid=meta.fft_grid,
-                bare_coulomb_cutoff_ry=float(zeta_cutoff_ry)).sel
-            if int(meta.sys_dim) == 3 else None)
-        from .lr_channels import lr_channel_slots, slab_vq_lr_gset, slab_vq_lr_slots
-        _lr_pre = (
-            lr_channel_slots(
-                q_irr_frac, _gflat_gvec_components,
-                bvec=_bvec_pre, sys_dim=int(meta.sys_dim),
-                ngk_per_q=_gflat_ngk_per_q, strict=False)[0]
-            if int(meta.sys_dim) in (2, 3) else None)
-        _vq_lr_pre = None
-        if int(meta.sys_dim) == 2:
-            _irr_pre = _ibz_pre[2]
-            _perm_pre = _ibz_pre[4]
-            _sym_idx_pre = _rows_pre
-            _q_full_pre = None
-            if _red_pre and _perm_pre is not None:
-                from .qgrid_symmetry import qgrid_trs_policy_for
-                from symmetry_maps import bgw_integer_q_to_fractional
-                _pol_pre = qgrid_trs_policy_for(
-                    sym=sym, irr_idx_q=_irr_pre, sym_idx_q=_rows_pre,
-                    kgrid=tuple(kgrid), n_sym_spatial=len(_perm_pre) // 2,
-                    context="V_q g-flat precompile vq_lr")
-                _sym_idx_pre = _pol_pre.unfold_sym_idx
-                _nkx, _nky, _nkz = (int(x) for x in kgrid)
-                _q_full_pre = bgw_integer_q_to_fractional(
-                    np.array(
-                        [(qx, qy, qz) for qx in range(_nkx)
-                         for qy in range(_nky) for qz in range(_nkz)],
-                        dtype=np.int32,
-                    ),
-                    kgrid,
+    try:
+        if vertices == (0,):
+            from .v_q_g_flat import (
+                _resolve_ibz_q_list, _one_leg_columns, _head_slot_table, _head_shell)
+            _ibz_pre = _resolve_ibz_q_list(
+                sym=sym, centroid_indices=_cent_idx_np,
+                kgrid=kgrid, lattice=meta.mu_basis.lattice, context="V_q g-flat precompile")
+            _, _qf_pre, _, _rows_pre, _, _, _red_pre = _ibz_pre
+            _one_leg_pre = (
+                _one_leg_columns(
+                    _gflat_gvec_components, sym=sym, sym_idx=_rows_pre,
+                    q_irr_frac=q_irr_frac, kgrid=kgrid, fft_grid=meta.fft_grid)[0]
+                if (_red_pre and write_ibz_only) else None)
+            _bvec_pre = CoulombGeometry.from_wfn(wfn).bvec
+            _head_pre = (
+                _head_slot_table(
+                    q_irr_frac, _gflat_gvec_components, sys_dim=int(meta.sys_dim),
+                    bvec=_bvec_pre,
+                    cell_volume=meta.cell_volume,
+                    bdot=(np.asarray(wfn.bdot, dtype=np.float64)
+                          if int(meta.sys_dim) == 0 else None),
+                    fft_grid=meta.fft_grid,
+                    bare_coulomb_cutoff_ry=float(zeta_cutoff_ry)).sel
+                if int(meta.sys_dim) == 3 else None)
+            from .lr_channels import lr_channel_slots, slab_vq_lr_gset, slab_vq_lr_slots
+            _lr_pre = (
+                lr_channel_slots(
+                    q_irr_frac, _gflat_gvec_components,
+                    bvec=_bvec_pre, sys_dim=int(meta.sys_dim),
+                    ngk_per_q=_gflat_ngk_per_q, strict=False)[0]
+                if int(meta.sys_dim) in (2, 3) else None)
+            _vq_lr_pre = None
+            if int(meta.sys_dim) == 2:
+                _irr_pre = _ibz_pre[2]
+                _perm_pre = _ibz_pre[4]
+                _sym_idx_pre = _rows_pre
+                _q_full_pre = None
+                if _red_pre and _perm_pre is not None:
+                    from .qgrid_symmetry import qgrid_trs_policy_for
+                    from symmetry_maps import bgw_integer_q_to_fractional
+                    _pol_pre = qgrid_trs_policy_for(
+                        sym=sym, irr_idx_q=_irr_pre, sym_idx_q=_rows_pre,
+                        kgrid=tuple(kgrid), n_sym_spatial=len(_perm_pre) // 2,
+                        context="V_q g-flat precompile vq_lr")
+                    _sym_idx_pre = _pol_pre.unfold_sym_idx
+                    _nkx, _nky, _nkz = (int(x) for x in kgrid)
+                    _q_full_pre = bgw_integer_q_to_fractional(
+                        np.array(
+                            [(qx, qy, qz) for qx in range(_nkx)
+                             for qy in range(_nky) for qz in range(_nkz)],
+                            dtype=np.int32,
+                        ),
+                        kgrid,
+                    )
+                _g_vq_pre, _ = slab_vq_lr_gset(
+                    _bvec_pre,
+                    q_irr_frac=(q_irr_frac if _red_pre else None),
+                    q_full_frac=_q_full_pre,
+                    irr_idx=(_irr_pre if _red_pre else None),
+                    sym_idx=(_sym_idx_pre if _red_pre else None),
+                    sym_matrices=(getattr(sym, "sym_matrices", None) if _red_pre else None),
+                    n_sym_spatial=(len(_perm_pre) // 2 if (_red_pre and _perm_pre is not None) else None),
                 )
-            _g_vq_pre, _ = slab_vq_lr_gset(
-                _bvec_pre,
-                q_irr_frac=(q_irr_frac if _red_pre else None),
-                q_full_frac=_q_full_pre,
-                irr_idx=(_irr_pre if _red_pre else None),
-                sym_idx=(_sym_idx_pre if _red_pre else None),
-                sym_matrices=(getattr(sym, "sym_matrices", None) if _red_pre else None),
-                n_sym_spatial=(len(_perm_pre) // 2 if (_red_pre and _perm_pre is not None) else None),
-            )
-            _vq_lr_pre = slab_vq_lr_slots(
-                _gflat_gvec_components, _g_vq_pre, ngk_per_q=_gflat_ngk_per_q)
-        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre, _vq_lr_pre).shape[1])
+                _vq_lr_pre = slab_vq_lr_slots(
+                    _gflat_gvec_components, _g_vq_pre, ngk_per_q=_gflat_ngk_per_q)
+            _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre, _vq_lr_pre).shape[1])
+    except BaseException:
+        _release_fit_channels_and_zstores(
+            (), precomputed_zstores, precompiled_route_g=_precompiled_route_g,
+        )
+        raise
 
     _parent_psi_spilled = False
-    _is_cpu_mesh = all(
-        getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
-    )
-    _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    _P_sp = max(1, _px_sp * _py_sp)
-    _faces_bytes = float(
-        (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
-        + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
-    ) / _P_sp
-    # Compute charge-channel CCT host-staging ONCE before deciding parent_psi.psi_G
-    # spill so _cct_factor_peak_bytes, fit_zeta_to_h5, precompile_cct_ahead, and
-    # memory_plan.py all use the exact same b_host_staged decision.
-    _c_host_staged_charge = bool(
-        0 in vertices
-        and should_stage_charge_cct_host(
-            mesh_xy,
-            n_q_disk=n_q_disk,
-            n_rmu_padded=n_rmu_padded,
-            faces_bytes=_faces_bytes,
-            mubatch_plan=mubatch_plan,
-        )
-    )
-    if (not _is_cpu_mesh
-            and precomputed_zstores is None
-            and parent_psi is not None
-            and getattr(parent_psi, "psi_G", None) is not None):
-        from .gw_init import should_spill_parent_psi_during_cct, spill_parent_psi_g
-        _psi_g_bytes = float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / _P_sp
-        _cct_factor_bytes = _cct_factor_peak_bytes(
-            n_q_disk,
-            n_rmu_padded,
-            _px_sp,
-            _py_sp,
-            vertices,
-            b_host_staged=_c_host_staged_charge,
-        )
-        if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
-            _sp_budget = float(mubatch_plan.budget_bytes)
-        else:
-            from common.gpu_utils import device_budget_bytes
-            _sp_budget = float(device_budget_bytes())
-        _mesh_plat = getattr(mesh_xy.local_devices[0], "platform", None)
-        if should_spill_parent_psi_during_cct(
-                _psi_g_bytes, _cct_factor_bytes, _faces_bytes, _sp_budget,
-                backend=_mesh_plat):
-            log.info(
-                f"  [ISDF spill] spilling parent_psi.psi_G ({_psi_g_bytes / 1e9:.2f} GB/rank) "
-                f"to host across zeta_fit.CCT + cholesky (psi_G + CCT/factor + faces = "
-                f"{(_psi_g_bytes + _cct_factor_bytes + _faces_bytes) / 1e9:.2f} GB/rank > "
-                f"0.75 * {_sp_budget / 1e9:.2f} GB/rank)"
-            )
-            parent_psi = spill_parent_psi_g(parent_psi)
-            _parent_psi_spilled = True
-
-    from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
-    _fit_stage_plan = _ensure_stage_plan(
-        "isdf.fit_zeta", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
-    )
-
+    _parent_psi_for_fit = None
     channels = []
     _charge_rank = None
     try:
+        _is_cpu_mesh = all(
+            getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
+        )
+        _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+        _P_sp = max(1, _px_sp * _py_sp)
+        _faces_bytes = float(
+            (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
+            + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
+        ) / _P_sp
+        # Compute charge-channel CCT host-staging ONCE before deciding parent_psi.psi_G
+        # spill so _cct_factor_peak_bytes, fit_zeta_to_h5, precompile_cct_ahead, and
+        # memory_plan.py all use the exact same b_host_staged decision.
+        _c_host_staged_charge = bool(
+            0 in vertices
+            and should_stage_charge_cct_host(
+                mesh_xy,
+                n_q_disk=n_q_disk,
+                n_rmu_padded=n_rmu_padded,
+                faces_bytes=_faces_bytes,
+                mubatch_plan=mubatch_plan,
+            )
+        )
+        if (not _is_cpu_mesh
+                and precomputed_zstores is None
+                and parent_psi is not None
+                and getattr(parent_psi, "psi_G", None) is not None):
+            from .gw_init import should_spill_parent_psi_during_cct, spill_parent_psi_g
+            _psi_g_bytes = float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / _P_sp
+            _cct_factor_bytes = _cct_factor_peak_bytes(
+                n_q_disk,
+                n_rmu_padded,
+                _px_sp,
+                _py_sp,
+                vertices,
+                b_host_staged=_c_host_staged_charge,
+            )
+            if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
+                _sp_budget = float(mubatch_plan.budget_bytes)
+            else:
+                from common.gpu_utils import device_budget_bytes
+                _sp_budget = float(device_budget_bytes())
+            _mesh_plat = getattr(mesh_xy.local_devices[0], "platform", None)
+            if should_spill_parent_psi_during_cct(
+                    _psi_g_bytes, _cct_factor_bytes, _faces_bytes, _sp_budget,
+                    backend=_mesh_plat):
+                log.info(
+                    f"  [ISDF spill] spilling parent_psi.psi_G ({_psi_g_bytes / 1e9:.2f} GB/rank) "
+                    f"to host across zeta_fit.CCT + cholesky (psi_G + CCT/factor + faces = "
+                    f"{(_psi_g_bytes + _cct_factor_bytes + _faces_bytes) / 1e9:.2f} GB/rank > "
+                    f"0.75 * {_sp_budget / 1e9:.2f} GB/rank)"
+                )
+                parent_psi = spill_parent_psi_g(parent_psi)
+                _parent_psi_spilled = True
+
+        from common.stage_plan import ensure_stage_plan as _ensure_stage_plan
+        _fit_stage_plan = _ensure_stage_plan(
+            "isdf.fit_zeta", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
+        )
         for v in vertices:
             with timing.section("zeta_fit.CCT"):
                 # γ̃^{μ_L} on both endpoints after the typed unfold: C_q is the
@@ -2030,10 +2155,19 @@ def fit_zeta_to_h5(
             precomputed_zstores=precomputed_zstores,
             psi_nmu_parent=psi_nmu_parent,
             stage_plan=_mubatch_stage_plan)
-        del _parent_psi_for_fit
+        _parent_psi_for_fit = None
     except BaseException:
-        _release_fit_channels_and_zstores(channels, precomputed_zstores)
+        _release_fit_channels_and_zstores(
+            channels,
+            precomputed_zstores,
+            precompiled_route_g=_precompiled_route_g,
+            parent_psi=parent_psi,
+            parent_psi_for_fit=_parent_psi_for_fit,
+            parent_psi_spilled=_parent_psi_spilled,
+        )
         raise
+    finally:
+        _drain_precompiled_futures(_precompiled_route_g)
     # ``isdf_header/zeta_is_done`` is the file's own claim that the writer
     # finished.
     for ch in channels:
@@ -2048,8 +2182,8 @@ def fit_zeta_to_h5(
     try:
         _st = jax.local_devices()[0].memory_stats() or {}
         _track_peak_mb = int(_st.get("peak_bytes_in_use", 0) or 0)
-    except Exception:
-        pass
+    except (AttributeError, IndexError, NotImplementedError, RuntimeError, TypeError, ValueError) as _mem_exc:
+        log.debug("fit_zeta_to_h5: device memory_stats() unavailable: %s", _mem_exc)
     log.debug(f"  Zeta output μ_L={list(vertices)} (n_q_disk={n_q_disk}, "
              f"n_rmu={n_rmu}); μ-batch fit {time.perf_counter() - t_mb0:.1f}s, "
              f"device peak {_track_peak_mb / 1e9:.2f} GB")
@@ -2501,7 +2635,7 @@ class _Tier3ChannelRunner:
         slots = self.mb.mu[beta].astype(np.int32)
         live = (slots >= 0).astype(np.float64)
         lt = tuple(
-            jax.make_array_from_callback(a.shape, self.rank_sh, lambda i, a=a: a[i])
+            _device_put_process_local(a, self.rank_sh)
             for a in (self.mb.left_perm[beta], self.mb.left_L[beta])
         )
         if self.use_psi_face:
@@ -3141,6 +3275,7 @@ def stream_parent_psi_and_zstores(
                     for arr in buf.values():
                         arr[:, v_i:].fill(0.0)
                 return buf
+            _release_slab(buf)
             return _alloc_slab(nb_slab)
 
         def _start_conj_chunk(raw_dev):
@@ -3228,9 +3363,8 @@ def stream_parent_psi_and_zstores(
                 device_put_process_local_cached(np.int32(src0), rep),
                 device_put_process_local_cached(np.int32(dst0), rep))
 
-        def _release_slab(buf):
-            if is_host_passes and isinstance(buf, dict):
-                buf.clear()
+        def _release_slab(buf, *, keep=()):
+            _release_tier3_slab(buf, keep=keep)
 
         def _bind_live_faces(face_tuple, *, face_b0_l: int, face_b0_r: int = 0) -> None:
             if face_tuple is None:
@@ -3337,42 +3471,11 @@ def stream_parent_psi_and_zstores(
                 for a_idx, (a0, a1) in enumerate(sym_blocks):
                     if a_idx + 1 >= len(sym_blocks):
                         break
-                    pa = load_parent_psi_G(
-                        wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
-                        band_range=(a0, a1), band_chunk=w_chunk,
-                        centroid_indices=None, placement=load_place,
-                        store_conj=is_host_passes,
-                        bispinor=eff_bispinor,
-                        bispinor_lift=eff_lift, k_domain=k_domain,
-                        show_progress=False,
-                        print_fn=lambda *_a, **_k: None,
-                        room_bytes=_t3_room_bytes)
-                    if is_host_passes:
-                        pa_tiles = pa.local_host_tiles(mesh_xy)
-                        want_a = (n_par, int(nb_l_car), ns_load, ngk_l)
-                        if (
-                            (a1 - a0) == int(nb_l_car)
-                            and all(tuple(t.shape) == want_a for t in pa_tiles.values())
-                        ):
-                            psi_a = dict(pa_tiles)
-                            _pa_ht = getattr(pa, "host_tiles", None)
-                            if isinstance(_pa_ht, dict):
-                                _pa_ht.clear()
-                        else:
-                            psi_a = _alloc_slab(nb_l_car)
-                            psi_a = _zero_slab(psi_a, nb_l_car, valid_len=(a1 - a0))
-                            psi_a = _copy_into_slab(psi_a, pa_tiles, 0, 0, a1 - a0)
-                            pa.release()
-                    else:
-                        psi_a = _alloc_slab(nb_l_car)
-                        psi_a = _copy_into_slab(
-                            psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
-                    del pa
-                    for b_idx in range(a_idx + 1, len(sym_blocks)):
-                        b0_, b1_ = sym_blocks[b_idx]
-                        pb = load_parent_psi_G(
+                    psi_a = None
+                    try:
+                        pa = load_parent_psi_G(
                             wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
-                            band_range=(b0_, b1_), band_chunk=w_chunk,
+                            band_range=(a0, a1), band_chunk=w_chunk,
                             centroid_indices=None, placement=load_place,
                             store_conj=is_host_passes,
                             bispinor=eff_bispinor,
@@ -3381,40 +3484,87 @@ def stream_parent_psi_and_zstores(
                             print_fn=lambda *_a, **_k: None,
                             room_bytes=_t3_room_bytes)
                         if is_host_passes:
-                            pb_tiles = pb.local_host_tiles(mesh_xy)
-                            want_b = (n_par, int(nb_r_car), ns_load, ngk_l)
+                            pa_tiles = pa.local_host_tiles(mesh_xy)
+                            want_a = (n_par, int(nb_l_car), ns_load, ngk_l)
                             if (
-                                (b1_ - b0_) == int(nb_r_car)
-                                and all(tuple(t.shape) == want_b for t in pb_tiles.values())
+                                (a1 - a0) == int(nb_l_car)
+                                and all(tuple(t.shape) == want_a for t in pa_tiles.values())
                             ):
-                                psi_b = dict(pb_tiles)
-                                _pb_ht = getattr(pb, "host_tiles", None)
-                                if isinstance(_pb_ht, dict):
-                                    _pb_ht.clear()
+                                psi_a = dict(pa_tiles)
+                                _pa_ht = getattr(pa, "host_tiles", None)
+                                if isinstance(_pa_ht, dict):
+                                    _pa_ht.clear()
                             else:
-                                psi_b = _alloc_slab(nb_r_car)
-                                psi_b = _zero_slab(psi_b, nb_r_car, valid_len=(b1_ - b0_))
-                                psi_b = _copy_into_slab(psi_b, pb_tiles, 0, 0, b1_ - b0_)
-                                pb.release()
+                                psi_a = _alloc_slab(nb_l_car)
+                                psi_a = _zero_slab(psi_a, nb_l_car, valid_len=(a1 - a0))
+                                psi_a = _copy_into_slab(psi_a, pa_tiles, 0, 0, a1 - a0)
+                                pa.release()
                         else:
-                            psi_b = _alloc_slab(nb_r_car)
-                            psi_b = _copy_into_slab(
-                                psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
-                        del pb
-                        _bind_live_faces(
-                            _fin_faces_sym if _fin_faces_sym else None,
-                            face_b0_l=(a0 - b0_read),
-                            face_b0_r=(b0_ - b0_read),
-                        )
-                        for rnr in all_runners:
-                            rnr.run_pass(
-                                l_len=a1 - a0, r_len=b1_ - b0_,
-                                psi_l=psi_a, psi_r=psi_b,
-                                include_l_in_r=0.0, accumulate=True, diag=False,
-                                pass_idx=off_pass_idx, n_passes=n_sym_passes)
-                        off_pass_idx += 1
-                        _release_slab(psi_b)
-                    _release_slab(psi_a)
+                            conj_a = _conj_donate_program(mesh_xy)(pa.psi_G)
+                            try:
+                                psi_a = _alloc_slab(nb_l_car)
+                                psi_a = _copy_into_slab(psi_a, conj_a, 0, 0, a1 - a0)
+                            finally:
+                                _release_slab(conj_a, keep=(psi_a,))
+                                del conj_a
+                        del pa
+                        for b_idx in range(a_idx + 1, len(sym_blocks)):
+                            b0_, b1_ = sym_blocks[b_idx]
+                            psi_b = None
+                            try:
+                                pb = load_parent_psi_G(
+                                    wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                                    band_range=(b0_, b1_), band_chunk=w_chunk,
+                                    centroid_indices=None, placement=load_place,
+                                    store_conj=is_host_passes,
+                                    bispinor=eff_bispinor,
+                                    bispinor_lift=eff_lift, k_domain=k_domain,
+                                    show_progress=False,
+                                    print_fn=lambda *_a, **_k: None,
+                                    room_bytes=_t3_room_bytes)
+                                if is_host_passes:
+                                    pb_tiles = pb.local_host_tiles(mesh_xy)
+                                    want_b = (n_par, int(nb_r_car), ns_load, ngk_l)
+                                    if (
+                                        (b1_ - b0_) == int(nb_r_car)
+                                        and all(tuple(t.shape) == want_b for t in pb_tiles.values())
+                                    ):
+                                        psi_b = dict(pb_tiles)
+                                        _pb_ht = getattr(pb, "host_tiles", None)
+                                        if isinstance(_pb_ht, dict):
+                                            _pb_ht.clear()
+                                    else:
+                                        psi_b = _alloc_slab(nb_r_car)
+                                        psi_b = _zero_slab(psi_b, nb_r_car, valid_len=(b1_ - b0_))
+                                        psi_b = _copy_into_slab(psi_b, pb_tiles, 0, 0, b1_ - b0_)
+                                        pb.release()
+                                else:
+                                    conj_b = _conj_donate_program(mesh_xy)(pb.psi_G)
+                                    try:
+                                        psi_b = _alloc_slab(nb_r_car)
+                                        psi_b = _copy_into_slab(psi_b, conj_b, 0, 0, b1_ - b0_)
+                                    finally:
+                                        _release_slab(conj_b, keep=(psi_b, psi_a))
+                                        del conj_b
+                                del pb
+                                _bind_live_faces(
+                                    _fin_faces_sym if _fin_faces_sym else None,
+                                    face_b0_l=(a0 - b0_read),
+                                    face_b0_r=(b0_ - b0_read),
+                                )
+                                for rnr in all_runners:
+                                    rnr.run_pass(
+                                        l_len=a1 - a0, r_len=b1_ - b0_,
+                                        psi_l=psi_a, psi_r=psi_b,
+                                        include_l_in_r=0.0, accumulate=True, diag=False,
+                                        pass_idx=off_pass_idx, n_passes=n_sym_passes)
+                                off_pass_idx += 1
+                            finally:
+                                _release_slab(psi_b, keep=(psi_a,))
+                                psi_b = None
+                    finally:
+                        _release_slab(psi_a)
+                        psi_a = None
             finally:
                 _discard_pending_g(state.get("pending_g"))
                 state["pending_g"] = None

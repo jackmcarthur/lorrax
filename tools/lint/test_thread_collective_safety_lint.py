@@ -40,7 +40,6 @@ _RULE_3A_RATCHET: dict[str, int] = {}
 _RULE_3B_RATCHET: dict[str, int] = {
     "src/ffi/fft.py": 2,
     "src/file_io/_slab_io_rank.py": 2,
-    "src/gw/ppm_sigma.py": 1,
 }
 
 #: Monotonic legacy ratchet for Rule 3C (0 across repo).

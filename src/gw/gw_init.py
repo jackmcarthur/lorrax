@@ -1959,7 +1959,6 @@ def _plan_transverse_zeta(
     family's parent carrier (``k_unfold_plan``)."""
     _meta_T = zeta_contract.meta_transverse
     _cent_T_idx = zeta_contract.centroids_transverse
-    _transverse_identity = zeta_contract.transverse_identity
     _chunks_T = None
     _write_ibz_only_transverse = zeta_contract.write_ibz_only_transverse
     if cfg.bispinor:
@@ -2235,7 +2234,6 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 	zeta_h5_path = zeta_contract.zeta_h5_path
 	_band_norms = zeta_contract.band_norms
 	_zeta_cutoff = zeta_contract.zeta_cutoff
-	_zeta_vcoul_cutoff = zeta_contract.zeta_vcoul_cutoff
 	_write_ibz_only_charge = zeta_contract.write_ibz_only_charge
 	_reuse_charge = bool(zeta_contract.reuse_charge)
 	_reuse_T = tuple(bool(value) for value in zeta_contract.reuse_transverse)
@@ -2417,6 +2415,79 @@ class _SpilledParentPsiG:
         return ParentPsiG(
             psi_G, None, self.sphere_index, self.kvecs_frac,
             self.band_range, None)
+
+    def release(self) -> None:
+        """Release spilled host shards without restoring to device (idempotent)."""
+        from common.collectives import release_host_spill
+
+        sp = self._spill
+        self._spill = None
+        if sp is not None:
+            release_host_spill(sp)
+
+
+def _unwind_isdf_resources(
+    *,
+    zstores=(),
+    chunk_boxes=(),
+    zeta_path=None,
+    v_tensors=(),
+    context: str = "",
+) -> None:
+    """Idempotently close ZStores/zeta_path and release parent_psi + V_q spills/arrays on error."""
+    from common.collectives import release_host_spill as _rel_spill
+
+    ctx_sfx = f" in {context}" if context else ""
+    seen_zs: set[int] = set()
+
+    def _close_zstore(zs) -> None:
+        if zs is not None and id(zs) not in seen_zs and hasattr(zs, "close"):
+            seen_zs.add(id(zs))
+            try:
+                zs.close()
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: ZStore.close()%s failed: %s", ctx_sfx, _cleanup_exc)
+
+    for zs in zstores:
+        _close_zstore(zs)
+    for box in chunk_boxes:
+        if not isinstance(box, dict):
+            continue
+        zdict = box.get("precomputed_zstores")
+        if isinstance(zdict, dict):
+            for zs in list(zdict.values()):
+                _close_zstore(zs)
+        ppsi = box.get("parent_psi")
+        if ppsi is not None and hasattr(ppsi, "release"):
+            try:
+                ppsi.release()
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: parent_psi.release()%s failed: %s", ctx_sfx, _cleanup_exc)
+    if zeta_path is not None and hasattr(zeta_path, "close"):
+        try:
+            zeta_path.close()
+        except BaseException as _cleanup_exc:
+            log.debug("error unwind: zeta_path.close()%s failed: %s", ctx_sfx, _cleanup_exc)
+    seen_v: set[int] = set()
+    for v_obj in v_tensors:
+        if v_obj is None:
+            continue
+        v_val = getattr(v_obj, "values", v_obj)
+        if v_val is None or id(v_val) in seen_v:
+            continue
+        seen_v.add(id(v_val))
+        try:
+            _rel_spill(v_val)
+        except BaseException as _cleanup_exc:
+            log.debug("error unwind: release_host_spill(V)%s failed: %s", ctx_sfx, _cleanup_exc)
+
+
+def _vq_host_budget_per_device(mesh_xy, *, fraction: float = 0.80) -> float:
+    """Collective host RAM budget per local device matching per-device ``_vq_qm``/``_vq_f``."""
+    from common.gpu_utils import host_bytes_per_process
+
+    n_local = max(1, len(mesh_xy.local_devices))
+    return float(host_bytes_per_process(fraction)) / float(n_local)
 
 
 def should_spill_parent_psi_during_cct(
@@ -2894,40 +2965,17 @@ def _prepare_fresh_parent_faces(
     preloaded_current = None
     _owned_zstores_init: list = []
 
-    def _unwind_parent_faces_on_err() -> None:
-        _seen_zs: set[int] = set()
-        for _zs in _owned_zstores_init:
-            if _zs is not None and id(_zs) not in _seen_zs and hasattr(_zs, "close"):
-                _seen_zs.add(id(_zs))
-                try:
-                    _zs.close()
-                except BaseException as _cleanup_exc:
-                    log.debug("error unwind: ZStore.close() in _prepare_fresh_parent_faces failed: %s", _cleanup_exc)
-        for _box in (chunks, preloaded_current):
-            if not isinstance(_box, dict):
-                continue
-            _zdict = _box.get("precomputed_zstores")
-            if isinstance(_zdict, dict):
-                for _zs in list(_zdict.values()):
-                    if _zs is not None and id(_zs) not in _seen_zs and hasattr(_zs, "close"):
-                        _seen_zs.add(id(_zs))
-                        try:
-                            _zs.close()
-                        except BaseException as _cleanup_exc:
-                            log.debug("error unwind: ZStore.close() failed: %s", _cleanup_exc)
-            _ppsi = _box.get("parent_psi")
-            if _ppsi is not None and hasattr(_ppsi, "release"):
-                try:
-                    _ppsi.release()
-                except BaseException as _cleanup_exc:
-                    log.debug("error unwind: parent_psi.release() failed: %s", _cleanup_exc)
-
     class _ParentFacesUnwind:
+        """Delegate ZStore .close() and parent_psi .release() on error."""
         def __enter__(self):
             return self
         def __exit__(self, exc_type, exc, tb):
             if exc_type is not None:
-                _unwind_parent_faces_on_err()
+                _unwind_isdf_resources(
+                    zstores=_owned_zstores_init,
+                    chunk_boxes=(chunks, preloaded_current),
+                    context="_prepare_fresh_parent_faces",
+                )
             return False
 
     with _ParentFacesUnwind(), timing.section("gw_jax.load_centroid_wfns"):
@@ -3382,7 +3430,11 @@ def _prepare_fresh_parent_faces(
             layout="face"))
         del parent_y, parent_x
     except BaseException:
-        _unwind_parent_faces_on_err()
+        _unwind_isdf_resources(
+            zstores=_owned_zstores_init,
+            chunk_boxes=(chunks, preloaded_current),
+            context="_prepare_fresh_parent_faces",
+        )
         raise
     log.debug("  ψ storage: parents only -- "
            f"{_candidate_plan.n_parent} raw WFN parents, "
@@ -3987,11 +4039,7 @@ def _prepare_fresh_isdf(
         )
         _vq_host_budget = None
         if _v_host_spill and _vq_disk_pol() == "auto" and _vq_tier_pin() == "auto" and not _vq_is_cpu:
-            try:
-                from common.gpu_utils import host_bytes_per_process as _hbp
-                _vq_host_budget = float(_hbp(0.80))
-            except Exception:
-                _vq_host_budget = None
+            _vq_host_budget = _vq_host_budget_per_device(mesh_xy, fraction=0.80)
         _vq_will_disk = bool(
             _v_host_spill
             and (
@@ -4040,44 +4088,12 @@ def _prepare_fresh_isdf(
         if restart_session_out is not None and restart_session is not None:
             restart_session_out.append(restart_session)
     except BaseException:
-        from common.collectives import release_host_spill as _rel_spill
-        for _box in (chunks, preloaded_current):
-            if not isinstance(_box, dict):
-                continue
-            _zdict = _box.get("precomputed_zstores")
-            if isinstance(_zdict, dict):
-                for _zs in list(_zdict.values()):
-                    if _zs is not None and hasattr(_zs, "close"):
-                        try:
-                            _zs.close()
-                        except BaseException as _cleanup_exc:
-                            log.debug("error unwind: ZStore.close() failed: %s", _cleanup_exc)
-            _ppsi = _box.get("parent_psi")
-            if _ppsi is not None and hasattr(_ppsi, "release"):
-                try:
-                    _ppsi.release()
-                except BaseException as _cleanup_exc:
-                    log.debug("error unwind: parent_psi.release() failed: %s", _cleanup_exc)
-        if zeta_path is not None and hasattr(zeta_path, "close"):
-            try:
-                zeta_path.close()
-            except BaseException as _cleanup_exc:
-                log.debug("error unwind: zeta_path.close() failed: %s", _cleanup_exc)
-        if V_qmunu is not None:
-            try:
-                _rel_spill(getattr(V_qmunu, "values", V_qmunu))
-            except BaseException as _cleanup_exc:
-                log.debug("error unwind: release_host_spill(V_qmunu) failed: %s", _cleanup_exc)
-        if V_q_scr is not None and V_q_scr is not V_qmunu:
-            try:
-                _rel_spill(getattr(V_q_scr, "values", V_q_scr))
-            except BaseException as _cleanup_exc:
-                log.debug("error unwind: release_host_spill(V_q_scr) failed: %s", _cleanup_exc)
-        if V_q_hyb_sr is not None:
-            try:
-                _rel_spill(getattr(V_q_hyb_sr, "values", V_q_hyb_sr))
-            except BaseException as _cleanup_exc:
-                log.debug("error unwind: release_host_spill(V_q_hyb_sr) failed: %s", _cleanup_exc)
+        _unwind_isdf_resources(
+            chunk_boxes=(chunks, preloaded_current),
+            zeta_path=zeta_path,
+            v_tensors=(V_qmunu, V_q_scr, V_q_hyb_sr),
+            context="_prepare_fresh_isdf",
+        )
         raise
     if ((hasattr(zeta_path, 'contract_v') or cfg.bispinor)
             and jax.process_index() == 0):
@@ -5069,7 +5085,7 @@ def _prepare_restart_isdf(
                         centroid_lattice=meta.mu_basis.lattice,
                         consume_fit_factor=False,
                         retain_wedge=True,
-                        return_host_spill=bool(return_v_host_spill),
+                        return_host_spill=bool(_v_host_spill or _lazy_disk_v),
                         keep_packed_v=False,
                         write_g0=False,
                         capture_bare_lr_channels=False,
@@ -5080,19 +5096,10 @@ def _prepare_restart_isdf(
                     )
                 _take_hyb_r("V_qmunu_hyb_sr")
     except BaseException:
-        from common.collectives import is_disk_spill as _is_ds_pr, release_host_spill as _rel_hs_pr
-        for _v_pr in (
-            V_qmunu,
-            (V_q_scr if V_q_scr is not V_qmunu else None),
-            V_q_hyb_sr,
-        ):
-            if _v_pr is not None:
-                _v_pr_val = getattr(_v_pr, "values", _v_pr)
-                if _is_ds_pr(_v_pr_val):
-                    try:
-                        _rel_hs_pr(_v_pr_val)
-                    except BaseException as _cleanup_exc:
-                        log.debug("error unwind: release_host_spill(V) in _prepare_restart_isdf failed: %s", _cleanup_exc)
+        _unwind_isdf_resources(
+            v_tensors=(V_qmunu, V_q_scr, V_q_hyb_sr),
+            context="_prepare_restart_isdf",
+        )
         raise
     if state_out is not None:
         state_out["V_q_scr"] = V_q_scr if V_q_scr is not None else V_qmunu

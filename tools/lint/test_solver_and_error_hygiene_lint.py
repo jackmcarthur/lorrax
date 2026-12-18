@@ -79,7 +79,6 @@ _RULE_7B_RATCHET: dict[str, int] = {
     "src/file_io/_slab_io_rank.py": 1,
     "src/file_io/epsreader.py": 1,
     "src/file_io/restart_bundle.py": 3,
-    "src/gw/isdf_fitting.py": 1,
     "src/isdf/core.py": 1,
 }
 
