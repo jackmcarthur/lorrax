@@ -244,15 +244,10 @@ def _integrate_sigma_batches(
     fence = _band_fence if synthesis else _unfenced
     fence('tau.setup', sync_ranks=timing.stage_sync())
     with timing.section('tau.setup'):
+        from common.stage_plan import ensure_stage_plan
         from lxkit import memory as _lx_mem_sig
         _had_mem_run = bool(_lx_mem_sig.run())
-        if stage_plan is None:
-            from common.stage_plan import plan_stage_memory as _plan_stage_memory
-            stage_plan = _plan_stage_memory(
-                "gw.mpa.sigma_batches",
-                mesh_xy=mesh_xy,
-                entry_room_override=(None if room_bytes is None else int(room_bytes)),
-            )
+        stage_plan = ensure_stage_plan("gw.mpa.sigma_batches", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, host_budget_override=0)
         _sigma_room_bytes = int(stage_plan.entry_room_bytes)
         scalar_subtile = tau_kernel_factory is None
         can_defer = scalar_subtile or bool(getattr(tau_kernel_factory, "_supports_defer_finish", False))
@@ -1703,15 +1698,10 @@ def compute_sigma_c_mpa_omega_grid(
     if (request is None) == (omega_grid_ry is None):
         raise ValueError("compute_sigma_c_mpa_omega_grid: pass request (on shell) or "
                          "omega_grid_ry (the grid), not both")
+    from common.stage_plan import ensure_stage_plan
     from gw.ppm_pipeline import _maybe_release_v_after_fit
     _maybe_release_v_after_fit()
-    if stage_plan is None:
-        from common.stage_plan import plan_stage_memory as _plan_stage_memory
-        stage_plan = _plan_stage_memory(
-            "gw.mpa.sigma",
-            mesh_xy=mesh_xy,
-            entry_room_override=(None if room_bytes is None else int(room_bytes)),
-        )
+    stage_plan = ensure_stage_plan("gw.mpa.sigma", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, host_budget_override=0)
     # The grid sweep folds onto omega_grid_ry; on shell the windows are
     # planned on the request's frequencies.
     grid_ry = omega_grid_ry if request is None else None

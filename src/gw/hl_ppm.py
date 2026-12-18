@@ -169,15 +169,10 @@ def choose_hl_pole_batch_size(
     face_b = 16.0 * float(int(mu_pad) * int(mu_pad)) / float(ranks)
 
     eff_room = room_bytes
-    if eff_room is None:
-        is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
-        if is_accel:
-            if stage_plan is not None:
-                r_val = int(stage_plan.bucketed_room_bytes)
-            else:
-                from common.gpu_utils import shared_device_room
-                r_val = int(shared_device_room("hl_ppm pole batch"))
-            eff_room = float(r_val) if r_val > 0 else None
+    if eff_room is None and any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices):
+        from common.stage_plan import resolve_room
+        _, r_val = resolve_room("hl_ppm pole batch", mesh_xy=mesh_xy, stage_plan=stage_plan, shared=True)
+        eff_room = float(r_val) if r_val > 0 else None
 
     if eff_room is not None and float(eff_room) > 0.0:
         avail = 0.60 * float(eff_room) - 3.0 * face_b - float(128 << 20)
@@ -298,14 +293,10 @@ def _should_stream_zeta_from_host(
     zeta_bytes = 16.0 * float(int(mu_pad)) * float(int(max_ng_pad)) / float(ranks)
     eff_room = room_bytes
     if eff_room is None:
-        is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
-        if not is_accel:
+        if not any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices):
             return False
-        if stage_plan is not None:
-            r_val = int(stage_plan.entry_room_bytes)
-        else:
-            from common.gpu_utils import shared_device_room
-            r_val = int(shared_device_room("hl_ppm zeta staging"))
+        from common.stage_plan import resolve_room
+        r_val, _ = resolve_room("hl_ppm zeta staging", mesh_xy=mesh_xy, stage_plan=stage_plan, shared=True)
         eff_room = float(r_val) if r_val > 0 else None
     if eff_room is not None and float(eff_room) > 0.0:
         cap = min(float(_MAX_RESIDENT_ZETA_BYTES), 0.20 * float(eff_room))
@@ -438,15 +429,8 @@ def compute_valence_rho_G_box(
             )
     ns = int(wfn.nspinor)
 
-    if stage_plan is not None:
-        agreed_room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        agreed_room = int(room_bytes)
-    else:
-        from common.gpu_utils import shared_device_room
-        agreed_room = int(shared_device_room("hl_ppm rho"))
-    if agreed_room <= 0:
-        agreed_room = None
+    from common.stage_plan import resolve_room
+    agreed_room = resolve_room("hl_ppm rho", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True)[0] or None
     stream_1k = (
         psi_G is None
         and u_qp_aligned is None
@@ -1888,13 +1872,8 @@ def _should_stage_shared_poles_on_host(
     is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
     if not is_accel:
         return False
-    if stage_plan is not None:
-        room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        room = int(room_bytes)
-    else:
-        from common.gpu_utils import shared_device_room
-        room = int(shared_device_room("hl_ppm shared poles"))
+    from common.stage_plan import resolve_room
+    room, _ = resolve_room("hl_ppm shared poles", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True)
     if room <= 0:
         return True
     total_bytes = float(n_poles + 1) * float(n_q) * float(mu_pad * mu_pad * 16) / float(ranks)
@@ -1924,13 +1903,9 @@ def _load_zeta_1q_host(
     mu_per_rank = int(mu_pad) // ranks
 
     if is_live_zeta_g:
-        sig = inspect.signature(z_reader.materialize_1q_zeta)
-        extra_kw = (
-            {"room_bytes": int(room_bytes)}
-            if (room_bytes is not None and "room_bytes" in sig.parameters)
-            else {}
-        )
-        if "to_host" in sig.parameters:
+        params = inspect.signature(z_reader.materialize_1q_zeta).parameters
+        extra_kw = {"room_bytes": int(room_bytes)} if (room_bytes is not None and "room_bytes" in params) else {}
+        if "to_host" in params:
             raw_shards = z_reader.materialize_1q_zeta(zq, to_host=True, **extra_kw)
         else:
             z_dev = z_reader.materialize_1q_zeta(zq, **extra_kw)
@@ -2070,19 +2045,14 @@ def build_hl_ppm_poles(
     t0_build = time.perf_counter()
     with timing.section("hl_ppm.build"):
         # 0. Compute ONE frozen StagePlan at HL-PPM stage entry and reuse across all substeps.
-        if stage_plan is None:
-            from common.gpu_utils import shared_device_room
-            from common.stage_plan import plan_stage_memory
-            entry_override = (
-                int(room_bytes) if room_bytes is not None
-                else int(shared_device_room("hl_ppm"))
-            )
-            stage_plan = plan_stage_memory(
-                "hl_ppm", mesh_xy=mesh_xy, entry_room_override=entry_override,
-            )
-        entry_room_bytes = int(stage_plan.entry_room_bytes)
-        from lxkit import memory as _lx_memory
-        _bucketed_room_cap = _lx_memory.bucket(int(stage_plan.bucketed_room_bytes))
+        from common.stage_plan import ensure_stage_plan, resolve_room
+        entry_room_bytes, _bucketed_room_cap = resolve_room(
+            "hl_ppm", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+        )
+        stage_plan = ensure_stage_plan(
+            "hl_ppm", mesh_xy=mesh_xy, stage_plan=stage_plan,
+            room_bytes=entry_room_bytes, host_budget_override=0,
+        )
 
         # 1. Resolve W0 and V operators on the shared q-wedge (IBZ when available!).
         W0_op = interaction_operator(W_static_q)
@@ -2155,13 +2125,9 @@ def build_hl_ppm_poles(
         ecut_hl_ry = float(scr_ry if split_v_scr else bare_ry)
         eigh_op = eigh_plan(mesh_xy, mu_pad)
 
-        _is_accel_hl = any(
-            getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices
-        )
+        _is_accel_hl = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
         K_blk = choose_hl_pole_batch_size(
-            K, mu_pad, mesh_xy,
-            room_bytes=(_bucketed_room_cap if _is_accel_hl else None),
-            max_pole_batch=max_pole_batch,
+            K, mu_pad, mesh_xy, room_bytes=(_bucketed_room_cap if _is_accel_hl else None), max_pole_batch=max_pole_batch,
         )
         w0_is_staged = bool(is_host_spill(W0_aligned))
         stage_poles = _should_stage_shared_poles_on_host(
@@ -2304,12 +2270,12 @@ def build_hl_ppm_poles(
                 max_n_tiles = max(1, (max_ng_act + B_G - 1) // B_G)
                 max_ng_pad = max_n_tiles * B_G
                 use_host_zeta = _should_stream_zeta_from_host(
-                    max_ng_pad, mu_pad, mesh_xy,
-                    stage_plan=stage_plan, force_host_zeta=force_host_zeta,
+                    max_ng_pad, mu_pad, mesh_xy, stage_plan=stage_plan, force_host_zeta=force_host_zeta,
                 )
-                _live_zeta_has_room_kw = (
-                    is_live_zeta_g
-                    and "room_bytes" in inspect.signature(z_reader.materialize_1q_zeta).parameters
+                _live_zeta_kw = (
+                    {"room_bytes": entry_room_bytes}
+                    if (is_live_zeta_g and "room_bytes" in inspect.signature(z_reader.materialize_1q_zeta).parameters)
+                    else {}
                 )
 
                 tail_desc = (
@@ -2402,11 +2368,7 @@ def build_hl_ppm_poles(
                                 )
                             else:
                                 if is_live_zeta_g:
-                                    zeta_full_q = (
-                                        z_reader.materialize_1q_zeta(zq, room_bytes=entry_room_bytes)
-                                        if _live_zeta_has_room_kw
-                                        else z_reader.materialize_1q_zeta(zq)
-                                    )
+                                    zeta_full_q = z_reader.materialize_1q_zeta(zq, **_live_zeta_kw)
                                 else:
                                     zeta_raw = z_reader.read_zeta_G_slab(
                                         q_offset=zq, q_count=1, mu_offset=0, mu_count=mu_pad,

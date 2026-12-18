@@ -79,12 +79,8 @@ def _post_cusolvermp_lu_chunk_room(
     rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
     run_state = _mem.run()
     if run_state:
-        if stage_plan is not None:
-            live_free = int(stage_plan.entry_room_bytes)
-        elif room_bytes is not None:
-            live_free = int(room_bytes)
-        else:
-            live_free = int(_mem.room(bucketed=False))
+        from common.stage_plan import resolve_room
+        live_free, _ = resolve_room("w_dyson.lu_chunk", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
         ctx_b = int(dyson_contexts("CUDA").fixed)
         if isinstance(run_state, dict):
             lim = run_state.get("limit")
@@ -434,9 +430,8 @@ def dyson_sym_1q_donated(
     from lxkit import memory as _lx_mem
 
     n_ext = int(n)
-    eff_room_b = (
-        int(stage_plan.entry_room_bytes) if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else (int(room) if room is not None else None))
+    eff_room_b = int(stage_plan.entry_room_bytes) if stage_plan is not None else (
+        int(room_bytes) if room_bytes is not None else (None if room is None else int(room))
     )
     room_key = None if eff_room_b is None else _lx_mem.bucket(eff_room_b, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
@@ -582,9 +577,8 @@ def dyson_sym_sweep_1q(
     q_list = [int(q) for q in q_indices]
     n_q_list = len(q_list)
     v_h = VSource.of(h_source)
-    eff_room_b = (
-        int(stage_plan.entry_room_bytes) if stage_plan is not None
-        else (int(room_bytes) if room_bytes is not None else (int(room) if room is not None else None))
+    eff_room_b = int(stage_plan.entry_room_bytes) if stage_plan is not None else (
+        int(room_bytes) if room_bytes is not None else (None if room is None else int(room))
     )
     room_key = None if eff_room_b is None else _lx_mem.bucket(eff_room_b, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
@@ -1613,12 +1607,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if platform == "CUDA" else 0.0
     dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     effective_budget = max(0.0, budget - opened_ctx)
-    if stage_plan is not None:
-        alloc_room = int(stage_plan.bucketed_room_bytes)
-    elif room_bytes is not None:
-        alloc_room = int(memory.bucket(int(room_bytes)))
-    else:
-        alloc_room = memory.room()
+    from common.stage_plan import resolve_room
+    _, alloc_room = resolve_room("w_dyson.route", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)
     donate_cuda = platform == "CUDA"
     qc = (1 if tier > 0 else
           dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
@@ -1798,10 +1788,8 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
     tier = 2 if (chi_spilled or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
     nq_arg = int(chi0_q.shape[0])
     if stage_plan is None and (int(mesh_xy.size) > 1 or room_bytes is not None):
-        from common.stage_plan import plan_stage_memory
-        stage_plan = plan_stage_memory(
-            "w_dyson", mesh_xy=mesh_xy, entry_room_override=room_bytes,
-        )
+        from common.stage_plan import ensure_stage_plan
+        stage_plan = ensure_stage_plan("w_dyson", mesh_xy=mesh_xy, room_bytes=room_bytes, host_budget_override=0)
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,

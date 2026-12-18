@@ -394,25 +394,6 @@ def resolve_screened_coulomb(
     )
 
 
-def _resolve_vcoul_stage_room(
-    stage: str,
-    mesh_xy,
-    *,
-    stage_plan: _stage_plan_mod.StagePlan | None = None,
-    room_bytes: int | None = None,
-) -> int:
-    """Resolve stage-entry device room from explicit override/StagePlan or one StagePlan snapshot."""
-    if room_bytes is not None:
-        return max(0, int(room_bytes))
-    if stage_plan is not None:
-        return int(stage_plan.entry_room_bytes)
-    return int(
-        _stage_plan_mod.plan_stage_memory(
-            stage, mesh_xy=mesh_xy, host_budget_override=0,
-        ).entry_room_bytes
-    )
-
-
 def _spill_hl_fit_factor_off_device(
     zeta_io,
     mesh_xy,
@@ -423,38 +404,23 @@ def _spill_hl_fit_factor_off_device(
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
 ) -> bool:
-    """Spill a live ``ZetaG.L_q`` off GPU to ``QHostSpill`` / ``QDiskSpill`` via :mod:`common.q_store`.
-
-    Returns True when ``zeta_io.L_q`` was migrated off device, False otherwise.
-    Ensures retained HL-PPM ``ZetaG.L_q`` (``QM`` bytes) never stays pinned on
-    GPU through Stage 1E (``V_q``), Stage 2 Screening (``W_0``), or ``Sigma_x``.
-    """
+    """Spill a live ``ZetaG.L_q`` off GPU to ``QHostSpill`` / ``QDiskSpill`` via :mod:`common.q_store`."""
     if not hasattr(zeta_io, "contract_v"):
         return False
-    lq = getattr(zeta_io, "L_q", None)
-    if lq is None:
-        return False
-    try:
-        lq_store = q_store.wrap_q_store(lq, mesh_xy=mesh_xy)
-    except TypeError:
-        return False
-    if not lq_store.is_resident:
+    lq_store = q_store.try_wrap_q_store(getattr(zeta_io, "L_q", None), mesh_xy=mesh_xy)
+    if lq_store is None or not lq_store.is_resident:
         return False
     spec = getattr(lq_store.sharding, "spec", None)
     if spec is not None and len(spec) > 0 and spec[0] is not None:
         return False
-    is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
-    if (not force) and (not is_accel):
+    if (not force) and not any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices):
         return False
-    ranks = max(1, int(mesh_xy.size))
-    qm_bytes = float(lq_store.nbytes_total()) / float(ranks)
+    qm_bytes = float(lq_store.nbytes_total()) / float(max(1, int(mesh_xy.size)))
     if check_room and not force:
         try:
-            room = _resolve_vcoul_stage_room(
+            room, _ = _stage_plan_mod.resolve_room(
                 "gw_init.hl_ppm_fit_factor_prespill",
-                mesh_xy,
-                stage_plan=stage_plan,
-                room_bytes=room_bytes,
+                mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
             )
             if room > 0 and 3.0 * qm_bytes <= float(room):
                 return False
@@ -462,19 +428,13 @@ def _spill_hl_fit_factor_off_device(
             return False
     from common.q_sweep import allocate_q_spill_output
     out_store = allocate_q_spill_output(
-        lq_store.shape,
-        lq_store.dtype,
-        lq_store.sharding,
-        qm_bytes=qm_bytes,
-        source_hint=(getattr(meta, "tmp_dir", None),),
-        tag="hl_ppm_lq",
-        as_q_store=True,
+        lq_store.shape, lq_store.dtype, lq_store.sharding,
+        qm_bytes=qm_bytes, source_hint=(getattr(meta, "tmp_dir", None),),
+        tag="hl_ppm_lq", as_q_store=True,
     )
-    n_q = lq_store.n_q
     try:
-        for qi in range(n_q):
-            row = lq_store.get_device(qi, qi + 1, mesh_xy=mesh_xy, copy_if_resident=True)
-            out_store.put_device(qi, row, delete=True)
+        for qi in range(lq_store.n_q):
+            out_store.put_device(qi, lq_store.get_device(qi, qi + 1, mesh_xy=mesh_xy, copy_if_resident=True), delete=True)
         if out_store.tier == "disk":
             out_store.flush(agree=True)
     except BaseException:
@@ -499,40 +459,26 @@ def _maybe_prespill_fit_factor_for_two_pass(
     """Spill a live route-G device ``L_q`` once before 2-pass Stage 1E when 1-q host will run."""
     if not hasattr(zeta_io, "contract_v"):
         return
-    lq = getattr(zeta_io, "L_q", None)
-    if lq is None:
+    lq_store = q_store.try_wrap_q_store(getattr(zeta_io, "L_q", None))
+    if lq_store is None or not lq_store.is_resident:
         return
-    try:
-        lq_store = q_store.wrap_q_store(lq)
-    except TypeError:
-        return
-    if not lq_store.is_resident:
-        return
-    st = getattr(zeta_io, "store", None)
-    q_cnt = int(getattr(st, "Q", 1)) if st is not None else 1
+    q_cnt = int(getattr(getattr(zeta_io, "store", None), "Q", 1))
     if q_cnt <= 1 and not return_host_spill:
         return
     should_spill = bool(return_host_spill)
     if not should_spill:
         try:
             mesh = getattr(zeta_io, "mesh", None)
-            ranks = max(1, int(mesh.size)) if mesh is not None else 1
-            qm_bytes = lq_store.nbytes_total() // ranks
-            room = _resolve_vcoul_stage_room(
+            qm_bytes = lq_store.nbytes_total() // (max(1, int(mesh.size)) if mesh is not None else 1)
+            room, _ = _stage_plan_mod.resolve_room(
                 "gw_init.two_pass_vq_prespill",
-                mesh,
-                stage_plan=stage_plan,
-                room_bytes=room_bytes,
+                mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes,
             )
-            # 1-q host path runs whenever L_q + V + workspace exceeds live room.
-            if 3 * qm_bytes > room:
-                should_spill = True
+            should_spill = 3 * qm_bytes > room
         except Exception:
             should_spill = False
     if should_spill:
-        host_store = q_store.allocate_q_store(
-            lq_store.shape, lq_store.dtype, lq_store.sharding, tier="host",
-        )
+        host_store = q_store.allocate_q_store(lq_store.shape, lq_store.dtype, lq_store.sharding, tier="host")
         try:
             host_store.put_device(0, lq_store.materialize_device(consume=True), delete=True)
         except BaseException:
@@ -1381,16 +1327,11 @@ def _select_coulomb_q_rows(
                 )
                 dst_store = q_store.allocate_q_store(
                     (len(rows_tuple), *v_store.shape[1:]),
-                    v_store.dtype, v_store.sharding,
-                    tier="disk",
-                    scratch_dir=sdir,
-                    tag="vq_sel",
+                    v_store.dtype, v_store.sharding, tier="disk", scratch_dir=sdir, tag="vq_sel",
                 )
                 try:
                     for dst_q, (_src_q, (slot_map,)) in enumerate(
-                        collectives.iter_q_spill_slots(
-                            v_store.raw, q_indices=rows_tuple, flush_in=True,
-                        )
+                        q_store.iter_q_store_slots(v_store, q_indices=rows_tuple, flush_in=True)
                     ):
                         dst_store.put_host(dst_q, slot_map)
                     dst_store.flush(agree=True)
@@ -1420,9 +1361,8 @@ def _select_coulomb_q_rows(
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_full.sharding.mesh.size)
     source = "canonical Coulomb representative rows"
-    admit_room = (
-        int(room_bytes) if room_bytes is not None
-        else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+    admit_room, _ = _stage_plan_mod.resolve_room(
+        "gw_init.select_coulomb_rows", mesh_xy=V_full.sharding.mesh, stage_plan=stage_plan, room_bytes=room_bytes,
     )
     memory.admit(source,
                  [(source, memory.priced(0, source, spread=need*ranks,
@@ -1475,11 +1415,8 @@ def _coulomb_on_wedge(
         need = -agreed_chunk(-compiled_new_bytes(compiled_1q))
         ranks = int(v_sh.mesh.size)
         source = "canonical Coulomb centroid packing (1-q host-staged)"
-        admit_room = _resolve_vcoul_stage_room(
-            "gw_init.coulomb_wedge_pack_1q",
-            v_sh.mesh,
-            stage_plan=stage_plan,
-            room_bytes=room_bytes,
+        admit_room, _ = _stage_plan_mod.resolve_room(
+            "gw_init.coulomb_wedge_pack_1q", mesh_xy=v_sh.mesh, stage_plan=stage_plan, room_bytes=room_bytes,
         )
         memory.admit(source,
                      [(source, memory.priced(0, source, spread=need * ranks,
@@ -1540,9 +1477,8 @@ def _coulomb_on_wedge(
     need = -agreed_chunk(-compiled_new_bytes(compiled))
     ranks = int(V_selected.sharding.mesh.size)
     source = "canonical Coulomb centroid packing"
-    admit_room = (
-        int(room_bytes) if room_bytes is not None
-        else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+    admit_room, _ = _stage_plan_mod.resolve_room(
+        "gw_init.coulomb_wedge_pack", mesh_xy=V_selected.sharding.mesh, stage_plan=stage_plan, room_bytes=room_bytes,
     )
     memory.admit(source,
                  [(source, memory.priced(0, source, spread=need*ranks,
@@ -1558,10 +1494,7 @@ def _coulomb_on_wedge(
 
 def _gamma_row_and_trace(values, q0_rep: int = 0):
     """Extract row ``values[q0_rep]`` and its real trace in one small cached JIT."""
-    try:
-        v_store = q_store.wrap_q_store(values)
-    except TypeError:
-        v_store = None
+    v_store = q_store.try_wrap_q_store(values)
     if v_store is not None and not v_store.is_resident:
         from jax.sharding import NamedSharding, PartitionSpec as P
         from common.collectives import device_put_process_local_cached
@@ -1874,10 +1807,7 @@ def _finalize_vq_views(
             V_q_raw, tuple(meta.kgrid), return_gamma_checks=True,
             return_gamma=False, stage_plan=stage_plan)
     else:
-        try:
-            _v_raw_st = q_store.wrap_q_store(V_q_raw)
-        except TypeError:
-            _v_raw_st = None
+        _v_raw_st = q_store.try_wrap_q_store(V_q_raw)
         if _v_raw_st is not None and not _v_raw_st.is_resident:
             mesh = _v_raw_st.sharding.mesh
             n_mu = int(_v_raw_st.shape[-1])
@@ -2450,9 +2380,8 @@ def _canonical_coulomb_stats(
         routes = [(1, _price_full)]
         if not sanity.sanity_strict():
             routes.append(("parents", _price_parents))
-        admit_room = (
-            int(room_bytes) if room_bytes is not None
-            else (int(stage_plan.entry_room_bytes) if stage_plan is not None else int(memory.room()))
+        admit_room, _ = _stage_plan_mod.resolve_room(
+            "gw_init.coulomb_validate", mesh_xy=mesh, stage_plan=stage_plan, room_bytes=room_bytes,
         )
         route = memory.admit(
             "canonical Coulomb all-q validation",

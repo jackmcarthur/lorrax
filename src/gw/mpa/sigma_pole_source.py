@@ -10,23 +10,20 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local_cached
-from common.q_store import QStoreBase, allocate_q_store, wrap_q_store
+from common.q_store import QStoreBase, allocate_q_store, iter_q_store_slots, try_wrap_q_store, wrap_q_store
 from gw.ppm_accumulators import _run_priced
 from gw.sigma_box_plan import pole_edge_selectors
 
 from .poles import DiskPoleSource, _pole_range
 from .sigma_windows import _stats_all_poles, summarize_sigma_poles
 
+_iter_q_store_slots = iter_q_store_slots
+
 
 def _wrap_staged_store(obj, mesh_xy=None) -> QStoreBase | None:
     """Wrap a host/disk spill or staged :class:`QStore`; return ``None`` for resident/scalar values."""
-    if obj is None:
-        return None
-    try:
-        st = wrap_q_store(obj, mesh_xy=mesh_xy)
-    except TypeError:
-        return None
-    return None if st.is_resident else st
+    st = try_wrap_q_store(obj, mesh_xy=mesh_xy)
+    return None if (st is None or st.is_resident) else st
 
 
 def _store_local_cols(store: QStoreBase, mesh_xy=None) -> int:
@@ -37,53 +34,7 @@ def _store_local_cols(store: QStoreBase, mesh_xy=None) -> int:
     mesh = mesh_xy if mesh_xy is not None else store.mesh_xy
     if mesh is not None and hasattr(mesh, "shape") and "y" in mesh.shape:
         return int(store.shape[2]) // int(mesh.shape["y"])
-    slot0 = store.get_host(0, agree=False)
-    return int(next(iter(slot0.values())).shape[2])
-
-
-def _iter_q_store_slots(
-    *stores: QStoreBase | None,
-    flush_in: bool = True,
-    agree: bool = True,
-    names: tuple[str, ...] | None = None,
-):
-    """Yield ``(q, (slot_0, ...))`` across any mix of :class:`QStore` / ``None`` with 1-slot prefetch."""
-    unique_live: list[QStoreBase] = []
-    seen_ids: set[int] = set()
-    for st in stores:
-        if st is not None and id(st) not in seen_ids:
-            seen_ids.add(id(st))
-            unique_live.append(st)
-    if not unique_live:
-        return
-    if flush_in:
-        for st in unique_live:
-            st.flush(agree=True)
-    nq = int(unique_live[0].n_q)
-    if nq <= 0:
-        return
-    for st in unique_live:
-        st.prefetch(0)
-    for q in range(nq):
-        slot_list = []
-        for idx_s, st in enumerate(stores):
-            if st is None:
-                slot_list.append(None)
-            else:
-                try:
-                    slot_list.append(st.get_host(q, agree=agree))
-                except RuntimeError as exc:
-                    if names is not None and idx_s < len(names):
-                        nm = names[idx_s]
-                        if nm and nm not in str(exc):
-                            raise RuntimeError(f"{nm} {exc}") from exc
-                    raise
-        slots = tuple(slot_list)
-        if q + 1 < nq:
-            q_nxt = q + 1
-            for st in unique_live:
-                st.prefetch(q_nxt)
-        yield q, slots
+    return int(next(iter(store.get_host(0, agree=False).values())).shape[2])
 
 
 @lru_cache(maxsize=1)
@@ -1643,55 +1594,38 @@ class SharedPoleSource:
         om_slice = np.ascontiguousarray(self.omega_nodes_ry[lo:hi], dtype=np.float64)
         return device_put_process_local(om_slice, self._rep_sharding)
 
-    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
-                      consume: bool = False, pole_slice=None):
-        """Stage one local-row slab for ``pole_slice`` from staged :class:`QStore`s."""
-        del include_odd
+    def _read_staged_subtile(self, pole_slice, label: str, read_store_fn):
         if not self.host_staged:
-            raise RuntimeError("SharedPoleSource.read_row_slab called on resident source")
+            raise RuntimeError(f"SharedPoleSource.{label} called on resident source")
         if self._b_stores is None or self.B is None:
             raise RuntimeError("SharedPoleSource: poles were already released")
-        lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_row_slab")
-        b_sub = _stack_staged_p_axis_4d(
-            self.mesh_xy,
-            hi - lo,
-            lambda idx: self._b_stores[lo + idx].get_subtile(
-                slab_start, slab_rows, 0,
-                _store_local_cols(self._b_stores[lo + idx], self.mesh_xy),
-                self._sharding_4d, consume=bool(consume),
-            ),
-        )
+        lo, hi = _pole_range(self.ledger, pole_slice, f"SharedPoleSource.{label}")
+        b_sub = _stack_staged_p_axis_4d(self.mesh_xy, hi - lo, lambda idx: read_store_fn(self._b_stores[lo + idx]))
         try:
-            om_sub = self._scalar_omega(lo, hi)
-            return om_sub, b_sub, None
+            return self._scalar_omega(lo, hi), b_sub, None
         except BaseException:
             if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
                 b_sub.delete()
             raise
 
+    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
+                      consume: bool = False, pole_slice=None):
+        """Stage one local-row slab for ``pole_slice`` from staged :class:`QStore`s."""
+        del include_odd
+        return self._read_staged_subtile(
+            pole_slice, "read_row_slab",
+            lambda st: st.get_subtile(slab_start, slab_rows, 0, _store_local_cols(st, self.mesh_xy),
+                                      self._sharding_4d, consume=bool(consume)),
+        )
+
     def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
                         include_odd: bool = True, consume: bool = False, pole_slice=None):
         """Stage one 2D sub-tile for ``pole_slice`` from staged :class:`QStore`s."""
         del include_odd
-        if not self.host_staged:
-            raise RuntimeError("SharedPoleSource.read_subtile_2d called on resident source")
-        if self._b_stores is None or self.B is None:
-            raise RuntimeError("SharedPoleSource: poles were already released")
-        lo, hi = _pole_range(self.ledger, pole_slice, "SharedPoleSource.read_subtile_2d")
-        b_sub = _stack_staged_p_axis_4d(
-            self.mesh_xy,
-            hi - lo,
-            lambda idx: self._b_stores[lo + idx].get_subtile(
-                rs, S_mu, cs, S_nu, self._sharding_4d, consume=bool(consume),
-            ),
+        return self._read_staged_subtile(
+            pole_slice, "read_subtile_2d",
+            lambda st: st.get_subtile(rs, S_mu, cs, S_nu, self._sharding_4d, consume=bool(consume)),
         )
-        try:
-            om_sub = self._scalar_omega(lo, hi)
-            return om_sub, b_sub, None
-        except BaseException:
-            if isinstance(b_sub, jax.Array) and not b_sub.is_deleted():
-                b_sub.delete()
-            raise
 
     def read(self, pole_slice=None, *, unfold=False, return_sharded=False,
              to_unit=None, include_odd=False, consume=False):

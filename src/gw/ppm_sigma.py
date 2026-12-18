@@ -2260,161 +2260,95 @@ def _mask_live_poles_qhost_spills(
     streaming with 1-slot prefetch on disk-backed stores.
     """
     from common import collectives as _coll
-    from common.q_store import QStoreBase, wrap_q_store
+    from common.q_store import QStoreBase, iter_q_store_slots, wrap_q_store
     from .mpa.sigma import _cpu_pool_workers
-    from .mpa.sigma_pole_source import _iter_q_store_slots
 
     del batch_bytes  # Strictly 1-q streaming keeps RAM O(1 slot) for both RAM and disk stores.
-    om_in = wrap_q_store(omega_q)
-    b_in = wrap_q_store(b_q)
+    om_in, b_in = wrap_q_store(omega_q), wrap_q_store(b_q)
     d_in = None if b_odd_q is None else wrap_q_store(b_odd_q)
     val_in = None if valid_mask_q is None else wrap_q_store(valid_mask_q)
-    om_out = wrap_q_store(om_out_host)
-    b_out = wrap_q_store(b_out_host)
+    om_out, b_out = wrap_q_store(om_out_host), wrap_q_store(b_out_host)
     d_out = None if d_out_host is None else wrap_q_store(d_out_host)
 
     nq_h = int(om_in.n_q)
     if nq_h <= 0:
         return
-    has_valid_mask = val_in is not None
-    has_odd = d_in is not None
-    keep_inv = bool(keep_invalid)
-    need_val = has_valid_mask and (not keep_inv)
-    can_mutate_in = bool(consume_ppm or om_in.tier == "disk")
-    can_mutate_b = bool(consume_ppm or b_in.tier == "disk")
-    can_mutate_d = bool(consume_ppm or (d_in is not None and d_in.tier == "disk"))
-    out_is_disk = (
-        om_out.tier == "disk"
-        or b_out.tier == "disk"
-        or (d_out is not None and d_out.tier == "disk")
+    has_odd, keep_inv = d_in is not None, bool(keep_invalid)
+    need_val = val_in is not None and not keep_inv
+    try_inplace = (
+        bool(consume_ppm or om_in.tier == "disk")
+        and bool(consume_ppm or b_in.tier == "disk")
+        and (not has_odd or bool(consume_ppm or d_in.tier == "disk"))
     )
+    out_is_disk = om_out.tier == "disk" or b_out.tier == "disk" or (d_out is not None and d_out.tier == "disk")
 
     def _run_map(fn, items, approx_bytes: int = 0):
         if not items:
             return []
         nw = (
-            max(1, min(int(max_workers), len(items)))
-            if max_workers is not None
+            max(1, min(int(max_workers), len(items))) if max_workers is not None
             else _cpu_pool_workers(len(items) * nq_h, approx_bytes * nq_h)
         )
         return _coll._host_pool_map(fn, items, workers=nw)
 
+    def _sl(arr, sl):
+        return None if arr is None else (arr[sl] if sl else arr)
+
     loop_err: BaseException | None = None
     try:
-        for q, (om_slot, b_slot, d_slot, val_slot) in _iter_q_store_slots(
+        for q, (om_slot, b_slot, d_slot, val_slot) in iter_q_store_slots(
             om_in, b_in, d_in, (val_in if need_val else None),
             flush_in=True, names=("Omega_q", "B_q", "B_odd_q", "valid_mask_q"),
         ):
             q_bytes = 0
-            if can_mutate_in and can_mutate_b and (not has_odd or can_mutate_d):
-                shard_records = []
-                probe_tasks = []
-                for dev, om_buf in list(om_slot.items()):
-                    om_arr = np.asarray(om_buf)
-                    b_arr = np.asarray(b_slot[dev])
-                    d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
-                    val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
-                    q_bytes += int(om_arr.nbytes) + int(b_arr.nbytes) + (0 if d_arr is None else int(d_arr.nbytes))
-                    om_wrong = bool(np.iscomplexobj(om_arr) or om_arr.dtype != np.float64)
-                    b_wrong = bool(b_arr.dtype != np.complex128)
-                    d_wrong = bool(d_arr is not None and d_arr.dtype != np.complex128)
-                    om_inp = (not om_wrong) and bool(om_arr.flags.writeable)
-                    b_inp = (not b_wrong) and bool(b_arr.flags.writeable)
-                    d_inp = d_arr is not None and (not d_wrong) and bool(d_arr.flags.writeable)
-                    slices = _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes)
+            shard_records = []
+            probe_tasks = []
+            for dev, om_buf in list(om_slot.items()):
+                om_arr = np.asarray(om_buf)
+                b_arr = np.asarray(b_slot[dev])
+                d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
+                val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+                q_bytes += int(om_arr.nbytes) + int(b_arr.nbytes) + (0 if d_arr is None else int(d_arr.nbytes))
+                slices = _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes)
+                if try_inplace:
+                    om_w = bool(np.iscomplexobj(om_arr) or om_arr.dtype != np.float64)
+                    b_w = bool(b_arr.dtype != np.complex128)
+                    d_w = bool(d_arr is not None and d_arr.dtype != np.complex128)
+                    om_i = (not om_w) and bool(om_arr.flags.writeable)
+                    b_i = (not b_w) and bool(b_arr.flags.writeable)
+                    d_i = d_arr is not None and (not d_w) and bool(d_arr.flags.writeable)
                     rec_idx = len(shard_records)
-                    shard_records.append((
-                        dev, om_arr, b_arr, d_arr, val_arr,
-                        om_wrong, b_wrong, d_wrong, om_inp, b_inp, d_inp, slices,
-                    ))
+                    shard_records.append((dev, om_arr, b_arr, d_arr, val_arr, om_w, b_w, d_w, om_i, b_i, d_i, slices))
                     for sl in slices:
-                        probe_tasks.append((
-                            rec_idx,
-                            om_arr[sl] if sl else om_arr,
-                            b_arr[sl] if sl else b_arr,
-                            (d_arr[sl] if sl else d_arr) if d_arr is not None else None,
-                            (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
-                            om_inp, b_inp, d_inp,
-                        ))
+                        probe_tasks.append((rec_idx, _sl(om_arr, sl), _sl(b_arr, sl), _sl(d_arr, sl), _sl(val_arr, sl), om_i, b_i, d_i))
+                else:
+                    shard_records.append((dev, om_arr, b_arr, d_arr, val_arr, True, True, d_arr is not None, False, False, False, slices))
+            dirty = [[False, False, False] for _ in shard_records]
+            if try_inplace:
                 probe_res = _run_map(
-                    lambda t: _mask_live_chunk_inplace_or_probe(
-                        t[1], t[2], t[3], t[4], keep_invalid=keep_inv,
-                        om_inplace=t[5], b_inplace=t[6], d_inplace=t[7],
-                    ),
+                    lambda t: _mask_live_chunk_inplace_or_probe(t[1], t[2], t[3], t[4], keep_invalid=keep_inv, om_inplace=t[5], b_inplace=t[6], d_inplace=t[7]),
                     probe_tasks, q_bytes,
                 )
-                dirty = [[False, False, False] for _ in shard_records]
                 for (rec_idx, *_), (od, bd, dd) in zip(probe_tasks, probe_res):
-                    if od:
-                        dirty[rec_idx][0] = True
-                    if bd:
-                        dirty[rec_idx][1] = True
-                    if dd:
-                        dirty[rec_idx][2] = True
-                copy_tasks = []
-                om_out_map, b_out_map, d_out_map = {}, {}, {}
-                for rec_idx, (dev, om_arr, b_arr, d_arr, val_arr, om_w, b_w, d_w, om_i, b_i, d_i, slices) in enumerate(shard_records):
-                    od, bd, dd = dirty[rec_idx]
-                    need_om = (not om_i) and (om_w or od)
-                    need_b = (not b_i) and (b_w or bd)
-                    need_d = (d_arr is not None) and (not d_i) and (d_w or dd)
-                    om_new = np.empty(om_arr.shape, dtype=np.float64, order="C") if need_om else None
-                    b_new = np.empty(b_arr.shape, dtype=np.complex128, order="C") if need_b else None
-                    d_new = np.empty(d_arr.shape, dtype=np.complex128, order="C") if need_d else None
-                    om_out_map[dev] = om_new if om_new is not None else om_arr
-                    b_out_map[dev] = b_new if b_new is not None else b_arr
-                    if d_arr is not None:
-                        d_out_map[dev] = d_new if d_new is not None else d_arr
-                    if need_om or need_b or need_d:
-                        for sl in slices:
-                            copy_tasks.append((
-                                om_arr[sl] if sl else om_arr,
-                                b_arr[sl] if sl else b_arr,
-                                (d_arr[sl] if sl else d_arr) if d_arr is not None else None,
-                                (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
-                                (om_new[sl] if sl else om_new) if om_new is not None else None,
-                                (b_new[sl] if sl else b_new) if b_new is not None else None,
-                                (d_new[sl] if sl else d_new) if d_new is not None else None,
-                            ))
-                if copy_tasks:
-                    _run_map(
-                        lambda t: _mask_live_chunk_write_out(
-                            t[0], t[1], t[2], t[3], t[4], t[5], t[6], keep_invalid=keep_inv,
-                        ),
-                        copy_tasks, q_bytes,
-                    )
-            else:
-                copy_tasks = []
-                om_out_map, b_out_map, d_out_map = {}, {}, {}
-                for dev, om_buf in om_slot.items():
-                    om_arr = np.asarray(om_buf)
-                    b_arr = np.asarray(b_slot[dev])
-                    d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
-                    val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
-                    q_bytes += int(om_arr.nbytes) + int(b_arr.nbytes) + (0 if d_arr is None else int(d_arr.nbytes))
-                    om_new = np.empty(om_arr.shape, dtype=np.float64, order="C")
-                    b_new = np.empty(b_arr.shape, dtype=np.complex128, order="C")
-                    d_new = np.empty(d_arr.shape, dtype=np.complex128, order="C") if d_arr is not None else None
-                    om_out_map[dev], b_out_map[dev] = om_new, b_new
-                    if d_new is not None:
-                        d_out_map[dev] = d_new
-                    for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
-                        copy_tasks.append((
-                            om_arr[sl] if sl else om_arr,
-                            b_arr[sl] if sl else b_arr,
-                            (d_arr[sl] if sl else d_arr) if d_arr is not None else None,
-                            (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
-                            om_new[sl] if sl else om_new,
-                            b_new[sl] if sl else b_new,
-                            (d_new[sl] if sl else d_new) if d_new is not None else None,
-                        ))
-                if copy_tasks:
-                    _run_map(
-                        lambda t: _mask_live_chunk_write_out(
-                            t[0], t[1], t[2], t[3], t[4], t[5], t[6], keep_invalid=keep_inv,
-                        ),
-                        copy_tasks, q_bytes,
-                    )
+                    dirty[rec_idx][0] |= od
+                    dirty[rec_idx][1] |= bd
+                    dirty[rec_idx][2] |= dd
+            copy_tasks = []
+            om_out_map, b_out_map, d_out_map = {}, {}, {}
+            for rec_idx, (dev, om_arr, b_arr, d_arr, val_arr, om_w, b_w, d_w, om_i, b_i, d_i, slices) in enumerate(shard_records):
+                od, bd, dd = dirty[rec_idx]
+                om_new = np.empty(om_arr.shape, dtype=np.float64, order="C") if ((not om_i) and (om_w or od)) else None
+                b_new = np.empty(b_arr.shape, dtype=np.complex128, order="C") if ((not b_i) and (b_w or bd)) else None
+                d_new = np.empty(d_arr.shape, dtype=np.complex128, order="C") if (d_arr is not None and (not d_i) and (d_w or dd)) else None
+                om_out_map[dev] = om_arr if om_new is None else om_new
+                b_out_map[dev] = b_arr if b_new is None else b_new
+                if d_arr is not None:
+                    d_out_map[dev] = d_arr if d_new is None else d_new
+                if om_new is not None or b_new is not None or d_new is not None:
+                    for sl in slices:
+                        copy_tasks.append((_sl(om_arr, sl), _sl(b_arr, sl), _sl(d_arr, sl), _sl(val_arr, sl), _sl(om_new, sl), _sl(b_new, sl), _sl(d_new, sl)))
+            if copy_tasks:
+                _run_map(lambda t: _mask_live_chunk_write_out(*t, keep_invalid=keep_inv), copy_tasks, q_bytes)
             om_out.put_host(q, om_out_map)
             b_out.put_host(q, b_out_map)
             if has_odd and d_out is not None:
@@ -2576,19 +2510,12 @@ def compute_sigma_c_ppm_omega_grid(
     from common import collectives as _coll
     _is_shared_pole_ppm = getattr(ppm, "shared_omega_ry", None) is not None
     _is_accel_mesh = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
-    if stage_plan is not None:
-        _entry_room_bytes = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        _entry_room_bytes = int(room_bytes)
-    elif (
-        _is_shared_pole_ppm
-        and _is_accel_mesh
-        and isinstance(getattr(ppm, "shared_B_poles", None), (list, tuple))
-    ):
-        from common.stage_plan import plan_stage_memory
-        _entry_room_bytes = int(plan_stage_memory("ppm_sigma", mesh_xy=mesh_xy).entry_room_bytes)
-    else:
-        _entry_room_bytes = None
+    from common.stage_plan import resolve_room
+    _need_sp_room = _is_shared_pole_ppm and _is_accel_mesh and isinstance(getattr(ppm, "shared_B_poles", None), (list, tuple))
+    _entry_room_bytes = (
+        resolve_room("ppm_sigma", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes)[0]
+        if (stage_plan is not None or room_bytes is not None or _need_sp_room) else None
+    )
     _disk_pole_store = getattr(ppm, "disk_pole_store", None)
     _is_host_staged_ppm = (
         (not _is_shared_pole_ppm)

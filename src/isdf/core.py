@@ -877,12 +877,10 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     from runtime.tiles import TILE_BYTES
     mu_right = mu if mu_r is None else int(mu_r)
     r_plan = plan if right_plan is None else right_plan
-    if stage_plan is not None:
-        room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        room = int(room_bytes)
-    else:
-        room = int(memory.room())
+    room = (
+        int(stage_plan.entry_room_bytes) if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else int(memory.room()))
+    )
     world = int(mesh_xy.size)
     output_bytes = nq * mu * mu_right * itemsize // world
     res_output_bytes = 0 if stream_tile else output_bytes
@@ -954,12 +952,8 @@ def _write_cct_tile_to_q_host_spill(
         _pinned_burst_cap,
         write_q_host_subtile,
     )
-    from common.q_store import wrap_q_store
-
-    try:
-        c_store = wrap_q_store(C_host)
-    except TypeError:
-        c_store = None
+    from common.q_store import try_wrap_q_store
+    c_store = try_wrap_q_store(C_host)
     shards = u.addressable_shards
     if not shards:
         if delete and hasattr(u, "delete") and not u.is_deleted():
@@ -1022,13 +1016,9 @@ def _write_cct_tile_to_q_host_spill(
     if can_use_subtile and common_contig is not None:
         c0, valid_w = common_contig
         if c_store is not None:
-            c_store.put_subtile(
-                0, 0, c0, u, delete=delete, rlo=0, rhi=ml, clo=0, chi=valid_w,
-            )
+            c_store.put_subtile(0, 0, c0, u, delete=delete, rlo=0, rhi=ml, clo=0, chi=valid_w)
         else:
-            write_q_host_subtile(
-                C_host, 0, 0, c0, u, delete=delete, rlo=0, rhi=ml, clo=0, chi=valid_w,
-            )
+            write_q_host_subtile(C_host, u, rs=0, rlo=0, rhi=ml, cs=c0, clo=0, chi=valid_w, q0=0, delete=delete)
         return
 
     if not any_global_valid:
@@ -1653,23 +1643,15 @@ def _identity_pad_block_diagonal(
     scratch_dir: str | None = None,
 ) -> jax.Array:
     """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    from common.q_store import is_q_store, wrap_q_store
+    from common.q_store import is_q_store, iter_q_store_slots, try_wrap_q_store
 
     nq, n_rmu, n_rmu2 = M.shape
     if n_rmu != n_rmu2:
         raise ValueError(f"_identity_pad_block_diagonal expects square M; got {M.shape}")
     if n_rmu_logical > n_rmu:
-        raise ValueError(
-            f"n_rmu_logical={n_rmu_logical} > input extent {n_rmu}")
-    m_store = None
-    if not isinstance(M, jax.core.Tracer):
-        try:
-            cand = wrap_q_store(M, mesh_xy=mesh_xy)
-        except TypeError:
-            cand = None
-        if cand is not None and not cand.is_resident:
-            m_store = cand
-    if m_store is not None:
+        raise ValueError(f"n_rmu_logical={n_rmu_logical} > input extent {n_rmu}")
+    m_store = None if isinstance(M, jax.core.Tracer) else try_wrap_q_store(M, mesh_xy=mesh_xy)
+    if m_store is not None and not m_store.is_resident:
         if n_rmu_logical == n_rmu:
             return M
         from common.collectives import _parallel_copy_2d
@@ -1682,19 +1664,12 @@ def _identity_pad_block_diagonal(
         target_store = m_store
         if not donate:
             target_store = allocate_q_spill_output(
-                tuple(int(s) for s in m_store.shape), m_store.dtype, m_store.sharding,
+                m_store.shape, m_store.dtype, m_store.sharding,
                 tier=m_store.tier, source_hint=m_store, scratch_dir=scratch_dir,
                 tag="cq_pad", as_q_store=True,
             )
             try:
-                m_store.flush(agree=True)
-                nq_i = int(m_store.n_q)
-                if nq_i > 0:
-                    m_store.prefetch(0)
-                for q in range(nq_i):
-                    slot = m_store.get_host(q, agree=True)
-                    if q + 1 < nq_i:
-                        m_store.prefetch(q + 1)
+                for q, (slot,) in iter_q_store_slots(m_store, flush_in=True):
                     if disk_mode:
                         target_store.put_host(q, slot)
                     else:
@@ -1959,12 +1934,10 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype, *, room_bytes: int | None = 
         ROUTE_BATCH_RESHARD, SINGLE_MATRIX_DISTRIBUTE_BYTES,
         analytic_op_bytes, decide_route, plan, room_or_exhausted,
     )
-    if stage_plan is not None:
-        room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        room = int(room_bytes)
-    else:
-        room = shared_device_room("isdf zeta charge factor")
+    room = (
+        int(stage_plan.entry_room_bytes) if stage_plan is not None
+        else (int(room_bytes) if room_bytes is not None else shared_device_room("isdf zeta charge factor"))
+    )
     nq = int(shape[0]) if len(shape) == 3 else 1
     n = int(shape[-1])
     dt = np.dtype(dtype)
@@ -2725,25 +2698,17 @@ def precompile_charge_factor_ahead(
     from distrib_la import plan
     nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
     dtype = jnp.dtype(jnp.complex128)
-    if stage_plan is not None:
-        agreed_room = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        agreed_room = int(room_bytes)
-    else:
-        from common.gpu_utils import shared_device_room
-        agreed_room = int(shared_device_room("isdf zeta charge factor"))
-    eff_nq = nq
-    if return_q_host_spill and nq > 1:
-        eff_nq = _choose_host_spill_eigh_batch(nq, n_pad, dtype, mesh_xy, agreed_room)
+    from common.stage_plan import resolve_room
+    agreed_room, _ = resolve_room(
+        "isdf zeta charge factor", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+    )
+    eff_nq = _choose_host_spill_eigh_batch(nq, n_pad, dtype, mesh_xy, agreed_room) if (return_q_host_spill and nq > 1) else nq
     shape = (eff_nq, n_pad, n_pad)
-    if room_bytes is None and stage_plan is None:
-        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
-            mesh_xy, shape, dtype,
-        )
-    else:
-        room, plan_room, prefer_local_batch = _charge_factor_room_plan(
-            mesh_xy, shape, dtype, room_bytes=agreed_room,
-        )
+    room, plan_room, prefer_local_batch = (
+        _charge_factor_room_plan(mesh_xy, shape, dtype)
+        if (room_bytes is None and stage_plan is None)
+        else _charge_factor_room_plan(mesh_xy, shape, dtype, room_bytes=agreed_room)
+    )
     stream_1q = False
     if eff_nq > 1 and not prefer_local_batch:
         eig0 = plan("eigh", mesh_xy, n=n_pad, budget_bytes=plan_room)
@@ -2924,16 +2889,13 @@ def _factor_c_q_transverse_inverse(
 ):
     """Unified transverse factor: ridged C⁻¹ [nq, n, n] on the face via ``distrib_la`` auto LU."""
     import distrib_la
-    from common.gpu_utils import shared_device_room
+    from common.stage_plan import resolve_room
     _, n, _ = C_q.shape
     ridged, copy_face, figures = _transverse_inverse_kernels(mesh_xy, int(n), int(n_rmu_logical))
     C_reg, eye = ridged(C_q)
-    if stage_plan is not None:
-        budget_b = int(stage_plan.entry_room_bytes)
-    elif room_bytes is not None:
-        budget_b = int(room_bytes)
-    else:
-        budget_b = shared_device_room("transverse zeta inverse")
+    budget_b, _ = resolve_room(
+        "transverse zeta inverse", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes, shared=True,
+    )
     lu = distrib_la.plan("solve_lu", mesh_xy, backend="auto", n=int(n),
                          batched_route="auto",
                          budget_bytes=budget_b)

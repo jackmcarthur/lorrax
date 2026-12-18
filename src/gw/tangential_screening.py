@@ -382,19 +382,8 @@ def release_coulomb_cache():
     response_bank.release_coulomb_cache()
 
 
-def _bank_residence(
-    meta,
-    config,
-    *,
-    mesh_xy,
-    sym,
-    root,
-    label,
-    photon,
-    mu_bases=None,
-    room_bytes: int | None = None,
-    host_budget_bytes: int | None = None,
-):
+def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases=None,
+                    room_bytes: int | None = None, host_budget_bytes: int | None = None):
     """Keep this map's bank on the devices when it fits, else in host memory.
 
     The bank is written once and read back once by the constructor; the file
@@ -415,7 +404,6 @@ def _bank_residence(
     (``receipt["stage"]``) and the caller keeps it in ``ledger.live_stages``
     until it is released.
     """
-    from common.gpu_utils import host_bytes_per_process
     from file_io.tangential_store import ResidentBankPayload, tangential_bank_payload_bytes
     from .tangential_constructor import constructor_route
 
@@ -457,7 +445,8 @@ def _bank_residence(
             )
             return ResidentBankPayload(mesh_xy, carrier=carrier, label=bank_label,
                                        memory_kind="file", root=root), receipt
-        host_avail = int(host_budget_bytes) if host_budget_bytes is not None else int(host_bytes_per_process())
+        from common.stage_plan import resolve_host_budget, resolve_room
+        host_avail = resolve_host_budget("tangential.bank_residence", host_budget_bytes=host_budget_bytes)
         rss_max = int(np.max(np.asarray(
             all_gather_processes(np.asarray(_local_vmrss_bytes(), dtype=np.int64))
         )))
@@ -470,11 +459,7 @@ def _bank_residence(
             max(0, int(0.45 * float(total_est)) - rss_max),
         )
         if jax.default_backend() == "cpu":
-            if room_bytes is not None:
-                _cpu_room = float(room_bytes)
-            else:
-                from lxkit import memory as _lx_memory
-                _cpu_room = float(_lx_memory.room(bucketed=False))
+            _cpu_room = float(resolve_room("tangential.bank_residence", room_bytes=room_bytes)[0])
             host_cap = min(host_cap, max(0, int(0.30 * _cpu_room)))
         receipt["half_host_budget_bytes_per_rank"] = host_cap
         receipt["host_rss_bytes_per_rank"] = rss_max
@@ -943,20 +928,12 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         resident, residence = (None, dict(residence="file", reason=(
             "committed model reused" if resume_constructor == "committed" else "authenticated resume")))
         if not resume_constructor:
-            _bank_room = (
-                int(stage_plan.entry_room_bytes)
-                if stage_plan is not None else room_bytes
+            resident, residence = _bank_residence(
+                meta, config, mesh_xy=mesh_xy, sym=sym, root=root, label=label,
+                photon=photon_layout if photon else None, mu_bases=mu_bases,
+                room_bytes=(int(stage_plan.entry_room_bytes) if stage_plan is not None else room_bytes),
+                host_budget_bytes=(int(stage_plan.host_budget_bytes) * max(1, len(mesh_xy.local_devices)) if stage_plan is not None else None),
             )
-            _bank_host = (
-                int(stage_plan.host_budget_bytes) * max(1, len(mesh_xy.local_devices))
-                if stage_plan is not None else None
-            )
-            resident, residence = _bank_residence(meta, config, mesh_xy=mesh_xy, sym=sym,
-                                                  root=root, label=label,
-                                                  photon=photon_layout if photon else None,
-                                                  mu_bases=mu_bases,
-                                                  room_bytes=_bank_room,
-                                                  host_budget_bytes=_bank_host)
         log.debug(f"tangential bank residence: {residence['residence']}; "
                  f"{residence['payload_bytes_per_rank'] / 2**30:.3f} GiB/rank, "
                  f"{residence['payload_bytes_total'] / 2**30:.2f} GiB total; {residence['reason']}"

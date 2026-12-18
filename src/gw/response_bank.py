@@ -872,20 +872,9 @@ def _resolve_stream_program(
     force = state["force"]
     axis_min = int(state.get("axis_min_bytes", 0))
     native = int(state.get("native", 0))
-    if stage_plan is not None:
-        room = int(stage_plan.entry_room_bytes)
-        plan_room = int(stage_plan.bucketed_room_bytes)
-    elif room_bytes is not None:
-        room = max(0, int(room_bytes))
-        plan_room = int(memory.bucket(room))
-    else:
-        _sp = _stage_plan_mod.plan_stage_memory(
-            "response_bank.stream_program",
-            mesh_xy=state["mesh"],
-            host_budget_override=0,
-        )
-        room = int(_sp.entry_room_bytes)
-        plan_room = int(_sp.bucketed_room_bytes)
+    room, plan_room = _stage_plan_mod.resolve_room(
+        "response_bank.stream_program", mesh_xy=state["mesh"], stage_plan=stage_plan, room_bytes=room_bytes,
+    )
     chosen = force or (
         "face" if (axis_min and axis_min > plan_room) else "axis"
     )
@@ -1815,15 +1804,11 @@ def operator_digest(values, mesh_xy, *, cache=True):
         return hit[1]
     temp_sliced = None
     if not isinstance(values, (np.ndarray, jax.Array)):
-        from gw.v_source import VSource, is_v_source
-        v_src = None
-        if is_v_source(values) or q_store.is_q_store(values):
+        from gw.v_source import VSource
+        try:
             v_src = VSource.of(values, mesh_xy=mesh_xy)
-        else:
-            try:
-                v_src = VSource.of(values, mesh_xy=mesh_xy)
-            except (TypeError, ValueError):
-                v_src = None
+        except (TypeError, ValueError):
+            v_src = None
         if v_src is not None:
             if not v_src.is_resident:
                 eff_mesh = mesh_xy if mesh_xy is not None else v_src.mesh_xy
@@ -2446,33 +2431,11 @@ def _coulomb_pack(basis, mesh_xy):
 _COULOMB_ROOTS: dict = {}
 
 
-def _release_if_non_resident(item) -> None:
-    """Release a non-resident ``VSource`` or writable ``QStore`` / spill (no-op on resident arrays)."""
-    if item is None:
-        return
-    from .v_source import is_v_source
-    if is_v_source(item):
-        if not item.is_resident:
-            item.release()
-        return
-    try:
-        st = q_store.wrap_q_store(item)
-    except TypeError:
-        return
-    if not st.is_resident and st.writable:
-        st.release()
-
-
 def release_coulomb_cache():
-    """Release the bare-operator, root, and photon-V host holds after their last screening use.
-
-    Ordinary callers keep their arrays; only the cache's references are
-    removed. Staged ``VSource`` / ``QStore`` root spills (``QHostSpill`` /
-    ``QDiskSpill``) owned by ``_COULOMB_ROOTS`` are released deterministically.
-    """
+    """Release the bare-operator, root, and photon-V host holds after their last screening use."""
     for roots in list(_COULOMB_ROOTS.values()):
         for item in roots[:2]:
-            _release_if_non_resident(item)
+            q_store.release_non_resident(item)
     _COULOMB_ROOTS.clear()
     _COULOMB_OPERATORS.clear()
     _OPERATOR_DIGESTS.clear()
@@ -2483,26 +2446,19 @@ def _spill_coulomb_cache_gpu(*, keep_sqrt: bool = False) -> None:
     """Spill any live GPU ``jax.Array`` entries in ``_COULOMB_ROOTS`` to host RAM (0 recompute)."""
     from common import collectives as _coll_c
     from .v_source import is_v_source
-    for k, entry in list(_COULOMB_ROOTS.items()):
-        h_val, hi_val, ranks = entry
-        changed = False
-        if not keep_sqrt and h_val is not None and not is_v_source(h_val):
-            try:
-                h_st = q_store.wrap_q_store(h_val)
-            except TypeError:
-                h_st = None
-            if h_st is not None and h_st.is_resident and not h_st.is_deleted():
-                h_val = _coll_c.spill_to_host(h_st.raw, delete=True)
-                changed = True
-        if hi_val is not None and not is_v_source(hi_val):
-            try:
-                hi_st = q_store.wrap_q_store(hi_val)
-            except TypeError:
-                hi_st = None
-            if hi_st is not None and hi_st.is_resident and not hi_st.is_deleted():
-                hi_val = _coll_c.spill_to_host(hi_st.raw, delete=True)
-                changed = True
-        if changed:
+
+    def _spill_one(val):
+        if val is None or is_v_source(val):
+            return val, False
+        st = q_store.try_wrap_q_store(val)
+        if st is not None and st.is_resident and not st.is_deleted():
+            return _coll_c.spill_to_host(st.raw, delete=True), True
+        return val, False
+
+    for k, (h_val, hi_val, ranks) in list(_COULOMB_ROOTS.items()):
+        h_val, ch_h = (h_val, False) if keep_sqrt else _spill_one(h_val)
+        hi_val, ch_hi = _spill_one(hi_val)
+        if ch_h or ch_hi:
             _COULOMB_ROOTS[k] = (h_val, hi_val, ranks)
 
 
@@ -2537,25 +2493,14 @@ def _bucket_coulomb_eigh_room(
     room_bytes: int | None = None,
 ):
     """Resolve bucketed eigh room (or ``RoomExhausted``) from a StagePlan snapshot."""
+    from common.gpu_utils import device_budget_bytes
     from distrib_la import room_or_exhausted
-    from lxkit import memory as _lx_mem
 
-    if stage_plan is not None:
-        budget = int(stage_plan.budget_bytes)
-        room_q = int(stage_plan.bucketed_room_bytes)
-    elif room_bytes is not None:
-        from common.gpu_utils import device_budget_bytes
-        budget = int(device_budget_bytes())
-        room_q = int(_lx_mem.bucket(max(0, int(room_bytes))))
-    else:
-        sp = _stage_plan_mod.plan_stage_memory(
-            stage, mesh_xy=mesh_xy, host_budget_override=0,
-        )
-        budget = int(sp.budget_bytes)
-        room_q = int(sp.bucketed_room_bytes)
-    return room_or_exhausted(
-        room_q, stage=stage, priced_bytes=max(0, budget - room_q), available_bytes=budget,
+    _, room_q = _stage_plan_mod.resolve_room(
+        stage, mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
     )
+    budget = int(stage_plan.budget_bytes) if stage_plan is not None else int(device_budget_bytes())
+    return room_or_exhausted(room_q, stage=stage, priced_bytes=max(0, budget - room_q), available_bytes=budget)
 
 
 @lru_cache(maxsize=32)
@@ -2569,58 +2514,25 @@ def _coulomb_recon_1q_program(
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_packed // px) * (n_packed // py), n_packed // px + n_packed // py)
     panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
-    face = NamedSharding(mesh_xy, P(None, "x", "y"))
-    rep = NamedSharding(mesh_xy, P())
+    face, rep = NamedSharding(mesh_xy, P(None, "x", "y")), NamedSharding(mesh_xy, P())
     tol = float(int(n_logical) * np.finfo(np.float64).eps)
     donate = (0,) if donate_vectors else ()
+    checked = power in ("sqrt", "inv_sqrt_checked")
+    invert = power != "sqrt"
 
-    if power == "sqrt":
-        @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep, rep, rep))
-        def _recon_sqrt(vectors, lam):
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            supported = lam > tol * scale
-            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-            scaled = vectors * root[:, None, :]
-            h = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
-            fin = (
-                jnp.all(jnp.isfinite(lam))
-                & jnp.all(jnp.isfinite(vectors))
-                & jnp.all(jnp.isfinite(h))
-            )
-            return h, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1), fin
-
-        return _recon_sqrt
-
-    if power == "inv_sqrt_checked":
-        @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep, rep, rep))
-        def _recon_inv_checked(vectors, lam):
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            supported = lam > tol * scale
-            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-            inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-            scaled = vectors * inv[:, None, :]
-            hi = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
-            fin = (
-                jnp.all(jnp.isfinite(lam))
-                & jnp.all(jnp.isfinite(vectors))
-                & jnp.all(jnp.isfinite(hi))
-            )
-            return hi, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1), fin
-
-        return _recon_inv_checked
-
-    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep))
-    def _recon_inv(vectors, lam):
+    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=((face, rep, rep, rep) if checked else (face, rep)))
+    def _recon(vectors, lam):
         scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
         supported = lam > tol * scale
         root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-        inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-        scaled = vectors * inv[:, None, :]
-        hi = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
-        fin = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(hi))
-        return hi, fin
+        weights = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0) if invert else root
+        out = panel_matmul(vectors * weights[:, None, :], vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
+        if checked:
+            fin = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(vectors)) & jnp.all(jnp.isfinite(out))
+            return out, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1), fin
+        return out, jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(out))
 
-    return _recon_inv
+    return _recon
 
 
 def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *, wfns=None):
@@ -2723,41 +2635,22 @@ def _coulomb_roots_staged_1q(
 
     platform = str(mesh_platform(mesh_xy)).upper()
     is_cpu = platform == "CPU"
-    if is_cpu or force_disk is not None:
-        host_cap = None
-    elif stage_plan is not None and stage_plan.host_budget_bytes > 0:
-        host_cap = float(stage_plan.host_budget_bytes) * (0.50 / 0.90)
-    else:
-        _sp_host = _stage_plan_mod.plan_stage_memory(
-            "response_bank.coulomb_roots_host",
-            mesh_xy=None,
-            entry_room_override=0,
-        )
-        host_cap = float(_sp_host.host_budget_bytes) * (0.50 / 0.90)
+    _sp_for_host = stage_plan if (stage_plan is not None and stage_plan.host_budget_bytes > 0) else None
+    host_cap = None if (is_cpu or force_disk is not None) else float(
+        _stage_plan_mod.resolve_host_budget("response_bank.coulomb_roots_host", stage_plan=_sp_for_host, host_fraction=0.50)
+    )
     spill_mult = float(int(bool(need_sqrt)) + int(bool(need_inv)))
     use_disk = collectives.should_use_disk_q_spill(
-        qm_bytes=spill_mult * float(qm_bytes),
-        host_budget_bytes=host_cap,
-        live_host_bytes=0.0,
-        is_cpu=is_cpu,
-        force=force_disk,
+        qm_bytes=spill_mult * float(qm_bytes), host_budget_bytes=host_cap,
+        live_host_bytes=0.0, is_cpu=is_cpu, force=force_disk,
     )
     out_tier: _stage_plan_mod.Tier = "disk" if use_disk else "host"
     scratch_dir = bank_io.get("root") if isinstance(bank_io, dict) else None
-    h_store = (
-        q_store.allocate_q_store(
-            (nq, n_packed, n_packed), np.complex128, face,
-            tier=out_tier, scratch_dir=scratch_dir, tag="coulomb_h", preallocate=True,
-        )
-        if need_sqrt else None
+    _alloc_root = lambda tag: q_store.allocate_q_store(
+        (nq, n_packed, n_packed), np.complex128, face, tier=out_tier, scratch_dir=scratch_dir, tag=tag, preallocate=True,
     )
-    hi_store = (
-        q_store.allocate_q_store(
-            (nq, n_packed, n_packed), np.complex128, face,
-            tier=out_tier, scratch_dir=scratch_dir, tag="coulomb_hi", preallocate=True,
-        )
-        if need_inv else None
-    )
+    h_store = _alloc_root("coulomb_h") if need_sqrt else None
+    hi_store = _alloc_root("coulomb_hi") if need_inv else None
 
     try:
         eigh_room = _bucket_coulomb_eigh_room(
@@ -3011,21 +2904,16 @@ def _coulomb_batch(
                 if value.is_deleted():
                     return False
             else:
-                try:
-                    st = q_store.wrap_q_store(value, mesh_xy=mesh_xy)
-                except TypeError:
-                    if value.is_deleted() or value.sharding != face:
-                        return False
-                else:
-                    if st.is_deleted() or st.sharding != face:
-                        return False
+                target = q_store.try_wrap_q_store(value, mesh_xy=mesh_xy) or value
+                if target.is_deleted() or target.sharding != face:
+                    return False
         return True
 
     def _evict_entry(stale_key):
         old = _COULOMB_ROOTS.pop(stale_key, None)
         if old is not None:
             for item in old[:2]:
-                _release_if_non_resident(item)
+                q_store.release_non_resident(item)
 
     def _materialize_span(cover, a: int, b: int):
         h_cov, hi_cov, r_cov = cover
@@ -3642,7 +3530,7 @@ def ordered_moments(steps, execute, h, a0, a1, o0, o1, *, support=None):
 
 
 def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered, receipt, root,
-                           vertex=None):
+                           vertex=None, stage_plan: _stage_plan_mod.StagePlan | None = None):
     """Every parent's exact-moment totals from one pass of the row-pass engine, or ``None``.
 
     Charge carriers (``vertex is None``) reuse the 8 unique real-weighted t=0 parent Greens;
@@ -3720,7 +3608,7 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                 increment=True))
             passes = _passes_ahead(
                 bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder,
-                stage_plan=_moment_stage_plan,
+                stage_plan=stage_plan,
             )
             from common.collectives import device_put_process_local_cached
             rep0 = NamedSharding(mesh_xy, P())
@@ -3915,7 +3803,7 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             stream_started = time.monotonic()
             streamed = streamed_moment_totals(wfns, meta, mesh_xy=mesh_xy, qids=qids,
                 width=qwidth, execute=execute, ordered=ordered, receipt=receipt,
-                root=bank_io["root"], vertex=vertex)
+                root=bank_io["root"], vertex=vertex, stage_plan=_moment_stage_plan)
             if streamed is not None:
                 streamed, finish = streamed
             receipt["seconds"]["moment_stream"] = time.monotonic() - stream_started
@@ -4926,11 +4814,13 @@ def _passes_ahead(
     rep0 = NamedSharding(mesh_xy, P())
     p_abstract = jax.ShapeDtypeStruct((), jnp.int32, sharding=rep0)
     passes = [(*stream(p), (*lead, px * rows, py * cols)) for p, (rows, cols) in enumerate(shapes)]
-    passes_plan = stage_plan
-    if passes_plan is None and room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in passes):
-        passes_plan = _stage_plan_mod.plan_stage_memory(
-            "response_bank.passes_ahead", mesh_xy=mesh_xy, host_budget_override=0,
+    passes_plan = (
+        _stage_plan_mod.ensure_stage_plan(
+            "response_bank.passes_ahead", mesh_xy=mesh_xy, stage_plan=stage_plan, host_budget_override=0,
         )
+        if (room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in passes))
+        else stage_plan
+    )
     for p, (kernel, fixed, shape) in enumerate(passes):
         _compiled(
             kernel,
@@ -5908,11 +5798,13 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
                        (held_roots, face, face, face, face), 0),)
         stages = (stages + pair_stage) if has_dense else pair_stage
     import distrib_la
-    phase_plan = stage_plan
-    if phase_plan is None and room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in stages):
-        phase_plan = _stage_plan_mod.plan_stage_memory(
-            "response_bank.dyson_phase", mesh_xy=mesh_xy, host_budget_override=0,
+    phase_plan = (
+        _stage_plan_mod.ensure_stage_plan(
+            "response_bank.dyson_phase", mesh_xy=mesh_xy, stage_plan=stage_plan, host_budget_override=0,
         )
+        if (room_bytes is None and any(k in _STREAM_PROGRAMS for k, _, _ in stages))
+        else stage_plan
+    )
     if ahead:
         with distrib_la.pricing_only():
             for kernel, args, _ in stages:
