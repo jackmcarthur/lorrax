@@ -154,7 +154,11 @@ _RUNTIME = FaceRuntime(_STATE, _PROVIDERS, _CARD, _LOCAL_DEV_MAX)
 _release_L_host_entry = _drop_tree
 _release_orbital_source_entry = FaceRuntime.release_orbital_source_entry
 _release_q_table_entry = FaceRuntime.release_q_table_entry
-release, clear_refine_face_caches = _RUNTIME.release, _RUNTIME.clear_all
+def release() -> None:
+    _RUNTIME.release()
+
+def clear_refine_face_caches() -> None:
+    _RUNTIME.clear_all()
 
 # ── Agreed hardware budgets, solver resolution & static FacePlan ─────────────────────────────────────────────────────
 def _local_mesh_dev_count(mesh) -> int:
@@ -1822,15 +1826,25 @@ def _evaluate_on_mesh_lu(problem: RefineProblem, t: dict, x, mesh, n_log: int, c
             try:
                 g_g = gram_fn(x, grp["kq"], grp["qv"], t["idx_x"], t["idx_y"], ridge_d) if has_v else gram_fn(x, grp["kq"], t["idx_x"], t["idx_y"], ridge_d)
                 b_b = progs["rhs"](x, grp["kq_b"], grp["qv_b"], grp["c_b"]) if has_v else progs["rhs"](x, grp["kq_b"], grp["c_b"])
-                b_r = _everywhere(mesh)(b_b); b_b.delete(); b_b = None
+                b_r = _everywhere(mesh)(b_b)
+                if b_r is not b_b:
+                    b_b.delete()
+                b_b = None
                 a_f = setup["plan"].batched(m_ops["copy_face"](g_g) if grad else g_g, to_f(b_r)); b_r.delete(); b_r = None
                 if not grad: g_g.delete(); g_g = None
                 a_r = from_f(a_f); a_f.delete(); a_f = None; a_b = batch_layout(a_r, mesh)
                 qa_t = (x, a_b, grp["kq_b"], *(((grp["qv_b"],) if has_v else ())), grp["c_b"], grp["wv_b"], grp["wx_b"], ridge_d)
                 if grad:
-                    jp, r2_b = progs["mid"](*qa_t); r2_r = _everywhere(mesh)(r2_b); r2_b.delete(); r2_b = None
+                    jp, r2_b = progs["mid"](*qa_t)
+                    r2_r = _everywhere(mesh)(r2_b)
+                    if r2_r is not r2_b:
+                        r2_b.delete()
+                    r2_b = None
                     z_f = setup["plan"].batched(g_g, to_f(r2_r)); _del_all(g_g, r2_r); g_g = r2_r = None
-                    z_r = from_f(z_f); z_f.delete(); z_f = None; z_b = batch_layout(z_r, mesh); z_r.delete(); z_r = None
+                    z_r = from_f(z_f); z_f.delete(); z_f = None; z_b = batch_layout(z_r, mesh)
+                    if z_b is not z_r:
+                        z_r.delete()
+                    z_r = None
                     gxp = progs["grad"](x, a_b, z_b, grp["kq_b"], *(((grp["qv_b"],) if has_v else ())), grp["c_b"], grp["wv_b"], grp["wx_b"], ridge_d)
                     gx_acc = gxp if gx_acc is None else (lambda n: (gxp.delete(), n)[1])(gx_acc + gxp)
                 else:

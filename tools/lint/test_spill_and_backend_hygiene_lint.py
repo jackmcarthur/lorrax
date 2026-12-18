@@ -70,14 +70,11 @@ _CONCRETE_QSPILL_TYPES = frozenset({
 #: Audited RAM-only fast paths / read-only row-view write-eligibility checks with
 #: verified ``QDiskSpill`` fallbacks (or empty-shell reuse that must NOT reuse a
 #: closed ``QDiskSpill``). Upper-bound ratchet: counts may only shrink.
-_AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
-    "src/centroid/refine_face.py": 1,        # L3289 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
-}
+_AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {}
 
 #: Audited RAM-only ``.q_shards`` access inside verified fast paths / local-only QHostSpills.
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
-    "src/centroid/refine_face.py": 1,        # _stage_L_from_host (local FP32 L_q cache)
     "src/gw/minimax_screening.py": 15,       # local RAM-only QHostSpill scratch buffers
 }
 

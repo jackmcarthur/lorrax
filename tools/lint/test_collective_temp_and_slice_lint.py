@@ -42,7 +42,6 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "src/bse/bse_ring_comm.py": 4,
     "src/bse/bse_stack_matvec.py": 2,
     "src/bse/w_ladder.py": 1,
-    "src/centroid/refine_face.py": 4,
     "src/common/contract_bands.py": 1,
     "src/common/wfn_transforms.py": 2,
     "src/file_io/parallel_transport.py": 1,

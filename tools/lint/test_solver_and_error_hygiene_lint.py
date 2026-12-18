@@ -75,7 +75,6 @@ _RULE_7B_RATCHET: dict[str, int] = {
     "services/lxkit/src/lxkit/native_provider.py": 1,
     "services/symmetry_maps/src/symmetry_maps/density_symmetry_check.py": 1,
     "services/wfn_loader/src/wfn_loader/loader.py": 1,
-    "src/centroid/refine_stage.py": 1,
     "src/file_io/_slab_io_contig.py": 2,
     "src/file_io/_slab_io_rank.py": 1,
     "src/file_io/epsreader.py": 1,
