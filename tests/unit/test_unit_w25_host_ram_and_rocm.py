@@ -96,12 +96,13 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     monkeypatch.setattr(collectives, "put_local_device_shards", _spy_put)
     monkeypatch.setattr(jax, "block_until_ready", _spy_block)
 
-    # 1a. CPU path stays on the direct fast path even with tiny _H2D_CHUNK_BYTES.
+    # 1a. CPU path stays on the direct fast path (1 full unchunked shard per device, 0 syncs)
+    #     even with tiny _H2D_CHUNK_BYTES.
     monkeypatch.setattr(collectives, "_is_cpu_devices", lambda _devs: True)
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", 2 * row_bytes)
     sl_cpu = collectives.slice_host_spill(spill, 1, 2)
     np.testing.assert_array_equal(np.asarray(sl_cpu), arr_np[1:2])
-    assert len(put_nbytes) == 0
+    assert put_nbytes == [shard_1q_bytes] * len(mesh.local_devices)
     assert len(sync_calls) == 0
 
     # 1b. Simulated accelerator: single-q slice > _H2D_CHUNK_BYTES streams in <= strip_cap strips
@@ -141,12 +142,12 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     np.testing.assert_array_equal(np.asarray(sl_multi_b), arr_np[1:3])
     assert len(sync_calls) == 2
 
-    # 1e. Single-q slice <= _H2D_CHUNK_BYTES takes direct fast path (0 strip puts, 0 syncs).
+    # 1e. Single-q slice <= _H2D_CHUNK_BYTES takes direct fast path (1 unchunked shard/dev, 0 syncs).
     put_nbytes.clear()
     sync_calls.clear()
     sl_fast = collectives.slice_host_spill(spill, 2, 3)
     np.testing.assert_array_equal(np.asarray(sl_fast), arr_np[2:3])
-    assert len(put_nbytes) == 0
+    assert put_nbytes == [shard_1q_bytes] * len(mesh.local_devices)
     assert len(sync_calls) == 0
 
     # 1f. H2: HostSpill (NumPy host shards on accelerator) > _H2D_CHUNK_BYTES ALSO streams!
@@ -177,7 +178,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     assert max(put_nbytes) <= col_cap // 2
 
     # Unsplittable 1x1 local shard (shape (1, 2, 2) on 2x2 mesh -> local (1, 1, 1) = 16 B > cap 8 B):
-    # falls back to direct device_put (0 zero_fn / strip puts, avoiding 2x HBM doubling!).
+    # falls back to direct single-shard put (16 B per dev, 0 zero_fn / strip puts, avoiding 2x HBM doubling!).
     arr_1x1 = rng.normal(size=(1, 2, 2)) + 1j * rng.normal(size=(1, 2, 2))
     spill_1x1 = _make_qspill(arr_1x1, sh)
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", 8)
@@ -185,7 +186,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     sync_calls.clear()
     sl_1x1 = collectives.slice_host_spill(spill_1x1, 0, 1)
     np.testing.assert_array_equal(np.asarray(sl_1x1), arr_1x1[0:1])
-    assert len(put_nbytes) == 0
+    assert put_nbytes == [16] * len(mesh.local_devices)
     assert len(sync_calls) == 0
 
 
