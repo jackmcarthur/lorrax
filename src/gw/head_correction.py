@@ -57,6 +57,11 @@ class HeadSample:
     S_cart: np.ndarray | None = None
     response_kind: HeadResponseKind = HeadResponseKind.DIRECT_IRREDUCIBLE
     sys_dim: int | None = field(default=None, compare=False)
+    #: Optional generalized-Drude ``wcoul0`` on imaginary-axis moment-rule nodes
+    #: when ``metal_head_model = "lindhard"`` so :func:`gw.qsgw_head.head_moment_m1`
+    #: integrates the finite Drude moment rather than the log-divergent Landau
+    #: equator cusp (``docs/theory/metal-q0-head.md`` §3–4).
+    moment_wcoul0: complex | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
