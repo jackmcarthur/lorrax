@@ -531,7 +531,8 @@ def _operator_R(operator_cart, source_coefficients, kgrid, mesh, *,
 
 
 def _component_batch_size(n_op: int, nk: int, rank: int, mesh,
-                          stage: str, *, extra_factor: int = 4) -> int:
+                          stage: str, *, extra_factor: int = 4,
+                          room_bytes: int | None = None) -> int:
     """Byte-driven component batch size in ``[1, n_op]`` (zero hardcoded caps)."""
     if n_op <= 1:
         return max(1, int(n_op))
@@ -540,7 +541,7 @@ def _component_batch_size(n_op: int, nk: int, rank: int, mesh,
     per_comp_dev = max(
         1, (extra_factor * int(nk) * int(rank) * int(rank) * 16
             + max(int(mesh.size), 1) - 1) // max(int(mesh.size), 1))
-    room = shared_device_room(stage)
+    room = int(room_bytes) if room_bytes is not None else shared_device_room(stage)
     if isinstance(room, (int, np.integer)) and int(room) > 0:
         from lxkit import memory
         cap = memory.room_cap_bytes(0.25, floor=1, ceil=1 << 60, room_bytes=int(room))
@@ -816,6 +817,28 @@ def _grid_moments_expect_compact_kernel(mesh, route: str, table: dict,
         _build)
 
 
+def _grid_moments_plane_diag_kernel(mesh, route: str):
+    """Module-cached 1-plane diagonal expectation kernel for streamed :func:`grid_moments`."""
+    def _build():
+        from bandstructure.fh_interp import node_route_map
+        out_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
+
+        @partial(jax.jit, out_shardings=out_sh)
+        def _plane_diag(O_q, v_p):
+            if route == "q-batched":
+                return jnp.einsum("qan,qcab,qbn->cqn", jnp.conj(v_p), O_q, v_p, optimize=True).real
+            d_q = node_route_map(
+                "face",
+                lambda o_one, v_one: jnp.einsum(
+                    "qan,qcab,qbn->qcn", jnp.conj(v_one), o_one, v_one, optimize=True).real,
+                O_q, v_p)
+            return jnp.swapaxes(d_q, 0, 1)
+
+        return _plane_diag
+
+    return _cached_kernel(("grid_moments_plane_diag", _mesh_key(mesh), str(route)), _build)
+
+
 def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                  n_states, mesh, *, B_at_mu, ctilde, log_fn=None,
                  consume: bool = False):
@@ -870,23 +893,20 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     analytic_plane_bytes = (
         16.0 * (float(_q_loc + 1) * float(rank) * float(rank)
                 + float(_q_loc) * 5.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
-    _qbat_room = shared_device_room("grid_moments.qbat_route")
-    _qbat_room_f = (float(_qbat_room)
-                    if isinstance(_qbat_room, (int, float, np.integer, np.floating))
-                    else 0.0)
-    _force_face = should_force_face_route(analytic_plane_bytes, _qbat_room_f)
+    _gm_room = shared_device_room("grid_moments.room")
+    _gm_room_f = (float(_gm_room)
+                  if isinstance(_gm_room, (int, float, np.integer, np.floating))
+                  else 0.0)
+    _gm_room_i = int(_gm_room_f) if _gm_room_f > 0.0 else None
+    _force_face = should_force_face_route(analytic_plane_bytes, _gm_room_f)
     _n_box = int(grid_plan["n_box"])
     _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
     _fold_peak_need = 2.0 * _box_fH_b
-    _ws_room = shared_device_room("grid_moments.ws_box")
-    _ws_room_f = (float(_ws_room)
-                  if isinstance(_ws_room, (int, float, np.integer, np.floating))
-                  else 0.0)
     _fft_q_count = 1 if _force_face else carrier
     use_grid_fft = (
         (not stream_eval)
         and pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True)
-        and not (_ws_room_f > 0.0 and _fold_peak_need > 0.45 * _ws_room_f)
+        and not (_gm_room_f > 0.0 and _fold_peak_need > 0.45 * _gm_room_f)
     )
     if use_grid_fft:
         box_fH = node_fold_box(fH_R, code, grid_plan, mesh)
@@ -1108,44 +1128,17 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
     # Component-batched operator evaluation: accept either a single callable
     # returning (nk, n_op, rank, rank) or a sequence of per-component builders.
-    _o_fold_room_f: float | None = None
-    if use_grid_fft and route == "q-batched" and pair_ws_grid_plan_uses_fft(grid_plan, carrier, aligned_start=True):
-        _o_room_snap = shared_device_room("grid_moments.ws_box_op")
-        _o_fold_room_f = (
-            float(_o_room_snap)
-            if isinstance(_o_room_snap, (int, float, np.integer, np.floating))
-            else 0.0
-        )
-
     def _can_fold_o(width: int, *, room_bytes: int | None = None) -> bool:
         if not (use_grid_fft and route == "q-batched"):
             return False
         if not pair_ws_grid_plan_uses_fft(grid_plan, carrier, aligned_start=True):
             return False
-        if room_bytes is not None:
-            o_room_f = float(max(0, int(room_bytes)))
-        elif _o_fold_room_f is not None:
-            o_room_f = _o_fold_room_f
-        else:
-            o_room = shared_device_room("grid_moments.ws_box_op")
-            o_room_f = (float(o_room)
-                        if isinstance(o_room, (int, float, np.integer, np.floating))
-                        else 0.0)
+        o_room_f = float(max(0, int(room_bytes))) if room_bytes is not None else _gm_room_f
         box_o_b = 16.0 * float(_n_box) * float(width) * float(rank) * float(rank) / float(_p_dev)
         return not (o_room_f > 0.0 and 2.0 * box_o_b > 0.45 * o_room_f)
 
     def _expect_stream_batch(O_sub, v_all):
-        @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, ("x", "y"), None)))
-        def _plane_diag(O_q, v_p):
-            if route == "q-batched":
-                return jnp.einsum("qan,qcab,qbn->cqn", jnp.conj(v_p), O_q, v_p, optimize=True).real
-            d_q = node_route_map(
-                "face",
-                lambda o_one, v_one: jnp.einsum(
-                    "qan,qcab,qbn->qcn", jnp.conj(v_one), o_one, v_one, optimize=True).real,
-                O_q, v_p)
-            return jnp.swapaxes(d_q, 0, 1)
-
+        _plane_diag = _grid_moments_plane_diag_kernel(mesh, route)
         d_planes = []
         for iz in range(Nz):
             O_q = node_fourier_1r_stream(
@@ -1163,7 +1156,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         n_op = int(O_all.shape[1])
         b_comp = _component_batch_size(
             n_op, int(grid_plan["n_box"]) if use_grid_fft else nk, rank, mesh,
-            "orbital grid moments operator batch")
+            "orbital grid moments operator batch", room_bytes=_gm_room_i)
         for c0 in range(0, n_op, b_comp):
             c1 = min(c0 + b_comp, n_op)
             width = c1 - c0
@@ -1186,7 +1179,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         n_op = len(builders)
         b_comp = _component_batch_size(
             n_op, max(nk, int(grid_plan["n_box"])) if use_grid_fft else nk,
-            rank, mesh, "orbital grid moments operator batch")
+            rank, mesh, "orbital grid moments operator batch", room_bytes=_gm_room_i)
         for c0 in range(0, n_op, b_comp):
             c1 = min(c0 + b_comp, n_op)
             width = c1 - c0

@@ -264,6 +264,15 @@ def _resolve_auto_omega(
     return spectrum, haydock
 
 
+def _outer_decode_v_real(data: dict) -> bool:
+    """True iff BSE ``W_R`` runs as ``float64`` (else ``complex128``) for outer-decode prewarm."""
+    w_r = data.get("W_R")
+    if w_r is not None:
+        dt = getattr(w_r, "dtype", None)
+        return getattr(dt, "kind", None) != "c"
+    return bool(data.get("w_r_static_real", False))
+
+
 def _window_gap(data, n_val: int, n_cond: int):
     """``(E_gap Ry, k 1-based)`` of the solved window, for RESULTS only."""
     _load_deps()
@@ -460,6 +469,20 @@ def _preview_lanczos(
     # the request, and the request is stale the moment the guard fires.
     n_val_eff = int(data["n_val"])
     n_cond_eff = int(data["n_cond"])
+    if include_W and (run_eigensolve or haydock is not None):
+        try:
+            from ffi import fft as _ffi_fft
+            _ffi_fft.prewarm_bse_kgrid(
+                mesh_xy, (nkx, nky, nkz),
+                ns=int(data["psi_c_X"].shape[2]),
+                leader_partition=True,
+                n_val=n_val_eff, n_cond=n_cond_eff, tda=bool(tda),
+                v_real=_outer_decode_v_real(data),
+                include_grid=False,
+                include_outer_decode=True,
+            )
+        except Exception as _pw_exc:  # noqa: BLE001
+            log.debug(f"[bse] NVRTC outer-decode prewarm skipped: {_pw_exc}")
     bse_dim = nc_pad * nv_pad * nk
     if max_lanczos_iter is None:
         max_lanczos_iter = max(30, min(200, bse_dim // 2))
@@ -1615,12 +1638,11 @@ def _report_environment_body(report, args, np, build_bse_memory_plan,
                     _fine_pw = tuple(_kf_toks)
                     if _fine_pw != _coarse_pw:
                         _pw_grids.append(_fine_pw)
-            _need_w_pw = not (bool(args.rpa) or not bool(args.bse))
             for _pw_kgrid in _pw_grids:
                 _ffi_fft.prewarm_bse_kgrid(
                     RUNTIME.mesh, _pw_kgrid, ns=_ns_pw, leader_partition=True,
                     n_val=int(args.n_val), n_cond=int(args.n_cond), tda=bool(args.tda),
-                    include_outer_decode=(_need_w_pw and _pw_kgrid == _pw_grids[-1]),
+                    include_outer_decode=False,
                 )
         except Exception as _pw_exc:  # noqa: BLE001
             log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")

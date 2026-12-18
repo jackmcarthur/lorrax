@@ -1155,6 +1155,93 @@ def _uniform_qfr_grid_map(qfr: np.ndarray, kg: np.ndarray):
     return perm_to_grid, flat_coord, q0, has_shift
 
 
+@lru_cache(maxsize=32)
+def _build_cq_fft_kernel(
+    mesh_xy: Mesh,
+    kg_t: tuple[int, int, int],
+    nk: int,
+    nb: int,
+    ns: int,
+    n_mu: int,
+    nq: int,
+):
+    """Cached O(Nk log Nk) FFT Gram kernel for :func:`build_cq`."""
+    from common.fft_helpers import make_flat_k_fftn, make_flat_k_ifftn
+
+    face3_out = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+    face3_k = _ns(mesh_xy, P(None, "x", "y"), (nk, n_mu, n_mu), "build_cq.C_q_full")
+    spec_5d = P(None, None, None, face3_k.spec[1], face3_k.spec[2])
+    flat_ifftn = make_flat_k_ifftn(mesh_xy, kg_t, spec_5d, norm="backward")
+    flat_fftn = make_flat_k_fftn(mesh_xy, kg_t, spec_5d, norm="backward")
+    psi_x_sh = _ns(mesh_xy, P(None, None, face3_k.spec[1]), (nk, nb, n_mu), "build_cq.psi_x")
+    psi_y_sh = _ns(mesh_xy, P(None, None, face3_k.spec[2]), (nk, nb, n_mu), "build_cq.psi_y")
+    face3_real = _ns(mesh_xy, face3_k.spec, (nk, n_mu, n_mu), "build_cq.C_R")
+
+    @partial(jax.jit, out_shardings=face3_out)
+    def _cq_fft(psi_in, perm_in, coord_in, phase_in):
+        psi_g = psi_in if perm_in is None else jnp.take(psi_in, perm_in, axis=0)
+        c_r0 = jax.lax.with_sharding_constraint(
+            jnp.zeros((nk, n_mu, n_mu), dtype=jnp.float64), face3_real)
+
+        def _spin_pair(idx, c_r_acc):
+            a = idx // ns
+            b = idx % ns
+            pa = jax.lax.with_sharding_constraint(
+                psi_g[:, :, a, :], psi_x_sh)
+            pb = jax.lax.with_sharding_constraint(
+                psi_g[:, :, b, :], psi_y_sh)
+            pk = jax.lax.with_sharding_constraint(
+                jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True),
+                face3_k)
+            p_r = flat_ifftn(pk) * float(nk)
+            return jax.lax.with_sharding_constraint(
+                c_r_acc + (p_r.real * p_r.real + p_r.imag * p_r.imag),
+                face3_real)
+
+        c_r = jax.lax.fori_loop(0, ns * ns, _spin_pair, c_r0)
+        c_r_c = c_r.astype(jnp.complex128)
+        if phase_in is not None:
+            c_r_c = c_r_c * phase_in[:, None, None]
+        c_q_grid = flat_fftn(
+            jax.lax.with_sharding_constraint(c_r_c, face3_k)) * (1.0 / float(nk))
+        return c_q_grid if coord_in is None else jnp.take(c_q_grid, coord_in, axis=0)
+
+    return _cq_fft
+
+
+@lru_cache(maxsize=32)
+def _build_cq_dft_kernels(
+    mesh_xy: Mesh,
+    nR: int,
+    n_mu: int,
+    nq: int,
+    nb: int,
+    q_chunk: int,
+):
+    """Cached direct-DFT fallback kernels for :func:`build_cq`."""
+    face3_out = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+    face3_R = _ns(mesh_xy, P(None, "x", "y"), (nR, n_mu, n_mu), "build_cq.C_R")
+    psi_x_sh = _ns(mesh_xy, P(None, None, face3_out.spec[1]), (q_chunk, nb, n_mu), "build_cq.psi_x")
+    psi_y_sh = _ns(mesh_xy, P(None, None, face3_out.spec[2]), (q_chunk, nb, n_mu), "build_cq.psi_y")
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=face3_R)
+    def _pr_ab_acc(p_r, psi_c, eqr_c, a_idx, b_idx):
+        pa = jax.lax.with_sharding_constraint(psi_c[:, :, a_idx, :], psi_x_sh)
+        pb = jax.lax.with_sharding_constraint(psi_c[:, :, b_idx, :], psi_y_sh)
+        pk = jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True)
+        return p_r + jnp.einsum("kR,kmr->Rmr", eqr_c, pk)
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=face3_R)
+    def _cr_acc(c_r_total, p_r):
+        return c_r_total + (p_r.real * p_r.real + p_r.imag * p_r.imag)
+
+    @partial(jax.jit, out_shardings=face3_out)
+    def _cq_dft_final(c_r, eqr):
+        return jnp.einsum("qr,rmv->qmv", jnp.conj(eqr) / nq, c_r.astype(jnp.complex128))
+
+    return face3_R, _pr_ab_acc, _cr_acc, _cq_dft_final
+
+
 def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
     """C_q Gram rebuild from ψ at centroids in ``O(N_k log N_k · N_μ² / P)``.
 
@@ -1171,16 +1258,12 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
     (falling back to the direct DFT only for non-uniform ``qfr``).
     Returns ``C_q`` sharded on the ``(μ, ν)`` face ``P(None, 'x', 'y')``.
     """
-    from common.fft_helpers import make_flat_k_fftn, make_flat_k_ifftn
-
     nq = int(zx["nq"])
     nk, nb, ns, n_mu = int(zx.get("nk", nq)), int(zx["nb"]), int(zx["ns"]), int(zx["n_mu"])
     psi = _coarse_device_psi(zx, mesh_xy)
     kg = np.asarray(zx["kgrid"], dtype=np.int64)
     kg_t = (int(kg[0]), int(kg[1]), int(kg[2]))
     rep = NamedSharding(mesh_xy, P())
-    face3_out = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
-    face3_k = _ns(mesh_xy, P(None, "x", "y"), (nk, n_mu, n_mu), "build_cq.C_q_full")
 
     qfr_for_grid = zx["qfr"] if nq == nk else zx.get("qfr_full")
     grid_map = (_uniform_qfr_grid_map(qfr_for_grid, kg)
@@ -1201,12 +1284,6 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
         perm_to_grid, flat_coord, q0, has_shift = grid_map
         is_c_order_psi = bool(np.array_equal(perm_to_grid, np.arange(nk, dtype=np.int32)))
         is_c_order_out = bool(nq == nk and np.array_equal(flat_coord, np.arange(nk, dtype=np.int32)))
-        spec_5d = P(None, None, None, face3_k.spec[1], face3_k.spec[2])
-        flat_ifftn = make_flat_k_ifftn(mesh_xy, kg_t, spec_5d, norm="backward")
-        flat_fftn = make_flat_k_fftn(mesh_xy, kg_t, spec_5d, norm="backward")
-        psi_x_sh = _ns(mesh_xy, P(None, None, face3_k.spec[1]), (nk, nb, n_mu), "build_cq.psi_x")
-        psi_y_sh = _ns(mesh_xy, P(None, None, face3_k.spec[2]), (nk, nb, n_mu), "build_cq.psi_y")
-        face3_real = _ns(mesh_xy, face3_k.spec, (nk, n_mu, n_mu), "build_cq.C_R")
 
         phase_q0 = None
         if has_shift:
@@ -1222,36 +1299,8 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
         coord_dev = (None if is_c_order_out else
                      device_put_process_local(flat_coord, rep))
 
-        @partial(jax.jit, out_shardings=face3_out)
-        def _cq_fft(psi_in, perm_in, coord_in, phase_in):
-            psi_g = psi_in if perm_in is None else jnp.take(psi_in, perm_in, axis=0)
-            c_r0 = jax.lax.with_sharding_constraint(
-                jnp.zeros((nk, n_mu, n_mu), dtype=jnp.float64), face3_real)
-
-            def _spin_pair(idx, c_r_acc):
-                a = idx // ns
-                b = idx % ns
-                pa = jax.lax.with_sharding_constraint(
-                    psi_g[:, :, a, :], psi_x_sh)
-                pb = jax.lax.with_sharding_constraint(
-                    psi_g[:, :, b, :], psi_y_sh)
-                pk = jax.lax.with_sharding_constraint(
-                    jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True),
-                    face3_k)
-                p_r = flat_ifftn(pk) * float(nk)
-                return jax.lax.with_sharding_constraint(
-                    c_r_acc + (p_r.real * p_r.real + p_r.imag * p_r.imag),
-                    face3_real)
-
-            c_r = jax.lax.fori_loop(0, ns * ns, _spin_pair, c_r0)
-            c_r_c = c_r.astype(jnp.complex128)
-            if phase_in is not None:
-                c_r_c = c_r_c * phase_in[:, None, None]
-            c_q_grid = flat_fftn(
-                jax.lax.with_sharding_constraint(c_r_c, face3_k)) * (1.0 / float(nk))
-            return c_q_grid if coord_in is None else jnp.take(c_q_grid, coord_in, axis=0)
-
-        return _cq_fft(psi, perm_dev, coord_dev, phase_q0)
+        cq_fft = _build_cq_fft_kernel(mesh_xy, kg_t, nk, nb, ns, n_mu, nq)
+        return cq_fft(psi, perm_dev, coord_dev, phase_q0)
 
     # Fallback for non-uniform qfr: spinor-pair streamed direct DFT (4x smaller P_R).
     Rall = np.array([[rx, ry, rz] for rx in range(kg_t[0])
@@ -1262,20 +1311,8 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
         q_chunk = build_cq_q_chunk(nq=nq, nb=nb, ns=ns, n_mu=n_mu, n_r=nR,
                                    mesh_xy=mesh_xy)
     EqR_np = np.exp(2j * np.pi * (zx["qfr"] @ Rw.T))
-    face3_R = _ns(mesh_xy, P(None, "x", "y"), (nR, n_mu, n_mu), "build_cq.C_R")
-    psi_x_sh = _ns(mesh_xy, P(None, None, face3_out.spec[1]), (q_chunk, nb, n_mu), "build_cq.psi_x")
-    psi_y_sh = _ns(mesh_xy, P(None, None, face3_out.spec[2]), (q_chunk, nb, n_mu), "build_cq.psi_y")
-
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=face3_R)
-    def _pr_ab_acc(p_r, psi_c, eqr_c, a_idx, b_idx):
-        pa = jax.lax.with_sharding_constraint(psi_c[:, :, a_idx, :], psi_x_sh)
-        pb = jax.lax.with_sharding_constraint(psi_c[:, :, b_idx, :], psi_y_sh)
-        pk = jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True)
-        return p_r + jnp.einsum("kR,kmr->Rmr", eqr_c, pk)
-
-    @partial(jax.jit, out_shardings=face3_out)
-    def _cq_dft_final(c_r, eqr):
-        return jnp.einsum("qr,rmv->qmv", jnp.conj(eqr) / nq, c_r)
+    face3_R, _pr_ab_acc, _cr_acc, _cq_dft_final = _build_cq_dft_kernels(
+        mesh_xy, nR, n_mu, nq, nb, int(q_chunk))
 
     c_r_total = jnp.zeros((nR, n_mu, n_mu), jnp.float64, device=face3_R)
     for a in range(ns):
@@ -1288,9 +1325,8 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
                 p_r = _pr_ab_acc(p_r, psi[sl],
                                  device_put_process_local(EqR_np[sl], rep),
                                  a_dev, b_dev)
-            c_r_total = c_r_total + (p_r.real * p_r.real + p_r.imag * p_r.imag)
-    return _cq_dft_final(c_r_total.astype(jnp.complex128),
-                         device_put_process_local(EqR_np, rep))
+            c_r_total = _cr_acc(c_r_total, p_r)
+    return _cq_dft_final(c_r_total, device_put_process_local(EqR_np, rep))
 
 
 def kq_index(zx, ki, qi):
@@ -1808,6 +1844,136 @@ def _prepare_coarse_q_chunk_work(
     return max(1, min(int(q_chunk), int(nq_work), cap_q))
 
 
+_FIT_COL_COMPILED_CACHE: dict = {}
+
+
+@lru_cache(maxsize=32)
+def _prepare_coarse_split_kernel(
+    mesh_xy: Mesh,
+    nb: int,
+    n_mu: int,
+    n_mu_logical: int,
+    ngkmax: int,
+    gpad: int,
+    use_bundle_vq_lr: bool,
+    eps_tik: float,
+    eigh_backend: str,
+    distrib_la_batched_route: str,
+    room_eigh_b: int,
+    room_gemm_b: int,
+):
+    """Module-cached ``(fplan, herm, split)`` kernels for :func:`prepare_coarse`."""
+    from distrib_la import cuda_lhs_jit, matmul as _face_mm
+
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu,
+                        batched_route=distrib_la_batched_route,
+                        budget_bytes=room_eigh_b)
+    mm = partial(_face_mm, mesh=mesh_xy, batched_route="auto",
+                 budget_bytes=room_gemm_b)
+    herm = _hermitize_face3_fn(mesh_xy)
+    out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu),
+              "prepare_coarse.face_S")
+
+    if use_bundle_vq_lr:
+        @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
+        def split(lam, R, ZGq, V_ref_b, v_lr, idx, qfr_b, GS_f, rmu):
+            if gpad > ngkmax:
+                ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
+                v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
+            ZG = jax.lax.with_sharding_constraint(ZGq, face3)
+            live_mu = jnp.arange(n_mu) < n_mu_logical
+            ZG = jnp.where(live_mu[None, :, None], ZG, 0)
+            V_ref_b = jnp.where(
+                live_mu[None, :, None] & live_mu[None, None, :],
+                V_ref_b.astype(ZG.dtype), 0,
+            )
+            # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
+            lam_max = lam.max(axis=1, keepdims=True)
+            denom = lam ** 2 + (eps_tik * lam_max) ** 2
+            g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
+            S = mm(R * g[:, None, :], R, transb="C")
+            Sc = jnp.conj(S)
+            # Exact bare V_qmunu minus low-G slab shell V_LR (q=0 G=0 already 0 in both).
+            V_lr = mm(jnp.conj(ZG) * v_lr[:, None, :], ZG, transb="T")
+            V_delta = V_ref_b - V_lr
+            V_SRc = mm(mm(Sc, V_delta), Sc)
+            zt = mm(S, ZG)
+            zt_ext = jnp.concatenate(
+                [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
+            ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
+            qG = qfr_b[:, None, :] + GS_f[None, :, :]
+            ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+            return S, V_SRc, ph * ztg
+    else:
+        @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
+        def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b, GS_f, rmu):
+            if gpad > ngkmax:
+                ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
+                v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
+                v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
+            ZG = jax.lax.with_sharding_constraint(ZGq, face3)
+            ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
+            # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
+            lam_max = lam.max(axis=1, keepdims=True)
+            denom = lam ** 2 + (eps_tik * lam_max) ** 2
+            g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
+            S = mm(R * g[:, None, :], R, transb="C")
+            Sc = jnp.conj(S)
+            # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
+            V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
+            V_SRc = mm(mm(Sc, V_delta), Sc)
+            zt = mm(S, ZG)
+            zt_ext = jnp.concatenate(
+                [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
+            ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
+            qG = qfr_b[:, None, :] + GS_f[None, :, :]
+            ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
+            return S, V_SRc, ph * ztg
+
+    return fplan, herm, split
+
+
+@lru_cache(maxsize=32)
+def _prepare_coarse_fit_columns_kernel(mesh_xy: Mesh, n_mu: int, n_mu_logical: int):
+    """Module-cached fit-column reshard + logical-row mask for :func:`prepare_coarse`."""
+    mu3 = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+
+    @partial(jax.jit, out_shardings=mu3)
+    def _fit_columns(f):
+        # Mask before any host copy, including NaN poison in carrier rows.
+        return jnp.where(jnp.arange(n_mu)[None, None, :] < n_mu_logical,
+                         f.transpose(0, 2, 1), 0)
+
+    return _fit_columns
+
+
+@lru_cache(maxsize=32)
+def _pad_axis0_edge_fn(mesh_xy: Mesh, spec, n_cur: int, n_target: int):
+    """Cached edge-pad on axis 0 preserving sharding ``spec`` (tail chunk alignment)."""
+    sh = NamedSharding(mesh_xy, spec)
+    pad_n = int(n_target) - int(n_cur)
+
+    @partial(jax.jit, out_shardings=sh)
+    def _pad(x):
+        return jnp.pad(x, ((0, pad_n),) + ((0, 0),) * (x.ndim - 1), mode="edge")
+
+    return _pad
+
+
+@lru_cache(maxsize=32)
+def _slice_axis0_fn(mesh_xy: Mesh, spec, n_keep: int):
+    """Cached prefix slice on axis 0 preserving sharding ``spec``."""
+    sh = NamedSharding(mesh_xy, spec)
+
+    @partial(jax.jit, out_shardings=sh)
+    def _sl(x):
+        return x[:n_keep]
+
+    return _sl
+
+
 def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                    eigh_backend: str = "auto", q_chunk: int = 48,
                    distrib_la_batched_route: str = "auto",
@@ -1895,17 +2061,19 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     for q in range(nq_full):
         W[q] = v_slab_on_set(zx, qfr_full[q], GS, kind="slab_lr", alpha=alpha)
 
-    rmu = jnp.where(jnp.arange(n_mu)[:, None] < n_mu_logical,
-                    jnp.asarray(zx["rmu_frac"]), 0)        # (n_μ, 3) trace const
-    GS_f = jnp.asarray(GS_work.T.astype(np.float64))     # (nG_work, 3) trace const
+    rmu_np = np.where(np.arange(n_mu)[:, None] < n_mu_logical,
+                      np.asarray(zx["rmu_frac"], dtype=np.float64), 0.0)
+    GS_f_np = np.asarray(GS_work.T, dtype=np.float64)
 
     from lxkit import memory
-    from distrib_la import cuda_lhs_jit, matmul as _face_mm, room_or_exhausted
+    from distrib_la import room_or_exhausted
     from common.gpu_utils import device_budget_bytes
     from runtime.padding import padded_axis
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
     zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    rmu = device_put_process_local(rmu_np, rep)            # (n_μ, 3)
+    GS_f = device_put_process_local(GS_f_np, rep)          # (nG_work, 3)
     gpad = int(padded_axis(ngkmax, mesh_xy, spec=P(None, "x", "y"), axis=2,
                            name="VQ interpolation sphere G").carrier)
     _coarse_budget = int(device_budget_bytes())
@@ -1932,79 +2100,14 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         q_chunk, nq_work, n_mu, gpad, ndev,
         _coarse_room_chunk,
     )
-    _chunk_programs: dict = {}
-
-    def _chunk_parts(nb):
-        rooms = (_coarse_room_eigh, _coarse_room_gemm)
-        key = (nb, use_bundle_vq_lr, *map(memory.bucket, rooms))
-        if key not in _chunk_programs:
-            fplan = linalg_plan("eigh", mesh_xy, backend=eigh_backend, n=n_mu,
-                                batched_route=distrib_la_batched_route,
-                                budget_bytes=rooms[0])
-            mm = partial(_face_mm, mesh=mesh_xy, batched_route="auto",
-                         budget_bytes=rooms[1])
-            herm = _hermitize_face3_fn(mesh_xy)
-            out = _ns(mesh_xy, P(None, "x", "y"), (nb, n_mu, n_mu),
-                      "prepare_coarse.face_S")
-
-            if use_bundle_vq_lr:
-                @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
-                def split(lam, R, ZGq, V_ref_b, v_lr, idx, qfr_b):
-                    if gpad > ngkmax:
-                        ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
-                        v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
-                    ZG = jax.lax.with_sharding_constraint(ZGq, face3)
-                    live_mu = jnp.arange(n_mu) < n_mu_logical
-                    ZG = jnp.where(live_mu[None, :, None], ZG, 0)
-                    V_ref_b = jnp.where(
-                        live_mu[None, :, None] & live_mu[None, None, :],
-                        V_ref_b.astype(ZG.dtype), 0,
-                    )
-                    # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-                    lam_max = lam.max(axis=1, keepdims=True)
-                    denom = lam ** 2 + (eps_tik * lam_max) ** 2
-                    g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
-                    S = mm(R * g[:, None, :], R, transb="C")
-                    Sc = jnp.conj(S)
-                    # Exact bare V_qmunu minus low-G slab shell V_LR (q=0 G=0 already 0 in both).
-                    V_lr = mm(jnp.conj(ZG) * v_lr[:, None, :], ZG, transb="T")
-                    V_delta = V_ref_b - V_lr
-                    V_SRc = mm(mm(Sc, V_delta), Sc)
-                    zt = mm(S, ZG)
-                    zt_ext = jnp.concatenate(
-                        [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
-                    ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
-                    qG = qfr_b[:, None, :] + GS_f[None, :, :]
-                    ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
-                    return S, V_SRc, ph * ztg
-            else:
-                @cuda_lhs_jit(mesh_xy, out_shardings=(out, out, zg_sh))
-                def split(lam, R, ZGq, v_ref, v_lr, idx, qfr_b):
-                    if gpad > ngkmax:
-                        ZGq = jnp.pad(ZGq, ((0, 0), (0, 0), (0, gpad - ngkmax)))
-                        v_ref = jnp.pad(v_ref, ((0, 0), (0, gpad - ngkmax)))
-                        v_lr = jnp.pad(v_lr, ((0, 0), (0, gpad - ngkmax)))
-                    ZG = jax.lax.with_sharding_constraint(ZGq, face3)
-                    ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
-                    # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-                    lam_max = lam.max(axis=1, keepdims=True)
-                    denom = lam ** 2 + (eps_tik * lam_max) ** 2
-                    g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
-                    S = mm(R * g[:, None, :], R, transb="C")
-                    Sc = jnp.conj(S)
-                    # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
-                    V_delta = mm(jnp.conj(ZG) * (v_ref - v_lr)[:, None, :], ZG, transb="T")
-                    V_SRc = mm(mm(Sc, V_delta), Sc)
-                    zt = mm(S, ZG)
-                    zt_ext = jnp.concatenate(
-                        [zt, jnp.zeros((zt.shape[0], n_mu, 1), zt.dtype)], axis=2)
-                    ztg = jnp.take_along_axis(zt_ext, idx[:, None, :], axis=2)
-                    qG = qfr_b[:, None, :] + GS_f[None, :, :]
-                    ph = jnp.exp(2j * jnp.pi * jnp.einsum("mi,bgi->bmg", rmu, qG))
-                    return S, V_SRc, ph * ztg
-
-            _chunk_programs[key] = (fplan, herm, split)
-        return _chunk_programs[key]
+    batch_q = min(int(q_chunk_work), int(nq_work))
+    fplan, herm, split = _prepare_coarse_split_kernel(
+        mesh_xy, batch_q, int(n_mu), int(n_mu_logical), int(ngkmax), int(gpad),
+        bool(use_bundle_vq_lr), float(eps_tik), str(eigh_backend),
+        str(distrib_la_batched_route),
+        int(memory.bucket(_coarse_room_eigh)),
+        int(memory.bucket(_coarse_room_gemm)),
+    )
 
     S_np = (np.empty((nq_full, n_mu, n_mu), dtype=np.complex128)
             if keep_host_mirrors else None)
@@ -2020,23 +2123,18 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     Fch = {(lo, hi): np.empty((nq_full, nG, hi - lo), dtype=np.complex128)
            for lo, hi in sorted(mu_slices)}
 
-    @partial(jax.jit, out_shardings=mu3)
-    def fit_columns(f):
-        # Mask before any host copy, including NaN poison in carrier rows.
-        return jnp.where(jnp.arange(n_mu)[None, None, :] < n_mu_logical,
-                         f.transpose(0, 2, 1), 0)
+    fit_columns = _prepare_coarse_fit_columns_kernel(mesh_xy, int(n_mu), int(n_mu_logical))
 
-    _fit_col_cache: dict = {}
-
-    def save_fit_columns(sl, f):
+    def save_fit_columns(sl, f, nb_keep: int | None = None):
         from runtime.aot_memory import compiled_price
-        sig = (f.shape, f.dtype, f.sharding)
-        hit = _fit_col_cache.get(sig)
+        n_keep = int(sl.stop - sl.start) if nb_keep is None else int(nb_keep)
+        sig = (mesh_xy, int(n_mu), int(n_mu_logical), f.shape, f.dtype, f.sharding)
+        hit = _FIT_COL_COMPILED_CACHE.get(sig)
         if hit is None:
             executable = fit_columns.lower(f).compile()
             price = compiled_price(compiled=executable, ranks=ndev, face=True,
                                    source='VQ fit-column reshard and logical mask')
-            _fit_col_cache[sig] = (executable, price)
+            _FIT_COL_COMPILED_CACHE[sig] = (executable, price)
         else:
             executable, price = hit
         memory.admit('BSE V(q) fit columns', (('centroid shards', price),),
@@ -2047,7 +2145,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             for shard in local.addressable_shards:
                 mu = shard.index[-1]
                 key = (mu.start or 0, mu.stop or n_mu)
-                Fch[key][sl] = np.asarray(shard.data)
+                Fch[key][sl] = np.asarray(shard.data)[:n_keep]
         except Exception as exc:
             error = exc
         agree_io_error(error, path='VQ local fit',
@@ -2155,33 +2253,54 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         for q0 in range(0, nq_work, q_chunk_work):
             sl = slice(q0, min(q0 + q_chunk_work, nq_work))
             nb_lead = sl.stop - sl.start
-            fplan, herm, split = _chunk_parts(nb_lead)
+            pad_q = batch_q - nb_lead
             c_in = C_q_work[sl]
             if not isinstance(c_in, jax.Array):
                 c_in = device_put_process_local(np.asarray(c_in), face3)
+            zg_b = _read_zg_rows(zx["ZG"], src_rows[sl], zg_sh, mesh_xy)
+            if use_bundle_vq_lr:
+                v_ref_arg = _get_v_ref_chunk(sl)
+            else:
+                v_ref_np = v_ref_all[sl]
+                if pad_q > 0:
+                    v_ref_np = np.pad(v_ref_np, ((0, pad_q), (0, 0)), mode="edge")
+                v_ref_arg = device_put_process_local(v_ref_np, rep)
+            v_lr_np = v_lr_all[sl]
+            idx_np = idx_all[sl]
+            qfr_np = qfr_work[sl]
+            if pad_q > 0:
+                c_in = _pad_axis0_edge_fn(mesh_xy, face3.spec, nb_lead, batch_q)(c_in)
+                zg_b = _pad_axis0_edge_fn(mesh_xy, zg_sh.spec, nb_lead, batch_q)(zg_b)
+                if use_bundle_vq_lr:
+                    v_ref_arg = _pad_axis0_edge_fn(mesh_xy, face3.spec, nb_lead, batch_q)(v_ref_arg)
+                v_lr_np = np.pad(v_lr_np, ((0, pad_q), (0, 0)), mode="edge")
+                idx_np = np.pad(idx_np, ((0, pad_q), (0, 0)), mode="edge")
+                qfr_np = np.pad(qfr_np, ((0, pad_q), (0, 0)), mode="edge")
             lam, R = fplan.batched(herm(c_in))
-            v_ref_arg = (
-                _get_v_ref_chunk(sl)
-                if use_bundle_vq_lr
-                else device_put_process_local(v_ref_all[sl], rep)
-            )
             S_b, V_b, F_b = split(
-                lam, R, _read_zg_rows(zx["ZG"], src_rows[sl], zg_sh, mesh_xy),
+                lam, R, zg_b,
                 v_ref_arg,
-                device_put_process_local(v_lr_all[sl], rep),
-                device_put_process_local(idx_all[sl], rep),
-                device_put_process_local(qfr_work[sl], rep))
+                device_put_process_local(v_lr_np, rep),
+                device_put_process_local(idx_np, rep),
+                device_put_process_local(qfr_np, rep),
+                GS_f, rmu)
             if ibz_plan is not None:
+                if pad_q > 0:
+                    V_b = _slice_axis0_fn(mesh_xy, face3.spec, nb_lead)(V_b)
+                    F_b = _slice_axis0_fn(mesh_xy, zg_sh.spec, nb_lead)(F_b)
+                    if keep_host_mirrors:
+                        S_b = _slice_axis0_fn(mesh_xy, face3.spec, nb_lead)(S_b)
                 V_dev_chunks.append(V_b)
                 F_irr_chunks.append(F_b)
                 if keep_host_mirrors:
                     S_dev_chunks.append(S_b)
             else:
                 if keep_host_mirrors:
-                    S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
+                    S_np[sl], V_SRc_np[sl] = _to_host(S_b)[:nb_lead], _to_host(V_b)[:nb_lead]
                 else:
-                    V_dev_chunks.append(V_b)
-                save_fit_columns(sl, F_b)
+                    V_dev_chunks.append(
+                        _slice_axis0_fn(mesh_xy, face3.spec, nb_lead)(V_b) if pad_q > 0 else V_b)
+                save_fit_columns(sl, F_b, nb_lead)
 
     stencil_sh = _ns(mesh_xy, P(None, "x", "y"), (nq_full, n_mu, n_mu),
                      "prepare_coarse.V_SRc")
@@ -2236,7 +2355,7 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             f_unfolded = permute_sharded_axis(
                 f_sel, axis=1, source_map=perm_b, mesh=mesh_xy,
                 spec=P(None, ("x", "y"), None))
-            save_fit_columns(sl, f_unfolded)
+            save_fit_columns(sl, f_unfolded, sl.stop - sl.start)
             del f_sel, f_unfolded
         del F_irr_dev
         log.debug(f"  [prep] IBZ q-reduction active: {nq_work}/{nq_full} q solved "
@@ -2688,6 +2807,84 @@ def minibz_head_vlr(zx, prep, Qfrac, *, alpha=None, nsamples=2**18,
     return gstar, head_bare / celvol
 
 
+@lru_cache(maxsize=32)
+def _eval_vq_kernel(
+    mesh_xy: Mesh,
+    n_mu: int,
+    n_out: int,
+    nG: int,
+    specs_static: tuple,
+    head_minibz_average: bool,
+):
+    """Module-cached JIT evaluator for :func:`make_eval_vq` (zero device arrays in cache)."""
+    grid_mu = _ns(mesh_xy, P("x", "y"), (n_mu, n_mu), "eval_vq.V_SR(n_mu)")
+    grid_out = _ns(mesh_xy, P("x", "y"), (n_out, n_out), "eval_vq.out(n_out)")
+    row_x = _ns(mesh_xy, P("x", None), (n_mu, nG), "eval_vq.A_x")
+    row_y = _ns(mesh_xy, P("y", None), (n_mu, nG), "eval_vq.A_y")
+
+    def _phi(Kpar, spec, alpha_val):
+        s = 1.0 / (2.0 * alpha_val)
+        x, y = Kpar[0] * s, Kpar[1] * s
+        return jnp.stack([(x ** a) * (y ** b) if (a or b) else jnp.ones_like(x)
+                          for a, b in spec], 1)
+
+    def _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple, head_val, gstar,
+              GS, bvec, rmu, R7, cols_tuple, alpha_val, zc_val, celvol_val):
+        # ── SR stencil:  w(Q) = e^{−2πi Q·R} pinv(F);  V_SR = Σ_j w_j V_SRc ──
+        f0 = jnp.exp(-2j * jnp.pi * (Qfrac @ R7.T))          # (nR,)
+        w = f0 @ pinvF                                        # (n_train,)
+        V_SR = jnp.tensordot(w, V_SRc_stack, axes=(0, 0))     # (n_μ, n_μ) xy
+        V_SR = jax.lax.with_sharding_constraint(V_SR, grid_mu)
+        # ── LR model rebuild at K = Q+G (closed form, never interpolated) ──
+        K = bvec.T @ (Qfrac[:, None] + GS)                    # (3, nG)
+        M = jnp.zeros((n_mu, nG), dtype=jnp.complex128)
+        for i, (_g, spec) in enumerate(specs_static):
+            cols = cols_tuple[i]
+            Phi = _phi(K[:2][:, cols], spec, alpha_val)       # (ncol, nb)
+            M = M.at[:, cols].set((Phi @ coeffs_tuple[i]).T)
+        K2 = jnp.sum(K * K, axis=0)
+        zero = K2 < 1e-12                                     # q=0 G=0 slot only
+        K2s = jnp.where(zero, 1.0, K2)
+        f2d = 1.0 - jnp.exp(-zc_val * jnp.sqrt(K[0] ** 2 + K[1] ** 2)) \
+            * jnp.cos(K[2] * zc_val)
+        v = 8.0 * jnp.pi / K2s * f2d / celvol_val \
+            * jnp.exp(-K2 / (4.0 * alpha_val ** 2))
+        v = jnp.where(zero, 0.0, v)
+        # mini-BZ head: replace the LR POINT value at G*=gstar with the
+        # cell-averaged <v_LR(Q+G*)>_mBZ.  Sentinel gstar=-1 (off path) →
+        # arange==-1 all-False → v unchanged, exact no-op (bit-identical).
+        v = jnp.where(jnp.arange(nG) == gstar, head_val, v)
+        qG = Qfrac[None, :] + GS.T                            # (nG, 3)
+        zt = jnp.exp(-2j * jnp.pi * (rmu @ qG.T)) * M         # (n_μ, nG)
+        A = zt * jnp.sqrt(v)[None, :]
+        A_x = jax.lax.with_sharding_constraint(A, row_x)
+        A_y = jax.lax.with_sharding_constraint(A, row_y)
+        V = V_SR + jnp.conj(A_x) @ A_y.T
+        V = jax.lax.with_sharding_constraint(V, grid_mu)
+        if n_out > n_mu:
+            V = jnp.pad(V, ((0, n_out - n_mu), (0, n_out - n_mu)))
+        return jax.lax.with_sharding_constraint(V, grid_out)
+
+    if head_minibz_average:
+        @partial(jax.jit, out_shardings=grid_out)
+        def _eval_mbz(Qfrac, V_SRc_stack, pinvF, coeffs_tuple, head_val, gstar,
+                      GS, bvec, rmu, R7, cols_tuple, alpha_val, zc_val, celvol_val):
+            return _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple,
+                         head_val, gstar, GS, bvec, rmu, R7, cols_tuple,
+                         alpha_val, zc_val, celvol_val)
+        return _eval_mbz
+
+    @partial(jax.jit, out_shardings=grid_out)
+    def _eval_pt(Qfrac, V_SRc_stack, pinvF, coeffs_tuple,
+                 GS, bvec, rmu, R7, cols_tuple, alpha_val, zc_val, celvol_val):
+        return _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple,
+                     jnp.asarray(0.0, dtype=jnp.float64),
+                     jnp.asarray(-1, dtype=jnp.int32),
+                     GS, bvec, rmu, R7, cols_tuple, alpha_val, zc_val, celvol_val)
+
+    return _eval_pt
+
+
 def make_eval_vq(zx, prep, des, mesh_xy: Mesh, n_rmu_pad: int | None = None,
                  head_minibz_average: bool = False):
     """Build the ONE jitted arbitrary-Q evaluator.
@@ -2701,8 +2898,10 @@ def make_eval_vq(zx, prep, des, mesh_xy: Mesh, n_rmu_pad: int | None = None,
     coefficient tuple (model/LOO-dependent) — so one compile serves every
     Q on a path (per-q-recompile lesson).  Q-INDEPENDENT geometry (the
     Miller superset, per-G_z column indices, polynomial specs, bvec,
-    centroid coordinates, the R stencil, slab-kernel constants) is baked
-    in as trace constants: it never changes between calls.
+    centroid coordinates, the R stencil, slab-kernel constants) is passed
+    as runtime arguments to the module-cached JIT so repeated calls to
+    ``make_eval_vq`` reuse one compiled executable with zero device-array
+    global caching.
 
     Per-element (module docstring, stage 3):
         w_j(Q)   = e^{−2πi Q·R} pinv(F)                       (nR7)
@@ -2727,85 +2926,52 @@ def make_eval_vq(zx, prep, des, mesh_xy: Mesh, n_rmu_pad: int | None = None,
     loader's padded extent; pad rows/cols zero) or the logical n_μ when
     ``n_rmu_pad`` is None.  NO solve, NO eigh, NO r_tot object.
     """
-    n_mu = zx["n_mu"]
+    n_mu = int(zx["n_mu"])
     n_out = int(n_rmu_pad) if n_rmu_pad is not None else n_mu
     assert n_out >= n_mu
-    GS = jnp.asarray(prep["GS"].astype(np.float64))          # (3, nG)
-    nG = int(GS.shape[1])
-    bvec = jnp.asarray(zx["bvec"])
-    rmu = jnp.where(jnp.arange(n_mu)[:, None] < int(zx.get('n_mu_logical', n_mu)),
-                    jnp.asarray(zx["rmu_frac"]), 0)        # (n_μ, 3)
-    R7 = jnp.asarray(stencil_r7(zx).astype(np.float64))      # (7, 3)
-    alpha = float(prep["alpha"])
-    zc = float(np.pi / zx["bvec"][2, 2])
-    celvol = float(zx["celvol"])
-    specs = [(g, tuple(des["specs"][g]),
-              jnp.asarray(prep["gz_cols"][g], dtype=jnp.int32))
-             for g in des["specs"]]
-    # Two different (μ, ν) extents live in this body: the LOGICAL n_mu on the
-    # intermediates and the loader's PADDED n_out on the returned tile.  n_out
-    # is padded_mu_extent(n_mu, px*py) so it always divides; n_mu is the raw
-    # k-means count and usually does not.  Fit them separately — using one
-    # sharding for both is what made the intermediates illegal.
-    grid_mu = _ns(mesh_xy, P("x", "y"), (n_mu, n_mu), "eval_vq.V_SR(n_mu)")
-    grid_out = _ns(mesh_xy, P("x", "y"), (n_out, n_out), "eval_vq.out(n_out)")
-    row_x = _ns(mesh_xy, P("x", None), (n_mu, nG), "eval_vq.A_x")
-    row_y = _ns(mesh_xy, P("y", None), (n_mu, nG), "eval_vq.A_y")
+    rep = NamedSharding(mesh_xy, P())
+    GS_np = np.asarray(prep["GS"], dtype=np.float64)          # (3, nG)
+    nG = int(GS_np.shape[1])
+    GS = device_put_process_local(GS_np, rep)
+    bvec = device_put_process_local(np.asarray(zx["bvec"], dtype=np.float64), rep)
+    rmu_np = np.where(np.arange(n_mu)[:, None] < int(zx.get('n_mu_logical', n_mu)),
+                      np.asarray(zx["rmu_frac"], dtype=np.float64), 0.0)
+    rmu = device_put_process_local(rmu_np, rep)               # (n_μ, 3)
+    R7 = device_put_process_local(np.asarray(stencil_r7(zx), dtype=np.float64), rep)
+    alpha_val = device_put_process_local(np.asarray(float(prep["alpha"]), dtype=np.float64), rep)
+    zc_val = device_put_process_local(np.asarray(float(np.pi / zx["bvec"][2, 2]), dtype=np.float64), rep)
+    celvol_val = device_put_process_local(np.asarray(float(zx["celvol"]), dtype=np.float64), rep)
+    specs_static = tuple((int(g), tuple(des["specs"][g])) for g in des["specs"])
+    cols_tuple = tuple(
+        device_put_process_local(np.asarray(prep["gz_cols"][g], dtype=np.int32), rep)
+        for g in des["specs"]
+    )
+    kernel = _eval_vq_kernel(
+        mesh_xy, n_mu, n_out, nG, specs_static, bool(head_minibz_average))
+    bound_tail = (GS, bvec, rmu, R7, cols_tuple, alpha_val, zc_val, celvol_val)
 
-    def _phi(Kpar, spec):
-        s = 1.0 / (2.0 * alpha)
-        x, y = Kpar[0] * s, Kpar[1] * s
-        return jnp.stack([(x ** a) * (y ** b) if (a or b) else jnp.ones_like(x)
-                          for a, b in spec], 1)
+    class _BoundEvalVq:
+        """Callable wrapper forwarding ``__call__``/``.lower``/``.trace`` to cached JIT."""
+        __slots__ = ("_kernel", "_tail", "_mbz")
 
-    def _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple, head_val, gstar):
-        # ── SR stencil:  w(Q) = e^{−2πi Q·R} pinv(F);  V_SR = Σ_j w_j V_SRc ──
-        f0 = jnp.exp(-2j * jnp.pi * (Qfrac @ R7.T))          # (nR,)
-        w = f0 @ pinvF                                        # (n_train,)
-        V_SR = jnp.tensordot(w, V_SRc_stack, axes=(0, 0))     # (n_μ, n_μ) xy
-        V_SR = jax.lax.with_sharding_constraint(V_SR, grid_mu)
-        # ── LR model rebuild at K = Q+G (closed form, never interpolated) ──
-        K = bvec.T @ (Qfrac[:, None] + GS)                    # (3, nG)
-        M = jnp.zeros((n_mu, GS.shape[1]), dtype=jnp.complex128)
-        for i, (g, spec, cols) in enumerate(specs):
-            Phi = _phi(K[:2][:, cols], spec)                  # (ncol, nb)
-            M = M.at[:, cols].set((Phi @ coeffs_tuple[i]).T)
-        K2 = jnp.sum(K * K, axis=0)
-        zero = K2 < 1e-12                                     # q=0 G=0 slot only
-        K2s = jnp.where(zero, 1.0, K2)
-        f2d = 1.0 - jnp.exp(-zc * jnp.sqrt(K[0] ** 2 + K[1] ** 2)) \
-            * jnp.cos(K[2] * zc)
-        v = 8.0 * jnp.pi / K2s * f2d / celvol \
-            * jnp.exp(-K2 / (4.0 * alpha ** 2))
-        v = jnp.where(zero, 0.0, v)
-        # mini-BZ head: replace the LR POINT value at G*=gstar with the
-        # cell-averaged <v_LR(Q+G*)>_mBZ.  Sentinel gstar=-1 (off path) →
-        # arange==-1 all-False → v unchanged, exact no-op (bit-identical).
-        v = jnp.where(jnp.arange(nG) == gstar, head_val, v)
-        qG = Qfrac[None, :] + GS.T                            # (nG, 3)
-        zt = jnp.exp(-2j * jnp.pi * (rmu @ qG.T)) * M         # (n_μ, nG)
-        A = zt * jnp.sqrt(v)[None, :]
-        A_x = jax.lax.with_sharding_constraint(A, row_x)
-        A_y = jax.lax.with_sharding_constraint(A, row_y)
-        V = V_SR + jnp.conj(A_x) @ A_y.T
-        V = jax.lax.with_sharding_constraint(V, grid_mu)
-        if n_out > n_mu:
-            V = jnp.pad(V, ((0, n_out - n_mu), (0, n_out - n_mu)))
-        return jax.lax.with_sharding_constraint(V, grid_out)
+        def __init__(self, k_fn, tail_args, mbz: bool):
+            self._kernel = k_fn
+            self._tail = tail_args
+            self._mbz = mbz
 
-    if head_minibz_average:
-        @partial(jax.jit, out_shardings=grid_out)
-        def eval_vq(Qfrac, V_SRc_stack, pinvF, coeffs_tuple, head_val, gstar):
-            return _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple,
-                         head_val, gstar)
-    else:
-        @partial(jax.jit, out_shardings=grid_out)
-        def eval_vq(Qfrac, V_SRc_stack, pinvF, coeffs_tuple):
-            return _body(Qfrac, V_SRc_stack, pinvF, coeffs_tuple,
-                         jnp.asarray(0.0, dtype=jnp.float64),
-                         jnp.asarray(-1, dtype=jnp.int32))
+        def _args(self, args):
+            return (*args, *self._tail)
 
-    return eval_vq
+        def __call__(self, *args):
+            return self._kernel(*self._args(args))
+
+        def lower(self, *args):
+            return self._kernel.lower(*self._args(args))
+
+        def trace(self, *args):
+            return self._kernel.trace(*self._args(args))
+
+    return _BoundEvalVq(kernel, bound_tail, bool(head_minibz_average))
 
 
 def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None,
@@ -2889,6 +3055,27 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
 # ===========================================================================
 # nulls (must hold at machine level before any accuracy number is read)
 # ===========================================================================
+@lru_cache(maxsize=4)
+def _run_nulls_rebuild_kernel():
+    """Module-cached JIT chunk verifier for :func:`run_nulls`."""
+    @jax.jit
+    def _rebuild_chunk(ZG_b, v_b, S_b, Fch_b, W_b, qfr_b, GS_f, rmu):
+        A_lr = ZG_b * jnp.sqrt(v_b)[:, None, :]
+        VLR = jnp.einsum("bmg,bng->bmn", jnp.conj(A_lr), A_lr)
+        Sc = jnp.conj(S_b)
+        VLRc = Sc @ VLR @ Sc
+        qG = qfr_b[:, None, :] + GS_f[None, :, :]
+        zt = jnp.exp(-2j * jnp.pi
+                     * jnp.einsum("mi,bgi->bmg", rmu, qG)) * Fch_b
+        A = zt * jnp.sqrt(W_b)[:, None, :]
+        V = jnp.einsum("bmg,bng->bmn", jnp.conj(A), A)
+        d = (V - VLRc).reshape(V.shape[0], -1)
+        return (jnp.linalg.norm(d, axis=1)
+                / jnp.linalg.norm(VLRc.reshape(VLRc.shape[0], -1), axis=1))
+
+    return _rebuild_chunk
+
+
 def run_nulls(zx, prep, des, coeffs):
     qfr_fit = prep.get("qfr", zx["qfr"])
     nq_fit = int(qfr_fit.shape[0])
@@ -2933,21 +3120,7 @@ def run_nulls(zx, prep, des, coeffs):
     v_lr_all = v_sphere_padded(zx, kind="slab_lr", alpha=prep["alpha"])
     GS_f = jnp.asarray(prep["GS"].T.astype(np.float64))
     rmu = jnp.asarray(zx["rmu_frac"])
-
-    @jax.jit
-    def _rebuild_chunk(ZG_b, v_b, S_b, Fch_b, W_b, qfr_b):
-        A_lr = ZG_b * jnp.sqrt(v_b)[:, None, :]
-        VLR = jnp.einsum("bmg,bng->bmn", jnp.conj(A_lr), A_lr)
-        Sc = jnp.conj(S_b)
-        VLRc = Sc @ VLR @ Sc
-        qG = qfr_b[:, None, :] + GS_f[None, :, :]
-        zt = jnp.exp(-2j * jnp.pi
-                     * jnp.einsum("mi,bgi->bmg", rmu, qG)) * Fch_b
-        A = zt * jnp.sqrt(W_b)[:, None, :]
-        V = jnp.einsum("bmg,bng->bmn", jnp.conj(A), A)
-        d = (V - VLRc).reshape(V.shape[0], -1)
-        return (jnp.linalg.norm(d, axis=1)
-                / jnp.linalg.norm(VLRc.reshape(VLRc.shape[0], -1), axis=1))
+    _rebuild_chunk = _run_nulls_rebuild_kernel()
 
     full_idx = (prep.get("parent_full_rows")
                 if int(zx["nq"]) < nq_fit and prep.get("parent_full_rows") is not None
@@ -2958,7 +3131,8 @@ def run_nulls(zx, prep, des, coeffs):
         rr.extend(np.asarray(jax.device_get(_rebuild_chunk(
             jnp.asarray(zx["ZG"][sl]), jnp.asarray(v_lr_all[sl]),
             jnp.asarray(prep["S"][fsl]), jnp.asarray(form_factors[fsl]),
-            jnp.asarray(prep["W"][fsl]), jnp.asarray(zx["qfr"][sl])))))
+            jnp.asarray(prep["W"][fsl]), jnp.asarray(zx["qfr"][sl]),
+            GS_f, rmu))))
     log("F_own_rebuild_vs_cleaned_LR_tile_max", float(np.max(rr)), 1e-6)
     assert ok, "vq_interp null battery FAILED — stop"
 
@@ -3241,7 +3415,8 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
                   window_mode: str = "zeta",
                   degeneracy_mode: str = "strict",
                   degeneracy_tol_ry: float | None = None,
-                  n_guard: int | None = None):
+                  n_guard: int | None = None,
+                  room_bytes: int | None = None):
     """One-time refit state: htransform handles + compact α-basis factor.
 
     THE TWO-WINDOW CONTRACT.  There are two windows here and they are not the
@@ -3517,7 +3692,8 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
         # the fitted nodal gauge underneath the refit.
         bispinor=False)
     from common.gpu_utils import shared_device_room
-    _refit_room = shared_device_room("bse.refit_r_chunk")
+    _refit_room = (int(room_bytes) if room_bytes is not None
+                   else shared_device_room("bse.refit_r_chunk"))
     n_band_eff = max(1, min(int(band_carrier), int(nb)))
     r_chunk_eff = _cap_refit_r_chunk(
         int(r_chunk), int(n_rtot), int(nk), int(nb), n_band_eff, _refit_room)
@@ -3757,7 +3933,10 @@ def _refit_gflat_accum_kernel(
     def _kernel(rchunk, gflat_acc, r0, c_sph, valid, qw):
         rch = rchunk[0]      # (n_mu_local, r_len)
         acc = gflat_acc[0]   # (n_mu_local, ng_pad)
-        r_idx = r0 + jnp.arange(r_len, dtype=jnp.int32)
+        j_idx = jnp.arange(r_len, dtype=jnp.int32)
+        raw_idx = r0 + j_idx
+        valid_r = raw_idx < jnp.int32(n_rtot)
+        r_idx = jnp.minimum(raw_idx, jnp.int32(n_rtot - 1))
         ny_nz = jnp.int32(ny * nz)
         rx = r_idx // ny_nz
         ry = (r_idx // jnp.int32(nz)) % jnp.int32(ny)
@@ -3765,12 +3944,23 @@ def _refit_gflat_accum_kernel(
         phx = jnp.exp(-2j * jnp.pi * qw[0] * (jnp.arange(nx, dtype=jnp.float64) / nx))
         phy = jnp.exp(-2j * jnp.pi * qw[1] * (jnp.arange(ny, dtype=jnp.float64) / ny))
         phz = jnp.exp(-2j * jnp.pi * qw[2] * (jnp.arange(nz, dtype=jnp.float64) / nz))
-        phase = (phx[rx] * phy[ry] * phz[rz])[None, :]
+        phase = jnp.where(valid_r, phx[rx] * phy[ry] * phz[rz], 0.0)[None, :]
+        # Shift-align tail chunks (r0 + r_len > n_rtot) without XLA clamping drift.
+        shift = jnp.maximum(jnp.int32(0), r0 + jnp.int32(r_len) - jnp.int32(n_rtot))
+        eff_r0 = r0 - shift
+        src_idx = j_idx - shift
+        in_bounds = (src_idx >= 0) & (r0 + src_idx < jnp.int32(n_rtot))
+        safe_src = jnp.clip(src_idx, 0, max(r_len - 1, 0))
 
         def _eval_chunk(sub_rch):
             sub = sub_rch * phase
+            sub_aligned = jnp.where(
+                in_bounds[None, :],
+                jnp.take(sub, safe_src, axis=-1),
+                0,
+            )
             buf = jnp.zeros((sub.shape[0], n_rtot), dtype=sub.dtype)
-            buf = lax.dynamic_update_slice_in_dim(buf, sub, r0, axis=-1)
+            buf = lax.dynamic_update_slice_in_dim(buf, sub_aligned, eff_r0, axis=-1)
             G = plan_3d.rbox_to_compact(
                 buf.reshape(sub.shape[0], nx, ny, nz),
                 norm="backward",
@@ -3819,28 +4009,59 @@ _REFIT_CHUNK_KERNELS: dict = {}
 _REFIT_MU_PAD_KERNELS: dict = {}
 
 
-def _refit_kernels(nk, nb, ns, n_mu, mesh_xy: Mesh):
+def _refit_kernels(nk, nb, ns, n_mu, mesh_xy: Mesh, *, room_bytes: int | None = None):
     """The refit's face programs, cached on the shapes, the mesh and the GEMM room: X (the
     pair density at the centroids, its pair axis zero-padded to tile the mesh) at
     ``P(None,'x','y')``; the Hermitised C = XᴴX; and ζ = B(BᴴZ) for the producer's
-    charge factor B (:func:`isdf.core._factor_c_q_face`).  The GEMMs keep whole matrices
-    per rank only where they fit the room (distrib_la.matmul ``'auto'``), else the face
-    SUMMA; the plain-jit C and dense solve held a whole n_μ x n_μ on one device.
+    charge factor B (:func:`isdf.core._factor_c_q_face`).  ``_x`` contracts strictly
+    inside ``shard_map`` onto ``P(None,'x','y')`` without materializing a replicated
+    ``(nk, nb, nb, n_mu)`` intermediate.
     """
     from common.gpu_utils import shared_device_room
     from distrib_la import matmul
     from lxkit import memory as _lx_memory
-    room = _lx_memory.bucket(int(shared_device_room("BSE refit GEMM")))
+    raw_room = (int(room_bytes) if room_bytes is not None
+                else int(shared_device_room("BSE refit GEMM")))
+    room = _lx_memory.bucket(max(0, raw_room))
     key = (nk, nb, ns, n_mu, mesh_xy, room)
     hit = _REFIT_KERNELS.get(key)
     if hit is not None:
         return hit
     from runtime.padding import padded_mu_extent
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ndev, n = int(mesh_xy.devices.size), int(padded_mu_extent(n_mu, mesh_xy))
     m = nk * nb * nb
     m_pad = -(-m // ndev) * ndev            # zero pair rows and pad centroids: C's logical block unchanged
+    m_loc = m_pad // px
+    n_loc = n // py
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    psi_y_sh = NamedSharding(mesh_xy, P(None, None, None, "y"))
     mm = partial(matmul, mesh=mesh_xy, batched_route="auto", budget_bytes=room)
+
+    @partial(
+        jax.shard_map,
+        mesh=mesh_xy,
+        in_specs=(P(None, None, None, "y"), P(None, None, None, "y")),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    def _x_local(pm_loc, pn_loc):
+        ix = lax.axis_index("x")
+        iy = lax.axis_index("y")
+        row_idx = ix * jnp.int32(m_loc) + jnp.arange(m_loc, dtype=jnp.int32)
+        row_valid = row_idx < jnp.int32(m)
+        safe_row = jnp.where(row_valid, row_idx, jnp.int32(0))
+        k_i = safe_row // jnp.int32(nb * nb)
+        rem = safe_row % jnp.int32(nb * nb)
+        m_i = rem // jnp.int32(nb)
+        n_i = rem % jnp.int32(nb)
+        pm_s = pm_loc[k_i, m_i]
+        pn_s = pn_loc[k_i, n_i]
+        tile = jnp.sum(jnp.conj(pm_s) * pn_s, axis=1)
+        col_idx = iy * jnp.int32(n_loc) + jnp.arange(n_loc, dtype=jnp.int32)
+        col_valid = col_idx < jnp.int32(n_mu)
+        tile = jnp.where(row_valid[:, None] & col_valid[None, :], tile, 0)
+        return tile[None, :, :]
 
     @partial(jax.jit, out_shardings=face)
     def _x(psi_m_mu, psi_mu):
@@ -3849,10 +4070,15 @@ def _refit_kernels(nk, nb, ns, n_mu, mesh_xy: Mesh):
         # carries them padded over all ranks. Pad inside the face program.
         if psi_m_mu.shape[-1] > n_mu:
             raise ValueError("htransform centroid extent exceeds the restart carrier")
-        psi_m_mu = jnp.pad(psi_m_mu, ((0, 0), (0, 0), (0, 0),
-                                      (0, n_mu-psi_m_mu.shape[-1])))
-        X = jnp.einsum("kmsu,knsu->kmnu", jnp.conj(psi_m_mu), psi_mu)
-        return jnp.pad(X.reshape(m, n_mu), ((0, m_pad - m), (0, n - n_mu)))[None]
+        if psi_m_mu.shape[-1] < n:
+            psi_m_mu = jnp.pad(psi_m_mu, ((0, 0), (0, 0), (0, 0),
+                                          (0, n - psi_m_mu.shape[-1])))
+        if psi_mu.shape[-1] < n:
+            psi_mu = jnp.pad(psi_mu, ((0, 0), (0, 0), (0, 0),
+                                      (0, n - psi_mu.shape[-1])))
+        pm_y = jax.lax.with_sharding_constraint(psi_m_mu, psi_y_sh)
+        pn_y = jax.lax.with_sharding_constraint(psi_mu, psi_y_sh)
+        return _x_local(pm_y, pn_y)
 
     @partial(jax.jit, out_shardings=face)
     def _gram(Xf):
@@ -3948,22 +4174,136 @@ def _refit_batched_z_kernel(nk: int, nb: int, ns: int, n_mu: int, rank: int,
     return _batched_ht
 
 
-def _pad_refit_zeta_for_gflat(zeta, *, n_mu_padded: int, mesh_xy: Mesh):
-    """Zero-pad and place one logical ζ slab in the producer's μ layout."""
-    n_mu, r_len = (int(v) for v in zeta.shape)
-    key = (mesh_xy, n_mu, int(n_mu_padded), r_len)
+def _pad_refit_zeta_for_gflat(
+    zeta,
+    *,
+    n_mu_padded: int,
+    mesh_xy: Mesh,
+    r_len_target: int | None = None,
+    r_valid=None,
+    n_mu_logical: int | None = None,
+):
+    """Zero-pad and place one logical ζ slab in the producer's μ layout at constant ``r_len_target``.
+
+    Accepts either a 2D ``(n_mu, r_len)`` array or a 3D ``(1, n_face, r_pad)``
+    face output directly from ``apply_zeta`` (fusing the slice, zero-pad to
+    ``r_len_target``, and traced ``r_valid`` mask into one cached JIT so tail
+    r-chunks trigger zero extra XLA compiles).
+    """
+    is_3d = (zeta.ndim == 3)
+    if is_3d:
+        n_mu_src = int(zeta.shape[1])
+        r_src = int(zeta.shape[2])
+        n_mu_keep = int(n_mu_logical) if n_mu_logical is not None else min(n_mu_src, int(n_mu_padded))
+    else:
+        n_mu_src, r_src = (int(v) for v in zeta.shape)
+        n_mu_keep = int(n_mu_logical) if n_mu_logical is not None else n_mu_src
+    r_tgt = int(r_len_target) if r_len_target is not None else r_src
+    has_mask = r_valid is not None
+    key = (mesh_xy, is_3d, n_mu_src, n_mu_keep, int(n_mu_padded), r_src, r_tgt, has_mask)
     fn = _REFIT_MU_PAD_KERNELS.get(key)
     if fn is None:
         out = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
 
-        @partial(jax.jit, out_shardings=out)
-        def _pad(z):
-            return jnp.pad(z[None], ((0, 0),
-                                     (0, int(n_mu_padded) - n_mu),
-                                     (0, 0)))
+        if has_mask:
+            @partial(jax.jit, out_shardings=out)
+            def _pad_masked(z, rv):
+                z2 = z[0, :n_mu_keep, :min(r_src, r_tgt)] if is_3d else z[:n_mu_keep, :min(r_src, r_tgt)]
+                r_pad_add = max(0, r_tgt - int(z2.shape[1]))
+                z3 = jnp.pad(z2[None], ((0, 0),
+                                        (0, int(n_mu_padded) - n_mu_keep),
+                                        (0, r_pad_add)))
+                mask = jnp.arange(r_tgt, dtype=jnp.int32) < rv
+                return jnp.where(mask[None, None, :], z3, 0)
+            fn = _REFIT_MU_PAD_KERNELS[key] = _pad_masked
+        else:
+            @partial(jax.jit, out_shardings=out)
+            def _pad(z):
+                z2 = z[0, :n_mu_keep, :min(r_src, r_tgt)] if is_3d else z[:n_mu_keep, :min(r_src, r_tgt)]
+                r_pad_add = max(0, r_tgt - int(z2.shape[1]))
+                return jnp.pad(z2[None], ((0, 0),
+                                          (0, int(n_mu_padded) - n_mu_keep),
+                                          (0, r_pad_add)))
+            fn = _REFIT_MU_PAD_KERNELS[key] = _pad
+    return fn(zeta, r_valid) if has_mask else fn(zeta)
 
-        fn = _REFIT_MU_PAD_KERNELS[key] = _pad
-    return fn(zeta)
+
+@lru_cache(maxsize=8)
+def _refit_take_k_fn():
+    @jax.jit
+    def _take(arr, idx):
+        return jnp.take(arr, idx, axis=0)
+    return _take
+
+
+@lru_cache(maxsize=8)
+def _refit_row_index_fn():
+    @jax.jit
+    def _row(arr, j):
+        return lax.dynamic_index_in_dim(arr, j, axis=0, keepdims=False)
+    return _row
+
+
+@lru_cache(maxsize=16)
+def _refit_xf_to_x4_fn(nk: int, nb: int, n_mu: int):
+    @jax.jit
+    def _to_x4(Xf):
+        return Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu)
+    return _to_x4
+
+
+@lru_cache(maxsize=16)
+def _refit_zeros_gflat_fn(mesh_xy: Mesh, n_mu_padded: int, ng_pad: int):
+    gflat_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+
+    @partial(jax.jit, out_shardings=gflat_sh)
+    def _zeros():
+        return jnp.zeros((1, n_mu_padded, ng_pad), jnp.complex128)
+
+    return _zeros
+
+
+@lru_cache(maxsize=8)
+def _refit_stack_axis0_fn():
+    @jax.jit
+    def _stack(items):
+        return jnp.stack(items, axis=0)
+    return _stack
+
+
+@lru_cache(maxsize=8)
+def _refit_concat_axis1_fn():
+    @jax.jit
+    def _concat(parts):
+        return jnp.concatenate(parts, axis=1)
+    return _concat
+
+
+@lru_cache(maxsize=16)
+def _refit_slice_x4_band_fn(n_band: int):
+    @jax.jit
+    def _sl(X4_stack, n0):
+        return lax.dynamic_slice_in_dim(X4_stack, n0, n_band, axis=3)
+    return _sl
+
+
+@lru_cache(maxsize=8)
+def _refit_add_donate_fn():
+    @partial(jax.jit, donate_argnums=(0,))
+    def _add(acc, contrib):
+        return acc + contrib
+    return _add
+
+
+@lru_cache(maxsize=16)
+def _refit_pad_z_r_fn(r_cur: int, r_target: int):
+    pad_r = int(r_target) - int(r_cur)
+
+    @jax.jit
+    def _pad(z_stack):
+        return jnp.pad(z_stack, ((0, 0), (0, 0), (0, pad_r)))
+
+    return _pad
 
 
 def close_refit_state(rst: dict) -> None:
@@ -4193,18 +4533,25 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     qw_star, star_plan = _dedup_refit_q_stars(qw_uniq, zx, rst)
     n_star = int(qw_star.shape[0])
 
-    x_face, gram, apply_zeta = _refit_kernels(nk, nb, ns, n_mu, mesh_xy)
+    from common.gpu_utils import device_budget_bytes as _refit_dev_budget
+    from lxkit import memory as _refit_mem
+    _refit_dev_budget()
+    _refit_room_bytes = (
+        max(0, int(room_bytes)) if room_bytes is not None else int(_refit_mem.room(bucketed=False))
+    )
+    x_face, gram, apply_zeta = _refit_kernels(
+        nk, nb, ns, n_mu, mesh_xy, room_bytes=_refit_room_bytes)
     from gw.v_q_g_flat import coulomb_gram_gflat
     from isdf.core import _factor_c_q_face
     from isdf.galerkin import iter_galerkin_rchunks
     from runtime import tiles as _rt_tiles
     from runtime.padding import padded_mu_extent
 
+    ndev = max(int(mesh_xy.devices.size), 1)
     n_mu_padded = padded_mu_extent(n_mu, mesh_xy)
     n_mu_logical = int(zx.get("n_mu_logical", n_mu))
     zeta_b0 = int(rst["window_abs"][0])
     rep = NamedSharding(mesh_xy, P())
-    gflat_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
     v_kernel = rst.get("v_on_set", None)
     fft_grid_t = (int(zx["nx"]), int(zx["ny"]), int(zx["nz"]))
     plan_3d = _refit_sphere_plan(zx)
@@ -4213,14 +4560,21 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     GS_all = [_sphere_millers(zx, qw_star[i]) for i in range(n_star)]
     max_ng = max(int(g.shape[1]) for g in GS_all)
     ng_pad = _bucket_refit_ng(max_ng)
-    from common.gpu_utils import device_budget_bytes as _refit_dev_budget
-    from lxkit import memory as _refit_mem
-    _refit_dev_budget()
-    _refit_room_bytes = (
-        max(0, int(room_bytes)) if room_bytes is not None else int(_refit_mem.room(bucketed=False))
-    )
     q_bs = _refit_q_batch_size(
         n_star, nk, nb, n_mu, rank, ng_pad, mesh_xy, room_bytes=_refit_room_bytes)
+
+    r_width_target = max(int(r1) - int(r0) for r0, r1 in rst["r_chunk_ranges"])
+    r_carrier_target = -(-r_width_target // ndev) * ndev
+    accum_fn = _refit_gflat_accum_kernel(
+        mesh_xy, fft_grid_t, n_mu_padded, r_width_target, ng_pad, plan_3d, tile_bytes,
+    )
+    take_k_fn = _refit_take_k_fn()
+    row_idx_fn = _refit_row_index_fn()
+    xf_to_x4_fn = _refit_xf_to_x4_fn(nk, nb, n_mu)
+    zeros_gflat_fn = _refit_zeros_gflat_fn(mesh_xy, n_mu_padded, ng_pad)
+    stack_axis0_fn = _refit_stack_axis0_fn()
+    concat_axis1_fn = _refit_concat_axis1_fn()
+    add_z_fn = _refit_add_donate_fn()
 
     from common.progress import LoopProgress
     V_star = [None] * n_star
@@ -4230,6 +4584,7 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
             b1 = min(b0 + q_bs, n_star)
             b_q = b1 - b0
             qw_batch = qw_star[b0:b1]
+            j_devs = [device_put_process_local(np.int32(j), rep) for j in range(b_q)]
 
             if m_leg == "stored":
                 kqs_batch_np = np.stack([
@@ -4238,8 +4593,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     for j in range(b_q)
                 ], axis=0)
                 kqs_stack_dev = device_put_process_local(kqs_batch_np, rep)
-                psi_m_all = jnp.take(psi_dev, kqs_stack_dev, axis=0)
-                psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+                psi_m_all = take_k_fn(psi_dev, kqs_stack_dev)
+                psi_m_batch = [row_idx_fn(psi_m_all, j_devs[j]) for j in range(b_q)]
                 c_m_stack = None
                 del psi_m_all
             else:
@@ -4256,16 +4611,16 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 c_u = jnp.asarray(bundle.coeffs_fi)
                 qm_inv_dev = device_put_process_local(
                     qm_inv.reshape(b_q, nk).astype(np.int32), rep)
-                psi_m_all = jnp.take(psi_u, qm_inv_dev, axis=0)
-                c_m_stack = jnp.take(c_u, qm_inv_dev, axis=0)
-                psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+                psi_m_all = take_k_fn(psi_u, qm_inv_dev)
+                c_m_stack = take_k_fn(c_u, qm_inv_dev)
+                psi_m_batch = [row_idx_fn(psi_m_all, j_devs[j]) for j in range(b_q)]
                 del bundle, psi_u, c_u, psi_m_all, qm_inv_dev
                 kqs_stack_dev = None
 
             X4_batch, B_batch, sph_dev_batch, qw_dev_batch, gflat_batch = [], [], [], [], []
             for j in range(b_q):
                 Xf = x_face(psi_m_batch[j], psi_dev)
-                X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
+                X4_batch.append(xf_to_x4_fn(Xf))
                 B_batch.append(_factor_c_q_face(
                     gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond),
                     room_bytes=_refit_room_bytes))
@@ -4279,11 +4634,9 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                 qw_dev_batch.append(
                     device_put_process_local(np.asarray(qw_batch[j], dtype=np.float64), rep)
                 )
-                gflat_batch.append(jnp.zeros(
-                    (1, n_mu_padded, ng_pad), jnp.complex128,
-                    device=gflat_sh))
+                gflat_batch.append(zeros_gflat_fn())
             del psi_m_batch
-            X4_stack = jnp.stack(X4_batch, axis=0)
+            X4_stack = stack_axis0_fn(tuple(X4_batch))
             del X4_batch
 
             # Inverted outer loop: ONE coarse-WFN r-chunk FFT sweep serves all b_q tiles.
@@ -4295,40 +4648,48 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     room_bytes=_refit_room_bytes):
                 r_carrier = int(basis_chunk.shape[-1])
                 logical_r = int(r1) - int(r0)
-                psi_zeta_stored = (
-                    jnp.concatenate(tuple(p for _, p in psi_parts), axis=1)
-                    if m_leg == "stored" else None)
+                if m_leg == "stored":
+                    psi_zeta_stored = (
+                        psi_parts[0][1] if len(psi_parts) == 1
+                        else concat_axis1_fn(tuple(p for _, p in psi_parts))
+                    )
+                else:
+                    psi_zeta_stored = None
                 Z_acc_stack = None
                 for (b_lo, b_hi), psi_n in psi_parts:
                     n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
+                    n_band = n1 - n0
                     z_batch_fn = _refit_batched_z_kernel(
-                        nk, nb, ns, n_mu, rank, n1 - n0, r_carrier,
+                        nk, nb, ns, n_mu, rank, n_band, r_carrier,
                         stored=(m_leg == "stored"))
+                    x4_sub = _refit_slice_x4_band_fn(n_band)(
+                        X4_stack, device_put_process_local(np.int32(n0), rep))
                     if m_leg == "stored":
                         contrib = z_batch_fn(
-                            kqs_stack_dev, psi_zeta_stored, psi_n,
-                            X4_stack[:, :, :, n0:n1])
+                            kqs_stack_dev, psi_zeta_stored, psi_n, x4_sub)
                     else:
                         contrib = z_batch_fn(
-                            c_m_stack, basis_chunk, psi_n,
-                            X4_stack[:, :, :, n0:n1])
-                    Z_acc_stack = contrib if Z_acc_stack is None else Z_acc_stack + contrib
+                            c_m_stack, basis_chunk, psi_n, x4_sub)
+                    Z_acc_stack = contrib if Z_acc_stack is None else add_z_fn(Z_acc_stack, contrib)
                 if Z_acc_stack is None:
                     raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
-                accum_fn = _refit_gflat_accum_kernel(
-                    mesh_xy, fft_grid_t, n_mu_padded, logical_r, ng_pad, plan_3d, tile_bytes,
-                )
+                if r_carrier < r_carrier_target:
+                    Z_acc_stack = _refit_pad_z_r_fn(r_carrier, r_carrier_target)(Z_acc_stack)
                 r0_dev = device_put_process_local(np.int32(int(r0)), rep)
+                rv_dev = device_put_process_local(np.int32(logical_r), rep)
                 for j in range(b_q):
-                    zeta_chunk = apply_zeta(B_batch[j], Z_acc_stack[j])[0, :, :logical_r]
+                    z_j = row_idx_fn(Z_acc_stack, j_devs[j])
+                    zeta_face = apply_zeta(B_batch[j], z_j)
                     zeta_chunk = _pad_refit_zeta_for_gflat(
-                        zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
+                        zeta_face, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy,
+                        r_len_target=r_width_target, r_valid=rv_dev,
+                        n_mu_logical=n_mu)
                     c_sph_dev, valid_dev = sph_dev_batch[j]
                     gflat_batch[j] = accum_fn(
                         zeta_chunk, gflat_batch[j], r0_dev,
                         c_sph_dev, valid_dev, qw_dev_batch[j],
                     )
-                    del zeta_chunk
+                    del zeta_face, zeta_chunk
                 del basis_chunk, psi_parts, psi_zeta_stored, Z_acc_stack
 
             if receipt:
@@ -4388,7 +4749,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
 
 
 def refit_vq(zx, rst, q_tile_frac, mesh_xy: Mesh, log_fn=log.debug,
-             m_leg: str = "htransform", *, n_mu_out=None):
+             m_leg: str = "htransform", *, n_mu_out=None,
+             room_bytes: int | None = None):
     """Ground-truth V at TILE momentum ``q_tile_frac`` via a per-Q ζ refit.
 
     Tile-momentum labeling matches ``V_qmunu`` / ``eval_vq``: the pair
@@ -4410,4 +4772,4 @@ def refit_vq(zx, rst, q_tile_frac, mesh_xy: Mesh, log_fn=log.debug,
     """
     return refit_vq_batch(
         zx, rst, [q_tile_frac], mesh_xy, log_fn=log_fn,
-        m_leg=m_leg, n_mu_out=n_mu_out)[0]
+        m_leg=m_leg, n_mu_out=n_mu_out, room_bytes=room_bytes)[0]

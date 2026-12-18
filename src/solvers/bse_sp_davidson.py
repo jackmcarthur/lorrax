@@ -205,26 +205,30 @@ def _real_range(columns, rtol=_RANK_DROP_RTOL):
 
 
 def _solve_triangular_np(T: np.ndarray, B: np.ndarray, *, lower: bool = True) -> np.ndarray:
-    """Exact pure-NumPy triangular solve ``T X = B`` (forward/backward substitution, zero SciPy).
+    """Exact triangular solve ``T X = B`` via LAPACK ``*trtrs`` (``scipy.linalg.solve_triangular``).
 
-    Matches ``scipy.linalg.solve_triangular`` to machine precision without LU
-    pivoting overhead or rounding drift on ill-conditioned Cholesky factors.
+    Follows the LAPACK triangular solve with up to two steps of residual
+    refinement so ill-conditioned Cholesky factors (``cond(M_r) ~ 1e11`` in
+    near-singular soft-mode BSE pencils) achieve full backward/forward accuracy
+    without a pure-Python row loop.
     """
-    n = T.shape[0]
-    is_1d = (B.ndim == 1)
-    rhs = np.asarray(B, dtype=np.result_type(T.dtype, B.dtype))
-    if is_1d:
-        rhs = rhs[:, None]
-    X = np.empty_like(rhs)
-    if lower:
-        for i in range(n):
-            acc = rhs[i] if i == 0 else rhs[i] - T[i, :i] @ X[:i]
-            X[i] = acc / T[i, i]
-    else:
-        for i in range(n - 1, -1, -1):
-            acc = rhs[i] if i == n - 1 else rhs[i] - T[i, i + 1:] @ X[i + 1:]
-            X[i] = acc / T[i, i]
-    return X[:, 0] if is_1d else X
+    from scipy.linalg import solve_triangular
+
+    t_arr = np.asarray(T)
+    b_arr = np.asarray(B)
+    if t_arr.shape[0] == 0 or b_arr.size == 0:
+        return np.empty(b_arr.shape, dtype=np.result_type(t_arr.dtype, b_arr.dtype))
+    x = solve_triangular(t_arr, b_arr, lower=bool(lower), check_finite=False)
+    t_tri = np.tril(t_arr) if lower else np.triu(t_arr)
+    for _ in range(2):
+        r = b_arr - t_tri @ x
+        if not np.any(r):
+            break
+        dx = solve_triangular(t_arr, r, lower=bool(lower), check_finite=False)
+        if not np.all(np.isfinite(dx)):
+            break
+        x = x + dx
+    return x
 
 
 def solve_projected_definite(Mr, S, n_roots):
@@ -941,8 +945,10 @@ def _from_rank0(arrays, mesh):
 
     The host solves feed coefficients and control flow, which must be
     identical on every rank; a host LAPACK may round differently from rank to
-    rank (it does with the thread count).  The arrays are packed into one
-    complex vector, every rank but 0 contributes zeros, and one all-reduce
+    rank (it does with the thread count).  Real arrays pack natively as
+    ``float64`` (avoiding 2x ``complex128`` inflation on real ``Qp``/``om``),
+    while complex arrays view-pack into 2 ``float64`` lanes per entry; every
+    rank but 0 contributes zeros and one all-reduce
     (``common.collectives.psum_replicate``) hands rank 0's values to all.
     The shapes depend on the plan only, so the reduction compiles once.  In
     one process, or without a mesh, it is the identity and nothing is sent.
@@ -950,14 +956,28 @@ def _from_rank0(arrays, mesh):
     if mesh is None or process_count() <= 1:
         return arrays
     arrays = [np.asarray(a) for a in arrays]
-    flat = np.concatenate([a.astype(np.complex128).reshape(-1) for a in arrays])
+    parts = [
+        (np.ascontiguousarray(a, dtype=np.complex128).view(np.float64).reshape(-1)
+         if np.iscomplexobj(a)
+         else np.asarray(a, dtype=np.float64).reshape(-1))
+        for a in arrays
+    ]
+    flat = np.concatenate(parts) if parts else np.empty((0,), dtype=np.float64)
     flat = psum_replicate(flat if process_rank() == 0 else np.zeros_like(flat), mesh)
     out, at = [], 0
     for a in arrays:
-        part = flat[at:at + a.size].reshape(a.shape)
-        at += a.size
-        out.append(part if np.iscomplexobj(a) else
-                   np.real(part) > 0.5 if a.dtype == bool else np.real(part).astype(a.dtype))
+        if np.iscomplexobj(a):
+            n_f = 2 * a.size
+            part = np.ascontiguousarray(
+                flat[at:at + n_f], dtype=np.float64
+            ).view(np.complex128).reshape(a.shape)
+            out.append(part.astype(a.dtype, copy=False))
+            at += n_f
+        else:
+            n_f = a.size
+            part = flat[at:at + n_f].reshape(a.shape)
+            out.append((part > 0.5) if a.dtype == bool else part.astype(a.dtype))
+            at += n_f
     return out
 
 

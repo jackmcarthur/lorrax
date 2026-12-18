@@ -604,11 +604,12 @@ def _install_observation_patch() -> None:
                 if is_main:
                     _STATE.fg_read_secs += dt
 
-    def _refresh_dir_dentry(cache_dir: str) -> None:
+    def _refresh_dir_dentry(cache_dir: str, cache_key: str | None = None) -> None:
         if not cache_dir:
             return
+        target = os.path.join(cache_dir, str(cache_key)) if cache_key else cache_dir
         try:
-            os.listdir(cache_dir)
+            os.stat(target)
         except OSError:
             pass
 
@@ -664,10 +665,10 @@ def _install_observation_patch() -> None:
                             if ready == b"1":
                                 executable, compile_time = _probe_once(cache_key, passthrough)
                                 if executable is None:
-                                    _refresh_dir_dentry(s.dir)
+                                    _refresh_dir_dentry(s.dir, str(cache_key))
                                     executable, compile_time = _probe_once(cache_key, passthrough)
                         else:
-                            _refresh_dir_dentry(s.dir)
+                            _refresh_dir_dentry(s.dir, str(cache_key))
                             executable, compile_time = _probe_once(cache_key, passthrough)
             elif s.node_has_writer:
                 lock_path = _compile_lock_path(s.dir, str(cache_key))

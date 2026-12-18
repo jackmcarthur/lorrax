@@ -2897,6 +2897,114 @@ def _dist_eval_check_kernel(mesh_xy: Mesh, nb_co: int):
     return _cached(("dist_eval_check", _mesh_key(mesh_xy), int(nb_co)), _build)
 
 
+_RECEIPT_LOCAL_EIGH_MAX_N = 64
+
+
+def _dist_local_eigvalsh_kernel(mesh_xy: Mesh):
+    """Rank-consistent local ``eigh_local`` eigenvalues for small ``(k, nb_pad, nb_pad)`` faces (``nb_pad <= 64``)."""
+    def _build():
+        from distrib_la import eigh_local
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        face_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+
+        def _body(h_loc):
+            h_full = h_loc
+            if px > 1:
+                h_full = jnp.swapaxes(
+                    lax.all_gather(jnp.swapaxes(h_full, 0, 1), "x", axis=0, tiled=True),
+                    0, 1,
+                )
+            if py > 1:
+                h_full = jnp.swapaxes(
+                    lax.all_gather(jnp.swapaxes(h_full, 0, 2), "y", axis=0, tiled=True),
+                    0, 2,
+                )
+            h_full = 0.5 * (h_full + jnp.conj(jnp.swapaxes(h_full, 1, 2)))
+            vals, vecs = eigh_local(h_full)
+            vec_fin = jnp.all(jnp.isfinite(vecs), axis=(1, 2))
+            vals = jnp.where(vec_fin[:, None], vals, jnp.nan)
+            if px * py > 1:
+                is_r0 = (lax.axis_index("x") == 0) & (lax.axis_index("y") == 0)
+                vals = ordered_psum(
+                    jnp.where(is_r0, vals, jnp.zeros_like(vals)),
+                    ("x", "y"),
+                )
+            return vals
+
+        mapped = shard_map(
+            _body, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+            out_specs=P(), check_vma=False,
+        )
+        return jax.jit(mapped, in_shardings=face_xy, out_shardings=rep_)
+
+    return _cached(("dist_local_eigvalsh", _mesh_key(mesh_xy)), _build)
+
+
+def _dist_receipt_prep_kernel(mesh_xy: Mesh, nb_co: int, nb_pad: int):
+    """Cached transpose + spectral-weight preparation for distributed receipt."""
+    def _build():
+        rep_ = NamedSharding(mesh_xy, P())
+        pad_n = int(nb_pad) - int(nb_co)
+
+        @partial(jax.jit, in_shardings=(rep_, rep_), out_shardings=(rep_, rep_, rep_))
+        def _prep(f_eps, enk_sigma):
+            f_eps_T = f_eps.T
+            enk_T = enk_sigma.T
+            bw_all = jnp.sqrt(jnp.clip(-f_eps_T, 0.0, None))
+            if pad_n > 0:
+                bw_all = jnp.pad(bw_all, ((0, 0), (0, pad_n)))
+            return f_eps_T, enk_T, bw_all
+
+        return _prep
+
+    return _cached(("dist_receipt_prep", _mesh_key(mesh_xy), int(nb_co), int(nb_pad)), _build)
+
+
+def _dist_receipt_slice_kernel(mesh_xy: Mesh, nk: int, chunk: int, weighted: bool):
+    """Cached constant-width k-chunk gather + tail weight masking (zero tail recompiles)."""
+    def _build():
+        face_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+
+        if weighted:
+            @partial(
+                jax.jit,
+                in_shardings=(face_xy, rep_, rep_, rep_, rep_, rep_, rep_),
+                out_shardings=(face_xy, rep_, rep_, rep_, rep_),
+            )
+            def _slice_w(ctilde_2d, bw_all, f_eps_T, enk_T, kw_all, start_i32, k_valid_i32):
+                j = jnp.arange(chunk, dtype=jnp.int32)
+                idx = jnp.minimum(start_i32 + j, jnp.int32(nk - 1))
+                c_blk = jnp.take(ctilde_2d, idx, axis=0)
+                bw_blk = jnp.take(bw_all, idx, axis=0)
+                f_blk = jnp.take(f_eps_T, idx, axis=0)
+                e_blk = jnp.take(enk_T, idx, axis=0)
+                kw_blk = jnp.where(j < k_valid_i32, jnp.take(kw_all, idx, axis=0), 0.0)
+                return c_blk, bw_blk, f_blk, e_blk, kw_blk
+            return _slice_w
+
+        @partial(
+            jax.jit,
+            in_shardings=(face_xy, rep_, rep_, rep_, rep_),
+            out_shardings=(face_xy, rep_, rep_, rep_),
+        )
+        def _slice(ctilde_2d, bw_all, f_eps_T, enk_T, start_i32):
+            idx = jnp.minimum(start_i32 + jnp.arange(chunk, dtype=jnp.int32), jnp.int32(nk - 1))
+            return (
+                jnp.take(ctilde_2d, idx, axis=0),
+                jnp.take(bw_all, idx, axis=0),
+                jnp.take(f_eps_T, idx, axis=0),
+                jnp.take(enk_T, idx, axis=0),
+            )
+        return _slice
+
+    return _cached(
+        ("dist_receipt_slice", _mesh_key(mesh_xy), int(nk), int(chunk), bool(weighted)),
+        _build,
+    )
+
+
 def _state_and_ortho_receipt_distributed(
         ctilde_2d: jax.Array, f_eps: jax.Array, enk_sigma: jax.Array,
         f_params_dev: jax.Array, mesh_xy: Mesh, nb_co: int, *,
@@ -2906,44 +3014,71 @@ def _state_and_ortho_receipt_distributed(
         nk_total: int | None = None):
     """Distributed 2D-sharded orthonormality + coarse-spectrum + Parseval receipt.
 
-    Never materializes a replicated ``(nb, nb)`` Gram matrix, identity matrix,
-    or local ``eigvalsh`` input on any rank.  When ``k_weights`` is provided
-    (IBZ star multiplicities), runs strictly on ``nk_irr`` rows while
-    computing exact full-BZ Parseval ``fh_e2 / fh_tr / act_e2 / act_tr``.
+    For small ``nb_pad <= _RECEIPT_LOCAL_EIGH_MAX_N`` (when
+    ``LORRAX_FORCE_DISTRIBUTED_LA`` is not set), routes ``small_fH``
+    eigenvalues through the cached rank-consistent local ``eigh_local``
+    kernel (matching ``galerkin._loewdin``).  Pads any tail k-chunk
+    (``nk % chunk != 0``) to constant width ``chunk`` with zero tail weights
+    so every chunk reuses one compiled executable.
     """
+    from lxkit import memory as lx_memory
+
     nk = int(ctilde_2d.shape[0])
     nb_pad = int(ctilde_2d.shape[1])
     chunk = max(1, min(int(k_chunk), nk))
-    f_eps_T = f_eps.T
-    enk_T = enk_sigma.T
-    bw_all = jnp.sqrt(jnp.clip(-f_eps_T, 0.0, None))
-    if nb_pad > nb_co:
-        bw_all = jnp.pad(bw_all, ((0, 0), (0, nb_pad - nb_co)))
+    has_tail = (nk % chunk) != 0
+    rep = NamedSharding(mesh_xy, P())
+    f_eps_T, enk_T, bw_all = _dist_receipt_prep_kernel(mesh_xy, nb_co, nb_pad)(f_eps, enk_sigma)
 
-    weighted = k_weights is not None
-    kw_dev = (device_put_process_local(
-        np.asarray(k_weights, dtype=np.float64).reshape(nk),
-        NamedSharding(mesh_xy, P())) if weighted else None)
+    weighted = (k_weights is not None) or has_tail
+    if weighted:
+        kw_np = (
+            np.asarray(k_weights, dtype=np.float64).reshape(nk)
+            if k_weights is not None else np.ones(nk, dtype=np.float64)
+        )
+        kw_dev = device_put_process_local(kw_np, rep)
+    else:
+        kw_dev = None
+    slice_fn = _dist_receipt_slice_kernel(mesh_xy, nk, chunk, weighted=weighted)
     chunk_fn = _dist_gram_and_fH_kernel(
         mesh_xy, nb_co, panel_bytes, active_slice, weighted=weighted)
     check_fn = _dist_eval_check_kernel(mesh_xy, nb_co)
-    from common.gpu_utils import shared_device_room
-    eigh_plan = _linalg_plan(
-        "eigh", mesh_xy, n=nb_pad,
-        budget_bytes=shared_device_room("fh_interp distributed state/ortho receipt eigh"),
+
+    use_local_eigh = (
+        nb_pad <= _RECEIPT_LOCAL_EIGH_MAX_N
+        and not lx_memory.force_distributed_la()
     )
+    if use_local_eigh:
+        local_eigvalsh = _dist_local_eigvalsh_kernel(mesh_xy)
+        eigh_plan = None
+    else:
+        from common.gpu_utils import shared_device_room
+        local_eigvalsh = None
+        eigh_plan = _linalg_plan(
+            "eigh", mesh_xy, n=nb_pad,
+            budget_bytes=shared_device_room("fh_interp distributed state/ortho receipt eigh"),
+        )
 
     proj_err = f_err = e_err = inv_res = 0.0
     fh_e2 = fh_tr = act_e2 = act_tr = 0.0
     for start in range(0, nk, chunk):
         stop = min(start + chunk, nk)
-        c_blk = ctilde_2d[start:stop]
-        bw_blk = bw_all[start:stop]
-        f_blk = f_eps_T[start:stop]
-        e_blk = enk_T[start:stop]
-        kw_args = (kw_dev[start:stop],) if weighted else ()
+        k_valid = stop - start
+        start_dev = device_put_process_local(np.int32(start), rep)
+        if weighted:
+            k_valid_dev = device_put_process_local(np.int32(k_valid), rep)
+            c_blk, bw_blk, f_blk, e_blk, kw_blk = slice_fn(
+                ctilde_2d, bw_all, f_eps_T, enk_T, kw_dev, start_dev, k_valid_dev)
+            kw_args = (kw_blk,)
+        else:
+            c_blk, bw_blk, f_blk, e_blk = slice_fn(
+                ctilde_2d, bw_all, f_eps_T, enk_T, start_dev)
+            kw_args = ()
         small_fH, p_e, fe2, ftr, ae2, atr = chunk_fn(c_blk, bw_blk, *kw_args)
-        evals_pad, _ = eigh_plan.batched(small_fH)
+        if local_eigvalsh is not None:
+            evals_pad = local_eigvalsh(small_fH)
+        else:
+            evals_pad, _ = eigh_plan.batched(small_fH)
         fe, ee, ir = check_fn(evals_pad, f_blk, e_blk, f_params_dev)
         vals = [float(v) for v in jax.device_get((p_e, fe, ee, ir, fe2, ftr, ae2, atr))]
         proj_err = max(proj_err, vals[0])

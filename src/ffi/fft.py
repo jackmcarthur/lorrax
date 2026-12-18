@@ -562,6 +562,7 @@ _MATHDX_PROBE_LOCK = threading.RLock()
 _MATHDX_DEFER_SEQ: list[int] = [0]
 _KCONV_DEMOTE_SEQ: list[int] = [0]
 _KDFT_PROBE_SEQ: list[int] = [0]
+_OUTER_DECODE_PREP_SEQ: list[int] = [0]
 
 
 def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> str:
@@ -2035,23 +2036,43 @@ def _prepare_outer_decode_prewarm(
     Prevents cross-rank compile-agreement divergence when ``leader_partition=True``
     runs NVRTC compilation only on leader ranks (each rank lowers & compiles the
     identical 1-op HLO; NVRTC itself executes only inside the FFI call on leaders).
-    Returns ``{}`` when a native C prewarm hook exists or the CUDA leg is absent.
+    Returns ``{}`` when a native C prewarm hook exists, the CUDA leg is absent, or
+    any rank cannot prepare (collectively agreed across all ranks when ``P > 1``).
     """
     if not outer_targets:
         return {}
+    ready = False
+    dev = None
+    root = cdir = ""
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.loaded_lib("CUDA")
         if lib is None:
             lib = ffi_loader.get_lib("CUDA")
-        if getattr(lib, "lrx_kconv_prewarm_outer_decode", None) is not None:
-            return {}
-        _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
-        dev = _local_mesh_dev(mesh)
-        common = _mathdx_common(wait_prewarm=False)
-        root, cdir = common["mathdx_root"], common["cubin_dir"]
-        if not root or not cdir:
-            return {}
+        if getattr(lib, "lrx_kconv_prewarm_outer_decode", None) is None:
+            _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
+            dev = _local_mesh_dev(mesh)
+            common = _mathdx_common(wait_prewarm=False)
+            root, cdir = common["mathdx_root"], common["cubin_dir"]
+            ready = bool(root and cdir)
+    except Exception:  # noqa: BLE001
+        ready = False
+    if int(jax.process_count()) > 1 and _prewarm_kv_client() is not None:
+        try:
+            from ffi.common.broadcast import reduce_bytes_to_all
+            _OUTER_DECODE_PREP_SEQ[0] += 1
+            agreed = reduce_bytes_to_all(
+                np.asarray([int(ready)], dtype=np.uint8),
+                key=f"lorrax/kconv/outer_dec_prep/v1/{_OUTER_DECODE_PREP_SEQ[0]}",
+                reduce=lambda rows: np.asarray(
+                    [int(all(int(r[0]) for r in rows))], dtype=np.uint8),
+            )
+            ready = bool(int(agreed[0]))
+        except Exception:  # noqa: BLE001
+            ready = False
+    if not ready:
+        return {}
+    try:
         compiled: dict[tuple, object] = {}
         with jax.default_device(dev):
             for t in outer_targets:
@@ -2083,7 +2104,13 @@ def _prewarm_outer_decode(
     *,
     compiled=None,
 ) -> None:
-    """Best-effort NVRTC prewarm of ``kconv_outer_dec`` for one ``(kgrid, K, mb, conj_r, v_real)``."""
+    """Best-effort NVRTC prewarm of ``kconv_outer_dec`` for one ``(kgrid, K, mb, conj_r, v_real)``.
+
+    Never lowers or compiles a JAX program on a subset of ranks: when the optional
+    C hook ``lrx_kconv_prewarm_outer_decode`` is absent and no lockstep-compiled
+    executable was supplied via ``compiled``, skips cleanly so ``P > 1`` leader
+    ranks cannot diverge in ``_compile_sequence`` / compile agreement.
+    """
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.get_lib("CUDA")
@@ -2097,24 +2124,9 @@ def _prewarm_outer_decode(
                 common["mathdx_root"].encode(), common["cubin_dir"].encode(),
             )
             return
-        dev = _local_mesh_dev(mesh)
         if compiled is None:
-            _require_target(KCONV_KLEAD_OUTER_DECODE_TARGET, "CUDA")
-            common = _mathdx_common(wait_prewarm=False)
-            root, cdir = common["mathdx_root"], common["cubin_dir"]
-            if not root or not cdir:
-                return
-            fn = _outer_decode_prewarm_program(
-                (int(nkx), int(nky), int(nkz)),
-                max(1, int(k_width) // 4),
-                int(mb),
-                int(bool(conj_r)),
-                int(bool(v_real)),
-                root,
-                cdir,
-            )
-            with jax.default_device(dev):
-                compiled = fn.lower().compile()
+            return
+        dev = _local_mesh_dev(mesh)
         with jax.default_device(dev):
             out = compiled()
             jax.block_until_ready(out)
@@ -2132,6 +2144,7 @@ def prewarm_bse_kgrid(
     n_cond: int | None = None,
     tda: bool = True,
     v_real: bool | None = None,
+    include_grid: bool = True,
     include_outer_decode: bool = True,
 ) -> None:
     """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv + ``kconv_outer_dec`` cubins (CUDA-only).
@@ -2153,15 +2166,17 @@ def prewarm_bse_kgrid(
             )
             if include_outer_decode else ()
         )
-        targets: list[tuple] = [
-            ("grid", 5, *kg, int(ns)),
-            ("grid", 2, *kg, int(ns)),
-        ]
+        targets: list[tuple] = (
+            [("grid", 5, *kg, int(ns)), ("grid", 2, *kg, int(ns))]
+            if include_grid else []
+        )
         outer_targets: list[tuple] = [
             ("outer_dec", *kg, k_w, mb, conj_r, vr)
             for k_w, mb, conj_r, vr in outer_specs
         ]
         targets.extend(outer_targets)
+        if not targets:
+            return
         n_proc = int(jax.process_count())
         if n_proc > 1 and leader_partition:
             cdir = cubin_cache_dir()
@@ -2181,10 +2196,11 @@ def prewarm_bse_kgrid(
                 scope = _prewarm_scope_digest("bse", kg, int(ns), outer_specs, host_tag)
                 _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
             return
+        prepared = _prepare_outer_decode_prewarm(mesh, outer_targets) if outer_targets else {}
         stage_nvrtc_headers()
         for t in targets:
             if t[0] == "outer_dec":
-                _prewarm_outer_decode(mesh, *t[1:])
+                _prewarm_outer_decode(mesh, *t[1:], compiled=prepared.get(t))
             else:
                 _prewarm_mathdx(mesh, *t)
     except Exception as exc:  # noqa: BLE001
