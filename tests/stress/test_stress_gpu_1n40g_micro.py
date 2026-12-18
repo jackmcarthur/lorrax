@@ -814,7 +814,7 @@ def test_gpu_4_slabio_real_phdf5_contig_suspend_resume_and_read_multi(
         return {
             fd: tgt
             for fd, tgt in open_fd_snapshot().items()
-            if ("nvrtc-include" not in tgt and "mathdx/external/cutlass" not in tgt)
+            if ("nvrtc-include" not in tgt and "nvidia/mathdx/" not in tgt)
         }
 
     fds_warm = _non_nvrtc_fds()
