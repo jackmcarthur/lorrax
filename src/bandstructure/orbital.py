@@ -236,7 +236,7 @@ def stored_velocity(path, *, wfn, wfn_path, sym, mesh, band_range=None):
     """
     from file_io.dipole import velocity_stamp
     from file_io.restart_bundle import read_dipole_parent_window
-    label, basis, energies = velocity_stamp(path, wfn=wfn, wfn_path=wfn_path)
+    label, basis, energies = velocity_stamp(path, wfn=wfn, wfn_path=wfn_path, mesh=mesh)
     if basis == "qp" and not label.startswith("v_DFT +"):
         raise ValueError(
             f"GATE qp_velocity_sigma_term: {path} is a QP-basis velocity "

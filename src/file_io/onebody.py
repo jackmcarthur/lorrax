@@ -19,7 +19,9 @@ route through :func:`file_io.commit_state.open_h5_settled` inside
 """
 from __future__ import annotations
 
+import copy
 import os
+import stat
 from typing import Any
 
 import h5py
@@ -39,8 +41,14 @@ ONEBODY_SCHEMA = "lorrax.onebody/v1"
 ONEBODY_COMPONENTS = ("kin_ion", "dipole", "parallel_transport", "hall")
 
 #: Rank-0 stat-validated cache for ``detect_slab_group``:
-#: ``(realpath, mtime_ns, size, component) -> group_name``.
-_SLAB_GROUP_CACHE: dict[tuple[str, int, int, str], str] = {}
+#: ``(realpath, st_ino, st_size, st_mtime_ns, st_ctime_ns, component) -> group_name``.
+_SLAB_GROUP_CACHE: dict[tuple[str, int, int, int, int, str], str] = {}
+_SLAB_GROUP_CACHE_MAX = 256
+
+#: Rank-0 stat-validated cache for ``probe_onebody_components``:
+#: ``(realpath, st_ino, st_size, st_mtime_ns, st_ctime_ns) -> probed dict``.
+_ONEBODY_PROBE_CACHE: dict[tuple[str, int, int, int, int], dict[str, dict[str, Any]]] = {}
+_ONEBODY_PROBE_CACHE_MAX = 64
 
 __all__ = [
     "ONEBODY_COMPONENTS",
@@ -48,10 +56,70 @@ __all__ = [
     "ONEBODY_FORMAT_VERSION",
     "ONEBODY_SCHEMA",
     "detect_slab_group",
+    "invalidate_onebody_cache",
     "open_onebody_group",
     "probe_onebody_components",
     "resolve_onebody_path",
+    "warm_onebody_cache_from_handle",
 ]
+
+
+def _stat_cache_key(target: str) -> tuple[str, int, int, int, int] | None:
+    try:
+        resolved = os.path.realpath(target)
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (
+        resolved,
+        int(st.st_ino),
+        int(st.st_size),
+        int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+        int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1e9))),
+    )
+
+
+def _copy_probe_result(probed: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        comp: {
+            "present": bool(info["present"]),
+            "complete": bool(info["complete"]),
+            "committed": bool(info["committed"]),
+            "group": str(info["group"]),
+            "attrs": copy.deepcopy(info["attrs"]),
+            "datasets": list(info["datasets"]),
+        }
+        for comp, info in probed.items()
+    }
+
+
+def invalidate_onebody_cache(path=None) -> None:
+    """Invalidate in-process stat-keyed caches for ``onebody.h5`` / dipole metadata.
+
+    Call after writing, appending, committing, or rolling back an artifact so
+    same-tick rewrites never observe stale cached metadata.
+    """
+    if path is None:
+        _ONEBODY_PROBE_CACHE.clear()
+        _SLAB_GROUP_CACHE.clear()
+    else:
+        raw = os.fspath(path)
+        targets = {raw, os.path.abspath(raw)}
+        try:
+            targets.add(os.path.realpath(raw))
+        except OSError:
+            pass
+        for k in [k for k in _ONEBODY_PROBE_CACHE if k[0] in targets]:
+            _ONEBODY_PROBE_CACHE.pop(k, None)
+        for k in [k for k in _SLAB_GROUP_CACHE if k[0] in targets]:
+            _SLAB_GROUP_CACHE.pop(k, None)
+    try:
+        from .dipole import invalidate_dipole_identity_cache
+        invalidate_dipole_identity_cache(path)
+    except (ImportError, AttributeError, OSError):
+        pass
 
 
 def _normalize_component(component: str) -> str:
@@ -125,16 +193,20 @@ def detect_slab_group(path, component: str, *, mesh=None) -> str:
     target = os.fspath(path)
 
     def _probe() -> str:
-        try:
-            st = os.stat(target)
-        except OSError:
+        skey = _stat_cache_key(target)
+        if skey is None:
             return ""
-        key = (os.path.realpath(target), int(st.st_mtime_ns), int(st.st_size), comp)
+        key = (*skey, comp)
         cached = _SLAB_GROUP_CACHE.get(key)
         if cached is not None:
             return cached
         with open_h5_settled(target, "r") as h5:
             _, group = open_onebody_group(h5, comp)
+            if group:
+                _store_probe_cache(skey, _probe_onebody_on_handle(h5))
+                return group
+        if len(_SLAB_GROUP_CACHE) >= _SLAB_GROUP_CACHE_MAX:
+            _SLAB_GROUP_CACHE.pop(next(iter(_SLAB_GROUP_CACHE)))
         _SLAB_GROUP_CACHE[key] = group
         return group
 
@@ -193,10 +265,18 @@ def _inspect_component_on_h5(
             and isinstance(grp["connection_complete"], h5py.Dataset)
             and _scalar_int(grp["connection_complete"], 0) == 1
         )
+        has_vel_ds = (
+            "velocity_dft_cart" in grp
+            and isinstance(grp["velocity_dft_cart"], h5py.Dataset)
+        )
+        has_vel_ref = (
+            "velocity_dft_from_dipole" in grp
+            and isinstance(grp["velocity_dft_from_dipole"], h5py.Dataset)
+            and _scalar_int(grp["velocity_dft_from_dipole"], 0) == 1
+        ) or bool(attrs.get("velocity_dft_from_dipole", 0))
         vel_only_done = (
             bool(attrs.get("velocity_only", False))
-            and "velocity_dft_cart" in grp
-            and isinstance(grp["velocity_dft_cart"], h5py.Dataset)
+            and (has_vel_ds or has_vel_ref)
             and (grp_complete_attr is None or int(grp_complete_attr) == 1)
         )
         for small_key in (
@@ -207,6 +287,8 @@ def _inspect_component_on_h5(
             "connection_complete",
             "velocity_validation_complete",
             "velocity_validation_passed",
+            "velocity_dft_from_dipole",
+            "pt_k_storage_ibz",
         ):
             if small_key in grp and isinstance(grp[small_key], h5py.Dataset):
                 attrs[small_key] = _scalar_int(grp[small_key], 0)
@@ -238,6 +320,61 @@ def _inspect_component_on_h5(
     }
 
 
+def _probe_onebody_on_handle(h5: h5py.File) -> dict[str, dict[str, Any]]:
+    """Inspect all ``ONEBODY_COMPONENTS`` on an already-open HDF5 handle."""
+    committed = True
+    if COMMIT_STATE in h5:
+        committed = _scalar_int(h5[COMMIT_STATE], 0) == 1
+    root_comps: set[str] | None = None
+    if "onebody_components" in h5.attrs:
+        raw_c = _decode_attr_value(h5.attrs["onebody_components"])
+        if isinstance(raw_c, str):
+            root_comps = {c.strip() for c in raw_c.split(",") if c.strip()}
+        elif isinstance(raw_c, (list, tuple)):
+            root_comps = {str(c).strip() for c in raw_c if str(c).strip()}
+    root_attrs = _decoded_attrs(h5)
+    out: dict[str, dict[str, Any]] = {}
+    for comp in ONEBODY_COMPONENTS:
+        info = _inspect_component_on_h5(
+            h5, comp, committed=committed, root_components=root_comps,
+        )
+        if info["present"]:
+            if "wfn_fingerprint" in root_attrs and "wfn_fingerprint" not in info["attrs"]:
+                info["attrs"]["onebody_wfn_fingerprint"] = root_attrs["wfn_fingerprint"]
+            if "onebody_schema" in root_attrs:
+                info["attrs"]["onebody_schema"] = root_attrs["onebody_schema"]
+            if "onebody_format_version" in root_attrs:
+                info["attrs"]["onebody_format_version"] = root_attrs["onebody_format_version"]
+        out[comp] = info
+    return out
+
+
+def _store_probe_cache(
+    skey: tuple[str, int, int, int, int],
+    out: dict[str, dict[str, Any]],
+) -> None:
+    for comp, info in out.items():
+        if len(_SLAB_GROUP_CACHE) >= _SLAB_GROUP_CACHE_MAX:
+            _SLAB_GROUP_CACHE.pop(next(iter(_SLAB_GROUP_CACHE)))
+        _SLAB_GROUP_CACHE[(*skey, comp)] = str(info["group"])
+    if len(_ONEBODY_PROBE_CACHE) >= _ONEBODY_PROBE_CACHE_MAX:
+        _ONEBODY_PROBE_CACHE.pop(next(iter(_ONEBODY_PROBE_CACHE)))
+    _ONEBODY_PROBE_CACHE[skey] = _copy_probe_result(out)
+
+
+def warm_onebody_cache_from_handle(path, h5: h5py.File) -> dict[str, dict[str, Any]]:
+    """Populate the stat-keyed probe and slab-group caches from an open handle.
+
+    Avoids a second HDF5 open when a caller (such as ``probe_preprocessing_state``)
+    already holds ``onebody.h5`` open for inspection.
+    """
+    out = _probe_onebody_on_handle(h5)
+    skey = _stat_cache_key(os.fspath(path))
+    if skey is not None:
+        _store_probe_cache(skey, out)
+    return out
+
+
 def probe_onebody_components(path, *, mesh=None) -> dict[str, dict[str, Any]]:
     """Lightweight rank-0 probe of component presence, completeness, and provenance attrs.
 
@@ -261,34 +398,16 @@ def probe_onebody_components(path, *, mesh=None) -> dict[str, dict[str, Any]]:
         }
 
     def _probe() -> dict[str, dict[str, Any]]:
-        if not os.path.isfile(target):
+        skey = _stat_cache_key(target)
+        if skey is None:
             return _empty()
+        cached = _ONEBODY_PROBE_CACHE.get(skey)
+        if cached is not None:
+            return _copy_probe_result(cached)
         with open_h5_settled(target, "r", settle_s=GUARD_SETTLE_S) as h5:
-            committed = True
-            if COMMIT_STATE in h5:
-                committed = _scalar_int(h5[COMMIT_STATE], 0) == 1
-            root_comps: set[str] | None = None
-            if "onebody_components" in h5.attrs:
-                raw_c = _decode_attr_value(h5.attrs["onebody_components"])
-                if isinstance(raw_c, str):
-                    root_comps = {c.strip() for c in raw_c.split(",") if c.strip()}
-                elif isinstance(raw_c, (list, tuple)):
-                    root_comps = {str(c).strip() for c in raw_c if str(c).strip()}
-            root_attrs = _decoded_attrs(h5)
-            out: dict[str, dict[str, Any]] = {}
-            for comp in ONEBODY_COMPONENTS:
-                info = _inspect_component_on_h5(
-                    h5, comp, committed=committed, root_components=root_comps,
-                )
-                if info["present"]:
-                    if "wfn_fingerprint" in root_attrs and "wfn_fingerprint" not in info["attrs"]:
-                        info["attrs"]["onebody_wfn_fingerprint"] = root_attrs["wfn_fingerprint"]
-                    if "onebody_schema" in root_attrs:
-                        info["attrs"]["onebody_schema"] = root_attrs["onebody_schema"]
-                    if "onebody_format_version" in root_attrs:
-                        info["attrs"]["onebody_format_version"] = root_attrs["onebody_format_version"]
-                out[comp] = info
-            return out
+            out = _probe_onebody_on_handle(h5)
+        _store_probe_cache(skey, out)
+        return out
 
     return rank0_read_payload(
         target, stage="onebody.probe_components", read=_probe, mesh=mesh,

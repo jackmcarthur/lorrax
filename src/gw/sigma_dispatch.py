@@ -1063,7 +1063,8 @@ def _mpa_sigma_model_resources(W_by_role, sigma_w_model, head_correction=None):
 
 
 def _sweep_checkpoint(config, input_dir, fit_identity, fit_digest, head, lorentz_output,
-                      *, e_qp_ev, body_options, band_slices, efermi_ry, request=None):
+                      *, e_qp_ev, body_options, band_slices, efermi_ry, request=None,
+                      mesh_xy=None):
     """Path and identity of a one-shot tangential sweep checkpoint, or None.
 
     Only one-shots: an SC run continues at map granularity from its own
@@ -1109,6 +1110,7 @@ def _sweep_checkpoint(config, input_dir, fit_identity, fit_digest, head, lorentz
                         "b_p_sha256": _array_sha256(head.get("B_p")),
                     },
                 },
+                mesh=mesh_xy,
             )["digest"]
         head_ckpt_id = (
             head.get("identity"),
@@ -1758,7 +1760,7 @@ def _compute_mpa_sigma(
     checkpoint = _sweep_checkpoint(
         config, input_dir, fit_identity, fit_digest, head, lorentz_output,
         e_qp_ev=e_qp_ev, body_options=body_options, band_slices=band_slices,
-        efermi_ry=sigma_efermi_ry, request=request)
+        efermi_ry=sigma_efermi_ry, request=request, mesh_xy=mesh_xy)
 
     def finalize(cubes, host):
         from runtime.padding import PaddedAxis

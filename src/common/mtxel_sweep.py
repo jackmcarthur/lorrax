@@ -165,6 +165,7 @@ __all__ = [
     "sweep_matrix_elements",
     "sweep_uniform_current_matrix_elements",
     "UniformGaugeCurrentMatrixElements",
+    "slice_band_matrix",
     "slice_band_sphere",
     "lift_band_sphere_to_4spinor",
     "blocks_to_host",
@@ -2225,6 +2226,68 @@ def _host_chunk_bytes() -> int:
     """
     from common.collectives import _owner_gather_chunk_bytes
     return _owner_gather_chunk_bytes()
+
+
+def slice_band_matrix(
+    mat: jax.Array,
+    nb_target: int,
+    mesh: Mesh,
+    *,
+    nb_target_pad: int | None = None,
+) -> jax.Array:
+    """Slice a 2D band-sharded matrix ``(..., nr_src, nc_src)`` at ``P(..., 'x', 'y')``
+    to its leading ``[0, nb_target) x [0, nb_target)`` square on device.
+
+    Preserves ``P(*lead, 'x', 'y')`` sharding, re-pads to ``nb_target_pad``
+    (defaulting to :class:`SweepGeometry`'s band carrier), and zeros all rows
+    and columns in ``[nb_target, nb_pad)``.  Zero disk I/O and zero replication.
+    """
+    from runtime.padding import padded_axis
+
+    nb_t = int(nb_target)
+    if nb_t <= 0:
+        raise ValueError(f"slice_band_matrix: nb_target must be > 0, got {nb_t}")
+    if mat.ndim < 2:
+        raise ValueError(f"slice_band_matrix: expected >= 2D matrix, got shape {mat.shape}")
+    if nb_target_pad is None:
+        nb_pad = int(padded_axis(
+            nb_t, mesh, name="band matrix slice",
+            spec=band_sphere_spec(), axis=1).carrier)
+    else:
+        nb_pad = int(nb_target_pad)
+    src_nr, src_nc = int(mat.shape[-2]), int(mat.shape[-1])
+    if nb_t > src_nr or nb_t > src_nc:
+        raise ValueError(
+            f"slice_band_matrix: requested nb_target={nb_t} > source matrix ({src_nr}, {src_nc})"
+        )
+    if src_nr == nb_pad and src_nc == nb_pad and nb_t == nb_pad:
+        return mat
+    lead = (None,) * (mat.ndim - 2)
+    out_sh = NamedSharding(mesh, P(*lead, "x", "y"))
+
+    def _build():
+        def _slice(x):
+            sub = x[..., :min(nb_pad, src_nr), :min(nb_pad, src_nc)]
+            pr = max(0, nb_pad - src_nr)
+            pc = max(0, nb_pad - src_nc)
+            if pr > 0 or pc > 0:
+                pad_w = ((0, 0),) * (x.ndim - 2) + ((0, pr), (0, pc))
+                sub = jnp.pad(sub, pad_w)
+            if nb_t < nb_pad:
+                idx = jnp.arange(nb_pad, dtype=jnp.int32)
+                keep = (idx < nb_t)[:, None] & (idx < nb_t)[None, :]
+                keep = keep.reshape((1,) * (x.ndim - 2) + (nb_pad, nb_pad))
+                sub = jnp.where(keep, sub, jnp.zeros((), dtype=sub.dtype))
+            return sub
+        return jax.jit(_slice, out_shardings=out_sh)
+
+    fn = _cached_jit(
+        "slice_band_matrix",
+        (tuple(int(s) for s in mat.shape), str(mat.dtype),
+         _sharding_key(mat), nb_t, nb_pad, tuple(mesh.shape.items())),
+        _build,
+    )
+    return fn(mat)
 
 
 def slice_band_sphere(psi_G: jax.Array, nb_target: int, mesh: Mesh) -> jax.Array:

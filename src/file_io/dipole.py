@@ -41,6 +41,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import functools
+import hashlib
+import os
+import stat
 
 import numpy as np
 from .commit_state import open_h5_settled
@@ -102,7 +105,9 @@ __all__ = [
     "authenticate_dipole_h5",
     "band_energies_on_full_bz",
     "band_energies_on_ibz",
+    "dipole_identity_sha256",
     "dipole_star_tables",
+    "invalidate_dipole_identity_cache",
     "read_dipole_k_storage",
     "read_dipole_star_tables",
     "require_dipole_bands",
@@ -734,32 +739,224 @@ def require_dipole_wfn_fingerprint(attrs, *, dipole_path, wfn_path, want) -> Non
             f"from this WFN, or the SC run's dipole_qsgw.h5 beside its WFN_qp.h5")
 
 
-def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
+def velocity_stamp(path, *, wfn, wfn_path, mesh=None) -> tuple[str, str, np.ndarray]:
     """``(velocity label, basis, band_energies)`` of a velocity of ``wfn``'s states.
 
     Refuses another basis (:func:`require_dipole_basis`) or another WFN's
     ``prov_wfn_sha256``.  A ``psp.get_dipole_mtxels`` file has no
     ``velocity`` attribute: it is the DFT ``p + i[V_NL, r]``.
+    Uses rank-0 read + broadcast when ``mesh`` is provided or multi-process.
     """
     from common.parallel_transport import wfn_fingerprint
+    from .commit_state import rank0_read_payload
     from .onebody import open_onebody_group
 
     def text(value):
         return value.decode() if isinstance(value, bytes) else value
 
-    with open_h5_settled(str(path), "r") as h5:
-        grp, _ = open_onebody_group(h5, "dipole")
-        attrs = dict(grp.attrs)
-        energies = np.asarray(grp[BAND_ENERGIES_DATASET][()], dtype=np.float64)
-        star = read_dipole_star_tables(grp, dipole_path=path)
-        if star is not None:
-            energies = unfold_band_energies_np(energies, star)
+    def _read():
+        with open_h5_settled(str(path), "r") as h5:
+            grp, _ = open_onebody_group(h5, "dipole")
+            attrs_l = dict(grp.attrs)
+            en_l = np.asarray(grp[BAND_ENERGIES_DATASET][()], dtype=np.float64)
+            star_l = read_dipole_star_tables(grp, dipole_path=path)
+            if star_l is not None:
+                en_l = unfold_band_energies_np(en_l, star_l)
+        want_fp_l = wfn_fingerprint(wfn)
+        return attrs_l, en_l, want_fp_l
+
+    attrs, energies, want_fp = rank0_read_payload(
+        str(path), stage="dipole.velocity_stamp", read=_read, mesh=mesh,
+    )
     require_dipole_format(attrs, dipole_path=path)
     require_dipole_basis(attrs, dipole_path=path, wfn_path=wfn_path)
     require_dipole_wfn_fingerprint(attrs, dipole_path=path, wfn_path=wfn_path,
-                                   want=wfn_fingerprint(wfn))
+                                   want=want_fp)
     label = text(attrs.get("velocity", "p + i[V_NL, r] (DFT velocity)"))
     return str(label), str(text(attrs.get(DIPOLE_BASIS_ATTR, "dft"))), energies
+
+
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_DIPOLE_IDENTITY_CACHE: dict[tuple[str, int, int, int, int], str] = {}
+_DIPOLE_IDENTITY_CACHE_MAX = 128
+
+
+def invalidate_dipole_identity_cache(path=None) -> None:
+    """Clear stat-cached O(1) HDF5 dipole identity digests."""
+    if path is None:
+        _DIPOLE_IDENTITY_CACHE.clear()
+        return
+    raw = os.fspath(path)
+    targets = {raw, os.path.abspath(raw)}
+    try:
+        targets.add(os.path.realpath(raw))
+    except OSError:
+        pass
+    for k in [k for k in _DIPOLE_IDENTITY_CACHE if k[0] in targets]:
+        _DIPOLE_IDENTITY_CACHE.pop(k, None)
+
+
+def _hash_attr_value(h, key: str, val) -> None:
+    h.update(f"A:{key}=".encode("utf-8"))
+    if val is None:
+        h.update(b"<None>\0")
+        return
+    if isinstance(val, (bytes, np.bytes_)):
+        h.update(b"b:")
+        h.update(bytes(val))
+        h.update(b"\0")
+        return
+    if isinstance(val, (bool, np.bool_)):
+        h.update(b"bool:1\0" if bool(val) else b"bool:0\0")
+        return
+    if isinstance(val, (int, np.integer)):
+        h.update(f"int:{int(val)}\0".encode("ascii"))
+        return
+    if isinstance(val, (float, np.floating)):
+        h.update(f"flt:{float(val):.17g}\0".encode("ascii"))
+        return
+    if isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val)
+        h.update(f"nd:{tuple(int(s) for s in arr.shape)}:{arr.dtype.str}:".encode("ascii"))
+        if arr.dtype.kind in ("S", "U", "O"):
+            h.update(repr(arr.tolist()).encode("utf-8"))
+        elif arr.size <= 4096:
+            h.update(arr.tobytes())
+        else:
+            flat = arr.reshape(-1)
+            idx = np.linspace(0, flat.size - 1, 64, dtype=np.int64)
+            h.update(np.ascontiguousarray(flat[idx]).tobytes())
+        h.update(b"\0")
+        return
+    h.update(f"str:{val!s}\0".encode("utf-8"))
+
+
+def _dipole_group_identity_sha256(grp) -> str:
+    """Compute an O(1), copy-deterministic 64-hex SHA-256 of an open dipole HDF5 group.
+
+    Hashes all group attributes (provenance, WFN fingerprint, operator stamps,
+    format version, band/k extents), dataset shapes/dtypes/attrs, small tables
+    (``band_energies``, star tables — bounded-sampled if large), and tiny fixed
+    endpoint-inclusive corner slices of ``dipole_cart`` (< 4 KiB read regardless
+    of file size).  Never reads the multi-GB payload and never depends on file
+    path, inode, mtime, or unrelated ``onebody.h5`` groups.
+    """
+    import h5py
+
+    h = hashlib.sha256()
+    h.update(b"lorrax.dipole_identity/v1\0")
+    for k in sorted(str(x) for x in grp.attrs.keys()):
+        _hash_attr_value(h, k, grp.attrs[k])
+
+    small_names = frozenset({
+        BAND_ENERGIES_DATASET,
+        STAR_IRR_IDX_DATASET,
+        STAR_IS_ANTI_DATASET,
+        STAR_ROT_CART_DATASET,
+        KPOINTS_IBZ_DATASET,
+        KPOINTS_FULL_DATASET,
+    })
+    for name in sorted(str(x) for x in grp.keys()):
+        obj = grp[name]
+        if not isinstance(obj, h5py.Dataset):
+            continue
+        sh = tuple(int(s) for s in obj.shape)
+        h.update(f"D:{name}:{sh}:{obj.dtype.str}\0".encode("utf-8"))
+        for ak in sorted(str(x) for x in obj.attrs.keys()):
+            _hash_attr_value(h, f"{name}.{ak}", obj.attrs[ak])
+        if obj.size == 0:
+            continue
+        if name in small_names:
+            if obj.size <= 32768:
+                arr = np.ascontiguousarray(obj[()])
+                h.update(b"S:")
+                h.update(arr.tobytes())
+            elif obj.ndim == 1:
+                idx = np.unique(np.linspace(0, sh[0] - 1, min(64, sh[0]), dtype=np.int64))
+                h.update(b"S1:")
+                h.update(np.ascontiguousarray(obj[idx]).tobytes())
+            else:
+                r_idx = np.unique(np.linspace(0, sh[0] - 1, min(32, sh[0]), dtype=np.int64))
+                c_end = min(32, sh[1])
+                h.update(b"S2:")
+                for ri in r_idx:
+                    h.update(np.ascontiguousarray(obj[int(ri), :c_end]).tobytes())
+                    if sh[1] > c_end:
+                        h.update(np.ascontiguousarray(obj[int(ri), -min(8, sh[1]):]).tobytes())
+        elif name == DIPOLE_DATASET and obj.ndim == 4:
+            _, nk_d, nr_d, nc_d = sh
+            k_idx = sorted({0, nk_d // 2, nk_d - 1})
+            r_end = min(4, nr_d)
+            c_end = min(4, nc_d)
+            h.update(b"C4:")
+            for ki in k_idx:
+                h.update(np.ascontiguousarray(obj[:, ki, :r_end, :c_end]).tobytes())
+                if nr_d > r_end or nc_d > c_end:
+                    r_tail = min(2, nr_d)
+                    c_tail = min(2, nc_d)
+                    h.update(np.ascontiguousarray(obj[:, ki, -r_tail:, -c_tail:]).tobytes())
+    return h.hexdigest()
+
+
+def dipole_identity_sha256(path, *, mesh=None, collective: bool = False) -> str:
+    """O(1) deterministic SHA-256 identity of a ``dipole.h5`` / ``onebody.h5`` artifact.
+
+    Never scans multi-GB HDF5 files byte-by-byte.  Reads only ``/dipole`` (or
+    root) metadata + tiny bounded corner samples (< 4 KiB) with an in-process
+    stat-validated cache.  Wraps in :func:`rank0_read_payload` when ``mesh`` is
+    provided or ``collective=True`` so only rank 0 touches Lustre MDS.
+    Falls back to :func:`file_io.tagged_arrays.file_content_sha256` only for
+    non-HDF5 files.
+    """
+    if path is None:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+
+    def _compute() -> str:
+        try:
+            resolved = os.path.realpath(raw)
+            st = os.stat(resolved)
+        except OSError:
+            return f"missing:{raw}"
+        if not stat.S_ISREG(st.st_mode):
+            return f"missing:{raw}"
+        skey = (
+            resolved,
+            int(st.st_ino),
+            int(st.st_size),
+            int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1e9))),
+        )
+        hit = _DIPOLE_IDENTITY_CACHE.get(skey)
+        if hit is not None:
+            return hit
+        is_h5 = False
+        try:
+            with open(resolved, "rb") as fh:
+                is_h5 = fh.read(8) == _HDF5_MAGIC
+        except OSError:
+            return f"missing:{raw}"
+        if is_h5:
+            from .onebody import open_onebody_group
+            with open_h5_settled(resolved, "r") as h5:
+                grp, _ = open_onebody_group(h5, "dipole")
+                digest = _dipole_group_identity_sha256(grp)
+        else:
+            from .tagged_arrays import file_content_sha256
+            digest = file_content_sha256(resolved)
+        if len(_DIPOLE_IDENTITY_CACHE) >= _DIPOLE_IDENTITY_CACHE_MAX:
+            _DIPOLE_IDENTITY_CACHE.pop(next(iter(_DIPOLE_IDENTITY_CACHE)))
+        _DIPOLE_IDENTITY_CACHE[skey] = digest
+        return digest
+
+    if collective or mesh is not None:
+        from .commit_state import rank0_read_payload
+        return str(rank0_read_payload(
+            raw, stage="dipole.identity_sha256", read=_compute, mesh=mesh,
+        ))
+    return _compute()
 
 
 def _attr_str(val, default: str = "") -> str:
@@ -821,7 +1018,6 @@ def authenticate_dipole_h5(
     """
     from .commit_state import rank0_read_payload
     from .onebody import open_onebody_group
-    from .tagged_arrays import file_content_sha256
 
     def _read_meta():
         with open_h5_settled(str(dipole_path), "r") as h5:
@@ -842,9 +1038,10 @@ def authenticate_dipole_h5(
                 int(shape[1]) if len(shape) == 4
                 else (int(star.nk_ibz) if star is not None else nk_logical)
             )
-        return attrs, shape, grp_name, k_storage, nk_logical, nrk
+            dip_sha = _dipole_group_identity_sha256(grp)
+        return attrs, shape, grp_name, k_storage, nk_logical, nrk, dip_sha
 
-    attrs, shape, grp_name, k_storage, nk_logical, nrk = rank0_read_payload(
+    attrs, shape, grp_name, k_storage, nk_logical, nrk, dipole_sha256 = rank0_read_payload(
         str(dipole_path), stage="dipole.authenticate", read=_read_meta, mesh=mesh,
     )
     if nk_logical >= 0:
@@ -857,8 +1054,8 @@ def authenticate_dipole_h5(
 
     want_sha = wfn_sha256
     if want_sha is None and wfn is not None:
-        from common.parallel_transport import wfn_fingerprint
-        want_sha = wfn_fingerprint(wfn)
+        from common.parallel_transport import wfn_fingerprint_collective
+        want_sha = wfn_fingerprint_collective(wfn, mesh=mesh)
     if want_sha is not None:
         require_dipole_wfn_fingerprint(
             attrs, dipole_path=dipole_path,
@@ -932,10 +1129,6 @@ def authenticate_dipole_h5(
         f"basis={_attr_str(attrs.get(DIPOLE_BASIS_ATTR, 'dft'))};"
         f"bispinor={'' if bispinor_raw is None else int(_attr_bool(bispinor_raw))};"
         f"hubbard={'' if hubbard_raw is None else int(_hubbard_is_active(hubbard_raw))}"
-    )
-    dipole_sha256 = rank0_read_payload(
-        str(dipole_path), stage="dipole.authenticate.sha256",
-        read=lambda: file_content_sha256(dipole_path), mesh=mesh,
     )
     return {
         "attrs": attrs,
@@ -1167,6 +1360,8 @@ class DipoleSlabWriter:
             io, self._io = self._io, None
             if self._owns_io:
                 io.close()
+        from .onebody import invalidate_onebody_cache
+        invalidate_onebody_cache(self.path)
 
 
 def energy_extent(h5) -> tuple[int, ...] | None:

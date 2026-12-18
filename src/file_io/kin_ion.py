@@ -228,6 +228,9 @@ def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs,
 			       K_STORAGE_VERSION_ATTR: K_STORAGE_VERSION,
 			       N_SYM_SPATIAL_ATTR: int(n_sym_spatial), **dict(attrs)})
 		target.write_slab("kin_ion", H_irr)
+	if io is None:
+		from .onebody import invalidate_onebody_cache
+		invalidate_onebody_cache(path)
 
 
 def _unfold_if_ibz(arr, star):

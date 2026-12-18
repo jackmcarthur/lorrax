@@ -288,6 +288,10 @@ class SlabIO:
         """Return a thin proxy sharing this open handle with HDF5 group prefix ``group``."""
         return _ScopedSlabIO(self, group)
 
+    def root_scoped(self, group: str = "") -> "_ScopedSlabIO":
+        """Return a thin proxy anchored at file root ``/group`` regardless of ``self.group``."""
+        return _ScopedSlabIO(self, group, _absolute=True)
+
     def _handle(self):
         """Return live native handle int, or ``None`` once closed / on serial or contig tier."""
         if not getattr(self, "_backend_open", False):
@@ -1066,10 +1070,9 @@ class SlabIO:
         writer._context_error = None
         return writer
 
-    @timed("read_slab_sync")
-    def read_slab(
+    def _read_slab_qualified(
         self,
-        name: str,
+        qname: str,
         *,
         shape: Sequence[int] | None = None,
         dtype=None,
@@ -1079,8 +1082,6 @@ class SlabIO:
         partition_spec=None,
         as_numpy: bool = False,
     ) -> jax.Array:
-        """Collectively read a hyperslab sharded by ``partition_spec`` (zero-filled past dataset)."""
-        qname = self._qual(name)
         self._ensure_backend_open(op=f"read_slab({qname!r})")
         mesh = mesh or self.mesh
         if shape is None and partition_spec is not None:
@@ -1099,14 +1100,41 @@ class SlabIO:
             arr = np.asarray(jax.device_get(arr))
         return arr
 
-    @timed("read_small_sync")
-    def read_small(self, name: str, *, dtype=None) -> np.ndarray:
-        """Collectively read a small replicated dataset (including rank-0 scalars) as host ndarray."""
-        qname = self._qual(name)
+    @timed("read_slab_sync")
+    def read_slab(
+        self,
+        name: str,
+        *,
+        shape: Sequence[int] | None = None,
+        dtype=None,
+        offset: Sequence[int] | None = None,
+        valid_shape: Sequence[int] | None = None,
+        mesh=None,
+        partition_spec=None,
+        as_numpy: bool = False,
+    ) -> jax.Array:
+        """Collectively read a hyperslab sharded by ``partition_spec`` (zero-filled past dataset)."""
+        return self._read_slab_qualified(
+            self._qual(name),
+            shape=shape,
+            dtype=dtype,
+            offset=offset,
+            valid_shape=valid_shape,
+            mesh=mesh,
+            partition_spec=partition_spec,
+            as_numpy=as_numpy,
+        )
+
+    def _read_small_qualified(self, qname: str, *, dtype=None) -> np.ndarray:
         self._ensure_backend_open(op=f"read_small({qname!r})")
         with _journal.op_scope("read", self.path, stack=self._stack, ds=qname,
                                mode=self.mode, handle=self._handle()):
             return self._backend.read_whole(qname, dtype=dtype)
+
+    @timed("read_small_sync")
+    def read_small(self, name: str, *, dtype=None) -> np.ndarray:
+        """Collectively read a small replicated dataset (including rank-0 scalars) as host ndarray."""
+        return self._read_small_qualified(self._qual(name), dtype=dtype)
 
     @timed("read_multi_dispatch")
     def read_multi(self, requests, *, partition_spec, mesh=None) -> list:
@@ -1165,15 +1193,24 @@ class _ScopedSlabIO:
     close and commit.
     """
 
-    def __init__(self, parent: "SlabIO | _ScopedSlabIO", group: str) -> None:
+    def __init__(self, parent: "SlabIO | _ScopedSlabIO", group: str, *, _absolute: bool = False) -> None:
         sub = _norm_group(group)
-        if isinstance(parent, _ScopedSlabIO):
-            self._parent: SlabIO = parent._parent
-            self._rel: str = _qualify_h5_path(parent._rel, sub) if sub else parent._rel
+        if _absolute:
+            root = parent._parent if isinstance(parent, _ScopedSlabIO) else parent
+            self._parent: SlabIO = root
+            self._rel: str = sub
+            self._group: str = sub
+            self._absolute: bool = True
+        elif isinstance(parent, _ScopedSlabIO):
+            self._parent = parent._parent
+            self._rel = _qualify_h5_path(parent._rel, sub) if sub else parent._rel
+            self._group = _qualify_h5_path(parent._group, sub) if sub else parent._group
+            self._absolute = bool(parent._absolute)
         else:
             self._parent = parent
             self._rel = sub
-        self._group: str = _qualify_h5_path(self._parent.group, self._rel) if self._rel else self._parent.group
+            self._group = _qualify_h5_path(self._parent.group, self._rel) if self._rel else self._parent.group
+            self._absolute = False
 
     @property
     def path(self) -> str:
@@ -1232,6 +1269,9 @@ class _ScopedSlabIO:
     def scoped(self, group: str) -> "_ScopedSlabIO":
         return _ScopedSlabIO(self, group)
 
+    def root_scoped(self, group: str = "") -> "_ScopedSlabIO":
+        return _ScopedSlabIO(self, group, _absolute=True)
+
     def __enter__(self) -> "_ScopedSlabIO":
         return self
 
@@ -1268,12 +1308,16 @@ class _ScopedSlabIO:
         )
 
     def read_slab(self, name: str, **kwargs):
+        if self._absolute:
+            return self._parent._read_slab_qualified(self._qual(name), **kwargs)
         return self._parent.read_slab(self._to_parent(name), **kwargs)
 
     def read_slabs(self, name: str, **kwargs):
         return self._parent.read_slabs(self._to_parent(name), **kwargs)
 
     def read_small(self, name: str, *, dtype=None) -> np.ndarray:
+        if self._absolute:
+            return self._parent._read_small_qualified(self._qual(name), dtype=dtype)
         return self._parent.read_small(self._to_parent(name), dtype=dtype)
 
     def read_multi(self, requests, *, partition_spec, mesh=None) -> list:

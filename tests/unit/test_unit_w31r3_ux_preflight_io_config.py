@@ -920,10 +920,17 @@ def test_dipole_sha256_rank0_and_hdf5_owner_symlink(tmp_path, monkeypatch):
         stages.append(stage)
         return real_r0p(path, stage=stage, read=read, mesh=mesh)
 
+    import file_io.tagged_arrays as ta
+
     monkeypatch.setattr(cs, "rank0_read_payload", _spy_r0p)
+    monkeypatch.setattr(
+        ta,
+        "file_content_sha256",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full-file SHA-256 scan forbidden")),
+    )
     info = authenticate_dipole_h5(str(dip), wfn_sha256="fp_xyz", nk=1, nb_needed=2)
     assert len(info["dipole_sha256"]) == 64
-    assert "dipole.authenticate.sha256" in stages
+    assert "dipole.authenticate" in stages
 
     # hdf5_owner._norm resolves symlinks so dual-stack conflict through symlink is refused
     real_h5 = tmp_path / "real.h5"
