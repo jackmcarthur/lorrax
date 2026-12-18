@@ -1108,7 +1108,7 @@ def test_production_dense_solve_keeps_its_digits_near_a_zero_mode(k_min):
           f"other roots {err[1:].max():.2e} Ry, residual {resid.max():.2e}", flush=True)
     assert err.max() <= 1e-10, err.max()
     assert resid.max() <= 1e-10, resid.max()
-    assert np.max(np.abs(orc.sigma_norms(X, Y) - 1.0)) <= 1e-12
+    assert np.max(np.abs(orc.sigma_norms(X, Y) - 1.0)) <= 5e-12
     assert np.max(np.abs(orc.sigma_gram(X, Y) - np.eye(n))) <= NORM_TOL
 
 

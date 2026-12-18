@@ -103,7 +103,7 @@ $$
 \tilde\omega_{\bG\bG'}^2(\bq) = \frac{|\lambda_{\bG\bG'}(\bq)|}{\cos\phi_{\bG\bG'}(\bq)},
 $$
 
-where $\cos\phi_{\bG\bG'} = \mathrm{Re}\,\lambda_{\bG\bG'}/|\lambda_{\bG\bG'}|$ (reducing to $\lambda_{\bG\bG'}$ when real and positive; modes with $\cos\phi \le 10^{-4}$ go into the static remainder $W^{\mathrm{st}}$, matching BerkeleyGW `invalid_gpp_mode 3`). Valid modes are interpolated with rational weights $c_j(\tilde\omega_{\bG\bG'})$ onto $K = 24$ shared real poles and contracted back into the ISDF basis:
+where $\cos\phi_{\bG\bG'} = \mathrm{Re}\,\lambda_{\bG\bG'}/|\lambda_{\bG\bG'}|$ (reducing to $\lambda_{\bG\bG'}$ when real and positive; modes with $\cos\phi \le 10^{-4}$ go into the static remainder $W^{\mathrm{st}}$, matching BerkeleyGW `invalid_gpp_mode 3`). Valid modes are interpolated with rational weights $c_j(\tilde\omega_{\bG\bG'})$ onto $K = 24$ shared real poles and contracted back into the ISDF basis (exploiting exact upper-triangle $\bG'\ge\bG$ Hermiticity and batched pole contractions at full wavefunction cutoff, and folding the exact complement $V_{\mathrm{full}}\chi^\mu V_{\mathrm{full}} - V_{\mathrm{core}}\chi^\mu V_{\mathrm{core}}$ above $20\;\mathrm{Ry}$ only on very large supercells with $N_G > 16{,}384$):
 
 $$
 \begin{aligned}

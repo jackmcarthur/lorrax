@@ -259,7 +259,6 @@ def _bgw_gspace_hl_sigma_c(crys: dict, ops: dict, *, invalid_mode: str = "static
     ng = crys["ng"]
     gvecs = crys["gvecs"]
     bvec = crys["bvec"]
-    vol = crys["cell_volume"]
     k_frac = crys["k_frac"]
     enk = crys["enk"]
     rho_G_box = crys["rho_G_box"]
@@ -405,8 +404,9 @@ def test_hl_ppm_matches_exact_bgw_gspace_si_and_gaas(material):
 
     crys = _build_epm_crystal(material, kgrid=(2, 2, 2), ecutwfc_ry=6.0, n_bands=10)
     ng = crys["ng"]
-    # Keep n_mu divisible by P=4 with plenty of ISDF accuracy (~<0.5 meV static COHSEX)
-    n_mu = ((max(ng + 24, 96) + 3) // 4) * 4
+    # Keep n_mu divisible by P=4 with well-converged ISDF (< 1 meV across all
+    # degenerate VBM/CBM states regardless of BLAS/LAPACK eigh/zgeqp3 tie-breaking).
+    n_mu = ((max(ng + 96, 160) + 3) // 4) * 4
     ops = _build_isdf_crystal_operators(crys, n_mu=n_mu)
 
     sig_bgw = _bgw_gspace_hl_sigma_c(crys, ops, invalid_mode="static_limit")
@@ -1511,5 +1511,179 @@ def test_hl_ppm_2d_slab_head_ws_cubature_and_vacuum_invariance():
         assert head_nos.omega_h == pytest.approx(head.omega_h, rel=1e-12)
 
     assert q0_min_poles[0] == pytest.approx(q0_min_poles[1], rel=1e-3)
+
+
+def test_hl_ppm_full_cutoff_hybrid_tail_exact_static_and_parity(tmp_path):
+    """Full-cutoff hybrid (exact core G-space HL-GPP + exact full-cutoff complement
+    Delta W_c^tail = V_full chi^mu V_full - V_core chi^mu V_core at w_tail = sqrt(E_core*ecut)):
+    1. Preserves exact full-cutoff static W_0 - V (non-zero q) across resident AND
+       host-streamed _HostZeta1Q + pole-batched Tier-2 spill paths (< 1e-12 parity).
+    2. Frees V_1q and Wc0_1q BEFORE on_pole_batch runs (gn_ppm HBM parity).
+    3. Recovers full-cutoff Sigma_c far more accurately than truncating at E_core."""
+    from common.collectives import (
+        device_put_process_local,
+        gather_to_host,
+        release_host_spill,
+        slice_host_spill,
+    )
+    from gw.epsmat_export import eigh_plan
+    from gw.gw_config import ComputeMode
+    from gw.hl_ppm import build_hl_ppm_poles, default_hl_pole_nodes_ry, project_hl_ppm_1q_tiled
+    from symmetry_maps.unfold_load import QirrOperator
+
+    mesh = _mesh_2x2()
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    mush = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rep = NamedSharding(mesh, P())
+
+    crys = _build_epm_crystal("Si", kgrid=(2, 2, 2), ecutwfc_ry=6.0, n_bands=10)
+    nk, ng = crys["nk"], crys["ng"]
+    n_mu = ((max(ng + 48, 128) + 3) // 4) * 4
+    ops = _build_isdf_crystal_operators(crys, n_mu=n_mu)
+
+    class _FakeZeta:
+        def __init__(self):
+            self.store = NS(Q=nk)
+            self.ngk_per_q = np.full(nk, ng, dtype=np.int32)
+            self.gvec_components = np.broadcast_to(crys["gvecs"].T[None, :, :], (nk, 3, ng)).copy()
+
+        def materialize_1q_zeta(self, q_idx: int, *, to_host: bool = False):
+            arr = device_put_process_local(ops["Z_all"][int(q_idx)].T[None], mush)
+            if not to_host:
+                return arr
+            shards = {
+                sh.device: np.asarray(jax.device_get(sh.data), dtype=np.complex128)[0]
+                for sh in arr.addressable_shards
+            }
+            arr.delete()
+            return shards
+
+    V_op = QirrOperator.whole_zone(device_put_process_local(ops["V_all"], face_sh))
+    W0_op = QirrOperator.whole_zone(device_put_process_local(ops["W0_all"], face_sh))
+    kvecs_ints = np.rint(crys["k_frac"] * np.asarray(crys["kgrid"])[None, :]).astype(np.int32)
+    sym = NS(trs_allowed=True, kvecs_asints=kvecs_ints)
+    ecut_full_q = max(
+        float(np.max(np.sum(((crys["k_frac"][iq][None, :] + crys["gvecs"]) @ crys["bvec"]) ** 2, axis=1)))
+        for iq in range(nk)
+    ) + 0.1
+    wfn = NS(
+        avec=crys["avec"], bvec=crys["bvec"], blat=1.0,
+        cell_volume=crys["cell_volume"], num_electrons=crys["n_elec"], ecutwfc_ry=ecut_full_q,
+    )
+    meta = NS(
+        kgrid=crys["kgrid"], nk_tot=nk, n_rmu=n_mu,
+        cell_volume=crys["cell_volume"], sys_dim=3, fft_grid=crys["fft_grid"],
+        mu_active_mask=np.ones(n_mu, dtype=bool), mu_basis=None, tmp_dir=str(tmp_path),
+    )
+    cfg = NS(
+        sys_dim=3, compute_mode=ComputeMode.HL_PPM,
+        ppm=NS(invalid_mode="static_limit", fallback_omega=2.0),
+        head=NS(bare_coulomb_cutoff=ecut_full_q, screened_coulomb_cutoff=None, mc_average_vcoul_body=False),
+    )
+    rho_dev = device_put_process_local(crys["rho_G_box"], rep)
+    zsrc = _FakeZeta()
+
+    # 1. Exact full-sphere (core_cutoff_ry=0.0 disables hybrid)
+    ppm_full = build_hl_ppm_poles(
+        V_q=V_op, W_static_q=W0_op, zeta_source=zsrc,
+        wfn=wfn, sym=sym, meta=meta, config=cfg, mesh_xy=mesh,
+        rho_G_box=rho_dev, n_poles=24, g_tile_size=24, core_cutoff_ry=0.0,
+        print_fn=lambda *a, **k: None,
+    )
+    R_full = np.asarray(gather_to_host(ppm_full.shared_B_poles))
+    Wst_full = np.asarray(gather_to_host(ppm_full.shared_W_static_q))
+    w24 = ppm_full.shared_omega_ry
+
+    # 2. Full-cutoff hybrid at E_core = 3.5 Ry (strictly < 6.0 Ry) — resident vs host-zeta + pole-batched spill
+    ppm_hyb = build_hl_ppm_poles(
+        V_q=V_op, W_static_q=W0_op, zeta_source=zsrc,
+        wfn=wfn, sym=sym, meta=meta, config=cfg, mesh_xy=mesh,
+        rho_G_box=rho_dev, n_poles=24, g_tile_size=24, core_cutoff_ry=3.5,
+        print_fn=lambda *a, **k: None,
+    )
+    R_hyb = np.asarray(gather_to_host(ppm_hyb.shared_B_poles))
+    Wst_hyb = np.asarray(gather_to_host(ppm_hyb.shared_W_static_q))
+
+    ppm_hyb_t2 = build_hl_ppm_poles(
+        V_q=V_op, W_static_q=W0_op, zeta_source=zsrc,
+        wfn=wfn, sym=sym, meta=meta, config=cfg, mesh_xy=mesh,
+        rho_G_box=rho_dev, n_poles=24, g_tile_size=24, core_cutoff_ry=3.5,
+        max_pole_batch=4, force_stage_poles=True, force_host_zeta=True,
+        print_fn=lambda *a, **k: None,
+    )
+    try:
+        R_hyb_t2 = np.stack(
+            [np.asarray(gather_to_host(slice_host_spill(sp, 0, nk))) for sp in ppm_hyb_t2.shared_B_poles],
+            axis=0,
+        )
+        Wst_hyb_t2 = np.asarray(gather_to_host(slice_host_spill(ppm_hyb_t2.shared_W_static_q, 0, nk)))
+        assert float(np.max(np.abs(R_hyb_t2 - R_hyb))) < 1.0e-12
+        assert float(np.max(np.abs(Wst_hyb_t2 - Wst_hyb))) < 1.0e-12
+    finally:
+        for sp in ppm_hyb_t2.shared_B_poles:
+            release_host_spill(sp)
+        release_host_spill(ppm_hyb_t2.shared_W_static_q)
+
+    # Exact static full-cutoff sum rule at every q: W_hyb(0) == W_full(0) (exact full 6 Ry cutoff!)
+    W0_from_full = Wst_full + np.tensordot(-2.0 / w24, R_full, axes=([0], [0]))
+    W0_from_hyb = Wst_hyb + np.tensordot(-2.0 / w24, R_hyb, axes=([0], [0]))
+    rel_static = float(np.linalg.norm(W0_from_hyb - W0_from_full) / np.linalg.norm(W0_from_full))
+    assert rel_static < 1.0e-4, f"Hybrid static full-cutoff drift {rel_static:.3e}"
+
+    # Verify Sigma_c: hybrid (full cutoff) beats naive truncation at E_core = 3.5 Ry dramatically!
+    cfg_trunc = NS(
+        sys_dim=3, compute_mode=ComputeMode.HL_PPM,
+        ppm=NS(invalid_mode="static_limit", fallback_omega=2.0),
+        head=NS(bare_coulomb_cutoff=ecut_full_q, screened_coulomb_cutoff=3.5, mc_average_vcoul_body=False),
+    )
+    ppm_trunc = build_hl_ppm_poles(
+        V_q=V_op, W_static_q=W0_op, zeta_source=zsrc,
+        wfn=wfn, sym=sym, meta=meta, config=cfg_trunc, mesh_xy=mesh,
+        rho_G_box=rho_dev, n_poles=24, g_tile_size=24, core_cutoff_ry=0.0,
+        print_fn=lambda *a, **k: None,
+    )
+    R_trunc = np.asarray(gather_to_host(ppm_trunc.shared_B_poles))
+    Wst_trunc = np.asarray(gather_to_host(ppm_trunc.shared_W_static_q))
+
+    sig_full = _eval_shared_poles_sigma_c(crys, ops, w24, R_full.transpose(1, 0, 2, 3), Wst_full)
+    sig_hyb = _eval_shared_poles_sigma_c(crys, ops, w24, R_hyb.transpose(1, 0, 2, 3), Wst_hyb)
+    sig_trunc = _eval_shared_poles_sigma_c(crys, ops, w24, R_trunc.transpose(1, 0, 2, 3), Wst_trunc)
+
+    mae_hyb = float(np.mean(np.abs(np.real(sig_hyb - sig_full)))) * RYD_TO_EV * 1e3
+    mae_trunc = float(np.mean(np.abs(np.real(sig_trunc - sig_full)))) * RYD_TO_EV * 1e3
+    gap_hyb = abs(float(np.real((sig_hyb[0, 4] - sig_hyb[0, 3]) - (sig_full[0, 4] - sig_full[0, 3])))) * RYD_TO_EV * 1e3
+    gap_trunc = abs(float(np.real((sig_trunc[0, 4] - sig_trunc[0, 3]) - (sig_full[0, 4] - sig_full[0, 3])))) * RYD_TO_EV * 1e3
+    assert mae_hyb < mae_trunc, f"Expected hybrid ({mae_hyb:.2f} meV) < truncated ({mae_trunc:.2f} meV)"
+    assert gap_hyb < 0.5 * gap_trunc, (
+        f"Expected hybrid gap err ({gap_hyb:.2f} meV) < 0.5 * truncated ({gap_trunc:.2f} meV)"
+    )
+
+    # 3. Verify V_1q & Wc0_1q are consumed BEFORE on_pole_batch executes when tail_pole_omega_ry is set!
+    iq = 1
+    qG = (crys["k_frac"][iq][None, :] + crys["gvecs"]) @ crys["bvec"]
+    keep_c = np.sum(qG * qG, axis=1) <= 3.5 + 1e-10
+    V_d = device_put_process_local(ops["V_all"][iq : iq + 1], face_sh)
+    Wc_d = device_put_process_local((ops["W0_all"] - ops["V_all"])[iq : iq + 1], face_sh)
+    Z_d = device_put_process_local(ops["Z_all"][iq][keep_c].T[None], mush)
+    cb_ran = [0]
+
+    def _cb(p0, p1, R_b, Wst_b):
+        assert V_d.is_deleted() and Wc_d.is_deleted()
+        cb_ran[0] += 1
+        R_b.delete()
+        if Wst_b is not None:
+            Wst_b.delete()
+
+    project_hl_ppm_1q_tiled(
+        V_1q=V_d, Wc0_1q=Wc_d, zeta_1q=Z_d,
+        gvecs_q=crys["gvecs"][keep_c], q_frac=crys["k_frac"][iq], bvec=crys["bvec"],
+        v_q=ops["v_all"][iq][keep_c], rho_G_box=rho_dev, cell_volume=crys["cell_volume"],
+        w_nodes_ry=default_hl_pole_nodes_ry(crys["n_elec"], crys["cell_volume"], n_poles=12),
+        mesh_xy=mesh, eigh_op=eigh_plan(mesh, n_mu), mu_active_mask=np.ones(n_mu, dtype=bool),
+        g_tile_size=16, pole_batch_size=4, on_pole_batch=_cb,
+        consume_v=True, consume_wc0=True, tail_pole_omega_ry=4.5,
+    )
+    assert cb_ran[0] == 3
+
 
 

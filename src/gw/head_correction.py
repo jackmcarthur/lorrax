@@ -2184,11 +2184,13 @@ def compute_ppm_head_sigma_diag(
         raise ValueError("enk_ry must be 2D (nk, nb)")
     n_omega = int(omega.size)
     nk, nb = enk.shape
-    if head.poles_ry is not None and head.residues_ry is not None:
-        if len(head.poles_ry) == 0:
+    _poles_ry = getattr(head, "poles_ry", None)
+    _residues_ry = getattr(head, "residues_ry", None)
+    if _poles_ry is not None and _residues_ry is not None:
+        if len(_poles_ry) == 0:
             return np.zeros((n_omega, nk, nb), dtype=np.complex128)
-        poles_arr = np.asarray(head.poles_ry, dtype=np.complex128) - 1j * eta
-        residues_arr = np.asarray(head.residues_ry, dtype=np.float64)
+        poles_arr = np.asarray(_poles_ry, dtype=np.complex128) - 1j * eta
+        residues_arr = np.asarray(_residues_ry, dtype=np.float64)
     else:
         if abs(head.R_h) < 1.0e-30 or abs(head.omega_h) < 1.0e-30:
             return np.zeros((n_omega, nk, nb), dtype=np.complex128)
@@ -2456,11 +2458,12 @@ def format_head_diagnostics(head: HeadGNParams, cell_volume: float) -> str:
         f"  B_h                = {head.B_h:12.6f} Ry² · a.u.",
         f"  R_h                = {head.R_h:12.6f} Ry · a.u.",
     ]
-    if head.poles_ry is not None and len(head.poles_ry) > 0:
-        p_lo = min(head.poles_ry)
-        p_hi = max(head.poles_ry)
+    _poles_ry = getattr(head, "poles_ry", None)
+    if _poles_ry is not None and len(_poles_ry) > 0:
+        p_lo = min(_poles_ry)
+        p_hi = max(_poles_ry)
         lines.append(
-            f"  2D WS poles        = {len(head.poles_ry)} poles "
+            f"  2D WS poles        = {len(_poles_ry)} poles "
             f"[{p_lo:.4f}..{p_hi:.4f}] Ry ({p_lo * RYD_TO_EV:.2f}..{p_hi * RYD_TO_EV:.2f} eV)"
         )
     if abs(head.omega_h) > 1.0e-30:

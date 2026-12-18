@@ -463,9 +463,11 @@ def _compute_analytic_head_diag(
         n_occ = min(meta.nelec, enk_full_np.shape[1])
         occupations = np.zeros((enk_full_np.shape[1],), dtype=np.float64)
         occupations[: max(0, min(int(n_occ), enk_full_np.shape[1]))] = 1.0
-    if head_gn.poles_ry is not None and head_gn.residues_ry is not None:
-        poles_head = np.asarray(head_gn.poles_ry, dtype=np.complex128) - 1j * 1.0e-6
-        residues_head = np.asarray(head_gn.residues_ry, dtype=np.float64)
+    _poles_ry = getattr(head_gn, "poles_ry", None)
+    _residues_ry = getattr(head_gn, "residues_ry", None)
+    if _poles_ry is not None and _residues_ry is not None:
+        poles_head = np.asarray(_poles_ry, dtype=np.complex128) - 1j * 1.0e-6
+        residues_head = np.asarray(_residues_ry, dtype=np.float64)
     else:
         live = abs(head_gn.R_h) >= 1.0e-30 and abs(head_gn.omega_h) >= 1.0e-30
         poles_head = np.asarray([head_gn.omega_h - 1j * 1.0e-6] if live else [], np.complex128)
@@ -499,12 +501,12 @@ def _compute_analytic_head_diag(
         f"  Σ_c head shift: max|Σ^head_diag| = {head_max_ev:.4f} eV "
         f"(on-shell occ band → {on_shell_occ:+.4f} eV)"
     )
-    if head_gn.poles_ry is not None and len(head_gn.poles_ry) > 0:
-        _p_lo = min(head_gn.poles_ry) * RYD_TO_EV
-        _p_hi = max(head_gn.poles_ry) * RYD_TO_EV
+    if _poles_ry is not None and len(_poles_ry) > 0:
+        _p_lo = min(_poles_ry) * RYD_TO_EV
+        _p_hi = max(_poles_ry) * RYD_TO_EV
         _pole_txt = (
             f"eff omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
-            f"({len(head_gn.poles_ry)} 2D WS poles [{_p_lo:.2f}..{_p_hi:.2f}] eV)"
+            f"({len(_poles_ry)} 2D WS poles [{_p_lo:.2f}..{_p_hi:.2f}] eV)"
         )
     else:
         _pole_txt = (

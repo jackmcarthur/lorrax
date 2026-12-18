@@ -54,29 +54,34 @@ $\Sigma$ is analytic. Godby–Needs instead fixes the pole from $W(0)$ and
 $W(i\omega_p)$; [MPA](THEORY_mpa_implementation.md) fits several complex poles
 to a double-parallel sample set.
 
-## 2. How LORRAX fixes the two parameters
+## 2. How LORRAX evaluates the G-space HL-GPP model
 
-**Body.** Write the correlation part as
-$W_c(z)=2\widetilde\omega B/(z^2-\widetilde\omega^2)$. Two samples,
-$W_c(0)$ and $W_c(z_p)$, fix it elementwise on the $(q,\mu,\nu)$ tensor:
+**Body (`src/gw/hl_ppm.py`).** From static $W_\mathbf{q}(0)$ and the symmetrized
+valence density $\rho(\mathbf{G})$, LORRAX reconstructs
+$\chi^\mu(\mathbf{q}) = V_\mathbf{q}^+(W_0(\mathbf{q})-V_\mathbf{q})V_\mathbf{q}^+$
+and evaluates the plane-wave $f$-sum rule on bounded upper-triangular
+$B_G \times B_G$ tiles ($J \ge I$) directly onto 2D square-mesh faces:
 
 $$
-\widetilde\omega^2=-\frac{z_p^2\,W_c(z_p)}{W_c(0)-W_c(z_p)},
+\Omega^2_{GG'}(\mathbf{q})
+= 2\,v(\mathbf{q}+\mathbf{G})\,(\mathbf{q}+\mathbf{G})\cdot(\mathbf{q}+\mathbf{G}')\,\rho(\mathbf{G}-\mathbf{G}'),
 \qquad
-B=-\tfrac12\,W_c(0)\,\widetilde\omega .
+\lambda_{GG'}(\mathbf{q}) = \frac{\Omega^2_{GG'}(\mathbf{q})}{\delta_{GG'} - \epsilon^{-1}_{GG'}(\mathbf{q},0)},
 $$
 
-GN-PPM and HL-PPM share this algebra
-(`gw.minimax_screening.fit_gn_ppm_from_wc_pair`) and differ only in the probe:
-GN takes $z_p=i\omega_p$, HL takes the real $z_p=\omega_p$ = `ppm_omega_p`
-(Ry). At a real probe above the spectrum,
-$\omega_p^2W_c(\omega_p)\to2\widetilde\omega B$ as $\omega_p\to\infty$, the
-first-moment coefficient; the HL body therefore reads $M_1$ from the
-band-summed response itself rather than from the electron density. An element
-whose $\operatorname{Re}\widetilde\omega^2$ is not positive and finite takes
-`ppm_invalid_mode` (`static_limit` by default: drop the pole and add the static
-COHSEX term). HL keeps every fitted pole; the GN-only 0.2 % tail coarsening is
-never applied.
+using the Zhang *et al.* complex phase rule $\cos\phi = \operatorname{Re}\lambda/|\lambda| > 10^{-4}$
+and $\widetilde\omega^2 = |\lambda|/\cos\phi$ (invalid modes follow `ppm_invalid_mode`,
+default `static_limit`, matching BerkeleyGW `invalid_gpp_mode 3`). Valid modes are
+projected with non-negative 2-node rational weights onto $K = 24$ shared real poles
+plus $W^{\mathrm{st}}$ and contracted back into ISDF space. Up to $N_G \le 16{,}384$
+(covering 50–80 Ry primitive cells and medium supercells), LORRAX evaluates the exact
+full wavefunction sphere with zero cutoff approximation; on very large supercells
+($E_{\mathrm{cut}} > 20\;\mathrm{Ry}$ and $N_G > 16{,}384$), LORRAX evaluates the exact
+$\mathbf{G}\mathbf{G}'$ sum inside $|\mathbf{q}+\mathbf{G}|^2 \le 20\;\mathrm{Ry}$ and
+projects the exact full-cutoff complement
+$\Delta W_c^{\mathrm{tail}}(\mathbf{q}, 0) = V_{\mathrm{full}}\chi^\mu V_{\mathrm{full}} - V_{\mathrm{core}}\chi^\mu V_{\mathrm{core}}$
+at the free-electron geometric-mean pole $\bar\omega_{\mathrm{tail}} = \sqrt{E_{\mathrm{core}} E_{\mathrm{cut}}}$,
+preserving full-wavefunction-cutoff static screening $W_0 - V$ to machine precision.
 
 **Head.** For 3D bulk cells (`sys_dim = 3`), the $q\to0$ head uses the bulk
 plasma frequency $\omega_p^2=16\pi N_e/V_{\rm cell}$ (Ry²) and the $f$-sum form
@@ -89,18 +94,18 @@ over the exact Wigner–Seitz mini-BZ cubature (matching BerkeleyGW 2D NNS
 subsampling without vacuum-height drift) and compresses it onto $K_h=24$
 positive real poles.
 
-**Cost.** Two screened interactions ($\omega=0$ and $\omega_p$), elementwise
-algebra, and the shared one-pole route through
-[the MPA Σ consumer](THEORY_mpa_implementation.md#mpa-sigma)
-(`gw.ppm_sigma` writes the fit as a one-pole store).
+**Cost.** One static screening solve ($\omega=0$), one IBZ-streamed tiled G-space
+projection ($O(N_q^0), O(N_G^0)$ HBM, matching `gn_ppm`), and the shared-pole
+$\Sigma^c$ integrator (`SharedPoleSource` in `gw.mpa.sigma`).
 
 ## 3. What it refuses
 
 | condition | why |
 |---|---|
-| `ppm_omega_p` at or below the largest transition energy | the real-axis $\chi_0$ rule (`build_real_quadrature`) needs $\Omega>x_{\max}$; below it the probe sits in the spectrum |
+| `calculation = "qsgw"` / `qp_solver = self_consistent` | `GATE hl_ppm_one_shot_only`: HL-PPM is one-shot $G_0W_0$ only; use `gn_ppm` or `tangential` for QSGW |
 | metallic WFN occupations | GN/HL-PPM split bands by a 0/1 step (`gw_config.validate_material_inputs`; [input reference](../input_reference.md)) |
 | `screening_diagrams = w_bse` or `w_rpa_resolvent` | a real-axis resolvent $(z-H)^{-1}$ needs a broadening policy the ladder does not have |
+| `restart = true` without `zeta_q.h5` | `GATE hl_ppm_requires_zeta`: G-space projection needs live `ZetaG` or saved `zeta_q.h5` |
 
 On a time-reversal-broken deck HL runs the single-residue fit: $W_c$ at a real
 frequency outside the spectrum is Hermitian, so one sample cannot separate the

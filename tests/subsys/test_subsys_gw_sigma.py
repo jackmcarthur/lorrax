@@ -1129,6 +1129,7 @@ def test_sigma_antihermitian_traced_bool_single_compile_and_parity():
         cr, cd = ar.window_counter(), ad.window_counter()
         ac0 = device_put_process_local(np.int32(0), rep)
 
+        PA._WINDOW_COMPILED.clear()
         n_before = len(PA._WINDOW_COMPILED)
         for ah in (False, True):
             tp, pk, na, _, cr = ar.window_pick(tbl_r, cr)

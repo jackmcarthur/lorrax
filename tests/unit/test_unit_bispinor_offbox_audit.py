@@ -741,7 +741,7 @@ def test_downfold_run_overlap_passes_bispinor_lift_for_ns4(
         dr, "rank0_read_payload", lambda path, *, stage, read, mesh=None: read()
     )
     monkeypatch.setattr(
-        dr, "rank0_transaction", lambda path, *, stage, write: write()
+        dr, "rank0_transaction", lambda path, *, stage, write, mesh=None: write()
     )
     monkeypatch.setattr(
         dr,
@@ -783,7 +783,7 @@ def test_downfold_run_overlap_passes_bispinor_lift_for_ns4(
     monkeypatch.setattr(
         dr,
         "_load_centroid_basis_rank0",
-        lambda path, fg, sym, mesh_xy: SimpleNamespace(
+        lambda path, fg, sym, mesh=None, **_k: SimpleNamespace(
             centroid_indices=(idx_s if "small" in str(path) else idx_l),
             lattice=fft_grid,
             orbit_closed=True,
