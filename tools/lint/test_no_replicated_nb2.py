@@ -28,10 +28,13 @@ Three static antipattern families are checked across ``src/`` and
 
 (c) **Unsharded ``O(nb^2)`` / ``O(nmu^2)`` JAX matrix allocations**:
     - ``jnp.eye(nb)``, ``jnp.zeros((..., nb, nb))``, ``jnp.ones((..., nb, nb))``
-      (and centroid ``n_mu``/``n_rmu``/``n_pad`` equivalents) outside a
+      (and centroid ``n_mu``/``n_rmu``/``n_pad``/``mu_pad`` equivalents) outside a
       ``shard_map`` body, a sanctioned ``P(..., 'x', 'y')`` ``jit`` factory, an
       explicit non-replicated ``device=...`` placement, or a non-replicated
-      ``with_sharding_constraint(...)``.
+      ``with_sharding_constraint(...)`` inside a traced ``@jax.jit`` / ``shard_map``
+      body (eager host-Python ``with_sharding_constraint(jnp.zeros(...), sh)``
+      materializes the full unsharded buffer on device 0 before sharding and is
+      forbidden).
 
 Existing legacy small-matrix / non-divisible fallback sites carry a tight,
 zero-growth upper-bound ratchet (:data:`_LEGACY_RATCHET`).  Every other module
@@ -145,7 +148,7 @@ _MAT_DIM_RE = re.compile(
     r"\b("
     r"nb|n_b|n_band|n_bands|nband|nbands|nb_pad|n_b_pad|nb_sigma|nb_full|"
     r"nb_active|nb_solve|nb_tot|n_pad|"
-    r"nmu|n_mu|n_cent|n_centroids|n_mu_pad|nmu_pad|n_rmu|nrmu|"
+    r"nmu|n_mu|n_cent|n_centroids|n_mu_pad|nmu_pad|mu_pad|n_rmu|nrmu|"
     r"n_basis|nbasis|n_orb|norb"
     r")\b"
 )
@@ -323,6 +326,38 @@ def _expr_has_mat_dim(node: ast.AST) -> bool:
     return bool(_MAT_DIM_RE.search(_node_text(node)))
 
 
+def _is_jit_call_name(cn: str) -> bool:
+    """True for ``jit`` and project JIT wrapper factories ending in ``_jit``."""
+    return cn == "jit" or cn.endswith("_jit")
+
+
+def _decorator_is_jit(dec: ast.AST) -> bool:
+    """True when ``dec`` is ``@jax.jit``, ``@jit(...)``, or ``@partial(*jit, ...)``."""
+    if isinstance(dec, ast.Name):
+        return _is_jit_call_name(dec.id)
+    if isinstance(dec, ast.Attribute):
+        return _is_jit_call_name(dec.attr)
+    if isinstance(dec, ast.Call):
+        cn = _call_name(dec)
+        if _is_jit_call_name(cn):
+            return True
+        if cn == "partial" and dec.args:
+            return _decorator_is_jit(dec.args[0])
+    return False
+
+
+def _shape_has_zero_extent(node: ast.AST) -> bool:
+    """True when a literal shape tuple/list contains an explicit 0 extent (0 bytes)."""
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(
+            isinstance(elt, ast.Constant)
+            and not isinstance(elt.value, bool)
+            and elt.value == 0
+            for elt in node.elts
+        )
+    return False
+
+
 def _fn_uses_shardmap_collectives(fn_node: ast.AST) -> bool:
     """True iff the function's own body (excluding nested defs) invokes shard_map collectives."""
     body = getattr(fn_node, "body", None)
@@ -384,6 +419,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
         outer_jax_vars: set[str],
         in_shard_map: bool,
         in_sharded_jit: bool,
+        in_jit: bool = False,
         fn_args: ast.arguments | None = None,
     ) -> None:
         rep_vars = set(outer_rep_vars)
@@ -405,10 +441,11 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
         #   - identify local replicated P() / NamedSharding(..., P()) aliases,
         #   - identify partial(...) wrappers,
         #   - identify nested functions passed to shard_map(...) or
-        #     jax.jit(..., out_shardings=<non-replicated>).
+        #     jax.jit(...) (with or without non-replicated out_shardings).
         partial_of: dict[str, str] = {}
         shard_map_fns: set[str] = set()
         sharded_jit_fns: set[str] = set()
+        jit_fns: set[str] = set()
 
         def walk_shallow(nodes: list[ast.AST]) -> list[ast.AST]:
             out: list[ast.AST] = []
@@ -459,7 +496,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                             names.add(partial_of[sub.func.id])
             return names
 
-        # Also inspect inner functions (one level) for shard_map(body) patterns
+        # Also inspect inner functions (one level) for shard_map(body) and jit(fn) patterns
         # like contract_bands.py where `accumulate` wraps sibling `accumulate_body`.
         for st in stmts:
             for n in ast.walk(st):
@@ -471,11 +508,65 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                         for kw in n.keywords:
                             if kw.arg == "f":
                                 shard_map_fns |= resolve_fn_name(kw.value)
-                    elif cn == "jit":
+                    elif _is_jit_call_name(cn):
+                        if n.args:
+                            jit_fns |= resolve_fn_name(n.args[0])
                         os_kw = next((kw.value for kw in n.keywords if kw.arg == "out_shardings"), None)
                         if os_kw is not None and not _is_replicated_sharding(os_kw, rep_vars, rep_specs):
                             if n.args:
                                 sharded_jit_fns |= resolve_fn_name(n.args[0])
+
+        # Propagate traced context into private helpers in this scope that are ONLY
+        # invoked from inside traced (jit / shard_map) functions in the same scope.
+        scope_fn_defs = {
+            st.name: st for st in stmts
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if scope_fn_defs:
+            traced_names = {
+                name for name, fdef in scope_fn_defs.items()
+                if (
+                    in_shard_map
+                    or in_jit
+                    or name in shard_map_fns
+                    or name in jit_fns
+                    or _fn_uses_shardmap_collectives(fdef)
+                    or any(
+                        "shard_map" in _node_text(dec) or _decorator_is_jit(dec)
+                        for dec in fdef.decorator_list
+                    )
+                )
+            }
+            for _ in range(3):
+                called_traced: set[str] = set()
+                called_eager: set[str] = set()
+
+                def _scan_calls(nodes: list[ast.AST], cur_traced: bool) -> None:
+                    for item in nodes:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            sub_traced = cur_traced or (item.name in traced_names) or any(
+                                "shard_map" in _node_text(dec) or _decorator_is_jit(dec)
+                                for dec in item.decorator_list
+                            ) or _fn_uses_shardmap_collectives(item)
+                            _scan_calls(item.body, sub_traced)
+                        elif isinstance(item, ast.ClassDef):
+                            _scan_calls(item.body, False)
+                        else:
+                            if isinstance(item, ast.Call) and isinstance(item.func, ast.Name):
+                                nm = item.func.id
+                                if nm in scope_fn_defs:
+                                    (called_traced if cur_traced else called_eager).add(nm)
+                            _scan_calls(list(ast.iter_child_nodes(item)), cur_traced)
+
+                _scan_calls(stmts, in_shard_map or in_jit)
+                newly_traced = {
+                    nm for nm in (called_traced - called_eager)
+                    if nm not in traced_names and (nm.startswith("_") or fn_args is not None)
+                }
+                if not newly_traced:
+                    break
+                traced_names |= newly_traced
+                jit_fns |= newly_traced
 
         def is_jax_sharded_expr(expr: ast.AST) -> bool:
             if isinstance(expr, ast.Name):
@@ -558,7 +649,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                     self.parents.pop()
 
             def visit_ClassDef(self, node: ast.ClassDef) -> None:
-                analyze_scope(node.body, rep_vars, rep_specs, jax_vars, False, False)
+                analyze_scope(node.body, rep_vars, rep_specs, jax_vars, False, False, False)
 
             def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
                 fn_in_sm = (
@@ -567,10 +658,13 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                     or _fn_uses_shardmap_collectives(node)
                 )
                 fn_in_sj = in_sharded_jit or (node.name in sharded_jit_fns)
+                fn_in_jit = in_jit or fn_in_sj or (node.name in jit_fns)
                 for dec in node.decorator_list:
                     dec_txt = _node_text(dec)
                     if "shard_map" in dec_txt:
                         fn_in_sm = True
+                    if _decorator_is_jit(dec):
+                        fn_in_jit = True
                     if isinstance(dec, ast.Call):
                         os_kw = next((kw.value for kw in dec.keywords if kw.arg == "out_shardings"), None)
                         if os_kw is not None:
@@ -583,6 +677,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                                     )
                             else:
                                 fn_in_sj = True
+                                fn_in_jit = True
                 analyze_scope(
                     node.body,
                     rep_vars,
@@ -590,6 +685,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                     jax_vars,
                     fn_in_sm,
                     fn_in_sj,
+                    in_jit=fn_in_jit,
                     fn_args=node.args,
                 )
 
@@ -599,11 +695,13 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                 parent = self.parents[-2] if len(self.parents) >= 2 else None
                 lam_sm = in_shard_map
                 lam_sj = in_sharded_jit
+                lam_jit = in_jit
                 if isinstance(parent, ast.Call):
                     cn = _call_name(parent)
                     if "shard_map" in cn:
                         lam_sm = True
-                    elif cn == "jit":
+                    elif _is_jit_call_name(cn):
+                        lam_jit = True
                         os_kw = next((kw.value for kw in parent.keywords if kw.arg == "out_shardings"), None)
                         if os_kw is not None and not _is_replicated_sharding(os_kw, rep_vars, rep_specs):
                             lam_sj = True
@@ -614,6 +712,7 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                     jax_vars,
                     lam_sm,
                     lam_sj,
+                    in_jit=lam_jit,
                     fn_args=node.args,
                 )
 
@@ -794,7 +893,9 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                             if node.args
                             else next((kw.value for kw in node.keywords if kw.arg == "shape"), None)
                         )
-                        if isinstance(arg0, (ast.Tuple, ast.List)) and len(arg0.elts) >= 2:
+                        if (isinstance(arg0, (ast.Tuple, ast.List))
+                                and len(arg0.elts) >= 2
+                                and not _shape_has_zero_extent(arg0)):
                             if sum(1 for elt in arg0.elts if _expr_has_mat_dim(elt)) >= 2:
                                 is_mat_alloc = True
                     if is_mat_alloc:
@@ -811,7 +912,9 @@ def _replicated_nb2_hits(path: Path, *, root: Path = ROOT) -> list[str]:
                             if (isinstance(anc, ast.Call)
                                     and _call_name(anc) == "with_sharding_constraint"
                                     and len(anc.args) >= 2):
-                                if not _is_replicated_sharding(anc.args[1], rep_vars, rep_specs):
+                                if (in_shard_map or in_jit) and not _is_replicated_sharding(
+                                    anc.args[1], rep_vars, rep_specs
+                                ):
                                     exempt = True
                                 break
                         if not exempt:
@@ -870,7 +973,7 @@ def test_lint_catches_replicated_nb2_patterns():
             "import jax.numpy as jnp\n"
             "from jax.sharding import NamedSharding, PartitionSpec as P\n"
             "\n"
-            "def bad_replicated(mesh, H_qp, sigma_kij, U_qp, W_q, u_tr, nb, nk, n_mu):\n"
+            "def bad_replicated(mesh, H_qp, sigma_kij, U_qp, W_q, u_tr, nb, nk, n_mu, mu_pad):\n"
             "    a = jax.lax.with_sharding_constraint(H_qp, NamedSharding(mesh, P()))\n"  # L8 (a)
             "    rep = NamedSharding(mesh, P(None, None, None))\n"
             "    b = jax.lax.with_sharding_constraint(sigma_kij, rep)\n"                 # L10 (a)
@@ -891,12 +994,15 @@ def test_lint_catches_replicated_nb2_patterns():
             "        idx = jax.lax.axis_index('x')\n"
             "        return idx + jnp.eye(nb)\n"                                         # clean (inside shard_map body)
             "    eye_after_helper = jnp.eye(nb)\n"                                       # L27 (c) sibling outside helper
-            "    return a, b, U_qp_sh, c, d, e, p1, p2, p3, eye, z, o, z_rep, eye_after_helper\n",
+            "    face = NamedSharding(mesh, P(None, 'x', 'y'))\n"
+            "    z_eager_wsc = jax.lax.with_sharding_constraint(jnp.zeros((nk, nb, nb)), face)\n"       # L29 (c) eager host O(P)
+            "    z_eager_mupad = jax.lax.with_sharding_constraint(jnp.zeros((nk, mu_pad, mu_pad)), face)\n"  # L30 (c) eager host O(P)
+            "    return a, b, U_qp_sh, c, d, e, p1, p2, p3, eye, z, o, z_rep, eye_after_helper, z_eager_wsc, z_eager_mupad\n",
             encoding="utf-8",
         )
         bad_hits = _replicated_nb2_hits(bad, root=tmp_dir)
         hit_lines = sorted(int(h.split(":")[1].split()[0]) for h in bad_hits)
-        expected_lines = [8, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 27]
+        expected_lines = [8, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 27, 29, 30]
         assert hit_lines == expected_lines, f"expected lines {expected_lines}, got {hit_lines}\n{bad_hits}"
 
         clean = tmp_dir / "clean_sample.py"
@@ -908,7 +1014,7 @@ def test_lint_catches_replicated_nb2_patterns():
             "import jax.numpy as jnp\n"
             "from jax.sharding import NamedSharding, PartitionSpec as P\n"
             "\n"
-            "def clean_code(mesh, W_q, evals, cols, history, nb, nk, n_mu):\n"
+            "def clean_code(mesh, W_q, evals, cols, history, nb, nk, n_mu, mu_pad):\n"
             "    rep = NamedSharding(mesh, P())\n"
             "    face = NamedSharding(mesh, P(None, 'x', 'y'))\n"
             "    cols_dev = device_put_process_local(cols, rep)\n"
@@ -919,12 +1025,18 @@ def test_lint_catches_replicated_nb2_patterns():
             "    blob = pickle.dumps({'step': 1, 'rms': [0.1], 'identity': identity_state})\n"
             "    rot3 = jnp.eye(3, dtype=jnp.int64)\n"
             "    z_dev = jnp.zeros((nk, n_mu, n_mu), jnp.complex128, device=face)\n"
-            "    z_wsc = jax.lax.with_sharding_constraint(jnp.zeros((nk, nb, nb)), face)\n"
+            "    @jax.jit\n"
+            "    def _traced_wsc():\n"
+            "        return jax.lax.with_sharding_constraint(jnp.zeros((nk, nb, nb)), face)\n"
+            "    z_wsc = _traced_wsc()\n"
+            "    @partial(jax.jit, out_shardings=face)\n"
+            "    def _traced_mupad():\n"
+            "        return jnp.zeros((nk, mu_pad, mu_pad), dtype=jnp.complex128)\n"
             "    z_jit = jax.jit(lambda: jnp.broadcast_to(jnp.eye(nb), (nk, nb, nb)), out_shardings=face)()\n"
             "    @partial(jax.shard_map, mesh=mesh, in_specs=(), out_specs=P(None, 'x', 'y'))\n"
             "    def _sm_body():\n"
             "        return jnp.eye(nb) + jnp.ones((nb, nb))\n"
-            "    return cols_dev, max_w, ev_host, blob, rot3, z_dev, z_wsc, z_jit, _sm_body()\n",
+            "    return cols_dev, max_w, ev_host, blob, rot3, z_dev, z_wsc, _traced_mupad(), z_jit, _sm_body()\n",
             encoding="utf-8",
         )
         clean_hits = _replicated_nb2_hits(clean, root=tmp_dir)

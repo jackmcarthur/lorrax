@@ -457,7 +457,7 @@ class ZetaG:
             V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0, room_bytes=room_bytes, stage_plan=stage_plan)[0]
             return self._maybe_spill_v_host(V, return_host_spill)
         # Write-only (or with_v + zeta_io) path for q-local LU factors.
-        st, mesh, Q = self.store, self.mesh, self.store.Q
+        st, mesh = self.store, self.mesh
         from common.collectives import device_put_process_local, device_put_process_local_cached
         ngk_h = np.asarray(self.ngk_per_q, dtype=np.int32)
         pad_q = int(st.q_axis.carrier) - int(ngk_h.shape[0])
@@ -1346,11 +1346,12 @@ class ZetaG:
 
         Streams ``ZStore`` one G-tile at a time for a single ``q_idx`` so GPU HBM
         holds only one ``(1, μ_pad, μ_pad)`` fit factor plus one G-tile, and returns:
-          - ``to_host=False`` (default): ``(1, μ_pad, ngk_q)`` complex128 ``jax.Array``
-            filled in-place into one preallocated buffer (zero 2x concat peak).
-          - ``to_host=True``: a host-sharded dict ``{"shards": {dev: ndarray(mu_loc, ngk_q)},
-            "mu_pad": mu_pad, "ng": ngk_q, "sharding": mush_sh}`` so peak GPU HBM stays
-            strictly ``O(N_G^0)`` (1 fit factor + 1 G-tile).
+          - ``to_host=False`` (default): ``(1, μ_pad, max_ngk)`` complex128 ``jax.Array``
+            filled in-place into one preallocated constant-width buffer (zero-padded
+            for ``G >= ngk_q`` so all q-points share one compiled XLA shape with zero
+            2x concat peak).
+          - ``to_host=True``: a host-sharded dict ``{dev: ndarray(mu_loc, ngk_q)}`` so
+            peak GPU HBM stays strictly ``O(N_G^0)`` (1 fit factor + 1 G-tile).
         Works without requiring ``write_zeta_file = true``.
         """
         from common.collectives import device_put_process_local_cached
@@ -1367,6 +1368,7 @@ class ZetaG:
             )
 
         ngk_q = int(self.ngk_per_q[q_i])
+        max_ngk = int(np.max(self.ngk_per_q)) if len(self.ngk_per_q) else ngk_q
         mu_pad = int(st.mu_pad)
         g_tile = int(st.g_tile)
         n_tiles = max(1, (ngk_q + g_tile - 1) // g_tile)
@@ -1455,8 +1457,10 @@ class ZetaG:
                             _safe_delete_array(part)
                 return host_shards
 
-            # Single-buffer donated fill on GPU (1x out + 1x tile, zero 2x concat peak).
-            if n_tiles == 1 and ngk_q == g_tile:
+            # Single-buffer donated fill at constant max_ngk width across all q-points
+            # (1x out + 1x tile, zero 2x concat peak, O(1) XLA compiles regardless of N_q).
+            buf_ng = max_ngk
+            if buf_ng == g_tile:
                 Zt = st.read_tile(0, q_idx=q_i)
                 g0_dev = device_put_process_local_cached(np.int32(0), rep_sh)
                 try:
@@ -1465,46 +1469,84 @@ class ZetaG:
                     _safe_delete_array(Zt)
                     del Zt
 
-            z_key = ('hl_1q_zeta_zero', _mesh_id(mesh), mu_pad, ngk_q)
+            if 0 < buf_ng < g_tile:
+                s_key = ('hl_1q_zeta_slice', _mesh_id(mesh), buf_ng)
+                slice_fn = _kernel_cache.get(s_key)
+                if slice_fn is None:
+                    b_i = int(buf_ng)
+                    slice_fn = jax.jit(
+                        lambda x: jax.lax.slice_in_dim(x, 0, b_i, axis=2),
+                        in_shardings=mush_sh,
+                        out_shardings=mush_sh,
+                    )
+                    _kernel_cache[s_key] = slice_fn
+                Zt = st.read_tile(0, q_idx=q_i)
+                g0_dev = device_put_process_local_cached(np.int32(0), rep_sh)
+                part = None
+                try:
+                    part = tile_fn(F_1q, Zt, g0_dev, ngk_dev)
+                    _safe_delete_array(Zt)
+                    del Zt
+                    Zt = None
+                    return slice_fn(part)
+                finally:
+                    if Zt is not None:
+                        _safe_delete_array(Zt)
+                    if part is not None:
+                        _safe_delete_array(part)
+
+            z_key = ('hl_1q_zeta_zero', _mesh_id(mesh), mu_pad, buf_ng)
             zero_fn = _kernel_cache.get(z_key)
             if zero_fn is None:
+                b_i = int(buf_ng)
                 zero_fn = jax.jit(
-                    lambda: jnp.zeros((1, mu_pad, ngk_q), dtype=jnp.complex128),
+                    lambda: jnp.zeros((1, mu_pad, b_i), dtype=jnp.complex128),
                     out_shardings=mush_sh,
                 )
                 _kernel_cache[z_key] = zero_fn
 
-            def _get_upd_fn(width_w: int):
-                u_key = ('hl_1q_zeta_upd', _mesh_id(mesh), int(width_w))
-                fn = _kernel_cache.get(u_key)
-                if fn is None:
-                    w_i = int(width_w)
-
-                    def _upd_local(dst, src, g0_i):
-                        sl = jax.lax.slice_in_dim(src, 0, w_i, axis=2)
-                        return jax.lax.dynamic_update_slice_in_dim(dst, sl, g0_i, axis=2)
-
-                    sm = jax.shard_map(
-                        _upd_local, mesh=mesh,
-                        in_specs=(P(None, _XY, None), P(None, _XY, None), P()),
-                        out_specs=P(None, _XY, None),
-                        check_vma=False,
-                    )
-                    fn = jax.jit(
-                        sm,
-                        in_shardings=(mush_sh, mush_sh, rep_sh),
-                        out_shardings=mush_sh,
-                        donate_argnums=(0,),
-                    )
-                    _kernel_cache[u_key] = fn
-                return fn
-
             out = zero_fn()
+            if buf_ng == 0:
+                res = out
+                out = None
+                return res
+
+            # Single compiled donated update kernel for all full and tail tiles at
+            # constant (buf_ng, g_tile), clamping start = min(g0, buf_ng - g_tile)
+            # and preserving dst[..., start:g0] on the final partial tile.
+            u_key = ('hl_1q_zeta_upd', _mesh_id(mesh), buf_ng, g_tile)
+            upd_fn = _kernel_cache.get(u_key)
+            if upd_fn is None:
+                max_start = int(buf_ng - g_tile)
+                gt_i = int(g_tile)
+
+                def _upd_local(dst, src, g0_i):
+                    start = jnp.minimum(g0_i, max_start)
+                    shift = g0_i - start
+                    cur = jax.lax.dynamic_slice_in_dim(dst, start, gt_i, axis=2)
+                    j = jnp.arange(gt_i, dtype=jnp.int32)
+                    src_idx = jnp.maximum(j - shift, 0)
+                    src_shifted = jnp.take(src, src_idx, axis=2)
+                    blended = jnp.where((j >= shift)[None, None, :], src_shifted, cur)
+                    return jax.lax.dynamic_update_slice_in_dim(dst, blended, start, axis=2)
+
+                sm = jax.shard_map(
+                    _upd_local, mesh=mesh,
+                    in_specs=(P(None, _XY, None), P(None, _XY, None), P()),
+                    out_specs=P(None, _XY, None),
+                    check_vma=False,
+                )
+                upd_fn = jax.jit(
+                    sm,
+                    in_shardings=(mush_sh, mush_sh, rep_sh),
+                    out_shardings=mush_sh,
+                    donate_argnums=(0,),
+                )
+                _kernel_cache[u_key] = upd_fn
+
             for t in range(n_tiles):
                 g0 = t * g_tile
-                g1 = min(ngk_q, g0 + g_tile)
-                width = g1 - g0
-                if width <= 0:
+                if g0 >= ngk_q:
                     break
                 Zt = st.read_tile(t, q_idx=q_i)
                 g0_dev = device_put_process_local_cached(np.int32(g0), rep_sh)
@@ -1514,7 +1556,7 @@ class ZetaG:
                     _safe_delete_array(Zt)
                     del Zt
                     Zt = None
-                    out = _get_upd_fn(width)(out, part, g0_dev)
+                    out = upd_fn(out, part, g0_dev)
                 finally:
                     if Zt is not None:
                         _safe_delete_array(Zt)
