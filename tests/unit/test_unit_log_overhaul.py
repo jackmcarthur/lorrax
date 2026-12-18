@@ -1178,3 +1178,189 @@ def test_dat_provenance_headers_exb_and_interp_points(tmp_path, monkeypatch):
         assert got_lat == (None if lat == box else fine)
         _, got_rows, res_lat, n_rmu = read_centroid_table(cpath, box)
         assert n_rmu == 8 and res_lat == lat and np.array_equal(got_rows, r_in)
+
+
+def test_v105_gw_log_overhaul_sidecar_descriptions_and_fixes(tmp_path, monkeypatch, capsys):
+    """v1.0.5 GW log overhaul regressions:
+    1. Sidecar LORRAX_RUNTIME_LOG silently captures startup/native plumbing (echoes only in debug).
+    2. RankStreamHandler suppresses kind='NOTE' on non-zero ranks (no interleaved semicore_extrap).
+    3. LoopProgress(min_bar_elapsed_s=1.5) suppresses sub-second ETA-0 bar spam.
+    4. MEMORY PLAN & quadrature tables never truncate Main Allocation or @eta5g0-1 window names.
+    5. RESULTS headlines eqp1 on one-shot dynamic G0W0 and H(QP) on static/QSGW.
+    6. GWProductionReport.files emits <= 92-col BerkeleyGW-style OUTPUT FILE DESCRIPTIONS.
+    7. METHOD resolves onebody.h5 instead of stale dipole.h5 when onebody_file is present.
+    """
+    import io
+    import logging
+    import sys
+    import types
+    import numpy as np
+    from common import log, memory_plan as mp, report_blocks as blocks
+    from common.progress import LoopProgress
+    from gw.production_report import (
+        GWProductionReport,
+        method_rows,
+        results_lines,
+        sigma_rule_detail_lines,
+    )
+    from lxkit import native_provider as npv
+    import runtime
+
+    # 1. Sidecar LORRAX_RUNTIME_LOG routing
+    rlog = tmp_path / "tmp" / "lorrax_runtime.log"
+    monkeypatch.setenv("LORRAX_RUNTIME_LOG", str(rlog))
+    monkeypatch.delenv("LORRAX_DEBUG_PRINT", raising=False)
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    runtime.runtime_diag_emit("[lorrax source closure] test-entry")
+    npv._emit_native_diag("[lorrax native] closure CUDA libraries: test", rank0_only=True)
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == ""
+    rlog_txt = rlog.read_text(encoding="utf-8")
+    assert "[lorrax source closure] test-entry" in rlog_txt
+    assert "[lorrax native] closure CUDA libraries: test" in rlog_txt
+
+    # Non-zero rank skips rank0_only native diagnostics
+    monkeypatch.setenv("SLURM_PROCID", "2")
+    npv._emit_native_diag("[lorrax native] rank2-should-skip", rank0_only=True)
+    assert "rank2-should-skip" not in rlog.read_text(encoding="utf-8")
+
+    # 2. RankStreamHandler suppresses kind='NOTE' on rank != 0
+    buf_r1 = io.StringIO()
+    err_r1 = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", err_r1)
+    uninstall = log.install_session(
+        rank=1, debug=False, stream=buf_r1,
+        on_message=lambda *_a: None,
+    )
+    try:
+        log.get_logger("test.note").warning(
+            "2 coarse semicore windows extrapolate W",
+            extra=log.message("semicore_extrap", kind="NOTE"),
+        )
+        log.get_logger("test.warn").warning(
+            "real warning survives on rank 1",
+            extra=log.message("real_warn"),
+        )
+    finally:
+        uninstall()
+    assert "semicore" not in err_r1.getvalue()
+    assert "real warning survives on rank 1" in err_r1.getvalue()
+
+    # 3. LoopProgress(min_bar_elapsed_s=1.5) suppresses fast ETA 0 s bars
+    seen_prog: list[str] = []
+
+    class _CapProg(logging.Handler):
+        def emit(self, rec):
+            seen_prog.append(rec.getMessage())
+
+    plog = logging.getLogger("lorrax.progress")
+    hp = _CapProg()
+    prev_lvl = plog.level
+    plog.setLevel(logging.INFO)
+    plog.addHandler(hp)
+    try:
+        with LoopProgress(7, title="fast lr channels", item_name="q-point",
+                          enabled=True, min_bar_elapsed_s=1.5) as bar:
+            for _ in range(7):
+                bar.step()
+    finally:
+        plog.removeHandler(hp)
+        plog.setLevel(prev_lvl)
+    assert len(seen_prog) == 1 and "Completed fast lr channels" in seen_prog[0]
+
+    # 4. Zero truncation in MEMORY PLAN & quadrature window names
+    plan = mp.build_gw_memory_plan(
+        nk=36, nq_irr=7, nb_sigma=48, nb_chi=600, n_mu=1148, nspinor=2,
+        mesh_shape=(2, 2), budget_bytes=31.6e9, compute_mode="tangential",
+        host_budget_bytes=60e9,
+    )
+    mp_lines = mp.memory_plan_lines(plan, verbose=False)
+    mp_txt = "\n".join(mp_lines)
+    assert "local Gram/Ritz [1/rank,R,R]" in mp_txt
+    assert "Sigma axis banks + tau sweep" in mp_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in mp_lines)
+
+    geom = {
+        "eta_ry": 0.25 / 13.605693,
+        "eps": 1e-4,
+        "n_windows": 2,
+        "distinct_tau_count": 43,
+        "branches": [{
+            "windows": [
+                {"name": "\u03c9<E_F val:resonant@eta5g0-1", "kind": "crossing",
+                 "box_ry": [-12.6 * 5.0 / 13.605693, 17.86 * 5.0 / 13.605693],
+                 "eta_ry": 5.0 / 13.605693, "node_count": 38,
+                 "sup_error": 2e-3, "eps": 3e-3, "kappa_max": 5.0, "rule_source": "built"},
+                {"name": "\u03c9<E_F val:pole_tail@eta5g0-1", "kind": "sign_definite_positive",
+                 "box_ry": [2.55 * 5.0 / 13.605693, 123.9 * 5.0 / 13.605693],
+                 "eta_ry": 5.0 / 13.605693, "node_count": 5,
+                 "sup_error": 1e-3, "eps": 3e-3, "kappa_max": 2.0, "rule_source": "built"},
+            ]
+        }],
+    }
+    _, q_rows = sigma_rule_detail_lines(geom, energies_ev=(-61.75, 11.29), verbose=False)
+    assert any("val:resonant@eta5g0-1" in r for r in q_rows)
+    assert any("val:pole_tail@eta5g0-1" in r for r in q_rows)
+    assert all(blocks.CARD_DETAIL_COL + len(r) <= blocks.WIDTH for r in q_rows)
+
+    # 5. RESULTS headlines eqp1 on one-shot dynamic G0W0
+    e_dft = np.array([[0.0, 1.70], [-0.2, 2.0]])
+    e_eqp0 = np.array([[-0.72, 2.29], [-0.90, 2.40]])
+    e_eqp1 = np.array([[-0.52, 2.15], [-0.70, 2.25]])
+    e_hqp = np.array([[-0.72, 2.30], [-0.90, 2.41]])
+    rows_res = [
+        ("DFT", e_dft, 1, np.array([1, 2])),
+        ("eqp0 (Sigma at E_DFT)", e_eqp0, 1, np.array([1, 2])),
+        ("eqp1 (Z-linearized)", e_eqp1, 1, np.array([1, 2])),
+        ("full-matrix H(QP)", e_hqp, 1, np.array([1, 2])),
+    ]
+    res_dyn = "\n".join(results_lines(rows_res, valence_band=1, headline_prefix="eqp1"))
+    assert "+0.970 eV (eqp1 vs DFT)" in res_dyn
+    res_stat = "\n".join(results_lines(rows_res, valence_band=1))
+    assert "+1.320 eV (full-matrix H(QP) vs DFT)" in res_stat
+
+    # 6. BerkeleyGW-style OUTPUT FILE DESCRIPTIONS in GWProductionReport.files
+    for name in ("eqp0.dat", "eqp1.dat", "eqp_g0w0.dat", "sigma_diag.dat", "sigma_mnk.h5"):
+        (tmp_path / name).write_bytes(b"ok")
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    (tmp_path / "tmp" / "interactions.h5").write_bytes(b"ok")
+    rep = GWProductionReport(
+        str(tmp_path / "gw.out"),
+        runtime=types.SimpleNamespace(process_index=0, facts={}),
+        debug=False, stdout=lambda *_a: None,
+    )
+    rep.directory = str(tmp_path)
+    rep.files([
+        ("QP energies, linearized (eqp1)", "written", str(tmp_path / "eqp1.dat")),
+        ("QP energies, zeroth order (eqp0)", "written", str(tmp_path / "eqp0.dat")),
+        ("G0W0 complex energies", "written", str(tmp_path / "eqp_g0w0.dat")),
+        ("self-energy table", "written", str(tmp_path / "sigma_diag.dat")),
+        ("off-diagonal Sigma & QP rotations", "written", str(tmp_path / "sigma_mnk.h5")),
+        ("ISDF interactions (V, W0)", "written", str(tmp_path / "tmp" / "interactions.h5")),
+    ])
+    rep.close()
+    gw_txt = (tmp_path / "gw.out").read_text(encoding="utf-8")
+    gw_flat = " ".join(gw_txt.split())
+    assert "OUTPUT FILE DESCRIPTIONS" in gw_txt
+    assert "BerkeleyGW format: diagonal QP energies with linear Z-factor" in gw_flat
+    assert "Recommended for band structures" in gw_flat
+    assert "Full off-diagonal self-energy matrices Sigma_mnk" in gw_flat
+    assert all(len(ln) <= blocks.WIDTH for ln in gw_txt.splitlines())
+
+    # 7. METHOD resolves onebody.h5 instead of hardcoded dipole.h5
+    cfg_ob = types.SimpleNamespace(
+        compute_mode=types.SimpleNamespace(value="hl_ppm", needs_screening=True, is_pole_route=False),
+        qp_solver=types.SimpleNamespace(value="one_shot_dft"),
+        screening=types.SimpleNamespace(diagrams=types.SimpleNamespace(value="w_rpa"), source="compute"),
+        head=types.SimpleNamespace(
+            correction=types.SimpleNamespace(value="full"), wcoul0_source="s_tensor",
+            dense_file="", head_minibz_average=False, mc_average_vcoul_body=True,
+            mc_average_placement="off", vhead=None, whead_0freq=None, whead_imfreq=None,
+        ),
+        sigma=types.SimpleNamespace(frequency_integration="pole_model"),
+        ppm=types.SimpleNamespace(omega_p=1.0),
+        sys_dim=2, bispinor=False,
+        paths=types.SimpleNamespace(hubbard_input=None, onebody_file=str(tmp_path / "onebody.h5")),
+        write_restart_tensors=False,
+    )
+    assert dict(method_rows(cfg_ob))["q->0 head"] == "local-field folded (onebody.h5)"

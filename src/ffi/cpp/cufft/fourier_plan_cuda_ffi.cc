@@ -463,7 +463,7 @@ static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64
         if (cr != CUDA_SUCCESS) return err("pair: cuFuncSetAttribute: " + rtc::err_string(cr));
     }
     if (mklpin::announce_here())
-        std::fprintf(stderr, "[fourier_plan] fused pair (%lld,%lld)x(%lld,%lld)%s sm_%d%d: %s in %.1f ms (%s)\n",
+        mklpin::diag_fprintf("[fourier_plan] fused pair (%lld,%lld)x(%lld,%lld)%s sm_%d%d: %s in %.1f ms (%s)\n",
                      (long long)n1, (long long)k1, (long long)n2, (long long)k2,
                      has_pre_k ? " [pre_k]" : "", prep.cc_major, prep.cc_minor,
                      img.from_disk ? "disk-cache hit" : "NVRTC built", img.ms,

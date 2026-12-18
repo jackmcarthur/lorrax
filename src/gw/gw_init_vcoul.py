@@ -442,7 +442,7 @@ def _spill_hl_fit_factor_off_device(
         raise
     zeta_io.L_q = out_store.raw
     lq_store.release()
-    log.info(
+    log.debug(
         f"  [HL-PPM] spilled retained ZetaG.L_q ({qm_bytes / 1e9:.2f} GB/rank) "
         f"off device -> {'QDiskSpill' if out_store.tier == 'disk' else 'QHostSpill'}"
     )

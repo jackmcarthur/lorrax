@@ -145,6 +145,23 @@ _QP_HAMILTONIAN_SHORT = {
 }
 
 
+def _head_source_filename(config) -> str:
+    """Actual velocity/dipole source filename (``onebody.h5`` vs legacy ``dipole.h5``)."""
+    paths = getattr(config, "paths", None)
+    if paths is not None:
+        ob = str(getattr(paths, "onebody_file", "") or "").strip()
+        if ob:
+            return os.path.basename(ob)
+        for attr in ("dipole_file", "kin_ion_file"):
+            val = str(getattr(paths, attr, "") or "").strip()
+            if val and os.path.basename(val) == "onebody.h5":
+                return "onebody.h5"
+        dip = str(getattr(paths, "dipole_file", "") or "").strip()
+        if dip:
+            return os.path.basename(dip)
+    return "dipole.h5"
+
+
 def method_rows(config) -> list[tuple[str, str]]:
     """The METHOD block: terse QE-style summary of what calculation is running."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
@@ -206,7 +223,7 @@ def method_rows(config) -> list[tuple[str, str]]:
         else:
             fold_desc = "local-field folded"
         src_desc = {
-            "s_tensor": "dipole.h5",
+            "s_tensor": _head_source_filename(config),
             "epshead": "eps0mat",
             "bgw_eps0mat": "bgw_eps0mat",
         }.get(source, source)
@@ -777,14 +794,14 @@ def emit_minimax_summary(
     row: dict, *, elapsed_s: float | None = None, kappa0: float | None = None,
     record_dedup: bool = True,
 ) -> str:
-    """Emit ONE crisp ``<= 92``-col ``[minimax]`` summary line on rank 0."""
-    from common.log import block, get_logger
+    """Record ONE crisp ``<= 92``-col ``[minimax]`` summary line at DEBUG on rank 0."""
+    from common.log import get_logger
     from common.timing import _rank0
     line = format_minimax_summary(row, elapsed_s=elapsed_s, kappa0=kappa0)
     if record_dedup:
         _EMITTED_MINIMAX_SIGS.add(_minimax_rule_sig(row))
     if _rank0():
-        get_logger("card").info(line, extra=block("card", phase="single"))
+        get_logger(__name__).debug(line)
     return line
 
 
@@ -824,7 +841,7 @@ def format_head_dft_summary(
         if len(src_tag) > 22:
             src_tag = "dense"
     else:
-        src_tag = "dipole.h5"
+        src_tag = _head_source_filename(config)
 
     is_metal = occupation_state is not None
     tags_long = [src_tag] + ([dim_tag] if dim_tag else []) + (["metal"] if is_metal else [])
@@ -870,8 +887,8 @@ def format_head_dft_summary(
                     if np.all(np.isfinite(eps0)):
                         vals_f = ", ".join(f"{float(v):.2f}" for v in eps0)
                         vals_s = ",".join(f"{float(v):.2f}" for v in eps0)
-                        diag_full = f" | eps0=({vals_f})"
-                        diag_short = f" | eps0=({vals_s})"
+                        diag_full = f" | eps_0(IP)=({vals_f})"
+                        diag_short = f" | eps_0(IP)=({vals_s})"
             except (TypeError, ValueError, IndexError) as exc:
                 from common.log import get_logger
                 get_logger(__name__).debug("head_dft eps0 summary skipped: %s", exc)
@@ -897,15 +914,67 @@ def emit_head_dft_summary(
     occupation_state=None,
     skipped_source: str | None = None,
 ) -> str:
-    """Emit ONE crisp ``<= 92``-col ``[head_dft]`` summary line on rank 0."""
-    from common.log import block, get_logger
+    """Emit a clean timestamped milestone card for the DFT q->0 head on rank 0."""
+    from common.log import get_logger
     from common.timing import _rank0
     line = format_head_dft_summary(
         response, config=config, meta=meta, elapsed_s=elapsed_s,
         occupation_state=occupation_state, skipped_source=skipped_source,
     )
     if _rank0():
-        get_logger("card").info(line, extra=block("card", phase="single"))
+        get_logger(__name__).debug(line)
+        if skipped_source is not None:
+            emit_milestone(
+                f"Reused certified tangential q->0 head ({os.path.basename(str(skipped_source))})",
+                elapsed_s=elapsed_s,
+            )
+            return line
+        sys_dim = getattr(getattr(config, "system", None), "sys_dim", None)
+        if sys_dim is None:
+            sys_dim = getattr(config, "sys_dim", None)
+        dim_short = {0: "0D", 1: "1D", 2: "2D", 3: "3D"}.get(
+            int(sys_dim) if sys_dim is not None else -1, "")
+        dense_file = getattr(getattr(config, "head", None), "dense_file", None)
+        src_tag = os.path.basename(str(dense_file)) if dense_file else _head_source_filename(config)
+        omegas = getattr(response, "omegas", None)
+        nw = len(omegas) if omegas is not None else 0
+        ctx_parts = [src_tag] + ([dim_short] if dim_short else []) + ([f"nw={nw}"] if nw else [])
+        details: list[tuple[str, str]] = []
+        b0 = getattr(meta, "b_id_0", None)
+        b4 = getattr(meta, "b_id_4_chi_user", None)
+        nelec = getattr(meta, "nelec", None)
+        is_metal = occupation_state is not None
+        if b0 is not None and b4 is not None:
+            occ_txt = f" ({int(nelec)} occ)" if (nelec is not None and not is_metal) else (" (metal)" if is_metal else "")
+            details.append(("bands", f"[{int(b0) + 1}:{int(b4)}]{occ_txt}"))
+        drude = getattr(response, "drude_tensor", None)
+        if is_metal and drude is not None:
+            try:
+                d_arr = np.real(np.diag(np.asarray(drude, dtype=np.complex128))) * (8.0 * np.pi)
+                if d_arr.size == 3 and np.all(np.isfinite(d_arr)):
+                    details.append(("Drude", "(" + ", ".join(f"{float(v):.2f}" for v in d_arr) + ") Ry^2"))
+            except (TypeError, ValueError, IndexError):
+                pass
+        elif not is_metal:
+            s_dir = getattr(response, "S_direct", None)
+            if s_dir is not None and omegas is not None and len(omegas) > 0:
+                try:
+                    idx0 = int(np.argmin(np.abs(np.asarray(omegas, dtype=np.complex128))))
+                    s0 = np.asarray(s_dir[idx0], dtype=np.complex128)
+                    if s0.shape == (3, 3):
+                        eps0 = 1.0 - 8.0 * np.pi * np.real(np.diag(s0))
+                        if np.all(np.isfinite(eps0)):
+                            details.append((
+                                "eps_0 (IP)",
+                                "(" + ", ".join(f"{float(v):.2f}" for v in eps0) + ")",
+                            ))
+                except (TypeError, ValueError, IndexError):
+                    pass
+        emit_milestone(
+            f"Built DFT q->0 head ({', '.join(ctx_parts)})",
+            elapsed_s=elapsed_s,
+            details=details,
+        )
     return line
 
 
@@ -1045,28 +1114,30 @@ def sigma_rule_detail_lines(geometry: dict, *, energies_ev=None,
                 f"{_rule_source(w['rule_source'])}")
         return head, rows
 
-    w_name = min(max([16] + [len(p[3]) + (2 if p[0] else 0) for p in parts]), 22)
+    w_name = min(max([16] + [len(p[3]) + (2 if p[0] else 0) for p in parts]), 26)
     w_type = 14
-    header = (f"{'window':<{w_name}} {'type':<{w_type}} {'Re d / eta':^17} "
-              f"{'eta':>5} {'nodes':>5} {'accuracy':<10}").rstrip()
-    rule = (f"{'-' * w_name} {'-' * w_type} {'-' * 17} "
-            f"{'-' * 5} {'-' * 5} {'-' * 10}")
+    w_span = 14
+    w_eta = 4
+    header = (f"{'window':<{w_name}} {'type':<{w_type}} {'Re d / eta':^{w_span}} "
+              f"{'eta':>{w_eta}} {'nodes':>5} {'accuracy':<10}").rstrip()
+    rule = (f"{'-' * w_name} {'-' * w_type} {'-' * w_span} "
+            f"{'-' * w_eta} {'-' * 5} {'-' * 10}")
     rows = [header, rule]
     branch = None
     for (var, op, bound, name), w in zip(parts, windows):
         if var and (var, op, bound) != branch:
             branch = (var, op, bound)
             rows.append(_BRANCH_LABEL.get(op, f"{var} {op} {bound}"))
-        w_eta = float(w.get("eta_ry", eta) or eta)
-        lo, hi = (float(v) / w_eta for v in w["box_ry"][:2])
+        w_eta_val = float(w.get("eta_ry", eta) or eta)
+        lo, hi = (float(v) / w_eta_val for v in w["box_ry"][:2])
         w_type_s = _SIGMA_TYPE_NAME.get(w["kind"], str(w["kind"]))
         label = ("  " + name if var else name)[:w_name]
-        span_s = f"{_fmt_ratio_bound(lo)} .. {_fmt_ratio_bound(hi)}"
-        eta_ev = w_eta * RYD_TO_EV
+        span_s = f"{_fmt_ratio_bound(lo).strip()}..{_fmt_ratio_bound(hi).strip()}"
+        eta_ev = w_eta_val * RYD_TO_EV
         acc = _window_accuracy_cell(w)
         rows.append(
-            f"{label:<{w_name}} {w_type_s:<{w_type}} {span_s:^17} "
-            f"{eta_ev:>5.2f} {int(w['node_count']):>5} {acc:<10}".rstrip())
+            f"{label:<{w_name}} {w_type_s:<{w_type}} {span_s:^{w_span}} "
+            f"{eta_ev:>{w_eta}.2f} {int(w['node_count']):>5} {acc:<10}".rstrip())
     rows.append("(eta in eV)")
     return head, rows
 
@@ -1565,7 +1636,8 @@ def _band_edge(energies, column, labels, *, top: bool):
 
 
 def results_lines(rows, *, valence_band: int,
-                  correction_label: str | None = None) -> list[str]:
+                  correction_label: str | None = None,
+                  headline_prefix: str | None = None) -> list[str]:
     """The RESULTS table: VBM, CBM, fundamental gap, and gap shift relative to
     the reference row (DFT), in eV, followed by the gap correction and
     direct/indirect character (without noisy ``(ik, band)`` indices)."""
@@ -1610,19 +1682,31 @@ def results_lines(rows, *, valence_band: int,
             f"{gap:>10.3f}{d_cell:>12}")
     if len(edges) > 1:
         lines.append("")
-        delta = (edges[-1][2][0] - edges[-1][1][0]) - ref_gap
+        target_idx = len(edges) - 1
+        if headline_prefix:
+            for idx in range(1, len(edges)):
+                if edges[idx][0].startswith(headline_prefix):
+                    target_idx = idx
+                    break
+        target_edge = edges[target_idx]
+        delta = (target_edge[2][0] - target_edge[1][0]) - ref_gap
         if abs(delta) < 5e-4:
             delta = 0.0
-        target_name = correction_label or edges[-1][0]
+        target_name = correction_label or target_edge[0]
+        short_target = (
+            "H(QP)" if target_name == "full-matrix H(QP)"
+            else "eqp1" if target_name.startswith("eqp1")
+            else target_name
+        )
+        gap_target = "eqp1" if target_name.startswith("eqp1") else target_name
         summary_rows = [
-            ("gap correction", f"{delta:+.3f} eV ({target_name} vs {edges[0][0]})"),
+            ("gap correction", f"{delta:+.3f} eV ({gap_target} vs {edges[0][0]})"),
         ]
         # High-taste physical note: direct vs indirect band gap character.
-        short_target = "H(QP)" if target_name == "full-matrix H(QP)" else target_name
         ref_direct = (edges[0][1][1] == edges[0][2][1])
-        fin_direct = (edges[-1][1][1] == edges[-1][2][1])
-        fin_gap = edges[-1][2][0] - edges[-1][1][0]
-        fin_dgap = edges[-1][3]
+        fin_direct = (target_edge[1][1] == target_edge[2][1])
+        fin_gap = target_edge[2][0] - target_edge[1][0]
+        fin_dgap = target_edge[3]
         if ref_direct == fin_direct:
             char = ("direct" if fin_direct
                     else f"indirect (direct {short_target} gap {fin_dgap:.3f} eV)")
@@ -2335,11 +2419,20 @@ def runtime_health_lines(
         max_len=max_val,
     )
 
-    # 2. IO / Async / H2D wait share & *.compile sections
+    # 2. IO / Async / H2D wait share & compile seconds (reconciled with XLA compile_secs)
     zstore_write_s = _outer_section_seconds(rows, lambda n: n == "zeta_fit.mubatch.zstore_write")
     gslot_read_s = _outer_section_seconds(rows, lambda n: n == "psi_G_store.gslot.read")
     host_stage0_s = _outer_section_seconds(rows, lambda n: n == "zeta_fit.mubatch.host_stage0")
-    compile_s = _outer_section_seconds(rows, _is_compile_timing_section)
+    section_compile_s = _outer_section_seconds(rows, _is_compile_timing_section)
+    if isinstance(cs, Mapping) and cs.get("compile_secs") is not None:
+        cs_compile_s = _safe_nonneg_float(cs.get("compile_secs"))
+        cs_compiles = int(_safe_nonneg_float(cs.get("compiles", cs.get("misses", 0))))
+        if cs_compiles == 0 and cs_compile_s == 0.0 and section_compile_s < 5.0:
+            compile_s = 0.0
+        else:
+            compile_s = max(cs_compile_s, section_compile_s)
+    else:
+        compile_s = section_compile_s
 
     stage1_s = _outer_section_seconds(rows, lambda n: n == "gw_jax.isdf")
     if stage1_s <= 0.0:
@@ -3081,7 +3174,7 @@ class GWProductionReport(ProductionReport):
                       tail_estimator=str(estimator), tail_brackets=str(scheme),
                       tail_counts=[int(v) for v in counts] if counts else None,
                       raw_columns=bool(raw))
-        if config.sigma.band_extrapolation:
+        if config.sigma.band_extrapolation and (final or self._verbose()):
             tail = f"{estimator} fit"
             if counts:
                 tail += " on bands " + " / ".join(str(int(v)) for v in counts)
@@ -3189,7 +3282,11 @@ class GWProductionReport(ProductionReport):
                 rows, ef_ev=None if ef is None else float(ef),
                 reference=str(reference) if reference else None))
         else:
-            self.emit_lines(results_lines(rows, valence_band=valence))
+            is_dyn = bool(getattr(getattr(config, "compute_mode", None), "is_dynamic", False))
+            self.emit_lines(results_lines(
+                rows, valence_band=valence,
+                headline_prefix=("eqp1" if is_dyn else None),
+            ))
         # On-shell Z-factor summary (analytical dSigma_c/domega) & implied V_xc sanity
         diag_kv: list[tuple[str, str]] = []
         on_shell = getattr(sigma_result, "sigma_c_on_shell", None) if sigma_result is not None else None
@@ -3845,6 +3942,17 @@ class GWProductionReport(ProductionReport):
         self.heading("Runtime health")
         self.emit_lines(lines)
 
+    def files(self, rows) -> None:
+        """Emit ``OUTPUT FILES AND INPUTS`` followed by BerkeleyGW-style output descriptions."""
+        rows_list = list(rows)
+        super().files(rows_list)
+        if self.rank != 0:
+            return
+        desc_lines = gw_output_descriptions_lines(rows_list, directory=self.directory)
+        if desc_lines:
+            self.heading("Output file descriptions")
+            self.emit_lines(desc_lines)
+
     def _stage_memory(self, rows, stages, *, wall) -> None:
         """Per-stage device/host memory DEBUG receipts (verbose only)."""
         from common import gpu_utils, timing
@@ -3917,4 +4025,85 @@ class GWProductionReport(ProductionReport):
             wall_fraction=float(seconds / wall) if wall else 0.0))
 
 
-__all__ = ["GWProductionReport", "runtime_health_lines"]
+_GW_OUTPUT_GUIDE: tuple[tuple[str, str], ...] = (
+    (
+        "eqp1.dat",
+        "BerkeleyGW format: diagonal QP energies with linear Z-factor extrapolation, "
+        "E_qp = E_DFT + Z * (Sigma(E_DFT) - V_xc). Recommended for band structures "
+        "(lorrax bands) and BSE.",
+    ),
+    (
+        "eqp0.dat",
+        "BerkeleyGW format: zeroth-order diagonal QP energies evaluated at E_DFT "
+        "without Z-renormalization (Z = 1).",
+    ),
+    (
+        "eqp_g0w0.dat",
+        "Complex G0W0 diagonal QP energies (Re E_qp, Im Sigma_c) and quasiparticle "
+        "lifetimes.",
+    ),
+    (
+        "sigma_diag.dat",
+        "Band-diagonal self-energy table: E_DFT, V_xc, Sigma_x, Re/Im Sigma_c(E_DFT), "
+        "dSigma_c/dw, Z, eqp0, eqp1 (plus raw unextrapolated columns when band "
+        "extrapolation is enabled).",
+    ),
+    (
+        "sigma_mnk.h5",
+        "Full off-diagonal self-energy matrices Sigma_mnk and full-matrix H(QP) "
+        "eigenvectors/eigenvalues (/qp_rotations) for QSGW and wavefunction rotation "
+        "(lorrax rotate-wfn).",
+    ),
+    (
+        "qp_rotations.h5",
+        "Full-matrix H(QP) eigenvectors U_mnk and eigenvalues E_qp for QSGW restarts "
+        "and wavefunction rotation.",
+    ),
+    (
+        "interactions.h5",
+        "ISDF bare Coulomb V_q, static screened W(0), and long-range head/wing "
+        "channels for downfolding (lorrax downfold), BSE, and GW restarts.",
+    ),
+    (
+        "zeta.h5",
+        "ISDF interpolation vectors zeta_q,mu(G) saved for reuse across GW restarts.",
+    ),
+    (
+        "dipole_qsgw.h5",
+        "QP-rotated velocity/dipole matrix elements updated from self-consistent H(QP).",
+    ),
+    (
+        "WFN_qp.h5",
+        "Wavefunctions rotated into the quasiparticle eigenbasis U_mnk.",
+    ),
+)
+
+
+def gw_output_descriptions_lines(rows, *, directory: str) -> list[str]:
+    """BerkeleyGW-style concise descriptions of written GW output files (<= WIDTH cols)."""
+    from common.report_blocks import display_path
+    written_by_base: dict[str, str] = {}
+    for _role, state, path in rows:
+        if state != "written" or not path:
+            continue
+        rel = display_path(str(path), directory)
+        base = os.path.basename(str(path))
+        if base not in written_by_base:
+            written_by_base[base] = rel
+    items: list[tuple[str, str]] = []
+    for base, desc in _GW_OUTPUT_GUIDE:
+        if base in written_by_base:
+            items.append((written_by_base[base], desc))
+    if not items:
+        return []
+    key_w = max(20, max(len(k) for k, _ in items) + 2)
+    first_col = 2 + key_w
+    out: list[str] = []
+    for key, desc in items:
+        wrapped = wrap_value(desc, first_col=first_col)
+        out.append(f"  {key:<{key_w}}{wrapped[0]}")
+        out.extend(wrapped[1:])
+    return out
+
+
+__all__ = ["GWProductionReport", "gw_output_descriptions_lines", "runtime_health_lines"]

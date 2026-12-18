@@ -5463,9 +5463,9 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
         _direct_w0_out: dict = {}
 
         def solve():
-            log.info("  W0 for BSE: static Dyson solve at omega = 0 "
-                     "(+1 chi0 build and Dyson solve); srlr channels and "
-                     "Gamma head from the same chi0")
+            log.debug("  W0 for BSE: static Dyson solve at omega = 0 "
+                      "(+1 chi0 build and Dyson solve); srlr channels and "
+                      "Gamma head from the same chi0")
             from .static_screening import build_static_screened_w
             s = dict(static_solve_inputs)
             return build_static_screened_w(

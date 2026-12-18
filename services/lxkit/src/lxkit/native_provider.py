@@ -1063,6 +1063,46 @@ def locate_library(
     return selected[platform]
 
 
+def _is_debug_print() -> bool:
+    v = os.environ.get("LORRAX_DEBUG_PRINT", "").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
+def _proc_rank_str() -> str:
+    for var in ("SLURM_PROCID", "PMI_RANK", "OMPI_COMM_WORLD_RANK"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            return v
+    return "0"
+
+
+def _emit_native_diag(msg: str, *, rank0_only: bool = False) -> None:
+    """Route routine ``[lorrax native]`` startup lines to ``LORRAX_RUNTIME_LOG``.
+
+    When ``LORRAX_RUNTIME_LOG`` is set and ``LORRAX_DEBUG_PRINT`` is off,
+    routine lines append silently to the sidecar log (rank 0 only when
+    ``rank0_only=True``).  When ``LORRAX_RUNTIME_LOG`` is unset (unit tests /
+    standalone probes) or ``LORRAX_DEBUG_PRINT=1``, lines print to ``stderr``
+    as before.
+    """
+    if rank0_only and _proc_rank_str() != "0":
+        return
+    log_path = os.environ.get("LORRAX_RUNTIME_LOG", "").strip()
+    wrote_file = False
+    if log_path:
+        try:
+            parent = os.path.dirname(log_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{msg}\n")
+            wrote_file = True
+        except OSError:
+            wrote_file = False
+    if _is_debug_print() or not wrote_file:
+        print(msg, file=sys.stderr, flush=True)
+
+
 def check_abi(lib: ctypes.CDLL, platform: str, path: str, *,
               expected_abi: int, abi_symbols: Mapping[str, str],
               build_hint: str, strict_unstamped: bool = False,
@@ -1081,11 +1121,11 @@ def check_abi(lib: ctypes.CDLL, platform: str, path: str, *,
         with _STATE_LOCK:
             if key not in _ANNOUNCED:
                 _ANNOUNCED.add(key)
-                print(
+                _emit_native_diag(
                     f"[lorrax native] LEGACY-UNSEALED {path}: no handler-ABI "
                     f"stamp; compatibility with abi={expected_abi} cannot be "
                     f"proved.  Developer migration only.  Rebuild with "
-                    f"{build_hint}.", file=sys.stderr, flush=True)
+                    f"{build_hint}.", rank0_only=True)
         return
     fn.restype = ctypes.c_int
     fn.argtypes = []
@@ -1161,9 +1201,11 @@ def assert_one_mapped_mpi_runtime(*,
         if ("mpi", "") not in _ANNOUNCED:
             _ANNOUNCED.add(("mpi", ""))
             rank = os.environ.get("SLURM_PROCID", os.environ.get("PMI_RANK", "?"))
-            print(f"[lorrax native] rank={rank} mpi="
-                  f"{next(iter(paths)) if paths else 'none'}",
-                  file=sys.stderr, flush=True)
+            _emit_native_diag(
+                f"[lorrax native] rank={rank} mpi="
+                f"{next(iter(paths)) if paths else 'none'}",
+                rank0_only=True,
+            )
 
 
 def _attest_private_mapping(att: BundleAttestation,
@@ -2255,10 +2297,10 @@ def _announce_loaded(path: Path, origin: Path,
         with _STATE_LOCK:
             if key not in _ANNOUNCED:
                 _ANNOUNCED.add(key)
-                print(
+                _emit_native_diag(
                     f"[lorrax native] LEGACY-UNSEALED origin={origin} "
                     f"sha256={digest[:16]} pair/private-closure unattested; "
-                    "developer migration only", file=sys.stderr, flush=True)
+                    "developer migration only", rank0_only=True)
         return
     key = ("sealed", att.bundle_id)
     with _STATE_LOCK:
@@ -2267,11 +2309,11 @@ def _announce_loaded(path: Path, origin: Path,
             libs = ",".join(
                 f"{name}={att.libraries[name]}#{att.library_hashes[name][:12]}"
                 for name in sorted(att.libraries))
-            print(
+            _emit_native_diag(
                 f"[lorrax native] sealed bundle={att.bundle_id[:16]} "
                 f"source={att.source_revision[:12]} abi={att.abi} {libs} "
                 f"private={len(att.private_libraries)} actual={origin}",
-                file=sys.stderr, flush=True)
+                rank0_only=True)
 
 
 def _announce_closure(enforced: "_Enforced") -> None:
@@ -2281,16 +2323,18 @@ def _announce_closure(enforced: "_Enforced") -> None:
         if key in _ANNOUNCED:
             return
         _ANNOUNCED.add(key)
-        print(f"[lorrax native] closure {rec.platform} enforced: "
-              f"{len(rec.entries)} recorded libraries, one mapped copy each; "
-              f"record={rec.digest[:12]} identity={enforced.identity[:12]} "
-              f"({rec.origin.name})", file=sys.stderr, flush=True)
+        _emit_native_diag(
+            f"[lorrax native] closure {rec.platform} enforced: "
+            f"{len(rec.entries)} recorded libraries, one mapped copy each; "
+            f"record={rec.digest[:12]} identity={enforced.identity[:12]} "
+            f"({rec.origin.name})", rank0_only=True)
         items = []
         for e in rec.entries:
             got = (enforced.verified or {}).get(e.family)
             items.append(_identity_item(e, got) if got else f"{e.family}=<not yet mapped>")
-        print(f"[lorrax native] closure {rec.platform} libraries: " + " ".join(items),
-              file=sys.stderr, flush=True)
+        _emit_native_diag(
+            f"[lorrax native] closure {rec.platform} libraries: " + " ".join(items),
+            rank0_only=True)
 
 
 def _identity_item(e: "ClosureEntry", got: tuple[Path, str]) -> str:

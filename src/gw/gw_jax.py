@@ -2695,13 +2695,27 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
         if (sigma_omega_h5_path and os.path.exists(sigma_omega_h5_path))
         else resolve_qp_rotations_path(input_dir)
     )
+    _same_ob = (
+        bool(config.paths.kin_ion_file)
+        and bool(_dip_path)
+        and os.path.realpath(str(config.paths.kin_ion_file)) == os.path.realpath(str(_dip_path))
+    )
+    _same_sig = (
+        bool(sigma_omega_h5_path)
+        and bool(_rot_display)
+        and os.path.realpath(str(sigma_omega_h5_path)) == os.path.realpath(str(_rot_display))
+    )
     _file_rows = [
         ("input deck", "read", args.input),
         ("DFT wavefunctions", "read", config.paths.wfn_file),
         ("ISDF interp. points", "read", config.paths.centroids_file),
-        ("one-body / kin_ion", "read", config.paths.kin_ion_file),
-        ("long-wave dipoles", "read" if os.path.exists(_dip_path) else "absent",
-         _dip_path),
+    ]
+    if _same_ob:
+        _file_rows.append(("one-body H0 & dipoles", "read", config.paths.kin_ion_file))
+    else:
+        _file_rows.append(("one-body / kin_ion", "read", config.paths.kin_ion_file))
+        _file_rows.append(("long-wave dipoles", "read" if os.path.exists(_dip_path) else "absent", _dip_path))
+    _file_rows.extend([
         # Its raw (no band tail) columns are named under Dynamic Sigma.
         ("self-energy table" + (" (+ raw columns)" if raw_columns else ""),
          "written" if os.path.exists(
@@ -2713,24 +2727,27 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
         (EQP1_FILE_ROLE,
          "written" if os.path.exists(
             config.paths.eqp1_file) else "absent", config.paths.eqp1_file),
-        (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
-         if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE,
+        ("off-diagonal Sigma & QP rotations"
+         if _same_sig
+         else (f"{QP_ROTATIONS_FILE_ROLE} (/qp_rotations)"
+               if os.path.basename(_rot_display) == SIGMA_MNK_FILENAME else QP_ROTATIONS_FILE_ROLE),
          "written" if os.path.exists(_rot_display) else "absent",
          _rot_display),
-    ]
+    ])
+    _in_end = 4 if _same_ob else 5
     if os.path.exists(config.paths.parallel_transport_file) and (
             os.path.realpath(str(config.paths.parallel_transport_file))
             != os.path.realpath(str(config.paths.kin_ion_file))):
-        _file_rows.insert(5, ("Berry curvature [A_k, Sigma_k]", "read",
+        _file_rows.insert(_in_end, ("Berry curvature [A_k, Sigma_k]", "read",
                               config.paths.parallel_transport_file))
     if config.restart or (getattr(config, "write_restart_tensors", True)
                           and os.path.exists(tensors_filename)):
-        _file_rows.insert(5, ("ISDF interactions (V, W0)",
+        _file_rows.insert(_in_end, ("ISDF interactions (V, W0)",
                               "read" if config.restart else "written", tensors_filename))
     _tmp_dir = os.path.dirname(tensors_filename)
     _zeta_h5 = resolve_zeta_path(_tmp_dir, mu_l=0, for_write=False)
     if os.path.exists(_zeta_h5):
-        _file_rows.insert(5, ("ISDF zeta basis",
+        _file_rows.insert(_in_end, ("ISDF zeta basis",
                               "read" if (config.restart and not bool(config.write_zeta_file)) else "written",
                               _zeta_h5))
     if config.bispinor:
@@ -2787,7 +2804,7 @@ def _report_file_rows_rank0(args, config, input_dir, report, sigma_omega_h5_path
             != os.path.realpath(str(config.paths.centroids_file))):
         _file_rows.insert(3, (
             "current interp. points", "read", config.paths.centroids_file_current))
-    if sigma_omega_h5_path:
+    if sigma_omega_h5_path and not _same_sig:
         _file_rows.append((
             "dynamic Sigma spectrum",
             "written" if os.path.exists(sigma_omega_h5_path) else "absent",

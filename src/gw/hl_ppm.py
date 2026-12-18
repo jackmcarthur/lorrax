@@ -2284,7 +2284,7 @@ def build_hl_ppm_poles(
                     if use_hybrid_tail
                     else f"max_N_G={max_ng_act}, ecut={ecut_hl_ry:.2f} Ry"
                 )
-                log.info(
+                log.debug(
                     f"  HL-PPM (G-space f-sum -> ISDF): n_q={n_q} "
                     f"({'IBZ wedge' if on_wedge else 'full BZ'}), K={K} shared poles "
                     f"(batch={K_blk}) [{w_nodes_ry[0]:.3f}..{w_nodes_ry[-1]:.2f}] Ry, "
@@ -2305,7 +2305,7 @@ def build_hl_ppm_poles(
                     title=f"HL-PPM G-space f-sum rule (K={K} shared poles)",
                     item_name=q_domain,
                     item_plural=q_domain,
-                    max_updates=min(max(n_q, 1), 12),
+                    max_updates=min(max(n_q, 1), 4),
                     quiet_single=True,
                 )
                 prog.start()
@@ -2514,7 +2514,7 @@ def build_hl_ppm_poles(
             pole_live = pole_wt_total > 0.0
             n_live = int(np.count_nonzero(pole_live))
             val_pct = 100.0 * float(n_val) / float(max(n_tot, 1))
-            log.info(
+            log.debug(
                 f"  HL-PPM G-space modes: valid={n_val}/{n_tot} ({val_pct:.1f}%), "
                 f"invalid={n_inv} ({100.0 * unfulfilled:.1f}%, policy={invalid_mode}), "
                 f"live shared poles={n_live}/{K}"
@@ -2540,12 +2540,6 @@ def build_hl_ppm_poles(
                     f"poles {tier_str}; zeta {'host-streamed O(N_G^0)' if use_host_zeta else 'device-resident'}",
                 ),
             ]
-            if any(getattr(_d, "platform", "cpu") != "cpu" for _d in mesh_xy.local_devices):
-                peak_b = max(
-                    int((_d.memory_stats() or {}).get("peak_bytes_in_use", 0) or 0)
-                    for _d in mesh_xy.local_devices
-                )
-                ms_details.append(("peak HBM", f"{peak_b / (1024.0 ** 3):.2f} GiB/GPU"))
             emit_milestone(
                 "Built G-space HL-PPM f-sum-rule poles",
                 elapsed_s=float(time.perf_counter() - t0_build),

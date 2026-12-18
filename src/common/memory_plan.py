@@ -386,7 +386,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     if plan.stages:
         lines.append("")
         show_host_col = (not is_cpu_plan) and any(s.host_peak_bytes is not None for s in plan.stages)
-        nw, bw = (22, 27) if show_host_col else (24, 34)
+        nw, bw = (22, 30) if show_host_col else (24, 34)
         stage_table = [
             (
                 s.name[:nw],
@@ -399,7 +399,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             for s in plan.stages
         ]
         cols = ("Stage", "Est Peak", "% Budget", "Headroom", *(("Host Est",) if show_host_col else ()), "Main Allocation")
-        widths = (nw, 9, 8, 10, *((9,) if show_host_col else ()), bw)
+        widths = (nw, 8, 8, 9, *((8,) if show_host_col else ()), bw)
         lines.extend(blocks.table_lines(cols, stage_table, widths=widths, align="lrrrrl" if show_host_col else "lrrrl"))
 
     if not verbose:
@@ -1816,7 +1816,7 @@ def _evaluate_gw_stage_model(
                 )
         return (
             res_bytes, face_new, "O(1)",
-            "rho_x + V_q tile (TILE cap)" if mode == "x_only" else "Sigma face (borrowed) + tau sweep",
+            "rho_x + V_q tile (TILE cap)" if mode == "x_only" else "Sigma face + tau sweep",
             f"face sum-band (borrowed faces) + row pass [{trace}]",
             False,
         )
@@ -1976,7 +1976,7 @@ def _evaluate_gw_stage_model(
     if qp_small_host:
         s6_bytes = qp_rep_ws
         s6_scale = "O(1)"
-        s6_tensor = f"replicated H_QP [{nk},{nb_s},{nb_s}] (host)"
+        s6_tensor = f"host H_QP [{nk},{nb_s},{nb_s}]"
         qp_route = "replicated"
         qp_reason = "nb <= 128 host LAPACK"
     else:

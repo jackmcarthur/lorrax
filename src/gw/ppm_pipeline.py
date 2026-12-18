@@ -370,13 +370,13 @@ def _fit_head_correction(
         if head_gn.poles_ry is not None and len(head_gn.poles_ry) > 0:
             p_lo = min(head_gn.poles_ry) * RYD_TO_EV
             p_hi = max(head_gn.poles_ry) * RYD_TO_EV
-            log.info(
+            log.debug(
                 f"  HL head (2D slab WS-cubature): {len(head_gn.poles_ry)} poles "
                 f"[{p_lo:.2f}..{p_hi:.2f}] eV, eff Ω_h = "
                 f"{head_gn.omega_h * RYD_TO_EV:.4f} eV"
             )
         else:
-            log.info(
+            log.debug(
                 f"  HL head: ω_p (analytic, BGW-style) = "
                 f"{omega_p_sq_ry**0.5:.6f} Ry "
                 f"({(omega_p_sq_ry**0.5) * RYD_TO_EV:.4f} eV)"
@@ -410,7 +410,11 @@ def _compute_analytic_head_diag(
     reports/sigma_ppm_tighten_2026-07-04).  Injection is deliberately left
     to the ansatz-neutral dynamic-Sigma finalizer.
     """
-    from .head_correction import HeadSigmaDiag, on_shell_occupied_head_sigma_ry
+    from .head_correction import (
+        HeadSigmaDiag,
+        on_shell_occupied_head_sigma_ry,
+        on_shell_unoccupied_head_sigma_ry,
+    )
 
     occupations = None
     if iteration_head is None:
@@ -496,10 +500,15 @@ def _compute_analytic_head_diag(
         cell_volume=float(meta.cell_volume),
         nk_tot=int(meta.nk_tot),
     ) * RYD_TO_EV
+    on_shell_unocc = on_shell_unoccupied_head_sigma_ry(
+        head_gn,
+        cell_volume=float(meta.cell_volume),
+        nk_tot=int(meta.nk_tot),
+    ) * RYD_TO_EV
     from common.production_report import emit_milestone as _emit_ms
     log.debug(
-        f"  Σ_c head shift: max|Σ^head_diag| = {head_max_ev:.4f} eV "
-        f"(on-shell occ band → {on_shell_occ:+.4f} eV)"
+        f"  Σ_c head shift: max|Σ^head_diag(grid)| = {head_max_ev:.4f} eV "
+        f"(on-shell occ {on_shell_occ:+.4f} eV, empty {on_shell_unocc:+.4f} eV)"
     )
     if _poles_ry is not None and len(_poles_ry) > 0:
         _p_lo = min(_poles_ry) * RYD_TO_EV
@@ -517,8 +526,7 @@ def _compute_analytic_head_diag(
         "Evaluated analytic PPM q->0 head self-energy",
         details=(
             ("pole", _pole_txt),
-            ("shift", f"max|Sigma_head| = {head_max_ev:.4f} eV "
-                      f"(on-shell occ {on_shell_occ:+.4f} eV)"),
+            ("shift", f"on-shell occ {on_shell_occ:+.3f} eV, empty {on_shell_unocc:+.3f} eV"),
         ),
     )
     return head_sigma_diag_ry
@@ -999,32 +1007,43 @@ def _report_band_extrapolation(
                        f"E={unocc[kc, nc]:.4f} eV",
                        (int(kc), int(nc + n_occ))))
     from common.production_report import emit_milestone as _emit_ms
-    log.info(format_spectral_report(plan, fit, states=states))
-    _ext_details: list[tuple[str, str]] = [
-        ("brackets", " / ".join(str(int(c)) for c in plan.counts)
-                     + f" ({estimator}, {plan.bracket_scheme})"),
-    ]
-    _beta = getattr(fit, "beta", None)
-    _om = getattr(fit, "omega_ev", None)
+    log.debug(format_spectral_report(plan, fit, states=states))
+    _ext_details: list[tuple[str, str]] = []
+    _counts_txt = " / ".join(str(int(c)) for c in plan.counts)
     _ladder = getattr(fit, "ladder", None)
     _n_tgt = getattr(_ladder, "n_target", None) if _ladder is not None else None
+    _b_txt = f"{_counts_txt} bands"
+    if _n_tgt is not None:
+        _b_txt += f" (Weyl ceiling N_T = {int(_n_tgt)})"
+    _ext_details.append(("brackets", _b_txt))
+    _beta = getattr(fit, "beta", None)
+    _om = getattr(fit, "omega_ev", None)
+    _rms_ev = getattr(fit, "residual_ev", None)
     if _beta is not None and _om is not None and np.isfinite(float(_beta)) and np.isfinite(float(_om)):
         _p_txt = f"Omega = {float(_om):.2f} eV, beta = {float(_beta):.2f}"
-        if _n_tgt is not None:
-            _p_txt += f", Weyl ceiling N_T = {int(_n_tgt)}"
-        _ext_details.append(("fitted pole", _p_txt))
-    _tail_ev = getattr(fit, "tail_ev", None)
-    if _tail_ev is not None and states:
-        _s_parts = []
+        if _rms_ev is not None and np.isfinite(float(_rms_ev)):
+            _p_txt += f" (middle-point rms {float(_rms_ev) * 1e3:.2f} meV)"
+        _ext_details.append(("model", _p_txt))
+    _s_last = getattr(fit, "s_at_counts", None)
+    _s_inf = getattr(fit, "s_inf", None)
+    if _s_last is not None and _s_inf is not None and states:
         for _lbl, (_k_i, _b_i) in states[:2]:
             _tag = _lbl.split()[0]
-            _val_mev = float(np.real(_tail_ev[_k_i, _b_i])) * 1e3
-            _s_parts.append(f"{_tag} {_val_mev:+.1f} meV")
-        if _s_parts:
-            _ext_details.append(("tail shift", ", ".join(_s_parts) + " (eqp*_raw.dat holds unextrap.)"))
+            _v3 = float(np.real(_s_last[-1][_k_i, _b_i]))
+            _vinf = float(np.real(_s_inf[_k_i, _b_i]))
+            _dv = _vinf - _v3
+            _ext_details.append((
+                f"{_tag} tail",
+                f"{_v3:+.3f} -> {_vinf:+.3f} eV (Delta = {_dv:+.3f} eV)",
+            ))
     if fit.n_failed:
         _ext_details.append(("fallbacks", f"{int(fit.n_failed)} state(s) kept S(N3)"))
-    _emit_ms("Fitted spectral-shell band-tail extrapolation", details=_ext_details)
+    _fit_s = getattr(fit, "fit_seconds", None)
+    _emit_ms(
+        "Fitted spectral-shell band-tail extrapolation",
+        elapsed_s=(float(_fit_s) if _fit_s is not None else None),
+        details=_ext_details,
+    )
 
     # States without a usable exponent keep S(N3) (``band_extrapolation``,
     # "NO USABLE EXPONENT").  The block above names them; this one line is
@@ -1042,7 +1061,7 @@ def _report_band_extrapolation(
     tol_ev = getattr(getattr(config, "sc", None), "tol_ev", None) if is_sc_solver else None
     if tol_ev is not None:
         _tol_warn, ruling = sc_tolerance_ruling(fit, float(tol_ev))
-        log.info(ruling)
+        log.debug(ruling)
         if _tol_warn:
             log.warning(
                 "band-tail uncertainty exceeds SC convergence tolerance",
@@ -1054,13 +1073,18 @@ def _report_band_extrapolation(
     if static_coh is not None:
         static_diag = np.einsum(
             'bkii->bki', np.asarray(static_coh)) * RYD_TO_EV
-        _st_warn, static_ruling, _ = static_limit_tail_ruling(fit, static_diag)
-        log.info(static_ruling)
+        _st_warn, static_ruling, _st_stats = static_limit_tail_ruling(fit, static_diag)
+        log.debug(static_ruling)
         if _st_warn:
+            _med_mev = float(_st_stats.get("delta_static_median_ev", 0.0)) * 1e3
+            _bar_mev = float(_st_stats.get("bar_median_ev", 0.0)) * 1e3
             log.warning(
-                "static-limit PPM modes contaminate band-tail extrapolation",
-                extra=message("band_extrapolation_static_limit_tail",
-                              lines=(" ".join(str(static_ruling).split()),)),
+                "static-limit PPM modes leave an unextrapolated band tail above the extrapolation bar",
+                extra=message(
+                    "band_extrapolation_static_limit_tail",
+                    found=("omitted static tail", f"{_med_mev:.1f} meV median (bar {_bar_mev:.1f} meV)"),
+                    fix="increase number_bands or set ppm_invalid_mode = zero",
+                ),
             )
 
     # The arrays are already in eV on the band diagonal, which is the unit
@@ -1119,7 +1143,7 @@ def plan_sigma_band_brackets(config, wfns, meta, *, print_fn, where, checkpoints
     assert_brackets_match_ols_abscissae(
         plan, s, meta=meta, where=where)
     if plan.enabled:
-        log.info(
+        log.debug(
             f"  Σc band extrapolation: ON — bracket scheme "
             f"{plan.bracket_scheme}; {plan.n_brackets} disjoint "
             f"band brackets {plan.bounds} against ONE W(τ) per τ; "

@@ -7215,7 +7215,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         ledger.live_stages = ambient+(name,)
         _grp_t0 = time.monotonic()
         if jax.process_index() == 0:
-            log.info(
+            log.debug(
                 f"  [chi0] group {g_idx}/{n_groups} ({len(members)} samples, "
                 f"{int(group['count'])} time nodes)"
             )
@@ -7226,7 +7226,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     ordered=ordered, vertex=vertex, subtile_2d=subtile_2d)
                 timing.stage_wait(raw_group)
             if jax.process_index() == 0:
-                log.info(
+                log.debug(
                     f"  [chi0] group {g_idx}/{n_groups} complete "
                     f"({time.monotonic() - _grp_t0:.2f} s)"
                 )
@@ -7244,7 +7244,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             with timing.section('bank.stream_commit'):
                 stream_bank.commit()
             if jax.process_index() == 0:
-                log.info(
+                log.debug(
                     f"  [chi0] group {g_idx}/{n_groups} complete "
                     f"({time.monotonic() - _grp_t0:.2f} s)"
                 )

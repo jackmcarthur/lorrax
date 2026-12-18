@@ -5439,7 +5439,7 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         if (cr != CUDA_SUCCESS) return sticky("cuFuncSetAttribute(carveout)", err_string(cr));
     }
     if (mklpin::announce_here() || log_enabled()) {
-        std::fprintf(stderr, "[kconv_mathdx] %s mode=%d%s kgrid=(%d,%d,%d) ns=%d variant=%d arm=%s sm_%d%d in %.1f ms "
+        mklpin::diag_fprintf("[kconv_mathdx] %s mode=%d%s kgrid=(%d,%d,%d) ns=%d variant=%d arm=%s sm_%d%d in %.1f ms "
                      "(rows/block=%d, smem=%d B, cubin %s)\n",
                      img.from_disk ? "disk-cache hit" : (img.rebuilt_bad ? "NVRTC rebuilt (cached image refused)" : "NVRTC built"),
                      mode, f32 ? " c64" : "", nkx, nky, nkz, ns, prep.variant_clean,

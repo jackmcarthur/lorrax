@@ -77,6 +77,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -219,6 +220,34 @@ inline bool debug_print_here() {
         }
     }
     return false;
+}
+
+// Route routine native/NVRTC diagnostic lines to LORRAX_RUNTIME_LOG when set
+// (normal driver runs) and LORRAX_DEBUG_PRINT is off; otherwise print to
+// stderr as before (standalone probes, gates, unit tests, and --verbose).
+inline void diag_fprintf(const char* fmt, ...) {
+    const char* log_path = std::getenv("LORRAX_RUNTIME_LOG");
+    const bool has_log = (log_path != nullptr && *log_path != '\0');
+    const bool verbose = debug_print_here();
+    bool wrote_file = false;
+    if (has_log) {
+        std::FILE* fp = std::fopen(log_path, "a");
+        if (fp != nullptr) {
+            va_list ap;
+            va_start(ap, fmt);
+            std::vfprintf(fp, fmt, ap);
+            va_end(ap);
+            std::fclose(fp);
+            wrote_file = true;
+        }
+    }
+    if (verbose || !wrote_file) {
+        va_list ap;
+        va_start(ap, fmt);
+        std::vfprintf(stderr, fmt, ap);
+        va_end(ap);
+        std::fflush(stderr);
+    }
 }
 
 // ---------------------------------------------------------------------------

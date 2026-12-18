@@ -567,9 +567,22 @@ def ensure_source_closure(
 # ── the checkout's version, for the report header ───────────────────────────
 #: The one probe of this process: ``proc`` (the running ``git status``),
 #: ``version`` (the resolved text, or ``None``) and ``started``.
-_VERSION_PROBE: dict = {"started": False, "proc": None, "version": None}
+_VERSION_PROBE: dict = {"started": False, "proc": None, "version": None, "pkg_version": None}
 #: Characters of the commit hash the header prints.
 VERSION_HASH_CHARS = 9
+
+
+def _read_source_pkg_version(root: str | os.PathLike[str]) -> str | None:
+    """Read ``[project].version`` from ``<root>/pyproject.toml`` if present."""
+    pyproject = Path(root) / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        data = _read_toml(pyproject)
+        ver = data.get("project", {}).get("version")
+        return str(ver).strip() if isinstance(ver, str) and ver.strip() else None
+    except Exception:                           # noqa: BLE001
+        return None
 
 
 def start_version_probe(receipt: SourceClosureReceipt | None = None) -> None:
@@ -596,7 +609,11 @@ def start_version_probe(receipt: SourceClosureReceipt | None = None) -> None:
         except Exception:                       # noqa: BLE001 - a stamp never fails a run
             pass
         return
+    pkg_ver = _read_source_pkg_version(receipt.root)
+    _VERSION_PROBE["pkg_version"] = pkg_ver
     if not (Path(receipt.root) / ".git").exists():
+        if pkg_ver:
+            _VERSION_PROBE["version"] = f"LORRAX {pkg_ver}"
         return
     import subprocess
     try:
@@ -635,8 +652,12 @@ def checkout_version(*, timeout: float = 5.0) -> str | None:
                        None)
             if oid and oid != "(initial)":
                 changed = any(line and not line.startswith("#") for line in lines)
-                _VERSION_PROBE["version"] = (f"LORRAX {oid[:VERSION_HASH_CHARS]}"
-                                             + (" + local changes" if changed else ""))
+                pkg_ver = _VERSION_PROBE.get("pkg_version")
+                short_oid = oid[:VERSION_HASH_CHARS] + (" + local changes" if changed else "")
+                if pkg_ver:
+                    _VERSION_PROBE["version"] = f"LORRAX {pkg_ver} ({short_oid})"
+                else:
+                    _VERSION_PROBE["version"] = f"LORRAX {short_oid}"
     return _VERSION_PROBE["version"]
 
 

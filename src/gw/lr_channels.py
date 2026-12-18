@@ -1149,6 +1149,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
         prog = LoopProgress(
             n_q, title="long-range W0 channels (F*chi0)",
             item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
+            min_bar_elapsed_s=1.5,
         )
         prog.start()
     fchi_slices, chif_slices = [], []
@@ -1319,6 +1320,7 @@ def finish(state, W_q, *, room_bytes: int | None = None, stage_plan=None):
         prog = LoopProgress(
             n_q, title="long-range W0 channels (F*chi0*W)",
             item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
+            min_bar_elapsed_s=1.5,
         )
         prog.start()
     fchiw_slices = []

@@ -573,7 +573,7 @@ class ProductionReport:
             if self._in_stage:
                 self._stage_has_body = True
         elif blk == "card":
-            if self._in_stage and self._stage_has_body:
+            if (self._in_stage and self._stage_has_body) or not self._in_stage:
                 self.emit("")
             for line in str(text).splitlines():
                 self.emit(line)

@@ -656,7 +656,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 _eps_m = 1.0 - _eigs
                 _head_details.append((
                     "eps_M(0)",
-                    "(" + ", ".join(f"{x:.2f}" for x in _eps_m) + ")  [1 - 8*pi*eig(S_eff)]",
+                    "(" + ", ".join(f"{x:.2f}" for x in _eps_m) + ") (RPA w/ local fields)",
                 ))
             else:
                 _head_details.append((
@@ -697,10 +697,10 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
         if _hprov.get("moment_m1") is not None:
             _m1 = float(np.real(_hprov["moment_m1"]))
             _mrule = str(_hprov.get("moment_rule") or "24-pt GL")
-            _head_details.append((
-                "head M_-1 pin",
-                f"{_m1:.4g} ({_mrule}; controls dSigma/dw & Z)",
-            ))
+            log.debug(
+                f"  tangential head M_-1 pin: {_m1:.4g} Ry*bohr^3 "
+                f"({_mrule}; controls dSigma/dw & Z)"
+            )
         from common.production_report import emit_milestone
         emit_milestone(
             "Computed q -> 0 head-wing corrections",

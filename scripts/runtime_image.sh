@@ -57,6 +57,22 @@ set -euo pipefail
 
 _say() { [ "${SLURM_LOCALID:-0}" = 0 ] && echo "[lorrax image] $*" >&2 || true; }
 _die() { echo "[lorrax image] ERROR: $*" >&2; exit 97; }
+_diag_log() {
+    local msg="[lorrax image] $*"
+    local dbg="${LORRAX_DEBUG_PRINT:-}"
+    local dbg_lc="${dbg,,}"
+    if [ -n "${LORRAX_RUNTIME_LOG:-}" ]; then
+        local dir
+        dir=$(dirname "$LORRAX_RUNTIME_LOG")
+        if mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$msg" >> "$LORRAX_RUNTIME_LOG" 2>/dev/null; then
+            case "$dbg_lc" in
+                1|true|yes|on) printf '%s\n' "$msg" >&2 ;;
+            esac
+            return 0
+        fi
+    fi
+    printf '%s\n' "$msg" >&2
+}
 _meta() { sed -n "s/^$2=//p" "$1.meta" | head -n 1; }
 _free_bytes() { df -PB1 "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
 _gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
@@ -280,7 +296,7 @@ cmd_restore() {
     if [ "$dest" != "$parent" ]; then
         ln -sfn "$dest/$base" "$tree" 2>/dev/null || true
     fi
-    echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: restored $base ($(_gb "$bytes")) to $dest in $(_since "$t0") s (fetch $t1 s, $n streams) from $archive" >&2
+    _diag_log "$(hostname) rank ${SLURM_PROCID:-0}: restored $base ($(_gb "$bytes")) to $dest in $(_since "$t0") s (fetch $t1 s, $n streams) from $archive"
     exec 8>&-                                                 # waiting ranks proceed
     cmd_clean "$archive" || true
 }
@@ -411,6 +427,16 @@ _enter_image() {
 
 cmd_lorrax() {
     local archive=${1:?archive}; shift
+    if [ -z "${LORRAX_RUNTIME_LOG:-}" ]; then
+        case "${1:-}" in
+            ""|-h|--help|-V|--version|help|qe2wfn|migrate|doctor) ;;
+            *)
+                if [ -w "${PWD}" ]; then
+                    export LORRAX_RUNTIME_LOG="${PWD}/tmp/lorrax_runtime.log"
+                fi
+                ;;
+        esac
+    fi
     _enter_image "$archive"
     local use_select=0
     if [ -n "${SLURM_STEP_ID:-}${SLURM_LOCALID:-}${OMPI_COMM_WORLD_RANK:-}" ] \
@@ -554,7 +580,7 @@ cmd_stage_venv() {
         mv "$tmp" "$dest"
     fi
     printf '%s\n' "$digest" > "$dest/.lorrax-venv"
-    echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: staged venv $src -> $dest in $(_since "$t0") s" >&2
+    _diag_log "$(hostname) rank ${SLURM_PROCID:-0}: staged venv $src -> $dest in $(_since "$t0") s"
     exec 8>&-
     if [ "$parent" = "/tmp/lorrax-$(_user)/venv" ]; then
         cmd_clean "$dest" || true

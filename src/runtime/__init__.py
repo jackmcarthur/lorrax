@@ -259,6 +259,48 @@ def _record_demotion(msg: str) -> None:
 _SLURM_KILL_BAD_EXIT_NOTED: list = []
 
 
+def runtime_diag_emit(line: str, *, rank0_only: bool = True) -> None:
+    """Route routine startup/runtime diagnostics to ``LORRAX_RUNTIME_LOG``.
+
+    When ``LORRAX_RUNTIME_LOG`` is set (normal driver runs) and verbose debug
+    printing is off, routine diagnostics append silently to that file on rank 0
+    instead of cluttering ``gw.out`` or Slurm stdout/stderr.  When
+    ``LORRAX_DEBUG_PRINT=1`` is active, or ``LORRAX_RUNTIME_LOG`` is unset
+    (unit tests / standalone tools), the line also prints to the console.
+    """
+    if rank0_only and _resolve_proc_id() != 0:
+        return
+    log_path = os.environ.get("LORRAX_RUNTIME_LOG", "").strip()
+    wrote_file = False
+    if log_path:
+        try:
+            parent = os.path.dirname(log_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{line}\n")
+            wrote_file = True
+        except OSError:
+            wrote_file = False
+    if debug_print_enabled() or not wrote_file:
+        print(line, flush=True)
+
+
+def _init_runtime_log_env() -> None:
+    """Default ``LORRAX_RUNTIME_LOG`` to ``tmp/lorrax_runtime.log`` on driver runs."""
+    import sys as _sys
+    if os.environ.get("LORRAX_RUNTIME_LOG"):
+        return
+    if "pytest" in _sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        if os.access(os.getcwd(), os.W_OK):
+            os.environ["LORRAX_RUNTIME_LOG"] = os.path.abspath(
+                os.path.join("tmp", "lorrax_runtime.log"))
+    except OSError:
+        pass
+
+
 def bootstrap(*, platform: str = "gpu") -> None:
     """Seal package origins, set env, initialize distributed, and fall back.
 
@@ -277,6 +319,7 @@ def bootstrap(*, platform: str = "gpu") -> None:
     # The verbose switch (--verbose, the deck's ``verbose = true``) before
     # anything reads it and before any parser sees --verbose.
     read_verbose_switches()
+    _init_runtime_log_env()
     # Self-sufficient per-rank launch environment (line buffering, MPICH GPU
     # support, CUDA_CACHE_PATH, cudart shim, 1-GPU binding, CPU core affinity,
     # NCCL_ASYNC_ERROR_HANDLING=1, and Slurm kill-on-bad-exit advisory).
@@ -295,7 +338,7 @@ def bootstrap(*, platform: str = "gpu") -> None:
     # stale installed copies and refuses a LORRAX_CHECKOUT/runtime mismatch
     # before set_default_env's first possible JAX import.
     from .source_closure import ensure_source_closure as _ensure_source_closure
-    _closure = _ensure_source_closure(print_fn=rank0_print)
+    _closure = _ensure_source_closure(print_fn=runtime_diag_emit)
     if _resolve_proc_id() == 0:         # the header's Version row, read beside the imports
         from .source_closure import start_version_probe
         start_version_probe(_closure)
@@ -802,7 +845,15 @@ def set_default_env(*, platform: str = "gpu") -> None:
     disable_xla_rematerialization()
     set_default_xla_gpu_autotune(platform=xla_platform)
     from runtime.network_env import configure_gpu_network
-    configure_gpu_network(platform=xla_platform, say=rank0_print)
+
+    def _network_say(msg: str) -> None:
+        if "WARNING:" in msg:
+            if _resolve_proc_id() == 0:
+                import sys as _sys
+                print(msg, file=_sys.stderr, flush=True)
+        runtime_diag_emit(msg)
+
+    configure_gpu_network(platform=xla_platform, say=_network_say)
 
 
 _SITE_SCRATCH_DONE: list = []
@@ -2668,7 +2719,15 @@ def run_main_and_finalize(main, argv=None) -> None:
             if prog in ("cli", "cli.__main__"):
                 from .renames import main_program
                 prog = main_program() or prog
-            compile_receipt(f"stage {prog}")
+            def _emit_receipt(msg: str) -> None:
+                text = f"  [compile-cache] {msg}"
+                if "WARNING" in msg:
+                    print(text, file=sys.stderr, flush=True)
+                    runtime_diag_emit(text)
+                else:
+                    runtime_diag_emit(text)
+
+            compile_receipt(f"stage {prog}", emit=_emit_receipt)
         except Exception:                                      # noqa: BLE001
             pass
     if rc is None:

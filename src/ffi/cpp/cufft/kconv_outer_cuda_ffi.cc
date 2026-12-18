@@ -355,7 +355,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
         const std::string wait_note = img.lock_wait_ms > 0.0
             ? (" [lock_wait=" + std::to_string(static_cast<long long>(img.lock_wait_ms + 0.5)) + " ms]")
             : std::string();
-        std::fprintf(stderr, "[kconv_outer] %s kgrid=(%d,%d,%d) K=%d %s sm_%d%d in %.1f ms%s (8x8 tile, %d threads, "
+        mklpin::diag_fprintf("[kconv_outer] %s kgrid=(%d,%d,%d) K=%d %s sm_%d%d in %.1f ms%s (8x8 tile, %d threads, "
                      "%d blocks/SM, smem=%d B, cubin %s)\n",
                      build_kind, nkx, nky, nkz, K, eff_fma ? "fma" : "dmma",
                      env.cc_major, env.cc_minor, img.ms, wait_note.c_str(),
@@ -1663,7 +1663,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         const std::string wait_note = img.lock_wait_ms > 0.0
             ? (" [lock_wait=" + std::to_string(static_cast<long long>(img.lock_wait_ms + 0.5)) + " ms]")
             : std::string();
-        std::fprintf(stderr, "[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s "
+        mklpin::diag_fprintf("[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s "
                      "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms%s (%d threads, %d blocks/SM, smem=%d B of %d, "
                      "cubin %s)\n",
                      build_kind, nkx, nky, nkz, K, mb, conj_r,

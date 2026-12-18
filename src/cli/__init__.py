@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Sequence
 
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 
 _GATE_PREFIX_RE = re.compile(r"^GATE\s+[A-Za-z0-9_.-]+\s*:\s*")
 _INLINE_GATE_RE = re.compile(r";\s*GATE\s+[A-Za-z0-9_.-]+\s*:\s*")
@@ -510,6 +510,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.argv = [f"lorrax-{canonical}", *sub_argv]
         try:
             if canonical not in ("qe2wfn", "migrate", "doctor"):
+                if (not os.environ.get("LORRAX_RUNTIME_LOG")
+                        and "pytest" not in sys.modules
+                        and not os.environ.get("PYTEST_CURRENT_TEST")):
+                    try:
+                        if os.access(os.getcwd(), os.W_OK):
+                            os.environ["LORRAX_RUNTIME_LOG"] = os.path.abspath(
+                                os.path.join("tmp", "lorrax_runtime.log"))
+                    except OSError:
+                        pass
                 prepare_launch_environment()
             mod = importlib.import_module(mod_name)
             fn = getattr(mod, attr)

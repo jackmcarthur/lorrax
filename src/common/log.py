@@ -321,6 +321,9 @@ class RankStreamHandler(logging.StreamHandler, _QuietHandler):
         if self.rank != 0 and log_record.levelno < logging.WARNING:
             if not self.verbose():
                 return False
+        elif self.rank != 0 and fields_of(log_record).get("kind") == "NOTE":
+            if not self.verbose():
+                return False
         elif log_record.levelno < logging.INFO and not self.verbose():
             return False
         if self.exclude is not None and self.exclude(log_record):

@@ -2235,6 +2235,27 @@ def on_shell_occupied_head_sigma_ry(
     return float(np.real(val[0, 0, 0]))
 
 
+def on_shell_unoccupied_head_sigma_ry(
+    head: HeadGNParams,
+    *,
+    cell_volume: float,
+    nk_tot: int,
+    eta: float = 1.0e-6,
+) -> float:
+    """Re(Σ^head) for an UNOCCUPIED band evaluated ON SHELL (ω = ε_nk − E_F)."""
+    val = compute_ppm_head_sigma_diag(
+        head,
+        omega_grid_ry=np.zeros(1, dtype=np.float64),
+        enk_ry=np.zeros((1, 1), dtype=np.float64),
+        efermi_ry=0.0,
+        n_occ=0,
+        cell_volume=cell_volume,
+        nk_tot=nk_tot,
+        eta=eta,
+    )
+    return float(np.real(val[0, 0, 0]))
+
+
 def compute_complex_pole_head_sigma_diag(
     *,
     omega_grid_ry: np.ndarray,

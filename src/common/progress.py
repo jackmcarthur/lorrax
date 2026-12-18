@@ -175,6 +175,7 @@ class LoopProgress:
         enabled: bool | None = None,
         quiet_single: bool = False,
         max_interval_s: float | None = 20.0,
+        min_bar_elapsed_s: float = 0.0,
     ):
         self.num_steps = int(num_steps)
         self.title = _clean_item(title)
@@ -192,6 +193,7 @@ class LoopProgress:
             if (max_interval_s is not None and float(max_interval_s) > 0.0)
             else None
         )
+        self._min_bar_elapsed_s = max(0.0, float(min_bar_elapsed_s))
         self._mask = _milestone_mask(self.num_steps, self._max_updates)
         self._current = 0
         self._start: float | None = None
@@ -211,19 +213,23 @@ class LoopProgress:
     def __exit__(self, *exc):
         self.finish()
 
+    def _emit_start_card(self) -> None:
+        if not self._bar_shown and self.enabled and self.num_steps > 1 and self._start is not None:
+            self._bar_shown = True
+            _say(
+                f"{' ' * _CARD_INDENT}[{_fmt_time(self._start)}] "
+                f"Starting {self.title} ({self.num_steps} {self.item_plural})",
+                phase="start",
+            )
+
     def start(self):
         """Begin timing (and print the opening card header for multi-step loops)."""
         if self._start is None:
             self._start = time.time()
             self._last_emit = self._start
             self._repeat = _repeated_loop(self.title)
-            if self.enabled and self.num_steps > 1:
-                self._bar_shown = True
-                _say(
-                    f"{' ' * _CARD_INDENT}[{_fmt_time(self._start)}] "
-                    f"Starting {self.title} ({self.num_steps} {self.item_plural})",
-                    phase="start",
-                )
+            if self._min_bar_elapsed_s <= 0.0:
+                self._emit_start_card()
         return self
 
     def step(self, wait=None, *, count: int = 1, note: str | None = None):
@@ -261,8 +267,12 @@ class LoopProgress:
                 and (now - self._last_emit) >= self._max_interval_s
             )
             if mask_milestone or time_due:
-                self._last_emit = now
                 elapsed = now - self._start
+                if self._min_bar_elapsed_s > 0.0 and not self._bar_shown:
+                    if elapsed < self._min_bar_elapsed_s:
+                        return
+                    self._emit_start_card()
+                self._last_emit = now
                 line = _format_progress(
                     self._current, self.num_steps, elapsed,
                     self.title, self.item_name, self.bar_width, note=note)

@@ -597,19 +597,21 @@ def test_terse_minimax_and_head_dft_summary_lines_width_and_dedup():
     s_line = format_minimax_summary(samples[0], elapsed_s=0.05)
     assert "N=9" in s_line and "k0=1.00" in s_line and "0.05" in s_line
 
-    # Deduplication between emit_minimax_summary and log_chi_rules
+    # Deduplication between emit_minimax_summary and log_chi_rules (emitted at DEBUG)
     quadrature_log.reset()
     emitted_records: list[str] = []
 
     class _Cap(logging.Handler):
         def emit(self, rec):
-            emitted_records.append(rec.getMessage())
+            msg = rec.getMessage()
+            if msg.startswith("[minimax] "):
+                emitted_records.append(msg)
 
-    card_log = logging.getLogger("lorrax.card")
-    prev_lvl = card_log.level
-    card_log.setLevel(logging.INFO)
+    rep_log = logging.getLogger("lorrax.gw.production_report")
+    prev_lvl = rep_log.level
+    rep_log.setLevel(logging.DEBUG)
     h = _Cap()
-    card_log.addHandler(h)
+    rep_log.addHandler(h)
     try:
         emit_minimax_summary(samples[2], elapsed_s=0.04)
         quadrature_log.record_minimax(
@@ -622,8 +624,8 @@ def test_terse_minimax_and_head_dft_summary_lines_width_and_dedup():
         )
         log_chi_rules()
     finally:
-        card_log.removeHandler(h)
-        card_log.setLevel(prev_lvl)
+        rep_log.removeHandler(h)
+        rep_log.setLevel(prev_lvl)
     assert len(emitted_records) == 1, f"expected 1 deduplicated line, got {emitted_records}"
 
     # [head_dft] formatting for insulator, dense, metal, skipped, and bare mock
