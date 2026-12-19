@@ -16,10 +16,11 @@ symbol is re-exported here):
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 import os
 from pathlib import Path
+import sys
 import time
 
 import jax
@@ -674,11 +675,16 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         def pair(h, chi_raw, dchi_raw):
             return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve)
 
+        def pair_v(h, v, chi_raw, dchi_raw):
+            return dyson_sym_pair(h, chi_raw, dchi_raw, n=n, pref=pref, mm=_mm, solve=solve, v=v)
+
         if volume is None:
             resident = (0,) if backend == "off" else ()
+            resident_v = (0, 1) if backend == "off" else ()
             out = {"value": (wc, 2, 1, (), "face", (1,))}
             for layout in (("face", "batch") if backend == "off" else ()):
                 out["pair:" + layout] = (pair, 3, 2, resident, layout, (1, 2))
+                out["pair_v:" + layout] = (pair_v, 4, 2, resident_v, layout, (2, 3))
             return out
 
         def infinity(v, contact):
@@ -757,6 +763,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
 
         _nosolve_specs = {
             "slope": (lambda _mm: lambda h, wc, dchi_raw: derivative(wc + _mm(h, h), dchi_raw, _mm=_mm), 3, 1, (2,)),
+            "slope_v": (lambda _mm: lambda v, wc, dchi_raw: derivative(wc + v, dchi_raw, _mm=_mm), 3, 1, (2,)),
             "moments": (_moments_body, 3, 2, (1, 2)),
             "ordered_moments": (_ordered_moments_body, 5, 4, (1, 2, 3, 4)),
             "term": (lambda _mm: lambda h, chi: congruence(h, chi, _mm=_mm), 2, 1, (1,)),
@@ -797,8 +804,18 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
               if backend == "off" else None)
         progs = local or {name: _Decided(key, name, ledger) for name in names}
         pairs = {k.split(":", 1)[1]: v for k, v in progs.items() if k.startswith("pair:")}
+        pairs_v = {k.split(":", 1)[1]: v for k, v in progs.items() if k.startswith("pair_v:")}
         resident = backend == "off" and volume is None
-        dyson = SimpleNamespace(value=progs["value"], pair=pairs.get,
+        slope_v = (
+            None if volume is not None
+            else (
+                _LocalOrFaceProgram(key, "slope_v", "bank.dispatch.sample_slope", ledger)
+                if backend == "distributed"
+                else _face_nosolve("slope_v")
+            )
+        )
+        dyson = SimpleNamespace(value=progs["value"], pair=pairs.get, pair_v=pairs_v.get,
+                                slope_v=slope_v,
                                 place=(lambda h: batch_layout(h, mesh_xy)) if resident else (lambda h: h))
         if "moments" in progs:
             bound_moments = progs["moments"]
@@ -1806,7 +1823,7 @@ def _concat_axis0(parts):
 
 
 @lru_cache(maxsize=16)
-def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
+def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bool = False):
     """Fused rank-local ordered (+q, -q) Dyson pair kernel for ``1 <= nb <= P``."""
     from jax import shard_map
     from .w_isdf import dyson_sym_pair, dyson_sym_wc
@@ -1825,7 +1842,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
         perm_fwd = [(r, (r + nb) % p) for r in range(p)]
         perm_bwd = [(r, (r - nb) % p) for r in range(p)]
 
-        def _body(h_loc, cp, dcp, cm, dcm):
+        def _body_impl(h_loc, v_loc, cp, dcp, cm, dcm):
             c_both = jnp.concatenate((cp, cm), axis=0)
             dc_both = jnp.concatenate((dcp, dcm), axis=0)
             packed = jnp.stack((c_both, dc_both), axis=1)
@@ -1838,17 +1855,31 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
             r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
             h_shift = jax.lax.ppermute(h_loc, ("x", "y"), perm_fwd)
             h_r = jnp.where(r < nb, h_loc, h_shift)
+            if v_loc is not None:
+                v_shift = jax.lax.ppermute(v_loc, ("x", "y"), perm_fwd)
+                v_r = jnp.where(r < nb, v_loc, v_shift)
 
-            def _solve(ops):
-                hr, cr, dcr = ops
-                return dyson_sym_pair(
-                    hr, cr, dcr, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve)
+                def _solve(ops):
+                    hr, vr, cr, dcr = ops
+                    return dyson_sym_pair(
+                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, v=vr)
 
-            def _zeros(ops):
-                z = jnp.zeros_like(ops[0])
-                return z, z
+                def _zeros(ops):
+                    z = jnp.zeros_like(ops[0])
+                    return z, z
 
-            wc, dw = jax.lax.cond(r < 2 * nb, _solve, _zeros, (h_r, loc[0], loc[1]))
+                wc, dw = jax.lax.cond(r < 2 * nb, _solve, _zeros, (h_r, v_r, loc[0], loc[1]))
+            else:
+                def _solve(ops):
+                    hr, cr, dcr = ops
+                    return dyson_sym_pair(
+                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve)
+
+                def _zeros(ops):
+                    z = jnp.zeros_like(ops[0])
+                    return z, z
+
+                wc, dw = jax.lax.cond(r < 2 * nb, _solve, _zeros, (h_r, loc[0], loc[1]))
             out_m = jax.lax.ppermute(jnp.stack((wc, dw), axis=0), ("x", "y"), perm_bwd)
             keep = r < nb
             zero = jnp.zeros_like(wc)
@@ -1857,7 +1888,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
     else:
         pad = p - nb
 
-        def _body(h_loc, cp, dcp, cm, dcm):
+        def _body_impl(h_loc, v_loc, cp, dcp, cm, dcm):
             if p > 1:
                 packed = jnp.stack((cp, dcp, cm, dcm), axis=1)
                 if pad:
@@ -1870,6 +1901,25 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
             else:
                 cp_l, dcp_l, cm_l, dcm_l = cp, dcp, cm, dcm
             r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+
+            if v_loc is not None:
+                def _solve_both(ops):
+                    hr, vr, c0, dc0, c1, dc1 = ops
+                    eye = jnp.eye(n, dtype=hr.dtype)
+                    wc0 = dyson_sym_wc(hr, c0, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                    w0 = wc0 + vr
+                    dw0 = (w0 @ (pref * dc0)) @ w0
+                    wc1 = dyson_sym_wc(hr, c1, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                    w1 = wc1 + vr
+                    dw1 = (w1 @ (pref * dc1)) @ w1
+                    return (wc0, dw0), (wc1, dw1)
+
+                def _zeros_both(ops):
+                    z = jnp.zeros_like(ops[0])
+                    return (z, z), (z, z)
+
+                return jax.lax.cond(
+                    r < nb, _solve_both, _zeros_both, (h_loc, v_loc, cp_l, dcp_l, cm_l, dcm_l))
 
             def _solve_both(ops):
                 hr, c0, dc0, c1, dc1 = ops
@@ -1890,17 +1940,510 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int):
             return jax.lax.cond(
                 r < nb, _solve_both, _zeros_both, (h_loc, cp_l, dcp_l, cm_l, dcm_l))
 
+    if with_v:
+        _body = _body_impl
+        in_specs = (batch_spec, batch_spec, face_spec, face_spec, face_spec, face_spec)
+        in_shardings = (batch_sh, batch_sh, face_sh, face_sh, face_sh, face_sh)
+    else:
+        def _body(h_loc, cp, dcp, cm, dcm):
+            return _body_impl(h_loc, None, cp, dcp, cm, dcm)
+
+        in_specs = (batch_spec, face_spec, face_spec, face_spec, face_spec)
+        in_shardings = (batch_sh, face_sh, face_sh, face_sh, face_sh)
+
     jit_fn = jax.jit(
         shard_map(
             _body, mesh=mesh_xy,
-            in_specs=(batch_spec, face_spec, face_spec, face_spec, face_spec),
+            in_specs=in_specs,
             out_specs=((batch_spec, batch_spec), (batch_spec, batch_spec)),
             check_vma=False,
         ),
-        in_shardings=(batch_sh, face_sh, face_sh, face_sh, face_sh),
+        in_shardings=in_shardings,
         out_shardings=((batch_sh, batch_sh), (batch_sh, batch_sh)),
     )
     return _LocalDysonVariant(jit_fn)
+
+
+#: Minimum matrix side ``N_mu`` where disk-backed ``V_+ = H @ H`` caching beats recomputing the SUMMA GEMM.
+_V_PLUS_DISK_MIN_N = 8192
+
+
+@lru_cache(maxsize=32)
+def _dyson_v_plus_face_program(mesh_xy, n_ext: int, donate_h: bool = False):
+    """Compute ``V_+ = H @ H`` on ``P(None, 'x', 'y')`` via 2-D SUMMA ``panel_matmul``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max(
+        (int(n_ext) // px) * (int(n_ext) // py),
+        int(n_ext) // px + int(n_ext) // py,
+    )
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @cuda_lhs_jit(
+        mesh_xy,
+        donate_argnums=(0,) if donate_h else (),
+        out_shardings=nat,
+    )
+    def _hh(h_face):
+        return panel_matmul(h_face, h_face, mesh=mesh_xy, panel_bytes=panel_cap)
+
+    return _hh
+
+
+@lru_cache(maxsize=16)
+def _dyson_v_plus_batch_program(mesh_xy):
+    """Compute ``V_+ = H @ H`` rank-locally on batch-sharded ``P(('x', 'y'), None, None)``."""
+    batch_spec = P(("x", "y"), None, None)
+    batch_sh = NamedSharding(mesh_xy, batch_spec)
+
+    @partial(jax.jit, out_shardings=batch_sh)
+    def _hh_batch(h_batch):
+        return jax.shard_map(
+            lambda h_loc: h_loc @ h_loc,
+            mesh=mesh_xy,
+            in_specs=batch_spec,
+            out_specs=batch_spec,
+            check_vma=False,
+        )(h_batch)
+
+    return _hh_batch
+
+
+class _DysonVPlusCache:
+    """Per-sweep bit-exact cache of ``V_+ = H @ H`` across frequency samples (HBM-neutral).
+
+    Computing ``V_+ = H @ H`` ONCE per parent ``q`` and reusing it across all
+    ``N_samples`` frequency samples (and ``+q/-q`` ordered partners) eliminates
+    ``(N_samples - 1)`` of every ``N_samples`` ``H @ H`` GEMMs while remaining
+    bit-exact to ``H @ H`` even when ``V_q`` had clipped/near-zero eigenvalues
+    (``support_rank < N_mu``) or masked padding.
+
+    - Face/staged paths keep ``V_+`` off-GPU in ``QHostSpill`` (or ``QDiskSpill``
+      only when ``N_mu >= 8192`` so disk I/O beats the SUMMA GEMM), preserving
+      ``<= 3M`` peak GPU HBM during donated 1-q Dyson.
+    - Resident local-batch paths cache per-span ``V_+`` in batch layout only
+      when the span fits comfortably inside available room, spilling to host
+      between multi-group ``chi0`` passes and releasing in ``close()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        mesh_xy,
+        n_q: int,
+        n: int,
+        reuse_expected: bool,
+        vertex=None,
+        scratch_dir=None,
+        stage_plan=None,
+        live_host_bytes: int = 0,
+        force=None,
+    ) -> None:
+        from common import collectives
+        from distrib_la import mesh_platform
+
+        self.mesh_xy = mesh_xy
+        self.n_q = int(n_q)
+        self.n = int(n)
+        self.face_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
+        self.scratch_dir = scratch_dir
+        self._face_store = None
+        self._face_tier = None
+        self._populated: set[int] = set()
+        self._batch_spans: dict[tuple[int, int, int], jax.Array] = {}
+        self._batch_span_spills: dict[tuple[int, int, int], object] = {}
+        self.computes: int = 0
+        self.hits: int = 0
+
+        if vertex is not None or self.n_q <= 0 or self.n <= 0 or force is False:
+            self.face_enabled = False
+            self.batch_enabled = False
+            return
+        if not reuse_expected and force is None:
+            self.face_enabled = False
+            self.batch_enabled = False
+            return
+
+        self.batch_enabled = True
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        if self.n % px != 0 or self.n % py != 0:
+            self.face_enabled = False
+            return
+        if force == "disk":
+            self._face_tier = "disk"
+            self.face_enabled = True
+            return
+        if force in (True, "host"):
+            self._face_tier = "host"
+            self.face_enabled = True
+            return
+
+        plat = str(mesh_platform(mesh_xy)).upper()
+        is_cpu = plat == "CPU"
+        face_bytes = 16 * self.n * self.n // max(1, px * py)
+        qm_bytes = float(self.n_q * face_bytes)
+        sp_host = (
+            stage_plan
+            if (stage_plan is not None and getattr(stage_plan, "host_budget_bytes", 0) > 0)
+            else None
+        )
+        host_cap = None if is_cpu else float(
+            _stage_plan_mod.resolve_host_budget(
+                "response_bank.dyson_v_plus_host",
+                stage_plan=sp_host,
+                host_fraction=0.35,
+            )
+        )
+        use_disk = bool(collectives.should_use_disk_q_spill(
+            qm_bytes=qm_bytes,
+            host_budget_bytes=host_cap,
+            live_host_bytes=float(live_host_bytes),
+            is_cpu=is_cpu,
+            force=None,
+        ))
+        if collectives.process_count() > 1:
+            gathered = np.asarray(
+                collectives.all_gather_processes(np.asarray(int(use_disk), dtype=np.int8))
+            )
+            use_disk = bool(np.any(gathered))
+        if not use_disk:
+            self._face_tier = "host"
+            self.face_enabled = True
+        elif self.n >= _V_PLUS_DISK_MIN_N:
+            self._face_tier = "disk"
+            self.face_enabled = True
+        else:
+            self._face_tier = None
+            self.face_enabled = False
+
+    def _ensure_face_store(self):
+        if self._face_store is None:
+            self._face_store = q_store.allocate_q_store(
+                (self.n_q, self.n, self.n),
+                np.complex128,
+                self.face_sharding,
+                tier=self._face_tier,
+                scratch_dir=self.scratch_dir,
+                tag="dyson_v_plus",
+                preallocate=False,
+            )
+        return self._face_store
+
+    def has_q(self, q_idx: int) -> bool:
+        return int(q_idx) in self._populated
+
+    def has_span(self, q0: int, q1: int) -> bool:
+        q0_i, q1_i = int(q0), int(q1)
+        return q1_i > q0_i and all(q in self._populated for q in range(q0_i, q1_i))
+
+    def prefetch_1q(self, q_idx: int) -> None:
+        if self._face_store is not None and int(q_idx) in self._populated:
+            pf = getattr(self._face_store, "prefetch", None)
+            if callable(pf):
+                pf(int(q_idx))
+
+    def read_1q(self, q_idx: int):
+        q_i = int(q_idx)
+        store = self._ensure_face_store()
+        self.hits += 1
+        return store.get_device(q_i, q_i + 1, mesh_xy=self.mesh_xy)
+
+    def read_span(self, q0: int, q1: int):
+        q0_i, q1_i = int(q0), int(q1)
+        store = self._ensure_face_store()
+        self.hits += (q1_i - q0_i)
+        return store.get_device(q0_i, q1_i, mesh_xy=self.mesh_xy)
+
+    def compute_and_store_1q(self, q_idx: int, h_1q, *, consume_h: bool = False):
+        """Compute ``V_+ = H @ H`` for one ``q`` (face), persist off-GPU, return live ``V_+``."""
+        from common import collectives
+
+        q_i = int(q_idx)
+        v_1q = _dyson_v_plus_face_program(self.mesh_xy, self.n, donate_h=bool(consume_h))(h_1q)
+        if consume_h and v_1q is not h_1q:
+            collectives.release_host_spill(h_1q)
+        try:
+            store = self._ensure_face_store()
+            store.put_device(q_i, v_1q, delete=False)
+            self._populated.add(q_i)
+            self.computes += 1
+        except BaseException:
+            collectives.release_host_spill(v_1q)
+            raise
+        return v_1q
+
+    def compute_and_store_span(self, q0: int, q1: int, h_span, *, donate_h: bool = False):
+        """Compute ``V_+ = H @ H`` for ``[q0, q1)`` (face stack), persist off-GPU, return live ``V_+``."""
+        from common import collectives
+
+        q0_i, q1_i = int(q0), int(q1)
+        nb = q1_i - q0_i
+        if nb <= 0:
+            raise ValueError(f"_DysonVPlusCache.compute_and_store_span: empty span [{q0_i}, {q1_i})")
+        if self.has_span(q0_i, q1_i):
+            if donate_h:
+                collectives.release_host_spill(h_span)
+            return self.read_span(q0_i, q1_i)
+        if any(q in self._populated for q in range(q0_i, q1_i)):
+            try:
+                for pos, q_i in enumerate(range(q0_i, q1_i)):
+                    if q_i in self._populated:
+                        continue
+                    h_1q = h_span if nb == 1 else _q_span_slice(h_span, pos, pos + 1, self.mesh_xy)
+                    v_1q = self.compute_and_store_1q(q_i, h_1q, consume_h=(nb > 1 or donate_h))
+                    collectives.release_host_spill(v_1q)
+            finally:
+                if donate_h:
+                    collectives.release_host_spill(h_span)
+            return self.read_span(q0_i, q1_i)
+        v_span = _dyson_v_plus_face_program(self.mesh_xy, self.n, donate_h=bool(donate_h))(h_span)
+        if donate_h and v_span is not h_span:
+            collectives.release_host_spill(h_span)
+        try:
+            store = self._ensure_face_store()
+            store.put_device(q0_i, v_span, delete=False)
+            self._populated.update(range(q0_i, q1_i))
+            self.computes += nb
+        except BaseException:
+            collectives.release_host_spill(v_span)
+            raise
+        return v_span
+
+    def get_held_v_span(self, q0: int, q1: int, eff_w: int, held_sp, *, room_bytes: int | None = None):
+        """Return cached batch-layout ``V_+ = H @ H`` for ``held_sp``, or ``None`` if cumulative room is tight."""
+        if not self.batch_enabled or held_sp is None:
+            return None
+        from common import collectives
+        from distrib_la import is_batch_layout
+
+        if not is_batch_layout(held_sp, self.mesh_xy):
+            return None
+        nb = int(q1) - int(q0)
+        key = (int(q0), int(q1), int(eff_w))
+        cached = self._batch_spans.get(key)
+        if isinstance(cached, jax.Array) and not cached.is_deleted():
+            self.hits += nb
+            return cached
+        ranks = max(1, int(self.mesh_xy.size))
+        span_bytes = 16 * int(held_sp.shape[0]) * self.n * self.n // ranks
+        live_bytes = sum(
+            16 * int(arr.shape[0]) * self.n * self.n // ranks
+            for arr in self._batch_spans.values()
+            if isinstance(arr, jax.Array) and not arr.is_deleted()
+        )
+        cap_bytes = None if room_bytes is None else max(32 << 20, int(0.15 * int(room_bytes)))
+        if cap_bytes is not None and (live_bytes + span_bytes) > cap_bytes:
+            return None
+        spilled = self._batch_span_spills.get(key)
+        if spilled is not None and collectives.is_host_spill(spilled) and not spilled.is_deleted():
+            restored = collectives.restore_from_host(spilled, consume=False)
+            self._batch_spans[key] = restored
+            self.hits += nb
+            return restored
+        v_sp = _dyson_v_plus_batch_program(self.mesh_xy)(held_sp)
+        self._batch_spans[key] = v_sp
+        self.computes += nb
+        return v_sp
+
+    def vacate_gpu(self) -> None:
+        """Spill (when host-budget allows) or drop live GPU batch ``V_+`` spans before subsequent ``chi0`` groups."""
+        from common import collectives
+
+        allow_host_spill = self._face_tier == "host"
+        for k, v in list(self._batch_spans.items()):
+            if not (isinstance(v, jax.Array) and not v.is_deleted()):
+                self._batch_spans[k] = None
+                continue
+            sp = self._batch_span_spills.get(k)
+            if sp is not None and collectives.is_host_spill(sp) and not sp.is_deleted():
+                collectives.release_host_spill(v)
+                self._batch_spans[k] = None
+                continue
+            if allow_host_spill:
+                self._batch_span_spills[k] = collectives.spill_to_host(v, delete=True)
+            else:
+                collectives.release_host_spill(v)
+            self._batch_spans[k] = None
+
+    def close(self) -> None:
+        """Deterministically release all GPU arrays, host spills, and backing face store."""
+        from common import collectives
+
+        for v in list(self._batch_spans.values()):
+            if v is not None:
+                collectives.release_host_spill(v)
+        self._batch_spans.clear()
+        for sp in list(self._batch_span_spills.values()):
+            if sp is not None:
+                collectives.release_host_spill(sp)
+        self._batch_span_spills.clear()
+        if self._face_store is not None:
+            try:
+                self._face_store.release()
+            finally:
+                self._face_store = None
+        self._populated.clear()
+
+    def stats(self) -> dict:
+        return {
+            "computes": int(self.computes),
+            "hits": int(self.hits),
+            "face_tier": self._face_tier,
+        }
+
+
+def _dyson_staged_1q_sweep_with_v(
+    roots_cur,
+    v_plus_cache: _DysonVPlusCache,
+    *,
+    q_indices,
+    n: int,
+    pref: float,
+    mesh_xy,
+    chi_1q_fn,
+    dchi_1q_fn,
+    output_layout: str = "face",
+    backend: str = "auto",
+    batched_route: str = "auto",
+    room_bytes: int | None = None,
+    donate_chi: bool = True,
+    donate_dchi: bool = True,
+    lu_plan=None,
+):
+    """Run 1-q donated symmetric Dyson sweep reusing cached ``V_+ = H @ H`` at ``<= 3M`` HBM.
+
+    On a cache miss for ``q``, computes ``V_+ = H @ H`` lazily inside ``v_1q_fn``
+    right after ``W_c`` finishes (donating ``h_1q``), persists it off-GPU into
+    ``v_plus_cache``, and returns it live (zero extra H2D copy). On every
+    subsequent frequency sample for ``q``, ``dyson_sym_1q_donated`` frees
+    ``h_1q`` BEFORE calling ``v_1q_fn`` to load ``V_+``, keeping peak HBM
+    strictly ``<= 3M`` while skipping ``panel_matmul(H, H)``.
+    """
+    from common import collectives
+    from common.q_sweep import concat_face_q, staged_q_sweep
+    from distrib_la import (
+        ROUTE_BATCH_RESHARD,
+        batch_layout as _to_batch_layout,
+        plan as linalg_plan,
+    )
+    from lxkit import memory as _lx_mem
+    from .v_source import VSource
+    from .w_dyson import _post_cusolvermp_lu_chunk_room, dyson_sym_1q_donated
+
+    n_ext = int(n)
+    q_list = [int(q) for q in q_indices]
+    v_h = VSource.of(roots_cur)
+    room_key = None if room_bytes is None else _lx_mem.bucket(int(room_bytes), step=256 << 20)
+    eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
+    p = (
+        lu_plan if lu_plan is not None else
+        linalg_plan(
+            "solve_lu", mesh_xy, backend=str(backend), n=n_ext,
+            batched_route=eff_route, budget_bytes=room_key,
+        )
+    )
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    wc_parts: list = []
+    dwc_parts: list = []
+    last_out = [None]
+    posted = False
+
+    def _step(chunk_in, q_chunk, pos_chunk, _reload):
+        h_work = chunk_in[0]
+        pos0, q0 = int(pos_chunk[0]), int(q_chunk[0])
+        owns_h = (not v_h.is_resident) or (h_work is not v_h.source)
+        chi_1q = None
+        try:
+            chi_1q = chi_1q_fn(pos0, q0)
+            dchi_loader = lambda _p=pos0, _q=q0: dchi_1q_fn(_p, _q)
+            if v_plus_cache.has_q(q0):
+                v_plus_cache.prefetch_1q(q0)
+                return dyson_sym_1q_donated(
+                    h_work, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
+                    dchi_1q_fn=dchi_loader,
+                    v_1q_fn=lambda _q=q0: v_plus_cache.read_1q(_q),
+                    donate_v=True,
+                    lu_plan=p,
+                    donate_chi=donate_chi,
+                    donate_dchi=donate_dchi,
+                    consume_h=owns_h,
+                    post_chunk_room=False,
+                )
+            return dyson_sym_1q_donated(
+                h_work, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
+                dchi_1q_fn=dchi_loader,
+                v_1q_fn=lambda _q=q0, _h=h_work, _own=owns_h: v_plus_cache.compute_and_store_1q(
+                    _q, _h, consume_h=_own,
+                ),
+                donate_v=True,
+                lu_plan=p,
+                donate_chi=donate_chi,
+                donate_dchi=donate_dchi,
+                consume_h=False,
+                post_chunk_room=False,
+            )
+        except BaseException:
+            if donate_chi and chi_1q is not None:
+                collectives.release_host_spill(chi_1q)
+            raise
+
+    def _on_done(res, _q_chunk, _pos_chunk):
+        last_out[0] = res
+        wc_b, dwc_b = res
+        wc_parts.append(wc_b)
+        dwc_parts.append(dwc_b)
+
+    try:
+        posted = _post_cusolvermp_lu_chunk_room(
+            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True,
+            room_key=room_key, room_bytes=room_bytes,
+        )
+        try:
+            staged_q_sweep(
+                q_list, mesh_xy=mesh_xy, batch_q=1, pad_mode="zero",
+                inputs=(v_h,), outputs=(), step_fn=_step, on_chunk_done=_on_done,
+            )
+        finally:
+            if posted:
+                _active_exc = sys.exc_info()[1]
+                try:
+                    for _leaf in jax.tree.leaves(last_out[0]):
+                        if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                            jax.block_until_ready(_leaf)
+                    if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
+                        jax.block_until_ready(wc_parts[-1])
+                    if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
+                        jax.block_until_ready(dwc_parts[-1])
+                except BaseException:
+                    if _active_exc is None:
+                        raise
+                finally:
+                    p.chunk_room(n_ext, n_ext, None)
+    except BaseException:
+        for _buf in wc_parts:
+            collectives.release_host_spill(_buf)
+        for _buf in dwc_parts:
+            collectives.release_host_spill(_buf)
+        wc_parts.clear()
+        dwc_parts.clear()
+        raise
+
+    wc_all = concat_face_q(wc_parts, mesh_xy, release_parts=True)
+    if output_layout == "batch":
+        wc_b_out = _to_batch_layout(wc_all, mesh_xy)
+        if wc_b_out is not wc_all:
+            collectives.release_host_spill(wc_all)
+        wc_all = wc_b_out
+    dwc_all = concat_face_q(dwc_parts, mesh_xy, release_parts=True)
+    if output_layout == "batch":
+        dwc_b_out = _to_batch_layout(dwc_all, mesh_xy)
+        if dwc_b_out is not dwc_all:
+            collectives.release_host_spill(dwc_all)
+        dwc_all = dwc_b_out
+    return wc_all, dwc_all
 
 
 def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, n, extra=(),
@@ -2573,6 +3116,23 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     progress = LoopProgress(max(1, n_live_samples), title="polarizability chi0(z) and W(q, z) sweep",
                             item_name="frequency",
                             max_updates=min(max(1, n_live_samples), 10)).start()
+    _v_plus_live_host = (
+        (len(qids) * face_bytes if root_holder.roots_staged else 0)
+        + (int(receipt["bank_residence"].get("bytes_per_rank", 0))
+           if (stream_bank is not None and receipt["bank_residence"].get("residence") == "host")
+           else 0)
+    )
+    v_plus_cache = _DysonVPlusCache(
+        mesh_xy=mesh_xy,
+        n_q=len(qids),
+        n=n,
+        reuse_expected=bool(n_live_samples >= 2 or (ordered and p1 > p0)),
+        vertex=vertex,
+        scratch_dir=bank_io.get("root") if isinstance(bank_io, dict) else None,
+        stage_plan=_sample_stage_plan,
+        live_host_bytes=_v_plus_live_host,
+        force=bank_io.get("_force_dyson_v_plus_cache") if isinstance(bank_io, dict) else None,
+    )
 
     def read_constant(span, bank_handle):
         if vertex is None:
@@ -2689,10 +3249,63 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     _sweep_kw["dchi_span_fn"] = _dchi_span
                 if "output_layout" in _sweep_params and layout == "batch":
                     _sweep_kw["output_layout"] = "batch"
+                if "stage_plan" in _sweep_params and _sample_stage_plan is not None:
+                    _sweep_kw["stage_plan"] = _sample_stage_plan
+                elif "room_bytes" in _sweep_params and _sample_stage_plan is not None:
+                    _sweep_kw["room_bytes"] = int(_sample_stage_plan.entry_room_bytes)
                 try:
-                    value, slope = dyson_sym_sweep_1q(
-                        roots_cur, chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q, **_sweep_kw,
-                    )
+                    from . import w_dyson as _wd_mod
+                    _use_v_1q_sweep = False
+                    _b_q_plan = None
+                    _eff_room_b = None
+                    if v_plus_cache.face_enabled and dyson_sym_sweep_1q is _wd_mod.dyson_sym_sweep_1q:
+                        from common.gpu_utils import device_budget_bytes as _dev_bud_b
+                        from common.q_sweep import choose_q_batch_width as _choose_bq
+                        from distrib_la import Plan as _DlaPlan, ROUTE_BATCH_RESHARD as _RBR, plan as _dla_plan
+                        from lxkit import memory as _lx_m_bq
+                        _eff_room_b = (
+                            int(_sample_stage_plan.entry_room_bytes)
+                            if _sample_stage_plan is not None else None
+                        )
+                        _room_key_b = (
+                            None if _eff_room_b is None
+                            else _lx_m_bq.bucket(_eff_room_b, step=256 << 20)
+                        )
+                        _eff_route_b = _RBR if dyson_backend == "off" else str(dyson_route)
+                        _b_q_plan = _dla_plan(
+                            "solve_lu", mesh_xy, backend=dyson_backend, n=n,
+                            batched_route=_eff_route_b, budget_bytes=_room_key_b,
+                        )
+                        try:
+                            _avail_bq = (
+                                float(_eff_room_b) if _eff_room_b is not None
+                                else float(_dev_bud_b())
+                            )
+                        except Exception:
+                            _avail_bq = 0.0
+                        _b_q_val = _choose_bq(
+                            nb_span, n, mesh_xy, _avail_bq,
+                            matrices_per_q=6.0, max_mult=16,
+                            allow_batch_reshard=bool(
+                                isinstance(_b_q_plan, _DlaPlan) and _eff_route_b != "distributed"
+                            ),
+                        )
+                        _use_v_1q_sweep = (_b_q_val == 1)
+                    if _use_v_1q_sweep:
+                        value, slope = _dyson_staged_1q_sweep_with_v(
+                            roots_cur, v_plus_cache,
+                            q_indices=range(q0, q1), n=n, pref=dyson_pref, mesh_xy=mesh_xy,
+                            chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q,
+                            output_layout=("batch" if layout == "batch" else "face"),
+                            backend=dyson_backend, batched_route=dyson_route,
+                            room_bytes=_eff_room_b,
+                            donate_chi=_donate_chi_eff, donate_dchi=_donate_dchi_eff,
+                            lu_plan=_b_q_plan,
+                        )
+                    else:
+                        value, slope = dyson_sym_sweep_1q(
+                            roots_cur, chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q, **_sweep_kw,
+                        )
                 finally:
                     if _can_consume_chi and _chi_box[0] is not None:
                         _coll_d.release_host_spill(_chi_box[0])
@@ -2712,9 +3325,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 try:
                     with roots_cur.open_session(range(q0, q1)):
                         for pos, q_idx in enumerate(range(q0, q1)):
-                            h_1q = wc_1q = dchi_1q = None
+                            h_1q = wc_1q = dchi_1q = v_1q = None
                             try:
-                                h_1q = roots_cur.read_1q(q_idx, mesh_xy)
                                 wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
                                 if nb_span == 1:
                                     dchi_1q = _dchi_s_box[0]
@@ -2726,13 +3338,32 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                         _coll_d.release_host_spill(_dchi_s_box[0])
                                         _dchi_s_box[0] = None
                                 _don_dchi_s = True if nb_span > 1 else _can_consume_dchi
-                                s_1q = dyson_sym_slope_1q(
-                                    h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
-                                    mesh_xy=mesh_xy, donate_dchi=_don_dchi_s, consume_h=True,
-                                )
+                                if v_plus_cache.face_enabled:
+                                    if v_plus_cache.has_q(q_idx):
+                                        v_1q = v_plus_cache.read_1q(q_idx)
+                                    else:
+                                        h_1q = roots_cur.read_1q(q_idx, mesh_xy)
+                                        v_1q = v_plus_cache.compute_and_store_1q(
+                                            q_idx, h_1q, consume_h=True,
+                                        )
+                                        h_1q = None
+                                    s_1q = dyson_sym_slope_1q(
+                                        None, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                        mesh_xy=mesh_xy, donate_dchi=_don_dchi_s,
+                                        v_1q=v_1q, donate_v=True,
+                                    )
+                                    v_1q = None
+                                else:
+                                    h_1q = roots_cur.read_1q(q_idx, mesh_xy)
+                                    s_1q = dyson_sym_slope_1q(
+                                        h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                        mesh_xy=mesh_xy, donate_dchi=_don_dchi_s, consume_h=True,
+                                    )
                             finally:
                                 if h_1q is not None:
                                     _coll_d.release_host_spill(h_1q)
+                                if v_1q is not None:
+                                    _coll_d.release_host_spill(v_1q)
                                 if nb_span > 1 and wc_1q is not None:
                                     _coll_d.release_host_spill(wc_1q)
                                 if dchi_1q is not None and (nb_span > 1 or _can_consume_dchi):
@@ -2778,18 +3409,44 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     if _c_p is not chi:
                         _coll_rb.release_host_spill(chi)
                     chi_value, chi = _cv_p, _c_p
-                held_sp = root_holder.get_held_span(q0, q1, nb_span + _pad_rows if _pad_rows > 0 else None)
-                value, slope = execute(
-                    dyson.pair(pair_kind),
-                    (held_sp, chi_value, chi) + (() if vertex is None else (contact, constant)),
-                    "sample_dyson",
+                eff_w = nb_span + _pad_rows if _pad_rows > 0 else nb_span
+                held_sp = root_holder.get_held_span(q0, q1, eff_w if _pad_rows > 0 else None)
+                pair_v_fn = (
+                    dyson.pair_v(pair_kind)
+                    if (vertex is None and hasattr(dyson, "pair_v")) else None
                 )
+                v_held_sp = (
+                    v_plus_cache.get_held_v_span(
+                        q0, q1, eff_w, held_sp, room_bytes=_plan_room(ledger.live_stages),
+                    )
+                    if (pair_v_fn is not None and v_plus_cache.batch_enabled) else None
+                )
+                if v_held_sp is not None:
+                    value, slope = execute(
+                        pair_v_fn,
+                        (held_sp, v_held_sp, chi_value, chi),
+                        "sample_dyson",
+                    )
+                else:
+                    value, slope = execute(
+                        dyson.pair(pair_kind),
+                        (held_sp, chi_value, chi) + (() if vertex is None else (contact, constant)),
+                        "sample_dyson",
+                    )
                 if use_batch_for_face:
                     to_face = _batch_to_face_stack(mesh_xy, nb_span)
                     value = to_face(value)
                     slope = to_face(slope)
             else:
-                h_face, h_owned = root_holder.get_face_root_span(q0, q1)
+                use_slope_v = bool(
+                    vertex is None
+                    and v_plus_cache.face_enabled
+                    and getattr(dyson, "slope_v", None) is not None
+                )
+                skip_h_load = bool(use_slope_v and not need_value and v_plus_cache.has_span(q0, q1))
+                h_face, h_owned = (None, False) if skip_h_load else root_holder.get_face_root_span(q0, q1)
+                v_face = None
+                slope = None
                 try:
                     if need_value:
                         value = execute(dyson.value, (h_face, chi_value) + (() if vertex is None else (contact,)),
@@ -2806,14 +3463,32 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         if head_update is not None:
                             value = gamma_add(value, -head_update)
                     w = value if vertex is None else _shift_by_constant(value, constant, 1.0, mesh_xy)
-                    slope = execute(solve_slope, (h_face, w, chi), "sample_slope")
+                    if use_slope_v:
+                        can_drop_h = bool(h_owned and not (certify_trim or tr_odd_census))
+                        if v_plus_cache.has_span(q0, q1):
+                            if can_drop_h and h_face is not None:
+                                _coll_rb.release_host_spill(h_face)
+                                h_face, h_owned = None, False
+                            v_face = v_plus_cache.read_span(q0, q1)
+                        else:
+                            v_face = v_plus_cache.compute_and_store_span(
+                                q0, q1, h_face, donate_h=can_drop_h,
+                            )
+                            if can_drop_h:
+                                h_face, h_owned = None, False
+                        slope = execute(dyson.slope_v, (v_face, w, chi), "sample_slope")
+                    else:
+                        slope = execute(solve_slope, (h_face, w, chi), "sample_slope")
                     del w
                 finally:
-                    if h_owned and not (certify_trim or tr_odd_census):
-                        _coll_rb.release_host_spill(h_face)
-                    else:
-                        h = h_face
-                        h_owned_local = h_owned
+                    if v_face is not None and v_face is not slope:
+                        _coll_rb.release_host_spill(v_face)
+                    if h_face is not None:
+                        if h_owned and not (certify_trim or tr_odd_census):
+                            _coll_rb.release_host_spill(h_face)
+                        else:
+                            h = h_face
+                            h_owned_local = h_owned
         del chi
         ledger.live_stages = live_rows
         try:
@@ -2905,10 +3580,22 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         ledger.live_stages = live_rows + (rows_stage,)
         try:
             held_span = root_holder.get_held_span(q0, q1)
-            kern = _dyson_ordered_pair_kernel(
-                mesh_xy, int(n), float(receipt["algebra"]["prefactor"]), int(nb))
-            pair_p, pair_m = execute(
-                kern, (held_span, chi_p, dchi_p, chi_m, dchi_m), "sample_dyson")
+            v_held_span = (
+                v_plus_cache.get_held_v_span(
+                    q0, q1, nb, held_span, room_bytes=_plan_room(ledger.live_stages),
+                )
+                if v_plus_cache.batch_enabled else None
+            )
+            if v_held_span is not None:
+                kern = _dyson_ordered_pair_kernel(
+                    mesh_xy, int(n), float(receipt["algebra"]["prefactor"]), int(nb), with_v=True)
+                pair_p, pair_m = execute(
+                    kern, (held_span, v_held_span, chi_p, dchi_p, chi_m, dchi_m), "sample_dyson")
+            else:
+                kern = _dyson_ordered_pair_kernel(
+                    mesh_xy, int(n), float(receipt["algebra"]["prefactor"]), int(nb))
+                pair_p, pair_m = execute(
+                    kern, (held_span, chi_p, dchi_p, chi_m, dchi_m), "sample_dyson")
         finally:
             ledger.live_stages = live_rows
         return pair_p, pair_m
@@ -3080,8 +3767,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     progress.step()
                 continue
             order, fresh = _sample_members(members, (p0, p1), committed)
-            if stream_bank is not None and g_idx > 1:
-                _vacate_roots_for_chi0()
+            if g_idx > 1:
+                if stream_bank is not None:
+                    _vacate_roots_for_chi0()
+                v_plus_cache.vacate_gpu()
             ledger.live_stages = ambient
             ledger.at_phase()
             name, _ = _reserve(meta, "bank_outputs", rules["slots"] * carry_per_sample if stream_bank is None
@@ -3367,7 +4056,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             receipt["seconds"]["io"] += time.monotonic() - io_started
             raw_group = take = None
     finally:
+        v_plus_cache.close()
         root_holder.release_held_spans()
+    if v_plus_cache.computes > 0 or v_plus_cache.hits > 0:
+        receipt["dyson_v_plus_reuse"] = v_plus_cache.stats()
     progress.finish()
     if stream_bank is not None:
         for key, value in stream_bank.seconds.items():

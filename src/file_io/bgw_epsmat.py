@@ -204,7 +204,7 @@ def midgap_ry(wfn_file, nband):
 def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
                        efermi_ry, icutv, freq_dep=0, freqs_ev=((0.0, 0.0),),
                        nfreq_imag=0, subsample=0, subweights=None,
-                       intraband_flag=0):
+                       intraband_flag=0, nranks=None):
     """Write a version-3 skeleton: headers, empty contiguous matrix datasets.
 
     Serial h5py, ONE process (the caller's rank 0), before any SlabIO handle
@@ -227,7 +227,11 @@ def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
     nmtx = np.asarray(nmtx, dtype=np.int32).reshape(-1)
     freqs = np.asarray(freqs_ev, dtype=np.float64).reshape(-1, 2)
     nq, nfreq, nmax = qpts.shape[0], freqs.shape[0], int(nmtx.max())
-    prestripe_new_file(path, expected_bytes=math.prod(matrix_shape(nq, nmax, nfreq)) * 8)
+    prestripe_new_file(
+        path,
+        expected_bytes=math.prod(matrix_shape(nq, nmax, nfreq)) * 8,
+        nranks=nranks,
+    )
     with open_h5_settled(wfn_file, "r") as w, h5py.File(path, "w") as f:
         w.copy("mf_header", f)
         ng = int(np.asarray(f["mf_header/gspace/ng"][()]))

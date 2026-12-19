@@ -2747,9 +2747,11 @@ def open_tangential_model(path, *, mesh_xy):
     return path if isinstance(path, ResidentSectorModel) else SlabIO(path, mode="r", mesh=mesh_xy)
 
 
-def _bank_io(path, mode, mesh):
+def _bank_io(path, mode, mesh, *, expected_bytes=None):
     """The bank's payload handle: the resident arrays or one SlabIO transaction."""
-    return path if isinstance(path, ResidentBankPayload) else SlabIO(path, mode=mode, mesh=mesh)
+    if isinstance(path, ResidentBankPayload):
+        return path
+    return SlabIO(path, mode=mode, mesh=mesh, expected_bytes=(expected_bytes if mode == "w" else None))
 
 
 def open_tangential_bank(path, *, mesh_xy):
@@ -3075,7 +3077,10 @@ def initialize_tangential_bank(path, *, meta, tables, recipe, identity,
     if p1 > p0:
         header["line_written"] = np.zeros((nq, p1 - p0), dtype=bool).tolist()
     header["payload_bytes"] = 16 * nq * (2 * _dense_sample_count(header) + len(fields)) * d * d
-    with _bank_io(path, "w", mesh_xy) as io:
+    stripe_bytes = int(header["payload_bytes"])
+    if stripe_bytes <= 0 and p1 > p0:
+        stripe_bytes = max(1, 16 * nq * (p1 - p0) * d * max(1, d // 8))
+    with _bank_io(path, "w", mesh_xy, expected_bytes=max(1, stripe_bytes)) as io:
         for field in _bank_sample_fields(header):
             io.create_dataset(field, shape=(nq, _sample_field(header, field)[2], d, d), dtype=np.complex128)
         for field in fields:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import math
 import os
 from typing import NamedTuple
 
@@ -1716,6 +1717,29 @@ def export_price(mu_pad, n_pad, ngk_max, ranks):
                          spread=spread, ranks=int(ranks))
 
 
+def _epsmat_expected_bytes(nq: int, max_nmtx: int, nfreq: int = 1) -> int:
+    """Exact byte extent of the contiguous float64 ``mats/matrix`` in ``epsmat.h5``."""
+    from file_io import bgw_epsmat as be
+    return int(math.prod(be.matrix_shape(int(nq), int(max_nmtx), int(nfreq)))) * 8
+
+
+def _create_epsmat_skeleton(
+    path, *, mesh, wfn_file, qpts, qgrid, nmtx, ecuts, nband, efermi_ry, icutv,
+    nfreq: int = 1,
+):
+    """Create ``epsmat.h5`` skeleton with single-pass Lustre prestriping sized to the mesh."""
+    from file_io import bgw_epsmat as be
+
+    del nfreq
+    nmtx_list = [int(m) for m in nmtx]
+    return be.create_epsmat_file(
+        path, wfn_file=wfn_file, qpts=qpts, qgrid=qgrid,
+        nmtx=nmtx_list, ecuts=ecuts, nband=int(nband),
+        efermi_ry=efermi_ry, icutv=icutv,
+        nranks=int(mesh.devices.size),
+    )
+
+
 def _run_epsmat_export(cfg, mesh, src):
     from common import timing
     from common.collectives import _reserve_staging_path, process_rank, rank0_transaction
@@ -1753,12 +1777,13 @@ def _run_epsmat_export(cfg, mesh, src):
         try:
             with timing.section("skeleton"):
                 def _write_skeleton():
-                    be.create_epsmat_file(
-                        tmp_path, wfn_file=src.wfn_file, qpts=q_file, qgrid=src.kgrid,
+                    _create_epsmat_skeleton(
+                        tmp_path, mesh=mesh, wfn_file=src.wfn_file, qpts=q_file, qgrid=src.kgrid,
                         nmtx=[r.gspace.nmtx for r in rows], ecuts=ecuts,
                         nband=int(src.config.nband),
                         efermi_ry=be.midgap_ry(src.wfn_file, int(src.config.nband)),
-                        icutv=be.ICUTV_OF_SYS_DIM[int(src.config.sys_dim)])
+                        icutv=be.ICUTV_OF_SYS_DIM[int(src.config.sys_dim)],
+                    )
                     be.write_q_gspaces(tmp_path, [
                         (r.iq_file, r.gspace,
                          bare_v_bgw_units(src, r.q_file, comps[r.gspace.order[: r.gspace.nmtx]]))

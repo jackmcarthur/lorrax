@@ -199,6 +199,223 @@ def _restored_ledger_room(ledger, live_bytes: int):
         ledger.room_bytes = saved_room
 
 
+#: Minimum pencil side at which post-``eigh_gram`` Ritz compaction pays for its one-time Stage-2/3 compile.
+_COMPACT_EVEN_MIN_SIDE = 1024
+
+
+def _dense_round_extent_estimate(
+    round_roles,
+    round_counts,
+    widths,
+    *,
+    half_states: int,
+    real: int,
+    line_lo: int,
+    line_hi: int,
+    column_extent,
+    execution: str,
+    line_headroom: float = 0.25,
+) -> int:
+    """Upper-bound finite dense-support width for Round-0 multi-round pre-sizing.
+
+    Fixed-width imaginary supports keep their recipe carrier ``widths[a]`` (their
+    actual selected count matches ``imaginary_width``). Dynamically cut dense
+    supports — on-imaginary-axis ``line`` supports (e.g. ``line:0``, whose cap
+    ``ceil(N/16)`` can be 10-20x wider than its actual rank) and ordered conjugate
+    partners on ``face`` — use their actual selected width (with ``line_headroom``
+    on ``line`` supports, capped at ``widths[a]``) so later rounds absorb modest
+    q-variation without rung step-up recompiles or hundreds of dead pencil columns.
+    """
+    import math
+
+    dense_indices = [
+        a for a in range(int(half_states))
+        if not (int(line_lo) <= int(round_roles[0][a]["sample_id"]) < int(line_hi))
+    ]
+    total = 0
+    for a in dense_indices:
+        rec = round_roles[0][a]
+        kind = str(rec.get("role", "")).split(":", 1)[0]
+        is_conj = bool(rec.get("conjugate", False))
+        cap_w = int(widths[a])
+        if kind == "line":
+            max_cnt = max(int(round_counts[s, a]) for s in range(int(real)))
+            actual_w = max(int(column_extent(int(round_counts[s, a]))) for s in range(int(real)))
+            padded_cnt = max(1, int(math.ceil(max_cnt * (1.0 + float(line_headroom)))))
+            total += min(cap_w, max(actual_w, int(column_extent(padded_cnt))))
+        elif execution != "local" and is_conj:
+            total += max(int(column_extent(int(round_counts[s, a]))) for s in range(int(real)))
+        else:
+            total += cap_w
+    return int(total)
+
+
+def _even_max_kept_upper_bound(gamma, *, cut: float, keep_budget: int | None) -> int:
+    """Safe cross-rank-agreed host upper bound on retained Gram columns from ``gamma`` [b, R].
+
+    Closing downward over edge multiplets (``_close_gram_keep`` / ``_within_budget``)
+    only lowers the kept count below the raw suffix extent, so taking the earliest
+    kept suffix index (with a 1e-12 relative margin below ``cut``), capped by
+    ``keep_budget``, and agreeing via cross-process ``max`` is a strict SPMD-safe
+    upper bound evaluated in < 0.1 ms with zero XLA compiles.
+    """
+    import numpy as np
+    from common import collectives
+
+    g = np.asarray(jax.device_get(gamma), dtype=np.float64)
+    if g.ndim != 2 or g.shape[0] == 0 or g.shape[1] == 0:
+        max_raw = 1
+    elif not bool(np.all(np.isfinite(g))):
+        max_raw = int(g.shape[1])
+    else:
+        side = int(g.shape[1])
+        largest = g[:, -1]
+        thresh = float(cut) * (1.0 - 1.0e-12) * largest[:, None]
+        raw = (g > thresh) & (largest[:, None] > 0.0)
+        has_any = raw.any(axis=-1)
+        first_true = np.argmax(raw, axis=-1)
+        suffix_extent = np.where(has_any, side - first_true, 0)
+        max_raw = int(suffix_extent.max())
+        if keep_budget is not None:
+            max_raw = min(max_raw, int(keep_budget))
+        max_raw = max(1, max_raw)
+    if collectives.process_count() > 1:
+        max_raw = int(np.max(np.asarray(
+            collectives.all_gather_processes(np.asarray(max_raw, dtype=np.int64))
+        )))
+    return max(1, max_raw)
+
+
+@lru_cache(maxsize=32)
+def _even_compact_stage2_program(mesh, keep_budget, carrier, compact_width: int, density_gram: bool = False):
+    """Cached pure-GEMM Stage-2 face program compacting active Ritz columns to ``compact_width``."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_execution import face_matmul, face_program
+    from gw.tangential_reduction import even_keep_stage, face_ritz_carrier
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+
+    del density_gram
+    mm = face_matmul(mesh)
+    ms = NamedSharding(mesh, P(None, "x", "y"))
+    eff_carrier = (
+        face_ritz_carrier(mesh, keep_budget)
+        if (keep_budget is not None and carrier is None) else carrier
+    )
+    cw = int(compact_width)
+
+    def stage2(stage, gamma, u):
+        return even_keep_stage(
+            stage, gamma, u, matmul=mm, gates=gates, keep_budget=keep_budget,
+            matrix_sharding=ms, carrier=eff_carrier, compact_width=cw,
+        )
+
+    return face_program(stage2, mesh, outputs="mixed")
+
+
+def _face_reduce_even_compact(
+    states,
+    infinity,
+    tables,
+    *,
+    mesh,
+    eigh_plans,
+    width,
+    keep_budget,
+    carrier=None,
+    eigh_rows=None,
+    density_gram=False,
+    consume_states=False,
+    resolve_ritz_plan=None,
+    min_side: int = _COMPACT_EVEN_MIN_SIDE,
+    shrink_threshold: float = 0.875,
+    min_compact_width: int = 0,
+):
+    """Decoupled TRS-even face reduction with post-``eigh_gram`` Ritz column compaction.
+
+    Matches ``face_reduce_decoupled(..., ordered=False)`` through Stage 1 and
+    ``eigh_gram`` (sharing its exact cached Stage-1 and Stage-3 executables).
+    After ``eigh_gram`` produces the replicated Gram spectrum ``gamma``, selects
+    ``r_keep = compact_ritz_carrier(...)`` and compacts Stage 2, ``eigh_ritz``,
+    and Stage 3 whenever ``r_keep < base_width``; reuses the exact uncompacted
+    Stage-2 program and ``eigh_plans[1]`` with zero extra compiles otherwise.
+    """
+    from contextlib import nullcontext
+    from functools import partial
+    from gw.tangential_execution import _even_stage_programs, _hermitian_stack, _run_stages
+    from gw.tangential_local import pack_panels
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+    from gw.tangential_reduction import compact_ritz_carrier
+
+    nq = int(tables["active"].shape[0])
+    side = int(tables["active"].shape[-1])
+    widths = [int(s[1].shape[-1]) for s in states]
+    kb = None if keep_budget is None else int(keep_budget)
+    carr = None if carrier is None else int(carrier)
+    run = partial(_run_stages, mesh, nq, width)
+    priced = eigh_rows or (lambda k, plan, stack: nullcontext())
+    inf_arg = tuple(infinity)
+    cut = gates["normalized_gram_keep"]["threshold"]
+
+    stage1, stage2_full, stage3 = _even_stage_programs(mesh, kb, carr, density_gram=density_gram)
+
+    def members(points, order, active, qs, os_, ds, inf_in):
+        q, o, d = pack_panels((qs, os_, ds), order, widths, mesh_xy=mesh, layout="face")
+        return stage1(points, active, q, o, d, inf_in)
+
+    inputs = (
+        tables["points"], tables["order"], tables["active"],
+        tuple(s[1] for s in states), tuple(s[2] for s in states), tuple(s[3] for s in states),
+        inf_arg,
+    )
+    with timing.section("decoupled.members"):
+        stage = run(members, *inputs)
+    del inputs
+    if consume_states:
+        states.clear()
+    else:
+        states[:] = [s[:3] for s in states]
+
+    gram_plan, ritz_plan = eigh_plans
+    with timing.section("decoupled.eigh_gram"):
+        hermitian = _hermitian_stack(mesh)(stage["g_eq"])
+        with priced(0, gram_plan, hermitian):
+            gamma, u = gram_plan.batched(hermitian, cut=cut)
+        del hermitian
+
+    base_width = compact_ritz_carrier(
+        mesh, side, side, keep_budget=kb, carrier=carr, min_side=side + 1,
+    )
+    max_kept = _even_max_kept_upper_bound(gamma, cut=cut, keep_budget=kb)
+    r_keep = compact_ritz_carrier(
+        mesh, side, max_kept, keep_budget=kb, carrier=carr,
+        min_side=min_side, shrink_threshold=shrink_threshold,
+    )
+    if int(min_compact_width) > 0:
+        r_keep = min(base_width, max(r_keep, int(min_compact_width)))
+    if r_keep < base_width:
+        stage2 = _even_compact_stage2_program(mesh, kb, carr, r_keep, density_gram=density_gram)
+        if resolve_ritz_plan is not None:
+            ritz_plan, ritz_priced = resolve_ritz_plan(r_keep)
+        else:
+            ritz_priced = None
+    else:
+        stage2 = stage2_full
+        ritz_priced = None
+
+    with timing.section("decoupled.keep"):
+        stage = run(stage2, stage, gamma, u)
+    del gamma, u
+
+    ritz_ctx = ritz_priced(1, ritz_plan, stage["t"]) if ritz_priced is not None else priced(1, ritz_plan, stage["t"])
+    with timing.section("decoupled.eigh_ritz"), ritz_ctx:
+        poles, rotation = ritz_plan.batched(stage["t"])
+    with timing.section("decoupled.output"):
+        result = run(stage3, stage, poles, rotation)
+    del stage, poles, rotation
+    model, signed, diagnostics = result[:3]
+    return model, signed, model[1:], diagnostics, ritz_plan, r_keep
+
+
 def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, residence=None):
     """Construct and write a current-state, bounded-batch real-pole model.
 
@@ -603,18 +820,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 round_min_extent = 0
                 if multi_round and line_half_per_q is not None and real > 0:
                     half_states = len(round_states) // 2 if ordered else len(round_states)
-                    dense_indices = [
-                        a for a in range(half_states)
-                        if not (line_lo <= int(round_roles[0][a]["sample_id"]) < line_hi)
-                    ]
-                    if execution == 'local':
-                        dense_cap_sum = sum(int(widths[a]) for a in dense_indices)
-                    else:
-                        dense_cap_sum = sum(
-                            int(widths[a]) if not round_roles[0][a].get("conjugate", False)
-                            else max(int(column_extent(int(round_counts[s, a]))) for s in range(real))
-                            for a in dense_indices
-                        )
+                    dense_cap_sum = _dense_round_extent_estimate(
+                        round_roles, round_counts, widths,
+                        half_states=half_states, real=real,
+                        line_lo=line_lo, line_hi=line_hi,
+                        column_extent=column_extent, execution=execution,
+                    )
                     dense_actual = max(
                         max(0, sum(int(column_extent(int(round_counts[s, a])))
                                    for a in range(half_states)) - int(line_half_per_q[ids[s]]))
@@ -736,21 +947,84 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         restore_room_bytes=live_constructor, phase="first",
                     )
 
+                    def _resolve_compact_ritz(r_keep_w: int):
+                        _, c_bounds = staged_scalar_bytes(
+                            parents=width_r, ranks=mesh_xy.size, side=side,
+                            carrier=int(r_keep_w), packed=n, ordered=False,
+                            infinity_width=infinity_width,
+                        )
+                        with _restored_ledger_room(ledger, live_constructor):
+                            c_plan = staged_eigh(
+                                mesh_xy, (width_r, int(r_keep_w), int(r_keep_w)),
+                                c_bounds[1][1] + beside_eigh,
+                                ledger=ledger, live=upstream,
+                                label="scalar Ritz", backend="auto",
+                            )
+                        budget.native_queries[("eigh", ((width_r, int(r_keep_w), int(r_keep_w)),))] = int(
+                            distrib_la.eigh_stack_bytes(
+                                c_plan, (width_r, int(r_keep_w), int(r_keep_w)),
+                                np.complex128, phase="first",
+                            )
+                        )
+                        c_eigh_row = staged_eigh_context(
+                            ledger, "scalar.staged", c_bounds, upstream, stack_row["stage"],
+                            held_extra=beside_eigh, runs_in="spole.gram_reduction",
+                            restore_room_bytes=live_constructor, phase="first",
+                        )
+                        return c_plan, c_eigh_row
+
+                    use_compact_even = (
+                        not ordered
+                        and int(side) >= _COMPACT_EVEN_MIN_SIDE
+                        and getattr(face_reduce_decoupled, "__module__", "") == "gw.tangential_execution"
+                    )
+                    actual_plans = eigh_plans
+                    actual_ritz_width = int(boundaries[1][0])
                     try:
-                        round_model, round_signed, vectors, round_diagnostics = face_reduce_decoupled(
-                            round_states, infinity, tables, mesh=mesh_xy,
-                            eigh_plans=eigh_plans, width=stage,
-                            ordered=ordered, odd_moments=odd_moments,
-                            keep_budget=keep_budget, retain_span=False,
-                            carrier=face_carrier, density_gram=density_gram,
-                            eigh_rows=eigh_row, consume_states=True)
+                        if use_compact_even:
+                            _compact_hist_key = None
+                            _min_compact_w = 0
+                            if len(rounds) > 1 or getattr(meta, "tangential_k_capacity", None) is not None:
+                                _ch = carrier_history(meta)
+                                _compact_hist_key = (
+                                    "even_compact_ritz_width", int(logical_n), int(side),
+                                    int(width_r), int(stage), keep_budget, face_carrier,
+                                )
+                                _min_compact_w = int(_ch.get(_compact_hist_key, 0))
+                            (
+                                round_model, round_signed, vectors, round_diagnostics,
+                                ritz_plan_used, actual_ritz_width,
+                            ) = _face_reduce_even_compact(
+                                round_states, infinity, tables, mesh=mesh_xy,
+                                eigh_plans=eigh_plans, width=stage,
+                                keep_budget=keep_budget,
+                                carrier=face_carrier, density_gram=density_gram,
+                                eigh_rows=eigh_row, consume_states=True,
+                                resolve_ritz_plan=_resolve_compact_ritz,
+                                min_side=_COMPACT_EVEN_MIN_SIDE,
+                                min_compact_width=_min_compact_w,
+                            )
+                            if _compact_hist_key is not None:
+                                carrier_history(meta)[_compact_hist_key] = max(
+                                    _min_compact_w, int(actual_ritz_width),
+                                )
+                            actual_plans = (eigh_plans[0], ritz_plan_used)
+                        else:
+                            round_model, round_signed, vectors, round_diagnostics = face_reduce_decoupled(
+                                round_states, infinity, tables, mesh=mesh_xy,
+                                eigh_plans=eigh_plans, width=stage,
+                                ordered=ordered, odd_moments=odd_moments,
+                                keep_budget=keep_budget, retain_span=False,
+                                carrier=face_carrier, density_gram=density_gram,
+                                eigh_rows=eigh_row, consume_states=True)
                     finally:
                         ledger.live_stages = ambient_stages
                     execution_receipt['staged'] = dict(
                         parents=width_r, side=side, stage=int(stage),
                         eigh_routes=['c' if p.batched_route == distrib_la.ROUTE_BATCH_RESHARD else 'mesh'
-                                     for p in eigh_plans],
-                        stacks_bytes_per_rank=int(stacks_bytes + held_inf + held_states))
+                                     for p in actual_plans],
+                        stacks_bytes_per_rank=int(stacks_bytes + held_inf + held_states),
+                        **({} if ordered else dict(ritz_width=int(actual_ritz_width))))
                 else:
                     round_model, round_signed, vectors, round_diagnostics = reduce_round(
                         round_states, infinity, tables, real=real, mesh_xy=mesh_xy,

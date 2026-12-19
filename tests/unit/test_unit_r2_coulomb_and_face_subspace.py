@@ -270,9 +270,10 @@ def test_opt_b_subspace_face_bucket_sizing():
     from gw import tangential_directions as td
 
     mesh = _mesh2x2()
-    # Production L6-scale widths on 40 GB GPU (budget ~34 GB)
+    # Production L6-scale widths on 40 GB GPU: infinity (w=705, 6.25% <= 10%) admitted;
+    # wide imaginary (w=1410, 12.5% > 10%) rejected cleanly so no power rounds are wasted.
     assert td._subspace_face_bucket(mesh, 11280, 705, room_bytes=34e9) == (705, 1058)
-    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) == (1410, 1794)
+    assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) is None
     # 8x8 supercell scale (n=56000, w=3000 -> over capped at 384 -> ell=3384 <= 4096)
     assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=34e9) == (3000, 3384)
     # Below minimum N_mu -> None
@@ -295,7 +296,7 @@ def test_opt_b_face_subspace_3d_4d_parity_trim_and_multiplet(monkeypatch):
     from gw import tangential_directions as td
 
     mesh = _mesh2x2()
-    n, width = 128, 16
+    n, width = 160, 16
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     face4 = NamedSharding(mesh, P(None, None, "x", "y"))
     eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
@@ -420,7 +421,7 @@ def test_opt_b_face_subspace_rank_deficient_zero_and_exact_fallbacks(monkeypatch
     from gw import tangential_directions as td
 
     mesh = _mesh2x2()
-    n, width = 128, 16
+    n, width = 160, 16
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     eigh_plan = distrib_la.plan("eigh", mesh, n=n, backend="off")
     extent = lambda w: max(2, -(-int(w) // 4) * 4)
@@ -658,7 +659,7 @@ def test_opt_c_face_per_row_fallback_and_thin_partner_dedupe(monkeypatch):
     from gw import tangential_directions as td
 
     mesh = _mesh2x2()
-    n, width = 128, 16
+    n, width = 160, 16
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     face4 = NamedSharding(mesh, P(None, None, "x", "y"))
     batch3 = NamedSharding(mesh, P(("x", "y"), None, None))
@@ -751,4 +752,101 @@ def test_opt_c_face_per_row_fallback_and_thin_partner_dedupe(monkeypatch):
                 assert np.linalg.norm(qt @ qt.conj().T - qr @ qr.conj().T) < 1e-11
             else:
                 assert float(np.max(np.abs(q_thin_h[i]))) == 0.0
+
+
+def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
+    """Wave 3: adaptive rSVD doubling certifies low-rank on ell=128, doubles on high-rank, and skips 1-by-1 face subspace when batch_reshard fits."""
+    from types import SimpleNamespace
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    # 1. Adaptive ladder sizing at L6 and 8x8 supercell scales
+    assert td._rsvd_adaptive_ladder(11280, 705, 1412, mesh=mesh, face_mode=True) == (128, 256, 512, 1024, 1412)
+    assert td._rsvd_adaptive_ladder(60000, 3750, 7500, mesh=mesh, face_mode=True) == (128, 256, 512, 1024, 2048, 4096, 7500)
+    assert td._rsvd_adaptive_ladder(256, 40, 80, mesh=mesh, face_mode=True) == (80,)
+
+    # 2. Adaptive doubling runtime: rank=20 stops at ell=128; rank=105 doubles to ell=200 (both < 1e-12 parity)
+    n, cap = 512, 100
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    eigh_p = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    extent = lambda w: max(4, -(-int(w) // 4) * 4)
+    rng = np.random.default_rng(20261220)
+    u_full, _ = np.linalg.qr(rng.standard_normal((n, 140)) + 1j * rng.standard_normal((n, 140)))
+    v_full, _ = np.linalg.qr(rng.standard_normal((n, 140)) + 1j * rng.standard_normal((n, 140)))
+
+    probed_ells: list[int] = []
+    orig_fk = td._rsvd_face_kernel
+
+    def _spy_fk(m, n_arg, ell_arg, *a, **kw):
+        probed_ells.append(int(ell_arg))
+        return orig_fk(m, n_arg, ell_arg, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_rsvd_face_kernel", _spy_fk)
+        # (a) Low-rank (20 active modes > tau=1e-2): certifies on rung 1 (ell=128) only!
+        s20 = np.concatenate([np.geomspace(1.0, 0.05, 20), np.geomspace(1e-4, 1e-8, 120)])
+        w_low = ((u_full * s20[None, :]) @ v_full.conj().T)[None]
+        probed_ells.clear()
+        q_low, s_low = td._randomized_right_singular_vectors(
+            device_put_process_local(w_low, face3), 1e-2,
+            eigh_plan=eigh_p, column_extent=extent, multiplet_tol=1e-6, max_rank=cap,
+        )
+        assert probed_ells == [128], f"Rank-20 matrix should stop at ell=128, probed {probed_ells}"
+        np.testing.assert_allclose(s_low[0], s20[:20], rtol=1e-11, atol=1e-11)
+
+        # (b) High-rank (105 active modes > tau=1e-2, capped at 100): doubles 128 -> 200 cleanly!
+        s105 = np.concatenate([np.geomspace(1.0, 0.05, 105), np.geomspace(1e-4, 1e-8, 35)])
+        w_hi = ((u_full * s105[None, :]) @ v_full.conj().T)[None]
+        probed_ells.clear()
+        q_hi, s_hi = td._randomized_right_singular_vectors(
+            device_put_process_local(w_hi, face3), 1e-2,
+            eigh_plan=eigh_p, column_extent=extent, multiplet_tol=1e-6, max_rank=cap,
+        )
+        assert probed_ells == [128, 200], f"Rank-105 matrix should double 128->200, probed {probed_ells}"
+        np.testing.assert_allclose(s_hi[0], s105[:cap], rtol=1e-11, atol=1e-11)
+
+    # 3. Batch-reshard bypass: non-native plan fitting n_flat=2 in 1 batch_reshard round skips 1-by-1 face subspace!
+    n_b, w_b = 160, 12
+    m_pair = np.stack([_make_decay_herm(n_b, seed=4901), _make_decay_herm(n_b, seed=4902)], axis=0)
+    eigh_off = distrib_la.plan("eigh", mesh, n=n_b, backend="off")
+
+    class _FakeParallelPlan:
+        def __init__(self, inner):
+            self._inner = inner
+            self.mesh = inner.mesh
+            self.is_native = False
+            self.budget_bytes = 32 << 30
+
+        def stack_route(self, shape, dtype, op="eigh", traced=True):
+            assert traced is False
+            return SimpleNamespace(route=distrib_la.ROUTE_BATCH_RESHARD, rounds=1)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    sub_calls: list[int] = []
+    le_shapes: list[tuple[int, ...]] = []
+    orig_le = distrib_la.leading_eigenvectors
+
+    def _spy_sub(*a, **kw):
+        sub_calls.append(1)
+        raise AssertionError("Should not enter 1-by-1 face subspace when batch_reshard runs >=2 in parallel")
+
+    def _spy_le(mat, *a, **kw):
+        le_shapes.append(tuple(int(d) for d in mat.shape))
+        kw["eigh_plan"] = eigh_off
+        return orig_le(mat, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_leading_subspace_face_kernel", _spy_sub)
+        mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
+        td.leading_response_directions(
+            device_put_process_local(m_pair, face3), w_b,
+            herm_sign=1.0, eigh_plan=_FakeParallelPlan(eigh_off),
+            column_extent=extent, multiplet_tol=1e-6,
+        )
+    assert sub_calls == [] and le_shapes == [(2, n_b, n_b)]
 

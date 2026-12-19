@@ -24,6 +24,7 @@ matrices and head vectors remain on device. A row materialises C
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from functools import lru_cache, partial
@@ -2806,6 +2807,29 @@ def _q0_update_operands(update, mesh_xy, *, n_mu, n_mu_pad):
     return a,device_put_process_local(d,rep)
 
 
+def _bsemat_expected_bytes(shape) -> int:
+    """Exact byte extent of the four contiguous float64 matrices in ``bsemat.h5``."""
+    from file_io import bgw_bsemat as F
+    return int(len(F.MATRICES)) * int(math.prod(int(d) for d in shape)) * 8
+
+
+def _create_bsemat_skeleton(
+    path, *, shape, mesh_xy, wfn_file, kpts, kgrid, nvb, ncb, extended,
+    icutv, ecuts, ecutg, efermi, nspinor, qflag, exciton_Q_shift,
+):
+    """Create ``bsemat.h5`` skeleton with single-pass Lustre prestriping sized to the mesh."""
+    from file_io import bgw_bsemat as F
+
+    del shape
+    return F.create_bsemat_file(
+        path, wfn_file=wfn_file, kpts=kpts, kgrid=kgrid,
+        nvb=nvb, ncb=ncb, extended=extended,
+        icutv=icutv, ecuts=ecuts, ecutg=ecutg, efermi=efermi,
+        nspinor=nspinor, qflag=qflag, exciton_Q_shift=exciton_Q_shift,
+        nranks=int(mesh_xy.devices.size),
+    )
+
+
 def _write_output(ctx, out, *, release):
     """One bsemat file from the shared context: q → 0 body, ψ map, downfold, rows (E7), write.
 
@@ -2915,12 +2939,14 @@ def _write_output(ctx, out, *, release):
             try:
                 with timing.section("write"):
                     def _create_skeleton():
-                        F.create_bsemat_file(
-                            tmp_out_path, wfn_file=ctx["wfn_co"], kpts=ctx["kpts"], kgrid=ctx["kgrid_w"],
+                        _create_bsemat_skeleton(
+                            tmp_out_path, shape=shape, mesh_xy=mesh_xy,
+                            wfn_file=ctx["wfn_co"], kpts=ctx["kpts"], kgrid=ctx["kgrid_w"],
                             nvb=n_val, ncb=n_cond, extended=extended,
                             icutv=F.ICUTV_OF_SYS_DIM[ctx["sys_dim"]], ecuts=ctx["ecutwfc"],
                             ecutg=ctx["ecutwfc"], efermi=ctx["efermi"], nspinor=ctx["nspinor"],
-                            qflag=ctx["qflag"], exciton_Q_shift=-ctx["exciton_Q"])
+                            qflag=ctx["qflag"], exciton_Q_shift=-ctx["exciton_Q"],
+                        )
 
                     rank0_transaction(tmp_out_path, stage="bsemat.skeleton", write=_create_skeleton)
                 t_rows = time.time()
