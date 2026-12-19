@@ -5505,10 +5505,7 @@ def _fold_static_kappa2(response, W_body_gamma, cell_volume, mesh):
     return float(kappa2)
 
 
-def finalize_iteration_head_rows(
-    response, terms, *, wfn, meta, config,
-    slab_pade_lambda=None, slab_pade_model: str | None = None,
-):
+def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
     """Mini-BZ-average several :func:`iteration_head_sample_terms` rows in one call.
 
     Row ``i`` equals ``finalize_iteration_head_sample`` of its frequency bit
@@ -5541,8 +5538,6 @@ def finalize_iteration_head_rows(
         intraband=_metal_intraband(response),
         response_kind=terms[0]["response_kind"],
         source_prefix=terms[0]["source_prefix"],
-        slab_pade_lambda=slab_pade_lambda,
-        slab_pade_model=slab_pade_model,
     )
 
 
@@ -5994,8 +5989,6 @@ def head_samples_from_s(
     response_kind="direct_irreducible",
     source_prefix: str = "qsgw_parallel_transport",
     intraband=None,
-    slab_pade_lambda=None,
-    slab_pade_model: str | None = None,
 ) -> tuple[object, ...]:
     """Convert replicated 3x3 S tensors to mini-BZ averaged head samples.
 
@@ -6141,8 +6134,6 @@ def head_samples_from_s(
         vc0, wcoul0 = compute_q0_averages_screened(
             wfn, meta, s_stack,
             extra_chi_rows=_extra_chi_rows(e_stack, lindhard_blocks=lindhard_blocks),
-            pade_lambda=slab_pade_lambda,
-            pade_model=slab_pade_model,
             analytic_sphere=analytic_sphere)
         vc0 = complex(vc0)
         n_main = len(screened)

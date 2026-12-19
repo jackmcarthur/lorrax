@@ -37,7 +37,7 @@ Required
 {: .kw-group }
 
 ### `[system] coulomb_truncation` {: .kw data-type='"none" | "slab"' data-default="required" #coulomb_truncation }
-Coulomb truncation geometry: `"none"` for 3D bulk or `"slab"` for 2D slabs with vacuum along $c$ (`"box"` is supported only by preprocessors).
+Coulomb truncation geometry: `"none"` for 3D bulk or `"slab"` for 2D slabs with vacuum along $c$ (`"box"` is supported only by preprocessors; see [2D material $\bk$-grid convergence](../../using/berkeleygw-users.md#2d-convergence) for slab mesh sizing without NNS).
 
 ### `[system] kgrid` {: .kw data-type="int[3]" data-default="required" #kgrid }
 Monkhorst–Pack grid `[Nx, Ny, Nz]`, verified against `WFN.h5` at startup (`[system] kshift`, default `[0, 0, 0]`, is also checked).

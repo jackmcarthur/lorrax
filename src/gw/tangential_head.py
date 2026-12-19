@@ -629,40 +629,12 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 del args, evaluate_compiled
     import time as _time
     _t_head0 = _time.perf_counter()
-    _slab_anchor = None
     if terms:
         rows = [t for t in terms if isinstance(t, dict)]
-        _slab_pade_lambda = None
-        _slab_pade_model = None
-        if (not micro and material_class != "metal"
-                and int(getattr(meta, "sys_dim", 3) or 3) == 2 and rows):
-            from .slab_q1_head import build_tangential_slab_q1_anchor, resolve_slab_q0_pade_mode
-            _pade_mode = resolve_slab_q0_pade_mode(config)
-            if _pade_mode != "off":
-                _orig_i = min(range(len(rows)), key=lambda i: abs(complex(rows[i]["omega"])))
-                if abs(complex(rows[_orig_i]["omega"])) > 1.0e-12:
-                    log.debug(
-                        "  slab q1 anchor: no static omega=0 row in head plan (min |z|=%.3g); skipping",
-                        abs(complex(rows[_orig_i]["omega"])),
-                    )
-                else:
-                    _s0_eff = rows[_orig_i]["S_effective"]
-                    if isinstance(_s0_eff, jax.Array):
-                        _s0_eff = np.asarray(jax.device_get(_s0_eff), dtype=np.complex128)
-                    with timing.section("head.slab_q1_anchor", announce=False):
-                        _slab_anchor = build_tangential_slab_q1_anchor(
-                            handle, header, V_q, meta, config,
-                            mesh_xy=mesh_xy, wfn=wfn, S_eff_0=_s0_eff, mode=_pade_mode,
-                        )
-                    if _slab_anchor is not None and not _slab_anchor.used_fallback:
-                        _slab_pade_lambda = float(_slab_anchor.lambda_bohr2)
-                        _slab_pade_model = str(_slab_anchor.mode)
         with timing.section("head.cell_average", announce=True,
                         label="tangential head mini-BZ average"):
             averaged = iter(finalize_iteration_head_rows(
-                response, rows, wfn=wfn, meta=meta, config=config,
-                slab_pade_lambda=_slab_pade_lambda,
-                slab_pade_model=_slab_pade_model))
+                response, rows, wfn=wfn, meta=meta, config=config))
             samples = [next(averaged) if isinstance(t, dict) else t for t in terms]
     ledger.live_stages = ambient
     _head_details: list[tuple[str, str]] = []
@@ -676,14 +648,6 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                   f"(<v>={vc0_r:.9g})")
         _head_details.append(("bare <v>", f"{vc0_r:.1f} Ry*bohr^3"))
         _head_details.append(("screened W^c(0)", f"{wc0_r:.1f} Ry*bohr^3"))
-        if _slab_anchor is not None:
-            _tag = " [fallback]" if _slab_anchor.used_fallback else ""
-            _head_details.append((
-                f"2D q1 ({_slab_anchor.mode})",
-                f"q1={_slab_anchor.q1_bohr:.3f}, eps_M={_slab_anchor.eps_m_q1_0:.2f} "
-                f"(lin {_slab_anchor.eps_m_lin_q1_0:.2f}), lam={_slab_anchor.lambda_bohr2:.2f} bohr^2"
-                + _tag,
-            ))
         if getattr(s0, "S_cart", None) is not None:
             _S = np.real(np.asarray(s0.S_cart))
             _eigs = 8.0 * np.pi * np.linalg.eigvalsh(0.5 * (_S + _S.T))

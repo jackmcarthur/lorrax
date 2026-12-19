@@ -204,8 +204,6 @@ class Slab2D:
         qmc_reps: int = 10,
         analytic_sphere: bool = False,
         extra_chi=None,
-        pade_lambda=None,
-        pade_model: str | None = None,
         certificate_fn=None,
     ):
         """``(⟨v⟩, ⟨v/(1 − v qᵀSq)⟩)`` over the Γ mini-BZ cell, bare units.
@@ -217,16 +215,6 @@ class Slab2D:
         ``analytic_sphere=True`` refuses (2D has no Baldereschi sphere).
         ``epshead`` (no ``S_cart``) keeps the Ismail--Beigi gamma model on the
         same exact nodes.
-
-        Optional 2D finite-q screening turnover models (both preserve exact
-        ``q->0`` slope ``S_cart`` and Herglotz passivity in the UHP):
-
-        * ``pade_model in (None, "pade_chi")`` with ``pade_lambda >= 0`` (bohr²):
-          ``chi_00(q) = (qᵀ S q) / (1 + pade_lambda * q_par²)``.
-        * ``pade_model == "sheet_2d"`` with ``pade_lambda >= 0`` (bohr², default 0):
-          exact ``G_z != 0`` slab-depolarized 2D sheet response
-          ``chi_2D(q) = L_z (qᵀ S q) / (1 + pade_lambda * q_par²)``,
-          ``W_00(q) = v(q) + (v(q)² / L_z) * chi_2D(q) / (1 - (4π/q_par) chi_2D(q))``.
         """
         del nsamples, method, qmc_reps
         if extra_chi is not None:
@@ -260,47 +248,12 @@ class Slab2D:
                 "a sys_dim=2 deck.  doc: docs/services/vcoul.md.")
         return self._q0_average_wigner_seitz(
             geometry, kgrid, S_cart=S_cart, epshead=epshead,
-            pade_lambda=pade_lambda, pade_model=pade_model,
             certificate_fn=certificate_fn)
-
-    @staticmethod
-    def _normalize_pade_args(n_rows: int, pade_lambda, pade_model: str | None):
-        """Validate optional 2D turnover parameters; return ``(mode, lam_vec)``."""
-        mode = None if pade_model is None else str(pade_model).strip().lower()
-        if mode in ("", "off", "none"):
-            mode = None
-        if mode is not None and mode not in ("pade_chi", "sheet_2d"):
-            raise ValueError(
-                "GATE slab_q0_pade_model_unknown: unsupported 2D turnover model "
-                f"{pade_model!r}; expected None, 'pade_chi', or 'sheet_2d'.")
-        if pade_lambda is None:
-            if mode is None:
-                return None, None
-            lam_vec = np.zeros(max(n_rows, 1), dtype=np.float64)
-        else:
-            lam_arr = np.asarray(pade_lambda, dtype=np.float64)
-            if lam_arr.ndim == 0:
-                lam_vec = np.full(max(n_rows, 1), float(lam_arr), dtype=np.float64)
-            elif lam_arr.ndim == 1 and int(lam_arr.shape[0]) == int(n_rows):
-                lam_vec = np.ascontiguousarray(lam_arr, dtype=np.float64)
-            else:
-                raise ValueError(
-                    f"GATE slab_q0_pade_lambda_shape: got shape {lam_arr.shape}, "
-                    f"expected scalar or ({n_rows},).")
-            if not np.all(np.isfinite(lam_vec)) or np.any(lam_vec < 0.0):
-                raise ValueError(
-                    "GATE slab_q0_pade_lambda_nonnegative: 2D Padé turnover "
-                    f"lambda must be finite and >= 0 bohr^2; got {lam_vec!r}.")
-            if mode is None:
-                mode = "pade_chi"
-        return mode, lam_vec
 
     def q0_average_screened(
         self, geometry: CoulombGeometry, kgrid, *,
         S_carts,
         extra_chi_rows=None,
-        pade_lambda=None,
-        pade_model: str | None = None,
         rule: str = Q0_RULE_EXACT,
         nsamples: int = 2**18,
         method: str = "sobol",
@@ -341,8 +294,6 @@ class Slab2D:
             base_kernel, geometry, tuple(int(s) for s in kgrid))
         S_list = [np.asarray(s, dtype=np.complex128) for s in S_carts]
         n_rows = len(S_list)
-        mode, lam_vec = self._normalize_pade_args(n_rows, pade_lambda, pade_model)
-        L_z = 2.0 * float(receipt.slab_zc)
         if n_rows > 0:
             S_arr = np.stack(S_list, axis=0)  # (Z, 3, 3)
             # Pack the symmetric quadratic form q^T S q into 6 monomials so
@@ -381,7 +332,6 @@ class Slab2D:
             else:
                 wcoul0_vec = np.zeros(n_rows, dtype=np.complex128)
                 wv_norm = wv / measure
-                w_norm = weight / measure
                 q_blk = max(512, min(8192, 65536 // max(n_rows, 1)))
                 for s in range(0, n_valid, q_blk):
                     e = min(s + q_blk, n_valid)
@@ -392,26 +342,10 @@ class Slab2D:
                         axis=1,
                     )
                     qSq = (Q6 @ S6_re) + 1j * (Q6 @ S6_im)
-                    if mode is None:
-                        qSq *= -v[s:e, None]
-                        qSq += 1.0
-                        np.reciprocal(qSq, out=qSq)
-                        wcoul0_vec += wv_norm[s:e] @ qSq
-                    elif mode == "pade_chi":
-                        qpar2 = qx * qx + qy * qy
-                        chi = qSq / (1.0 + qpar2[:, None] * lam_vec[None, :])
-                        chi *= -v[s:e, None]
-                        chi += 1.0
-                        np.reciprocal(chi, out=chi)
-                        wcoul0_vec += wv_norm[s:e] @ chi
-                    else:  # "sheet_2d"
-                        qpar2 = qx * qx + qy * qy
-                        qpar = np.sqrt(np.maximum(qpar2, 1.0e-300))
-                        chi2d = (L_z * qSq) / (1.0 + qpar2[:, None] * lam_vec[None, :])
-                        denom = 1.0 - (4.0 * np.pi / qpar[:, None]) * chi2d
-                        vb = v[s:e]
-                        wc_blk = ((vb * vb / L_z)[:, None]) * (chi2d / denom)
-                        wcoul0_vec += wv_norm[s:e].sum() + (w_norm[s:e] @ wc_blk)
+                    qSq *= -v[s:e, None]
+                    qSq += 1.0
+                    np.reciprocal(qSq, out=qSq)
+                    wcoul0_vec += wv_norm[s:e] @ qSq
             ladder.append((int(chunk.order), vc0, wcoul0_vec))
 
         vc0_mean = ladder[-1][1]
@@ -433,7 +367,6 @@ class Slab2D:
 
     def _q0_average_wigner_seitz(
         self, geometry: CoulombGeometry, kgrid, *, S_cart, epshead,
-        pade_lambda=None, pade_model: str | None = None,
         certificate_fn=None,
     ):
         """The production rule: the provider's exact WS/Duffy ladder.
@@ -453,9 +386,6 @@ class Slab2D:
             base_kernel, geometry, tuple(int(s) for s in kgrid))
         S2 = None if S_cart is None else np.asarray(
             S_cart, dtype=np.complex128)
-        mode, lam_vec = self._normalize_pade_args(1, pade_lambda, pade_model)
-        lam0 = 0.0 if lam_vec is None else float(lam_vec[0])
-        L_z = 2.0 * float(receipt.slab_zc)
         ladder = []
         for chunk in receipt.chunks:
             n_valid = int(chunk.physical_count)
@@ -476,18 +406,8 @@ class Slab2D:
             else:
                 qSq = np.einsum(
                     "qi,ij,qj->q", q_cart, S2, q_cart, optimize=True)
-                if mode is None:
-                    integrand = v / (1.0 - v * qSq)
-                elif mode == "pade_chi":
-                    qpar2 = q_cart[:, 0] ** 2 + q_cart[:, 1] ** 2
-                    chi = qSq / (1.0 + lam0 * qpar2)
-                    integrand = v / (1.0 - v * chi)
-                else:  # "sheet_2d"
-                    qpar2 = q_cart[:, 0] ** 2 + q_cart[:, 1] ** 2
-                    qpar = np.sqrt(np.maximum(qpar2, 1.0e-300))
-                    chi2d = (L_z * qSq) / (1.0 + lam0 * qpar2)
-                    integrand = v + (v * v / L_z) * (chi2d / (1.0 - (4.0 * np.pi / qpar) * chi2d))
-                wcoul0 = complex(np.sum(weight * integrand) / measure)
+                wcoul0 = complex(
+                    np.sum(weight * (v / (1.0 - v * qSq))) / measure)
             ladder.append((int(chunk.order), vc0, wcoul0))
         vc0_mean = ladder[-1][1]
         wcoul0 = ladder[-1][2]
