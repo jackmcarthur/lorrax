@@ -61,7 +61,7 @@ _GW_TOML_KEYS = frozenset({
     "nval", "ncond", "number_bands_protected",
     "sigma_omega_range",
     "broadening", "band_extrapolation", "head_correction",
-    "metal_head_model", "metal_drude_omega_p_ev", "metal_thomas_fermi_kappa_bohr",
+    "metal_head_model", "metal_drude_omega_p_ev", "metal_kappa_tf_bohr",
     "head_drude_gamma0_ev", "head_drude_gamma_width_ev",
     "smearing", "restart",
     "screening", "relativity", "bispinor_route",
@@ -840,7 +840,7 @@ def flatten_gw_bse_toml(
 
     for mk, unit_lbl in (
         ("metal_drude_omega_p_ev", "eV"),
-        ("metal_thomas_fermi_kappa_bohr", "bohr^-1"),
+        ("metal_kappa_tf_bohr", "bohr^-1"),
         ("head_drude_gamma_width_ev", "eV"),
     ):
         if mk in gw_tbl:

@@ -1361,7 +1361,7 @@ _DEFAULTS = {
     # Metals: optional deck override for effective static Thomas-Fermi screening wavevector
     # kappa_TF (bohr^-1, > 0), setting kappa_eff^2 = val^2 directly (bypassing the static
     # Schur fold on kappa_TF while keeping interband S_eff(0) intact).
-    "metal_thomas_fermi_kappa_bohr": None,
+    "metal_kappa_tf_bohr": None,
 
     # BSE fine-grid densification.  When set to "NX NY NZ" (or "NX,NY,NZ") and
     # DIFFERENT from the coarse restart/WFN grid, the GENERAL BSE init
@@ -2406,17 +2406,17 @@ def _input_head(
         if not (np.isfinite(_metal_omega_p) and _metal_omega_p > 0.0):
             raise ValueError(
                 f"GATE metal_drude_omega_p_ev: must be finite and > 0 eV, got {_raw_omega_p!r}")
-    _raw_kappa = params.get("metal_thomas_fermi_kappa_bohr")
+    _raw_kappa = params.get("metal_kappa_tf_bohr")
     if _raw_kappa in (None, ""):
         _metal_kappa = None
     else:
         if isinstance(_raw_kappa, bool):
             raise ValueError(
-                f"GATE metal_thomas_fermi_kappa_bohr: expected a positive number (bohr^-1), got {_raw_kappa!r}")
+                f"GATE metal_kappa_tf_bohr: expected a positive number (bohr^-1), got {_raw_kappa!r}")
         _metal_kappa = float(_raw_kappa)
         if not (np.isfinite(_metal_kappa) and _metal_kappa > 0.0):
             raise ValueError(
-                f"GATE metal_thomas_fermi_kappa_bohr: must be finite and > 0 bohr^-1, got {_raw_kappa!r}")
+                f"GATE metal_kappa_tf_bohr: must be finite and > 0 bohr^-1, got {_raw_kappa!r}")
     head = HeadConfig(
         correction=_head_correction,
         dense_file=str(params["head_dense_file"] or "").strip(),
@@ -2444,7 +2444,7 @@ def _input_head(
         ),
         metal_head_model=_metal_head_model,
         metal_drude_omega_p_ev=_metal_omega_p,
-        metal_thomas_fermi_kappa_bohr=_metal_kappa,
+        metal_kappa_tf_bohr=_metal_kappa,
     )
     return (head, _resolved_do_g0)
 
@@ -3411,7 +3411,7 @@ _SCALAR_HEAD_OVERRIDES: tuple[tuple[str, object], ...] = (
     ("whead_0freq = {}", lambda c: c.head.whead_0freq),
     ("whead_imfreq = {}", lambda c: c.head.whead_imfreq),
     ("metal_drude_omega_p_ev = {}", lambda c: getattr(c.head, "metal_drude_omega_p_ev", None)),
-    ("metal_thomas_fermi_kappa_bohr = {}", lambda c: getattr(c.head, "metal_thomas_fermi_kappa_bohr", None)),
+    ("metal_kappa_tf_bohr = {}", lambda c: getattr(c.head, "metal_kappa_tf_bohr", None)),
     ("mc_average_placement = {}", lambda c: (
         None if str(c.head.mc_average_placement) == "off"
         else c.head.mc_average_placement)),
@@ -3926,7 +3926,7 @@ class HeadConfig:
     screened_coulomb_cutoff: float | None = None
     metal_head_model: str = "drude"
     metal_drude_omega_p_ev: float | None = None
-    metal_thomas_fermi_kappa_bohr: float | None = None
+    metal_kappa_tf_bohr: float | None = None
 
     @property
     def analytic_q0_sphere(self) -> bool:
@@ -4713,9 +4713,9 @@ def validate_material_inputs(config, material_class):
             raise ValueError(
                 "GATE metal_head_override_insulator: metal_drude_omega_p_ev is metal-only, "
                 "but WFN occupations identify an insulator; remove the key.")
-        if getattr(config.head, "metal_thomas_fermi_kappa_bohr", None) is not None:
+        if getattr(config.head, "metal_kappa_tf_bohr", None) is not None:
             raise ValueError(
-                "GATE metal_head_override_insulator: metal_thomas_fermi_kappa_bohr is metal-only, "
+                "GATE metal_head_override_insulator: metal_kappa_tf_bohr is metal-only, "
                 "but WFN occupations identify an insulator; remove the key.")
         _mhm = str(getattr(config.head, "metal_head_model", "drude") or "drude").strip().lower()
         if _mhm != "drude":

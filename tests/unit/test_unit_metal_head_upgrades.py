@@ -117,7 +117,7 @@ def _head_cfg(
         bgw_vcoul_sym_wfn=None,
         metal_head_model=metal_head_model,
         metal_drude_omega_p_ev=omega_p_ev,
-        metal_thomas_fermi_kappa_bohr=kappa_bohr,
+        metal_kappa_tf_bohr=kappa_bohr,
     )
     return SimpleNamespace(
         head=head,
@@ -147,7 +147,7 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
         'smearing = 0.1\n'
         'metal_head_model = "lindhard"\n'
         'metal_drude_omega_p_ev = 6.05\n'
-        'metal_thomas_fermi_kappa_bohr = 0.78\n'
+        'metal_kappa_tf_bohr = 0.78\n'
         'head_drude_gamma0_ev = 0.05\n'
         'head_drude_gamma_width_ev = 0.5\n',
         encoding="utf-8",
@@ -155,7 +155,7 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
     cfg_toml = LorraxConfig.from_input_file(str(toml_deck), print_fn=lambda *_: None)
     assert cfg_toml.head.metal_head_model == "lindhard"
     assert cfg_toml.head.metal_drude_omega_p_ev == pytest.approx(6.05)
-    assert cfg_toml.head.metal_thomas_fermi_kappa_bohr == pytest.approx(0.78)
+    assert cfg_toml.head.metal_kappa_tf_bohr == pytest.approx(0.78)
     assert cfg_toml.head.drude_gamma0_ev == pytest.approx(0.05)
     assert cfg_toml.head.drude_gamma_width_ev == pytest.approx(0.5)
     validate_material_inputs(cfg_toml, "metal")
@@ -172,7 +172,7 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
         "occ_smearing_width_ry = 0.00735\n"
         "metal_head_model = lindhard\n"
         "metal_drude_omega_p_ev = 5.5\n"
-        "metal_thomas_fermi_kappa_bohr = 0.9\n"
+        "metal_kappa_tf_bohr = 0.9\n"
         "head_drude_gamma0_ev = 0.02\n"
         "head_drude_gamma_width_ev = 0.8\n",
         encoding="utf-8",
@@ -180,7 +180,7 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
     cfg_ini = LorraxConfig.from_input_file(str(ini_deck), print_fn=lambda *_: None)
     assert cfg_ini.head.metal_head_model == "lindhard"
     assert cfg_ini.head.metal_drude_omega_p_ev == pytest.approx(5.5)
-    assert cfg_ini.head.metal_thomas_fermi_kappa_bohr == pytest.approx(0.9)
+    assert cfg_ini.head.metal_kappa_tf_bohr == pytest.approx(0.9)
     assert cfg_ini.head.drude_gamma0_ev == pytest.approx(0.02)
     assert cfg_ini.head.drude_gamma_width_ev == pytest.approx(0.8)
 
@@ -191,9 +191,9 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
         ("metal_drude_omega_p_ev = nan", "toml_invalid_value"),
         ("metal_drude_omega_p_ev = inf", "toml_invalid_value"),
         ("metal_drude_omega_p_ev = true", "toml_invalid_value"),
-        ("metal_thomas_fermi_kappa_bohr = 0.0", "toml_invalid_value"),
-        ("metal_thomas_fermi_kappa_bohr = -0.5", "toml_invalid_value"),
-        ("metal_thomas_fermi_kappa_bohr = nan", "toml_invalid_value"),
+        ("metal_kappa_tf_bohr = 0.0", "toml_invalid_value"),
+        ("metal_kappa_tf_bohr = -0.5", "toml_invalid_value"),
+        ("metal_kappa_tf_bohr = nan", "toml_invalid_value"),
         ('metal_head_model = "invalid"', "toml_invalid_value"),
         ("head_drude_gamma0_ev = -0.1", "toml_invalid_value"),
         ("head_drude_gamma_width_ev = 0.0", "toml_invalid_value"),
@@ -211,8 +211,8 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
         ("metal_drude_omega_p_ev = -1.0", "GATE metal_drude_omega_p_ev"),
         ("metal_drude_omega_p_ev = 0.0", "GATE metal_drude_omega_p_ev"),
         ("metal_drude_omega_p_ev = nan", "GATE metal_drude_omega_p_ev"),
-        ("metal_thomas_fermi_kappa_bohr = -0.2", "GATE metal_thomas_fermi_kappa_bohr"),
-        ("metal_thomas_fermi_kappa_bohr = inf", "GATE metal_thomas_fermi_kappa_bohr"),
+        ("metal_kappa_tf_bohr = -0.2", "GATE metal_kappa_tf_bohr"),
+        ("metal_kappa_tf_bohr = inf", "GATE metal_kappa_tf_bohr"),
         ("metal_head_model = bogus", "GATE metal_head_model"),
     ):
         p = tmp_path / "bad.in"
@@ -227,7 +227,7 @@ def test_metal_head_keys_toml_and_ini_parsing_and_validation(tmp_path):
     # 1d. Insulator refusals in validate_material_inputs
     for key_line, match in (
         ("metal_drude_omega_p_ev = 6.0", "GATE metal_head_override_insulator"),
-        ("metal_thomas_fermi_kappa_bohr = 0.8", "GATE metal_head_override_insulator"),
+        ("metal_kappa_tf_bohr = 0.8", "GATE metal_head_override_insulator"),
         ('metal_head_model = "lindhard"', "GATE metal_head_model_insulator"),
     ):
         p = tmp_path / "ins.toml"
@@ -521,7 +521,7 @@ def test_metallic_method_q0_head_lines_width_and_overrides(tmp_path):
         if wp_ov is not None:
             raw.add("metal_drude_omega_p_ev")
         if kp_ov is not None:
-            raw.add("metal_thomas_fermi_kappa_bohr")
+            raw.add("metal_kappa_tf_bohr")
         if metal_head_model != "drude":
             raw.add("metal_head_model")
         return SimpleNamespace(
@@ -538,7 +538,7 @@ def test_metallic_method_q0_head_lines_width_and_overrides(tmp_path):
                 vhead=None, whead_0freq=None, whead_imfreq=None,
                 metal_head_model=metal_head_model,
                 metal_drude_omega_p_ev=wp_ov,
-                metal_thomas_fermi_kappa_bohr=kp_ov,
+                metal_kappa_tf_bohr=kp_ov,
                 drude_gamma0_ev=gamma0,
                 drude_gamma_width_ev=1.0,
             ),

@@ -303,7 +303,7 @@ def method_rows(config, *, material_class: str | None = None) -> list[tuple[str,
             overrides.append(f"{lbl}={float(val):.4g}")
     for attr, lbl, unit in (
         ("metal_drude_omega_p_ev", "\u03c9_p", " eV"),
-        ("metal_thomas_fermi_kappa_bohr", "\u03ba_TF", " bohr\u207b\u00b9"),
+        ("metal_kappa_tf_bohr", "\u03ba_TF", " bohr\u207b\u00b9"),
     ):
         val = getattr(config.head, attr, None)
         if val is not None:
@@ -520,7 +520,7 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
     if head is not None:
         m_model = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
         wp_ov = getattr(head, "metal_drude_omega_p_ev", None)
-        kp_ov = getattr(head, "metal_thomas_fermi_kappa_bohr", None)
+        kp_ov = getattr(head, "metal_kappa_tf_bohr", None)
         g0_ov = float(getattr(head, "drude_gamma0_ev", 0.0) or 0.0)
         if m_model != "drude" or "metal_head_model" in raw_keys:
             rows.append(ParameterRow("metal head model", m_model, src("metal_head_model")))
@@ -532,7 +532,7 @@ def parameter_rows(config, *, compact: bool = False) -> list[ParameterRow]:
         if kp_ov is not None:
             rows.append(ParameterRow(
                 "metal kappa_TF", f"{float(kp_ov):.4g} bohr^-1 (deck override)",
-                src("metal_thomas_fermi_kappa_bohr"),
+                src("metal_kappa_tf_bohr"),
             ))
         if g0_ov > 0.0:
             gw_ov = float(getattr(head, "drude_gamma_width_ev", 1.0) or 1.0)

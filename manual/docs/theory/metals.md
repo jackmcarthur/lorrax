@@ -64,7 +64,7 @@ All metallic head parameters are optional in `[gw]` of `lorrax.in` (and legacy I
 |---|---|---|---|
 | `metal_head_model` | `"drude"` | `"drude"` \| `"lindhard"` | Dynamic scalar/2c intraband head model (generalized Drude vs local-field-rescaled anisotropic Lindhard) |
 | `metal_drude_omega_p_ev` | unset | eV ($> 0$) | Overrides the Drude tensor with isotropic $D_{ab} = \frac{(\omega_p/\mathrm{Ry})^2}{8\pi}\delta_{ab}$ (and rescales velocity atoms) while keeping ab initio interband $S_{\mathrm{inter}}(z)$ and local-field wings intact |
-| `metal_thomas_fermi_kappa_bohr` | unset | $\mathrm{bohr}^{-1}$ ($> 0$) | Overrides the effective static screening wavevector to $\kappa_{\mathrm{eff}}^2 = \mathrm{val}^2\;\mathrm{bohr}^{-2}$ directly (bypassing the Schur fold on $\kappa_{\mathrm{TF}}$ while keeping folded interband $S_{\mathrm{eff}}(0)$ intact) |
+| `metal_kappa_tf_bohr` | unset | $\mathrm{bohr}^{-1}$ ($> 0$) | Overrides the effective static screening wavevector to $\kappa_{\mathrm{eff}}^2 = \mathrm{val}^2\;\mathrm{bohr}^{-2}$ directly (bypassing the Schur fold on $\kappa_{\mathrm{TF}}$ while keeping folded interband $S_{\mathrm{eff}}(0)$ intact) |
 | `head_drude_gamma0_ev` | `0.0` | eV ($\ge 0$) | Fermi-liquid memory damping scale $\gamma_0$ in $M(z) = \gamma_0(-iz)/(\Gamma - iz)$ (`0` = undamped) |
 | `head_drude_gamma_width_ev` | `1.0` | eV ($> 0$) | Crossover width $\Gamma$ of `head_drude_gamma0_ev` |
 

@@ -5316,7 +5316,7 @@ def _metal_override_values(config) -> tuple[float | None, float | None, str]:
     """Return ``(omega_p_override_ev, kappa_override_bohr, metal_head_model)``."""
     head = getattr(config, "head", None)
     wp_raw = getattr(head, "metal_drude_omega_p_ev", None)
-    kp_raw = getattr(head, "metal_thomas_fermi_kappa_bohr", None)
+    kp_raw = getattr(head, "metal_kappa_tf_bohr", None)
     wp_ov = None if wp_raw is None else float(wp_raw)
     kp_ov = None if kp_raw is None else float(kp_raw)
     model = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
@@ -6014,7 +6014,7 @@ def head_samples_from_s(
     remains finite and quadrature-converged.
 
     Optional deck overrides ``metal_drude_omega_p_ev`` (isotropic Drude plasma
-    frequency) and ``metal_thomas_fermi_kappa_bohr`` (effective static
+    frequency) and ``metal_kappa_tf_bohr`` (effective static
     Thomas-Fermi screening wavevector) are honored idempotently here as well as
     during head response assembly.
     """
