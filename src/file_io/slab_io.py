@@ -171,6 +171,15 @@ def _norm_group(group: str | None) -> str:
     return str(group).strip("/")
 
 
+_CLOSE_WRITE_HOOKS: list = []
+
+
+def register_close_write_hook(fn) -> None:
+    """Register a callback ``fn(path: str)`` invoked when a writable ``SlabIO`` closes."""
+    if fn not in _CLOSE_WRITE_HOOKS:
+        _CLOSE_WRITE_HOOKS.append(fn)
+
+
 def _qualify_h5_path(group: str, name: str) -> str:
     """Prefix ``name`` with ``group`` when non-empty; verbatim when ``group == ''``."""
     g = _norm_group(group)
@@ -592,8 +601,11 @@ class SlabIO:
                         _publish_metadata(self.path, attrs, ds_attrs, slabs)
         finally:
             if self.mode != "r":
-                from .onebody import invalidate_onebody_cache
-                invalidate_onebody_cache(self.path)
+                for _hook in tuple(_CLOSE_WRITE_HOOKS):
+                    try:
+                        _hook(self.path)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
             self._timing.finish(native)
 
     @timed("create_including_prior_write_wait")

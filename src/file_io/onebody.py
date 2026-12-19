@@ -127,6 +127,11 @@ def invalidate_onebody_cache(path=None) -> None:
         pass
 
 
+from .slab_io import register_close_write_hook as _register_slab_close_write_hook
+
+_register_slab_close_write_hook(invalidate_onebody_cache)
+
+
 def _normalize_component(component: str) -> str:
     comp = str(component).strip("/")
     if not comp:
