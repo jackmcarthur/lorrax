@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import mmap
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -216,6 +217,7 @@ def test_consolidated_model_h5_writer_exact_parity_and_tx_count(
     gather_calls: list[int] = []
     hash_batch_calls: list[int] = []
     nd_sharded_calls: list[str] = []
+    recorded_hashes: list = []
 
     orig_slab_init = slab_io.SlabIO.__init__
     orig_open_settled = ts.open_h5_settled
@@ -224,6 +226,7 @@ def test_consolidated_model_h5_writer_exact_parity_and_tx_count(
     orig_gather = ts._gather_k_rows_for_hash
     orig_hash_batch = ts._hash_factor_batch
     orig_nd_sharded = contig._ContigMultiDatasetWriter.write_nd_sharded
+    orig_record_inflight = ts._record_inflight_batch
 
     def _spy_slab_init(self, path, *, mode, **kw):
         slab_opens.append(str(mode))
@@ -253,6 +256,11 @@ def test_consolidated_model_h5_writer_exact_parity_and_tx_count(
         nd_sharded_calls.append(str(name))
         return orig_nd_sharded(self, name, *a, **kw)
 
+    def _spy_record_inflight(*a, **kw):
+        if kw.get("precomputed_row_hash") is not None:
+            recorded_hashes.append(kw["precomputed_row_hash"])
+        return orig_record_inflight(*a, **kw)
+
     monkeypatch.setattr(slab_io.SlabIO, "__init__", _spy_slab_init)
     monkeypatch.setattr(ts, "open_h5_settled", _spy_open_settled)
     monkeypatch.setattr(ts, "_read_header_once", _spy_read_hdr_once)
@@ -260,6 +268,7 @@ def test_consolidated_model_h5_writer_exact_parity_and_tx_count(
     monkeypatch.setattr(ts, "_gather_k_rows_for_hash", _spy_gather)
     monkeypatch.setattr(ts, "_hash_factor_batch", _spy_hash_batch)
     monkeypatch.setattr(contig._ContigMultiDatasetWriter, "write_nd_sharded", _spy_nd_sharded)
+    monkeypatch.setattr(ts, "_record_inflight_batch", _spy_record_inflight)
 
     model_path = tmp_path / f"model_{case_name}.h5"
     if multi_batch:
@@ -289,6 +298,14 @@ def test_consolidated_model_h5_writer_exact_parity_and_tx_count(
     assert gather_calls == [], f"hash-in-flight must not call _gather_k_rows_for_hash; got {gather_calls}"
     assert hash_batch_calls == [], f"hash-in-flight must not call _hash_factor_batch; got {hash_batch_calls}"
     assert nd_sharded_calls == [], f"extent >= written must stay in write_4d_face, not write_nd_sharded; got {nd_sharded_calls}"
+    # F2: in-flight row hashes MUST be strictly O(1) rank-local shards (< nmu * components)
+    assert recorded_hashes, "expected precomputed sharded in-flight row hashes"
+    px, py = int(mesh2x2.shape["x"]), int(mesh2x2.shape["y"])
+    want_r_loc = ((n_can // px) + py - 1) // py
+    for rh in recorded_hashes:
+        assert isinstance(rh, ts._ShardedRowHash)
+        assert rh.shape[1] == want_r_loc * components
+        assert rh.shape[1] < nmu * components
     assert any(
         os.path.abspath(p) == os.path.abspath(str(model_path)) and int(kw.get("expected_bytes", 0)) > 0
         for p, kw in prestripe_calls
@@ -406,49 +423,260 @@ def test_contig_trailing_evict_gated_by_page_cache_pressure(mesh2x2, tmp_path, m
     assert len(kicks) == 3 and len(evicts) == 3, f"expected 3 kicks/evicts under pressure; got {len(kicks)}/{len(evicts)}"
 
 
+def test_f1_bounded_page_cache_eviction_and_direct_io_floor(mesh2x2, tmp_path, monkeypatch):
+    """F1: TTL=0.1s, unconditional kicks, 256 MiB dirty cap, disjoint extent flush, O_DIRECT >= 256 MiB."""
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from file_io import _rank_local_scratch as rls, _slab_io_contig as contig, _slab_io_rank as srank
+    from file_io.slab_io import SlabIO
+
+    assert rls._PAGE_CACHE_PRESSURE_TTL_S == 0.1
+
+    # (a) RankLocalScratchFile: unconditional kick even with pressure=False, cap-triggered
+    #     full-span eviction + reset, and zero orphans on False -> True transition.
+    kicks: list[tuple[int, int]] = []
+    evicts: list[tuple[int, int]] = []
+    monkeypatch.setattr(rls, "sync_file_range_kick", lambda fd, off, nb: (kicks.append((int(off), int(nb))) or True))
+    monkeypatch.setattr(rls, "evict_written_range", lambda fd, off, nb: evicts.append((int(off), int(nb))))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rls, "_should_evict_page_cache", lambda **kw: False)
+        mp.setattr(rls, "_UNEVICTED_DIRTY_CAP_BYTES", 8192)
+        sc = rls.RankLocalScratchFile(
+            scratch_dir=str(tmp_path), tag="f1_cap", total_bytes=16384, max_stage_bytes=16384,
+        )
+        try:
+            blk = np.ones(512, dtype=np.float64)  # 4096 B
+            sc.write_sync(blk, 0)
+            assert kicks == [(0, 4096)]
+            assert evicts == []
+            assert sc._dirty_span == (0, 4096) and sc._unevicted_bytes == 4096
+
+            sc.write_sync(blk, 4096)
+            assert kicks == [(0, 4096), (4096, 4096)]
+            assert evicts == [(0, 8192)]
+            assert sc._dirty_span is None and sc._unevicted_bytes == 0
+
+            # False -> True transition must evict accumulated prior span (zero orphans)
+            sc.write_sync(blk, 0)
+            assert evicts == [(0, 8192)]
+            mp.setattr(rls, "_should_evict_page_cache", lambda **kw: True)
+            sc.write_sync(blk, 4096)
+            assert evicts == [(0, 8192), (0, 4096)]
+            sc.flush()
+            assert evicts == [(0, 8192), (0, 4096), (4096, 4096)]
+        finally:
+            sc.close()
+
+    # (b) _ContigMultiDatasetWriter: cap-triggered eviction when pressure=False +
+    #     disjoint extent flushing (never spanning foreign-rank gaps) + DONTNEED >= cap.
+    rng = np.random.default_rng(40310)
+    arr_np = (rng.standard_normal((3, 8, 1, 4)) + 1j * rng.standard_normal((3, 8, 1, 4))).astype(np.complex128)
+    arr_dev = device_put_process_local(arr_np, NamedSharding(mesh2x2, P(None, "x", None, "y")))
+    c_kicks: list[tuple[int, int]] = []
+    c_evicts: list[tuple[int, int]] = []
+    c_flushes: list[tuple[int, int]] = []
+    c_dontneeds: list[tuple[int, int]] = []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(contig, "_should_evict_page_cache", lambda **kw: False)
+        mp.setattr(contig, "_UNEVICTED_DIRTY_CAP_BYTES", 1024)
+        mp.setattr(contig, "sync_file_range_kick", lambda fd, off, nb: (c_kicks.append((int(off), int(nb))) or True))
+        mp.setattr(contig, "evict_written_range", lambda fd, off, nb: c_evicts.append((int(off), int(nb))))
+        mp.setattr(contig, "sync_file_range_flush", lambda fd, off, nb: c_flushes.append((int(off), int(nb))))
+        mp.setattr(contig, "_dispatch_fadvise_dontneed", lambda fd, off, nb: c_dontneeds.append((int(off), int(nb))))
+        p_cap = tmp_path / "f1_contig_cap.h5"
+        cw = SlabIO.open_contig_writer(
+            p_cap, {"factor": (arr_np.shape, np.complex128)},
+            mesh=mesh2x2, mode="w", expected_bytes=arr_np.nbytes, commit_on_close=False,
+        )
+        cw.write_4d_face("factor", arr_dev, offset=(0, 0, 0, 0))
+        # Slices 0+1 (1024 B >= cap) already evicted mid-write; slice 2 remains until multi-node close
+        mp.setattr(collectives, "process_count", lambda: 2)
+        cw.close(fsync=True, agree_errors=False, commit=False)
+        assert len(c_kicks) == 3
+        assert len(c_evicts) == 1 and c_evicts[0][1] == 1024
+        assert len(c_flushes) == 1 and c_flushes[0][1] == 512
+        assert len(c_dontneeds) == 1 and c_dontneeds[0][1] == 512
+
+    # Disjoint written extents flush individually (no whole-file [0, 50 GB) span flush!)
+    c_flushes.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(contig, "_should_evict_page_cache", lambda **kw: False)
+        mp.setattr(contig, "_UNEVICTED_DIRTY_CAP_BYTES", 256 << 20)
+        mp.setattr(contig, "sync_file_range_kick", lambda fd, off, nb: True)
+        mp.setattr(contig, "sync_file_range_flush", lambda fd, off, nb: c_flushes.append((int(off), int(nb))))
+        p_ext = tmp_path / "f1_disjoint_ext.h5"
+        cw_e = SlabIO.open_contig_writer(
+            p_ext, {"factor": (arr_np.shape, np.complex128)},
+            mesh=mesh2x2, mode="w", expected_bytes=arr_np.nbytes, commit_on_close=False,
+        )
+        try:
+            cw_e._trailing_evict_range(cw_e._fd, 0, 128)
+            cw_e._trailing_evict_range(cw_e._fd, 1 << 20, 128)
+            cw_e._flush_trailing_eviction(flush_dirty_for_commit=True)
+            assert c_flushes == [(0, 128), (1 << 20, 128)]
+        finally:
+            cw_e.close(fsync=False, agree_errors=False, commit=False)
+
+    # (c) StreamedBank(kind="file") / _Store keeps direct=True for total_bytes >= 256 MiB
+    #     even when _should_evict_page_cache() is False.
+    seen_direct: list[tuple[int, bool]] = []
+    orig_rls_init = rls.RankLocalScratchFile.__init__
+
+    def _spy_rls_init(self, *a, **kw):
+        seen_direct.append((int(kw.get("total_bytes", 0)), bool(kw.get("direct", False))))
+        return orig_rls_init(self, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(srank, "_should_evict_page_cache", lambda **kw: False)
+        mp.setattr(srank, "_UNEVICTED_DIRTY_CAP_BYTES", 4096)
+        mp.setattr(rls.RankLocalScratchFile, "__init__", _spy_rls_init)
+        st_small = srank._Store(tmp_path / "f1_small_file", 2048, "file")
+        st_large = srank._Store(tmp_path / "f1_large_file", 4096, "file")
+        try:
+            assert seen_direct == [(2048, False), (4096, True)]
+        finally:
+            st_small.close()
+            st_large.close()
+
+
+def test_f2_sharded_inflight_hash_nondiv_bloc_and_cache_hook_cleanup(mesh2x2, monkeypatch):
+    """F2: O(1) sharded hash handles b_loc % py != 0 + chunked gather, and stage hook clears _INFLIGHT_DIGEST_BATCHES."""
+    from file_io import _slab_io_contig as contig, tangential_store as ts
+
+    rng = np.random.default_rng(40311)
+    n_q, nmu, n_can, comp, extent = 5, 9, 10, 3, 4  # b_loc=5, r_loc=3 (py*r_loc=6 > b_loc=5!)
+    fac = (rng.standard_normal((n_q, nmu, comp, extent)) + 1j * rng.standard_normal((n_q, nmu, comp, extent))).astype(np.complex128)
+    poles = np.sort(rng.uniform(0.2, 2.5, size=(n_q, extent)), axis=-1).astype(np.float64)
+    hdr = {
+        "n_q_irr": n_q, "n_mu_logical": nmu, "Kmax": extent, "K": [extent] * n_q,
+        "factor_components": comp, "identity": {"test": "f2_nondiv_bloc"},
+    }
+    expected_sha = _reference_sha256(hdr, fac, poles)
+
+    layout = contig._device_4d_band_blocks(mesh2x2, n_can)
+    assert layout is not None
+    b_loc, r_loc, dev_blocks = layout
+    assert b_loc == 5 and r_loc == 3
+
+    batches = {}
+    for lo, hi in ((0, 2), (2, n_q)):
+        rh, on_buf = ts._make_inflight_row_hasher(hi - lo, nmu, comp, extent, mesh=mesh2x2, n_can=n_can)
+        assert isinstance(rh, ts._ShardedRowHash)
+        assert rh.shape == (hi - lo, r_loc * comp, 32)
+        assert rh.shape[1] < nmu * comp
+        for ik in range(hi - lo):
+            dev_bufs = []
+            for _dev, _ix, _iy, _loc_b0, glob_b0, loc_take in dev_blocks:
+                n_valid = max(0, min(glob_b0 + loc_take, nmu) - glob_b0)
+                buf = np.ascontiguousarray(fac[lo + ik, glob_b0 : glob_b0 + n_valid], dtype=np.complex128)
+                dev_bufs.append((glob_b0, n_valid, buf))
+            on_buf(ik, dev_bufs)
+        batches[lo] = (hi, rh, np.ascontiguousarray(poles[lo:hi], dtype="<f8"))
+
+    # Force small multi-chunk all_gather (< 64 MiB path)
+    with monkeypatch.context() as mp:
+        mp.setattr(ts, "_GATHER_HASH_STRIP_BYTES", 1024)
+        got_sha = ts._finish_inflight_digest(hdr, batches, mesh2x2)
+    assert got_sha == expected_sha
+
+    # Stage-boundary cache hook MUST clear BOTH _FINALIZED_DIGESTS and _INFLIGHT_DIGEST_BATCHES
+    hooks: dict[str, object] = {}
+    fake_rt = SimpleNamespace(register_stage_cache_hook=lambda name, fn: hooks.__setitem__(name, fn))
+    ts._FINALIZED_DIGESTS[("f2_fake", 1, 2, 3)] = "deadbeef"
+    ts._INFLIGHT_DIGEST_BATCHES["/f2/leaked_model.h5"] = {"extent": 4, "batches": {}}
+    try:
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "runtime", fake_rt)
+            mp.setattr(ts, "_TANGENTIAL_CACHE_HOOK_REGISTERED", False)
+            ts._maybe_register_tangential_cache_hook()
+        assert "file_io.tangential_store_digests_cache" in hooks
+        hooks["file_io.tangential_store_digests_cache"]()
+        assert ("f2_fake", 1, 2, 3) not in ts._FINALIZED_DIGESTS
+        assert "/f2/leaked_model.h5" not in ts._INFLIGHT_DIGEST_BATCHES
+    finally:
+        ts._FINALIZED_DIGESTS.pop(("f2_fake", 1, 2, 3), None)
+        ts._INFLIGHT_DIGEST_BATCHES.pop("/f2/leaked_model.h5", None)
+
+
 # ---------------------------------------------------------------------------
 # 3. StreamedBank(kind="host"): MADV_HUGEPAGE safety & direct D2H put parity
 # ---------------------------------------------------------------------------
 
 
 def test_streamed_bank_host_hugepage_and_direct_put_parity(mesh2x2, tmp_path, monkeypatch):
-    """StreamedBank(kind='host') sets MADV_HUGEPAGE safely, skips 64 MiB _piece storms, and keeps bit-exact parity."""
+    """StreamedBank(kind='host') gates THP cleanly (F5), caps D2H at 128 MiB & skips unselected rows (F3)."""
     from common.collectives import device_put_process_local
-    from file_io import _slab_io_rank as srank
+    from file_io import _slab_io_contig as contig, _slab_io_rank as srank
 
-    # (a) _Store(kind="host") calls madvise(MADV_HUGEPAGE) on Linux & handles narrow OSError cleanly
-    st = srank._Store(tmp_path / "hp_ok", 1 << 20, "host")
+    assert srank._HOST_DIRECT_CAP_BYTES == (128 << 20)
+    assert srank._HUGEPAGE_MIN_BYTES == (64 << 20)
+    assert srank._HUGEPAGE_MIN_RECORD_BYTES == (2 << 20)
+
+    # (a) F5: _Store(kind="host") gates MADV_HUGEPAGE on >= 64 MiB total, >= 2 MiB record,
+    #     and LORRAX_HOST_HUGEPAGE != 0/off/false/no, while handling narrow OSError cleanly.
+    st_small = srank._Store(tmp_path / "hp_small", 1 << 20, "host")
     try:
-        if hasattr(mmap, "MADV_HUGEPAGE") and hasattr(st.host, "madvise"):
-            assert st.hugepage_advised is True
+        assert st_small.hugepage_advised is False
     finally:
-        st.close()
+        st_small.close()
 
     if hasattr(mmap, "MADV_HUGEPAGE"):
-        calls: list[int] = []
-
-        class _FakeMmap:
-            def __init__(self, n: int):
-                self._buf = bytearray(n)
-                self.closed = False
-
-            def __buffer__(self, flags):
-                return memoryview(self._buf)
-
-            def madvise(self, opt: int, *_a):
-                calls.append(int(opt))
-                raise OSError("EAGAIN simulated THP failure")
-
-            def close(self):
-                self.closed = True
-
         with monkeypatch.context() as mp:
-            mp.setattr(srank, "_aligned", lambda n, *, populate=True: _FakeMmap(max(int(n), 4096)))
-            st_err = srank._Store(tmp_path / "hp_err", 8192, "host")
+            mp.setattr(srank, "_HUGEPAGE_MIN_BYTES", 16384)
+            mp.setattr(srank, "_HUGEPAGE_MIN_RECORD_BYTES", 4096)
+            mp.delenv("LORRAX_HOST_HUGEPAGE", raising=False)
+
+            # Small record_bytes (< record floor) must NOT advise THP even when total >= min_bytes
+            st_tiny_rec = srank._Store(tmp_path / "hp_tiny_rec", 16384, "host", record_bytes=2048)
             try:
-                assert calls == [int(mmap.MADV_HUGEPAGE)]
+                assert st_tiny_rec.hugepage_advised is False
+            finally:
+                st_tiny_rec.close()
+
+            # Qualifying total + record_bytes advises THP on Linux
+            st_ok = srank._Store(tmp_path / "hp_ok", 16384, "host", record_bytes=4096)
+            try:
+                if sys.platform == "linux" and hasattr(st_ok.host, "madvise"):
+                    assert st_ok.hugepage_advised is True
+            finally:
+                st_ok.close()
+
+            # LORRAX_HOST_HUGEPAGE=0 disables THP even for qualifying sizes
+            mp.setenv("LORRAX_HOST_HUGEPAGE", "0")
+            st_off = srank._Store(tmp_path / "hp_off", 16384, "host", record_bytes=4096)
+            try:
+                assert st_off.hugepage_advised is False
+            finally:
+                st_off.close()
+            mp.delenv("LORRAX_HOST_HUGEPAGE", raising=False)
+
+            # Narrow OSError on madvise falls back cleanly
+            calls: list[int] = []
+
+            class _FakeMmap:
+                def __init__(self, n: int):
+                    self._buf = bytearray(n)
+                    self.closed = False
+
+                def __buffer__(self, flags):
+                    return memoryview(self._buf)
+
+                def madvise(self, opt: int, *_a):
+                    calls.append(int(opt))
+                    raise OSError("EAGAIN simulated THP failure")
+
+                def close(self):
+                    self.closed = True
+
+            mp.setattr(srank, "_aligned", lambda n, *, populate=True: _FakeMmap(max(int(n), 4096)))
+            st_err = srank._Store(tmp_path / "hp_err", 16384, "host", record_bytes=4096)
+            try:
+                if sys.platform == "linux":
+                    assert calls == [int(mmap.MADV_HUGEPAGE)]
                 assert st_err.hugepage_advised is False
-                assert st_err.view is not None and len(st_err.view) == 8192
+                assert st_err.view is not None and len(st_err.view) == 16384
             finally:
                 st_err.close()
 
@@ -500,8 +728,36 @@ def test_streamed_bank_host_hugepage_and_direct_put_parity(mesh2x2, tmp_path, mo
                 np.testing.assert_array_equal(np.asarray(jax.device_get(got_all)), expected_reordered)
                 got_q = list(bank.reader([(1, 4, (1, 3))]))[0]
                 np.testing.assert_array_equal(np.asarray(jax.device_get(got_q)), expected_reordered[1:4, 1:3])
-                # MADV_DONTNEED slab release works cleanly on THP-advised host stores
+                # MADV_DONTNEED slab release works cleanly on host stores
                 bank.release_slab(runs=[(0, n_out)])
+
+    # (c) F3: In the > cap strip path, unselected carry rows are skipped BEFORE device slice & D2H.
+    segs_skip = ((2, 2, ((0, 0, 0, 0, 2, 2),)),)
+    carry_np = (rng.standard_normal((5, nq, 4, 4)) + 1j * rng.standard_normal((5, nq, 4, 4))).astype(np.complex128)
+    carry_dev = device_put_process_local(carry_np, sh)
+    raw_row_bytes = 16 * nq * 2 * 2  # 1 row per local shard
+    detach_calls: list[tuple[int, ...]] = []
+    orig_detach = contig.detach_host_array
+
+    def _spy_detach(arr, *a, **kw):
+        detach_calls.append(tuple(int(s) for s in arr.shape))
+        return orig_detach(arr, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(srank, "_HOST_DIRECT_CAP_BYTES", raw_row_bytes)
+        mp.setattr(contig, "detach_host_array", _spy_detach)
+        with srank.StreamedBank(
+            mesh2x2, root=tmp_path, label="skip_unselected", kind="host",
+            n_out=2, q=nq, segments=segs_skip, tile=(2, 2),
+        ) as bank_s:
+            bank_s.put(0, carry_dev, [(0, 0), (4, 1)])
+            bank_s.commit()
+            got_skip = list(bank_s.reader([(0, 2)]))[0]
+            np.testing.assert_array_equal(np.asarray(jax.device_get(got_skip)), carry_np[[0, 4]])
+    # Only 2 active carry rows x 4 local devices = 8 strip D2H calls (NOT 5 x 4 = 20!)
+    assert len(detach_calls) == 2 * len(mesh2x2.local_devices), (
+        f"expected unselected rows skipped before D2H; got {len(detach_calls)} detach calls"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -636,21 +892,26 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
         header = ts.initialize_tangential_bank(
             bank, meta=meta, tables=tables, recipe=recipe, identity=ident, mesh_xy=mesh2x2,
         )
+        # F4: initialize_tangential_bank passes path.carrier to line_panel_geometry
+        assert header["line_panels"]["rows"]["charge"] == basis.n_packed
         rng = np.random.default_rng(40304)
         npk = basis.n_packed
         mask_2d = basis.active_mask[:, None] & basis.active_mask[None, :]
         mask_1d = basis.active_mask[:, None]
 
-        wc_np = ((rng.standard_normal((nq, 2, npk, npk)) + 1j * rng.standard_normal((nq, 2, npk, npk))) * mask_2d).astype(np.complex128)
+        # Seed inactive pad slots with non-zero sentinels to verify per-slice masking zeros them!
+        wc_clean = ((rng.standard_normal((nq, 2, npk, npk)) + 1j * rng.standard_normal((nq, 2, npk, npk))) * mask_2d).astype(np.complex128)
+        wc_dirty = np.where(mask_2d, wc_clean, 999.0 + 1j)
         dwc_np = ((rng.standard_normal((nq, 2, npk, npk)) + 1j * rng.standard_normal((nq, 2, npk, npk))) * mask_2d).astype(np.complex128)
         m1_np = ((rng.standard_normal((nq, npk, npk)) + 1j * rng.standard_normal((nq, npk, npk))) * mask_2d).astype(np.complex128)
         m3_np = ((rng.standard_normal((nq, npk, npk)) + 1j * rng.standard_normal((nq, npk, npk))) * mask_2d).astype(np.complex128)
         n_line_fields = len(header["line_panels"]["fields"])
         line_w = 4
-        line_np = (
+        line_clean = (
             (rng.standard_normal((nq, n_line_fields, npk, line_w)) + 1j * rng.standard_normal((nq, n_line_fields, npk, line_w)))
             * mask_1d
         ).astype(np.complex128)
+        line_dirty = np.where(mask_1d, line_clean, -777.0)
 
         sh4 = NamedSharding(mesh2x2, P(None, None, "x", "y"))
         sh3 = NamedSharding(mesh2x2, P(None, "x", "y"))
@@ -662,6 +923,8 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
 
         for meth in ("unpack_operator", "pack_operator", "unpack_axis", "pack_axis"):
             monkeypatch.setattr(PackedCentroidBasis, meth, _forbid(meth))
+        # F4: host-tier 4D masking must fuse per k-slice inside _tier_tiles (0 full-4D _resident_mask_2d clones!)
+        monkeypatch.setattr(ts, "_resident_mask_2d", _forbid("_resident_mask_2d"))
 
         with ts.tangential_bank_writer(
             bank, meta=meta, expected_identity=ident, mesh_xy=mesh2x2, omit_held=True,
@@ -669,13 +932,13 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
             write(
                 q_span=(0, nq),
                 sample_span=(0, 2),
-                Wc=device_put_process_local(wc_np, sh4),
+                Wc=device_put_process_local(wc_dirty, sh4),
                 dWc_ds=device_put_process_local(dwc_np, sh4),
                 M1=device_put_process_local(m1_np, sh3),
                 M3=device_put_process_local(m3_np, sh3),
                 line=dict(
                     sample=2,
-                    panels={"charge": device_put_process_local(line_np, sh4)},
+                    panels={"charge": device_put_process_local(line_dirty, sh4)},
                     counts={"charge": np.full((nq,), line_w, dtype=np.int64)},
                 ),
             )
@@ -683,12 +946,37 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
 
         assert {"Wc", "dWc_ds", "M1", "M3", ts.line_panel_name("charge", 2)} <= bank._packed_fields
 
+        # F4: _dense_plan & _line_panel_plan price 1x local temporary for already_packed + layout="batch"
+        _, dense_batch_entries = ts._dense_plan(
+            bank, (0, nq), meta=meta, header=header, sample_span=None, sample_ids=None,
+            fields=("M1",), q_ids=None, partition_spec=P(("x", "y"), None, None), sector=None,
+        )
+        arg_b, out_b, tmp_b = dense_batch_entries[0][2][0][1]
+        assert tmp_b == arg_b and tmp_b > 0
+        _, dense_face_entries = ts._dense_plan(
+            bank, (0, nq), meta=meta, header=header, sample_span=None, sample_ids=None,
+            fields=("M1",), q_ids=None, partition_spec=None, sector=None,
+        )
+        assert dense_face_entries[0][2][0][1][2] == 0
+
+        _, line_batch_entry = ts._line_panel_plan(
+            bank, (0, nq), meta=meta, header=header, family="charge", sample=2, cross=False,
+            q_ids=None, partition_spec=P(("x", "y"), None, None, None),
+        )
+        l_arg, _l_out, l_tmp = line_batch_entry[2][0][1]
+        assert l_tmp == l_arg and l_tmp > 0
+        _, line_face_entry = ts._line_panel_plan(
+            bank, (0, nq), meta=meta, header=header, family="charge", sample=2, cross=False,
+            q_ids=None, partition_spec=None,
+        )
+        assert line_face_entry[2][0][1][2] == 0
+
         with ts.RoundReader(bank, mesh_xy=mesh2x2) as rr:
             with rr.phase() as bio:
                 got_face = ts.read_tangential_bank(
                     bio, (0, nq), meta=meta, header=header, sample_span=(0, 2), fields=("Wc", "dWc_ds"),
                 )
-                np.testing.assert_array_equal(np.asarray(jax.device_get(got_face["Wc"])), wc_np)
+                np.testing.assert_array_equal(np.asarray(jax.device_get(got_face["Wc"])), wc_clean)
                 np.testing.assert_array_equal(np.asarray(jax.device_get(got_face["dWc_ds"])), dwc_np)
 
                 got_batch = ts.read_tangential_bank(
@@ -702,7 +990,107 @@ def test_bank_residence_packed_carrier_and_zero_conversion_when_n_packed_gt_n_ca
                     bio, (0, nq), meta=meta, header=header, family="charge", sample=2,
                     partition_spec=P(("x", "y"), None, None, None),
                 )
-                np.testing.assert_array_equal(np.asarray(jax.device_get(got_line)), line_np)
+                np.testing.assert_array_equal(np.asarray(jax.device_get(got_line)), line_clean)
                 np.testing.assert_array_equal(got_counts, np.full((nq,), line_w, dtype=np.int64))
     finally:
         bank.release()
+
+
+def test_f4_bank_residence_no_ledger_leak_honest_hr_and_f6_early_delete(
+    mesh2x2, tmp_path, monkeypatch,
+):
+    """F4: _bank_residence never leaks ledger/memory.book on fallback; honest hr in response_bank_residence; F6 early canonical.delete()."""
+    from common import gpu_utils
+    from common.collectives import device_put_process_local
+    from file_io import _slab_io_contig as contig, tangential_store as ts
+    from gw import _bank_quadrature as bq, tangential_screening as tscr
+    from gw.tangential_recipe import CapacityLedger
+    from lxkit import memory
+
+    # (a) F4: _bank_residence fallback when execution != without leaves ledger & memory.book clean
+    n_q, nmu, n_can = 4, 8, 8
+    meta, tables, recipe, ident = _make_model_env(
+        mesh2x2, n_q=n_q, nmu=nmu, n_can=n_can, components=1,
+    )
+    ledger = CapacityLedger(meta, mesh_xy=mesh2x2, device_budget_bytes=8 << 30)
+    ledger.live_stages = ()
+    meta.tangential_capacity = ledger
+    meta.tangential_recipe = recipe
+    sym = SimpleNamespace(trs_allowed=True, q_irr_full_idx=np.arange(n_q, dtype=np.int64))
+    cfg = SimpleNamespace(backend=SimpleNamespace(), debug=SimpleNamespace(write_w=False))
+
+    book_calls: list[object] = []
+    orig_book = memory.book
+    monkeypatch.setattr(memory, "book", lambda *a, **kw: (book_calls.append(a), orig_book(*a, **kw))[1])
+
+    def _route_flips(*_a, upstream=(), **_kw):
+        if upstream:
+            probed = ledger.preview(
+                resident_bytes_per_rank=0, workspace_bytes_per_rank=0, concurrent_with=upstream,
+            )
+            assert probed["aggregate_bytes_per_rank"] == (16 << 20)
+        return ("face" if upstream else "local", {}, None, 0, ())
+
+    with patch("gw.tangential_directions.line_width_bounds", return_value={}), \
+         patch("gw.tangential_constructor.constructor_route", side_effect=_route_flips), \
+         patch("file_io.tangential_store.tangential_bank_payload_bytes", return_value=16 << 20):
+        payload_fb, rec_fb = tscr._bank_residence(
+            meta, cfg, mesh_xy=mesh2x2, sym=sym, root=tmp_path, label="no_leak", photon=None,
+        )
+        try:
+            assert rec_fb["residence"] in ("host", "rank_file")
+            assert rec_fb["residence_bytes_per_rank"] == (16 << 20)
+            assert ledger.entries == [], f"fallback leaked ledger entries: {ledger.entries}"
+            assert "bank_resident.no_leak" not in ledger._accepted
+            assert book_calls == [], f"fallback leaked memory.book calls: {book_calls}"
+        finally:
+            if payload_fb is not None:
+                payload_fb.release()
+
+    # (b) F4: response_bank_residence subtracts hr honestly (no obsolete +0.9*hr add-back)
+    gib = 1 << 30
+    with monkeypatch.context() as mp:
+        mp.setattr(gpu_utils, "host_bytes_per_process", lambda fraction=0.9: 100 * gib)
+        mp.setattr(memory, "room", lambda *, bucketed=True: 100 * gib)
+        res_h, rec_h = bq.response_bank_residence(
+            SimpleNamespace(), segments=((), (2, 2), None),
+            n_samples=10, carry_per_sample=gib, group_size=2, host_reserved=40 * gib,
+        )
+        assert res_h == "host"
+        assert rec_h["half_host_budget_bytes_per_rank"] == 30 * gib
+        res_f, rec_f = bq.response_bank_residence(
+            SimpleNamespace(), segments=((), (2, 2), None),
+            n_samples=1, carry_per_sample=gib, group_size=0, host_reserved=120 * gib,
+        )
+        assert res_f == "file"
+        assert rec_f["half_host_budget_bytes_per_rank"] == 0
+
+    # (c) F6: direct write_tangential_model deletes unpacked canonical temp BEFORE cw.__exit__
+    rng = np.random.default_rng(40312)
+    extent = 4
+    fac_np = (rng.standard_normal((n_q, n_can, 1, extent)) + 1j * rng.standard_normal((n_q, n_can, 1, extent))).astype(np.complex128)
+    poles_np = np.sort(rng.uniform(0.2, 2.0, size=(n_q, extent)), axis=-1).astype(np.float64)
+    active_k = np.full((n_q,), extent, dtype=np.int64)
+    fac_dev = device_put_process_local(fac_np, NamedSharding(mesh2x2, P(None, "x", None, "y")))
+    poles_dev = device_put_process_local(poles_np, NamedSharding(mesh2x2, P()))
+
+    unpacked_refs: list = []
+    deleted_before_close: list[bool] = []
+    meta.mu_basis.unpack_axis = lambda arr, _ax: (
+        unpacked_refs.append(arr + np.complex128(0.0)), unpacked_refs[-1],
+    )[1]
+    orig_close = contig._ContigMultiDatasetWriter.close
+
+    def _spy_close(self, *a, **kw):
+        if unpacked_refs:
+            deleted_before_close.append(bool(unpacked_refs[-1].is_deleted()))
+        return orig_close(self, *a, **kw)
+
+    monkeypatch.setattr(contig._ContigMultiDatasetWriter, "close", _spy_close)
+    ts.write_tangential_model(
+        tmp_path / "f6_early_del.h5", fac_dev, poles_dev, active_k,
+        q_span=(0, n_q), meta=meta, tables=tables, recipe=recipe,
+        receipts={"identity": ident, "batch": 0},
+    )
+    assert deleted_before_close == [True], f"canonical temp must be deleted before cw.close(); got {deleted_before_close}"
+    assert not fac_dev.is_deleted(), "caller-owned input factor b must NOT be deleted"

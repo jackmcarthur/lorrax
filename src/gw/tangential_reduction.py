@@ -404,6 +404,83 @@ def _agree_max_int32(val, mesh):
     return _get_agree_max_int32_fn(mesh)(val)
 
 
+_FACE_IDENTITY_CACHE: dict[tuple[object, int], object] = {}
+_FACE_DEFECT_NORMS_CACHE: dict[tuple[object, int], object] = {}
+
+
+def _get_face_identity_fn(mesh, side: int):
+    key = (mesh, int(side))
+    fn = _FACE_IDENTITY_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r_loc, c_loc = int(side) // px, int(side) // py
+
+    def _eye_loc(ref_loc):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
+        eye_tile = (rows[:, None] == cols[None, :]).astype(ref_loc.dtype)
+        return jnp.broadcast_to(eye_tile[None, :, :], ref_loc.shape)
+
+    fn = jax.jit(
+        shard_map(
+            _eye_loc, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh, P(None, "x", "y")),
+    )
+    _FACE_IDENTITY_CACHE[key] = fn
+    return fn
+
+
+def _get_face_defect_norms_fn(mesh, side: int):
+    key = (mesh, int(side))
+    fn = _FACE_DEFECT_NORMS_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    r_loc, c_loc = int(side) // px, int(side) // py
+    rep = NamedSharding(mesh, P())
+
+    def _local_norms(m_loc):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        rows = ix * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+        cols = iy * c_loc + jnp.arange(c_loc, dtype=jnp.int32)
+        on_diag = rows[:, None] == cols[None, :]
+        e_loc = jnp.where(
+            on_diag[None, :, :],
+            jnp.asarray(1.0, dtype=m_loc.dtype) - m_loc,
+            -m_loc,
+        )
+        abs_e = jnp.abs(e_loc)
+        row_sum = ordered_psum(jnp.sum(abs_e, axis=-1), "y")
+        col_sum = ordered_psum(jnp.sum(abs_e, axis=-2), "x")
+        sq_sum = ordered_psum(jnp.sum(abs_e * abs_e, axis=(-2, -1)), ("x", "y"))
+        m_fin = jax.lax.pmin(
+            jnp.all(jnp.isfinite(m_loc), axis=(-2, -1)).astype(jnp.int32),
+            ("x", "y"),
+        ).astype(jnp.bool_)
+        rad = jnp.where(m_fin, jax.lax.pmax(jnp.max(row_sum, axis=-1), "x"), jnp.nan)
+        n1 = jnp.where(m_fin, jax.lax.pmax(jnp.max(col_sum, axis=-1), "y"), jnp.nan)
+        nf = jnp.where(m_fin, jnp.sqrt(sq_sum), jnp.nan)
+        return rad, n1, nf
+
+    fn = jax.jit(
+        shard_map(
+            _local_norms, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=(P(), P(), P()), check_vma=False,
+        ),
+        out_shardings=(rep, rep, rep),
+    )
+    _FACE_DEFECT_NORMS_CACHE[key] = fn
+    return fn
+
+
 def _metric_inverse_root(
     metric,
     *,
@@ -424,11 +501,11 @@ def _metric_inverse_root(
     - ``s <= taylor1_cutoff`` (0 GEMMs, <= 9e-8 in float64): 1-term Hermitian
       Taylor C = I + (1/2) E, with exact residual
       C M C - I = -(3/4) E^2 - (1/4) E^3.
-    - ``s <= taylor2_cutoff`` (1 GEMM E @ E, <= 2e-5 in float64): 2-term
-      Hermitian Taylor C = I + (1/2) E + (3/8) E^2, with exact residual
+    - ``s <= taylor2_cutoff`` (1 GEMM E @ E, <= 2e-5 in float64) with a-priori
+      certified bound ``<= target``: 2-term Hermitian Taylor
+      C = I + (1/2) E + (3/8) E^2, with exact residual
       C M C - I = -(5/8) E^3 - (15/64) E^4 - (9/64) E^5 (<= 5e-15 * sqrt(ref)
-      < target * sqrt(ref)). If the certified bound exceeds ``target`` or is
-      non-finite, falls through seamlessly to coupled Newton–Schulz.
+      < target * sqrt(ref)).
     - General d < 1: coupled Newton–Schulz T = (3I - ZY)/2, Y = YT, Z = TZ from
       Y_0 = M, Z_0 = I with static trip count from d and explicit C M C check.
 
@@ -438,19 +515,38 @@ def _metric_inverse_root(
     ``return_corrected=True``, also returns ``corrected_metric = C M C`` in
     ``metric``'s layout so callers do not recompute Z^H G Z.
     """
-    identity = _matrix_layout(
-        diagonal_like(
-            jnp.ones(metric.shape[:1] + metric.shape[-1:], dtype=metric.real.dtype),
-            metric,
-        ),
-        matrix_sharding,
+    mesh = _face_mesh_for(metric, matrix_sharding)
+    side = int(metric.shape[-1])
+    use_face_shard = (
+        mesh is not None
+        and (side % int(mesh.shape["x"]) == 0)
+        and (side % int(mesh.shape["y"]) == 0)
     )
-    err = _matrix_layout(identity - metric, matrix_sharding)
-    abs_err = jnp.abs(err)
-    radius = jnp.max(jnp.sum(abs_err, axis=-1), axis=-1)
-    norm1 = jnp.max(jnp.sum(abs_err, axis=-2), axis=-1)
-    norm_f = jnp.linalg.norm(err, axis=(-2, -1))
-    del abs_err
+
+    def _make_identity(m):
+        if use_face_shard:
+            return _matrix_layout(_get_face_identity_fn(mesh, side)(m), matrix_sharding)
+        return _matrix_layout(
+            diagonal_like(
+                jnp.ones(m.shape[:1] + m.shape[-1:], dtype=m.real.dtype),
+                m,
+            ),
+            matrix_sharding,
+        )
+
+    def _defect_norms(m):
+        # Compute ||I - M||_inf, ||I - M||_1, ||I - M||_F without keeping a full
+        # (b, R, R) err or identity buffer live across the 3-way lax.switch below.
+        if use_face_shard:
+            return _get_face_defect_norms_fn(mesh, side)(m)
+        err_tmp = _make_identity(m) - m
+        abs_e = jnp.abs(err_tmp)
+        rad = jnp.max(jnp.sum(abs_e, axis=-1), axis=-1)
+        n1 = jnp.max(jnp.sum(abs_e, axis=-2), axis=-1)
+        nf = jnp.linalg.norm(err_tmp, axis=(-2, -1))
+        return rad, n1, nf
+
+    radius, norm1, norm_f = _defect_norms(metric)
     valid = jnp.isfinite(radius) & (radius < 1)
     if not isinstance(radius, jax.core.Tracer) and not bool(jnp.all(valid)):
         raise ValueError(
@@ -460,7 +556,6 @@ def _metric_inverse_root(
     # Aim near float64 roundoff, leaving the physical residual gate intact.
     eps = float(jnp.finfo(metric.real.dtype).eps)
     target = min(float(tolerance), 32.0 * eps)
-    mesh = _face_mesh_for(metric, matrix_sharding)
     if mesh is not None:
         from distrib_la import all_ranks_agree
         _agree_bool = lambda flag: all_ranks_agree(flag, mesh)
@@ -470,7 +565,7 @@ def _metric_inverse_root(
     spec = jnp.minimum(jnp.sqrt(norm1 * radius), norm_f)
     ref_scale = jnp.sqrt(
         jnp.asarray(
-            metric.shape[-1] if reference_side is None else reference_side,
+            side if reference_side is None else reference_side,
             dtype=metric.real.dtype,
         )
     )
@@ -490,43 +585,54 @@ def _metric_inverse_root(
         )
     )
     taylor2_cutoff = 0.0 if target <= 0.0 else min(2.0e-5, (1.5 * target) ** (1.0 / 3.0))
-    try_taylor2 = _agree_bool(
+    # Since ||E^2||_F <= ||E||_2 ||E||_F <= spec * norm_f, certifying the a-priori
+    # upper bound before lax.switch guarantees 2-term Taylor meets target without
+    # holding err/corr_a/corr_m_a live across a second sequential lax.cond into NS.
+    abs_t2_apriori = norm_f * (spec * spec) * (
+        0.625 + (15.0 / 64.0) * spec + (9.0 / 64.0) * (spec * spec)
+    )
+    rel_t2_apriori = abs_t2_apriori / ref_scale
+    use_taylor2 = _agree_bool(
         all_valid
         & (~is_identity)
         & (~use_taylor1)
-        & jnp.all((radius <= taylor2_cutoff) & (spec <= taylor2_cutoff))
+        & jnp.all(
+            (radius <= taylor2_cutoff)
+            & (spec <= taylor2_cutoff)
+            & jnp.isfinite(rel_t2_apriori)
+            & (rel_t2_apriori <= target)
+        )
     )
 
-    def _try_analytic(_):
-        def _do_taylor2(_):
-            e2 = matmul(err, err)
-            corr = _matrix_layout(identity + 0.5 * err + 0.375 * e2, matrix_sharding)
-            norm_e2 = jnp.linalg.norm(e2, axis=(-2, -1))
-            abs_t2 = norm_e2 * (
-                0.625 * spec
-                + (15.0 / 64.0) * (spec * spec)
-                + (9.0 / 64.0) * (spec * spec * spec)
-            )
-            rel_t2 = abs_t2 / ref_scale
-            t2_ok = _agree_bool(jnp.all(jnp.isfinite(rel_t2) & (rel_t2 <= target)))
-            return t2_ok, corr, identity, abs_t2, jnp.int32(1)
+    def _taylor1_branch(m):
+        ident = _make_identity(m)
+        corr = _matrix_layout(
+            jnp.where(use_taylor1, ident + 0.5 * (ident - m), ident),
+            matrix_sharding,
+        )
+        corr_m = _matrix_layout(
+            jnp.where(use_taylor1, ident, m),
+            matrix_sharding,
+        )
+        abs_res = jnp.where(use_taylor1, abs_t1, norm_f)
+        iters = jnp.where(use_taylor1, jnp.int32(1), jnp.int32(0))
+        return corr, corr_m, abs_res, iters
 
-        def _do_zero_gemm(_):
-            corr = _matrix_layout(
-                jnp.where(use_taylor1, identity + 0.5 * err, identity),
-                matrix_sharding,
-            )
-            corr_m = _matrix_layout(
-                jnp.where(use_taylor1, identity, metric),
-                matrix_sharding,
-            )
-            abs_res = jnp.where(use_taylor1, abs_t1, norm_f)
-            iters = jnp.where(use_taylor1, jnp.int32(1), jnp.int32(0))
-            return jnp.bool_(True), corr, corr_m, abs_res, iters
+    def _taylor2_branch(m):
+        ident = _make_identity(m)
+        err = _matrix_layout(ident - m, matrix_sharding)
+        e2 = matmul(err, err)
+        corr = _matrix_layout(ident + 0.5 * err + 0.375 * e2, matrix_sharding)
+        norm_e2 = jnp.linalg.norm(e2, axis=(-2, -1))
+        abs_t2 = norm_e2 * (
+            0.625 * spec
+            + (15.0 / 64.0) * (spec * spec)
+            + (9.0 / 64.0) * (spec * spec * spec)
+        )
+        return corr, ident, abs_t2, jnp.int32(1)
 
-        return jax.lax.cond(try_taylor2, _do_taylor2, _do_zero_gemm, None)
-
-    def _ns_branch(_):
+    def _ns_branch(m):
+        ident = _make_identity(m)
         safe_target = max(target, eps)
         safe_radius = jnp.where(valid & (radius > safe_target), radius, 0.5)
         counts = jnp.maximum(
@@ -537,12 +643,12 @@ def _metric_inverse_root(
 
         def step(_, state):
             y, z = state
-            t = (3.0 * identity - matmul(z, y)) * 0.5
+            t = (3.0 * ident - matmul(z, y)) * 0.5
             return matmul(y, t), matmul(t, z)
 
-        _, corr = jax.lax.fori_loop(0, iters, step, (metric, identity))
-        corr_m = matmul(corr, matmul(metric, corr))
-        abs_res = jnp.linalg.norm(corr_m - identity, axis=(-2, -1))
+        _, corr = jax.lax.fori_loop(0, iters, step, (m, ident))
+        corr_m = matmul(corr, matmul(m, corr))
+        abs_res = jnp.linalg.norm(corr_m - ident, axis=(-2, -1))
         return (
             _matrix_layout(corr, matrix_sharding),
             _matrix_layout(corr_m, matrix_sharding),
@@ -550,18 +656,15 @@ def _metric_inverse_root(
             iters,
         )
 
-    use_analytic = (~all_valid) | is_identity | use_taylor1 | try_taylor2
-    done, corr_a, corr_m_a, abs_a, iters_a = jax.lax.cond(
-        use_analytic,
-        _try_analytic,
-        lambda _: (jnp.bool_(False), identity, metric, norm_f, jnp.int32(0)),
-        None,
+    branch_idx = jnp.where(
+        (~all_valid) | is_identity | use_taylor1,
+        jnp.int32(0),
+        jnp.where(use_taylor2, jnp.int32(1), jnp.int32(2)),
     )
-    correction, corrected, absolute, iterations = jax.lax.cond(
-        done,
-        lambda _: (corr_a, corr_m_a, abs_a, iters_a),
-        _ns_branch,
-        None,
+    correction, corrected, absolute, iterations = jax.lax.switch(
+        branch_idx,
+        (_taylor1_branch, _taylor2_branch, _ns_branch),
+        metric,
     )
     relative = absolute / ref_scale
     diagnostics = {

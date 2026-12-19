@@ -714,6 +714,12 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
                     cw, mesh, basis, header, canonical, poles2, K, lo, extent,
                     device_counts=device_counts, row_hash_out=row_hash_out,
                 )
+            if row_hash_out:
+                # write_4d_face finished all D2H staging and populated row_hash_out,
+                # so free the unpacked GPU temporary BEFORE cw.__exit__ flush/barrier/fsync.
+                if isinstance(canonical, jax.Array) and canonical is not b and not canonical.is_deleted():
+                    canonical.delete()
+                canonical = None
         with timing.section("host_digest_hashing"):
             _record_inflight_batch(
                 path, extent, lo, hi, canonical, np.asarray(written_poles),
@@ -830,11 +836,87 @@ def _direct_extent(meta, header, live, *, whole):
     return None
 
 
-def _make_inflight_row_hasher(b_len: int, nmu: int, components: int, extent: int):
-    """Build an ``on_host_buffer`` callback hashing staged ``write_4d_face`` rows to exact SHA-256."""
-    row_hash = np.zeros((int(b_len), int(nmu) * int(components), 32), np.uint8)
+class _ShardedRowHash:
+    """Strictly O(1)-per-device rank-local SHA-256 row digests for ``write_4d_face``."""
+
+    __slots__ = ("shards", "b_len", "b_loc", "r_loc", "components")
+
+    def __init__(
+        self,
+        shards: dict[tuple[int, int], np.ndarray],
+        *,
+        b_len: int,
+        b_loc: int,
+        r_loc: int,
+        components: int,
+    ) -> None:
+        self.shards = shards
+        self.b_len = int(b_len)
+        self.b_loc = int(b_loc)
+        self.r_loc = int(r_loc)
+        self.components = int(components)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.b_len, self.r_loc * self.components, 32)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(int(arr.nbytes) for arr in self.shards.values())
+
+
+def _make_inflight_row_hasher(
+    b_len: int,
+    nmu: int,
+    components: int,
+    extent: int,
+    *,
+    mesh=None,
+    n_can: int | None = None,
+):
+    """Build an ``on_host_buffer`` callback hashing staged ``write_4d_face`` rows to exact SHA-256.
+
+    When ``mesh`` and ``n_can`` are supplied, allocates strictly O(1) per-device
+    rank-local buffers ``(b_len, r_loc * components, 32)`` matching
+    ``_device_4d_band_blocks`` rather than a full-width ``(b_len, nmu * components, 32)``
+    buffer.
+    """
     row_bytes = int(extent) * 16
     comp = int(components)
+    if mesh is not None and n_can is not None:
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        b_loc = int(n_can) // px
+        r_loc = (b_loc + py - 1) // py
+        devs = mesh.devices
+        dev_coord = {devs[ix, iy]: (ix, iy) for ix in range(px) for iy in range(py)}
+        shards = {
+            dev_coord[d]: np.zeros((int(b_len), r_loc * comp, 32), np.uint8)
+            for d in mesh.local_devices
+        }
+        sharded_hash = _ShardedRowHash(
+            shards, b_len=b_len, b_loc=b_loc, r_loc=r_loc, components=comp,
+        )
+
+        def _on_host_buffer_sharded(ik: int, dev_bufs) -> None:
+            ik_i = int(ik)
+            for glob_b0, n_valid, buf in dev_bufs:
+                if n_valid <= 0:
+                    continue
+                ix, loc_b0 = divmod(int(glob_b0), b_loc)
+                iy = loc_b0 // r_loc
+                target = shards[(ix, iy)]
+                arr_le = (
+                    buf if (buf.dtype == _LE_C16 and buf.flags.c_contiguous)
+                    else np.ascontiguousarray(buf, dtype=_LE_C16)
+                )
+                n_rows = int(n_valid) * comp
+                mv = memoryview(arr_le.view(np.uint8).ravel())
+                dig = _hash_strip_rows(mv, n_rows, row_bytes, b"")
+                target[ik_i, :n_rows] = dig
+
+        return sharded_hash, _on_host_buffer_sharded
+
+    row_hash = np.zeros((int(b_len), int(nmu) * comp, 32), np.uint8)
 
     def _on_host_buffer(ik: int, dev_bufs) -> None:
         for glob_b0, n_valid, buf in dev_bufs:
@@ -880,7 +962,9 @@ def _write_final_batch(
         # in-flight (zero 2nd all_to_all and zero 2nd D2H).
         if io.can_write_4d_face("factor", canonical, offset=(lo, 0, 0, 0), zero_pad_axis3=True):
             row_hash, on_buf = (
-                _make_inflight_row_hasher(b, nmu, components, ext)
+                _make_inflight_row_hasher(
+                    b, nmu, components, ext, mesh=mesh, n_can=int(canonical.shape[1]),
+                )
                 if (row_hash_out is not None and ext > 0)
                 else (None, None)
             )
@@ -1199,7 +1283,27 @@ def _gather_k_rows_for_hash(mesh):
 
 
 _HASH_STRIP_BYTES = 256 << 20
+_GATHER_HASH_STRIP_BYTES = 64 << 20
 _LE_C16 = np.dtype("<c16")
+
+
+@lru_cache(maxsize=16)
+def _all_gather_row_hashes_fn(mesh):
+    """Gather rank-local ``(1, 1, dq, r_loc*comp, 8)`` uint32 SHA-256 chunks across ``('x', 'y')``."""
+    from jax import shard_map
+
+    def body(local_chunk):
+        return jax.lax.all_gather(local_chunk, ("x", "y"), axis=0, tiled=True)
+
+    return jax.jit(
+        shard_map(
+            body,
+            mesh=mesh,
+            in_specs=P("x", "y", None, None, None),
+            out_specs=P(),
+            check_vma=False,
+        ),
+    )
 
 
 def _hash_row_range(mv, start_row: int, stop_row: int, row_bytes: int, zero_tail: bytes) -> bytes:
@@ -1321,6 +1425,7 @@ def _record_inflight_batch(
     path, extent, lo, hi, factor, poles_host, *, nmu, components, mesh,
     precomputed_row_hash=None,
 ):
+    _maybe_register_tangential_cache_hook()
     key = str(Path(path).resolve())
     entry = _INFLIGHT_DIGEST_BATCHES.get(key)
     if entry is None or entry["extent"] != int(extent):
@@ -1361,23 +1466,72 @@ def _finish_inflight_digest(header, batches_by_lo, mesh):
         pos = hi
     if pos != nq:
         return None
-    local_hashes = np.ascontiguousarray(
-        np.concatenate([rh for _, _, rh, _ in ordered], axis=0), dtype=np.uint8,
-    )
-    all_poles = np.concatenate([ph for _, _, _, ph in ordered], axis=0)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    sh_in = NamedSharding(mesh, P("x", "y", None, None, None))
     with timing.section("digest_reduction"):
-        # Each row belongs to a unique rank (disjoint non-zero entries), so viewing
-        # contiguous 32-byte uint8 digests as 8 uint32 words reduces in 1x bytes
-        # (zero 4x bloat, zero overflow) across CPU/CUDA/ROCm backends.
-        row_bytes_q = max(1, int(local_hashes.shape[1]) * 32)
-        q_chunk = max(1, min(nq, _HASH_STRIP_BYTES // row_bytes_q))
-        for q0 in range(0, nq, q_chunk):
-            q1 = min(q0 + q_chunk, nq)
-            sub = np.ascontiguousarray(local_hashes[q0:q1], dtype=np.uint8)
-            red = psum_replicate(sub.view(np.uint32), mesh).view(np.uint8)
-            for dq in range(q1 - q0):
-                digest.update(red[dq].tobytes())
-                digest.update(all_poles[q0 + dq:q0 + dq + 1].tobytes())
+        for _lo_b, _hi_b, rh, ph in ordered:
+            poles_b = np.ascontiguousarray(ph, dtype="<f8")
+            if isinstance(rh, _ShardedRowHash):
+                b_len = rh.b_len
+                b_loc = rh.b_loc
+                r_loc = rh.r_loc
+                comp = rh.components
+                gathered_row_bytes_q = max(1, px * py * r_loc * comp * 32)
+                q_chunk = max(1, min(b_len, _GATHER_HASH_STRIP_BYTES // gathered_row_bytes_q))
+                gather_fn = _all_gather_row_hashes_fn(mesh) if (px * py > 1) else None
+                for q0 in range(0, b_len, q_chunk):
+                    q1 = min(q0 + q_chunk, b_len)
+                    dq = q1 - q0
+                    if gather_fn is None:
+                        gathered_u8 = np.ascontiguousarray(rh.shards[(0, 0)][q0:q1], dtype=np.uint8)
+                    else:
+                        def _tile(idx, _rh=rh, _q0=q0, _q1=q1):
+                            ix = int(idx[0].start or 0)
+                            iy = int(idx[1].start or 0)
+                            sl = np.ascontiguousarray(_rh.shards[(ix, iy)][_q0:_q1], dtype=np.uint8)
+                            return sl.view(np.uint32)[None, None]
+
+                        sharded = device_put_process_tiles(
+                            (px, py, dq, r_loc * comp, 8), sh_in, _tile,
+                        )
+                        try:
+                            gathered_dev = gather_fn(sharded)
+                            try:
+                                gathered_u8 = np.ascontiguousarray(
+                                    _replicated_host(gathered_dev),
+                                ).view(np.uint8)
+                            finally:
+                                if isinstance(gathered_dev, jax.Array) and not gathered_dev.is_deleted():
+                                    gathered_dev.delete()
+                        finally:
+                            if isinstance(sharded, jax.Array) and not sharded.is_deleted():
+                                sharded.delete()
+                    # Gathered order across ('x', 'y') is ix * py + iy, matching
+                    # glob_b0 = ix * b_loc + iy * r_loc; drop per-x pad past b_loc then past nmu.
+                    by_q = (
+                        gathered_u8.reshape(px, py, dq, r_loc, comp, 32)
+                        .transpose(2, 0, 1, 3, 4, 5)
+                        .reshape(dq, px, py * r_loc, comp, 32)[:, :, :b_loc, :, :]
+                        .reshape(dq, px * b_loc, comp, 32)[:, :nmu, :, :]
+                    )
+                    for dq_i in range(dq):
+                        digest.update(np.ascontiguousarray(by_q[dq_i]).tobytes())
+                        digest.update(poles_b[q0 + dq_i : q0 + dq_i + 1].tobytes())
+                    del by_q, gathered_u8
+            else:
+                # Full-width (b_len, nmu * comp, 32) uint8 arrays (e.g. _hash_factor_batch).
+                # Each row belongs to a unique rank (disjoint non-zero entries), so viewing
+                # contiguous 32-byte uint8 digests as 8 uint32 words reduces in 1x bytes.
+                b_len = int(rh.shape[0])
+                row_bytes_q = max(1, int(rh.shape[1]) * 32)
+                q_chunk = max(1, min(b_len, _HASH_STRIP_BYTES // row_bytes_q))
+                for q0 in range(0, b_len, q_chunk):
+                    q1 = min(q0 + q_chunk, b_len)
+                    sub = np.ascontiguousarray(rh[q0:q1], dtype=np.uint8)
+                    red = psum_replicate(sub.view(np.uint32), mesh).view(np.uint8)
+                    for dq_i in range(q1 - q0):
+                        digest.update(red[dq_i].tobytes())
+                        digest.update(poles_b[q0 + dq_i : q0 + dq_i + 1].tobytes())
     return digest.hexdigest()
 
 
@@ -1757,6 +1911,11 @@ _FINALIZED_POLES_CACHE_MAX = 64
 _TANGENTIAL_CACHE_HOOK_REGISTERED = False
 
 
+def _clear_tangential_digests_cache() -> None:
+    _FINALIZED_DIGESTS.clear()
+    _INFLIGHT_DIGEST_BATCHES.clear()
+
+
 def _maybe_register_tangential_cache_hook() -> None:
     global _TANGENTIAL_CACHE_HOOK_REGISTERED
     if _TANGENTIAL_CACHE_HOOK_REGISTERED:
@@ -1770,7 +1929,7 @@ def _maybe_register_tangential_cache_hook() -> None:
             )
             rt.register_stage_cache_hook(
                 "file_io.tangential_store_digests_cache",
-                _FINALIZED_DIGESTS.clear,
+                _clear_tangential_digests_cache,
             )
             _TANGENTIAL_CACHE_HOOK_REGISTERED = True
         except (RuntimeError, TypeError, ValueError):
@@ -2479,18 +2638,26 @@ class ResidentBankPayload(CollectiveIOGuard):
             return
         if require_finite:
             self._finite.setdefault(name, []).append(_all_finite(self.mesh)(A))
-        if need_mask:
-            row_d = device_put_process_local_cached(row_m, rep)
-            col_d = device_put_process_local_cached(col_m, rep)
-            A = _resident_mask_2d(self.mesh, A.ndim)(A, row_d, col_d)
+        row_d = device_put_process_local_cached(row_m, rep) if need_mask else None
+        col_d = device_put_process_local_cached(col_m, rep) if need_mask else None
         nq, q0, span = stored[0], offset[0], A.shape[0]
         for k in range(A.shape[1] if A.ndim == 4 else 1):
             lead = offset[1] + k if A.ndim == 4 else 0
             # Returns at once: the store moves the tiles off the device behind it.
-            tile = (_tier_tiles(self.mesh, True)(
-                        A, device_put_process_local_cached(np.int32(k), rep))
-                    if A.ndim == 4 else _tier_tiles(self.mesh, False)(A))
+            # Mask per k-slice inside _tier_tiles rather than cloning the full 4D tensor.
+            if A.ndim == 4:
+                k_d = device_put_process_local_cached(np.int32(k), rep)
+                tile = (
+                    _tier_tiles(self.mesh, True, True)(A, k_d, row_d, col_d)
+                    if need_mask else _tier_tiles(self.mesh, True)(A, k_d)
+                )
+            else:
+                tile = (
+                    _tier_tiles(self.mesh, False, True)(A, row_d, col_d)
+                    if need_mask else _tier_tiles(self.mesh, False)(A)
+                )
             store.put(0, tile, [(i, lead * nq + q0 + i) for i in range(span)])
+            del tile
         self._pending.add(name)
 
     def read_slab_packed(self, name, *, shape, offset, dtype, partition_spec,
@@ -2582,17 +2749,34 @@ def _all_finite(mesh):
 
 
 @lru_cache(maxsize=None)
-def _tier_tiles(mesh, is_4d):
+def _tier_tiles(mesh, is_4d, masked: bool = False):
     """A face-tiled field span → its tiles ``[q, 1, R, C]`` for runtime lead index ``k``."""
     spec = NamedSharding(mesh, P(None, None, "x", "y"))
     if not is_4d:
-        def expand_tile(a):
-            return a[:, None]
-        return jax.jit(expand_tile, out_shardings=spec)
+        if not masked:
+            @partial(jax.jit, out_shardings=spec)
+            def expand_tile(a):
+                return a[:, None]
+            return expand_tile
 
-    def take_tile(a, k):
-        return jax.lax.dynamic_slice_in_dim(a, k, 1, axis=1)
-    return jax.jit(take_tile, out_shardings=spec)
+        @partial(jax.jit, out_shardings=spec)
+        def expand_tile_masked(a, row_mask, col_mask):
+            mask = row_mask[:, None] & col_mask[None, :]
+            return jnp.where(mask, a[:, None], jnp.asarray(0, dtype=a.dtype))
+        return expand_tile_masked
+
+    if not masked:
+        @partial(jax.jit, out_shardings=spec)
+        def take_tile(a, k):
+            return jax.lax.dynamic_slice_in_dim(a, k, 1, axis=1)
+        return take_tile
+
+    @partial(jax.jit, out_shardings=spec)
+    def take_tile_masked(a, k, row_mask, col_mask):
+        sl = jax.lax.dynamic_slice_in_dim(a, k, 1, axis=1)
+        mask = row_mask[:, None] & col_mask[None, :]
+        return jnp.where(mask, sl, jnp.asarray(0, dtype=a.dtype))
+    return take_tile_masked
 
 
 @lru_cache(maxsize=None)
@@ -3208,8 +3392,14 @@ def initialize_tangential_bank(path, *, meta, tables, recipe, identity,
     if nq <= 0:
         _refuse("scratch bank requires at least one irreducible q")
     p0, p1 = line_panel_span(plan)
-    families, states = line_panel_geometry(meta, ordered=odd, photon_bases=(
-        mu_bases if photon_layout is not None else None))
+    panel_carrier = (
+        path.carrier if isinstance(path, ResidentBankPayload) and photon_layout is None else None
+    )
+    families, states = line_panel_geometry(
+        meta, ordered=odd,
+        photon_bases=(mu_bases if photon_layout is not None else None),
+        carrier=panel_carrier,
+    )
     nodes = ("z", "conj(z)", "-z", "-conj(z)")[:states]
     header["line_panels"] = dict(
         sample_span=[p0, p1],
@@ -3932,9 +4122,12 @@ def _dense_plan(io, q_span, *, meta, header, sample_span, sample_ids, fields, q_
             d = (shape["d"] if "photon_layout" in header
                  else (basis.n_packed if already_packed else basis.n_canonical))
             logical = shape["d"] if "photon_layout" in header else basis.n_logical
-            price = ((_local_bytes(prefix + (d, d), np.complex128, mesh, spec),) * 2 + (0,)
-                     if ("photon_layout" in header or already_packed) else
-                     _conversion_bytes(basis, prefix + (d, d), spec, unpack=False, operator=True))
+            if "photon_layout" in header or already_packed:
+                local_b = _local_bytes(prefix + (d, d), np.complex128, mesh, spec)
+                temp_b = local_b if (already_packed and layout == "batch") else 0
+                price = (local_b, local_b, temp_b)
+            else:
+                price = _conversion_bytes(basis, prefix + (d, d), spec, unpack=False, operator=True)
             parts.append((dict(name=name, shape=prefix + (d, d), valid_shape=prefix + (logical, logical),
                                offset=offset, dtype=np.complex128), price))
 
@@ -4064,9 +4257,12 @@ def _line_panel_plan(io, q_span, *, meta, header, family, sample, cross, q_ids, 
     parts = []
     for q, count in runs:
         shape = (count, fields, rows, width)
-        price = (_conversion_bytes(basis, shape, spec, unpack=False, axis=2)
-                 if (charge and not already_packed)
-                 else (_local_bytes(shape, np.complex128, mesh, spec),) * 2 + (0,))
+        if charge and not already_packed:
+            price = _conversion_bytes(basis, shape, spec, unpack=False, axis=2)
+        else:
+            local_b = _local_bytes(shape, np.complex128, mesh, spec)
+            temp_b = local_b if (already_packed and layout == "batch") else 0
+            price = (local_b, local_b, temp_b)
         parts.append((dict(name=name, shape=shape, valid_shape=shape, offset=(q, 0, 0, 0),
                            dtype=np.complex128), price))
 

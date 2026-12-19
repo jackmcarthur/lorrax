@@ -35,6 +35,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -51,12 +52,13 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
 from common.log import get_logger
-from runtime.tiles import PJRT_H2D_CHUNK_BYTES
+from runtime.tiles import IO_STRIPE_BYTES
 from ._rank_local_scratch import (
     _PROMISED,
     _PROMISED_BY_DEV,
     _PROMISE_LOCK,
     _SHARED_FS_TYPES,
+    _UNEVICTED_DIRTY_CAP_BYTES,
     CollectiveIOGuard,
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
@@ -77,9 +79,13 @@ PIECE = 64 << 20        # bytes per write/read call
 IO_THREADS = 4
 IN_FLIGHT = 2           # segment carries alive (one computing, one draining)
 PIECES_IN_FLIGHT = 4    # pieces staged per rank before the next is moved
-# Single-buffered D2H cap for kind="host" direct transfers (512 MiB; avoids 64 MiB _piece storms
-# while strictly bounding temporary host RAM peak per rank).
-_HOST_DIRECT_CAP_BYTES = PJRT_H2D_CHUNK_BYTES
+# Single-buffered D2H cap for kind="host" direct transfers (128 MiB; avoids 64 MiB _piece storms
+# while strictly bounding temporary host RAM peak per rank to <= 128 MiB).
+_HOST_DIRECT_CAP_BYTES = 128 << 20
+# Match common.host_spill._HUGEPAGE_MIN_BYTES (64 MiB) plus 2 MiB record floor so small
+# progressively-released line panels don't inflate sparse RSS or trigger deferred splits.
+_HUGEPAGE_MIN_BYTES = IO_STRIPE_BYTES
+_HUGEPAGE_MIN_RECORD_BYTES = 2 << 20
 
 
 def padded(nbytes: int, align: int) -> int:
@@ -258,16 +264,18 @@ class _Store:
     the bytes and offsets are unchanged.
     """
 
-    def __init__(self, path, nbytes, kind):
+    def __init__(self, path, nbytes, kind, *, record_bytes: int | None = None):
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
         self.hugepage_advised = False
         if kind == "host":
             self.host = _aligned(nbytes, populate=False)
-            self.hugepage_advised = self._advise_hugepage()
+            eff_rec = int(nbytes) if record_bytes is None else int(record_bytes)
+            self.hugepage_advised = self._advise_hugepage(int(nbytes), eff_rec)
             self.view = np.frombuffer(self.host, dtype=np.uint8)
             self.reserved = False
             return
+        use_direct = bool(int(nbytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache())
         self._scratch = RankLocalScratchFile(
             explicit_path=str(self.path),
             tag=self.path.name,
@@ -275,7 +283,7 @@ class _Store:
             total_bytes=int(nbytes),
             stripe_workers=1,
             unlink_on_open=True,
-            direct=bool(_should_evict_page_cache()),
+            direct=use_direct,
             use_fallocate=True,
             track_promised=False,
             check_free_space=False,
@@ -323,16 +331,23 @@ class _Store:
         if sc is None or sc.fd is None:
             raise OSError(errno.EBADF, f"GATE streamed_bank: store {self.path} is closed")
         sc._pread_direct_aware(sc.fd, target, int(offset), len(target), stripe_pool=None)
-        if not sc.direct and _should_evict_page_cache():
+        if not sc.direct and (int(sc.total_bytes) >= int(_UNEVICTED_DIRTY_CAP_BYTES) or _should_evict_page_cache()):
             fadvise_dontneed(sc.fd, int(offset), len(target))
 
     def flush_eviction(self) -> None:
         if self._scratch is not None:
             self._scratch.flush_trailing_eviction()
 
-    def _advise_hugepage(self) -> bool:
-        """Advise Linux THP (``MADV_HUGEPAGE``) on anonymous host mmaps (best-effort)."""
-        if self.host is None or not hasattr(mmap, "MADV_HUGEPAGE"):
+    def _advise_hugepage(self, nbytes: int, record_bytes: int) -> bool:
+        """Advise Linux THP (``MADV_HUGEPAGE``) on large anonymous host mmaps (best-effort)."""
+        if (
+            self.host is None
+            or sys.platform != "linux"
+            or not hasattr(mmap, "MADV_HUGEPAGE")
+            or os.environ.get("LORRAX_HOST_HUGEPAGE", "").strip().lower() in ("0", "off", "false", "no")
+        ):
+            return False
+        if int(nbytes) < int(_HUGEPAGE_MIN_BYTES) or int(record_bytes) < int(_HUGEPAGE_MIN_RECORD_BYTES):
             return False
         madv = getattr(self.host, "madvise", None)
         if madv is None:
@@ -485,7 +500,9 @@ class StreamedBank(CollectiveIOGuard):
                             )
                 os.makedirs(self.dir, exist_ok=True)
             for d in self.devices:
-                self.stores[d] = _Store(self.dir / f"{label}.{d.id:05d}", self.nbytes, kind)
+                self.stores[d] = _Store(
+                    self.dir / f"{label}.{d.id:05d}", self.nbytes, kind, record_bytes=self.S,
+                )
         except BaseException as exc:
             error = exc
         try:
@@ -620,11 +637,17 @@ class StreamedBank(CollectiveIOGuard):
                         del src_u8, raw
                     else:
                         is_cpu_dev = getattr(shard.device, "platform", "cpu") == "cpu"
+                        active_rows = frozenset(int(r) for r, _ in outputs)
+                        row_filter = lambda pos_t, sub_cnt: any(
+                            r in active_rows
+                            for r in range(int(pos_t[0]), int(pos_t[0]) + int(sub_cnt[0]))
+                        )
                         for _c_idx, _n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
                             sdata,
                             strip_cap_bytes=strip_cap,
                             dtype=np.complex128,
                             is_cpu=is_cpu_dev,
+                            chunk_filter=row_filter,
                         ):
                             r0, q0, i0, j0 = (int(v) for v in pos_t)
                             dr, dq, di, dj = (int(v) for v in sub_cnt)

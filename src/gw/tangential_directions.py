@@ -359,14 +359,70 @@ _SUBSPACE_FACE_TOL = 1e-12
 _PRECOMPILED_AHEAD: dict = {}
 
 
+def _resolve_rep_eigh_room(
+    room_bytes: float | None = None,
+    *,
+    use_live_room: bool = True,
+) -> float | None:
+    """Return effective per-rank room in bytes for replicated-eigh gates, or ``None`` if unknown."""
+    if room_bytes is not None:
+        if type(room_bytes).__name__ == "RoomExhausted":
+            return 0.0
+        try:
+            val = float(room_bytes)
+        except (TypeError, ValueError):
+            val = float("nan")
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    if use_live_room:
+        try:
+            from lxkit import memory as _lx_mem
+            live = _lx_mem.room_or_none(bucketed=False)
+        except (ImportError, RuntimeError, ValueError, TypeError):
+            live = None
+        if live is not None:
+            return max(0.0, float(live))
+    try:
+        from common.gpu_utils import device_budget_bytes
+        bud = float(device_budget_bytes())
+    except (ImportError, RuntimeError, ValueError, TypeError):
+        bud = 0.0
+    return (0.5 * bud) if bud > 0.0 else None
+
+
+def _solve_eigh_r0_bcast(g, px: int, py: int):
+    """Run ``checked_local_eigh`` on rank ``(0, 0)`` only and broadcast across ``('x', 'y')``.
+
+    Guarding ``checked_local_eigh`` with ``lax.cond(is_r0, ...)`` before the
+    ``psum`` broadcast ensures the other ``P - 1`` ranks execute zero eigensolves
+    and allocate zero ``cusolverDn``/``rocsolver`` scratch workspace.
+    """
+    if px * py == 1:
+        return distrib_la.checked_local_eigh(g)
+    is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+    w, v = jax.lax.cond(
+        is_r0,
+        distrib_la.checked_local_eigh,
+        lambda x: (
+            jnp.zeros(x.shape[:-1], dtype=x.real.dtype),
+            jnp.zeros_like(x),
+        ),
+        g,
+    )
+    w_b = jax.lax.psum(w, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+    v_b = jax.lax.psum(v, ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+    return w_b, v_b
+
+
 def _subspace_face_bucket(
-    mesh, n: int, max_w: int, *, room_bytes: float | None = None,
+    mesh, n: int, max_w: int, *, room_bytes: float | None = None, itemsize: int = 16,
 ) -> tuple[int, int] | None:
     """Return ``(cert_width, ell)`` for 2D-face Hermitian subspace iteration, or ``None``.
 
     Requires ``n >= _SUBSPACE_EIGH_MIN_N``, square mesh with divisibility on ``n`` and
-    ``ell``, ``ell < n // 2``, and a modest replicated ``(1, ell, ell)`` Gram/Ritz buffer
-    (``ell <= _SUBSPACE_FACE_MAX_ELL`` and ``<= max(64 MiB, 5% device budget)``).
+    ``ell``, ``ell < n // 2``, and a modest replicated ``(1, ell, ell)`` Gram/Ritz
+    working set (``ell <= _SUBSPACE_FACE_MAX_ELL`` and ``10x`` eigh+broadcast working
+    set ``<= max(64 MiB, 15% effective room)``).
     """
     n, max_w = int(n), int(max_w)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -378,15 +434,9 @@ def _subspace_face_bucket(
     ell = -(-(max_w + over) // step) * step
     if ell <= max_w or ell >= n // 2 or ell > _SUBSPACE_FACE_MAX_ELL:
         return None
-    rep_bytes = 16 * ell * ell
-    budget = room_bytes
-    if budget is None:
-        try:
-            from common.gpu_utils import device_budget_bytes
-            budget = float(device_budget_bytes())
-        except Exception:
-            budget = 0.0
-    if budget > 0.0 and rep_bytes > max(64 << 20, int(0.05 * float(budget))):
+    rep_ws = 10 * int(itemsize) * ell * ell
+    eff_room = _resolve_rep_eigh_room(room_bytes, use_live_room=True)
+    if eff_room is not None and rep_ws > max(64 << 20, int(0.15 * eff_room)):
         return None
     return int(max_w), int(ell)
 
@@ -519,9 +569,6 @@ def _leading_subspace_face_kernel(
         tile = jax.random.normal(tile_key, (m_loc, k_loc), dtype=jnp.float64).astype(dt)
         return jnp.broadcast_to(tile[None], (b, m_loc, k_loc))
 
-    def _mask_rows_local(h_loc, valid_rep):
-        return jnp.where(valid_rep[:, None, None], h_loc, jnp.zeros((), h_loc.dtype))
-
     def _tile_small(mat_rep):
         ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
         return jax.lax.dynamic_slice(
@@ -550,30 +597,44 @@ def _leading_subspace_face_kernel(
             ("x", "y"),
         ).astype(jnp.bool_)
 
-    def _face_check_local(a_loc, ah_loc, h_loc, sign):
+    across = tuple((x * px + y, y * px + x) for x in range(px) for y in range(px))
+
+    def _prepare_face_local(a_loc, sign):
+        # Fuse adjoint ppermute, optional Hermitian projection, finite/Hermiticity checks,
+        # and invalid-row masking into one shard_map so a_h and h_mat never materialize
+        # as separate full-face buffers outside the shard_map (saves 2x full face).
+        ah_loc = jnp.conj(
+            jnp.swapaxes(
+                a_loc if px == 1 else jax.lax.ppermute(a_loc, ("x", "y"), perm=across),
+                -1,
+                -2,
+            )
+        )
         a_fin = jax.lax.pmin(
             jnp.all(jnp.isfinite(a_loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
         ).astype(jnp.bool_)
+        a_scale = jax.lax.pmax(jnp.max(jnp.abs(a_loc), axis=(-2, -1)), ("x", "y"))
+        defect = jax.lax.pmax(jnp.max(jnp.abs(a_loc - ah_loc), axis=(-2, -1)), ("x", "y"))
+        h_loc = jnp.where(sign != 0.0, (0.5 * sign) * (a_loc + ah_loc), a_loc)
         h_fin = jax.lax.pmin(
             jnp.all(jnp.isfinite(h_loc), axis=(-2, -1)).astype(jnp.int32), ("x", "y")
         ).astype(jnp.bool_)
-        a_scale = jax.lax.pmax(jnp.max(jnp.abs(a_loc), axis=(-2, -1)), ("x", "y"))
-        defect = jax.lax.pmax(jnp.max(jnp.abs(a_loc - ah_loc), axis=(-2, -1)), ("x", "y"))
         h_scale = jax.lax.pmax(jnp.max(jnp.abs(h_loc), axis=(-2, -1)), ("x", "y"))
         fin_ok = a_fin & h_fin & jnp.isfinite(a_scale) & jnp.isfinite(h_scale)
         herm_ok = (sign != 0.0) | (fin_ok & (defect <= tol_herm * a_scale))
         is_zero = fin_ok & (h_scale == 0.0)
-        return fin_ok, herm_ok, is_zero
+        h_work_loc = jnp.where(
+            (fin_ok & herm_ok)[:, None, None], h_loc, jnp.zeros((), h_loc.dtype)
+        )
+        return h_work_loc, fin_ok, herm_ok, is_zero
 
     def _solve_eigh_r0(g):
-        w, v = distrib_la.checked_local_eigh(g)
-        if px * py == 1:
-            return w, v
-        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        return w_b, v_b
+        return _solve_eigh_r0_bcast(g, px, py)
 
+    _init_omega_fn = shard_map(
+        _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(None, "x", "y"), check_vma=False,
+    )
     _gather_small_fn = shard_map(
         _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
     )
@@ -587,17 +648,13 @@ def _leading_subspace_face_kernel(
         _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
         out_specs=P(None, "x", "y"), check_vma=False
     )
-    _mask_rows_fn = shard_map(
-        _mask_rows_local, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
-        out_specs=P(None, "x", "y"), check_vma=False
-    )
     _face_finite = shard_map(
         _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),), out_specs=P(), check_vma=False
     )
-    _face_check = shard_map(
-        _face_check_local, mesh=mesh,
-        in_specs=(P(None, "x", "y"), P(None, "x", "y"), P(None, "x", "y"), P()),
-        out_specs=(P(), P(), P()), check_vma=False
+    _prepare_face = shard_map(
+        _prepare_face_local, mesh=mesh,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=(P(None, "x", "y"), P(), P(), P()), check_vma=False
     )
     _eigh_r0_bcast = shard_map(
         _solve_eigh_r0, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()), check_vma=False
@@ -618,24 +675,10 @@ def _leading_subspace_face_kernel(
     def _face_cholqr2(cur_y):
         return distrib_la.face_chol_qr2(cur_y, mesh, fallback_eigh=True, shifted=True)
 
-    from gw.tangential_pencil import tile_adjoint as _tile_adjoint
-
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, rep))
     def _run(a, herm_sign):
         n_b = int(a.shape[0])
-        a_h = _tile_adjoint(a, face)
-        h_mat = jax.lax.cond(
-            herm_sign != 0.0,
-            lambda _: jax.lax.with_sharding_constraint((0.5 * herm_sign) * (a + a_h), face),
-            lambda _: a,
-            None,
-        )
-        fin_ok, herm_ok, is_zero_a = _face_check(a, a_h, h_mat, herm_sign)
-        h_work = _mask_rows_fn(h_mat, fin_ok & herm_ok)
-        omega = shard_map(
-            _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
-            out_specs=P(None, "x", "y"), check_vma=False,
-        )(h_work)
+        h_work, fin_ok, herm_ok, is_zero_a = _prepare_face(a, herm_sign)
 
         def _ritz(x_cur):
             idx = jnp.arange(ell)[None, :]
@@ -685,9 +728,12 @@ def _leading_subspace_face_kernel(
             # orthogonal complement (I - V_act V_act^H) for rows that dropped columns.
             # Zero cost on the CholQR2 fast path (dropped_any == False).
             def _certify_complement(_):
+                # Regenerate deterministic probe from _SUBSPACE_FACE_SEED instead of keeping
+                # omega live across the entire while_loop (frees 1 full panel every iteration).
+                omega_c = _init_omega_fn(h_work)
                 act_mask = (v_col_norms > 0.5).astype(jnp.float64)
                 v_act = _scale_cols_fn(v_cur, act_mask)
-                z1 = omega - mm(v_act, _tile_small_fn(_gather_small_fn(mm(v_act, omega, transa="C"))))
+                z1 = omega_c - mm(v_act, _tile_small_fn(_gather_small_fn(mm(v_act, omega_c, transa="C"))))
                 z_p = z1 - mm(v_act, _tile_small_fn(_gather_small_fn(mm(v_act, z1, transa="C"))))
                 hz = mm(h_work, z_p)
                 z_norms = _col_norms_fn(z_p)
@@ -792,10 +838,11 @@ def _leading_subspace_face_kernel(
 
         init_ok = is_zero_a & fin_ok & herm_ok
         init_can = (~is_zero_a) & fin_ok & herm_ok
+        init_omega = _init_omega_fn(h_work)
         init_carry = (
-            omega,
+            init_omega,
             jnp.zeros((n_b, ell), dtype=jnp.float64),
-            jnp.zeros_like(omega),
+            jnp.zeros_like(init_omega),
             init_ok,
             init_can,
             jnp.full((n_b,), jnp.inf, dtype=jnp.float64),
@@ -1154,23 +1201,22 @@ def leading_response_directions(matrix, width, **kwargs):
         multiplet_tol = float(kwargs.get("multiplet_tol", 1e-6))
         if not math.isfinite(multiplet_tol) or multiplet_tol < 0.0:
             return fallback()
-        bucket = _subspace_face_bucket(mesh, n, max_w)
+        itemsize = int(jnp.dtype(matrix.dtype).itemsize)
+        _plan_bud = getattr(eigh_plan, "budget_bytes", None)
+        _eff_room = _resolve_rep_eigh_room(_plan_bud, use_live_room=True)
+        bucket = _subspace_face_bucket(
+            mesh, n, max_w, room_bytes=_eff_room, itemsize=itemsize,
+        )
         if bucket is None:
             return fallback()
         cert_w, ell = bucket
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-        itemsize = int(jnp.dtype(matrix.dtype).itemsize)
         m_loc, n_loc = n // px, n // py
         k_loc = ell // py
-        try:
-            from common.gpu_utils import device_budget_bytes
-            _bud = float(device_budget_bytes())
-        except (ImportError, RuntimeError, ValueError):
-            _bud = 0.0
         _sr_parallel = False
         if (n_flat >= 2
                 and (
-                    getattr(eigh_plan, "budget_bytes", None) is not None
+                    _plan_bud is not None
                     or getattr(eigh_plan, "batched_route", None) == distrib_la.ROUTE_BATCH_RESHARD
                 )
                 and callable(getattr(eigh_plan, "stack_route", None))):
@@ -1181,34 +1227,38 @@ def leading_response_directions(matrix, width, **kwargs):
             _sr_parallel = bool(
                 sr is not None and sr.route == distrib_la.ROUTE_BATCH_RESHARD and int(sr.rounds) < n_flat
             )
-        _plan_bud = getattr(eigh_plan, "budget_bytes", None)
-        _eff_room = (
-            float(_plan_bud)
-            if (_plan_bud is not None and float(_plan_bud) > 0.0)
-            else (0.35 * _bud if _bud > 0.0 else 0.0)
-        )
-        # Price full per-rank batched face workspace: 3x full face (a_h, h_mat, h_work)
-        # + 3x local-row panel copies inside face_chol_qr2 + 6x face panels (omega..av_cur).
-        _batched_ws = itemsize * n_flat * (
-            3 * m_loc * n_loc + 3 * max(m_loc, ell) * ell + 6 * m_loc * k_loc
-        )
-        _row_cap = (
-            min(512 << 20, max(64 << 20, int(0.025 * _bud)))
-            if _bud > 0.0 else (512 << 20)
-        )
+
+        def _face_subspace_ws(b_rows: int) -> int:
+            # Per-rank workspace: fused h_work + transient prep (2x face) + row-paneled
+            # face_chol_qr2 (<= 128 MiB) + 5 face panels (x_cur..v_prev) + 10x replicated eigh.
+            return (
+                itemsize * b_rows * (2 * m_loc * n_loc + 5 * m_loc * k_loc + 10 * ell * ell)
+                + min(128 << 20, 2 * itemsize * b_rows * m_loc * ell)
+            )
+
+        _batched_ws = _face_subspace_ws(n_flat)
+        _single_ws = _face_subspace_ws(1)
+        _rep_limit = None if _eff_room is None else max(64 << 20, int(0.15 * _eff_room))
+        _batched_ws_ok = _eff_room is None or float(_batched_ws) <= 0.5 * _eff_room
+        _batched_rep_ok = _rep_limit is None or (10 * itemsize * n_flat * ell * ell <= _rep_limit)
         use_batched_face = (
-            n_flat == 1
-            or (
-                2 <= n_flat <= 4
-                and (n >= _SUBSPACE_FACE_BATCH_MIN_N or not _sr_parallel)
-                and itemsize * n_flat * max(m_loc, ell) * ell <= _row_cap
-                and (_bud <= 0.0 or itemsize * n_flat * ell * ell <= max(64 << 20, int(0.05 * _bud)))
-                and (_eff_room <= 0.0 or float(_batched_ws) <= 0.5 * _eff_room)
+            _batched_ws_ok
+            and _batched_rep_ok
+            and (
+                n_flat == 1
+                or (
+                    2 <= n_flat <= 4
+                    and (n >= _SUBSPACE_FACE_BATCH_MIN_N or not _sr_parallel)
+                )
             )
         )
-        # Never slice a large multi-matrix face stack into serial 1-by-1 subspace-eigh
-        # when the distributed eigh plan already fits >= 2 matrices in parallel via batch_reshard.
-        if not use_batched_face and _sr_parallel:
+        # Fall back cleanly if n_flat == 1 exceeds room, if serial 1-by-1 exceeds room,
+        # or if a multi-matrix face stack would drop to serial when batch_reshard runs in parallel.
+        if not use_batched_face and (
+            _sr_parallel
+            or n_flat == 1
+            or (_eff_room is not None and float(_single_ws) > 0.5 * _eff_room)
+        ):
             return fallback()
         rep_sh = NamedSharding(mesh, P())
         herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)
@@ -2204,13 +2254,7 @@ def _rsvd_face_kernel(
     # null-space blocks (rank < ell), 1-ULP SUMMA differences, or single-rank
     # Jacobi retries can never tear eigenvectors across mesh ranks.
     def _solve_bcast(a):
-        w, v = distrib_la.checked_local_eigh(a)
-        if px * py == 1:
-            return w, v
-        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        return w_b, v_b
+        return _solve_eigh_r0_bcast(a, px, py)
 
     _eigh_r0_bcast = shard_map(
         _solve_bcast, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()),
@@ -2381,15 +2425,13 @@ def _should_use_distributed_rsvd_dilation(
     if two_ell > 3072:
         return True
     dil_bytes = 16 * max(1, int(n_b)) * two_ell * two_ell
-    budget = room_bytes
-    if budget is None:
-        try:
-            from common.gpu_utils import device_budget_bytes
-            budget = float(device_budget_bytes())
-        except Exception:
-            budget = 0.0
-    thresh = max(64 << 20, int(0.05 * max(0.0, float(budget))))
-    return dil_bytes > thresh
+    eff_room = _resolve_rep_eigh_room(room_bytes, use_live_room=False)
+    room_val = 0.0 if eff_room is None else max(0.0, float(eff_room))
+    rep_ws = 10 * dil_bytes
+    if two_ell > 2048 and rep_ws > int(0.15 * room_val):
+        return True
+    thresh = max(64 << 20, int(0.15 * room_val))
+    return rep_ws > thresh
 
 
 @lru_cache(maxsize=32)
@@ -2606,16 +2648,13 @@ def _rsvd_face_distributed(
     ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert, cert_floor=cert_floor)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     n_b = int(w.shape[0])
-    try:
-        from common.gpu_utils import device_budget_bytes
-        _bud = float(device_budget_bytes())
-    except Exception:
-        _bud = 0.0
-    _rep_gram_bytes = 16 * max(1, n_b) * int(ell) * int(ell)
+    itemsize = int(jnp.dtype(w.dtype).itemsize)
+    _eff_room = _resolve_rep_eigh_room(getattr(eigh_plan, "budget_bytes", None), use_live_room=True)
+    _rep_gram_ws = 6 * itemsize * max(1, n_b) * int(ell) * int(ell)
     _use_chol_ortho = (
         px == py
         and int(ell) <= 2560
-        and (_bud <= 0.0 or _rep_gram_bytes <= max(64 << 20, int(0.05 * _bud)))
+        and (_eff_room is None or _rep_gram_ws <= max(64 << 20, int(0.15 * _eff_room)))
     )
     _chol_ortho = _rsvd_face_chol_ortho(mesh, int(n), int(ell)) if _use_chol_ortho else None
 
@@ -2834,7 +2873,9 @@ def _randomized_right_singular_vectors(
         )
         batch_fn = None
         if face_mode:
-            if _should_use_distributed_rsvd_dilation(n_batch, ell):
+            if _should_use_distributed_rsvd_dilation(
+                n_batch, ell, room_bytes=getattr(eigh_plan, "budget_bytes", None),
+            ):
                 s_dev, v_dev = _rsvd_face_distributed(
                     W, mesh, n, ell, eigh_plan=eigh_plan, k_cert=k_cert, cert_floor=cert_floor,
                 )
@@ -3257,7 +3298,10 @@ class LineSelection:
                 else max(1, min(cap, ell - max(32, ell // 4)))
             )
             if face_mode:
-                if _should_use_distributed_rsvd_dilation(n_batch, ell):
+                if _should_use_distributed_rsvd_dilation(
+                    n_batch, ell,
+                    room_bytes=getattr(self.plans[family["name"]], "budget_bytes", None),
+                ):
                     continue
                 fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
@@ -3614,13 +3658,7 @@ def _partner_dedupe_face_kernel(mesh, n: int, r: int, dtype_name: str = "complex
         )
 
     def _solve_eigh_r0(g):
-        w, v = distrib_la.checked_local_eigh(g)
-        if px * py == 1:
-            return w, v
-        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
-        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
-        return w_b, v_b
+        return _solve_eigh_r0_bcast(g, px, py)
 
     def _face_finite_local(loc):
         return jax.lax.pmin(
@@ -3685,12 +3723,9 @@ def _try_thin_partner_directions(q, output, cutoff, *, real, eigh_plan, column_e
         if not (isinstance(q.sharding, NamedSharding) and q.sharding.is_equivalent_to(face_sh, 3)
                 and isinstance(output.sharding, NamedSharding) and output.sharding.is_equivalent_to(face_sh, 3)):
             return None
-        try:
-            from common.gpu_utils import device_budget_bytes
-            bud = float(device_budget_bytes())
-        except Exception:
-            bud = 0.0
-        if bud > 0.0 and 16 * b * r * r > max(64 << 20, int(0.05 * bud)):
+        itemsize = int(jnp.dtype(q.dtype).itemsize)
+        eff_room = _resolve_rep_eigh_room(getattr(eigh_plan, "budget_bytes", None), use_live_room=True)
+        if eff_room is not None and 10 * itemsize * b * r * r > max(64 << 20, int(0.15 * eff_room)):
             return None
         top_dev, lam_dev, u_dev, ok_dev = _partner_dedupe_face_kernel(
             mesh, n, r, str(np.dtype(q.dtype))

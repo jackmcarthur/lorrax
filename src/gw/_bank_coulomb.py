@@ -736,6 +736,7 @@ def _coulomb_roots_staged_1q(
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
     receipt: dict | None = None,
+    live_host_bytes: float = 0.0,
 ):
     """Build ``(H, H_pinv)`` via room-sized ``B_q = k * P`` batched (or 1-q) ``eigh`` via ``staged_q_sweep`` + ``QStore``."""
     from common import collectives
@@ -767,9 +768,11 @@ def _coulomb_roots_staged_1q(
         _stage_plan_mod.resolve_host_budget("response_bank.coulomb_roots_host", stage_plan=_sp_for_host, host_fraction=0.50)
     )
     spill_mult = float(int(bool(need_sqrt)) + int(bool(need_inv)))
+    v_host_bytes = float(int(v_src.shape[0]) * face_bytes) if v_src.tier == "host" else 0.0
+    eff_live_host = max(0.0, float(live_host_bytes)) + v_host_bytes
     use_disk = collectives.should_use_disk_q_spill(
         qm_bytes=spill_mult * float(qm_bytes), host_budget_bytes=host_cap,
-        live_host_bytes=0.0, is_cpu=is_cpu, force=force_disk,
+        live_host_bytes=eff_live_host, is_cpu=is_cpu, force=force_disk,
     )
     out_tier: _stage_plan_mod.Tier = "disk" if use_disk else "host"
     scratch_dir = bank_io.get("root") if isinstance(bank_io, dict) else None
@@ -1120,18 +1123,32 @@ def _coulomb_batch(
     roots_fn = _rb_attr("_coulomb_roots", _coulomb_roots)
     exec_receipt = getattr(execute, "_receipt", None)
 
+    def _obj_host_bytes(obj) -> float:
+        if obj is None:
+            return 0.0
+        ranks_xy = max(1, int(mesh_xy.shape["x"]) * int(mesh_xy.shape["y"]))
+        if is_v_source(obj):
+            if obj.tier != "host" or obj.is_deleted():
+                return 0.0
+            return float(int(np.prod(obj.shape, dtype=np.int64)) * int(np.dtype(obj.dtype).itemsize) // ranks_xy)
+        from common import collectives as _coll
+        if _coll.is_host_spill(obj) and not _coll.is_disk_spill(obj) and not obj.is_deleted():
+            return float(int(np.prod(obj.shape, dtype=np.int64)) * int(np.dtype(obj.dtype).itemsize) // ranks_xy)
+        return 0.0
+
     if (partial_cover is not None and resource.get("path") is None
             and (use_staged or is_v_source(partial_cover[0]) or is_v_source(partial_cover[1]))):
         cov_lo, cov_hi = partial_cover_key[1]
         h_cov, hi_cov, r_cov = partial_cover
         miss_sqrt = bool(need_sqrt) and (h_cov is None)
         miss_inv = bool(need_inv or (cache_inv and miss_sqrt)) and (hi_cov is None)
+        cov_live_host = _obj_host_bytes(h_cov) + _obj_host_bytes(hi_cov)
         h_add, hi_add, r_add = staged_fn(
             meta, basis, resource, layout, mesh_xy, (cov_lo, cov_hi),
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=miss_sqrt, need_inv=miss_inv,
             stage_plan=stage_plan, room_bytes=room_bytes,
-            receipt=exec_receipt,
+            receipt=exec_receipt, live_host_bytes=cov_live_host,
         )
         merged = (
             h_add if miss_sqrt else h_cov,
@@ -1157,12 +1174,16 @@ def _coulomb_batch(
 
     if use_staged:
         compute_inv = bool(need_inv or (cache_inv and need_sqrt))
+        existing_roots_host = sum(
+            _obj_host_bytes(cent[0]) + _obj_host_bytes(cent[1])
+            for cent in roots_d.values()
+        )
         h, hi, ranks = staged_fn(
             meta, basis, resource, layout, mesh_xy, compute_span,
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=bool(need_sqrt), need_inv=compute_inv,
             stage_plan=stage_plan, room_bytes=room_bytes,
-            receipt=exec_receipt,
+            receipt=exec_receipt, live_host_bytes=existing_roots_host,
         )
     else:
         h, hi, ranks = roots_fn(
@@ -1493,6 +1514,7 @@ class _CoulombRootHolder:
         self._held_spans: dict[tuple[int, int, int], object] = {}
         self._held_span_spills: dict[tuple[int, int, int], object] = {}
         self._span_aliases_face: set[tuple[int, int, int]] = set()
+        self._multi_span: bool = False
         self.roots_staged = False
 
         if vertex is None:
@@ -1617,6 +1639,15 @@ class _CoulombRootHolder:
             _coll.release_host_spill(h_base)
         return sl, True
 
+    def _evict_other_held_spans(self, keep_key: tuple[int, int, int]) -> None:
+        """Release GPU buffers of other held spans so multi-span holds at most 1 span on GPU."""
+        for k, v in list(self._held_spans.items()):
+            if k == keep_key:
+                continue
+            if self._is_live_array(v) and v is not self._face_gpu:
+                self._delete_if_unowned_gpu(v)
+            self._held_spans[k] = None
+
     def get_held_span(self, q0: int, q1: int, pad_to: int | None = None):
         """Return placed roots for ``[q0, q1)`` (padded to ``pad_to``), cached per span on local Dyson."""
         from common import collectives as _coll
@@ -1626,6 +1657,8 @@ class _CoulombRootHolder:
         cached = self._held_spans.get(key)
         if self._is_live_array(cached):
             return cached
+        if self._multi_span:
+            self._evict_other_held_spans(key)
         spilled_span = self._held_span_spills.get(key)
         if self._is_live_spill(spilled_span):
             restored = _coll.restore_from_host(spilled_span, consume=False)
@@ -1687,11 +1720,22 @@ class _CoulombRootHolder:
                 on_face_roots(self._face_gpu)
             if (self.dyson_is_local and self.dyson.pair("batch") is not None
                     and not self.tr_odd_census):
-                spans_to_place = list(planned_spans) if planned_spans else [(0, self.n_q, self.n_q)]
-                for q0, q1, pw in spans_to_place:
-                    self.get_held_span(q0, q1, pw)
-                if not any(v is self._face_gpu for v in self._held_spans.values()):
+                spans_to_place = (
+                    list(dict.fromkeys(planned_spans)) if planned_spans
+                    else [(0, self.n_q, self.n_q)]
+                )
+                if len(spans_to_place) > 1:
+                    # Multi-span local Dyson: evict _face_gpu to _face_spill first and
+                    # materialize spans lazily in get_held_span (<= 1 span on GPU at a
+                    # time, zero duplicate span HostSpills) instead of pre-placing all
+                    # spans concurrently while _face_gpu is still resident.
+                    self._multi_span = True
                     self.spill_face_roots()
+                else:
+                    q0, q1, pw = spans_to_place[0]
+                    self.get_held_span(q0, q1, pw)
+                    if not any(v is self._face_gpu for v in self._held_spans.values()):
+                        self.spill_face_roots()
         elif not self.roots_staged and not self.dyson_is_local:
             if not self._is_live_array(self._face_gpu) and self._is_live_spill(self._face_spill):
                 self._face_gpu = _coll.restore_from_host(self._face_spill, consume=False)
@@ -1701,6 +1745,13 @@ class _CoulombRootHolder:
         if self.vertex is not None or self.roots_staged:
             return
         from common import collectives as _coll
+        if self._multi_span:
+            self.spill_face_roots()
+            for k, v in list(self._held_spans.items()):
+                if self._is_live_array(v) and v is not self._face_gpu:
+                    self._delete_if_unowned_gpu(v)
+                self._held_spans[k] = None
+            return
         for k, v in list(self._held_spans.items()):
             if not self._is_live_array(v):
                 self._held_spans[k] = None

@@ -250,10 +250,25 @@ def test_metric_inverse_root_taylor_parity_hermiticity_trim_and_fallback(
 
 def test_metric_inverse_root_taylor_bound_fallthrough_to_newton_schulz():
     """When the Taylor certified bound exceeds ``target`` (e.g. non-Hermitian ||E||_1 >> ||E||_inf),
-    ``_metric_inverse_root`` falls through cleanly to Newton–Schulz."""
+    ``_metric_inverse_root`` routes via ONE 3-way ``lax.switch`` cleanly to Newton–Schulz."""
+    import ast
+    import inspect
+    import textwrap
     import jax
     import jax.numpy as jnp
     from gw.tangential_reduction import _metric_inverse_root
+
+    # Structural P1-2 check: single 3-way jax.lax.switch with zero sequential lax.cond
+    # so err / corr_a / corr_m_a are never held live across the Newton–Schulz branch.
+    tree = ast.parse(textwrap.dedent(inspect.getsource(_metric_inverse_root)))
+    lax_calls = [
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("switch", "cond")
+    ]
+    assert lax_calls == ["switch"], f"expected 1 lax.switch and 0 lax.cond, got {lax_calls}"
 
     jax.config.update("jax_enable_x64", True)
     n = 16

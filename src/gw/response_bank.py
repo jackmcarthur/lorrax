@@ -532,7 +532,7 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
     """Reuse compiled algebra across SC maps without retaining state arrays."""
     from types import SimpleNamespace
     from distrib_la import (batch_layout, checked_program, cuda_lhs_compiler_options,
-                            local_batch, matmul, plan)
+                            local_batch, matmul, plan, solve_local)
 
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     key = (mesh_xy, n, backend, route, pref, ordered, volume)
@@ -721,13 +721,11 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
             body = _chunked_face_body(body, int(q_chunk), outputs, donate)
         return program(inputs, outputs, resident, layout, donate)(body)
 
-    from .w_dyson import solve_local_hpd_or_lu
-
     def program_for_local(name):
-        body, _inputs, _outputs, _resident, layout, _donate = bodies(solve_local_hpd_or_lu, _mm=mm_local)[name]
+        body, _inputs, _outputs, _resident, layout, _donate = bodies(solve_local, _mm=mm_local)[name]
         return _local_staged(body, resident=(), layout=layout)
 
-    local = ({name: program_for(name, solve_local_hpd_or_lu) for name in bodies(solve_local_hpd_or_lu)}
+    local = ({name: program_for(name, solve_local) for name in bodies(solve_local)}
              if backend == "off" else None)
     names = tuple(bodies(None))
 
@@ -2574,6 +2572,83 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
             _sb_holder[0].release(suppress_error=True)
 
 
+def _planned_host_bank_bytes(bank_io, meta, *, ordered: bool, nq: int, mesh_xy, vertex=None) -> int:
+    """Per-rank host bytes reserved by a host-resident output bank (including lazy line panels)."""
+    path = bank_io.get("path") if isinstance(bank_io, dict) else None
+    if getattr(path, "memory_kind", None) != "host":
+        return 0
+    actual = int(path.payload_bytes_per_rank()) if hasattr(path, "payload_bytes_per_rank") else 0
+    planned = bank_io.get("residence_bytes_per_rank")
+    if planned is not None and int(planned) > 0:
+        return max(actual, int(planned))
+    recipe = getattr(meta, "tangential_recipe", None)
+    if isinstance(recipe, dict):
+        try:
+            from file_io.tangential_store import tangential_bank_payload_bytes
+            from .tangential_directions import line_width_bounds
+            p_bases = bank_io.get("mu_bases") if vertex is not None else None
+            p_layout = bank_io.get("photon_layout") if vertex is not None else None
+            carrier = getattr(path, "carrier", None)
+            full_bytes = int(tangential_bank_payload_bytes(
+                meta,
+                recipe=recipe,
+                ordered=bool(ordered),
+                nq=int(nq),
+                mesh_xy=mesh_xy,
+                line_widths=line_width_bounds(meta, mesh_xy=mesh_xy, photon_bases=p_bases),
+                photon_extent=None if p_layout is None else int(p_layout.packed_extent),
+                photon_bases=p_bases,
+                carrier=None if p_layout is not None else carrier,
+            ))
+            return max(actual, full_bytes)
+        except (KeyError, AttributeError, ValueError, TypeError):
+            return actual
+    return actual
+
+
+def _live_v_plus_host_bytes(
+    bank_io,
+    *,
+    nq: int,
+    face_bytes: int,
+    roots_staged: bool,
+    stream_bank,
+    bank_residence: dict | None,
+    mesh_xy,
+    vertex=None,
+) -> int:
+    """Per-rank live host bytes competing with ``_DysonVPlusCache`` (H + H_pinv + host V_q + host chi stream)."""
+    from common import collectives as _coll
+
+    # Staged roots cache both H = V^(1/2) and H_pinv = V^(-1/2) in host RAM.
+    roots_host = 2 * int(nq) * int(face_bytes) if roots_staged else 0
+    v_q_host = 0
+    if vertex is None and isinstance(bank_io, dict):
+        coul_res = bank_io.get("coulomb")
+        if isinstance(coul_res, dict) and coul_res.get("path") is None:
+            v_op = _COULOMB_OPERATORS.get(coul_res.get("operator"))
+            if v_op is not None:
+                from .v_source import VSource as _VSource
+                v_tier = getattr(v_op, "tier", None)
+                if v_tier is None:
+                    try:
+                        v_tier = _VSource.of(v_op, mesh_xy=mesh_xy).tier
+                    except (TypeError, ValueError):
+                        v_tier = None
+                if v_tier == "host" or _coll.is_host_spill(v_op):
+                    raw_src = getattr(v_op, "source", getattr(v_op, "values", v_op))
+                    raw_shape = getattr(raw_src, "shape", None)
+                    raw_nq = int(raw_shape[0]) if raw_shape else int(nq)
+                    v_q_host = max(int(nq), raw_nq) * int(face_bytes)
+    stream_host = (
+        int(bank_residence.get("bytes_per_rank", 0))
+        if (stream_bank is not None and isinstance(bank_residence, dict)
+            and bank_residence.get("residence") == "host")
+        else 0
+    )
+    return roots_host + v_q_host + stream_host
+
+
 def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io,
                               vertex=None, contact=None, direct_head=None, print_fn=print,
                               _sb_holder=None, omit_held: bool | None = None):
@@ -2930,8 +3005,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             group_size = 0
         else:
             check, group_size, live, room = device_groups()
-        host_reserved = (bank_io["path"].payload_bytes_per_rank()
-                         if getattr(bank_io["path"], "memory_kind", None) == "host" else 0)
+        host_reserved = _planned_host_bank_bytes(
+            bank_io, meta, ordered=ordered, nq=len(qids), mesh_xy=mesh_xy, vertex=vertex,
+        )
         residence, residence_receipt = response_bank_residence(
             meta, segments=segments, n_samples=plan_cap, carry_per_sample=carry_per_sample,
             group_size=group_size, host_reserved=host_reserved)
@@ -3127,11 +3203,15 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     progress = LoopProgress(max(1, n_live_samples), title="polarizability chi0(z) and W(q, z) sweep",
                             item_name="frequency",
                             max_updates=min(max(1, n_live_samples), 10)).start()
-    _v_plus_live_host = (
-        (len(qids) * face_bytes if root_holder.roots_staged else 0)
-        + (int(receipt["bank_residence"].get("bytes_per_rank", 0))
-           if (stream_bank is not None and receipt["bank_residence"].get("residence") == "host")
-           else 0)
+    _v_plus_live_host = _live_v_plus_host_bytes(
+        bank_io,
+        nq=len(qids),
+        face_bytes=face_bytes,
+        roots_staged=root_holder.roots_staged,
+        stream_bank=stream_bank,
+        bank_residence=receipt.get("bank_residence"),
+        mesh_xy=mesh_xy,
+        vertex=vertex,
     )
     v_plus_cache = _DysonVPlusCache(
         mesh_xy=mesh_xy,

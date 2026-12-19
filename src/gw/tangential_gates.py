@@ -56,13 +56,18 @@ def _lanczos_start_vector(n_loc: int, row_offset, b: int):
     return jnp.broadcast_to(vec[None, :], (b, n_loc))
 
 
-def _lanczos_tridiag_max_eig(apply_op, inner, inner_mat, v0, *, n_total: int, steps: int):
+def _lanczos_tridiag_max_eig(
+    apply_op, inner, inner_mat, v0, *, n_total: int, steps: int, row_ok=None,
+):
     """Matrix-free PSD spectral norm via ``k``-step DGKS-reorthogonalized Lanczos.
 
     Works identically for rank-local arrays and 2D face-sharded arrays inside
     ``shard_map``. Invariant-subspace breakdown (``beta <= 1e-14 * scale``,
     including zero or rank-deficient operators) pads trailing tridiagonal rows
     with zeros, which leaves ``max(eigvalsh(T))`` exact for any PSD operator.
+    Each batch row evolves independently; ``row_ok`` masks invalid/non-finite
+    rows on the tiny ``(b, k, k)`` tridiagonal right before ``eigvalsh`` so
+    callers never clone full operator matrices to sanitize NaNs.
     """
     import jax
 
@@ -98,6 +103,10 @@ def _lanczos_tridiag_max_eig(apply_op, inner, inner_mat, v0, *, n_total: int, st
     _, _, _, _, alpha, beta = jax.lax.fori_loop(
         0, k, body, (zeros_v, v_init, jnp.zeros((b,), dtype=jnp.float64), q_buf, alpha, beta),
     )
+    ab_finite = jnp.all(jnp.isfinite(alpha), axis=-1) & jnp.all(jnp.isfinite(beta), axis=-1)
+    safe_row = ab_finite if row_ok is None else (row_ok & ab_finite)
+    alpha = jnp.where(safe_row[:, None], alpha, 0.0)
+    beta = jnp.where(safe_row[:, None], beta, 0.0)
     idx_d = jnp.arange(k)
     tridiag = jnp.zeros((b, k, k), dtype=jnp.float64)
     tridiag = tridiag.at[:, idx_d, idx_d].set(alpha)
@@ -105,7 +114,8 @@ def _lanczos_tridiag_max_eig(apply_op, inner, inner_mat, v0, *, n_total: int, st
         idx_o = jnp.arange(k - 1)
         tridiag = tridiag.at[:, idx_o, idx_o + 1].set(beta[:, :-1])
         tridiag = tridiag.at[:, idx_o + 1, idx_o].set(beta[:, :-1])
-    return jnp.max(jnp.linalg.eigvalsh(tridiag), axis=-1)
+    lam_max = jnp.max(jnp.linalg.eigvalsh(tridiag), axis=-1)
+    return jnp.where(safe_row, lam_max, jnp.nan)
 
 
 @lru_cache(maxsize=None)
@@ -132,24 +142,23 @@ def _face_lanczos_passivity_kernel(xy_mesh, steps: int):
         k_y = int(f_loc.shape[-1])
         iy = jax.lax.axis_index("y")
         w_loc = jax.lax.dynamic_slice_in_dim(w_full, iy * k_y, k_y, axis=-1)
-        bad_local = (
-            jnp.sum(~jnp.isfinite(h_loc), axis=(-2, -1), dtype=jnp.int32)
-            + jnp.sum(~jnp.isfinite(f_loc), axis=(-2, -1), dtype=jnp.int32)
-            + jnp.sum(~jnp.isfinite(w_loc), axis=-1, dtype=jnp.int32)
-        )
-        bad_total = ordered_psum(bad_local, ("x", "y"))
-        inputs_ok = (bad_total == 0) & pos_ok
-        h_safe = jnp.where(jnp.isfinite(h_loc), h_loc, 0.0)
-        f_safe = jnp.where(jnp.isfinite(f_loc), f_loc, 0.0)
+        row_fin_local = (
+            jnp.all(jnp.isfinite(h_loc), axis=(-2, -1))
+            & jnp.all(jnp.isfinite(f_loc), axis=(-2, -1))
+            & jnp.all(jnp.isfinite(w_loc), axis=-1)
+        ).astype(jnp.int32)
+        inputs_ok = jax.lax.pmin(row_fin_local, ("x", "y")).astype(jnp.bool_) & pos_ok
         w_safe = jnp.where(jnp.isfinite(w_loc) & (w_loc >= 0.0), w_loc, 0.0)
 
+        # Run directly on h_loc/f_loc (zero full-matrix clones on HBM); batch axis b
+        # is never coupled across rows and inputs_ok masks (alpha, beta) before eigvalsh.
         def apply_op(v_x):
-            y1_y = ordered_psum(jnp.einsum("bij,bi->bj", jnp.conj(h_safe), v_x), "x")
+            y1_y = ordered_psum(jnp.einsum("bij,bi->bj", jnp.conj(h_loc), v_x), "x")
             y1_x = to_transpose_partner(y1_y, p)
-            u_y = ordered_psum(jnp.einsum("bik,bi->bk", jnp.conj(f_safe), y1_x), "x") * w_safe
-            y2_x = ordered_psum(jnp.einsum("bik,bk->bi", f_safe, u_y), "y")
+            u_y = ordered_psum(jnp.einsum("bik,bi->bk", jnp.conj(f_loc), y1_x), "x") * w_safe
+            y2_x = ordered_psum(jnp.einsum("bik,bk->bi", f_loc, u_y), "y")
             y2_y = to_transpose_partner(y2_x, p)
-            return ordered_psum(jnp.einsum("bij,bj->bi", h_safe, y2_y), "y")
+            return ordered_psum(jnp.einsum("bij,bj->bi", h_loc, y2_y), "y")
 
         def inner(a_x, b_x):
             return ordered_psum(jnp.sum(jnp.conj(a_x) * b_x, axis=-1), "x")
@@ -160,7 +169,7 @@ def _face_lanczos_passivity_kernel(xy_mesh, steps: int):
         ix = jax.lax.axis_index("x")
         v0 = _lanczos_start_vector(n_x, ix.astype(jnp.float64) * float(n_x), b)
         lam_max = _lanczos_tridiag_max_eig(
-            apply_op, inner, inner_mat, v0, n_total=n_total, steps=steps,
+            apply_op, inner, inner_mat, v0, n_total=n_total, steps=steps, row_ok=inputs_ok,
         )
         return lam_max, inputs_ok
 
@@ -196,15 +205,13 @@ def _matrix_free_psd_passivity(factor, weight, all_positive, inverse_coulomb_sqr
             & jnp.all(jnp.isfinite(weight), axis=-1)
             & all_positive
         )
-        h_safe = jnp.where(jnp.isfinite(inverse_coulomb_sqrt), inverse_coulomb_sqrt, 0.0)
-        f_safe = jnp.where(jnp.isfinite(factor), factor, 0.0)
         w_safe = jnp.where(jnp.isfinite(weight) & (weight >= 0.0), weight, 0.0)
 
         def apply_op(v):
-            y1 = jnp.einsum("bij,bi->bj", jnp.conj(h_safe), v)
-            u = jnp.einsum("bik,bi->bk", jnp.conj(f_safe), y1) * w_safe
-            y2 = jnp.einsum("bik,bk->bi", f_safe, u)
-            return jnp.einsum("bij,bj->bi", h_safe, y2)
+            y1 = jnp.einsum("bij,bi->bj", jnp.conj(inverse_coulomb_sqrt), v)
+            u = jnp.einsum("bik,bi->bk", jnp.conj(factor), y1) * w_safe
+            y2 = jnp.einsum("bik,bk->bi", factor, u)
+            return jnp.einsum("bij,bj->bi", inverse_coulomb_sqrt, y2)
 
         def inner(a_v, b_v):
             return jnp.sum(jnp.conj(a_v) * b_v, axis=-1)
@@ -214,7 +221,7 @@ def _matrix_free_psd_passivity(factor, weight, all_positive, inverse_coulomb_sqr
 
         v0 = _lanczos_start_vector(n_total, 0.0, b)
         maximum = _lanczos_tridiag_max_eig(
-            apply_op, inner, inner_mat, v0, n_total=n_total, steps=steps,
+            apply_op, inner, inner_mat, v0, n_total=n_total, steps=steps, row_ok=inputs_ok,
         )
 
     minimum = jnp.where(inputs_ok, 0.0, jnp.nan)

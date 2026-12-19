@@ -1127,3 +1127,245 @@ def test_w4_face_chol_qr2_local_row_fast_path_parity(dtype, batch_b):
         assert float(np.max(np.abs(ql_rh[1]))) == 0.0
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("batch_b", [1, 2])
+def test_p0_3_face_chol_qr2_row_panel_scan_parity_and_hlo(dtype, batch_b):
+    """P0-3: O(1) row-panel face_chol_qr2 matches SUMMA (<1e-13) for BOTH n_panel=1 and n_panel=3
+    with non-divisible m_loc % h_row != 0, and emits zero (b, m_loc, ell) buffer in HLO when n_panel > 1."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    # n=50 on 2x2 -> m_loc=25; panel_bytes=2*per_row*9 -> cap_rows=9, n_panel=3, h_row=9 (25 % 9 == 7 != 0)
+    n, ell = 50, 12
+    m_loc = n // 2
+    h_row_expect = 9
+    assert m_loc % h_row_expect != 0
+    is_cpx = np.dtype(dtype) == np.dtype(np.complex128)
+    itemsize = int(np.dtype(dtype).itemsize)
+    panel_bytes_3 = 2 * itemsize * batch_b * ell * h_row_expect
+    rng = np.random.default_rng(20261224 + (100 if is_cpx else 0) + batch_b)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_single(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, return_ok=True, shifted=True)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_multi(y):
+        return distrib_la.face_chol_qr2(
+            y, mesh, fallback_eigh=True, return_ok=True, shifted=True,
+            panel_bytes=panel_bytes_3,
+        )
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_multi_nofb(y):
+        return distrib_la.face_chol_qr2(
+            y, mesh, fallback_eigh=False, return_ok=True, shifted=True,
+            panel_bytes=panel_bytes_3,
+        )
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_summa(y):
+        return distrib_la.face_chol_qr2(
+            y, mesh, fallback_eigh=True, return_ok=True, shifted=True, row_gather_cap_bytes=0,
+        )
+
+    def _rand_panel(sv_list):
+        mats = []
+        for sv in sv_list:
+            a = rng.standard_normal((n, ell)) + (1j * rng.standard_normal((n, ell)) if is_cpx else 0.0)
+            b = rng.standard_normal((ell, ell)) + (1j * rng.standard_normal((ell, ell)) if is_cpx else 0.0)
+            u, _ = np.linalg.qr(a)
+            v, _ = np.linalg.qr(b)
+            mats.append(((u * sv[None, :]) @ v.conj().T).astype(dtype))
+        return np.stack(mats, axis=0)
+
+    # (a) Well-conditioned + extreme scale 1e+-200: elementwise < 1e-13 parity vs SUMMA
+    y_well = _rand_panel([np.geomspace(1.0, 0.1, ell) for _ in range(batch_b)])
+    if batch_b == 2:
+        y_well[0] *= 1e200
+        y_well[1] *= 1e-200
+    y_well_d = device_put_process_local(y_well, face)
+    q1, ok1 = _qr_single(y_well_d)
+    qm, okm = _qr_multi(y_well_d)
+    qmn, okmn = _qr_multi_nofb(y_well_d)
+    qs, oks = _qr_summa(y_well_d)
+    assert all(bool(jax.device_get(x)) for x in (ok1, okm, okmn, oks))
+    q1_h, qm_h, qmn_h, qs_h = (np.asarray(jax.device_get(x)) for x in (q1, qm, qmn, qs))
+    np.testing.assert_allclose(q1_h, qs_h, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(qm_h, qs_h, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(qmn_h, qs_h, rtol=1e-13, atol=1e-13)
+    for i in range(batch_b):
+        np.testing.assert_allclose(qm_h[i].conj().T @ qm_h[i], np.eye(ell), atol=1e-13)
+
+    # (b) Compiled XLA HLO check: ZERO (b, m_loc, ell) buffer in HLO when n_panel > 1!
+    dtype_tok = "c128" if is_cpx else "f64"
+    for kern_name, kern in (("multi", _qr_multi), ("multi_nofb", _qr_multi_nofb)):
+        hlo = kern.lower(y_well_d).compile().as_text()
+        assert f"{dtype_tok}[{batch_b},{m_loc},{ell}]" not in hlo, (
+            f"{kern_name}: O(sqrt(P)) buffer {dtype_tok}[{batch_b},{m_loc},{ell}] leaked into XLA HLO!"
+        )
+        assert f"{dtype_tok}[{batch_b},{h_row_expect},{ell}]" in hlo, (
+            f"{kern_name}: expected bounded panel {dtype_tok}[{batch_b},{h_row_expect},{ell}] in XLA HLO"
+        )
+        assert "conditional" in hlo.lower(), f"{kern_name}: expected rank-(0,0) lax.cond guard in HLO"
+
+    # (c) Ill-conditioned kappa=1e9 (sCholQR3): orthonormal (<1e-13) and exact span preservation
+    y_ill = _rand_panel([np.geomspace(1.0, 1e-9, ell) for _ in range(batch_b)])
+    y_ill_d = device_put_process_local(y_ill, face)
+    qm_i, okm_i = _qr_multi(y_ill_d)
+    qs_i, oks_i = _qr_summa(y_ill_d)
+    assert bool(jax.device_get(okm_i)) is True and bool(jax.device_get(oks_i)) is True
+    qm_ih, qs_ih = np.asarray(jax.device_get(qm_i)), np.asarray(jax.device_get(qs_i))
+    for i in range(batch_b):
+        np.testing.assert_allclose(qm_ih[i].conj().T @ qm_ih[i], np.eye(ell), atol=1e-13)
+        np.testing.assert_allclose(qm_ih[i] @ (qm_ih[i].conj().T @ y_ill[i]), y_ill[i], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            qm_ih[i] @ qm_ih[i].conj().T, qs_ih[i] @ qs_ih[i].conj().T, rtol=1e-6, atol=1e-7,
+        )
+
+    # (d) Rank-deficient (rank = 6 < ell) & exact zero: ok=False, fallback projector matches SUMMA (<1e-12)
+    sv_rd = np.concatenate([np.geomspace(1.0, 0.1, 6), np.zeros(ell - 6)])
+    y_rd = _rand_panel([sv_rd for _ in range(batch_b)])
+    if batch_b == 2:
+        y_rd[1] = 0.0
+    y_rd_d = device_put_process_local(y_rd, face)
+    qm_r, okm_r = _qr_multi(y_rd_d)
+    qs_r, oks_r = _qr_summa(y_rd_d)
+    assert bool(jax.device_get(okm_r)) is False and bool(jax.device_get(oks_r)) is False
+    qm_rh, qs_rh = np.asarray(jax.device_get(qm_r)), np.asarray(jax.device_get(qs_r))
+    np.testing.assert_allclose(qm_rh[0] @ qm_rh[0].conj().T, qs_rh[0] @ qs_rh[0].conj().T, atol=1e-12)
+    if batch_b == 2:
+        assert float(np.max(np.abs(qm_rh[1]))) == 0.0
+
+
+def test_p0_2_polar_batch_reshard_split_executables_and_traced_safety():
+    """P0-2: polar on ROUTE_BATCH_RESHARD and eager PolarPlan.batched compiles ONLY polar_gram on
+    well-conditioned inputs (zero 2n x 2n dilation lowered), falls back lazily on ill-conditioned
+    inputs, and stays trace-safe inside outer jax.jit."""
+    import jax.numpy as jnp
+    import distrib_la
+    from common.collectives import device_put_process_local, gather_to_host
+    from distrib_la import _batch_reshard as br
+    from distrib_la import polar
+
+    mesh = _mesh2x2()
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    n = 8
+    rng = np.random.default_rng(20261225)
+
+    def _mat_sv(sv, dim=n):
+        u, _ = np.linalg.qr(rng.standard_normal((dim, dim)) + 1j * rng.standard_normal((dim, dim)))
+        v, _ = np.linalg.qr(rng.standard_normal((dim, dim)) + 1j * rng.standard_normal((dim, dim)))
+        return ((u * sv[None, :]) @ v.conj().T).astype(np.complex128)
+
+    well_stack = np.stack([
+        _mat_sv(np.linspace(1.0, 0.45, n)),
+        _mat_sv(np.linspace(0.95, 0.5, n)),
+        np.pad(_mat_sv(np.linspace(1.0, 0.6, 5), dim=5), ((0, 3), (0, 3))),
+        _mat_sv(np.linspace(0.9, 0.55, n)),
+        _mat_sv(np.linspace(1.0, 0.4, n)),
+    ], axis=0)
+    mixed_stack = well_stack.copy()
+    mixed_stack[3] = _mat_sv(np.geomspace(1.0, 1e-6, n))
+
+    well_sh = device_put_process_local(well_stack, face3)
+    mixed_sh = device_put_process_local(mixed_stack, face3)
+
+    # 1. ROUTE_BATCH_RESHARD with unique rcond: well-conditioned compiles ONLY polar_gram!
+    rcond_br = 1.2345e-10
+    p_br = distrib_la.plan_polar_factor(
+        mesh, n=n, backend="native", rcond=rcond_br, batched_route=distrib_la.ROUTE_BATCH_RESHARD,
+    )
+    keys_before = set(br._JIT_CACHE)
+    l_w, s_w = p_br.batched(well_sh)
+    keys_after_well = set(br._JIT_CACHE) - keys_before
+    assert any(k[0] == "polar_gram" for k in keys_after_well), f"Expected polar_gram cache entry, got {keys_after_well}"
+    assert not any(k[0] == "polar_dilation" for k in keys_after_well), (
+        f"polar_dilation must NOT be compiled on well-conditioned inputs! got {keys_after_well}"
+    )
+    sig = ((tuple(well_stack.shape), str(well_stack.dtype)),)
+    hlo_gram = br.reshard_program("polar_gram", mesh, sig, rcond_br).lower(well_sh).compile().as_text()
+    assert f"c128[2,{2 * n},{2 * n}]" not in hlo_gram, "2n x 2n dilation buffer leaked into polar_gram HLO!"
+    lw_h, sw_h = np.asarray(gather_to_host(l_w)), np.asarray(s_w)
+    for q in range(well_stack.shape[0]):
+        lr, sr = polar._polar_from_dilation(jnp.asarray(well_stack[q]), jnp.linalg.eigh, rcond_br)
+        np.testing.assert_allclose(lw_h[q], np.asarray(lr), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(sw_h[q], np.asarray(sr), rtol=1e-12, atol=1e-12)
+
+    # Ill-conditioned mixed stack lazily compiles polar_dilation and matches < 1e-12
+    l_m, s_m = p_br.batched(mixed_sh)
+    keys_after_ill = set(br._JIT_CACHE) - keys_before
+    assert any(k[0] == "polar_dilation" for k in keys_after_ill)
+    lm_h, sm_h = np.asarray(gather_to_host(l_m)), np.asarray(s_m)
+    for q in range(mixed_stack.shape[0]):
+        lr, sr = polar._polar_from_dilation(jnp.asarray(mixed_stack[q]), jnp.linalg.eigh, rcond_br)
+        np.testing.assert_allclose(lm_h[q], np.asarray(lr), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(sm_h[q], np.asarray(sr), rtol=1e-12, atol=1e-12)
+
+    # 2. Eager non-checked PolarPlan.batched (batched_route="auto"): compiles ONLY polar_batch_gram first!
+    rcond_auto = 1.2346e-10
+    p_auto = distrib_la.plan_polar_factor(
+        mesh, n=n, backend="native", rcond=rcond_auto, batched_route="auto",
+    )
+    pk_before = set(polar._KERNEL_CACHE)
+    l_aw, s_aw = p_auto.batched(well_sh)
+    pk_well = set(polar._KERNEL_CACHE) - pk_before
+    assert any(k[0] == "polar_batch_gram" for k in pk_well)
+    assert not any(k[0] == "polar_batch_dilation" for k in pk_well)
+    l_am, s_am = p_auto.batched(mixed_sh)
+    pk_ill = set(polar._KERNEL_CACHE) - pk_before
+    assert any(k[0] == "polar_batch_dilation" for k in pk_ill)
+    np.testing.assert_allclose(np.asarray(gather_to_host(l_am)), lm_h, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(s_am), sm_h, rtol=1e-12, atol=1e-12)
+
+    # 3. Traced mode inside outer jax.jit stays trace-safe with exact parity
+    for plan_t in (p_br, p_auto):
+        lt, st = jax.jit(plan_t.batched)(mixed_sh)
+        np.testing.assert_allclose(np.asarray(gather_to_host(lt)), lm_h, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(st), sm_h, rtol=1e-12, atol=1e-12)
+
+
+def test_p1_4_vq_interp_batch_reshard_respects_room_guard():
+    """P1-4: vq_interp._prepare_coarse_split_kernel enforces 0.84*room guard for batch_reshard too."""
+    from bse import vq_interp as V
+    from distrib_la import room_or_exhausted
+
+    mesh = _mesh2x2()
+    nb, n_mu = 2, 64
+    V._prepare_coarse_split_kernel.cache_clear()
+    try:
+        # Tight 64 KiB room with explicit batch_reshard MUST fall through to distributed solve_lu (native2d)
+        compute_S_tight, _, _ = V._prepare_coarse_split_kernel(
+            mesh, nb, n_mu, n_mu, 8, 8, False, float(V.EPS_TIK),
+            "auto", "batch_reshard", 64 << 10, 256 << 20,
+        )
+        assert compute_S_tight.lu_plan is not None
+        assert compute_S_tight.lu_plan.backend == "native2d", (
+            f"Tight room with batch_reshard must fall through to native2d, got "
+            f"{compute_S_tight.lu_plan.backend}/{compute_S_tight.lu_plan.batched_route}"
+        )
+
+        # Exhausted room (0) with explicit batch_reshard MUST fall through to native2d too
+        exhausted = room_or_exhausted(0, stage="test vq batch_reshard", priced_bytes=1 << 30, available_bytes=1 << 30)
+        compute_S_zero, _, _ = V._prepare_coarse_split_kernel(
+            mesh, nb, n_mu, n_mu, 8, 8, False, float(V.EPS_TIK),
+            "auto", "batch_reshard", exhausted, 0,
+        )
+        assert compute_S_zero.lu_plan is not None
+        assert compute_S_zero.lu_plan.backend == "native2d"
+
+        # Generous 256 MiB room with batch_reshard stays on fast batch_reshard
+        compute_S_ok, _, _ = V._prepare_coarse_split_kernel(
+            mesh, nb, n_mu, n_mu, 8, 8, False, float(V.EPS_TIK),
+            "auto", "batch_reshard", 256 << 20, 256 << 20,
+        )
+        assert compute_S_ok.lu_plan is not None
+        assert compute_S_ok.lu_plan.batched_route == "batch_reshard"
+    finally:
+        V._prepare_coarse_split_kernel.cache_clear()
+
+
+

@@ -1363,14 +1363,15 @@ class PolarPlan:
         """
         _validate_operand(A, self)
         dtype = jnp.dtype(A.dtype)
-        if not isinstance(A, jax.core.Tracer) and self.eigh_plan._is_checked():
+        from distrib_la._batch_reshard import _inside_trace
+        if not _inside_trace(A):
             link_g, s_g, ok_i32 = _gram_kernel_for(self, dtype)(A)
-            agreed = _agree_kernel(self.mesh)(ok_i32)
-            if bool(np.asarray(agreed.addressable_data(0))):
+            if bool(np.all(jax.device_get(ok_i32))):
                 return link_g, s_g
-            for _buf in (link_g, s_g):
+            for _buf in (link_g, s_g, ok_i32):
                 if isinstance(_buf, jax.Array) and not _buf.is_deleted():
                     _buf.delete()
+            return _dilation_kernel_for(self, dtype)(A)
         return _kernel_for(self, dtype)(A)
 
     @property
@@ -1406,54 +1407,50 @@ class PolarPlan:
 
         def stack(a):
             return _polar_from_matrix(a, self.eigh_plan.batched, rcond, mesh=self.mesh)
-        if isinstance(A, jax.core.Tracer):
+        from distrib_la._batch_reshard import _inside_trace
+        if _inside_trace(A):
             return stack(A)
         rep = NamedSharding(self.mesh, P())
-        is_checked = self.eigh_plan._is_checked()
-        if is_checked:
-            sr_g = (self.eigh_plan.stack_route((int(A.shape[0]), self.n, self.n), A.dtype)
-                    if self.eigh_plan.budget_bytes is not None else None)
-            sr_g_key = None if sr_g is None else (sr_g.route, sr_g.rounds)
-            g_key = ('polar_batch_gram', mesh_key(self.mesh), self.n, self.backend,
-                     self.rcond, sr_g_key, tuple(A.shape), str(A.dtype))
-            g_fn = _KERNEL_CACHE.get(g_key)
-            if g_fn is None:
-                from distrib_la._result_check import checked_program
+        sr_g = (self.eigh_plan.stack_route((int(A.shape[0]), self.n, self.n), A.dtype)
+                if self.eigh_plan.budget_bytes is not None else None)
+        sr_g_key = None if sr_g is None else (sr_g.route, sr_g.rounds)
+        g_key = ('polar_batch_gram', mesh_key(self.mesh), self.n, self.backend,
+                 self.batched_route, self.rcond, sr_g_key, tuple(A.shape), str(A.dtype))
+        g_fn = _KERNEL_CACHE.get(g_key)
+        if g_fn is None:
+            from distrib_la._result_check import _all_ranks, checked_program
 
-                def _gram_stack(a):
-                    link_g, s_g, ok = _polar_gram_attempt(a, self.eigh_plan.batched, rcond)
-                    return link_g, s_g, jnp.all(ok).astype(jnp.int32)
+            def _gram_stack(a):
+                link_g, s_g, ok = _polar_gram_attempt(a, self.eigh_plan.batched, rcond)
+                all_ok = _all_ranks(jnp.all(ok), self.mesh) if int(self.mesh.size) > 1 else jnp.all(ok)
+                return link_g, s_g, all_ok.astype(jnp.int32)
 
-                g_fn = _KERNEL_CACHE[g_key] = checked_program(
-                    _gram_stack, self.mesh, (face, rep, rep), in_shardings=face)
-            link_g, s_g, ok_i32 = g_fn(A)
-            agreed = _agree_kernel(self.mesh)(ok_i32)
-            if bool(np.asarray(agreed.addressable_data(0))):
-                return link_g, s_g
-            for _buf in (link_g, s_g):
-                if isinstance(_buf, jax.Array) and not _buf.is_deleted():
-                    _buf.delete()
+            g_fn = _KERNEL_CACHE[g_key] = checked_program(
+                _gram_stack, self.mesh, (face, rep, rep), in_shardings=face)
+        link_g, s_g, ok_i32 = g_fn(A)
+        if bool(np.all(jax.device_get(ok_i32))):
+            return link_g, s_g
+        for _buf in (link_g, s_g, ok_i32):
+            if isinstance(_buf, jax.Array) and not _buf.is_deleted():
+                _buf.delete()
         sr = (self.eigh_plan.stack_route((int(A.shape[0]), 2 * self.n, 2 * self.n), A.dtype)
               if self.eigh_plan.budget_bytes is not None else None)
         sr_key = None if sr is None else (sr.route, sr.rounds)
-        key = ('polar_batch', mesh_key(self.mesh), self.n, self.backend,
-               self.rcond, sr_key, tuple(A.shape), str(A.dtype))
+        key = ('polar_batch_dilation', mesh_key(self.mesh), self.n, self.backend,
+               self.batched_route, self.rcond, sr_key, tuple(A.shape), str(A.dtype))
         fn = _KERNEL_CACHE.get(key)
         if fn is None:
             from distrib_la._result_check import checked_program
             # The stack surface returns the checked eigh's status to this
             # program: no host callback, so the persistent cache stores it.
-            fallback_fn = (
-                (lambda a: _polar_from_dilation(a, self.eigh_plan.batched, rcond))
-                if is_checked else stack
-            )
             fn = _KERNEL_CACHE[key] = checked_program(
-                fallback_fn, self.mesh, (face, rep), in_shardings=face)
+                lambda a: _polar_from_dilation(a, self.eigh_plan.batched, rcond),
+                self.mesh, (face, rep), in_shardings=face)
         return fn(A)
 
 
 def _gram_kernel_for(polar_plan: PolarPlan, dtype) -> Callable:
-    """Build/cache the eager checked n x n Gram polar attempt for distributed single tiles."""
+    """Build/cache the eager n x n Gram polar attempt for single tiles."""
     dtype = jnp.dtype(dtype)
     gathered_fn = getattr(polar_plan.eigh_plan, "_gathered", None)
     gathered_g = (
@@ -1476,16 +1473,56 @@ def _gram_kernel_for(polar_plan: PolarPlan, dtype) -> Callable:
     else:
         rcond = polar_plan.rcond
 
+    from distrib_la._result_check import _all_ranks, checked_program
+
     def _polar_gram(A):
         A = jax.lax.with_sharding_constraint(A, tile)
         L, s, ok = _polar_gram_attempt(A, eigh, rcond)
         L = jax.lax.with_sharding_constraint(L, tile)
         s = jax.lax.with_sharding_constraint(s, replicated)
-        ok_i32 = jax.lax.with_sharding_constraint(jnp.all(ok).astype(jnp.int32), replicated)
+        all_ok = _all_ranks(jnp.all(ok), polar_plan.mesh) if int(polar_plan.mesh.size) > 1 else jnp.all(ok)
+        ok_i32 = jax.lax.with_sharding_constraint(all_ok.astype(jnp.int32), replicated)
         return L, s, ok_i32
 
-    from distrib_la._result_check import checked_program
     fn = checked_program(_polar_gram, polar_plan.mesh, (tile, replicated, replicated),
+                         in_shardings=tile)
+    _KERNEL_CACHE[key] = fn
+    return fn
+
+
+def _dilation_kernel_for(polar_plan: PolarPlan, dtype) -> Callable:
+    """Build/cache the lazy 2n x 2n Hermitian-dilation polar executable for single tiles."""
+    dtype = jnp.dtype(dtype)
+    gathered_fn = getattr(polar_plan.eigh_plan, "_gathered", None)
+    gathered_d = (
+        bool(gathered_fn((jax.ShapeDtypeStruct((2 * polar_plan.n, 2 * polar_plan.n), dtype),)))
+        if callable(gathered_fn) else None
+    )
+    key = ('polar_dilation', mesh_key(polar_plan.mesh), polar_plan.n, polar_plan.backend,
+           polar_plan.rcond, str(dtype), gathered_d)
+    fn = _KERNEL_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    n = polar_plan.n
+    tile = polar_plan.in_sharding
+    replicated = polar_plan.singular_value_sharding
+    eigh = polar_plan.eigh_plan
+    if polar_plan.rcond is None:
+        real_dtype = jnp.empty((), dtype=dtype).real.dtype
+        rcond = float(n) * float(jnp.finfo(real_dtype).eps)
+    else:
+        rcond = polar_plan.rcond
+
+    def _polar_dilation(A):
+        A = jax.lax.with_sharding_constraint(A, tile)
+        L, s = _polar_from_dilation(A, eigh, rcond)
+        L = jax.lax.with_sharding_constraint(L, tile)
+        s = jax.lax.with_sharding_constraint(s, replicated)
+        return L, s
+
+    from distrib_la._result_check import checked_program
+    fn = checked_program(_polar_dilation, polar_plan.mesh, (tile, replicated),
                          in_shardings=tile)
     _KERNEL_CACHE[key] = fn
     return fn

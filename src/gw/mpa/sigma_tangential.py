@@ -220,17 +220,19 @@ def synthesize_tangential_parents(
         if b_X.shape[2] not in (1, 3) or b_Y.shape[2] not in (1, 3):
             raise ValueError("GATE tangential_components: expected charge=1 or current=3")
         weights = one(weights_fn(poles2, intervals, E_ref_B, t_node))
-        # For whole-face square same_factor synthesis on a square mesh, Wplus
-        # on P(None, 'x', 'y') satisfies Wt = Wplus^T identically via a single
-        # ppermute (raw_partner=True into lorrax_lg_project, or transpose_xy):
-        # run ONE SUMMA GEMM (form_pair=False) instead of doubling W(tau) FLOPs
-        # and output accumulators.  Keep form_pair=True only when the operator
-        # or mesh is non-square (where transpose_xy / raw_partner cannot apply).
+        # For whole-face square same_factor synthesis on a square mesh with
+        # raw_partner=True (production GPU fused into lorrax_lg_project), Wplus
+        # on P(None, 'x', 'y') feeds Wt = Wplus^T via a single ppermute with
+        # zero swapaxes/transpose_xy temporary copy: run ONE SUMMA GEMM
+        # (form_pair=False). When raw_partner=False (e.g. sector_sigma/fallback),
+        # keep form_pair=True (partner=True) to avoid the +1-2x transpose_xy
+        # temporary buffer copy.
         is_square_op = (int(b_X.shape[1]) * int(b_X.shape[2])
                         == int(b_Y.shape[1]) * int(b_Y.shape[2]))
         form_pair = (
             orientation == "pair" and same_factor and int(mesh_xy.size) > 1
-            and layout == "face" and not (is_square_mesh and is_square_op)
+            and layout == "face"
+            and not (raw_partner and is_square_mesh and is_square_op)
         )
         if raw_partner and form_pair:
             raise ValueError("raw_partner requires a square operator on face layout")

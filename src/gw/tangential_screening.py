@@ -423,6 +423,7 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
                                        photon_bases=None if photon is None else mu_bases,
                                        carrier=None if (config.debug.write_w or photon is not None) else carrier)
     receipt = dict(residence="file", payload_bytes_per_rank=R,
+                   residence_bytes_per_rank=int(R),
                    payload_bytes_total=R * int(mesh_xy.size))
     if config.debug.write_w:
         receipt["reason"] = "write_w export"
@@ -493,13 +494,26 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
             upstream=upstream, ordered=ordered, odd_moments=ordered, nq=nq)[0]
     without = route(())
     stage = f"bank_resident.{label}"
-    ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
-                   concurrent_with=())
+    # Probe route stability using a non-booking preview row so falling back to
+    # host never leaks a ledger.reserve() entry or memory.book() charge.
+    accepted = getattr(ledger, "_accepted", None)
+    if isinstance(accepted, dict) and stage not in accepted:
+        probe_row = ledger.preview(
+            resident_bytes_per_rank=R, workspace_bytes_per_rank=0, concurrent_with=(),
+        )
+        accepted[stage] = probe_row
+        try:
+            execution = route((stage,))
+        finally:
+            accepted.pop(stage, None)
+    else:
+        execution = route((stage,))
     # The constructor must keep the layout it would have chosen without the
     # payload live, so residency never changes the route.
-    execution = route((stage,))
     if execution != without:
         return host("constructor would change route with the payload live")
+    ledger.reserve(stage, resident_bytes_per_rank=R, workspace_bytes_per_rank=0,
+                   concurrent_with=())
     receipt.update(residence="device", stage=stage,
                    reason="payload, one read copy and the unchanged constructor route fit")
     return ResidentBankPayload(mesh_xy, carrier=carrier, label=bank_label), receipt
@@ -947,7 +961,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             ledger.live_stages = (residence["stage"],)
         bank = dict(path=str(root / "bank.h5") if resident is None else resident,
                     identity=identity, tables=tables, coulomb=coulomb, root=str(root),
-                    host_staging_plan=host_staging_plan, wfns=wfns)
+                    host_staging_plan=host_staging_plan, wfns=wfns,
+                    residence_bytes_per_rank=int(residence.get("residence_bytes_per_rank", 0)))
         if photon:
             bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
                         bispinor_v_q_path=bispinor_v_q_path,

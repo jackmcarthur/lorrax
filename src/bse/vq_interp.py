@@ -2071,8 +2071,8 @@ def _prepare_coarse_split_kernel(
                     mesh=mesh_xy, include_face=True,
                 )
                 _room_int = int(room_eigh_b)
-                if rt_req == "batch_reshard" or (
-                    rt_req == "auto"
+                if (
+                    rt_req in ("auto", "batch_reshard")
                     and _room_int > 0
                     and local_lu_need <= int(0.84 * _room_int)
                 ):
@@ -2081,9 +2081,10 @@ def _prepare_coarse_split_kernel(
                         batched_route="batch_reshard", budget_bytes=room_eigh_b,
                     )
                 else:
+                    fb_rt = "auto" if rt_req == "batch_reshard" else rt_req
                     cand = linalg_plan(
                         "solve_lu", mesh_xy, backend=("off" if be_req == "native" else be_req),
-                        n=n_mu, batched_route=rt_req, budget_bytes=room_eigh_b,
+                        n=n_mu, batched_route=fb_rt, budget_bytes=room_eigh_b,
                     )
                     if cand.is_native and cand.batched_route != "batch_reshard":
                         lu_plan = linalg_plan(

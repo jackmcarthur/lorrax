@@ -1361,13 +1361,15 @@ def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, grou
         receipt["half_host_budget_bytes_per_rank"] = 0
         return "file", dict(receipt, reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier")
     hr = max(0, int(host_reserved))
-    host_cap = int(host_bytes_per_process() + 0.9 * hr) // 2
+    # StreamedBank(kind="host") uses populate=False, so 0% of hr has left MemAvailable yet;
+    # subtract hr before halving to cap combined host bank + chi bank below host budget.
+    host_cap = max(0, int(host_bytes_per_process() - hr) // 2)
     if jax.default_backend() == "cpu":
         from lxkit import memory as _lx_memory
         from runtime.aot_memory import agreed_chunk
         _cpu_room = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
-        host_cap = min(host_cap, max(0, int(_cpu_room + hr) // 2))
-    receipt["half_host_budget_bytes_per_rank"] = host_cap - hr
+        host_cap = min(host_cap, max(0, int(_cpu_room - hr) // 2))
+    receipt["half_host_budget_bytes_per_rank"] = host_cap
     if total <= receipt["half_host_budget_bytes_per_rank"]:
         return "host", dict(receipt, reason="streamed; fits half the host budget")
     return "file", dict(receipt, reason="streamed; exceeds half the host budget")

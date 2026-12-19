@@ -47,6 +47,7 @@ from ._rank_local_scratch import (
     _DEFAULT_STAGE_BYTES as _DEFAULT_QSPILL_STAGE_BYTES,
     _DEFAULT_STRIPE_BYTES,
     _POSIX_IO_CHUNK_BYTES,
+    _UNEVICTED_DIRTY_CAP_BYTES,
     _ORIG_BASE_PREAD_EXACT as _dispatch_pread_exact,
     _ORIG_BASE_PWRITE_EXACT as _dispatch_pwrite_exact,
     _ORIG_PREAD_EXACT as _pread_exact,
@@ -307,6 +308,7 @@ def iter_device_shard_strips(
     strip_cap_bytes: int,
     dtype=None,
     is_cpu: bool = False,
+    chunk_filter=None,
 ):
     """Yield ``(c_idx, n_chunks, pos_t, sub_cnt, host_arr)`` strips of one local shard.
 
@@ -319,6 +321,8 @@ def iter_device_shard_strips(
     - When ``full_bytes > cap``, streams fixed-shape ``jax.lax.dynamic_slice``
       strips (clamping tail start indices in bounds and trimming the detached
       host buffer), so every rank compiles at most ONE identical XLA program.
+    - Optional ``chunk_filter(pos_t, sub_cnt) -> bool`` skips unselected strips
+      BEFORE slicing on device and D2H transfer (single-device non-collective).
     """
     full_shape = tuple(int(s) for s in sdata.shape)
     ndim = len(full_shape)
@@ -354,6 +358,8 @@ def iter_device_shard_strips(
     s_sharding = getattr(sdata, "sharding", None)
     for c_idx, pos_t in enumerate(itertools.product(*ranges)):
         sub_cnt = tuple(min(sizes_t[d], full_shape[d] - pos_t[d]) for d in range(ndim))
+        if chunk_filter is not None and not chunk_filter(pos_t, sub_cnt):
+            continue
         clamped = tuple(min(pos_t[d], full_shape[d] - sizes_t[d]) for d in range(ndim))
         inner_off = tuple(pos_t[d] - clamped[d] for d in range(ndim))
         starts_np = np.asarray(clamped, dtype=np.int32)
@@ -2472,6 +2478,55 @@ class SlabContigHandle:
         return False
 
 
+_MAX_TRACKED_EXTENTS = 1024
+
+
+def _coalesce_extents(
+    extents: list[tuple[int, int]],
+    *,
+    max_extents: int = _MAX_TRACKED_EXTENTS,
+) -> list[tuple[int, int]]:
+    """Merge overlapping/adjacent ``(lo, hi)`` byte extents (bounded to ``max_extents``)."""
+    if not extents:
+        return []
+    ordered = sorted((int(lo), int(hi)) for lo, hi in extents if int(hi) > int(lo))
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    while len(merged) > max_extents:
+        best_idx = min(
+            range(len(merged) - 1),
+            key=lambda i: merged[i + 1][0] - merged[i][1],
+        )
+        merged[best_idx] = (merged[best_idx][0], merged[best_idx + 1][1])
+        del merged[best_idx + 1]
+    return merged
+
+
+def _append_extent(
+    extents: list[tuple[int, int]], lo: int, hi: int,
+) -> list[tuple[int, int]]:
+    if hi <= lo:
+        return extents
+    if extents:
+        last_lo, last_hi = extents[-1]
+        if lo <= last_hi and hi >= last_lo:
+            extents[-1] = (min(last_lo, lo), max(last_hi, hi))
+            return extents
+        if lo > last_hi and len(extents) < _MAX_TRACKED_EXTENTS:
+            extents.append((lo, hi))
+            return extents
+    extents.append((lo, hi))
+    return _coalesce_extents(extents)
+
+
 class _ContigMultiDatasetWriter(CollectiveIOGuard):
     """Multi-dataset async pure-POSIX writer owned internally by :class:`SlabIO`.
 
@@ -2549,8 +2604,10 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             raise
         self._pending_fut: Future | None = None
         self._trailing_lock = threading.Lock()
-        self._trailing_dirty: tuple[int, int] | None = None
-        self._dirty_span: tuple[int, int] | None = None
+        self._unevicted_extents: list[tuple[int, int]] = []
+        self._unevicted_bytes: int = 0
+        self._total_written_bytes: int = 0
+        self._unflushed_extents: list[tuple[int, int]] = []
         # Single shared reusable host staging buffer across datasets (serial FIFO lane
         # drains prior async pwrite before reuse/switch, eliminating multi-dataset leaks).
         # 3D (Q, mu, nu) face buffer keyed by geometry (mu_l, mu_p, dt_str).
@@ -2599,38 +2656,72 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             return
         lo_i = int(off)
         hi_i = lo_i + nb
-        # Always overlap non-blocking OST writeback and track dirty byte span for
-        # multi-node flush before rank-0 fsync/commit; gate ONLY blocking eviction on pressure.
+        # Always overlap non-blocking OST writeback and track rank-local written extents
+        # for bounded page-cache eviction (<= 256 MiB/rank) and multi-node commit flush.
         sync_file_range_kick(fd, lo_i, nb)
-        evict_prev = None
         do_evict = _should_evict_page_cache()
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
+        evict_list: list[tuple[int, int]] = []
         with self._trailing_lock:
-            if self._dirty_span is None:
-                self._dirty_span = (lo_i, hi_i)
+            self._total_written_bytes += nb
+            prev_extents = self._unevicted_extents
+            prev_bytes = self._unevicted_bytes
+            new_bytes = prev_bytes + nb
+            if do_evict and nb < cap:
+                # 2-slot trailing window under pressure: evict full accumulated prior
+                # extents (zero orphans on False->True transition) while current write
+                # overlaps writeback in the trailing slot.
+                evict_list = prev_extents
+                self._unevicted_extents = [(lo_i, hi_i)]
+                self._unevicted_bytes = nb
+                self._unflushed_extents = [(lo_i, hi_i)]
+            elif do_evict or new_bytes >= cap:
+                # Reached 256 MiB dirty ceiling (or single write >= cap): evict all
+                # accumulated extents including current write and reset to 0.
+                evict_list = _append_extent(prev_extents, lo_i, hi_i)
+                self._unevicted_extents = []
+                self._unevicted_bytes = 0
+                self._unflushed_extents = []
             else:
-                self._dirty_span = (min(self._dirty_span[0], lo_i), max(self._dirty_span[1], hi_i))
-            if do_evict:
-                evict_prev = self._trailing_dirty
-                self._trailing_dirty = (lo_i, nb)
-        if evict_prev is not None:
-            evict_written_range(fd, evict_prev[0], evict_prev[1])
+                self._unevicted_extents = _append_extent(prev_extents, lo_i, hi_i)
+                self._unevicted_bytes = new_bytes
+                self._unflushed_extents = _append_extent(self._unflushed_extents, lo_i, hi_i)
+        for ev_lo, ev_hi in evict_list:
+            if ev_hi > ev_lo:
+                evict_written_range(fd, ev_lo, ev_hi - ev_lo)
 
     def _flush_trailing_eviction(self, *, flush_dirty_for_commit: bool = False) -> None:
         fd = self._fd
+        do_evict = _should_evict_page_cache()
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
         with self._trailing_lock:
-            prev = self._trailing_dirty
-            self._trailing_dirty = None
-            dirty_span = self._dirty_span if flush_dirty_for_commit else None
+            unevicted = list(self._unevicted_extents)
+            unevicted_bytes = self._unevicted_bytes
+            total_written = self._total_written_bytes
+            should_evict = bool(do_evict or unevicted_bytes >= cap or total_written >= cap)
+            if should_evict:
+                self._unevicted_extents.clear()
+                self._unevicted_bytes = 0
+            else:
+                unevicted = []
             if flush_dirty_for_commit:
-                self._dirty_span = None
+                unflushed = list(self._unflushed_extents)
+                self._unflushed_extents.clear()
+            else:
+                unflushed = []
         if fd is None:
             return
-        if prev is not None:
-            evict_written_range(fd, prev[0], prev[1])
-        if dirty_span is not None:
-            lo_i, hi_i = dirty_span
-            if hi_i > lo_i:
-                sync_file_range_flush(fd, lo_i, hi_i - lo_i)
+        if flush_dirty_for_commit:
+            to_flush = _coalesce_extents(unflushed + unevicted)
+            for lo_i, hi_i in to_flush:
+                if hi_i > lo_i:
+                    sync_file_range_flush(fd, lo_i, hi_i - lo_i)
+                    if should_evict:
+                        _dispatch_fadvise_dontneed(fd, lo_i, hi_i - lo_i)
+        elif should_evict:
+            for lo_i, hi_i in unevicted:
+                if hi_i > lo_i:
+                    evict_written_range(fd, lo_i, hi_i - lo_i)
 
     def _drain_pending_sticky(self) -> None:
         fut = self._pending_fut
@@ -3359,8 +3450,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                     self.record_io_error(exc)
             else:
                 with self._trailing_lock:
-                    self._trailing_dirty = None
-                    self._dirty_span = None
+                    self._unevicted_extents.clear()
+                    self._unevicted_bytes = 0
+                    self._unflushed_extents.clear()
             self._lane = None
             self._stripe_pool = None
             if getattr(self, "_pool_ref_held", False):

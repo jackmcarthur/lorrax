@@ -658,3 +658,92 @@ def test_wave4_staged_coulomb_timer_and_execute_receipt_binding(mesh2x2, tmp_pat
     finally:
         rb.release_coulomb_cache()
         collectives.release_host_spill(v_host)
+
+
+def test_p0_1_dyson_lu_only_hlo_and_host_budget_accounting(mesh2x2):
+    """P0-1: response_bank local Dyson and w_dyson._fused_batch_sym_dyson_program are LU-only (zero
+    cholesky dual-branch bloat in HLO), and host_reserved / _v_plus_live_host include lazy line panels,
+    H + H_pinv (2x), and host-spilled V_q."""
+    from common import collectives
+    from distrib_la import batch_layout
+    from gw import response_bank as rb
+    from gw import w_dyson
+
+    rng = np.random.default_rng(20261226)
+    nq, n = 4, 8
+    face = NamedSharding(mesh2x2, P(None, "x", "y"))
+    rep = NamedSharding(mesh2x2, P())
+    _, h_np, _ = _make_rank_deficient_coulomb(rng, nq, n, n_neg=1)
+    chi_np = -0.05 * np.matmul(h_np, h_np)
+    dchi_np = 0.03 * (rng.standard_normal((nq, n, n)) + 1j * rng.standard_normal((nq, n, n)))
+
+    h_face = collectives.device_put_process_local(h_np, face)
+    h_batch = batch_layout(h_face, mesh2x2)
+    chi_face = collectives.device_put_process_local(chi_np, face)
+    dchi_face = collectives.device_put_process_local(dchi_np, face)
+    pref_d = collectives.device_put_process_local(np.float64(0.5), rep)
+
+    # 1. response_bank local Dyson programs emit ZERO cholesky in lowered HLO (LU-only)
+    built = rb._response_programs(mesh2x2, n, "off", "batch_reshard", 0.5, False, None)
+    dyson_loc, _, _ = built.bind(None)
+    pair_hlo = dyson_loc.pair("face").lower(h_batch, chi_face, dchi_face).as_text().lower()
+    val_hlo = dyson_loc.value.lower(h_face, chi_face).as_text().lower()
+    assert "cholesky" not in pair_hlo, "response_bank local pair program must be LU-only (no cholesky bloat)"
+    assert "cholesky" not in val_hlo, "response_bank local value program must be LU-only (no cholesky bloat)"
+
+    # 2. w_dyson._fused_batch_sym_dyson_program emits ZERO cholesky in lowered HLO (LU-only)
+    fused_pair = w_dyson._fused_batch_sym_dyson_program(mesh2x2, n, has_dchi=True, output_layout="face")
+    fused_val = w_dyson._fused_batch_sym_dyson_program(mesh2x2, n, has_dchi=False, output_layout="face")
+    assert "cholesky" not in fused_pair.lower(h_face, chi_face, dchi_face, pref_d).as_text().lower()
+    assert "cholesky" not in fused_val.lower(h_face, chi_face, pref_d).as_text().lower()
+
+    # 3. _planned_host_bank_bytes respects residence_bytes_per_rank and ignores non-host tiers
+    class _FakeBankPath:
+        def __init__(self, memory_kind: str, actual: int):
+            self.memory_kind = memory_kind
+            self._actual = actual
+
+        def payload_bytes_per_rank(self):
+            return self._actual
+
+    assert rb._planned_host_bank_bytes(
+        {"path": _FakeBankPath("file", 100), "residence_bytes_per_rank": 500},
+        SimpleNamespace(), ordered=False, nq=nq, mesh_xy=mesh2x2,
+    ) == 0
+    assert rb._planned_host_bank_bytes(
+        {"path": _FakeBankPath("host", 100), "residence_bytes_per_rank": 500},
+        SimpleNamespace(), ordered=False, nq=nq, mesh_xy=mesh2x2,
+    ) == 500
+
+    # 4. _live_v_plus_host_bytes counts BOTH H and H_pinv (2x) + host-spilled V_q + host stream_bank
+    face_bytes = 16 * n * n // int(mesh2x2.size)
+    v_host = collectives.spill_to_q_host(h_face, delete=False)
+    try:
+        tok = rb._operator_token(v_host)
+        bank_io = {"coulomb": {"path": None, "operator": tok}}
+        got_bytes = rb._live_v_plus_host_bytes(
+            bank_io,
+            nq=nq,
+            face_bytes=face_bytes,
+            roots_staged=True,
+            stream_bank=object(),
+            bank_residence={"residence": "host", "bytes_per_rank": 4096},
+            mesh_xy=mesh2x2,
+        )
+        # 2 * nq * face_bytes (H + H_pinv) + 1 * nq * face_bytes (host V_q) + 4096 (host stream_bank)
+        assert got_bytes == 3 * nq * face_bytes + 4096
+        got_no_staged = rb._live_v_plus_host_bytes(
+            bank_io,
+            nq=nq,
+            face_bytes=face_bytes,
+            roots_staged=False,
+            stream_bank=None,
+            bank_residence=None,
+            mesh_xy=mesh2x2,
+        )
+        assert got_no_staged == nq * face_bytes
+    finally:
+        collectives.release_host_spill(v_host)
+        rb._COULOMB_OPERATORS.clear()
+        rb._OPERATOR_DIGESTS.clear()
+

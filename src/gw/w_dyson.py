@@ -240,10 +240,12 @@ def _fused_batch_sym_dyson_program(
 
     Replaces 7 distributed SUMMA ``panel_matmul`` calls + resharded LU solve with
     ONE fused ``all_to_all`` over ``('x', 'y')``, rank-local ``dyson_sym_wc`` /
-    ``dyson_sym_pair`` (using ``jnp.matmul`` + :func:`solve_local_hpd_or_lu`), and
+    ``dyson_sym_pair`` (using ``jnp.matmul`` + ``distrib_la.solve_local``), and
     ONE fused return ``all_to_all`` (or zero return collective when
     ``output_layout == 'batch'``).
     """
+    from distrib_la import solve_local
+
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     p_size = px * py
     face_spec = P(None, "x", "y")
@@ -302,12 +304,12 @@ def _fused_batch_sym_dyson_program(
         if has_dchi:
             wc_loc, dwc_loc = dyson_sym_pair(
                 mats[0], mats[1], mats[2],
-                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
+                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
             )
             return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
         wc_loc = dyson_sym_wc(
             mats[0], mats[1],
-            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local_hpd_or_lu, eye=eye,
+            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
         )
         return _to_face((wc_loc,))[0] if on_face else wc_loc
 

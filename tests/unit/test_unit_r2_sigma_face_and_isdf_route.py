@@ -3,12 +3,13 @@
 Covers:
 1. ``gw.mpa.sigma_tangential.synthesize_tangential_parents``:
    - ``layout == "face"`` with ``same_factor=True`` on square 1x1 whole-face sets
-     ``form_pair=False`` (single SUMMA GEMM, no doubled ``W(tau)`` GEMMs) and
-     matches the ``partner=True`` reference to ``<1e-13`` on ``mesh2x2`` for both
-     ``raw_partner=False`` (via ``transpose_xy``) and ``raw_partner=True``
-     (via ``ppermute`` fused into ``lorrax_lg_project``).
+     ``form_pair=False`` (single SUMMA GEMM, zero extra HBM copy) when
+     ``raw_partner=True`` (fused ``ppermute`` into ``lorrax_lg_project``) and
+     matches the ``partner=True`` reference to ``<1e-13`` on ``mesh2x2``; when
+     ``raw_partner=False`` (e.g. ``sector_sigma``/fallback) it keeps
+     ``partner=True`` directly with zero ``transpose_xy`` temporary copy.
    - Preserves ``partner=True`` for ``same_factor=False`` (mixed rectangular sector)
-     and for non-square meshes (where ``transpose_xy`` does not apply).
+     and for non-square meshes (where ``raw_partner`` does not apply).
 2. ``lxkit.native_provider`` & ``common.jax_compile_cache`` CFS/Lustre hygiene:
    - ``_mapped_paths`` filters non-DSO mappings (``.pyc``, ``.whl``, ``/dev/*``
      devices, non-executable ``rw-s`` ``/dev/shm/`` data, ``locale-archive``,
@@ -107,7 +108,8 @@ class _FakeKV:
 
 
 def test_sigma_face_whole_square_form_pair_false_and_parity_mesh2x2(monkeypatch):
-    """layout='face' square same_factor=True uses partner=False and matches partner=True (<1e-13)."""
+    """layout='face' square same_factor=True uses partner=False iff raw_partner=True (<1e-13); raw_partner=False keeps partner=True with 0 transpose_xy copies."""
+    from common import collectives as _coll
     from common.collectives import device_put_process_local
     from distrib_la import gemm_plan
     from gw.mpa import sigma_tangential as st
@@ -148,19 +150,24 @@ def test_sigma_face_whole_square_form_pair_false_and_parity_mesh2x2(monkeypatch)
 
     monkeypatch.setattr(st, "_tangential_contract", _spy_contract)
 
-    # (a) Standard pair output (raw_partner=False -> transpose_xy)
-    w_plus, w_t = jax.jit(
-        lambda x, y, p, iv: st.synthesize_tangential_parents(
-            x, y, p, iv, e_ref, t_node, mesh_xy=mesh, gemm=gemm,
-            layout="face", active_range=True, same_factor=True,
-            orientation="pair", raw_partner=False,
+    # (a) Standard pair output (raw_partner=False): keeps partner=True and avoids transpose_xy copy.
+    with monkeypatch.context() as mp_tx:
+        mp_tx.setattr(
+            _coll, "transpose_xy",
+            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("face raw_partner=False must not call transpose_xy")),
         )
-    )(b_x, b_y, poles_d, iv_d)
-    assert seen_partner == [False], f"expected form_pair=False (partner=False), got {seen_partner}"
+        w_plus, w_t = jax.jit(
+            lambda x, y, p, iv: st.synthesize_tangential_parents(
+                x, y, p, iv, e_ref, t_node, mesh_xy=mesh, gemm=gemm,
+                layout="face", active_range=True, same_factor=True,
+                orientation="pair", raw_partner=False,
+            )
+        )(b_x, b_y, poles_d, iv_d)
+    assert seen_partner == [True], f"expected form_pair=True (partner=True) for raw_partner=False, got {seen_partner}"
     np.testing.assert_allclose(np.asarray(w_plus), ref_plus_np, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(np.asarray(w_t), ref_wt_np, rtol=1e-13, atol=1e-13)
 
-    # (b) Fused raw_partner=True on face layout (ppermute without local swapaxes)
+    # (b) Fused raw_partner=True on face layout (single SUMMA GEMM + ppermute without local swapaxes)
     seen_partner.clear()
     w_plus_raw, w_moved_raw = jax.jit(
         lambda x, y, p, iv: st.synthesize_tangential_parents(
@@ -169,7 +176,7 @@ def test_sigma_face_whole_square_form_pair_false_and_parity_mesh2x2(monkeypatch)
             orientation="pair", raw_partner=True,
         )
     )(b_x, b_y, poles_d, iv_d)
-    assert seen_partner == [False]
+    assert seen_partner == [False], f"expected form_pair=False (partner=False) for raw_partner=True, got {seen_partner}"
     np.testing.assert_allclose(np.asarray(w_plus_raw), ref_plus_np, rtol=1e-13, atol=1e-13)
     # Local shard-wise transpose of raw partner (diagonal ranks read w_plus_raw,
     # off-diagonal ranks read w_moved_raw, matching lorrax_lg_project partner_transposed=1)

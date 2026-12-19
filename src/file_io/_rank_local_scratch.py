@@ -57,7 +57,8 @@ _ALIGN_BYTES = 4096
 _SCRATCH_EVICT_ENV = "LORRAX_SCRATCH_EVICT"
 _PAGE_CACHE_PRESSURE_MIN_BYTES = 16 * (1 << 30)
 _PAGE_CACHE_PRESSURE_FRAC = 0.25
-_PAGE_CACHE_PRESSURE_TTL_S = 0.5
+_PAGE_CACHE_PRESSURE_TTL_S = 0.1
+_UNEVICTED_DIRTY_CAP_BYTES = PJRT_DOUBLE_BUF_BYTES  # 256 MiB/rank dirty page-cache ceiling
 _PRESSURE_LOCK = threading.Lock()
 _PRESSURE_CACHE: tuple[float, bool] = (0.0, True)
 
@@ -1177,7 +1178,8 @@ class RankLocalScratchFile(CollectiveIOGuard):
         self._pending_reads: list[tuple[int, int, Future]] = []
         self._hint_fut: Future | None = None
         self._trailing_lock = threading.Lock()
-        self._trailing_dirty: tuple[int, int] | None = None
+        self._dirty_span: tuple[int, int] | None = None
+        self._unevicted_bytes: int = 0
 
         # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes, st_dev, created_file]
         # — NEVER holds a reference to self.
@@ -1329,22 +1331,63 @@ class RankLocalScratchFile(CollectiveIOGuard):
     def _trailing_evict_after_write(
         self, fd: int, off: int, nbytes: int, *, force_evict: bool = False,
     ) -> None:
-        """2-slot trailing window: kick writeback for current range, wait+evict previous range."""
-        if self._direct or int(nbytes) <= 0 or not _should_evict_page_cache(force_evict=force_evict):
+        """2-slot trailing window with bounded dirty-page-cache ceiling (<= 256 MiB/rank).
+
+        Always kicks non-blocking OST writeback unconditionally. Tracks the full
+        accumulated unevicted byte span ``_dirty_span`` and ``_unevicted_bytes`` so
+        entering pressure or reaching the 256 MiB ceiling never orphans prior writes.
+        """
+        nb = int(nbytes)
+        if self._direct or nb <= 0:
             return
-        sync_file_range_kick(fd, off, nbytes)
+        lo_i = int(off)
+        hi_i = lo_i + nb
+        sync_file_range_kick(fd, lo_i, nb)
+        do_evict = _should_evict_page_cache(force_evict=force_evict)
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
+        evict_span: tuple[int, int] | None = None
         with self._trailing_lock:
-            prev, self._trailing_dirty = self._trailing_dirty, (int(off), int(nbytes))
-        if prev is not None:
-            evict_written_range(fd, prev[0], prev[1])
+            prev_span = self._dirty_span
+            prev_bytes = self._unevicted_bytes
+            new_bytes = prev_bytes + nb
+            if do_evict and nb < cap:
+                # 2-slot trailing overlap under pressure: evict full accumulated prior
+                # span (zero orphans) while the just-kicked range sits in the trailing slot.
+                evict_span = prev_span
+                self._dirty_span = (lo_i, hi_i)
+                self._unevicted_bytes = nb
+            elif do_evict or new_bytes >= cap:
+                # Reached 256 MiB dirty cap (or single write >= cap): evict merged span & reset.
+                evict_span = (
+                    (lo_i, hi_i) if prev_span is None
+                    else (min(prev_span[0], lo_i), max(prev_span[1], hi_i))
+                )
+                self._dirty_span = None
+                self._unevicted_bytes = 0
+            else:
+                self._dirty_span = (
+                    (lo_i, hi_i) if prev_span is None
+                    else (min(prev_span[0], lo_i), max(prev_span[1], hi_i))
+                )
+                self._unevicted_bytes = new_bytes
+        if evict_span is not None and evict_span[1] > evict_span[0]:
+            evict_written_range(fd, evict_span[0], evict_span[1] - evict_span[0])
 
     def flush_trailing_eviction(self, *, force_evict: bool = False) -> None:
-        """Drain and evict the final trailing dirty range (if any)."""
+        """Drain and evict the final trailing dirty span (if any)."""
         fd = self._fd
+        do_evict = _should_evict_page_cache(force_evict=force_evict)
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
         with self._trailing_lock:
-            prev, self._trailing_dirty = self._trailing_dirty, None
-        if prev is not None and fd is not None and not self._direct and _should_evict_page_cache(force_evict=force_evict):
-            evict_written_range(fd, prev[0], prev[1])
+            prev = self._dirty_span
+            prev_bytes = self._unevicted_bytes
+            if prev is not None and (do_evict or prev_bytes >= cap):
+                self._dirty_span = None
+                self._unevicted_bytes = 0
+            else:
+                prev = None
+        if prev is not None and fd is not None and not self._direct and prev[1] > prev[0]:
+            evict_written_range(fd, prev[0], prev[1] - prev[0])
 
     def _direct_aware_io(
         self, dispatch_name: str, fd: int, arr, file_offset: int, nbytes: int,
@@ -1616,7 +1659,8 @@ class RankLocalScratchFile(CollectiveIOGuard):
             self.flush_trailing_eviction()
         else:
             with self._trailing_lock:
-                self._trailing_dirty = None
+                self._dirty_span = None
+                self._unevicted_bytes = 0
         self.drain_hints()
 
     def flush(self, *, agree: bool = False, stage: str = "rank_local_scratch.flush") -> None:
@@ -1646,6 +1690,9 @@ class RankLocalScratchFile(CollectiveIOGuard):
             if self._fd is not None:
                 try:
                     os.ftruncate(self._fd, 0)
+                    with self._trailing_lock:
+                        self._dirty_span = None
+                        self._unevicted_bytes = 0
                     self.reserved = self._reserve_or_truncate_and_promise(self._fd, new_nb, reserve=True)
                 except OSError as exc:
                     self.record_err(exc)
@@ -1750,7 +1797,7 @@ __all__ = [
     "CollectiveIOGuard", "RankLocalScratchFile", "RankLocalScratchMixin", "SerialLane",
     "_ALIGN_BYTES", "_DEFAULT_STAGE_BYTES", "_DEFAULT_STRIPE_BYTES", "_POSIX_IO_CHUNK_BYTES",
     "_PROMISED", "_PROMISED_BY_DEV", "_PROMISED_TMPFS", "_PROMISE_LOCK", "_SHARED_FS_TYPES",
-    "_TMPFS_REFUSE_BYTES", "_adjust_dev_promised_locked", "_base_pread_exact", "_base_pwrite_exact",
+    "_TMPFS_REFUSE_BYTES", "_UNEVICTED_DIRTY_CAP_BYTES", "_adjust_dev_promised_locked", "_base_pread_exact", "_base_pwrite_exact",
     "_dev_of_path", "_dispatch_fadvise_dontneed", "_dispatch_fadvise_willneed",
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
