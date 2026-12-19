@@ -797,3 +797,15 @@ def test_bounded_two_rung_compact_ritz_history_cache(mesh_2x2):
     assert r_keep_1 < side, f"Round 1 should compact below side={side} even after Round 0 used side; got {r_keep_1}"
     assert bool(np.asarray(diag_c[0]["retained_metric_positive"])[0])
 
+    # (d) Real lxkit.memory.contexts() returns a Term (not int); verify .at(P) evaluates cleanly
+    #     and tangential_constructor._resolve_compact_ritz uses .at(...) rather than int(contexts()).
+    from pathlib import Path
+    from lxkit import memory as _lx_mem
+    ctx_term = _lx_mem.contexts()
+    assert isinstance(ctx_term, _lx_mem.Term)
+    assert int(ctx_term.at(int(mesh_2x2.size))) >= 0
+    tc_src = (Path(__file__).resolve().parents[2] / "src/gw/tangential_constructor.py").read_text(encoding="utf-8")
+    assert "int(_lx_mem_c.contexts())" not in tc_src
+    assert "_lx_mem_c.contexts().at(" in tc_src
+
+

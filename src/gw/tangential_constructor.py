@@ -998,8 +998,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         # native context stays resident on GPU; charge it into beside so compacted
                         # Ritz never flips onto route (c) over an active cuSOLVERMp context.
                         _live_ctx_b = (
-                            int(_lx_mem_c.contexts())
-                            if eigh_plans[0].batched_route != distrib_la.ROUTE_BATCH_RESHARD
+                            int(_lx_mem_c.contexts().at(int(mesh_xy.size)))
+                            if (
+                                eigh_plans[0].batched_route != distrib_la.ROUTE_BATCH_RESHARD
+                                and int(mesh_xy.size) > 1
+                            )
                             else 0
                         )
                         with _restored_ledger_room(ledger, live_constructor):
