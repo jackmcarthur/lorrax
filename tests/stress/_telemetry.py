@@ -133,6 +133,27 @@ def sample_gpu_interval_peak_mib(mesh=None) -> tuple[float, float]:
     return live_mib, max(live_mib, peak_mib)
 
 
+def trim_host_heap() -> None:
+    """Return freed glibc arena chunks to the OS (best-effort on Linux) before measuring live RSS.
+
+    ``common.host_spill._maybe_trim_host_heap`` intentionally defers ``malloc_trim(0)``
+    until ``fordblks >= 128 MiB`` to avoid per-slice syscall overhead. Calling this after
+    ``gc.collect()`` ensures stationarity RSS checks measure true live leaks rather than
+    already-freed glibc thread-arena free lists.
+    """
+    try:
+        import ctypes
+        import sys
+
+        if sys.platform.startswith("linux"):
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            libc.malloc_trim.restype = ctypes.c_int
+            libc.malloc_trim(0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def host_rss_mib() -> tuple[float, float]:
     """Return ``(rss_mib, hwm_mib)`` parsed from ``/proc/self/status`` (``(0.0, 0.0)`` fallback)."""
     rss_kb = 0.0

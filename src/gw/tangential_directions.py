@@ -1230,35 +1230,32 @@ def leading_response_directions(matrix, width, **kwargs):
 
         def _face_subspace_ws(b_rows: int) -> int:
             # Per-rank workspace: fused h_work + transient prep (2x face) + row-paneled
-            # face_chol_qr2 (<= 128 MiB) + 5 face panels (x_cur..v_prev) + 10x replicated eigh.
+            # face_chol_qr2 (<= 512 MiB) + 5 face panels (x_cur..v_prev) + 10x replicated eigh.
             return (
                 itemsize * b_rows * (2 * m_loc * n_loc + 5 * m_loc * k_loc + 10 * ell * ell)
-                + min(128 << 20, 2 * itemsize * b_rows * m_loc * ell)
+                + min(512 << 20, 2 * itemsize * b_rows * m_loc * ell)
             )
 
         _batched_ws = _face_subspace_ws(n_flat)
-        _single_ws = _face_subspace_ws(1)
         _rep_limit = None if _eff_room is None else max(64 << 20, int(0.15 * _eff_room))
-        _batched_ws_ok = _eff_room is None or float(_batched_ws) <= 0.5 * _eff_room
+        _ws_limit = None if _eff_room is None else max(64 << 20, int(0.5 * _eff_room))
+        _batched_ws_ok = _ws_limit is None or float(_batched_ws) <= float(_ws_limit)
         _batched_rep_ok = _rep_limit is None or (10 * itemsize * n_flat * ell * ell <= _rep_limit)
         use_batched_face = (
-            _batched_ws_ok
-            and _batched_rep_ok
-            and (
-                n_flat == 1
-                or (
-                    2 <= n_flat <= 4
-                    and (n >= _SUBSPACE_FACE_BATCH_MIN_N or not _sr_parallel)
-                )
+            n_flat == 1
+            or (
+                _batched_ws_ok
+                and _batched_rep_ok
+                and 2 <= n_flat <= 4
+                and (n >= _SUBSPACE_FACE_BATCH_MIN_N or not _sr_parallel)
             )
         )
-        # Fall back cleanly if n_flat == 1 exceeds room, if serial 1-by-1 exceeds room,
-        # or if a multi-matrix face stack would drop to serial when batch_reshard runs in parallel.
-        if not use_batched_face and (
-            _sr_parallel
-            or n_flat == 1
-            or (_eff_room is not None and float(_single_ws) > 0.5 * _eff_room)
-        ):
+        # For n_flat == 1, _subspace_face_bucket already gated the replicated ell x ell
+        # eigh against _rep_limit, and 1-row face subspace uses strictly less memory than
+        # full dense eigh — never bail out of 1-row subspace into a heavier dense eigh
+        # under tight live room. For n_flat >= 2, drop to serial 1-by-1 face subspace
+        # unless batch_reshard runs the stack in parallel on small matrices.
+        if not use_batched_face and n_flat >= 2 and _sr_parallel:
             return fallback()
         rep_sh = NamedSharding(mesh, P())
         herm_dev = device_put_process_local_cached(np.float64(herm_sign), rep_sh)

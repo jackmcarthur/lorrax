@@ -30,6 +30,7 @@ from tests.stress._telemetry import (  # noqa: E402
     open_fd_snapshot,
     reset_gpu_peak_marker,
     sample_gpu_interval_peak_mib,
+    trim_host_heap,
 )
 
 pytestmark = pytest.mark.stress_gpu
@@ -1000,6 +1001,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
             wc_r.delete()
             if rnd == 2:
                 gc.collect()
+                trim_host_heap()
                 live_r2, _ = gpu_hbm_stats(stress_gpu_mesh)
                 rss_r2, _ = host_rss_mib()
                 c_r2 = compile_counts()
@@ -1008,6 +1010,7 @@ def test_gpu_5_multitier_qspill_dyson_and_disk_poles_stationarity(
                 steady_rounds += 1
 
         gc.collect()
+        trim_host_heap()
         live_r10, peak_mib = sample_gpu_interval_peak_mib(stress_gpu_mesh)
         rss_r10, _ = host_rss_mib()
         c_r10 = compile_counts()
