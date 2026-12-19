@@ -424,6 +424,30 @@ def sync_file_range_kick(fd: int, offset: int, nbytes: int) -> bool:
         return False
 
 
+def sync_file_range_flush(fd: int, offset: int, nbytes: int) -> None:
+    """Flush dirty pages in ``[offset, offset + nbytes)`` to storage without evicting cache."""
+    nb = int(nbytes)
+    if nb <= 0:
+        return
+    _init_libc_funcs()
+    fn = _LIBC_SYNC_FILE_RANGE
+    if fn is not None:
+        try:
+            rc = fn(
+                int(fd), int(offset), nb,
+                _SYNC_FILE_RANGE_WAIT_BEFORE | _SYNC_FILE_RANGE_WRITE | _SYNC_FILE_RANGE_WAIT_AFTER,
+            )
+            if rc == 0:
+                return
+        except (OSError, ValueError):
+            pass
+    fdatasync = getattr(os, "fdatasync", None)
+    if fdatasync is not None:
+        fdatasync(int(fd))
+    else:
+        os.fsync(int(fd))
+
+
 def _posix_fadvise(fd: int, offset: int, nbytes: int, flag_name: str) -> None:
     if int(nbytes) <= 0:
         return

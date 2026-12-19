@@ -312,6 +312,40 @@ def _even_compact_stage2_program(mesh, keep_budget, carrier, compact_width: int,
     return face_program(stage2, mesh, outputs="mixed")
 
 
+#: Maximum number of distinct compact Ritz widths cached per constructor key.
+_COMPACT_EVEN_MAX_RUNGS = 2
+
+
+def _select_bounded_compact_width(
+    r_keep: int,
+    base_width: int,
+    cached_rungs: tuple[int, ...] | list[int] = (),
+    *,
+    max_rungs: int = _COMPACT_EVEN_MAX_RUNGS,
+) -> tuple[int, tuple[int, ...]]:
+    """Select a compacted Ritz width from a bounded sorted rung cache (strictly ``<= max_rungs``).
+
+    * If ``r_keep`` is already in ``cached_rungs``, reuses it (0 extra compiles).
+    * If fewer than ``max_rungs`` rungs are cached, admits ``r_keep`` into the sorted list.
+    * Once ``max_rungs`` rungs are cached, snaps ``r_keep`` up to the smallest cached rung
+      ``>= r_keep`` (or ``base_width`` if ``r_keep`` exceeds every cached rung, reusing the
+      already-admitted uncompacted Stage-2/Ritz program without adding a 3rd compact rung).
+    """
+    bw = max(1, int(base_width))
+    rk = min(bw, max(1, int(r_keep)))
+    cap = max(1, int(max_rungs))
+    rungs = sorted({int(w) for w in cached_rungs if 0 < int(w) <= bw})[:cap]
+    if rk in rungs:
+        return rk, tuple(rungs)
+    if len(rungs) < cap:
+        rungs = sorted(rungs + [rk])
+        return rk, tuple(rungs)
+    for w in rungs:
+        if w >= rk:
+            return w, tuple(rungs)
+    return bw, tuple(rungs)
+
+
 def _face_reduce_even_compact(
     states,
     infinity,
@@ -329,6 +363,8 @@ def _face_reduce_even_compact(
     min_side: int = _COMPACT_EVEN_MIN_SIDE,
     shrink_threshold: float = 0.875,
     min_compact_width: int = 0,
+    compact_rungs: tuple[int, ...] | list[int] | None = None,
+    max_compact_rungs: int = _COMPACT_EVEN_MAX_RUNGS,
 ):
     """Decoupled TRS-even face reduction with post-``eigh_gram`` Ritz column compaction.
 
@@ -392,6 +428,10 @@ def _face_reduce_even_compact(
     )
     if int(min_compact_width) > 0:
         r_keep = min(base_width, max(r_keep, int(min_compact_width)))
+    if compact_rungs is not None:
+        r_keep, _ = _select_bounded_compact_width(
+            r_keep, base_width, compact_rungs, max_rungs=max_compact_rungs,
+        )
     if r_keep < base_width:
         stage2 = _even_compact_stage2_program(mesh, kb, carr, r_keep, density_gram=density_gram)
         if resolve_ritz_plan is not None:
@@ -948,15 +988,24 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     )
 
                     def _resolve_compact_ritz(r_keep_w: int):
+                        from lxkit import memory as _lx_mem_c
                         _, c_bounds = staged_scalar_bytes(
                             parents=width_r, ranks=mesh_xy.size, side=side,
                             carrier=int(r_keep_w), packed=n, ordered=False,
                             infinity_width=infinity_width,
                         )
+                        # If eigh_gram already runs whole-mesh (e.g. cuSOLVERMp), its persistent
+                        # native context stays resident on GPU; charge it into beside so compacted
+                        # Ritz never flips onto route (c) over an active cuSOLVERMp context.
+                        _live_ctx_b = (
+                            int(_lx_mem_c.contexts())
+                            if eigh_plans[0].batched_route != distrib_la.ROUTE_BATCH_RESHARD
+                            else 0
+                        )
                         with _restored_ledger_room(ledger, live_constructor):
                             c_plan = staged_eigh(
                                 mesh_xy, (width_r, int(r_keep_w), int(r_keep_w)),
-                                c_bounds[1][1] + beside_eigh,
+                                c_bounds[1][1] + beside_eigh + _live_ctx_b,
                                 ledger=ledger, live=upstream,
                                 label="scalar Ritz", backend="auto",
                             )
@@ -968,7 +1017,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         )
                         c_eigh_row = staged_eigh_context(
                             ledger, "scalar.staged", c_bounds, upstream, stack_row["stage"],
-                            held_extra=beside_eigh, runs_in="spole.gram_reduction",
+                            held_extra=beside_eigh + _live_ctx_b, runs_in="spole.gram_reduction",
                             restore_room_bytes=live_constructor, phase="first",
                         )
                         return c_plan, c_eigh_row
@@ -983,14 +1032,25 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     try:
                         if use_compact_even:
                             _compact_hist_key = None
-                            _min_compact_w = 0
+                            _compact_rungs: tuple[int, ...] | None = None
                             if len(rounds) > 1 or getattr(meta, "tangential_k_capacity", None) is not None:
                                 _ch = carrier_history(meta)
                                 _compact_hist_key = (
                                     "even_compact_ritz_width", int(logical_n), int(side),
                                     int(width_r), int(stage), keep_budget, face_carrier,
                                 )
-                                _min_compact_w = int(_ch.get(_compact_hist_key, 0))
+                                _prev = _ch.get(_compact_hist_key, ())
+                                if isinstance(_prev, (list, tuple)):
+                                    _compact_rungs = tuple(int(w) for w in _prev)
+                                elif isinstance(_prev, int) and _prev > 0:
+                                    _compact_rungs = (int(_prev),)
+                                else:
+                                    _compact_rungs = ()
+                            _compact_max_rungs = (
+                                _COMPACT_EVEN_MAX_RUNGS
+                                if (len(rounds) >= 4 or getattr(meta, "tangential_k_capacity", None) is not None)
+                                else 1
+                            )
                             (
                                 round_model, round_signed, vectors, round_diagnostics,
                                 ritz_plan_used, actual_ritz_width,
@@ -1002,12 +1062,16 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 eigh_rows=eigh_row, consume_states=True,
                                 resolve_ritz_plan=_resolve_compact_ritz,
                                 min_side=_COMPACT_EVEN_MIN_SIDE,
-                                min_compact_width=_min_compact_w,
+                                compact_rungs=_compact_rungs,
+                                max_compact_rungs=_compact_max_rungs,
                             )
                             if _compact_hist_key is not None:
-                                carrier_history(meta)[_compact_hist_key] = max(
-                                    _min_compact_w, int(actual_ritz_width),
+                                _, _updated_rungs = _select_bounded_compact_width(
+                                    int(actual_ritz_width), int(boundaries[1][0]),
+                                    _compact_rungs or (),
+                                    max_rungs=_compact_max_rungs,
                                 )
+                                carrier_history(meta)[_compact_hist_key] = list(_updated_rungs)
                             actual_plans = (eigh_plans[0], ritz_plan_used)
                         else:
                             round_model, round_signed, vectors, round_diagnostics = face_reduce_decoupled(

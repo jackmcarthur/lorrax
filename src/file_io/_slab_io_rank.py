@@ -51,6 +51,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
 from common.log import get_logger
+from runtime.tiles import PJRT_H2D_CHUNK_BYTES
 from ._rank_local_scratch import (
     _PROMISED,
     _PROMISED_BY_DEV,
@@ -76,6 +77,9 @@ PIECE = 64 << 20        # bytes per write/read call
 IO_THREADS = 4
 IN_FLIGHT = 2           # segment carries alive (one computing, one draining)
 PIECES_IN_FLIGHT = 4    # pieces staged per rank before the next is moved
+# Single-buffered D2H cap for kind="host" direct transfers (512 MiB; avoids 64 MiB _piece storms
+# while strictly bounding temporary host RAM peak per rank).
+_HOST_DIRECT_CAP_BYTES = PJRT_H2D_CHUNK_BYTES
 
 
 def padded(nbytes: int, align: int) -> int:
@@ -257,8 +261,10 @@ class _Store:
     def __init__(self, path, nbytes, kind):
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
+        self.hugepage_advised = False
         if kind == "host":
             self.host = _aligned(nbytes, populate=False)
+            self.hugepage_advised = self._advise_hugepage()
             self.view = np.frombuffer(self.host, dtype=np.uint8)
             self.reserved = False
             return
@@ -323,6 +329,19 @@ class _Store:
     def flush_eviction(self) -> None:
         if self._scratch is not None:
             self._scratch.flush_trailing_eviction()
+
+    def _advise_hugepage(self) -> bool:
+        """Advise Linux THP (``MADV_HUGEPAGE``) on anonymous host mmaps (best-effort)."""
+        if self.host is None or not hasattr(mmap, "MADV_HUGEPAGE"):
+            return False
+        madv = getattr(self.host, "madvise", None)
+        if madv is None:
+            return False
+        try:
+            madv(mmap.MADV_HUGEPAGE)
+            return True
+        except (OSError, ValueError):
+            return False
 
     def advise_dontneed(self, offset: int, length: int) -> int:
         """Release page-aligned interior of ``[offset, offset + length)`` on host mmaps."""
@@ -529,9 +548,134 @@ class StreamedBank(CollectiveIOGuard):
         started = time.monotonic()
         outputs = tuple((int(r), int(o)) for r, o in outputs)
         digest = _record_digests(self.mesh, tuple(carry.shape))(carry)
-        work = self._pieces(p, carry, outputs)
-        self._stage_and_submit_segment(p, carry, digest, outputs, work)
+        if self.kind == "host":
+            self._put_host_direct(p, carry, digest, outputs)
+        else:
+            work = self._pieces(p, carry, outputs)
+            self._stage_and_submit_segment(p, carry, digest, outputs, work)
         self.seconds["write"] += time.monotonic() - started
+
+    def _put_host_direct(self, p, carry, digest, outputs) -> None:
+        """Direct D2H into anonymous host mmap for ``kind='host'`` (zero 64 MiB ``_piece`` storms).
+
+        Moves each addressable shard in one D2H transfer when ``<= _HOST_DIRECT_CAP_BYTES``
+        (zero XLA slice/pad compiles and zero extra device temporary), or in bounded
+        ``<= _HOST_DIRECT_CAP_BYTES`` strips via :func:`iter_device_shard_strips` when larger,
+        copying directly into ``store.view`` via multi-threaded :func:`_parallel_copy_2d`.
+        """
+        from ._slab_io_contig import iter_device_shard_strips
+
+        rows_p, cols_p = self.shapes[p]
+        raw_bytes = 16 * self.q * rows_p * cols_p
+        rec_bytes = self.records[p]
+        start_p = self.starts[p]
+        n_rows_carry = int(carry.shape[0])
+
+        contig_runs: list[tuple[int, int, int]] | None = None
+        if len(self.shapes) == 1 and raw_bytes == rec_bytes and outputs:
+            contig_runs = []
+            i = 0
+            while i < len(outputs):
+                j = i + 1
+                while (
+                    j < len(outputs)
+                    and outputs[j][0] == outputs[j - 1][0] + 1
+                    and outputs[j][1] == outputs[j - 1][1] + 1
+                ):
+                    j += 1
+                contig_runs.append((outputs[i][0], outputs[i][1], j - i))
+                i = j
+
+        try:
+            if self.current_io_error() is None and raw_bytes > 0 and outputs:
+                cap = int(_HOST_DIRECT_CAP_BYTES)
+                strip_cap = min(64 << 20, cap)
+                for shard in carry.addressable_shards:
+                    store = self.stores[shard.device]
+                    if store.view is None:
+                        raise OSError(errno.EBADF, f"GATE streamed_bank: host store {store.path} is closed")
+                    sdata = shard.data
+                    shard_bytes = n_rows_carry * raw_bytes
+                    if shard_bytes <= cap:
+                        raw = np.asarray(sdata)
+                        if raw.dtype != np.complex128 or not raw.flags.c_contiguous:
+                            raw = np.ascontiguousarray(raw, dtype=np.complex128)
+                        src_u8 = raw.view(np.uint8).reshape(n_rows_carry, raw_bytes)
+                        if contig_runs is not None:
+                            for r0, o0, count in contig_runs:
+                                off = o0 * self.S
+                                _parallel_copy_2d(
+                                    store.view[off : off + count * self.S],
+                                    src_u8[r0 : r0 + count].ravel(),
+                                )
+                        else:
+                            for row, o in outputs:
+                                off = o * self.S + start_p
+                                _parallel_copy_2d(
+                                    store.view[off : off + raw_bytes],
+                                    src_u8[row],
+                                )
+                                if rec_bytes > raw_bytes:
+                                    store.view[off + raw_bytes : off + rec_bytes] = 0
+                        del src_u8, raw
+                    else:
+                        is_cpu_dev = getattr(shard.device, "platform", "cpu") == "cpu"
+                        for _c_idx, _n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+                            sdata,
+                            strip_cap_bytes=strip_cap,
+                            dtype=np.complex128,
+                            is_cpu=is_cpu_dev,
+                        ):
+                            r0, q0, i0, j0 = (int(v) for v in pos_t)
+                            dr, dq, di, dj = (int(v) for v in sub_cnt)
+                            matched = [(row, o) for row, o in outputs if r0 <= row < r0 + dr]
+                            if not matched:
+                                del host_chunk
+                                continue
+                            whole_record = (
+                                q0 == 0 and i0 == 0 and j0 == 0
+                                and dq == self.q and di == rows_p and dj == cols_p
+                            )
+                            if whole_record:
+                                chunk_c = (
+                                    host_chunk
+                                    if (host_chunk.dtype == np.complex128 and host_chunk.flags.c_contiguous)
+                                    else np.ascontiguousarray(host_chunk, dtype=np.complex128)
+                                )
+                                chunk_u8 = chunk_c.view(np.uint8).reshape(dr, raw_bytes)
+                                for row, o in matched:
+                                    off = o * self.S + start_p
+                                    _parallel_copy_2d(
+                                        store.view[off : off + raw_bytes],
+                                        chunk_u8[row - r0],
+                                    )
+                                del chunk_u8, chunk_c
+                            else:
+                                for row, o in matched:
+                                    off = o * self.S + start_p
+                                    dst_3d = (
+                                        store.view[off : off + raw_bytes]
+                                        .view(np.complex128)
+                                        .reshape(self.q, rows_p, cols_p)
+                                    )
+                                    _parallel_copy_2d(
+                                        dst_3d[q0 : q0 + dq, i0 : i0 + di, j0 : j0 + dj],
+                                        host_chunk[row - r0, :dq, :di, :dj],
+                                    )
+                            del host_chunk
+                        if rec_bytes > raw_bytes:
+                            for _, o in outputs:
+                                off = o * self.S + start_p
+                                store.view[off + raw_bytes : off + rec_bytes] = 0
+        except (OSError, MemoryError) as exc:
+            self.record_io_error(exc)
+
+        digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+        for d in self.devices:
+            for row, o in outputs:
+                self.digests[d][o, p] = digests[d][row]
+        for _, o in outputs:
+            self.written[o, p] = True
 
     def _pieces(self, p, carry, outputs):
         """``[(compiled, row, o, a), ...]``: every piece of segment ``p`` and its program."""

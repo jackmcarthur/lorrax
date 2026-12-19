@@ -58,6 +58,7 @@ from ._rank_local_scratch import (
     _dispatch_pwrite_parallel,
     _get_shared_io_pool,
     _is_native_byteorder,
+    _should_evict_page_cache,
     acquire_shared_stripe_pool,
     align_bytes as _qspill_align,
     detach_host_array,
@@ -65,6 +66,7 @@ from ._rank_local_scratch import (
     fadvise_dontneed as _qspill_fadvise_dontneed,
     fadvise_willneed as _qspill_fadvise_willneed,
     release_shared_stripe_pool,
+    sync_file_range_flush,
     sync_file_range_kick,
 )
 from .commit_state import (
@@ -2548,6 +2550,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         self._pending_fut: Future | None = None
         self._trailing_lock = threading.Lock()
         self._trailing_dirty: tuple[int, int] | None = None
+        self._dirty_span: tuple[int, int] | None = None
         # Single shared reusable host staging buffer across datasets (serial FIFO lane
         # drains prior async pwrite before reuse/switch, eliminating multi-dataset leaks).
         # 3D (Q, mu, nu) face buffer keyed by geometry (mu_l, mu_p, dt_str).
@@ -2591,22 +2594,43 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         return self._resolve_name(name) in self._infos
 
     def _trailing_evict_range(self, fd: int, off: int, nbytes: int) -> None:
-        if int(nbytes) <= 0:
+        nb = int(nbytes)
+        if nb <= 0:
             return
-        sync_file_range_kick(fd, off, nbytes)
+        lo_i = int(off)
+        hi_i = lo_i + nb
+        # Always overlap non-blocking OST writeback and track dirty byte span for
+        # multi-node flush before rank-0 fsync/commit; gate ONLY blocking eviction on pressure.
+        sync_file_range_kick(fd, lo_i, nb)
+        evict_prev = None
+        do_evict = _should_evict_page_cache()
         with self._trailing_lock:
-            prev = self._trailing_dirty
-            self._trailing_dirty = (int(off), int(nbytes))
-        if prev is not None:
-            evict_written_range(fd, prev[0], prev[1])
+            if self._dirty_span is None:
+                self._dirty_span = (lo_i, hi_i)
+            else:
+                self._dirty_span = (min(self._dirty_span[0], lo_i), max(self._dirty_span[1], hi_i))
+            if do_evict:
+                evict_prev = self._trailing_dirty
+                self._trailing_dirty = (lo_i, nb)
+        if evict_prev is not None:
+            evict_written_range(fd, evict_prev[0], evict_prev[1])
 
-    def _flush_trailing_eviction(self) -> None:
+    def _flush_trailing_eviction(self, *, flush_dirty_for_commit: bool = False) -> None:
         fd = self._fd
         with self._trailing_lock:
             prev = self._trailing_dirty
             self._trailing_dirty = None
-        if prev is not None and fd is not None:
+            dirty_span = self._dirty_span if flush_dirty_for_commit else None
+            if flush_dirty_for_commit:
+                self._dirty_span = None
+        if fd is None:
+            return
+        if prev is not None:
             evict_written_range(fd, prev[0], prev[1])
+        if dirty_span is not None:
+            lo_i, hi_i = dirty_span
+            if hi_i > lo_i:
+                sync_file_range_flush(fd, lo_i, hi_i - lo_i)
 
     def _drain_pending_sticky(self) -> None:
         fut = self._pending_fut
@@ -2651,7 +2675,10 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
 
         self._drain_pending_sticky()
         if self._worker_err is None:
-            self._flush_trailing_eviction()
+            try:
+                self._flush_trailing_eviction(flush_dirty_for_commit=(process_count() > 1))
+            except BaseException as exc:
+                self.record_io_error(exc)
         agree_io_error(
             self._worker_err,
             path=self._path,
@@ -2711,6 +2738,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         *,
         offset: Sequence[int] | None = None,
         valid_shape: Sequence[int] | None = None,
+        zero_pad_axis3: bool = False,
     ) -> bool:
         """True when ``arr`` is a 4D ``(k, b, s, mu)`` ``P(None, 'x', None, 'y')`` face writable via 'y'-only strips."""
         info = self._infos.get(str(name))
@@ -2721,7 +2749,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             return False
         if int(arr.shape[0]) <= 0 or int(arr.shape[2]) != int(ds_sh[2]):
             return False
-        if int(arr.shape[3]) < int(ds_sh[3]):
+        if (not zero_pad_axis3) and int(arr.shape[3]) < int(ds_sh[3]):
             return False
         py = int(self._mesh.shape["y"])
         if py <= 0 or int(arr.shape[3]) % py != 0:
@@ -2737,7 +2765,11 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 return False
         if valid_shape is not None:
             v_t = tuple(int(s) for s in valid_shape)
-            if len(v_t) != 4 or v_t[2] != int(ds_sh[2]) or v_t[3] != int(ds_sh[3]):
+            if (
+                len(v_t) != 4
+                or v_t[2] != int(ds_sh[2])
+                or ((not zero_pad_axis3) and v_t[3] != int(ds_sh[3]))
+            ):
                 return False
         return _device_4d_band_blocks(self._mesh, int(arr.shape[1])) is not None
 
@@ -2854,8 +2886,19 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         valid_shape: Sequence[int] | None = None,
         delete: bool = False,
         overlap: bool = True,
+        zero_pad_axis3: bool = False,
+        on_host_buffer=None,
     ) -> None:
-        """Stage a 4D ``(k, b, s, mu)`` ``P(None, 'x', None, 'y')`` face via ``'y'``-only strips & pwrite async."""
+        """Stage a 4D ``(k, b, s, mu)`` ``P(None, 'x', None, 'y')`` face via ``'y'``-only strips & pwrite async.
+
+        When ``zero_pad_axis3=True`` and ``arr.shape[3] < ds_sh[3]``, trailing columns
+        ``[copy_cols, ds_sh[3])`` are zero-filled directly in the staged host buffer so
+        the entire row width writes in one contiguous ``os.pwrite`` per ``k`` slice.
+        When ``on_host_buffer`` is supplied, it is invoked once per ``k`` slice with
+        ``(ik, [(glob_b0, n_valid, buf), ...])`` immediately after submitting the read-only
+        async ``os.pwrite`` so host digest hashing overlaps with disk I/O without a second
+        collective gather or D2H transfer.
+        """
         from common.collectives import _parallel_copy_2d, device_put_process_local_cached
 
         if self._fd is None or self._lane is None:
@@ -2870,6 +2913,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         mu_l = int(ds_sh[3])
         nb_p = int(arr.shape[1])
         mu_p = int(arr.shape[3])
+        copy_cols = max(0, min(mu_p, int(vshape[3]), mu_l)) if zero_pad_axis3 else mu_l
         itemsize = int(dt.itemsize)
 
         key = (nb_p, b_valid_lim, s_sz, mu_l, dt.str)
@@ -2896,50 +2940,74 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             self._face4d_bufs[key] = cached
         b_loc, r_loc, bufs = cached
 
-        band_pad_bytes = max(1, s_sz * mu_p * itemsize)
-        strip_cap = min(self._strip_bytes, _DEFAULT_STRIP_BYTES)
-        s_chunk = max(1, min(r_loc, strip_cap // band_pad_bytes))
-        gather = _contig_strip_gather_y_4d_program(self._mesh, s_chunk, r_loc, b_loc)
-        slice_1k = _slice_1k_4d_program(self._mesh) if int(arr.shape[0]) > 1 else None
-        rep_sh = NamedSharding(self._mesh, P())
-        dev_to_buf = {dev: (n_valid, buf) for dev, _, n_valid, buf in bufs}
+        if copy_cols < mu_l:
+            self._drain_pending_sticky()
+            if self._worker_err is None:
+                for _, _, n_valid, buf in bufs:
+                    if n_valid > 0:
+                        buf[:, :, copy_cols:].fill(0)
+
+        if copy_cols > 0:
+            band_pad_bytes = max(1, s_sz * mu_p * itemsize)
+            strip_cap = min(self._strip_bytes, _DEFAULT_STRIP_BYTES)
+            s_chunk = max(1, min(r_loc, strip_cap // band_pad_bytes))
+            gather = _contig_strip_gather_y_4d_program(self._mesh, s_chunk, r_loc, b_loc)
+            slice_1k = _slice_1k_4d_program(self._mesh) if int(arr.shape[0]) > 1 else None
+            rep_sh = NamedSharding(self._mesh, P())
+            dev_to_buf = {dev: (n_valid, buf) for dev, _, n_valid, buf in bufs}
+        else:
+            s_chunk = 0
+            gather = None
+            slice_1k = None
+            rep_sh = None
+            dev_to_buf = {}
         band_disk_bytes = int(strides[1])
 
         try:
             for ik in range(k_valid):
                 self._drain_pending_sticky()
-                if slice_1k is not None:
-                    ik_dev = device_put_process_local_cached(np.int32(ik), rep_sh)
-                    slab_1k = slice_1k(arr, ik_dev)
-                else:
-                    slab_1k = arr
-                try:
-                    step = 0
-                    while step < r_loc:
-                        step_eff = min(step, r_loc - s_chunk)
-                        step_dev = device_put_process_local_cached(np.int32(step_eff), rep_sh)
-                        strip = gather(slab_1k, step_dev)
-                        try:
-                            if self._worker_err is None:
-                                for sh in strip.addressable_shards:
-                                    n_valid, buf = dev_to_buf[sh.device]
-                                    if step_eff >= n_valid:
-                                        continue
-                                    take = min(s_chunk, n_valid - step_eff)
-                                    host_sl = np.asarray(sh.data)
-                                    _parallel_copy_2d(
-                                        buf[step_eff : step_eff + take].reshape(take * s_sz, mu_l),
-                                        host_sl[0, :take, :, :mu_l].reshape(take * s_sz, mu_l),
-                                    )
-                        finally:
-                            if isinstance(strip, jax.Array) and not strip.is_deleted():
-                                strip.delete()
-                        if step_eff + s_chunk >= r_loc:
-                            break
-                        step = step_eff + s_chunk
-                finally:
-                    if slice_1k is not None and isinstance(slab_1k, jax.Array) and not slab_1k.is_deleted():
-                        slab_1k.delete()
+                if copy_cols > 0:
+                    if slice_1k is not None:
+                        ik_dev = device_put_process_local_cached(np.int32(ik), rep_sh)
+                        slab_1k = slice_1k(arr, ik_dev)
+                    else:
+                        slab_1k = arr
+                    try:
+                        step = 0
+                        while step < r_loc:
+                            step_eff = min(step, r_loc - s_chunk)
+                            step_dev = device_put_process_local_cached(np.int32(step_eff), rep_sh)
+                            strip = gather(slab_1k, step_dev)
+                            try:
+                                if self._worker_err is None:
+                                    for sh in strip.addressable_shards:
+                                        n_valid, buf = dev_to_buf[sh.device]
+                                        if step_eff >= n_valid:
+                                            continue
+                                        take = min(s_chunk, n_valid - step_eff)
+                                        host_sl = np.asarray(sh.data)
+                                        src_sl = host_sl[0, :take]
+                                        if not src_sl.flags.c_contiguous:
+                                            src_sl = np.ascontiguousarray(src_sl)
+                                        if copy_cols == mu_l and mu_p == mu_l:
+                                            _parallel_copy_2d(
+                                                buf[step_eff : step_eff + take].reshape(take * s_sz, mu_l),
+                                                src_sl.reshape(take * s_sz, mu_l),
+                                            )
+                                        else:
+                                            _parallel_copy_2d(
+                                                buf[step_eff : step_eff + take].reshape(take * s_sz, mu_l)[:, :copy_cols],
+                                                src_sl.reshape(take * s_sz, mu_p)[:, :copy_cols],
+                                            )
+                            finally:
+                                if isinstance(strip, jax.Array) and not strip.is_deleted():
+                                    strip.delete()
+                            if step_eff + s_chunk >= r_loc:
+                                break
+                            step = step_eff + s_chunk
+                    finally:
+                        if slice_1k is not None and isinstance(slab_1k, jax.Array) and not slab_1k.is_deleted():
+                            slab_1k.delete()
 
                 if self._worker_err is None:
                     k_base_off = file_off + (k0 + ik) * int(strides[0])
@@ -2969,6 +3037,15 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                             self._trailing_evict_range(fd, lo, hi - lo)
 
                     self._pending_fut = self._lane.submit(_do_pwrite_4d)
+                    if on_host_buffer is not None:
+                        try:
+                            on_host_buffer(
+                                ik,
+                                [(glob_b0, n_valid, buf) for _, glob_b0, n_valid, buf in bufs],
+                            )
+                        except BaseException:
+                            self._drain_pending_sticky()
+                            raise
                     if (not overlap) and (ik == k_valid - 1):
                         self._drain_pending_sticky()
         finally:
@@ -3200,6 +3277,8 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         async_contig: bool = True,
         overlap: bool = True,
         delete: bool = False,
+        zero_pad_axis3: bool = False,
+        on_host_buffer=None,
     ) -> None:
         del global_shape, async_contig
         rname = self._resolve_name(name)
@@ -3218,7 +3297,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             q_row = 0 if offset is None else int(offset[0])
             self.write_3d_face_1q(rname, value, q_row=q_row, delete=delete, overlap=overlap)
             return
-        if self.can_write_4d_face(rname, value, offset=offset, valid_shape=valid_shape):
+        if self.can_write_4d_face(
+            rname, value, offset=offset, valid_shape=valid_shape, zero_pad_axis3=zero_pad_axis3,
+        ):
             self.write_4d_face(
                 rname,
                 value,
@@ -3226,6 +3307,8 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 valid_shape=valid_shape,
                 delete=delete,
                 overlap=overlap,
+                zero_pad_axis3=zero_pad_axis3,
+                on_host_buffer=on_host_buffer,
             )
             return
         ok = self.write_nd_sharded(
@@ -3268,11 +3351,16 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         first_close = not self._io_closed
         if first_close:
             self._drain_pending_sticky()
+            _flush_multi = bool(fsync and process_count() > 1)
             if ctx_err is None and self.current_io_error() is None:
-                self._flush_trailing_eviction()
+                try:
+                    self._flush_trailing_eviction(flush_dirty_for_commit=_flush_multi)
+                except BaseException as exc:
+                    self.record_io_error(exc)
             else:
                 with self._trailing_lock:
                     self._trailing_dirty = None
+                    self._dirty_span = None
             self._lane = None
             self._stripe_pool = None
             if getattr(self, "_pool_ref_held", False):

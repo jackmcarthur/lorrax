@@ -2034,11 +2034,12 @@ def test_w17_tangential_directions_act_collapse_and_fused_selection(mesh2x2, mon
     )
     assert len(futs) == 2 and all(f.result() is not None for f in futs)
 
-    # 2e. _rsvd_batch_kernel deduplicates unused (tau, multiplet_tol) and specializes on k_cert=min(cap, ell-1)
+    # 2e. _rsvd_batch_kernel deduplicates multiplet_tol and specializes on (k_cert, cert_floor(tau))
     fn1 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-3, multiplet_tol=1e-6)
-    fn2 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-4, multiplet_tol=1e-5)
-    fn3 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=8, tau=1e-4, multiplet_tol=1e-5)
-    assert fn1 is fn2 and fn3 is not fn1
+    fn2 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-3, multiplet_tol=1e-5)
+    fn3 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=8, tau=1e-3, multiplet_tol=1e-5)
+    fn4 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-4, multiplet_tol=1e-5)
+    assert fn1 is fn2 and fn3 is not fn1 and fn4 is not fn1
 
     # 2f. Self-certified rSVD preserves complex-symmetric Takagi conjugate-port closure
     #     span(W V) == span(conj(V)) to < 1e-12 even on slowly decaying spectra.

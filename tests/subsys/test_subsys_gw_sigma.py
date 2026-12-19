@@ -294,12 +294,9 @@ def test_window_runner_deferred_finish_synthesize_parents_and_sigma_helpers(mesh
         fn_s = jax.jit(lambda x, y, p, i: mpa_sigma.synthesize_tangential_parents(x, y, p, i, 0.25, 0.4 + 0.15j, mesh_xy=mesh2x2, gemm=gp, layout=lay, active_range=True))
         bx_, by_, pd_, ivd_ = wf.put(bs, mesh2x2, sp_[0]), wf.put(bs, mesh2x2, sp_[1]), wf.put_rep(p2, mesh2x2), wf.put_rep(iv, mesh2x2)
         hs = fn_s.lower(bx_, by_, pd_, ivd_).as_text()
-        if lay == "face":
-            assert "collective_permute" not in hs and "collective-permute" not in hs
-        else:
-            assert "collective_permute" in hs or "collective-permute" in hs
-            if "lorrax_active_gemm" in hs:
-                assert hs.count("lorrax_active_gemm") == 1
+        assert "collective_permute" in hs or "collective-permute" in hs
+        if "lorrax_active_gemm" in hs:
+            assert hs.count("lorrax_active_gemm") == 1
         gp_, gt_ = fn_s(bx_, by_, pd_, ivd_)
         np.testing.assert_allclose(wf.gather(gp_), exp_s, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(wf.gather(gt_), exp_s.swapaxes(-1, -2), rtol=1e-12, atol=1e-12)

@@ -738,3 +738,62 @@ def test_face_reduce_even_compact_end_to_end_parity_2x2_face_and_batch(mesh_2x2,
             wa = (ba_k / (s_probe - pa_k)[None, :]) @ ba_k.conj().T
             wb = (bb_k / (s_probe - pb_k)[None, :]) @ bb_k.conj().T
             np.testing.assert_allclose(wa, wb, rtol=1.0e-12, atol=1.0e-12, err_msg=tag)
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 4: bounded 2-rung r_keep compaction cache
+# ---------------------------------------------------------------------------
+
+def test_bounded_two_rung_compact_ritz_history_cache(mesh_2x2):
+    """2-rung bounded history lets Rounds 1+ compact after wide Round 0 while capping compiled rungs <= 2."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.tangential_capacity import _local_eigenplan
+    from gw.tangential_constructor import _face_reduce_even_compact, _select_bounded_compact_width
+
+    jax.config.update("jax_enable_x64", True)
+
+    # (a) L6_mos2 sequence: Round 0 (q3 -> 6400) does NOT block Rounds 1-4 from compacting to 4608,
+    #     and subsequent distinct widths snap cleanly up onto the 2 cached rungs {4608, 6400}.
+    base_w = 6400
+    rungs: tuple[int, ...] = ()
+    chosen_seq: list[int] = []
+    for req in (6400, 4608, 4608, 3584, 5120, 4608):
+        w_sel, rungs = _select_bounded_compact_width(req, base_w, rungs)
+        assert w_sel >= req and w_sel <= base_w
+        assert len(rungs) <= 2 and list(rungs) == sorted(rungs)
+        chosen_seq.append(w_sel)
+    assert chosen_seq == [6400, 4608, 4608, 4608, 6400, 4608]
+    assert rungs == (4608, 6400)
+    assert len(set(chosen_seq)) <= 2
+
+    # (b) Adversarial rising sequence: once 2 compact rungs are cached, larger requests snap to base_w
+    #     without ever truncating below req or growing the cache past 2 entries.
+    rungs_adv: tuple[int, ...] = ()
+    adv_seq: list[int] = []
+    for req in (3072, 4608, 5120, 5632, 2560, 4096):
+        w_sel, rungs_adv = _select_bounded_compact_width(req, base_w, rungs_adv)
+        assert w_sel >= req and w_sel <= base_w
+        assert len(rungs_adv) <= 2 and list(rungs_adv) == sorted(rungs_adv)
+        adv_seq.append(w_sel)
+    assert adv_seq == [3072, 4608, 6400, 6400, 3072, 4608]
+    assert rungs_adv == (3072, 4608)
+
+    # (c) End-to-end _face_reduce_even_compact: given Round-0 history=(side,), Round 1 still compacts < side!
+    states, infinity, tables, w_carr, iw_carr = _build_even_pencil_fixture(
+        mesh_2x2, batch_b=1, n_out=24, k_ranks=[6], width=10, iw=4, seed=3401,
+    )
+    side = int(tables["active"].shape[-1])
+    face_sh = NamedSharding(mesh_2x2, P(None, "x", "y"))
+    plan_side = _local_eigenplan(mesh_2x2, side)
+    fs_c, fi_c = _place_even_fixture(states, infinity, w_carr, iw_carr, face_sh)
+    _, _, _, diag_c, _, r_keep_1 = _face_reduce_even_compact(
+        fs_c, fi_c, tables,
+        mesh=mesh_2x2, eigh_plans=(plan_side, plan_side), width=1,
+        keep_budget=None, carrier=None, consume_states=True,
+        resolve_ritz_plan=lambda rw: (_local_eigenplan(mesh_2x2, int(rw)), None),
+        min_side=0, compact_rungs=(side,),
+    )
+    assert r_keep_1 < side, f"Round 1 should compact below side={side} even after Round 0 used side; got {r_keep_1}"
+    assert bool(np.asarray(diag_c[0]["retained_metric_positive"])[0])
+

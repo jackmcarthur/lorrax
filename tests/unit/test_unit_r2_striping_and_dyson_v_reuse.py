@@ -500,3 +500,161 @@ def test_response_bank_v_plus_reuse_local_pair_ordered_pair_and_face_slope(mesh2
             mesh_xy=mesh2x2, n_q=nq, n=rb._V_PLUS_DISK_MIN_N, reuse_expected=True,
         )
         assert c_big_disk.face_enabled and c_big_disk._face_tier == "disk"
+
+
+# ---------------------------------------------------------------------------
+# 3. Wave 4 Roofline: _build_local_coulomb_cached k=8 probe & idle-rank skip
+# ---------------------------------------------------------------------------
+
+
+def test_build_local_coulomb_cached_probe_residual_and_idle_rank_skip(mesh2x2, monkeypatch):
+    """_build_local_coulomb_cached uses k=8 probe residual + idle-rank cond skip matching full eigh to <1e-12."""
+    import distrib_la
+    from common import collectives
+    from gw import _bank_coulomb as bc
+    from gw import response_bank as rb
+
+    rng = np.random.default_rng(20261221)
+    n_packed, n_logical = 8, 6
+    face = NamedSharding(mesh2x2, P(None, "x", "y"))
+
+    # 1. Exact parity across nb=1,2,3 (idle ranks r >= nb) and nb=4 (full mesh) with zero-padding + PSD rank deficiency.
+    prog = rb._build_local_coulomb_cached(mesh2x2, n_packed, n_logical, "local")
+    for nb in (1, 2, 3, 4):
+        v_stack = np.zeros((nb, n_packed, n_packed), dtype=np.complex128)
+        h_ref = np.zeros_like(v_stack)
+        hi_ref = np.zeros_like(v_stack)
+        want_ranks = []
+        for q in range(nb):
+            u = _rand_unitary(rng, n_logical)
+            # Rank n_logical - 1 PSD spectrum on the active logical block.
+            lam_q = np.concatenate([np.geomspace(5.0, 0.05, n_logical - 1), [0.0]])
+            vq = (u * lam_q[None, :]) @ u.conj().T
+            vq = 0.5 * (vq + vq.conj().T)
+            v_stack[q, :n_logical, :n_logical] = vq
+            w_np, u_np = np.linalg.eigh(v_stack[q])
+            tol = float(n_logical * np.finfo(np.float64).eps)
+            sup = w_np > tol * np.max(np.abs(w_np))
+            rt = np.sqrt(np.where(sup, w_np, 0.0))
+            irt = np.where(sup, 1.0 / np.where(sup, rt, 1.0), 0.0)
+            h_ref[q] = (u_np * rt[None, :]) @ u_np.conj().T
+            hi_ref[q] = (u_np * irt[None, :]) @ u_np.conj().T
+            want_ranks.append(int(np.sum(sup)))
+
+        v_face = collectives.device_put_process_local(v_stack, face)
+        (h_got, hi_got, neg_g, ranks_g), fail_g = prog._local(v_face)
+        assert not bool(jax.device_get(fail_g)), f"unexpected fail_g for nb={nb}"
+        assert not bool(jax.device_get(neg_g)), f"unexpected neg_g for nb={nb}"
+        np.testing.assert_array_equal(
+            np.asarray(jax.device_get(ranks_g)), np.asarray(want_ranks, dtype=np.int64),
+        )
+        np.testing.assert_allclose(
+            np.asarray(jax.device_get(h_got)), h_ref, rtol=1e-12, atol=1e-12,
+            err_msg=f"H parity nb={nb}",
+        )
+        np.testing.assert_allclose(
+            np.asarray(jax.device_get(hi_got)), hi_ref, rtol=1e-12, atol=1e-12,
+            err_msg=f"H_pinv parity nb={nb}",
+        )
+
+    # 2. Negative eigenvalue detection still triggers neg_g while fail_g stays False.
+    v_neg = np.zeros((2, n_packed, n_packed), dtype=np.complex128)
+    u0 = _rand_unitary(rng, n_logical)
+    v_neg[0, :n_logical, :n_logical] = (u0 * np.array([2.0, 1.0, 0.5, 0.2, 0.1, -0.4])[None, :]) @ u0.conj().T
+    v_neg[1, :n_logical, :n_logical] = np.eye(n_logical, dtype=np.complex128)
+    v_neg = 0.5 * (v_neg + np.conj(np.swapaxes(v_neg, -1, -2)))
+    (_, _, neg_flag, _), fail_flag = prog._local(collectives.device_put_process_local(v_neg, face))
+    assert not bool(jax.device_get(fail_flag))
+    assert bool(jax.device_get(neg_flag))
+
+    # 3. Corrupted finite eigenvectors are caught by the k=8 probe residual (fail_g == True).
+    v_good = np.zeros((2, n_packed, n_packed), dtype=np.complex128)
+    for q in range(2):
+        u_q = _rand_unitary(rng, n_logical)
+        v_good[q, :n_logical, :n_logical] = (u_q * np.geomspace(4.0, 0.2, n_logical)[None, :]) @ u_q.conj().T
+    v_good = 0.5 * (v_good + np.conj(np.swapaxes(v_good, -1, -2)))
+    v_good_face = collectives.device_put_process_local(v_good, face)
+
+    orig_checked_eigh = distrib_la.checked_local_eigh
+
+    def _corrupt_eigh(a):
+        lam, vec = orig_checked_eigh(a)
+        bad_vec = jnp.broadcast_to(jnp.eye(a.shape[-1], dtype=vec.dtype), vec.shape)
+        return lam, bad_vec
+
+    bc._build_local_coulomb_cached.cache_clear()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(distrib_la, "checked_local_eigh", _corrupt_eigh)
+            bad_prog = bc._build_local_coulomb_cached(mesh2x2, n_packed, n_logical, "local")
+            _, fail_corrupt = bad_prog._local(v_good_face)
+            assert bool(jax.device_get(fail_corrupt)), "k=8 probe must reject corrupted eigenvectors"
+    finally:
+        bc._build_local_coulomb_cached.cache_clear()
+
+    # 4. Lowered IR confirms lax.cond guards the per-rank body (idle-rank skip).
+    prog_clean = bc._build_local_coulomb_cached(mesh2x2, n_packed, n_logical, "local")
+    hlo_text = prog_clean._local.lower(v_good_face).as_text()
+    assert "stablehlo.case" in hlo_text or "stablehlo.if" in hlo_text, (
+        "Expected lax.cond branch guarding idle ranks in _build_local_coulomb_cached"
+    )
+
+
+def test_wave4_staged_coulomb_timer_and_execute_receipt_binding(mesh2x2, tmp_path):
+    """_bank_execution exposes _receipt and _coulomb_roots_staged_1q records coulomb_sqrt_dispatch."""
+    from common import collectives
+    from gw import response_bank as rb
+    from gw.tangential_recipe import CapacityLedger
+    from gw.v_source import is_v_source
+
+    rng = np.random.default_rng(20261222)
+    nq, n = 2, 8
+    face = NamedSharding(mesh2x2, P(None, "x", "y"))
+    v_np = np.empty((nq, n, n), dtype=np.complex128)
+    for q in range(nq):
+        u = _rand_unitary(rng, n)
+        vq = (u * np.geomspace(3.0, 0.2, n)[None, :]) @ u.conj().T
+        v_np[q] = 0.5 * (vq + vq.conj().T)
+
+    v_dev = collectives.device_put_process_local(v_np, face)
+    v_host = collectives.spill_to_q_host(v_dev, delete=True)
+
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _HashableBasis:
+        n_packed: int
+        n_logical: int
+        n_canonical: int
+        is_identity: bool = True
+
+    basis = _HashableBasis(n_packed=n, n_logical=n, n_canonical=n)
+    meta = SimpleNamespace(nk_tot=nq, nspinor=1, n_rmu=n, mu_basis=basis)
+    meta.tangential_capacity = CapacityLedger(meta, mesh_xy=mesh2x2, device_budget_bytes=1 << 34)
+    meta.tangential_capacity.live_stages = ()
+    cfg = SimpleNamespace(backend=SimpleNamespace(linalg="off"), debug=SimpleNamespace(sigma_freq_debug_output=False))
+
+    rb.release_coulomb_cache()
+    try:
+        tok = rb._operator_token(v_host)
+        resource = dict(path=None, operator=tok, basis="canonical", q_irr_full_idx=list(range(nq)))
+        bank_io = dict(
+            coulomb=resource,
+            identity={"test": "wave4_timer"},
+            root=str(tmp_path),
+            _force_staged_roots="host",
+        )
+        rcpt = rb._receipt("samples", {}, bank_io)
+        exe = rb._bank_execution(meta, mesh2x2, rcpt, cfg)
+        assert getattr(exe, "_receipt", None) is rcpt
+
+        h_src, hi_src, ranks = rb._coulomb_batch(
+            meta, cfg, bank_io, mesh2x2, (0, nq), exe,
+            allow_staged=True, need_sqrt=True, need_inv=False, cache_inv=True,
+        )
+        assert is_v_source(h_src) and hi_src is None
+        assert ranks == [n] * nq
+        assert rcpt["seconds"].get("coulomb_sqrt_dispatch", 0.0) > 0.0
+    finally:
+        rb.release_coulomb_cache()
+        collectives.release_host_spill(v_host)

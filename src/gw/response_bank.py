@@ -721,11 +721,13 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
             body = _chunked_face_body(body, int(q_chunk), outputs, donate)
         return program(inputs, outputs, resident, layout, donate)(body)
 
+    from .w_dyson import solve_local_hpd_or_lu
+
     def program_for_local(name):
-        body, _inputs, _outputs, _resident, layout, _donate = bodies(jnp.linalg.solve, _mm=mm_local)[name]
+        body, _inputs, _outputs, _resident, layout, _donate = bodies(solve_local_hpd_or_lu, _mm=mm_local)[name]
         return _local_staged(body, resident=(), layout=layout)
 
-    local = ({name: program_for(name, jnp.linalg.solve) for name in bodies(jnp.linalg.solve)}
+    local = ({name: program_for(name, solve_local_hpd_or_lu) for name in bodies(solve_local_hpd_or_lu)}
              if backend == "off" else None)
     names = tuple(bodies(None))
 
@@ -1247,6 +1249,7 @@ def _bank_execution(
                     lu.chunk_room(n_lu, n_lu, None)
             receipt["seconds"][stage + "_dispatch"] = receipt["seconds"].get(stage + "_dispatch", 0.) + time.monotonic() - started
         return result
+    execute._receipt = receipt
     return execute
 
 
@@ -1825,6 +1828,7 @@ def _concat_axis0(parts):
 @lru_cache(maxsize=16)
 def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bool = False):
     """Fused rank-local ordered (+q, -q) Dyson pair kernel for ``1 <= nb <= P``."""
+    from distrib_la import solve_local
     from jax import shard_map
     from .w_isdf import dyson_sym_pair, dyson_sym_wc
 
@@ -1862,7 +1866,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
                 def _solve(ops):
                     hr, vr, cr, dcr = ops
                     return dyson_sym_pair(
-                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, v=vr)
+                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=solve_local, v=vr)
 
                 def _zeros(ops):
                     z = jnp.zeros_like(ops[0])
@@ -1873,7 +1877,7 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
                 def _solve(ops):
                     hr, cr, dcr = ops
                     return dyson_sym_pair(
-                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve)
+                        hr, cr, dcr, n=n, pref=pref, mm=mm, solve=solve_local)
 
                 def _zeros(ops):
                     z = jnp.zeros_like(ops[0])
@@ -1906,10 +1910,10 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
                 def _solve_both(ops):
                     hr, vr, c0, dc0, c1, dc1 = ops
                     eye = jnp.eye(n, dtype=hr.dtype)
-                    wc0 = dyson_sym_wc(hr, c0, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                    wc0 = dyson_sym_wc(hr, c0, n=n, pref=pref, mm=mm, solve=solve_local, eye=eye)
                     w0 = wc0 + vr
                     dw0 = (w0 @ (pref * dc0)) @ w0
-                    wc1 = dyson_sym_wc(hr, c1, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                    wc1 = dyson_sym_wc(hr, c1, n=n, pref=pref, mm=mm, solve=solve_local, eye=eye)
                     w1 = wc1 + vr
                     dw1 = (w1 @ (pref * dc1)) @ w1
                     return (wc0, dw0), (wc1, dw1)
@@ -1925,10 +1929,10 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
                 hr, c0, dc0, c1, dc1 = ops
                 v = hr @ hr
                 eye = jnp.eye(n, dtype=hr.dtype)
-                wc0 = dyson_sym_wc(hr, c0, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                wc0 = dyson_sym_wc(hr, c0, n=n, pref=pref, mm=mm, solve=solve_local, eye=eye)
                 w0 = wc0 + v
                 dw0 = (w0 @ (pref * dc0)) @ w0
-                wc1 = dyson_sym_wc(hr, c1, n=n, pref=pref, mm=mm, solve=jnp.linalg.solve, eye=eye)
+                wc1 = dyson_sym_wc(hr, c1, n=n, pref=pref, mm=mm, solve=solve_local, eye=eye)
                 w1 = wc1 + v
                 dw1 = (w1 @ (pref * dc1)) @ w1
                 return (wc0, dw0), (wc1, dw1)
@@ -1962,6 +1966,13 @@ def _dyson_ordered_pair_kernel(mesh_xy, n: int, pref: float, nb: int, with_v: bo
         out_shardings=((batch_sh, batch_sh), (batch_sh, batch_sh)),
     )
     return _LocalDysonVariant(jit_fn)
+
+
+def _wait_arrays(obj) -> None:
+    """Block until every live ``jax.Array`` leaf in ``obj`` is ready."""
+    for leaf in jax.tree.leaves(obj):
+        if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+            leaf.block_until_ready()
 
 
 #: Minimum matrix side ``N_mu`` where disk-backed ``V_+ = H @ H`` caching beats recomputing the SUMMA GEMM.
@@ -3291,21 +3302,29 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             ),
                         )
                         _use_v_1q_sweep = (_b_q_val == 1)
-                    if _use_v_1q_sweep:
-                        value, slope = _dyson_staged_1q_sweep_with_v(
-                            roots_cur, v_plus_cache,
-                            q_indices=range(q0, q1), n=n, pref=dyson_pref, mesh_xy=mesh_xy,
-                            chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q,
-                            output_layout=("batch" if layout == "batch" else "face"),
-                            backend=dyson_backend, batched_route=dyson_route,
-                            room_bytes=_eff_room_b,
-                            donate_chi=_donate_chi_eff, donate_dchi=_donate_dchi_eff,
-                            lu_plan=_b_q_plan,
-                        )
-                    else:
-                        value, slope = dyson_sym_sweep_1q(
-                            roots_cur, chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q, **_sweep_kw,
-                        )
+                    _dys_t0 = time.monotonic()
+                    with timing.section("bank.dispatch.sample_dyson",
+                                        label="tangential bank sample_dyson dispatch"):
+                        if _use_v_1q_sweep:
+                            value, slope = _dyson_staged_1q_sweep_with_v(
+                                roots_cur, v_plus_cache,
+                                q_indices=range(q0, q1), n=n, pref=dyson_pref, mesh_xy=mesh_xy,
+                                chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q,
+                                output_layout=("batch" if layout == "batch" else "face"),
+                                backend=dyson_backend, batched_route=dyson_route,
+                                room_bytes=_eff_room_b,
+                                donate_chi=_donate_chi_eff, donate_dchi=_donate_dchi_eff,
+                                lu_plan=_b_q_plan,
+                            )
+                        else:
+                            value, slope = dyson_sym_sweep_1q(
+                                roots_cur, chi_1q_fn=_chi_1q, dchi_1q_fn=_dchi_1q, **_sweep_kw,
+                            )
+                        _wait_arrays((value, slope))
+                    receipt["seconds"]["sample_dyson_dispatch"] = (
+                        receipt["seconds"].get("sample_dyson_dispatch", 0.0)
+                        + time.monotonic() - _dys_t0
+                    )
                 finally:
                     if _can_consume_chi and _chi_box[0] is not None:
                         _coll_d.release_host_spill(_chi_box[0])
@@ -3323,59 +3342,67 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 slope_parts = []
                 _dchi_s_box = [chi]
                 try:
-                    with roots_cur.open_session(range(q0, q1)):
-                        for pos, q_idx in enumerate(range(q0, q1)):
-                            h_1q = wc_1q = dchi_1q = v_1q = None
-                            try:
-                                wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
-                                if nb_span == 1:
-                                    dchi_1q = _dchi_s_box[0]
-                                    if _can_consume_dchi:
-                                        _dchi_s_box[0] = None
-                                else:
-                                    dchi_1q = _q_span_slice(_dchi_s_box[0], pos, pos + 1, mesh_xy)
-                                    if _can_consume_dchi and pos + 1 >= nb_span:
-                                        _coll_d.release_host_spill(_dchi_s_box[0])
-                                        _dchi_s_box[0] = None
-                                _don_dchi_s = True if nb_span > 1 else _can_consume_dchi
-                                if v_plus_cache.face_enabled:
-                                    if v_plus_cache.has_q(q_idx):
-                                        v_1q = v_plus_cache.read_1q(q_idx)
+                    _slope_t0 = time.monotonic()
+                    with timing.section("bank.dispatch.sample_slope",
+                                        label="tangential bank sample_slope dispatch"):
+                        with roots_cur.open_session(range(q0, q1)):
+                            for pos, q_idx in enumerate(range(q0, q1)):
+                                h_1q = wc_1q = dchi_1q = v_1q = None
+                                try:
+                                    wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
+                                    if nb_span == 1:
+                                        dchi_1q = _dchi_s_box[0]
+                                        if _can_consume_dchi:
+                                            _dchi_s_box[0] = None
+                                    else:
+                                        dchi_1q = _q_span_slice(_dchi_s_box[0], pos, pos + 1, mesh_xy)
+                                        if _can_consume_dchi and pos + 1 >= nb_span:
+                                            _coll_d.release_host_spill(_dchi_s_box[0])
+                                            _dchi_s_box[0] = None
+                                    _don_dchi_s = True if nb_span > 1 else _can_consume_dchi
+                                    if v_plus_cache.face_enabled:
+                                        if v_plus_cache.has_q(q_idx):
+                                            v_1q = v_plus_cache.read_1q(q_idx)
+                                        else:
+                                            h_1q = roots_cur.read_1q(q_idx, mesh_xy)
+                                            v_1q = v_plus_cache.compute_and_store_1q(
+                                                q_idx, h_1q, consume_h=True,
+                                            )
+                                            h_1q = None
+                                        s_1q = dyson_sym_slope_1q(
+                                            None, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                            mesh_xy=mesh_xy, donate_dchi=_don_dchi_s,
+                                            v_1q=v_1q, donate_v=True,
+                                        )
+                                        v_1q = None
                                     else:
                                         h_1q = roots_cur.read_1q(q_idx, mesh_xy)
-                                        v_1q = v_plus_cache.compute_and_store_1q(
-                                            q_idx, h_1q, consume_h=True,
+                                        s_1q = dyson_sym_slope_1q(
+                                            h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                            mesh_xy=mesh_xy, donate_dchi=_don_dchi_s, consume_h=True,
                                         )
-                                        h_1q = None
-                                    s_1q = dyson_sym_slope_1q(
-                                        None, wc_1q, dchi_1q, n=n, pref=dyson_pref,
-                                        mesh_xy=mesh_xy, donate_dchi=_don_dchi_s,
-                                        v_1q=v_1q, donate_v=True,
-                                    )
-                                    v_1q = None
-                                else:
-                                    h_1q = roots_cur.read_1q(q_idx, mesh_xy)
-                                    s_1q = dyson_sym_slope_1q(
-                                        h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
-                                        mesh_xy=mesh_xy, donate_dchi=_don_dchi_s, consume_h=True,
-                                    )
-                            finally:
-                                if h_1q is not None:
-                                    _coll_d.release_host_spill(h_1q)
-                                if v_1q is not None:
-                                    _coll_d.release_host_spill(v_1q)
-                                if nb_span > 1 and wc_1q is not None:
-                                    _coll_d.release_host_spill(wc_1q)
-                                if dchi_1q is not None and (nb_span > 1 or _can_consume_dchi):
-                                    _coll_d.release_host_spill(dchi_1q)
-                            slope_parts.append(s_1q)
-                    if len(slope_parts) == 1:
-                        slope = slope_parts[0]
-                    else:
-                        slope = _concat_axis0(tuple(slope_parts))
-                        for _sp in slope_parts:
-                            _coll_d.release_host_spill(_sp)
-                        slope_parts.clear()
+                                finally:
+                                    if h_1q is not None:
+                                        _coll_d.release_host_spill(h_1q)
+                                    if v_1q is not None:
+                                        _coll_d.release_host_spill(v_1q)
+                                    if nb_span > 1 and wc_1q is not None:
+                                        _coll_d.release_host_spill(wc_1q)
+                                    if dchi_1q is not None and (nb_span > 1 or _can_consume_dchi):
+                                        _coll_d.release_host_spill(dchi_1q)
+                                slope_parts.append(s_1q)
+                        if len(slope_parts) == 1:
+                            slope = slope_parts[0]
+                        else:
+                            slope = _concat_axis0(tuple(slope_parts))
+                            for _sp in slope_parts:
+                                _coll_d.release_host_spill(_sp)
+                            slope_parts.clear()
+                        _wait_arrays(slope)
+                    receipt["seconds"]["sample_slope_dispatch"] = (
+                        receipt["seconds"].get("sample_slope_dispatch", 0.0)
+                        + time.monotonic() - _slope_t0
+                    )
                 except BaseException:
                     for _sp in slope_parts:
                         _coll_d.release_host_spill(_sp)
@@ -3758,6 +3785,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             out_p.append(_p_arr)
         return out_p
 
+    def _record_dyson_wait(arrays, *, key: str = "sample_dyson_dispatch") -> None:
+        _wt0 = time.monotonic()
+        _wait_arrays(arrays)
+        receipt["seconds"][key] = receipt["seconds"].get(key, 0.0) + time.monotonic() - _wt0
+
     n_groups = len(rules["groups"])
     try:
         for g_idx, group in enumerate(rules["groups"], start=1):
@@ -3953,6 +3985,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                         rows = None
                                 if _pad_tail and not _pre_pad_batch:
                                     pair = _pad_face_pair(pair, int(line_width) - nb_span)
+                                if timing.stage_sync():
+                                    _record_dyson_wait(pair)
                                 memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "
                                     "cut blocks (admitted) + the eigh stack's program", increment=True), stage='bank.line_select')
                                 with timing.section('bank.line_select'):
@@ -3992,6 +4026,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                                 rows = raw = None
                                     if _pad_tail and not _pre_pad_batch:
                                         pair = _pad_face_pair(pair, int(line_width) - nb_span)
+                                    if timing.stage_sync():
+                                        _record_dyson_wait(pair)
                                     memory.book(memory.priced(selection_resident, "line mirror: the partner's cut "
                                         "blocks (admitted)", increment=True), stage='bank.line_mirror')
                                     with timing.section('bank.line_mirror'):
@@ -4011,8 +4047,9 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             if _span_prog is not None:
                                 _span_prog.finish()
                             raw = None
+                            _wait_arrays([p for _, p in span_panels])
                             receipt["seconds"]["line_selection"] = (receipt["seconds"].get("line_selection", 0.)
-                                + time.monotonic() - solved() - started_selection)
+                                + max(0.0, time.monotonic() - solved() - started_selection))
                             io_started = time.monotonic()
                             with timing.section('bank.line_write'):
                                 for span, panels in _widest(mesh_xy, span_panels):
@@ -4040,6 +4077,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 value, slope = solve(rows, 0, *span, bank_handle, sample,
                                                      need_value=need_value, pad_to=_pad_d)
                                 del rows
+                                if timing.stage_sync():
+                                    _record_dyson_wait(
+                                        (value, slope),
+                                        key="sample_dyson_dispatch" if need_value else "sample_slope_dispatch",
+                                    )
                                 io_started = time.monotonic()
                                 if need_slope:
                                     write(q_span=span, sample_span=(sample, sample + 1),

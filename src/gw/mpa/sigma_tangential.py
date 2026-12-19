@@ -197,8 +197,11 @@ def synthesize_tangential_parents(
         raise ValueError(f"tangential synthesis orientation {orientation!r}")
     if orientation != "pair" and not same_factor:
         raise ValueError("a single tangential orientation needs the same factor on both faces")
-    if raw_partner and layout == "face" and int(mesh_xy.size) > 1:
-        raise ValueError("raw_partner requires axis/local layout (face layout forms the transposed pair directly)")
+    is_square_mesh = int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"])
+    if raw_partner and not is_square_mesh:
+        raise ValueError(f"raw_partner requires a square mesh, got {dict(mesh_xy.shape)}")
+    if raw_partner and not same_factor:
+        raise ValueError("raw_partner requires same_factor=True")
     one = (lambda w: jnp.conj(w)) if orientation == "transpose" else (lambda w: w)
     if layout == "local":
         # The replicated intervals take the factor's padded batch rows (an
@@ -217,12 +220,20 @@ def synthesize_tangential_parents(
         if b_X.shape[2] not in (1, 3) or b_Y.shape[2] not in (1, 3):
             raise ValueError("GATE tangential_components: expected charge=1 or current=3")
         weights = one(weights_fn(poles2, intervals, E_ref_B, t_node))
-        # On distributed face layout (P > 1), form the pair directly from the
-        # same SUMMA panel exchange.  On axis layout, run one local GEMM and
-        # form the transpose via transpose_xy (overlapped by WINDOW_PAIRING;
-        # a second active GEMM doubles GEMM work and regresses P4/P16).
-        form_pair = (orientation == "pair" and same_factor and int(mesh_xy.size) > 1
-                     and layout == "face")
+        # For whole-face square same_factor synthesis on a square mesh, Wplus
+        # on P(None, 'x', 'y') satisfies Wt = Wplus^T identically via a single
+        # ppermute (raw_partner=True into lorrax_lg_project, or transpose_xy):
+        # run ONE SUMMA GEMM (form_pair=False) instead of doubling W(tau) FLOPs
+        # and output accumulators.  Keep form_pair=True only when the operator
+        # or mesh is non-square (where transpose_xy / raw_partner cannot apply).
+        is_square_op = (int(b_X.shape[1]) * int(b_X.shape[2])
+                        == int(b_Y.shape[1]) * int(b_Y.shape[2]))
+        form_pair = (
+            orientation == "pair" and same_factor and int(mesh_xy.size) > 1
+            and layout == "face" and not (is_square_mesh and is_square_op)
+        )
+        if raw_partner and form_pair:
+            raise ValueError("raw_partner requires a square operator on face layout")
         plus = _tangential_contract(b_X, b_Y, weights, gemm=gemm, layout=layout,
                                      intervals=intervals if active_range else None,
                                      partner=(not same_factor) or form_pair)
@@ -928,7 +939,12 @@ def _build_tangential_lg_realizer(
             pad_op_entries=pad_op_entries)
         if not is_window:
             csr_specs = (P(),) * len(csr)
-            return _wrap("ffi_full", csr, csr_specs, raw_partner=partner_is_untransposed, uses_ffi=True)
+            return _wrap(
+                "ffi_full", csr, csr_specs,
+                raw_partner=partner_is_untransposed,
+                uses_ffi=True,
+                is_id=bool(all_id and not has_fixed),
+            )
         local_x_c, local_y_c, wraps_c, *csr_tail = csr
         win_csr_host = (local_x_c, local_y_c, wraps_c, wraps_c, *csr_tail)
         win_csr_specs = (
@@ -944,7 +960,7 @@ def _build_tangential_lg_realizer(
     if all_id:
         fm_host = (fm_arr,) if has_fixed else ()
         fm_specs = (P(),) if has_fixed else ()
-        return _wrap("fixed", fm_host, fm_specs, raw_partner=partner_is_untransposed)
+        return _wrap("fixed", fm_host, fm_specs, raw_partner=partner_is_untransposed, is_id=(not has_fixed))
 
     # Guard: on GPU outside explicit ffi.lg_project.xla_reference(), never silently fall back to XLA.
     if (not _lg_ffi._XLA_REFERENCE
@@ -1518,7 +1534,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         lg_ffi_ok = _lg_ffi.require_lg_project(mesh_xy)
         can_fuse_raw_partner = (
-            layout != "face" and px_m == py_m
+            px_m == py_m
             and lg_ffi_ok
         )
         def _make_panel_program(pad_count, realize_pair, raw_p, orientation="pair"):

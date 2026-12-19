@@ -9,6 +9,7 @@ from functools import lru_cache
 import hashlib
 import sys
 import threading
+import time
 
 import jax
 import jax.numpy as jnp
@@ -1071,15 +1072,21 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
             R=int(grid_2d.R),
         )
         _in_layout = getattr(wfns, "layout", "face")
+        _secs = receipt.setdefault("seconds", {})
         if bank is not None:
             def _on_tile_bank(
                 c_idx, b_idx, psi_left_b, psi_right_c, rw_d, cspec_d, **_kw,
             ):
                 seg_idx = c_idx * int(grid_2d.n_row_slabs) + b_idx
+                _t0 = time.monotonic()
                 sub_out = sub_kern(
                     t_d, w_d, psi_left_b, psi_right_c, source.enk,
                     tail[0], tail[1], refs_d, poly_d, rw_d, cspec_d,
                 )
+                # bank.put immediately blocks for D2H staging, so waiting here costs
+                # zero overlap while keeping direct_dispatch separate from bank_write.
+                jax.block_until_ready(sub_out)
+                _secs["direct_dispatch"] = _secs.get("direct_dispatch", 0.0) + time.monotonic() - _t0
                 try:
                     bank.put(seg_idx, sub_out, outputs)
                 except BaseException:
@@ -1088,12 +1095,14 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
                     raise
                 del sub_out
 
-            run_chi_subtile_2d_axis(
-                psi_mun, psi_nmu, grid_2d,
-                mesh_xy=mesh_xy, ns=ns,
-                on_tile_fn=_on_tile_bank,
-                input_layout=_in_layout,
-            )
+            with timing.section("bank.dispatch.direct", announce=True,
+                                label="tangential bank direct dispatch"):
+                run_chi_subtile_2d_axis(
+                    psi_mun, psi_nmu, grid_2d,
+                    mesh_xy=mesh_xy, ns=ns,
+                    on_tile_fn=_on_tile_bank,
+                    input_layout=_in_layout,
+                )
             return None
 
         acc_box = [_get_chi_direct_resident_zeros_fn(mesh_xy, n_out_g, len(q_ids), int(n))()]
@@ -1107,6 +1116,7 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
             ):
                 sub_out = None
                 try:
+                    _t0 = time.monotonic()
                     sub_out = sub_kern(
                         t_d, w_d, psi_left_b, psi_right_c, source.enk,
                         tail[0], tail[1], refs_d, poly_d, rw_d, cspec_d,
@@ -1115,16 +1125,21 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
                         acc_box[0], sub_out, rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d,
                     )
                     jax.block_until_ready(acc_box[0])
+                    _secs["direct_dispatch"] = (
+                        _secs.get("direct_dispatch", 0.0) + time.monotonic() - _t0
+                    )
                 finally:
                     if isinstance(sub_out, jax.Array) and not sub_out.is_deleted():
                         sub_out.delete()
 
-            run_chi_subtile_2d_axis(
-                psi_mun, psi_nmu, grid_2d,
-                mesh_xy=mesh_xy, ns=ns,
-                on_tile_fn=_on_tile_resident,
-                input_layout=_in_layout,
-            )
+            with timing.section("bank.dispatch.direct", announce=True,
+                                label="tangential bank direct dispatch"):
+                run_chi_subtile_2d_axis(
+                    psi_mun, psi_nmu, grid_2d,
+                    mesh_xy=mesh_xy, ns=ns,
+                    on_tile_fn=_on_tile_resident,
+                    input_layout=_in_layout,
+                )
             return acc_box[0]
         except BaseException:
             if isinstance(acc_box[0], jax.Array) and not acc_box[0].is_deleted():

@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import sys
+import time
 import weakref
 
 import jax
@@ -261,6 +262,8 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
     m_loc, n_loc = n_packed // px, n_packed // py
     tol = float(n_logical * np.finfo(np.float64).eps)
     check_tol = max(1.0e-7, 1.0e3 * float(n_packed) * float(np.finfo(np.float64).eps))
+    probe_k = 8
+    probe_seed = 20261002
 
     @partial(jax.jit, in_shardings=(face,),
              out_shardings=((face, face, rep, rep), rep))
@@ -281,27 +284,62 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
                 v_loc = t
             r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
             real = (r * local_b + jnp.arange(local_b)) < nb
-            v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
-            lam, vec = checked_local_eigh(v_loc)
-            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
-            supported = lam > tol * scale
-            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
-            inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
-            vh = jnp.conj(jnp.swapaxes(vec, -1, -2))
-            h_loc = (vec * root[:, None, :]) @ vh
-            hi_loc = (vec * inv[:, None, :]) @ vh
-            recon = (vec * lam[:, None, :]) @ vh
-            v_norm = jnp.linalg.norm(v_loc, axis=(-2, -1))
-            err = jnp.linalg.norm(v_loc - recon, axis=(-2, -1)) / jnp.maximum(
-                v_norm, jnp.finfo(np.float64).tiny)
-            finite = (jnp.all(jnp.isfinite(lam), axis=-1)
-                      & jnp.all(jnp.isfinite(h_loc), axis=(-2, -1))
-                      & jnp.all(jnp.isfinite(hi_loc), axis=(-2, -1)))
-            fail_loc = (~finite) | ((v_norm > 0.0) & (err > check_tol))
-            neg_loc = jnp.any(lam < -tol * scale, axis=-1)
-            rank_loc = jnp.sum(supported, axis=-1, dtype=jnp.int64)
-            neg_any = jnp.any(jnp.where(real, neg_loc, False))
-            fail_any = jnp.any(jnp.where(real, fail_loc, False))
+            has_real = jnp.any(real)
+
+            def _compute(ops):
+                v_in, real_mask = ops
+                v_m = jnp.where(real_mask[:, None, None], v_in, 0.0)
+                lam, vec = checked_local_eigh(v_m)
+                vh = jnp.conj(jnp.swapaxes(vec, -1, -2))
+                # Deterministic k=8 randomized Frobenius residual probe matching
+                # distrib_la._result_check (||V Omega - U (Lambda (U^H Omega))||_F / ||V Omega||_F)
+                # avoids a 3rd O(N^3) ZGEMM and extra N x N buffer.
+                key = jax.random.PRNGKey(probe_seed)
+                om_re = jax.random.normal(key, (n_packed, probe_k), dtype=jnp.float64)
+                if jnp.issubdtype(v_m.dtype, jnp.complexfloating):
+                    om_im = jax.random.normal(
+                        jax.random.fold_in(key, 1), (n_packed, probe_k), dtype=jnp.float64
+                    )
+                    omega = (om_re + 1j * om_im).astype(v_m.dtype)
+                else:
+                    omega = om_re.astype(v_m.dtype)
+                v_omega = v_m @ omega
+                recon_omega = vec @ (lam[:, :, None] * (vh @ omega))
+                vo_norm = jnp.linalg.norm(v_omega, axis=(-2, -1))
+                err = jnp.linalg.norm(v_omega - recon_omega, axis=(-2, -1)) / jnp.maximum(
+                    vo_norm, jnp.finfo(np.float64).tiny)
+                scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+                supported = lam > tol * scale
+                root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+                inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+                h_out = (vec * root[:, None, :]) @ vh
+                hi_out = (vec * inv[:, None, :]) @ vh
+                finite = (jnp.all(jnp.isfinite(lam), axis=-1)
+                          & jnp.all(jnp.isfinite(h_out), axis=(-2, -1))
+                          & jnp.all(jnp.isfinite(hi_out), axis=(-2, -1))
+                          & jnp.isfinite(err))
+                fail_loc = (~finite) | ((vo_norm > 0.0) & (err > check_tol))
+                neg_loc = jnp.any(lam < -tol * scale, axis=-1)
+                rank_out = jnp.where(
+                    real_mask,
+                    jnp.sum(supported, axis=-1, dtype=jnp.int64),
+                    jnp.int64(0),
+                )
+                neg_flag = jnp.any(jnp.where(real_mask, neg_loc, False))
+                fail_flag = jnp.any(jnp.where(real_mask, fail_loc, False))
+                return h_out, hi_out, neg_flag, fail_flag, rank_out
+
+            def _idle(ops):
+                v_in, _ = ops
+                z = jnp.zeros_like(v_in)
+                return (
+                    z, z, jnp.bool_(False), jnp.bool_(False),
+                    jnp.zeros((local_b,), dtype=jnp.int64),
+                )
+
+            h_loc, hi_loc, neg_any, fail_any, rank_loc = jax.lax.cond(
+                has_real, _compute, _idle, (v_loc, real),
+            )
             if world > 1:
                 pair = jnp.stack((h_loc, hi_loc), axis=1).reshape(
                     local_b, 2, px, m_loc, py, n_loc
@@ -697,6 +735,7 @@ def _coulomb_roots_staged_1q(
     wfns=None, bank_io=None, force_disk=None, need_sqrt: bool = True, need_inv: bool = True,
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
+    receipt: dict | None = None,
 ):
     """Build ``(H, H_pinv)`` via room-sized ``B_q = k * P`` batched (or 1-q) ``eigh`` via ``staged_q_sweep`` + ``QStore``."""
     from common import collectives
@@ -921,24 +960,32 @@ def _coulomb_roots_staged_1q(
                         collectives.release_host_spill(_buf)
                 raise
 
-        staged_q_sweep(
-            range(q0, q1),
-            mesh_xy=mesh_xy,
-            batch_q=b_q,
-            pad_mode="edge",
-            inputs=(v_src,),
-            outputs=(h_store, hi_store),
-            step_fn=_step,
-            wfns=eff_wfns,
-            vacate_peak_bytes=peak_est,
-            vacate_label=(
-                f"tangential {b_q}-q batched Coulomb roots" if b_q > 1
-                else "tangential 1-q Coulomb roots"
-            ),
-            force_vacate=force_vac,
-            overlap_d2h=True,
-            cleanup_outputs_on_error=True,
-        )
+        with timing.section("bank.dispatch.coulomb_sqrt",
+                            label="tangential bank coulomb_sqrt dispatch"):
+            _coul_t0 = time.monotonic()
+            staged_q_sweep(
+                range(q0, q1),
+                mesh_xy=mesh_xy,
+                batch_q=b_q,
+                pad_mode="edge",
+                inputs=(v_src,),
+                outputs=(h_store, hi_store),
+                step_fn=_step,
+                wfns=eff_wfns,
+                vacate_peak_bytes=peak_est,
+                vacate_label=(
+                    f"tangential {b_q}-q batched Coulomb roots" if b_q > 1
+                    else "tangential 1-q Coulomb roots"
+                ),
+                force_vacate=force_vac,
+                overlap_d2h=True,
+                cleanup_outputs_on_error=True,
+            )
+            if receipt is not None:
+                secs = receipt.setdefault("seconds", {})
+                secs["coulomb_sqrt_dispatch"] = (
+                    secs.get("coulomb_sqrt_dispatch", 0.0) + time.monotonic() - _coul_t0
+                )
         return (
             VSource.of(h_store) if h_store is not None else None,
             VSource.of(hi_store) if hi_store is not None else None,
@@ -1071,6 +1118,7 @@ def _coulomb_batch(
 
     staged_fn = _rb_attr("_coulomb_roots_staged_1q", _coulomb_roots_staged_1q)
     roots_fn = _rb_attr("_coulomb_roots", _coulomb_roots)
+    exec_receipt = getattr(execute, "_receipt", None)
 
     if (partial_cover is not None and resource.get("path") is None
             and (use_staged or is_v_source(partial_cover[0]) or is_v_source(partial_cover[1]))):
@@ -1083,6 +1131,7 @@ def _coulomb_batch(
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=miss_sqrt, need_inv=miss_inv,
             stage_plan=stage_plan, room_bytes=room_bytes,
+            receipt=exec_receipt,
         )
         merged = (
             h_add if miss_sqrt else h_cov,
@@ -1113,6 +1162,7 @@ def _coulomb_batch(
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
             need_sqrt=bool(need_sqrt), need_inv=compute_inv,
             stage_plan=stage_plan, room_bytes=room_bytes,
+            receipt=exec_receipt,
         )
     else:
         h, hi, ranks = roots_fn(

@@ -411,18 +411,22 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     ledger = meta.tangential_capacity
     ordered = bool(photon) or not bool(sym.trs_allowed)
     nq = len(np.asarray(sym.q_irr_full_idx))
+    carrier = (
+        getattr(meta.mu_basis, "n_packed", meta.mu_basis.n_canonical)
+        if photon is None else photon.packed_extent
+    )
     R = tangential_bank_payload_bytes(meta, recipe=meta.tangential_recipe,
                                        ordered=ordered, nq=nq, mesh_xy=mesh_xy,
                                        line_widths=line_width_bounds(meta, mesh_xy=mesh_xy,
                                            photon_bases=None if photon is None else mu_bases),
                                        photon_extent=None if photon is None else photon.packed_extent,
-                                       photon_bases=None if photon is None else mu_bases)
+                                       photon_bases=None if photon is None else mu_bases,
+                                       carrier=None if (config.debug.write_w or photon is not None) else carrier)
     receipt = dict(residence="file", payload_bytes_per_rank=R,
                    payload_bytes_total=R * int(mesh_xy.size))
     if config.debug.write_w:
         receipt["reason"] = "write_w export"
         return None, receipt
-    carrier = meta.mu_basis.n_canonical if photon is None else photon.packed_extent
     bank_label = str(root / "bank.h5")
 
     def _local_vmrss_bytes() -> int:

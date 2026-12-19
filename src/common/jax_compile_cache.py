@@ -879,7 +879,7 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
 
     Uses 1 KV barrier, 0 peer marker files, and 0 ``os.scandir`` calls:
     rank 0 creates one unique probe file and publishes its nonce; every rank
-    checks ``probe_file.exists()`` and publishes ``(rank, host, dir_id, sees_rank0)``
+    checks ``os.stat(probe_file)`` and publishes ``(rank, host, dir_id, sees_rank0)``
     in a single arrival exchange.  All ranks compute identical writer election
     locally from that one table, and rank 0 removes its probe file in ``finally:``.
     """
@@ -921,14 +921,17 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             nonce = nonce_bytes.decode("ascii")
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
 
-        if proc_idx != 0:
-            # Invalidate NFS negative dentry cache so rank 0's newly created
-            # probe file is never misclassified as node_local=True.
+        if proc_idx == 0:
+            sees_rank0 = True
+        else:
+            # Targeted os.stat on the fresh UUID probe path directly (never
+            # os.listdir(cache_path), which triggers a P-rank Lustre dir-lock
+            # storm; a fresh UUID nonce never had a negative dentry).
             try:
-                os.listdir(cache_path)
+                os.stat(probe_file)
+                sees_rank0 = True
             except OSError:
-                pass
-        sees_rank0 = (proc_idx == 0) or probe_file.exists()
+                sees_rank0 = False
         host = socket.gethostname()
         try:
             st = os.stat(cache_path)
@@ -2227,8 +2230,18 @@ def _ffi_identity(platform: str | None = None) -> str:
 
     target_plat = _target_ffi_platform(platform)
     loaded = ffi_loader.loaded_lib_path(target_plat)
-    cands = [Path(loaded)] if loaded else []
-    cands += [c for c in ffi_loader._candidate_paths(target_plat) if c.is_file()]
+    enforced_leg = _np._PLATFORM_LEG.get(target_plat)
+    enforced_obj = _np._ENFORCED.get(enforced_leg) if enforced_leg is not None else None
+    if loaded:
+        cands = [Path(loaded)]
+    elif enforced_obj is not None:
+        cands = [Path(enforced_leg)]
+    else:
+        cands = []
+        for cand in ffi_loader._candidate_paths(target_plat):
+            if cand.is_file():
+                cands = [cand]
+                break
 
     def _state_key() -> tuple:
         return (

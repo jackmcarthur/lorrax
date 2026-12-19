@@ -274,8 +274,9 @@ def test_opt_b_subspace_face_bucket_sizing():
     # wide imaginary (w=1410, 12.5% > 10%) rejected cleanly so no power rounds are wasted.
     assert td._subspace_face_bucket(mesh, 11280, 705, room_bytes=34e9) == (705, 1058)
     assert td._subspace_face_bucket(mesh, 11280, 1410, room_bytes=34e9) is None
-    # 8x8 supercell scale (n=56000, w=3000 -> over capped at 384 -> ell=3384 <= 4096)
+    # 8x8 supercell scale (n=56000, w=3000 -> ell=3384; n=60000, w=3750 -> ell=4134/4136 <= 4608)
     assert td._subspace_face_bucket(mesh, 56000, 3000, room_bytes=34e9) == (3000, 3384)
+    assert td._subspace_face_bucket(mesh, 60000, 3750, room_bytes=34e9) == (3750, 4134)
     # Below minimum N_mu -> None
     assert td._subspace_face_bucket(mesh, 512, 32, room_bytes=34e9) is None
     # ell >= n // 2 -> None
@@ -329,6 +330,7 @@ def test_opt_b_face_subspace_3d_4d_parity_trim_and_multiplet(monkeypatch):
     td._leading_subspace_face_kernel.cache_clear()
     with monkeypatch.context() as mp:
         mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_SUBSPACE_FACE_BATCH_MIN_N", 96)
         mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
 
         # (a) 3D face stack with real_rows=2 and herm_sign=+1.0
@@ -436,6 +438,7 @@ def test_opt_b_face_subspace_rank_deficient_zero_and_exact_fallbacks(monkeypatch
     td._leading_subspace_face_kernel.cache_clear()
     with monkeypatch.context() as mp:
         mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_SUBSPACE_FACE_BATCH_MIN_N", 96)
         mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
 
         # (a) Rank-deficient (rank=10 < width=16 < ell=48) triggers CholQR2 -> eigh fallback inside kernel
@@ -680,6 +683,7 @@ def test_opt_c_face_per_row_fallback_and_thin_partner_dedupe(monkeypatch):
     td._leading_subspace_face_kernel.cache_clear()
     with monkeypatch.context() as mp:
         mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_SUBSPACE_FACE_BATCH_MIN_N", 96)
         mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
         q4, s4 = td.leading_response_directions(
             device_put_process_local(w4, face4), width, herm_sign=0.0,
@@ -755,19 +759,19 @@ def test_opt_c_face_per_row_fallback_and_thin_partner_dedupe(monkeypatch):
 
 
 def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
-    """Wave 3: adaptive rSVD doubling certifies low-rank on ell=128, doubles on high-rank, and skips 1-by-1 face subspace when batch_reshard fits."""
+    """Wave 3/4: adaptive 4x rSVD ladder certifies low-rank on ell=128, steps cleanly on high-rank, batches small face subspace stacks, and bypasses large stacks to batch_reshard."""
     from types import SimpleNamespace
     from common.collectives import device_put_process_local
     import distrib_la
     from gw import tangential_directions as td
 
     mesh = _mesh2x2()
-    # 1. Adaptive ladder sizing at L6 and 8x8 supercell scales
-    assert td._rsvd_adaptive_ladder(11280, 705, 1412, mesh=mesh, face_mode=True) == (128, 256, 512, 1024, 1412)
-    assert td._rsvd_adaptive_ladder(60000, 3750, 7500, mesh=mesh, face_mode=True) == (128, 256, 512, 1024, 2048, 4096, 7500)
+    # 1. Adaptive 4x ladder sizing at L6 and 8x8 supercell scales
+    assert td._rsvd_adaptive_ladder(11280, 705, 1412, mesh=mesh, face_mode=True) == (128, 512, 1412)
+    assert td._rsvd_adaptive_ladder(60000, 3750, 7500, mesh=mesh, face_mode=True) == (128, 512, 2048, 7500)
     assert td._rsvd_adaptive_ladder(256, 40, 80, mesh=mesh, face_mode=True) == (80,)
 
-    # 2. Adaptive doubling runtime: rank=20 stops at ell=128; rank=105 doubles to ell=200 (both < 1e-12 parity)
+    # 2. Adaptive stepping runtime: rank=20 stops at ell=128; rank=105 steps 128 -> 200 (both < 1e-12 parity)
     n, cap = 512, 100
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     eigh_p = distrib_la.plan("eigh", mesh, n=n, backend="off")
@@ -796,7 +800,7 @@ def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
         assert probed_ells == [128], f"Rank-20 matrix should stop at ell=128, probed {probed_ells}"
         np.testing.assert_allclose(s_low[0], s20[:20], rtol=1e-11, atol=1e-11)
 
-        # (b) High-rank (105 active modes > tau=1e-2, capped at 100): doubles 128 -> 200 cleanly!
+        # (b) High-rank (105 active modes > tau=1e-2, capped at 100): steps 128 -> 200 cleanly!
         s105 = np.concatenate([np.geomspace(1.0, 0.05, 105), np.geomspace(1e-4, 1e-8, 35)])
         w_hi = ((u_full * s105[None, :]) @ v_full.conj().T)[None]
         probed_ells.clear()
@@ -804,35 +808,68 @@ def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
             device_put_process_local(w_hi, face3), 1e-2,
             eigh_plan=eigh_p, column_extent=extent, multiplet_tol=1e-6, max_rank=cap,
         )
-        assert probed_ells == [128, 200], f"Rank-105 matrix should double 128->200, probed {probed_ells}"
+        assert probed_ells == [128, 200], f"Rank-105 matrix should step 128->200, probed {probed_ells}"
         np.testing.assert_allclose(s_hi[0], s105[:cap], rtol=1e-11, atol=1e-11)
 
-    # 3. Batch-reshard bypass: non-native plan fitting n_flat=2 in 1 batch_reshard round skips 1-by-1 face subspace!
+    # 3. Small multi-matrix face stack (n_flat=2):
+    #    - Under distributed-only eigh plan (_sr_parallel=False), runs ONE batched face subspace kernel.
+    #    - Under parallel batch_reshard plan (_sr_parallel=True) at small n < 4096 or n_flat=6 > 4,
+    #      bypasses face subspace cleanly to batch_reshard (even when is_native=True).
     n_b, w_b = 160, 12
     m_pair = np.stack([_make_decay_herm(n_b, seed=4901), _make_decay_herm(n_b, seed=4902)], axis=0)
+    m_six = np.stack([_make_decay_herm(n_b, seed=4910 + i) for i in range(6)], axis=0)
     eigh_off = distrib_la.plan("eigh", mesh, n=n_b, backend="off")
 
     class _FakeParallelPlan:
-        def __init__(self, inner):
+        def __init__(self, inner, *, is_native: bool = True, route=distrib_la.ROUTE_BATCH_RESHARD, rounds: int = 2):
             self._inner = inner
             self.mesh = inner.mesh
-            self.is_native = False
+            self.is_native = is_native
             self.budget_bytes = 32 << 30
+            self._route = route
+            self._rounds = rounds
 
         def stack_route(self, shape, dtype, op="eigh", traced=True):
             assert traced is False
-            return SimpleNamespace(route=distrib_la.ROUTE_BATCH_RESHARD, rounds=1)
+            return SimpleNamespace(route=self._route, rounds=self._rounds)
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
+
+    batched_shapes: list[tuple[int, ...]] = []
+    orig_sub_factory = td._leading_subspace_face_kernel
+
+    def _spy_sub_batched(*a, **kw):
+        inner_fn = orig_sub_factory(*a, **kw)
+
+        def _wrapped(mat_in, herm_dev):
+            batched_shapes.append(tuple(int(d) for d in mat_in.shape))
+            return inner_fn(mat_in, herm_dev)
+
+        return _wrapped
+
+    td._leading_subspace_face_kernel.cache_clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
+        mp.setattr(td, "_leading_subspace_face_kernel", _spy_sub_batched)
+        q_pair, s_pair = td.leading_response_directions(
+            device_put_process_local(m_pair, face3), w_b,
+            herm_sign=1.0,
+            eigh_plan=_FakeParallelPlan(eigh_off, is_native=True, route=distrib_la.ROUTE_SCAN, rounds=2),
+            column_extent=extent, multiplet_tol=1e-6,
+        )
+    assert batched_shapes == [(2, n_b, n_b)], f"Expected 1 batched (2,n,n) subspace call, got {batched_shapes}"
+    for i in range(2):
+        w_ref = np.linalg.eigh(m_pair[i])[0][::-1][:w_b]
+        np.testing.assert_allclose(s_pair[i], w_ref, rtol=1e-12, atol=1e-12)
 
     sub_calls: list[int] = []
     le_shapes: list[tuple[int, ...]] = []
     orig_le = distrib_la.leading_eigenvectors
 
-    def _spy_sub(*a, **kw):
+    def _spy_sub_forbid(*a, **kw):
         sub_calls.append(1)
-        raise AssertionError("Should not enter 1-by-1 face subspace when batch_reshard runs >=2 in parallel")
+        raise AssertionError("Should not enter face subspace when batch_reshard runs >=2 in parallel")
 
     def _spy_le(mat, *a, **kw):
         le_shapes.append(tuple(int(d) for d in mat.shape))
@@ -841,12 +878,252 @@ def test_w3_adaptive_rsvd_doubling_and_batch_reshard_bypass(monkeypatch):
 
     with monkeypatch.context() as mp:
         mp.setattr(td, "_SUBSPACE_EIGH_MIN_N", 96)
-        mp.setattr(td, "_leading_subspace_face_kernel", _spy_sub)
+        mp.setattr(td, "_leading_subspace_face_kernel", _spy_sub_forbid)
         mp.setattr(distrib_la, "leading_eigenvectors", _spy_le)
         td.leading_response_directions(
             device_put_process_local(m_pair, face3), w_b,
-            herm_sign=1.0, eigh_plan=_FakeParallelPlan(eigh_off),
+            herm_sign=1.0, eigh_plan=_FakeParallelPlan(eigh_off, is_native=True, rounds=1),
             column_extent=extent, multiplet_tol=1e-6,
         )
-    assert sub_calls == [] and le_shapes == [(2, n_b, n_b)]
+        td.leading_response_directions(
+            device_put_process_local(m_six, face3), w_b,
+            herm_sign=1.0, eigh_plan=_FakeParallelPlan(eigh_off, is_native=True, rounds=2),
+            column_extent=extent, multiplet_tol=1e-6,
+        )
+    assert sub_calls == [] and le_shapes == [(2, n_b, n_b), (6, n_b, n_b)]
+
+
+def test_w4_rsvd_algebraic_tail_cert_floor_4d_and_act_body(monkeypatch):
+    """Wave 4: algebraic-tail tau=1e-2 certifies at ell=128, strict tau=1e-6 certifies accurately,
+    krylov=False uses true power contraction, 4D rSVD matches distrib_la (<1e-12), and face _act_body matches."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+    from gw import tangential_directions as td
+
+    mesh = _mesh2x2()
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    face4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    batch4 = NamedSharding(mesh, P(("x", "y"), None, None, None))
+    extent = lambda w: max(4, -(-int(w) // 4) * 4)
+
+    # (a) _rsvd_cert_floor_for_tau scales as 0.5 * tau clamped to [1e-12, 0.25] (1e-4 for None)
+    assert td._rsvd_cert_floor_for_tau(None) == pytest.approx(1e-4)
+    assert td._rsvd_cert_floor_for_tau(1e-2) == pytest.approx(5e-3)
+    assert td._rsvd_cert_floor_for_tau(1e-6) == pytest.approx(5e-7)
+    assert td._rsvd_cert_floor_for_tau(1e-15) == pytest.approx(1e-12)
+    assert td._rsvd_cert_floor_for_tau(1.0) == pytest.approx(0.25)
+
+    # (b) _rsvd_need_more krylov=False uses true power contraction (bails early vs Chebyshev)
+    ok_f = np.array([False])
+    ratio_f = np.array([1e4])
+    rho_f = np.array([0.90])
+    assert bool(jax.device_get(td._rsvd_need_more(ok_f, ratio_f, rho_f, np.int32(0), 4, krylov=True))) is True
+    assert bool(jax.device_get(td._rsvd_need_more(ok_f, ratio_f, rho_f, np.int32(0), 4, krylov=False))) is False
+
+    # (c) Realistic algebraic-tail s_j = (1 + 0.44 * j)^{-2} certifies at ell=128 under tau=1e-2,
+    #     and strict tau=1e-6 certifies modes down to 2e-6 without falling back.
+    n, cap = 512, 100
+    eigh_p = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    rng = np.random.default_rng(20261221)
+    u_full, _ = np.linalg.qr(rng.standard_normal((n, 200)) + 1j * rng.standard_normal((n, 200)))
+    v_full, _ = np.linalg.qr(rng.standard_normal((n, 200)) + 1j * rng.standard_normal((n, 200)))
+
+    s_alg = (1.0 + 0.44 * np.arange(200, dtype=np.float64)) ** (-2.0)
+    w_alg = ((u_full * s_alg[None, :]) @ v_full.conj().T)[None]
+    k_alg = int(np.count_nonzero(s_alg > 1e-2 * s_alg[0]))
+    assert 15 <= k_alg <= 25
+
+    probed_ells: list[int] = []
+    orig_fk = td._rsvd_face_kernel
+
+    def _spy_fk(m, n_arg, ell_arg, *a, **kw):
+        probed_ells.append(int(ell_arg))
+        return orig_fk(m, n_arg, ell_arg, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(td, "_rsvd_face_kernel", _spy_fk)
+        q_alg, s_got_alg = td._randomized_right_singular_vectors(
+            device_put_process_local(w_alg, face3), 1e-2,
+            eigh_plan=eigh_p, column_extent=extent, multiplet_tol=1e-6, max_rank=cap,
+        )
+        assert probed_ells == [128], f"Algebraic tail under tau=1e-2 should certify at ell=128, probed {probed_ells}"
+        assert len(s_got_alg[0]) == k_alg
+        np.testing.assert_allclose(s_got_alg[0], s_alg[:k_alg], rtol=1e-11, atol=1e-11)
+        q_alg_h = np.asarray(jax.device_get(q_alg))[0, :, :k_alg]
+        v_ref_alg = v_full[:, :k_alg]
+        assert np.linalg.norm(q_alg_h @ q_alg_h.conj().T - v_ref_alg @ v_ref_alg.conj().T) < 1e-11
+
+        # Strict tau=1e-6 (cert_floor=5e-7): certifies all 36 modes down to 2e-6 on ell=128!
+        s_strict = np.concatenate([
+            np.geomspace(1.0, 2e-6, 36),
+            np.geomspace(4e-7, 1e-12, 164),
+        ])
+        w_strict = ((u_full * s_strict[None, :]) @ v_full.conj().T)[None]
+        probed_ells.clear()
+        q_st, s_got_st = td._randomized_right_singular_vectors(
+            device_put_process_local(w_strict, face3), 1e-6,
+            eigh_plan=eigh_p, column_extent=extent, multiplet_tol=1e-6, max_rank=cap,
+        )
+        assert probed_ells == [128], f"Strict tau=1e-6 should certify at ell=128, probed {probed_ells}"
+        assert len(s_got_st[0]) == 36
+        np.testing.assert_allclose(s_got_st[0], s_strict[:36], rtol=1e-10, atol=1e-12)
+        q_st_h = np.asarray(jax.device_get(q_st))[0, :, :36]
+        v_ref_st = v_full[:, :36]
+        assert np.linalg.norm(q_st_h @ q_st_h.conj().T - v_ref_st @ v_ref_st.conj().T) < 1e-10
+
+    # (d) 4D W (line:0 path) runs rSVD directly (0 fallback calls) on both face and batch layouts,
+    #     matching distrib_la.right_singular_vectors to < 1e-12 with exact 4D sharding & nested spectra.
+    n4, cap4 = 160, 16
+    eigh_p4 = distrib_la.plan("eigh", mesh, n=n4, backend="off")
+    rng4 = np.random.default_rng(20261222)
+    w4_np = np.zeros((4, 2, n4, n4), dtype=np.complex128)
+    for bi in range(4):
+        for si in range(2):
+            u4, _ = np.linalg.qr(rng4.standard_normal((n4, 32)) + 1j * rng4.standard_normal((n4, 32)))
+            v4, _ = np.linalg.qr(rng4.standard_normal((n4, 32)) + 1j * rng4.standard_normal((n4, 32)))
+            sv4 = np.concatenate([np.geomspace(1.0, 0.05, 8 + si), np.geomspace(1e-4, 1e-7, 24 - si)])
+            w4_np[bi, si] = (u4 * sv4[None, :]) @ v4.conj().T
+
+    for layout_name, arr_np, sh, real_r in (
+        ("face_s1", w4_np[:2, :1], face4, None),
+        ("face_ragged", w4_np[:3, :2], face4, 2),
+        ("batch_ragged", w4_np, batch4, 3),
+    ):
+        w_dev = device_put_process_local(arr_np, sh)
+        q_ref, s_ref = distrib_la.right_singular_vectors(
+            w_dev[:real_r] if (layout_name.startswith("face") and real_r is not None) else w_dev,
+            1e-2, eigh_plan=eigh_p4, column_extent=extent, multiplet_tol=1e-6,
+            real_rows=None if layout_name.startswith("face") else real_r, max_rank=cap4,
+        )
+        fb_calls: list[int] = []
+        orig_rsv = distrib_la.right_singular_vectors
+
+        def _spy_rsv(*a, **kw):
+            fb_calls.append(1)
+            return orig_rsv(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(distrib_la, "right_singular_vectors", _spy_rsv)
+            q_got, s_got = td._randomized_right_singular_vectors(
+                w_dev, 1e-2, eigh_plan=eigh_p4, column_extent=extent,
+                multiplet_tol=1e-6, real_rows=real_r, max_rank=cap4,
+            )
+        assert fb_calls == [], f"{layout_name}: 4D rSVD unexpectedly fell back to dense SVD"
+        assert q_got.sharding.is_equivalent_to(sh, 4)
+        assert len(s_got) == arr_np.shape[0] and all(len(row) == arr_np.shape[1] for row in s_got)
+        q_got_h = np.asarray(jax.device_get(q_got))
+        q_ref_h = np.asarray(jax.device_get(q_ref))
+        n_live = arr_np.shape[0] if real_r is None else real_r
+        for bi in range(arr_np.shape[0]):
+            for si in range(arr_np.shape[1]):
+                if bi >= n_live:
+                    assert len(s_got[bi][si]) == 0
+                    assert float(np.max(np.abs(q_got_h[bi, si]))) == 0.0
+                    continue
+                c = len(s_got[bi][si])
+                assert c == len(s_ref[bi][si])
+                np.testing.assert_allclose(s_got[bi][si], s_ref[bi][si], rtol=1e-12, atol=1e-12)
+                qg = q_got_h[bi, si, :, :c]
+                qr = q_ref_h[bi, si, :, :c]
+                assert np.linalg.norm(qg @ qg.conj().T - qr @ qr.conj().T) < 1e-11
+
+    # (e) Face _act_body with lax.cond + transa="C" matches exact W @ x and W^H @ x
+    k_face = td._round_kernels(mesh, "face")
+    n_act, r_act = 16, 4
+    w_a = (rng4.standard_normal((2, 1, n_act, n_act)) + 1j * rng4.standard_normal((2, 1, n_act, n_act)))
+    dw_a = (rng4.standard_normal((2, 1, n_act, n_act)) + 1j * rng4.standard_normal((2, 1, n_act, n_act)))
+    x_a = (rng4.standard_normal((2, n_act, r_act)) + 1j * rng4.standard_normal((2, n_act, r_act)))
+    pts = td.device_points(mesh, [0.7 + 0.3j])
+    j0 = td.device_index(mesh, 0)
+    w_ad = device_put_process_local(w_a, face4)
+    dw_ad = device_put_process_local(dw_a, face4)
+    x_ad = device_put_process_local(x_a, face3)
+    for do_conj in (False, True):
+        out_d, act_d = k_face.act(do_conj, (2.0, do_conj))(w_ad, dw_ad, j0, x_ad, pts, j0)
+        z_sc = 2.0 * (np.conj(0.7 + 0.3j) if do_conj else (0.7 + 0.3j))
+        op_w = np.conj(np.swapaxes(w_a[:, 0], -1, -2)) if do_conj else w_a[:, 0]
+        op_dw = np.conj(np.swapaxes(dw_a[:, 0], -1, -2)) if do_conj else dw_a[:, 0]
+        np.testing.assert_allclose(np.asarray(jax.device_get(out_d)), op_w @ x_a, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(np.asarray(jax.device_get(act_d)), (op_dw @ x_a) * z_sc, rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+@pytest.mark.parametrize("batch_b", [1, 2])
+def test_w4_face_chol_qr2_local_row_fast_path_parity(dtype, batch_b):
+    """Wave 4: face_chol_qr2 local-row fast path matches SUMMA path (<1e-13) across b=1,2,
+    float64/complex128, sCholQR3 (kappa=1e9), extreme scale 1e+-200, rank-deficient, and zero."""
+    from common.collectives import device_put_process_local
+    import distrib_la
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    n, ell = 48, 12
+    is_cpx = np.dtype(dtype) == np.dtype(np.complex128)
+    rng = np.random.default_rng(20261223 + (100 if is_cpx else 0) + batch_b)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_local(y):
+        return distrib_la.face_chol_qr2(y, mesh, fallback_eigh=True, return_ok=True, shifted=True)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(face, rep))
+    def _qr_summa(y):
+        return distrib_la.face_chol_qr2(
+            y, mesh, fallback_eigh=True, return_ok=True, shifted=True, row_gather_cap_bytes=0,
+        )
+
+    def _rand_panel(sv_list):
+        mats = []
+        for sv in sv_list:
+            a = rng.standard_normal((n, ell)) + (1j * rng.standard_normal((n, ell)) if is_cpx else 0.0)
+            b = rng.standard_normal((ell, ell)) + (1j * rng.standard_normal((ell, ell)) if is_cpx else 0.0)
+            u, _ = np.linalg.qr(a)
+            v, _ = np.linalg.qr(b)
+            mats.append(((u * sv[None, :]) @ v.conj().T).astype(dtype))
+        return np.stack(mats, axis=0)
+
+    # (a) Well-conditioned (CholQR2 fast path) & extreme scale (1e+-200): elementwise < 1e-13
+    y_well = _rand_panel([np.geomspace(1.0, 0.1, ell) for _ in range(batch_b)])
+    if batch_b == 2:
+        y_well[0] *= 1e200
+        y_well[1] *= 1e-200
+    y_well_d = device_put_process_local(y_well, face)
+    ql, okl = _qr_local(y_well_d)
+    qs, oks = _qr_summa(y_well_d)
+    assert bool(jax.device_get(okl)) is True and bool(jax.device_get(oks)) is True
+    assert ql.sharding.is_equivalent_to(face, 3) and ql.dtype == np.dtype(dtype)
+    ql_h, qs_h = np.asarray(jax.device_get(ql)), np.asarray(jax.device_get(qs))
+    np.testing.assert_allclose(ql_h, qs_h, rtol=1e-13, atol=1e-13)
+    for i in range(batch_b):
+        np.testing.assert_allclose(ql_h[i].conj().T @ ql_h[i], np.eye(ell), atol=1e-13)
+
+    # (b) Ill-conditioned kappa=1e9 (sCholQR3): orthonormal (<1e-13), exact span preservation
+    #     Q Q^H Y == Y (<1e-13), and projector matches SUMMA within FP64 conditioning bound O(kappa * u).
+    y_ill = _rand_panel([np.geomspace(1.0, 1e-9, ell) for _ in range(batch_b)])
+    y_ill_d = device_put_process_local(y_ill, face)
+    ql_i, okl_i = _qr_local(y_ill_d)
+    qs_i, oks_i = _qr_summa(y_ill_d)
+    assert bool(jax.device_get(okl_i)) is True and bool(jax.device_get(oks_i)) is True
+    ql_ih, qs_ih = np.asarray(jax.device_get(ql_i)), np.asarray(jax.device_get(qs_i))
+    for i in range(batch_b):
+        np.testing.assert_allclose(ql_ih[i].conj().T @ ql_ih[i], np.eye(ell), atol=1e-13)
+        np.testing.assert_allclose(ql_ih[i] @ (ql_ih[i].conj().T @ y_ill[i]), y_ill[i], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            ql_ih[i] @ ql_ih[i].conj().T, qs_ih[i] @ qs_ih[i].conj().T, rtol=1e-6, atol=1e-7,
+        )
+
+    # (c) Rank-deficient (rank = 6 < ell) & exact zero: ok=False, fallback projector matches SUMMA (<1e-12)
+    sv_rd = np.concatenate([np.geomspace(1.0, 0.1, 6), np.zeros(ell - 6)])
+    y_rd = _rand_panel([sv_rd for _ in range(batch_b)])
+    if batch_b == 2:
+        y_rd[1] = 0.0
+    y_rd_d = device_put_process_local(y_rd, face)
+    ql_r, okl_r = _qr_local(y_rd_d)
+    qs_r, oks_r = _qr_summa(y_rd_d)
+    assert bool(jax.device_get(okl_r)) is False and bool(jax.device_get(oks_r)) is False
+    ql_rh, qs_rh = np.asarray(jax.device_get(ql_r)), np.asarray(jax.device_get(qs_r))
+    np.testing.assert_allclose(ql_rh[0] @ ql_rh[0].conj().T, qs_rh[0] @ qs_rh[0].conj().T, atol=1e-12)
+    if batch_b == 2:
+        assert float(np.max(np.abs(ql_rh[1]))) == 0.0
+
 
