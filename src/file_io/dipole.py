@@ -845,9 +845,6 @@ def _dipole_group_identity_sha256(grp) -> str:
 
     h = hashlib.sha256()
     h.update(b"lorrax.dipole_identity/v1\0")
-    for k in sorted(str(x) for x in grp.attrs.keys()):
-        _hash_attr_value(h, k, grp.attrs[k])
-
     small_names = frozenset({
         BAND_ENERGIES_DATASET,
         STAR_IRR_IDX_DATASET,
@@ -856,45 +853,65 @@ def _dipole_group_identity_sha256(grp) -> str:
         KPOINTS_IBZ_DATASET,
         KPOINTS_FULL_DATASET,
     })
-    for name in sorted(str(x) for x in grp.keys()):
-        obj = grp[name]
-        if not isinstance(obj, h5py.Dataset):
-            continue
-        sh = tuple(int(s) for s in obj.shape)
-        h.update(f"D:{name}:{sh}:{obj.dtype.str}\0".encode("utf-8"))
-        for ak in sorted(str(x) for x in obj.attrs.keys()):
-            _hash_attr_value(h, f"{name}.{ak}", obj.attrs[ak])
-        if obj.size == 0:
-            continue
-        if name in small_names:
-            if obj.size <= 32768:
-                arr = np.ascontiguousarray(obj[()])
-                h.update(b"S:")
-                h.update(arr.tobytes())
-            elif obj.ndim == 1:
-                idx = np.unique(np.linspace(0, sh[0] - 1, min(64, sh[0]), dtype=np.int64))
-                h.update(b"S1:")
-                h.update(np.ascontiguousarray(obj[idx]).tobytes())
-            else:
-                r_idx = np.unique(np.linspace(0, sh[0] - 1, min(32, sh[0]), dtype=np.int64))
-                c_end = min(32, sh[1])
-                h.update(b"S2:")
-                for ri in r_idx:
-                    h.update(np.ascontiguousarray(obj[int(ri), :c_end]).tobytes())
-                    if sh[1] > c_end:
-                        h.update(np.ascontiguousarray(obj[int(ri), -min(8, sh[1]):]).tobytes())
-        elif name == DIPOLE_DATASET and obj.ndim == 4:
-            _, nk_d, nr_d, nc_d = sh
-            k_idx = sorted({0, nk_d // 2, nk_d - 1})
-            r_end = min(4, nr_d)
-            c_end = min(4, nc_d)
-            h.update(b"C4:")
-            for ki in k_idx:
-                h.update(np.ascontiguousarray(obj[:, ki, :r_end, :c_end]).tobytes())
-                if nr_d > r_end or nc_d > c_end:
-                    r_tail = min(2, nr_d)
-                    c_tail = min(2, nc_d)
-                    h.update(np.ascontiguousarray(obj[:, ki, -r_tail:, -c_tail:]).tobytes())
+
+    def _walk_group(node, prefix: str) -> None:
+        for ak in sorted(str(x) for x in node.attrs.keys()):
+            _hash_attr_value(h, f"{prefix}{ak}", node.attrs[ak])
+        for name in sorted(str(x) for x in node.keys()):
+            obj = node[name]
+            qname = f"{prefix}{name}"
+            if isinstance(obj, h5py.Group):
+                h.update(f"G:{qname}\0".encode("utf-8"))
+                _walk_group(obj, f"{qname}/")
+                continue
+            if not isinstance(obj, h5py.Dataset):
+                continue
+            sh = tuple(int(s) for s in obj.shape)
+            h.update(f"D:{qname}:{sh}:{obj.dtype.str}\0".encode("utf-8"))
+            for ak in sorted(str(x) for x in obj.attrs.keys()):
+                _hash_attr_value(h, f"{qname}.{ak}", obj.attrs[ak])
+            if obj.size == 0:
+                continue
+            if name in small_names:
+                if obj.size <= 32768:
+                    arr = np.ascontiguousarray(obj[()])
+                    h.update(b"S:")
+                    h.update(arr.tobytes())
+                elif obj.ndim == 1:
+                    idx = np.unique(np.linspace(0, sh[0] - 1, min(64, sh[0]), dtype=np.int64))
+                    h.update(b"S1:")
+                    h.update(np.ascontiguousarray(obj[idx]).tobytes())
+                else:
+                    r_idx = np.unique(np.linspace(0, sh[0] - 1, min(32, sh[0]), dtype=np.int64))
+                    c_end = min(32, sh[1])
+                    h.update(b"S2:")
+                    for ri in r_idx:
+                        h.update(np.ascontiguousarray(obj[int(ri), :c_end]).tobytes())
+                        if sh[1] > c_end:
+                            h.update(np.ascontiguousarray(obj[int(ri), -min(8, sh[1]):]).tobytes())
+            elif name == DIPOLE_DATASET and obj.ndim == 4:
+                _, nk_d, nr_d, nc_d = sh
+                k_idx = sorted({0, nk_d // 2, nk_d - 1})
+                r_end = min(4, nr_d)
+                c_end = min(4, nc_d)
+                h.update(b"C4:")
+                for ki in k_idx:
+                    h.update(np.ascontiguousarray(obj[:, ki, :r_end, :c_end]).tobytes())
+                    if nr_d > r_end or nc_d > c_end:
+                        r_tail = min(2, nr_d)
+                        c_tail = min(2, nc_d)
+                        h.update(np.ascontiguousarray(obj[:, ki, -r_tail:, -c_tail:]).tobytes())
+            elif prefix and obj.size <= 4096:
+                # Subgroup metadata datasets (e.g., finite_q/q_list_frac, q_norms)
+                h.update(b"SG:")
+                h.update(np.ascontiguousarray(obj[()]).tobytes())
+            elif prefix and obj.ndim >= 2:
+                # Tiny corner sample of large subgroup payload datasets (e.g., finite_q/M_*)
+                sl = tuple(slice(0, min(2, int(s))) for s in sh)
+                h.update(b"SC:")
+                h.update(np.ascontiguousarray(obj[sl]).tobytes())
+
+    _walk_group(grp, "")
     return h.hexdigest()
 
 

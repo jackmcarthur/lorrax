@@ -120,6 +120,11 @@ def invalidate_onebody_cache(path=None) -> None:
         invalidate_dipole_identity_cache(path)
     except (ImportError, AttributeError, OSError):
         pass
+    try:
+        from .parallel_transport import invalidate_pt_dataset_cache
+        invalidate_pt_dataset_cache(path)
+    except (ImportError, AttributeError, OSError):
+        pass
 
 
 def _normalize_component(component: str) -> str:

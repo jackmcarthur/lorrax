@@ -501,17 +501,25 @@ def build_tangential_slab_q1_anchor(
 
     bare = peek_bare_lr_channels()
     if bare is None:
-        tmp_dir = os.path.join(getattr(config, "input_dir", "") or ".", "tmp")
-        cand = resolve_interactions_path(
-            tmp_dir,
-            n_rmu=(int(meta.n_rmu) if getattr(meta, "n_rmu", None) is not None else None),
-            for_write=False,
-        )
-        if cand:
-            from file_io.restart_bundle import read_bare_lr_channels
-            bare = read_bare_lr_channels(cand, mesh=mesh_xy)
-            if bare is not None:
-                deposit_bare_lr_channels(bare)
+        search_dirs: list[str] = []
+        h_path = handle.get("path") if isinstance(handle, dict) else None
+        if h_path:
+            # Handle lives at <tmp_dir>/screening/<subdir>/model.h5; walk up to <tmp_dir>.
+            cand_tmp = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(str(h_path)))))
+            if cand_tmp:
+                search_dirs.append(cand_tmp)
+        default_tmp = os.path.join(getattr(config, "input_dir", "") or ".", "tmp")
+        if os.path.abspath(default_tmp) not in [os.path.abspath(d) for d in search_dirs]:
+            search_dirs.append(default_tmp)
+        n_rmu_val = int(meta.n_rmu) if getattr(meta, "n_rmu", None) is not None else None
+        for tmp_dir in search_dirs:
+            cand = resolve_interactions_path(tmp_dir, n_rmu=n_rmu_val, for_write=False)
+            if cand:
+                from file_io.restart_bundle import read_bare_lr_channels
+                bare = read_bare_lr_channels(cand, mesh=mesh_xy)
+                if bare is not None:
+                    deposit_bare_lr_channels(bare)
+                    break
     if bare is None:
         log.debug("  slab q1 anchor: no bare LR channels available; skipping Padé turnover")
         return None
@@ -533,9 +541,15 @@ def build_tangential_slab_q1_anchor(
         else:
             v_q1 = v_src.read_1q(iq1_v, mesh_xy)[0]
             _owns_vq1 = True
-    else:
-        v_q1 = v_op.representative_row(q1_full)
+    elif v_src.is_resident:
+        v_q1 = v_op.unfold(mesh_xy, rows=np.asarray([q1_full], dtype=np.int32))[0]
         _owns_vq1 = True
+    else:
+        log.debug(
+            "  slab q1 anchor: q1_full=%d not in non-resident V_q wedge; falling back to pure_s",
+            q1_full,
+        )
+        return None
 
     n_mu = int(v_q1.shape[-1])
     if f0_host.shape[0] != n_mu:

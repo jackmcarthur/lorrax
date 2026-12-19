@@ -5535,7 +5535,9 @@ def finalize_iteration_head_rows(
         wfn=wfn,
         meta=meta,
         config=config,
-        static_kappa2_bohr2=static[0] if static else None,
+        static_kappa2_bohr2=(
+            static[0] if static else getattr(response, "static_kappa2_bohr2", None)
+        ),
         intraband=_metal_intraband(response),
         response_kind=terms[0]["response_kind"],
         source_prefix=terms[0]["source_prefix"],

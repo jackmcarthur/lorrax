@@ -591,6 +591,9 @@ class SlabIO:
                         _barrier("slab_io.contig_commit")
                         _publish_metadata(self.path, attrs, ds_attrs, slabs)
         finally:
+            if self.mode != "r":
+                from .onebody import invalidate_onebody_cache
+                invalidate_onebody_cache(self.path)
             self._timing.finish(native)
 
     @timed("create_including_prior_write_wait")
@@ -836,10 +839,11 @@ class SlabIO:
             return 0
         return self._backend.write_device_scratch(self._qual(name), value)
 
-    def open_prefetch(
+    def _open_prefetch_qualified(
         self,
-        name: str,
+        qname: str,
         *,
+        read_name: str,
         partition_spec=None,
         shard_shape: Sequence[int] | None = None,
         dtype=None,
@@ -852,18 +856,10 @@ class SlabIO:
         min_face_bytes: int = 0,
         allow_contig: bool = True,
     ) -> SlabPrefetcher:
-        """Open a double-buffered async contiguous prefetcher with transparent ``read_slab`` fallback.
-
-        Safe on both read-only (``mode='r'``) and writable (``mode='a'``) handles:
-        on a writable handle, cleanly suspends the HDF5 handle before probing so
-        disjoint datasets (e.g. ``V_qmunu`` read + ``W0_qmunu`` async write on the
-        same restart file) never collide in :mod:`file_io.hdf5_owner`.
-        """
         if getattr(self, "_closed", False):
             raise RuntimeError(
                 f"SlabIO({self.path}): cannot open_prefetch on closed SlabIO handle"
             )
-        qname = self._qual(name)
         require_committed = self.mode == "r"
         suspended_here = False
         if self.mode != "r":
@@ -888,7 +884,7 @@ class SlabIO:
             min_face_bytes=min_face_bytes,
             allow_contig=allow_contig,
             require_committed=require_committed,
-            read_name=str(name),
+            read_name=str(read_name),
         )
         if pf.is_contig:
             self._contig_prefetchers.add(pf)
@@ -901,6 +897,45 @@ class SlabIO:
                     raise
             self._has_phdf5_prefetch = True
         return pf
+
+    def open_prefetch(
+        self,
+        name: str,
+        *,
+        partition_spec=None,
+        shard_shape: Sequence[int] | None = None,
+        dtype=None,
+        max_inflight: int = 2,
+        io_threads: int = 4,
+        strip_bytes: int = _DEFAULT_STRIP_BYTES,
+        stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
+        as_numpy: bool = False,
+        host_avail_bytes: float | None = None,
+        min_face_bytes: int = 0,
+        allow_contig: bool = True,
+    ) -> SlabPrefetcher:
+        """Open a double-buffered async contiguous prefetcher with transparent ``read_slab`` fallback.
+
+        Safe on both read-only (``mode='r'``) and writable (``mode='a'``) handles:
+        on a writable handle, cleanly suspends the HDF5 handle before probing so
+        disjoint datasets (e.g. ``V_qmunu`` read + ``W0_qmunu`` async write on the
+        same restart file) never collide in :mod:`file_io.hdf5_owner`.
+        """
+        return self._open_prefetch_qualified(
+            self._qual(name),
+            read_name=str(name),
+            partition_spec=partition_spec,
+            shard_shape=shard_shape,
+            dtype=dtype,
+            max_inflight=max_inflight,
+            io_threads=io_threads,
+            strip_bytes=strip_bytes,
+            stripe_bytes=stripe_bytes,
+            as_numpy=as_numpy,
+            host_avail_bytes=host_avail_bytes,
+            min_face_bytes=min_face_bytes,
+            allow_contig=allow_contig,
+        )
 
     def prefetch_slab(
         self,
@@ -1136,26 +1171,29 @@ class SlabIO:
         """Collectively read a small replicated dataset (including rank-0 scalars) as host ndarray."""
         return self._read_small_qualified(self._qual(name), dtype=dtype)
 
+    def _read_multi_qualified(self, requests, *, partition_spec, mesh=None) -> list:
+        self._ensure_backend_open(op="read_multi")
+        reqs = [dict(r) for r in requests]
+        first = reqs[0]["name"] if reqs else "-"
+        with _journal.op_scope("read", self.path, stack=self._stack,
+                               ds=f"{first}+{max(len(reqs) - 1, 0)}",
+                               off=f"multi{len(reqs)}", mode=self.mode,
+                               handle=self._handle()):
+            return self._backend.read_multi(
+                reqs, partition_spec=partition_spec, mesh=mesh or self.mesh)
+
     @timed("read_multi_dispatch")
     def read_multi(self, requests, *, partition_spec, mesh=None) -> list:
         """Collectively read N hyperslabs across datasets in one ``H5Dread_multi`` batch."""
-        self._ensure_backend_open(op="read_multi")
-        requests = [
+        qreqs = [
             {**r, "name": self._qual(r["name"])} if self._group else dict(r)
             for r in requests
         ]
-        first = requests[0]["name"] if requests else "-"
-        with _journal.op_scope("read", self.path, stack=self._stack,
-                               ds=f"{first}+{max(len(requests) - 1, 0)}",
-                               off=f"multi{len(requests)}", mode=self.mode,
-                               handle=self._handle()):
-            return self._backend.read_multi(
-                requests, partition_spec=partition_spec, mesh=mesh or self.mesh)
+        return self._read_multi_qualified(qreqs, partition_spec=partition_spec, mesh=mesh)
 
-    @timed("read_union_dispatch")
-    def read_slabs(
+    def _read_slabs_qualified(
         self,
-        name: str,
+        qname: str,
         *,
         shape: Sequence[int],
         offsets,
@@ -1165,8 +1203,6 @@ class SlabIO:
         dtype=None,
         mesh=None,
     ) -> jax.Array:
-        """Collectively read n disjoint ascending windows of ``shape`` via one union ``H5Dread``."""
-        qname = self._qual(name)
         self._ensure_backend_open(op=f"read_slabs({qname!r})")
         off_t, val_t = _normalize_window_tables(
             name=qname, offsets=offsets, valid_shapes=valid_shapes,
@@ -1182,6 +1218,31 @@ class SlabIO:
                 qname, shape=shape, offsets=offsets, valid_shapes=valid_shapes,
                 partition_spec=partition_spec, window_axis=window_axis,
                 dtype=dtype, mesh=mesh or self.mesh)
+
+    @timed("read_union_dispatch")
+    def read_slabs(
+        self,
+        name: str,
+        *,
+        shape: Sequence[int],
+        offsets,
+        valid_shapes,
+        partition_spec,
+        window_axis: int,
+        dtype=None,
+        mesh=None,
+    ) -> jax.Array:
+        """Collectively read n disjoint ascending windows of ``shape`` via one union ``H5Dread``."""
+        return self._read_slabs_qualified(
+            self._qual(name),
+            shape=shape,
+            offsets=offsets,
+            valid_shapes=valid_shapes,
+            partition_spec=partition_spec,
+            window_axis=window_axis,
+            dtype=dtype,
+            mesh=mesh,
+        )
 
 
 class _ScopedSlabIO:
@@ -1282,17 +1343,27 @@ class _ScopedSlabIO:
         """No-op: the parent :class:`SlabIO` owns file close and commit."""
         return None
 
+    def _require_writable_scope(self, op: str) -> None:
+        if self._absolute and self._parent.group:
+            raise NotImplementedError(
+                f"SlabIO.root_scoped({self._group!r}).{op} is read-only when parent "
+                f"SlabIO is scoped to {self._parent.group!r}; open SlabIO(group='') to write across sibling groups"
+            )
+
     def create_dataset(self, name: str, *, shape: Sequence[int], dtype,
                        attrs: dict | None = None, early_alloc: bool = False) -> None:
+        self._require_writable_scope("create_dataset")
         self._parent.create_dataset(
             self._to_parent(name), shape=shape, dtype=dtype,
             attrs=attrs, early_alloc=early_alloc,
         )
 
     def write_slab(self, name: str, A, **kwargs) -> None:
+        self._require_writable_scope("write_slab")
         self._parent.write_slab(self._to_parent(name), A, **kwargs)
 
     def write_attr(self, name: str, value) -> None:
+        self._require_writable_scope("write_attr")
         self._parent.write_attr(self._to_parent(name), value)
 
     def stamp_dataset_attrs(
@@ -1302,6 +1373,7 @@ class _ScopedSlabIO:
         *,
         create_group: bool = False,
     ) -> None:
+        self._require_writable_scope("stamp_dataset_attrs")
         auto_group = bool(create_group) or (bool(self._group) and str(name).strip("/") == "")
         self._parent.stamp_dataset_attrs(
             self._to_parent(name), attrs, create_group=auto_group,
@@ -1309,28 +1381,64 @@ class _ScopedSlabIO:
 
     def read_slab(self, name: str, **kwargs):
         if self._absolute:
-            return self._parent._read_slab_qualified(self._qual(name), **kwargs)
+            with self._parent._timing.measure("read_slab_sync"):
+                return self._parent._read_slab_qualified(self._qual(name), **kwargs)
         return self._parent.read_slab(self._to_parent(name), **kwargs)
 
     def read_slabs(self, name: str, **kwargs):
+        if self._absolute:
+            with self._parent._timing.measure("read_union_dispatch"):
+                return self._parent._read_slabs_qualified(self._qual(name), **kwargs)
         return self._parent.read_slabs(self._to_parent(name), **kwargs)
 
     def read_small(self, name: str, *, dtype=None) -> np.ndarray:
         if self._absolute:
-            return self._parent._read_small_qualified(self._qual(name), dtype=dtype)
+            with self._parent._timing.measure("read_small_sync"):
+                return self._parent._read_small_qualified(self._qual(name), dtype=dtype)
         return self._parent.read_small(self._to_parent(name), dtype=dtype)
 
     def read_multi(self, requests, *, partition_spec, mesh=None) -> list:
+        if self._absolute:
+            qreqs = [{**r, "name": self._qual(r["name"])} for r in requests]
+            with self._parent._timing.measure("read_multi_dispatch"):
+                return self._parent._read_multi_qualified(
+                    qreqs, partition_spec=partition_spec, mesh=mesh,
+                )
         qreqs = [{**r, "name": self._to_parent(r["name"])} for r in requests]
         return self._parent.read_multi(qreqs, partition_spec=partition_spec, mesh=mesh)
 
     def open_prefetch(self, name: str, **kwargs) -> SlabPrefetcher:
+        if self._absolute:
+            return self._parent._open_prefetch_qualified(
+                self._qual(name), read_name=self._qual(name), **kwargs,
+            )
         return self._parent.open_prefetch(self._to_parent(name), **kwargs)
 
     def prefetch_slab(self, name: str, **kwargs) -> _OneShotPrefetch:
+        if self._absolute:
+            offset = kwargs.pop("offset")
+            shape = kwargs.pop("shape")
+            valid_shape = kwargs.pop("valid_shape", None)
+            pf = self.open_prefetch(
+                name,
+                partition_spec=kwargs.get("partition_spec"),
+                shard_shape=shape,
+                dtype=kwargs.get("dtype"),
+                max_inflight=1,
+                io_threads=kwargs.get("io_threads", 4),
+                as_numpy=kwargs.get("as_numpy", False),
+            )
+            pf.__enter__()
+            try:
+                tok = pf.submit(offset, shape, valid_shape=valid_shape)
+            except BaseException:
+                pf.close(suppress_error=True)
+                raise
+            return _OneShotPrefetch(pf, tok)
         return self._parent.prefetch_slab(self._to_parent(name), **kwargs)
 
     def prepare_contig_write(self, names: Sequence[str] | None = None, **kwargs) -> bool:
+        self._require_writable_scope("prepare_contig_write")
         if names is None:
             pool = self._parent._early_alloc_specs.keys() or self._parent._created_specs.keys()
             if self._group:
@@ -1344,6 +1452,7 @@ class _ScopedSlabIO:
 
     def write_contig_batch(self, blocks: Sequence[tuple[str, Sequence[int], np.ndarray]],
                            *, overlap: bool = True) -> None:
+        self._require_writable_scope("write_contig_batch")
         qblocks = [(self._to_parent(nm), off, arr) for nm, off, arr in blocks]
         self._parent.write_contig_batch(qblocks, overlap=overlap)
 
@@ -1354,6 +1463,7 @@ class _ScopedSlabIO:
         self._parent.sync_writes()
 
     def write_device_scratch(self, name, value) -> int:
+        self._require_writable_scope("write_device_scratch")
         return self._parent.write_device_scratch(self._to_parent(name), value)
 
     def probe_contiguous(self, path, names, **kwargs):

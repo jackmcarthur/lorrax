@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from functools import lru_cache, partial
 import logging
+import os
 from pathlib import Path
 
 import jax
@@ -1213,10 +1214,17 @@ def initialize_parallel_transport_artifact(
                     )
                 else:
                     position_dir_major = position_dir_stored
-        if delegate_vel:
-            active_io.write_attr("velocity_dft_from_dipole", np.int32(1))
+        active_io.write_attr(
+            "velocity_dft_from_dipole", np.int32(1 if delegate_vel else 0),
+        )
+        active_io.write_attr(
+            "pt_k_storage_ibz", np.int32(1 if ibz_store else 0),
+        )
+        active_io.write_attr(
+            "pt_pos_k_storage_ibz",
+            np.int32(1 if (pos_ibz and rot_pos_k is not None) else 0),
+        )
         if ibz_store:
-            active_io.write_attr("pt_k_storage_ibz", np.int32(1))
             active_io.write_attr("pt_nrk", np.int32(nk_store))
             active_io.write_attr(
                 "pt_star_irr_idx_k",
@@ -1224,14 +1232,13 @@ def initialize_parallel_transport_artifact(
             )
             active_io.write_attr(
                 "pt_star_is_anti_k",
-                np.ascontiguousarray(pt_star.is_anti_k, dtype=np.bool_),
+                np.ascontiguousarray(pt_star.is_anti_k, dtype=np.int32),
             )
             active_io.write_attr(
                 "pt_star_rot_cart_k",
                 np.ascontiguousarray(pt_star.rot_cart_k, dtype=np.float64),
             )
         if pos_ibz and rot_pos_k is not None:
-            active_io.write_attr("pt_pos_k_storage_ibz", np.int32(1))
             active_io.write_attr(
                 "pt_star_rot_pos_k",
                 np.ascontiguousarray(rot_pos_k, dtype=np.float64),
@@ -2749,7 +2756,75 @@ def _scoped_pt_io(io, group: str):
     return io.scoped(grp)
 
 
-def _read_small_int_opt(io, name: str, default: int = 0) -> int:
+_PT_DS_CACHE: dict[tuple, frozenset[str]] = {}
+
+
+def invalidate_pt_dataset_cache(path=None) -> None:
+    """Clear stat-keyed PT group dataset-membership cache."""
+    if path is None:
+        _PT_DS_CACHE.clear()
+        return
+    raw = os.fspath(path)
+    targets = {raw, os.path.abspath(raw)}
+    try:
+        targets.add(os.path.realpath(raw))
+    except OSError:
+        pass
+    for k in [k for k in _PT_DS_CACHE if k[0] in targets]:
+        _PT_DS_CACHE.pop(k, None)
+
+
+def _pt_group_datasets_ro(io, mesh) -> frozenset[str] | None:
+    """Stat-cached rank-0 list of dataset names in ``io.group`` (read-only mode).
+
+    Avoids calling C++ PHDF5 ``H5Dopen`` on absent optional metadata datasets
+    in legacy ``parallel_transport.h5`` files (which otherwise prints noisy
+    ``HDF5-DIAG`` stderr traces on every rank).
+    """
+    if getattr(io, "mode", "r") != "r":
+        return None
+    path = os.path.abspath(str(io.path))
+    grp = str(getattr(io, "group", "") or "").strip("/")
+    try:
+        st = os.stat(path)
+        key = (path, grp, int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+    except OSError:
+        return None
+    hit = _PT_DS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    from .commit_state import open_h5_settled, rank0_read_payload
+
+    def _scan_r0():
+        import h5py
+        try:
+            with open_h5_settled(path, "r") as f:
+                node = f[grp] if grp else f
+                if not isinstance(node, h5py.Group):
+                    return []
+                return [
+                    str(k) for k in node.keys()
+                    if isinstance(node[k], h5py.Dataset)
+                ]
+        except (OSError, KeyError):
+            return []
+
+    names = frozenset(
+        rank0_read_payload(path, stage="pt.group_ds_scan", read=_scan_r0, mesh=mesh) or ()
+    )
+    _PT_DS_CACHE[key] = names
+    return names
+
+
+def _read_small_int_opt(
+    io,
+    name: str,
+    default: int = 0,
+    *,
+    present_names: frozenset[str] | None = None,
+) -> int:
+    if present_names is not None and name not in present_names:
+        return int(default)
     try:
         arr = np.asarray(io.read_small(name, dtype=np.int32)).reshape(-1)
         return int(arr[0]) if arr.size else int(default)
@@ -2785,25 +2860,33 @@ def load_parallel_transport_tensor(
 
     eff_io = _scoped_pt_io(io, group)
     eff_mesh = mesh if mesh is not None else eff_io.mesh
-    nb_log = (
-        int(nb_logical)
-        if nb_logical is not None
-        else _read_small_int_opt(eff_io, "band_stop", int(nb_storage))
-    )
+    present = _pt_group_datasets_ro(eff_io, eff_mesh)
+    b_start = _read_small_int_opt(eff_io, "band_start", 0, present_names=present)
+    if nb_logical is not None:
+        nb_log = int(nb_logical)
+    else:
+        b_stop = _read_small_int_opt(
+            eff_io, "band_stop", b_start + int(nb_storage), present_names=present,
+        )
+        nb_log = max(0, int(b_stop) - int(b_start))
     nb_log = min(int(nb_log), int(nb_storage))
 
     # 1. Delegated velocity_dft_cart -> /dipole/dipole_cart in same onebody.h5
     if (dataset_name == VELOCITY_DFT_DATASET
-            and _read_small_int_opt(eff_io, "velocity_dft_from_dipole", 0) == 1):
+            and _read_small_int_opt(
+                eff_io, "velocity_dft_from_dipole", 0, present_names=present,
+            ) == 1):
         dip_io = eff_io.root_scoped("dipole")
-        pt_ibz = _read_small_int_opt(eff_io, "pt_k_storage_ibz", 0) == 1
+        pt_ibz = _read_small_int_opt(
+            eff_io, "pt_k_storage_ibz", 0, present_names=present,
+        ) == 1
         if pt_ibz:
-            nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk))
+            nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk), present_names=present)
             irr = np.asarray(
                 eff_io.read_small("pt_star_irr_idx_k", dtype=np.int32), dtype=np.int32,
             )
             anti = np.asarray(
-                eff_io.read_small("pt_star_is_anti_k", dtype=np.bool_), dtype=np.bool_,
+                eff_io.read_small("pt_star_is_anti_k", dtype=np.int32), dtype=np.bool_,
             )
             rot = np.asarray(
                 eff_io.read_small("pt_star_rot_cart_k", dtype=np.float64), dtype=np.float64,
@@ -2811,7 +2894,7 @@ def load_parallel_transport_tensor(
             raw = dip_io.read_slab(
                 DIPOLE_DATASET,
                 shape=(3, int(nrk), int(nb_storage), int(nb_storage)),
-                offset=(0, 0, 0, 0),
+                offset=(0, 0, int(b_start), int(b_start)),
                 valid_shape=(3, int(nrk), int(nb_log), int(nb_log)),
                 partition_spec=P(None, None, "x", "y"),
                 dtype=np.complex128,
@@ -2825,7 +2908,7 @@ def load_parallel_transport_tensor(
         return dip_io.read_slab(
             DIPOLE_DATASET,
             shape=(3, int(nk), int(nb_storage), int(nb_storage)),
-            offset=(0, 0, 0, 0),
+            offset=(0, 0, int(b_start), int(b_start)),
             valid_shape=(3, int(nk), int(nb_log), int(nb_log)),
             partition_spec=P(None, None, "x", "y"),
             dtype=np.complex128,
@@ -2833,8 +2916,10 @@ def load_parallel_transport_tensor(
 
     # 2. IBZ-stored polar time-odd velocity tensors in /parallel_transport
     if (dataset_name in (VELOCITY_DFT_DATASET, VELOCITY_KINETIC_DATASET)
-            and _read_small_int_opt(eff_io, "pt_k_storage_ibz", 0) == 1):
-        nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk))
+            and _read_small_int_opt(
+                eff_io, "pt_k_storage_ibz", 0, present_names=present,
+            ) == 1):
+        nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk), present_names=present)
         if eff_io.mode != "r" and nb_logical is not None:
             eff_io.create_dataset(
                 dataset_name,
@@ -2852,7 +2937,7 @@ def load_parallel_transport_tensor(
             eff_io.read_small("pt_star_irr_idx_k", dtype=np.int32), dtype=np.int32,
         )
         anti = np.asarray(
-            eff_io.read_small("pt_star_is_anti_k", dtype=np.bool_), dtype=np.bool_,
+            eff_io.read_small("pt_star_is_anti_k", dtype=np.int32), dtype=np.bool_,
         )
         rot = np.asarray(
             eff_io.read_small("pt_star_rot_cart_k", dtype=np.float64), dtype=np.float64,
@@ -2866,8 +2951,10 @@ def load_parallel_transport_tensor(
 
     # 3. IBZ-stored collapsed-axis position operator in /parallel_transport
     if (dataset_name == COLLAPSED_POSITION_DATASET
-            and _read_small_int_opt(eff_io, "pt_pos_k_storage_ibz", 0) == 1):
-        nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk))
+            and _read_small_int_opt(
+                eff_io, "pt_pos_k_storage_ibz", 0, present_names=present,
+            ) == 1):
+        nrk = _read_small_int_opt(eff_io, "pt_nrk", int(nk), present_names=present)
         if eff_io.mode != "r" and nb_logical is not None:
             eff_io.create_dataset(
                 dataset_name,
@@ -2885,7 +2972,7 @@ def load_parallel_transport_tensor(
             eff_io.read_small("pt_star_irr_idx_k", dtype=np.int32), dtype=np.int32,
         )
         anti = np.asarray(
-            eff_io.read_small("pt_star_is_anti_k", dtype=np.bool_), dtype=np.bool_,
+            eff_io.read_small("pt_star_is_anti_k", dtype=np.int32), dtype=np.bool_,
         )
         rot_pos = np.asarray(
             eff_io.read_small("pt_star_rot_pos_k", dtype=np.float64), dtype=np.float64,
@@ -3282,12 +3369,13 @@ def write_velocity_validation(
 def pt_collapsed_position_rot_tables(sym, wfn) -> np.ndarray:
     """Build exact ``(nk_full, 3, 3)`` reduced-axis unfolding matrix for collapsed position.
 
-    For collapsed axes ``a, b`` with unit reciprocal directions ``bhat_a``,
-    ``M_pos[k, a, b] = bhat_a^T R_even(k) bhat_b`` where ``R_even(k)`` is the
-    polar time-even Cartesian rotation (``axial=False, time_odd=False``), and
-    0 on non-collapsed axes.  Unfolding IBZ ``Z_wedge`` with ``M_pos`` and
-    conjugation on antiunitary rows reproduces
-    :func:`collapsed_axis_position_operators` bit-for-bit.
+    Because reduced coordinates obey ``Z = B r`` with ``r = B^{-1} Z``, a polar
+    time-even Cartesian rotation ``R_even(k)`` transforms ``Z`` contravariantly
+    by ``M_pos[k] = B R_even(k) B^{-1}`` restricted to collapsed axes ``a, b``.
+    This is exact for all lattices (orthogonal 2D slabs, non-orthogonal 1D
+    hexagonal wires, and 0D triclinic cells), reduces to ``diag(1_{a in axes})``
+    for ``R = I``, and reproduces :func:`collapsed_axis_position_operators`
+    bit-for-bit.
     """
     from ffi import _services
     _services.ensure_on_path()
@@ -3296,21 +3384,20 @@ def pt_collapsed_position_rot_tables(sym, wfn) -> np.ndarray:
     axes = list(collapsed_axes(wfn.kgrid))
     B = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
     nk = int(sym.nk_tot)
-    bhat = np.zeros((3, 3), dtype=np.float64)
+    mask = np.zeros(3, dtype=np.float64)
     for a in axes:
-        bhat[a] = B[a] / np.linalg.norm(B[a])
+        mask[a] = 1.0
     if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
-        m_eye = np.zeros((3, 3), dtype=np.float64)
-        for a in axes:
-            m_eye[a, a] = 1.0
+        m_eye = np.diag(mask)
         return np.broadcast_to(m_eye[None, :, :], (nk, 3, 3)).copy()
     _, sidx, _ = symmetry_maps.star_wedge_tables(sym)
     rot_even = np.asarray(
         sym.cartesian_action(np.asarray(sidx, dtype=np.int32), axial=False, time_odd=False),
         dtype=np.float64,
     )
-    # M_pos[k, a, b] = sum_{i,j} bhat[a, i] * rot_even[k, i, j] * bhat[b, j]
-    m_pos = np.einsum("ai,kij,bj->kab", bhat, rot_even, bhat)
+    B_inv = np.linalg.inv(B)
+    m_full = np.einsum("ai,kij,jb->kab", B, rot_even, B_inv)
+    m_pos = m_full * mask[None, :, None] * mask[None, None, :]
     return np.ascontiguousarray(m_pos, dtype=np.float64)
 
 
@@ -3352,8 +3439,8 @@ def collapsed_axis_position_operators_ibz(
         occ = occ_all[w_arr]
     else:
         s_labels, _ = star_wedge_rows(sym)
-        if n_psi_k == int(s_labels.size) and n_psi_k != int(sym.nk_red):
-            w_arr = s_labels
+        if k_spec is None and n_psi_k == int(s_labels.size):
+            w_arr = np.asarray(s_labels, dtype=np.int32)
             eff_kspec = IBZRows(tuple(int(r) for r in w_arr))
             occ = occ_all[w_arr]
         else:

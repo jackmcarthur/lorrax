@@ -682,6 +682,52 @@ def _dipole_attrs(
     }
 
 
+def _build_onebody_root_attrs(
+    *,
+    root_components: tuple[str, ...],
+    wfn_fp: str,
+    wfn_name: str,
+    input_name: str,
+    nk_full: int,
+    n_wedge: int,
+    nb_kin: int,
+    nb_head: int,
+    nb_pt: int,
+    active_wfn,
+    mesh,
+    rank: int,
+) -> dict:
+    """Single source of truth for ``onebody.h5`` root metadata (streamed + monolithic)."""
+    from file_io.hybrid_metadata import (
+        WFN_ATTR_DFT_FUNCTIONAL,
+        WFN_ATTR_EXX_FRACTION,
+        WFN_ATTR_SCREENING_PARAMETER,
+        resolve_wfn_hybrid_metadata,
+    )
+
+    attrs = {
+        "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
+        "onebody_schema": ONEBODY_SCHEMA,
+        "onebody_components": ",".join(root_components),
+        "wfn_fingerprint": wfn_fp,
+        "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
+        "wfn_file": wfn_name,
+        "input_file": input_name,
+        "nk": np.int32(nk_full),
+        "nrk": np.int32(n_wedge),
+        "nb_kin": np.int32(nb_kin),
+        "nb_head": np.int32(nb_head),
+        "nb_pt": np.int32(nb_pt),
+        "generator_commit": _generator_commit() if rank == 0 else "",
+    }
+    hyb = resolve_wfn_hybrid_metadata(active_wfn, mesh=mesh, warn=False)
+    if hyb.is_hybrid:
+        attrs[WFN_ATTR_DFT_FUNCTIONAL] = hyb.dft_functional
+        attrs[WFN_ATTR_EXX_FRACTION] = np.float64(hyb.exx_fraction)
+        attrs[WFN_ATTR_SCREENING_PARAMETER] = np.float64(hyb.screening_parameter)
+    return attrs
+
+
 def _pt_stream_prepare(
     pt_io, *, wfn, sym, nb_pt: int, effective_nspinor: int, bispinor: bool,
     wfn_path: Path, wfn_fp: str, vnl_included: bool, rcond: float,
@@ -759,10 +805,15 @@ def _pt_stream_prepare(
                 "conversion": "A_cart = B^{-T} A_reduced",
             },
         )
-    if velocity_dft_from_dipole:
-        pt_io.write_attr("velocity_dft_from_dipole", np.int32(1))
+    pt_io.write_attr(
+        "velocity_dft_from_dipole", np.int32(1 if velocity_dft_from_dipole else 0),
+    )
+    pt_io.write_attr("pt_k_storage_ibz", np.int32(1 if ibz_store else 0))
+    pt_io.write_attr(
+        "pt_pos_k_storage_ibz",
+        np.int32(1 if (has_collapsed and ibz_store and rot_pos_k is not None) else 0),
+    )
     if ibz_store:
-        pt_io.write_attr("pt_k_storage_ibz", np.int32(1))
         pt_io.write_attr("pt_nrk", np.int32(nk_store))
         pt_io.write_attr(
             "pt_star_irr_idx_k",
@@ -770,14 +821,13 @@ def _pt_stream_prepare(
         )
         pt_io.write_attr(
             "pt_star_is_anti_k",
-            np.ascontiguousarray(pt_star.is_anti_k, dtype=np.bool_),
+            np.ascontiguousarray(pt_star.is_anti_k, dtype=np.int32),
         )
         pt_io.write_attr(
             "pt_star_rot_cart_k",
             np.ascontiguousarray(pt_star.rot_cart_k, dtype=np.float64),
         )
     if has_collapsed and ibz_store and rot_pos_k is not None:
-        pt_io.write_attr("pt_pos_k_storage_ibz", np.int32(1))
         pt_io.write_attr(
             "pt_star_rot_pos_k",
             np.ascontiguousarray(rot_pos_k, dtype=np.float64),
@@ -1602,6 +1652,7 @@ def run_onebody_in_process(
                     if keep_pt_pos_stream:
                         pt_pos_tiles_by_axis[int(_ax)] = []
 
+            _pt_stream_rollback_reason: str | None = None
             with SlabIO(
                 str(out_p), mode=slab_mode, mesh=mesh,
                 expected_bytes=(expected_bytes if slab_mode == "w" else None),
@@ -2078,12 +2129,14 @@ def run_onebody_in_process(
                             raise ValueError(pt_cut_reason)
                         pt_dropped_reason = pt_cut_reason
                         pt_active = False
+                        pt_pos_tiles_by_axis.clear()
                         active_components = [
                             c for c in active_components if c != "parallel_transport"
                         ]
                         pt_io.stamp_dataset_attrs(
                             "/", {"complete": np.int32(0), "rollback_reason": pt_cut_reason},
                         )
+                        _pt_stream_rollback_reason = pt_cut_reason
                         log.warning(
                             "onebody.h5:/parallel_transport not written; /kin_ion and /dipole unaffected",
                             extra=message("onebody_pt_dropped", kind="NOTE", lines=(pt_cut_reason,)),
@@ -2147,21 +2200,33 @@ def run_onebody_in_process(
                     c for c in ONEBODY_COMPONENTS
                     if c in preserved_groups or c in active_components
                 )
-                io.stamp_dataset_attrs("/", {
-                    "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
-                    "onebody_schema": ONEBODY_SCHEMA,
-                    "onebody_components": ",".join(_root_components),
-                    "wfn_fingerprint": wfn_fp,
-                    "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
-                    "wfn_file": wfn_path.name,
-                    "input_file": input_path.name,
-                    "nk": np.int32(nk_full),
-                    "nrk": np.int32(n_wedge),
-                    "nb_kin": np.int32(nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0))),
-                    "nb_head": np.int32(nb_head if want_dipole else int(existing_nb.get("nb_head", 0))),
-                    "nb_pt": np.int32(nb_pt if pt_active else int(existing_nb.get("nb_pt", 0))),
-                    "generator_commit": _generator_commit() if rank == 0 else "",
-                })
+                io.stamp_dataset_attrs(
+                    "/",
+                    _build_onebody_root_attrs(
+                        root_components=_root_components,
+                        wfn_fp=wfn_fp,
+                        wfn_name=wfn_path.name,
+                        input_name=input_path.name,
+                        nk_full=nk_full,
+                        n_wedge=n_wedge,
+                        nb_kin=nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0)),
+                        nb_head=nb_head if want_dipole else int(existing_nb.get("nb_head", 0)),
+                        nb_pt=nb_pt if pt_active else int(existing_nb.get("nb_pt", 0)),
+                        active_wfn=active_wfn,
+                        mesh=mesh,
+                        rank=rank,
+                    ),
+                )
+            if _pt_stream_rollback_reason is not None:
+                _rollback_onebody_parallel_transport(
+                    str(out_p),
+                    active_components=tuple(
+                        c for c in ONEBODY_COMPONENTS
+                        if c in preserved_groups or c in active_components
+                    ),
+                    reason=_pt_stream_rollback_reason,
+                    mesh=mesh,
+                )
             invalidate_onebody_cache(out_p)
             if pt_active and keep_pt_psi_stream and pt_psi_tiles:
                 _psi_pt_all = (
@@ -2670,35 +2735,23 @@ def run_onebody_in_process(
                         c for c in ONEBODY_COMPONENTS
                         if c in preserved_groups or c in active_components
                     )
-                    _root_attrs = {
-                        "onebody_format_version": np.int32(ONEBODY_FORMAT_VERSION),
-                        "onebody_schema": ONEBODY_SCHEMA,
-                        "onebody_components": ",".join(_root_components),
-                        "wfn_fingerprint": wfn_fp,
-                        "wfn_fingerprint_scheme": WFN_FINGERPRINT_SCHEME,
-                        "wfn_file": wfn_path.name,
-                        "input_file": input_path.name,
-                        "nk": np.int32(nk_full),
-                        "nrk": np.int32(n_wedge),
-                        "nb_kin": np.int32(nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0))),
-                        "nb_head": np.int32(nb_head if want_dipole else int(existing_nb.get("nb_head", 0))),
-                        "nb_pt": np.int32(nb_pt if pt_active else int(existing_nb.get("nb_pt", 0))),
-                        "generator_commit": _generator_commit() if rank == 0 else "",
-                    }
-                    from file_io.hybrid_metadata import (
-                        WFN_ATTR_DFT_FUNCTIONAL,
-                        WFN_ATTR_EXX_FRACTION,
-                        WFN_ATTR_SCREENING_PARAMETER,
-                        resolve_wfn_hybrid_metadata,
+                    io.stamp_dataset_attrs(
+                        "/",
+                        _build_onebody_root_attrs(
+                            root_components=_root_components,
+                            wfn_fp=wfn_fp,
+                            wfn_name=wfn_path.name,
+                            input_name=input_path.name,
+                            nk_full=nk_full,
+                            n_wedge=n_wedge,
+                            nb_kin=nb_kin if want_kin_ion else int(existing_nb.get("nb_kin", 0)),
+                            nb_head=nb_head if want_dipole else int(existing_nb.get("nb_head", 0)),
+                            nb_pt=nb_pt if pt_active else int(existing_nb.get("nb_pt", 0)),
+                            active_wfn=active_wfn,
+                            mesh=mesh,
+                            rank=rank,
+                        ),
                     )
-                    _hyb_ob = resolve_wfn_hybrid_metadata(active_wfn, mesh=mesh, warn=False)
-                    if _hyb_ob.is_hybrid:
-                        _root_attrs[WFN_ATTR_DFT_FUNCTIONAL] = _hyb_ob.dft_functional
-                        _root_attrs[WFN_ATTR_EXX_FRACTION] = np.float64(_hyb_ob.exx_fraction)
-                        _root_attrs[WFN_ATTR_SCREENING_PARAMETER] = np.float64(
-                            _hyb_ob.screening_parameter
-                        )
-                    io.stamp_dataset_attrs("/", _root_attrs)
             invalidate_onebody_cache(out_p)
 
             del H_kin_ion, H_p_pt_ibz, finite_q

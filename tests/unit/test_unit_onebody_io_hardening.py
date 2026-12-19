@@ -816,3 +816,114 @@ def test_fix5_stat_cache_single_open_preflight_and_rank0_validators(tmp_path):
         "dipole.operator_mismatches",
     ):
         assert want_stage in stages, f"expected stage {want_stage!r} in rank0_read_payload calls: {stages}"
+
+
+def test_audit_p0_pt_star_int32_nonorth_pos_and_root_scoped(tmp_path):
+    """Regression gates for P0-1 (int32 pt_star_is_anti_k), P0-2 (B R B^-1), P0-5 (root_scoped), P1-2/3."""
+    from types import SimpleNamespace
+    import h5py
+    import numpy as np
+    from jax.sharding import PartitionSpec as P
+    from file_io.dipole import dipole_identity_sha256, invalidate_dipole_identity_cache
+    from file_io.onebody import probe_onebody_components
+    from file_io.parallel_transport import pt_collapsed_position_rot_tables
+    from file_io.slab_io import SlabIO
+
+    mesh = _runtime_mesh()
+
+    # --- P0-2: Non-orthogonal 1D hexagonal wire (axes=[0, 1], b0.b1 != 0) ---
+    a = 4.0
+    a1 = np.array([a, 0.0, 0.0])
+    a2 = np.array([-0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0])
+    a3 = np.array([0.0, 0.0, 6.0])
+    A = np.stack([a1, a2, a3], axis=0)
+    B = 2.0 * np.pi * np.linalg.inv(A).T
+    c6 = np.array([
+        [0.5, -0.5 * np.sqrt(3.0), 0.0],
+        [0.5 * np.sqrt(3.0), 0.5, 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    fake_wfn = SimpleNamespace(kgrid=(1, 1, 4), bvec=B, blat=1.0)
+    fake_sym = SimpleNamespace(
+        nk_tot=2,
+        parent_k_domain="ibz",
+        irr_idx_k=np.array([0, 0], dtype=np.int32),
+        sym_idx_k=np.array([0, 1], dtype=np.int32),
+        n_sym_spatial=2,
+        cartesian_action=lambda sidx, axial=False, time_odd=False: np.stack(
+            [np.eye(3), c6], axis=0,
+        )[np.asarray(sidx, dtype=np.int64)],
+    )
+    with patch("symmetry_maps.star_wedge_tables", return_value=(
+        np.array([0, 0], dtype=np.int32), np.array([0, 1], dtype=np.int32), 2,
+    )):
+        m_pos = pt_collapsed_position_rot_tables(fake_sym, fake_wfn)
+    # Identity k=0 MUST be exact diag(1, 1, 0) even with non-orthogonal b0, b1!
+    np.testing.assert_allclose(m_pos[0], np.diag([1.0, 1.0, 0.0]), atol=1e-13)
+    # C6 rotation k=1 MUST satisfy (B @ c6 @ r)[a] == (m_pos[1] @ (B @ r))[a] for any in-plane r
+    rng = np.random.default_rng(7)
+    r_vec = np.array([rng.normal(), rng.normal(), 0.0])
+    z_orig = B @ r_vec
+    z_rot_exact = (B @ (c6 @ r_vec)) * np.array([1.0, 1.0, 0.0])
+    np.testing.assert_allclose(m_pos[1] @ z_orig, z_rot_exact, atol=1e-13)
+
+    # --- P0-5 & P1-2: root_scoped full read forwarding + write refusal + SlabIO.close cache invalidation ---
+    h5p = tmp_path / "onebody.h5"
+    arr = (np.arange(16, dtype=np.float64).reshape(4, 4) + 1j * np.eye(4)).astype(np.complex128)
+    with SlabIO(str(h5p), mode="w", mesh=mesh) as io:
+        dip = io.scoped("dipole")
+        dip.create_dataset("dipole_cart", shape=(4, 4), dtype=np.complex128)
+        dip.write_slab("dipole_cart", arr)
+        dip.write_attr("band_energies", np.arange(4, dtype=np.float64))
+        dip.stamp_dataset_attrs("/", {"complete": np.int32(1)})
+        pt = io.scoped("parallel_transport")
+        pt.write_attr("pt_star_is_anti_k", np.array([0, 1], dtype=np.int32))
+        pt.stamp_dataset_attrs("/", {"complete": np.int32(0)})
+    # Prime cache before updating /parallel_transport complete 0 -> 1 via SlabIO(mode="a")
+    p0 = probe_onebody_components(h5p, mesh=mesh)
+    assert int(p0["parallel_transport"]["attrs"].get("complete", 0)) == 0
+    with SlabIO(str(h5p), mode="a", mesh=mesh) as io:
+        io.scoped("parallel_transport").stamp_dataset_attrs("/", {"complete": np.int32(1)})
+    p1 = probe_onebody_components(h5p, mesh=mesh)
+    assert int(p1["parallel_transport"]["attrs"].get("complete", 0)) == 1  # P1-2: invalidated by SlabIO.close()!
+
+    # Test root_scoped from a group-scoped SlabIO handle: read_slab/read_small/read_multi/read_slabs work, writes refuse
+    with SlabIO(str(h5p), mode="r", mesh=mesh, group="parallel_transport") as io:
+        r_dip = io.root_scoped("dipole")
+        np.testing.assert_allclose(
+            np.asarray(r_dip.read_slab("dipole_cart", shape=(4, 4), partition_spec=P("x", "y"))),
+            arr, atol=1e-14,
+        )
+        np.testing.assert_allclose(r_dip.read_small("band_energies"), np.arange(4, dtype=np.float64))
+        sl = r_dip.read_slabs(
+            "dipole_cart", shape=(4, 4), offsets=[(0, 0)], valid_shapes=[(4, 4)],
+            partition_spec=P("x", "y"), window_axis=0,
+        )
+        np.testing.assert_allclose(np.asarray(sl)[0], arr, atol=1e-14)
+        mr = r_dip.read_multi(
+            [{"name": "dipole_cart", "shape": (4, 4), "offset": (0, 0), "valid_shape": (4, 4)}],
+            partition_spec=P("x", "y"),
+        )
+        np.testing.assert_allclose(np.asarray(mr[0]), arr, atol=1e-14)
+        with pytest.raises(NotImplementedError, match="read-only"):
+            r_dip.write_attr("forbidden", np.int32(1))
+
+    # --- P0-1: Verify pt_star_is_anti_k stored as int32 (PHDF5 compatible) ---
+    with h5py.File(h5p, "r") as f:
+        assert f["parallel_transport/pt_star_is_anti_k"].dtype == np.int32
+
+    # --- P1-3: finite_q subgroup changes invalidate dipole_identity_sha256 ---
+    invalidate_dipole_identity_cache()
+    h_base = dipole_identity_sha256(h5p)
+    with h5py.File(h5p, "a") as f:
+        fg = f["dipole"].create_group("finite_q")
+        fg.create_dataset("q_list_frac", data=np.array([[0.1, 0.0, 0.0]], dtype=np.float64))
+        fg.create_dataset("M_mat", data=np.ones((2, 2), dtype=np.complex128))
+    invalidate_dipole_identity_cache()
+    h_fq1 = dipole_identity_sha256(h5p)
+    assert h_fq1 != h_base
+    with h5py.File(h5p, "a") as f:
+        f["dipole/finite_q/M_mat"][0, 0] = 2.0 + 0.0j
+    invalidate_dipole_identity_cache()
+    h_fq2 = dipole_identity_sha256(h5p)
+    assert h_fq2 != h_fq1

@@ -1051,6 +1051,26 @@ def _extract_head_section(cfg, meta, extra: dict, *, mesh=None) -> dict:
         "omega_p_sha256": str(extra.get("omega_p_sha256") or ""),
         "b_p_sha256": str(extra.get("b_p_sha256") or ""),
     }
+    if head is not None:
+        mhm = str(getattr(head, "metal_head_model", "drude") or "drude").strip().lower()
+        if mhm != "drude":
+            base["metal_head_model"] = mhm
+        for mk in (
+            "metal_drude_omega_p_ev",
+            "metal_kappa_tf_bohr",
+            "drude_gamma0_ev",
+            "drude_gamma_width_ev",
+        ):
+            mv = getattr(head, mk, None)
+            if mv is not None:
+                # Only stamp non-default metallic overrides/broadenings to preserve
+                # legacy insulator digest stability while invalidating on any change.
+                if mk in ("metal_drude_omega_p_ev", "metal_kappa_tf_bohr"):
+                    base[mk] = _policy_scalar(mv)
+                elif mk == "drude_gamma0_ev" and abs(float(mv) - 0.15) > 1.0e-12:
+                    base[mk] = _policy_scalar(mv)
+                elif mk == "drude_gamma_width_ev" and abs(float(mv) - 10.0) > 1.0e-12:
+                    base[mk] = _policy_scalar(mv)
     for k, v in extra.items():
         base[k] = v
     return _canon_json_value(base)
