@@ -1657,6 +1657,28 @@ def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
 _PREWARM_COORD_LOCK = threading.Lock()
 _PREWARM_PENDING: dict[str, tuple[tuple[int, ...], int]] = {}
 _PREWARM_DONE: set[str] = set()
+_PREWARM_KGRIDS: set[tuple[int, int, int]] = set()
+_PREWARM_PLANES: set[tuple[int, int]] = set()
+
+
+def _prewarm_scope_active(
+    kgrid: tuple[int, ...] | None = None,
+    *,
+    plane: tuple[int, int] | None = None,
+) -> bool:
+    """True at P > 1 once a partitioned prewarm scope covers ``kgrid`` or ``plane``.
+
+    Scoped per-``kgrid`` / per-``plane`` so a later distinct grid in the same
+    process (e.g. BSE fine-grid or multi-grid tests) still gets factory prewarm.
+    """
+    if int(jax.process_count()) <= 1:
+        return False
+    with _PREWARM_COORD_LOCK:
+        if kgrid is not None:
+            return tuple(int(v) for v in kgrid) in _PREWARM_KGRIDS
+        if plane is not None:
+            return (int(plane[0]), int(plane[1])) in _PREWARM_PLANES
+        return bool(_PREWARM_PENDING or _PREWARM_DONE)
 
 
 def _cubin_cache_locality(cache: str) -> tuple[bool, int, int, str]:
@@ -1893,8 +1915,13 @@ def wait_prewarm_ready(
     return waited
 
 
-def _mathdx_common(*, wait_prewarm: bool = True) -> dict:
-    """String attributes every mathdx handler takes (triggers node-local header staging)."""
+def _mathdx_common(*, wait_prewarm: bool = False) -> dict:
+    """String attributes every mathdx handler takes (triggers node-local header staging).
+
+    ``wait_prewarm`` defaults to ``False`` so JAX tracing/lowering never drains
+    ``PrewarmPool`` in the foreground before WFN I/O completes; runtime execution
+    entry points call :func:`wait_prewarm_ready` explicitly.
+    """
     stage_nvrtc_headers()
     cdir = cubin_cache_dir()
     if wait_prewarm:
@@ -2187,6 +2214,8 @@ def prewarm_bse_kgrid(
                         else:
                             _prewarm_mathdx(mesh, *t)
             finally:
+                with _PREWARM_COORD_LOCK:
+                    _PREWARM_KGRIDS.add(kg)
                 scope = _prewarm_scope_digest("bse", kg, int(ns), outer_specs, host_tag)
                 _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
             return
@@ -2245,6 +2274,10 @@ def prewarm_gw_kgrid(
             len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
             and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"
         )
+        staged_pair = False
+        if kconv_ok:
+            _pair_refusal = pair_resident_refusal(kg)
+            staged_pair = bool(_pair_refusal) and not str(_pair_refusal).startswith("no CUDA driver")
         if n_proc <= 1:
             if plane_spec is not None:
                 nb, nc, rows = (int(v) for v in plane_spec)
@@ -2261,6 +2294,10 @@ def prewarm_gw_kgrid(
                     | (4 if tangential else 0)
                     | (8 if include_m7 else 0)
                 )
+                if staged_pair:
+                    # Skip doomed mode 1/6 (trigger_mode=6 immediately refuses SMEM)
+                    # and prewarm mode=3 via kPrewarmChiM11fWhole (bit 1).
+                    chi_flags |= (16 | 1)
                 _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
             return
 
@@ -2269,15 +2306,24 @@ def prewarm_gw_kgrid(
         # wait_prewarm_ready.
         cdir = cubin_cache_dir()
         _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
-        targets: list[tuple] = []
+        targets: list[tuple | None] = []
         if plane_spec is not None:
             nb, nc, rows = (int(v) for v in plane_spec)
             targets.append(("plane", nb, nc, rows))
         if fourier_pair is not None:
             n1, k1, n2, k2 = (int(v) for v in fourier_pair)
             targets.append(("pair", n1, k1, n2, k2))
+        elif plane_spec is not None and eff_world > 1:
+            # Reserve slot 1 for the deferred _prewarm_zeta_fourier_pair(leader_rank=1)
+            # call so fourier_pair does not pile onto rank 0 or collide with Stage-1 kconv.
+            targets.append(None)
         if kconv_ok:
-            targets.append(("run", *kg, int(ns), int(pair_variant), 0))
+            if staged_pair:
+                # Resident mode 1/6 exceeds opt-in SMEM; skip doomed mode 1/6 and emit
+                # chi_flags = 16|1 so C++ enqueue_siblings prewarms mode=3 immediately.
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+            else:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 0))
             # Prioritize tangential (m11q) and mode-7/mode-3 ahead of auxiliary minimax
             # branches so 4-GPU node-local partitions drain critical Stage 2/3 cubins first.
             if tangential:
@@ -2285,12 +2331,16 @@ def prewarm_gw_kgrid(
             if include_m7:
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 8))
             if minimax:
-                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+                if not staged_pair:
+                    targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
                 targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
-        if not targets:
+        if not any(t is not None for t in targets):
             return
-        leaders = tuple(range(min(eff_world, len(targets))))
-        my_targets = [t for i, t in enumerate(targets) if (i % eff_world) == eff_rank]
+        leaders = tuple(sorted({i % eff_world for i, t in enumerate(targets) if t is not None}))
+        my_targets = [
+            t for i, t in enumerate(targets)
+            if t is not None and (i % eff_world) == eff_rank
+        ]
         try:
             for t in my_targets:
                 kind = t[0]
@@ -2301,16 +2351,24 @@ def prewarm_gw_kgrid(
                         prewarm_plane_fft(mesh, t[1], t[2], t[3])
                 elif kind == "pair":
                     try:
-                        prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4], has_pre_k=True, leader_rank=eff_rank)
+                        prewarm_fourier_pair(
+                            mesh, t[1], t[2], t[3], t[4],
+                            has_pre_k=True, leader_rank=eff_rank, _register_coord=False,
+                        )
                     except TypeError:
                         prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4])
                 else:
                     _prewarm_mathdx(mesh, *t)
         finally:
+            with _PREWARM_COORD_LOCK:
+                if kconv_ok:
+                    _PREWARM_KGRIDS.add(kg)
+                if plane_spec is not None:
+                    _PREWARM_PLANES.add((int(plane_spec[0]), int(plane_spec[1])))
             scope = _prewarm_scope_digest(
                 "gw", kg, int(ns), int(pair_variant), bool(minimax),
-                bool(tangential), bool(include_m7), plane_spec, fourier_pair,
-                host_tag,
+                bool(tangential), bool(include_m7), bool(staged_pair),
+                plane_spec, fourier_pair, host_tag,
             )
             _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
     except Exception:  # noqa: BLE001
@@ -2326,6 +2384,7 @@ def prewarm_fourier_pair(
     *,
     has_pre_k: bool = False,
     leader_rank: int | None = None,
+    _register_coord: bool = True,
 ) -> None:
     """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
     try:
@@ -2365,9 +2424,10 @@ def prewarm_fourier_pair(
                     else:
                         fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
             finally:
-                if leader_rank is None:
+                if _register_coord:
                     scope = _prewarm_scope_digest(
-                        "fourier_pair", int(n1), int(k1), int(n2), int(k2), bool(has_pre_k), host_tag)
+                        "fourier_pair", int(n1), int(k1), int(n2), int(k2),
+                        bool(has_pre_k), int(owner), host_tag)
                     _register_prewarm_coordination(scope, (owner,), my_rank=eff_rank)
             return
 
@@ -2877,7 +2937,8 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
         _require_target(KCONV_PARENT_TARGET, "CUDA")
         pair_variant = (int(close_conj) | (2 if equal_windows else 0)
                         | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
-        _prewarm_mathdx(mesh, "grid", 1, *kg, ns, pair_variant)
+        if not _prewarm_scope_active(kg):
+            _prewarm_mathdx(mesh, "grid", 1, *kg, ns, pair_variant)
         cm = int(bool(centroid_major)) | (2 if close_conj else 0) | (4 if equal_windows else 0)
         attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, _mathdx_common(),
                                 centroid_major=np.int64(cm))
@@ -2981,7 +3042,8 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
         _require_target(KCONV_PLANE_TARGET, "CUDA")
         pair_variant = (int(close_conj) | (2 if equal_windows else 0)
                         | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
-        _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
+        if not _prewarm_scope_active(kg):
+            _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
     elif not equal_windows and q_static is None and not stacked:
         target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj)
@@ -3380,7 +3442,8 @@ def make_plane_fft_gather(mesh: Mesh, plane_from_col, n_col: int, plane_shape) -
         return _xla
     _require_target(PLANE_FFT_GATHER_TARGET, "CUDA")
     rows, gidx = _plane_gather_tables(pfc, n_col, nb, nc)
-    _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows.size)))
+    if not _prewarm_scope_active(plane=(int(nb), int(nc))):
+        _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows.size)))
     attrs = dict(nb=np.int64(nb), nc=np.int64(nc), b1=np.int64(sb[0]), c1=np.int64(sc[0]),
                  **_mathdx_common())
     announce_once(("plane_fft", nb, nc),
@@ -4804,8 +4867,12 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
     return {k: cubin_cache_dir() for k in names}
 
 
-def pair_build_attrs(*, wait_prewarm: bool = True) -> dict:
-    """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``."""
+def pair_build_attrs(*, wait_prewarm: bool = False) -> dict:
+    """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``.
+
+    ``wait_prewarm`` defaults to ``False`` so JAX tracing/lowering never blocks
+    on background ``PrewarmPool`` builds before WFN I/O completes.
+    """
     from ffi.gate import announce_once
     root = mathdx_root()
     wheel = _pkg_version_cached("nvidia-mathdx")

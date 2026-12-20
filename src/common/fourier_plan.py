@@ -511,6 +511,9 @@ class LocalFourierPlan:
     def __call__(self, x, start=None, size=None, *,
                  pre_kvecs=None, post_kvecs=None,
                  pre_phase_sign: int = 1, post_phase_sign: int = 1):
+        if self._build and not isinstance(x, jax.core.Tracer):
+            from ffi.fft import wait_prewarm_ready
+            wait_prewarm_ready()
         if self._gather is not None:
             if pre_kvecs is not None or post_kvecs is not None:
                 raise ValueError("LocalFourierPlan: Bloch phase is not supported on in_gather plans")

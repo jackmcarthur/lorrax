@@ -211,6 +211,8 @@ def solve_bse_sharded(
     on same-shape payloads.  A payload may carry ``head_tensor = (D_head,
     M_head)``, the stack matvec's head-term operands (Davidson only).
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     if not tda:
         from .bse_nontda import solve_bse_nontda_sharded
         if full_solver == "dense":

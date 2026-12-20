@@ -1722,6 +1722,11 @@ def _install_compile_counter() -> None:
 #: 32 simultaneous compiles and blowing host RSS to 4.3-5.7 GB/rank.
 COMPILE_THREADS_MAX = 4
 
+#: Helper threads when this process is the sole shared-FS cache writer at P > 1
+#: with KV compile-agreement dedup active (peer ranks sleep on KV ``ready_key``
+#: instead of compiling concurrently, so host RSS stays bounded).
+COMPILE_THREADS_SOLE_WRITER_MAX = 8
+
 _LOCAL_RANK_ENV_VARS = (
     "SLURM_NTASKS_PER_NODE",
     "SLURM_TASKS_PER_NODE",
@@ -1764,7 +1769,12 @@ def _local_ranks_for_compile_pool(cores: int) -> int:
 
 
 def _compile_pool_workers() -> int:
-    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``."""
+    """Bounded per-process helper thread count ``max(1, min(COMPILE_THREADS_MAX, cores // local_ranks))``.
+
+    When shared-FS KV compile dedup is active at ``P > 1`` and this process is
+    the sole cache writer (peers sleep on KV ``ready_key``), allows up to
+    ``min(COMPILE_THREADS_SOLE_WRITER_MAX, cores)`` threads.
+    """
     try:
         from runtime import _physical_cores_in_affinity
         cores = _physical_cores_in_affinity() or 1
@@ -1773,6 +1783,16 @@ def _compile_pool_workers() -> int:
             cores = max(1, len(os.sched_getaffinity(0)) // 2)
         except Exception:                                  # noqa: BLE001
             cores = max(1, (os.cpu_count() or 2) // 2)
+    s = _STATE
+    if (
+        s.enabled
+        and int(s.n_proc) > 1
+        and s.is_cache_writer
+        and not s.node_local
+        and s.compile_agreement_enabled
+        and s._compile_client is not None
+    ):
+        return max(1, min(int(COMPILE_THREADS_SOLE_WRITER_MAX), int(cores)))
     local_ranks = _local_ranks_for_compile_pool(cores)
     return max(1, min(int(COMPILE_THREADS_MAX), int(cores) // int(local_ranks)))
 

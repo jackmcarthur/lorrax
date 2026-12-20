@@ -1409,15 +1409,23 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
     from common.jax_compile_cache import compile_ahead
     from gw.ppm_accumulators import _WINDOW_COMPILED, _device_window_runner
     pending = []
-    anti_d = device_put_process_local_cached(np.bool_(antihermitian), target._replicated)
+    amortized = bool(getattr(target, "_slab_amortized", False))
+    anti_flag = bool(antihermitian)
+    anti_d = device_put_process_local_cached(
+        np.bool_(False if amortized else anti_flag), target._replicated)
+    acc_in = (
+        (target._slab_anti_acc if anti_flag else target._slab_reg_acc)
+        if amortized else target._total
+    )
     for k, tau_args, t_pad, pack, n_active, active_count in entries:
         run = _device_window_runner(
             k, target._sharding, None, target._reduce,
             bool(overlap) and target._is_cuda, target._omega_axis,
             target._deferred_reduce,
-            lhs=bool(getattr(k, "_uses_face_summa", False)))
+            lhs=bool(getattr(k, "_uses_face_summa", False)),
+            defer_slab_finish=amortized)
         coeff = pack if target.is_grid else dict(pack, omega=target._omega)
-        arguments = (target._total, tuple(tau_args), t_pad, coeff, n_active,
+        arguments = (acc_in, tuple(tau_args), t_pad, coeff, n_active,
                      active_count, anti_d)
         key = _window_compiled_key(run, arguments)
         if key in _WINDOW_COMPILED:

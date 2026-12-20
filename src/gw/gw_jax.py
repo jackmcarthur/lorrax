@@ -520,8 +520,13 @@ def _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym):
         _, fourier_pair = _derive_zeta_prewarm_specs(
             mesh_xy, wfn, config, sym, include_plane=False)
         if fourier_pair is not None:
+            _mesh_sz = int(
+                getattr(mesh_xy, "size", 0)
+                or getattr(getattr(mesh_xy, "devices", None), "size", 1)
+            )
+            leader = 1 if _mesh_sz > 1 else 0
             try:
-                prewarm_pair(mesh_xy, *fourier_pair, has_pre_k=True)
+                prewarm_pair(mesh_xy, *fourier_pair, has_pre_k=True, leader_rank=leader)
             except TypeError:
                 prewarm_pair(mesh_xy, *fourier_pair)
     except Exception as exc:  # noqa: BLE001

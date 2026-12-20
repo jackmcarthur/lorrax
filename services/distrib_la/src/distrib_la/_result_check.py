@@ -847,17 +847,25 @@ def _in_phase(fn, phase):
             return out, ()
         return out, (jnp.any(jnp.stack([jnp.any(s[0]) for s, _ in entries])),
                      tuple(s[1] for s, _ in entries))
+    base = fn
+    while isinstance(base, functools.partial):
+        base = base.func
+    run.__name__ = getattr(base, "__name__", None) or getattr(fn, "__name__", "run")
     run.infos = infos
     return run
 
 
-def checked_shapes(fn, *args, with_eighs=False):
-    """First-attempt output shapes and, on request, its checked eigensystem orders and dtypes."""
+def checked_shapes(fn, *args, with_eighs=False, with_ops=False):
+    """First-attempt output shapes and, on request, its checked eigensystem orders/dtypes and presence of any checked op."""
     first = _in_phase(fn, "first")
     shapes = jax.eval_shape(first, *args)[0]
-    if with_eighs:
-        return shapes, tuple(dict.fromkeys((n, dtype) for op, n, dtype, _ in first.infos[_signature(args)]
-                                            if op == "eigh"))
+    if with_eighs or with_ops:
+        entries = first.infos[_signature(args)]
+        eighs = tuple(dict.fromkeys((n, dtype) for op, n, dtype, _ in entries
+                                    if op == "eigh"))
+        if with_ops:
+            return shapes, eighs, bool(entries)
+        return shapes, eighs
     return shapes
 
 

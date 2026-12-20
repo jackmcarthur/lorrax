@@ -426,6 +426,63 @@ def is_face(array):
 FACE_PANEL_DEPTH = 256
 
 
+class _DirectFaceProgram:
+    """Zero-check direct ``jax.jit`` adapter matching ``checked_program``'s callable/compiled contract."""
+
+    __slots__ = ("_jitted", "_compiled", "first_eighs", "__weakref__")
+
+    def __init__(self, jitted):
+        self._jitted = jitted
+        self._compiled: dict = {}
+        self.first_eighs = ()
+
+    @staticmethod
+    def _arg_key(args):
+        return (
+            jax.tree.structure(args),
+            tuple(
+                (tuple(int(d) for d in a.shape), str(a.dtype), getattr(a, "sharding", None))
+                if hasattr(a, "shape") and hasattr(a, "dtype") else a
+                for a in jax.tree.leaves(args)
+            ),
+        )
+
+    def __call__(self, *args):
+        if self._compiled and not any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(args)):
+            try:
+                ex = self._compiled.get(self._arg_key(args))
+                if ex is not None:
+                    return ex(*args)
+            except TypeError:
+                pass
+        return self._jitted(*args)
+
+    def lower(self, *args):
+        return self._jitted.lower(*args)
+
+    def runner(self, executable, retry=None):
+        del retry
+        return executable
+
+    def finish(self, args, result, *, _from_retry: bool = False):
+        del args, _from_retry
+        return result
+
+    def compiled(self, *args):
+        try:
+            key = self._arg_key(args)
+        except TypeError:
+            key = None
+        ex = None if key is None else self._compiled.get(key)
+        if ex is None:
+            ex = self._jitted.lower(*args).compile()
+            if key is not None:
+                if len(self._compiled) >= 32:
+                    self._compiled.pop(next(iter(self._compiled)))
+                self._compiled[key] = ex
+        return ex, ex
+
+
 def face_program(fn, mesh, *, outputs='matrices'):
     """Compile glue with an explicit matrix/scalar output contract.
 
@@ -433,7 +490,8 @@ def face_program(fn, mesh, *, outputs='matrices'):
     including real matrices. Mixed reducer contracts name their matrix
     leaves explicitly; diagnostics and spectra alone replicate. Its checked
     eighs hold their first attempts; a set flag reruns it whole-chain on the
-    whole mesh (``distrib_la.checked_program``).
+    whole mesh (``distrib_la.checked_program``). Functions without checked
+    eighs take the zero-check single-JIT fast path.
     """
     # ponytail: a failed check reruns the whole round on the whole mesh (one
     # cached compile; CrI3 saw 1-10 failures per map). Upgrade path: retry
@@ -443,7 +501,8 @@ def face_program(fn, mesh, *, outputs='matrices'):
     def program(*args):
         signature = jax.tree.structure(args), tuple((a.shape,a.dtype) for a in jax.tree.leaves(args))
         if signature not in compiled:
-            shapes, first_eighs = distrib_la.checked_shapes(fn, *args, with_eighs=True)
+            shapes, first_eighs, first_has_checked = distrib_la.checked_shapes(
+                fn, *args, with_eighs=True, with_ops=True)
             rep=NamedSharding(mesh,P())
             def matrix(v):
                 if v.ndim < 3:
@@ -469,9 +528,16 @@ def face_program(fn, mesh, *, outputs='matrices'):
                 out=(matrix(shapes[0]),model(shapes[1]))
             else:
                 raise ValueError('unknown explicit constructor output contract '+outputs)
-            compiled[signature]=distrib_la.checked_program(
-                fn,mesh,out,compiler_options=distrib_la.cuda_lhs_compiler_options(mesh))
-            compiled[signature].first_eighs = first_eighs
+            opts = distrib_la.cuda_lhs_compiler_options(mesh)
+            if not first_has_checked:
+                jit_kw = {"out_shardings": out}
+                if opts is not None:
+                    jit_kw["compiler_options"] = dict(opts)
+                compiled[signature] = _DirectFaceProgram(jax.jit(fn, **jit_kw))
+            else:
+                compiled[signature]=distrib_la.checked_program(
+                    fn,mesh,out,compiler_options=opts)
+                compiled[signature].first_eighs = first_eighs
         return compiled[signature]
     run = lambda *args: program(*args)(*args)
     run.checked = program

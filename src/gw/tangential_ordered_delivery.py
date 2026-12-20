@@ -125,10 +125,10 @@ def project_ordered_round(
         # The source carrier of a checked small parent can itself be narrower than the final capacity.
         # Only the logical active prefix survives a replay, even if a parent had nonzero padding.
         take = min(keep, width)
-        import jax.numpy as jnp
-
-        squared = jnp.pad(
-            squared[:, :take], ((0, 0), (0, width - take)), constant_values=1.0
+        sq_host = np.asarray(jax.device_get(device_put_process_local(squared, rep)), dtype=np.float64)
+        squared = device_put_process_local(
+            np.ascontiguousarray(np.pad(sq_host[:, :take], ((0, 0), (0, width - take)), constant_values=1.0)),
+            rep,
         )
         compact_face = face_rows(mesh, (0,), width)(out)
         child = (_mask_active_face(compact_face.sharding)(active, compact_face), squared, active)

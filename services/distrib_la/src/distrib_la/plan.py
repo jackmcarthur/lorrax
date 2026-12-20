@@ -1114,6 +1114,29 @@ def _analysis_bytes(executable) -> int | None:
             - int(getattr(stats, "alias_size_in_bytes", 0) or 0))
 
 
+def _route_c_round_floor_bytes(
+    mesh, nb: int, n: int, dtype, r: int, share: int, *, phase: str = "first",
+) -> int:
+    """Zero-compile analytic lower bound on route-(c) ``Plan._admitted`` bytes/rank."""
+    from distrib_la.workspace import local_eigh_workspace
+    ranks = max(1, int(mesh.size))
+    dt = np.dtype(dtype)
+    item = int(dt.itemsize)
+    real_item = int(np.empty((), dt).real.dtype.itemsize)
+    mat_bytes = int(n) * int(n) * item
+    out_lb = (int(nb) * mat_bytes) // ranks + int(nb) * int(n) * real_item
+    if ranks > 1:
+        active_mats = (
+            int(share) if (int(r) == 1 or phase == "retry")
+            else (max(1, 2 * (int(share) // 2)) if int(share) >= 2 else 1)
+        )
+    else:
+        active_mats = 0
+    return out_lb + active_mats * mat_bytes + int(
+        local_eigh_workspace(mesh, int(share), int(n), dt, batched=True)
+    )
+
+
 def eigh_rounds(nb: int, ranks: int, start: int = 1) -> tuple:
     """Route-(c) ``(rounds, local_share)`` candidates, doubling while the share shrinks."""
     nb, ranks, start = int(nb), int(ranks), int(start)
@@ -2572,6 +2595,17 @@ class Plan:
             return memory.priced((_analysis_bytes(run(r)) or 0) + local_eigh_workspace(
                 self.mesh, shares[r], n, A.dtype, batched=True), f"distrib_la route (c) {phase} program, {r} round(s) (compiled)")
         admit_room = int(room_bytes) if room_bytes is not None else memory.room(bucketed=False)
+        if len(tries) > 1:
+            agreed_room = int(memory._agree(float(admit_room)))
+            if agreed_room >= 0:
+                kept = [
+                    r for r in tries[:-1]
+                    if _route_c_round_floor_bytes(
+                        self.mesh, nb, n, A.dtype, r, shares[r], phase=phase,
+                    ) <= agreed_room
+                ]
+                kept.append(tries[-1])
+                tries = kept
         chosen = memory.admit(f"distrib_la route (c) stack {nb} x {n}^2",
                               tuple((f"{r} round(s)", lambda r=r: price(r)) for r in tries),
                               admit_room, device=False)

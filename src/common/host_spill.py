@@ -628,7 +628,14 @@ def _dynamic_slice_dim(arr, axis: int, start: int, length: int):
     ax_i, len_i = int(axis), int(length)
     if not isinstance(arr, jax.Array):
         return arr[_axis_slice(int(arr.ndim), ax_i, int(start), int(start) + len_i)]
-    return _cached(_DYNAMIC_SLICE_DIM_CACHE, (ax_i, len_i), lambda: jax.jit(lambda a, idx: jax.lax.dynamic_slice_in_dim(a, idx, len_i, axis=ax_i)))(arr, np.int32(start))
+
+    def _build():
+        def _host_spill_slice_dim(a, idx):
+            return jax.lax.dynamic_slice_in_dim(a, idx, len_i, axis=ax_i)
+
+        return jax.jit(_host_spill_slice_dim)
+
+    return _cached(_DYNAMIC_SLICE_DIM_CACHE, (ax_i, len_i), _build)(arr, np.int32(start))
 
 
 def _slice_d2h_strip(data, split_axis: int, start: int, strip_len: int, *, async_prefetch: bool = True):
@@ -647,7 +654,14 @@ def _dynamic_slice_subtile_3d(arr, q_idx: int, r0: int, h: int, c0: int, w: int)
     h_i, w_i = int(h), int(w)
     if not isinstance(arr, jax.Array):
         return arr[int(q_idx):int(q_idx) + 1, int(r0):int(r0) + h_i, int(c0):int(c0) + w_i]
-    return _cached(_DYNAMIC_SLICE_SUBTILE_CACHE, (h_i, w_i), lambda: jax.jit(lambda a, qi, ri, ci: jax.lax.dynamic_slice(a, (qi, ri, ci), (1, h_i, w_i))))(arr, np.int32(q_idx), np.int32(r0), np.int32(c0))
+
+    def _build():
+        def _host_spill_slice_subtile_3d(a, qi, ri, ci):
+            return jax.lax.dynamic_slice(a, (qi, ri, ci), (1, h_i, w_i))
+
+        return jax.jit(_host_spill_slice_subtile_3d)
+
+    return _cached(_DYNAMIC_SLICE_SUBTILE_CACHE, (h_i, w_i), _build)(arr, np.int32(q_idx), np.int32(r0), np.int32(c0))
 
 
 def _dynamic_slice_nd_strip(arr, split_axis: int, strip_len: int, outer_idx: tuple[int, ...], pos: int):
@@ -661,15 +675,28 @@ def _dynamic_slice_nd_strip(arr, split_axis: int, strip_len: int, outer_idx: tup
                     slice(int(pos), int(pos) + w_i), *(slice(None) for _ in range(ndim - ax_i - 1)))]
     tail_shape = tuple(int(s) for s in arr.shape[ax_i + 1:])
     slice_sizes, n_tail = (1, *(1 for _ in range(ax_i - 1)), w_i, *tail_shape), len(tail_shape)
-    fn = _cached(_DYNAMIC_SLICE_ND_CACHE, (ndim, ax_i, w_i, tail_shape),
-                 lambda: jax.jit(lambda a, *ds: jax.lax.dynamic_slice(a, (jnp.int32(0), *ds, *(jnp.int32(0) for _ in range(n_tail))), slice_sizes)))
+
+    def _build():
+        def _host_spill_slice_nd_strip(a, *ds):
+            return jax.lax.dynamic_slice(a, (jnp.int32(0), *ds, *(jnp.int32(0) for _ in range(n_tail))), slice_sizes)
+
+        return jax.jit(_host_spill_slice_nd_strip)
+
+    fn = _cached(_DYNAMIC_SLICE_ND_CACHE, (ndim, ax_i, w_i, tail_shape), _build)
     return fn(arr, *(np.int32(ix) for ix in outer_idx), np.int32(pos))
 
 
 def _get_single_dev_update_dim_fn(axis: int):
     import jax
     ax_i = int(axis)
-    return _cached(_DYNAMIC_UPDATE_DIM_CACHE, ax_i, lambda: jax.jit(lambda dst, strip, idx: jax.lax.dynamic_update_slice_in_dim(dst, strip, idx, axis=ax_i), donate_argnums=(0,)))
+
+    def _build():
+        def _host_spill_update_dim(dst, strip, idx):
+            return jax.lax.dynamic_update_slice_in_dim(dst, strip, idx, axis=ax_i)
+
+        return jax.jit(_host_spill_update_dim, donate_argnums=(0,))
+
+    return _cached(_DYNAMIC_UPDATE_DIM_CACHE, ax_i, _build)
 
 
 def _alloc_single_dev_zeros(dev, shape: tuple[int, ...], dtype):
@@ -677,7 +704,14 @@ def _alloc_single_dev_zeros(dev, shape: tuple[int, ...], dtype):
     import jax.numpy as jnp
     from jax.sharding import SingleDeviceSharding
     j_dt, sh_t = jnp.dtype(dtype), tuple(int(s) for s in shape)
-    return _cached(_SINGLE_DEV_ZEROS_CACHE, (dev, sh_t, str(j_dt)), lambda: jax.jit(lambda: jnp.zeros(sh_t, dtype=j_dt), out_shardings=SingleDeviceSharding(dev)))()
+
+    def _build():
+        def _host_spill_single_dev_zeros():
+            return jnp.zeros(sh_t, dtype=j_dt)
+
+        return jax.jit(_host_spill_single_dev_zeros, out_shardings=SingleDeviceSharding(dev))
+
+    return _cached(_SINGLE_DEV_ZEROS_CACHE, (dev, sh_t, str(j_dt)), _build)()
 
 
 def _spill_shard_strip_chunked(data, *, strip_cap: int, min_axis: int = 0, dst=None):
@@ -2019,14 +2053,26 @@ def _stream_mesh_key(mesh) -> tuple:
 
 def _get_stream_restore_zeros_fn(mesh, shape_t: tuple[int, ...], j_dtype, sh):
     import jax, jax.numpy as jnp
-    return _cached(_STREAM_RESTORE_ZEROS_CACHE, (_stream_mesh_key(mesh), shape_t, str(j_dtype), sh.spec),
-                   lambda: jax.jit(lambda: jnp.zeros(shape_t, dtype=j_dtype), out_shardings=sh))
+
+    def _build():
+        def _host_spill_stream_zeros():
+            return jnp.zeros(shape_t, dtype=j_dtype)
+
+        return jax.jit(_host_spill_stream_zeros, out_shardings=sh)
+
+    return _cached(_STREAM_RESTORE_ZEROS_CACHE, (_stream_mesh_key(mesh), shape_t, str(j_dtype), sh.spec), _build)
 
 
 def _get_stream_restore_q_fn(mesh, sh):
     import jax
-    return _cached(_STREAM_RESTORE_UPDATE_CACHE, (_stream_mesh_key(mesh), sh.spec),
-                   lambda: jax.jit(lambda dst, sl, qi: jax.lax.dynamic_update_slice_in_dim(dst, sl, qi, axis=0), donate_argnums=(0,), out_shardings=sh))
+
+    def _build():
+        def _host_spill_stream_update_q(dst, sl, qi):
+            return jax.lax.dynamic_update_slice_in_dim(dst, sl, qi, axis=0)
+
+        return jax.jit(_host_spill_stream_update_q, donate_argnums=(0,), out_shardings=sh)
+
+    return _cached(_STREAM_RESTORE_UPDATE_CACHE, (_stream_mesh_key(mesh), sh.spec), _build)
 
 
 def _get_stream_restore_axes_fn(mesh, sh, *, ndim: int, axes: tuple[int, ...]):
@@ -2035,13 +2081,22 @@ def _get_stream_restore_axes_fn(mesh, sh, *, ndim: int, axes: tuple[int, ...]):
     from jax.sharding import PartitionSpec as _P
     spec_raw, nd, ax_t = tuple(sh.spec), int(ndim), tuple(int(a) for a in axes)
     spec_full, ax_pos = _P(*(spec_raw + (None,) * max(0, nd - len(spec_raw)))), {a: i for i, a in enumerate(ax_t)}
-    return _cached(
-        _STREAM_RESTORE_STRIP_CACHE, (_stream_mesh_key(mesh), spec_raw, nd, ax_t),
-        lambda: jax.jit(shard_map(
-            lambda dst, st, *offs: jax.lax.dynamic_update_slice(dst, st, tuple(offs[ax_pos[a]] if a in ax_pos else jnp.int32(0) for a in range(nd))),
-            mesh=mesh, in_specs=(spec_full, spec_full, *(_P() for _ in ax_t)), out_specs=spec_full, check_vma=False,
-        ), donate_argnums=(0,), out_shardings=sh),
-    )
+
+    def _build():
+        def _host_spill_stream_update_axes(dst, st, *offs):
+            starts = tuple(offs[ax_pos[a]] if a in ax_pos else jnp.int32(0) for a in range(nd))
+            return jax.lax.dynamic_update_slice(dst, st, starts)
+
+        return jax.jit(
+            shard_map(
+                _host_spill_stream_update_axes,
+                mesh=mesh, in_specs=(spec_full, spec_full, *(_P() for _ in ax_t)),
+                out_specs=spec_full, check_vma=False,
+            ),
+            donate_argnums=(0,), out_shardings=sh,
+        )
+
+    return _cached(_STREAM_RESTORE_STRIP_CACHE, (_stream_mesh_key(mesh), spec_raw, nd, ax_t), _build)
 
 
 def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: int): return _get_stream_restore_axes_fn(mesh, sh, ndim=ndim, axes=(int(q_axis), int(row_axis)))
@@ -2344,13 +2399,21 @@ def stream_q_host_row_slab_4d(spill: QHostSpill, slab_start: int, slab_rows: int
 @functools.lru_cache(maxsize=32)
 def _get_unmeshed_stream_zeros_fn(global_shape: tuple[int, ...], j_dtype, sharding_4d):
     import jax, jax.numpy as jnp
-    return jax.jit(lambda: jnp.zeros(global_shape, dtype=j_dtype), out_shardings=sharding_4d)
+
+    def _host_spill_unmeshed_zeros():
+        return jnp.zeros(global_shape, dtype=j_dtype)
+
+    return jax.jit(_host_spill_unmeshed_zeros, out_shardings=sharding_4d)
 
 
 @functools.lru_cache(maxsize=32)
 def _get_unmeshed_stream_upd_4d_fn(sharding_4d):
     import jax, jax.numpy as jnp
-    return jax.jit(lambda dst, st, qi, ri, ci: jax.lax.dynamic_update_slice(dst, st, (jnp.int32(0), qi, ri, ci)), donate_argnums=(0,), out_shardings=sharding_4d)
+
+    def _host_spill_unmeshed_update_4d(dst, st, qi, ri, ci):
+        return jax.lax.dynamic_update_slice(dst, st, (jnp.int32(0), qi, ri, ci))
+
+    return jax.jit(_host_spill_unmeshed_update_4d, donate_argnums=(0,), out_shardings=sharding_4d)
 
 
 def stream_q_host_subtile_4d(spill: QHostSpill, rs: int, S_mu: int, cs: int, S_nu: int, sharding_4d, *, consume: bool = False):

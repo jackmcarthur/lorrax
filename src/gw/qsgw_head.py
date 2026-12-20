@@ -411,6 +411,37 @@ class StaticGaugeHallTransaction:
                 "StaticGaugeHallTransaction sigma_H must be float64[3]")
 
 
+@lru_cache(maxsize=32)
+def _pad_head_v_program(pad_r: int, pad_c: int, out_sh=None):
+    """Cached 4D velocity-manifold zero-pad (eliminates eager ``jnp.pad`` micro-JITs)."""
+    pr, pc = int(pad_r), int(pad_c)
+
+    def _pad_head_v(arr):
+        return jnp.pad(arr, ((0, 0), (0, 0), (0, pr), (0, pc)))
+
+    return jax.jit(_pad_head_v) if out_sh is None else jax.jit(_pad_head_v, out_shardings=out_sh)
+
+
+@lru_cache(maxsize=32)
+def _pad_head_table_program(pad_c: int, out_sh=None):
+    """Cached 2D band-table zero-pad (eliminates eager ``jnp.pad`` micro-JITs)."""
+    pc = int(pad_c)
+
+    def _pad_head_table(arr):
+        return jnp.pad(arr, ((0, 0), (0, pc)))
+
+    return jax.jit(_pad_head_table) if out_sh is None else jax.jit(_pad_head_table, out_shardings=out_sh)
+
+
+@lru_cache(maxsize=1)
+def _zeros_like_head_table_program():
+    """Cached zero table matching input array (avoids eager ``jit_broadcast_in_dim``)."""
+    def _zeros_like_head_table(arr):
+        return jnp.zeros_like(arr)
+
+    return jax.jit(_zeros_like_head_table)
+
+
 def _pad_head_band_manifold(v, e, f, surface, *, mesh: Mesh, width: int | None = None,
                             place_tables: bool = False,
                             pad_v_to_width: bool = True):
@@ -450,16 +481,32 @@ def _pad_head_band_manifold(v, e, f, surface, *, mesh: Mesh, width: int | None =
         nc_carrier = padded_axis(nc, py, name="QSGW head col carrier").carrier
         pad_r = int(nr_carrier) - nr
         pad_c = int(nc_carrier) - nc
+    v_sh = NamedSharding(mesh, P(None, None, "x", "y"))
     if pad_r or pad_c:
-        v = jnp.pad(v, ((0, 0), (0, 0), (0, pad_r), (0, pad_c)))
-    v = device_put_process_local(v, NamedSharding(mesh, P(None, None, "x", "y")))
-    e, f, surface = (
-        (_host_or_device(a).pad(a, ((0, 0), (0, int(width) - int(a.shape[-1]))))
-         if int(width) > int(a.shape[-1]) else a)
-        for a in (e, f, surface))
-    if place_tables:
-        rep = NamedSharding(mesh, P(None, None))
-        e, f, surface = (device_put_process_local(a, rep) for a in (e, f, surface))
+        if isinstance(v, np.ndarray):
+            v = np.pad(v, ((0, 0), (0, 0), (0, pad_r), (0, pad_c)))
+            v = device_put_process_local(v, v_sh)
+        elif getattr(getattr(v, "sharding", None), "mesh", None) == mesh:
+            v = _pad_head_v_program(pad_r, pad_c, v_sh)(v)
+        else:
+            v = device_put_process_local(_pad_head_v_program(pad_r, pad_c)(v), v_sh)
+    else:
+        v = device_put_process_local(v, v_sh)
+    rep = NamedSharding(mesh, P(None, None))
+    padded_tables = []
+    for a in (e, f, surface):
+        pad_t = int(width) - int(a.shape[-1])
+        if pad_t > 0:
+            if isinstance(a, np.ndarray):
+                a = np.pad(a, ((0, 0), (0, pad_t)))
+            elif place_tables and getattr(getattr(a, "sharding", None), "mesh", None) == mesh:
+                a = _pad_head_table_program(pad_t, rep)(a)
+            else:
+                a = _pad_head_table_program(pad_t)(a)
+        if place_tables:
+            a = device_put_process_local(a, rep)
+        padded_tables.append(a)
+    e, f, surface = padded_tables
     return v, e, f, surface
 
 
@@ -5071,8 +5118,9 @@ def raw_hall_pseudovector_sharded(
     # Reuse the incumbent head manifold's one padding/sharding owner.  The
     # transpose is a view putting the replicated component axis first.
     vertex = jnp.transpose(gamma, (1, 0, 2, 3))
+    e_zero = np.zeros_like(e) if isinstance(e, np.ndarray) else _zeros_like_head_table_program()(e)
     vertex, e, f, _ = _pad_head_band_manifold(
-        vertex, e, f, jnp.zeros_like(e), mesh=mesh)
+        vertex, e, f, e_zero, mesh=mesh)
     cB_raw, unsafe = _raw_hall_kernel(
         mesh, nb_logical=int(nb_logical))(
             vertex,

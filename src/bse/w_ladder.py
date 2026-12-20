@@ -3148,6 +3148,21 @@ def dyson_close_q(
     return call.finish(operands, executable(*operands))
 
 
+def _dyson_close_local_floor_bytes(mesh, n: int, dtype, *, slope_mode: str) -> int:
+    """Zero-compile analytic lower bound on ``one_device`` ``dyson_close_tile`` bytes per rank."""
+    from distrib_la import local_lu_workspace, mesh_platform
+    ranks = max(1, int(mesh.size))
+    item = int(np.dtype(dtype).itemsize)
+    face_b = (int(n) * int(n) * item) // ranks
+    n_out = 1 if slope_mode == "none" else 2
+    cuda_lu_ws = (
+        int(local_lu_workspace(mesh, int(n), dtype))
+        if mesh_platform(mesh) == "CUDA"
+        else 0
+    )
+    return n_out * face_b + 2 * int(n) * int(n) * item + cuda_lu_ws
+
+
 def dyson_close_tile(
     T: jax.Array,
     V_q0: jax.Array,
@@ -3223,15 +3238,23 @@ def dyson_close_tile(
         held[linear.backend if label is None else label] = call, executable, price
         return price
 
-    price = build(linear)
-    routes = [(linear.backend, price)]
     if linear.backend == "one_device":
         def backup():
             backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
             return build(plan("solve_lu", mesh, backend=backend, n=n, batched_route="auto"),
                          label="distributed face")
-        routes = ([("distributed face", backup())] if price.bytes() > room else
-                  [(linear.backend, price), ("distributed face", backup)])
+        if (
+            int(mesh.size) > 1
+            and _dyson_close_local_floor_bytes(mesh, n, T.dtype, slope_mode=slope_mode) > room
+        ):
+            routes = [("distributed face", backup())]
+        else:
+            price = build(linear)
+            routes = ([("distributed face", backup())] if price.bytes() > room else
+                      [(linear.backend, price), ("distributed face", backup)])
+    else:
+        price = build(linear)
+        routes = [(linear.backend, price)]
     chosen = memory.admit("BSE ring-lift close", routes, room)
     call, executable, price = held[chosen]
     memory.book(memory.priced(price.bytes(), "compiled ring-lift close and native workspace",

@@ -88,8 +88,8 @@ non-square `P` refuses in `common.collectives.resolve_mesh`). Never materialize 
     coverage) live in [`QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes).
 - **Vendor Boundary & Refusals:** Seal `jax._src.*` hooks and CUDA/ROCm quirks inside `lxkit`, `distrib_la`, `ffi`,
   and `common.jax_compile_cache` (detect legs via `device_vendor`, never `platform == "cuda"`). Fail closed with
-  `GATE <id>` (`got:`/`want:`/`why:` + fix), print `HEALTH` (`gw.production_report`), NaN-poison both `W` and `Q` on
-  `info != 0`, and never ship silent $0.1\times$ fallbacks.
+  `GATE <id>` (`got:`/`want:`/`why:` + fix), print `RUNTIME HEALTH` (`common.runtime_health`, emitted on every
+  `ProductionReport` driver), NaN-poison both `W` and `Q` on `info != 0`, and never ship silent $0.1\times$ fallbacks.
 - **FFTs, Layers & Renaming:** Route $k$-convolutions through `ffi.fft` ([`kconv.md#router`](docs/architecture/kconv.md#router))
   and spatial transforms through `LocalFourierPlan`/`SphereBoxPlan`/`common.fft_helpers` (never raw `jnp.fft.*`); keep
   `k`/`q` as flat leading axes. Imports run downhill L1 → L2 → L3 ([`layers.md`](docs/architecture/layers.md); services
@@ -107,3 +107,23 @@ non-square `P` refuses in `common.collectives.resolve_mesh`). Never materialize 
   `distrib_la`/`lxkit.memory`/`SlabIO`/tiling/cache changes or pre-release; never blindly re-baseline over a regression.
 - **Pre-commit:** pass `tools/release_check.sh` (plus `P = 4` `tests/hsuite` for driver/physics edits) and cite the
   evidence path ([`docs/contributing.md#the-test-suite`](docs/contributing.md#the-test-suite)).
+
+## 5. Code Standards Audit Protocol (4-Gate Review)
+
+When asked for a **code standards audit** (or before shipping any nontrivial branch), execute all 4 gates in order:
+
+1. **Mechanical Gate (CPU, 0 ratchet loosenings):** run `bash tools/release_check.sh` (all 33 AST lints, exact
+   bidirectional ratchets, `pyflakes`, `input_reference` drift), `pytest tests/unit/test_unit_planner_monotonicity_and_parity.py`,
+   and `pytest tests/stress -m stress_cpu` (enforcing `< 8s` 7-regime planner latency). Never loosen a ratchet or
+   re-baseline over a regression without fixing root cause.
+2. **Diff & Complexity Smell Check (`git diff origin/main..HEAD`):** flag any new env knob, duplicate planner/scratch/I/O
+   helper, dynamic `if room < X` branching inside an inner loop, unintended `src/ffi/cpp/` churn, or bloated net LOC.
+3. **Fresh Read-Only Adversarial Critic:** spawn an independent read-only review pass over the full diff targeting:
+   (a) rank-asymmetric branches or rank-0 writes before collectives (`agree_io_error`, `all_ranks_agree`, `rank0_transaction`),
+   (b) `vmap`/`fori_loop` over `lax.cond` (verify lowered HLO, not just Python source),
+   (c) unbucketed `@lru_cache` keys, raw `id()` keys, or compile-cardinality spikes, and
+   (d) analytical (`memory_plan.py`/`stage_inventory.py`) vs runtime (`choose_*`) drift.
+   Classify findings strictly as **P0 / P1 / P2** and fix all P0/P1 before sign-off.
+4. **Live GPU `RUNTIME HEALTH` Receipt (for GPU/physics/I/O/tiling edits):** inspect `RUNTIME HEALTH` across **all rank
+   logs** (`demotions: 0`, `0 fallbacks`, HBM `<= 1.02 * budget` matching `MEMORY PLAN`, no cold/warm compile-count jump,
+   `HEALTH OK`) plus `tests/stress -m stress_gpu` (`0.00 M` HBM leak, `0` extra compiles).

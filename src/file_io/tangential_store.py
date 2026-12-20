@@ -3949,11 +3949,19 @@ def _bank_layout(partition_spec):
             f"(batch layout); got {partition_spec}")
 
 
+def _swap_face_to_batch_4d(move, a):
+    return jnp.swapaxes(move(jnp.swapaxes(a, 0, 1)), 0, 1)
+
+
 @lru_cache(maxsize=None)
 def _bank_face_to_batch_4d(mesh):
     from common.staged_reshard import face_to_batch_reshard
     move = face_to_batch_reshard(mesh, lead=1)
-    return jax.jit(lambda a: jnp.swapaxes(move(jnp.swapaxes(a, 0, 1)), 0, 1))
+
+    def _bank_face_to_batch_4d_fn(a):
+        return _swap_face_to_batch_4d(move, a)
+
+    return jax.jit(_bank_face_to_batch_4d_fn)
 
 
 def _to_batch_layout(mesh, value):
@@ -3986,9 +3994,17 @@ def _reorder_to_batch(mesh, ndim):
     from common.staged_reshard import face_to_batch_reshard
     if ndim == 3:
         move = face_to_batch_reshard(mesh)
-        return jax.jit(lambda v, idx: move(jnp.take(v, idx, axis=0)))
+
+        def _bank_reorder_to_batch_3d(v, idx):
+            return move(jnp.take(v, idx, axis=0))
+
+        return jax.jit(_bank_reorder_to_batch_3d)
     move = face_to_batch_reshard(mesh, lead=1)
-    return jax.jit(lambda v, idx: jnp.swapaxes(move(jnp.swapaxes(jnp.take(v, idx, axis=0), 0, 1)), 0, 1))
+
+    def _bank_reorder_to_batch_4d(v, idx):
+        return _swap_face_to_batch_4d(move, jnp.take(v, idx, axis=0))
+
+    return jax.jit(_bank_reorder_to_batch_4d)
 
 
 @lru_cache(maxsize=None)

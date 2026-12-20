@@ -2532,6 +2532,46 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     return tuple(max(p[i] for p in phases) for i in (0, 1))
 
 
+def _dyson_phase_lower_bound(roots, held_roots, mesh_xy, *, nq, n, extra=(), mirrored=False) -> tuple[int, int]:
+    """Zero-compile analytic lower bound ``(resident_lb, 0)`` on :func:`_dyson_phase`.
+
+    Never compiles XLA executables and never queries ``response_dense_workspace(..., layout="local")``.
+    """
+    from .v_source import is_v_source
+    if is_v_source(roots) and not roots.is_resident:
+        face_b = 16 * int(n) * int(n) // max(1, int(mesh_xy.size))
+        return (0, 3 * face_b)
+    sharding = getattr(roots, "sharding", None)
+    if sharding is None or not hasattr(roots, "shape"):
+        return (0, 0)
+    if int(roots.shape[0]) != int(nq):
+        raise ValueError(f"Dyson phase roots have {roots.shape[0]} rows, expected {nq}")
+    ranks = max(1, int(mesh_xy.size))
+    held = 16 * int(nq) * int(n) * int(n) // ranks
+
+    def _per_rank_bytes(arr, default_bytes: int) -> int:
+        if arr is None:
+            return default_bytes
+        sh = getattr(arr, "sharding", None)
+        shape = getattr(arr, "shape", None)
+        dtype = getattr(arr, "dtype", None)
+        if shape is None or dtype is None:
+            return default_bytes
+        item = int(np.dtype(dtype).itemsize)
+        if sh is not None and hasattr(sh, "shard_shape"):
+            return int(np.prod(sh.shard_shape(shape), dtype=np.int64)) * item
+        return int(np.prod(shape, dtype=np.int64)) * item // ranks
+
+    root_b = min(_per_rank_bytes(roots, held), _per_rank_bytes(held_roots, held))
+    extra_args = sum(_per_rank_bytes(x, 0) for x in extra)
+    if mirrored:
+        from runtime.tiles import TILE_BYTES
+        extra_bytes = 2 * held + min(int(TILE_BYTES), 2 * MIRROR_TILE_STACKS * held)
+    else:
+        extra_bytes = 0
+    return (root_b + 2 * held + extra_args + extra_bytes, 0)
+
+
 def _drop_held_from_groups(groups_in, skip_ids):
     """Return quadrature groups with omitted held sample IDs removed (non-mutating)."""
     if not skip_ids:
@@ -3002,22 +3042,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         def device_groups(*, require_all: bool = False):
             nonlocal selection, selection_resident, selection_workspace, line_layout
             ledger.live_stages = dyson_ambient
-            if p1 > p0 and selection is None:
-                selection, selection_resident, selection_workspace, line_layout = _admit_line_selection(
-                    len(qids), carry_per_sample)
-            sel_res, sel_ws = (0, 0) if selection is None else (selection_resident, selection_workspace)
             if root_holder.roots_staged:
-                d_phase = (0, 3 * face_bytes)
+                r_abs = h_abs = None
                 coulomb_phase = (0, 0)
+                d_lb = (0, 3 * face_bytes)
             else:
                 r_abs, h_abs = root_holder.abstract_dyson_roots()
-                d_phase = _dyson_phase(
-                    dyson, solve_slope, r_abs, h_abs, mesh_xy, receipt["algebra"]["execution"],
-                    nq=len(qids), n=n, extra=() if vertex is None else (contact,),
-                    mirrored=mirror is not None, pair_layout=line_layout,
-                    ordered_pair=_ordered_pair_ok, pref=receipt["algebra"]["prefactor"],
-                    has_dense=_has_dense_samples,
-                )
                 if vertex is not None:
                     coulomb_phase = (0, 0)
                 else:
@@ -3033,6 +3063,52 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             + 4 * face_bytes
                         )
                     coulomb_phase = (len(qids) * face_bytes, _coul_ws)
+                d_lb = _dyson_phase_lower_bound(
+                    r_abs, h_abs, mesh_xy,
+                    nq=len(qids), n=n,
+                    extra=() if vertex is None else (contact,),
+                    mirrored=mirror is not None,
+                )
+
+            def _pre_over_room(sel_r: int, sel_w: int):
+                chosen_lb = max(
+                    (coulomb_phase, (sel_r + d_lb[0], d_lb[1]), (sel_r, sel_w)),
+                    key=lambda rw: int(rw[0]) + int(rw[1]),
+                )
+                lb_fixed = max(int(scratch), int(chosen_lb[0]) + int(chosen_lb[1]))
+                neg_lb, dev_room_pre = agreed_chunks(
+                    -lb_fixed, int(ledger.room_bytes_per_rank(dyson_ambient)),
+                )
+                if plan_cap * carry_per_sample + (-neg_lb) > dev_room_pre:
+                    return None, 0, int(device_budget_bytes()) - dev_room_pre, dev_room_pre
+                return None
+
+            if require_all:
+                sel_res_pre, sel_ws_pre = (
+                    (0, 0) if selection is None else (selection_resident, selection_workspace)
+                )
+                early = _pre_over_room(sel_res_pre, sel_ws_pre)
+                if early is not None:
+                    return early
+            need_line_sel = bool(p1 > p0 and selection is None)
+            if need_line_sel:
+                selection, selection_resident, selection_workspace, line_layout = _admit_line_selection(
+                    len(qids), carry_per_sample)
+            sel_res, sel_ws = (0, 0) if selection is None else (selection_resident, selection_workspace)
+            if require_all and need_line_sel:
+                early = _pre_over_room(sel_res, sel_ws)
+                if early is not None:
+                    return early
+            if root_holder.roots_staged:
+                d_phase = (0, 3 * face_bytes)
+            else:
+                d_phase = _dyson_phase(
+                    dyson, solve_slope, r_abs, h_abs, mesh_xy, receipt["algebra"]["execution"],
+                    nq=len(qids), n=n, extra=() if vertex is None else (contact,),
+                    mirrored=mirror is not None, pair_layout=line_layout,
+                    ordered_pair=_ordered_pair_ok, pref=receipt["algebra"]["prefactor"],
+                    has_dense=_has_dense_samples,
+                )
             # Downstream phases beside a device-resident carry bank run sequentially:
             #   (1) coulomb_sqrt (before line panels exist): coulomb_phase
             #   (2) sample_dyson (beside retained line panels): (sel_res + d_phase[0], d_phase[1])

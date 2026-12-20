@@ -1604,6 +1604,8 @@ def c_q_from_psi_sm(
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
     req_w = int(meta.get('requested_width', meta['width']))
     tables_dev = _cct_plan_tables_device(plan, req_w, ns, mesh_xy, right_plan=r_plan)
+    from ffi import fft as _ffi_fft
+    _ffi_fft.wait_prewarm_ready()
     if not stream_tile:
         return executable(*args, tables_dev)
 
@@ -2071,6 +2073,52 @@ def _is_accel_mesh(mesh_xy) -> bool:
     return any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
 
 
+def _charge_factor_round_floor_bytes(
+    mesh_xy, nq: int, n: int, dtype, eff_r: int, share: int,
+) -> int:
+    """Zero-compile analytic lower bound on resident route-(c) ``price(r, 'first')`` bytes/rank."""
+    from distrib_la import local_eigh_workspace
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    mat_bytes = int(n) * int(n) * item
+    slice_bytes = mat_bytes // p_size
+    qm_bytes = int(nq) * slice_bytes
+    if p_size > 1:
+        active_mats = (
+            int(share) if int(eff_r) == 1
+            else (max(1, 2 * (int(share) // 2)) if int(share) >= 2 else 1)
+        )
+    else:
+        active_mats = 0
+    local_ws = int(local_eigh_workspace(mesh_xy, int(share), int(n), dtype, batched=True))
+    return qm_bytes + active_mats * mat_bytes + local_ws
+
+
+def _charge_factor_batched_spill_floor_bytes(mesh_xy, try_bq: int, n: int, dtype) -> int:
+    """Zero-compile analytic lower bound on batched host-spill ``try_bq`` local-batch bytes/rank."""
+    from distrib_la import local_eigh_workspace
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    mat_bytes = int(n) * int(n) * item
+    slice_bytes = mat_bytes // p_size
+    share_b = -(-int(try_bq) // p_size)
+    ws_c = int(local_eigh_workspace(mesh_xy, share_b, int(n), dtype, batched=True))
+    return 2 * int(try_bq) * slice_bytes + (share_b * mat_bytes if p_size > 1 else 0) + ws_c
+
+
+def _charge_factor_whole_floor_bytes(eig_w, mesh_xy, n: int, dtype) -> int:
+    """Zero-compile analytic lower bound on 1-q distributed ``price(None, 'whole')`` bytes/rank."""
+    from lxkit import memory
+    p_size = max(1, int(mesh_xy.size))
+    item = int(np.dtype(dtype).itemsize)
+    slice_bytes = (int(n) * int(n) * item) // p_size
+    native_whole = int(_charge_factor_workspace(
+        eig_w, (1, int(n), int(n)), dtype, first=False, force_distributed=True,
+    ))
+    ctx_b = int(memory.contexts().at(p_size)) if p_size > 1 else 0
+    return 2 * slice_bytes + native_whole + ctx_b
+
+
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                      consume: bool = False, _force_1q_host_spill: bool = False,
                      return_q_host_spill: bool = False,
@@ -2220,6 +2268,10 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
             if rt_b.route != ROUTE_BATCH_RESHARD:
                 continue
+            if _charge_factor_batched_spill_floor_bytes(
+                mesh_xy, int(try_bq), n, c_dtype,
+            ) > int(eff_room_bytes):
+                continue
             chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
             eig_c, prog_c, get_phase_c = _charge_factor_program(
                 chunk_abs, mesh_xy, n_log, float(rcond), eff_room_bytes, None,
@@ -2285,8 +2337,22 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             ) >= max(2, p_size)
         )
         batched_hit_box: list = []
+        if route0 is not None and route0.route == ROUTE_BATCH_RESHARD:
+            kept_candidates = []
+            for r in candidates:
+                eff_r = route0.rounds if r is None else int(r)
+                share = (
+                    route0.per_rank if r is None
+                    else eigh_rounds(nq, p_size, eff_r)[0][1]
+                )
+                if _charge_factor_round_floor_bytes(
+                    mesh_xy, nq, n, c_dtype, eff_r, share,
+                ) <= agreed_room:
+                    kept_candidates.append(r)
+        else:
+            kept_candidates = candidates
         admit_routes = [
-            (names[r], lambda r=r: price(r, 'first')) for r in candidates
+            (names[r], lambda r=r: price(r, 'first')) for r in kept_candidates
         ]
         # Offer P-q local-batch host spill (0 B distributed vendor context) BEFORE
         # whole-mesh cuSOLVERMp so tight-budget small/medium matrices never burn 3.6 GB
@@ -2316,7 +2382,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                     whole=0,
                 )
             admit_routes.append(('batched host spill', _price_batched_spill))
-        admit_routes.append(('whole', lambda: price(None, 'whole')))
+        include_whole = True
+        if can_1q_spill and spill_1q_phase == 'first':
+            eig_w = (eig0 if not prefer_local_batch
+                     else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
+            if _charge_factor_whole_floor_bytes(eig_w, mesh_xy, n, c_dtype) > agreed_room:
+                include_whole = False
+        if include_whole:
+            admit_routes.append(('whole', lambda: price(None, 'whole')))
         if can_1q_spill:
             def _price_1q_spill():
                 p1 = price(None, spill_1q_phase)

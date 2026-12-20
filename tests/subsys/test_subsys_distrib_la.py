@@ -4030,7 +4030,7 @@ def test_w18_pack_round_single_place_compile_and_parity(mesh2x2, monkeypatch):
         tl._pack_round_finish.cache_clear()
         tl._pad_columns.cache_clear()
 
-        widths = [4, 8, 12] * (2 if ordered else 1)
+        widths = [ce(2), ce(6), ce(10)] * (2 if ordered else 1)
         nodes = [0.5 + 0.3j, 1.0 + 0.3j, 0.0 + 1.2j]
         if ordered:
             nodes = nodes + [-z for z in nodes]

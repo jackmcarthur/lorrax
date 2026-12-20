@@ -67,7 +67,12 @@ def _sharded_jit(fn, mesh, in_specs, out_spec: P, *, donate: tuple[int, ...] = (
 
 @lru_cache(maxsize=64)
 def _slice_q_program(mesh, spec: P, width: int):
-    return _sharded_jit(lambda a, q0, _w=int(width): jax.lax.dynamic_slice_in_dim(a, q0, _w, axis=0), mesh, (spec, P()), spec)
+    w_i = int(width)
+
+    def _slice_q(a, q0):
+        return jax.lax.dynamic_slice_in_dim(a, q0, w_i, axis=0)
+
+    return _sharded_jit(_slice_q, mesh, (spec, P()), spec)
 
 def slice_q_span(arr, q0: int, width: int, mesh_xy=None):
     """Cached zero-comm axis-0 slice ``arr[q0:q0 + width]`` on 3D/4D/replicated arrays."""
@@ -76,7 +81,10 @@ def slice_q_span(arr, q0: int, width: int, mesh_xy=None):
 
 @lru_cache(maxsize=32)
 def _update_q_program(mesh, spec: P):
-    return _sharded_jit(lambda a, sl, q0: jax.lax.dynamic_update_slice_in_dim(a, sl, q0, axis=0), mesh, (spec, spec, P()), spec, donate=(0,))
+    def _update_q(a, sl, q0):
+        return jax.lax.dynamic_update_slice_in_dim(a, sl, q0, axis=0)
+
+    return _sharded_jit(_update_q, mesh, (spec, spec, P()), spec, donate=(0,))
 
 def update_q_span(arr, slice_q, q0: int, mesh_xy=None):
     """Cached donated in-place axis-0 update ``arr[q0:q0 + w] = slice_q``."""
@@ -84,7 +92,11 @@ def update_q_span(arr, slice_q, q0: int, mesh_xy=None):
     return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q0_i, axis=0) if mesh is None else _update_q_program(mesh, _spec_for_array(arr, mesh))(arr, slice_q, _rep_dev(mesh, np.int32(q0_i)))
 
 @lru_cache(maxsize=32)
-def _copy_q_program(mesh, spec: P): return _sharded_jit(lambda a: jnp.copy(a), mesh, spec, spec)
+def _copy_q_program(mesh, spec: P):
+    def _copy_q(a):
+        return jnp.copy(a)
+
+    return _sharded_jit(_copy_q, mesh, spec, spec)
 
 def copy_q_array(arr, mesh_xy=None):
     """Cached zero-comm sharded copy of an array along its current sharding."""
@@ -96,7 +108,11 @@ def _pad_q_program(mesh, spec: P, pad_n: int, mode: str):
     if mode not in ("zero", "edge"):
         raise ValueError(f"pad_q_array: unsupported mode {mode!r}; expected 'zero' or 'edge'")
     p_i, pad_mode = int(pad_n), ("constant" if mode == "zero" else "edge")
-    return _sharded_jit(lambda a: jnp.pad(a, ((0, p_i),) + ((0, 0),) * (a.ndim - 1), mode=pad_mode), mesh, spec, spec)
+
+    def _pad_q(a):
+        return jnp.pad(a, ((0, p_i),) + ((0, 0),) * (a.ndim - 1), mode=pad_mode)
+
+    return _sharded_jit(_pad_q, mesh, spec, spec)
 
 def pad_q_array(arr, target_b: int, mesh_xy=None, *, mode: str = "zero"):
     """Cached zero-comm axis-0 padding of ``arr`` to ``target_b`` (``'zero'`` or ``'edge'``)."""
@@ -110,7 +126,11 @@ def pad_q_array(arr, target_b: int, mesh_xy=None, *, mode: str = "zero"):
 @lru_cache(maxsize=64)
 def _concat_q_program(mesh, spec: P, n_parts: int):
     del n_parts
-    return _sharded_jit(lambda *parts: jnp.concatenate(parts, axis=0), mesh, spec, spec)
+
+    def _concat_q(*parts):
+        return jnp.concatenate(parts, axis=0)
+
+    return _sharded_jit(_concat_q, mesh, spec, spec)
 
 def concat_q_arrays(parts, mesh_xy=None, *, release_parts: bool = False):
     """Cached sharded axis-0 concatenation (fan-in bounded to <= 16 args)."""
@@ -139,7 +159,11 @@ def concat_q_arrays(parts, mesh_xy=None, *, release_parts: bool = False):
     return cur[0]
 
 @lru_cache(maxsize=64)
-def _take_q_rows_program(mesh, spec: P): return _sharded_jit(lambda a, idx: jnp.take(a, idx, axis=0), mesh, (spec, P()), spec)
+def _take_q_rows_program(mesh, spec: P):
+    def _take_q_rows(a, idx):
+        return jnp.take(a, idx, axis=0)
+
+    return _sharded_jit(_take_q_rows, mesh, (spec, P()), spec)
 
 def take_q_rows(arr, rows: Sequence[int], mesh_xy=None):
     """Cached zero-comm axis-0 row selection ``arr[rows]``."""
@@ -156,8 +180,11 @@ def _slice_subtile_program(mesh, in_spec: P, out_spec: P, s_mu: int, s_nu: int, 
     def _crop(a, r0, c0):
         a = jax.lax.dynamic_slice_in_dim(jax.lax.dynamic_slice_in_dim(a, r0, sm_i, axis=a.ndim - 2), c0, sn_i, axis=a.ndim - 1)
         return a[None, ...] if expand_lead else a
-    return (_sharded_jit(lambda a, r0, c0, idx: _crop(jnp.take(a, idx, axis=0), r0, c0), mesh, (in_spec, P(), P(), P()), out_spec)
-            if has_rows else _sharded_jit(_crop, mesh, (in_spec, P(), P()), out_spec))
+    if has_rows:
+        def _crop_with_rows(a, r0, c0, idx):
+            return _crop(jnp.take(a, idx, axis=0), r0, c0)
+        return _sharded_jit(_crop_with_rows, mesh, (in_spec, P(), P(), P()), out_spec)
+    return _sharded_jit(_crop, mesh, (in_spec, P(), P()), out_spec)
 
 def _check_intervals(checks: Sequence[tuple[int, int, int, str]], label: str) -> None:
     for lo, hi, lim, nm in checks:
@@ -187,11 +214,12 @@ def slice_subtile(arr, r0: int, s_mu: int, c0: int, s_nu: int, sharding_out=None
 @lru_cache(maxsize=64)
 def _update_subtile_program(mesh, spec: P, ndim: int, rlo: int, rhi: int, clo: int, chi: int):
     rlo_i, rhi_i, clo_i, chi_i = int(rlo), int(rhi), int(clo), int(chi)
-    return _sharded_jit(
-        lambda arr, sub, q0, dr0, dc0: jax.lax.dynamic_update_slice(
-            arr, sub[..., rlo_i:rhi_i, clo_i:chi_i], (q0, dr0, dc0) if ndim == 3 else (q0,) + (jnp.int32(0),) * (ndim - 3) + (dr0, dc0),
-        ), mesh, (spec, spec, P(), P(), P()), spec, donate=(0,),
-    )
+
+    def _update_subtile(arr, sub, q0, dr0, dc0):
+        starts = (q0, dr0, dc0) if ndim == 3 else (q0,) + (jnp.int32(0),) * (ndim - 3) + (dr0, dc0)
+        return jax.lax.dynamic_update_slice(arr, sub[..., rlo_i:rhi_i, clo_i:chi_i], starts)
+
+    return _sharded_jit(_update_subtile, mesh, (spec, spec, P(), P(), P()), spec, donate=(0,))
 
 def _validate_put_subtile(dst_shape: tuple[int, ...], dst_sh, sub_arr, q0: int, r0: int, c0: int, rlo: int, rhi, clo: int, chi, label: str):
     q0_i, r0_i, c0_i, ndim, nq_sub = int(q0), int(r0), int(c0), len(dst_shape), int(sub_arr.shape[0])
@@ -223,7 +251,15 @@ def update_subtile(arr, sub_arr, q0: int, r0: int, c0: int, *, rlo: int = 0, rhi
 
 @lru_cache(maxsize=64)
 def _axis0_reshape_program(mesh, in_spec: P, out_spec: P, expand: bool):
-    return _sharded_jit((lambda a: a[None, ...]) if expand else (lambda a: a[0]), mesh, in_spec, out_spec, donate=(0,))
+    if expand:
+        def _expand_axis0(a):
+            return a[None, ...]
+        return _sharded_jit(_expand_axis0, mesh, in_spec, out_spec, donate=(0,))
+
+    def _squeeze_axis0(a):
+        return a[0]
+
+    return _sharded_jit(_squeeze_axis0, mesh, in_spec, out_spec, donate=(0,))
 
 def _reshape_lead_axis0(arr, sharding_out, *, expand: bool):
     mesh = _resolve_mesh(sharding_out, _resolve_mesh(getattr(arr, "sharding", None)))

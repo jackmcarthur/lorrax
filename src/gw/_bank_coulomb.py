@@ -652,6 +652,43 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
     return kernel
 
 
+def _coulomb_local_floor_bytes(proposed, batch: int, n: int, dtype, mesh_xy) -> int:
+    """Zero-compile analytic lower bound on ``"local"`` Coulomb root program bytes/rank.
+
+    Never calls ``response_dense_workspace(..., layout="local")`` (which compiles
+    a local batched GEMM on CUDA).
+    """
+    from distrib_la import ROUTE_BATCH_RESHARD, local_eigh_workspace, mesh_platform
+    from lxkit import memory
+    ranks = max(1, int(mesh_xy.size))
+    dt = np.dtype(dtype)
+    item = int(dt.itemsize)
+    mat_bytes = int(n) * int(n) * item
+    face_bytes = mat_bytes // ranks
+    b = int(batch)
+    local_b = -(-b // ranks)
+    if isinstance(proposed, _LocalCoulombProgram):
+        return 2 * b * face_bytes + 2 * local_b * mat_bytes
+    eig_plan = getattr(proposed, "eigh_plan", None)
+    uses_batch_reshard = (
+        eig_plan is not None
+        and getattr(eig_plan, "batched_route", None) == ROUTE_BATCH_RESHARD
+    )
+    uses_distributed_ctx = (
+        eig_plan is None or (
+            getattr(eig_plan, "backend", None) not in ("native", "native2d", "one_device")
+            and not uses_batch_reshard
+        )
+    )
+    eigh_ws_lb = (
+        int(local_eigh_workspace(mesh_xy, local_b, int(n), dt, batched=True))
+        if (mesh_platform(mesh_xy) == "CUDA" and uses_batch_reshard)
+        else 0
+    )
+    ctx_lb = int(memory.contexts().at(ranks)) if (ranks > 1 and uses_distributed_ctx) else 0
+    return 2 * b * face_bytes + max(b * face_bytes, mat_bytes) + eigh_ws_lb + ctx_lb
+
+
 def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout, room=None):
     """Admit the complete root program before running a whole-parent route."""
     from dataclasses import replace
@@ -692,6 +729,13 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout, roo
 
     candidates = (proposed_layout,) if proposed_layout != "local" else ("local", "distributed")
     admit_room = memory.room() if room is None else max(0, int(room))
+    if (
+        len(candidates) > 1
+        and candidates[0] == "local"
+        and ranks > 1
+        and _coulomb_local_floor_bytes(proposed, batch, n, values.dtype, mesh_xy) > admit_room
+    ):
+        candidates = ("distributed",)
     chosen = memory.admit("Coulomb root program",
         [(candidate, lambda candidate=candidate: price(candidate)) for candidate in candidates],
         admit_room)
@@ -1484,8 +1528,16 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
             layout = "local"
     coul_alg_fn = _rb_attr("_coulomb_algebra", _coulomb_algebra)
     compiled_fn = _rb_attr("_compiled")
-    compiled_fn(coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=n_q),
-                (_packed_v(mesh_xy, n_q, basis.n_packed),), ahead=True)
+    kernel = coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=n_q)
+    if (
+        getattr(kernel, "dense_layout", layout) == "local"
+        and int(mesh_xy.size) > 1
+        and _coulomb_local_floor_bytes(
+            kernel, n_q, basis.n_packed, np.complex128, mesh_xy,
+        ) > max(0, int(room))
+    ):
+        kernel = coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, "distributed", room, nb=n_q)
+    compiled_fn(kernel, (_packed_v(mesh_xy, n_q, basis.n_packed),), ahead=True)
 
 
 def _coulomb_roots(
@@ -1511,6 +1563,14 @@ def _coulomb_roots(
         room_bytes=room_bytes,
     )
     kernel = coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=shape[0])
+    if (
+        getattr(kernel, "dense_layout", layout) == "local"
+        and int(mesh_xy.size) > 1
+        and _coulomb_local_floor_bytes(
+            kernel, shape[0], basis.n_packed, np.complex128, mesh_xy,
+        ) > max(0, int(room))
+    ):
+        kernel = coul_alg_fn(mesh_xy, basis.n_packed, basis.n_logical, "distributed", room, nb=shape[0])
     compiled_fn(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed),), ahead=True)
     if resource.get("path") is None:
         from .v_source import VSource

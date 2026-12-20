@@ -29,6 +29,7 @@ from common.collectives import (
     device_put_process_local,
     device_put_process_local_cached,
     to_transpose_partner,
+    warm_mesh_cliques,
 )
 from runtime.padding import (authenticate_axis, authenticate_padded_axis,
     mesh_divisor, pad_to_axis, padded_axis, padded_mu_axis, padded_mu_extent)
@@ -7239,10 +7240,40 @@ def validate_kin_ion_against_run(
 def _slice_band_submatrix_fn(mesh: Mesh, out_spec: P, nb: int):
 	"""Trim padded ``(nk, nb_pad_x, nb_pad_y)`` to ``(nk, nb, nb)`` on ``out_spec``."""
 	out_sh = NamedSharding(mesh, out_spec)
+	nb_i = int(nb)
+	names = tuple(mesh.axis_names)
+	if (
+		out_spec == P(("x", "y"), None, None)
+		and "x" in names
+		and "y" in names
+		and names[-1] == "y"
+	):
+		from jax import shard_map
+		px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+		in_spec = P(None, "x", "y")
+
+		def _staged_trim(x):
+			if px > 1:
+				x = jax.lax.all_to_all(x, "x", split_axis=0, concat_axis=1, tiled=True)
+			if py > 1:
+				x = jax.lax.all_to_all(x, "y", split_axis=0, concat_axis=2, tiled=True)
+			return x[:, :nb_i, :nb_i]
+
+		return jax.jit(
+			shard_map(
+				_staged_trim,
+				mesh=mesh,
+				in_specs=(in_spec,),
+				out_specs=out_spec,
+				check_vma=False,
+			),
+			in_shardings=NamedSharding(mesh, in_spec),
+			out_shardings=out_sh,
+		)
 
 	@functools.partial(jax.jit, out_shardings=out_sh)
 	def _trim(x):
-		return x[:, :nb, :nb]
+		return x[:, :nb_i, :nb_i]
 
 	return _trim
 
@@ -7350,6 +7381,8 @@ def _load_matrix_submatrix(
 	arr = _unfold_if_ibz(arr, star)
 	if has_xy and (nb_pad_x != nb or nb_pad_y != nb):
 		out_spec = _best_submatrix_spec(int(arr.shape[0]), nb, mesh)
+		if out_spec == P(("x", "y"), None, None):
+			warm_mesh_cliques(mesh)
 		arr = _slice_band_submatrix_fn(mesh, out_spec, nb)(arr)
 	return arr
 

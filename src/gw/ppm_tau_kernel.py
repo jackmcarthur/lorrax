@@ -177,6 +177,32 @@ def _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mes
         jnp.minimum(n_live, jnp.int32(2)), (_zero_live, _one_live, _many_live), accs)
 
 
+#: Thresholds above which hoisting standalone Mode-9 W-IFFT across brackets
+#: beats the ~12 s cold NVRTC tax of compiling a second Mode-7 + Mode-9 cubin.
+_SHARE_W_FFT_MIN_NK = 256
+_SHARE_W_FFT_MIN_BR = 3
+
+
+def _should_share_w_fft(
+    nk: int,
+    n_br: int,
+    *,
+    static: bool = False,
+) -> bool:
+    """True iff hoisting Mode-9 W-IFFT across brackets beats the ~12 s cold NVRTC tax.
+
+    Pure in ``(nk, n_br, static)`` so every planner (``choose_sigma_3axis_plan``,
+    ``choose_sigma_subtile_plan``, ``sigma_row_plan``) and runtime
+    ``_sigma_subtile_kernel`` make the exact same decision; when ``True``, the
+    planners explicitly budget ``+16 * nk * nu`` per row for ``W_R``.
+    """
+    return (
+        not bool(static)
+        and int(n_br) >= _SHARE_W_FFT_MIN_BR
+        and int(nk) >= _SHARE_W_FFT_MIN_NK
+    )
+
+
 def _sigma_row_bytes(*, nk, n_parent, n_w, nb, nb_sig, ns, nu, partner, static, fused_w=False):
     """One local row's live set: the parent Green and its partner, mode 7's
     output, W_prep (zero when fused Mode 9->7 runs), the pass's slices of W and
@@ -491,7 +517,7 @@ def choose_sigma_3axis_plan(
 
     kgrid_t = tuple(int(v) for v in kgrid)
     eff_partner = (0 if static else 1) if partner is None else int(partner)
-    eff_fused_w = bool(fused_w) and not (int(n_br) > 1 and not bool(static))
+    eff_fused_w = bool(fused_w) and not _should_share_w_fft(nk, n_br, static=bool(static))
     if scratch_fn is None:
         _scr = lambda pairs: float(klead_unfold_scratch_bytes(
             kgrid_t, int(ns), max(1, int(pairs)), fused_w=bool(eff_fused_w)))
@@ -696,7 +722,8 @@ def choose_sigma_subtile_plan(
         sizes_d = dict(sizes)
         local_rows = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["px"]))
         local_cols = max(1, int(sizes_d["n_rmu"]) // int(sizes_d["py"]))
-        use_fused_w = bool(fused_w) and not (int(n_br) > 1 and not bool(static))
+        use_fused_w = bool(fused_w) and not _should_share_w_fft(
+            sizes_d["nk"], n_br, static=bool(static))
         _stores_in_kern = bool(stores_rows_in_kernel)
         conj_on_load = plat_u in ("CUDA", "ROCM")
         pinned_poles, pole_bytes = 0.0, float(pole_store)
@@ -730,7 +757,8 @@ def choose_sigma_subtile_plan(
             return plan_sigma_pole_slabs(
                 k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, face_shape=face_shape,
                 face_band_extent=face_band_extent, mesh_xy=mesh_xy, kgrid=kgrid, target_slabs=target_k)
-        use_fused_w = (backend == "mathdx") and not (int(n_br) > 1 and not bool(static))
+        use_fused_w = (backend == "mathdx") and not _should_share_w_fft(
+            sizes_d["nk"], n_br, static=bool(static))
         conj_on_load = True
         g_rsrc, w_rsrc = getattr(g_tables, "rsrc", None), getattr(w_tables, "rsrc", None)
         has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
@@ -752,10 +780,12 @@ def choose_sigma_subtile_plan(
                     if has_2d_tables else []
                 )
             return val
-        _stores_in_kern = use_fused_w or (rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None)
+        _stores_in_kern = (use_fused_w and backend == "mathdx") or (
+            rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None
+        )
         _scratch_for = lambda nu_val: (
             (lambda rows: klead_unfold_scratch_bytes(kgrid_t, ns, int(rows) * int(nu_val), fused_w=True))
-            if use_fused_w else
+            if (use_fused_w and backend == "mathdx") else
             (lambda rows: sigma_kconv_scratch(kgrid=kgrid_t, ns=ns, rows=rows, n_right=int(nu_val), mesh=mesh_xy))
         )
 
@@ -1205,7 +1235,14 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             f"the Green's {g_tables.lsrc.shape[1]}; the faces carry {n_rmu} centroids x {ns}")
     selectors = (None,) if brackets is None else tuple((int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
     n_br = len(selectors)
-    use_fused_w_plan = (backend == "mathdx") and not (n_br > 1 and not static)
+    _share_w_fft = _should_share_w_fft(nk, n_br, static=bool(static))
+    # Memory-model fused-W flag: only CUDA mathdx is guaranteed to omit a
+    # standalone W_R buffer across all k-grids (on ROCm large grids like 20^3
+    # where kbox_wparent is None, apply_tables materializes W_R via w_prep_local).
+    fused_w_mem = (backend == "mathdx") and not _share_w_fft
+    # Kernel-dispatch flag: n_br == 1 also passes w_tables on ROCm/CPU so ROCm's
+    # fused W-parent kernel (rocm_kbox_wparent_target) stays active.
+    use_fused_w = fused_w_mem or (n_br == 1)
     slab_S = local_rows
     nu_eff = nu
     subtile_psi = False
@@ -1226,7 +1263,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         windows = ((0, 0, slab_R),) * slab_W_max
         whole = False
     else:
-        R, windows = sigma_row_plan(**sizes, fused_w=use_fused_w_plan, cuts=lambda: sorted(
+        R, windows = sigma_row_plan(**sizes, fused_w=fused_w_mem, cuts=lambda: sorted(
             set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))))
         whole = len(windows) == 1
     has_col_subtile = (nu_eff < nu)
@@ -1241,18 +1278,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     else:
         tables = g_tables if whole else window_tables(g_tables, R, px, ns)
         w_win_tables = w_tables if whole else window_tables(w_tables, R, px, 1)
-    # P3: when n_br > 1 band-extrapolation brackets run inside an R-window and
-    # W_R fits comfortably beside Sigma_k (static budget check, zero live room),
-    # hoist Mode-9 kconv9(W) once per R-window and share W_prep across brackets.
-    from runtime.tiles import TILE_BYTES as _TILE_BYTES_K
-    from common.gpu_utils import device_budget_bytes as _dev_budget_k
-    _w_r_bytes = 16 * nk * R * nu_eff
-    _share_w_fft = (
-        (n_br > 1) and (not static)
-        and _w_r_bytes <= 0.5 * float(_TILE_BYTES_K)
-        and _w_r_bytes <= 0.08 * float(_dev_budget_k())
-    )
-    use_fused_w = ((backend == "mathdx") and not _share_w_fft) or (n_br == 1)
+    # P3: only hoist Mode-9 kconv9(W) across brackets when nk >= 256 and n_br >= 3
+    # (exact same predicate as sigma_row_plan / choose_sigma_3axis_plan / choose_sigma_subtile_plan).
+    # Single-bracket (n_br == 1) always keeps use_fused_w=True so ROCm Frontier's
+    # fused W-parent kernel (rocm_kbox_wparent_target) stays active.
     kconv9 = None if use_fused_w else make_kfft_klead_unfold(
         mesh_xy, kgrid, w_win_tables, norm="ortho")
     # Not warmed: the plan runs inside the window executable.
@@ -1266,7 +1295,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=conv.stores_rows_in_kernel,
-        fused_w=use_fused_w,
+        fused_w=fused_w_mem,
         conj_on_load=use_conj_right,
         local_rows_override=(slab_S if subtile_psi else None),
         nu_override=(nu_eff if has_col_subtile else None),
@@ -1356,8 +1385,14 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     band_range=bounds_b, right=g_right if sum_layout == "axis" else None,
                     conj_right=use_conj_right, left_is_nmu=pass_left_nmu)
                 if output_blocks == (None,):
-                    sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                       live_in=rows_live)
+                    # On output_blocks == (None,), whole=True already passes rows_live=None
+                    # and tiled/slabbed paths mask dead rows to lsrc=-1 in window_load(_2d)
+                    # plus zero dead projection rows in window_rows(..., live=(lo, hi)).
+                    # Passing live_in=None on mathdx fused-W hits the prewarmed kLiveBit=0
+                    # mode-7 cubin instead of cold-compiling a duplicate kLiveBit=1 variant.
+                    sigma = _call_conv(
+                        G.G, G.transpose, conj_partner=G.conj_partner,
+                        live_in=(None if (backend == "mathdx" and use_fused_w) else rows_live))
                     return project.accumulate(faces, sigma, acc=acc)
 
                 out_idx_tbl = jax.lax.optimization_barrier(
@@ -1622,7 +1657,9 @@ def _get_sigma_kij_kernel(
         raise ValueError("Scalar Sigma node requires typed q metadata; full-zone sources "
                          "use the identity table in the public Sigma executor.")
     from ffi import ffi_dial_key
+    from ffi.fft import wait_prewarm_ready
     from common.fft_helpers import kconv_backend
+    wait_prewarm_ready()
     defer_finish = bool(defer_finish) and not bool(static)
     if pole_slab_spec is None:
         slab_key = None
@@ -1781,6 +1818,8 @@ def get_shared_sigma_tau_kernel(
         brackets = tuple((int(lo), None if hi is None else int(hi))
                          for lo, hi in brackets)
     ensure_jax_compile_cache()
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     sigma_kij = _sigma_kij if _sigma_kij is not None else _get_sigma_kij_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid,
         brackets=brackets, layout=layout, face_shape=face_shape,

@@ -763,8 +763,19 @@ def face_chol_qr2(
 
                     def _ortho_eigh_fallback(_):
                         # Pass 0 reuses g1; pass 1 polishes orthogonality to O(eps).
-                        cur1 = _apply_eigh_ortho(y_row, g1)
-                        return _slice_face(_apply_eigh_ortho(cur1, _gram_row(cur1)))
+                        # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+                        def _pass(it, cur_row):
+                            gram = jax.lax.cond(
+                                it == jnp.int32(0),
+                                lambda _: g1,
+                                lambda _: _gram_row(cur_row),
+                                None,
+                            )
+                            return _apply_eigh_ortho(cur_row, gram)
+
+                        return _slice_face(
+                            jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _pass, y_row)
+                        )
 
                     q_loc = jax.lax.cond(fast_ok, lambda _: q_cand, _ortho_eigh_fallback, None)
                 else:
@@ -882,7 +893,7 @@ def face_chol_qr2(
             )
 
             if fallback_eigh:
-                def _apply_eigh_ortho_face(cur_face, gram, *, need_gram: bool):
+                def _apply_eigh_ortho_face(cur_face, gram):
                     lam, u = _eigh_r0(gram)
                     lam_fin = jnp.all(jnp.isfinite(lam), axis=-1)
                     scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
@@ -890,39 +901,33 @@ def face_chol_qr2(
                     inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
                     t_rep = u * inv_rt[:, None, :]
                     q0 = jnp.zeros_like(cur_face)
-                    if need_gram:
-                        g0 = jnp.zeros((b, ell, ell), dtype=cur_face.dtype)
+                    g0 = jnp.zeros((b, ell, ell), dtype=cur_face.dtype)
 
-                        def _step_g(carry, j):
-                            q_acc, g_acc = carry
-                            off = jnp.minimum(j * h_row, m_loc - h_row)
-                            y_p = _gather_panel(cur_face, off)
-                            out_p = jnp.where(lam_fin[:, None, None], jnp.matmul(y_p, t_rep), jnp.nan)
-                            out_valid = _mask_overlap(out_p, j, off)
-                            g_acc = g_acc + jnp.matmul(_herm(out_valid), out_valid)
-                            q_acc = jax.lax.dynamic_update_slice_in_dim(
-                                q_acc, _slice_panel(out_p), off, axis=1,
-                            )
-                            return (q_acc, g_acc), None
-
-                        (q_face, g_loc), _ = jax.lax.scan(_step_g, (q0, g0), panel_idx, unroll=1)
-                        return q_face, _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
-
-                    def _step(q_acc, j):
+                    def _step_g(carry, j):
+                        q_acc, g_acc = carry
                         off = jnp.minimum(j * h_row, m_loc - h_row)
                         y_p = _gather_panel(cur_face, off)
                         out_p = jnp.where(lam_fin[:, None, None], jnp.matmul(y_p, t_rep), jnp.nan)
-                        return jax.lax.dynamic_update_slice_in_dim(
+                        out_valid = _mask_overlap(out_p, j, off)
+                        g_acc = g_acc + jnp.matmul(_herm(out_valid), out_valid)
+                        q_acc = jax.lax.dynamic_update_slice_in_dim(
                             q_acc, _slice_panel(out_p), off, axis=1,
-                        ), None
+                        )
+                        return (q_acc, g_acc), None
 
-                    q_face, _ = jax.lax.scan(_step, q0, panel_idx, unroll=1)
-                    return q_face
+                    (q_face, g_loc), _ = jax.lax.scan(_step_g, (q0, g0), panel_idx, unroll=1)
+                    return q_face, _sym(g_loc if px == 1 else ordered_psum(g_loc, "x"))
 
                 def _ortho_eigh_fallback_p(_):
                     # Pass 0 reuses g1; pass 1 polishes orthogonality to O(eps).
-                    cur1, g_cur1 = _apply_eigh_ortho_face(y_scaled, g1, need_gram=True)
-                    return _apply_eigh_ortho_face(cur1, g_cur1, need_gram=False)
+                    # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+                    def _pass(_it, carry):
+                        return _apply_eigh_ortho_face(carry[0], carry[1])
+
+                    q_out, _ = jax.lax.fori_loop(
+                        jnp.int32(0), jnp.int32(2), _pass, (y_scaled, g1),
+                    )
+                    return q_out
 
                 q_loc = jax.lax.cond(fast_ok, lambda _: q_cand, _ortho_eigh_fallback_p, None)
             else:
@@ -1115,8 +1120,17 @@ def face_chol_qr2(
 
         def _ortho_eigh_fallback(cur_y):
             # Pass 0 reuses g1 (saves 1 SUMMA GEMM); pass 1 polishes orthogonality to O(eps).
-            cur1 = _apply_eigh_ortho(cur_y, g1)
-            return _apply_eigh_ortho(cur1, _gram_rep(cur1))
+            # Fold into a 2-step fori_loop so HLO traces checked_local_eigh ONCE.
+            def _pass(it, cur):
+                gram = jax.lax.cond(
+                    it == jnp.int32(0),
+                    lambda _: g1,
+                    lambda _: _gram_rep(cur),
+                    None,
+                )
+                return _apply_eigh_ortho(cur, gram)
+
+            return jax.lax.fori_loop(jnp.int32(0), jnp.int32(2), _pass, cur_y)
 
         # Fall back on original prescaled unshifted y_work so null-mode noise is never amplified.
         q_out = jax.lax.cond(fast_ok, lambda _: q_cand, lambda _: _ortho_eigh_fallback(y_work), None)

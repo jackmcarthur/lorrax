@@ -749,6 +749,8 @@ def _fit_mubatch(
             and bool(getattr(stores[0], "async_write_enabled", False))
             and (not _st0_rank_local_lookahead)
         )
+        from ffi.fft import wait_prewarm_ready
+        wait_prewarm_ready()
         try:
             with timing.section("zeta_fit.mubatch.loop"):
                 if _single_async:
@@ -1739,6 +1741,8 @@ def fit_zeta_to_h5(
         _fit_stage_plan = _ensure_stage_plan(
             "isdf.fit_zeta", mesh_xy=mesh_xy, stage_plan=stage_plan, room_bytes=room_bytes,
         )
+        from ffi.fft import wait_prewarm_ready
+        wait_prewarm_ready()
         for v in vertices:
             with timing.section("zeta_fit.CCT"):
                 # γ̃^{μ_L} on both endpoints after the typed unfold: C_q is the
@@ -2645,6 +2649,8 @@ class _Tier3ChannelRunner:
         n_passes: int = 1,
     ) -> None:
         """Execute one Tier-3 outer pass over all μ-batches and accumulate into ZStore(s)."""
+        from ffi.fft import wait_prewarm_ready
+        wait_prewarm_ready()
         from common.progress import LoopProgress
 
         n_batch = int(self.mb.n_batch)

@@ -33,6 +33,32 @@ from `disk_load_ms`.
   `GATE mathdx-probe` ([k-convolution (refusals)](kconv.md#refusals)). `cubin_dir` and
   `mathdx_root` enter HLO and therefore JAX persistent keys.
 
+## 2a. NVRTC / hipRTC engineering laws {#nvrtc-laws}
+
+1. **Hidden `#define` bits compile distinct cubins:** `kLiveBit` (`LRX_LIVE`),
+   `kKfBit` (`LRX_KF`), `kM7WBit` (`LRX_M7W`), and `LRX_REAL_ACC` each produce a
+   separate `~6–7 s` cubin even though `kconv_mathdx` strips them from the
+   `variant=0` log line.
+2. **Exact prewarm-to-runtime bit parity:** Every prewarm key must match live
+   execution bits identically (e.g., `output_blocks == (None,)` passes
+   `live_in=None` on fused-W `mathdx` mode 7 so tiled/slabbed Sigma hits the
+   prewarmed `kLiveBit=0` image rather than cold-building `kLiveBit=1`).
+3. **Never drain `PrewarmPool` at trace/lower time:** `_mathdx_common` and
+   `pair_build_attrs` default to `wait_prewarm=False`; only runtime execution
+   entry points after WFN I/O call `ffi.fft.wait_prewarm_ready()`.
+4. **One balanced round-robin prewarm table across local ranks:** Partition
+   `prewarm_gw_kgrid` once across ranks `0..eff_world-1` (putting deferred
+   `fourier_pair` on rank 1 and emitting `mode=3` via `chi_flags=16|1` whenever
+   `pair_resident_refusal(kg)` holds) and guard factory `_prewarm_mathdx` calls
+   when a `P > 1` prewarm scope is already active so factories never re-enqueue
+   all siblings onto every rank.
+5. **Do not fork a second cubin for sub-second gains:** Only disable fused-W
+   Mode 9→7 (`_share_w_fft`) when sharing `W_R` across brackets beats the `~12 s`
+   cold NVRTC tax (`nk >= 256 and n_br >= 3` plus static memory fit).
+6. **Cold-log audit gate:** Inspect cold `rank0.log` after Stage 1 setup for any
+   foreground `[kconv_mathdx] NVRTC built` or multi-second `peer .lock wait`;
+   every steady-state kernel must hit `disk_load` on try #1.
+
 ## 3. XLA programs, persistent cache & flags {#3-xla-programs}
 
 In-process key: `(jit_obj, avals, shardings, static_args, trace_context)`. The

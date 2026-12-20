@@ -518,6 +518,19 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
     return _DeferredContextJit(jitted)
 
 
+def _admit_fused_local_floor_bytes(mesh, n: int, dtype, local_linear) -> int:
+    """Zero-compile analytic lower bound on local fused active-set bytes per rank."""
+    item = int(np.dtype(dtype).itemsize)
+    cuda_lu_ws = (
+        int(local_lu_workspace(mesh, int(n), dtype))
+        if (local_linear is not None
+            and getattr(local_linear, "backend", None) == "one_device"
+            and mesh_platform(mesh) == "CUDA")
+        else 0
+    )
+    return 2 * item * int(n) * int(n) + cuda_lu_ws
+
+
 def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = False,
                  room: int | None = None):
     """Admit the fused active-set program with a real, lazily priced mesh backup."""
@@ -525,12 +538,8 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
     room = memory.room() if room is None else int(room)
     is_local = bool(use_local) or linear is None or getattr(linear, "backend", None) == "one_device"
     if is_local:
-        fn = _fused_program(mesh, n, n_logical, None, False, use_local=True)
         local_linear = None if use_local else linear
-        agree_local = (local_linear is not None and local_linear.backend == "one_device")
-        run, price = _lower(fn, operands, mesh, label, linear=local_linear, agree=agree_local)
-        route_name = "local_fused" if (use_local or local_linear is None) else local_linear.backend
-        held = {route_name: run}
+        held: dict = {}
 
         def backup():
             backend = resolve_backend("solve_lu", "distributed", mesh, n=n, size_route=False)
@@ -543,9 +552,20 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
             held["distributed face"] = other_run
             return other_price
 
-        routes = [(route_name, price), ("distributed face", backup)]
-        if price.bytes() > room:
+        if (
+            int(mesh.size) > 1
+            and _admit_fused_local_floor_bytes(mesh, n, operands[0].dtype, local_linear) > room
+        ):
             routes = [("distributed face", backup())]
+        else:
+            fn = _fused_program(mesh, n, n_logical, None, False, use_local=True)
+            agree_local = (local_linear is not None and local_linear.backend == "one_device")
+            run, price = _lower(fn, operands, mesh, label, linear=local_linear, agree=agree_local)
+            route_name = "local_fused" if (use_local or local_linear is None) else local_linear.backend
+            held[route_name] = run
+            routes = [(route_name, price), ("distributed face", backup)]
+            if price.bytes() > room:
+                routes = [("distributed face", backup())]
         chosen = memory.admit(label, routes, room)
         return held[chosen]
 

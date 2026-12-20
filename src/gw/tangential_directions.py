@@ -240,15 +240,39 @@ def _round_kernels(mesh, layout="batch"):
         dedupe=program(dedupe, (batch, batch), (batch, batch)))
 
 
+def _port_rung(width: int) -> int:
+    """Coarse tangential port rung prior to mesh-divisibility alignment.
+
+    - ``n <= 0``: ``0`` (inert empty panel)
+    - ``1 <= n <= 128``: powers of 2 (``4, 8, 16, 32, 64, 128``), matching
+      ``tangential_local._pack_bucket_width`` to eliminate ``jit_pad_cols``
+      compiles and collapse selection/dedupe/round-kernel cardinality.
+    - ``128 < n < 1024``: 2 rungs/octave (``192, 256, 384, 512, 768, 1024``).
+    - ``n >= 1024``: ``runtime.padding.ladder_extent(n)`` (8 rungs/octave).
+    """
+    n = int(width)
+    if n <= 0:
+        return 0
+    if n <= 128:
+        return 4 if n <= 4 else (1 << (n - 1).bit_length())
+    if n < 1024:
+        from runtime.padding import round_up
+        return round_up(n, 1 << (n.bit_length() - 2))
+    from runtime.padding import ladder_extent
+    return ladder_extent(n)
+
+
 def port_extent(mesh_xy):
-    """Direction carrier of a retained width: the extent ladder, tiling the mesh.
+    """Direction carrier of a retained width: coarse tangential rungs, tiling the mesh.
 
     Direction ranks move between rounds, samples and maps; their carriers sit on
-    ``runtime.padding.ladder_extent`` so selection and round programs repeat. No
-    rank cap: the same function sizes round sums and pole budgets, which exceed n.
+    coarse power-of-2 / 2-per-octave rungs below 1024 (and
+    ``runtime.padding.ladder_extent`` at ``>= 1024``) so selection and round
+    programs repeat without per-multiplet recompilation. No rank cap: the same
+    function sizes round sums and pole budgets, which exceed n.
     """
-    from runtime.padding import ladder_extent, padded_axis
-    return lambda width: padded_axis(ladder_extent(width), mesh_xy, name="tangential_port",
+    from runtime.padding import padded_axis
+    return lambda width: padded_axis(_port_rung(width), mesh_xy, name="tangential_port",
                                      specs=((P("x", "y"), 0), (P("x", "y"), 1))).carrier
 
 
@@ -1620,20 +1644,21 @@ def _rsvd_certify_residuals(
     """
     del n
     tiny = float(np.finfo(np.float64).tiny)
-    cf = float(cert_floor)
-    idx = jnp.arange(ell)[None, :]
+    cf = jnp.asarray(cert_floor, dtype=jnp.float64)
+    idx = jnp.arange(ell, dtype=jnp.int32)[None, :]
+    kc_idx = jnp.clip(jnp.asarray(k_cert, dtype=jnp.int32) - jnp.int32(1), jnp.int32(0), jnp.int32(ell - 1))
     s_max = jnp.max(s_cur, axis=-1, keepdims=True)
-    ref_s = s_cur[:, k_cert - 1:k_cert]
-    near_cut = (idx >= k_cert - 1) & (
+    ref_s = jax.lax.dynamic_index_in_dim(s_cur, kc_idx, axis=-1, keepdims=True)
+    near_cut = (idx >= kc_idx) & (
         jnp.abs(s_cur - ref_s) <= 1e-3 * jnp.maximum(ref_s, s_cur)
     )
-    last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
-    guard_end = jnp.minimum(ell - 1, last_mult + 1)
-    above_cf = (idx <= guard_end) & ((s_cur > cf * s_max) | (idx == 0))
-    last_cf = jnp.max(jnp.where(above_cf, idx, 0), axis=-1, keepdims=True)
-    cf_guard = jnp.minimum(guard_end, last_cf + 1)
+    last_mult = jnp.max(jnp.where(near_cut, idx, kc_idx), axis=-1, keepdims=True)
+    guard_end = jnp.minimum(jnp.int32(ell - 1), last_mult + jnp.int32(1))
+    above_cf = (idx <= guard_end) & ((s_cur > cf * s_max) | (idx == jnp.int32(0)))
+    last_cf = jnp.max(jnp.where(above_cf, idx, jnp.int32(0)), axis=-1, keepdims=True)
+    cf_guard = jnp.minimum(guard_end, last_cf + jnp.int32(1))
     req = (idx <= guard_end) & (above_cf | (idx == cf_guard))
-    s_floor = jnp.maximum(min(1e-5, 0.1 * cf) * s_max, tiny)
+    s_floor = jnp.maximum(jnp.minimum(1e-5, 0.1 * cf) * s_max, tiny)
     tol_col = jnp.maximum(
         _RSVD_RESIDUAL_TOL * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
         tiny,
@@ -1705,10 +1730,66 @@ def _rsvd_need_more(
     return jnp.any(can_reach) & (rnd < max_extra)
 
 
+class _BoundRsvdKernel:
+    """Thin per-``(k_cert, cert_floor)`` wrapper binding traced scalars onto one shared core JIT."""
+
+    __slots__ = ("_core", "_mesh", "_rep", "_k_cert_np", "_cert_floor_np", "__weakref__")
+
+    def __init__(self, core, mesh, k_cert: int, cert_floor: float):
+        self._core = core
+        self._mesh = mesh
+        self._rep = NamedSharding(mesh, P())
+        self._k_cert_np = np.int32(int(k_cert))
+        self._cert_floor_np = np.float64(float(cert_floor))
+
+    def _bound_scalars(self):
+        return (
+            device_put_process_local_cached(self._k_cert_np, self._rep),
+            device_put_process_local_cached(self._cert_floor_np, self._rep),
+        )
+
+    def __call__(self, *args):
+        return self._core(*args, *self._bound_scalars())
+
+    def lower(self, *args):
+        kc_spec = jax.ShapeDtypeStruct((), jnp.int32, sharding=self._rep)
+        cf_spec = jax.ShapeDtypeStruct((), jnp.float64, sharding=self._rep)
+        return self._core.lower(*args, kc_spec, cf_spec)
+
+    def __getattr__(self, name: str):
+        if name == "_get_fallback_kernel":
+            fb_getter = getattr(self._core, "_get_fallback_kernel", None)
+            if fb_getter is None:
+                raise AttributeError(name)
+
+            def _get_bound_fallback():
+                fb_core = fb_getter()
+
+                def _fb_bound(w, s_all, v_cur, skip_all):
+                    return fb_core(w, s_all, v_cur, skip_all, *self._bound_scalars())
+
+                return _fb_bound
+
+            return _get_bound_fallback
+        return getattr(self._core, name)
+
+
 def _rsvd_kernel_cache(maxsize: int = 32):
-    """Normalize ``(mesh, n, ell, n_power, k_cert, cert_floor)`` so positional/keyword/default calls share one key."""
+    """Normalize ``(mesh, n, ell, n_power, k_cert, cert_floor)``: distinct bound wrappers share ONE core JIT keyed on ``(mesh, n, ell, n_power)``."""
     def _decorate(fn):
-        cached = lru_cache(maxsize=maxsize)(fn)
+        core_cached = lru_cache(maxsize=maxsize)(fn)
+
+        @lru_cache(maxsize=maxsize * 4)
+        def _bound_cached(
+            mesh,
+            n: int,
+            ell: int,
+            n_power: int,
+            k_cert: int,
+            cert_floor: float,
+        ):
+            core = core_cached(mesh, n, ell, n_power)
+            return _BoundRsvdKernel(core, mesh, k_cert, cert_floor)
 
         @wraps(fn)
         def _wrapped(
@@ -1721,10 +1802,15 @@ def _rsvd_kernel_cache(maxsize: int = 32):
         ):
             ell_i = int(ell)
             kc = _rsvd_cert_width(ell_i) if k_cert is None else max(1, min(int(k_cert), ell_i - 1))
-            return cached(mesh, int(n), ell_i, int(n_power), kc, float(cert_floor))
+            return _bound_cached(mesh, int(n), ell_i, int(n_power), kc, float(cert_floor))
 
-        _wrapped.cache_clear = cached.cache_clear
-        _wrapped.cache_info = cached.cache_info
+        def _cache_clear():
+            _bound_cached.cache_clear()
+            core_cached.cache_clear()
+
+        _wrapped.cache_clear = _cache_clear
+        _wrapped.cache_info = _bound_cached.cache_info
+        _wrapped._core_cache_info = core_cached.cache_info
         return _wrapped
 
     return _decorate
@@ -1795,14 +1881,14 @@ def _rsvd_batch_kernel_impl(
     q_max = max(2, int(n_power) - 2)
     # Cap Krylov depth at 3 blocks (preserves <1e-13 contraction at metallic rho=0.70
     # while trimming Krylov HBM/FLOPs vs 4 blocks).
+    del k_cert, cert_floor
     q_fit = max(2 if 2 * int(ell) < int(n) else 1, (3 * int(n)) // (4 * max(1, int(ell))))
     q_blocks = min(3, q_max, q_fit, max(1, int(n) // max(1, int(ell))))
-    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
     krylov_step_deg = 2 * q_blocks + 1
     max_extra = _rsvd_max_extra(n, ell)
     roundoff_floor = max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps)
 
-    def _local(w_loc, real_rows):
+    def _local(w_loc, real_rows, k_cert_d, cert_floor_d):
         local_b = int(w_loc.shape[0])
         r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
         live = (r * local_b + jnp.arange(local_b)) < real_rows
@@ -1898,8 +1984,8 @@ def _rsvd_batch_kernel_impl(
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=row_mask,
-                roundoff_floor=roundoff_floor, cert_floor=cert_floor,
+                s_cur, res_col, n=n, ell=ell, k_cert=k_cert_d, live=row_mask,
+                roundoff_floor=roundoff_floor, cert_floor=cert_floor_d,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)
@@ -1953,7 +2039,7 @@ def _rsvd_batch_kernel_impl(
         s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)
         return s_all, v_loc
 
-    mapped = shard_map(_local, mesh=mesh, in_specs=(batch, P()),
+    mapped = shard_map(_local, mesh=mesh, in_specs=(batch, P(), P(), P()),
                        out_specs=(P(), batch), check_vma=False)
     krylov_jit = jax.jit(mapped, out_shardings=(rep, out_v))
 
@@ -1966,7 +2052,7 @@ def _rsvd_batch_kernel_impl(
         if _fallback_cache:
             return _fallback_cache[0]
 
-        def _fb_local(w_loc, s_all_in, v_cur, skip_all):
+        def _fb_local(w_loc, s_all_in, v_cur, skip_all, k_cert_d, cert_floor_d):
             local_b = int(w_loc.shape[0])
             r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
             skip_cur = jax.lax.dynamic_slice_in_dim(skip_all, r * local_b, local_b, axis=0)
@@ -2008,7 +2094,7 @@ def _rsvd_batch_kernel_impl(
             row_mask = (~skip_cur) & pre_fin
             s_c, v_r, ok_fb = _rsvd_batch_dilate_local(
                 w, wh, v_cand, row_mask, ell, eye2, sqrt2,
-                n=n, k_cert=k_cert, roundoff_floor=roundoff_floor, cert_floor=cert_floor,
+                n=n, k_cert=k_cert_d, roundoff_floor=roundoff_floor, cert_floor=cert_floor_d,
             )
             row_good = pre_fin & ok_fb
             s_out = jnp.where(skip_cur[:, None], s_cur, jnp.where(row_good[:, None], s_c, jnp.nan))
@@ -2019,7 +2105,7 @@ def _rsvd_batch_kernel_impl(
             return s_all, v_out
 
         fb_mapped = shard_map(
-            _fb_local, mesh=mesh, in_specs=(batch, P(), batch, P()),
+            _fb_local, mesh=mesh, in_specs=(batch, P(), batch, P(), P(), P()),
             out_specs=(P(), batch), check_vma=False,
         )
         fb_jit = jax.jit(fb_mapped, out_shardings=(rep, out_v))
@@ -2087,8 +2173,8 @@ def _rsvd_face_kernel(
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
+    del k_cert, cert_floor
     m_loc, k_loc = n // px, ell // py
-    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
 
     def _probe_local(w_ref):
         b = int(w_ref.shape[0])
@@ -2171,7 +2257,7 @@ def _rsvd_face_kernel(
         )(flag.astype(jnp.int32)).astype(jnp.bool_)
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
-    def _run(w):
+    def _run(w, k_cert_d, cert_floor_d):
         omega = shard_map(
             _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
             out_specs=P(None, "x", "y"), check_vma=False)(w)
@@ -2225,9 +2311,9 @@ def _rsvd_face_kernel(
                 _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
                 out_specs=P(), check_vma=False)(wh_u - v_scaled)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s, res_col, n=n, ell=ell, k_cert=k_cert,
+                s, res_col, n=n, ell=ell, k_cert=k_cert_d,
                 roundoff_floor=max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps),
-                cert_floor=cert_floor,
+                cert_floor=cert_floor_d,
             )
             eigh_fin = (
                 jnp.all(jnp.isfinite(w_d), axis=-1)

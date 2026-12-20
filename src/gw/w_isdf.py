@@ -168,6 +168,9 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
     ``"face"`` only if orbit cuts cannot fit.
     """
     ensure_jax_compile_cache()
+    if not compile_only:
+        from ffi.fft import wait_prewarm_ready
+        wait_prewarm_ready()
     from .subtile_stream import is_psi_nmu_sharding
     left_is_nmu = (args[1] is args[2]) or is_psi_nmu_sharding(args[1])
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
@@ -851,6 +854,8 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
         alpha=device_put_process_local_cached(
             np.asarray(weights[0] if n_out == 1 else weights, dtype=np.complex128), rep))
     ensure_jax_compile_cache()
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     from .subtile_stream import is_psi_nmu_sharding
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     psi_mun_in = carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun
@@ -890,6 +895,8 @@ def compute_chi0_direct_fractional(
     ordered=False,
 ):
     """Exact finite-occupation chi0 at selected nonzero complex frequencies; see docs/architecture/fractional_chi0_response_face.md."""
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     e_host = np.asarray(jax.device_get(wfns.enk), dtype=np.float64)
     f_all_host = np.asarray(jax.device_get(occupation_state.f_kn), dtype=np.float64)
     if f_all_host.shape != e_host.shape:

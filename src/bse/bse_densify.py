@@ -650,6 +650,8 @@ def densify_w(W_q_coarse, *, mesh_xy, densifier):
         ``(mu, nu, *fine_grid)`` in the program's declared k- or R-space
         convention and centroid-face sharding.
     """
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     from common.gpu_utils import shared_device_room
     from lxkit import memory
@@ -1596,6 +1598,8 @@ def densify_w_srlr(
         raise ValueError(f"densify_w_srlr: output must be 'R' or 'k', got {output!r}")
     if real_output and output != "R":
         raise ValueError("densify_w_srlr: real_output=True requires output='R'")
+    from ffi.fft import wait_prewarm_ready
+    wait_prewarm_ready()
     W_sr_c = _add_rank_lr(W_coarse, A_c, D_c, mesh_xy, -1.0)
     if output == "R" and real_output:
         from common.collectives import gather_to_host

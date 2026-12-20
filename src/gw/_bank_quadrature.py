@@ -150,16 +150,16 @@ def _resolve_stream_program(
     stage_plan: _stage_plan_mod.StagePlan | None = None,
     room_bytes: int | None = None,
 ):
-    """Choose 'axis' vs 'face' analytically from stage-entry quantized room BEFORE compiling, then admit ONCE."""
+    """Choose 'axis' vs 'face' analytically from stage-entry room BEFORE compiling, then admit ONCE."""
     from lxkit import memory
     prog_compiled_fn = _rb_attr("_program_compiled")
     force = state["force"]
     axis_min = int(state.get("axis_min_bytes", 0))
     native = int(state.get("native", 0))
-    room, plan_room = _stage_plan_mod.resolve_room(
+    room, _ = _stage_plan_mod.resolve_room(
         "response_bank.stream_program", mesh_xy=state["mesh"], stage_plan=stage_plan, room_bytes=room_bytes,
     )
-    chosen = force or ("face" if (axis_min and axis_min > plan_room) else "axis")
+    chosen = force or ("face" if (axis_min and axis_min > room) else "axis")
     if ahead:
         return prog_compiled_fn(_stream_variant(state, chosen), args, ahead=True)
     from common.gpu_utils import device_budget_bytes
@@ -1061,6 +1061,8 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
                              execute, receipt, ordered=False, vertex=None, bank=None, outputs=(),
                              subtile_2d=None, _force_chi_subtile_2d=None):
     """Donated [value/ds per member, q, mu_X, nu_Y]; one Green/FFT scan per group."""
+    from ffi import fft as _ffi_fft
+    _ffi_fft.wait_prewarm_ready()
     if "passes" in group:
         return _integrate_block_passes(wfns, meta, mesh_xy, rules, group, q_ids=q_ids,
             execute=execute, receipt=receipt, ordered=ordered, vertex=vertex, bank=bank,

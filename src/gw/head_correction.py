@@ -688,6 +688,18 @@ def scaled_head_fold(S_direct, fold, fold_scale) -> jax.Array:
     return S_direct + 0.5 * (M @ fold + fold @ jnp.swapaxes(M, -1, -2))
 
 
+@functools.lru_cache(maxsize=8)
+def _fold_cartesian_head_wings_scaled_program(mesh_xy: Mesh):
+    """Cached fused zero-seeded fold + ``scaled_head_fold`` (avoids eager ``zeros_like`` micro-JITs)."""
+    def _fold_scaled(S_direct, Y_x, W_body_xy, Z_y, cell_volume, fold_scale):
+        fold = fold_small_head_wings_sharded(
+            jnp.zeros_like(S_direct), Y_x, W_body_xy, Z_y, cell_volume,
+            mesh_xy=mesh_xy)
+        return scaled_head_fold(S_direct, fold, fold_scale)
+
+    return jax.jit(_fold_scaled)
+
+
 def fold_cartesian_head_wings_sharded(
     S_direct: jax.Array,
     Y_x: jax.Array,
@@ -707,10 +719,8 @@ def fold_cartesian_head_wings_sharded(
     if fold_scale is None:
         return fold_small_head_wings_sharded(
             S_direct, Y_x, W_body_xy, Z_y, cell_volume, mesh_xy=mesh_xy)
-    fold = fold_small_head_wings_sharded(
-        jnp.zeros_like(S_direct), Y_x, W_body_xy, Z_y, cell_volume,
-        mesh_xy=mesh_xy)
-    return scaled_head_fold(S_direct, fold, fold_scale)
+    return _fold_cartesian_head_wings_scaled_program(mesh_xy)(
+        S_direct, Y_x, W_body_xy, Z_y, cell_volume, fold_scale)
 
 
 @functools.partial(jax.jit, static_argnames=("mesh_xy",))
@@ -2054,6 +2064,22 @@ def fit_head_with_fixed_omega_from_sample(
 # Exact static COHSEX head
 # ---------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=1)
+def _static_head_terms_program():
+    """Cached fused exact static COHSEX head diagonals (single XLA executable)."""
+    def _static_head_terms_kernel(occ, v_h, w_h, pref):
+        occ_arr = jnp.asarray(occ, dtype=jnp.complex128)
+        ones = jnp.ones_like(occ_arr, dtype=jnp.complex128)
+        wc_h = w_h - v_h
+        sigma_x_diag = -(v_h * pref) * occ_arr
+        sigma_sx_diag = -(w_h * pref) * occ_arr
+        sigma_sx_minus_x_diag = -(wc_h * pref) * occ_arr
+        sigma_coh_diag = 0.5 * (wc_h * pref) * ones
+        return sigma_x_diag, sigma_sx_diag, sigma_sx_minus_x_diag, sigma_coh_diag
+
+    return jax.jit(_static_head_terms_kernel)
+
+
 def compute_static_head_terms(
     *,
     vc0: complex,
@@ -2064,19 +2090,13 @@ def compute_static_head_terms(
     source: str = "unknown",
 ) -> StaticHeadTerms:
     """Build exact static COHSEX head terms (Σ^X, Σ^SX, Σ^{SX-X}, Σ^COH) in band space; see docs/theory/four-current-head-corrections.md#static-head."""
-
-    occ_arr = jnp.asarray(occ, dtype=jnp.complex128)
-    ones = jnp.ones_like(occ_arr, dtype=jnp.complex128)
-    pref = jnp.asarray(1.0 / (float(cell_volume) * float(nk_tot)), dtype=jnp.complex128)
-
-    v_h = jnp.asarray(vc0, dtype=jnp.complex128)
-    w_h = jnp.asarray(wcoul0_static, dtype=jnp.complex128)
-    wc_h = w_h - v_h
-
-    sigma_x_diag = -(v_h * pref) * occ_arr
-    sigma_sx_diag = -(w_h * pref) * occ_arr
-    sigma_sx_minus_x_diag = -(wc_h * pref) * occ_arr
-    sigma_coh_diag = 0.5 * (wc_h * pref) * ones
+    occ_in = occ if isinstance(occ, jax.Array) else np.asarray(occ, dtype=np.complex128)
+    pref = np.complex128(1.0 / (float(cell_volume) * float(nk_tot)))
+    v_h = np.complex128(vc0)
+    w_h = np.complex128(wcoul0_static)
+    sigma_x_diag, sigma_sx_diag, sigma_sx_minus_x_diag, sigma_coh_diag = (
+        _static_head_terms_program()(occ_in, v_h, w_h, pref)
+    )
 
     return StaticHeadTerms(
         sigma_x_diag=sigma_x_diag,
