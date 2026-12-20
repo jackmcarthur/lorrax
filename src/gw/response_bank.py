@@ -2555,6 +2555,36 @@ def _drop_held_from_groups(groups_in, skip_ids):
     return out
 
 
+def _should_omit_held(
+    config,
+    *,
+    vertex,
+    held_dense_raw,
+    certify_trim: bool,
+    tail_policy,
+    meta,
+    header,
+    held_already: bool,
+) -> bool:
+    """Return True when dense held-out bank samples may be skipped in production.
+
+    Disabled whenever ``config.debug.write_w`` exports the full ``oneshot_w.h5``
+    bank or strict bank diagnostics are active, so exported debug banks have no
+    unpopulated held-out slots.
+    """
+    return bool(
+        vertex is None
+        and bool(held_dense_raw)
+        and not certify_trim
+        and tail_policy not in ("common_trace", "ordered_nested")
+        and getattr(meta, "tangential_response_blocks", None) is None
+        and not _bank_strict_diagnostics(config)
+        and not bool(getattr(getattr(config, "debug", None), "write_w", False))
+        and not bool(header.get("complete"))
+        and not held_already
+    )
+
+
 def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io,
                         vertex=None, contact=None, direct_head=None, print_fn=print,
                         omit_held: bool | None = None):
@@ -2678,15 +2708,15 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     :, dense_sample_rows(header, sorted(held_dense_raw))
                 ].any()
             )
-            omit_held = bool(
-                vertex is None
-                and bool(held_dense_raw)
-                and not certify_trim
-                and _tail_policy not in ("common_trace", "ordered_nested")
-                and getattr(meta, "tangential_response_blocks", None) is None
-                and not _bank_strict_diagnostics(config)
-                and not bool(header.get("complete"))
-                and not _held_already
+            omit_held = _should_omit_held(
+                config,
+                vertex=vertex,
+                held_dense_raw=held_dense_raw,
+                certify_trim=certify_trim,
+                tail_policy=_tail_policy,
+                meta=meta,
+                header=header,
+                held_already=_held_already,
             )
         else:
             omit_held = bool(omit_held) and bool(held_dense_raw)

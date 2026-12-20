@@ -564,3 +564,22 @@ def test_drop_held_from_groups_preserves_fit_weights_and_drops_empty():
     np.testing.assert_array_equal(filtered[0]["value"], g0["value"][[0, 2, 3]])
     np.testing.assert_array_equal(filtered[0]["derivative"], g0["derivative"][[0, 2, 3]])
     np.testing.assert_array_equal(filtered[0]["t"], g0["t"])
+
+
+def test_should_omit_held_disabled_when_write_w_export_enabled():
+    from gw.response_bank import _should_omit_held
+
+    kw = dict(
+        vertex=None,
+        held_dense_raw={18, 19},
+        certify_trim=False,
+        tail_policy="standard",
+        meta=NS(tangential_response_blocks=None),
+        header={"complete": False},
+        held_already=False,
+    )
+    cfg_prod = NS(debug=NS(sigma_freq_debug_output=False, write_w=False))
+    cfg_export = NS(debug=NS(sigma_freq_debug_output=False, write_w=True))
+    assert _should_omit_held(cfg_prod, **kw) is True
+    assert _should_omit_held(cfg_export, **kw) is False
+
