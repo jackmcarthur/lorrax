@@ -140,7 +140,7 @@ def _run_disk_read_boundary(spill, stage: str, full_stage: str, body_fn: Callabl
         if err is not None:
             _drop_disk_prefetch(spill)
         try:
-            if consume:
+            if consume and not isinstance(spill, QDiskSpillRowView):
                 _close_disk_spill(spill, context_error=err, suppress_error=False, agree=True)
             else:
                 _agree_disk_spill_io(spill, stage, context_error=err, full_stage=full_stage)
@@ -1142,6 +1142,7 @@ class QDiskSpillRowView(QSpillBase):
         self.local_devices, self.local_shape, self.dev_slot_bytes, self.max_stage_bytes = backing.local_devices, backing.local_shape, backing.dev_slot_bytes, backing.max_stage_bytes
         self.dev_stride_bytes = getattr(backing, "dev_stride_bytes", backing.dev_slot_bytes)
         self.slot_stride_bytes = getattr(backing, "slot_stride_bytes", int(self.dev_stride_bytes) * max(1, len(self.local_devices)))
+        self._io_agreed_close: bool = False
 
     closed, nbytes_host, nbytes_disk = _back_prop("closed", False, bool), _back_prop("nbytes_host", 0, int), _back_prop("nbytes_disk", 0, int)
     path, _agree_path = _back_prop("path"), _back_prop("_agree_path")
@@ -1155,6 +1156,9 @@ class QDiskSpillRowView(QSpillBase):
             fn(exc)
 
     def current_io_error(self) -> BaseException | None: return fn() if callable(fn := getattr(self._backing, "current_io_error", None)) else self.worker_err
+    def clear_io_error(self, expected: BaseException | None = None) -> None:
+        if callable(fn := getattr(self._backing, "clear_io_error", None)):
+            fn(expected)
     def agree_io(self, stage: str, *, context_error: BaseException | None = None, extra_error: BaseException | None = None, full_stage: str | None = None) -> None:
         _agree_disk_spill_io(self._backing, stage, context_error=context_error, extra_error=extra_error, full_stage=full_stage)
     def _drop_prefetch(self) -> None: _drop_disk_prefetch(self._backing)
@@ -1191,11 +1195,41 @@ class QDiskSpillRowView(QSpillBase):
     def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None: self._backing.check_errors(agree=agree, stage=stage)
     def flush(self, *, agree: bool = False) -> None: self._backing.flush(agree=agree)
     def release_slot(self, q_idx: int) -> None: del q_idx
-    def close(self, *, context_error: BaseException | None = None, suppress_error: bool = False, agree: bool | None = None, stage: str = "close") -> None: del context_error, suppress_error, agree, stage
+    def close(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        suppress_error: bool = False,
+        agree: bool | None = None,
+        stage: str = "close",
+    ) -> None:
+        # Never close self._backing (peer rows remain live), but ALWAYS agree/check
+        # sticky errors on self._backing unless explicitly suppressed.
+        if context_error is not None:
+            self._drop_prefetch()
+        if suppress_error:
+            return
+        do_agree = True if agree is None else bool(agree)
+        if do_agree:
+            if self._io_agreed_close:
+                return
+            try:
+                self.agree_io(stage, context_error=context_error)
+            finally:
+                self._io_agreed_close = True
+        elif context_error is None:
+            err = self.current_io_error()
+            if err is not None:
+                raise err
+
     def delete(self) -> None: return None
     release = delete
     def __enter__(self) -> "QDiskSpillRowView": return self
-    def __exit__(self, *a) -> None: del a
+    def __exit__(self, exc_type, exc, tb) -> None:
+        del exc_type, tb
+        if self._io_agreed_close:
+            return
+        self.close(context_error=exc, agree=True, stage="close")
 
 
 def view_q_spill_rows(qspill, row_indices):
@@ -1611,8 +1645,11 @@ class AsyncQHostWriter:
 
     def _submit_strip_chunked(self, spill, q0_i: int, arr, shards, *, cap: int, delete: bool, overlap: bool) -> None:
         import numpy as np
-        disk, strip_cap, dt = _coll_attr("is_disk_spill", is_disk_spill)(spill), _double_buf_strip_cap(cap), np.dtype(spill.dtype)
+        disk, dt = _coll_attr("is_disk_spill", is_disk_spill)(spill), np.dtype(spill.dtype)
+        n_loc = max(1, len(shards))
+        dev_scale = n_loc if disk else 1
         itemsize, local_shape = int(dt.itemsize), tuple(int(s) for s in shards[0].data.shape)
+        strip_cap = max(itemsize, _double_buf_strip_cap(cap) // n_loc) if disk else _double_buf_strip_cap(cap)
         ndim = len(local_shape)
 
         def _mk_pkg(desc, slice_fn):
@@ -1639,7 +1676,7 @@ class AsyncQHostWriter:
 
         if not disk:
             _ensure_writable_ram_slot(spill, q0_i, [(sh.device, tuple(int(s) for s in sh.data.shape)) for sh in shards], dt)
-        if (self._pending or self._pending_strips) and (self._pending_per_dev_bytes() + first_bytes) > cap:
+        if (self._pending or self._pending_strips) and ((self._pending_per_dev_bytes() + first_bytes) * dev_scale) > cap:
             self._flush_gpu_pending(async_strip_copy=overlap)
 
         first = [True]
@@ -1659,7 +1696,7 @@ class AsyncQHostWriter:
             if delete:
                 _safe_delete(arr)
         if last_pkg is not None:
-            if overlap and last_pkg[2] <= cap:
+            if overlap and (last_pkg[2] * dev_scale) <= cap:
                 self._pending_strips.append(last_pkg)
             else:
                 self._drain_strip_pkg(last_pkg, async_copy=False)
@@ -1672,16 +1709,19 @@ class AsyncQHostWriter:
         if flush_prior and self.has_pending:
             self.flush()
         shards, cap = arr.addressable_shards, (min(_live_pinned_burst_cap(), int(spill.max_stage_bytes)) if disk else _live_pinned_burst_cap())
+        n_loc = max(1, len(shards))
+        dev_scale = n_loc if disk else 1
         shard_bytes = int(shards[0].data.nbytes) if shards else 0
+        eff_shard_bytes = shard_bytes * dev_scale
         if (not overlap) or w != 1 or _coll_attr("_is_cpu_array", _is_cpu_array)(arr):
-            if self.has_pending and (shard_bytes > cap or (self._pending_per_dev_bytes() + shard_bytes) > cap):
+            if self.has_pending and (eff_shard_bytes > cap or (self._pending_per_dev_bytes() * dev_scale + eff_shard_bytes) > cap):
                 self.flush()
             _coll_attr("write_q_host_slice", write_q_host_slice)(spill, q0_i, arr, delete=delete)
             return
-        if shard_bytes > cap:
+        if eff_shard_bytes > cap:
             self._submit_strip_chunked(spill, q0_i, arr, shards, cap=cap, delete=delete, overlap=True)
             return
-        if self.has_pending and (self._pending_per_dev_bytes() + shard_bytes) > cap:
+        if self.has_pending and (self._pending_per_dev_bytes() * dev_scale + eff_shard_bytes) > cap:
             self.flush()
         self._pending.append((spill, q0_i, arr, _launch_shard_strips(shards), bool(delete)))
 

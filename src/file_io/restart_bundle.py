@@ -4053,7 +4053,7 @@ class DiskVStaticSource:
                 )
             except BaseException:
                 if contig is not None:
-                    contig.close()
+                    contig.close(agree=False, suppress_error=True)
                 raise
             if contig is not None:
                 ml = self.n_can // px
@@ -4083,78 +4083,84 @@ class DiskVStaticSource:
 
                 shards = []
                 read_err: BaseException | None = None
-                pool = acquire_shared_stripe_pool()
+                pool = None
                 try:
-                    with contig:
-                        itemsize = int(np.dtype(self.dtype).itemsize)
-                        max_q_workers = max(1, int(getattr(pool, "_max_workers", 4)))
-                        for dev in self.mesh_xy.local_devices:
-                            ix, iy = coord_map[dev]
-                            g_r0 = ix * ml + r0
-                            g_r1 = min(ix * ml + r1, self.mu_logical)
-                            g_c0 = iy * nl + c0
-                            g_c1 = min(iy * nl + c1, self.mu_logical)
-                            vr = max(0, g_r1 - g_r0)
-                            vc = max(0, g_c1 - g_c0)
-                            buf = np.zeros((nq, h_sub, w_sub), dtype=self.dtype)
-                            if vr > 0 and vc > 0:
-                                per_q_bytes = vr * vc * itemsize
-                                if nq > 1 and per_q_bytes < (8 << 20):
-                                    # Parallelize coalesced q-row spans across stripe_pool
-                                    # (passing stripe_pool=None inside workers to avoid nesting).
-                                    work_spans: list[tuple[int, int, int]] = []
-                                    q_chunk = max(1, (nq + max_q_workers - 1) // max_q_workers)
-                                    for qs0, ds0, qcnt in row_spans:
-                                        for off in range(0, qcnt, q_chunk):
-                                            work_spans.append((qs0 + off, ds0 + off, min(q_chunk, qcnt - off)))
+                    pool = acquire_shared_stripe_pool()
+                    itemsize = int(np.dtype(self.dtype).itemsize)
+                    max_q_workers = max(1, int(getattr(pool, "_max_workers", 4)))
+                    for dev in self.mesh_xy.local_devices:
+                        ix, iy = coord_map[dev]
+                        g_r0 = ix * ml + r0
+                        g_r1 = min(ix * ml + r1, self.mu_logical)
+                        g_c0 = iy * nl + c0
+                        g_c1 = min(iy * nl + c1, self.mu_logical)
+                        vr = max(0, g_r1 - g_r0)
+                        vc = max(0, g_c1 - g_c0)
+                        buf = np.zeros((nq, h_sub, w_sub), dtype=self.dtype)
+                        if vr > 0 and vc > 0:
+                            per_q_bytes = vr * vc * itemsize
+                            if nq > 1 and per_q_bytes < (8 << 20):
+                                # Parallelize coalesced q-row spans across stripe_pool
+                                # (passing stripe_pool=None inside workers to avoid nesting).
+                                work_spans: list[tuple[int, int, int]] = []
+                                q_chunk = max(1, (nq + max_q_workers - 1) // max_q_workers)
+                                for qs0, ds0, qcnt in row_spans:
+                                    for off in range(0, qcnt, q_chunk):
+                                        work_spans.append((qs0 + off, ds0 + off, min(q_chunk, qcnt - off)))
 
-                                    def _read_q_span(
-                                        qs0_i: int,
-                                        ds0_i: int,
-                                        qcnt_i: int,
-                                        _buf=buf,
-                                        _gr0=g_r0,
-                                        _gc0=g_c0,
-                                        _vr=vr,
-                                        _vc=vc,
-                                    ) -> None:
-                                        blk = contig.read_block(
-                                            self.dataset_name,
-                                            (ds0_i, _gr0, _gc0),
-                                            (qcnt_i, _vr, _vc),
-                                            stripe_pool=None,
-                                        )
-                                        _buf[qs0_i : qs0_i + qcnt_i, :_vr, :_vc] = blk
+                                def _read_q_span(
+                                    qs0_i: int,
+                                    ds0_i: int,
+                                    qcnt_i: int,
+                                    _buf=buf,
+                                    _gr0=g_r0,
+                                    _gc0=g_c0,
+                                    _vr=vr,
+                                    _vc=vc,
+                                ) -> None:
+                                    blk = contig.read_block(
+                                        self.dataset_name,
+                                        (ds0_i, _gr0, _gc0),
+                                        (qcnt_i, _vr, _vc),
+                                        stripe_pool=None,
+                                    )
+                                    _buf[qs0_i : qs0_i + qcnt_i, :_vr, :_vc] = blk
 
-                                    if len(work_spans) > 1:
-                                        futs = []
-                                        try:
-                                            futs = [
+                                if len(work_spans) > 1:
+                                    futs = []
+                                    try:
+                                        for qs0_i, ds0_i, qcnt_i in work_spans:
+                                            futs.append(
                                                 pool.submit(_read_q_span, qs0_i, ds0_i, qcnt_i)
-                                                for qs0_i, ds0_i, qcnt_i in work_spans
-                                            ]
-                                            for fut in futs:
-                                                fut.result()
-                                        finally:
-                                            if futs:
-                                                wait(futs)
-                                    else:
-                                        qs0_i, ds0_i, qcnt_i = work_spans[0]
-                                        _read_q_span(qs0_i, ds0_i, qcnt_i)
+                                            )
+                                        for fut in futs:
+                                            fut.result()
+                                    finally:
+                                        if futs:
+                                            wait(futs)
                                 else:
-                                    for qs0_i, ds0_i, qcnt_i in row_spans:
-                                        blk = contig.read_block(
-                                            self.dataset_name,
-                                            (ds0_i, g_r0, g_c0),
-                                            (qcnt_i, vr, vc),
-                                            stripe_pool=pool,
-                                        )
-                                        buf[qs0_i : qs0_i + qcnt_i, :vr, :vc] = blk
-                            shards.append((dev, buf))
+                                    qs0_i, ds0_i, qcnt_i = work_spans[0]
+                                    _read_q_span(qs0_i, ds0_i, qcnt_i)
+                            else:
+                                for qs0_i, ds0_i, qcnt_i in row_spans:
+                                    blk = contig.read_block(
+                                        self.dataset_name,
+                                        (ds0_i, g_r0, g_c0),
+                                        (qcnt_i, vr, vc),
+                                        stripe_pool=pool,
+                                    )
+                                    buf[qs0_i : qs0_i + qcnt_i, :vr, :vc] = blk
+                        shards.append((dev, buf))
                 except BaseException as exc:  # noqa: BLE001
                     read_err = exc
                 finally:
-                    release_shared_stripe_pool()
+                    try:
+                        if read_err is None and hasattr(contig, "current_io_error"):
+                            read_err = contig.current_io_error()
+                        contig.close(agree=False, suppress_error=True)
+                    finally:
+                        if pool is not None:
+                            release_shared_stripe_pool()
                 agree_io_error(
                     read_err,
                     path=self.path,

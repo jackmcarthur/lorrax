@@ -4002,6 +4002,7 @@ def _prepare_fresh_isdf(
     V_qmunu = None
     V_q_scr = None
     V_q_hyb_sr = None
+    _vq_extra: dict = {}
     try:
         (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
             WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
@@ -4060,7 +4061,6 @@ def _prepare_fresh_isdf(
         _vq_split_scr = is_split_screened_coulomb(cfg, wfn)
         _vq_hyb_sr = hybrid_sr_screening_parameter(cfg, wfn, sys_dim=meta.sys_dim) > 0.0
         _vq_host_mult = 1.0 + (1.0 if _vq_split_scr else 0.0) + (1.0 if _vq_hyb_sr else 0.0)
-        _vq_extra: dict = {}
         with vacate_psi_faces_for_class2(
             (None if cfg.bispinor else sigma_parent_carrier),
             mesh_xy,
@@ -4091,7 +4091,11 @@ def _prepare_fresh_isdf(
         _unwind_isdf_resources(
             chunk_boxes=(chunks, preloaded_current),
             zeta_path=zeta_path,
-            v_tensors=(V_qmunu, V_q_scr, V_q_hyb_sr),
+            v_tensors=(
+                V_qmunu,
+                V_q_scr,
+                V_q_hyb_sr if V_q_hyb_sr is not None else _vq_extra.get("V_q_hyb_sr"),
+            ),
             context="_prepare_fresh_isdf",
         )
         raise
@@ -5183,6 +5187,62 @@ def _make_restart_session_closer(
     return _close
 
 
+_LAST_GW_PREFLIGHT_WARNED: set[tuple[str, str]] = set()
+
+
+def preflight_gw_storage(
+	tmp_dir,
+	*,
+	estimated_bytes: int = 0,
+	per_rank_bytes: int | None = None,
+	world_size: int | None = None,
+	check_scratch: bool = False,
+	report=None,
+	stage: str = "gw.storage_preflight",
+) -> dict:
+	"""Fast (<5 ms) rank-0-broadcast storage/quota/scratch preflight for GW ``tmp_dir``.
+
+	Called right after ``build_gw_memory_plan(...)`` in ``GWProductionReport``
+	(with ``estimated_bytes=int(plan.scratch_disk_bytes or 0)``,
+	``per_rank_bytes=est_disk // world``, and ``check_scratch=bool(estimated_bytes > 0)``)
+	and at entry to :func:`prepare_isdf_and_wavefunctions` for standalone callers.
+	Emits quota warnings cleanly on rank 0 without refusing soft-quota soft-cap
+	overages; raises ``RuntimeError`` symmetrically across ranks on unwritable,
+	hard-quota-full, insufficient-space, or tmpfs/DVS scratch traps.
+	"""
+	from file_io._rank_local_scratch import preflight_storage_dir
+
+	pf = preflight_storage_dir(
+		tmp_dir,
+		estimated_bytes=max(0, int(estimated_bytes or 0)),
+		per_rank_bytes=(None if per_rank_bytes is None else max(0, int(per_rank_bytes))),
+		world_size=(None if world_size is None else max(1, int(world_size))),
+		check_scratch=bool(check_scratch),
+		stage=stage,
+	)
+	warns = pf.get("warnings") or ()
+	if warns:
+		rank = int(getattr(report, "rank", 0)) if report is not None else int(jax.process_index())
+		if rank == 0:
+			real_p = os.path.realpath(str(pf.get("path", "") or ""))
+			if report is not None and hasattr(report, "warn") and hasattr(report, "_messages"):
+				from common.report_blocks import Message
+
+				for w in warns:
+					w_str = str(w)
+					_LAST_GW_PREFLIGHT_WARNED.add((real_p, w_str))
+					report.warn(Message("WARNING", "storage_quota_warning", w_str, stage="setup"))
+			else:
+				from common.log import message as _log_msg
+
+				for w in warns:
+					w_str = str(w)
+					if (real_p, w_str) in _LAST_GW_PREFLIGHT_WARNED:
+						continue
+					log.warning(w_str, extra=_log_msg("storage_quota_warning"))
+	return pf
+
+
 def prepare_isdf_and_wavefunctions(
 	*, cfg, wfn, sym, meta, centroid_indices, band_slices,
 	mesh_xy, tmp_dir, tensors_filename, print0, bgw_v_grid_fn=None,
@@ -5195,6 +5255,14 @@ def prepare_isdf_and_wavefunctions(
 	from .restart_q_storage import (resolve_restart_q_storage_for_run,
 	                                take_pre_unfold)
 	refuse_unsupported_bispinor_gw(cfg)
+	if tmp_dir:
+		preflight_gw_storage(
+			tmp_dir,
+			estimated_bytes=0,
+			check_scratch=False,
+			report=None,
+			stage="gw_init.storage_preflight",
+		)
 	_head_cfg = getattr(cfg, "head", None)
 	_scr_raw = getattr(_head_cfg, "screened_coulomb_cutoff", None)
 	_bare_ry = None
@@ -5648,6 +5716,7 @@ __all__ = [
     "coarse_class_for_deck",
     "fit_zeta",
     "load_dual_centroid_parent_psi_G",
+    "preflight_gw_storage",
     "prepare_band_metadata",
     "prepare_isdf_and_wavefunctions",
     "resolve_zeta_fit_edge",

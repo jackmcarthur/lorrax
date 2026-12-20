@@ -6,7 +6,13 @@ JAX GW and BSE code with ISDF compression. The GW driver is **GWJAX** (`gw.gw_ja
 > [!IMPORTANT]
 > **Startup Read (2 files only before editing Python or C++):**
 > 1. **This file (`AGENTS.md`)** — 4-Class execution paradigm, crossover discipline, and non-obvious invariants.
-> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — LORRAX runtime traps and the 10 statically linted systemic bug classes ([`#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
+> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — LORRAX runtime traps, GPU data-movement micro-patterns, and the 10 systemic bug classes ([`#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
+
+| Documentation Tier | Authoritative For |
+|---|---|
+| `manual/docs/` ([`llms.txt`](manual/docs/llms.txt)) | **LORRAX 1.0 user UX** (TOML `lorrax.in`, `lorrax <subcommand>`, defaults, tutorials), **`bse_ladder` (`w_bse`) theory** ([`ladder-w.md`](manual/docs/theory/ladder-w.md)), and **`lxkit` public service API** ([`lxkit.md`](manual/docs/developers/lxkit.md)). |
+| `docs/theory/` + [`self_consistency.md`](docs/self_consistency.md) + [`orbital_magnetization_THEORY.md`](src/psp/orbital_magnetization_THEORY.md) | **Agent physics/math implementation** (sign conventions, BGW parity traps, antiunitary spinor phases, 4c bispinor, TD-aGW, metals $\chi_{\rm FS}$/Form A/wings, on-shell $\Sigma_c$ slot swaps, quadrature proofs — **not** subsumed by `manual/docs/`). |
+| `docs/architecture/` + `docs/services/` + `docs/dev/` | **Sharding, FFI, CUDA/ROCm quirks, memory floors, SlabIO, open v1.1 seams ([`open_seams.md`](docs/architecture/open_seams.md)), and `GATE` contracts.** |
 
 | Task | Authoritative Owner |
 |---|---|
@@ -17,7 +23,7 @@ JAX GW and BSE code with ISDF compression. The GW driver is **GWJAX** (`gw.gw_ja
 | Symmetry, TRS, magnetic SOC & unfolds | [`symmetry_maps.md`](docs/services/symmetry_maps.md) · [`symmetry_register.md`](docs/architecture/symmetry_register.md) · [`symmetry.md`](docs/theory/symmetry.md) |
 | Native FFI targets, k-convolutions, NVRTC/XLA compile & padding | [`ffi_layout.md`](docs/architecture/ffi_layout.md) · [`kconv.md`](docs/architecture/kconv.md) · [`compilation.md`](docs/architecture/compilation.md) · [`padding.md`](docs/architecture/padding.md) |
 | Determinism, testing & pre-push gates | [`determinism.md`](docs/architecture/determinism.md) · [`contributing.md`](docs/contributing.md) · [`tests/stress/README.md`](tests/stress/README.md) |
-| Module layers, binding rulings & failure/bug-class checklist | [`layers.md`](docs/architecture/layers.md) · [`decisions.md`](docs/architecture/decisions.md) · [`QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md) |
+| Module layers, binding rulings, open seams & bug-class checklist | [`layers.md`](docs/architecture/layers.md) · [`decisions.md`](docs/architecture/decisions.md) · [`open_seams.md`](docs/architecture/open_seams.md) · [`QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md) |
 | Drivers, install/launch, decks, physics & full topic register | [`docs/index.md#register`](docs/index.md#register) |
 
 ## 1. The 4-Class Operation Taxonomy
@@ -61,20 +67,25 @@ non-square `P` refuses in `common.collectives.resolve_mesh`). Never materialize 
     ferromagnets. Complex-$\tau$ TRS acts as pair-transpose $W^T$, **not** $\mathrm{Re}\,W$.
   - **Orbits, multiplets & spectra:** centroids obey real-space point-group orbits (`PackedCentroidBasis`); close
     boundary multiplets downward (`isdf.cplus`, `gw.tangential_reduction`); route every unfold through
-    `symmetry_maps.SymMaps`; guard $q=\Gamma$ head–body dynamic range, metallic Fermi-surface cancellation, and pole
-    passivity (`gw.tangential_gates`).
-- **Dense-LA Meta & Shardy:** Follow [`dense_linear_algebra.md#dense-la-meta`](docs/architecture/dense_linear_algebra.md#dense-la-meta)
+    `symmetry_maps.SymMaps`; handle time-reversal indices explicitly and never clip or nearest-map an unmapped $k$
+    (a silently wrong partner passes norm checks while corrupting physics); guard $q=\Gamma$ head–body dynamic range,
+    metallic Fermi-surface cancellation, and pole passivity (`gw.tangential_gates`).
+  - **Physics reporting:** do not blame residuals on ISDF rank without evidence — a LORRAX-vs-BGW difference that
+    plateaus as centroid count grows is a convention or algorithm bug, not basis error.
+- **Dense-LA Meta, Loops & Shardy:** Follow [`dense_linear_algebra.md#dense-la-meta`](docs/architecture/dense_linear_algebra.md#dense-la-meta)
   and [`#shardy-invariants`](docs/architecture/dense_linear_algebra.md#shardy-invariants) — prefer CholQR2/sCholQR3,
   Lanczos/rSVD/thin-$r$, single-pass $V^{\pm 1/2}$, and relabeled LU `mb <= 1020`; wrap 2D reshards/transposes inside
-  `shard_map` (`common.collectives.transpose_xy`) against silent Shardy $P$-fold replication.
+  `shard_map` (`common.collectives.transpose_xy`) against silent Shardy $P$-fold replication. Loops inside jit are
+  `lax.scan`/`lax.while_loop` inside `shard_map` (Python-unrolling keeps one unsharded slot per trip alive); never
+  carry large accumulators through `lax.cond` inside a loop.
 - **Async I/O & Determinism ([`slab_io.md`](docs/architecture/slab_io.md), [`determinism.md`](docs/architecture/determinism.md)):**
   - Two distinct async models: pure-POSIX/NumPy worker pools (`RankLocalScratchFile`, `StreamedBank`, `SlabPrefetcher`,
     `_ContigMultiDatasetWriter`) never call JAX/NCCL/MPI/PHDF5 off the main thread; `file_io._slab_io_ffi._CollectiveLane` (`_LANE`)
     compiles on the main thread and runs pre-compiled collective PHDF5/MPI-IO FFI on one serialized background lane
     (requiring `MPI_THREAD_MULTIPLE`). Cap rank-local Lustre OSTs via `max(1, min(4, 256 // P))`.
   - Accumulate distributed Grams via `lxkit.ordered_psum` and `common.collectives.broadcast_from_process` any local
-    `eigh` feeding `P()`; all 10 statically linted I/O, host-transfer, compile, and consensus invariants live in
-    [`QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes).
+    `eigh` feeding `P()`; all 10 I/O, host-transfer, compile, and consensus bug classes (plus AST vs unit/stress
+    coverage) live in [`QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes).
 - **Vendor Boundary & Refusals:** Seal `jax._src.*` hooks and CUDA/ROCm quirks inside `lxkit`, `distrib_la`, `ffi`,
   and `common.jax_compile_cache` (detect legs via `device_vendor`, never `platform == "cuda"`). Fail closed with
   `GATE <id>` (`got:`/`want:`/`why:` + fix), print `HEALTH` (`gw.production_report`), NaN-poison both `W` and `Q` on

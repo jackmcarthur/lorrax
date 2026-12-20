@@ -5,8 +5,10 @@ and tested internal symbol is re-exported by :mod:`gw.response_bank`.
 """
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from functools import lru_cache, partial
 import hashlib
+import itertools
 import os
 from pathlib import Path
 import sys
@@ -39,10 +41,142 @@ _WHOLE_PARENT_MATRICES = 13
 
 _HASH_BY_GENERATION: dict = {}
 
-#: The one bare-V operator of this process, by token.  The strong reference
-#: keeps the token (an object id) unique for the operator's lifetime, which is
-#: the run's: every SC map screens with the same V_q.
-_COULOMB_OPERATORS: dict = {}
+#: Monotonic counter for bare-V operator tokens (never reuses Python object addresses).
+_OPERATOR_TOKEN_SEQ = itertools.count(1)
+
+#: Live ``_CoulombRootHolder`` instances; prevents ``_coulomb_batch`` eviction from
+#: closing a ``VSource`` while an active holder pins it as ``_staged_source``.
+_LIVE_ROOT_HOLDERS: weakref.WeakSet = weakref.WeakSet()
+
+_DEAD_OP = object()
+
+
+def _is_pinned_by_root_holder(item) -> bool:
+    """True while any live ``_CoulombRootHolder`` pins ``item`` as its staged/face/span source."""
+    if item is None:
+        return False
+    item_src = getattr(item, "source", None)
+    for holder in list(_LIVE_ROOT_HOLDERS):
+        span_spills = getattr(holder, "_held_span_spills", None)
+        held_objs = (
+            getattr(holder, "_staged_source", None),
+            getattr(holder, "_face_spill", None),
+            *(span_spills.values() if span_spills else ()),
+        )
+        for held_obj in held_objs:
+            if held_obj is None:
+                continue
+            if held_obj is item or (item_src is not None and getattr(held_obj, "source", None) is item_src):
+                return True
+    return False
+
+
+def _evict_roots_for_token(token, roots_d: dict | None = None) -> None:
+    """Pop and release any unpinned ``_COULOMB_ROOTS`` entries owned by ``token``."""
+    dicts = [_COULOMB_ROOTS]
+    rb_roots = _rb_attr("_COULOMB_ROOTS", _COULOMB_ROOTS)
+    if rb_roots is not _COULOMB_ROOTS:
+        dicts.append(rb_roots)
+    if roots_d is not None and all(d is not roots_d for d in dicts):
+        dicts.append(roots_d)
+    for d in dicts:
+        for k in [k for k in list(d) if isinstance(k, tuple) and k and k[0] == token]:
+            old = d.pop(k, None)
+            if old is not None:
+                for item in old[:2]:
+                    if not _is_pinned_by_root_holder(item):
+                        q_store.release_non_resident(item)
+
+
+class _WeakOpEntry:
+    """Weak-or-strong entry in ``_WeakOperatorRegistry`` with GC spill cleanup."""
+
+    __slots__ = ("ref", "strong", "finalizer")
+
+    def __init__(self, ref, strong, finalizer):
+        self.ref = ref
+        self.strong = strong
+        self.finalizer = finalizer
+
+    def get(self):
+        if self.ref is not None:
+            val = self.ref()
+            return _DEAD_OP if val is None else val
+        return self.strong
+
+
+class _WeakOperatorRegistry(MutableMapping):
+    """Dict-compatible bare-V operator registry bound to operator lifetime via weakrefs.
+
+    Weakly tracks weakrefable operators (``VSource``, ``QHostSpill``, ``QDiskSpill``,
+    ``jax.Array``, Python objects) and attaches ``weakref.finalize`` cleanup so GC
+    automatically removes the operator token and releases unpinned ``_COULOMB_ROOTS``
+    spills. Falls back cleanly for non-weakrefable objects (e.g. raw ``np.ndarray``).
+    """
+
+    def __init__(self) -> None:
+        self._data: dict[object, _WeakOpEntry] = {}
+
+    def _live_value(self, key):
+        entry = self._data.get(key)
+        if entry is None:
+            return _DEAD_OP
+        val = entry.get()
+        if val is _DEAD_OP:
+            self._data.pop(key, None)
+            return _DEAD_OP
+        return val
+
+    def __getitem__(self, key):
+        val = self._live_value(key)
+        if val is _DEAD_OP:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key, value) -> None:
+        old = self._data.pop(key, None)
+        if old is not None and old.finalizer is not None:
+            old.finalizer.detach()
+        box: list[_WeakOpEntry] = []
+
+        def _on_gc(_key=key, _reg=self, _box=box):
+            if _box and _reg._data.get(_key) is _box[0]:
+                _reg._data.pop(_key, None)
+            _evict_roots_for_token(_key)
+
+        try:
+            ref = weakref.ref(value)
+            fin = weakref.finalize(value, _on_gc)
+            entry = _WeakOpEntry(ref, None, fin)
+        except TypeError:
+            entry = _WeakOpEntry(None, value, None)
+        box.append(entry)
+        self._data[key] = entry
+
+    def __delitem__(self, key) -> None:
+        old = self._data.pop(key)
+        if old.finalizer is not None:
+            old.finalizer.detach()
+
+    def __iter__(self):
+        live = [k for k in list(self._data) if self._live_value(k) is not _DEAD_OP]
+        return iter(live)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def clear(self) -> None:
+        for entry in list(self._data.values()):
+            if entry.finalizer is not None:
+                entry.finalizer.detach()
+        self._data.clear()
+
+    def copy(self) -> dict:
+        return {k: v for k, v in self.items()}
+
+
+#: The bare-V operator(s) of this process, by monotonic lifetime-bound token.
+_COULOMB_OPERATORS: MutableMapping = _WeakOperatorRegistry()
 
 #: Weak-referenced operator digests keyed by ``id(values)`` with auto-eviction
 #: callbacks so cached digests NEVER strongly pin GPU ``jax.Array``s or host buffers.
@@ -150,7 +284,14 @@ def authenticate_coulomb(bank_io, qids):
         ops = _rb_attr("_COULOMB_OPERATORS", _COULOMB_OPERATORS)
         op_dig = _rb_attr("operator_digest")
         values = ops.get(resource.get("operator"))
-        if values is None or op_dig(values, None) != resource["sha256"]:
+        present = values is not None
+        if int(jax.process_count()) > 1:
+            from common.collectives import all_gather_processes
+            present = bool(np.all(np.asarray(
+                all_gather_processes(np.asarray([1 if present else 0], dtype=np.int32)),
+                dtype=np.int32,
+            )))
+        if not present or op_dig(values, None) != resource["sha256"]:
             raise ValueError("GATE response_coulomb_identity: the bare V operator is not "
                              "held or its values differ")
     elif _rb_attr("resource_digest", resource_digest)(resource["path"]) != resource["sha256"]:
@@ -158,14 +299,19 @@ def authenticate_coulomb(bank_io, qids):
 
 
 def _operator_token(values):
-    """Process-local identity of the bare V operator, stable across SC maps."""
+    """Process-local monotonic identity of the bare V operator, bound to operator lifetime."""
     ops = _rb_attr("_COULOMB_OPERATORS", _COULOMB_OPERATORS)
     digs = _rb_attr("_OPERATOR_DIGESTS", _OPERATOR_DIGESTS)
-    token = f"V@{id(values):x}"
-    if ops.get(token) is not values:
-        ops.clear()
-        digs.clear()
-        ops[token] = values
+    for existing_token, existing_val in list(ops.items()):
+        if existing_val is values:
+            return existing_token
+    old_tokens = list(ops.keys())
+    ops.clear()
+    digs.clear()
+    for old_tok in old_tokens:
+        _evict_roots_for_token(old_tok)
+    token = f"V#{next(_OPERATOR_TOKEN_SEQ)}"
+    ops[token] = values
     return token
 
 
@@ -559,19 +705,37 @@ def _coulomb_pack(basis, mesh_xy):
     return jax.jit(pack_coulomb)
 
 
-def release_coulomb_cache():
+def release_coulomb_cache(*, force: bool = False):
     """Release the bare-operator, root, and photon-V host holds after their last screening use."""
     roots_d = _rb_attr("_COULOMB_ROOTS", _COULOMB_ROOTS)
     ops_d = _rb_attr("_COULOMB_OPERATORS", _COULOMB_OPERATORS)
     digs_d = _rb_attr("_OPERATOR_DIGESTS", _OPERATOR_DIGESTS)
     pv_d = _rb_attr("_PHOTON_V_HOST", _PHOTON_V_HOST)
+    pinned_tokens: set = set()
     for d in {id(roots_d): roots_d, id(_COULOMB_ROOTS): _COULOMB_ROOTS}.values():
-        for roots in list(d.values()):
+        for k, roots in list(d.items()):
+            pinned = (not force) and any(_is_pinned_by_root_holder(item) for item in roots[:2])
+            if pinned:
+                if isinstance(k, tuple) and k:
+                    pinned_tokens.add(k[0])
+                continue
+            d.pop(k, None)
             for item in roots[:2]:
-                q_store.release_non_resident(item)
-        d.clear()
-    ops_d.clear()
-    _COULOMB_OPERATORS.clear()
+                if force or not _is_pinned_by_root_holder(item):
+                    q_store.release_non_resident(item)
+    if not force:
+        for holder in list(_LIVE_ROOT_HOLDERS):
+            tok = getattr(holder, "_pinned_operator_token", None)
+            if tok is not None and getattr(holder, "_pinned_operator", None) is not None:
+                pinned_tokens.add(tok)
+    if force or not pinned_tokens:
+        ops_d.clear()
+        _COULOMB_OPERATORS.clear()
+    else:
+        for d in {id(ops_d): ops_d, id(_COULOMB_OPERATORS): _COULOMB_OPERATORS}.values():
+            for tok in list(d):
+                if tok not in pinned_tokens:
+                    d.pop(tok, None)
     digs_d.clear()
     _OPERATOR_DIGESTS.clear()
     pv_d.clear()
@@ -906,7 +1070,11 @@ def _coulomb_roots_staged_1q(
                         v_work = None
                         v_rel = reload_fn(0)
                         v_work = _apply_mask_if_needed(v_rel, is_raw_in=False)
-                        lam, vectors = eigh_plan.batched(v_work, cut=tol, donate=False)
+                        retry_kw = (
+                            dict(cut=tol, donate=False, _route=_dla.ROUTE_BATCH_RESHARD)
+                            if b_q > 1 else dict(cut=tol, donate=False)
+                        )
+                        lam, vectors = eigh_plan.batched(v_work, **retry_kw)
                 if vectors is not v_work and v_work is not v_in and v_work is not v_src.source:
                     collectives.release_host_spill(v_work)
                 v_work = None
@@ -1048,7 +1216,8 @@ def _coulomb_batch(
         old = roots_d.pop(stale_key, None)
         if old is not None:
             for item in old[:2]:
-                q_store.release_non_resident(item)
+                if not _is_pinned_by_root_holder(item):
+                    q_store.release_non_resident(item)
 
     def _materialize_span(cover, a: int, b: int):
         h_cov, hi_cov, r_cov = cover
@@ -1516,6 +1685,16 @@ class _CoulombRootHolder:
         self._span_aliases_face: set[tuple[int, int, int]] = set()
         self._multi_span: bool = False
         self.roots_staged = False
+        # Pin the bank's registered bare-V operator for the active bank scope so
+        # asynchronous 1-rank cyclic GC cannot drop a weakref entry mid-digest/rooting.
+        _coul_res = bank_io.get("coulomb") if isinstance(bank_io, dict) else None
+        _op_tok = _coul_res.get("operator") if (vertex is None and isinstance(_coul_res, dict)) else None
+        self._pinned_operator_token = _op_tok
+        self._pinned_operator = (
+            _rb_attr("_COULOMB_OPERATORS", _COULOMB_OPERATORS).get(_op_tok)
+            if _op_tok is not None else None
+        )
+        _LIVE_ROOT_HOLDERS.add(self)
 
         if vertex is None:
             spill_fn = self._spill_cache_fn or _rb_attr("_spill_coulomb_cache_gpu", _spill_coulomb_cache_gpu)
@@ -1774,20 +1953,43 @@ class _CoulombRootHolder:
     def release_held_spans(self) -> None:
         """Release span buffers/spills and any transient non-cached GPU face copy."""
         from common import collectives as _coll
+        self._pinned_operator = None
+        self._pinned_operator_token = None
         for v in list(self._held_spans.values()):
             if v is not None and v is not self._photon_v and v is not self._face_gpu:
                 self._delete_if_unowned_gpu(v)
         self._held_spans.clear()
-        for sp in list(self._held_span_spills.values()):
-            if sp is not None and sp is not self._face_spill:
-                _coll.release_host_spill(sp)
+        face_sp = self._face_spill
+        self._face_spill = None
+        span_spills = list(self._held_span_spills.values())
         self._held_span_spills.clear()
         self._span_aliases_face.clear()
-        if self._face_gpu is not None and self._is_live_spill(self._face_spill):
+        roots_cache = self._coulomb_roots_cache()
+        for sp in span_spills:
+            if sp is None or sp is face_sp:
+                continue
+            still_cached = any(
+                cent[0] is sp or cent[1] is sp
+                for cent in roots_cache.values()
+            )
+            if not still_cached and not _is_pinned_by_root_holder(sp):
+                _coll.release_host_spill(sp)
+        if self._face_gpu is not None and self._is_live_spill(face_sp):
             self._delete_if_unowned_gpu(self._face_gpu)
             self._face_gpu = None
-        if self._is_live_spill(self._face_spill):
-            roots_cache = self._coulomb_roots_cache()
-            if not any(cent[0] is self._face_spill for cent in roots_cache.values()):
-                _coll.release_host_spill(self._face_spill)
-                self._face_spill = None
+        if self._staged_source is not None:
+            staged = self._staged_source
+            self._staged_source = None
+            still_cached = any(
+                cent[0] is staged or cent[1] is staged
+                for cent in roots_cache.values()
+            )
+            if not still_cached and not _is_pinned_by_root_holder(staged):
+                q_store.release_non_resident(staged)
+        if self._is_live_spill(face_sp):
+            still_cached = any(
+                cent[0] is face_sp or cent[1] is face_sp
+                for cent in roots_cache.values()
+            )
+            if not still_cached and not _is_pinned_by_root_holder(face_sp):
+                _coll.release_host_spill(face_sp)

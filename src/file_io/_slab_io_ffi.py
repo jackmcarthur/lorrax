@@ -4052,8 +4052,8 @@ class _FfiBackend(_DatasetGeometry):
         # every collective its peers did.  Record it, complete the teardown
         # every rank is inside, then agree on it (``agree_io_error`` below)
         # so every rank raises the same message.
-        _worker_error: BaseException | None = (
-            getattr(self, "_context_error", None) if self.mode != "r" else None)
+        _ctx_error: BaseException | None = getattr(self, "_context_error", None)
+        _worker_error: BaseException | None = _ctx_error
         _drained_bytes = 0
         _t0 = _time.perf_counter()
         try:
@@ -4138,12 +4138,17 @@ class _FfiBackend(_DatasetGeometry):
             _worker_error = RuntimeError(
                 "SlabIO mode='r' acquired deferred write metadata; reopen "
                 "the artifact with mode='a' before mutating it")
-        agree_io_error(_worker_error, path=self.path, stage="SlabIO.data_close")
+        try:
+            agree_io_error(_worker_error, path=self.path, stage="SlabIO.data_close")
+        except RuntimeError:
+            if _ctx_error is None:
+                raise
+            return native_timing
         # A successful read has no metadata to publish and no completion bit
         # to mutate.  ``mode`` is replicated; rank-local deferred metadata is
         # first turned into the all-rank error above, so this branch cannot
         # make ranks take different collective sequences.
-        if self.mode == "r" or not publish_metadata:
+        if _ctx_error is not None or self.mode == "r" or not publish_metadata:
             return native_timing
         _publish_metadata(self.path, attrs, ds_attrs, slab_writes)
         return native_timing

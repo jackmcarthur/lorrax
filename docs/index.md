@@ -66,7 +66,14 @@ LORRAX starts from a BerkeleyGW-format `WFN.h5`; producing one from a crystal is
 
 Each row names the single authoritative owner for a class of fact;
 `tools/lint/test_docs_register.py` checks every link in this table and the
-`mkdocs.yml` site navigation.
+`mkdocs.yml` site navigation. Across the whole repository, documentation is split
+into three non-overlapping tiers:
+
+| Documentation tier | Authoritative for |
+|---|---|
+| **`manual/docs/`** (`manual/docs/llms.txt`) | **LORRAX 1.0 user UX** (TOML `lorrax.in`, `lorrax <subcommand>`, defaults, user tutorials), **`bse_ladder` (`w_bse`) theory** (`manual/docs/theory/ladder-w.md`), and **`lxkit` public service API** (`manual/docs/developers/lxkit.md`). |
+| **`docs/theory/` + [Self-consistency](self_consistency.md) + `src/psp/orbital_magnetization_THEORY.md`** | **Agent physics/math implementation** (sign conventions, BGW parity traps, antiunitary spinor phases, 4c bispinor, TD-aGW, metals $\chi_{\rm FS}$/Form A/wings, on-shell $\Sigma_c$ slot swaps, quadrature proofs — **not** subsumed by `manual/docs/`). |
+| **`docs/architecture/` + `docs/services/` + `docs/dev/`** | **Sharding, FFI, CUDA/ROCm quirks, memory floors, SlabIO, [open v1.1 seams](architecture/open_seams.md), and `GATE` contracts.** |
 
 ### Use
 
@@ -155,6 +162,8 @@ Each row names the single authoritative owner for a class of fact;
 | **what the four-current (bispinor) layer calls, and what each object's shape and sharding is** | [Four-current wiring](architecture/four_current_wiring.md) | the five routes and their admission, the stage-by-stage objects (ζ fits by channel, `V_q` tiles, packed `χ_0`, the Dyson solve, the Γ completion, Σ) with producer, shape and sharding, the envelope, and the refusals. Physics belongs to the theory rows. |
 | **how fixed-memory Davidson is planned** | [Planned Davidson](architecture/iterative_eigensolvers.md#planned-davidson) | the callable and data API, fixed-capacity storage, scratch planning, status and the device contract. |
 | **how the full (non-TDA) BSE is solved iteratively** | [Structure-preserving Davidson](architecture/iterative_eigensolvers.md#structure-preserving-davidson) | the paired trial space and its projected pencil, what it guarantees, the stability margin and the unstable-root solve, the host loop on planned buffers with its collective table, and the measured domain. Its BSE route and input keys: [BSE](architecture/bse.md#solvers). |
+| **what known engineering & physics limits remain open for v1.1** | [Open seams & v1.1 limits](architecture/open_seams.md) | tracked register of active engineering ceilings and physics gaps (tangential Stage-4 `20×M` & `model.h5:factor` residency, WFN synchronous Lustre floor, DFT+U `hubbard_ops.py` zero-test prototype warning, QE SOC HSE06 Kramers noise, `w_bse` `W_R` ceiling, `exciton_bands`/non-TDA limits, metals limits, C++ `KleadChiUnfoldQ` `1 GiB` forwarder). |
+| **how the opt-in ISDF-free plane-wave GW stages work** | [Real-space (ISDF-free) GW](architecture/plane_wave_gw_stages.md) | unwired `gw.plane_wave_pipeline` / `gw.plane_wave_screening` / `gw.mixed_basis_pair_convolution`: CLI flags, normalizations, limits, validation against ISDF/BGW, and live `GATE`s (`GATE pw-pipeline-antiunitary`, `GATE pairconv-scalar-partner`, `GATE screened-coulomb-cutoff`). |
 | **how compact pseudopotential coupling is applied** | [The NSCF Hamiltonian](architecture/nscf_hamiltonian.md) | how `psp.run_nscf` applies $H_k$: the compact nonlocal coupling with its canonical SOC channel blocks, the batched application and the per-k schedule. |
 
 ### Services
@@ -178,7 +187,7 @@ Each row names the single authoritative owner for a class of fact;
 |---|---|---|
 | **how to run the test suite and what a change must pass** | [Contributing](contributing.md) | the suite command, the static gates and the pre-push checklist. |
 | **what each test file checks, and how a test process seals the source closure** | `tests/README.md` (repository) | the `conftest.py` source-closure seal, the static AST suites, the hsuite fixture and one line per focused CPU test. |
-| **what runtime traps and statically linted bug classes to avoid** | [`docs/dev/QUALITY_PATTERNS.md`](dev/QUALITY_PATTERNS.md) | 5 LORRAX runtime traps, 10 systemic bug classes ([`#systemic-bug-classes`](dev/QUALITY_PATTERNS.md#systemic-bug-classes), anchors `#bug-class-1`–`#bug-class-10` with owning modules and CI lint gates), and the GATE refusal format. |
+| **what runtime traps, GPU micro-patterns, and systemic bug classes to avoid** | [`docs/dev/QUALITY_PATTERNS.md`](dev/QUALITY_PATTERNS.md) | 5 LORRAX runtime traps, 10 systemic bug classes ([`#systemic-bug-classes`](dev/QUALITY_PATTERNS.md#systemic-bug-classes), anchors `#bug-class-1`–`#bug-class-10` with AST vs unit/stress enforcement and BAD-vs-GOOD failure signatures), GPU data-movement micro-patterns ([`#gpu-data-movement`](dev/QUALITY_PATTERNS.md#gpu-data-movement)), and the GATE refusal format. |
 | **what the GW driver and `gw.gw_config` guarantee to their callers** | [GW driver and configuration contracts](dev/gw_config_contracts.md) | the driver invariants of `gw.gw_jax` and the parsing, self-energy, screening, layout, band-count, four-current and head contracts of `gw.gw_config`. Deck keys and their defaults are the input reference. |
 | **how contour-deformation $\Sigma_c$ (`compute_mode = cd`) is integrated and streamed** | [CD frequency integration](dev/cd_frequency_integration.md) | the `gw.cd` contour identity, bank $\chi^0$ rules and band windows, banded Hermite residues, chunk/band-tile streaming (`LORRAX_CD_BAND_TILE`), checkpoints, and parse/runtime gates. |
 | **how to rename a deck key, flag, identifier or HDF5 name** | [Renaming](dev/renaming.md) | the four retirement registries (`src/runtime/renames.py`, `src/common/deck_toml.py`, `src/gw/downfold_config.py`, `src/bse/bse_deck.py`) plus the sweep (an old deck key, value or flag refuses with "`old` is now `new`", old HDF5 names stay readable), the procedure, its checks and how it lands on a moved main. |

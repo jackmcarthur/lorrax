@@ -394,6 +394,23 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
     face3 = NamedSharding(mesh, P(None, "x", "y"))
     raw_solve = _raw_batched_solve_spd(linear, mesh, n, bool(one_tile))
 
+    def _set_inactive_diag_local(mat_loc, active_x):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        nx_l, ny_l = int(mat_loc.shape[0]), int(mat_loc.shape[1])
+        r_idx = ix * nx_l + jnp.arange(nx_l, dtype=jnp.int32)
+        c_idx = iy * ny_l + jnp.arange(ny_l, dtype=jnp.int32)
+        on_diag = r_idx[:, None] == c_idx[None, :]
+        return jnp.where(on_diag & (~active_x)[:, None], jnp.asarray(1.0, dtype=mat_loc.dtype), mat_loc)
+
+    _set_inactive_diag = jax.shard_map(
+        _set_inactive_diag_local,
+        mesh=mesh,
+        in_specs=(P("x", "y"), P("x")),
+        out_specs=P("x", "y"),
+        check_vma=False,
+    )
+
     def _dist_fused(a, b, maxiter_i32):
         idx_n = jnp.arange(n, dtype=jnp.int32)
         logical = jax.lax.with_sharding_constraint(idx_n < n_logical, rows)
@@ -404,9 +421,8 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
         )
         scale = jax.lax.with_sharding_constraint(jnp.sqrt(safe_diag), rows)
         h = a / scale[:, None] / scale[None, :]
-        h = jnp.where(logical[:, None] & logical[None, :], h, 0.0)
-        h = h + jnp.diag((~logical).astype(a.dtype))
-        h = jax.lax.with_sharding_constraint(h, face)
+        h = jax.lax.with_sharding_constraint(jnp.where(logical[:, None] & logical[None, :], h, 0.0), face)
+        h = jax.lax.with_sharding_constraint(_set_inactive_diag(h, logical), face)
         c = jax.lax.with_sharding_constraint(jnp.where(logical, b / scale, 0.0), rows)
         valid = diag_ok & jnp.all(jnp.isfinite(h)) & jnp.all(jnp.isfinite(c))
         valid = jax.lax.with_sharding_constraint(valid, replicated)
@@ -420,9 +436,8 @@ def _fused_program(mesh, n, n_logical, linear, one_tile=False, *, use_local: boo
 
         def body_fn(carry):
             it, free, _z, best, pat, _done, _failed, _cnt, _res = carry
-            system = jnp.where(free[:, None] & free[None, :], h, 0.0)
-            system = system + jnp.diag((~free).astype(h.dtype))
-            system = jax.lax.with_sharding_constraint(system, face)
+            system = jax.lax.with_sharding_constraint(jnp.where(free[:, None] & free[None, :], h, 0.0), face)
+            system = jax.lax.with_sharding_constraint(_set_inactive_diag(system, free), face)
             rhs = jnp.broadcast_to(jnp.where(free, c, 0.0)[:, None], (n, nrhs))
             rhs = jax.lax.with_sharding_constraint(rhs, face)
             z_new = raw_solve(
@@ -511,9 +526,10 @@ def _admit_fused(mesh, n, n_logical, linear, operands, *, use_local: bool = Fals
     is_local = bool(use_local) or linear is None or getattr(linear, "backend", None) == "one_device"
     if is_local:
         fn = _fused_program(mesh, n, n_logical, None, False, use_local=True)
-        agree_local = (linear is not None and linear.backend == "one_device")
-        run, price = _lower(fn, operands, mesh, label, linear=linear, agree=agree_local)
-        route_name = "local_fused" if (use_local or linear is None) else linear.backend
+        local_linear = None if use_local else linear
+        agree_local = (local_linear is not None and local_linear.backend == "one_device")
+        run, price = _lower(fn, operands, mesh, label, linear=local_linear, agree=agree_local)
+        route_name = "local_fused" if (use_local or local_linear is None) else local_linear.backend
         held = {route_name: run}
 
         def backup():

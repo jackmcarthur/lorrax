@@ -1289,27 +1289,38 @@ def _eigh_pad_sentinel(H):
 
 
 @lru_cache(maxsize=32)
-def _eigh_pad_sentinel_kernel(mesh: Mesh, nb: int):
-    """Stamp strictly distinct spread sentinels on local pad diagonals ``r == c >= nb``.
+def _eigh_pad_sentinel_kernel(mesh: Mesh, nb: int, *, donate: bool = True):
+    """Fuse sharded Gershgorin bound + strictly distinct spread pad sentinels with donation.
 
-    Zero replicated ``(nb_pad, nb_pad)`` host or device mask: each rank writes only its
-    own shard diagonal entries inside ``shard_map``. Spreading the pad eigenvalues across
-    ``sentinel[k] * (1 + g / nb_pad)`` eliminates degenerate tail clusters that can cause
-    rocSOLVER ``zheevd`` silent NaNs or cuSOLVERMp sentinel eigenvector failure while
-    keeping every pad mode strictly above the physical spectrum.
+    Zero replicated ``(nb_pad, nb_pad)`` host or device mask: computes per-k
+    ``sentinel = max_r sum_{c < nb} |H[k,r,c]| + 1`` directly inside ``shard_map``
+    via ``ordered_psum(..., 'y')`` + ``pmax(..., 'x')`` (matching ``isdf.galerkin``),
+    and stamps ``sentinel[k] * (1 + g / nb_pad)`` on pad diagonals ``r == c >= nb``
+    in-place via ``donate_argnums=(0,)`` when ``donate=True``.
     """
     from jax import shard_map
+    from lxkit import ordered_psum
 
     spec = band_rotation_spec()
     face = NamedSharding(mesh, spec)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     nb_i = int(nb)
 
-    def _stamp_local(h_loc, sent):
+    def _stamp_local(h_loc):
         ix = jax.lax.axis_index("x")
         iy = jax.lax.axis_index("y")
         lm, ln = int(h_loc.shape[1]), int(h_loc.shape[2])
         nb_pad = max(1, px * lm)
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        phys_mask = (r[:, None] < nb_i) & (c[None, :] < nb_i)
+        phys_abs = jnp.where(
+            phys_mask[None, :, :],
+            jnp.abs(h_loc),
+            jnp.zeros((), dtype=h_loc.real.dtype),
+        )
+        row_sum = ordered_psum(jnp.sum(phys_abs, axis=2), "y")
+        sent = jax.lax.pmax(jnp.max(row_sum, axis=1), "x") + jnp.asarray(1.0, dtype=row_sum.dtype)
         scale_den = jnp.asarray(float(nb_pad), dtype=sent.dtype)
         if px == py and lm == ln:
             idx = jnp.arange(lm)
@@ -1319,8 +1330,6 @@ def _eigh_pad_sentinel_kernel(mesh: Mesh, nb: int):
             diag_vals = (sent[:, None] * spread[None, :]).astype(h_loc.dtype)
             cur_diag = h_loc[:, idx, idx]
             return h_loc.at[:, idx, idx].set(jnp.where(is_pad[None, :], diag_vals, cur_diag))
-        r = ix * lm + jnp.arange(lm)
-        c = iy * ln + jnp.arange(ln)
         is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb_i)
         spread = jnp.asarray(1.0, dtype=sent.dtype) + r.astype(sent.dtype) / scale_den
         diag_vals = (sent[:, None, None] * spread[None, :, None]).astype(h_loc.dtype)
@@ -1329,11 +1338,11 @@ def _eigh_pad_sentinel_kernel(mesh: Mesh, nb: int):
     mapped = shard_map(
         _stamp_local,
         mesh=mesh,
-        in_specs=(spec, P()),
+        in_specs=spec,
         out_specs=spec,
         check_vma=False,
     )
-    return jax.jit(mapped, out_shardings=face)
+    return jax.jit(mapped, out_shardings=face, donate_argnums=((0,) if donate else ()))
 
 
 @timing.timed("sc.eigh", watch=True)
@@ -1450,10 +1459,10 @@ def distributed_eigh_bands(H, *, mesh: Mesh,
         # pad modes are dropped by |lambda| and here by position.
         #
         # A fixed 1e10 Ry sentinel made the eigensolver's backward error
-        # scale with an unphysical norm.  The row-sum bound is above this
-        # k block's entire physical spectrum, with a 1 Ry margin.
-        sentinel = _eigh_pad_sentinel(H_j)
-        H_j = _eigh_pad_sentinel_kernel(mesh, nb)(H_j, sentinel)
+        # scale with an unphysical norm.  The fused sharded Gershgorin bound
+        # sits above each k block's physical spectrum with a 1 Ry margin, and
+        # donates the freshly-hermitised H_j buffer in-place.
+        H_j = _eigh_pad_sentinel_kernel(mesh, nb)(H_j)
     from common.gpu_utils import shared_device_room
     plan = distrib_la.plan("eigh", mesh, backend=distrib_la_backend, n=nb_pad,
                            batched_route=distrib_la_batched_route,

@@ -723,17 +723,32 @@ def _green_terms(*, n_parent, n_rmu, ns, n_band, mesh, n_right=None):
     return tile, panels
 
 
-def chi0_kconv_scratch(*, kgrid, n_parent, n_rmu, ns, mesh, n_right=None):
+def chi0_kconv_scratch(*, kgrid, n_parent, n_rmu, ns, mesh, n_right=None, q_store: bool | None = None):
     """Per-rank run-time scratch of one mode-11 χ₀ call: CUDA mathdx uses
     ``ffi.fft.chi_unfold_scratch_bytes``, ROCm uses ``ffi.fft.kdft_kbox_chi_scratch_bytes``
     on k-box mode 11 and ``chi_unfold_scratch_bytes(..., optin=0)`` on hipFFT fallback;
     0 on single-arm paths and CPU."""
     from common import fft_helpers as F
     from distrib_la import mesh_platform
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    nu = int(n_rmu) if n_right is None else int(n_right)
+    pairs = max(1, max(1, int(n_rmu) // px) * max(1, nu // py))
     if F.kconv_backend(mesh, kgrid) == "mathdx":
+        from ffi.fft import chi_q_store_ok, kconv_backend as _ffi_kconv_backend
         tile, _ = _green_terms(n_parent=n_parent, n_rmu=n_rmu, ns=ns, n_band=0, mesh=mesh,
                                n_right=n_right)
-        return F.chi_unfold_scratch_bytes(kgrid, ns, int(tile))
+        if q_store is None:
+            q_store_active = (
+                bool(chi_q_store_ok(mesh, kgrid, ns, 1))
+                if (hasattr(mesh, "devices") and F.kconv_backend is _ffi_kconv_backend)
+                else (int(ns) in (1, 2, 4))
+            )
+        else:
+            q_store_active = bool(q_store)
+        return F.chi_unfold_scratch_bytes(
+            kgrid, ns, int(tile), pairs=pairs, n_parent=int(n_parent),
+            q_store=q_store_active,
+        )
     if str(mesh_platform(mesh)).upper() == "ROCM":
         from ffi.fft import kdft_kbox_chi_refusal, kdft_kbox_chi_scratch_bytes, kdft_refusal
         tile, _ = _green_terms(n_parent=n_parent, n_rmu=n_rmu, ns=ns, n_band=0, mesh=mesh,
@@ -741,7 +756,10 @@ def chi0_kconv_scratch(*, kgrid, n_parent, n_rmu, ns, mesh, n_right=None):
         if kdft_kbox_chi_refusal(kgrid, ns) == "":
             return kdft_kbox_chi_scratch_bytes(kgrid, ns, int(tile))
         if kdft_refusal(kgrid) != "":
-            return F.chi_unfold_scratch_bytes(kgrid, ns, int(tile), optin=0)
+            return F.chi_unfold_scratch_bytes(
+                kgrid, ns, int(tile), optin=0, pairs=pairs, n_parent=int(n_parent),
+                q_store=False,
+            )
     return 0
 
 

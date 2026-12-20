@@ -19,7 +19,7 @@ true`` with ``full_bse_solver = davidson`` solves the full BSE.
 from __future__ import annotations
 
 from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 import weakref
 import numpy as np
@@ -290,9 +290,28 @@ def build_preconditioner_diagonal_sharded(
 
 
 _ARNOLDI_CACHE_MAXSIZE = 16
-#: Weak-keyed ``matvec -> OrderedDict[(n_arnoldi, shape, dtype) -> jitted Arnoldi]``.
+#: Weak-keyed ``matvec -> OrderedDict[(n_arnoldi, shape, dtype) -> (fn, prog_ref, mv_ref)]``.
 _ARNOLDI_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _ARNOLDI_FALLBACK_CACHE: OrderedDict = OrderedDict()
+
+
+class _BoundArnoldi:
+    """Keep the exact ``matvec`` captured by ``_fn`` alive for this handle's lifetime."""
+
+    __slots__ = ("_fn", "_matvec", "__weakref__")
+
+    def __init__(self, fn, mv):
+        self._fn = fn
+        self._matvec = mv
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def lower(self, *args, **kwargs):
+        return self._fn.lower(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._fn, name)
 
 
 def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
@@ -302,51 +321,68 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
 
     m = int(n_arnoldi)
     sub_key = (m, tuple(seed.shape), str(seed.dtype))
-    max_entries = 16
+    cache = globals().get("_ARNOLDI_CACHE")
+    max_entries = max(1, int(globals().get("_ARNOLDI_CACHE_MAXSIZE", 16)))
+    bound_cls = globals().get("_BoundArnoldi")
+    if bound_cls is None:
+        class _LocalBoundArnoldi:
+            __slots__ = ("_fn", "_matvec", "__weakref__")
+
+            def __init__(self, fn, mv):
+                self._fn = fn
+                self._matvec = mv
+
+            def __call__(self, *args, **kwargs):
+                return self._fn(*args, **kwargs)
+
+            def lower(self, *args, **kwargs):
+                return self._fn.lower(*args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._fn, name)
+
+        bound_cls = _LocalBoundArnoldi
     mv_ref = None
     bucket = None
-    use_weak = isinstance(_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+    fb = None
+    use_weak = isinstance(cache, _weakref.WeakKeyDictionary)
     if use_weak:
         try:
             mv_ref = _weakref.ref(matvec)
-            bucket = _ARNOLDI_CACHE.get(matvec)
+            bucket = cache.get(matvec)
         except TypeError:
             use_weak = False
             mv_ref = None
-    class _BoundArnoldi:
-        """Keep ``matvec`` alive for the returned handle's lifetime without leaking via cache."""
-
-        __slots__ = ("_fn", "_matvec", "__weakref__")
-
-        def __init__(self, fn, mv):
-            self._fn = fn
-            self._matvec = mv
-
-        def __call__(self, *args, **kwargs):
-            return self._fn(*args, **kwargs)
-
-        def lower(self, *args, **kwargs):
-            return self._fn.lower(*args, **kwargs)
-
-        def __getattr__(self, name: str):
-            return getattr(self._fn, name)
 
     if use_weak:
         if bucket is not None and sub_key in bucket:
-            bucket.move_to_end(sub_key)
             entry = bucket[sub_key]
-            if isinstance(entry, tuple) and len(entry) == 2:
+            if isinstance(entry, tuple) and len(entry) == 3:
+                fn, prog_ref, orig_mv_ref = entry
+                orig_mv = orig_mv_ref() if orig_mv_ref is not None else None
+                if orig_mv is not None:
+                    bucket.move_to_end(sub_key)
+                    prog = prog_ref() if prog_ref is not None else None
+                    if prog is None:
+                        prog = bound_cls(fn, orig_mv)
+                        bucket[sub_key] = (fn, _weakref.ref(prog), orig_mv_ref)
+                    return prog
+                bucket.pop(sub_key, None)
+            elif isinstance(entry, tuple) and len(entry) == 2:
                 fn, prog_ref = entry
+                bucket.move_to_end(sub_key)
                 prog = prog_ref() if prog_ref is not None else None
                 if prog is None:
-                    prog = _BoundArnoldi(fn, matvec)
+                    prog = bound_cls(fn, matvec)
                     bucket[sub_key] = (fn, _weakref.ref(prog))
                 return prog
-            return entry
+            else:
+                bucket.move_to_end(sub_key)
+                return entry
     else:
         fb = (
-            _ARNOLDI_CACHE
-            if not isinstance(_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+            cache
+            if (cache is not None and not isinstance(cache, _weakref.WeakKeyDictionary))
             else globals().get("_ARNOLDI_FALLBACK_CACHE")
         )
         if fb is not None:
@@ -356,6 +392,8 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
                 fb = None
                 bucket = None
             if bucket is not None and sub_key in bucket:
+                if hasattr(fb, "move_to_end"):
+                    fb.move_to_end(matvec)
                 if hasattr(bucket, "move_to_end"):
                     bucket.move_to_end(sub_key)
                 return bucket[sub_key]
@@ -420,11 +458,11 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
         return jax.lax.fori_loop(0, m, body, (V, H))
 
     if use_weak:
-        prog = _BoundArnoldi(_arnoldi, matvec)
+        prog = bound_cls(_arnoldi, matvec)
         if bucket is None:
             bucket = _OrderedDict()
-            _ARNOLDI_CACHE[matvec] = bucket
-        bucket[sub_key] = (_arnoldi, _weakref.ref(prog))
+            cache[matvec] = bucket
+        bucket[sub_key] = (_arnoldi, _weakref.ref(prog), mv_ref)
         bucket.move_to_end(sub_key)
         while len(bucket) > max_entries:
             bucket.popitem(last=False)
@@ -434,9 +472,13 @@ def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
             if bucket is None:
                 bucket = _OrderedDict()
                 fb[matvec] = bucket
-                while len(fb) > max_entries:
-                    if hasattr(fb, "popitem"):
-                        fb.pop(next(iter(fb)), None)
+            elif hasattr(fb, "move_to_end"):
+                fb.move_to_end(matvec)
+            while len(fb) > max_entries:
+                if isinstance(fb, _OrderedDict):
+                    fb.popitem(last=False)
+                else:
+                    fb.pop(next(iter(fb)), None)
             bucket[sub_key] = _arnoldi
             if hasattr(bucket, "move_to_end"):
                 bucket.move_to_end(sub_key)
@@ -519,9 +561,28 @@ def _put_replicated(arr, ref_array):
     return jnp.asarray(arr)
 
 
-#: Weak-keyed ``matvec -> OrderedDict[(m_steps, b_seed, shape, dtype) -> jitted Block-Arnoldi]``.
+#: Weak-keyed ``matvec -> OrderedDict[(m_steps, b_seed, shape, dtype) -> (fn, prog_ref, mv_ref)]``.
 _BLOCK_ARNOLDI_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _BLOCK_ARNOLDI_FALLBACK_CACHE: OrderedDict = OrderedDict()
+
+
+class _BoundBlockArnoldi:
+    """Keep the exact ``matvec`` captured by ``_fn`` alive for this handle's lifetime."""
+
+    __slots__ = ("_fn", "_matvec", "__weakref__")
+
+    def __init__(self, fn, mv):
+        self._fn = fn
+        self._matvec = mv
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def lower(self, *args, **kwargs):
+        return self._fn.lower(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._fn, name)
 
 
 def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
@@ -537,51 +598,68 @@ def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
     m_steps = max(1, int(n_steps))
     b_seed = int(seeds.shape[1])
     sub_key = (m_steps, b_seed, tuple(seeds.shape), str(seeds.dtype))
-    max_entries = 16
+    cache = globals().get("_BLOCK_ARNOLDI_CACHE")
+    max_entries = max(1, int(globals().get("_ARNOLDI_CACHE_MAXSIZE", 16)))
+    bound_cls = globals().get("_BoundBlockArnoldi")
+    if bound_cls is None:
+        class _LocalBoundBlockArnoldi:
+            __slots__ = ("_fn", "_matvec", "__weakref__")
+
+            def __init__(self, fn, mv):
+                self._fn = fn
+                self._matvec = mv
+
+            def __call__(self, *args, **kwargs):
+                return self._fn(*args, **kwargs)
+
+            def lower(self, *args, **kwargs):
+                return self._fn.lower(*args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._fn, name)
+
+        bound_cls = _LocalBoundBlockArnoldi
     mv_ref = None
     bucket = None
-    use_weak = isinstance(_BLOCK_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+    fb = None
+    use_weak = isinstance(cache, _weakref.WeakKeyDictionary)
     if use_weak:
         try:
             mv_ref = _weakref.ref(matvec)
-            bucket = _BLOCK_ARNOLDI_CACHE.get(matvec)
+            bucket = cache.get(matvec)
         except TypeError:
             use_weak = False
             mv_ref = None
-    class _BoundBlockArnoldi:
-        """Keep ``matvec`` alive for the returned handle's lifetime without leaking via cache."""
-
-        __slots__ = ("_fn", "_matvec", "__weakref__")
-
-        def __init__(self, fn, mv):
-            self._fn = fn
-            self._matvec = mv
-
-        def __call__(self, *args, **kwargs):
-            return self._fn(*args, **kwargs)
-
-        def lower(self, *args, **kwargs):
-            return self._fn.lower(*args, **kwargs)
-
-        def __getattr__(self, name: str):
-            return getattr(self._fn, name)
 
     if use_weak:
         if bucket is not None and sub_key in bucket:
-            bucket.move_to_end(sub_key)
             entry = bucket[sub_key]
-            if isinstance(entry, tuple) and len(entry) == 2:
+            if isinstance(entry, tuple) and len(entry) == 3:
+                fn, prog_ref, orig_mv_ref = entry
+                orig_mv = orig_mv_ref() if orig_mv_ref is not None else None
+                if orig_mv is not None:
+                    bucket.move_to_end(sub_key)
+                    prog = prog_ref() if prog_ref is not None else None
+                    if prog is None:
+                        prog = bound_cls(fn, orig_mv)
+                        bucket[sub_key] = (fn, _weakref.ref(prog), orig_mv_ref)
+                    return prog
+                bucket.pop(sub_key, None)
+            elif isinstance(entry, tuple) and len(entry) == 2:
                 fn, prog_ref = entry
+                bucket.move_to_end(sub_key)
                 prog = prog_ref() if prog_ref is not None else None
                 if prog is None:
-                    prog = _BoundBlockArnoldi(fn, matvec)
+                    prog = bound_cls(fn, matvec)
                     bucket[sub_key] = (fn, _weakref.ref(prog))
                 return prog
-            return entry
+            else:
+                bucket.move_to_end(sub_key)
+                return entry
     else:
         fb = (
-            _BLOCK_ARNOLDI_CACHE
-            if not isinstance(_BLOCK_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+            cache
+            if (cache is not None and not isinstance(cache, _weakref.WeakKeyDictionary))
             else globals().get("_BLOCK_ARNOLDI_FALLBACK_CACHE")
         )
         if fb is not None:
@@ -591,6 +669,8 @@ def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
                 fb = None
                 bucket = None
             if bucket is not None and sub_key in bucket:
+                if hasattr(fb, "move_to_end"):
+                    fb.move_to_end(matvec)
                 if hasattr(bucket, "move_to_end"):
                     bucket.move_to_end(sub_key)
                 return bucket[sub_key]
@@ -699,11 +779,11 @@ def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
         return jax.lax.fori_loop(0, m_steps, body, (V, H))
 
     if use_weak:
-        prog = _BoundBlockArnoldi(_block_arnoldi, matvec)
+        prog = bound_cls(_block_arnoldi, matvec)
         if bucket is None:
             bucket = _OrderedDict()
-            _BLOCK_ARNOLDI_CACHE[matvec] = bucket
-        bucket[sub_key] = (_block_arnoldi, _weakref.ref(prog))
+            cache[matvec] = bucket
+        bucket[sub_key] = (_block_arnoldi, _weakref.ref(prog), mv_ref)
         bucket.move_to_end(sub_key)
         while len(bucket) > max_entries:
             bucket.popitem(last=False)
@@ -713,9 +793,13 @@ def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
             if bucket is None:
                 bucket = _OrderedDict()
                 fb[matvec] = bucket
-                while len(fb) > max_entries:
-                    if hasattr(fb, "popitem"):
-                        fb.pop(next(iter(fb)), None)
+            elif hasattr(fb, "move_to_end"):
+                fb.move_to_end(matvec)
+            while len(fb) > max_entries:
+                if isinstance(fb, _OrderedDict):
+                    fb.popitem(last=False)
+                else:
+                    fb.pop(next(iter(fb)), None)
             bucket[sub_key] = _block_arnoldi
             if hasattr(bucket, "move_to_end"):
                 bucket.move_to_end(sub_key)
@@ -1506,14 +1590,13 @@ def farthest_first_z_order(z_list) -> list[int]:
 DEFAULT_GMRES_RESTART = 48
 
 
-@jax.jit(static_argnames=("matvec", "max_iter", "resid_relative_to", "rhs_axis",
-                          "m_restart", "independent_batch_axis"))
 def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
                       x0=None, r0=None, r0_valid=None, resid_relative_to: str = "b",
                       deflation=None,
                       rhs_axis: int | None = None,
                       m_restart: int | None = None,
-                      independent_batch_axis: int | None = None):
+                      independent_batch_axis: int | None = None,
+                      mesh: Mesh | None = None):
     """Diagonally right-preconditioned restarted GMRES (single or batched independent).
 
     Pure function of its RUNTIME args ``(b, diag_h, z, operands, tol, x0)``;
@@ -1538,401 +1621,459 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
       converged/pad columns cost zero work and never divide by zero. Returns
       ``(x, iters_per_col)`` with ``iters_per_col`` shaped ``(B,)`` int32
       (scalar int32 when ``independent_batch_axis is None``).
+    * **Block-GMRES dispatch** (``rhs_axis`` set): delegates outside ``@jax.jit``
+      to :func:`gmres_solve_block` so concrete ``Mesh`` sharding on ``b``/``diag_h``
+      (or explicit ``mesh``) threads end-to-end into ``all_ranks_agree`` and
+      rank-0 SVQB broadcast.
     """
     if rhs_axis is not None:
         return gmres_solve_block(
             matvec, b, diag_h, z, operands, max_iter, tol,
             rhs_axis=rhs_axis, x0=x0, resid_relative_to=resid_relative_to,
-            deflation=deflation)
-    if resid_relative_to not in ("b", "r0"):
-        raise ValueError(
-            f"resid_relative_to must be 'b' or 'r0', got {resid_relative_to!r}")
-    max_iter = int(max_iter)
-    is_batched = independent_batch_axis is not None
-    ba = (int(independent_batch_axis) % b.ndim) if is_batched else None
-    B = int(b.shape[ba]) if is_batched else 1
-    if is_batched and B < 1:
-        raise ValueError(f"_gmres_solve_core: independent batch width must be >= 1, got {B}")
+            deflation=deflation, mesh=mesh)
+    _ns = globals()
+    _jit_fn = _ns.get("_GMRES_SINGLE_JIT_CACHE")
+    if _jit_fn is not None:
+        return _jit_fn(
+            matvec, b, diag_h, z, operands, max_iter, tol,
+            x0=x0, r0=r0, r0_valid=r0_valid,
+            resid_relative_to=resid_relative_to,
+            deflation=deflation,
+            m_restart=m_restart,
+            independent_batch_axis=independent_batch_axis,
+        )
 
-    real_dtype = jnp.finfo(b.dtype).dtype
-    zero = jnp.asarray(0.0, dtype=real_dtype)
-    one_r = jnp.asarray(1.0, dtype=real_dtype)
-    one = jnp.asarray(1.0, dtype=b.dtype)
+    @jax.jit(static_argnames=("matvec", "max_iter", "resid_relative_to",
+                              "m_restart", "independent_batch_axis"))
+    def _single_gmres_jit(matvec, b, diag_h, z, operands, max_iter, tol, *,
+                          x0=None, r0=None, r0_valid=None,
+                          resid_relative_to: str = "b",
+                          deflation=None,
+                          m_restart: int | None = None,
+                          independent_batch_axis: int | None = None):
+        if resid_relative_to not in ("b", "r0"):
+            raise ValueError(
+                f"resid_relative_to must be 'b' or 'r0', got {resid_relative_to!r}")
+        max_iter = int(max_iter)
+        is_batched = independent_batch_axis is not None
+        ba = (int(independent_batch_axis) % b.ndim) if is_batched else None
+        B = int(b.shape[ba]) if is_batched else 1
+        if is_batched and B < 1:
+            raise ValueError(f"_gmres_solve_core: independent batch width must be >= 1, got {B}")
 
-    z_is_scalar = True
-    if is_batched:
-        z_arr = jnp.asarray(z, dtype=b.dtype)
-        z_is_scalar = (z_arr.ndim == 0)
-        z_vec = jnp.broadcast_to(z_arr, (B,)) if z_is_scalar else z_arr
-        z_bc_shape = tuple(B if ax == ba else 1 for ax in range(b.ndim))
-        z_bc = z_vec.reshape(z_bc_shape)
-        diag_b = jnp.expand_dims(diag_h, axis=ba) if diag_h.ndim == b.ndim - 1 else diag_h
-        dz_orig = jnp.broadcast_to(z_bc - diag_b, b.shape)
-        m_inv_orig = one / dz_orig
-    else:
-        z_arr = jnp.asarray(z, dtype=b.dtype)
-        z_bc = z_arr
-        diag_b = diag_h[None, ...] if diag_h.ndim == b.ndim - 1 else diag_h
-        dz_orig = jnp.broadcast_to(z_bc - diag_b, b.shape)
-        m_inv_orig = one / dz_orig
+        real_dtype = jnp.finfo(b.dtype).dtype
+        zero = jnp.asarray(0.0, dtype=real_dtype)
+        one_r = jnp.asarray(1.0, dtype=real_dtype)
+        one = jnp.asarray(1.0, dtype=b.dtype)
 
-    def _to_b0(arr):
-        return jnp.moveaxis(arr, ba, 0) if is_batched else arr[None]
-
-    def _from_b0(arr):
-        return jnp.moveaxis(arr, 0, ba) if is_batched else arr[0]
-
-    def _shifted_apply_orig(x_orig):
-        return (z_bc * x_orig - matvec(x_orig, *operands)).astype(b.dtype)
-
-    b_b0 = _to_b0(b)
-    dz_b0 = _to_b0(dz_orig)
-    m_inv_b0 = _to_b0(m_inv_orig)
-    vec_shape = b_b0.shape[1:]
-    vec_axes = tuple(range(1, 1 + len(vec_shape)))
-    dims = "cdefghij"[:len(vec_shape)]
-    es_dot = f"kb{dims},b{dims}->bk"
-    es_comb = f"bk,kb{dims}->b{dims}"
-    b_bc_shape = (B,) + (1,) * len(vec_shape)
-
-    def _col_norms(arr_b0):
-        return jnp.sqrt(jnp.maximum(
-            jnp.real(jnp.sum(jnp.conj(arr_b0) * arr_b0, axis=vec_axes)), zero
-        )).astype(real_dtype)
-
-    # Hoist G_z^{-1} ONCE outside the Krylov while_loop (zero in-loop LU solves!).
-    _defl4_pre = None
-    if deflation is not None and len(deflation) == 4:
-        U_q, K_q, T_q, S_q = deflation
-        U_p = (jnp.squeeze(U_q, axis=1 + ba)
-               if (is_batched and U_q.ndim == b.ndim + 1)
-               else (U_q[:, :, None, ...] if (not is_batched and U_q.ndim == b.ndim) else U_q))
-        K_p = (jnp.squeeze(K_q, axis=1 + ba)
-               if (is_batched and K_q.ndim == b.ndim + 1)
-               else (K_q[:, :, None, ...] if (not is_batched and K_q.ndim == b.ndim) else K_q))
-        r_dim = int(T_q.shape[0])
-        eye_r = jnp.eye(r_dim, dtype=b.dtype)
-
-        def _inv_gram_one(z_s):
-            Gz = ((jnp.abs(z_s) ** 2) * eye_r
-                  - jnp.conj(z_s) * T_q - z_s * jnp.conj(T_q.T) + S_q)
-            Gz = 0.5 * (Gz + jnp.conj(Gz.T))
-            scale = jnp.maximum(jnp.max(jnp.abs(jnp.diag(Gz))), one_r)
-            Gz = Gz + (jnp.asarray(1e-14, dtype=real_dtype) * scale) * eye_r
-            return jnp.linalg.solve(Gz, eye_r)
-
-        if z_is_scalar:
-            G_inv = _inv_gram_one(z_arr)                        # (r, r)
-            # Hoist C_z^H = conj(dz * U_p - K_p) once outside the Krylov loop when
-            # dz is shared across the batch: halves per-iter deflation NCCL collectives
-            # (2 -> 1) and cuts HBM reads by 33%.
-            shared_dz = (not is_batched) or (diag_h.ndim == b.ndim - 1) or (diag_h.shape[ba] == 1)
-            C_z_conj = jnp.conj(dz_b0[0] * U_p - K_p) if shared_dz else None
+        z_is_scalar = True
+        if is_batched:
+            z_arr = jnp.asarray(z, dtype=b.dtype)
+            z_is_scalar = (z_arr.ndim == 0)
+            z_vec = jnp.broadcast_to(z_arr, (B,)) if z_is_scalar else z_arr
+            z_bc_shape = tuple(B if ax == ba else 1 for ax in range(b.ndim))
+            z_bc = z_vec.reshape(z_bc_shape)
+            diag_b = jnp.expand_dims(diag_h, axis=ba) if diag_h.ndim == b.ndim - 1 else diag_h
+            dz_orig = jnp.broadcast_to(z_bc - diag_b, b.shape)
+            m_inv_orig = one / dz_orig
         else:
-            G_inv = jax.vmap(_inv_gram_one, in_axes=0)(z_vec)   # (B, r, r)
-            C_z_conj = None
-        _defl4_pre = (U_p, K_p, G_inv, C_z_conj)
+            z_arr = jnp.asarray(z, dtype=b.dtype)
+            z_bc = z_arr
+            diag_b = diag_h[None, ...] if diag_h.ndim == b.ndim - 1 else diag_h
+            dz_orig = jnp.broadcast_to(z_bc - diag_b, b.shape)
+            m_inv_orig = one / dz_orig
 
-    def _apply_precond_b0(v_b0):
-        if deflation is None:
-            return m_inv_b0 * v_b0
-        if len(deflation) == 2:
-            U_d, C_d = deflation
-            U_p = (jnp.squeeze(U_d, axis=1 + ba)
-                   if (is_batched and U_d.ndim == b.ndim + 1) else U_d)
-            # U_p: (r, *vec_shape), v_b0: (B, *vec_shape)
-            c_d = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), v_b0)
-            corr = jnp.einsum(f"rb,r{dims}->b{dims}", C_d @ c_d, U_p).astype(v_b0.dtype)
-            return m_inv_b0 * (v_b0 + corr)
-        # z-independent two-level deflation: (U_q, K_q = W_q - D U_q, T_q, S_q)
-        # Exact identity: C_z = D_z U_q - K_q, P_z v = D_z^{-1}(v + K_q G_z^{-1} C_z^H v).
-        # Zero in-loop LU solves, 1 reconstruction einsum, zero large-|z| cancellation.
-        U_p, K_p, G_inv, C_z_conj = _defl4_pre
-        if C_z_conj is not None:
-            rhs_proj = jnp.einsum(f"r{dims},b{dims}->rb", C_z_conj, v_b0)
-            alpha = G_inv @ rhs_proj
-        else:
-            dz_conj_v = jnp.conj(dz_b0) * v_b0
-            u_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), dz_conj_v)
-            k_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(K_p), v_b0)
-            rhs_proj = u_dot - k_dot  # (r, B)
-            alpha = (G_inv @ rhs_proj if z_is_scalar
-                     else jnp.einsum("bij,jb->ib", G_inv, rhs_proj))
-        k_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, K_p).astype(v_b0.dtype)
-        return m_inv_b0 * (v_b0 + k_alpha)
+        def _to_b0(arr):
+            return jnp.moveaxis(arr, ba, 0) if is_batched else arr[None]
 
-    if x0 is None:
-        x_b0 = jnp.zeros_like(b_b0)
-        r_b0 = b_b0
-    elif r0 is not None:
-        x_init_orig = x0.astype(b.dtype)
-        x_b0 = _to_b0(x_init_orig)
-        r_given = _to_b0(r0.astype(b.dtype))
-        if r0_valid is None:
-            r_b0 = r_given
-        else:
-            r_b0 = jax.lax.cond(
-                jnp.all(r0_valid),
-                lambda _: r_given,
-                lambda _: jax.lax.cond(
-                    jnp.any(x_init_orig != 0),
-                    lambda __: _to_b0(b - _shifted_apply_orig(x_init_orig)),
-                    lambda __: b_b0,
+        def _from_b0(arr):
+            return jnp.moveaxis(arr, 0, ba) if is_batched else arr[0]
+
+        def _shifted_apply_orig(x_orig):
+            return (z_bc * x_orig - matvec(x_orig, *operands)).astype(b.dtype)
+
+        b_b0 = _to_b0(b)
+        dz_b0 = _to_b0(dz_orig)
+        m_inv_b0 = _to_b0(m_inv_orig)
+        vec_shape = b_b0.shape[1:]
+        vec_axes = tuple(range(1, 1 + len(vec_shape)))
+        dims = "cdefghij"[:len(vec_shape)]
+        es_dot = f"kb{dims},b{dims}->bk"
+        es_comb = f"bk,kb{dims}->b{dims}"
+        b_bc_shape = (B,) + (1,) * len(vec_shape)
+
+        def _col_norms(arr_b0):
+            return jnp.sqrt(jnp.maximum(
+                jnp.real(jnp.sum(jnp.conj(arr_b0) * arr_b0, axis=vec_axes)), zero
+            )).astype(real_dtype)
+
+        # Hoist G_z^{-1} ONCE outside the Krylov while_loop (zero in-loop LU solves!).
+        _defl4_pre = None
+        if deflation is not None and len(deflation) == 4:
+            U_q, K_q, T_q, S_q = deflation
+            U_p = (jnp.squeeze(U_q, axis=1 + ba)
+                   if (is_batched and U_q.ndim == b.ndim + 1)
+                   else (U_q[:, :, None, ...] if (not is_batched and U_q.ndim == b.ndim) else U_q))
+            K_p = (jnp.squeeze(K_q, axis=1 + ba)
+                   if (is_batched and K_q.ndim == b.ndim + 1)
+                   else (K_q[:, :, None, ...] if (not is_batched and K_q.ndim == b.ndim) else K_q))
+            r_dim = int(T_q.shape[0])
+            eye_r = jnp.eye(r_dim, dtype=b.dtype)
+
+            def _inv_gram_one(z_s):
+                Gz = ((jnp.abs(z_s) ** 2) * eye_r
+                      - jnp.conj(z_s) * T_q - z_s * jnp.conj(T_q.T) + S_q)
+                Gz = 0.5 * (Gz + jnp.conj(Gz.T))
+                scale = jnp.maximum(jnp.max(jnp.abs(jnp.diag(Gz))), one_r)
+                Gz = Gz + (jnp.asarray(1e-14, dtype=real_dtype) * scale) * eye_r
+                return jnp.linalg.solve(Gz, eye_r)
+
+            if z_is_scalar:
+                G_inv = _inv_gram_one(z_arr)                        # (r, r)
+                # Hoist C_z^H = conj(dz * U_p - K_p) once outside the Krylov loop when
+                # dz is shared across the batch: halves per-iter deflation NCCL collectives
+                # (2 -> 1) and cuts HBM reads by 33%.
+                shared_dz = (not is_batched) or (diag_h.ndim == b.ndim - 1) or (diag_h.shape[ba] == 1)
+                C_z_conj = jnp.conj(dz_b0[0] * U_p - K_p) if shared_dz else None
+            else:
+                G_inv = jax.vmap(_inv_gram_one, in_axes=0)(z_vec)   # (B, r, r)
+                C_z_conj = None
+            _defl4_pre = (U_p, K_p, G_inv, C_z_conj)
+
+        def _apply_precond_b0(v_b0):
+            if deflation is None:
+                return m_inv_b0 * v_b0
+            if len(deflation) == 2:
+                U_d, C_d = deflation
+                U_p = (jnp.squeeze(U_d, axis=1 + ba)
+                       if (is_batched and U_d.ndim == b.ndim + 1) else U_d)
+                # U_p: (r, *vec_shape), v_b0: (B, *vec_shape)
+                c_d = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), v_b0)
+                corr = jnp.einsum(f"rb,r{dims}->b{dims}", C_d @ c_d, U_p).astype(v_b0.dtype)
+                return m_inv_b0 * (v_b0 + corr)
+            # z-independent two-level deflation: (U_q, K_q = W_q - D U_q, T_q, S_q)
+            # Exact identity: C_z = D_z U_q - K_q, P_z v = D_z^{-1}(v + K_q G_z^{-1} C_z^H v).
+            # Zero in-loop LU solves, 1 reconstruction einsum, zero large-|z| cancellation.
+            U_p, K_p, G_inv, C_z_conj = _defl4_pre
+            if C_z_conj is not None:
+                rhs_proj = jnp.einsum(f"r{dims},b{dims}->rb", C_z_conj, v_b0)
+                alpha = G_inv @ rhs_proj
+            else:
+                dz_conj_v = jnp.conj(dz_b0) * v_b0
+                u_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), dz_conj_v)
+                k_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(K_p), v_b0)
+                rhs_proj = u_dot - k_dot  # (r, B)
+                alpha = (G_inv @ rhs_proj if z_is_scalar
+                         else jnp.einsum("bij,jb->ib", G_inv, rhs_proj))
+            k_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, K_p).astype(v_b0.dtype)
+            return m_inv_b0 * (v_b0 + k_alpha)
+
+        if x0 is None:
+            x_b0 = jnp.zeros_like(b_b0)
+            r_b0 = b_b0
+        elif r0 is not None:
+            x_init_orig = x0.astype(b.dtype)
+            x_b0 = _to_b0(x_init_orig)
+            r_given = _to_b0(r0.astype(b.dtype))
+            if r0_valid is None:
+                r_b0 = r_given
+            else:
+                r_b0 = jax.lax.cond(
+                    jnp.all(r0_valid),
+                    lambda _: r_given,
+                    lambda _: jax.lax.cond(
+                        jnp.any(x_init_orig != 0),
+                        lambda __: _to_b0(b - _shifted_apply_orig(x_init_orig)),
+                        lambda __: b_b0,
+                        None,
+                    ),
                     None,
-                ),
+                )
+        else:
+            x_init_orig = x0.astype(b.dtype)
+            x_b0 = _to_b0(x_init_orig)
+            r_b0 = jax.lax.cond(
+                jnp.any(x_init_orig != 0),
+                lambda _: _to_b0(b - _shifted_apply_orig(x_init_orig)),
+                lambda _: b_b0,
                 None,
             )
-    else:
-        x_init_orig = x0.astype(b.dtype)
-        x_b0 = _to_b0(x_init_orig)
-        r_b0 = jax.lax.cond(
-            jnp.any(x_init_orig != 0),
-            lambda _: _to_b0(b - _shifted_apply_orig(x_init_orig)),
-            lambda _: b_b0,
-            None,
-        )
 
-    if max_iter == 0:
-        out_x = _from_b0(x_b0)
-        return (out_x, jnp.zeros((B,), dtype=jnp.int32)) if is_batched else (out_x, jnp.int32(0))
+        if max_iter == 0:
+            out_x = _from_b0(x_b0)
+            return (out_x, jnp.zeros((B,), dtype=jnp.int32)) if is_batched else (out_x, jnp.int32(0))
 
-    beta0 = _col_norms(r_b0)
-    den = _col_norms(b_b0) if resid_relative_to == "b" else beta0
-    safe_den = jnp.where(den == zero, one_r, den)
-    rel_init = jnp.where(den == zero, zero, beta0 / safe_den)
-    outer_active0 = (den > zero) & (rel_init > tol)
+        beta0 = _col_norms(r_b0)
+        den = _col_norms(b_b0) if resid_relative_to == "b" else beta0
+        safe_den = jnp.where(den == zero, one_r, den)
+        rel_init = jnp.where(den == zero, zero, beta0 / safe_den)
+        outer_active0 = (den > zero) & (rel_init > tol)
 
-    m = (min(max_iter, 48) if m_restart is None else max(1, min(max_iter, int(m_restart))))
-    cap = m + 1
+        m = (min(max_iter, 48) if m_restart is None else max(1, min(max_iter, int(m_restart))))
+        cap = m + 1
 
-    def _prefix_buckets(limit):
-        out, bw = [], min(8, limit)
-        while bw < limit:
-            out.append(bw)
-            bw *= 2
-        out.append(limit)
-        return tuple(out)
+        def _prefix_buckets(limit):
+            out, bw = [], min(8, limit)
+            while bw < limit:
+                out.append(bw)
+                bw *= 2
+            out.append(limit)
+            return tuple(out)
 
-    v_buckets = _prefix_buckets(cap)
-    z_buckets = _prefix_buckets(m)
+        v_buckets = _prefix_buckets(cap)
+        z_buckets = _prefix_buckets(m)
 
-    def _cgs2_branch(bsize):
-        def _run(args):
-            w_in, V_in = args
-            Vs = V_in[:bsize]
-            h1 = jnp.einsum(es_dot, jnp.conj(Vs), w_in)
-            w1 = w_in - jnp.einsum(es_comb, h1, Vs)
-            h2 = jnp.einsum(es_dot, jnp.conj(Vs), w1)
-            w2 = w1 - jnp.einsum(es_comb, h2, Vs)
-            return w2, jnp.pad(h1 + h2, ((0, 0), (0, cap - bsize)))
-        return _run
+        def _cgs2_branch(bsize):
+            def _run(args):
+                w_in, V_in = args
+                Vs = V_in[:bsize]
+                h1 = jnp.einsum(es_dot, jnp.conj(Vs), w_in)
+                w1 = w_in - jnp.einsum(es_comb, h1, Vs)
+                h2 = jnp.einsum(es_dot, jnp.conj(Vs), w1)
+                w2 = w1 - jnp.einsum(es_comb, h2, Vs)
+                return w2, jnp.pad(h1 + h2, ((0, 0), (0, cap - bsize)))
+            return _run
 
-    def _givens_branch(bsize):
-        def _run_one(k_in, hcol_in, Q_in):
-            h_act = hcol_in[:bsize]
-            Q_act = Q_in[:bsize, :bsize]
-            hrot = Q_act @ h_act
-            a, bb = hrot[k_in], hrot[k_in + 1]
-            r = jnp.sqrt(jnp.abs(a) ** 2 + jnp.abs(bb) ** 2).astype(b.dtype)
-            safe = jnp.where(r == 0, one, r)
-            c_k = jnp.where(r == 0, one, jnp.conj(a) / safe)
-            s_k = jnp.where(r == 0, jnp.asarray(0.0, dtype=b.dtype), jnp.conj(bb) / safe)
-            hrot = hrot.at[k_in].set(r).at[k_in + 1].set(jnp.asarray(0.0, dtype=b.dtype))
-            q_k, q_k1 = Q_act[k_in], Q_act[k_in + 1]
-            Q_new = Q_in.at[k_in, :bsize].set(c_k * q_k + s_k * q_k1)
-            Q_new = Q_new.at[k_in + 1, :bsize].set(
-                -jnp.conj(s_k) * q_k + jnp.conj(c_k) * q_k1)
-            return jnp.pad(hrot, (0, cap - bsize)), Q_new, c_k, s_k
+        def _givens_branch(bsize):
+            def _run_one(k_in, hcol_in, Q_in):
+                h_act = hcol_in[:bsize]
+                Q_act = Q_in[:bsize, :bsize]
+                hrot = Q_act @ h_act
+                a, bb = hrot[k_in], hrot[k_in + 1]
+                r = jnp.sqrt(jnp.abs(a) ** 2 + jnp.abs(bb) ** 2).astype(b.dtype)
+                safe = jnp.where(r == 0, one, r)
+                c_k = jnp.where(r == 0, one, jnp.conj(a) / safe)
+                s_k = jnp.where(r == 0, jnp.asarray(0.0, dtype=b.dtype), jnp.conj(bb) / safe)
+                hrot = hrot.at[k_in].set(r).at[k_in + 1].set(jnp.asarray(0.0, dtype=b.dtype))
+                q_k, q_k1 = Q_act[k_in], Q_act[k_in + 1]
+                Q_new = Q_in.at[k_in, :bsize].set(c_k * q_k + s_k * q_k1)
+                Q_new = Q_new.at[k_in + 1, :bsize].set(
+                    -jnp.conj(s_k) * q_k + jnp.conj(c_k) * q_k1)
+                return jnp.pad(hrot, (0, cap - bsize)), Q_new, c_k, s_k
 
-        def _run(args):
-            k_in, hcol_b, Q_b = args
-            return jax.vmap(_run_one, in_axes=(None, 0, 0))(k_in, hcol_b, Q_b)
-        return _run
+            def _run(args):
+                k_in, hcol_b, Q_b = args
+                return jax.vmap(_run_one, in_axes=(None, 0, 0))(k_in, hcol_b, Q_b)
+            return _run
 
-    def _tri_branch_batch(bsize):
-        def _solve_one(r_m, g_v, k_i):
-            act = jnp.arange(bsize) < k_i
-            r_sub = jnp.where(act[:, None] & act[None, :],
-                              r_m[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
-            rhs_sub = jnp.where(act, g_v[:bsize], jnp.asarray(0.0, dtype=b.dtype))
-            y_sub = jax.scipy.linalg.solve_triangular(r_sub, rhs_sub, lower=False)
-            return jnp.pad(y_sub, (0, m - bsize))
+        def _tri_branch_batch(bsize):
+            def _solve_one(r_m, g_v, k_i):
+                act = jnp.arange(bsize) < k_i
+                r_sub = jnp.where(act[:, None] & act[None, :],
+                                  r_m[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
+                rhs_sub = jnp.where(act, g_v[:bsize], jnp.asarray(0.0, dtype=b.dtype))
+                y_sub = jax.scipy.linalg.solve_triangular(r_sub, rhs_sub, lower=False)
+                return jnp.pad(y_sub, (0, m - bsize))
 
-        def _solve(args):
-            R_b, gr_b, kc_b = args
-            return jax.vmap(_solve_one, in_axes=(0, 0, 0))(R_b, gr_b, kc_b)
+            def _solve(args):
+                R_b, gr_b, kc_b = args
+                return jax.vmap(_solve_one, in_axes=(0, 0, 0))(R_b, gr_b, kc_b)
 
-        return _solve
+            return _solve
 
-    tri_branches_batch = tuple(_tri_branch_batch(bs) for bs in z_buckets)
+        tri_branches_batch = tuple(_tri_branch_batch(bs) for bs in z_buckets)
 
-    def _solve_hessenberg_batch(R_b, gr_b, H_b, g_b, kc_b):
-        # Hoist BOTH the bucket switch AND the rare SVD fallback OUTSIDE vmap:
-        # vmap(lax.cond) turns into eager select, which would run cuSOLVER zgesvd
-        # on all B matrices even when 100% of columns are well-conditioned!
-        diag_R = jnp.abs(jnp.diagonal(R_b[:, :m, :m], axis1=1, axis2=2)).astype(real_dtype)
-        act_full = jnp.arange(m)[None, :] < kc_b[:, None]
-        max_d = jnp.max(jnp.where(act_full, diag_R, zero), axis=1)
-        min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=real_dtype)), axis=1)
-        is_zero = (kc_b == 0) | (max_d == zero)
-        well_cond = (~is_zero) & (min_d > jnp.asarray(1e-13, dtype=real_dtype) * max_d)
-        all_fast = jnp.all(well_cond | is_zero)
-        k_max_b = jnp.max(kc_b)
-        z_bidx_b = (jnp.int32(0) if len(z_buckets) == 1
-                    else sum((k_max_b > bs).astype(jnp.int32) for bs in z_buckets[:-1]))
+        def _solve_hessenberg_batch(R_b, gr_b, H_b, g_b, kc_b):
+            # Hoist BOTH the bucket switch AND the rare SVD fallback OUTSIDE vmap:
+            # vmap(lax.cond) turns into eager select, which would run cuSOLVER zgesvd
+            # on all B matrices even when 100% of columns are well-conditioned!
+            diag_R = jnp.abs(jnp.diagonal(R_b[:, :m, :m], axis1=1, axis2=2)).astype(real_dtype)
+            act_full = jnp.arange(m)[None, :] < kc_b[:, None]
+            max_d = jnp.max(jnp.where(act_full, diag_R, zero), axis=1)
+            min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=real_dtype)), axis=1)
+            is_zero = (kc_b == 0) | (max_d == zero)
+            well_cond = (~is_zero) & (min_d > jnp.asarray(1e-13, dtype=real_dtype) * max_d)
+            all_fast = jnp.all(well_cond | is_zero)
+            k_max_b = jnp.max(kc_b)
+            z_bidx_b = (jnp.int32(0) if len(z_buckets) == 1
+                        else sum((k_max_b > bs).astype(jnp.int32) for bs in z_buckets[:-1]))
 
-        def _fast_all(op):
-            Rb, grb, _Hb, _gb, kcb, iz_b, _wc_b = op
-            y_raw = (tri_branches_batch[0]((Rb, grb, kcb)) if len(tri_branches_batch) == 1
-                     else jax.lax.switch(z_bidx_b, tri_branches_batch, (Rb, grb, kcb)))
-            return jnp.where(iz_b[:, None], jnp.asarray(0.0, dtype=b.dtype), y_raw)
+            def _fast_all(op):
+                Rb, grb, _Hb, _gb, kcb, iz_b, _wc_b = op
+                y_raw = (tri_branches_batch[0]((Rb, grb, kcb)) if len(tri_branches_batch) == 1
+                         else jax.lax.switch(z_bidx_b, tri_branches_batch, (Rb, grb, kcb)))
+                return jnp.where(iz_b[:, None], jnp.asarray(0.0, dtype=b.dtype), y_raw)
 
-        def _fb_mixed(op):
-            Rb, grb, Hb, gb, kcb, iz_b, wc_b = op
-            y_tri = _fast_all(op)
-            y_svd = jax.vmap(lstsq_hessenberg_local, in_axes=(0, 0, 0))(Hb, gb, kcb)
-            return jnp.where(
-                iz_b[:, None],
-                jnp.asarray(0.0, dtype=b.dtype),
-                jnp.where(wc_b[:, None], y_tri, y_svd),
+            def _fb_mixed(op):
+                Rb, grb, Hb, gb, kcb, iz_b, wc_b = op
+                y_tri = _fast_all(op)
+                y_svd = jax.vmap(lstsq_hessenberg_local, in_axes=(0, 0, 0))(Hb, gb, kcb)
+                return jnp.where(
+                    iz_b[:, None],
+                    jnp.asarray(0.0, dtype=b.dtype),
+                    jnp.where(wc_b[:, None], y_tri, y_svd),
+                )
+
+            y_out = jax.lax.cond(
+                all_fast, _fast_all, _fb_mixed,
+                (R_b, gr_b, H_b, g_b, kc_b, is_zero, well_cond),
+            )
+            return jnp.where(act_full, y_out, jnp.asarray(0.0, dtype=b.dtype))
+
+        cgs2_branches = tuple(_cgs2_branch(bs) for bs in v_buckets)
+        givens_branches = tuple(_givens_branch(bs) for bs in v_buckets)
+
+        def _comb_branch(bsize):
+            def _comb(args):
+                y_in, V_in = args
+                return jnp.einsum(es_comb, y_in[:, :bsize], V_in[:bsize])
+            return _comb
+
+        comb_branches = tuple(_comb_branch(bs) for bs in z_buckets)
+
+        def _outer_cond(ostate):
+            total_k, outer_act, _x, _r, _iters = ostate
+            return jnp.logical_and(total_k < max_iter, jnp.any(outer_act))
+
+        def _outer_body(ostate):
+            total_k, outer_act, x_cur, r_cur, iters_col = ostate
+            step_limit = jnp.minimum(jnp.int32(m), jnp.int32(max_iter) - total_k)
+            beta = _col_norms(r_cur)
+            beta_act = jnp.where(outer_act, beta, zero)
+            safe_beta = jnp.where(beta_act == zero, one_r, beta_act)
+            v0 = jnp.where(
+                (beta_act > zero).reshape(b_bc_shape),
+                r_cur / safe_beta.reshape(b_bc_shape),
+                jnp.zeros_like(r_cur),
+            )
+            inner_act0 = outer_act & (beta_act > zero)
+
+            V = jnp.zeros((cap, B) + vec_shape, dtype=b.dtype).at[0].set(v0)
+            H = jnp.zeros((B, cap, m), dtype=b.dtype)
+            R = jnp.zeros((B, cap, m), dtype=b.dtype)
+            g = jnp.zeros((B, cap), dtype=b.dtype).at[:, 0].set(beta_act.astype(b.dtype))
+            g_rot = g
+            Q = jnp.broadcast_to(jnp.eye(cap, dtype=b.dtype)[None], (B, cap, cap)).copy()
+            k_col0 = jnp.zeros((B,), dtype=jnp.int32)
+
+            def _inner_cond(istate):
+                k, iact, *_ = istate
+                return jnp.logical_and(k < step_limit, jnp.any(iact))
+
+            def _inner_body(istate):
+                k, iact, k_col, V_, H_, R_, g_rot_, Q_ = istate
+                mask_bc = iact.reshape(b_bc_shape)
+                v_k = jnp.where(mask_bc, V_[k], jnp.zeros_like(V_[k]))
+                z_k = jnp.where(mask_bc, _apply_precond_b0(v_k), jnp.zeros_like(v_k))
+                w_orig = _shifted_apply_orig(_from_b0(z_k))
+                w = jnp.where(mask_bc, _to_b0(w_orig), jnp.zeros_like(v_k))
+
+                if len(cgs2_branches) == 1:
+                    w, h_col = cgs2_branches[0]((w, V_))
+                else:
+                    bidx_cgs = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
+                    w, h_col = jax.lax.switch(bidx_cgs, cgs2_branches, (w, V_))
+
+                h_next = _col_norms(w)
+                h_col = h_col.at[:, k + 1].set(h_next.astype(b.dtype))
+                h_col_m = jnp.where(iact[:, None], h_col, jnp.zeros_like(h_col))
+                H_ = H_.at[:, :, k].set(h_col_m)
+                safe_hn = jnp.where(h_next == zero, one_r, h_next)
+                v_next = jnp.where(
+                    (iact & (h_next > zero)).reshape(b_bc_shape),
+                    w / safe_hn.reshape(b_bc_shape),
+                    jnp.zeros_like(w),
+                )
+                V_ = V_.at[k + 1].set(v_next)
+
+                if len(givens_branches) == 1:
+                    r_col, Q_new, c_k, s_k = givens_branches[0]((k, h_col_m, Q_))
+                else:
+                    bidx_g = sum(((k + 2) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
+                    r_col, Q_new, c_k, s_k = jax.lax.switch(bidx_g, givens_branches, (k, h_col_m, Q_))
+
+                Q_ = jnp.where(iact[:, None, None], Q_new, Q_)
+                R_ = R_.at[:, :, k].set(jnp.where(iact[:, None], r_col, R_[:, :, k]))
+                g_k, g_k1 = g_rot_[:, k], g_rot_[:, k + 1]
+                g_new_k = jnp.where(iact, c_k * g_k + s_k * g_k1, g_k)
+                g_new_k1 = jnp.where(iact, -jnp.conj(s_k) * g_k + jnp.conj(c_k) * g_k1, g_k1)
+                g_rot_ = g_rot_.at[:, k].set(g_new_k).at[:, k + 1].set(g_new_k1)
+
+                resid_est = jnp.abs(g_new_k1).astype(real_dtype)
+                rel_est = jnp.where(den == zero, zero, resid_est / safe_den)
+                k_col_new = jnp.where(iact, k_col + jnp.int32(1), k_col)
+                # 0.25x inner Givens margin guards strict true-residual gates against
+                # finite-precision drift between projected Givens and ||b - A x|| near poles.
+                iact_new = iact & (rel_est > jnp.asarray(0.25, dtype=real_dtype) * tol) & (h_next > zero)
+                return k + jnp.int32(1), iact_new, k_col_new, V_, H_, R_, g_rot_, Q_
+
+            k_inner, iact_end, k_col, V, H, R, g_rot, Q = jax.lax.while_loop(
+                _inner_cond, _inner_body,
+                (jnp.int32(0), inner_act0, k_col0, V, H, R, g_rot, Q),
             )
 
-        y_out = jax.lax.cond(
-            all_fast, _fast_all, _fb_mixed,
-            (R_b, gr_b, H_b, g_b, kc_b, is_zero, well_cond),
-        )
-        return jnp.where(act_full, y_out, jnp.asarray(0.0, dtype=b.dtype))
-
-    cgs2_branches = tuple(_cgs2_branch(bs) for bs in v_buckets)
-    givens_branches = tuple(_givens_branch(bs) for bs in v_buckets)
-
-    def _comb_branch(bsize):
-        def _comb(args):
-            y_in, V_in = args
-            return jnp.einsum(es_comb, y_in[:, :bsize], V_in[:bsize])
-        return _comb
-
-    comb_branches = tuple(_comb_branch(bs) for bs in z_buckets)
-
-    def _outer_cond(ostate):
-        total_k, outer_act, _x, _r, _iters = ostate
-        return jnp.logical_and(total_k < max_iter, jnp.any(outer_act))
-
-    def _outer_body(ostate):
-        total_k, outer_act, x_cur, r_cur, iters_col = ostate
-        step_limit = jnp.minimum(jnp.int32(m), jnp.int32(max_iter) - total_k)
-        beta = _col_norms(r_cur)
-        beta_act = jnp.where(outer_act, beta, zero)
-        safe_beta = jnp.where(beta_act == zero, one_r, beta_act)
-        v0 = jnp.where(
-            (beta_act > zero).reshape(b_bc_shape),
-            r_cur / safe_beta.reshape(b_bc_shape),
-            jnp.zeros_like(r_cur),
-        )
-        inner_act0 = outer_act & (beta_act > zero)
-
-        V = jnp.zeros((cap, B) + vec_shape, dtype=b.dtype).at[0].set(v0)
-        H = jnp.zeros((B, cap, m), dtype=b.dtype)
-        R = jnp.zeros((B, cap, m), dtype=b.dtype)
-        g = jnp.zeros((B, cap), dtype=b.dtype).at[:, 0].set(beta_act.astype(b.dtype))
-        g_rot = g
-        Q = jnp.broadcast_to(jnp.eye(cap, dtype=b.dtype)[None], (B, cap, cap)).copy()
-        k_col0 = jnp.zeros((B,), dtype=jnp.int32)
-
-        def _inner_cond(istate):
-            k, iact, *_ = istate
-            return jnp.logical_and(k < step_limit, jnp.any(iact))
-
-        def _inner_body(istate):
-            k, iact, k_col, V_, H_, R_, g_rot_, Q_ = istate
-            mask_bc = iact.reshape(b_bc_shape)
-            v_k = jnp.where(mask_bc, V_[k], jnp.zeros_like(V_[k]))
-            z_k = jnp.where(mask_bc, _apply_precond_b0(v_k), jnp.zeros_like(v_k))
-            w_orig = _shifted_apply_orig(_from_b0(z_k))
-            w = jnp.where(mask_bc, _to_b0(w_orig), jnp.zeros_like(v_k))
-
-            if len(cgs2_branches) == 1:
-                w, h_col = cgs2_branches[0]((w, V_))
+            y_all = _solve_hessenberg_batch(R, g_rot, H, g, k_col)
+            k_max = jnp.max(k_col)
+            if len(comb_branches) == 1:
+                v_comb = comb_branches[0]((y_all, V))
             else:
-                bidx_cgs = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
-                w, h_col = jax.lax.switch(bidx_cgs, cgs2_branches, (w, V_))
+                z_bidx = sum((k_max > bs).astype(jnp.int32) for bs in z_buckets[:-1])
+                v_comb = jax.lax.switch(z_bidx, comb_branches, (y_all, V))
+            dx = _apply_precond_b0(v_comb)
+            moved = (k_col > 0).reshape(b_bc_shape)
+            x_new = jnp.where(moved, x_cur + dx, x_cur)
+            iters_new = iters_col + k_col
+            total_new = total_k + jnp.maximum(k_inner, jnp.int32(1))
+            need_restart = iact_end & (total_new < max_iter) & (k_col > 0)
 
-            h_next = _col_norms(w)
-            h_col = h_col.at[:, k + 1].set(h_next.astype(b.dtype))
-            h_col_m = jnp.where(iact[:, None], h_col, jnp.zeros_like(h_col))
-            H_ = H_.at[:, :, k].set(h_col_m)
-            safe_hn = jnp.where(h_next == zero, one_r, h_next)
-            v_next = jnp.where(
-                (iact & (h_next > zero)).reshape(b_bc_shape),
-                w / safe_hn.reshape(b_bc_shape),
-                jnp.zeros_like(w),
-            )
-            V_ = V_.at[k + 1].set(v_next)
+            def _refresh_residual(_):
+                mask_r = need_restart.reshape(b_bc_shape)
+                x_masked = jnp.where(mask_r, x_new, jnp.zeros_like(x_new))
+                r_ref = b_b0 - _to_b0(_shifted_apply_orig(_from_b0(x_masked)))
+                r_out = jnp.where(mask_r, r_ref, r_cur)
+                rel_true = jnp.where(den == zero, zero, _col_norms(r_out) / safe_den)
+                return r_out, need_restart & (rel_true > tol)
 
-            if len(givens_branches) == 1:
-                r_col, Q_new, c_k, s_k = givens_branches[0]((k, h_col_m, Q_))
-            else:
-                bidx_g = sum(((k + 2) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
-                r_col, Q_new, c_k, s_k = jax.lax.switch(bidx_g, givens_branches, (k, h_col_m, Q_))
+            def _keep_done(_):
+                return r_cur, jnp.zeros((B,), dtype=jnp.bool_)
 
-            Q_ = jnp.where(iact[:, None, None], Q_new, Q_)
-            R_ = R_.at[:, :, k].set(jnp.where(iact[:, None], r_col, R_[:, :, k]))
-            g_k, g_k1 = g_rot_[:, k], g_rot_[:, k + 1]
-            g_new_k = jnp.where(iact, c_k * g_k + s_k * g_k1, g_k)
-            g_new_k1 = jnp.where(iact, -jnp.conj(s_k) * g_k + jnp.conj(c_k) * g_k1, g_k1)
-            g_rot_ = g_rot_.at[:, k].set(g_new_k).at[:, k + 1].set(g_new_k1)
+            r_next, outer_next = jax.lax.cond(
+                jnp.any(need_restart), _refresh_residual, _keep_done, None)
+            return total_new, outer_next, x_new, r_next, iters_new
 
-            resid_est = jnp.abs(g_new_k1).astype(real_dtype)
-            rel_est = jnp.where(den == zero, zero, resid_est / safe_den)
-            k_col_new = jnp.where(iact, k_col + jnp.int32(1), k_col)
-            # 0.25x inner Givens margin guards strict true-residual gates against
-            # finite-precision drift between projected Givens and ||b - A x|| near poles.
-            iact_new = iact & (rel_est > jnp.asarray(0.25, dtype=real_dtype) * tol) & (h_next > zero)
-            return k + jnp.int32(1), iact_new, k_col_new, V_, H_, R_, g_rot_, Q_
-
-        k_inner, iact_end, k_col, V, H, R, g_rot, Q = jax.lax.while_loop(
-            _inner_cond, _inner_body,
-            (jnp.int32(0), inner_act0, k_col0, V, H, R, g_rot, Q),
+        _, _, x_final_b0, _, iters_final = jax.lax.while_loop(
+            _outer_cond, _outer_body,
+            (jnp.int32(0), outer_active0, x_b0, r_b0, jnp.zeros((B,), dtype=jnp.int32)),
         )
+        out_x = _from_b0(x_final_b0)
+        return (out_x, iters_final) if is_batched else (out_x, iters_final[0])
 
-        y_all = _solve_hessenberg_batch(R, g_rot, H, g, k_col)
-        k_max = jnp.max(k_col)
-        if len(comb_branches) == 1:
-            v_comb = comb_branches[0]((y_all, V))
-        else:
-            z_bidx = sum((k_max > bs).astype(jnp.int32) for bs in z_buckets[:-1])
-            v_comb = jax.lax.switch(z_bidx, comb_branches, (y_all, V))
-        dx = _apply_precond_b0(v_comb)
-        moved = (k_col > 0).reshape(b_bc_shape)
-        x_new = jnp.where(moved, x_cur + dx, x_cur)
-        iters_new = iters_col + k_col
-        total_new = total_k + jnp.maximum(k_inner, jnp.int32(1))
-        need_restart = iact_end & (total_new < max_iter) & (k_col > 0)
-
-        def _refresh_residual(_):
-            mask_r = need_restart.reshape(b_bc_shape)
-            x_masked = jnp.where(mask_r, x_new, jnp.zeros_like(x_new))
-            r_ref = b_b0 - _to_b0(_shifted_apply_orig(_from_b0(x_masked)))
-            r_out = jnp.where(mask_r, r_ref, r_cur)
-            rel_true = jnp.where(den == zero, zero, _col_norms(r_out) / safe_den)
-            return r_out, need_restart & (rel_true > tol)
-
-        def _keep_done(_):
-            return r_cur, jnp.zeros((B,), dtype=jnp.bool_)
-
-        r_next, outer_next = jax.lax.cond(
-            jnp.any(need_restart), _refresh_residual, _keep_done, None)
-        return total_new, outer_next, x_new, r_next, iters_new
-
-    _, _, x_final_b0, _, iters_final = jax.lax.while_loop(
-        _outer_cond, _outer_body,
-        (jnp.int32(0), outer_active0, x_b0, r_b0, jnp.zeros((B,), dtype=jnp.int32)),
+    _ns["_GMRES_SINGLE_JIT_CACHE"] = _single_gmres_jit
+    return _single_gmres_jit(
+        matvec, b, diag_h, z, operands, max_iter, tol,
+        x0=x0, r0=r0, r0_valid=r0_valid,
+        resid_relative_to=resid_relative_to,
+        deflation=deflation,
+        m_restart=m_restart,
+        independent_batch_axis=independent_batch_axis,
     )
-    out_x = _from_b0(x_final_b0)
-    return (out_x, iters_final) if is_batched else (out_x, iters_final[0])
 
 
-def _block_qr_row_block(W_blk):
+@lru_cache(maxsize=8)
+def _r0_broadcast_pair_fn(mesh: Mesh):
+    """Broadcast replicated ``(lam, u)`` from rank 0 across all mesh axes."""
+    from lxkit import ordered_psum
+    axes = tuple(mesh.axis_names)
+
+    def _bcast(lam_in, u_in):
+        is_r0 = jnp.bool_(True)
+        for ax in axes:
+            is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
+        return ordered_psum(
+            (
+                jnp.where(is_r0, lam_in, jnp.zeros_like(lam_in)),
+                jnp.where(is_r0, u_in, jnp.zeros_like(u_in)),
+            ),
+            axes,
+        )
+
+    return jax.shard_map(
+        _bcast, mesh=mesh, in_specs=(P(), P()), out_specs=(P(), P()),
+        check_vma=False,
+    )
+
+
+def _block_qr_row_block(W_blk, mesh: Mesh | None = None):
     """2-pass CholQR2 for row-block ``W_blk (p, *vec_shape)`` with exact SVQB fallback.
 
     Computes ``(Q_blk, R)`` with ``Q_blk`` orthonormal on ``vec_axes`` and
@@ -1941,8 +2082,19 @@ def _block_qr_row_block(W_blk):
     converge at different rates stay on the fast Cholesky-QR path with zero
     ``eigh_local`` calls and zero all-gather on sharded ``W_blk``.  Falls back
     cleanly inside ``lax.cond`` to null-safe 2-pass SVQB (``eigh_local``) on
-    rank-deficient, zero, or ill-conditioned lucky breakdowns.
+    rank-deficient, zero, or ill-conditioned lucky breakdowns.  When ``mesh``
+    is a concrete multi-device :class:`Mesh`, both the ``ok2`` branch guard and
+    SVQB eigenpairs are rank-agreed across ``mesh.axis_names``.
     """
+    _mesh = mesh if isinstance(mesh, Mesh) else None
+    if _mesh is None:
+        _sh = getattr(W_blk, "sharding", None)
+        if _sh is None:
+            _sh = getattr(getattr(W_blk, "aval", None), "sharding", None)
+        _cand = getattr(_sh, "mesh", None)
+        if isinstance(_cand, Mesh):
+            _mesh = _cand
+    _multi_rank = _mesh is not None and int(_mesh.size) > 1
     p = int(W_blk.shape[0])
     vec_axes = tuple(range(1, W_blk.ndim))
     real_dtype = jnp.finfo(W_blk.dtype).dtype
@@ -2021,6 +2173,8 @@ def _block_qr_row_block(W_blk):
         g = jnp.tensordot(jnp.conj(w_in), w_in, axes=(vec_axes, vec_axes))
         g = 0.5 * (g + jnp.conj(g.T))
         lam, u = eigh_local(g)
+        if _multi_rank:
+            lam, u = _r0_broadcast_pair_fn(_mesh)(lam, u)
         lam_r = jnp.real(lam).astype(real_dtype)
         lam_max = jnp.max(lam_r)
         tol_r = jnp.asarray(max(p, 1), dtype=real_dtype) * eps * jnp.maximum(lam_max, zero)
@@ -2038,59 +2192,23 @@ def _block_qr_row_block(W_blk):
         qb, rb = _svqb_once(qa)
         return qb, rb @ ra
 
-    # Cross-rank consensus when W_blk is sharded across a concrete multi-device mesh
+    # Cross-rank consensus when W_blk lives on a concrete multi-device mesh
     # so 1-ULP potrf differences on ROCm/CUDA can never split ranks into _svqb_fallback.
-    _sh = getattr(getattr(W_blk, "aval", None), "sharding", None)
-    _mesh = getattr(_sh, "mesh", None)
-    if isinstance(_mesh, Mesh) and int(_mesh.size) > 1:
+    if _multi_rank:
         from distrib_la import all_ranks_agree
         ok2 = all_ranks_agree(ok2, _mesh)
 
     return jax.lax.cond(ok2, lambda _: (q2, r_fast), _svqb_fallback, None)
 
 
-@jax.jit(static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to"))
-def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
-                      rhs_axis: int = 0, x0=None,
-                      resid_relative_to: str = "b", deflation=None):
-    """Right-preconditioned Block-GMRES solving ``p`` right-hand sides together.
-
-    Parameters
-    ----------
-    matvec : callable
-        Operator applying ``H x`` to an array with ``b.shape`` (width ``p`` on
-        ``rhs_axis``), so one matvec amortizes ``W_R``/``psi`` reads across all
-        ``p`` right-hand sides simultaneously.
-    b : jax.Array
-        Right-hand-side block with ``p = b.shape[rhs_axis]`` columns.
-    diag_h : jax.Array
-        Diagonal of ``H`` (broadcastable to ``b``).
-    z : complex scalar
-        Complex shift of ``(z I - H) X = B``.
-    operands : tuple
-        Runtime matvec operands.
-    max_iter : int
-        Maximum block-Arnoldi iterations (total Krylov dimension ``<= max_iter * p``).
-    tol : float or traced scalar
-        Exit once every nonzero column satisfies ``||r_j|| <= tol * den_j``.
-    rhs_axis : int, default 0
-        Axis of ``b`` indexing the ``p`` right-hand sides (e.g. ``0`` for TDA
-        ``(p, c, v, k)``, ``1`` for full-BSE ``(2, p, c, v, k)``).
-    x0 : jax.Array, optional
-        Initial guess (same shape as ``b``); ``None`` uses ``(z - diag_h)^{-1} b``.
-    resid_relative_to : {'b', 'r0'}
-        Stopping-rule denominator per column.
-    deflation : tuple, optional
-        ``(U, C)`` spectral deflation applied per column inside the right
-        preconditioner.
-
-    Returns
-    -------
-    x : jax.Array
-        Solution block with the same shape and dtype as ``b``.
-    k_final : jax.Array (int32 scalar)
-        Number of block-Arnoldi iterations taken.
-    """
+@partial(
+    jax.jit,
+    static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to", "mesh"),
+)
+def _gmres_solve_block_jit(matvec, b, diag_h, z, operands, max_iter, tol, *,
+                           rhs_axis: int = 0, x0=None,
+                           resid_relative_to: str = "b", deflation=None,
+                           mesh: Mesh | None = None):
     if resid_relative_to not in ("b", "r0"):
         raise ValueError(
             f"resid_relative_to must be 'b' or 'r0', got {resid_relative_to!r}")
@@ -2123,7 +2241,7 @@ def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
         return jnp.sqrt(jnp.sum(jnp.abs(arr) ** 2, axis=vec_axes)).astype(real_dtype)
 
     def _block_qr(W_blk):
-        return _block_qr_row_block(W_blk)
+        return _block_qr_row_block(W_blk, mesh=mesh)
 
     def _apply_deflation_blk(V_blk):
         if deflation is None:
@@ -2304,4 +2422,62 @@ def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
         dX_p = jax.lax.switch(z_bidx, comb_branches, (Y, Z))
     X_p = X0_p + dX_p
     return jnp.moveaxis(X_p, 0, rhs_axis), k_final
+
+
+def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
+                      rhs_axis: int = 0, x0=None,
+                      resid_relative_to: str = "b", deflation=None,
+                      mesh: Mesh | None = None):
+    """Right-preconditioned Block-GMRES solving ``p`` right-hand sides together.
+
+    Parameters
+    ----------
+    matvec : callable
+        Operator applying ``H x`` to an array with ``b.shape`` (width ``p`` on
+        ``rhs_axis``), so one matvec amortizes ``W_R``/``psi`` reads across all
+        ``p`` right-hand sides simultaneously.
+    b : jax.Array
+        Right-hand-side block with ``p = b.shape[rhs_axis]`` columns.
+    diag_h : jax.Array
+        Diagonal of ``H`` (broadcastable to ``b``).
+    z : complex scalar
+        Complex shift of ``(z I - H) X = B``.
+    operands : tuple
+        Runtime matvec operands.
+    max_iter : int
+        Maximum block-Arnoldi iterations (total Krylov dimension ``<= max_iter * p``).
+    tol : float or traced scalar
+        Exit once every nonzero column satisfies ``||r_j|| <= tol * den_j``.
+    rhs_axis : int, default 0
+        Axis of ``b`` indexing the ``p`` right-hand sides (e.g. ``0`` for TDA
+        ``(p, c, v, k)``, ``1`` for full-BSE ``(2, p, c, v, k)``).
+    x0 : jax.Array, optional
+        Initial guess (same shape as ``b``); ``None`` uses ``(z - diag_h)^{-1} b``.
+    resid_relative_to : {'b', 'r0'}
+        Stopping-rule denominator per column.
+    deflation : tuple, optional
+        ``(U, C)`` spectral deflation applied per column inside the right
+        preconditioner.
+    mesh : jax.sharding.Mesh, optional
+        Concrete process mesh for cross-rank block-QR consensus and SVQB
+        eigenvector broadcast.  Extracted from ``b.sharding.mesh`` (or
+        ``diag_h.sharding.mesh``) before entering the jitted kernel when omitted.
+
+    Returns
+    -------
+    x : jax.Array
+        Solution block with the same shape and dtype as ``b``.
+    k_final : jax.Array (int32 scalar)
+        Number of block-Arnoldi iterations taken.
+    """
+    if not isinstance(mesh, Mesh):
+        _cand = getattr(getattr(b, "sharding", None), "mesh", None)
+        if not isinstance(_cand, Mesh):
+            _cand = getattr(getattr(diag_h, "sharding", None), "mesh", None)
+        mesh = _cand if isinstance(_cand, Mesh) else None
+    return _gmres_solve_block_jit(
+        matvec, b, diag_h, z, operands, max_iter, tol,
+        rhs_axis=rhs_axis, x0=x0, resid_relative_to=resid_relative_to,
+        deflation=deflation, mesh=mesh,
+    )
 

@@ -168,14 +168,13 @@ _SHARDMAP_COLLECTIVES = frozenset({
     "ordered_psum_scatter",
 })
 
-#: Monotonic zero-growth upper-bound ratchet for existing legacy small-matrix
-#: and non-divisible-mesh fallback sites.  Counts may only decrease toward 0;
-#: every non-listed module in ``src/`` and ``services/*/src/`` has budget 0.
+#: Exact bidirectional ratchet (actual == budget) for existing legacy small-matrix
+#: and non-divisible-mesh fallback sites.  Every unlisted module in ``src/`` and
+#: ``services/*/src/`` has budget 0; stale entries fail the test so cleanups lock in.
 _LEGACY_RATCHET: dict[str, int] = {
     "src/bse/vq_interp.py": 1,
-    "src/file_io/parallel_transport.py": 2,
     "src/gw/cohsex_sigma.py": 1,
-    "src/gw/gw_output.py": 2,
+    "src/gw/gw_output.py": 1,
     "src/gw/sc_iteration.py": 7,
     "src/gw/sc_state_identity.py": 2,
     "src/gw/sigma_x_bispinor.py": 1,
@@ -945,9 +944,12 @@ def test_no_new_replicated_nb2_antipatterns():
     assert not stale, f"Stale _LEGACY_RATCHET entries (files missing): {stale}"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         hits = _replicated_nb2_hits(path, root=ROOT)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _LEGACY_RATCHET.get(rel, 0)
         if len(hits) > budget:
             violations.append(
@@ -957,6 +959,16 @@ def test_no_new_replicated_nb2_antipatterns():
     assert not violations, (
         "Invariant #8 replicated O(nk*nb^2)/O(nmu^2) antipattern(s) exceed budget:\n  "
         + "\n  ".join(violations)
+    )
+
+    slack = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_LEGACY_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not slack, (
+        "Invariant #8 exact ratchet: stale _LEGACY_RATCHET entries have slack ["
+        + " | ".join(slack) + "]; shrink or delete entries to lock in."
     )
 
 

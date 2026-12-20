@@ -646,7 +646,8 @@ def ordered_moments(steps, execute, h, a0, a1, o0, o1, *, support=None):
 
 
 def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered, receipt, root,
-                           vertex=None, stage_plan: _stage_plan_mod.StagePlan | None = None):
+                           vertex=None, stage_plan: _stage_plan_mod.StagePlan | None = None,
+                           host_reserved: int = 0):
     """Every parent's exact-moment totals from one pass of the row-pass engine, or ``None``."""
     from common.collectives import device_put_process_local
     from common.gpu_utils import host_bytes_per_process
@@ -706,16 +707,23 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish,
                            extra=None, scratch_bytes=None):
         eff_scratch = scratch if scratch_bytes is None else int(scratch_bytes)
+        from common.collectives import disk_q_spill_policy
         nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
-        host_cap = int(host_bytes_per_process()) // 2
+        force_disk = (disk_q_spill_policy() == "on")
+        host_cap = max(0, int(host_bytes_per_process()) // 2 - max(0, int(host_reserved)))
         if jax.default_backend() == "cpu":
             try:
-                host_cap = min(host_cap, max(0, int(memory.room(bucketed=False)) // 2))
+                cpu_room = (
+                    int(stage_plan.entry_room_bytes)
+                    if (stage_plan is not None and getattr(stage_plan, "entry_room_bytes", None) is not None)
+                    else int(memory.room())
+                )
+                host_cap = min(host_cap, max(0, cpu_room // 2))
             except KeyError:
                 pass
         bank = StreamedBank(
             mesh_xy, root=root, label="moments",
-            kind="host" if nbytes <= host_cap else "file",
+            kind="file" if (force_disk or nbytes > host_cap) else "host",
             n_out=n_batch * n_out, q=int(width), segments=seg_list, tile=tile_shape)
         if not bank.fits:
             return None
@@ -926,11 +934,21 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     )
     if not np.asarray(header["moment_written"]).any():
         qwidth = moment_width(streamed_per_q)
+        _planned_hb_fn = _rb_attr("_planned_host_bank_bytes")
+        _mom_host_reserved = (
+            int(_planned_hb_fn(bank_io, meta, ordered=ordered, nq=len(qids), mesh_xy=mesh_xy, vertex=vertex))
+            if callable(_planned_hb_fn) else 0
+        )
         with timing.section("bank.moment_stream"):
             stream_started = time.monotonic()
-            streamed = smt_fn(wfns, meta, mesh_xy=mesh_xy, qids=qids,
-                width=qwidth, execute=execute, ordered=ordered, receipt=receipt,
-                root=bank_io["root"], vertex=vertex, stage_plan=_moment_stage_plan)
+            _smt_kw = dict(
+                mesh_xy=mesh_xy, qids=qids, width=qwidth, execute=execute,
+                ordered=ordered, receipt=receipt, root=bank_io["root"],
+                vertex=vertex, stage_plan=_moment_stage_plan,
+            )
+            if smt_fn is streamed_moment_totals:
+                _smt_kw["host_reserved"] = _mom_host_reserved
+            streamed = smt_fn(wfns, meta, **_smt_kw)
             if streamed is not None:
                 streamed, finish = streamed
             receipt["seconds"]["moment_stream"] = time.monotonic() - stream_started

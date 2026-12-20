@@ -1665,29 +1665,44 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                                 for b, v in zip(base, part))
                         continue
 
-                    def chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges,
-                              lo=lo, hi=hi, count=count, pad_count=pad_count,
-                              kernel=kernel, lg_t=lg_t):
-                        selected = jnp.clip(ranges - j*width, 0, width)
+                    # Compact active chunk indices and iterate via while_loop so XLA GPU
+                    # never carries the full pair accumulator through lax.cond (2x copy hazard).
+                    chunk_ids = jnp.arange(n_chunks, dtype=jnp.int32)
+                    sel_all = jnp.clip(
+                        ranges[None, :, :] - chunk_ids[:, None, None] * jnp.int32(width),
+                        0, width,
+                    )
+                    chunk_active = jnp.any(sel_all[:, :, 1] > sel_all[:, :, 0], axis=1)
+                    n_active = jnp.sum(chunk_active).astype(jnp.int32)
+                    active_order = jnp.nonzero(
+                        chunk_active, size=n_chunks, fill_value=0,
+                    )[0].astype(jnp.int32)
 
-                        def add(acc):
-                            # Chunk j is read from the counter once, behind a barrier
-                            # (the R82 remat hazard, as the window runner's node reads).
-                            faces, poles_j, sel_j = jax.lax.optimization_barrier((
-                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
-                                      for f in factors),
-                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
-                                selected))
-                            part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
-                            return tuple(
-                                a.at[lo:hi].add(v[:count] if pad_count > count else v)
-                                for a, v in zip(acc, part))
-                        # A chunk with no active column in this window adds nothing.
-                        return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
-                                            add, lambda acc: acc, acc)
-                    pair = jax.lax.fori_loop(
-                        0, n_chunks, chunk,
-                        (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair)
+                    def _chunk_step(state, factors=factors, poles2=poles2, sel_all=sel_all,
+                                    active_order=active_order, lo=lo, hi=hi, count=count,
+                                    pad_count=pad_count, kernel=kernel, lg_t=lg_t):
+                        idx, acc = state
+                        j = jax.lax.dynamic_index_in_dim(active_order, idx, 0, keepdims=False)
+                        selected = jax.lax.dynamic_index_in_dim(sel_all, j, 0, keepdims=False)
+                        # Chunk j is read from the counter once, behind a barrier
+                        # (the R82 remat hazard, as the window runner's node reads).
+                        faces, poles_j, sel_j = jax.lax.optimization_barrier((
+                            tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                  for f in factors),
+                            jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
+                            selected))
+                        part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
+                        new_acc = tuple(
+                            a.at[lo:hi].add(v[:count] if pad_count > count else v)
+                            for a, v in zip(acc, part))
+                        return idx + jnp.int32(1), new_acc
+
+                    _, pair = jax.lax.while_loop(
+                        lambda st: st[0] < n_active,
+                        _chunk_step,
+                        (jnp.zeros((), jnp.int32),
+                         (_zeros(mesh_xy, (nq, m, m))(),) * 2 if pair is None else pair),
+                    )
                 return (*pair, load)
             return w_kernel
         # Build only the orientation plans actually needed by this store's branches.
@@ -2030,6 +2045,32 @@ def _w_extents(meta, extents):
     return tuple(int(e) for e in extents)
 
 
+def _tangential_layout_residents(
+    nq: int,
+    m: int,
+    kmax: int,
+    *,
+    mesh_xy,
+    extents: tuple[int, int] | None = None,
+    factors: int = 1,
+) -> tuple[int, int, int]:
+    """Per-rank resident bytes ``(res_axis, res_local, res_face)`` for tangential W factors."""
+    from file_io.tangential_store import face_width
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = px * py
+    rows_w, cols_w = (int(m), int(m)) if extents is None else (int(extents[0]), int(extents[1]))
+    nq_i = int(nq)
+    k = face_width(mesh_xy, int(kmax))
+    pair_axis = (16 * rows_w * k * (1.0 / px + 1.0 / py) if rows_w == cols_w
+                 else 16 * k * (rows_w / px + cols_w / py))
+    res_axis = int(math.ceil(nq_i * pair_axis + 8 * nq_i * k))
+    q_rows = -(-nq_i // ranks)
+    res_local = int(16 * q_rows * (rows_w if factors == 1 else rows_w + cols_w) * k + 8 * q_rows * k)
+    res_face = int(math.ceil(nq_i * (16 * (rows_w + cols_w) * k / ranks) + 8 * nq_i * k))
+    return res_axis, res_local, res_face
+
+
 def choose_tangential_w_layout(
     nq: int,
     m: int,
@@ -2048,32 +2089,26 @@ def choose_tangential_w_layout(
     Returns ``(layout, resident_bytes_per_rank)``:
       1. ``"axis"``  iff ``prefer_axis`` and ``res_axis <= 0.35 * budget_bytes``
       2. ``"local"`` iff ``prefer_axis`` and ``linalg != "distributed"`` and
-         ``nq >= P`` and ``factor_components == 1`` and
-         ``res_local <= 0.40 * budget_bytes``
+         ``nq >= P`` and ``factor_components == 1`` and ``res_local <= res_face``
+         (never rejects ``"local"`` onto ``"face"`` when ``"local"`` uses strictly
+         less resident HBM, eliminating the 2x HBM inversion cliff)
       3. ``"face"``  otherwise.
     """
-    from file_io.tangential_store import face_width
-
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = px * py
-    rows_w, cols_w = (int(m), int(m)) if extents is None else (int(extents[0]), int(extents[1]))
     nq_i = int(nq)
-    k = face_width(mesh_xy, int(kmax))
     budget = max(0.0, float(budget_bytes))
 
-    pair_axis = (16 * rows_w * k * (1.0 / px + 1.0 / py) if rows_w == cols_w
-                 else 16 * k * (rows_w / px + cols_w / py))
-    res_axis = int(math.ceil(nq_i * pair_axis + 8 * nq_i * k))
+    res_axis, res_local, res_face = _tangential_layout_residents(
+        nq_i, int(m), int(kmax), mesh_xy=mesh_xy, extents=extents, factors=factors,
+    )
     if prefer_axis and res_axis <= 0.35 * budget:
         return "axis", res_axis
 
-    q_rows = -(-nq_i // ranks)
-    res_local = int(16 * q_rows * (rows_w if factors == 1 else rows_w + cols_w) * k + 8 * q_rows * k)
     if (prefer_axis and linalg != "distributed" and nq_i >= ranks
-            and int(factor_components) == 1 and res_local <= 0.40 * budget):
+            and int(factor_components) == 1 and res_local <= res_face):
         return "local", res_local
 
-    res_face = int(math.ceil(nq_i * (16 * (rows_w + cols_w) * k / ranks) + 8 * nq_i * k))
     return "face", res_face
 
 
@@ -2217,7 +2252,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     Follows Axis 1 of the unified 3-axis Sigma tiling law for scalar stores:
     ``"axis"`` when resident factors <= 0.35 * budget (and panels fit);
     else ``"local"`` (slab-sliced ``batch_gram``) when ``nq >= P`` and
-    ``local_res <= 0.40 * budget`` (and not forced distributed);
+    ``local_res <= face_res`` (and not forced distributed);
     else ``"face"``.
     """
     del allow_row_window
@@ -2295,7 +2330,9 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                     and nq >= (px * py)
                     and int(header.get("factor_components", 1)) == 1
                     and _tangential_resident_bytes(
-                        meta, header, mesh_xy=mesh_xy, layout="local") <= 0.40 * budget
+                        meta, header, mesh_xy=mesh_xy, layout="local")
+                    <= _tangential_resident_bytes(
+                        meta, header, mesh_xy=mesh_xy, layout="face")
                 )
                 axis1_layout = "local" if can_local else "face"
         if axis1_layout == "local":

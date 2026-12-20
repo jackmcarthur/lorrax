@@ -54,9 +54,13 @@ compute/loop chunk unit):
 `common.timing.stage_sync()` reads `LORRAX_STAGE_SYNC` once (default off: exact
 total wall, host-attributed rows; `=1` drains per stage via `timed(watch=True)`
 and `stage_wait`; `fence` stays unconditional). `common.collectives.barrier`
-(`wait_at_barrier`, 1800 s deadline) and `<= 64 KiB` metadata gathers
-(`all_gather_processes`, startup probes, `density_symmetry_check`) use the host
-KV coordination store with zero GPU syncs or compiles.
+(`wait_at_barrier`, 1800 s deadline; falls back to `sync_global_devices` with one
+`GATE barrier_coordination` notice if no distributed runtime client exists, and
+probes `lorrax/abort/v1` for `GATE peer_rank_aborted`) and `<= 64 KiB` metadata
+gathers (`all_gather_processes`, startup probes, `density_symmetry_check`) use
+the host KV coordination store with zero GPU syncs or compiles; `_host_gather`
+tags every rank with `file:line` and refuses rank-divergent call sites or shapes
+immediately via `GATE host-gather-site-mismatch` / `GATE host-gather-mismatch`.
 
 ## 4. Decisions on device, loops & leg specifics {#device-decisions}
 

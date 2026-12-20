@@ -955,6 +955,66 @@ def _passes_ahead(
     return passes
 
 
+def _kconv_table_bytes_for_parent(parent, mesh_xy) -> float:
+    """Per-rank bytes of placed ``DeviceLoadTables`` (live cache or analytic pre-placement)."""
+    from .w_isdf import charge_kconv_table_bytes
+
+    tbl_b = float(charge_kconv_table_bytes())
+    if tbl_b > 0.0:
+        return tbl_b
+    plan_obj = getattr(parent, "plan", None)
+    if plan_obj is None or not hasattr(plan_obj, "unfold_load_tables"):
+        return 0.0
+    t_host = plan_obj.unfold_load_tables()
+    px_t = max(1, int(mesh_xy.shape["x"]))
+    py_t = max(1, int(mesh_xy.shape["y"]))
+    total = 0
+    for attr, div in (
+        ("row", 1),
+        ("trs", 1),
+        ("lsrc", px_t),
+        ("rsrc", py_t),
+        ("mph", px_t),
+        ("nph", py_t),
+        ("spin", 1),
+    ):
+        arr = getattr(t_host, attr, None)
+        if arr is not None:
+            total += int(np.asarray(arr).nbytes) // div
+    spin_r = getattr(t_host, "spin_r", None)
+    if spin_r is None:
+        spin_r = getattr(t_host, "spin", None)
+    if spin_r is not None:
+        total += int(np.asarray(spin_r).nbytes)
+    return float(total)
+
+
+def _tangential_subtile_room_bytes(
+    wfns, meta, mesh_xy, *, resident_bytes: float | None = None,
+) -> tuple[float, float, float]:
+    """Return ``(b_eff, res_b, room_q)`` for tangential 2D sub-tile admission (includes psi + kconv tables)."""
+    from common.gpu_utils import device_budget_bytes
+    from lxkit import memory as _mem
+    from .screening import psi_face_bytes_per_rank
+
+    parent = getattr(wfns, "green_parent", None)
+    ns = int(meta.nspinor)
+    b_eff = float(device_budget_bytes())
+    f_b = float(psi_face_bytes_per_rank(wfns, mesh_xy))
+    if f_b <= 0.0 and parent is not None:
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        n_faces = 1.0 if (px == py and ns != 4) else 2.0
+        f_b = (
+            n_faces * 16.0 * float(int(parent.plan.n_parent)) * float(int(wfns.slices.nb_full))
+            * float(int(meta.mu_basis.n_packed)) * float(ns) / float(max(1, int(mesh_xy.size)))
+        )
+    tbl_b = _kconv_table_bytes_for_parent(parent, mesh_xy) if parent is not None else 0.0
+    base_res = f_b + tbl_b
+    res_b = base_res if resident_bytes is None else max(base_res, float(resident_bytes))
+    room_q = float(_mem.bucket(max(0.0, b_eff - res_b)))
+    return b_eff, res_b, room_q
+
+
 def _choose_tangential_subtile_2d(
     wfns, meta, mesh_xy, *, n_out: int, n_q_out: int,
     out_host_spill: bool = False, _force_chi_subtile_2d=None,
@@ -964,10 +1024,7 @@ def _choose_tangential_subtile_2d(
     parent = getattr(wfns, "green_parent", None)
     if parent is None:
         return None
-    from common.gpu_utils import device_budget_bytes
     from ffi.fft import chi_q_store_ok
-    from lxkit import memory as _mem
-    from .screening import psi_face_bytes_per_rank
     from .w_isdf import choose_chi_subtile_2d
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     ns = int(meta.nspinor)
@@ -978,17 +1035,9 @@ def _choose_tangential_subtile_2d(
         ns,
     )
     q_store = bool(chi_q_store_ok(mesh_xy, kgrid, ns, 1))
-    b_eff = float(device_budget_bytes())
-    f_b = float(psi_face_bytes_per_rank(wfns, mesh_xy))
-    if f_b <= 0.0:
-        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-        n_faces = 1.0 if (px == py and ns != 4) else 2.0
-        f_b = (
-            n_faces * 16.0 * float(face_shape[0]) * float(face_shape[1])
-            * float(face_shape[2]) * float(ns) / float(max(1, int(mesh_xy.size)))
-        )
-    res_b = f_b if resident_bytes is None else max(f_b, float(resident_bytes))
-    room_q = float(_mem.bucket(max(0.0, b_eff - res_b)))
+    b_eff, res_b, room_q = _tangential_subtile_room_bytes(
+        wfns, meta, mesh_xy, resident_bytes=resident_bytes,
+    )
     return choose_chi_subtile_2d(
         mesh_xy=mesh_xy,
         kgrid=kgrid,
@@ -1274,7 +1323,7 @@ def _stream_scratch(wfns, meta, mesh_xy, vertex, *, rows=None, cols=None):
         return max(int(chi0_kconv_scratch(
             kgrid=kgrid, n_parent=int(vertex.families.n_parent),
             n_rmu=carrier(family_channels(L)[0]), ns=2, mesh=mesh_xy,
-            n_right=carrier(family_channels(R)[0]))) for L, R in FAMILY_PAIRS)
+            n_right=carrier(family_channels(R)[0]), q_store=False)) for L, R in FAMILY_PAIRS)
     parent = wfns.green_parent
     if parent is None:
         return 0

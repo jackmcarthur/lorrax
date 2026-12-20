@@ -25,6 +25,8 @@ import errno
 import fcntl
 import itertools
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -44,7 +46,7 @@ from runtime.tiles import (
 )
 
 from .commit_state import prestripe_new_file, rank_local_stripe_policy
-from .paths import DVS_COLLECTIVE_LIMIT, _mount_table, _under, dvs_reason
+from .paths import DVS_COLLECTIVE_LIMIT, _mount_table, _rank0_fs_read, _under, dvs_reason
 
 _POSIX_IO_CHUNK_BYTES = CPU_SCAN_CHUNK_BYTES  # 16 MiB per syscall (16x Lustre 1 MiB stripe)
 _DEFAULT_STRIPE_BYTES = IO_STRIPE_BYTES       # 64 MiB per parallel POSIX stripe
@@ -131,8 +133,11 @@ def align_bytes(nbytes: int, align: int = _ALIGN_BYTES) -> int:
 
 _POOL_LOCK = threading.Lock()
 _SHARED_STRIPE_POOL: ThreadPoolExecutor | None = None
+_SHARED_STRIPE_POOL_WORKERS: int = 0
 _SHARED_IO_POOL: ThreadPoolExecutor | None = None
+_SHARED_IO_POOL_WORKERS: int = 0
 _SHARED_HINT_EXEC: ThreadPoolExecutor | None = None
+_RETIRED_POOLS: list[ThreadPoolExecutor] = []
 _STAGE_HOOK_REGISTERED = False
 
 _SCRATCH_LOCK = threading.Lock()
@@ -142,6 +147,78 @@ _ACTIVE_SCRATCH_COUNT = 0
 _STRIPE_POOL_REFS = 0
 _IO_POOL_REFS = 0
 _ACTIVE_IO_LANE_JOBS = 0
+
+# Process-wide I/O health telemetry (fallbacks + scratch byte volume).
+_IO_HEALTH_LOCK = threading.Lock()
+_IO_HEALTH_KEYS: tuple[str, ...] = (
+    "o_direct_open_fallbacks",
+    "o_direct_einval_fallbacks",
+    "sync_file_range_fallbacks",
+    "contig_read_fallbacks",
+    "bytes_written",
+    "bytes_read",
+)
+_IO_HEALTH: dict[str, int] = {k: 0 for k in _IO_HEALTH_KEYS}
+
+
+def record_io_health(key: str, delta: int = 1) -> None:
+    """Thread-safely increment a process-wide I/O health counter."""
+    d = int(delta)
+    if d == 0:
+        return
+    k = str(key)
+    with _IO_HEALTH_LOCK:
+        _IO_HEALTH[k] = int(_IO_HEALTH.get(k, 0)) + d
+
+
+def io_health_stats() -> dict[str, int]:
+    """Return a shallow snapshot of process-wide I/O health counters."""
+    with _IO_HEALTH_LOCK:
+        return dict(_IO_HEALTH)
+
+
+def reset_io_health_stats() -> None:
+    """Reset all process-wide I/O health counters to zero."""
+    with _IO_HEALTH_LOCK:
+        _IO_HEALTH.clear()
+        for k in _IO_HEALTH_KEYS:
+            _IO_HEALTH[k] = 0
+
+
+def gather_io_health_stats() -> dict[str, int]:
+    """Gather cross-rank I/O health telemetry (max fallbacks, sum R/W bytes) via KV store.
+
+    Zero-overhead local snapshot when ``jax`` is unloaded or ``process_count() <= 1``;
+    never imports ``jax`` and never spawns an NCCL clique (uses
+    :func:`common.collectives.all_gather_processes`).
+    """
+    local = io_health_stats()
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is None:
+        return local
+    try:
+        world = int(jax_mod.process_count())
+    except Exception:  # noqa: BLE001
+        return local
+    if world <= 1:
+        return local
+    try:
+        from common.collectives import all_gather_processes
+
+        vec = np.asarray([int(local.get(k, 0)) for k in _IO_HEALTH_KEYS], dtype=np.int64)
+        gathered = np.asarray(all_gather_processes(vec), dtype=np.int64).reshape(-1, len(_IO_HEALTH_KEYS))
+        if gathered.size == 0:
+            return local
+        return {
+            "o_direct_open_fallbacks": int(gathered[:, 0].max()),
+            "o_direct_einval_fallbacks": int(gathered[:, 1].max()),
+            "sync_file_range_fallbacks": int(gathered[:, 2].max()),
+            "contig_read_fallbacks": int(gathered[:, 3].max()),
+            "bytes_written": int(gathered[:, 4].sum()),
+            "bytes_read": int(gathered[:, 5].sum()),
+        }
+    except Exception:  # noqa: BLE001 — observability never kills a run
+        return local
 
 #: Process-wide ledger of unreserved (sparse) bytes promised across BOTH
 #: :class:`RankLocalScratchFile` and :class:`file_io._slab_io_rank.StreamedBank`.
@@ -181,16 +258,45 @@ def _ensure_pool_locked(attr: str, max_workers: int, prefix: str) -> ThreadPoolE
     return pool
 
 
+def _ensure_capped_pool_locked(
+    attr: str, workers_attr: str, prefix: str,
+) -> ThreadPoolExecutor:
+    """Return module-global pool ``attr`` sized to ``capped_stripe_workers(4)``; caller holds ``_POOL_LOCK``.
+
+    When ``capped_stripe_workers(4)`` changes across world-size transitions, the
+    superseded executor is moved to ``_RETIRED_POOLS`` rather than shut down
+    synchronously so active borrowers holding refcounts or ``SerialLane`` workers
+    never crash or self-join deadlock; retired pools are drained only when idle
+    in ``_release_idle_shared_executors()`` / ``_shutdown_shared_executors()``.
+    """
+    g = globals()
+    want = capped_stripe_workers(4)
+    pool = g[attr]
+    if pool is not None and int(g[workers_attr]) != want:
+        _RETIRED_POOLS.append(pool)
+        pool = None
+        g[attr] = None
+        g[workers_attr] = 0
+    if pool is None:
+        pool = ThreadPoolExecutor(max_workers=want, thread_name_prefix=prefix)
+        g[attr] = pool
+        g[workers_attr] = want
+        _maybe_register_stage_hook()
+    return pool
+
+
 def _get_shared_stripe_pool() -> ThreadPoolExecutor:
     with _POOL_LOCK:
-        return _ensure_pool_locked("_SHARED_STRIPE_POOL", capped_stripe_workers(4), "lorrax-io-stripe")
+        return _ensure_capped_pool_locked(
+            "_SHARED_STRIPE_POOL", "_SHARED_STRIPE_POOL_WORKERS", "lorrax-io-stripe",
+        )
 
-def _get_shared_io_pool_locked() -> ThreadPoolExecutor:
-    return _ensure_pool_locked("_SHARED_IO_POOL", 4, "lorrax-io-lane")
 
 def _get_shared_io_pool() -> ThreadPoolExecutor:
     with _POOL_LOCK:
-        return _get_shared_io_pool_locked()
+        return _ensure_capped_pool_locked(
+            "_SHARED_IO_POOL", "_SHARED_IO_POOL_WORKERS", "lorrax-io-lane",
+        )
 
 _ORIG_GET_SHARED_IO_POOL = _get_shared_io_pool
 
@@ -208,8 +314,12 @@ def _shutdown_pools(pools: tuple[ThreadPoolExecutor | None, ...]) -> None:
 
 def _detach_pools_locked() -> tuple[ThreadPoolExecutor | None, ...]:
     global _SHARED_STRIPE_POOL, _SHARED_IO_POOL, _SHARED_HINT_EXEC
-    pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_HINT_EXEC)
+    global _SHARED_STRIPE_POOL_WORKERS, _SHARED_IO_POOL_WORKERS
+    retired = tuple(_RETIRED_POOLS)
+    _RETIRED_POOLS.clear()
+    pools = (_SHARED_IO_POOL, _SHARED_STRIPE_POOL, _SHARED_HINT_EXEC, *retired)
     _SHARED_IO_POOL = _SHARED_STRIPE_POOL = _SHARED_HINT_EXEC = None
+    _SHARED_STRIPE_POOL_WORKERS = _SHARED_IO_POOL_WORKERS = 0
     return pools
 
 def _shutdown_shared_executors() -> None:
@@ -302,7 +412,9 @@ class SerialLane:
                 if use_shared:
                     global _ACTIVE_IO_LANE_JOBS
                     with _POOL_LOCK:
-                        pool = _get_shared_io_pool_locked()
+                        pool = _ensure_capped_pool_locked(
+                            "_SHARED_IO_POOL", "_SHARED_IO_POOL_WORKERS", "lorrax-io-lane",
+                        )
                         _ACTIVE_IO_LANE_JOBS += 1
                         try:
                             pool.submit(self._pump, True)
@@ -426,22 +538,42 @@ def sync_file_range_kick(fd: int, offset: int, nbytes: int) -> bool:
 
 
 def sync_file_range_flush(fd: int, offset: int, nbytes: int) -> None:
-    """Flush dirty pages in ``[offset, offset + nbytes)`` to storage without evicting cache."""
+    """Flush dirty pages in ``[offset, offset + nbytes)`` to storage without evicting cache.
+
+    Checks ``sync_file_range(2)`` return code & errno so writeback failures
+    (``ENOSPC`` / ``EDQUOT`` / ``EIO``) are never silently dropped, falling back
+    to ``os.fdatasync`` / ``os.fsync`` when ``sync_file_range`` is unavailable or
+    unsupported.
+    """
     nb = int(nbytes)
     if nb <= 0:
         return
     _init_libc_funcs()
     fn = _LIBC_SYNC_FILE_RANGE
     if fn is not None:
+        ctypes.set_errno(0)
         try:
             rc = fn(
                 int(fd), int(offset), nb,
                 _SYNC_FILE_RANGE_WAIT_BEFORE | _SYNC_FILE_RANGE_WRITE | _SYNC_FILE_RANGE_WAIT_AFTER,
             )
+        except OSError as exc:
+            if exc.errno not in (None, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+                raise
+            err = exc.errno or 0
+        except ValueError:
+            err = 0
+        else:
             if rc == 0:
                 return
-        except (OSError, ValueError):
-            pass
+            err = ctypes.get_errno()
+        if err not in (0, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+            raise OSError(
+                err,
+                f"sync_file_range writeback failed on fd={int(fd)} "
+                f"[{int(offset)}+{nb}): {os.strerror(err)}",
+            )
+    record_io_health("sync_file_range_fallbacks")
     fdatasync = getattr(os, "fdatasync", None)
     if fdatasync is not None:
         fdatasync(int(fd))
@@ -528,20 +660,11 @@ _dispatch_fadvise_dontneed = _make_hook_dispatcher(
 
 
 def evict_written_range(fd: int, offset: int, nbytes: int) -> None:
-    """Drain dirty pages via ``sync_file_range`` then evict cleanly via ``POSIX_FADV_DONTNEED``."""
+    """Drain dirty pages via ``sync_file_range`` (with ``fdatasync`` fallback) then evict via ``DONTNEED``."""
     nb = int(nbytes)
     if nb <= 0:
         return
-    _init_libc_funcs()
-    fn = _LIBC_SYNC_FILE_RANGE
-    if fn is not None:
-        try:
-            fn(
-                int(fd), int(offset), nb,
-                _SYNC_FILE_RANGE_WAIT_BEFORE | _SYNC_FILE_RANGE_WRITE | _SYNC_FILE_RANGE_WAIT_AFTER,
-            )
-        except (OSError, ValueError):
-            pass
+    sync_file_range_flush(fd, int(offset), nb)
     _dispatch_fadvise_dontneed(fd, int(offset), nb)
 
 
@@ -612,6 +735,7 @@ def pread_exact(fd: int, dst_arr, file_offset: int, nbytes: int) -> None:
                 raise OSError(errno.EIO, f"Short POSIX pread at offset {file_offset + pos} (read {pos}/{nbytes} bytes)")
             mv[pos : pos + len(chunk)] = chunk
             pos += len(chunk)
+    record_io_health("bytes_read", int(pos))
 
 
 def pwrite_exact(fd: int, src_arr, file_offset: int, nbytes: int) -> None:
@@ -628,6 +752,7 @@ def pwrite_exact(fd: int, src_arr, file_offset: int, nbytes: int) -> None:
         if put <= 0:
             raise OSError(errno.EIO, f"Short POSIX pwrite at offset {file_offset + pos} (wrote {pos}/{nbytes} bytes)")
         pos += put
+    record_io_health("bytes_written", int(pos))
 
 
 _ORIG_PREAD_EXACT = pread_exact
@@ -922,6 +1047,75 @@ def promised_tmpfs_bytes() -> int:
         return int(_PROMISED_TMPFS[0])
 
 
+_LFS_QUOTA_LOCK = threading.Lock()
+_LFS_QUOTA_CACHE: dict[
+    tuple[int, int],
+    tuple[float, tuple[int | None, int | None, int | None, int | None]],
+] = {}
+_LFS_QUOTA_TTL_S = 30.0
+
+
+def _cached_lfs_quota_info(
+    directory,
+    fs_id: int,
+    *,
+    timeout_s: float = 60.0,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Return cached ``(room_bytes, used_bytes, soft_limit_bytes, hard_limit_bytes)`` (TTL 30 s)."""
+    uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+    key = (int(fs_id), uid)
+    now = time.monotonic()
+    with _LFS_QUOTA_LOCK:
+        cached = _LFS_QUOTA_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _LFS_QUOTA_TTL_S:
+            return cached[1]
+    info: tuple[int | None, int | None, int | None, int | None] = (None, None, None, None)
+    try:
+        fields = subprocess.run(
+            ["lfs", "quota", "-q", "-u", str(uid), str(directory)],
+            capture_output=True, text=True, timeout=float(timeout_s),
+        ).stdout.split()
+        used, soft, hard = (1024 * int(v.rstrip("*")) for v in fields[1:4])
+        room = max(0, int((hard or soft) - used)) if (soft or hard) else None
+        info = (room, used, soft, hard)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        info = (None, None, None, None)
+    with _LFS_QUOTA_LOCK:
+        _LFS_QUOTA_CACHE[key] = (now, info)
+    return info
+
+
+def _cached_lfs_quota_room(directory, fs_id: int) -> int | None:
+    """Return cached Lustre user quota room in bytes per ``(fs_id, uid)`` (TTL 30 s)."""
+    return _cached_lfs_quota_info(directory, fs_id)[0]
+
+
+def _lustre_quota_info_for_dir(
+    directory, *, mounts=None, timeout_s: float = 60.0,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Return cached Lustre quota tuple when ``directory`` is on Lustre with ``lfs``."""
+    if not shutil.which("lfs"):
+        return (None, None, None, None)
+    existing = _existing_dir(directory)
+    fs_t = fstype_of_path(existing, mounts=mounts)
+    if fs_t is not None and fs_t != "lustre":
+        return (None, None, None, None)
+    fs_id = int(_dev_of_path(existing) or 0)
+    return _cached_lfs_quota_info(existing, fs_id, timeout_s=timeout_s)
+
+
+def _lustre_quota_room_for_dir(directory, *, mounts=None) -> int | None:
+    """Return cached Lustre quota room in bytes when ``directory`` is on Lustre with ``lfs``."""
+    if not shutil.which("lfs"):
+        return None
+    existing = _existing_dir(directory)
+    fs_t = fstype_of_path(existing, mounts=mounts)
+    if fs_t is not None and fs_t != "lustre":
+        return None
+    fs_id = int(_dev_of_path(existing) or 0)
+    return _cached_lfs_quota_room(existing, fs_id)
+
+
 def check_scratch_free_space(
     scratch_dir: str,
     needed_bytes: int,
@@ -930,11 +1124,19 @@ def check_scratch_free_space(
     mounts=None,
     free_bytes_override: int | None = None,
 ) -> None:
-    """Preflight ``os.statvfs(scratch_dir)`` available space against same-FS promised + new bytes."""
+    """Preflight ``os.statvfs(scratch_dir)`` and Lustre quota room against same-FS promised + new bytes."""
     need = max(0, int(needed_bytes))
     if need <= 0:
         return
-    free = statvfs_free_bytes(scratch_dir) if free_bytes_override is None else int(free_bytes_override)
+    source_lbl = "statvfs"
+    if free_bytes_override is None:
+        free = statvfs_free_bytes(scratch_dir)
+        quota_room = _lustre_quota_room_for_dir(scratch_dir, mounts=mounts)
+        if quota_room is not None and (free is None or quota_room < free):
+            free = quota_room
+            source_lbl = "Lustre quota"
+    else:
+        free = int(free_bytes_override)
     if free is None or free < 0:
         return
     st_dev = _dev_of_path(scratch_dir)
@@ -951,7 +1153,7 @@ def check_scratch_free_space(
         raise OSError(
             errno.ENOSPC,
             f"GATE rank_local_scratch_space: scratch_dir={scratch_dir!r} has "
-            f"{free / (1 << 20):.1f} MiB free (statvfs), insufficient for "
+            f"{free / (1 << 20):.1f} MiB free ({source_lbl}), insufficient for "
             f"{need / (1 << 20):.1f} MiB spill + {promised_other / (1 << 20):.1f} MiB promised "
             f"(x{scale} rank(s) = {projected / (1 << 20):.1f} MiB); fix: free scratch space "
             f"or move scratch_dir to a larger filesystem (Perlmutter: $PSCRATCH).",
@@ -1020,6 +1222,244 @@ def validate_scratch_dir(
     return base_dir
 
 
+def _fmt_storage_bytes(nbytes: int) -> str:
+    nb = max(0, int(nbytes))
+    if nb >= (1 << 40):
+        return f"{nb / (1 << 40):.2f} TiB"
+    if nb >= (1 << 30):
+        return f"{nb / (1 << 30):.2f} GiB"
+    if nb >= (1 << 20):
+        return f"{nb / (1 << 20):.1f} MiB"
+    return f"{nb} B"
+
+
+def _preflight_storage_dir_local(
+    raw_path: str,
+    *,
+    estimated_bytes: int,
+    per_rank_bytes: int | None = None,
+    world_size: int | None = None,
+    check_scratch: bool,
+    lfs_timeout_s: float,
+    mounts=None,
+    site=None,
+) -> list:
+    """Rank-0-only storage writability, free-space, quota, and scratch probe."""
+    probe = os.path.abspath(raw_path)
+    while not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    empty_info = {
+        "path": probe,
+        "free_bytes": None,
+        "quota_used": None,
+        "quota_soft": None,
+        "quota_hard": None,
+        "warnings": [],
+    }
+    if os.path.lexists(probe) and not os.path.isdir(probe):
+        err = (
+            f"GATE storage_unwritable: path {probe!r} (for {raw_path!r}) is not a directory; "
+            f"fix: remove or rename the conflicting file or specify a writable directory."
+        )
+        return [err, [], empty_info]
+    if not os.path.isdir(probe):
+        err = (
+            f"GATE storage_unwritable: storage path {raw_path!r} has no existing parent directory "
+            f"(probed {probe!r}); fix: create or specify a writable directory."
+        )
+        return [err, [], empty_info]
+
+    # Fast (<0.5 ms) atomic writability check via O_CREAT | O_EXCL temp file open/close/unlink.
+    probe_name = f".lorrax_preflight_{os.getpid()}_{threading.get_ident()}_{time.monotonic_ns()}.tmp"
+    probe_file = os.path.join(probe, probe_name)
+    try:
+        fd = os.open(probe_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(probe_file)
+            except OSError:
+                pass
+    except OSError as exc:
+        err = (
+            f"GATE storage_unwritable: cannot write to {probe!r} (for {raw_path!r}): "
+            f"{exc.strerror or exc}; fix: check directory permissions or move run/tmp directory."
+        )
+        return [err, [], empty_info]
+
+    free_bytes = statvfs_free_bytes(probe)
+    q_room, q_used, q_soft, q_hard = _lustre_quota_info_for_dir(
+        probe, mounts=mounts, timeout_s=float(lfs_timeout_s),
+    )
+    effective_free = free_bytes
+    if q_room is not None and (effective_free is None or q_room < effective_free):
+        effective_free = q_room
+
+    warnings_list: list[str] = []
+    err_msg: str | None = None
+
+    # Perlmutter $PSCRATCH routinely sits at 100-105% of soft quota while having
+    # ~10 TiB free under hard quota: WARN on >= 90% soft/hard, HARD REFUSE only
+    # at >= 98% hard quota, exhausted soft-only quota (room == 0), or 0 free bytes.
+    if q_hard is not None and q_hard > 0 and q_used is not None and q_used >= 0.98 * q_hard:
+        pct = 100.0 * q_used / q_hard
+        err_msg = (
+            f"GATE storage_quota_full: Lustre hard quota at {pct:.1f}% "
+            f"({_fmt_storage_bytes(q_used)}/{_fmt_storage_bytes(q_hard)}) on {probe!r}; "
+            f"fix: free space or move scratch/output directory."
+        )
+    elif (
+        (q_hard is None or q_hard == 0)
+        and q_soft is not None
+        and q_soft > 0
+        and q_used is not None
+        and q_used >= 0.98 * q_soft
+        and q_room == 0
+    ):
+        pct = 100.0 * q_used / q_soft
+        err_msg = (
+            f"GATE storage_quota_full: Lustre quota exhausted at {pct:.1f}% "
+            f"({_fmt_storage_bytes(q_used)}/{_fmt_storage_bytes(q_soft)}, 0 B remaining) on {probe!r}; "
+            f"fix: free space or move scratch/output directory."
+        )
+    elif free_bytes is not None and free_bytes <= 0:
+        err_msg = (
+            f"GATE storage_quota_full: filesystem {probe!r} has 0 bytes free; "
+            f"fix: free space or move scratch/output directory."
+        )
+
+    if err_msg is None:
+        if q_hard is not None and q_hard > 0 and q_used is not None and q_used >= 0.90 * q_hard:
+            pct = 100.0 * q_used / q_hard
+            warnings_list.append(
+                f"storage hard quota at {pct:.1f}% ({_fmt_storage_bytes(q_used)}/"
+                f"{_fmt_storage_bytes(q_hard)}) on {probe}"
+            )
+        elif q_soft is not None and q_soft > 0 and q_used is not None and q_used >= 0.90 * q_soft:
+            pct = 100.0 * q_used / q_soft
+            hard_tail = (
+                f"; hard limit {_fmt_storage_bytes(q_hard)}, {_fmt_storage_bytes(q_room)} remaining"
+                if (q_hard is not None and q_hard > 0 and q_room is not None)
+                else ""
+            )
+            warnings_list.append(
+                f"storage soft quota at {pct:.1f}% ({_fmt_storage_bytes(q_used)}/"
+                f"{_fmt_storage_bytes(q_soft)}{hard_tail}) on {probe}"
+            )
+
+    world = max(1, int(world_size) if world_size is not None else _world_size())
+    total_need = max(0, int(estimated_bytes or 0))
+    if per_rank_bytes is not None:
+        need_per_rank = max(0, int(per_rank_bytes))
+        if total_need == 0 and need_per_rank > 0:
+            total_need = need_per_rank * world
+    else:
+        need_per_rank = ((total_need + world - 1) // world) if total_need > 0 else 0
+
+    fs_type = fstype_of_path(probe, mounts=mounts)
+    if fs_type in _SHARED_FS_TYPES:
+        need_for_fs = total_need
+    else:
+        ranks_local = min(world, _local_ranks_per_node()) if world > 1 else 1
+        need_for_fs = need_per_rank * ranks_local
+
+    if err_msg is None and need_for_fs > 0 and effective_free is not None and need_for_fs > effective_free:
+        src = "Lustre quota" if (q_room is not None and effective_free == q_room) else "filesystem"
+        err_msg = (
+            f"GATE storage_insufficient_space: {probe!r} has {_fmt_storage_bytes(effective_free)} "
+            f"free ({src}), insufficient for estimated {_fmt_storage_bytes(need_for_fs)} required; "
+            f"fix: free space or move scratch/output directory."
+        )
+
+    if err_msg is None and check_scratch:
+        try:
+            validate_scratch_dir(probe, need_per_rank, mounts=mounts, site=site)
+        except (RuntimeError, OSError) as exc:
+            err_msg = str(exc)
+
+    info_dict = {
+        "path": probe,
+        "free_bytes": effective_free,
+        "quota_used": q_used,
+        "quota_soft": q_soft,
+        "quota_hard": q_hard,
+        "warnings": warnings_list,
+    }
+    return [err_msg, warnings_list, info_dict]
+
+
+def preflight_storage_dir(
+    path,
+    *,
+    estimated_bytes: int = 0,
+    per_rank_bytes: int | None = None,
+    world_size: int | None = None,
+    check_scratch: bool = False,
+    stage: str = "startup.storage_preflight",
+    lfs_timeout_s: float = 3.0,
+    mounts=None,
+    site=None,
+) -> dict:
+    """Fast (<5 ms) rank-0-broadcast startup storage, quota, and scratch preflight.
+
+    Runs only on rank 0 when distributed (via :func:`file_io.paths._rank0_fs_read`,
+    zero JAX import when JAX is not loaded) and raises ``RuntimeError`` symmetrically
+    on all ranks for ``GATE storage_unwritable``, ``GATE storage_quota_full``,
+    ``GATE storage_insufficient_space``, or tmpfs/DVS scratch refusals.
+
+    ``estimated_bytes`` is the P-rank aggregate estimate; ``per_rank_bytes`` (when
+    given) supplies the per-rank spill size passed to :func:`validate_scratch_dir`
+    and scaled by local ranks per node on node-local filesystems.
+    """
+    empty = {
+        "path": "",
+        "free_bytes": None,
+        "quota_used": None,
+        "quota_soft": None,
+        "quota_hard": None,
+        "warnings": [],
+    }
+    if path is None:
+        return empty
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return empty
+    if not isinstance(raw, str):
+        return empty
+    stripped = raw.strip()
+    if (
+        not stripped
+        or stripped in ("-", "NUL")
+        or (stripped.startswith("<") and stripped.endswith(">"))
+        or os.path.normpath(stripped) == os.path.normpath(os.devnull)
+    ):
+        return empty
+
+    def _probe():
+        return _preflight_storage_dir_local(
+            stripped,
+            estimated_bytes=int(estimated_bytes or 0),
+            per_rank_bytes=(None if per_rank_bytes is None else int(per_rank_bytes)),
+            world_size=(None if world_size is None else int(world_size)),
+            check_scratch=bool(check_scratch),
+            lfs_timeout_s=float(lfs_timeout_s),
+            mounts=mounts,
+            site=site,
+        )
+
+    err_msg, warnings_list, info_dict = _rank0_fs_read(stripped, stage=str(stage), read=_probe)
+    if err_msg is not None:
+        raise RuntimeError(str(err_msg))
+    info_dict = dict(info_dict)
+    info_dict["warnings"] = list(warnings_list or ())
+    return info_dict
+
+
 # ---------------------------------------------------------------------------
 # RankLocalScratchFile: single battle-tested rank-local scratch primitive
 # ---------------------------------------------------------------------------
@@ -1066,6 +1506,9 @@ def _close_fd_state(state: list) -> None:
         global _ACTIVE_SCRATCH_COUNT
         with _SCRATCH_LOCK:
             _ACTIVE_SCRATCH_COUNT = max(0, _ACTIVE_SCRATCH_COUNT - 1)
+    if len(state) > 8 and state[8]:
+        state[8] = False
+        release_shared_stripe_pool()
     _release_promised_state(state)
 
 
@@ -1100,6 +1543,12 @@ class CollectiveIOGuard:
     def current_io_error(self) -> BaseException | None:
         with self._io_lock:
             return self._io_err
+
+    def clear_io_error(self, expected: BaseException | None = None) -> None:
+        """Clear latched ``_io_err`` once agreed across ranks (only if matching ``expected`` when given)."""
+        with self._io_lock:
+            if expected is None or self._io_err is expected:
+                self._io_err = None
 
     def _drain_io_workers(self) -> None:
         """Subclass hook: wait/cancel in-flight futures; record failures via record_io_error()."""
@@ -1185,6 +1634,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
         unlink_on_open: bool = True, direct: bool = False, use_fallocate: bool = False,
         mounts=None, site=None, tmp_dir: str | None = None,
         track_promised: bool = True, check_free_space: bool = True, collective_close: bool = True,
+        agree: bool | None = None,
     ) -> None:
         self._total_bytes = max(0, int(total_bytes))
         self.max_stage_bytes = max(_ALIGN_BYTES, int(max_stage_bytes))
@@ -1219,18 +1669,34 @@ class RankLocalScratchFile(CollectiveIOGuard):
             dir_arg = os.path.dirname(self.path) or "."
         else:
             dir_arg = scratch_dir
-        self._scratch_dir = validate_scratch_dir(
-            dir_arg, self._total_bytes, mounts=mounts, site=site, tmp_dir=tmp_dir,
-        )
-        if explicit_path is None:
-            fname_pfx = filename_prefix or f".lorrax_{safe_tag}"
-            self.path = os.path.join(self._scratch_dir, f"{fname_pfx}_r{rank}_{pid}_{uid}_{seq}.bin")
         resolved_agree_key = (
             str(agree_key) if (agree_key is not None and str(agree_key)) else f"{agree_prefix}:{safe_tag}:logical"
         )
         self._init_io_guard(
             io_path=resolved_agree_key, io_stage_prefix=str(agree_prefix), collective_close=bool(collective_close),
         )
+        do_agree_init = (
+            bool(agree)
+            if agree is not None
+            else (bool(collective_close) and _world_size() > 1)
+        )
+        val_err: BaseException | None = None
+        validated_dir: str | None = None
+        try:
+            validated_dir = validate_scratch_dir(
+                dir_arg, self._total_bytes, mounts=mounts, site=site, tmp_dir=tmp_dir,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            val_err = exc
+        if do_agree_init:
+            self.agree_io("init", context_error=val_err)
+        if val_err is not None:
+            raise val_err
+        assert validated_dir is not None
+        self._scratch_dir = validated_dir
+        if explicit_path is None:
+            fname_pfx = filename_prefix or f".lorrax_{safe_tag}"
+            self.path = os.path.join(self._scratch_dir, f"{fname_pfx}_r{rank}_{pid}_{uid}_{seq}.bin")
         self._lock = self._io_lock
         self._fd_lock = threading.Lock()
         self._fd: int | None = None
@@ -1247,9 +1713,9 @@ class RankLocalScratchFile(CollectiveIOGuard):
         self._dirty_extents: list[tuple[int, int]] = []
         self._unevicted_bytes: int = 0
 
-        # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes, st_dev, created_file]
+        # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes, st_dev, created_file, stripe_pool_held]
         # — NEVER holds a reference to self.
-        self._fd_state: list = [None, self.path, False, False, 0, 0, _dev_of_path(self._scratch_dir), False]
+        self._fd_state: list = [None, self.path, False, False, 0, 0, _dev_of_path(self._scratch_dir), False, False]
         self._finalizer = weakref.finalize(self, _close_fd_state, self._fd_state)
 
     def _set_io_err(self, value: BaseException | None) -> None:
@@ -1282,7 +1748,27 @@ class RankLocalScratchFile(CollectiveIOGuard):
     def stripe_pool(self, op_bytes: int = 0) -> ThreadPoolExecutor | None:
         if self._stripe_workers <= 1 or (op_bytes > 0 and int(op_bytes) <= _DEFAULT_STRIPE_BYTES):
             return None
-        return _get_shared_stripe_pool()
+        with self._fd_lock:
+            if self._closed:
+                return None
+            already_held = bool(self._fd_state[8])
+        if already_held:
+            return _get_shared_stripe_pool()
+        # Acquire shared stripe pool OUTSIDE self._fd_lock to avoid AB-BA lock
+        # inversion with worker threads calling _switch_to_buffered(fd).
+        pool = acquire_shared_stripe_pool()
+        release_extra = False
+        with self._fd_lock:
+            if self._closed:
+                release_extra = True
+                pool = None
+            elif self._fd_state[8]:
+                release_extra = True
+            else:
+                self._fd_state[8] = True
+        if release_extra:
+            release_shared_stripe_pool()
+        return pool
 
     def _validate_and_check_space(
         self, nbytes: int, *, existing_promise_bytes: int = 0, existing_tmpfs_bytes: int = 0,
@@ -1356,6 +1842,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
                     try:
                         fd, direct_ok = os.open(self.path, flags | os.O_DIRECT, 0o600), True
                     except OSError:
+                        record_io_health("o_direct_open_fallbacks")
                         fd = os.open(self.path, flags, 0o600)
                 else:
                     fd = os.open(self.path, flags, 0o600)
@@ -1395,6 +1882,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
 
     def _switch_to_buffered(self, fd: int) -> None:
         """Clear ``O_DIRECT`` in place via ``fcntl(F_SETFL)`` (zero ``/proc/self/fd`` reopen)."""
+        switched = False
         with self._fd_lock:
             if self._direct and fd == self._fd:
                 o_direct = getattr(os, "O_DIRECT", 0)
@@ -1404,6 +1892,9 @@ class RankLocalScratchFile(CollectiveIOGuard):
                     except OSError:
                         pass
                 self._direct = False
+                switched = True
+        if switched:
+            record_io_health("o_direct_einval_fallbacks")
 
     def _trailing_evict_after_write(
         self, fd: int, off: int, nbytes: int, *, force_evict: bool = False,
@@ -1452,6 +1943,38 @@ class RankLocalScratchFile(CollectiveIOGuard):
         for ev_lo, ev_hi in evict_list:
             if ev_hi > ev_lo:
                 evict_written_range(fd, ev_lo, ev_hi - ev_lo)
+
+    def record_deferred_dirty(self, fd: int, lo: int, hi: int, nbytes: int) -> None:
+        """Track deferred (subtile/column/diag) writes into the unified <= 256 MiB dirty ledger."""
+        nb = int(nbytes)
+        lo_i, hi_i = int(lo), int(hi)
+        if self._direct or nb <= 0 or hi_i <= lo_i:
+            return
+        sync_file_range_kick(fd, lo_i, hi_i - lo_i)
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
+        evict_extents: list[tuple[int, int]] = []
+        with self._trailing_lock:
+            prev_extents = self._dirty_extents
+            next_extents = _append_dirty_extent(prev_extents, lo_i, hi_i)
+            next_bytes = self._unevicted_bytes + nb
+            if next_bytes >= cap:
+                evict_extents = next_extents
+                self._dirty_extents = []
+                self._unevicted_bytes = 0
+            elif len(next_extents) > _MAX_DIRTY_EXTENTS:
+                evict_extents = prev_extents
+                self._dirty_extents = [(lo_i, hi_i)]
+                self._unevicted_bytes = nb
+            else:
+                self._dirty_extents = next_extents
+                self._unevicted_bytes = next_bytes
+        if evict_extents:
+            for ev_lo, ev_hi in evict_extents:
+                if ev_hi > ev_lo:
+                    sync_file_range_kick(fd, ev_lo, ev_hi - ev_lo)
+            for ev_lo, ev_hi in evict_extents:
+                if ev_hi > ev_lo:
+                    evict_written_range(fd, ev_lo, ev_hi - ev_lo)
 
     def flush_trailing_eviction(self, *, force_evict: bool = False) -> None:
         """Drain and evict all trailing dirty extents (if any)."""
@@ -1738,7 +2261,10 @@ class RankLocalScratchFile(CollectiveIOGuard):
         self.drain_all_writes()
         self.drain_all_reads()
         if evict_trailing:
-            self.flush_trailing_eviction()
+            try:
+                self.flush_trailing_eviction()
+            except BaseException as exc:  # noqa: BLE001
+                self.record_err(exc)
         else:
             with self._trailing_lock:
                 self._dirty_extents = []
@@ -1756,7 +2282,8 @@ class RankLocalScratchFile(CollectiveIOGuard):
         """Drain all I/O, truncate the same open fd/inode to ``new_total_bytes``, and agree errors once."""
         if self._closed:
             raise RuntimeError(f"RankLocalScratchFile({self.path!r}) cannot reset after close()")
-        self._drain_local_io(evict_trailing=True)
+        # Drain workers and drop dirty tracking WITHOUT blocking OST writeback right before ftruncate(0).
+        self._drain_local_io(evict_trailing=False)
         new_nb = max(0, int(new_total_bytes))
         if self.worker_err is None:
             try:
@@ -1852,6 +2379,12 @@ class RankLocalScratchMixin(CollectiveIOGuard):
     def current_io_error(self) -> BaseException | None:
         return self._scratch.current_io_error()
 
+    def clear_io_error(self, expected: BaseException | None = None) -> None:
+        self._scratch.clear_io_error(expected)
+
+    def _drain_io_workers(self) -> None:
+        self._scratch._drain_io_workers()
+
     def agree_io(
         self,
         stage: str,
@@ -1877,18 +2410,21 @@ class RankLocalScratchMixin(CollectiveIOGuard):
 
 __all__ = [
     "CollectiveIOGuard", "RankLocalScratchFile", "RankLocalScratchMixin", "SerialLane",
-    "_ALIGN_BYTES", "_DEFAULT_STAGE_BYTES", "_DEFAULT_STRIPE_BYTES", "_POSIX_IO_CHUNK_BYTES",
+    "_ALIGN_BYTES", "_DEFAULT_STAGE_BYTES", "_DEFAULT_STRIPE_BYTES", "_IO_HEALTH",
+    "_IO_HEALTH_KEYS", "_IO_HEALTH_LOCK", "_LFS_QUOTA_CACHE",
+    "_LFS_QUOTA_LOCK", "_LFS_QUOTA_TTL_S", "_POSIX_IO_CHUNK_BYTES",
     "_PROMISED", "_PROMISED_BY_DEV", "_PROMISED_TMPFS", "_PROMISE_LOCK", "_SHARED_FS_TYPES",
     "_TMPFS_REFUSE_BYTES", "_UNEVICTED_DIRTY_CAP_BYTES", "_adjust_dev_promised_locked", "_base_pread_exact", "_base_pwrite_exact",
-    "_dev_of_path", "_dispatch_fadvise_dontneed", "_dispatch_fadvise_willneed",
+    "_cached_lfs_quota_info", "_cached_lfs_quota_room", "_dev_of_path", "_dispatch_fadvise_dontneed", "_dispatch_fadvise_willneed",
     "_dispatch_pread_exact", "_dispatch_pread_parallel", "_dispatch_prestripe",
     "_dispatch_pwrite_exact", "_dispatch_pwrite_parallel", "_get_shared_hint_exec",
     "_get_shared_io_pool", "_get_shared_stripe_pool", "_is_native_byteorder",
     "_should_evict_page_cache", "_under_page_cache_pressure", "acquire_shared_io_pool_ref",
     "acquire_shared_stripe_pool", "advise_dontneed_ranges", "advise_willneed_bounded",
-    "align_bytes", "check_scratch_free_space", "detach_host_array", "evict_written_range",
+    "align_bytes", "capped_stripe_workers", "check_scratch_free_space", "detach_host_array", "evict_written_range",
     "fadvise_dontneed", "fadvise_willneed", "fallocate_fd", "fstype_of_path",
-    "pread_exact", "pread_parallel", "promised_scratch_bytes", "promised_tmpfs_bytes",
-    "pwrite_exact", "pwrite_parallel", "release_shared_io_pool_ref", "release_shared_stripe_pool",
-    "scratch_evict_policy", "statvfs_free_bytes", "sync_file_range_kick", "validate_scratch_dir",
+    "gather_io_health_stats", "io_health_stats", "pread_exact", "pread_parallel", "preflight_storage_dir",
+    "promised_scratch_bytes", "promised_tmpfs_bytes",
+    "pwrite_exact", "pwrite_parallel", "record_io_health", "release_shared_io_pool_ref", "release_shared_stripe_pool",
+    "reset_io_health_stats", "scratch_evict_policy", "statvfs_free_bytes", "sync_file_range_flush", "sync_file_range_kick", "validate_scratch_dir",
 ]

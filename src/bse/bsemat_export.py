@@ -1478,7 +1478,7 @@ def _direct_row(psiL_X, psiL_Y, psiR_X, psiR_Y, W_flat, iq_pair, key_pair, z_key
 
 def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W_flat=None, V_flat=None,
                     z_keys, y_keys, W11, keys, v_head_q, Vbar, grid, mesh_xy,
-                    streamer=None, q0_body_update=None):
+                    streamer=None, q0_body_update=None, out_dir=None, scratch_dir=None):
     """The downfold (``gw.downfold``; docs/downfold.md) as the writer's first kernel stage.
 
     The window is the file's own band set (``psi_win``: the n_v + n_c bands, bundle k
@@ -1542,9 +1542,13 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
         for k_idx, (iq_k, _) in enumerate(keys):
             keys_by_iq.setdefault(int(iq_k), []).append(k_idx)
 
+        from common.collectives import resolve_scratch_dir
         ws_bytes_per_rank = nk * 16 * mu_S_pad * mu_S_pad // max(int(mesh_xy.size), 1)
         spill_ws = ws_bytes_per_rank > DIRECT_CHUNK_BYTES
-        ws_scratch_dir = os.path.dirname(os.path.abspath(str(restart))) if restart else None
+        _restart_dir = os.path.dirname(os.path.abspath(os.fspath(restart))) if restart else None
+        ws_scratch_dir = resolve_scratch_dir(
+            scratch_dir, out_dir, fallback=_restart_dir,
+        )
         w_provider = _DownfoldWProvider(
             nk, mu_S_pad, mesh_xy, spill=spill_ws, scratch_dir=ws_scratch_dir,
         )
@@ -2901,7 +2905,8 @@ def _write_output(ctx, out, *, release):
                         n_rmu=n_rmu, W_flat=W_flat, V_flat=V_flat, z_keys=z_keys, y_keys=y_keys,
                         W11=ctx["W11"], keys=ctx["keys"], v_head_q=ctx["v_head_q"], Vbar=Vbar,
                         grid=ctx["grid"], mesh_xy=mesh_xy,
-                        streamer=streamer, q0_body_update=q0_update_ops)
+                        streamer=streamer, q0_body_update=q0_update_ops,
+                        out_dir=(os.path.dirname(os.path.abspath(str(out_path))) if out_path else None))
                     w_provider = dfo.get("W_provider")
                     W_flat = dfo["W_flat"]
                     z_keys, y_keys, Vbar, psi_1, psi_2 = (dfo[k] for k in ("z_keys", "y_keys", "Vbar", "psi_1", "psi_2"))

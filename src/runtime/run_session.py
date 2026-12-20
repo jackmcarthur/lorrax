@@ -216,11 +216,12 @@ class RunSession:
     """Report, stdout, logging, timing and refusal handling for one driver run."""
 
     def __init__(self, runtime, prefix: str, report_cls, report_path=None, *,
-                 stages=None, **report_labels) -> None:
+                 stages=None, estimated_disk_bytes: int = 0, **report_labels) -> None:
         self.runtime = runtime
         self.prefix = str(prefix)
         self._report_cls = report_cls
         self._report_path = report_path
+        self._estimated_disk_bytes = max(0, int(estimated_disk_bytes or 0))
         self._report_labels = report_labels
         self._stages = stages
         self.report = None
@@ -239,6 +240,24 @@ class RunSession:
         self._t_main = time.perf_counter()
         self._pre_main = timing.process_elapsed_s()
         timing.reset()
+        try:
+            from file_io._rank_local_scratch import reset_io_health_stats
+            reset_io_health_stats()
+        except Exception as exc:          # noqa: BLE001 — observability never kills a run
+            from common.log import get_logger
+            get_logger(__name__).debug("io health reset skipped: %s", exc)
+        storage_warnings: list[str] = []
+        if self._report_path is not None:
+            rp = str(self._report_path).strip()
+            if rp and rp not in ("-", "NUL") and os.path.normpath(rp) != os.path.normpath(os.devnull):
+                report_dir = os.path.dirname(os.path.abspath(rp)) or "."
+                from file_io._rank_local_scratch import preflight_storage_dir
+                pf = preflight_storage_dir(
+                    report_dir,
+                    estimated_bytes=self._estimated_disk_bytes,
+                    stage=f"{self.prefix}.storage_preflight",
+                )
+                storage_warnings = list(pf.get("warnings") or ())
         _record_pre_main(self.runtime, self.prefix, self._pre_main)
         self.debug = bool(debug_print_enabled())
         if self._report_cls is not None:
@@ -248,6 +267,10 @@ class RunSession:
         self._streams = RunStreams(
             self.runtime, debug=self.debug, report=self.report,
             warning_fn=self.warnings.append).open()
+        if storage_warnings and int(getattr(self.runtime, "process_index", 0)) == 0:
+            _s_log = log.get_logger("runtime.run_session")
+            for _w in storage_warnings:
+                _s_log.warning(_w, extra=log.message("storage_quota_warning"))
         return self
 
     # ── clocks ───────────────────────────────────────────────────────────
@@ -379,13 +402,18 @@ class RunSession:
         if stages is not None:
             self._stages = stages
         wall = self.wall
+        gathered_io = None
         try:
             if int(getattr(self.runtime, "process_count", 1)) > 1:
                 timing.gather_peaks()
+                from file_io._rank_local_scratch import gather_io_health_stats
+                gathered_io = gather_io_health_stats()
         except Exception:          # noqa: BLE001 — observability never kills a run
             pass
         self._debug_timing_table(wall)
         if self.report is not None:
+            if gathered_io is not None and hasattr(self.report, "set_io_health_stats"):
+                self.report.set_io_health_stats(gathered_io)
             self.report.timings(self.stage_rows(), wall=wall)
             self._timed = True
             self.report.warnings()

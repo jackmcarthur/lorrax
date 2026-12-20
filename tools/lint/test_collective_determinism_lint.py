@@ -157,13 +157,11 @@ _RANK_GATED_EXEMPT_FILES = frozenset({
     "src/ffi/common/broadcast.py",
 })
 
-#: Monotonic ratchet of audited paired coordinator/follower protocols outside transport owners.
-#: Keys are ``(relpath, fn_chain)`` -> maximum sanctioned call sites (must never increase).
+#: Exact bidirectional ratchet of audited paired coordinator/follower protocols outside transport owners.
+#: Keys are ``(relpath, fn_chain)`` -> exact sanctioned call sites (actual == budget).
 _RANK_GATED_SANCTIONED_FUNCTIONS: dict[tuple[str, str], int] = {
     # Paired if process_rank() != 0 / else gather_to_host loop while rank 0 holds open HDF5 file.
     ("src/bse/bse_io.py", "_write_eigenvectors_serial"): 2,
-    # Paired rank-0 L-BFGS coordinator / non-zero follower broadcast_from_process RPC loop.
-    ("src/centroid/refine_descent.py", "_refine_points_host_single"): 7,
 }
 
 #: Canonical memory/stage-plan owners exempt from Rule E in-loop room-probe checks.
@@ -843,6 +841,7 @@ def test_no_rank_gated_collectives():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[tuple[str, str], int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if rel in _RANK_GATED_EXEMPT_FILES:
@@ -857,6 +856,7 @@ def test_no_rank_gated_collectives():
         for h in hits:
             by_fn.setdefault(h[2], []).append(h)
         for fn_chain, fn_hits in sorted(by_fn.items()):
+            actual_counts[(rel, fn_chain)] = len(fn_hits)
             budget = _RANK_GATED_SANCTIONED_FUNCTIONS.get((rel, fn_chain), 0)
             if len(fn_hits) > budget:
                 for ln, cname, _, gln, gexpr, snippet in fn_hits:
@@ -871,6 +871,17 @@ def test_no_rank_gated_collectives():
         "why rank-predicated collectives deadlock peers or fail GATE host-gather-site-mismatch; "
         "fix move the collective outside the rank branch (compute rank-local value inside the "
         "branch, then call the collective unconditionally on all ranks)."
+    )
+
+    stale = [
+        f"{rel}:{fn_chain} (actual={actual_counts.get((rel, fn_chain), 0)}, budget={budget})"
+        for (rel, fn_chain), budget in sorted(_RANK_GATED_SANCTIONED_FUNCTIONS.items())
+        if actual_counts.get((rel, fn_chain), 0) != budget
+    ]
+    assert not stale, (
+        "GATE collective-no-rank-gated-call (exact ratchet): stale "
+        "_RANK_GATED_SANCTIONED_FUNCTIONS entries have slack [" + " | ".join(stale) + "]; "
+        "shrink or delete entries to lock in."
     )
 
 

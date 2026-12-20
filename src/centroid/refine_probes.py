@@ -32,7 +32,14 @@ _W_HOIST_HBM_FRACTION, _UL_HOIST_HBM_FRACTION, _UL_BLK_HOIST_HBM_FRACTION = 0.15
 _CL_DEV_HBM_FRACTION, _CR_DEV_HBM_FRACTION = 0.10, 0.15
 
 class RefineProblem(NamedTuple):
-    """Everything the refinement objective & probes need besides the points (``n_k`` k, ``n_q`` q, ``P`` probes)."""
+    """Everything the refinement objective & probes need besides the points (``n_k`` k, ``n_q`` q, ``P`` probes).
+
+    Notes
+    -----
+    ``read_psi_G(ki)`` may be invoked concurrently across local devices outside
+    ``cache_lock`` (both for distinct ``ki`` under ``local_cache`` and across
+    sharded ``k`` partitions), so callers must supply a thread-safe reader.
+    """
     read_psi_G: Callable[[int], np.ndarray]
     miller: np.ndarray
     live: np.ndarray
@@ -258,17 +265,65 @@ def _load_psi_slice(read_psi_G, idx_d, nk: int, shape_t: tuple[int, int, int], m
                     *, b0: int | None = None, b1: int | None = None):
     """Load ``psi(G)[b0:b1]`` for device indices ``idx_d`` using cached :func:`_jit_psi_loader`."""
     shape_t = tuple(int(a) for a in shape_t)
-    zero_k, local_cache, cache_lock, has_slice = np.zeros(shape_t, dtype=np.complex128), {}, threading.Lock(), (b0 is not None or b1 is not None)
+    zero_k = np.zeros(shape_t, dtype=np.complex128)
+    has_slice = (b0 is not None or b1 is not None)
+    # Only bypass local_cache when spec[0] spans ALL mesh axes so each ki is uniquely
+    # owned per device (avoiding pinning O(nk * nb * ns * ng) host RAM); partial
+    # sharding (e.g. P("x") on a 2D ("x", "y") mesh) replicates each ki along the
+    # remaining axes and keeps local_cache enabled to deduplicate reads.
+    mesh_axes = set(getattr(mesh, "axis_names", ())) if mesh is not None else set()
+    if len(spec) > 0 and spec[0] is not None and mesh_axes:
+        spec0 = spec[0]
+        spec0_axes = (spec0,) if isinstance(spec0, str) else tuple(ax for ax in spec0 if ax is not None)
+        k_sharded = set(spec0_axes) >= mesh_axes
+    else:
+        k_sharded = False
+    local_cache: dict[int, np.ndarray] = {}
+    in_flight: dict[int, threading.Event] = {}
+    cache_lock = threading.Lock()
+
+    def _slice_copy(raw) -> np.ndarray:
+        if has_slice:
+            # Copy the band slice before dropping raw so neither local_cache nor the
+            # caller retains the full (n_band, n_s, n_g) array via a NumPy view.
+            return np.array(raw[b0:b1], dtype=np.complex128, copy=True, order="C")
+        return np.asarray(raw, dtype=np.complex128)
 
     def _fetch(ki: int) -> np.ndarray:
         if ki >= nk:
             return zero_k
-        with cache_lock:
-            arr = local_cache.get(ki)
-            if arr is None:
-                raw = read_psi_G(ki)
-                arr = local_cache[ki] = np.asarray(raw[b0:b1] if has_slice else raw, dtype=np.complex128)
+        if k_sharded:
+            raw = read_psi_G(ki)
+            arr = _slice_copy(raw)
+            del raw
             return arr
+        while True:
+            with cache_lock:
+                arr = local_cache.get(ki)
+                if arr is not None:
+                    return arr
+                ev = in_flight.get(ki)
+                if ev is None:
+                    ev = threading.Event()
+                    in_flight[ki] = ev
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                ev.wait()
+                continue
+            try:
+                # Perform I/O strictly outside cache_lock so distinct k-points overlap.
+                raw = read_psi_G(ki)
+                arr = _slice_copy(raw)
+                del raw
+                with cache_lock:
+                    local_cache[ki] = arr
+                return arr
+            finally:
+                with cache_lock:
+                    in_flight.pop(ki, None)
+                ev.set()
 
     with _IO_SLOT_LOCK:
         slot_id = next(i for i in range(len(_IO_FETCH_SLOTS) + 1) if i not in _IO_FETCH_SLOTS)
@@ -456,6 +511,9 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
     hit = _PROBE_C_CACHE.get(key)
     if hit is not None and _same_obj(hit[0], read_psi_G):
         return hit[1]
+    if _PROBE_C_CACHE:
+        _delete_cache_arrays((_PROBE_C_CACHE,), keep=(_RESIDENT, _RESIDENT_K))
+        _PROBE_C_CACHE.clear()
 
     sh_spec, rep_spec, dummy = PartitionSpec(axes), PartitionSpec(), None
     rep = NamedSharding(mesh, rep_spec)
@@ -498,7 +556,6 @@ def _get_probe_c_dev(problem, mesh, kps_d, nk: int, nk_pad: int, left, right, n_
     else:
         cl_arg = _load_or_slice(l0, l1, False) if dev_cl else _dummy()
 
-    _PROBE_C_CACHE.clear()
     _PROBE_C_CACHE[key] = (_make_ref(read_psi_G), (cr_arg, cl_arg))
     return cr_arg, cl_arg
 
@@ -511,6 +568,9 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     hit = _PROBE_TBL_CACHE.get(key)
     if hit is not None and all(a is b for a, b in zip(hit[0], refs)):
         return hit[1]
+    if _PROBE_TBL_CACHE:
+        _delete_cache_arrays((_PROBE_TBL_CACHE,), keep=(_RESIDENT, _RESIDENT_K, _PROBE_C_CACHE))
+        _PROBE_TBL_CACHE.clear()
 
     grid, kinv, supports, i_s, a_l, a_r_q = _probe_box_tables(problem.miller, problem.live, problem.kpts, problem.kq, qpts, probe_miller, fft_grid)
     m_r, nl, nb = int(np.prod(grid)), left[1] - left[0], right[1] - right[0]
@@ -528,7 +588,6 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     entry = (grid, dev_cr, dev_cl, hoist_ul, supports, put_sh(kps), put_sh(kinv.T[kps_safe]),
              put_sh(np.transpose(a_r_q, (1, 0, 2))[kps_safe]), put_sh(kq_pad), put_rep(i_s),
              put_sh(a_l[kps_safe]) if (dev_cl and n_dev > 1) else il_rep, il_rep)
-    _PROBE_TBL_CACHE.clear()
     _PROBE_TBL_CACHE[key] = (refs, entry)
     return entry
 

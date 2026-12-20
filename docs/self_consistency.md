@@ -922,8 +922,8 @@ diagnostic):
   ([on-shell Σ_c](theory/sigma-on-shell.md#grid-debug)). `sigma_mnk.h5` carries no eqp receipt,
   and `python -m gw.eqp_bgw` refuses an SC file
   (`GATE eqp_bgw_self_consistent_run`).
-- `qp_wfn_rotations.h5` (always) and `WFN_qp.h5` (when `write_wfn_h5`, the
-  default) hold the accepted map's input QP states, the basis its Σ, W and
+- `qp_wfn_rotations.h5` (always) and `WFN_qp.h5` (when `write_wfn_h5 = true`;
+  default `false`) hold the accepted map's input QP states, the basis its Σ, W and
   head were built in; they agree with the eqp files to `sc_tol_ev` on the
   QP matrix. Each holds the complete energy ladder (QP matrix plus tail), the
   occupation table, μ, the smearing and the table hash. `WFN_qp.h5` is

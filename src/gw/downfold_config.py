@@ -23,6 +23,7 @@ import configparser
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass
 
 from gw.downfold import BandWindow, DEFAULT_RCOND
@@ -122,6 +123,23 @@ def _parse_range(raw: str, key: str) -> tuple[int, int]:
 _PARENT_GW_SECTIONS = frozenset({"[cohsex]", "[gw]"})
 
 
+def _is_multi_rank() -> bool:
+    """True when multi-process execution (P > 1) is active; never eagerly imports JAX."""
+    col = sys.modules.get("common.collectives")
+    if col is not None:
+        try:
+            return int(col.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            return int(jax_mod.process_count()) > 1
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def _read_text_file(path: str, *, stage: str, errors: str | None = None) -> str:
     """Read a small text file on rank 0 when ``process_count() > 1``."""
     def _read() -> str:
@@ -131,8 +149,7 @@ def _read_text_file(path: str, *, stage: str, errors: str | None = None) -> str:
         with open(path, "r", **kw) as fh:
             return fh.read()
 
-    from common.collectives import process_count
-    if process_count() > 1:
+    if _is_multi_rank():
         from file_io.commit_state import rank0_read_payload
         return str(rank0_read_payload(path, stage=stage, read=_read))
     return _read()
@@ -140,8 +157,7 @@ def _read_text_file(path: str, *, stage: str, errors: str | None = None) -> str:
 
 def _is_file(path: str) -> bool:
     """Check ``os.path.isfile(path)`` on rank 0 when ``process_count() > 1``."""
-    from common.collectives import process_count
-    if process_count() > 1:
+    if _is_multi_rank():
         from file_io.commit_state import agreed_path_exists
         return agreed_path_exists(path, is_file=True)
     return os.path.isfile(path)
@@ -188,8 +204,7 @@ def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
     or ``[gw]`` section, or ``None`` if unreadable, missing the header, or malformed.
     Routes through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
     """
-    from common.collectives import process_count
-    if process_count() > 1:
+    if _is_multi_rank():
         from file_io.commit_state import rank0_read_payload
         return rank0_read_payload(
             path,
@@ -266,8 +281,7 @@ def discover_parent_input_file(source_restart: str) -> str:
             fix=f"set parent_input_file explicitly to one of {names}",
         )
 
-    from common.collectives import process_count
-    if process_count() > 1:
+    if _is_multi_rank():
         from file_io.commit_state import rank0_read_payload
         return str(rank0_read_payload(
             source_restart, stage="downfold.discover_parent_input", read=_discover,
@@ -298,27 +312,34 @@ def read_downfold_input(filename: str) -> dict:
     """Parse a ``[downfold]`` INI file or unified ``lorrax.toml`` into typed values.
 
     Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`. Unknown keys REFUSE.
-    Routes file reads through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
+    Routes file reads (including TOML detection) through
+    :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
     """
-    from common.collectives import process_count
     from common.deck_toml import DeckSectionView, extract_downfold_toml, is_toml_deck
 
-    if is_toml_deck(filename):
-        if process_count() > 1:
-            from file_io.commit_state import rank0_read_payload
-            raw_df = rank0_read_payload(
-                filename,
-                stage="downfold.read_downfold_input",
-                read=lambda: extract_downfold_toml(filename),
-            )
-        else:
-            raw_df = extract_downfold_toml(filename)
-        sec = DeckSectionView(raw_df)
+    def _read_payload():
+        if is_toml_deck(filename):
+            return True, extract_downfold_toml(filename)
+        with open(filename, "r", encoding="utf-8") as fh:
+            return False, fh.read()
+
+    if _is_multi_rank():
+        from file_io.commit_state import rank0_read_payload
+        is_toml, payload = rank0_read_payload(
+            filename,
+            stage="downfold.read_downfold_input",
+            read=_read_payload,
+        )
+    else:
+        is_toml, payload = _read_payload()
+
+    if is_toml:
+        sec = DeckSectionView(payload)
         named = {k.lower(): v for k, v in sec.items()}
         parser = None
         section = "downfold"
     else:
-        text = _read_text_file(filename, stage="downfold.read_downfold_input")
+        text = str(payload)
 
         parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
         try:

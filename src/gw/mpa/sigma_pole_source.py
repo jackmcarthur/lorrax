@@ -960,6 +960,11 @@ class MemoryPoleSource:
                         max(2, (_sample_bytes * max(1, nq_tot)) // _CPU_CHUNK_BYTES),
                         _sample_bytes * max(1, nq_tot),
                     )
+                    # Flush input disk stores symmetrically before entering the zero-collective loop
+                    # so a 1-rank exception mid-loop cannot mismatch q_disk_spill.read vs flush.
+                    for _src in (om_st, b_st, d_st):
+                        if _src is not None and _src.tier == "disk":
+                            _src.flush(agree=True)
                     loop_err: BaseException | None = None
                     try:
                         def _prep_field(buf, is_disk: bool, in_place: bool, dst_disk: bool,
@@ -980,7 +985,7 @@ class MemoryPoleSource:
                             return arr, need_w
 
                         for q, (om_slot, b_slot, d_slot) in _iter_q_store_slots(
-                            om_st, b_st, d_st, flush_in=True,
+                            om_st, b_st, d_st, flush_in=False, agree=False,
                         ):
                             om_out_map, b_out_map, d_out_map = {}, {}, {}
                             om_need_w = not om_inplace
@@ -1039,6 +1044,12 @@ class MemoryPoleSource:
                         loop_err = exc
                         raise
                     finally:
+                        if loop_err is not None:
+                            for _src in (om_st, b_st, d_st):
+                                if _src is not None and _src.tier == "disk" and hasattr(_src.raw, "clear_prefetch"):
+                                    _src.raw.clear_prefetch()
+                        agreed_raws: list[tuple[object, BaseException]] = []
+                        io_err: BaseException | None = None
                         for _dst in (om_dst_st, b_dst_st, d_dst_st):
                             if _dst is None or _dst.tier != "disk":
                                 continue
@@ -1047,17 +1058,43 @@ class MemoryPoleSource:
                             except BaseException as fl_exc:  # noqa: BLE001
                                 if hasattr(_dst.raw, "record_io_error"):
                                     _dst.raw.record_io_error(fl_exc)
-                            _dst.raw.agree_io("flush", context_error=loop_err)
-                        if not (om_dst_disk or b_dst_disk or d_dst_disk):
-                            try:
-                                _coll.agree_io_error(
-                                    loop_err,
-                                    path="memory_pole_source",
-                                    stage="memory_pole_source.init",
-                                )
-                            except RuntimeError:
-                                if loop_err is None:
-                                    raise
+                                if io_err is None:
+                                    io_err = fl_exc
+                            if hasattr(_dst.raw, "current_io_error"):
+                                err_d = _dst.raw.current_io_error()
+                                if err_d is not None:
+                                    agreed_raws.append((_dst.raw, err_d))
+                                    if io_err is None:
+                                        io_err = err_d
+                        for _src in (om_st, b_st, d_st):
+                            if (
+                                _src is not None
+                                and _src.tier == "disk"
+                                and hasattr(_src.raw, "current_io_error")
+                            ):
+                                err_s = _src.raw.current_io_error()
+                                if err_s is not None:
+                                    agreed_raws.append((_src.raw, err_s))
+                                    if io_err is None:
+                                        io_err = err_s
+                        try:
+                            _coll.agree_io_error(
+                                io_err or loop_err,
+                                path="memory_pole_source",
+                                stage="memory_pole_source.init",
+                            )
+                        except RuntimeError:
+                            if loop_err is None:
+                                raise
+                        finally:
+                            # Mirror CollectiveIOGuard.agree_io(): clear latched errors
+                            # once agreed across ranks so subsequent teardown does not
+                            # re-surface a stale _io_err.
+                            for _raw, _err in agreed_raws:
+                                if callable(getattr(_raw, "clear_io_error", None)):
+                                    _raw.clear_io_error(_err)
+                                elif hasattr(_raw, "_worker_err") and _raw._worker_err is _err:
+                                    _raw._worker_err = None
                     local_totals = np.asarray(
                         [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
                         dtype=np.int64,
@@ -1167,6 +1204,20 @@ class MemoryPoleSource:
             "provenance": dict(provenance),
         }
 
+    def _sync_staged_stores(self):
+        """Return ``(om_st, b_st, d_st)`` synchronized with current ``self.Omega/B/B_odd`` attrs."""
+        if self.Omega is None or self.B is None:
+            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
+        if self._omega_store is None or self._omega_store.raw is not self.Omega:
+            self._omega_store = wrap_q_store(self.Omega, mesh_xy=self.mesh_xy)
+        if self._b_store is None or self._b_store.raw is not self.B:
+            self._b_store = wrap_q_store(self.B, mesh_xy=self.mesh_xy)
+        if self.B_odd is None:
+            self._b_odd_store = None
+        elif self._b_odd_store is None or self._b_odd_store.raw is not self.B_odd:
+            self._b_odd_store = wrap_q_store(self.B_odd, mesh_xy=self.mesh_xy)
+        return self._omega_store, self._b_store, self._b_odd_store
+
     def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
                               extra_edges=None):
         """Exact pole census over host-staged :class:`QStore` poles (0 B H2D on disjoint P(None,'x','y'))."""
@@ -1174,21 +1225,7 @@ class MemoryPoleSource:
 
         if not self.host_staged:
             raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
-        om_st = (
-            self._omega_store
-            if (self._omega_store is not None and self._omega_store.raw is self.Omega)
-            else wrap_q_store(self.Omega, mesh_xy=self.mesh_xy)
-        )
-        b_st = (
-            self._b_store
-            if (self._b_store is not None and self._b_store.raw is self.B)
-            else wrap_q_store(self.B, mesh_xy=self.mesh_xy)
-        )
-        d_st = (
-            self._b_odd_store
-            if (self._b_odd_store is not None and self._b_odd_store.raw is self.B_odd)
-            else (None if self.B_odd is None else wrap_q_store(self.B_odd, mesh_xy=self.mesh_xy))
-        )
+        om_st, b_st, d_st = self._sync_staged_stores()
         nq = int(om_st.shape[0])
         if _coll.can_stream_host_disjoint(
             (om_st.raw, b_st.raw, None if d_st is None else d_st.raw), self.mesh_xy,
@@ -1271,13 +1308,12 @@ class MemoryPoleSource:
     def _read_staged_fields(self, read_fn, *, include_odd: bool, label: str):
         if not self.host_staged:
             raise RuntimeError(f"{label} called on resident MemoryPoleSource")
-        if self._omega_store is None or self._b_store is None or self.Omega is None or self.B is None:
-            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
+        om_st, b_st, d_st = self._sync_staged_stores()
         om_s = b_s = d_s = None
         try:
-            om_s = read_fn(self._omega_store)
-            b_s = read_fn(self._b_store)
-            d_s = read_fn(self._b_odd_store) if (include_odd and self._b_odd_store is not None) else None
+            om_s = read_fn(om_st)
+            b_s = read_fn(b_st)
+            d_s = read_fn(d_st) if (include_odd and d_st is not None) else None
             return om_s, b_s, d_s
         except BaseException:
             for arr in (d_s, b_s, om_s):
@@ -1313,11 +1349,14 @@ class MemoryPoleSource:
             ("_b_odd_store", "B_odd"),
         ):
             st = getattr(self, st_attr, None)
+            raw = getattr(self, raw_attr, None)
             if st is not None:
                 st.release()
                 setattr(self, st_attr, None)
-            else:
-                _coll.release_host_spill(getattr(self, raw_attr, None))
+                if raw is not None and raw is not st.raw:
+                    _coll.release_host_spill(raw)
+            elif raw is not None:
+                _coll.release_host_spill(raw)
             setattr(self, raw_attr, None)
 
     def __enter__(self):

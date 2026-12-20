@@ -220,14 +220,24 @@ def _solve_triangular_np(T: np.ndarray, B: np.ndarray, *, lower: bool = True) ->
         return np.empty(b_arr.shape, dtype=np.result_type(t_arr.dtype, b_arr.dtype))
     x = solve_triangular(t_arr, b_arr, lower=bool(lower), check_finite=False)
     t_tri = np.tril(t_arr) if lower else np.triu(t_arr)
+    r = b_arr - t_tri @ x
+    r_norm = float(np.linalg.norm(r))
     for _ in range(2):
-        r = b_arr - t_tri @ x
-        if not np.any(r):
+        if not np.isfinite(r_norm) or r_norm == 0.0:
             break
         dx = solve_triangular(t_arr, r, lower=bool(lower), check_finite=False)
         if not np.all(np.isfinite(dx)):
             break
-        x = x + dx
+        x_new = x + dx
+        if not np.all(np.isfinite(x_new)):
+            break
+        r_new = b_arr - t_tri @ x_new
+        r_new_norm = float(np.linalg.norm(r_new))
+        if not np.isfinite(r_new_norm) or r_new_norm >= r_norm:
+            break
+        x = x_new
+        r = r_new
+        r_norm = r_new_norm
     return x
 
 

@@ -64,23 +64,27 @@ def _mesh_1x1() -> Mesh:
 
 
 def test_ppm_sigma_snap_pole_batch_divisor_always_divides_k_live():
-    """``_snap_pole_batch_divisor`` and ``_select_shared_pole_batch_size`` guarantee zero tail recompile."""
+    """``_snap_pole_batch_divisor`` snaps only within >= 75% of hi (no prime/25 collapse to pb=1)."""
+    import math
     from gw.ppm_sigma import _select_shared_pole_batch_size, _snap_pole_batch_divisor
 
-    for k_live in (1, 2, 3, 5, 6, 7, 8, 9, 10, 12, 16, 18, 24, 30, 36, 48, 64, 72):
+    for k_live in (1, 2, 3, 5, 6, 7, 8, 9, 10, 12, 16, 18, 23, 24, 25, 30, 36, 48, 64, 72):
         for raw_pb in (1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 24, 64, 100):
             pb = _snap_pole_batch_divisor(raw_pb, k_live)
-            assert 1 <= pb <= min(64, k_live, raw_pb)
-            assert k_live % pb == 0, f"k_live={k_live}, raw_pb={raw_pb} -> pb={pb} leaves tail batch"
-            # Verify maximality among divisors <= min(64, k_live, raw_pb)
             hi = min(64, k_live, raw_pb)
-            for cand in range(pb + 1, hi + 1):
-                assert k_live % cand != 0
+            lo = max(1, int(math.ceil(0.75 * hi)))
+            assert lo <= pb <= hi
+            divs = [d for d in range(hi, lo - 1, -1) if k_live % d == 0]
+            expected = divs[0] if divs else hi
+            assert pb == expected, f"k_live={k_live}, raw_pb={raw_pb} -> pb={pb} != {expected}"
 
-    # Specific non-divisor cases that previously triggered a 2nd tail compile:
-    assert _snap_pole_batch_divisor(5, 24) == 4   # [5,5,5,5,4] -> [4]*6
-    assert _snap_pole_batch_divisor(8, 12) == 6   # [8,4] -> [6,6]
-    assert _snap_pole_batch_divisor(4, 10) == 2   # [4,4,2] -> [2]*5
+    # Non-divisor cases within >= 75% still snap cleanly to avoid a 2nd tail compile:
+    assert _snap_pole_batch_divisor(5, 24) == 4   # [5,5,5,5,4] -> [4]*6 (4 >= ceil(3.75))
+    assert _snap_pole_batch_divisor(8, 12) == 6   # [8,4] -> [6,6] (6 >= ceil(6.0))
+    # Prime / 25-pole HL-PPM never collapse to pb=1 (3.6x-16x sweep blowup prevented):
+    assert _snap_pole_batch_divisor(4, 25) == 4
+    assert _snap_pole_batch_divisor(8, 23) == 8
+    assert _snap_pole_batch_divisor(4, 10) == 4
 
     # Bucketed room stability: 30.1 GiB vs 30.8 GiB bucket to the same 30 GiB -> identical pb
     from common.stage_plan import resolve_room

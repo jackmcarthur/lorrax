@@ -287,9 +287,14 @@ def plan_stage_memory(
     execution_plan: GWExecutionPlan | None = None,
     entry_room_override: int | float | None = None,
     host_budget_override: int | float | None = None,
-    is_cpu: bool = False,
+    is_cpu: bool | None = None,
 ) -> StagePlan:
     """Compute a frozen :class:`StagePlan` ONCE at stage entry (AT MOST ONE ``memory.room(bucketed=False)``)."""
+    if is_cpu is None:
+        loc_devs = getattr(mesh_xy, "local_devices", None) if mesh_xy is not None else None
+        is_cpu_eff = bool(loc_devs and all(getattr(d, "platform", "") == "cpu" for d in loc_devs))
+    else:
+        is_cpu_eff = bool(is_cpu)
     budget_bytes = int(execution_plan.device_budget_bytes) if execution_plan is not None else max(0, int(gpu_utils.device_budget_bytes()))
     entry_room = max(0, int(memory.room(bucketed=False) if entry_room_override is None else entry_room_override))
     bucketed_room = max(0, int(memory.bucket(entry_room)))
@@ -314,7 +319,7 @@ def plan_stage_memory(
         tier = choose_q_tier(
             nb, room_bytes=rem_dev, host_budget_bytes=rem_host,
             disk_policy=dpol, tier_pin=tpin, scratch_available=not scratch_disabled,
-            is_cpu=bool(is_cpu),
+            is_cpu=is_cpu_eff,
         )
         tiers_out[str(role)] = tier
         if tier == "device":

@@ -3439,6 +3439,32 @@ def _build_checked_head_dipole_operand(args, data, nk, nc_pad, nv_pad, n_val, n_
         args, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
 
 
+def _maybe_real_w_r_guarded(W_R, data: dict, mesh_xy):
+    """Promote ``W_R`` to float64 when real-verified and room permits, freeing the old complex buffer."""
+    if not (isinstance(W_R, jax.Array) and not isinstance(W_R, jax.core.Tracer)
+            and jnp.dtype(W_R.dtype) == jnp.dtype(jnp.complex128)):
+        return W_R
+    from .bse_stack_matvec import _agreed_w_room_limit
+    from common.gpu_utils import device_budget_bytes
+    _w_local_b = int(W_R.nbytes) // max(int(mesh_xy.size), 1)
+    if (_w_local_b // 2) > _agreed_w_room_limit(device_budget_bytes()):
+        return W_R
+    _w_eff = maybe_real_w_r(W_R, mesh_xy)
+    if _w_eff is W_R:
+        return W_R
+    _w_old = W_R
+    if data.get("W_R") is _w_old:
+        data["W_R"] = _w_eff
+    if _w_old is not data.get("W_q"):
+        try:
+            if not _w_old.is_deleted():
+                _w_old.delete()
+        except Exception as exc:
+            from common.log import get_logger as _get_logger
+            _get_logger(__name__).debug("exciton_bands: ignored W_R delete error: %s", exc)
+    return _w_eff
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -4052,7 +4078,7 @@ def main(argv=None):
                 log(f"[coarse-W] W sampled on {cg[0]}x{cg[1]}x{cg[2]} sub-grid of "
                     f"{nkx}x{nky}x{nkz}, embedded per centroid pair directly in R "
                     f"(output='R', zero fine FFT round-trip) [w_head_densify={w_head_mode}]")
-        W_R = maybe_real_w_r(W_R, mesh_xy)
+        W_R = _maybe_real_w_r_guarded(W_R, data, mesh_xy)
         # ── the tensor head's transition-side operand: conj(d) on the BSE window ──
         # Q-INDEPENDENT.  d is the q→0 coefficient of the pair amplitude
         # (LT_HEAD_PROBLEM.md §6.1), so it belongs to the k-point transition, and

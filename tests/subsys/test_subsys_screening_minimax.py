@@ -85,7 +85,7 @@ def test_response_pencils_buckets_coulomb_stats_algebra_and_reciprocity(mesh2x2,
     from common.gpu_utils import device_budget_bytes
     from gw import plane_wave_screening as pws, response_bank as rb
     from gw.gw_init import _canonical_coulomb_stats, _canonical_coulomb_stats_program
-    from gw.isdf_fitting import _add_pad_diagonal_program, add_pad_diagonal_sharded
+    from gw import isdf_fitting
     from gw.response_pencil import DevicePencils, _HOST_PENCIL_MAX_SIZE, _bucket_extent, _use_bucketed_pencil
     from gw.tangential_directions import _SUBSPACE_EIGH_MIN_N
     from gw import w_isdf
@@ -156,19 +156,9 @@ def test_response_pencils_buckets_coulomb_stats_algebra_and_reciprocity(mesh2x2,
     np.testing.assert_allclose(herm[0], float(np.max(np.abs(g0 - g0.conj().T))), rtol=1e-13, atol=1e-15)
     assert totals[:2] == (0, 0) and pair[1] > 0.0
 
-    # add_pad_diagonal_sharded cache reuse
-    c_np = wf.cgrand(rng, 2, n, n)
-    c_dev = wf.put(c_np, mesh2x2, P(None, "x", "y"))
-    _add_pad_diagonal_program.cache_clear()
-    for n_log in (n - 2, n - 4):
-        got = wf.gather(add_pad_diagonal_sharded(c_dev, np.arange(n) < n_log, n_log, mesh_xy=mesh2x2))
-        ref = c_np.copy()
-        for q in range(2):
-            tr = float(np.trace(c_np[q]).real) / n_log
-            for i in range(n_log, n):
-                ref[q, i, i] += tr
-        np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-14)
-    assert _add_pad_diagonal_program.cache_info().currsize == 1
+    # Dead constant-sentinel pad-diagonal helpers remain pruned from gw.isdf_fitting
+    assert not hasattr(isdf_fitting, "_add_pad_diagonal_program")
+    assert not hasattr(isdf_fitting, "add_pad_diagonal_sharded")
 
     # _coulomb_algebra local batch reshard & _quantize_room
     assert rb._quantize_room(20 * (1 << 30) + 12345) == rb._quantize_room(20 * (1 << 30) + 999999)

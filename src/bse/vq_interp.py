@@ -92,6 +92,7 @@ GTO ladders (conditioning, §13.2).
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 from functools import lru_cache, partial
 
@@ -1845,7 +1846,8 @@ def _prepare_coarse_q_chunk_work(
     return max(1, min(int(q_chunk), int(nq_work), cap_q))
 
 
-_FIT_COL_COMPILED_CACHE: dict = {}
+_FIT_COL_COMPILED_CACHE_MAXSIZE = 32
+_FIT_COL_COMPILED_CACHE: OrderedDict = OrderedDict()
 
 
 _TIKHONOV_LANCZOS_STEPS = 48
@@ -2031,8 +2033,9 @@ def _prepare_coarse_split_kernel(
     eps_tik: float,
     eigh_backend: str,
     distrib_la_batched_route: str,
-    room_eigh_b: int,
+    room_eigh_b: int | object,
     room_gemm_b: int,
+    force_distrib_la: bool = False,
 ):
     """Module-cached ``(compute_S, herm, split)`` kernels for :func:`prepare_coarse`.
 
@@ -2047,6 +2050,7 @@ def _prepare_coarse_split_kernel(
     """
     from distrib_la import (analytic_op_bytes, cuda_lhs_jit,
                             matmul as _face_mm, mesh_platform)
+    from lxkit import memory as _lx_mem
 
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
     zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
@@ -2063,6 +2067,7 @@ def _prepare_coarse_split_kernel(
     lu_plan = None
     be_req = str(eigh_backend).strip().lower()
     rt_req = str(distrib_la_batched_route).strip().lower()
+    _force_distrib = bool(force_distrib_la) or bool(_lx_mem.force_distributed_la())
     if float(eps_tik) >= 1.0e-6 and be_req != "elpa":
         try:
             if be_req in ("auto", "off", "native"):
@@ -2073,6 +2078,7 @@ def _prepare_coarse_split_kernel(
                 _room_int = int(room_eigh_b)
                 if (
                     rt_req in ("auto", "batch_reshard")
+                    and not _force_distrib
                     and _room_int > 0
                     and local_lu_need <= int(0.84 * _room_int)
                 ):
@@ -2376,8 +2382,9 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         mesh_xy, batch_q, int(n_mu), int(n_mu_logical), int(ngkmax), int(gpad),
         bool(use_bundle_vq_lr), float(eps_tik), str(eigh_backend),
         str(distrib_la_batched_route),
-        int(memory.bucket(_coarse_room_eigh)),
-        int(memory.bucket(_coarse_room_gemm)),
+        _coarse_room_eigh,
+        int(_coarse_room_gemm),
+        bool(memory.force_distributed_la()),
     )
 
     S_np = (np.empty((nq_full, n_mu, n_mu), dtype=np.complex128)
@@ -2406,7 +2413,11 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             price = compiled_price(compiled=executable, ranks=ndev, face=True,
                                    source='VQ fit-column reshard and logical mask')
             _FIT_COL_COMPILED_CACHE[sig] = (executable, price)
+            _FIT_COL_COMPILED_CACHE.move_to_end(sig)
+            while len(_FIT_COL_COMPILED_CACHE) > _FIT_COL_COMPILED_CACHE_MAXSIZE:
+                _FIT_COL_COMPILED_CACHE.popitem(last=False)
         else:
+            _FIT_COL_COMPILED_CACHE.move_to_end(sig)
             executable, price = hit
         memory.admit('BSE V(q) fit columns', (('centroid shards', price),),
                      _coarse_room_raw)
@@ -4976,8 +4987,6 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     Z_acc_stack = contrib if Z_acc_stack is None else add_z_fn(Z_acc_stack, contrib)
                 if Z_acc_stack is None:
                     raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
-                if r_carrier < r_carrier_target:
-                    Z_acc_stack = _refit_pad_z_r_fn(r_carrier, r_carrier_target)(Z_acc_stack)
                 r0_dev = device_put_process_local(np.int32(int(r0)), rep)
                 rv_dev = device_put_process_local(np.int32(logical_r), rep)
                 for j in range(b_q):

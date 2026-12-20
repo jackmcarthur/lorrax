@@ -52,9 +52,11 @@ resolves `op ∈ {'eigh', 'cholesky', 'solve_lu'}`. Eigenvalues return ascending
 and replicated `P()`; eigenvectors return as columns (`A Z = Z diag(w)`) in the
 input's face layout. `DONATES` is per op: `eigh: ()`, `cholesky: (0,)`,
 `solve_lu: (0, 1)`. `ensure_sharding(x, sharding)` constrains traced operands and
-passes matching concrete arrays untouched. `budget_bytes=0` refuses with
-`GATE distrib_la_room` unless wrapped in `RoomExhausted` (`room_or_exhausted`)
-or `price_only=True` (`GATE distrib_la_price_only`).
+passes matching concrete arrays untouched. `budget_bytes=0` refuses with `GATE distrib_la_room` unless wrapped in
+`RoomExhausted` (`room_or_exhausted`) or `price_only=True`
+(`GATE distrib_la_price_only`); an `auto` `eigh` plan whose whole-mesh capacity
+route did not resolve refuses stacks requiring whole-mesh capacity with
+`GATE eigh_capacity_route` (`Plan.require_capacity`).
 
 - **Batched routes (`Plan.batched_route`):**
   - **(a) `scan` (`ROUTE_SCAN`):** `lax.scan` (`BATCHED_SCAN_UNROLL = 1`) over single-matrix op.
@@ -161,7 +163,8 @@ and `plan_local_subspace` allocate fixed-capacity `complex128` buffers once
 [Iterative eigensolvers](../architecture/iterative_eigensolvers.md)).
 
 - **Routes (`SUBSPACE_ROUTE`):** `{"cpu": "host", "CUDA": "native", "ROCM": "native"}`
-  (fallback `"xla"`). On CUDA/ROCm, `LocalSubspacePlan` runs 7 zero-sync
+  (fallback `"xla"`; `plan_local_subspace` / `native_leg` refuses non-GPU
+  processes with `GATE subspace_native`). On CUDA/ROCm, `LocalSubspacePlan` runs 7 zero-sync
   NVRTC/hipRTC `devsize` handlers (`lorrax_active_subspace_{project,reconstruct,ortho,store,gram,subtract,subtract_gram}`
   in `active_devsize.cc`, cached under `user_cache_dir('active_subspace')`) plus
   `_capacity_eigh` (distinct shifted inactive diagonal sentinels in $[2b, 4b)$;

@@ -42,6 +42,7 @@ is the same node at τ = 0 with the static interaction in place of W(τ).
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -160,16 +161,21 @@ def plan_windows(local_rows, row_bytes, cuts, *, tile_bytes=None):
     whole = (L, ((0, 0, L),))
     if rows >= L:
         return whole
-    ends = sorted(set(int(c) for c in cuts()) | {L})
+    ends = sorted({int(c) for c in cuts() if 0 < int(c) <= L} | {L})
     if len(ends) == 1:
         return whole
     g = int(np.bincount(np.diff([0, *ends])).argmax())
 
     def spans_within(target):
-        spans, start = [], 0
+        spans, start, idx = [], 0, 0
         while start < L:
-            fit = [c for c in ends if start < c <= start + target]
-            end = max(fit) if fit else min(c for c in ends if c > start)
+            j = bisect_right(ends, start + target, lo=idx)
+            if j > idx:
+                end = ends[j - 1]
+                idx = j
+            else:
+                end = ends[idx]
+                idx += 1
             spans.append((start, end - start))
             start = end
         return spans
@@ -1812,6 +1818,17 @@ class SubTile2DGrid:
     col_starts: tuple[int, ...]
     col_spans: tuple[tuple[int, int], ...]
 
+    def __post_init__(self) -> None:
+        for b_idx, tbl in enumerate(self.row_windows):
+            arr = np.asarray(tbl)
+            live = arr[:, 3] > arr[:, 2]
+            n_live = int(np.sum(live))
+            if not (bool(np.all(live[:n_live])) and not bool(np.any(live[n_live:]))):
+                raise ValueError(
+                    f"SubTile2DGrid row_windows[{b_idx}] live rows (hi > lo) must form a "
+                    f"contiguous prefix [0, {n_live}); got mask {live.tolist()}"
+                )
+
     @property
     def n_slabs(self) -> int:
         return int(self.n_row_slabs) * int(self.n_col_slabs)
@@ -2096,6 +2113,8 @@ def select_subtile_2d_grid(
     min_subtile_width: int = 128,
     n_tau_eff: int | None = None,
     on_pass_target=None,
+    cost_fn=None,
+    cost_lb_per_area: float = 0.0,
 ):
     """Select the smallest-area 2D ``(n_row, n_col)`` sub-tile grid fitting ``room_bytes``.
 
@@ -2154,16 +2173,34 @@ def select_subtile_2d_grid(
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
         if 0.0 < ht < base_target:
-            # Algebraic guard: ht < 0.70 * base_target <=> resident F > 57% of budget,
-            # where Pass 2's (F + 0.90*(B-F)) exceeds 95.7% of total budget (OOM zone,
-            # e.g. MoS2 8x8 86.9k at 64.1/66.4 GB). Unlock Pass 1 there so peak drops to
-            # <= 84% budget; when F <= 57% B (ht >= 0.70 * base_target), cap Pass 1 at
-            # 8 (or 16 for nt_eff >= 32) slabs so comfortable runs never over-shatter.
-            ht_max_area = (
-                (16 if (nt_eff is not None and nt_eff >= 32) else 8)
-                if ht >= 0.70 * base_target else None
-            )
-            passes.append((ht, min(room, ht), ht_max_area))
+            if ht >= 0.70 * base_target:
+                # Comfortable regime (F <= 57% B): cap Pass 1 at 8 (or 16 for nt_eff >= 32)
+                # slabs so comfortable runs never over-shatter.
+                ht_max_area: int | None = 16 if (nt_eff is not None and nt_eff >= 32) else 8
+                passes.append((ht, min(room, ht), ht_max_area))
+            else:
+                # High-resident regime (F > 57% B): probe Pass 2's minimal fitting area
+                # base_min_area at base_target and bound Pass 1 to max(16, min(96, 4 * base_min_area)).
+                # Keeps MoS2 8x8 86.9k (F=70% B) safely <= 84% B without exploding to 420-700 slabs
+                # as F approaches 80-83% B.
+                if on_pass_target is not None:
+                    on_pass_target(base_target)
+                base_min_area: int | None = None
+                for area, _diff, n_col, n_row in candidates:
+                    if max_area is not None and area > max_area:
+                        break
+                    if max_c_summa is not None and (1 + n_col) > max_c_summa:
+                        continue
+                    s_mu = max(1, int(math.ceil(L_r / n_row)))
+                    s_nu = max(1, int(math.ceil(L_c / n_col)))
+                    if (enforce_min_r and s_mu * ns_i < min_w) or (enforce_min_c and s_nu * ns_i < min_w):
+                        continue
+                    if float(need_bytes_fn(s_mu, s_nu)) <= base_target:
+                        base_min_area = int(area)
+                        break
+                if base_min_area is not None:
+                    ht_max_area = max(16, min(96, 4 * base_min_area))
+                    passes.append((ht, min(room, ht), ht_max_area))
     passes.append((base_target, room, None))
 
     def _refine_balanced(cand, target: float, verify_cap: float, pass_max_area: int | None):
@@ -2204,14 +2241,41 @@ def select_subtile_2d_grid(
             return alt
         return cand
 
+    lb_per_area = max(0.0, float(cost_lb_per_area))
+    unit_lb = lb_per_area if lb_per_area > 0.0 else 1.0
     for target, verify_cap, pass_max_area in passes:
         if on_pass_target is not None:
             on_pass_target(target)
-        for area, _diff, n_col, n_row in candidates:
-            if pass_max_area is not None and area > pass_max_area:
+        best_val = None
+        best_key = None
+        eff_max_area = pass_max_area
+        ext_cap = None if pass_max_area is None else min(96, int(pass_max_area) + 4)
+        for area, diff, n_col, n_row in candidates:
+            if eff_max_area is not None and area > eff_max_area:
+                # Avoid a tiny-R cliff trap right at pass_max_area: if the best Pass-1
+                # candidate still has a high per-area penalty (> 3 * unit_lb, e.g. W_max >= 10),
+                # allow stepping slightly further (capped at min(96, pass_max_area + 4)).
+                if (
+                    cost_fn is not None
+                    and best_key is not None
+                    and ext_cap is not None
+                    and eff_max_area < ext_cap
+                    and best_key[0] > 3.0 * float(best_key[1]) * unit_lb
+                ):
+                    eff_max_area = min(ext_cap, max(eff_max_area, int(best_key[1]) + 4))
+                if area > eff_max_area:
+                    break
+            if max_area is not None and area > max_area:
+                break
+            if max_c_summa is not None and (1 + n_col) > max_c_summa:
                 continue
-            if max_area is not None and (area > max_area or (1 + n_col) > max_c_summa):
-                continue
+            if (
+                cost_fn is not None
+                and best_key is not None
+                and lb_per_area > 0.0
+                and float(area) * lb_per_area >= best_key[0]
+            ):
+                break
             s_mu = max(1, int(math.ceil(L_r / n_row)))
             s_nu = max(1, int(math.ceil(L_c / n_col)))
             if (enforce_min_r and s_mu * ns_i < min_w) or (enforce_min_c and s_nu * ns_i < min_w):
@@ -2219,7 +2283,15 @@ def select_subtile_2d_grid(
             if float(need_bytes_fn(s_mu, s_nu)) > target:
                 continue
             if build_fn is None:
-                return (n_row, n_col, s_mu, s_nu)
+                val = (n_row, n_col, s_mu, s_nu)
+                if cost_fn is None:
+                    return val
+                c_val = float(cost_fn(n_row, n_col, s_mu, s_nu, None))
+                cand_key = (c_val, area, diff, n_col, n_row)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_val = val
+                continue
             cand = build_fn(n_row, n_col)
             if cand is None:
                 continue
@@ -2231,7 +2303,15 @@ def select_subtile_2d_grid(
                 continue
             if verify_need_fn is not None and float(verify_need_fn(cand)) > verify_cap:
                 continue
-            return _refine_balanced(cand, target, verify_cap, pass_max_area)
+            if cost_fn is None:
+                return _refine_balanced(cand, target, verify_cap, pass_max_area)
+            c_val = float(cost_fn(n_row, n_col, s_mu, s_nu, cand))
+            cand_key = (c_val, area, diff, n_col, n_row)
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_val = cand
+        if best_val is not None:
+            return best_val
     return None
 
 

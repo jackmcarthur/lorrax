@@ -2555,11 +2555,19 @@ def _record_process_wall(_pre_main, _t_main):
     return time.perf_counter() - _t_main + (_pre_main or 0.0)
 
 
-def _close_timing(_pre_main, _t_main, meta, print0):
+def _close_timing(_pre_main, _t_main, meta, print0, report=None):
     """Produce the complete process wall time and timing decomposition."""
     _wall = _record_process_wall(_pre_main, _t_main)
-    # Every process: the stage-memory table's max and min over ranks.
+    # Every process: the stage-memory table's max and min over ranks, plus
+    # cross-rank I/O health totals before any rank-0 report writes begin.
     timing.gather_peaks()
+    try:
+        from file_io._rank_local_scratch import gather_io_health_stats
+        _gathered_io = gather_io_health_stats()
+        if report is not None and hasattr(report, "set_io_health_stats"):
+            report.set_io_health_stats(_gathered_io)
+    except Exception as exc:  # noqa: BLE001 — observability never kills a run
+        log.debug("io health stats gather skipped: %s", exc)
     if meta.rank == 0 and debug_print_enabled():
         timing.report(print_fn=print0, title="--- Timing ---", wall=_wall)
     return (_wall)
@@ -3232,7 +3240,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 			    rotations_written, sym, wfn, sigma_result=sigma_result,
 			    band_slices=band_slices, one_shot=sc_result is None,
 			    mesh_xy=mesh_xy)
-		(_wall) = _close_timing(_pre_main, _t_main, meta, print0)
+		(_wall) = _close_timing(_pre_main, _t_main, meta, print0, report=report)
 		_report_final_observables(
 		    E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
 		    q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,

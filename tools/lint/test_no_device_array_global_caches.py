@@ -10,10 +10,10 @@ Guards against permanent GPU HBM leaks and stale-``id()`` cache corruption:
    ``runtime.release_stage_caches()``.
 3. ``src/gw/gw_jax.py`` must actively call ``release_stage_caches()`` (preventing
    dead-hook regressions where hooks are registered but never invoked between stages).
-4. Module-level caches in ``src/gw/`` and ``src/isdf/`` must NOT use raw ``id(...)``
-   inside dict-key tuples (sealing ``_CHI_PRECOMPILED_SUBTILE_ROOM``-style stale
-   ``id()`` reuse bugs; only documented pre-existing strong-ref caches carry a
-   monotonic ratchet in :data:`_LEGACY_RAW_ID_CACHE_KEY_RATCHET`).
+4. Module-level caches across ALL of ``src/`` and ``services/*/src/`` must NOT use
+   raw ``id(...)`` inside dict-key tuples (sealing ``_CHI_PRECOMPILED_SUBTILE_ROOM``-style
+   stale ``id()`` reuse bugs; only documented pre-existing caches carry an exact
+   bidirectional ratchet in :data:`_LEGACY_RAW_ID_CACHE_KEY_RATCHET`).
 
 Pure stdlib AST — no JAX, no numpy, no ``src`` imports. Runs standalone on login
 nodes (``python3 tools/lint/test_no_device_array_global_caches.py``) and under ``pytest``.
@@ -41,20 +41,20 @@ _TINY_CONSTANT_ALLOWLIST = frozenset({
     ("src/common/gamma_matrices.py", "_DEVICE_CACHE"),
 })
 
-#: Monotonic upper-bound ratchet ONLY for documented legacy strong-ref module-level
-#: caches in ``src/gw/`` and ``src/isdf/`` whose compiled closures or stored values
-#: retain the referenced object (``mesh``, ``plan``, ``basis``).  Every other file
-#: and every cache in :data:`_ZERO_TOLERANCE_ID_CACHES` is held strictly at ZERO.
-#: Counts may only shrink toward 0.
+#: Exact bidirectional ratchet (actual == budget) ONLY for documented pre-existing
+#: module-level caches across ``src/`` and ``services/*/src/`` (most retain strong
+#: refs or verify weakref identity).  Every other file and every cache in
+#: :data:`_ZERO_TOLERANCE_ID_CACHES` is held strictly at ZERO.
 _LEGACY_RAW_ID_CACHE_KEY_RATCHET: dict[str, int] = {
-    "src/gw/mpa/sector_sigma.py": 1,  # _SECTOR_NODES (strong-ref value tuple)
-    "src/gw/ppm_tau_kernel.py": 1,    # _sigma_kij_kernel_cache (id(mesh_xy))
-    "src/gw/qsgw_head.py": 19,        # _KERNEL_CACHE (id(mesh) in jit closures)
-    "src/gw/qsgw_utils.py": 3,        # _ADD_BAND_DIAG* / _QSGW_BUILD_KERNEL_CACHE
-    "src/gw/sc_iteration.py": 4,      # _DIAG_HAMILTONIAN / _KSHARD_EIGH / _SIGMA_OMEGA / _EXACT_DIAG
-    "src/gw/v_q_g_flat.py": 2,        # _Q_TILE / _Q0_ONE_LEG (_HEAD_UNFOLD_CACHE raw id() removed W31-A)
+    "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 1,  # _LITTLE_GROUP_FAST_CACHE (strong-ref + is-check)
+    "src/bse/bse_w_exact.py": 4,         # _BLOCK_GMRES / _PROBE_RHS / _BRANCH_PROJECTION (strong-ref tuples)
+    "src/bse/w_omega_chain.py": 1,       # _CHAIN_STEP_CACHE (strong-ref value tuple)
+    "src/common/parallel_transport.py": 1,  # _BAND_MATMUL_CACHE (id(mesh) in jit closure)
+    "src/common/sphere_fft.py": 1,       # _SPHERE_PLAN_BY_ID (weakref.ref(g_index) verified)
+    "src/gw/mpa/sector_sigma.py": 1,     # _SECTOR_NODES (strong-ref value tuple)
+    "src/gw/ppm_tau_kernel.py": 1,       # _sigma_kij_kernel_cache (id(mesh_xy))
+    "src/gw/v_q_g_flat.py": 2,           # _Q_TILE / _Q0_ONE_LEG (_HEAD_UNFOLD_CACHE raw id() removed W31-A)
     "src/gw/wavefunction_bundle.py": 1,  # _FACE_ROTATE_CACHE (id(mesh))
-    "src/isdf/zeta_mubatch.py": 3,    # _BEST_ORBIT_BATCHES_CACHE / _kernel_cache (route_g uses WeakKeyDictionary)
 }
 
 #: Caches explicitly sealed against raw ``id(...)`` keys even inside ratcheted files.
@@ -448,20 +448,20 @@ def scan_raw_id_module_cache_keys(
 
 
 def test_no_raw_id_in_module_cache_key_tuples():
-    """Wave 27F: forbid new raw ``id(...)`` dict-key tuples on module-level caches in ``src/gw/`` & ``src/isdf/``."""
-    files = [
-        p for p in _repo_sources(ROOT)
-        if p.relative_to(ROOT).as_posix().startswith(("src/gw/", "src/isdf/"))
-    ]
-    assert len(files) > 30, f"scanned only {len(files)} gw/isdf files: is ROOT right ({ROOT})?"
+    """Wave 27F (repo-wide): forbid new raw ``id(...)`` dict-key tuples across ALL of ``src/`` & ``services/``."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         text = path.read_text(encoding="utf-8")
         if "id(" not in text:
             continue
         rel = path.relative_to(ROOT).as_posix()
         hits = scan_raw_id_module_cache_keys(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         zero_tol = [h for h in hits if h[1] in _ZERO_TOLERANCE_ID_CACHES]
         if zero_tol:
             detail = "; ".join(f"L{ln} {c} ({fn}): {s}" for ln, c, fn, s in zero_tol)
@@ -477,6 +477,16 @@ def test_no_raw_id_in_module_cache_key_tuples():
         "want weakref.ref(obj) + weakref.finalize eviction or value keys (_mesh_key, shape/digest); "
         "why Python reuses memory addresses after GC so raw id(...) keys silently return stale cache entries; "
         "fix key by weakref.ref(obj) with weakref.finalize(..., cache.pop, key, None) or immutable value keys."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_LEGACY_RAW_ID_CACHE_KEY_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE cache-no-raw-id-key (exact ratchet): stale _LEGACY_RAW_ID_CACHE_KEY_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

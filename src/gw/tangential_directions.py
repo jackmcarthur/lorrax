@@ -1730,27 +1730,40 @@ def _rsvd_kernel_cache(maxsize: int = 32):
     return _decorate
 
 
-def _rsvd_batch_dilate_local(w_eff, v_cand, row_mask, ell: int, eye2, sqrt2):
-    """Rank-local Jordan-Wielandt dilation on a refined right-singular subspace."""
+def _rsvd_batch_dilate_local(
+    w_eff, wh_eff, v_cand, row_mask, ell: int, eye2, sqrt2, *,
+    n: int, k_cert: int, roundoff_floor: float, cert_floor: float,
+):
+    """Rank-local Jordan-Wielandt dilation with residual certification on a refined subspace."""
     local_b = int(w_eff.shape[0])
-    _, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w_eff, v_cand), return_r=True)
+    q_u, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w_eff, v_cand), return_r=True)
     dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
     dil = dil.at[:, :ell, ell:].set(r_u)
     dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
     dil = _guard_dilation_zero_rows(dil, r_u)
     dil = jnp.where(row_mask[:, None, None], dil, eye2[None])
     w_d, evec_d = distrib_la.checked_local_eigh(dil)
-    s_cur = jnp.where(row_mask[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
-    top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+    w_d_top = w_d[:, ::-1][:, :ell]
+    pos_mode = w_d_top > 0.0
+    s_cur = jnp.where(row_mask[:, None] & pos_mode, w_d_top, 0.0)
+    top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
+    u_rot = jnp.matmul(q_u, top_d[:, :ell, :])
+    wh_u = jnp.matmul(wh_eff, u_rot)
     v_rot = jnp.matmul(v_cand, top_d[:, ell:, :])
+    res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
+    ok_res, _, _ = _rsvd_certify_residuals(
+        s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=row_mask,
+        roundoff_floor=roundoff_floor, cert_floor=cert_floor,
+    )
     eigh_fin = (
         jnp.all(jnp.isfinite(w_d), axis=-1)
         & jnp.all(jnp.isfinite(evec_d), axis=(-2, -1))
         & jnp.all(jnp.isfinite(s_cur), axis=-1)
         & jnp.all(jnp.isfinite(v_rot), axis=(-2, -1))
     )
-    s_cur = jnp.where(row_mask[:, None], jnp.where(eigh_fin[:, None], s_cur, jnp.nan), 0.0)
-    return s_cur, v_rot
+    ok_fb = ok_res & ((~row_mask) | eigh_fin)
+    s_cur = jnp.where(row_mask[:, None], jnp.where(ok_fb[:, None], s_cur, jnp.nan), 0.0)
+    return s_cur, v_rot, ok_fb
 
 
 @_rsvd_kernel_cache(maxsize=32)
@@ -1873,8 +1886,10 @@ def _rsvd_batch_kernel_impl(
             dil = _guard_dilation_zero_rows(dil, r_u)
             dil = jnp.where(row_mask[:, None, None], dil, eye2[None])
             w_d, evec_d = distrib_la.checked_local_eigh(dil)
-            s_cur = jnp.where(row_mask[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
-            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+            w_d_top = w_d[:, ::-1][:, :ell]
+            pos_mode = w_d_top > 0.0
+            s_cur = jnp.where(row_mask[:, None] & pos_mode, w_d_top, 0.0)
+            top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
             # Multiply W^H @ (Q_u @ top_u) rather than (W^H @ Q_u) @ top_u to avoid
             # O(s_0) -> O(s_j) cancellation on small singular modes; span(wh_u) ==
             # span(W^H Q_u) since top_u is unitary, so wh_u still gives a free step.
@@ -1991,8 +2006,12 @@ def _rsvd_batch_kernel_impl(
 
             v_cand, pre_fin = jax.lax.map(_one_row, (w, wh, skip_cur))
             row_mask = (~skip_cur) & pre_fin
-            s_c, v_r = _rsvd_batch_dilate_local(w, v_cand, row_mask, ell, eye2, sqrt2)
-            s_out = jnp.where(skip_cur[:, None], s_cur, jnp.where(pre_fin[:, None], s_c, jnp.nan))
+            s_c, v_r, ok_fb = _rsvd_batch_dilate_local(
+                w, wh, v_cand, row_mask, ell, eye2, sqrt2,
+                n=n, k_cert=k_cert, roundoff_floor=roundoff_floor, cert_floor=cert_floor,
+            )
+            row_good = pre_fin & ok_fb
+            s_out = jnp.where(skip_cur[:, None], s_cur, jnp.where(row_good[:, None], s_c, jnp.nan))
             v_out = jnp.where(skip_cur[:, None, None], v_cur, v_r)
             v_fin = jnp.all(jnp.isfinite(v_out), axis=(-2, -1))
             s_out = jnp.where(skip_cur[:, None] | v_fin[:, None], s_out, jnp.nan)
@@ -2188,8 +2207,12 @@ def _rsvd_face_kernel(
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
             dil = _guard_dilation_zero_rows(dil, r_u)
             w_d, evec_d = _eigh_r0_bcast(dil)
-            s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
-            top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
+            w_d_top = w_d[:, ::-1][:, :ell]
+            pos_mode = w_d_top > 0.0
+            s = jnp.where(pos_mode, w_d_top, 0.0)
+            # Zero out non-positive dilation modes (e.g. -s_{r-1} when rank < ell and kappa > 4)
+            # before rotating Q_u / V so spurious negative modes cannot leak into res_col[rank].
+            top_d = jnp.where(pos_mode[:, None, :], sqrt2 * evec_d[:, :, ::-1][:, :, :ell], 0.0)
             top_u_face = _tile_small_fn(top_d[:, :ell, :])
             top_v_face = _tile_small_fn(top_d[:, ell:, :])
             u_rot = mm(q_u, top_u_face)
@@ -2409,6 +2432,11 @@ def _rsvd_face_dist_helpers(
         s_loc = jax.lax.dynamic_slice_in_dim(s_rep, iy * k_loc, k_loc, axis=-1)
         return v_face * s_loc[:, None, :]
 
+    def _mask_face_cols(v_face, mask_rep):
+        iy = jax.lax.axis_index("y")
+        m_loc = jax.lax.dynamic_slice_in_dim(mask_rep, iy * k_loc, k_loc, axis=-1)
+        return jnp.where(m_loc[:, None, :], v_face, 0.0)
+
     def _face_finite_local(loc):
         return jax.lax.pmin(
             jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32),
@@ -2417,13 +2445,22 @@ def _rsvd_face_dist_helpers(
 
     @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, face, rep, rep, rep))
     def finish_dil_fn(w, q_u, v_cur, w_d, evec_d_face):
-        s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
-        top_u_face = jax.lax.with_sharding_constraint(
+        w_d_top = w_d[:, ::-1][:, :ell]
+        pos_mode = w_d_top > 0.0
+        s = jnp.where(pos_mode, w_d_top, 0.0)
+        # Zero non-positive dilation modes (-s_{r-1} when rank < ell, kappa > 4) before rotating.
+        top_u_raw = jax.lax.with_sharding_constraint(
             sqrt2 * evec_d_face[:, :ell, ::-1][:, :, :ell], face
         )
-        top_v_face = jax.lax.with_sharding_constraint(
+        top_v_raw = jax.lax.with_sharding_constraint(
             sqrt2 * evec_d_face[:, ell:, ::-1][:, :, :ell], face
         )
+        top_u_face = shard_map(
+            _mask_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(top_u_raw, pos_mode)
+        top_v_face = shard_map(
+            _mask_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(top_v_raw, pos_mode)
         u_rot = mm(q_u, top_u_face)
         wh_u = mm(w, u_rot, transa="C")
         v_right = mm(v_cur, top_v_face)
@@ -2679,23 +2716,182 @@ def _randomized_right_singular_vectors(
     ell_full = _rsvd_oversampled_rank(n, cap, mesh=mesh, face_mode=face_mode)
     if ell_full is None:
         return fallback()
+    if face_mode:
+        face_spec = P(*((None,) * (W.ndim - 2)), "x", "y")
+        sh_w = getattr(W, "sharding", None)
+        if not (isinstance(sh_w, NamedSharding) and sh_w.is_equivalent_to(NamedSharding(mesh, face_spec), W.ndim)):
+            return fallback()
+        leading = tuple(int(d) for d in W.shape[:-2])
+        n_flat = int(math.prod(leading))
+        if n_flat < 1:
+            return fallback()
+        tau = float(tau)
+        multiplet_tol = float(multiplet_tol)
+        cert_floor = _rsvd_cert_floor_for_tau(tau)
+        ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=True)
+        plan_budget = getattr(eigh_plan, "budget_bytes", None)
+        slicer = None if (W.ndim == 3 and n_flat == 1) else _take_face_slab(mesh, W.ndim)
+        rung_kernels: dict[int, object] = {}
+        v_rows: list = []
+        spec_rows: list[np.ndarray] = []
+        counts_f: list[int] = []
+        row_is_fb: list[bool] = []
+        sel_rows: list = []
+
+        def _release_pair(s_arr, v_arr):
+            for arr in (s_arr, v_arr):
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+
+        def _cleanup_face():
+            for arr in v_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            v_rows.clear()
+            for arr in sel_rows:
+                if arr is not None and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            sel_rows.clear()
+
+        try:
+            # Walk one (1, n, n) slab at a time (honoring chunk=1 law and LineSelection.eigh_bytes depth=1):
+            # 1x HBM, independent adaptive rung stopping, zero cross-row power waste, per-row fallback.
+            for i in range(n_flat):
+                slab_i = W if slicer is None else slicer(W, device_index(mesh, i))
+                need_row_fb = False
+                v_i = None
+                row_spec = None
+                c_i = 0
+                try:
+                    for rung_idx, ell in enumerate(ladder):
+                        is_final = rung_idx == len(ladder) - 1
+                        k_cert = (
+                            max(1, min(cap, ell - 1))
+                            if is_final
+                            else max(1, min(cap, ell - max(32, ell // 4)))
+                        )
+                        if _should_use_distributed_rsvd_dilation(1, ell, room_bytes=plan_budget):
+                            s_dev, v_dev = _rsvd_face_distributed(
+                                slab_i, mesh, n, ell, eigh_plan=eigh_plan,
+                                k_cert=k_cert, cert_floor=cert_floor,
+                            )
+                        else:
+                            kern = rung_kernels.get(rung_idx)
+                            if kern is None:
+                                kern = _rsvd_face_kernel(
+                                    mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
+                                )
+                                rung_kernels[rung_idx] = kern
+                            s_dev, v_dev = kern(slab_i)
+                        s_host_1 = np.asarray(jax.device_get(s_dev), dtype=np.float64)
+                        if not np.all(np.isfinite(s_host_1)):
+                            _release_pair(s_dev, v_dev)
+                            if is_final:
+                                need_row_fb = True
+                                break
+                            continue
+                        row = s_host_1[0]
+                        if row[0] <= 0.0:
+                            _release_pair(s_dev, v_dev)
+                            need_row_fb = True
+                            break
+                        above = int(np.count_nonzero(row > tau * row[0]))
+                        c = min(above, cap)
+                        c = _close_rsvd_cut(row, c, multiplet_tol)
+                        ref_s = row[k_cert - 1]
+                        near = np.nonzero(
+                            (np.arange(ell) >= k_cert - 1)
+                            & (np.abs(row - ref_s) <= 1e-3 * np.maximum(ref_s, row))
+                        )[0]
+                        cert_end = int(near[-1]) + 1 if near.size else k_cert
+                        if is_final:
+                            rung_ok = not (c > cert_end or c >= ell or (c < cap and above >= ell))
+                        else:
+                            rung_ok = not (c > cert_end or c >= ell - 16 or (c < cap and above > ell - 32))
+                        if rung_ok:
+                            if isinstance(s_dev, jax.Array) and not s_dev.is_deleted():
+                                s_dev.delete()
+                            v_i, row_spec, c_i = v_dev, row, int(c)
+                            break
+                        _release_pair(s_dev, v_dev)
+                        if is_final:
+                            need_row_fb = True
+                            break
+                    if need_row_fb or v_i is None or row_spec is None:
+                        if n_flat == 1:
+                            _cleanup_face()
+                            return fallback()
+                        q_fb, s_fb = distrib_la.right_singular_vectors(
+                            slab_i, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+                            multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank,
+                        )
+                        row_fb = np.asarray(s_fb[0], dtype=np.float64)
+                        v_rows.append(q_fb)
+                        spec_rows.append(row_fb)
+                        counts_f.append(int(row_fb.size))
+                        row_is_fb.append(True)
+                    else:
+                        v_rows.append(v_i)
+                        spec_rows.append(row_spec)
+                        counts_f.append(c_i)
+                        row_is_fb.append(False)
+                finally:
+                    if slab_i is not W and isinstance(slab_i, jax.Array) and not slab_i.is_deleted():
+                        slab_i.delete()
+
+            largest = max(counts_f) if counts_f else 0
+            extent = int(column_extent(largest))
+            if extent < largest or extent < 1 or extent % int(mesh.shape["y"]):
+                _cleanup_face()
+                return fallback()
+            from common.collectives import device_put_process_local
+            rep_sh = NamedSharding(mesh, P())
+            selector = _rsvd_select_face_columns(mesh, extent)
+            for i in range(n_flat):
+                v_cur = v_rows[i]
+                v_rows[i] = None
+                if row_is_fb[i] and int(v_cur.shape[-1]) == extent:
+                    sel_rows.append(v_cur)
+                else:
+                    c_dev = device_put_process_local(np.asarray([counts_f[i]], dtype=np.int64), rep_sh)
+                    sel_rows.append(selector(v_cur, c_dev))
+                    if isinstance(v_cur, jax.Array) and not v_cur.is_deleted():
+                        v_cur.delete()
+            if W.ndim == 3 and n_flat == 1:
+                q_out = sel_rows.pop()
+            else:
+                q_out = _stack_face_slabs(mesh, leading)(*sel_rows)
+                _cleanup_face()
+        except BaseException:
+            _cleanup_face()
+            raise
+        if W.ndim == 4:
+            b4, s4 = leading
+            spectra = tuple(
+                tuple(
+                    np.array(spec_rows[bi * s4 + si][:counts_f[bi * s4 + si]], dtype=np.float64, copy=True)
+                    for si in range(s4)
+                )
+                for bi in range(b4)
+            )
+        else:
+            spectra = tuple(
+                np.array(spec_rows[i][:counts_f[i]], dtype=np.float64, copy=True)
+                for i in range(n_flat)
+            )
+        return q_out, spectra
+
     if W.ndim == 4:
         b4, s4 = int(W.shape[0]), int(W.shape[1])
         if b4 < 1 or s4 < 1:
             return fallback()
         sh4 = getattr(W, "sharding", None)
-        if face_mode:
-            exp_sh4 = NamedSharding(mesh, P(None, None, "x", "y"))
-            if not (isinstance(sh4, NamedSharding) and sh4.is_equivalent_to(exp_sh4, 4)):
-                return fallback()
-            w_flat = _flatten_face_leading(mesh)(W)
-        else:
-            ndev = int(mesh.size)
-            exp_sh4 = NamedSharding(mesh, P(("x", "y"), None, None, None))
-            if (b4 % ndev != 0
-                    or not (isinstance(sh4, NamedSharding) and sh4.is_equivalent_to(exp_sh4, 4))):
-                return fallback()
-            w_flat = _flatten_batch_leading(mesh)(W)
+        ndev = int(mesh.size)
+        exp_sh4 = NamedSharding(mesh, P(("x", "y"), None, None, None))
+        if (b4 % ndev != 0
+                or not (isinstance(sh4, NamedSharding) and sh4.is_equivalent_to(exp_sh4, 4))):
+            return fallback()
+        w_flat = _flatten_batch_leading(mesh)(W)
         real_rows_flat = None if real_rows is None else int(real_rows) * s4
         q_flat = None
         try:
@@ -2706,10 +2902,7 @@ def _randomized_right_singular_vectors(
         finally:
             if w_flat is not W and w_flat is not q_flat and isinstance(w_flat, jax.Array) and not w_flat.is_deleted():
                 w_flat.delete()
-        if face_mode:
-            q_4d = _unflatten_face_leading(mesh, (b4, s4))(q_flat)
-        else:
-            q_4d = _unflatten_batch_leading(mesh, (b4 // int(mesh.size), s4))(q_flat)
+        q_4d = _unflatten_batch_leading(mesh, (b4 // int(mesh.size), s4))(q_flat)
         if q_flat is not q_4d and isinstance(q_flat, jax.Array) and not q_flat.is_deleted():
             q_flat.delete()
         spectra_4d = tuple(
@@ -2720,7 +2913,7 @@ def _randomized_right_singular_vectors(
     tau = float(tau)
     multiplet_tol = float(multiplet_tol)
     cert_floor = _rsvd_cert_floor_for_tau(tau)
-    ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=face_mode)
+    ladder = _rsvd_adaptive_ladder(n, cap, ell_full, mesh=mesh, face_mode=False)
 
     def _release_pair(s_arr, v_arr):
         for arr in (s_arr, v_arr):
@@ -2737,26 +2930,13 @@ def _randomized_right_singular_vectors(
             if is_final
             else max(1, min(cap, ell - max(32, ell // 4)))
         )
-        batch_fn = None
-        if face_mode:
-            if _should_use_distributed_rsvd_dilation(
-                n_batch, ell, room_bytes=getattr(eigh_plan, "budget_bytes", None),
-            ):
-                s_dev, v_dev = _rsvd_face_distributed(
-                    W, mesh, n, ell, eigh_plan=eigh_plan, k_cert=k_cert, cert_floor=cert_floor,
-                )
-            else:
-                s_dev, v_dev = _rsvd_face_kernel(
-                    mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor,
-                )(W)
-        else:
-            batch_fn = _rsvd_batch_kernel(
-                mesh, n, ell, cap=k_cert, tau=tau, multiplet_tol=multiplet_tol
-            )
-            s_dev, v_dev = batch_fn(W, device_index(mesh, n_real))
+        batch_fn = _rsvd_batch_kernel(
+            mesh, n, ell, cap=k_cert, tau=tau, multiplet_tol=multiplet_tol
+        )
+        s_dev, v_dev = batch_fn(W, device_index(mesh, n_real))
         s_host = np.asarray(jax.device_get(s_dev), dtype=np.float64)
         if not np.all(np.isfinite(s_host)):
-            if is_final and not face_mode and batch_fn is not None and n_real > 1:
+            if is_final and batch_fn is not None and n_real > 1:
                 row_ok = np.all(np.isfinite(s_host), axis=-1)
                 n_bad_live = int(np.count_nonzero(~row_ok[:n_real]))
                 if 0 < n_bad_live < n_real and hasattr(batch_fn, "_get_fallback_kernel"):
@@ -2820,10 +3000,7 @@ def _randomized_right_singular_vectors(
     from common.collectives import device_put_process_local
     counts_dev = device_put_process_local(
         np.asarray(counts, dtype=np.int64), NamedSharding(mesh, P()))
-    if face_mode:
-        q_out = _rsvd_select_face_columns(mesh, extent)(v_dev, counts_dev)
-    else:
-        q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
+    q_out = _rsvd_select_batch_columns(mesh, extent)(v_dev, counts_dev)
     if v_dev is not q_out and isinstance(v_dev, jax.Array) and not v_dev.is_deleted():
         v_dev.delete()
     spectra = tuple(
@@ -3165,13 +3342,13 @@ class LineSelection:
             )
             if face_mode:
                 if _should_use_distributed_rsvd_dilation(
-                    n_batch, ell,
+                    1, ell,
                     room_bytes=getattr(self.plans[family["name"]], "budget_bytes", None),
                 ):
                     continue
                 fn = _rsvd_face_kernel(self.mesh, n, ell, k_cert=k_cert, cert_floor=cert_floor)
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
-                f = _compile_ahead_once(fn, S((n_batch, n, n), jnp.complex128, sharding=sh))
+                f = _compile_ahead_once(fn, S((1, n, n), jnp.complex128, sharding=sh))
                 if f is not None:
                     futures.append(f)
             else:

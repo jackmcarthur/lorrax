@@ -664,8 +664,19 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             trace = ordered_psum(local_trace, ('x', 'y'))
             scale = (trace.real * inv_n).astype(c.dtype)
             pad_here = jnp.take(pad_rows_full, rows)
+            n_padded = max(1, int(pad_rows_full.shape[0]))
+            # Strictly distinct increasing spread sentinels (> scale[q]) prevent
+            # degenerate pad eigenvalue clusters from causing rocSOLVER zheevd silent
+            # NaNs while staying O(n_padded) sharded and strictly linear in trace(c).
+            # On trailing pad [n_logical..n_padded), pad_order[idx] == idx - n_logical + 1.
+            pad_order = jnp.cumsum(pad_rows_full.astype(jnp.int32))
+            spread_here = (
+                jnp.asarray(1.0, dtype=trace.real.dtype)
+                + jnp.take(pad_order, rows).astype(trace.real.dtype)
+                / jnp.asarray(float(n_padded), dtype=trace.real.dtype)
+            ).astype(c.dtype)
             mask = (on_diag & pad_here[:, None]).astype(c.dtype)
-            return c + scale[:, None, None] * mask[None]
+            return c + scale[:, None, None] * (mask * spread_here[:, None])[None]
 
     def _compute_tile_u(beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
                         mu_t_arg, tail_t_arg, pm_r=None, pn_r=None):
@@ -1154,12 +1165,15 @@ def _apply_pad_diag_q_host_spill(
     ml: int,
     nl: int,
 ) -> None:
-    """Apply ``apply_pad_diag`` (mean active trace on pad diagonal) directly on ``C_host`` (0 B GPU)."""
-    from common.collectives import all_gather_processes
+    """Apply ``apply_pad_diag`` (distinct spread sentinels on pad diagonal) on ``C_host`` (0 B GPU)."""
+    from common.collectives import _parallel_copy_2d, all_gather_processes, is_disk_spill
 
     nq = int(C_host.shape[0])
     dt = np.dtype(C_host.dtype)
     C_host.flush(agree=True)
+    n_padded = max(1, int(pad_host.shape[0]))
+    pad_order_host = np.cumsum(pad_host.astype(np.int64))
+    spread_full = 1.0 + pad_order_host.astype(np.float64) / float(n_padded)
     local_trace = np.zeros((nq,), dtype=np.float64)
     diag_targets = []
     for dev, (xi, yi) in dev_coords.items():
@@ -1174,14 +1188,27 @@ def _apply_pad_diag_q_host_spill(
             local_trace[q] += C_host.read_diag_sum(q, dev, r_idx, c_idx)
         pad_loc = pad_host[g_idx]
         if np.any(pad_loc):
-            diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc]))
+            diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc], spread_full[g_idx[pad_loc]]))
 
     gathered = all_gather_processes(local_trace)
     total_trace = np.sum(np.asarray(gathered, dtype=np.float64), axis=0)
     scale = (total_trace * float(inv_n)).astype(dt)
-    for dev, pr, pc in diag_targets:
+    disk_mode = is_disk_spill(C_host)
+    for dev, pr, pc, sp in diag_targets:
+        sp_dt = sp.astype(dt)
         for q in range(nq):
-            C_host.add_diag_elements(q, dev, pr, pc, scale[q])
+            deltas = (scale[q] * sp_dt).astype(dt)
+            if disk_mode:
+                C_host.add_diag_elements(q, dev, pr, pc, deltas)
+            else:
+                slot = C_host.get_slot_host(q, agree=False)
+                buf = slot[dev]
+                if not buf.flags.writeable:
+                    c_buf = np.empty(buf.shape, dtype=buf.dtype, order="C")
+                    _parallel_copy_2d(c_buf, buf)
+                    slot[dev] = buf = c_buf
+                buf[0, pr, pc] += deltas
+                C_host.put_slot_host(q, slot)
 
 
 def precompile_cct_ahead(

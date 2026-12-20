@@ -96,6 +96,20 @@ evaluates $J$ and its analytic Wirtinger gradient on the band sketch with **zero
   `sketch_select` gathers `Q_full` ($O(N_\mu t_{\text{pad}})$, mitigated by
   `sketch_block_columns` shrinking $t_{\text{pad}}$ to fit `room_bytes`).
 
+### `refine_face` constants {#refine-face-constants}
+
+| Constant | Value | Module |
+|---|---|---|
+| `SKETCH_MIN`, `SKETCH_STEP`, `SKETCH_PAIRS_PER_POINT`, `SKETCH_FLOOR_PAIRS` | `32`, `16`, `4`, `1.5` | `refine_sketch` |
+| `SKETCH_KEPT`, `SKETCH_STREAM`, `KEEP_HOST_BYTES`, `KEEP_DEVICE_BYTES` | `64`, `4242`, `16 GiB`, `12 GiB` | `refine_sketch` |
+| `FACE_NUFFT`, `FACE_GRID_FRACTION`, `FACE_GRID_MIN_PW`, `DEVICE_FRACTION` | `(6, 1.5)`, `0.45`, `20000`, `0.85` | `refine_stage` |
+| `FACE_PROBES`, `VALIDATION_PROBES`, `STOP_CHECK_EVERY`, `RIDGE_REL` | `4`, `8`, `5`, `1e-9` | `refine_stage` / `refine_probes` |
+| `_CONTRACTION_TILE_BYTES`, `_SUBTILE_BYTES`, `_HOST_STAGE_BYTES` | `256 MiB`, `128 MiB`, `256 MiB` | `face_split` / `refine_face` |
+| `_EXACT_GRID_TILE_BYTES`, `_CAPS_TILE_BYTES`, `_EXACT_PHASE_BYTES` | `3 GiB`, `256 MiB`, `512 MiB` | `refine_face` |
+| `MESH_FACE_FRACTION`, `MESH_FACE_COPIES`, `MESH_CHOL_COPIES`, `_UNIFIED_HOST_FRACTION` | `0.5`, `3`, `2`, `0.55` | `refine_face` |
+| `_PCG_RTOL`, `_PCG_XTOL`, `_PCG_RTOL_FLOOR`, `_PCG_MAX_ITERS` | `1e-11`, `1e-10`, `1e-13`, `40` | `refine_face` |
+| `FACE_L_HOST_FP32`, `FACE_REAL_TRIM_Q`, `FACE_GRAM_ALL_Q`, `FACE_TWO_PHASE` | `True`, `True`, `True`, `True` | `refine_face` |
+
 ## Bounded device caches & refusal gates {#caches}
 
 Every device-array cache in `src/centroid/` is explicitly bounded and released:
@@ -107,9 +121,14 @@ and `_PROBE_{C,TBL}_CACHE` plus bounded `_SLICE_Q_CACHE`/`_SHARDED_PROBE_CACHE`
 (`sketch_select.py`, admitted via `compiled_price` + `lxkit.memory.admit`).
 `refine_stage.refine_policy` checks `refine_stage.face_bytes_estimate` against
 the agreed `card_bytes` fraction (`refine_stage.DEVICE_FRACTION`): `--refine auto`
-falls back cleanly, while `--refine coulomb` raises
-`GATE refine_{options,density_mode,occupations,coulomb_settings,wfn_kgrid,kq_table,memory,point_count,not_converged,rank_agreement,probe_rms,projection,face_route,face_grids,face_value}`,
-`GATE centroid_{orbit_closure,consensus,lattice_unported}`.
+falls back cleanly, while `--refine coulomb` refuses by exact `GATE` ID:
+`GATE refine_options`, `GATE refine_density_mode`, `GATE refine_occupations`,
+`GATE refine_coulomb_settings`, `GATE refine_wfn_kgrid`, `GATE refine_kq_table`,
+`GATE refine_memory`, `GATE refine_point_count`, `GATE refine_not_converged`,
+`GATE refine_rank_agreement`, `GATE refine_probe_rms`, `GATE refine_projection`,
+`GATE refine_coupling_strip`, `GATE refine_face_route`, `GATE refine_face_grids`,
+`GATE refine_face_value`, `GATE centroid_orbit_closure`, `GATE centroid_consensus`,
+and `GATE centroid_lattice_unported`.
 
 ## Symmetry & invariance contracts {#symmetry}
 

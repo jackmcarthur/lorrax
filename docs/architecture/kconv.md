@@ -115,7 +115,8 @@ Split arms allocate chunk intermediates via XLA `ScratchAllocator` (priced in
 [memory model](memory-model.md#native-handlers)): Mode 7 $\le 1$ GiB
 (`GATE mathdx-kconv-unfold-scratch`), Mode 8 $\le \min(\text{output}, 1\text{ GiB})$
 (`GATE mathdx-kconv-lorentz-scratch`), Mode 11 `scratch_bytes` default
-$\min(\text{parent\_tile}, 1\text{ GiB})$ (`GATE {mathdx,kdft}-kconv-chi-scratch`).
+$\min(\text{parent\_tile}, 1\text{ GiB})$ (`GATE mathdx-kconv-chi-scratch`,
+`GATE kdft-kbox-chi-scratch`).
 ROCm Mode 4 `out_layout=1` queries its buffer via `lrx_kminor_workspace_bytes_rocm`
 (`GATE kminor-workspace-query`); ROCm `LocalFourierPlan` returns an explicit
 `uint8` arena ([LocalFourierPlan](ffi_layout.md#local-fourier-plan-localfourierplan)).
@@ -166,11 +167,11 @@ split arms agree bit-for-bit.
 
 | Gate / refusal | Trigger & fix |
 |---|---|
-| `GATE cuda-sm80`, `mathdx-headers`, `kconv-target`, `plan-engine` | Missing sm_80+, `nvidia-mathdx==25.6.0`, target in `.so`, or host FFTW3/CBLAS |
-| `GATE mathdx-probe`, `kdft-probe` | Startup probe failed on any rank → uniform KV-store demotion to XLA |
-| `GATE kconv-kgrid`, `plane-fft-dtype`, `kminor-workspace-query` | Invalid `(nkx,nky,nkz)`, non-c128 `F`, or stale ROCm `.so` |
-| `GATE mathdx-kconv-{axis,residency,kbox-residency,chi-residency,unfold-scratch,lorentz-scratch,chi-scratch,outer-*}`, `mathdx-plane-*` | Direct handler past SMEM/axis/scratch/tile cap (call through router or shrink `scratch_bytes`) |
-| `GATE kdft-*` | ROCm rule/residency limit → automatic XLA fallback (except `kdft-kbox-build`, a build defect) |
+| `GATE cuda-sm80`, `GATE mathdx-headers`, `GATE kconv-target`, `GATE plan-engine` | Missing sm_80+, `nvidia-mathdx==25.6.0`, target in `.so`, or host FFTW3/CBLAS |
+| `GATE mathdx-probe`, `GATE kdft-probe` | Startup probe failed on any rank → uniform KV-store demotion to XLA |
+| `GATE kconv-kgrid`, `GATE plane-fft-dtype`, `GATE kminor-workspace-query`, `GATE kminor-workspace` | Invalid `(nkx,nky,nkz)`, non-c128 `F`, or stale/undersized ROCm Mode-4 workspace |
+| `GATE mathdx-kconv-axis`, `GATE mathdx-kconv-residency`, `GATE mathdx-kconv-kbox-residency`, `GATE mathdx-kconv-chi-residency`, `GATE mathdx-kconv-unfold-scratch`, `GATE mathdx-kconv-lorentz-scratch`, `GATE mathdx-kconv-chi-scratch`, `GATE mathdx-kconv-outer-arch`, `GATE mathdx-kconv-outer-rank`, `GATE mathdx-kconv-outer-tile`, `GATE mathdx-kconv-outer-decode-tile`, `GATE mathdx-plane-residency`, `GATE mathdx-plane-split` | Direct CUDA handler past SMEM/axis/scratch/tile/arch cap (call through router or shrink `scratch_bytes`) |
+| `GATE kdft-axis`, `GATE kdft-nk`, `GATE kdft-build`, `GATE kdft-kbox-build`, `GATE kdft-kbox-residency`, `GATE kdft-kbox-operands`, `GATE kdft-kbox-chi-2d`, `GATE kdft-kbox-chi-scratch`, `GATE kdft-kminor-tile`, `GATE kdft-kconv-parent-tile`, `GATE kdft-kconv-plane-tile`, `GATE kdft-plane-residency`, `GATE kdft-plane-split`, `GATE kdft-plane-slower`, `GATE kdft-kconv-outer-box`, `GATE kdft-kconv-outer-tile`, `GATE kdft-kconv-outer-decode-tile`, `GATE kdft-kconv-outer-decode-slower` | ROCm rule/residency limit → automatic XLA fallback (except `GATE kdft-kbox-build`, a build defect) |
 
 ## Adding a mode {#adding-a-mode}
 

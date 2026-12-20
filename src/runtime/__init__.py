@@ -887,7 +887,7 @@ def pool_fraction(total_bytes: float | None) -> str:
 
 _PREALLOCATE_ENV = "XLA_PYTHON_CLIENT_PREALLOCATE"
 _FRACTION_ENVS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")
-_DEVICE_TOTAL_CACHE: dict[tuple, int] = {}
+_DEVICE_TOTAL_CACHE: dict[tuple, tuple[object, int]] = {}
 
 
 def _cached_device_total_bytes(ordinal: int = 0) -> int | None:
@@ -895,19 +895,18 @@ def _cached_device_total_bytes(ordinal: int = 0) -> int | None:
     from .xla_memory import device_total_bytes
     key = (
         int(ordinal),
-        id(device_total_bytes),
         os.environ.get("CUDA_VISIBLE_DEVICES"),
         os.environ.get("ROCR_VISIBLE_DEVICES"),
         os.environ.get("HIP_VISIBLE_DEVICES"),
     )
     hit = _DEVICE_TOTAL_CACHE.get(key)
-    if hit is not None:
-        return hit
+    if hit is not None and hit[0] is device_total_bytes:
+        return hit[1]
     val = device_total_bytes(ordinal)
     if val is not None:
         if len(_DEVICE_TOTAL_CACHE) >= 16:
             _DEVICE_TOTAL_CACHE.clear()
-        _DEVICE_TOTAL_CACHE[key] = int(val)
+        _DEVICE_TOTAL_CACHE[key] = (device_total_bytes, int(val))
     return val
 
 
@@ -3012,6 +3011,7 @@ _STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("common.jax_compile_cache", "clear_compile_ahead_once"),
     ("common.device_index", "clear_device_index_cache"),
     ("bse.bse_densify", "clear_lr_convert_cache"),
+    ("psp.dft_operators", "clear_dense_matrix_k_sharded_cache"),
 )
 
 _REGISTERED_STAGE_CACHE_HOOKS: dict[str, object] = {}

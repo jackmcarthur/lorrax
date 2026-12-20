@@ -96,7 +96,8 @@ on square $P = P_x P_y$.
   Off-axis line supports solve $W_q(-\bar z) = \overline{W_{-q}(z)}$ beside
   $W_q(z)$ (using unitary inversion via `_unitary_inversion` when authorized,
   else streaming $-q$ rows). `exact_bare_moments` assembles $M_1, M_3$ (+ $M_0, M_2$
-  ordered) from 8 energy-weighted Green factors via `node_poly=True`.
+  ordered) from 8 energy-weighted Green factors via `node_poly=True` and verifies
+  even-moment Hermiticity against `distrib_la.roundoff_tol` (`GATE response_moment_hermiticity`).
 
 ## 3 Directions, pencils, reduction, and execution {#3-directions}
 

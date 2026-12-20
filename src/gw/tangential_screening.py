@@ -105,7 +105,9 @@ def _record_receipt(root, stage, receipt):
               f"seconds={receipt.get('seconds', {})}")
 
 
-def _authenticated_constructor_resume(root, identity, recipe, *, photon=False, coulomb_sha256=None):
+def _authenticated_constructor_resume(
+    root, identity, recipe, *, photon=False, coulomb_sha256=None, require_held: bool = False,
+):
     """Authenticate a complete producer bank before preserving it.
 
     This is deliberately narrower than restart: it resumes only the missing
@@ -150,6 +152,11 @@ def _authenticated_constructor_resume(root, identity, recipe, *, photon=False, c
             bank_path, expected_identity=identity, mesh_xy=None,
             require_complete=True, expected_recipe=recipe, collective=False)
     except (KeyError, OSError, TypeError, ValueError):
+        return False
+    if require_held and (
+        bool(header.get('held_samples_omitted', False))
+        or bool(bank_receipt.get('held_samples_omitted', False))
+    ):
         return False
     return ('photon_layout' in header) == photon
 
@@ -892,9 +899,14 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             if complete:
                 log.info(f"tangential output: complete model retained at {model}; refusing rebuild")
                 raise ValueError(f"GATE tangential_output: complete model {model}; use its compatible restart member or a fresh run directory")
+            from .response_bank import _bank_strict_diagnostics
             if _authenticated_constructor_resume(
                 root, identity, recipe, photon=photon,
-                coulomb_sha256=(v_bispinor_sha256 if photon else (None if coulomb is None else coulomb['sha256']))
+                coulomb_sha256=(v_bispinor_sha256 if photon else (None if coulomb is None else coulomb['sha256'])),
+                require_held=bool(
+                    getattr(getattr(config, "debug", None), "write_w", False)
+                    or _bank_strict_diagnostics(config)
+                ),
             ):
                 log.info(f"tangential output: authenticated complete bank retained at {root}; resuming constructor")
                 stale = [name for name in (_SECTOR_OUTPUTS if photon else ())

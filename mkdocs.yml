@@ -140,6 +140,8 @@ nav:
       - Four-current wiring: architecture/four_current_wiring.md
       - Iterative eigensolvers: architecture/iterative_eigensolvers.md
       - The NSCF Hamiltonian: architecture/nscf_hamiltonian.md
+      - Real-space (ISDF-free) GW: architecture/plane_wave_gw_stages.md
+      - Open seams & v1.1 limits: architecture/open_seams.md
   - Services:
       - Substrate services: architecture/services.md
       - distrib_la: services/distrib_la.md

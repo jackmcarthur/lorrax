@@ -23,6 +23,7 @@ Invariants enforced here:
 """
 from __future__ import annotations
 
+import errno
 import functools
 import hashlib
 import itertools
@@ -67,6 +68,7 @@ from ._rank_local_scratch import (
     evict_written_range,
     fadvise_dontneed as _qspill_fadvise_dontneed,
     fadvise_willneed as _qspill_fadvise_willneed,
+    record_io_health,
     release_shared_stripe_pool,
     sync_file_range_flush,
     sync_file_range_kick,
@@ -612,8 +614,15 @@ def create_contiguous_datasets_early_alloc(
             if existed_before:
                 try:
                     os.unlink(path_s)
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        raise OSError(
+                            exc.errno,
+                            f"SlabIO contig mode='w': could not unlink existing file {path_s!r} "
+                            f"before prestriping ({exc.strerror or exc}); refusing to reuse old inode.",
+                        ) from exc
             if eff_expected > 0:
                 try:
                     prestripe_new_file(path_s, expected_bytes=eff_expected)
@@ -1443,10 +1452,13 @@ def _write_nd_local_box(
     valid_cnt: tuple[int, ...],
     stripe_pool: ThreadPoolExecutor | None = None,
     stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
+    out_extents: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
     """Write an arbitrary N-D contiguous/strided hyperslab box from ``buf`` to disk.
 
     Returns ``(min_off, total_span_bytes)`` covering the written byte range.
+    When ``out_extents`` is provided, appends each exact written ``(lo, hi)`` byte run
+    so callers never collapse strided writes into a cross-rank bounding box.
     """
     ndim = len(ds_shape)
     buf_shape = tuple(int(s) for s in buf.shape)
@@ -1484,6 +1496,8 @@ def _write_nd_local_box(
             fd, src, base_off, run_bytes,
             stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
         )
+        if out_extents is not None and run_bytes > 0:
+            out_extents.append((base_off, base_off + run_bytes))
         return (base_off, run_bytes)
     last_end = base_off
     for idx in itertools.product(*(range(valid_cnt[d]) for d in range(contig_from))):
@@ -1498,6 +1512,8 @@ def _write_nd_local_box(
             stripe_pool=stripe_pool, stripe_bytes=stripe_bytes,
         )
         end = off + run_bytes
+        if out_extents is not None and run_bytes > 0:
+            out_extents.append((off, end))
         if end > last_end:
             last_end = end
     return (base_off, max(0, last_end - base_off))
@@ -1570,6 +1586,9 @@ class SlabPrefetcher(CollectiveIOGuard):
         self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in self._mesh.local_devices)
 
         self._mode: str = "fallback"  # "row3d" | "face4d" | "nd" | "fallback"
+        self._allow_contig: bool = bool(allow_contig)
+        self._size_skipped_contig: bool = False
+        self._fallback_recorded: bool = False
         self._row3d_pf: AsyncContiguousH5RowPrefetcher | None = None
         self._face4d_cfg: tuple | None = None
         self._face4d_bufs: list[tuple[object, np.ndarray]] | None = None
@@ -1601,6 +1620,9 @@ class SlabPrefetcher(CollectiveIOGuard):
                 require_committed=require_committed,
                 preprobed_info=preprobed_info,
             )
+            if self._mode == "fallback" and not self._size_skipped_contig:
+                self._fallback_recorded = True
+                record_io_health("contig_read_fallbacks")
 
     @property
     def _closed(self) -> bool:
@@ -1695,6 +1717,10 @@ class SlabPrefetcher(CollectiveIOGuard):
                 self._ds_dtype = ds_dtype
                 self._mode = "row3d"
                 return
+            if int(min_face_bytes) > 0:
+                one_q_bytes = float(mu_p * mu_p * int(ds_dtype.itemsize)) / float(max(1, int(self._mesh.size)))
+                if one_q_bytes <= float(min_face_bytes):
+                    self._size_skipped_contig = True
             return
 
         # Case 1b: 4D (K, B, S, mu) P(None, 'x', None, 'y') face-sharded tensor (e.g. psi_parent_y)
@@ -1724,9 +1750,9 @@ class SlabPrefetcher(CollectiveIOGuard):
                 and mu_p % py == 0
             ):
                 one_k_bytes = float(b_p * s_l * mu_p * int(ds_dtype.itemsize)) / float(world)
-                if (int(min_face_bytes) <= 0 or one_k_bytes > float(min_face_bytes)) and (
-                    agreed_avail is None or agreed_avail >= 1.5 * one_k_bytes
-                ):
+                if int(min_face_bytes) > 0 and one_k_bytes <= float(min_face_bytes):
+                    self._size_skipped_contig = True
+                elif agreed_avail is None or agreed_avail >= 1.5 * one_k_bytes:
                     b_loc, r_loc, dev_blocks = layout4
                     self._face4d_cfg = (b_loc, r_loc, dev_blocks, b_p, s_l, mu_l, mu_p)
                     self._info = info
@@ -2274,6 +2300,13 @@ class SlabPrefetcher(CollectiveIOGuard):
             )
 
         # Transparent SlabIO.read_slab fallback (chunked / compressed / tight RAM).
+        if (
+            getattr(self, "_allow_contig", False)
+            and not getattr(self, "_size_skipped_contig", False)
+            and not getattr(self, "_fallback_recorded", False)
+        ):
+            self._fallback_recorded = True
+            record_io_health("contig_read_fallbacks")
         req = self._fallback_reqs.pop(token.seq, token)
         spec_t = tuple(self._partition_spec) if self._partition_spec is not None else ()
         if (
@@ -2354,11 +2387,13 @@ class SlabPrefetcher(CollectiveIOGuard):
         self._face4d_scratch = None
 
 
-class SlabContigHandle:
+class SlabContigHandle(CollectiveIOGuard):
     """Rank-local contiguous N-D POSIX handle for zero-GPU-bounce NumPy block reads/writes.
 
     Owned and created exclusively by :meth:`file_io.slab_io.SlabIO.open_contig_local`.
-    Used by ``DiskPoleStore`` for zero-bounce strip scans and dirty-strip-only rewrites.
+    Inherits :class:`CollectiveIOGuard` for explicit trailing page-cache eviction /
+    ``dontneed`` hygiene, dirty-extent flushing before rank-0 ``fsync()``, and
+    deadlock-free collective ``agree_io_error`` on ``close()``.
     """
 
     def __init__(
@@ -2374,6 +2409,11 @@ class SlabContigHandle:
         self.mode = str(mode)
         self.mesh = mesh
         self._group = str(group or "").strip("/")
+        self._init_io_guard(
+            io_path=self.path,
+            io_stage_prefix="slab_io.contig_handle",
+            collective_close=True,
+        )
         self._infos: dict[str, tuple[int, tuple[int, ...], np.dtype, tuple[int, ...]]] = {}
         for name, info in dataset_infos.items():
             sh = tuple(int(s) for s in info["shape"])
@@ -2384,6 +2424,10 @@ class SlabContigHandle:
                 dt,
                 _nd_byte_strides(sh, int(dt.itemsize)),
             )
+        self._trailing_lock = threading.Lock()
+        self._unevicted_extents: list[tuple[int, int]] = []
+        self._unevicted_bytes: int = 0
+        self._unflushed_extents: list[tuple[int, int]] = []
         flags = os.O_RDONLY if self.mode == "r" else os.O_RDWR
         self._fd: int | None = _open_fd_agreed(
             self.path, flags, stage="slab_io.contig_handle_open",
@@ -2401,6 +2445,88 @@ class SlabContigHandle:
         cand = f"{self._group}/{clean}" if clean else self._group
         return cand if cand in self._infos else s
 
+    def _record_written_extent(self, fd: int, off: int, nbytes: int, *, evict: bool = True) -> None:
+        nb = int(nbytes)
+        if nb <= 0:
+            return
+        lo_i = int(off)
+        hi_i = lo_i + nb
+        sync_file_range_kick(fd, lo_i, nb)
+        do_evict = bool(evict) and _should_evict_page_cache()
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
+        evict_list: list[tuple[int, int]] = []
+        flush_only_list: list[tuple[int, int]] = []
+        with self._trailing_lock:
+            if not evict:
+                next_unflushed = _append_extent(self._unflushed_extents, lo_i, hi_i)
+                if len(next_unflushed) > _MAX_TRACKED_EXTENTS:
+                    cut_f = len(next_unflushed) - _MAX_TRACKED_EXTENTS + (_MAX_TRACKED_EXTENTS // 2)
+                    flush_only_list = next_unflushed[:cut_f]
+                    self._unflushed_extents = next_unflushed[cut_f:]
+                else:
+                    self._unflushed_extents = next_unflushed
+            else:
+                prev_extents = self._unevicted_extents
+                new_bytes = self._unevicted_bytes + nb
+                if do_evict and nb < cap:
+                    evict_list = prev_extents
+                    self._unevicted_extents = [(lo_i, hi_i)]
+                    self._unevicted_bytes = nb
+                    rem_unflushed = (
+                        [
+                            (u_lo, u_hi)
+                            for u_lo, u_hi in self._unflushed_extents
+                            if not any(e_lo <= u_lo and u_hi <= e_hi for e_lo, e_hi in evict_list)
+                        ]
+                        if evict_list else list(self._unflushed_extents)
+                    )
+                    next_unflushed = _append_extent(rem_unflushed, lo_i, hi_i)
+                elif do_evict or new_bytes >= cap:
+                    evict_list = _append_extent(prev_extents, lo_i, hi_i)
+                    self._unevicted_extents = []
+                    self._unevicted_bytes = 0
+                    next_unflushed = [
+                        (u_lo, u_hi)
+                        for u_lo, u_hi in self._unflushed_extents
+                        if not any(e_lo <= u_lo and u_hi <= e_hi for e_lo, e_hi in evict_list)
+                    ]
+                else:
+                    next_unevicted = _append_extent(prev_extents, lo_i, hi_i)
+                    if len(next_unevicted) > _MAX_TRACKED_EXTENTS:
+                        cut = len(next_unevicted) - _MAX_TRACKED_EXTENTS + (_MAX_TRACKED_EXTENTS // 2)
+                        evict_list = next_unevicted[:cut]
+                        self._unevicted_extents = next_unevicted[cut:]
+                        self._unevicted_bytes = sum(h - l for l, h in self._unevicted_extents)
+                    else:
+                        self._unevicted_extents = next_unevicted
+                        self._unevicted_bytes = new_bytes
+                    next_unflushed = _append_extent(self._unflushed_extents, lo_i, hi_i)
+                    if evict_list:
+                        next_unflushed = [
+                            (u_lo, u_hi)
+                            for u_lo, u_hi in next_unflushed
+                            if not any(e_lo <= u_lo and u_hi <= e_hi for e_lo, e_hi in evict_list)
+                        ]
+                if len(next_unflushed) > _MAX_TRACKED_EXTENTS:
+                    cut_f = len(next_unflushed) - _MAX_TRACKED_EXTENTS + (_MAX_TRACKED_EXTENTS // 2)
+                    flush_only_list = next_unflushed[:cut_f]
+                    self._unflushed_extents = next_unflushed[cut_f:]
+                else:
+                    self._unflushed_extents = next_unflushed
+        for ev_lo, ev_hi in evict_list:
+            if ev_hi > ev_lo:
+                evict_written_range(fd, ev_lo, ev_hi - ev_lo)
+        for fl_lo, fl_hi in flush_only_list:
+            if fl_hi > fl_lo:
+                sync_file_range_flush(fd, fl_lo, fl_hi - fl_lo)
+
+    def _record_written_extents(
+        self, fd: int, extents: Sequence[tuple[int, int]], *, evict: bool = True,
+    ) -> None:
+        for lo_i, hi_i in _coalesce_extents(list(extents)):
+            if hi_i > lo_i:
+                self._record_written_extent(fd, lo_i, hi_i - lo_i, evict=evict)
+
     def read_block(
         self,
         name: str,
@@ -2408,6 +2534,7 @@ class SlabContigHandle:
         shape: Sequence[int],
         *,
         stripe_pool: ThreadPoolExecutor | None = None,
+        dontneed: bool = False,
     ) -> np.ndarray:
         """Read a contiguous/strided N-D block at ``offset`` of ``shape`` as a C-contiguous ndarray."""
         if self._fd is None:
@@ -2431,10 +2558,13 @@ class SlabContigHandle:
             box_offset=off_t,
             valid_cnt=full_sh,
             stripe_pool=stripe_pool,
+            dontneed=bool(dontneed),
         )
         return out if len(req_sh) == ndim else out.reshape(req_sh)
 
-    def write_block(self, name: str, offset: Sequence[int], arr: np.ndarray) -> None:
+    def write_block(
+        self, name: str, offset: Sequence[int], arr: np.ndarray, *, evict: bool = True,
+    ) -> None:
         """Write a host NumPy array to ``name`` at ``offset`` via pure POSIX ``os.pwrite``."""
         if self._fd is None:
             raise RuntimeError("SlabContigHandle is closed")
@@ -2447,6 +2577,7 @@ class SlabContigHandle:
         if buf.ndim < ndim:
             buf = buf.reshape((1,) * (ndim - buf.ndim) + buf.shape)
         sh_t = tuple(int(s) for s in buf.shape)
+        written_extents: list[tuple[int, int]] = []
         _write_nd_local_box(
             self._fd,
             buf,
@@ -2456,13 +2587,38 @@ class SlabContigHandle:
             itemsize=int(dt.itemsize),
             box_offset=off_t,
             valid_cnt=sh_t,
+            out_extents=written_extents,
         )
+        if written_extents:
+            self._record_written_extents(self._fd, written_extents, evict=bool(evict))
+
+    def flush_writes(self, *, evict: bool = False) -> None:
+        """Flush all rank-local dirty extents to storage (and optionally evict page cache)."""
+        fd = self._fd
+        if fd is None or self.mode == "r":
+            return
+        do_evict = bool(evict or _should_evict_page_cache())
+        cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
+        with self._trailing_lock:
+            unevicted = list(self._unevicted_extents)
+            unflushed = list(self._unflushed_extents)
+            should_evict = bool(do_evict or self._unevicted_bytes >= cap)
+            self._unflushed_extents.clear()
+            if should_evict:
+                self._unevicted_extents.clear()
+                self._unevicted_bytes = 0
+        for lo_i, hi_i in _coalesce_extents(unflushed + (unevicted if should_evict else [])):
+            if hi_i > lo_i:
+                sync_file_range_flush(fd, lo_i, hi_i - lo_i)
+                if should_evict:
+                    _dispatch_fadvise_dontneed(fd, lo_i, hi_i - lo_i)
 
     def fsync(self) -> None:
         if self._fd is not None and self.mode != "r":
+            self.flush_writes(evict=False)
             os.fsync(self._fd)
 
-    def close(self) -> None:
+    def _release_io_resources(self) -> None:
         fd = self._fd
         self._fd = None
         if fd is not None:
@@ -2471,23 +2627,44 @@ class SlabContigHandle:
             except OSError:
                 pass
 
-    def __enter__(self) -> "SlabContigHandle":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        self.close()
-        return False
+    def close(
+        self,
+        *,
+        context_error: BaseException | None = None,
+        agree: bool | None = None,
+        suppress_error: bool = False,
+        stage: str = "close",
+    ) -> None:
+        if not self._io_closed and self.mode != "r":
+            if context_error is None and not suppress_error and self.current_io_error() is None:
+                try:
+                    self.flush_writes(evict=False)
+                except BaseException as exc:  # noqa: BLE001
+                    self.record_io_error(exc)
+            else:
+                with self._trailing_lock:
+                    self._unevicted_extents.clear()
+                    self._unevicted_bytes = 0
+                    self._unflushed_extents.clear()
+        super().close(
+            context_error=context_error,
+            agree=agree,
+            suppress_error=suppress_error,
+            stage=stage,
+        )
 
 
 _MAX_TRACKED_EXTENTS = 1024
+_COALESCE_MAX_GAP_BYTES = 4 << 20  # Never bridge disjoint gaps > 4 MiB across ranks/datasets
 
 
 def _coalesce_extents(
     extents: list[tuple[int, int]],
     *,
     max_extents: int = _MAX_TRACKED_EXTENTS,
+    max_gap_bytes: int = _COALESCE_MAX_GAP_BYTES,
 ) -> list[tuple[int, int]]:
-    """Merge overlapping/adjacent ``(lo, hi)`` byte extents (bounded to ``max_extents``)."""
+    """Merge overlapping/adjacent ``(lo, hi)`` byte extents without bridging gaps > ``max_gap_bytes``."""
     if not extents:
         return []
     ordered = sorted((int(lo), int(hi)) for lo, hi in extents if int(hi) > int(lo))
@@ -2501,11 +2678,16 @@ def _coalesce_extents(
                 merged[-1] = (prev_lo, hi)
         else:
             merged.append((lo, hi))
+    gap_lim = max(0, int(max_gap_bytes))
     while len(merged) > max_extents:
         best_idx = min(
             range(len(merged) - 1),
             key=lambda i: merged[i + 1][0] - merged[i][1],
         )
+        if (merged[best_idx + 1][0] - merged[best_idx][1]) > gap_lim:
+            # Never bridge wide disjoint gaps (e.g. across ranks or datasets);
+            # callers flush oldest extents instead of collapsing into a giant bounding box.
+            break
         merged[best_idx] = (merged[best_idx][0], merged[best_idx + 1][1])
         del merged[best_idx + 1]
     return merged
@@ -2671,6 +2853,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         do_evict = _should_evict_page_cache()
         cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
         evict_list: list[tuple[int, int]] = []
+        flush_only_list: list[tuple[int, int]] = []
         with self._trailing_lock:
             self._total_written_bytes += nb
             prev_extents = self._unevicted_extents
@@ -2692,12 +2875,39 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 self._unevicted_bytes = 0
                 self._unflushed_extents = []
             else:
-                self._unevicted_extents = _append_extent(prev_extents, lo_i, hi_i)
-                self._unevicted_bytes = new_bytes
-                self._unflushed_extents = _append_extent(self._unflushed_extents, lo_i, hi_i)
+                next_unevicted = _append_extent(prev_extents, lo_i, hi_i)
+                if len(next_unevicted) > _MAX_TRACKED_EXTENTS:
+                    # Flush/evict oldest disjoint extents rather than bridging > 4 MiB gaps.
+                    cut = len(next_unevicted) - _MAX_TRACKED_EXTENTS + (_MAX_TRACKED_EXTENTS // 2)
+                    evict_list = next_unevicted[:cut]
+                    self._unevicted_extents = next_unevicted[cut:]
+                    self._unevicted_bytes = sum(h - l for l, h in self._unevicted_extents)
+                else:
+                    self._unevicted_extents = next_unevicted
+                    self._unevicted_bytes = new_bytes
+                evict_set = set(evict_list)
+                next_unflushed = [
+                    e for e in _append_extent(self._unflushed_extents, lo_i, hi_i)
+                    if e not in evict_set
+                ]
+                if len(next_unflushed) > _MAX_TRACKED_EXTENTS:
+                    cut_f = len(next_unflushed) - _MAX_TRACKED_EXTENTS + (_MAX_TRACKED_EXTENTS // 2)
+                    flush_only_list = next_unflushed[:cut_f]
+                    self._unflushed_extents = next_unflushed[cut_f:]
+                else:
+                    self._unflushed_extents = next_unflushed
         for ev_lo, ev_hi in evict_list:
             if ev_hi > ev_lo:
                 evict_written_range(fd, ev_lo, ev_hi - ev_lo)
+        for fl_lo, fl_hi in flush_only_list:
+            if fl_hi > fl_lo:
+                sync_file_range_flush(fd, fl_lo, fl_hi - fl_lo)
+
+    def _trailing_evict_extents(self, fd: int, extents: Sequence[tuple[int, int]]) -> None:
+        """Apply trailing eviction per disjoint coalesced extent (never cross-rank bounding box)."""
+        for lo_i, hi_i in _coalesce_extents(list(extents)):
+            if hi_i > lo_i:
+                self._trailing_evict_range(fd, lo_i, hi_i - lo_i)
 
     def _flush_trailing_eviction(self, *, flush_dirty_for_commit: bool = False) -> None:
         fd = self._fd
@@ -2953,8 +3163,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 fd = self._fd
                 if fd is None:
                     raise RuntimeError("SlabIO contig writer is closed")
-                lo = None
-                hi = 0
+                written_extents: list[tuple[int, int]] = []
                 for _, row_start, n_valid, buf in bufs:
                     if n_valid <= 0:
                         continue
@@ -2968,10 +3177,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                         stripe_pool=self._stripe_pool,
                         stripe_bytes=self._stripe_bytes,
                     )
-                    lo = off if lo is None else min(lo, off)
-                    hi = max(hi, off + nb)
-                if lo is not None and hi > lo:
-                    self._trailing_evict_range(fd, lo, hi - lo)
+                    written_extents.append((off, off + nb))
+                if written_extents:
+                    self._trailing_evict_extents(fd, written_extents)
 
             self._pending_fut = self._lane.submit(_do_pwrite)
             if not overlap:
@@ -3116,8 +3324,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                         fd = self._fd
                         if fd is None:
                             raise RuntimeError("SlabIO contig writer is closed")
-                        lo = None
-                        hi = 0
+                        written_extents: list[tuple[int, int]] = []
                         for _, glob_b0, n_valid, buf in bufs:
                             if n_valid <= 0:
                                 continue
@@ -3131,10 +3338,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                                 stripe_pool=self._stripe_pool,
                                 stripe_bytes=self._stripe_bytes,
                             )
-                            lo = off if lo is None else min(lo, off)
-                            hi = max(hi, off + nb)
-                        if lo is not None and hi > lo:
-                            self._trailing_evict_range(fd, lo, hi - lo)
+                            written_extents.append((off, off + nb))
+                        if written_extents:
+                            self._trailing_evict_extents(fd, written_extents)
 
                     self._pending_fut = self._lane.submit(_do_pwrite_4d)
                     if on_host_buffer is not None:
@@ -3211,10 +3417,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 fd = self._fd
                 if fd is None:
                     raise RuntimeError("SlabIO contig writer is closed")
-                lo = None
-                hi = 0
+                written_extents: list[tuple[int, int]] = []
                 for host_arr, box_off, vcnt in items_snap:
-                    r_lo, r_nb = _write_nd_local_box(
+                    _write_nd_local_box(
                         fd,
                         host_arr,
                         file_offset=file_off,
@@ -3225,12 +3430,10 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                         valid_cnt=vcnt,
                         stripe_pool=self._stripe_pool,
                         stripe_bytes=self._stripe_bytes,
+                        out_extents=written_extents,
                     )
-                    if r_nb > 0:
-                        lo = r_lo if lo is None else min(lo, r_lo)
-                        hi = max(hi, r_lo + r_nb)
-                if lo is not None and hi > lo:
-                    self._trailing_evict_range(fd, lo, hi - lo)
+                if written_extents:
+                    self._trailing_evict_extents(fd, written_extents)
 
             self._pending_fut = self._lane.submit(_do_pwrite)
             if drain_now:
@@ -3325,10 +3528,9 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
             fd = self._fd
             if fd is None:
                 raise RuntimeError("SlabIO contig writer is closed")
-            lo = None
-            hi = 0
+            written_extents: list[tuple[int, int]] = []
             for file_off, ds_sh, strides, itemsize, off_t, buf in work:
-                r_lo, r_nb = _write_nd_local_box(
+                _write_nd_local_box(
                     fd,
                     buf,
                     file_offset=file_off,
@@ -3339,12 +3541,10 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                     valid_cnt=tuple(int(s) for s in buf.shape),
                     stripe_pool=self._stripe_pool,
                     stripe_bytes=self._stripe_bytes,
+                    out_extents=written_extents,
                 )
-                if r_nb > 0:
-                    lo = r_lo if lo is None else min(lo, r_lo)
-                    hi = max(hi, r_lo + r_nb)
-            if lo is not None and hi > lo:
-                self._trailing_evict_range(fd, lo, hi - lo)
+            if written_extents:
+                self._trailing_evict_extents(fd, written_extents)
 
         self._pending_fut = self._lane.submit(_do_batch)
         if not overlap:

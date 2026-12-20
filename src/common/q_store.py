@@ -562,8 +562,7 @@ class _SpillQStoreBase(QStoreBase):
                 if (not callable(has_valid)) or has_valid(q_idx):
                     dst_slot = self.get_host(q_idx, agree=agree)
                 else:
-                    if agree and getattr(self._spill, "worker_err", None) is not None:
-                        self.check_errors(agree=True, stage="q_disk_spill.read")
+                    self.check_errors(agree=agree, stage="q_disk_spill.read")
                     dst_slot = {}
                 out_slot: dict[Any, np.ndarray] = {}
                 for dev, src_buf in src_slot.items():

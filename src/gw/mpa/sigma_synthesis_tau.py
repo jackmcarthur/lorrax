@@ -608,27 +608,40 @@ def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, s
                         cs=cs_arg, S_nu=snu_arg, layout=w_layout,
                         weights_fn=weights_fn, active_range=True, orientation=orientation)
                 else:
-                    def _chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges,
-                               w_gemm=w_gemm, cs_arg=cs_arg, snu_arg=snu_arg):
-                        selected = jnp.clip(ranges - j * width_k, 0, width_k)
+                    # Compact active chunk indices and iterate with dynamic-bound fori_loop(0, n_active)
+                    # (lowers directly to XLA while_loop with zero lax.cond carrying acc -> 100% aliasing).
+                    chunk_ids = jnp.arange(n_chunks_k, dtype=jnp.int32)
+                    sel_all = jnp.clip(
+                        ranges[None, :, :] - chunk_ids[:, None, None] * jnp.int32(width_k),
+                        0, width_k,
+                    )
+                    chunk_active = jnp.any(sel_all[:, :, 1] > sel_all[:, :, 0], axis=1)
+                    n_active = jnp.sum(chunk_active).astype(jnp.int32)
+                    active_order = jnp.nonzero(
+                        chunk_active, size=n_chunks_k, fill_value=0,
+                    )[0].astype(jnp.int32)
 
-                        def _add(acc):
-                            faces, poles_j = jax.lax.optimization_barrier((
-                                tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
-                                      for f in factors),
-                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
-                            p_plus, p_part = synthesize_tangential_slab(
-                                *faces, poles_j, selected, e_ref_b, t_node,
-                                mesh_xy=mesh_xy, gemm=w_gemm, rs=rs_s, S_mu=S_rows,
-                                cs=cs_arg, S_nu=snu_arg, layout=w_layout,
-                                weights_fn=weights_fn, active_range=True, orientation=orientation)
-                            return acc[0] + p_plus, acc[1] + p_part
-                        return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
-                                            _add, lambda a: a, acc)
+                    def _chunk_step(idx, acc, factors=factors, poles2=poles2, sel_all=sel_all,
+                                    active_order=active_order, w_gemm=w_gemm,
+                                    cs_arg=cs_arg, snu_arg=snu_arg):
+                        j = jax.lax.dynamic_index_in_dim(active_order, idx, 0, keepdims=False)
+                        selected = jax.lax.dynamic_index_in_dim(sel_all, j, 0, keepdims=False)
+                        faces, poles_j, sel_j = jax.lax.optimization_barrier((
+                            tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
+                                  for f in factors),
+                            jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
+                            selected))
+                        p_plus, p_part = synthesize_tangential_slab(
+                            *faces, poles_j, sel_j, e_ref_b, t_node,
+                            mesh_xy=mesh_xy, gemm=w_gemm, rs=rs_s, S_mu=S_rows,
+                            cs=cs_arg, S_nu=snu_arg, layout=w_layout,
+                            weights_fn=weights_fn, active_range=True, orientation=orientation)
+                        return acc[0] + p_plus, acc[1] + p_part
 
                     raw_plus, raw_part = jax.lax.fori_loop(
-                        0, n_chunks_k, _chunk,
-                        (_zeros(mesh_xy, (pad_count, px * S_rows, n_right_global))(),) * 2)
+                        jnp.int32(0), n_active, _chunk_step,
+                        (_zeros(mesh_xy, (pad_count, px * S_rows, n_right_global))(),) * 2,
+                    )
                 if orientation == "pair" or getattr(slab_realize, "is_identity", False):
                     part = slab_realize(raw_plus, raw_part, rs_s, rlo_s, rhi_s, cs_s, clo_s, chi_s, rr_lg)
                 else:

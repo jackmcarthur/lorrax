@@ -613,7 +613,8 @@ def face_round_check_program(mesh, ordered, eigh_plan, room=None, *, held_omitte
     eigh_fn = None if eigh_plan is None else eigh_plan.batched
     return face_program(partial(_round_check_equations, matmul=face_matmul(mesh),
                                 eigh=eigh_fn, gates=gates, ordered=ordered,
-                                held_omitted=bool(held_omitted), mesh=mesh),
+                                held_omitted=bool(held_omitted), mesh=mesh,
+                                include_uncertified=True),
                         mesh, outputs='scalars')
 
 
@@ -633,17 +634,18 @@ def face_passivity_program(mesh, ordered):
         "passivity_min": rep,
         "passivity_max": rep,
         "passivity_antihermitian_relative": rep,
+        "passivity_uncertified": rep,
     }
 
     def _run(check_model, inverse_coulomb_sqrt, eta_ry):
         if ordered:
             return signed_tangential_passivity(
                 check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
-                gates=gates, mesh=mesh,
+                gates=gates, mesh=mesh, include_uncertified=True,
             )
         return tangential_passivity(
             check_model, inverse_coulomb_sqrt, eta_ry=eta_ry,
-            gates=gates, mesh=mesh,
+            gates=gates, mesh=mesh, include_uncertified=True,
         )
 
     return jax.jit(_run, out_shardings=out_sh)

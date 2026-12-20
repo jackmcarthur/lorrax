@@ -35,7 +35,6 @@ import mmap
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -63,6 +62,7 @@ from ._rank_local_scratch import (
     CollectiveIOGuard,
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
+    _cached_lfs_quota_room,
     _dev_of_path,
     _should_evict_page_cache,
     acquire_shared_stripe_pool,
@@ -140,9 +140,6 @@ def _record_run(mesh, shape, rows, padded16):
 
 
 _COMPILED: dict = {}
-_LFS_QUOTA_LOCK = threading.Lock()
-_LFS_QUOTA_CACHE: dict[tuple[int, int], tuple[float, int | None]] = {}
-_LFS_QUOTA_TTL_S = 30.0
 
 
 def remove_stale_streamed_banks(paths):
@@ -207,31 +204,6 @@ def _existing(directory):
     while not path.exists() and path != path.parent:
         path = path.parent
     return path
-
-
-def _cached_lfs_quota_room(directory, fs_id: int) -> int | None:
-    """Return cached Lustre user quota room in bytes per ``(fs_id, uid)`` (TTL 30 s)."""
-    uid = int(os.getuid()) if hasattr(os, "getuid") else 0
-    key = (int(fs_id), uid)
-    now = time.monotonic()
-    with _LFS_QUOTA_LOCK:
-        cached = _LFS_QUOTA_CACHE.get(key)
-        if cached is not None and (now - cached[0]) < _LFS_QUOTA_TTL_S:
-            return cached[1]
-    room: int | None = None
-    try:
-        fields = subprocess.run(
-            ["lfs", "quota", "-q", "-u", str(uid), str(directory)],
-            capture_output=True, text=True, timeout=60,
-        ).stdout.split()
-        used, soft, hard = (1024 * int(v.rstrip("*")) for v in fields[1:4])
-        if soft or hard:
-            room = int((hard or soft) - used)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        room = None
-    with _LFS_QUOTA_LOCK:
-        _LFS_QUOTA_CACHE[key] = (now, room)
-    return room
 
 
 def _free_bytes(directory):
@@ -622,8 +594,9 @@ class StreamedBank(CollectiveIOGuard):
                 contig_runs.append((outputs[i][0], outputs[i][1], j - i))
                 i = j
 
+        wrote_ok = self.current_io_error() is None
         try:
-            if self.current_io_error() is None and raw_bytes > 0 and outputs:
+            if wrote_ok and raw_bytes > 0 and outputs:
                 cap = int(_HOST_DIRECT_CAP_BYTES)
                 strip_cap = min(64 << 20, cap)
                 for shard in carry.addressable_shards:
@@ -710,14 +683,16 @@ class StreamedBank(CollectiveIOGuard):
                                 off = o * self.S + start_p
                                 store.view[off + raw_bytes : off + rec_bytes] = 0
         except (OSError, MemoryError) as exc:
+            wrote_ok = False
             self.record_io_error(exc)
 
-        digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
-        for d in self.devices:
-            for row, o in outputs:
-                self.digests[d][o, p] = digests[d][row]
-        for _, o in outputs:
-            self.written[o, p] = True
+        if wrote_ok and self.current_io_error() is None:
+            digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+            for d in self.devices:
+                for row, o in outputs:
+                    self.digests[d][o, p] = digests[d][row]
+            for _, o in outputs:
+                self.written[o, p] = True
 
     def _pieces(self, p, carry, outputs):
         """``[(compiled, row, o, a), ...]``: every piece of segment ``p`` and its program."""
@@ -764,6 +739,7 @@ class StreamedBank(CollectiveIOGuard):
 
     def _stage_and_submit_segment(self, p, carry, digest, outputs, work) -> None:
         """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
+        stage_ok = self.current_io_error() is None
         try:
             max_inflight = max(1, min(int(PIECES_IN_FLIGHT), int(self._io_threads)))
             for program, row, o, a in work:
@@ -804,6 +780,7 @@ class StreamedBank(CollectiveIOGuard):
                         self._write_bufs.append(buf)
                     self.record_io_error(exc)
                     stage_failed = True
+                    stage_ok = False
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
@@ -818,18 +795,20 @@ class StreamedBank(CollectiveIOGuard):
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
                     self.record_io_error(exc)
+                    stage_ok = False
                     continue
                 except BaseException:
                     for buf in held_mmaps:
                         self._write_bufs.append(buf)
                     raise
                 self._inflight.append((fut, held_mmaps))
-            digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
-            for d in self.devices:
-                for row, o in outputs:
-                    self.digests[d][o, p] = digests[d][row]
-            for _, o in outputs:
-                self.written[o, p] = True
+            if stage_ok and self.current_io_error() is None:
+                digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+                for d in self.devices:
+                    for row, o in outputs:
+                        self.digests[d][o, p] = digests[d][row]
+                for _, o in outputs:
+                    self.written[o, p] = True
         except BaseException:
             # Drain all already-submitted bank-io futures before unwinding so no
             # worker touches stores or pooled mmaps concurrently with teardown.

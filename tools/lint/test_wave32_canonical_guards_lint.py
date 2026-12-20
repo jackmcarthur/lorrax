@@ -436,7 +436,23 @@ _ROOM_SOURCE_CALLS = frozenset({
 })
 
 
+def _kw_value(node: ast.Call, name: str) -> ast.expr | None:
+    for kw in node.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _is_unsnapped_room_cap_call(node: ast.Call) -> bool:
+    if _call_name(node) != "room_cap_bytes":
+        return False
+    snap_kw = _kw_value(node, "snap")
+    return isinstance(snap_kw, ast.Constant) and snap_kw.value is False
+
+
 def _is_room_sanitizer_call(node: ast.Call) -> bool:
+    if _is_unsnapped_room_cap_call(node):
+        return False
     cn = _call_name(node)
     return cn in _ROOM_SANITIZERS or cn.startswith("_quantize_") or cn.startswith("_bucket_")
 
@@ -491,9 +507,16 @@ def _is_direct_room_source(node: ast.AST, sanitized: set[str]) -> bool:
         if cn in _ROOM_SOURCE_CALLS:
             return True
         if cn == "room":
-            for kw in node.keywords:
-                if kw.arg == "bucketed" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                    return True
+            bkw = _kw_value(node, "bucketed")
+            if isinstance(bkw, ast.Constant) and bkw.value is False:
+                return True
+        if cn == "room_or_none":
+            # room_or_none() defaults to bucketed=False; only explicit bucketed=True is quantized.
+            bkw = _kw_value(node, "bucketed")
+            if bkw is None or (isinstance(bkw, ast.Constant) and bkw.value is False):
+                return True
+        if _is_unsnapped_room_cap_call(node):
+            return True
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
         if (
             (_is_float_fraction_literal(node.left) and _expr_references_live_room(node.right, sanitized))
@@ -1958,7 +1981,6 @@ _RANK_LOCAL_GATE_NAMES = frozenset({
 
 _APPROVED_THREAD_POOL_FILES = frozenset({
     "src/file_io/_rank_local_scratch.py",
-    "src/common/collectives.py",
     "src/common/host_spill.py",
     "src/gw/minimax_screening.py",
     "src/common/jax_compile_cache.py",
@@ -2285,9 +2307,12 @@ def test_rule_10j_slab_contig_handle_raw_open() -> None:
 
 def test_rule_10l_async_io_collective_guards() -> None:
     violations: list[str] = []
+    files_with_tpe: set[str] = set()
     for path in _repo_sources(ROOT):
         rel = path.relative_to(ROOT).as_posix()
         txt, tr = _load_source_and_tree(path, rel)
+        if any(isinstance(n, ast.Call) and _call_name(n) == "ThreadPoolExecutor" for n in ast.walk(tr)):
+            files_with_tpe.add(rel)
         for ln, fn, msg in scan_asymmetric_context_exit(txt, rel, _tree=tr):
             violations.append(f"[10L-a] {rel}:{ln} ({fn}): {msg}")
         for ln, fn, msg in scan_rank_local_io_error_gating(txt, rel, _tree=tr):
@@ -2296,6 +2321,11 @@ def test_rule_10l_async_io_collective_guards() -> None:
             violations.append(f"[10L-c] {rel}:{ln}: {msg}")
         for ln, msg in scan_rank_local_scratch_explicit_dir(txt, rel, _tree=tr):
             violations.append(f"[10L-d] {rel}:{ln}: {msg}")
+    stale_approved = sorted(_APPROVED_THREAD_POOL_FILES - files_with_tpe)
+    assert not stale_approved, (
+        "GATE wave34-10l-async-io-collective-guards: stale _APPROVED_THREAD_POOL_FILES "
+        f"entries no longer instantiate ThreadPoolExecutor(: {stale_approved}; prune them."
+    )
     assert not violations, (
         "GATE wave34-10l-async-io-collective-guards: repo-wide collective async-I/O violation ["
         + " | ".join(violations[:12]) + "]"
@@ -2535,9 +2565,18 @@ def test_control_rule_10b2_unbucketed_room_cache_keys() -> None:
         "def bad_caller_shared(x):\n"
         "    r = shared_device_room('stage')\n"
         "    return _prog(x.shape, r)(x)\n"
+        "def bad_caller_room_or_none_default(x):\n"
+        "    r = memory.room_or_none()\n"
+        "    return _prog(x.shape, r)(x)\n"
+        "def bad_caller_room_or_none_false(x):\n"
+        "    r = memory.room_or_none(bucketed=False)\n"
+        "    return _prog(x.shape, r)(x)\n"
+        "def bad_caller_room_cap_unsnapped(x):\n"
+        "    c = memory.room_cap_bytes(0.25, snap=False)\n"
+        "    return _prog(x.shape, c)(x)\n"
     )
     hits = scan_unbucketed_room_in_cache_keys(bad, "src/gw/example.py")
-    assert [ln for ln, _, _ in hits] == [8, 11, 12, 15], hits
+    assert [ln for ln, _, _ in hits] == [8, 11, 12, 15, 18, 21, 24], hits
 
     good = (
         "from functools import lru_cache\n"
@@ -2548,6 +2587,8 @@ def test_control_rule_10b2_unbucketed_room_cache_keys() -> None:
         "def good_caller(x):\n"
         "    r = memory.room(bucketed=False)\n"
         "    c1 = room_cap_bytes(0.25, room_bytes=r)\n"
+        "    rb = memory.room_or_none(bucketed=True)\n"
+        "    _prog(x.shape, rb)(x)\n"
         "    c2 = bucket(int(0.25 * r))\n"
         "    c3 = 1 << (r.bit_length() - 1)\n"
         "    c4 = static_cap_bytes(0.03)\n"
@@ -3038,7 +3079,8 @@ def test_control_rule_10l_async_io_collective_guards() -> None:
     hits_c = scan_adhoc_thread_pool_executors(bad_pool, "src/gw/ppm_sigma.py")
     assert [ln for ln, _ in hits_c] == [3], hits_c
     assert scan_adhoc_thread_pool_executors(bad_pool, "src/file_io/_rank_local_scratch.py") == []
-    assert scan_adhoc_thread_pool_executors(bad_pool, "src/common/collectives.py") == []
+    assert scan_adhoc_thread_pool_executors(bad_pool, "src/common/host_spill.py") == []
+    assert [ln for ln, _ in scan_adhoc_thread_pool_executors(bad_pool, "src/common/collectives.py")] == [3]
 
     # 10L-d: RankLocalScratchFile requires explicit scratch_dir= or explicit_path=
     bad_sdir = (

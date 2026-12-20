@@ -225,14 +225,19 @@ def _contig_io_threads(world: int | None = None) -> int:
     ``P <= 64 -> 4``, ``P == 128 -> 2``, ``P >= 256 -> 1`` (so ``P = 576`` issues
     576 streams instead of 2,304 concurrent preads fighting one WFN.h5 inode).
     """
-    if world is None:
-        try:
-            w = max(1, int(jax.process_count()))
-        except Exception:
-            w = 1
-    else:
-        w = max(1, int(world))
-    return max(1, min(_CONTIG_DEFAULT_IO_THREADS, 256 // w))
+    try:
+        from file_io._rank_local_scratch import capped_stripe_workers
+
+        return capped_stripe_workers(_CONTIG_DEFAULT_IO_THREADS, n_ranks=world)
+    except ImportError:
+        if world is None:
+            try:
+                w = max(1, int(jax.process_count()))
+            except (RuntimeError, ValueError, TypeError):
+                w = 1
+        else:
+            w = max(1, int(world))
+        return max(1, min(_CONTIG_DEFAULT_IO_THREADS, 256 // w))
 
 
 def _advise_wfn_dontneed(handle, file_offset: int, byte_len: int) -> None:
@@ -468,27 +473,33 @@ def _contig_read_plan_worker(
                 io_threads=n_thr,
             )
     elif use_pool:
-        from file_io._rank_local_scratch import _get_shared_stripe_pool
+        from file_io._rank_local_scratch import (
+            acquire_shared_stripe_pool,
+            release_shared_stripe_pool,
+        )
 
-        shared_pool = _get_shared_stripe_pool()
-        for key in unique_keys:
-            b_rank_lo, n_real, local_nb = key
-            built[key] = _contig_fill_local_band_slab(
-                handle,
-                b_rank_lo=b_rank_lo,
-                n_real=n_real,
-                local_nb=local_nb,
-                ns=ns,
-                ngkmax=ngkmax,
-                ngktot=ngktot,
-                kpt_starts=kpt_starts,
-                ngk_arr=ngk_arr,
-                ibz_unique_sorted=ibz_unique_sorted,
-                position_in_reads=position_in_reads,
-                unfold_mode=unfold_mode,
-                stripe_pool=shared_pool,
-                io_threads=n_thr,
-            )
+        shared_pool = acquire_shared_stripe_pool()
+        try:
+            for key in unique_keys:
+                b_rank_lo, n_real, local_nb = key
+                built[key] = _contig_fill_local_band_slab(
+                    handle,
+                    b_rank_lo=b_rank_lo,
+                    n_real=n_real,
+                    local_nb=local_nb,
+                    ns=ns,
+                    ngkmax=ngkmax,
+                    ngktot=ngktot,
+                    kpt_starts=kpt_starts,
+                    ngk_arr=ngk_arr,
+                    ibz_unique_sorted=ibz_unique_sorted,
+                    position_in_reads=position_in_reads,
+                    unfold_mode=unfold_mode,
+                    stripe_pool=shared_pool,
+                    io_threads=n_thr,
+                )
+        finally:
+            release_shared_stripe_pool()
     else:
         for key in unique_keys:
             b_rank_lo, n_real, local_nb = key
@@ -1174,13 +1185,20 @@ class WfnLoader:
             self._shutdown_contig_io_pool(wait=False)
         except BaseException as exc:
             first_err = exc
-        for h in (handle, contig):
-            if h is not None:
-                try:
-                    h.close()
-                except BaseException as exc:
-                    if first_err is None:
-                        first_err = exc
+        if handle is not None:
+            try:
+                handle.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if contig is not None:
+            try:
+                contig.close(agree=False, suppress_error=True)
+            except TypeError:
+                contig.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
         if first_err is not None:
             raise first_err
 

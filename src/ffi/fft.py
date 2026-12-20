@@ -1344,7 +1344,7 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
 
 
 _DIST_INFO_INDEX: dict[tuple[str, ...], dict[str, str]] = {}
-_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...] | int], str | None] = {}
+_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...]], str | None] = {}
 
 
 def _canonical_dist_name(name: str) -> str:
@@ -1409,7 +1409,8 @@ def _read_dist_info_version(dist_info_dir: str) -> str | None:
 def _pkg_version_cached(name: str) -> str | None:
     """Memoized wheel version lookup without repeated CFS ``importlib.metadata`` miss storms."""
     import sys
-    # Honour explicit test monkeypatches on importlib.metadata.version transparently.
+    # Honour explicit test monkeypatches on importlib.metadata.version transparently
+    # without caching by raw id(ver_fn) (zero CFS overhead on test stubs).
     md = sys.modules.get("importlib.metadata")
     if md is not None:
         ver_fn = getattr(md, "version", None)
@@ -1417,17 +1418,10 @@ def _pkg_version_cached(name: str) -> str | None:
             getattr(ver_fn, "__module__", "") != "importlib.metadata"
             or getattr(ver_fn, "__qualname__", "") != "version"
         ):
-            key = (name, id(ver_fn))
-            if key in _PKG_VERSION_CACHE:
-                return _PKG_VERSION_CACHE[key]
             try:
-                ver = ver_fn(name)
+                return ver_fn(name)
             except Exception:                                     # noqa: BLE001
-                ver = None
-            if len(_PKG_VERSION_CACHE) >= 32:
-                _PKG_VERSION_CACHE.clear()
-            _PKG_VERSION_CACHE[key] = ver
-            return ver
+                return None
 
     paths = tuple(sys.path)
     key = (name, paths)
@@ -4313,14 +4307,51 @@ def make_kfft_klead_unfold(mesh: Mesh, kgrid, tables, *, norm: str | None = "ort
     return fn
 
 
-def chi_unfold_scratch_bytes(kgrid, ns: int, tile_bytes: int, optin: int | None = None) -> int:
-    """Per-rank runtime scratch bytes for CUDA mode 11 (0 on single arm)."""
+def chi_unfold_scratch_bytes(
+    kgrid,
+    ns: int,
+    tile_bytes: int,
+    optin: int | None = None,
+    *,
+    pairs: int | None = None,
+    n_parent: int = 1,
+    q_store: bool = False,
+) -> int:
+    """Per-rank runtime scratch bytes for CUDA mode 11 (0 on single arm).
+
+    Matches ``KleadChiUnfoldImpl`` / ``KleadChiUnfoldQ`` in
+    ``kconv_mathdx_cuda_ffi.cc``: when the single-arm SMEM kernel fits,
+    runtime scratch is 0; otherwise ``KleadChiUnfold`` (``q_store=False``)
+    allocates up to ``min(tile_bytes, 1 GiB)`` (or ``chunk * per_pair``
+    when ``pairs`` is given), whereas ``KleadChiUnfoldQ`` (``q_store=True``)
+    allocates ``chunk * per_pair`` with ``per_pair = nk * (2*ns^2 + 1) * 16``
+    and ``chunk = max(1, min(pairs, (1 << 30) // per_pair))`` (up to 1 GiB).
+    """
     nx, ny, nz = (int(v) for v in kgrid)
     have = _optin_smem_bytes() if optin is None else int(optin)
-    grp = 2 * int(ns) * int(ns)
-    if have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) <= have:
+    ns_i = int(ns)
+    grp = 2 * ns_i * ns_i
+    q_stat = (
+        (((2 * ny * nz + 15) // 16) * 16 + ((2 * nz + 15) // 16) * 16 + 16)
+        if q_store else 0
+    )
+    if have is not None and grp * (((nx * ny * (nz | 1)) | 1) * 16) + q_stat <= have:
         return 0
-    return max(nx * ny * nz * grp * 16, min(int(tile_bytes), 1 << 30))
+    nk = nx * ny * nz
+    per_pair = nk * (grp + (1 if q_store else 0)) * 16
+    cap = 1 << 30
+    if pairs is not None:
+        p_i = max(1, int(pairs))
+        eff = cap if q_store else max(0, min(int(tile_bytes), cap))
+        chunk = max(1, min(p_i, eff // per_pair))
+        return chunk * per_pair
+    if q_store:
+        if int(tile_bytes) <= 1:
+            return per_pair
+        pairs_upper = max(1, int(tile_bytes) // (16 * max(1, int(n_parent)) * ns_i * ns_i))
+        chunk = max(1, min(pairs_upper, cap // per_pair))
+        return chunk * per_pair
+    return max(per_pair, min(int(tile_bytes), cap))
 
 
 def klead_unfold_scratch_bytes(kgrid, ns: int, pairs: int, optin: int | None = None,
@@ -4387,7 +4418,7 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
     if backend == "mathdx":
         _require_target(cuda_target, "CUDA")
         native_target, is_rocm = cuda_target, False
-        use_kf = (not is_vertex) and ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1) == 0
+        use_kf = (not is_vertex) and ns <= 2 and chi_unfold_scratch_bytes(kg, ns, 1, q_store=q_store) == 0
     else:
         native_target = rocm_kbox_target(mesh, kg, rocm_factory, ns)
         is_rocm, use_kf = native_target is not None, False
@@ -4420,8 +4451,12 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
             apply_q = _apply_q
 
         def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
-            scratch_fn = kdft_kbox_chi_scratch_bytes if is_rocm else chi_unfold_scratch_bytes
-            budget = int(scratch_bytes) if scratch_bytes is not None else scratch_fn(kg, ns, int(gv.size) * 16)
+            if scratch_bytes is not None:
+                budget = int(scratch_bytes)
+            elif is_rocm:
+                budget = kdft_kbox_chi_scratch_bytes(kg, ns, int(gv.size) * 16)
+            else:
+                budget = chi_unfold_scratch_bytes(kg, ns, int(gv.size) * 16, q_store=False)
             base_args = (flat(gv), flat(gvt), flat(gc), flat(gct),
                          t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin)
             attrs = _kgrid_attrs(kg, si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),

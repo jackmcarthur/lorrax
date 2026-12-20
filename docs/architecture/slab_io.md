@@ -30,18 +30,24 @@ Related: [decisions](decisions.md), [ffi_layout](ffi_layout.md), [env_vars](../r
    `_UNEVICTED_DIRTY_CAP_BYTES = 256 MiB`; `StreamedBank` write concurrency
    `max_inflight = min(PIECES_IN_FLIGHT, _io_threads)` with `_io_threads` throttled by Law 4).
    `common.q_sweep.writer_d2h_done_on_submit` reports when GPU operands may be freed on submit.
-3. **Explicit drain fence & sticky cross-rank error consensus.** Drain pending lanes before
+3. **Explicit drain fence, drain-before-release & sticky cross-rank error consensus.** Drain pending lanes before
    read-after-write, `close()`, or direct h5py access (`quiesce_pending_io()`, `sync_writes()`).
-   Collective closes and scratch lifecycles end in `CollectiveIOGuard` / `agree_io_error` over the
-   host KV store so a 1-rank failure never hangs peers (`GATE io_global_commit`).
-4. **Page-cache & Lustre OST/MDS governance.** Host dirty pressure stays within the Law-2 cap:
-   `RankLocalScratchFile` uses pressure-gated 2-slot `sync_file_range` + `POSIX_FADV_DONTNEED`
+   Collective closes and scratch lifecycles inherit `CollectiveIOGuard`, whose idempotent `close()`
+   strictly executes `_drain_io_workers()` inside `try/finally` **before** `_release_io_resources()`
+   closes fds or unmaps buffers, then runs unconditional symmetric `agree_io_error` over the host
+   KV store so a 1-rank failure never hangs peers (`GATE io_global_commit`).
+4. **Page-cache, worker-pool & Lustre OST/MDS governance.** Host dirty pressure stays within the Law-2 cap:
+   `RankLocalScratchFile` uses pressure-gated 2-slot `sync_file_range` (`sync_file_range_flush`
+   checks `rc == 0`, raises `OSError` on real writeback errors such as `ENOSPC`/`EDQUOT`/`EIO`,
+   and falls back to `fdatasync`/`fsync` only when `sync_file_range` is unavailable or unsupported
+   (`ENOSYS`/`EOPNOTSUPP`/`EINVAL`)) + `POSIX_FADV_DONTNEED`
    (`"auto"` keeps cache hot while `MemAvailable > max(16 GiB, 0.25·MemTotal)`) and
-   `WILLNEED <= 512 MiB`; scratch and `StreamedBank` share `_PROMISED_BY_DEV` + Lustre quota probe
-   (30 s TTL). Rank-local OST striping (`rank_local_stripe_policy`) and contiguous prefetch / I/O
-   worker threads (`capped_stripe_workers`) both throttle via **`max(1, min(4, 256 // P))`**
-   (`× 4 MiB` stripe unit for Lustre rank-local files); metadata reads use rank-0
-   `rank0_read_payload` + `open_h5_settled`.
+   `WILLNEED <= 512 MiB`; `RankLocalScratchFile` and `StreamedBank` share `_PROMISED_BY_DEV` and
+   the 30 s TTL Lustre quota probe (`_cached_lfs_quota_room`) alongside `statvfs`. Rank-local OST
+   striping (`rank_local_stripe_policy`), contiguous prefetch/I/O threads, and the shared worker
+   pools (`_SHARED_IO_POOL`, `_SHARED_STRIPE_POOL`) all throttle via **`max(1, min(4, 256 // P))`**
+   (`capped_stripe_workers`, `× 4 MiB` stripe unit for Lustre rank-local files); metadata reads
+   use rank-0 `rank0_read_payload` + `open_h5_settled`.
 5. **Atomic publication & versioned compatibility.** Binary `COMMIT_STATE` (`lorrax_io_committed`:
    `0 → 1`, written last by rank 0 and skipped on exception/abort; see [§4](#commit)) is strictly
    separate from versioned format tags / integer `schema_version` (breaking layout boundaries only).
@@ -70,7 +76,7 @@ Every collective call runs on all ranks in identical order with identical replic
 |---|---|---|
 | `SlabIO(path, *, mode, mesh, expected_bytes=None)` | yes | `'w'` unlinks inode on rank 0 + Lustre prestripes (`expected_bytes`); `'a'` appends; `'r'` reads. |
 | `create_dataset(name, *, shape, dtype, attrs=None, early_alloc=False)` | yes | Contiguous (`H5D_ALLOC_TIME_EARLY` / `FILL_TIME_NEVER`); `early_alloc=True` enables `async_contig`; checks `GATE collective_write_on_dvs`. |
-| `prepare_contig_write(names=None)` | yes | Arms direct POSIX contiguous writer on `early_alloc` datasets (`d2h_done_on_submit=True`). |
+| `prepare_contig_write(names=None)` / `SlabIO.open_contig_writer(path, specs, ...)` | yes | Arms direct POSIX contiguous writer on `early_alloc` datasets (`d2h_done_on_submit=True`); `open_contig_writer` enforces `GATE collective_write_on_dvs` and `expected_bytes` Lustre prestriping without an intermediate PHDF5 open. |
 | `write_slab(name, A, *, offset=, global_shape=, valid_shape=, dtype=, require_finite=False, async_contig=False)` | yes, async | Enqueues hyperslab write; `require_finite=True` scans natively (`GATE slab_io_write_finite`); `async_contig=True` uses bounded POSIX lane ([§1](#five-laws)). |
 | `open_prefetch(dataset, ...)` | yes | Bounded async POSIX read-ahead (`max_inflight <= 2` slots, `io_threads` capped by Law-4 OST throttle, `PIECE` stripes, `agree_io_error`) for contiguous datasets (`V_qmunu`, `W0_qmunu`). |
 | `read_slab` / `read_slabs` / `read_multi` | yes, async | Single slab, ascending multi-window union read (`wfn_loader`), or batched `H5Dread_multi` (`GATE slab_io_read_multi`). |
@@ -142,7 +148,7 @@ raise `SlabIO REFUSED`). `probe_read_availability` checks union reads.
 
 ### Striping, DVS gate, journal & key refusals {#tuning}
 
-- **DVS gate:** writable `_FfiBackend` refuses datasets `> 1 GiB` on Cray DVS (`GATE collective_write_on_dvs`; use striped scratch).
+- **DVS gate:** writable `_FfiBackend` and `SlabIO.open_contig_writer` refuse datasets `> 1 GiB` on Cray DVS (`GATE collective_write_on_dvs`; use striped scratch).
 - **Lustre striping:** with `expected_bytes`, `commit_state.size_aware_stripe_policy` sizes stripes
   (`< 4 MiB` → `(1, 1 MiB)`; large files scale up to 64 stripes by size, capped to
   `ceil(expected_bytes / unit)`). Otherwise `commit_state._stripe_policy` / `phdf5/context.cc` use

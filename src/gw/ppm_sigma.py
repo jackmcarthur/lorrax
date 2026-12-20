@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
+import math
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import jax
@@ -2045,17 +2046,21 @@ def _filter_shared_poles_program(mesh_xy: Mesh):
 
 
 def _snap_pole_batch_divisor(raw_pb: int, k_live: int, *, cap: int = 64) -> int:
-    """Largest divisor of ``k_live`` in ``[1, min(cap, k_live, raw_pb)]``.
+    """Largest divisor of ``k_live`` in ``[ceil(0.75 * hi), hi]``, else ``hi``.
 
-    Guarantees uniform pole-batch widths across every sweep batch so non-divisor
-    widths never trigger a second tail-batch XLA compile.
+    Snaps ``hi = min(cap, k_live, max(1, raw_pb))`` downward to an exact divisor
+    of ``k_live`` only when the divisor retains at least 75% of the requested
+    batch width (avoiding a tail-batch XLA compile without collapsing prime or
+    coprime pole counts like ``k_live=25, raw_pb=4`` or ``k_live=23, raw_pb=8``
+    to ``1``).
     """
     k = max(1, int(k_live))
     hi = min(int(cap), k, max(1, int(raw_pb)))
-    for d in range(hi, 0, -1):
+    lo = max(1, int(math.ceil(0.75 * hi)))
+    for d in range(hi, lo - 1, -1):
         if k % d == 0:
             return d
-    return 1
+    return hi
 
 
 def _select_shared_pole_batch_size(

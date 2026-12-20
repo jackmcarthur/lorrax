@@ -2947,10 +2947,26 @@ def _dist_gram_and_fH_kernel(mesh_xy: Mesh, nb_co: int, panel_bytes: int,
                 act_tr_loc = jnp.asarray(0.0, dtype=out_dtype)
             fh_e2, fh_tr, act_e2, act_tr = ordered_psum(
                 (fh_e2_loc, fh_tr_loc, act_e2_loc, act_tr_loc), axes)
-            # Place +1.0 on pad diagonal rows so pad eigenvalues sit strictly
-            # above physical f(eps) <= 0.0 in ascending eigh order.
+            # Place strictly distinct increasing spread sentinels above the per-k
+            # Gershgorin bound on pad diagonal rows (r == c >= nb_co) so pad modes
+            # never form a degenerate cluster (rocSOLVER zheevd NaN / cuSOLVERMp
+            # sentinel failure) and sort strictly into evals_pad[:, nb_co:].
+            phys_abs = jnp.where(
+                valid_rc[None], jnp.abs(small_fH_raw), jnp.zeros((), dtype=out_dtype),
+            )
+            row_sum = ordered_psum(jnp.sum(phys_abs, axis=2), "y")
+            g_bound = lax.pmax(jnp.max(row_sum, axis=1), "x") + jnp.asarray(1.0, dtype=out_dtype)
+            nb_pad = max(1, int(mesh_xy.shape["x"]) * m_loc)
             pad_diag = is_diag & (~valid_r[:, None])
-            small_fH_padded = small_fH_raw + jnp.where(pad_diag, 1.0, 0.0)[None]
+            pad_spread = (
+                jnp.asarray(1.0, dtype=out_dtype)
+                + jnp.maximum(0, rows - nb_co + 1).astype(out_dtype)
+                / jnp.asarray(float(nb_pad), dtype=out_dtype)
+            )
+            pad_vals = (g_bound[:, None, None] * pad_spread[None, :, None]).astype(small_fH_raw.dtype)
+            small_fH_padded = small_fH_raw + jnp.where(
+                pad_diag[None], pad_vals, jnp.zeros((), dtype=small_fH_raw.dtype),
+            )
             return small_fH_padded, proj_err, fh_e2, fh_tr, act_e2, act_tr
 
         in_s = (P(None, "x", "y"), P(), P()) if weighted else (P(None, "x", "y"), P())

@@ -1,15 +1,16 @@
 # The ROCm leg's kernels and their CUDA twins
 
 `liblorrax_ffi_rocm.so` (`config/frontier/build_ffi_rocm.sh`) is LORRAX's AMD
-ROCm leg (MI250X `gfx90a`; `gfx94x` shares the MFMA paths). Full catalog & CUDA
-twins: [FFI layer](ffi_layout.md#kernel-operations); router:
-[kconv](kconv.md#router); dense LA & sentinel rules:
+ROCm leg (MI250X `gfx90a`; `gfx94x` shares the MFMA path by target-id rule,
+unmeasured). Full catalog & CUDA twins: [FFI layer](ffi_layout.md#kernel-operations);
+router: [kconv](kconv.md#router); dense LA & sentinel rules:
 [`distrib_la`](../services/distrib_la.md#size-route); sync:
 [host–device sync](host_device_sync.md#legs).
 
 **ROCm leg rules:** share leg-neutral source (`lrx::gpu`, `common/gpu_blas.h`,
 RTC text); gate against same-device XLA (`ffi.common.families`); hipRTC-compile
-for live `gfx*` with FMA fallback; and **NEVER enable `cuda_lhs_jit` /
+for live `gfx*` with generic FMA fallback; never add workspace beyond capped
+budgets; and **NEVER enable `cuda_lhs_jit` /
 `xla_gpu_enable_latency_hiding_scheduler` on ROCm** (RCCL async collectives
 deadlock across communicators; `panel_matmul` and scalar $\Sigma$ keep LHS off).
 
@@ -23,33 +24,88 @@ on load. Under `LRX_MFMA` (`gfx90a`/`gfx94x`), inner products run on
 XOR-swizzled LDS (zero conflicts across 32 banks, 1 `__syncthreads()` per K-slab).
 Calls select 32×32 (`z32`/`d32`) over 64×64 when useful fraction improves by
 $> 5$ percentage points; the `native` rocBLAS arm is rejected in production
-because per-call bounds sync stalls the $\tau$ stream.
+because per-call bounds sync drains the $\tau$ stream (`13.28 s` vs `6.67 s` on
+Fe V2 P=4), and zeroed full-K rocBLAS (`7.99 s`) reads inactive storage.
 
-## `kdft` $O(N\log N)$ engine and k-box parity {#kdft}
+## `kdft` $O(N\log N)$ engine, k-box parity & C++/Python wiring {#kdft}
 
 Startup (`ffi.fft.require_kconv`) checks `_ROCM_{KLEAD,KBOX}_TARGETS` and a
 content-keyed hipRTC readiness stamp `(device_kind, hiprtc_version,
 liblorrax_ffi_rocm_sha256)` before the 2×1×1 probe (uniform KV-store demotion).
 All `kdft` and `plane_gather` kernels share compile-time $O(N\log N)$
 `kdft::line_reg` (mixed-radix Stockham + Winograd `{2,3,4,5,8,16,32}` +
-conjugate-pair `{7}` + Rader `{11..37}` for $N \le 40$, error $\le 8\times 10^{-16}$):
-Modes 2–5 ($\le 128$, $N_k \le 10240$; Mode 4 `out_layout=1` queries
-`lrx_kminor_workspace_bytes_rocm`), plain Modes 1/6, Mode 7 single-arm (`m7f`),
-Modes 9 & 11 (`single`/`split`/`split3`, prebuilt via
-`lrx_kbox_rspace_prebuild_rocm`, Mode 11 2-D cap `24`; Mode 8 stays on XLA +
-`kdft` Mode 3), coprime Mode 10 ($\le 40$ excl. 32 via `GATE kdft-plane-slower`),
-BSE outer (8×8 in half LDS; decode stays XLA unless `LORRAX_KDFT_OUTER=all`),
-and hipRTC `lorrax_lg_project`.
+conjugate-pair `{7}` + Rader `{11..37}` for $N \le 40$, error $\le 8\times 10^{-16}$),
+plus hipRTC `lorrax_lg_project` and `lorrax_fourier_plan_rocm`.
 
-## rocSOLVER, ELPA, and `active_devsize` {#batched-eigh}
+**C++ vs Python `kdft` wiring asymmetry (do not assume compiled C++ symbols are wired):**
+- **Modes 2–5 (`kdft_{klead,kminor}`):** fully wired up to axis $\le 128$,
+  $N_k \le 10240$; Mode 4 `out_layout=1` queries `lrx_kminor_workspace_bytes_rocm`.
+- **Modes 1 & 6 (`kbox_{parent,plane}`):** Python `ffi.fft` routes ROCm to `kdft`
+  for both plain and conjugation-closure calls (`close_conj=True` via
+  `KDFT_KCONV_{PARENT,PLANE}_CONJ_TARGET`, gated by `not equal_windows and
+  q_static is None and not stacked`, with Mode 1 slicing runtime `q_rows` via
+  `jnp.take`) and stays on XLA otherwise.
+- **Mode 7 (`kbox_unfold`):** unfused `lorrax_kdft_kconv_klead_unfold` routes ROCm
+  via `rocm_kbox_target(..., "kconv_klead_unfold", ns)` / `kdft_kbox_refusal` on
+  **single arm (`arm 0`) only** (split arms are not ported to ROCm); fused `W_wedge`
+  (`KDftKconvKleadUnfoldWParentFfi` / `KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET`) is
+  wired via `rocm_kbox_wparent_target(mesh, kg, ns, 1, 1)` when `block is None`
+  (gated by `kdft_kbox_wparent_refusal` on `(G+W)` single-arm LDS residency), falling
+  back to XLA `W_prep` + `lorrax_kdft_kconv_klead_unfold` or XLA unfold + `kdft` Mode 2.
+- **Mode 8 (four-current $\Sigma$):** wired via `rocm_kbox_wparent_target(mesh, kg, ns, na, nb)`
+  (`KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET`) for `na > 1`, `nb > 1`, or identity scalar
+  vertices, falling back to XLA unfold + `kdft` Mode 3 above `(G+W)` single-arm LDS
+  residency or on non-identity scalar vertices.
+- **Modes 9 & 11 (`kbox_rspace`):** `kfft_klead_unfold`, `kconv_chi_unfold`, and
+  `kconv_chi_vertex` run `single`/`split`/`split3` (prebuilt via
+  `lrx_kbox_rspace_prebuild_rocm`; Mode 11 2-D cap `24`, native `float64` `acc` flag).
+  `ffi.fft.chi_q_store_ok` (`rows=`, `ns in (1, 2, 4)`, `n_out == 1`) is wired on ROCm
+  via `rocm_kbox_target(..., "kconv_chi_unfold_q", ns)` -> `KDFT_KCONV_CHI_UNFOLD_Q_TARGET`
+  (`KDftKconvChiUnfoldQFfi`, `m11q`).
+- **Mode 10 (`plane_gather`) & BSE outer:** coprime splits $\le 40$ excluding `32`
+  (`GATE kdft-plane-slower`, `0.93×` slower than XLA); BSE outer runs 8×8 in half
+  LDS while decode stays XLA unless `LORRAX_KDFT_OUTER=all`.
 
-- **Local solvers (`rocsolver/`):** `lorrax_rocsolver_batched_eigh` runs
-  strided-batched `{z,d}{heevd,syevd}` (`c128` $n \in [128, 3120]$, `f64`
-  $n \in [40, 3120]$) with an ABI-15 `u8` arena (`lrx_rocsolver_eigh_workspace_bytes`)
-  and Householder reflector $HAH$. Spans $> 2^{31}$ B route to
-  `lorrax_rocsolver_{lu,tri}_solve` (64-bit-offset blocked TRSM, ABI-14 `u8` arena).
-- **Distributed `eigh` & active subspace:** `elpa_[batched_]eigh` pins
-  `ELPA_SOLVER_1STAGE` with an explicit XLA `u8` pool; `active_devsize.cc` runs
-  zero-sync hipRTC subspace kernels + reflected `rocsolver_batched_eigh`
-  (distributed CGS2 uses `ordered_psum`; `native_collectives=True` refuses with
-  `GATE subspace_native_collectives`).
+## rocSOLVER, ELPA, and `active_devsize` (protective workarounds) {#batched-eigh}
+
+Do **not** "clean up" the protective ROCm workarounds below — each fences a live vendor defect:
+
+- **Householder reflector $HAH$ (`COMPLEX_EIGH_ROUTE` `"ROCM": "reflector"`):**
+  fences the wave-1 rocSOLVER `zheevd` defect on complex Hermitian matrices.
+- **Silent `NaN` with `info = 0` & distinct sentinels:** rocSOLVER can return
+  non-finite outputs while still reporting `info = 0` (and repeated inert/padded
+  diagonal sentinels trigger NaN eigenvectors). `batched_eigh_ffi.cc` NaN-poisons
+  **both** `W` and `Q` on device whenever non-finite values or `info != 0` occur
+  so checked solves refuse by name (`GATE distrib_la_result_check`), and callers
+  must fill padded diagonal slots with **distinct spread sentinels** (strictly
+  increasing positive sentinels above the Gershgorin bound / matrix scale for
+  ascending full `eigh` in `isdf/core.py`, `qsgw_density.py`, `fh_interp.py`,
+  and `active_devsize.cc`; distinct negative sentinels for descending top-$k$
+  dilations in `tangential_directions.py`).
+- **Batched `eigh` windows & `heevdj` ban (`distrib_la.local_eigh.BATCHED_EIGH_ROUTE`):**
+  `lorrax_rocsolver_batched_eigh` runs strided-batched `heevd` (`c128`: `stack >= 1`,
+  $n \in [128, 3120]$) and `syevd` (`f64`: `stack >= 2`, $n \in [40, 3120]$) with
+  an ABI-15 `u8` arena (`lrx_rocsolver_eigh_workspace_bytes`).
+  - The `c128` lower bound **`n >= 128`** is a deliberate stopgap for `hsuite na_sc`'s
+    `c128[4, 96, 96]` stack, whose convergence follows solver rounding.
+  - **`heevdj` (Jacobi) is banned** from all windows: it wins only on small stacks
+    ($n \le 312$) and is **`2.8×` slower** than `heevd` at `16 × 312`.
+- **$> 2^{31}$ B local LU & distributed LU:** spans $> 2^{31}$ B route to
+  `lorrax_rocsolver_{lu,tri}_solve` (`getrf` + 64-bit-offset blocked TRSM, ABI-14
+  `u8` arena via `lrx_rocsolver_lu_workspace_bytes`) to avoid rocBLAS's unblocked
+  32-bit offset defect; above device room `distributed` uses `native2d` LU.
+- **ELPA 1-stage & `active_devsize`:** `elpa_[batched_]eigh` pins
+  `ELPA_SOLVER_1STAGE` (2-stage produces wrong vectors at $n \ge 47104$) with an
+  explicit XLA `u8` pool; `active_devsize.cc` runs zero-sync hipRTC subspace
+  kernels + reflected `rocsolver_batched_eigh` (distributed CGS2 uses `ordered_psum`;
+  `native_collectives=True` refuses with `GATE subspace_native_collectives`).
+
+## ROCm Gate Tests {#gates}
+
+| Kernel family | Verification gate(s) |
+|---|---|
+| Active-range GEMM (`active_gemm_device`) | `tests/gates/test_active_local_native_gate.py` |
+| `kdft` Modes 1–11 & BSE outer | `tests/gates/test_kdft_{kbox,parent,plane,outer}_gate.py`, `tests/subsys/test_subsys_kconv_rocm.py` |
+| `lorrax_lg_project` & `fourier_plan_rocm` | `tests/subsys/test_subsys_gw_sigma.py`, `tests/gates/test_fourier_plan_xla_gate.py` |
+| `rocsolver` batched `eigh` & $>2^{31}$ B LU | `tests/gates/test_rocsolver_eigh_gate.py`, `tests/gates/test_rocsolver_lu_gate.py` |
+| ELPA `eigh`, `active_devsize`, PHDF5 SlabIO | `tests/gates/test_distrib_la_elpa_gate.py`, `tests/subsys/test_subsys_distrib_la.py`, `tests/gates/test_subspace_native_gate.py`, `tests/subsys/test_subsys_io_phdf5_slab.py` |

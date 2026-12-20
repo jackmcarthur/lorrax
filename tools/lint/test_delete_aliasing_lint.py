@@ -42,10 +42,9 @@ _IDENTITY_CAPABLE_HELPERS = frozenset({
 
 _EXPLICIT_DELETER_PREFIXES = ("release_", "delete_", "drop_", "close_", "free_", "clear_")
 
-#: Exact empirical legacy ceiling for Rule 5.1A.
+#: Exact bidirectional legacy ratchet (actual == budget) for Rule 5.1A.
 _RULE_51A_RATCHET: dict[str, int] = {
-    "src/bandstructure/fh_interp.py": 1,
-    "src/file_io/restart_bundle.py": 2,
+    "src/file_io/restart_bundle.py": 1,
     "src/gw/gw_init_vcoul.py": 1,
     "src/gw/gw_output.py": 1,
 }
@@ -226,6 +225,7 @@ def test_no_unguarded_delete_after_identity_helper():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/bench/" in rel:
@@ -234,6 +234,8 @@ def test_no_unguarded_delete_after_identity_helper():
         if ".delete(" not in text:
             continue
         hits = scan_unguarded_aliased_deletes(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_51A_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
@@ -245,6 +247,16 @@ def test_no_unguarded_delete_after_identity_helper():
         "want `if out is not inp and not inp.is_deleted(): inp.delete()`; "
         "why identity fast-paths return `out is inp` so unguarded delete causes immediate UAD; "
         "fix guard deletion with `out is not inp`."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_51A_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE delete-aliasing (Rule 5.1A exact ratchet): stale _RULE_51A_RATCHET entries "
+        "have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 

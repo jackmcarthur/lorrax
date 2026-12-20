@@ -116,6 +116,7 @@ from ._bank_quadrature import (
     _block_pass_arguments,
     _block_quadrature,
     _choose_tangential_subtile_2d,
+    _tangential_subtile_room_bytes,
     _direct_passes,
     _direct_placed,
     _gather_group_rules,
@@ -2980,9 +2981,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 )
             return None
 
+        from common.collectives import disk_q_spill_policy
+        _force_disk_stream = (disk_q_spill_policy() == "on")
+        _subtile_is_host_spill = bool(
+            _force_disk_stream
+            or root_holder.roots_staged
+            or plan_cap * carry_per_sample > _room_amb
+        )
         subtile_2d = _choose_subtile_for(
             plan_cap,
-            out_host_spill=bool(root_holder.roots_staged or plan_cap * carry_per_sample > _room_amb),
+            out_host_spill=_subtile_is_host_spill,
         )
         segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d)
 
@@ -3062,8 +3070,6 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     extra=lambda g, _: g * carry_per_sample + scratch)
             return check, agreed_chunk(check.chunk), live, room
 
-        from common.collectives import disk_q_spill_policy
-        _force_disk_stream = (disk_q_spill_policy() == "on")
         check = None
         if segments is not None and (
             _force_disk_stream
@@ -3083,15 +3089,71 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if residence != "device":
             from file_io.slab_io import StreamedBank
             # Always keep all plan_cap samples in 1 chi0(tau) pass via host RAM or O_DIRECT disk
-            # (splitting into 2 host groups doubles chi0 Green-pair compute for ~5-8 s I/O).
+            # (splitting into 2 host groups doubles chi0 Green-pair compute for ~5-8 s I/O),
+            # EXCEPT when even the finest 2D sub-tile grid exceeds GPU room_q under a tight cap.
             disk_group = plan_cap
+            _orig_dev_fit = int(residence_receipt.get("group_size", 0))
             if _force_disk_stream and residence != "file":
                 residence = "file"
                 residence_receipt = dict(
                     residence_receipt,
                     reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier",
                 )
+            # If subtile_2d was initially planned as device-resident (carrying full acc_full + acc_sub),
+            # re-plan it for host-spill streaming BEFORE comparing peak_bytes against 0.90 * room_q so
+            # we never needlessly halve disk_group (2x chi0(tau) compute) against an inflated peak.
+            if not _subtile_is_host_spill:
+                _subtile_is_host_spill = True
+                subtile_2d = _choose_subtile_for(disk_group, out_host_spill=True)
+                segments = stream_segments(
+                    wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
+                )
+            _subtile_room_q = (
+                _tangential_subtile_room_bytes(wfns, meta, mesh_xy)[2]
+                if (vertex is None and getattr(wfns, "green_parent", None) is not None)
+                else None
+            )
+
+            def _refresh_stream_residence(g_cur: int) -> None:
+                nonlocal residence, residence_receipt
+                residence, residence_receipt = response_bank_residence(
+                    meta, segments=segments, n_samples=g_cur,
+                    carry_per_sample=carry_per_sample, group_size=0,
+                    host_reserved=host_reserved,
+                )
+                residence_receipt = dict(residence_receipt, group_size=_orig_dev_fit)
+                if _force_disk_stream and residence != "file" and segments is not None:
+                    residence = "file"
+                    residence_receipt = dict(
+                        residence_receipt,
+                        reason="streamed; LORRAX_DISK_Q_SPILL=1 forces per-rank disk tier",
+                    )
+
             while True:
+                if segments is None:
+                    if check is None:
+                        check, group_size, live, room = device_groups(require_all=False)
+                    residence = "device"
+                    residence_receipt = dict(
+                        residence_receipt,
+                        reason="no row-pass engine on this stream; sample groups on the devices",
+                    )
+                    break
+                _st_peak = None if subtile_2d is None else getattr(subtile_2d, "peak_bytes", None)
+                if (
+                    _st_peak is not None
+                    and _subtile_room_q is not None
+                    and _subtile_room_q > 0.0
+                    and float(_st_peak) > 0.90 * _subtile_room_q
+                    and disk_group > 1
+                ):
+                    disk_group = -(-disk_group // 2)
+                    subtile_2d = _choose_subtile_for(disk_group, out_host_spill=True)
+                    segments = stream_segments(
+                        wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
+                    )
+                    _refresh_stream_residence(disk_group)
+                    continue
                 stream_bank = StreamedBank(mesh_xy, root=bank_io["root"], label="chi",
                     kind=residence, n_out=2 * disk_group, q=len(response_rows),
                     segments=segments[0], tile=segments[1])
@@ -3112,6 +3174,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 segments = stream_segments(
                     wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
                 )
+                _refresh_stream_residence(disk_group)
         if residence == "device":
             if subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)):
                 subtile_2d = (
@@ -4200,6 +4263,23 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 io_started = time.monotonic()
             receipt["seconds"]["io"] += time.monotonic() - io_started
             raw_group = take = None
+        # Partial-resume deadlock guard: if every non-held sample was already committed
+        # before this run (so all groups skipped) and omit_held=True has not yet been
+        # stamped into the incomplete bank header, open the writer once to stamp it.
+        if (
+            omit_held
+            and not bool(header.get("held_samples_omitted"))
+            and not bool(header.get("complete"))
+            and all(committed(sample) for sample in range(len(z)))
+        ):
+            io_started = time.monotonic()
+            with tangential_bank_writer(
+                bank_io["path"], meta=meta,
+                expected_identity=bank_io["identity"], mesh_xy=mesh_xy,
+                omit_held=True,
+            ) as (_, header, _):
+                pass
+            receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
     finally:
         v_plus_cache.close()
         root_holder.release_held_spans()

@@ -6,7 +6,6 @@ from functools import lru_cache
 
 import numpy as np
 import jax
-from lxkit import ordered_psum
 import jax.numpy as jnp
 import jax.experimental.multihost_utils  # noqa: F401  (sync_global_devices)
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -38,63 +37,11 @@ from isdf.core import (
 )
 
 
-@lru_cache(maxsize=16)
-def _add_pad_diagonal_program(mesh_xy, n: int):
-    """Cached sharded pad-diagonal addition kernel (no global matrix gather)."""
-    from jax import shard_map
-    px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    mu_loc, nu_loc = n // px, n // py
-
-    def _local(c, pad_rows_full, inv_n):
-        rows = jax.lax.axis_index('x') * mu_loc + jnp.arange(mu_loc)
-        cols = jax.lax.axis_index('y') * nu_loc + jnp.arange(nu_loc)
-        on_diag = rows[:, None] == cols[None, :]
-        local_trace = jnp.sum(jnp.where(on_diag[None], c, 0), axis=(-2, -1))
-        trace = ordered_psum(local_trace, ('x', 'y'))     # rank order, any placement (lxkit)
-        scale = (trace.real * inv_n).astype(c.dtype)
-        pad_here = jnp.take(pad_rows_full, rows)
-        mask = (on_diag & pad_here[:, None]).astype(c.dtype)
-        return c + scale[:, None, None] * mask[None]
-
-    return jax.jit(shard_map(
-        _local, mesh=mesh_xy, in_specs=(P(None, 'x', 'y'), P(), P()),
-        out_specs=P(None, 'x', 'y'), check_vma=False))
-
-
 @lru_cache(maxsize=8)
 def _conj_donate_program(mesh_xy):
     """Cached donating complex conjugate on the G-sharded ψ(G) carrier."""
     g_spec = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
     return jax.jit(jnp.conj, out_shardings=g_spec, donate_argnums=0)
-
-
-def add_pad_diagonal_sharded(C, active_mask, n_logical, *, mesh_xy):
-    """``C + (tr C / n_logical) diag(~active_mask)`` with every operand a rank-local tile.
-
-    ``C`` is ``(nq, n, n)`` at ``P(None, 'x', 'y')``.  Each rank sums the
-    global-diagonal entries that fall inside its own ``(mu_X, nu_Y)`` tile
-    (a tile touches the diagonal only where its row and column ranges
-    overlap), ``psum`` gives ``tr C`` per q, and the pad diagonal is the
-    same row-equals-column test masked by the pad rows of the tile.  The
-    values equal the former replicated ``trace``/``diag`` expression; only
-    the summation order of the trace differs (per-rank partials, then the
-    mesh reduction).  No ``(n, n)`` or ``(nq, n, n)`` value is formed
-    outside the rank's tile.
-    """
-    nq, n, n2 = (int(v) for v in C.shape)
-    px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    if n != n2 or n % px or n % py:
-        raise ValueError(
-            "add_pad_diagonal_sharded: C must be a square (nq, n, n) carrier "
-            f"with n divisible by the mesh; got {tuple(C.shape)} on {px}x{py}")
-    pad_host = ~np.asarray(active_mask, dtype=bool)
-    if pad_host.shape != (n,):
-        raise ValueError(
-            f"add_pad_diagonal_sharded: active_mask has shape {pad_host.shape}, want ({n},)")
-    rep = NamedSharding(mesh_xy, P())
-    pad = _device_put_process_local(pad_host, rep)
-    inv_n = _device_put_process_local(np.float64(1.0 / float(n_logical)), rep)
-    return _add_pad_diagonal_program(mesh_xy, n)(C, pad, inv_n)
 
 
 from common.gpu_utils import format_host_mem_line as _host_mem

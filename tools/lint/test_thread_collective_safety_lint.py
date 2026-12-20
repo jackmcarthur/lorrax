@@ -36,10 +36,10 @@ _RULE_3A_SANCTIONED = frozenset({
 #: Monotonic legacy ratchet for Rule 3A (0 across all non-sanctioned files).
 _RULE_3A_RATCHET: dict[str, int] = {}
 
-#: Exact empirical legacy ceiling for Rule 3B (pending-future drains).
+#: Exact bidirectional legacy ratchet for Rule 3B (pending-future drains; actual == budget).
 _RULE_3B_RATCHET: dict[str, int] = {
     "src/ffi/fft.py": 2,
-    "src/file_io/_slab_io_rank.py": 2,
+    "src/file_io/_slab_io_rank.py": 1,
 }
 
 #: Monotonic legacy ratchet for Rule 3C (0 across repo).
@@ -73,7 +73,7 @@ _BANNED_THREAD_CALLS = frozenset({
 
 _BANNED_THREAD_PREFIXES = ("jax.", "jnp.", "lax.", "mpi4py")
 _BANNED_THREAD_ATTRS = frozenset({"addressable_shards", "addressable_data"})
-_POOL_RECV_TOKENS = ("pool", "exec", "ex", "io", "drain", "worker")
+_POOL_RECV_TOKENS = ("pool", "exec", "ex", "io", "drain", "worker", "lane")
 _DRAIN_CALLS = frozenset({"wait", "cancel", "result", "shutdown", "as_completed"})
 
 
@@ -348,6 +348,7 @@ def test_no_undrained_thread_futures():
     assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
 
     violations: list[str] = []
+    actual_counts: dict[str, int] = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/bench/" in rel:
@@ -356,6 +357,8 @@ def test_no_undrained_thread_futures():
         if ".submit(" not in text and ".map(" not in text:
             continue
         hits = scan_undrained_thread_futures(text, rel)
+        if hits:
+            actual_counts[rel] = len(hits)
         budget = _RULE_3B_RATCHET.get(rel, 0)
         if len(hits) > budget:
             detail = "; ".join(f"L{ln} ({fn}): {msg}" for ln, fn, msg in hits)
@@ -368,6 +371,16 @@ def test_no_undrained_thread_futures():
         + "]; want `with ThreadPoolExecutor(...)` or `try ... except/finally: wait(futs)` "
         "in the same scope; why leaked worker futures keep mutating buffers or calling I/O "
         "during unwinding; fix drain/wait all submitted futures on exception."
+    )
+
+    stale = [
+        f"{rel} (actual={actual_counts.get(rel, 0)}, budget={budget})"
+        for rel, budget in sorted(_RULE_3B_RATCHET.items())
+        if actual_counts.get(rel, 0) != budget
+    ]
+    assert not stale, (
+        "GATE thread-collective-safety (Rule 3B exact ratchet): stale _RULE_3B_RATCHET "
+        "entries have slack [" + " | ".join(stale) + "]; shrink or delete entries to lock in."
     )
 
 
@@ -412,14 +425,16 @@ def test_control_rule_3a_worker_safety():
         "    return jax.device_put(x)\n"
         "def good_worker(fd, n, off):\n"
         "    return os.pread(fd, n, off)\n"
-        "def launcher(pool, x, fd):\n"
+        "def launcher(pool, _lane, _write_lane, x, fd):\n"
         "    t = threading.Thread(target=bad_worker, args=(x,))\n"
         "    f1 = pool.submit(bad_worker, x)\n"
         "    f2 = pool.submit(good_worker, fd, 64, 0)\n"
-        "    return t, f1, f2\n"
+        "    f3 = _lane.submit(bad_worker, x)\n"
+        "    f4 = _write_lane.submit(good_worker, fd, 64, 0)\n"
+        "    return t, f1, f2, f3, f4\n"
     )
     hits = scan_thread_worker_collective_safety(sample, "src/gw/example.py")
-    assert [ln for ln, _ in hits] == [7, 8], hits
+    assert [ln for ln, _ in hits] == [7, 8, 10], hits
 
 
 def test_control_rule_3b_undrained_futures():
@@ -430,6 +445,9 @@ def test_control_rule_3b_undrained_futures():
         "    return [f.result() for f in futs]\n"
         "def bad_map(items):\n"
         "    return list(_row_pool().map(work, items))\n"
+        "def bad_lane_undrained(_read_lane, items):\n"
+        "    futs = [_read_lane.submit(work, x) for x in items]\n"
+        "    return [f.result() for f in futs]\n"
         "def good_with_ctx(items):\n"
         "    with ThreadPoolExecutor(max_workers=2) as pool:\n"
         "        futs = [pool.submit(work, x) for x in items]\n"
@@ -443,7 +461,7 @@ def test_control_rule_3b_undrained_futures():
         "        raise\n"
     )
     hits = scan_undrained_thread_futures(sample, "src/gw/example.py")
-    assert [ln for ln, _, _ in hits] == [3, 6], hits
+    assert [ln for ln, _, _ in hits] == [3, 6, 8], hits
 
 
 def test_control_rule_3c_stage_buf_and_finalizer():

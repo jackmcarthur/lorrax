@@ -1335,6 +1335,161 @@ def book_check_eighs(eigh_plan, n, executable=None):
         ranks=ranks,         label="passivity eigh stacks"), stage="spole.passivity_held")
 
 
+@lru_cache(maxsize=64)
+def _batch_exact_passivity_fallback_kernel(mesh_xy, native_eigh, ordered: bool):
+    """Lazily-compiled rank-local exact dense ``eigh`` fallback for uncertified batch slots.
+
+    Never compiled or traced during normal runs where matrix-free Lanczos certifies
+    all slots; invoked eagerly from :func:`check_round` only for slots whose
+    ``passivity_uncertified`` flag is True.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from distrib_la import eigh_local
+    from gw.tangential_gates import _exact_passivity_fallback
+    from gw.tangential_recipe import (
+        shared_real_pole_gates_ordered_v1,
+        shared_real_pole_gates_v1_r3b,
+    )
+
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    eigh_fn = native_eigh if native_eigh is not None else (lambda m, cut=None: eigh_local(m))
+    batch, rep = P(BATCH), P()
+
+    def _one(fac, param, act, inv, eta):
+        if ordered:
+            denom = 1.0 + (eta * param) ** 2
+            w = jnp.where(act, 1.0 / jnp.where(act, denom, 1.0), 0.0)
+            cw = jnp.where(act, 1.0 / jnp.where(act, 1.0 - 1j * eta * param, 1.0), 0.0)
+        else:
+            denom = param + eta ** 2
+            w = jnp.where(act, 1.0 / jnp.where(act & (denom > 0.0), denom, 1.0), 0.0)
+            cw = None
+        return _exact_passivity_fallback(
+            fac, w, inv, gates=gates, matmul=_mm, eigh=eigh_fn,
+            xy_mesh=None, complex_weight=cw,
+        )
+
+    def _run_slot(m_flag, fac_1, param_1, act_1, inv_1, eta):
+        def _do(args):
+            return _one(*args, eta)
+
+        def _skip(_args):
+            return {
+                "passivity": jnp.zeros((1,), dtype=jnp.bool_),
+                "passivity_min": jnp.zeros((1,), dtype=jnp.float64),
+                "passivity_max": jnp.zeros((1,), dtype=jnp.float64),
+                "passivity_antihermitian_relative": jnp.zeros((1,), dtype=jnp.float64),
+            }
+
+        return jax.lax.cond(m_flag, _do, _skip, (fac_1, param_1, act_1, inv_1))
+
+    def _body(mask, check_model, inv, eta):
+        fac, param, act = check_model
+        local = int(inv.shape[0])
+        if local == 1:
+            return _run_slot(mask[0], fac, param, act, inv, eta)
+        split = lambda a: a.reshape((local, 1) + a.shape[1:])
+
+        def _step(item):
+            m_i, f_i, p_i, a_i, v_i = item
+            return _run_slot(m_i, f_i, p_i, a_i, v_i, eta)
+
+        rows = jax.lax.map(_step, (mask, split(fac), split(param), split(act), split(inv)))
+        return jax.tree.map(lambda a: a.reshape((local * a.shape[1],) + a.shape[2:]), rows)
+
+    mapped = shard_map(
+        _body, mesh=mesh_xy, in_specs=(batch, batch, batch, rep),
+        out_specs=batch, check_vma=False,
+    )
+    replicated = NamedSharding(mesh_xy, rep)
+
+    def run_fallback(*args):
+        return _gather(replicated, mapped(*args))
+
+    return jax.jit(run_fallback)
+
+
+def _resolve_uncertified_passivity_host(
+    passive: dict, check_model, inverse_coulomb_sqrt, *,
+    real: int, eta_ry: float, mesh_xy, eigh_plan, ordered: bool,
+    is_face_layout: bool,
+) -> dict:
+    """Resolve any Lanczos-uncertified live passivity slots eagerly on host via exact ``eigh``.
+
+    Strips ``passivity_uncertified`` so downstream receipts and callers always see the
+    canonical 4-key passivity dictionary. On healthy models where Lanczos certifies all
+    slots, returns immediately with zero fallback compilation or execution.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    out = {k: np.array(v, copy=True) for k, v in passive.items() if k != "passivity_uncertified"}
+    raw_uncert = passive.get("passivity_uncertified")
+    if raw_uncert is None:
+        return out
+    uncert = np.array(np.asarray(raw_uncert, dtype=bool), copy=True)
+    uncert[int(real):] = False
+    if not bool(np.any(uncert)):
+        return out
+
+    from gw.tangential_recipe import (
+        shared_real_pole_gates_ordered_v1,
+        shared_real_pole_gates_v1_r3b,
+    )
+    gates = shared_real_pole_gates_ordered_v1 if ordered else shared_real_pole_gates_v1_r3b
+    if is_face_layout:
+        from gw.tangential_execution import face_matmul
+        from gw.tangential_gates import _exact_passivity_fallback
+
+        mm_f = face_matmul(mesh_xy)
+        eigh_f = None if eigh_plan is None else eigh_plan.batched
+        eta_val = np.float64(eta_ry)
+        for slot in range(int(real)):
+            if not bool(uncert[slot]):
+                continue
+            pick = partial(_leading_row, slot=slot)
+            fac_s, param_s, act_s = jax.tree.map(pick, check_model)
+            inv_s = pick(inverse_coulomb_sqrt)
+            if ordered:
+                denom = 1.0 + (eta_val * param_s) ** 2
+                w_s = jnp.where(act_s, 1.0 / jnp.where(act_s, denom, 1.0), 0.0)
+                cw_s = jnp.where(act_s, 1.0 / jnp.where(act_s, 1.0 - 1j * eta_val * param_s, 1.0), 0.0)
+            else:
+                denom = param_s + eta_val ** 2
+                w_s = jnp.where(act_s, 1.0 / jnp.where(act_s & (denom > 0.0), denom, 1.0), 0.0)
+                cw_s = None
+            exact = _exact_passivity_fallback(
+                fac_s, w_s, inv_s, gates=gates, matmul=mm_f, eigh=eigh_f,
+                xy_mesh=mesh_xy, complex_weight=cw_s,
+            )
+            for k in out:
+                out[k][slot] = np.asarray(jax.device_get(exact[k]))[0]
+        return out
+
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+
+    native_eigh = (
+        eigh_plan.native_fn
+        if (eigh_plan is not None and getattr(eigh_plan, "is_native", False))
+        else None
+    )
+    mask_dev = device_put_process_local(uncert.astype(np.bool_), NamedSharding(mesh_xy, P(BATCH)))
+    eta_dev = device_put_process_local_cached(np.float64(eta_ry), NamedSharding(mesh_xy, P()))
+    exact_all = host_tree(
+        _batch_exact_passivity_fallback_kernel(mesh_xy, native_eigh, bool(ordered))(
+            mask_dev, check_model, inverse_coulomb_sqrt, eta_dev,
+        )
+    )
+    for k in out:
+        out[k] = np.where(uncert, exact_all[k], out[k])
+    return out
+
+
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
                 mesh_xy, eigh_plan=None, ordered, room=None, admit_local=None, all_live=False,
                 held_omitted: bool = False, room_bytes: int | None = None, stage_plan=None,
@@ -1345,7 +1500,9 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     runs ONLY the matrix-free Lanczos spectral-norm passivity certificate — zero
     ``n x n`` eigensolve, zero held-frequency GEMMs, and zero full-moment GEMMs.
     Even with ``lean_checks=False``, passivity uses matrix-free Lanczos so no
-    ``n x n`` distributed eigensolve is ever invoked.
+    ``n x n`` distributed eigensolve is ever traced into the check program; any
+    rare uncertified slot (e.g. clustered passive metal near ``lambda_max = 1``)
+    is resolved eagerly on host via exact ``eigh`` only for that slot.
     """
     import jax
     import numpy as np
@@ -1369,6 +1526,11 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                 out = prog(jax.tree.map(pick, check_model), pick(inverse_coulomb_sqrt), eta)
                 rows.append(jax.tree.map(np.asarray, out))
             passive = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+            passive = _resolve_uncertified_passivity_host(
+                passive, check_model, inverse_coulomb_sqrt,
+                real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+                eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=True,
+            )
         else:
             prog = round_passivity(mesh_xy, bool(ordered), bool(all_live))
             live = _live_mask(mesh_xy, int(check_model[0].shape[0]), int(real))
@@ -1378,6 +1540,11 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                 prog = compiled_for(prog, args)
                 admit_local(prog)
             passive = host_tree(prog(*args))
+            passive = _resolve_uncertified_passivity_host(
+                passive, check_model, inverse_coulomb_sqrt,
+                real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+                eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=False,
+            )
         return passive, np.full((int(real), 2, 0), np.nan, dtype=np.float64), {}, {}
 
     if is_face(check_model[0]):
@@ -1415,12 +1582,22 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
             executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), plan_budget,
                                             lambda _, plan=eigh_plan: program(plan), args)
             rows.append(jax.tree.map(np.asarray, run(*args)))
-        return jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+        passive, held_err, rec, defects = jax.tree.map(lambda *v: np.concatenate(v, axis=0), *rows)
+        passive = _resolve_uncertified_passivity_host(
+            passive, check_model, inverse_coulomb_sqrt,
+            real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+            eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=True,
+        )
+        return passive, held_err, rec, defects
 
     # Batch-layout equations run inside shard_map and therefore require the
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
-    native_eigh = None if eigh_plan is None else eigh_plan.native_fn
+    native_eigh = (
+        eigh_plan.native_fn
+        if (eigh_plan is not None and getattr(eigh_plan, "is_native", False))
+        else None
+    )
     program = round_checks(mesh_xy, native_eigh, bool(ordered), bool(all_live),
                            held_omitted=bool(held_omitted))
     from common.collectives import device_put_process_local_cached
@@ -1434,7 +1611,13 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
         from gw.tangential_execution import compiled_for
         program = compiled_for(program, args)
         admit_local(program)
-    return host_tree(program(*args))
+    passive, held_err, rec, defects = host_tree(program(*args))
+    passive = _resolve_uncertified_passivity_host(
+        passive, check_model, inverse_coulomb_sqrt,
+        real=real, eta_ry=eta_ry, mesh_xy=mesh_xy,
+        eigh_plan=eigh_plan, ordered=bool(ordered), is_face_layout=False,
+    )
+    return passive, held_err, rec, defects
 
 
 @lru_cache(maxsize=64)
@@ -1533,7 +1716,8 @@ def _leading_row_program(sharding):
 
 def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
                            *, matmul, eigh=None, gates, ordered, return_samples=False,
-                           held_omitted: bool = False, mesh=None):
+                           held_omitted: bool = False, mesh=None,
+                           include_uncertified: bool = False):
     """Shared gate equations; optionally return the samples already evaluated.
 
     The default four-result API is unchanged. Scalar-head support selection
@@ -1556,7 +1740,7 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         factor, mu, kept = signed
         passive = signed_tangential_passivity(
             signed, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
-            gates=gates, mesh=face_mesh)
+            gates=gates, mesh=face_mesh, include_uncertified=include_uncertified)
         node = z[:, None]
         weights = jnp.where(kept, 1 / (node * mu - 1), 0)
         slopes = jnp.where(kept, -mu / (node * mu - 1) ** 2 / (2 * node), 0)
@@ -1565,7 +1749,7 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
     else:
         passive = tangential_passivity(
             model, inverse, eta_ry=eta, matmul=matmul, eigh=eigh,
-            gates=gates, mesh=face_mesh)
+            gates=gates, mesh=face_mesh, include_uncertified=include_uncertified)
         weights = jnp.where(active, 1 / ((z ** 2)[:, None] - poles), 0)
         slopes = -weights ** 2
         moment_model = model
@@ -1621,9 +1805,11 @@ def round_passivity(mesh_xy, ordered, all_live=False):
     def _one(check_model, inverse, eta):
         if ordered:
             return signed_tangential_passivity(
-                check_model, inverse, eta_ry=eta, gates=gates, mesh=None)
+                check_model, inverse, eta_ry=eta, gates=gates, mesh=None,
+                include_uncertified=True)
         return tangential_passivity(
-            check_model, inverse, eta_ry=eta, gates=gates, mesh=None)
+            check_model, inverse, eta_ry=eta, gates=gates, mesh=None,
+            include_uncertified=True)
 
     def body(live, check_model, inverse, eta):
         args = (check_model, inverse, eta)
@@ -1671,7 +1857,7 @@ def round_checks(mesh_xy, native_eigh, ordered, all_live=False, held_omitted=Fal
         return _round_check_equations(
             model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
             matmul=_mm, eigh=native_eigh, gates=gates, ordered=ordered,
-            held_omitted=bool(held_omitted))
+            held_omitted=bool(held_omitted), include_uncertified=True)
 
     def parents(model, signed, inverse, wc, dw, z, eta, m1, m3, qi):
         """The check of a rank's local parents: the equations are written for one parent (its

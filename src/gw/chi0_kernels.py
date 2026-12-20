@@ -1109,7 +1109,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
             return integrate(*args)[0]
     kernel = _BoundTail(program, (arrays,))
     kernel.native_scratch = chi0_kconv_scratch(kgrid=kgrid, n_parent=nk_in,
-        n_rmu=px * R, n_right=n_rmu, ns=ns, mesh=mesh_xy)
+        n_rmu=px * R, n_right=n_rmu, ns=ns, mesh=mesh_xy, q_store=False)
     kernel.row_plan = plan
     kernel.R = int(R)
     return kernel
@@ -1170,6 +1170,7 @@ def plan_chi_subtile_2d(
     n_q_out: int | None = None,
     direct_stream: bool = False,
     q_store: bool = False,
+    tile_bytes: float | int | None = None,
 ) -> ChiSubTile2DPlan | None:
     """Partition ``chi0``'s orbit-closed rows and columns into ``(N_mu, N_nu)`` uniform sub-tiles."""
     from dataclasses import fields as _dc_fields
@@ -1207,6 +1208,7 @@ def plan_chi_subtile_2d(
                 greens=greens, nu=s_cols, n_q_out=n_q_out,
                 direct_stream=bool(direct_stream), q_store=bool(q_store)),
             cuts_fn,
+            tile_bytes=tile_bytes,
         ),
     )
     if grid is None:
@@ -1244,10 +1246,11 @@ def choose_chi_subtile_2d(
          ``N_mu * N_nu`` and preferring balanced grids meeting
          ``min(S_rows, S_cols) * ns >= 128`` (e.g. ``2×2`` over ``4×1``) before
          preferring ``N_nu = 1``, such that
-         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + pass_tile(R(S_nu)) + chunk_buf + scr <= 0.90 * room``,
-         where ``acc_eff = acc_sub(S_mu, S_nu)`` when ``out_host_spill=True`` and
-         ``acc0 + acc_sub(S_mu, S_nu)`` when resident. Verify actual orbit-aligned
-         partition against ``room``.
+         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + d2h_strip + pass_tile(R(S_nu)) + chunk_buf + scr <= 0.90 * room``,
+         where ``acc_eff`` is ``2.0 * acc_sub`` on minimax spill with ``n_out >= 2``
+         (tuple return materializes a 2nd copy in XLA GPU), ``1.0 * acc_sub`` on
+         direct-stream / single-output spill, and ``acc0 + acc_sub`` when resident.
+         Verify actual orbit-aligned partition against ``room``.
       3. If no ``(N_mu, N_nu)`` fits, fall back to ``select_finest_subtile_grid``
          (returning ``None`` for ``"face"`` only when neither axis can split).
 
@@ -1296,8 +1299,10 @@ def choose_chi_subtile_2d(
     else:
         b_eff = float(device_budget_bytes())
         room = float(_mem.bucket(max(0.0, b_eff - f_b)))
+    from runtime.tiles import TILE_BYTES as _TILE_BYTES
     headroom_target = None if b_eff is None else max(0.0, 0.84 * b_eff - f_b)
     chunk_cap = _chi_direct_chunk_cap_bytes(room) if bool(direct_stream) else None
+    win_tile_bytes = min(int(_TILE_BYTES), max(64 << 20, int(0.25 * room)))
 
     g_tables = k_unfold_plan.unfold_load_tables()
     g_rsrc = getattr(g_tables, "rsrc", None)
@@ -1327,19 +1332,31 @@ def choose_chi_subtile_2d(
 
     def _pass_need(s_mu: int, s_nu: int, r_val: int) -> float:
         psi_b = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(s_mu + s_nu)
-        # Both StreamedBank (_drain=None) and write_q_host_subtile(..., delete=True)
-        # finish D2H synchronously before returning, so device HBM holds 1.0x acc_sub
-        # when spilling (matching stage_inventory.py:334); resident updates hold acc_full + acc_sub.
+        # _get_chi_direct_kernel_subtile_2d returns a single 4D sub_acc (1.0x),
+        # whereas _get_chi_minimax_kernel_subtile_2d returns tuple(sub_acc[o] for o in
+        # range(n_out)), forcing XLA GPU to materialize a 2nd copy (2.0x acc_sub) when
+        # not direct_stream and n_out >= 2. Resident updates hold acc_full + acc_sub.
         acc_sub = 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
-        acc_b = acc_sub if out_host_spill else (acc_full + acc_sub)
+        acc_b = (
+            (2.0 * acc_sub if (not direct_stream and int(n_out) >= 2) else acc_sub)
+            if out_host_spill
+            else (acc_full + acc_sub)
+        )
+        # Bounded D2H staging strip on spill: StreamedBank uses <= 64 MiB pieces,
+        # write_q_host_subtile slices <= 256 MiB strips (bounded by acc_sub).
+        d2h_strip = (
+            (min(float(64 << 20), acc_sub) if direct_stream else min(float(256 << 20), acc_sub))
+            if out_host_spill
+            else 0.0
+        )
         rb = _chi_row_bytes_for(
             nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
             greens=greens, nu=s_nu, n_q_out=int(n_q_out),
             direct_stream=bool(direct_stream), q_store=bool(q_store))
         scr = float(chi0_kconv_scratch(
             kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(r_val),
-            n_right=py * int(s_nu), ns=ns, mesh=mesh_xy))
-        return psi_b + acc_b + float(r_val) * float(rb) + _direct_chunk_buf(s_nu, r_val) + scr
+            n_right=py * int(s_nu), ns=ns, mesh=mesh_xy, q_store=bool(q_store)))
+        return psi_b + acc_b + d2h_strip + float(r_val) * float(rb) + _direct_chunk_buf(s_nu, r_val) + scr
 
     rb_1x1 = _chi_row_bytes_for(
         nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
@@ -1349,14 +1366,26 @@ def choose_chi_subtile_2d(
     psi_1x1 = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(local_rows + local_cols)
     scr_1x1 = float(chi0_kconv_scratch(
         kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(R_1x1),
-        n_right=n_rmu, ns=ns, mesh=mesh_xy))
+        n_right=n_rmu, ns=ns, mesh=mesh_xy, q_store=bool(q_store)))
+    acc_1x1 = (
+        2.0 * acc_full if (out_host_spill and not direct_stream and int(n_out) >= 2) else acc_full
+    )
+    d2h_1x1 = (
+        (min(float(64 << 20), acc_full) if direct_stream else min(float(256 << 20), acc_full))
+        if out_host_spill
+        else 0.0
+    )
     need_1x1 = (
-        psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1)
+        psi_1x1 + acc_1x1 + d2h_1x1 + float(R_1x1) * float(rb_1x1)
         + _direct_chunk_buf(local_cols, R_1x1) + scr_1x1
     )
     gate_1x1 = 0.90 * room
     if headroom_target is not None:
-        gate_1x1 = min(gate_1x1, headroom_target)
+        # Continuous, monotonically non-increasing 1x1 gate across f_b = 0.84*B:
+        # allows genuinely tiny 1x1 problems (<= min(5% B, 25% room)) to stay 1x1
+        # even when f_b >= 0.84*B, without any discontinuous upward jump into OOM.
+        tiny_1x1_cap = min(0.05 * b_eff, 0.25 * room)
+        gate_1x1 = min(gate_1x1, max(headroom_target, tiny_1x1_cap))
     if need_1x1 <= gate_1x1:
         return None
 
@@ -1373,7 +1402,7 @@ def choose_chi_subtile_2d(
                 nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
                 greens=greens, nu=est_sn, n_q_out=int(n_q_out),
                 direct_stream=bool(direct_stream), q_store=bool(q_store))
-            r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts)
+            r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts, tile_bytes=win_tile_bytes)
             r_est = r_cache[est_sn] = int(r_e)
         return _pass_need(est_sm, est_sn, min(int(r_est), int(est_sm)))
 
@@ -1384,6 +1413,7 @@ def choose_chi_subtile_2d(
             real_times=real_times, target_row_slabs=n_mu, target_col_slabs=n_nu,
             out_host_spill=bool(out_host_spill), row_cuts=row_cuts, col_cuts=col_cuts,
             n_q_out=int(n_q_out), direct_stream=bool(direct_stream), q_store=bool(q_store),
+            tile_bytes=win_tile_bytes,
         )
 
     max_row_slabs = min(32, local_rows, len(row_cuts) + 1)
@@ -1621,6 +1651,8 @@ def _get_chi_minimax_kernel_subtile_2d(
         _, sub_acc = jax.lax.while_loop(
             lambda st: st[0] < n_live_w, _pass_step, (jnp.zeros((), jnp.int32), sub_acc),
         )
+        # Returning an n_out-tuple forces XLA GPU to materialize separate output buffers
+        # alongside sub_acc when n_out >= 2 (2.0x acc_sub peak, priced in choose_chi_subtile_2d).
         return tuple(sub_acc[o] for o in range(n_out))
 
     in_shardings = (

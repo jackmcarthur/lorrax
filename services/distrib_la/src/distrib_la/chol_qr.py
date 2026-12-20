@@ -116,12 +116,13 @@ def batched_chol_qr2(A, *, rcond: float | None = None, return_r: bool = True):
     )
 
     # Pass 2: G2 = Q1^H Q1 = L2 L2^H, Q2 = Q1 L2^{-H}.
-    # Yamamoto et al. (2015): ||G2 - I|| < 1e-2 guarantees ||Q2^H Q2 - I|| = O(eps).
+    # Yamamoto et al. (2015): ||G2 - I||_F < 1e-2 strictly implies ||G2 - I||_2 < 1e-2
+    # and guarantees ||Q2^H Q2 - I|| = O(eps).
     g2 = _sym(jnp.matmul(_herm(q1), q1))
     l2 = jnp.linalg.cholesky(g2)
     d2 = jnp.real(jnp.diagonal(l2, axis1=-2, axis2=-1))
     d2_min = jnp.min(d2, axis=-1)
-    ortho_defect = jnp.max(jnp.abs(g2 - eye_n), axis=(-2, -1))
+    ortho_defect = jnp.linalg.norm(g2 - eye_n, axis=(-2, -1))
     ok2 = (
         ok1
         & jnp.all(jnp.isfinite(l2), axis=(-2, -1))
@@ -456,7 +457,7 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
         ok1
         & jnp.all(jnp.isfinite(l2))
         & (d2_min > 0.5)
-        & (jnp.max(jnp.abs(g2 - eye_b)) < 1e-2)
+        & (jnp.linalg.norm(g2 - eye_b, axis=(-2, -1)) < 1e-2)
     )
     l2_safe = jnp.where(ok2, l2, eye_b)
     q2 = tri_solve_local(jnp.conj(l2_safe), q1, transpose=False, conjugate=False)
@@ -630,7 +631,7 @@ def face_chol_qr2(
                         l = jnp.linalg.cholesky(g_in)
                         d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
                         if mode == "pass2":
-                            defect = jnp.max(jnp.abs(g_in - eye_b), axis=(-2, -1))
+                            defect = jnp.linalg.norm(g_in - eye_b, axis=(-2, -1))
                             ok = (
                                 jnp.all(jnp.isfinite(l), axis=(-2, -1))
                                 & (jnp.min(d, axis=-1) > 0.5)
@@ -978,7 +979,7 @@ def face_chol_qr2(
                     l = jnp.linalg.cholesky(g_in)
                     d = jnp.real(jnp.diagonal(l, axis1=-2, axis2=-1))
                     if mode == "pass2":
-                        defect = jnp.max(jnp.abs(g_in - eye_ell), axis=(-2, -1))
+                        defect = jnp.linalg.norm(g_in - eye_ell, axis=(-2, -1))
                         ok = jnp.all(jnp.isfinite(l), axis=(-2, -1)) & (jnp.min(d, axis=-1) > 0.5) & (defect < 1e-2)
                     else:
                         d_max = jnp.max(d, axis=-1)

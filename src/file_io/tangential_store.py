@@ -2441,13 +2441,51 @@ class ResidentBankPayload(CollectiveIOGuard):
         self._depth += 1
         return self
 
+    def _drain_io_workers(self) -> None:
+        if self.memory_kind == "device":
+            self._pending.clear()
+            return
+        # Drain in-flight worker futures WITHOUT clearing ``self._pending`` so
+        # exiting ``with bank:`` before ``sync_writes()`` does not skip
+        # ``store.commit()`` / ``flush_eviction()`` on a subsequent ``read_slab()``.
+        for name in sorted(self._pending):
+            store = self._fields.get(name)
+            if store is None:
+                continue
+            if hasattr(store, "_drain_io_workers"):
+                try:
+                    store._drain_io_workers()
+                except BaseException as exc:  # noqa: BLE001
+                    self.record_io_error(exc)
+            if hasattr(store, "current_io_error"):
+                err_i = store.current_io_error()
+                if err_i is not None:
+                    self.record_io_error(err_i)
+
+    def _collect_store_errors(self) -> tuple[BaseException | None, list[tuple[object, BaseException]]]:
+        store_err: BaseException | None = None
+        agreed_stores: list[tuple[object, BaseException]] = []
+        for store in self._fields.values():
+            if hasattr(store, "check_reads"):
+                err_i = store.check_reads()
+                if store_err is None and err_i is not None:
+                    store_err = err_i
+            if hasattr(store, "current_io_error"):
+                err_w = store.current_io_error()
+                if err_w is not None:
+                    agreed_stores.append((store, err_w))
+                    if store_err is None:
+                        store_err = err_w
+        return store_err, agreed_stores
+
     def __exit__(self, exc_type, exc, tb):
-        # Tier reads inside a ``with`` are checked and agreed unconditionally on
-        # non-device banks once per outermost context exit (never gated on
-        # rank-local ``self._read`` so an exception on one rank before its first
-        # read cannot leave peer ranks blocked in ``agree_io_error``).
+        # Tier reads and pending writes inside a ``with`` are drained, checked,
+        # and agreed unconditionally on non-device banks once per outermost
+        # context exit (never gated on rank-local ``self._read`` so an exception
+        # on one rank before its first read cannot leave peer ranks blocked).
         self._depth -= 1
         if not self._depth:
+            self._drain_io_workers()
             self._agree_reads(context_error=exc)
         return False
 
@@ -2455,13 +2493,13 @@ class ResidentBankPayload(CollectiveIOGuard):
         self._read = False
         if self.memory_kind == "device":
             return
-        store_err: BaseException | None = None
-        for store in self._fields.values():
-            if hasattr(store, "check_reads"):
-                err_i = store.check_reads()
-                if store_err is None and err_i is not None:
-                    store_err = err_i
-        self.agree_io("read", context_error=context_error, extra_error=store_err)
+        store_err, agreed_stores = self._collect_store_errors()
+        try:
+            self.agree_io("read", context_error=context_error, extra_error=store_err)
+        finally:
+            for store, err_w in agreed_stores:
+                if callable(getattr(store, "clear_io_error", None)):
+                    store.clear_io_error(err_w)
 
     def payload_bytes_per_rank(self):
         return sum(_local_bytes(shape, np.complex128, self.mesh, self._spec(len(shape)))
@@ -2498,6 +2536,7 @@ class ResidentBankPayload(CollectiveIOGuard):
                 except BaseException as exc:  # noqa: BLE001
                     if first_err is None:
                         first_err = exc
+        self._pending.clear()
         self._fields.clear()
         self._packed_fields.clear()
         self._finite.clear()
@@ -2598,6 +2637,49 @@ class ResidentBankPayload(CollectiveIOGuard):
                     f"(resident bank {self.label}; fields {bad})")
 
     def sync_writes(self):
+        if self.memory_kind == "device":
+            return None
+        pending_names = sorted(self._pending)
+        self._pending.clear()
+        agreed_stores: list[tuple[object, BaseException]] = []
+        first_err: BaseException | None = None
+        for name in pending_names:
+            store = self._fields.get(name)
+            if store is None:
+                continue
+            try:
+                if hasattr(store, "_drain_io_workers"):
+                    store._drain_io_workers()
+                    for sub in getattr(store, "stores", {}).values():
+                        if hasattr(sub, "flush_eviction"):
+                            sub.flush_eviction()
+                elif hasattr(store, "commit"):
+                    store.commit()
+            except BaseException as exc:  # noqa: BLE001
+                self.record_io_error(exc)
+                if first_err is None:
+                    first_err = exc
+            if hasattr(store, "current_io_error"):
+                err_i = store.current_io_error()
+                if err_i is not None:
+                    self.record_io_error(err_i)
+                    agreed_stores.append((store, err_i))
+                    if first_err is None:
+                        first_err = err_i
+        for store in self._fields.values():
+            if hasattr(store, "current_io_error"):
+                err_i = store.current_io_error()
+                if err_i is not None:
+                    self.record_io_error(err_i)
+                    agreed_stores.append((store, err_i))
+                    if first_err is None:
+                        first_err = err_i
+        try:
+            self.agree_io("sync_writes", extra_error=first_err)
+        finally:
+            for store, err_i in agreed_stores:
+                if callable(getattr(store, "clear_io_error", None)):
+                    store.clear_io_error(err_i)
         return None
 
     def write_slab(self, name, A, *, offset, require_finite=False, active_mask=None):
@@ -3789,7 +3871,8 @@ def _write_bank_payload(io, header, meta, prepared):
     """
     q0, q1, rows, pending, line, masks = prepared
     shape, basis = header["bank_shape"], meta.mu_basis
-    keep_packed = (isinstance(io, ResidentBankPayload)
+    is_resident = isinstance(io, ResidentBankPayload)
+    keep_packed = (is_resident
                    and "photon_layout" not in header
                    and not basis.is_identity
                    and int(basis.n_packed) == int(io.carrier))
@@ -3804,13 +3887,15 @@ def _write_bank_payload(io, header, meta, prepared):
             io._packed_fields.add(name)
             io.write_slab(name, array, offset=offset, require_finite=True,
                           active_mask=basis.active_mask)
-            io.sync_writes()
         else:
             canonical = array if "photon_layout" in header else basis.unpack_operator(array, spec=spec)
             io.write_slab(name, canonical, offset=offset, require_finite=True)
             # SlabIO's write queue owns canonical until drained. Drain each
-            # field so endpoint staging cannot accumulate across fields.
-            io.sync_writes()
+            # field on SlabIO so endpoint staging cannot accumulate across fields;
+            # ResidentBankPayload stages/detaches shards inside write_slab() so
+            # cross-field async file writes overlap cleanly until read/sync/exit.
+            if not is_resident:
+                io.sync_writes()
             del canonical
         if geometry:
             key, column, _ = geometry
@@ -3829,12 +3914,12 @@ def _write_bank_payload(io, header, meta, prepared):
                 io._packed_fields.add(name)
                 io.write_slab(name, array, offset=(q0, 0, 0, 0), require_finite=True,
                               active_mask=basis.active_mask)
-                io.sync_writes()
             else:
                 value = basis.unpack_axis(array, 2, spec=spec) if charge else array
                 io.create_dataset(name, shape=(shape["nq"],) + tuple(value.shape[1:]), dtype=np.complex128)
                 io.write_slab(name, value, offset=(q0, 0, 0, 0), require_finite=True)
-                io.sync_writes()
+                if not is_resident:
+                    io.sync_writes()
                 del value
             if not name.endswith("_cross"):
                 panels["width"][family][sample - p0] = int(array.shape[-1])

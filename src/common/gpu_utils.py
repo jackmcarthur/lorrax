@@ -267,6 +267,21 @@ def local_ranks_per_node() -> int | None:
     return None
 
 
+def rank_local_host_avail_bytes(*, fallback_ranks: int = 1) -> float | None:
+    """Per-rank share of this node's ``MemAvailable`` in bytes (strictly local, zero collectives).
+
+    Intended ONLY for rank-local non-collective POSIX read-ahead / prefetch buffer
+    sizing (e.g. ``ZDiskSpill`` coalescing) where each rank sizes its own private
+    host I/O buffer independently and never alters collective shapes or control flow.
+    """
+    node_avail = get_host_memory_available_bytes()
+    if node_avail is None or node_avail <= 0:
+        return None
+    rpn = local_ranks_per_node()
+    ranks = max(1, int(rpn) if (rpn is not None and int(rpn) > 0) else int(fallback_ranks))
+    return float(node_avail) / float(ranks)
+
+
 def detect_host_ram_budget(
     ranks_per_node: int | None = None,
     *,
@@ -345,5 +360,6 @@ __all__ = ["detect_host_ram_budget", "device_budget_bytes",
            "format_host_mem_line",
            "get_host_memory_available_gb", "get_host_memory_total_gb",
            "host_bytes_per_process", "local_ranks_per_node",
-           "minimum_process_budget_gb", "resolve_device_budget_gb",
+           "minimum_process_budget_gb", "rank_local_host_avail_bytes",
+           "resolve_device_budget_gb",
            "shared_device_room", "slurm_mem_limit_bytes"]

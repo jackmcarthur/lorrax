@@ -83,10 +83,11 @@ def test_p0_2_sigma_subtile_no_summa_cliff_for_static_or_tangential(static, is_t
     )
     assert res is not None
     n_r, n_c = res["subtile_2d"]
-    assert (n_r, n_c) == (4, 4), (
-        f"static={static} is_tan={is_tan} failed to select exact (4,4) grid: {res}"
+    expected_grid = (7, 3) if static else (7, 4)
+    assert (n_r, n_c) == expected_grid, (
+        f"static={static} is_tan={is_tan} failed to select cost-optimal grid {expected_grid}: {res}"
     )
-    assert res["R"] >= 64, f"static={static} is_tan={is_tan} collapsed to tiny R: {res}"
+    assert res["R"] >= 256, f"static={static} is_tan={is_tan} collapsed to tiny R: {res}"
 
 
 def test_p0_2_gnppm_keeps_summa_crossover_for_face_fallback():
@@ -147,7 +148,7 @@ def test_p0_3_qsgw_eigh_spread_pad_sentinels_and_parity(mesh2x2):
     sentinel = qd._eigh_pad_sentinel(H_pad)
     sent_h = np.asarray(gather_to_host(sentinel))
 
-    stamped = qd._eigh_pad_sentinel_kernel(mesh2x2, nb)(H_pad, sentinel)
+    stamped = qd._eigh_pad_sentinel_kernel(mesh2x2, nb)(H_pad)
     assert stamped.sharding.is_equivalent_to(face, 3)
     stamped_h = np.asarray(gather_to_host(stamped))
 
@@ -375,7 +376,8 @@ def test_p1_2_chi0_subtile_1x_acc_sub_and_direct_chunk_buf_in_1x1(monkeypatch):
     with patch.object(distrib_la, "mesh_platform", return_value="CUDA"), \
          patch.object(F, "kconv_backend", return_value="mathdx"), \
          patch.object(FH, "kconv_backend", return_value="mathdx"):
-        # 1. Spill (1.0x acc_sub) vs resident (acc_full + acc_sub) exact pricing verification.
+        # 1. Spill (2.0x acc_sub + bounded D2H strip for minimax n_out>=2; 1.0x acc_sub for direct_stream)
+        #    vs resident (acc_full + acc_sub) exact pricing verification.
         from gw.greens_function_kernel import chi0_kconv_scratch
 
         n_out, n_q_out = 8, 64
@@ -394,11 +396,11 @@ def test_p1_2_chi0_subtile_1x_acc_sub_and_direct_chunk_buf_in_1x1(monkeypatch):
         )
         scr_s = float(chi0_kconv_scratch(
             kgrid=kgrid, n_parent=nk_in, n_rmu=4 * p_spill.R,
-            n_right=4 * p_spill.S_cols, ns=ns, mesh=fake_mesh,
+            n_right=4 * p_spill.S_cols, ns=ns, mesh=fake_mesh, q_store=False,
         ))
-        expected_1x = psi_sub + acc_sub + float(p_spill.R) * float(rb_s) + scr_s
-        assert p_spill.peak_bytes == pytest.approx(expected_1x, rel=1e-12)
-        assert p_spill.peak_bytes < expected_1x + 0.5 * acc_sub
+        d2h_strip_s = min(float(256 << 20), acc_sub)
+        expected_2x = psi_sub + 2.0 * acc_sub + d2h_strip_s + float(p_spill.R) * float(rb_s) + scr_s
+        assert p_spill.peak_bytes == pytest.approx(expected_2x, rel=1e-12)
 
         p_res = ck.choose_chi_subtile_2d(
             mesh_xy=fake_mesh, kgrid=kgrid, k_unfold_plan=fake_unfold,
@@ -416,7 +418,7 @@ def test_p1_2_chi0_subtile_1x_acc_sub_and_direct_chunk_buf_in_1x1(monkeypatch):
         )
         scr_r = float(chi0_kconv_scratch(
             kgrid=kgrid, n_parent=nk_in, n_rmu=4 * p_res.R,
-            n_right=4 * p_res.S_cols, ns=ns, mesh=fake_mesh,
+            n_right=4 * p_res.S_cols, ns=ns, mesh=fake_mesh, q_store=False,
         ))
         assert p_res.peak_bytes == pytest.approx(
             psi_sub_r + acc_full + acc_sub_r + float(p_res.R) * float(rb_r) + scr_r, rel=1e-12
@@ -436,7 +438,7 @@ def test_p1_2_chi0_subtile_1x_acc_sub_and_direct_chunk_buf_in_1x1(monkeypatch):
         psi_1x1 = 16.0 * nk_in * ns * nb_full * (2 * local_rows)
         acc_1x1 = 16.0 * 2 * 64 * local_rows * local_rows
         scr_1x1 = float(chi0_kconv_scratch(
-            kgrid=kgrid, n_parent=nk_in, n_rmu=4 * R_1x1, n_right=n_rmu, ns=ns, mesh=fake_mesh,
+            kgrid=kgrid, n_parent=nk_in, n_rmu=4 * R_1x1, n_right=n_rmu, ns=ns, mesh=fake_mesh, q_store=False,
         ))
         need_no_chunk = psi_1x1 + acc_1x1 + float(R_1x1) * float(rb_1x1) + scr_1x1
         # Pick live_room slightly above need_no_chunk / 0.90 so without chunk_buf it would return None.
@@ -493,10 +495,10 @@ def test_p1_3_max_r_fitting_and_3axis_sort_key():
     # Note (1,3) also has s_mu+s_nu=800, so tie-break picks (3,1) (smaller nc=1 < nc=3).
     mesh2 = _fake_mesh(2, 2)
     # Compute target where m_res (48 MB) + m_psi(800=128 MB) + margins <= target < m_res + m_psi(900=144 MB):
-    # With budget = 220 MB -> target = 187 MB! (3,1) takes ~182 MB <= 187 MB; (2,1) needs >192 MB!
+    # With budget = 223 MB -> 0.84*budget = 187.3 MB! (3,1) takes ~182 MB <= 187.3 MB; (2,1) needs >192 MB!
     plan_area = choose_sigma_3axis_plan(
         nk=1, n_parent=1, n_w=1, n_mu=1200, nb=10000, nb_sig=10, ns=1, kmax=4,
-        mesh_xy=mesh2, kgrid=(1, 1, 1), budget_bytes=220e6,
+        mesh_xy=mesh2, kgrid=(1, 1, 1), budget_bytes=223e6,
         scratch_fn=lambda _p: 0.0,
     )
     assert plan_area["slab_grid"] == (3, 1), f"expected min-area (3,1) over (2,2), got {plan_area}"

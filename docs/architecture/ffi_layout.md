@@ -164,8 +164,10 @@ iff $N \in \texttt{sup}$ (or `sup12` for 1–2-D) and $n_{\rm in} n_{\rm out} \l
 - **ROCm (`lorrax_fourier_plan_rocm`):** mapped rocBLAS + hipFFT + hipRTC remap
   with its exact arena returned as an explicit trailing `uint8` FFI result
   queried by `lrx_fourier_plan_workspace_bytes` (`GATE fourier-plan-workspace`).
-- **Refusals:** `GATE fourier-plan-{contract,workspace,int32}`,
-  `GATE mathdx-headers`, `GATE plane-fft-dtype`; gated to `1e-12` vs XLA.
+- **Refusals:** `GATE fourier-plan-contract`, `GATE fourier-plan-workspace`,
+  `GATE fourier-plan-int32`, `GATE fourier-plan-rocm-mapped`,
+  `GATE fourier-plan-rocm-symbols`, `GATE mathdx-headers`,
+  `GATE plane-fft-dtype`; gated to `1e-12` vs XLA.
 
 ## Host CBLAS GEMM (`ffi.gemm`) & Gate contract {#adding-a-dial}
 

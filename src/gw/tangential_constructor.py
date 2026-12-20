@@ -995,10 +995,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             infinity_width=infinity_width,
                         )
                         # If eigh_gram already runs whole-mesh (e.g. cuSOLVERMp), its persistent
-                        # native context stays resident on GPU; charge it into beside so compacted
-                        # Ritz never flips onto route (c) over an active cuSOLVERMp context.
+                        # native context stays resident on GPU; charge the max of pending contexts()
+                        # and already-opened distributed_context_bytes so opening cuSOLVERMp in
+                        # eigh_gram never drops the context charge to 0 against pre-context room.
                         _live_ctx_b = (
-                            int(_lx_mem_c.contexts().at(int(mesh_xy.size)))
+                            max(
+                                int(_lx_mem_c.contexts().at(int(mesh_xy.size))),
+                                int(_lx_mem_c.run().get("distributed_context_bytes") or 0.0),
+                            )
                             if (
                                 eigh_plans[0].batched_route != distrib_la.ROUTE_BATCH_RESHARD
                                 and int(mesh_xy.size) > 1
@@ -1068,7 +1072,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 compact_rungs=_compact_rungs,
                                 max_compact_rungs=_compact_max_rungs,
                             )
-                            if _compact_hist_key is not None:
+                            if _compact_hist_key is not None and int(actual_ritz_width) < int(boundaries[1][0]):
                                 _, _updated_rungs = _select_bounded_compact_width(
                                     int(actual_ritz_width), int(boundaries[1][0]),
                                     _compact_rungs or (),

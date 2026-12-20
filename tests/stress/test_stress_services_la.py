@@ -323,6 +323,47 @@ def test_stress_distrib_la_adversarial_spectra_and_result_check(
     orth_fixed = float(np.linalg.norm(v_fixed.conj().T @ v_fixed - np.eye(n_p4))) / np.sqrt(n_p4)
     assert orth_fixed < 1e-12, f"orthonormalize residual {orth_fixed:.3e}"
 
+    # 3b. Padded Hermitian matrices before eigh must carry strictly distinct pad diagonals
+    #     (no degenerate pad-diagonal cluster that triggers rocSOLVER/cuSOLVERMp failures).
+    from gw.qsgw_density import _eigh_pad_sentinel_kernel
+    from isdf.galerkin import _loewdin_spread_pad_kernel
+
+    nb_live = n_p4 - 3  # 3 padded diagonal entries (indices 13, 14, 15)
+    u_live_p = _rand_unitary(rng, nb_live, np.complex128)
+    h_phys_batch = np.stack(
+        [
+            _herm_from_eigs(u_live_p, np.linspace(-2.5, 3.0, nb_live, dtype=np.float64)),
+            _herm_from_eigs(u_live_p, np.linspace(0.2, 4.5, nb_live, dtype=np.float64)),
+        ],
+        axis=0,
+    )
+    h_padded_np = _pad_square(h_phys_batch, n_p4)
+    h_padded_d = _put_face(h_padded_np, cpu_mesh_2x2)
+    for tag, stamp_fn in (
+        ("qsgw_eigh_pad_sentinel", _eigh_pad_sentinel_kernel(cpu_mesh_2x2, nb_live, donate=False)),
+        ("galerkin_loewdin_spread_pad", _loewdin_spread_pad_kernel(cpu_mesh_2x2, nb_live)),
+    ):
+        h_stamped_d = stamp_fn(h_padded_d)
+        h_stamped_h = gather_to_host(h_stamped_d)
+        w_st_d, _ = p4_raw.batched(h_stamped_d)
+        w_st_h = gather_to_host(w_st_d)
+        for q in range(h_phys_batch.shape[0]):
+            diag_pad = np.diag(h_stamped_h[q])[nb_live:]
+            assert np.max(np.abs(diag_pad.imag)) == 0.0, (tag, q, diag_pad)
+            pad_diag_vals = diag_pad.real
+            assert np.all(np.isfinite(pad_diag_vals)), (tag, q, pad_diag_vals)
+            assert np.all(np.diff(np.sort(pad_diag_vals)) > 0), (
+                f"{tag} q={q}: pad diagonals must be strictly distinct before eigh, got {pad_diag_vals}"
+            )
+            phys_bound = float(np.max(np.sum(np.abs(h_phys_batch[q]), axis=1)))
+            assert float(np.min(pad_diag_vals)) > phys_bound, (tag, q, pad_diag_vals, phys_bound)
+            np.testing.assert_allclose(
+                w_st_h[q, :nb_live], np.linalg.eigvalsh(h_phys_batch[q]), rtol=1e-11, atol=1e-11,
+            )
+            np.testing.assert_allclose(
+                w_st_h[q, nb_live:], np.sort(pad_diag_vals), rtol=1e-11, atol=1e-11,
+            )
+
     # 4. Zero extra compiles & bounded steady-state RSS on repeat calls reusing already-compiled shape.
     p4_rep, warm_arr = warm_eigh_pair
     rss_steady0, _ = host_rss_mib()

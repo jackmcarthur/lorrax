@@ -1582,7 +1582,7 @@ def _evaluate_gw_stage_model(
     def _try_sigma_subtile(
         dk, *, base_no_poles: float, pole_store_b: float, static: bool = False,
         nb_override: int | None = None, row_w_extra_col: float = 0.0,
-        row_w_extra_const: float = 0.0,
+        row_w_extra_const: float = 0.0, is_tangential_synth: bool = False,
     ):
         if not (kgrid_ok and fft_ok):
             return None
@@ -1591,6 +1591,7 @@ def _evaluate_gw_stage_model(
             budget=budget, platform=backend, mesh_shape=(px, py),
             static=static, nb_override=nb_override,
             row_w_extra_col=row_w_extra_col, row_w_extra_const=row_w_extra_const,
+            is_tangential_synth=bool(is_tangential_synth),
         )
 
     def _tan_extra_w_pair(t_info) -> float:
@@ -1780,12 +1781,13 @@ def _evaluate_gw_stage_model(
             sub_sig = _try_sigma_subtile(
                 deck, base_no_poles=base_no_poles, pole_store_b=0.0,
                 row_w_extra_col=tan_w_extra_col, row_w_extra_const=tan_w_extra_const,
+                is_tangential_synth=True,
             )
             if sub_sig is not None:
                 n_m, n_n = sub_sig["subtile_2d"]
                 return (
-                    base_no_poles,
-                    sub_sig["pass_new"],
+                    base_no_poles + float(sub_sig["poles_sub"]),
+                    float(sub_sig["pass_new"]),
                     "O(1)",
                     f"Sigma axis {n_m}x{n_n} sub-tiles",
                     f"axis {n_m}x{n_n} sub-tile tangential synth [{trace}]",

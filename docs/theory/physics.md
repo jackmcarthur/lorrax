@@ -175,7 +175,7 @@ $$
 
 one LU per q and requested frequency: \(N_qN_zN_\mu^3\) for \(N_z\)
 frequencies, local (per-q pivoted) or distributed over the 2-D mesh
-(the `linalg` dial). The self-energy model decides which \(z\) are requested
+(routed automatically by `distrib_la.decide_route`). The self-energy model decides which \(z\) are requested
 (§6).
 
 ## 6. Self-energy
