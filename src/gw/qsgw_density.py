@@ -1288,6 +1288,54 @@ def _eigh_pad_sentinel(H):
     return jnp.max(jnp.sum(jnp.abs(H), axis=-1), axis=-1) + 1.0
 
 
+@lru_cache(maxsize=32)
+def _eigh_pad_sentinel_kernel(mesh: Mesh, nb: int):
+    """Stamp strictly distinct spread sentinels on local pad diagonals ``r == c >= nb``.
+
+    Zero replicated ``(nb_pad, nb_pad)`` host or device mask: each rank writes only its
+    own shard diagonal entries inside ``shard_map``. Spreading the pad eigenvalues across
+    ``sentinel[k] * (1 + g / nb_pad)`` eliminates degenerate tail clusters that can cause
+    rocSOLVER ``zheevd`` silent NaNs or cuSOLVERMp sentinel eigenvector failure while
+    keeping every pad mode strictly above the physical spectrum.
+    """
+    from jax import shard_map
+
+    spec = band_rotation_spec()
+    face = NamedSharding(mesh, spec)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nb_i = int(nb)
+
+    def _stamp_local(h_loc, sent):
+        ix = jax.lax.axis_index("x")
+        iy = jax.lax.axis_index("y")
+        lm, ln = int(h_loc.shape[1]), int(h_loc.shape[2])
+        nb_pad = max(1, px * lm)
+        scale_den = jnp.asarray(float(nb_pad), dtype=sent.dtype)
+        if px == py and lm == ln:
+            idx = jnp.arange(lm)
+            g = ix * lm + idx
+            is_pad = (ix == iy) & (g >= nb_i)
+            spread = jnp.asarray(1.0, dtype=sent.dtype) + g.astype(sent.dtype) / scale_den
+            diag_vals = (sent[:, None] * spread[None, :]).astype(h_loc.dtype)
+            cur_diag = h_loc[:, idx, idx]
+            return h_loc.at[:, idx, idx].set(jnp.where(is_pad[None, :], diag_vals, cur_diag))
+        r = ix * lm + jnp.arange(lm)
+        c = iy * ln + jnp.arange(ln)
+        is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb_i)
+        spread = jnp.asarray(1.0, dtype=sent.dtype) + r.astype(sent.dtype) / scale_den
+        diag_vals = (sent[:, None, None] * spread[None, :, None]).astype(h_loc.dtype)
+        return jnp.where(is_pad_diag[None, :, :], diag_vals, h_loc)
+
+    mapped = shard_map(
+        _stamp_local,
+        mesh=mesh,
+        in_specs=(spec, P()),
+        out_specs=spec,
+        check_vma=False,
+    )
+    return jax.jit(mapped, out_shardings=face)
+
+
 @timing.timed("sc.eigh", watch=True)
 def distributed_eigh_bands(H, *, mesh: Mesh,
                            distrib_la_batched_route: str = "auto",
@@ -1405,12 +1453,7 @@ def distributed_eigh_bands(H, *, mesh: Mesh,
         # scale with an unphysical norm.  The row-sum bound is above this
         # k block's entire physical spectrum, with a 1 Ry margin.
         sentinel = _eigh_pad_sentinel(H_j)
-        # A host mask: built with jnp it was five eager programs per band
-        # count plus the shard slicer that reshards it onto H's mesh.
-        i = np.arange(nb_pad)[:, None]
-        j = np.arange(nb_pad)[None, :]
-        on_pad_diag = ((i == j) & (i >= nb))[None]
-        H_j = jnp.where(on_pad_diag, sentinel[:, None, None], H_j)
+        H_j = _eigh_pad_sentinel_kernel(mesh, nb)(H_j, sentinel)
     from common.gpu_utils import shared_device_room
     plan = distrib_la.plan("eigh", mesh, backend=distrib_la_backend, n=nb_pad,
                            batched_route=distrib_la_batched_route,

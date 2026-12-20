@@ -4,9 +4,9 @@ ISDF replaces every band-pair density with its values at \(N_\mu\) centroids
 \(\mathbf r_\mu\) times interpolation vectors \(\zeta_{q\mu}\). This page
 covers four things: the least-squares problem that defines \(\zeta\), the
 identity that lets LORRAX fit \(\zeta\) directly in G space, the Coulomb
-matrix built from \(\zeta\), and what each stage costs. The data movement is
-on [route G](../architecture/zeta_fit_mubatch.md) and in
-[raw-parent ζ fitting](../architecture/zeta_fit_face_psi_cct.md).
+matrix built from \(\zeta\), and what each stage costs. The data movement and
+sharding are owned by
+[μ-batch & face-ψ ζ fitting](../architecture/zeta_fit_mubatch.md).
 The [centroid selection analysis](centroid-selection.md) distinguishes
 spatial coverage, pair-feature residuals and downstream pencil conditioning.
 
@@ -159,7 +159,7 @@ unfolded to the full zone by the centroid permutation and lattice-wrap phase
 ([symmetry §4–5](symmetry.md)). Closure is a correctness gate, never an
 approximation. A nonclosed set runs with identity symmetry, with every k a
 parent and every q stored
-([unreduced admission](../architecture/zeta_fit_face_psi_cct.md#unreduced-admission-for-nonclosed-centroid-sets)).
+([unreduced admission](../architecture/zeta_fit_mubatch.md#unreduced-admission-for-nonclosed-centroid-sets)).
 Symmetry reduction precedes storage, while full-zone unfolding precedes any
 lattice convolution that needs it.
 

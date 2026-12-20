@@ -17,10 +17,8 @@ page does not restate them.
   QE). Every other smearing family refuses (`GATE metal_occupations_fermi_dirac`).
   The code classifies the material from the `WFN.h5` occupations; no key sets
   it.
-- **W is the tangential model.** `compute_mode = tangential`. GN-PPM refuses metals
-  (`GATE gn_ppm_refuses_metals`). Elementwise MPA (`compute_mode = mpa`) is a
-  comparison only, and it refuses time-reversal-broken metals
-  (`GATE mpa_ordered_metal`).
+- **W is the tangential model.** `compute_mode = tangential` (legacy elementwise
+  MPA was removed). GN-PPM refuses metals (`GATE gn_ppm_refuses_metals`).
 - **One band support.** A band is in a χ or Σ branch iff its weight ($f$ or
   $1-f$) is at least $10^{-5}$, i.e. $|E-\mu|\le 11.5\,k_BT$. A state that
   crosses the cut between SC maps moves Σ by about $10^{-5}$ of its term,
@@ -45,15 +43,19 @@ the band energies from the NSCF output; a one-shot's `eqp0.dat` and the
 |---|---|---|
 | $k_BT$ | `[gw] smearing` in eV (e.g. `0.1` eV ≈ 1160 K; typical literature range `0.05`–`0.1` eV ≈ 580–1160 K; legacy INI `occ_smearing_width_ry` in Ry = the DFT `degauss`, e.g. 0.01 Ry at $N\ge 8$ and 0.02 Ry at $N=4$–6) | the grid must resolve the Fermi surface: $k_BT$ of order the band dispersion across one k spacing. Halve it when you double $N$ |
 | QP window top | `ncond` = (highest band whose minimum over k lies below $E_F+E_{\rm win}$) − `nelec`, where `nelec` is the WFN's occupied-band boundary (`max(ifmax)`; `kmeans.out` prints it as `occupied-band boundary`) | Σ diagonals are computed for bands $[0,$ `nelec + ncond`$)$. The edge may not split a degenerate multiplet at any k (1 meV tolerance; `BandWindowDegeneracyError` refuses), so raise `ncond` to the top of the multiplet. States above the window are a rigid tail ([self-consistency §2](../self_consistency.md#2-band-treatment)) |
-| pair window | `nval` = the occupied bands whose maximum over k lies above $E_F-E_{\rm win}$ | it sets the lower edge of the ISDF pair-density window, not the bottom of the QP window. Do not freeze deep bands with `sc_frozen_core_bands`: on Fe 3s/3p the frozen law is off by hundreds of meV (CLAIMS 2859) |
+| pair window | `nval` = the occupied bands whose maximum over k lies above $E_F-E_{\rm win}$ | it sets the lower edge of the ISDF pair-density window, not the bottom of the QP window. Do not freeze deep bands with `sc_frozen_core_bands`: on Fe 3s/3p the frozen law is off by hundreds of meV |
 | band sums | `number_bands`: the bands the NSCF has, at least 2·`nelec` while band extrapolation is on (the default) | one count for the χ0 and Σ sums; Σ's is extrapolated, χ0's is not ([production QSGW](production-qsgw.md#error-budget)). Below 2·`nelec` the run refuses at startup; set `use_band_extrapolation = false` there |
-| centroids | select on the Σ pair set, `--fit-window 0:B,0:number_bands` with `B = nelec + ncond`. First run `python3 -m centroid.kmeans_cli` with a large request and read `pool rank=r` in `kmeans.out`, which is the rank only if the line says `stop: pool spent`; then select $N_\mu$ between $0.5r$ and $1.3r$. The rank line appears only when the snapped candidates outnumber the request (`pruning: not applied` otherwise), so keep the probe request below the FFT-grid point count | the ISDF exchange error falls with $N_\mu/r$: RMS ≤ 1 meV near $0.5r$, max ≤ 1 meV near $1.3r$ (CLAIMS 2860). See [drivers](../drivers.md) |
+| centroids | select on the Σ pair set, `--fit-window 0:B,0:number_bands` with `B = nelec + ncond`. First run `python3 -m centroid.kmeans_cli` with a large request and read `pool rank=r` in `kmeans.out`, which is the rank only if the line says `stop: pool spent`; then select $N_\mu$ between $0.5r$ and $1.3r$. The rank line appears only when the snapped candidates outnumber the request (`pruning: not applied` otherwise), so keep the probe request below the FFT-grid point count | the ISDF exchange error falls with $N_\mu/r$: RMS ≤ 1 meV near $0.5r$, max ≤ 1 meV near $1.3r$. See [drivers](../drivers.md) |
 | head | `head_correction = full` (the default: the interband $S(\omega)$ and the Fermi-surface Lindhard term, averaged over the q = 0 cell, with local fields folded once through intraband and interband wings) | [the metallic q→0 head](../theory/metal-q0-head.md) owns the head model |
 | SC head | `parallel_transport` (the default when the link artifact exists, which `get_dipole_mtxels` writes unless `--no-parallel-transport`: the QSGW Fermi velocity; complete links always serve the Σ term, and links that fail the stencil or window-hybridization gate run with it zeroed), `dft_velocity` with `dipole.h5`, or `off` (fixed DFT head on the DFT Fermi–Dirac state) | [self-consistency §7](../self_consistency.md#metals-direct-drude-head) |
 | stop rule | `sc_tol_ev = 1e-3` | 1 meV is the reproducibility the default `sigma_quadrature_eps` is chosen for; judge convergence by states near $E_F$ ([self-consistency §7](../self_consistency.md#7-metals)) |
 
-State `sys_dim = 3`; the metal q = 0 cell is three-dimensional only
-(`vcoul.py`), so a 2-D metal is not supported.
+State `sys_dim = 3` for scalar or `bare_transverse` metallic GW with
+`head_correction = full`: in `services/vcoul`, `Slab2D.q0_average_screened`
+refuses metallic `extra_chi` / Thomas–Fermi screening, so a 2-D slab metal
+with the folded scalar head refuses (`GATE slab_2d_scalar_metal_unsupported`;
+2-D slab metals are restricted to `bispinor_gw = full_tangential`,
+`head_correction = off` debug runs, or `compute_mode = x_only`).
 
 ## What the code derives
 
@@ -76,7 +78,7 @@ State `sys_dim = 3`; the metal q = 0 cell is three-dimensional only
 | `occ_broadening > 0` beside `occ_smearing_width_ry` (MP1 smeared head) | `metal_sc_head_update_disabled` |
 | a per-map head (`dft_velocity`, `parallel_transport`) off the tangential direct Drude route (`head_correction = full`, tangential) | `metal_sc_head_update_disabled` |
 | `sc_head_update = interband_commutator` | `sc_head_interband_commutator_insulator_only` |
-| `compute_mode = mpa` on a time-reversal-broken metal | `mpa_ordered_metal` |
+| `sys_dim = 2` metal with folded scalar head (`head_correction = full` on scalar / `bare_transverse`, outside `x_only`) | `slab_2d_scalar_metal_unsupported` |
 | a `dipole.h5` written for another window or WFN | `dft_head_dipole_provenance` |
 | a window edge inside a degenerate multiplet | `BandWindowDegeneracyError` |
 | `occupation_window_threshold` | retired |

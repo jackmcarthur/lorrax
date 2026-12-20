@@ -1244,10 +1244,12 @@ def choose_chi_subtile_2d(
          ``N_mu * N_nu`` and preferring balanced grids meeting
          ``min(S_rows, S_cols) * ns >= 128`` (e.g. ``2×2`` over ``4×1``) before
          preferring ``N_nu = 1``, such that
-         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.90 * room``,
+         ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + pass_tile(R(S_nu)) + chunk_buf + scr <= 0.90 * room``,
          where ``acc_eff = acc_sub(S_mu, S_nu)`` when ``out_host_spill=True`` and
-         ``acc0`` when resident. Verify actual orbit-aligned partition against ``room``.
-      3. If no ``(N_mu, N_nu)`` fits, return ``None`` (clean fallback to ``"face"``).
+         ``acc0 + acc_sub(S_mu, S_nu)`` when resident. Verify actual orbit-aligned
+         partition against ``room``.
+      3. If no ``(N_mu, N_nu)`` fits, fall back to ``select_finest_subtile_grid``
+         (returning ``None`` for ``"face"`` only when neither axis can split).
 
     Hard CPU guard: returns ``None`` on CPU unless ``_force_chi_subtile_2d`` is passed.
     """
@@ -1325,9 +1327,11 @@ def choose_chi_subtile_2d(
 
     def _pass_need(s_mu: int, s_nu: int, r_val: int) -> float:
         psi_b = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(s_mu + s_nu)
-        # StreamedBank overlaps D2H drain of slab k-1 with compute of slab k (in_flight = 2).
-        acc_b = (2.0 * 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
-                 if out_host_spill else acc_full)
+        # Both StreamedBank (_drain=None) and write_q_host_subtile(..., delete=True)
+        # finish D2H synchronously before returning, so device HBM holds 1.0x acc_sub
+        # when spilling (matching stage_inventory.py:334); resident updates hold acc_full + acc_sub.
+        acc_sub = 16.0 * float(n_out) * float(n_q_out) * float(s_mu) * float(s_nu)
+        acc_b = acc_sub if out_host_spill else (acc_full + acc_sub)
         rb = _chi_row_bytes_for(
             nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
             greens=greens, nu=s_nu, n_q_out=int(n_q_out),
@@ -1346,7 +1350,10 @@ def choose_chi_subtile_2d(
     scr_1x1 = float(chi0_kconv_scratch(
         kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(R_1x1),
         n_right=n_rmu, ns=ns, mesh=mesh_xy))
-    need_1x1 = psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1) + scr_1x1
+    need_1x1 = (
+        psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1)
+        + _direct_chunk_buf(local_cols, R_1x1) + scr_1x1
+    )
     gate_1x1 = 0.90 * room
     if headroom_target is not None:
         gate_1x1 = min(gate_1x1, headroom_target)

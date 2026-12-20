@@ -3676,7 +3676,7 @@ def _cap_refit_r_chunk(r_chunk: int, n_rtot: int, nk: int, nb: int,
     r_req = max(1, min(int(r_chunk), REFIT_R_CHUNK_MAX, max(1, int(n_rtot))))
     if not isinstance(room_bytes, (int, float, np.integer, np.floating)) or float(room_bytes) <= 0.0:
         return r_req
-    cap = memory.room_cap_bytes(0.10, floor=1, ceil=1 << 50, room_bytes=room_bytes, snap=False)
+    cap = memory.room_cap_bytes(0.10, floor=1, ceil=1 << 50, room_bytes=room_bytes, snap=True)
     rho_per_r = max(1, int(nk) * int(nb) * max(1, int(n_band)) * 16)
     return tile_units(rho_per_r, r_req, cap_bytes=cap)
 
@@ -4577,6 +4577,19 @@ def _refit_pad_z_r_fn(r_cur: int, r_target: int):
     return _pad
 
 
+@lru_cache(maxsize=16)
+def _refit_pad_last_axis_fn(mesh_xy: Mesh, spec: P, ndim: int, r_cur: int, r_target: int):
+    pad_r = int(r_target) - int(r_cur)
+    pad_width = ((0, 0),) * (int(ndim) - 1) + ((0, pad_r),)
+    out_sh = NamedSharding(mesh_xy, spec)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _pad(arr):
+        return jnp.pad(arr, pad_width)
+
+    return _pad
+
+
 def close_refit_state(rst: dict) -> None:
     """Collectively-safe explicit release of a streamed refit's resources."""
     source = rst.pop("psi_source", None)
@@ -4808,7 +4821,7 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     from lxkit import memory as _refit_mem
     _refit_dev_budget()
     _refit_room_bytes = (
-        max(0, int(room_bytes)) if room_bytes is not None else int(_refit_mem.room(bucketed=False))
+        max(0, int(room_bytes)) if room_bytes is not None else int(_refit_mem.room(bucketed=True))
     )
     x_face, gram, apply_zeta = _refit_kernels(
         nk, nb, ns, n_mu, mesh_xy, room_bytes=_refit_room_bytes)
@@ -4919,6 +4932,25 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     room_bytes=_refit_room_bytes):
                 r_carrier = int(basis_chunk.shape[-1])
                 logical_r = int(r1) - int(r0)
+                if r_carrier < r_carrier_target:
+                    if m_leg != "stored":
+                        b_spec = getattr(getattr(basis_chunk, "sharding", None), "spec", None)
+                        basis_chunk = _refit_pad_last_axis_fn(
+                            mesh_xy,
+                            b_spec if isinstance(b_spec, P) else P(None, None, ("y", "x")),
+                            int(basis_chunk.ndim), r_carrier, r_carrier_target,
+                        )(basis_chunk)
+                    padded_parts = []
+                    for br, pn in psi_parts:
+                        p_spec = getattr(getattr(pn, "sharding", None), "spec", None)
+                        pad_psi_fn = _refit_pad_last_axis_fn(
+                            mesh_xy,
+                            p_spec if isinstance(p_spec, P) else P(None, None, None, ("y", "x")),
+                            int(pn.ndim), r_carrier, r_carrier_target,
+                        )
+                        padded_parts.append((br, pad_psi_fn(pn)))
+                    psi_parts = padded_parts
+                    r_carrier = r_carrier_target
                 if m_leg == "stored":
                     psi_zeta_stored = (
                         psi_parts[0][1] if len(psi_parts) == 1

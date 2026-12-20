@@ -26,11 +26,12 @@ library is built and selected).
 | platform | stack | launched by |
 |---|---|---|
 | Perlmutter GPU (A100 40/80 GB) | bare-host CUDA 13.2, a JAX/JAXLIB 0.12.0.1 venv and a sealed FFI bundle, selected by a module ([Perlmutter installation](../installation/perlmutter.md#module)) | `srun` ([task geometry](machines/perlmutter.md#required-gpu-task-geometry)) |
+| Frontier GPU (MI250X, ROCm) | bare-host ROCm 7.14.1, a JAX/JAXLIB 0.9.1 venv, `liblorrax_ffi_rocm.so` and `liblorrax_ffi_host.so` ([Frontier installation](../installation/frontier.md)) | `srun` + `config/frontier/gpu_env.sh` |
 | Perlmutter CPU (Milan) | the same venv, CPU platform, MPI collectives | `srun` ([CPU runs](machines/perlmutter.md#cpu)) |
 | Frontera CPU (CLX) | apptainer image + staged runtime bundle + Intel MPI (layers below) | `config/frontera/templates/gw_dev.sbatch` |
 | another SLURM cluster | `config/<cluster>/` | `config/README.md` §Porting |
 
-On CUDA and cpu the FFI libraries serve the vendor routes and are checked at
+On CUDA, ROCm, and CPU the FFI libraries serve the vendor routes and are checked at
 startup ([Installation](../installation/index.md)); XLA is the reference
 path ([decisions](../architecture/decisions.md#xla-reference)).
 
@@ -64,23 +65,23 @@ default, the block is what ran. Rank 0 of a P=4 Perlmutter run:
 ```text
   This is rank 0 of 4, and it addresses 1 of the 4 devices in the job.
   jax.distributed.initialize() ran with coordinator_address='nid003401:62227', num_processes=4 and local_device_ids=[0].
-  The JAX platform resolved to 'gpu' on devices of kind 'NVIDIA A100-SXM4-40GB', from JAX_PLATFORMS='cuda,cpu', under jax 0.9.1 / jaxlib 0.9.1 with 64-bit values enabled.
+  The JAX platform resolved to 'gpu' on devices of kind 'NVIDIA A100-SXM4-40GB', from JAX_PLATFORMS='cuda,cpu', under jax 0.12.0.1 / jaxlib 0.12.0.1 with 64-bit values enabled.
   Default matmul precision is pinned to 'highest', so f32 and complex64 dots run at fp32 rather than TensorFloat32; f64/c128 is unaffected either way.
   The run's device mesh is 2x2 over axes ('x', 'y'), and its communicator cliques were warmed before the first physics jit.
   Cross-process collectives run on NCCL because this is a GPU platform, so JAX_CPU_COLLECTIVES_IMPLEMENTATION does not apply.
-  The XLA memory pool, read from jax.local_devices()[0].memory_stats() and not from os.environ, reports a limit of 37.74 GB with 0.00 GB in use and a peak of 0.00 GB so far.
+  The XLA memory pool, read from jax.local_devices()[0].memory_stats() and not from os.environ, reports a limit of 35.20 GB with 0.00 GB in use and a peak of 0.00 GB so far.
   XLA_PYTHON_CLIENT_PREALLOCATE resolved to true (raw 'true') and XLA_PYTHON_CLIENT_ALLOCATOR resolved to 'cuda_async' (raw 'cuda_async') — LORRAX's GPU pool policy: cudaMallocAsync with its pool reserved at 0.8302 (runtime.set_default_gpu_pool).
   The live client holds the reserved pool: bytes_limit 35.20 GB = 0.8302 x 42.40 GB.
-  Device memory  | card 42.40 GB | pool 35.20 GB (7.20 GB outside it) | budget 31.60 GB at linalg local | outside the pool after warm-up 1.37 GB (max over ranks)
+  Device memory  | card 42.40 GB | pool 35.20 GB (7.20 GB outside it) | budget 31.60 GB | outside the pool after warm-up 1.37 GB (max over ranks)
   FFI build provenance: …/releases/c52b2c42-bundle-8e3c3650ea2a/lib/liblorrax_ffi.so | sealed bundle 8e3c3650ea2ab71a | rev c52b2c42565d | sha cb25804baded2322
-  The distributed backends available for eigh on this mesh are cusolvermp, distributed, native; which one runs is the input-file key, not an environment variable.
-  The JAX persistent compile cache is enabled at …/.cache/lorrax/jax_compile/jax0.9.1-jaxlib0.9.1_bundle-8e3c3650ea2a_k1/np4, shared by all 4 ranks (process 0 writes, every rank reads; …).
+  The distributed backends available for eigh on this mesh are cusolvermp, distributed, native; local vs distributed routing is chosen automatically by distrib_la.plan.decide_route.
+  The JAX persistent compile cache is enabled at …/.cache/lorrax/jax_compile/jax0.12.0.1-jaxlib0.12.0.1_bundle-8e3c3650ea2a_k1/np4, shared by all 4 ranks (process 0 writes, every rank reads; …).
   The fail-fast excepthook is installed, so an uncaught exception on any rank exits the step non-zero …
 ```
 
 Read, in order:
 
-1. **JAX generation.** Both `jax` and `jaxlib` must be 0.12.x (§2).
+1. **JAX generation.** Both `jax` and `jaxlib` must be `0.12.x` (except ROCm, which also accepts `0.9.1`; §2).
 2. **Matmul precision.** `highest` or `float32`; anything else is a warning line (§2).
 3. **Mesh.** The axis names every `PartitionSpec` uses; a mesh of the wrong shape is the first suspect for a slow or wrong distributed run.
 4. **Memory pool.** The live `bytes_limit`, the allocator pair, and the check `bytes_limit = f × cuDeviceTotalMem`. A `WARNING: the live client does NOT hold LORRAX's pool` means something built the CUDA client before the runtime set the policy (§2.1).
@@ -90,7 +91,8 @@ Read, in order:
 
 ## 2. JAX configuration
 
-**One JAX generation.** Only the JAX/JAXLIB 0.12 series runs, enforced at
+**One JAX generation.** The JAX/JAXLIB `0.12` series runs on CUDA and CPU —
+with `0.9.1` also accepted on ROCm (`runtime.jax_support`) — enforced at
 install, before import and before the first `jit`
 ([the JAX contract](../installation/index.md#jax)).
 
@@ -116,18 +118,16 @@ the cache's variables are in
 
 ### 2.1 The GPU memory pool {#gpu-pool}
 
-**Policy.** On a CUDA run with an NVIDIA device present,
-`runtime.set_default_gpu_pool()` (called from `set_default_env()`, before
-any client exists) sets
-
-$$
-\texttt{ALLOCATOR}=\texttt{cuda\_async},\qquad
-\texttt{PREALLOCATE}=\texttt{true},\qquad
-f=\texttt{XLA\_CLIENT\_MEM\_FRACTION}=1-\frac{1.2\,O_\text{max}}{M}\ (\texttt{runtime.pool\_fraction}),
-$$
-
-the memory rule's reservation ([memory model](../architecture/memory-model.md#budget)). CPU runs, GPU-less nodes and ROCm are left
-to jaxlib's defaults. No module, launcher or run script sets these variables.
+**Policy.** On a GPU run with a supported device present,
+`runtime.set_default_gpu_pool()` (called from `set_default_env()`, before any
+client exists) sets `XLA_PYTHON_CLIENT_PREALLOCATE=true`,
+`XLA_CLIENT_MEM_FRACTION=runtime.pool_fraction(...)`, and the leg's
+`XLA_PYTHON_CLIENT_ALLOCATOR` (`cuda_async` on CUDA; `bfc` on ROCm, where the
+reservation also caps the BFC arena and leaves $M - R$ outside it). The pool
+fraction formula and device-budget rule are owned by
+[memory model §1](../architecture/memory-model.md#rule). CPU runs, GPU-less
+nodes, and legs declaring no allocator are left to jaxlib's defaults. No
+module, launcher or run script sets these variables.
 The rule is all or nothing:
 
 | exported by the caller | result |
@@ -140,28 +140,29 @@ The rule is all or nothing:
 | both `XLA_CLIENT_MEM_FRACTION` and `XLA_PYTHON_CLIENT_MEM_FRACTION` | **refuses** (jaxlib refuses the pair inside plugin discovery, where it reads as "Unable to initialize backend 'cuda'") |
 | an allocator spelling jaxlib does not accept | **refuses** (`runtime._check_allocator_env`) |
 
-**What XLA builds (jaxlib 0.9.1).** PJRT's `cuda_async` allocator draws from
+**What XLA builds (jaxlib 0.12.0.1).** PJRT's `cuda_async` allocator draws from
 the device's **default** mempool (`create_new_pool=false`), the pool every FFI
 `cudaMallocAsync` (cuSOLVERMp LU) also uses. With $M$ the
 device total, it reserves $R = f M$ once and sets the pool's release threshold
 to $R$, so idle memory stays mapped. With `PREALLOCATE=false` the threshold is
 0: the pool unmaps every idle byte at each stream synchronize and the next
-launch maps it again, a 25–110 ms device-idle stall per executable (claim 2689). The
+launch maps it again, a 25–110 ms device-idle stall per executable. The
 fraction is not a cap (`AllocateRaw` never checks it); it sizes $R$ and the
 reported `bytes_limit` $=R$. The planners budget from the card total, not
 from the client ([memory model](../architecture/memory-model.md#budget)).
 
-**Memory outside the pool.** The CUDA context, NCCL communicators, the
-cuSOLVERMp context and its grow-only `cudaMalloc` workspace live outside
-$R$. Measured per rank at P=4 on A100-40GB (claim 2697):
+**Memory outside the pool.** The CUDA context, NCCL communicators, and the
+single unified row-major cuSOLVERMp context (`second_context = 0.0`, shared
+across `eigh`, LU, Cholesky, and subspace calls) plus its grow-only `cudaMalloc`
+workspace live outside $R$. Measured per rank at P=4 on A100-40GB:
 
 | cumulative | bytes outside the pool |
 |---|---|
 | CUDA context + modules | 0.46 GB |
 | + three XLA NCCL cliques (x, y, xy) | 1.37 GB |
-| + cuSOLVERMp context, eigh $n=8192$ | 2.92 GB |
-| + cuSOLVERMp potrf $n=8192$ (context workspace) | 4.71 GB |
-| + jaxlib local eigh $n=10^4$ (workspace is XLA's) | 4.72 GB |
+| + unified cuSOLVERMp context (`eigh` $n=8192$) | 2.92 GB |
+| + cuSOLVERMp `potrf` $n=8192$ workspace (same context; `second_context = 0.0`) | 4.71 GB |
+| + jaxlib local `eigh` $n=10^4$ (workspace is XLA's) | 4.72 GB |
 
 On 40 GB, $M - R = 7.2$ GB holds the 4.72 GB. Beyond it these
 bytes fit only where the driver releases **idle** reserved memory, on
@@ -189,7 +190,7 @@ then come from an `nvidia-smi` sample of the whole GPU.
 
 ### 2.2 The CPU-run plugin skip
 
-On a run that resolves to CPU, jax 0.9.1 still dlopens the CUDA library stack
+On a run that resolves to CPU, jax 0.12.0.1 (like 0.9.1) still dlopens the CUDA library stack
 during plugin discovery (its cost on a cold Frontera node:
 [frontera.md §3](machines/frontera.md#3-cold-start)).
 `runtime.skip_gpu_plugin_discovery()`, armed by `bootstrap()` /
@@ -219,8 +220,9 @@ step's first host, its port keyed on the job and step; outside a Slurm step
 jax's own cluster detection (Open MPI's `mpirun`) supplies it or the launch
 refuses naming `JAX_COORDINATOR_ADDRESS` (`GATE coordinator_address`). At
 P > 1 a GPU process that addresses more than one device refuses
-(`GATE one_gpu_per_process`): one GPU per rank is pinned by
-`src/ffi/cpp/select_gpu.sh` through `CUDA_VISIBLE_DEVICES`, not by
+(`GATE one_gpu_per_process`): one GPU per rank is pinned automatically inside
+each rank by `runtime.launch_env.prepare_launch_environment` through
+`CUDA_VISIBLE_DEVICES` (without needing a wrapper script), not by
 `--gpus-per-task=1` ([why](machines/perlmutter.md#required-gpu-task-geometry)).
 `jax.distributed` bring-up costs about 1 s, flat to P=64; a slow
 "distributed init" is the CUDA plugin load inside the first `jax.devices()`.

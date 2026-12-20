@@ -9,7 +9,7 @@ minimum settings, the error budget and which parts are on main. Key
 meanings are in the [input reference](../input_reference.md); the QSGW map and
 its stop rules in [self-consistency](../self_consistency.md); the W model in
 [tangential W](../theory/tangential-w-model.md); metal-only rules in
-[metals](metals.md). Numbers cite sandbox claims.
+[metals](metals.md).
 
 ## The route
 
@@ -17,7 +17,7 @@ its stop rules in [self-consistency](../self_consistency.md); the W model in
   rebuilds W_c as one set of real poles per q, shared by every matrix element,
   with positive residues, from samples of W_c and ∂W_c and the exact moments
   ([theory](../theory/tangential-w-model.md)). `compute_mode = auto` never
-  selects `mpa`, so the deck names it. The tier `sigma_w_accuracy =
+  selects `tangential` (or `cd`), so the deck names it. The tier `sigma_w_accuracy =
   production` is the default.
 - **Σ.** Σ_c(ω) on the real axis from the pole sum, by the certified
   denominator-box quadrature ([Σ quadrature](../theory/sigma-quadrature-problem.md)),
@@ -52,9 +52,9 @@ its stop rules in [self-consistency](../self_consistency.md); the W model in
   [metals](metals.md). An SC deck that does not name `sc_head_update` takes
   `parallel_transport` when the link artifact exists (the dipole step writes
   it by default), else `dft_velocity` from `dipole.h5`, else `off`. This holds
-  on scalar decks and on `bispinor_gw = full_tangential`, whose direct Γ head
-  reads the same velocity. On a metal, `bare_transverse` refuses
-  `parallel_transport`. The run keeps that head on every map, and
+  on scalar decks, on `bispinor_gw = bare_transverse`, and on
+  `bispinor_gw = full_tangential`, whose direct Γ head reads the same velocity.
+  The run keeps that head on every map, and
   complete links always serve the Σ term D_kΔH. The link error is a
   k-convergence measure: each map logs it and its bound on the Σ term, and
   it gates nothing (a large value means the k grid is underconverged). Only
@@ -138,7 +138,7 @@ extrapolated, by design: the ISDF basis is fitted on pairs of bands inside
 the band set ([scope](../theory/band-extrapolation.md#scope)). W's band
 convergence is the largest remaining dependence on N. Si 4³ scalar, 25 Ry,
 one-shot, headless, tangential Σ_c read at E_DFT, 71 states, against the
-complete basis of 536 bands (claim 3027):
+complete basis of 536 bands:
 
 | N | W at N, G complete | W at N, G at N and extrapolated (production) |
 |---|---|---|
@@ -151,7 +151,7 @@ The W error falls roughly as N^−1.2 over these four counts and does not
 reach 5 meV in the gap at any measured N. Most of it is a rigid shift (+196
 meV at 64, +70 meV at 142), which cancels in a band structure. Si 4³ SOC, one-shot, 1100
 centroids: from N = 100 to 116 the eqp0 gap rises 25 meV with extrapolation
-and 21 meV without (claim 2984). Cost: the G and χ₀ builds are linear in N;
+and 21 meV without. Cost: the G and χ₀ builds are linear in N;
 N_μ follows the pair-set rank, which grows about as N^0.32
 ([rank law](../theory/isdf-exchange-accuracy.md#rank-law)), and W and the
 k-convolution grow as N_μ²
@@ -167,7 +167,7 @@ without extrapolation (Si 4³ scalar, as in 1). Five samples in place of
 three give the same numbers at N = 78. Under W at N the same fit opens the
 gap by 13 to 23 meV, so the production error is smaller than W's alone.
 Cost: Σ τ time +5 to +11 % per SC map on Na 8³, and +8.5 % at Ni 20³ on 64
-GPUs (claim 3103).
+GPUs.
 
 **3. Protected bands (`number_bands_protected` = b3).** Only the QP matrix
 [b0, b3) rotates; the bands [b3, N) keep their DFT orbitals and take one
@@ -201,12 +201,12 @@ point-group-closed link shell it is 9 % on MoS2 3×3, 4.6 % on Fe 4³ and
 3.4 % on Si 4³. Refine the k grid to reduce it.
 
 **5. Centroids.** The Σ_x error follows N_μ / r, r the rank of the Σ pair
-set: RMS ≤ 1 meV near 0.5 r, 0.1 meV near 1.3 r (Si 4³ SOC; claim 2860;
+set: RMS ≤ 1 meV near 0.5 r, 0.1 meV near 1.3 r (Si 4³ SOC;
 [ISDF exchange accuracy](../theory/isdf-exchange-accuracy.md#practical-rule)).
 
 **6. Σ quadrature ε and η.** At the default `sigma_quadrature_eps` = 1e-4,
-eqp0 is within 0.89 meV of ε = 1e-6 (Fe 4³ charge SC, E_F ± 15 eV; claims
-2881, 2887; [Σ quadrature §6](../theory/sigma-quadrature-problem.md#6-error-currencies-and-the-delivered-bound)).
+eqp0 is within 0.89 meV of ε = 1e-6 (Fe 4³ charge SC, E_F ± 15 eV;
+[Σ quadrature §6](../theory/sigma-quadrature-problem.md#6-error-currencies-and-the-delivered-bound)).
 η (`sigma_regularization_ev`, 0.25 eV) broadens Σ(ω); the node count of a
 crossing window grows with its bandwidth over η
 ([§7](../theory/sigma-quadrature-problem.md#7-the-rule-and-its-node-laws)).
@@ -215,11 +215,10 @@ The recipe fixes two more sources:
 
 - **W model.** QP RMS 0.80 meV against contour deformation at the pole cap
   (Si, near-gap window); 8.2 meV non-rigid RMS in a wider window at the same
-  supports (claim 2431;
-  [pole count](../theory/tangential-w-model.md#tangential-pole-count)).
+  supports ([pole count](../theory/tangential-w-model.md#tangential-pole-count)).
 - **Semicore read at η_semi = 5 eV.** E_F ± 1 eV std / max 3.6 / 15.9 meV
   (Fe 4³, against η_semi = 1 eV) and 2.9 / 20.0 meV (MoS2 3×3, against the
-  deck η), both converged SC (claim 2960). `sigma_omega_patches_ev` sets
+  deck η), both converged SC. `sigma_omega_patches_ev` sets
   user windows at their own η.
 
 ## Worked example: one map of Ni 20³ on 64 GPUs {#ni20-example}
@@ -228,10 +227,9 @@ Ni fcc ferromagnet, spinor (SOC) WFN at 80 Ry on a 20³ grid (8000 k; this WFN
 was written with `no_t_rev` and stores 1062 k, against 641 with the
 time-reversal-composed operations). Charge SC deck: `number_bands = 180`,
 `number_bands_protected = 30`, 1782 centroids, `sigma_regularization_ev = 0.4`,
-ε 1e-4, band extrapolation on, `memory_per_device_gb = 36`, `linalg = local`.
-16 nodes × 4 A100-40GB (P64), main b530599a4 with bundle B9r. gwjax.out prints
-the stage line `SC map 0 stages (s)`; map 0 (sandbox run
-`runs/DEV/708_ni20_chiinv_p64_20261001/run9`):
+ε 1e-4, band extrapolation on, `memory_per_device_gb = 36`.
+16 nodes × 4 A100-40GB (P64). `gwjax.out` prints the stage line
+`SC map 0 stages (s)`; map 0 breakdown:
 
 | stage | s | parts |
 |---|---|---|
@@ -251,8 +249,8 @@ did not fit the devices and streamed to per-rank files: 34.9 GiB per rank,
 
 - The tangential W rebuilt every map, the full-frequency Σ and the QSGW map
   above.
-- ε 1e-4 on every Σ route, with rules built cold in each run
-  (claim 2941) and planned once at map 0, then held
+- ε 1e-4 on every Σ route, with rules built cold in each run and planned once
+  at map 0, then held
   ([self-consistency §4](../self_consistency.md#sigma-grid-and-quadrature)).
 - The pooled `spectral_shell` extrapolation at β = 3 on the tangential Σ and
   on GN/HL-PPM.
@@ -261,8 +259,7 @@ did not fit the devices and streamed to per-rank files: 34.9 GiB per rank,
   (`GATE qp_matrix_zeta_left`), the semicore windows at η_semi = 5 eV
   certified at max(`sigma_quadrature_eps`, 3e-3), `sc_semicore = dft`, and the
   rigid tail with min(Z, 1/Z) weights. Do not freeze semicore with
-  `sc_frozen_core_bands`: the frozen law fails on Fe 3s/3p and CrI3 I 5s
-  (claim 2859).
+  `sc_frozen_core_bands`: the frozen law fails on Fe 3s/3p and CrI3 I 5s.
 - The velocity heads and their per-map head block, as above.
 - W's line sites held across maps while they drift by at most
   max(3 meV, 0.1 × the previous map's max|dE|)

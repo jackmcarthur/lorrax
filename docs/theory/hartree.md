@@ -102,5 +102,12 @@ Sigma writers store the aggregate `Hdir` beside its components $V_H$ and
 $H_T$. They refuse unless $H^{\rm dir}=V_H+H_T$ holds exactly on the rows
 they write.
 
-The schedules and API are in `docs/dev/rho_vh_2d_design.md` (repository
-only).
+**API & schedules.** Source contractions run through
+`gw.qsgw_density.rho_from_wfns`, potentials through
+`psp.dft_scalars.build_hartree_potential` and
+`psp.dft_operators.transverse_potential_from_current`, and band matrices through
+`common.mtxel_sweep.sweep_matrix_elements` (`P(None,'x','y')`, Ry). One-shot GW
+streams fixed `(k, band)` chunks via `gw.hartree.direct_field_matrices` for
+bounded memory; density-self-consistent GW scans band-sharded rotated orbitals
+via `gw.sc_iteration.rebuild_hartree_dft_basis` (scissors apply only after the
+direct-field map).

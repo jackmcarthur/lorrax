@@ -1,20 +1,22 @@
 # Building the FFI libraries
 
-LORRAX reaches every vendor library (cuSOLVERMp, cuBLASMp, cuFFT, ScaLAPACK,
-FFTW, parallel HDF5) through two shared objects built from the one C++
-tree `src/ffi/cpp/`. This page is for whoever builds them: what each needs,
-how to build and verify a pair on Perlmutter, Frontera or a new site, how a
-pair is sealed for other users, how a run selects one, and the ABI rule that
-pairs a library with a Python tree. Read [Installation](index.md) first; the
-design of the layer (its targets, kernels and failure modes) is
-[the FFI layer](../architecture/ffi_layout.md).
+LORRAX reaches every vendor library (cuSOLVERMp, cuBLASMp, cuFFT, rocSOLVER,
+hipFFT, ELPA, ScaLAPACK, FFTW, parallel HDF5) through three legs (CUDA, ROCm,
+CPU) built from the one C++ tree `src/ffi/cpp/`, loaded as a host + device pair
+on GPU runs (or the host leg alone on CPU runs). This page is for whoever builds
+them: what each needs, how to build and verify a pair on Perlmutter, Frontier,
+Frontera or a new site, how a pair is sealed for other users, how a run selects
+one, and the ABI rule that pairs a library with a Python tree. Read
+[Installation](index.md) first; the design of the layer (its targets, kernels
+and failure modes) is [the FFI layer](../architecture/ffi_layout.md).
 
-## The two legs, and why they must agree
+## The three legs (CUDA, ROCm, CPU), and why a loaded pair must agree
 
 | leg | file | contains |
 |---|---|---|
-| host | `liblorrax_ffi_host.so` | ScaLAPACK, a CBLAS GEMM, an FFT through the FFTW3 ABI bound at run time, parallel HDF5. CUDA-free. |
+| CPU (host) | `liblorrax_ffi_host.so` | ScaLAPACK, a CBLAS GEMM, an FFT through the FFTW3 ABI bound at run time, parallel HDF5. Accelerator-free. |
 | CUDA | `liblorrax_ffi.so` | cuSOLVERMp, cuBLASMp, cuBLAS, cuSOLVER, cuFFT, NCCL, the NVRTC-built mathdx k-convolution and Fourier-plan kernels, the small nvcc kernels, parallel HDF5. |
+| ROCm | `liblorrax_ffi_rocm.so` | `hip::host` + hipRTC k-convolution, rocBLAS, rocSOLVER, hipFFT (via `dlsym`), ELPA, parallel HDF5. |
 
 Every target and its source file is in the
 [kernel catalog](../architecture/ffi_layout.md#kernel-catalog).
@@ -43,7 +45,7 @@ wheel pair. The system dependencies below are supplied by the site.
 |---|---|---|
 | NVIDIA GPU | sm_80 | CUDA |
 | CUDA toolkit | 12.x or 13.x, the same major as the JAX wheel (the `cuda12` or `cuda13` extra); Perlmutter builds with the locked CUDA-13 wheels | CUDA |
-| JAX and jaxlib | 0.12.x ([the JAX contract](index.md#jax)); the XLA FFI headers come from the JAX that will load the library | both |
+| JAX and jaxlib | 0.12.x (ROCm also accepts `0.9.1`, [the JAX contract](index.md#jax)); the XLA FFI headers come from the JAX that will load the library | all legs |
 | cuSOLVERMp | 0.9.1 (fixes large-N eigenvector failures in 0.4.2–0.9.0); the locked pair needs NCCL ≥ 2.29.2 | CUDA |
 | cuBLASMp | 0.10.0.3695, the version pinned with cuSOLVERMp | CUDA |
 | parallel HDF5 | 1.12, built with `HDF5_IS_PARALLEL` | both |
@@ -437,6 +439,6 @@ so `diff` between them shows only values.
 | the parallel-HDF5 stage (`LORRAX_FFI_PHDF5_DIR`) | the SOVERSION the runtime provides | it feeds only GATE 7's comparison; set it and the HDF5 module to the same version |
 | the MPI module | which MPI both legs link | both legs must name the same `libmpi` (GATE 1, GATE 10) |
 | the XLA FFI headers | the jaxlib ABI compiled against | take them from the JAX that will load the library |
-| the cuSOLVERMp stage (CUDA leg) | the communication path and correctness | every stage exports the same SONAME; use ≥ 0.7 with `-DLORRAX_FFI_HAVE_CAL=OFF` |
+| the cuSOLVERMp stage (CUDA leg) | the communication path and correctness | every stage exports the same SONAME; use ≥ 0.9.1 with `-DLORRAX_FFI_HAVE_CAL=OFF` |
 | the MPI include/lib dirs (CUDA leg) | which MPI the library requests | unset, CMake falls back to HPC-X OpenMPI and requests `libmpi.so.40` |
 | `CMAKE_CUDA_ARCHITECTURES` (CUDA leg) | the SASS/PTX of the nvcc translation units | NVRTC kernels compile for the device at run time regardless |

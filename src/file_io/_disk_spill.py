@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import NamedTuple, Sequence
 
@@ -362,6 +363,9 @@ class QDiskSpill(RankLocalScratchMixin):
         self._prefetch_state: tuple | None = None
         self._prefetch_from_full_used: bool = False
         self._deferred_evict_slots: set[int] = set()
+        self._unevicted_lock = threading.Lock()
+        self._unevicted_write_extents: list[tuple[int, int]] = []
+        self._unevicted_write_bytes: int = 0
 
     def _configure_layout(self, shape_t: tuple[int, ...], dt: np.dtype, sharding) -> None:
         self.shape, self.dtype, self.sharding = shape_t, dt, sharding
@@ -469,17 +473,59 @@ class QDiskSpill(RankLocalScratchMixin):
             self._drop_prefetch()
         super().agree_io(stage, context_error=context_error, extra_error=extra_error, full_stage=full_stage)
 
+    def _record_deferred_write_dirty(self, fd: int, lo: int, hi: int, nbytes: int) -> None:
+        """Track completed subtile/column writes and kick+evict once crossing dirty page-cache cap."""
+        nb = int(nbytes)
+        lo_i, hi_i = int(lo), int(hi)
+        if self._scratch.direct or nb <= 0 or hi_i <= lo_i:
+            return
+        cap = int(_rls._UNEVICTED_DIRTY_CAP_BYTES)
+        evict_extents: list[tuple[int, int]] = []
+        with self._unevicted_lock:
+            prev_extents = self._unevicted_write_extents
+            next_extents = _rls._append_dirty_extent(prev_extents, lo_i, hi_i)
+            next_bytes = self._unevicted_write_bytes + nb
+            if next_bytes >= cap:
+                evict_extents = next_extents
+                self._unevicted_write_extents = []
+                self._unevicted_write_bytes = 0
+            elif len(next_extents) > _rls._MAX_DIRTY_EXTENTS:
+                # Keep extent list strictly bounded without spanning large gaps.
+                evict_extents = prev_extents
+                self._unevicted_write_extents = [(lo_i, hi_i)]
+                self._unevicted_write_bytes = nb
+            else:
+                self._unevicted_write_extents = next_extents
+                self._unevicted_write_bytes = next_bytes
+        if evict_extents:
+            for ev_lo, ev_hi in evict_extents:
+                if ev_hi > ev_lo:
+                    _rls.sync_file_range_kick(fd, ev_lo, ev_hi - ev_lo)
+            for ev_lo, ev_hi in evict_extents:
+                if ev_hi > ev_lo:
+                    _rls.evict_written_range(fd, ev_lo, ev_hi - ev_lo)
+
     def _flush_local_state(self) -> None:
         self._drop_prefetch()
+        self._scratch.drain_all_writes()
         deferred = self._deferred_evict_slots
-        if deferred:
+        with self._unevicted_lock:
+            has_unevicted = bool(self._unevicted_write_extents)
+        if deferred or has_unevicted:
             slots = sorted(deferred)
             deferred.clear()
-            self._scratch.drain_all_writes()
+            with self._unevicted_lock:
+                rem_extents = self._unevicted_write_extents
+                self._unevicted_write_extents = []
+                self._unevicted_write_bytes = 0
             fd = self._scratch.fd
             if fd is not None and not self._scratch.direct:
+                all_extents = list(rem_extents)
                 for q_i in slots:
                     lo, hi = self._slot_byte_range(q_i)
+                    if hi > lo:
+                        all_extents.append((lo, hi))
+                for lo, hi in _rls._coalesce_dirty_extents(all_extents):
                     if hi > lo:
                         self._scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
@@ -604,8 +650,11 @@ class QDiskSpill(RankLocalScratchMixin):
                         fd, base_off, arr_c, nc_tot, r0_i, ((0, w, c0_i, c0_i + w),),
                         itemsize, sp, scratch=scratch,
                     )
-                    if hi > lo and c0_i + w >= nc_tot:
-                        scratch._trailing_evict_after_write(fd, lo, hi - lo)
+                    if hi > lo:
+                        if c0_i + w >= nc_tot:
+                            scratch._trailing_evict_after_write(fd, lo, hi - lo)
+                        else:
+                            self._record_deferred_write_dirty(fd, lo, hi, int(arr_c.nbytes))
 
         assert lo_all is not None
         fut = self._scratch.submit_write_fn(lo_all, hi_all, total_nb, _worker, budget_cap=self.max_stage_bytes)
@@ -641,8 +690,10 @@ class QDiskSpill(RankLocalScratchMixin):
         sp, scratch = self._scratch.stripe_pool(nb), self._scratch
 
         def _worker(fd: int) -> None:
-            # Never trigger mid-CCT eviction on orbit-scattered column tiles (defer to flush()).
+            # Defer small orbit-scattered tiles to flush(), but bound dirty page cache at 256 MiB/rank.
             _qspill_write_cols_worker(fd, base_off, arr_c, nc_tot, r0_i, runs, itemsize, sp, scratch=scratch)
+            if hi > lo:
+                self._record_deferred_write_dirty(fd, lo, hi, nb)
 
         fut = self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
         if fut is not None:
@@ -890,6 +941,9 @@ class QDiskSpill(RankLocalScratchMixin):
 
     def _release_io_resources(self) -> None:
         self._deferred_evict_slots.clear()
+        with self._unevicted_lock:
+            self._unevicted_write_extents = []
+            self._unevicted_write_bytes = 0
         self._slot_valid[:] = [False] * len(self._slot_valid)
 
     def delete(self) -> None:
@@ -1138,7 +1192,7 @@ class ZDiskSpill(RankLocalScratchMixin):
         # Tile prefetcher state (runs on _get_shared_stripe_pool(), zero per-instance threads)
         self._tile_pf_open: bool = False
         self._tile_pf_max_inflight: int = 2
-        self._tile_pf_io_threads: int = 4
+        self._tile_pf_io_threads: int = int(self._stripe_workers)
         self._tile_pf_coalesce_bytes: int = _DEFAULT_ZSPILL_COALESCE_BYTES
         self._tile_pf_seq: int = 0
         self._tile_pf_pending: dict[int, tuple[list[Future], dict, int]] = {}
@@ -1383,7 +1437,7 @@ class ZDiskSpill(RankLocalScratchMixin):
             wait(futs)
 
     def read_tile_host(
-        self, t: int, q_idx: int | None = None, *, io_threads: int = 4, agree: bool = True,
+        self, t: int, q_idx: int | None = None, *, io_threads: int | None = None, agree: bool = True,
     ) -> dict:
         """Read G-tile ``t`` (all ``Q`` or single ``q_idx``) across all ``n_batch`` batches via shared pool."""
         if self._scratch.closed:
@@ -1399,7 +1453,9 @@ class ZDiskSpill(RankLocalScratchMixin):
             return buf_map
 
         is_1q = q_i is not None
-        written_snap, threads = tuple(self._batch_written), max(1, int(io_threads))
+        written_snap = tuple(self._batch_written)
+        req_threads = int(self._scratch._stripe_workers) if io_threads is None else int(io_threads)
+        threads = max(1, min(req_threads, int(self._scratch._stripe_workers)))
         per_batch_bytes = self.atom_bytes if is_1q else (self.Q * self.atom_bytes)
         total_bytes = self.n_batch * per_batch_bytes * len(self.local_devices)
         eff_threads = self._tile_pf_io_threads if self._tile_pf_open else threads
@@ -1412,7 +1468,7 @@ class ZDiskSpill(RankLocalScratchMixin):
             raw_map = {dev: np.empty(alloc_shape, dtype=self.dtype, order="C") for dev in self.local_devices}
             dev_bufs = tuple((idx, raw_map[dev]) for idx, dev in enumerate(self.local_devices))
             use_pool = (
-                (self._tile_pf_open and self.n_batch > 1)
+                (self._tile_pf_open and self._tile_pf_io_threads > 1 and self.n_batch > 1)
                 or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
                 or (is_1q and threads > 1 and self.n_batch == 1 and self.atom_bytes > stripe_bytes)
             )

@@ -10,7 +10,7 @@ Scope, stated up front so nobody "adopts" this everywhere: this is NOT a
 general GEMM service.  It is the body of ONE contraction — the large right
 contraction of ``common.contract_bands.contract_bands_block_reshard`` — and
 nothing else in the tree is routed through it.  Full contract:
-``docs/dev/vendor_gemm_service.md``.
+``docs/architecture/ffi_layout.md``.
 
     C[i] = A[i] @ B[i % BB]      A (BA, M, K), B (BB, K, N), BA % BB == 0
 

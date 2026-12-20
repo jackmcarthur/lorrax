@@ -2154,10 +2154,9 @@ def select_subtile_2d_grid(
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
         if 0.0 < ht < base_target:
-            ht_max_area = (
-                (16 if (nt_eff is not None and nt_eff >= 32) else 8)
-                if ht >= 0.70 * base_target else None
-            )
+            # Always cap the soft headroom pass so low ht never flips unbounded and explodes
+            # slab count when a compact grid already fits safety * room in pass 2.
+            ht_max_area = 16 if (nt_eff is not None and nt_eff >= 32) else 8
             passes.append((ht, min(room, ht), ht_max_area))
     passes.append((base_target, room, None))
 

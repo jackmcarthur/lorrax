@@ -5,7 +5,7 @@ IBZ ⇄ full-BZ tables (`SymMaps`), band-index star maps (`KStarMap`, `star_*`),
 sharded 2D-mesh ISDF/spin operator unfolds, device-resident unfold-on-load
 tables (`QirrOperator`, `DeviceLoadTables`), directed band-matrix edges,
 real-space FFT-grid and refined-lattice orbits, q-wedge restart persistence,
-and the automatic 2c time-reversal check (with Wave 19.5 host KV-store gather
+and the automatic 2c time-reversal check (with host KV-store gather
 at `P > 1`). It is independently installable (depends on `lxkit`, JAX, NumPy;
 lazy `h5py` in `qirr_store`, lazy `scipy.spatial.cKDTree` in TRS evidence
 planning, lazy `ffi.lg_project` on CUDA/ROCm). Import top-level names only
@@ -21,7 +21,7 @@ register: [`architecture/symmetry_register.md`](../architecture/symmetry_registe
 | Build canonical k/q/space-group tables | `SymMaps(wfn)` | `symmetry_maps` | host NumPy (requires `wfn.trs_holds`) | `wfn` → `irr_idx_{k,q}`, `sym_idx_{k,q}`, `operation_rows`, `cartesian_action`, `lorentz_action`, `fft_grid_pullback`, `spinor_action` |
 | Unfold band-index objects (file wedge vs star wedge) | `KStarMap`, `unfold_file_wedge_to_full_bz`, `unfold_star_wedge_to_full_bz`, `unfold_file_wedge_band_operator`, `reduce_full_bz_to_file_wedge` | `symmetry_maps` | device-sharded or host (never gathers sharded arrays) | `(sym, data, *, trs_rule='conj'\|'transpose')` → full-BZ or file-wedge array |
 | Unfold centroid-indexed ISDF / spin operators | `unfold_isdf_operator`, `unfold_operator_local`, `unfold_spin_centroid_operator`, `unfold_isdf_one_leg` | `symmetry_maps` | `P(None, 'x', 'y')` (paired `all_to_all`, 1× single-tile peak) | `V_q_ibz` + tables → full-BZ operator at `P(None, 'x', 'y')` |
-| Zero-HLO-constant device unfold-on-load tables (Wave 18) | `QirrOperator`, `unfold_load_tables`, `device_load_tables`, `DEVICE_LOAD_SPECS`, `apply_unfold_load_tables_local` | `symmetry_maps` | `row/trs/spin` `P()`; `lsrc/mph` `P(None,'x')`; `rsrc/nph` `P(None,'y')` | host `UnfoldLoadTables` → `DeviceLoadTables` (passed as jit args / `QirrOperator` leaves) |
+| Zero-HLO-constant device unfold-on-load tables | `QirrOperator`, `unfold_load_tables`, `device_load_tables`, `DEVICE_LOAD_SPECS`, `apply_unfold_load_tables_local` | `symmetry_maps` | `row/trs/spin` `P()`; `lsrc/mph` `P(None,'x')`; `rsrc/nph` `P(None,'y')` | host `UnfoldLoadTables` → `DeviceLoadTables` (passed as jit args / `QirrOperator` leaves) |
 | Unfold μ-sharded ψ or bounded endpoint panel | `unfold_wavefunction_local`, `unfold_endpoint_panel`, `certify_endpoint_locality`, `endpoint_panel_cost` | `symmetry_maps` | `P(None,'x',None,'y')` or `P(None,'y',None,'x')` | parent face + tables → unfolded child face (+ cost) |
 | Real-space FFT-grid pullback (for ρ symmetrization) | `fft_grid_pullback_perm`, `SymMaps.fft_grid_pullback(..., cache=False)` | `symmetry_maps` | host int32 `(n_sym, n_rtot)` | `(sym_matrices, translations, fft_grid)` → pullback indices |
 | Centroid orbit closure, source maps & refined lattices | `centroid_source_map_and_wrap`, `verify_centroid_orbit_closure`, `resolve_qgrid_symmetry`, `fine_lattice`, `lattice_integer_action` | `symmetry_maps` | host NumPy int64 | centroids + Seitz ops → source map + lattice wrap / `QgridSymmetryResolution` |
@@ -29,7 +29,7 @@ register: [`architecture/symmetry_register.md`](../architecture/symmetry_registe
 | Directed band-matrix edges & q-stencil orbits | `directed_edge_orbit_table`, `q_stencil_orbit_table`, `apply_band_matrix_symmetry` | `symmetry_maps` | host integer tables; distributed band products | source links + endpoint sewings → full-BZ directed links |
 | Monomial current basis & Lorentz sector mixing | `select_current_basis`, `current_component_action`, `CIRCULAR_CURRENT_ROWS`, `mix_lorentz_blocks` | `symmetry_maps` | host metadata / sharded `blocks` | `sym` → `('circular'\|'cartesian', B)` / mixed charge-current blocks |
 | Persist/restore q-IBZ restart tensors | `write_qirr_tensor`, `read_tensor`, `read_tables`, `QirrTables` | `symmetry_maps` | `P(None, 'x', 'y')` via SlabIO / lazy h5py | pre-unfold wedge + tables on disk ↔ unfolded full-BZ tensor |
-| Automatic 2c TRS check & QE XML binding | `cached_density_symmetry_check`, `check_spinor_reference_trs`, `resolve_qe_symmetry_binding` | `symmetry_maps` | host KV-store gather at `P > 1` (Wave 19.5) | `loader` → `DensitySymmetryReport` / `QESymmetryBinding` |
+| Automatic 2c TRS check & QE XML binding | `cached_density_symmetry_check`, `check_spinor_reference_trs`, `resolve_qe_symmetry_binding` | `symmetry_maps` | host KV-store gather at `P > 1` | `loader` → `DensitySymmetryReport` / `QESymmetryBinding` |
 
 ## API
 
@@ -74,7 +74,7 @@ removed; use the primary names above.)*
   closure via occupied one-particle G-space subspace residuals. A raw-pair or
   TRIM failure at `m = 0` refuses (`GATE trs_qe_nonmagnetic_wfn_consistent`);
   `0 < m < 1e-4` or a spatial-pair failure disables TRS with a warning.
-- **Cross-process TRS stamp & Wave 19.5 host KV-store gather:** completed
+- **Cross-process TRS stamp & host KV-store gather:** completed
   measurements stamp into `lxkit.user_cache_dir("wfn_trs")` (never beside the
   WFN), keyed on file identity + header/G SHA-256 (band energies fingerprint
   coefficients) + algorithm/source digest + `(tol, max_k, nocc)`. At `P > 1`,

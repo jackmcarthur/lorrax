@@ -1,13 +1,16 @@
 # Driver reference
 
-LORRAX has six core drivers in seven modules: GW preprocessing is two modules
-(`psp.get_dipole_mtxels` and `gw.kin_ion_io`). In chain order:
+LORRAX has six core drivers behind a unified `lorrax <subcommand>` CLI (`cli`):
+GW preprocessing runs either in one pass (`psp.get_onebody_mtxels`, producing
+`onebody.h5`) or as two standalone modules (`psp.get_dipole_mtxels` and
+`gw.kin_ion_io`). In chain order:
 
 | stage | module | produces |
 |---|---|---|
 | ISDF points | `centroid.kmeans_cli` | `centroids_frac_<N>.txt` |
-| velocity operator | `psp.get_dipole_mtxels` | `dipole.h5` |
-| one-body Hamiltonian | `gw.kin_ion_io` | `kin_ion.h5` |
+| unified one-body preprocessing | `psp.get_onebody_mtxels` | `onebody.h5` (`/kin_ion`, `/dipole`, `/parallel_transport`, optional `/hall`) |
+| velocity operator (standalone) | `psp.get_dipole_mtxels` | `dipole.h5` |
+| one-body Hamiltonian (standalone) | `gw.kin_ion_io` | `kin_ion.h5` |
 | GW | `gw.gw_jax` | `eqp0.dat`, `eqp1.dat`, `qp_wfn_rotations.h5`, the restart bundle |
 | band interpolation | `bandstructure.htransform` | `bandstructure.dat` ([how-to](how-to/htransform-and-exciton-bands.md)) |
 | optical BSE | `bse.bse_jax` | exciton energies, `eigenvectors.h5` |
@@ -66,9 +69,10 @@ not measured and kmeans warns `CentroidRankNotEstablished`). For the charge chan
 outside `[1.0, 10.0]` are rejected)
 from the local Thomas–Fermi phase-space floor (`phase_space_floor`, falling
 back to the band-count floor when window densities are absent), and under
-`--refine auto|coulomb`, `refine_stage.grow_to_tolerance` verifies the achieved
-residual $J_v$ and grows $N_\mu$ up to 5 rounds if hard semicore shells need
-more points ([Coulomb refinement](architecture/coulomb_refinement.md#physics)).
+`--refine auto|coulomb`, the selector writes that predicted count and ranks
+multi-start seeds by the near-gap bare-exchange estimate
+`refine_stage.exchange_score` rather than growing $N_\mu$ on $J_v$
+([Coulomb refinement](architecture/coulomb_refinement.md#physics)).
 
 Reads the deck's `wfn_file` (`-i`; relative to the deck), else `WFN.h5` in the
 working directory. Writes `centroids_frac_<n>[<suffix>].txt`
@@ -78,10 +82,10 @@ with `centroids_file_current`. The GW run guards reuse by the table's content
 hash, so regenerating centroids invalidates its ζ and restart tensors.
 A table may instead hold rows of a finer lattice: its header ends with
 `# centroid lattice: M1 M2 M3` and every row is `n1/M1 n2/M2 n3/M3`
-(`file_io.centroids.write_centroid_file`). `lorrax-gw` runs on such a table
+(`file_io.centroids.write_centroid_file`). `lorrax gw` runs on such a table
 for the charge set of a scalar or spinor deck, and so do the drivers after it:
 the BSE (its restart reader, static-W rebuild and `kgrid_fine`), htransform,
-exciton bands, `lorrax-bsemat`, the downfold and `lx doctor`. A bispinor deck
+exciton bands, `lorrax bsemat`, the downfold and `lorrax doctor`. A bispinor deck
 and TD-GW refuse it (`GATE centroid_lattice_unported`).
 
 Invoke: `python3 -m centroid.kmeans_cli [n_centroids] -i deck.in [--density-mode current]`.
@@ -103,11 +107,11 @@ refused before loading if they do not fit.
 | `--sketch-gamma` | 0.7 | in-block acceptance cut $\gamma$, $0 < \gamma \le 1$ |
 | `--seed` | 0 | k-means start and the sketch (and the probes of `--refine`) |
 | `--out-suffix` | `''` / `_current` | table and report suffix |
-| `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`[1.0, 10.0]`, continuous float; values outside are rejected; deck key `[interp_points]` / `[gw]` `eqp_tolerance`) for `n_centroids auto` and `grow_to_tolerance` |
+| `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`[1.0, 10.0]`, continuous float; values outside are rejected; deck key `[interp_points]` / `[gw]` `eqp_tolerance`) for `n_centroids auto` and multi-start seed ranking (`refine_stage.exchange_score`) |
 | `--start` | `auto` | initial point generator: `auto` (`density` on 3-D bulk with Coulomb refinement; unpruned full-window `pool` on `sys_dim < 3` vacuum cells when fit window has unoccupied bands; else `pool`), `density`, or `pool` |
 | `--starts` | `0` (`auto`) | number of seeds to try (`0` = auto: stop once `--tolerance` is met, capped at 10 when `< 12` orbits else 3) |
 | `--refine` | `auto` | `auto`: refine when `refine_policy` allows, else fall back to `none`; `coulomb`: require Coulomb refinement (refuse if ineligible); `none`: skip refinement |
-| `--refine-step` | `face` | `face`: Gen-2 2-D sharded 1-$q$ face step ([`refine_face.md`](architecture/refine_face.md)); `kernel`: compact single-program step |
+| `--refine-step` | `face` | `face`: Gen-2 2-D sharded 1-$q$ face step ([refine face step](architecture/coulomb_refinement.md#refine-face)); `kernel`: compact single-program step |
 | `--refine-iterations N` | `200` | cap on L-BFGS-B iterates of Coulomb refinement |
 | `--refine-probes P` | `auto` | Coulomb probes per $q$: `auto` uses 4 descent + 8 validation probes on `face`, and `max(8, min(16, ceil(64 / n_q)))` on `kernel` (1 deterministic on largest $v_q(G)$ + random) |
 | `--refine-sketch` | unset (`auto`) | expert `L,O,V` band-sketch override for `face` (`auto`: `K,K,2K` with `K >= 32` multiple of 16, floor `1.5` pairs/point) |
@@ -117,7 +121,7 @@ refused before loading if they do not fit.
 
 `--refine auto` (default when eligible) or `--refine coulomb` adds the
 Coulomb-refinement stage ([Coulomb refinement](architecture/coulomb_refinement.md),
-[Refine face step](architecture/refine_face.md)). It moves one representative
+[refine face step](architecture/coulomb_refinement.md#refine-face)). It moves one representative
 per orbit inside its site-symmetry subspace downhill in
 $J = \tfrac12(J_v + J_x)$, the Coulomb-weighted residual of the ISDF fit of
 the pair densities of the same windows ($J_x$ on the pairs whose right band
@@ -132,14 +136,13 @@ one more header line, `refine: coulomb J <start> -> <end>, ...`. Descent
 stops when $J$ fell by less than 3 % over 5 iterates; that is all
 "converged" claims (the landscape has several minima). Refusals:
 `GATE refine_coulomb_settings` (no deck, `sys_dim` 0, `use_bgw_vcoul`,
-`mc_average_placement` other than `off`, `bgw_metal_q0_treatment` other than
-`exact`), `GATE refine_wfn_kgrid` (the WFN is not the full uniform $k$ grid),
+`mc_average_placement` other than `off`), `GATE refine_wfn_kgrid` (the WFN is not the full uniform $k$ grid),
 `GATE refine_occupations` (a metal or smeared occupations),
 `GATE refine_density_mode` (`--density-mode current`),
 `GATE centroid_orbit_closure` (the set or its result is not closed),
 `GATE refine_point_count` (two orbits met or an orbit shrank), and
 `GATE refine_not_converged` (the cap was reached first; no file is written).
-A ζ file fitted on another point set refuses in `lorrax-gw`
+A ζ file fitted on another point set refuses in `lorrax gw`
 (`GATE isdf_centroid_lattice`).
 
 Both windows must start at band 0 and hold every occupied band; a window that
@@ -158,7 +161,7 @@ term from the analytic $k$-derivative of the projectors. Consumed by
 operator, the links and the artifact are owned by
 [the velocity operator](theory/qp-velocity.md).
 
-Reads the deck (`wfn_file`, `nval`, `ncond`, `nband`, `bispinor`) and the
+Reads the deck (`wfn_file`, `nval`, `ncond`, `number_bands`, `bispinor`) and the
 `*.upf` files (deck directory, then `../qe/scf`, `../qe/nscf`). Writes
 `dipole.h5` (`file_io.dipole`): `dipole_cart` `(3, nk, nb_rows, nb)` (square
 `nb_rows = nb` by default, or rectangular `nb_rows = N` with
@@ -218,14 +221,14 @@ stages, in `main()` order:
 
 1. ζ fit and bare Coulomb: $\zeta_{q\mu}(r)$ by least squares from the
    pair-density Gram, then $V_{q,\mu\nu}$ in G-space
-   ([ISDF and $V_q$](theory/isdf-zeta-vq.md), [face-ψ fit](architecture/zeta_fit_face_psi_cct.md)).
+   ([ISDF and $V_q$](theory/isdf-zeta-vq.md), [μ-batch & face-ψ ζ fit](architecture/zeta_fit_mubatch.md)).
 2. Screening: $\chi_0$ on a minimax imaginary-time grid built on G's spectral
    range, then the per-$q$ Dyson solve $W = (1 - V\chi_0)^{-1} V$ at the
    frequencies the Σ scheme requests ([minimax quadrature](theory/minimax-quadrature.md)).
 3. Self-energy: $\Sigma_x \oplus \Sigma_c$ in the ansatz the deck selects,
    with the $q\to0$ head carried as a scalar channel through every stage
    ([Σ(ω) quadrature](theory/sigma-quadrature-problem.md),
-   [multipole W](theory/THEORY_mpa_implementation.md),
+   [tangential W](theory/tangential-w-model.md),
    [metals](theory/metallic-mpa-screening.md)).
 4. QP extraction per `qp_solver`, then $\mathrm{eigh}(T + V_\mathrm{ion} + V_H + \Sigma)$.
 
@@ -256,18 +259,20 @@ G(τ) is never materialized; it exists only as $\psi\psi^*$ phases inside the
 **Band windows** (`wavefunction_bundle.BandSlices` from `Meta.from_system`). The
 Σ/QP window is $[0, n_\mathrm{elec} + n_\mathrm{cond})$. `nval` sets only the
 interior edge $b_1 = n_\mathrm{elec} - n_\mathrm{val}$. The band-sum top is
-`number_bands` (alias `nband`), rounded up to the world size with zero pads.
+`number_bands`, rounded up to the world size with zero pads.
 
 Invoke: `python -m gw.gw_jax -i gw.in`.
 
 | key | default | meaning |
 |---|---|---|
 | `number_bands` / `nval` / `ncond` | 100 / 5 / 5 | χ₀ and Σ band-sum top / interior valence edge / Σ conduction count. `number_bands_chi` and `number_bands_sigma` split the two sums |
-| `compute_mode` | `auto` | Σ ansatz: `x_only` \| `cohsex` \| `gn_ppm` \| `hl_ppm` \| `tangential` \| `mpa`. `auto` infers from the legacy flags and never selects `tangential` or `mpa`. `gn_ppm` refuses metallic occupations ([input reference](input_reference.md)). Production: `compute_mode = tangential` ([production QSGW](how-to/production-qsgw.md)) |
+| `compute_mode` | `auto` | Σ ansatz: `x_only` \| `cohsex` \| `gn_ppm` \| `hl_ppm` \| `tangential` \| `cd`. `auto` never selects `tangential` or `cd`. `gn_ppm` refuses metallic occupations ([input reference](input_reference.md)). Production: `compute_mode = tangential` ([production QSGW](how-to/production-qsgw.md)) |
 | `qp_solver` | `auto` → `one_shot_dft` | `one_shot_dft`: full-matrix effective H with Σ at $E_\mathrm{DFT}$, Hermitian-symmetrized; `self_consistent`: the QSGW loop, Σ read at each map's own energies. No QP equation is solved; `fixed_point` is retired and refuses by name ([self-consistency](self_consistency.md)) |
 | `sigma_omega_grid_debug` | false | debug: Σ_c on the whole ω grid instead of on shell (the `sigma_mnk.h5` Σ(ω) cube, the grid freq-debug table, `qp_omega0_ev`, the ±0.5 eV Z); see [on-shell Σ_c](theory/sigma-on-shell.md#grid-debug). `write_eqp2` and the `eqp2_*` keys are retired and refuse by name |
 | `restart` | false | `true` reuses `tmp/isdf_tensors_<N_mu>.h5` after authentication |
-| `linalg` | `local` | the one layout dial for dense solves ([input reference](input_reference.md)) |
+
+*(The `linalg` deck key is retired; local vs distributed dense linear algebra
+routing is chosen automatically by `distrib_la.plan.decide_route`.)*
 
 **Reuse.** Two caches, each refusing or refitting on mismatch, never reusing
 wrongly.
@@ -278,7 +283,7 @@ different points refuses. Its QP-state record carries the WFN fingerprint, so a
 changed WFN refuses at every state join.
 (2) `tmp/zeta_q.h5` is reused when `zeta_is_done` is set, the stored centroid
 table equals this run's, and the `fit_provenance` JSON is byte-identical (band
-ranges, pair-training domain, cutoffs, effective `zeta_rcond`/`zeta_ridge`, FFT
+ranges, pair-training domain, cutoffs, effective `zeta_rcond`, FFT
 grid, cutoffs, WFN identity). Mesh and P are excluded: a fit at P=4 is reusable
 at P=64. `LORRAX_FORCE_REFIT=1` forces a refit.
 
@@ -286,7 +291,7 @@ Operating at thousands of centroids (the distributed plan, per-rank scalings):
 [dense solves on P devices](architecture/dense_linear_algebra.md#stage-plans). Environment variables:
 [registry](reference/env_vars.md).
 
-### Contour-deformation frequency integration (`sigma_frequency_integration = contour_deformation`)
+### Contour-deformation frequency integration (`compute_mode = cd`)
 
 The one dynamic-Σ dispatch (`gw.sigma_dispatch._compute_mpa_sigma`) and the one finalizer
 (`finalize_dynamic_sigma`) are shared with the pole models; only the body kernel changes.
@@ -306,7 +311,7 @@ Compresses a finished GW restart onto a compact BSE-window ISDF basis ($\mu_L \t
 using a 1-$q$ $Q_{\mathrm{ibz}}$ 2D-sharded streaming overlap transfer (`mode = overlap`,
 default — fresh orbit-closed BSE-window centroids without forming $S_{LL}$; or
 `mode = cur` for an orbit-closed parent subset). Preserves native $Q_{\mathrm{ibz}}$
-storage, transports `W0_lr` (enabling `kgrid_fine` with `w_head_densify = srlr`),
+storage, transports `W0_lr` (enabling `kgrid_fine` SR/LR densification),
 covariant head wings, and optional `zeta_q.h5`, stamps the child's retained window as
 `zeta_fit_windows`, writes a self-contained child centroid table, stages a ready-to-run
 `bse.in` deck, and writes a 92-column `downfold.out` report (`--report-file`) with
@@ -416,7 +421,7 @@ absorption spectrum.
 | `number_val_bands_fine` / `number_cond_bands_fine` | required | the BSE window, counted from the occupied boundary (BerkeleyGW's names); a count above what the ISDF tensor file holds refuses (`GATE bse_band_count`) |
 | `highest_occupied_band` | the WFN's `ifmax` | occupied-band count |
 | `full_bse` | false | the full BSE at $Q = 0$ (`bse_nontda`; the structure-preserving Davidson unless `full_bse_solver = dense`); off = TDA. `bse.exciton_bands` reads the same three keys for the full BSE at finite $Q$ ([below](#exciton-bands-bseexciton_bands)) |
-| `full_bse_solver` | `davidson` | read with `full_bse = true` only. `davidson` (the default): the structure-preserving Davidson over the pair applier ([BSE](architecture/bse.md#solvers)), no size limit, residual stop `davidson_tol_mev` (`GATE nontda_davidson_converged`); it reads `solver_max_iter`, `davidson_tol_mev`, `davidson_margin`, `davidson_margin_tol_mev`, `davidson_precond`, `davidson_eps_shift`, `davidson_olsen` (the Olsen correction in the metric $\Sigma$) and `davidson_m_max` (here the basis capacity in real-form vectors, default 20·n_eig, storage twice that), and refuses every `lanczos_*` / `trlan_*` key. `dense`: the reference, $A$ and $B$ assembled, host eigensolve, N ≤ 4096 (`GATE nontda_dense_size`). Under either value `solver` other than its default and `block_size` other than 1 refuse (neither route reads them); under `dense`, `solver_max_iter` and `davidson_tol_mev` refuse too |
+| `full_bse_solver` | `davidson` | read with `full_bse = true` only. `davidson` (the default): the structure-preserving Davidson over the pair applier ([BSE](architecture/bse.md#solvers)), no size limit, residual stop `davidson_tol_mev` (`GATE nontda_davidson_converged`); it reads `solver_max_iter`, `davidson_tol_mev`, `davidson_margin`, `davidson_margin_tol_mev`, `davidson_precond`, `davidson_eps_shift`, `davidson_olsen` (the Olsen correction in the metric $\Sigma$) and `davidson_m_max` (here the basis capacity in real-form vectors, default 20·n_eig, storage twice that), and refuses every `lanczos_*` / `trlan_*` key. `dense`: the reference, $A$ and $B$ assembled, host eigensolve, N ≤ 4096 (`GATE nontda_dense_size`). Under either value `solver` other than its default refuses (`block_size` is retired and refuses at any value with `GATE bse_retired_key`); under `dense`, `solver_max_iter` and `davidson_tol_mev` refuse too |
 | `full_bse_instability` | `refuse` | read with `full_bse_solver = davidson` only: what to do when $\mathcal K = [[A, B], [B^*, A^*]]$ is found not positive definite (an unstable reference state). `refuse` stops with the measured $\lambda_{\min}$ (`GATE sp_davidson_definite`). `continue` solves on, reports the unstable roots (imaginary, complex or not positive) in the log and RESULTS and writes the positive roots above them |
 | `spin_singlet` / `spin_triplet` | singlet | non-spinor WFN only: $D + 2V - W$ or $D - W$; refuse on a spinor WFN, whose kernel is $D + V - W$. Only the scalar exchange weight changes |
 | `local_fields` / `spinor` | false / the WFN's | RPA with local fields ($D + wV$), never the default / an assertion on the WFN |
@@ -436,9 +441,7 @@ absorption spectrum.
 | `helicity_table` | false | with `dipole_file`: in-plane circular strengths $I_\pm = \lvert D_x \mp i D_y\rvert^2/(2N_k)$ in `bse.out` ([helicity](architecture/bse.md#dipoles-and-absorption)) |
 | `haydock` / `number_iterations` | false / 200 | after the eigensolve, Haydock steps on the same payload; writes `absorption_haydock.h5` and `absorption_haydock*_eh.dat`; with `--out-prefix P` the files are `P_haydock…`. Column 4 of the text files is `eps2(omega) without electron-hole interaction` |
 
-`python -m bse.dump_window_dipoles -i deck.in --n-val NV --n-cond NC [--n-occ N] --dipole FILE [--eqp EQP] [--dipole-position-fix] [--full-window] --out d.h5 [--check-eigenvectors eigenvectors.h5 --check-key d_alpha_rq]`
-writes the window dipoles in the run's gauge for re-contracting a saved
-`eigenvectors.h5` (its own flags). Absorption comparisons with BerkeleyGW:
+Absorption comparisons with BerkeleyGW:
 [BerkeleyGW users](how-to/berkeleygw-users.md#bse).
 
 ## exciton bands — `bse.exciton_bands`

@@ -356,10 +356,10 @@ def test_p0_15_refit_r_chunk_cap_and_nontda_hoist_warning(mesh_2x2):
     import bse.bse_loading as bse_loading
     from bse.vq_interp import _cap_refit_r_chunk
 
-    # Fe 20^3: nk=8000, nb=60, n_band=32, N_r=262144, room=32 GB -> caps 2048 -> 13!
+    # Fe 20^3: nk=8000, nb=60, n_band=32, N_r=262144, room=32 GB -> snap=True caps 2048 -> 8 (jitter-invariant)!
     r_fe = _cap_refit_r_chunk(2048, 262_144, 8000, 60, 32, 32e9)
-    assert r_fe == int(0.10 * 32e9 // (8000 * 60 * 32 * 16))
-    assert r_fe == 13
+    assert r_fe == 8
+    assert _cap_refit_r_chunk(2048, 262_144, 8000, 60, 32, 33e9) == r_fe
     assert r_fe * 8000 * 60 * 32 * 16 <= 0.10 * 32e9
 
     # Small system keeps requested chunk up to min(2048, N_r).

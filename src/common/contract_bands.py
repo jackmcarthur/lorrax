@@ -118,9 +118,8 @@ small left dots (1.6e-3 of the right's flops, measured) — is untouched.
 The dial ITSELF is a microservice: ``ffi.gemm`` owns its grammar,
 platform resolution, capability probe, announcements, refusals and the
 ``ffi_call`` (handler ``lorrax_mklblas_gemm_batch``,
-src/ffi/cpp/cblas).  ``docs/dev/vendor_gemm_service.md`` is its
-contract, ``docs/dev/ffi_gate_contract.md`` the gate doctrine it
-implements.  Default is AUTO (owner order 2026-07-29, doctrine #8:
+src/ffi/cpp/cblas).  ``docs/architecture/ffi_layout.md`` documents its
+contract and the gate doctrine it implements.  Default is AUTO (owner order 2026-07-29, doctrine #8:
 capability detection, not policy) — ON when the platform is CPU AND the
 handler resolves in the host .so, announced once, and quietly native
 everywhere it cannot apply.
@@ -330,9 +329,8 @@ def split_spin_centroid(x, axis: int, spin_size: int, centroid_size: int):
 # are genuinely ITS policy and cannot live in a GEMM service: WHICH
 # contraction is routed (the large right one, never the left dots), and the
 # ``extra="minor"`` structural exclusion, which is a fact about this
-# primitive's operand layout rather than about BLAS.  Contract:
-# ``docs/dev/vendor_gemm_service.md``; gate doctrine:
-# ``docs/dev/ffi_gate_contract.md``.
+# primitive's operand layout rather than about BLAS.  Contract and gate
+# doctrine: ``docs/architecture/ffi_layout.md``.
 from ffi.gemm import (                                       # noqa: E402
     GATE as _BANDS_GEMM_GATE,
     gemm_batch as _gemm_batch_ffi,

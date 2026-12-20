@@ -8,7 +8,7 @@ only through `file_io.slab_io.SlabIO` — never direct FFI handles or targets.
 
 Supported import spellings: `import wfn_loader` (after runtime startup or
 `ffi._services.ensure_on_path()`) or `from file_io import WfnLoader` /
-`WFNReader` (PEP 562 lazy alias to the exact same class object since Wave 19.5).
+`WFNReader` (PEP 562 lazy alias to the exact same class object).
 Importing `wfn_loader.loader` from outside fails `tools/lint/test_layering.py`.
 
 ## Reuse this for… (2D-mesh WFN load, FFT & charge density)
@@ -87,8 +87,9 @@ positive sum; IBZ-vs-full-BZ quadrature interpretation belongs to consumers
 ## Contract
 
 - **Padding is a conjunction.** Band pad rows and G pad slots of ψ are exact
-  zero, and G pad slots of `gvecs` hold the Nyquist-corner sentinel (caught by
-  `common.gvec_fft_box.refuse_padded_gvecs_without_mask`). Consumers still carry
+  zero, and G pad slots of `gvecs` hold the Nyquist-corner sentinel (enforced by
+  `common.gvec_fft_box.pad_gvecs_to_sentinel`, `_refuse_sentinel_collision`, and
+  `refuse_nyquist_slots`). Consumers still carry
   `ngk_valid`.
 - **Backends are bit-identical** (`np.array_equal`, zero tolerance) on all legs
   and hostile geometries — the only reason `LORRAX_WFN_BACKEND`
@@ -111,9 +112,9 @@ positive sum; IBZ-vs-full-BZ quadrature interpretation belongs to consumers
 - **Parent/star streaming holds one k:** `full_k_parent_groups` +
   `unfold_parent_to_full_k` keeps `O(1)` parent G-row residency across band
   tiles and skips phase kernels when translations are zero.
-- **Dynamic attributes allowed:** `psp.get_DFT_mtxels` attaches `grid_rho` read
-  by `gw.kin_ion_io`, so `WfnLoader` must not define `__slots__` or strict
-  `__setattr__`.
+- **Dynamic attributes allowed:** callers attach optional `grid_rho` read by
+  `gw.kin_ion_io` and `psp.get_onebody_mtxels`, so `WfnLoader` must not define
+  `__slots__` or strict `__setattr__`.
 
 ## Backends
 

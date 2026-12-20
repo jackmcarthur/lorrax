@@ -1,6 +1,6 @@
 # The downfold driver
 
-`gw.downfold_cli` (`lorrax-downfold`) compresses a finished GW restart bundle
+`gw.downfold_cli` (`lorrax downfold`) compresses a finished GW restart bundle
 from its large GW ISDF basis ($\mu_L$ centroids, sized for thousands of
 $\chi_0$/$\Sigma$ bands) onto a compact BSE-window ISDF basis ($\mu_S$
 centroids), writing a drop-in child restart bundle natively on the parent's
@@ -9,8 +9,8 @@ irreducible $Q_{\mathrm{ibz}}$ wedge with transported long-range channels
 `<output_restart>/lorrax.in` (for TOML parents) or `<output_restart>/bse.in`
 (for legacy INI parents).
 
-`bse.bse_jax` (including fine-grid `kgrid_fine` densification with
-`w_head_densify = srlr`, e.g., $3\times 3\times 1 \to 20\times 20\times 1$) and
+`bse.bse_jax` (including fine-grid `kgrid_fine` SR/LR (`srlr`) densification,
+e.g., $3\times 3\times 1 \to 20\times 20\times 1$) and
 `bse.exciton_bands` consume the child bundle unmodified. Every stored
 $(\mu,\nu)$ interaction tensor shrinks by $(\mu_L/\mu_S)^2$, turning an
 expensive multi-node GW interaction ($N_{\mu_L} \sim 45{,}000$) into a fast,
@@ -22,14 +22,15 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
    converged quasiparticle energies (`write_restart_tensors = true`, default).
    Static-Dyson routes (`cohsex`, `gn_ppm`, `hl_ppm`, and one-shot scalar
    `tangential`) persist `W0_lr` beside `W0_qmunu` on the irreducible
-   $Q_{\mathrm{ibz}}$ wedge — even when `[gw] write_zeta_file = false`, because
-   Stage 1 embeds `W0_lr_bare` inside `isdf_tensors_<N>.h5`.
+   $Q_{\mathrm{ibz}}$ wedge — even when `[gw] write_zeta = false` (INI:
+   `write_zeta_file = false`), because Stage 1 embeds `W0_lr_bare` inside
+   `tmp/interactions.h5`.
    - If an older parent bundle was written without `W0_lr` (and without
      `zeta_q.h5`), backfill the long-range channels once using
      `gw.downfold_run.reconstruct_w0_lr_sidecar` (bounded-HBM 2D-sharded
      projection of only the $n_L$ long-range $G_z$ plane waves, zero full-sphere
      Route-G FFTs) and pass the sidecar via `w0_lr_file`.
-2. **Run downfold** (`lorrax downfold` / `lorrax-downfold -i lorrax.in` or
+2. **Run downfold** (`lorrax downfold -i lorrax.in` or
    `python3 -u -m gw.downfold_cli -i downfold.in`) targeting the BSE
    valence/conduction window (`nval`/`ncond` in `[downfold]`,
    `bse_val_bands`/`bse_cond_bands`, or auto-inherited from `[bse]` /
@@ -37,7 +38,8 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
 3. **Validate on a small grid** (`3x3 -> 4x4` or coarse grid): run the same
    `bse.bse_jax` deck on parent and child and confirm the lowest exciton
    eigenvalues agree to **1–2 meV** (see [Procedure](#procedure)).
-4. **Run dense BSE** (`kgrid_fine = [20, 20, 1]`, `w_head_densify = srlr`) or
+4. **Run dense BSE** (`kgrid_fine = [20, 20, 1]`, using the built-in `srlr`
+   SR/LR densification) or
    `bse.exciton_bands` directly in `output_restart` using the auto-staged
    `lorrax.in` (or `bse.in` for INI parents).
 
@@ -46,9 +48,12 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
 Write $X^L_q[\mu, a]$ for the parent ISDF pair-density coefficient matrix over
 the retained band window ($a = (m, n, \mathbf{k})$, $\rho_a = \psi^*_{m\mathbf{k}}\psi_{n,\mathbf{k}+\mathbf{q}}$)
 and $X^S_q[\sigma, a]$ for the same pair densities evaluated at the small
-centroid set $\mathcal{R}^S$. Two modes build $\mathcal{R}^S$:
+centroid set $\mathcal{R}^S$. `mode = auto` (default) resolves to `overlap`
+whenever matched orbitals are available (DFT parents, QP parents with matched
+`WFN_qp.h5`, or QP parents with `/qp_rotations`), falling back to accuracy-sized
+`cur` otherwise. Two concrete modes build $\mathcal{R}^S$:
 
-- **`mode = overlap` (default — fresh-centroid overlap projection):**
+- **`mode = overlap` (fresh-centroid overlap projection):**
   $\mathcal{R}^S$ is either loaded from `centroids_file_small` or generated on
   the fly as an orbit-closed BSE-window centroid set (weighted k-means +
   sketched QRCP sized by `mu_small` or the interior ISDF count rule calibrated
@@ -92,7 +97,7 @@ Because $W_L = J_L + \tilde{F}_L^\dagger D \tilde{F}_L$, transporting
 $\tilde{F}_S = \tilde{F}_L T_q^\dagger$ with $P_q$ (and therefore $D_q$)
 unchanged preserves the exact dressed short-/long-range split
 $W_S = T_q J_L T_q^\dagger + \tilde{F}_S^\dagger D \tilde{F}_S$, enabling
-`w_head_densify = srlr` natively on downfolded bundles. Similarly,
+fine-grid SR/LR (`srlr`) densification natively on downfolded bundles. Similarly,
 $L_S W_S(0) R_S = L_L W_L(0) R_L$ preserves the $q \to 0$ head Schur fold.
 
 When `report_residual = true`, the driver also forms the 1-$q$ parent Gram
@@ -106,16 +111,18 @@ $$
 
 ## The 1-$q$ $Q_{\mathrm{ibz}}$ distributed architecture
 
-One plan (`plan = auto` / `distributed`) serves every square 2D processor grid
+One 1-$q$ 2D-sharded distributed plan serves every square 2D processor grid
 $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
-`plan = local` is retired and refuses (`GATE downfold_plan_local`).
+The `plan` deck key is retired and refuses (`GATE downfold_retired_plan`).
 
 - **Never unfolds parent tensors to the full BZ:** reads parent `V_qmunu`,
   `W0_qmunu` (and optional `_nohead` twins), `W0_lr/Ft`, and optional
   `zeta_q.h5` natively on the parent's stored $Q_{\mathrm{ibz}}$ wedge, **one
   $q$-point at a time** ($N_q^0$ device workspace) via `SlabIO.open_prefetch`
-  (`4 × 64 MiB` async POSIX prefetch, falling back to `read_1q_face_sharded`
-  strips bounded to $\le 256\text{ MiB/rank}$ into `P(None,'x','y')`). Child
+  (OST-throttled async POSIX prefetch via `capped_stripe_workers`,
+  `max(1, min(4, 256 // P))` workers on `64 MiB` stripes with `max_inflight=1`,
+  falling back to `read_1q_face_sharded` strips bounded to
+  $\le 256\text{ MiB/rank}$ into `P(None,'x','y')`). Child
   output bundles and `zeta_q.h5` pass `expected_bytes=` to `SlabIO` for
   size-aware Lustre prestriping, and optional `zeta_q.h5`, WFN, and $\psi$
   transfers stream in bounded $\le 256\text{ MiB/rank}$ strips (never
@@ -138,15 +145,16 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
   `equal_windows=False, q_sel=None`, `CPU` XLA/FFTW fallback), hoisting shared
   parent transforms out of the per-$q$ loop into `QHostSpill` or gated disk
   `QDiskSpill` ($N_q^0$ host RAM when hoisted Grams exceed host headroom).
-- **2D-sharded dense linear algebra:** `build_transfer` honors `linalg`
-  (`local`, `distributed`, or `auto`, inherited from `[expert] linalg` or the
-  parent deck) across all `eigh` stages via `distrib_la.plan("eigh", ...)` on
-  `S_SS(q)` and 2D SUMMA `panel_matmul` (`cuda_lhs_jit`) for $T_q$, congruence
-  $T_q A_L T_q^\dagger$, and optional `observable_norm2`. No $O(\mu_L^2)$ object
-  is ever replicated or gathered onto fewer than all $P$ ranks.
+- **2D-sharded dense linear algebra:** `build_transfer` routes local vs
+  distributed `eigh` stages automatically via `distrib_la.plan.decide_route`
+  (through `distrib_la.plan("eigh", ...)` on `S_SS(q)`; the `linalg` deck key
+  is retired and refuses with `GATE downfold_retired_linalg`) and uses 2D SUMMA
+  `panel_matmul` (`cuda_lhs_jit`) for $T_q$, congruence $T_q A_L T_q^\dagger$,
+  and optional `observable_norm2`. No $O(\mu_L^2)$ object is ever replicated or
+  gathered onto fewer than all $P$ ranks.
 - **Native $Q_{\mathrm{ibz}}$ child storage, pre-commit gates & atomic commit:**
-  lattice-invariant symmetries are filtered via `filter_lattice_invariant_group`
-  (W29H), geometric orbit closure of $\mathcal{R}^S$ is verified against the
+  lattice-invariant symmetries are filtered via `filter_lattice_invariant_group`,
+  geometric orbit closure of $\mathcal{R}^S$ is verified against the
   authenticated WFN space group (`verify_centroid_orbit_closure`), and native
   child `QirrTables` are stamped onto child `V_qmunu`, `W0_qmunu`, and `_nohead`
   twins. Pre-commit gates verify finiteness, Hermiticity, the $q = 0$ head-wing
@@ -166,7 +174,7 @@ phases:
    `mode = overlap`) or 1-$q$ $S_{LL}(q=0)$ (`mode = cur`).
 2. **`2. 1-q Gram & transfer`:** 1-$q$ $S_{SS}$, $S_{SL}$, $T_q$, `eigh(S_SS)`,
    and live fit-window $\psi$.
-3. **`3. 1-q Congruence & I/O`:** 1-$q$ $A_L(q)$ (+ `4 × 64 MiB` `SlabIO.open_prefetch` strip), $T_q$,
+3. **`3. 1-q Congruence & I/O`:** 1-$q$ $A_L(q)$ (+ OST-throttled `SlabIO.open_prefetch` on `64 MiB` stripes via `capped_stripe_workers`, `max(1, min(4, 256 // P))` workers, `max_inflight=1`), $T_q$,
    SUMMA panel workspace, $A_S(q)$, live fit-window $\psi$, and (when
    `report_residual = true`) 1-$q$ $S_{LL}(q)$ + norm workspace.
 
@@ -177,23 +185,23 @@ memory is only **~4–8 GB/rank** (far below GW's ~35–39 GB/rank).
 
 ## Input
 
-`gw.downfold_cli` (`lorrax-downfold`) reads either the `[downfold]` table of a
+`gw.downfold_cli` (`lorrax downfold`) reads either the `[downfold]` table of a
 unified `lorrax.in` deck (TOML syntax; `lorrax.toml` also accepted; automatically inheriting `nval`/`ncond` from `[bse]`,
-`verbose` from `[system]`, `linalg` from `[expert]`, `source_restart = "."`, and
+`verbose` from `[system]`, `source_restart = "."`, and
 `parent_input_file`) or a standalone `[downfold]` INI file (never a bare GW
 `[cohsex]` INI deck). The [input reference](input_reference.md#downfold-the-downfold-input-file)
 owns the complete key table and defaults; `python3 -m gw.downfold_cli --print-schema`
 prints every key and default without importing JAX. Unknown keys refuse
 (`GATE downfold_unknown_keys`).
 
-Recommended production deck (`mode = overlap`, VBM-centered BSE window,
+Recommended production deck (`mode = auto` default, VBM-centered BSE window,
 auto-discovered `parent_input_file`, auto-sized small basis at 1.0 meV target):
 
 ```ini
 [downfold]
 source_restart         = /path/to/gw_run
 output_restart         = /path/to/downfold_bse
-mode                   = overlap
+mode                   = auto
 bse_val_bands          = 8
 bse_cond_bands         = 8
 mu_small               = auto
@@ -213,7 +221,9 @@ Key highlights:
   - Legacy `n_val` / `n_cond` are **retired** and raise
     `GATE downfold_retired_n_val` (they anchored at band 0, silently including
     deep semicore states).
-- **`mode` (`overlap` | `cur`, default `overlap`):** `overlap` projects onto
+- **`mode` (`auto` | `overlap` | `cur`, default `auto`):** `auto` selects
+  `overlap` whenever matched orbitals or `/qp_rotations` are available (falling
+  back to accuracy-sized `cur` otherwise). `overlap` projects onto
   `centroids_file_small` or freshly generated orbit-closed BSE-window centroids
   without forming $S_{LL}$. `cur` selects an orbit-closed subset of the parent's
   centroids using 1-$q$ $S_{LL}(q=0)$.
@@ -236,9 +246,9 @@ Key highlights:
 - **`w0_lr_file` (optional):** path to an HDF5 sidecar holding `W0_lr`
   (produced by `gw.downfold_run.reconstruct_w0_lr_sidecar`) for legacy parents
   that lack a `W0_lr` group.
-- **`linalg` (default `""` = inherit `[expert] linalg` or parent deck, else `auto`):**
-  selects `local`, `distributed`, or `auto` dense eigensolve routing consistently
-  across all `eigh` stages.
+- **`linalg` (retired):** refused at parse time (`GATE downfold_retired_linalg`);
+  `build_transfer` routes local vs distributed `eigh` automatically via
+  `distrib_la.plan.decide_route`.
 - **`verbose` (default `false`; inherits `[system] verbose` in `lorrax.in`):**
   enables verbose diagnostics in `downfold.out`.
 - **`write_bse_deck` (default `true`):** stages `<output_restart>/lorrax.in`
@@ -280,7 +290,8 @@ Key highlights:
    `centroids_file_small`. Note that `eps_W` (when `report_residual = true`) is
    a useful relative diagnostic within one parent and window, not a substitute
    for the direct BSE eigenvalue comparison.
-5. Run production dense-grid BSE (`kgrid_fine`, `w_head_densify = srlr`) or
+5. Run production dense-grid BSE (`kgrid_fine`, with built-in `srlr` SR/LR
+   densification) or
    `bse.exciton_bands` directly in `output_restart`.
 
 ## What it prints {#what-it-prints}
@@ -312,14 +323,14 @@ All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.in`
 (for TOML parents) or `bse.in` (for INI parents) and `downfold.out` in
 `<output_restart>/`:
 
-- `tmp/isdf_tensors_<mu_S>.h5`:
+- `tmp/interactions.h5` (legacy bundles: `tmp/isdf_tensors_<mu_S>.h5`):
   - `V_qmunu`, `W0_qmunu` (and optional `_nohead` twins) stored natively on the
     parent's $Q_{\mathrm{ibz}}$ wedge with child `QirrTables` stamped onto each
     dataset (full BZ only when the parent itself is full BZ), plus `V_ready` /
     `W0_ready` and `@screening_diagrams`.
   - `W0_lr/` (`Ft`, `P`, `gvec`, `v`, `q_frac`, attributes): transported dressed
-    long-range channels enabling `w_head_densify = srlr` in `bse.bse_jax` and
-    `bse.exciton_bands`.
+    long-range channels enabling fine-grid SR/LR (`srlr`) densification in
+    `bse.bse_jax` and `bse.exciton_bands`.
   - `G0_mu_nu`, `vhead`, `whead`, `S_cart_head`, and covariant `head_wing_L`,
     `head_wing_R`, `S_cart_head_direct` (when present in the parent).
   - `psi_parent_y` (`@psi_layout = "face"`, raw-parent $k$ rows, full band
@@ -354,7 +365,8 @@ All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.in`
 - **Not validated for $\Sigma$.** The child bundle targets the retained BSE
   window; `zeta_fit_windows` is stamped to that window so out-of-window BSE
   requests refuse cleanly.
-- **`plan = local` and legacy `n_val`/`n_cond` refuse** (`GATE downfold_plan_local`,
+- **`plan`, `linalg`, and legacy `n_val`/`n_cond` refuse**
+  (`GATE downfold_retired_plan`, `GATE downfold_retired_linalg`,
   `GATE downfold_retired_n_val`).
 - **`W0_lr` requirement for `kgrid_fine` (`srlr`):** if the parent bundle lacked
   `W0_lr` and no `w0_lr_file` was given, the child bundle still works for

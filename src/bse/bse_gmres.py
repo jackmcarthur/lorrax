@@ -18,8 +18,10 @@ true`` with ``full_bse_solver = davidson`` solves the full BSE.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from functools import lru_cache
 import math
+import weakref
 import numpy as np
 
 import jax
@@ -287,68 +289,162 @@ def build_preconditioner_diagonal_sharded(
     return jax.lax.with_sharding_constraint(diag_full, diag_sharding)
 
 
-#: ``(id(matvec), n_arnoldi, shape, dtype) -> (matvec, jitted Arnoldi)``.
-_ARNOLDI_CACHE: dict = {}
+_ARNOLDI_CACHE_MAXSIZE = 16
+#: Weak-keyed ``matvec -> OrderedDict[(n_arnoldi, shape, dtype) -> jitted Arnoldi]``.
+_ARNOLDI_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ARNOLDI_FALLBACK_CACHE: OrderedDict = OrderedDict()
 
 
 def _get_deflation_arnoldi(matvec, seed, *, n_arnoldi: int):
     """The shared cached harvest executable, exposed for compile-only pricing."""
+    from collections import OrderedDict as _OrderedDict
+    import weakref as _weakref
+
     m = int(n_arnoldi)
-    key = (id(matvec), m, tuple(seed.shape), str(seed.dtype))
-    hit = _ARNOLDI_CACHE.get(key)
-    if hit is None:
-        axes = tuple(range(1, 1 + seed.ndim))
-        seed_axes = tuple(range(seed.ndim))
-        cap = m + 1
-        buckets, bw = [], min(8, cap)
-        while bw < cap:
-            buckets.append(bw)
-            bw *= 2
-        buckets.append(cap)
-        buckets = tuple(buckets)
+    sub_key = (m, tuple(seed.shape), str(seed.dtype))
+    max_entries = 16
+    mv_ref = None
+    bucket = None
+    use_weak = isinstance(_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+    if use_weak:
+        try:
+            mv_ref = _weakref.ref(matvec)
+            bucket = _ARNOLDI_CACHE.get(matvec)
+        except TypeError:
+            use_weak = False
+            mv_ref = None
+    class _BoundArnoldi:
+        """Keep ``matvec`` alive for the returned handle's lifetime without leaking via cache."""
 
-        @jax.jit
-        def _arnoldi(seed_, diag_, z_, ops_):
-            m_inv = 1.0 / (z_ - diag_)
-            if m_inv.ndim == seed_.ndim - 1:
-                m_inv = m_inv[None, ...]
-            V = jnp.zeros((cap,) + seed_.shape, seed_.dtype)
-            V = V.at[0].set(seed_ / jnp.linalg.norm(seed_))
-            H = jnp.zeros((cap, m), seed_.dtype)
+        __slots__ = ("_fn", "_matvec", "__weakref__")
 
-            def _cgs2_branch(bsize):
-                def _run(args):
-                    w_in, V_in = args
-                    Vs = V_in[:bsize]
-                    h1 = jnp.tensordot(jnp.conj(Vs), w_in, axes=(axes, seed_axes))
-                    w1 = w_in - jnp.tensordot(h1, Vs, axes=(0, 0))
-                    h2 = jnp.tensordot(jnp.conj(Vs), w1, axes=(axes, seed_axes))
-                    w2 = w1 - jnp.tensordot(h2, Vs, axes=(0, 0))
-                    return w2, jnp.pad(h1 + h2, (0, cap - bsize))
-                return _run
+        def __init__(self, fn, mv):
+            self._fn = fn
+            self._matvec = mv
 
-            cgs2_branches = tuple(_cgs2_branch(b) for b in buckets)
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
 
-            def body(k, state):
-                V, H = state
-                w = _apply_shifted_matvec(matvec, m_inv * V[k], z_, ops_)
-                w = w.astype(seed_.dtype)
-                if len(cgs2_branches) == 1:
-                    w, h = cgs2_branches[0]((w, V))
-                else:
-                    active = k + 1
-                    bidx = sum((active > b).astype(jnp.int32) for b in buckets[:-1])
-                    w, h = jax.lax.switch(bidx, cgs2_branches, (w, V))
-                hn = jnp.linalg.norm(w)
-                H = H.at[:, k].set(h.at[k + 1].set(hn))
-                V = V.at[k + 1].set(jnp.where(hn == 0, w, w / hn))
-                return V, H
+        def lower(self, *args, **kwargs):
+            return self._fn.lower(*args, **kwargs)
 
-            return jax.lax.fori_loop(0, m, body, (V, H))
+        def __getattr__(self, name: str):
+            return getattr(self._fn, name)
 
-        hit = (matvec, _arnoldi)
-        _ARNOLDI_CACHE[key] = hit
-    return hit[1]
+    if use_weak:
+        if bucket is not None and sub_key in bucket:
+            bucket.move_to_end(sub_key)
+            entry = bucket[sub_key]
+            if isinstance(entry, tuple) and len(entry) == 2:
+                fn, prog_ref = entry
+                prog = prog_ref() if prog_ref is not None else None
+                if prog is None:
+                    prog = _BoundArnoldi(fn, matvec)
+                    bucket[sub_key] = (fn, _weakref.ref(prog))
+                return prog
+            return entry
+    else:
+        fb = (
+            _ARNOLDI_CACHE
+            if not isinstance(_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+            else globals().get("_ARNOLDI_FALLBACK_CACHE")
+        )
+        if fb is not None:
+            try:
+                bucket = fb.get(matvec)
+            except TypeError:
+                fb = None
+                bucket = None
+            if bucket is not None and sub_key in bucket:
+                if hasattr(bucket, "move_to_end"):
+                    bucket.move_to_end(sub_key)
+                return bucket[sub_key]
+
+    axes = tuple(range(1, 1 + seed.ndim))
+    seed_axes = tuple(range(seed.ndim))
+    cap = m + 1
+    buckets, bw = [], min(8, cap)
+    while bw < cap:
+        buckets.append(bw)
+        bw *= 2
+    buckets.append(cap)
+    buckets = tuple(buckets)
+
+    if use_weak and mv_ref is not None:
+        def _resolve_mv(_r=mv_ref):
+            mv = _r()
+            if mv is None:
+                raise RuntimeError("matvec was garbage-collected before Arnoldi trace")
+            return mv
+    else:
+        def _resolve_mv(_m=matvec):
+            return _m
+
+    @jax.jit
+    def _arnoldi(seed_, diag_, z_, ops_):
+        m_inv = 1.0 / (z_ - diag_)
+        if m_inv.ndim == seed_.ndim - 1:
+            m_inv = m_inv[None, ...]
+        V = jnp.zeros((cap,) + seed_.shape, seed_.dtype)
+        V = V.at[0].set(seed_ / jnp.linalg.norm(seed_))
+        H = jnp.zeros((cap, m), seed_.dtype)
+
+        def _cgs2_branch(bsize):
+            def _run(args):
+                w_in, V_in = args
+                Vs = V_in[:bsize]
+                h1 = jnp.tensordot(jnp.conj(Vs), w_in, axes=(axes, seed_axes))
+                w1 = w_in - jnp.tensordot(h1, Vs, axes=(0, 0))
+                h2 = jnp.tensordot(jnp.conj(Vs), w1, axes=(axes, seed_axes))
+                w2 = w1 - jnp.tensordot(h2, Vs, axes=(0, 0))
+                return w2, jnp.pad(h1 + h2, (0, cap - bsize))
+            return _run
+
+        cgs2_branches = tuple(_cgs2_branch(b) for b in buckets)
+
+        def body(k, state):
+            V, H = state
+            w = _apply_shifted_matvec(_resolve_mv(), m_inv * V[k], z_, ops_)
+            w = w.astype(seed_.dtype)
+            if len(cgs2_branches) == 1:
+                w, h = cgs2_branches[0]((w, V))
+            else:
+                active = k + 1
+                bidx = sum((active > b).astype(jnp.int32) for b in buckets[:-1])
+                w, h = jax.lax.switch(bidx, cgs2_branches, (w, V))
+            hn = jnp.linalg.norm(w)
+            H = H.at[:, k].set(h.at[k + 1].set(hn))
+            V = V.at[k + 1].set(jnp.where(hn == 0, w, w / hn))
+            return V, H
+
+        return jax.lax.fori_loop(0, m, body, (V, H))
+
+    if use_weak:
+        prog = _BoundArnoldi(_arnoldi, matvec)
+        if bucket is None:
+            bucket = _OrderedDict()
+            _ARNOLDI_CACHE[matvec] = bucket
+        bucket[sub_key] = (_arnoldi, _weakref.ref(prog))
+        bucket.move_to_end(sub_key)
+        while len(bucket) > max_entries:
+            bucket.popitem(last=False)
+        return prog
+    elif fb is not None:
+        try:
+            if bucket is None:
+                bucket = _OrderedDict()
+                fb[matvec] = bucket
+                while len(fb) > max_entries:
+                    if hasattr(fb, "popitem"):
+                        fb.pop(next(iter(fb)), None)
+            bucket[sub_key] = _arnoldi
+            if hasattr(bucket, "move_to_end"):
+                bucket.move_to_end(sub_key)
+            while len(bucket) > max_entries:
+                bucket.popitem(last=False)
+        except TypeError:
+            pass
+    return _arnoldi
 
 
 @jax.jit
@@ -423,8 +519,9 @@ def _put_replicated(arr, ref_array):
     return jnp.asarray(arr)
 
 
-#: ``(id(matvec), m_steps, b_seed, shape, dtype) -> (matvec, jitted Block-Arnoldi)``.
-_BLOCK_ARNOLDI_CACHE: dict = {}
+#: Weak-keyed ``matvec -> OrderedDict[(m_steps, b_seed, shape, dtype) -> jitted Block-Arnoldi]``.
+_BLOCK_ARNOLDI_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_BLOCK_ARNOLDI_FALLBACK_CACHE: OrderedDict = OrderedDict()
 
 
 def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
@@ -434,107 +531,199 @@ def _get_block_deflation_arnoldi(matvec, seeds, *, n_steps: int):
     matvecs of width ``b_seed`` (e.g. 16 steps x 8 seeds = 128 Arnoldi vectors
     in 8x fewer sequential GPU matvecs than single-vector Arnoldi).
     """
+    from collections import OrderedDict as _OrderedDict
+    import weakref as _weakref
+
     m_steps = max(1, int(n_steps))
     b_seed = int(seeds.shape[1])
-    key = (id(matvec), m_steps, b_seed, tuple(seeds.shape), str(seeds.dtype))
-    hit = _BLOCK_ARNOLDI_CACHE.get(key)
-    if hit is None:
-        M = m_steps * b_seed
-        cap = M + b_seed
-        vec_shape = (int(seeds.shape[0]),) + tuple(int(s) for s in seeds.shape[2:])
-        dims = "cdefghij"[:len(vec_shape)]
-        es_dot = f"k{dims},b{dims}->kb"
-        es_comb = f"kb,k{dims}->b{dims}"
-        v_axes = tuple(range(len(vec_shape)))
-        buckets, bw = [], min(max(8, b_seed), cap)
-        while bw < cap:
-            buckets.append(bw)
-            bw *= 2
-        buckets.append(cap)
-        buckets = tuple(buckets)
+    sub_key = (m_steps, b_seed, tuple(seeds.shape), str(seeds.dtype))
+    max_entries = 16
+    mv_ref = None
+    bucket = None
+    use_weak = isinstance(_BLOCK_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+    if use_weak:
+        try:
+            mv_ref = _weakref.ref(matvec)
+            bucket = _BLOCK_ARNOLDI_CACHE.get(matvec)
+        except TypeError:
+            use_weak = False
+            mv_ref = None
+    class _BoundBlockArnoldi:
+        """Keep ``matvec`` alive for the returned handle's lifetime without leaking via cache."""
 
-        @jax.jit
-        def _block_arnoldi(seeds_, diag_, ops_):
-            real_dtype = jnp.finfo(seeds_.dtype).dtype
-            zero_r = jnp.asarray(0.0, dtype=real_dtype)
-            one_r = jnp.asarray(1.0, dtype=real_dtype)
-            d_safe = jnp.where(diag_ == 0.0, jnp.asarray(1.0, dtype=diag_.dtype), diag_)
-            # m_inv at z=0: 1 / (0 - diag) = -1 / diag; so -H (m_inv v) = +H D^{-1} v.
-            m_inv0 = jnp.where(diag_ == 0.0, jnp.asarray(0.0, dtype=diag_.dtype), -1.0 / d_safe)
-            if m_inv0.ndim == seeds_.ndim - 1:
-                m_inv0 = m_inv0[:, None, ...]
-            m_inv0 = jnp.broadcast_to(m_inv0, seeds_.shape)
+        __slots__ = ("_fn", "_matvec", "__weakref__")
 
-            def _vnorm(v):
-                return jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(v) * v, axis=v_axes)), zero_r))
+        def __init__(self, fn, mv):
+            self._fn = fn
+            self._matvec = mv
 
-            def _intra_mgs2(W_blk):
-                # Orthonormalize b_seed columns (b_seed, *vec_shape) via MGS2 -> (Q_blk, R_blk).
-                Q_list = []
-                R_rows = []
-                for j in range(b_seed):
-                    wj = W_blk[j]
-                    r_col = [jnp.asarray(0.0, dtype=seeds_.dtype)] * b_seed
-                    for i in range(j):
-                        qi = Q_list[i]
-                        h1 = jnp.sum(jnp.conj(qi) * wj)
-                        wj = wj - h1 * qi
-                        h2 = jnp.sum(jnp.conj(qi) * wj)
-                        wj = wj - h2 * qi
-                        r_col[i] = h1 + h2
-                    hn = _vnorm(wj)
-                    live = hn > jnp.asarray(1e-13, dtype=real_dtype)
-                    qj = jnp.where(live, wj / jnp.where(live, hn, one_r), jnp.zeros_like(wj))
-                    r_col[j] = jnp.where(live, hn.astype(seeds_.dtype), jnp.asarray(0.0, dtype=seeds_.dtype))
-                    Q_list.append(qj)
-                    R_rows.append(jnp.stack(r_col, axis=0))
-                Q_blk = jnp.stack(Q_list, axis=0)          # (b_seed, *vec_shape)
-                R_blk = jnp.stack(R_rows, axis=1)          # (b_seed, b_seed) upper-tri
-                return Q_blk, R_blk
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
 
-            def _cgs2_branch(bsize):
-                def _run(args):
-                    W_in, V_in = args
-                    Vs = V_in[:bsize]
-                    h1 = jnp.einsum(es_dot, jnp.conj(Vs), W_in)
-                    W1 = W_in - jnp.einsum(es_comb, h1, Vs)
-                    h2 = jnp.einsum(es_dot, jnp.conj(Vs), W1)
-                    W2 = W1 - jnp.einsum(es_comb, h2, Vs)
-                    return W2, jnp.pad(h1 + h2, ((0, cap - bsize), (0, 0)))
-                return _run
+        def lower(self, *args, **kwargs):
+            return self._fn.lower(*args, **kwargs)
 
-            cgs2_branches = tuple(_cgs2_branch(b) for b in buckets)
+        def __getattr__(self, name: str):
+            return getattr(self._fn, name)
 
-            Q0, _ = _intra_mgs2(jnp.moveaxis(seeds_, 1, 0))
-            V = jnp.zeros((cap,) + vec_shape, dtype=seeds_.dtype)
-            V = jax.lax.dynamic_update_slice_in_dim(V, Q0, 0, axis=0)
-            H = jnp.zeros((cap, M), dtype=seeds_.dtype)
+    if use_weak:
+        if bucket is not None and sub_key in bucket:
+            bucket.move_to_end(sub_key)
+            entry = bucket[sub_key]
+            if isinstance(entry, tuple) and len(entry) == 2:
+                fn, prog_ref = entry
+                prog = prog_ref() if prog_ref is not None else None
+                if prog is None:
+                    prog = _BoundBlockArnoldi(fn, matvec)
+                    bucket[sub_key] = (fn, _weakref.ref(prog))
+                return prog
+            return entry
+    else:
+        fb = (
+            _BLOCK_ARNOLDI_CACHE
+            if not isinstance(_BLOCK_ARNOLDI_CACHE, _weakref.WeakKeyDictionary)
+            else globals().get("_BLOCK_ARNOLDI_FALLBACK_CACHE")
+        )
+        if fb is not None:
+            try:
+                bucket = fb.get(matvec)
+            except TypeError:
+                fb = None
+                bucket = None
+            if bucket is not None and sub_key in bucket:
+                if hasattr(bucket, "move_to_end"):
+                    bucket.move_to_end(sub_key)
+                return bucket[sub_key]
 
-            def body(step, state):
-                V_, H_ = state
-                col0 = step * b_seed
-                V_cur = jax.lax.dynamic_slice_in_dim(V_, col0, b_seed, axis=0)
-                V_orig = jnp.moveaxis(V_cur, 0, 1)  # (2, b_seed, c, v, k)
-                W_orig = _apply_shifted_matvec(
-                    matvec, m_inv0 * V_orig, jnp.asarray(0.0j, dtype=seeds_.dtype), ops_)
-                W_blk = jnp.moveaxis(W_orig.astype(seeds_.dtype), 1, 0)
-                active = (step + 1) * b_seed
-                if len(cgs2_branches) == 1:
-                    W_blk, h_top = cgs2_branches[0]((W_blk, V_))
-                else:
-                    bidx = sum((active > b).astype(jnp.int32) for b in buckets[:-1])
-                    W_blk, h_top = jax.lax.switch(bidx, cgs2_branches, (W_blk, V_))
-                Q_next, R_blk = _intra_mgs2(W_blk)
-                h_col = jax.lax.dynamic_update_slice_in_dim(h_top, R_blk, active, axis=0)
-                H_ = jax.lax.dynamic_update_slice(H_, h_col, (0, col0))
-                V_ = jax.lax.dynamic_update_slice_in_dim(V_, Q_next, active, axis=0)
-                return V_, H_
+    M = m_steps * b_seed
+    cap = M + b_seed
+    vec_shape = (int(seeds.shape[0]),) + tuple(int(s) for s in seeds.shape[2:])
+    dims = "cdefghij"[:len(vec_shape)]
+    es_dot = f"k{dims},b{dims}->kb"
+    es_comb = f"kb,k{dims}->b{dims}"
+    v_axes = tuple(range(len(vec_shape)))
+    buckets, bw = [], min(max(8, b_seed), cap)
+    while bw < cap:
+        buckets.append(bw)
+        bw *= 2
+    buckets.append(cap)
+    buckets = tuple(buckets)
 
-            return jax.lax.fori_loop(0, m_steps, body, (V, H))
+    if use_weak and mv_ref is not None:
+        def _resolve_mv(_r=mv_ref):
+            mv = _r()
+            if mv is None:
+                raise RuntimeError("matvec was garbage-collected before Block-Arnoldi trace")
+            return mv
+    else:
+        def _resolve_mv(_m=matvec):
+            return _m
 
-        hit = (matvec, _block_arnoldi)
-        _BLOCK_ARNOLDI_CACHE[key] = hit
-    return hit[1]
+    @jax.jit
+    def _block_arnoldi(seeds_, diag_, ops_):
+        real_dtype = jnp.finfo(seeds_.dtype).dtype
+        zero_r = jnp.asarray(0.0, dtype=real_dtype)
+        one_r = jnp.asarray(1.0, dtype=real_dtype)
+        d_safe = jnp.where(diag_ == 0.0, jnp.asarray(1.0, dtype=diag_.dtype), diag_)
+        # m_inv at z=0: 1 / (0 - diag) = -1 / diag; so -H (m_inv v) = +H D^{-1} v.
+        m_inv0 = jnp.where(diag_ == 0.0, jnp.asarray(0.0, dtype=diag_.dtype), -1.0 / d_safe)
+        if m_inv0.ndim == seeds_.ndim - 1:
+            m_inv0 = m_inv0[:, None, ...]
+        m_inv0 = jnp.broadcast_to(m_inv0, seeds_.shape)
+
+        def _vnorm(v):
+            return jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(v) * v, axis=v_axes)), zero_r))
+
+        def _intra_mgs2(W_blk):
+            # Orthonormalize b_seed columns (b_seed, *vec_shape) via MGS2 -> (Q_blk, R_blk).
+            Q_list = []
+            R_rows = []
+            for j in range(b_seed):
+                wj = W_blk[j]
+                r_col = [jnp.asarray(0.0, dtype=seeds_.dtype)] * b_seed
+                for i in range(j):
+                    qi = Q_list[i]
+                    h1 = jnp.sum(jnp.conj(qi) * wj)
+                    wj = wj - h1 * qi
+                    h2 = jnp.sum(jnp.conj(qi) * wj)
+                    wj = wj - h2 * qi
+                    r_col[i] = h1 + h2
+                hn = _vnorm(wj)
+                live = hn > jnp.asarray(1e-13, dtype=real_dtype)
+                qj = jnp.where(live, wj / jnp.where(live, hn, one_r), jnp.zeros_like(wj))
+                r_col[j] = jnp.where(live, hn.astype(seeds_.dtype), jnp.asarray(0.0, dtype=seeds_.dtype))
+                Q_list.append(qj)
+                R_rows.append(jnp.stack(r_col, axis=0))
+            Q_blk = jnp.stack(Q_list, axis=0)          # (b_seed, *vec_shape)
+            R_blk = jnp.stack(R_rows, axis=1)          # (b_seed, b_seed) upper-tri
+            return Q_blk, R_blk
+
+        def _cgs2_branch(bsize):
+            def _run(args):
+                W_in, V_in = args
+                Vs = V_in[:bsize]
+                h1 = jnp.einsum(es_dot, jnp.conj(Vs), W_in)
+                W1 = W_in - jnp.einsum(es_comb, h1, Vs)
+                h2 = jnp.einsum(es_dot, jnp.conj(Vs), W1)
+                W2 = W1 - jnp.einsum(es_comb, h2, Vs)
+                return W2, jnp.pad(h1 + h2, ((0, cap - bsize), (0, 0)))
+            return _run
+
+        cgs2_branches = tuple(_cgs2_branch(b) for b in buckets)
+
+        Q0, _ = _intra_mgs2(jnp.moveaxis(seeds_, 1, 0))
+        V = jnp.zeros((cap,) + vec_shape, dtype=seeds_.dtype)
+        V = jax.lax.dynamic_update_slice_in_dim(V, Q0, 0, axis=0)
+        H = jnp.zeros((cap, M), dtype=seeds_.dtype)
+
+        def body(step, state):
+            V_, H_ = state
+            col0 = step * b_seed
+            V_cur = jax.lax.dynamic_slice_in_dim(V_, col0, b_seed, axis=0)
+            V_orig = jnp.moveaxis(V_cur, 0, 1)  # (2, b_seed, c, v, k)
+            W_orig = _apply_shifted_matvec(
+                _resolve_mv(), m_inv0 * V_orig, jnp.asarray(0.0j, dtype=seeds_.dtype), ops_)
+            W_blk = jnp.moveaxis(W_orig.astype(seeds_.dtype), 1, 0)
+            active = (step + 1) * b_seed
+            if len(cgs2_branches) == 1:
+                W_blk, h_top = cgs2_branches[0]((W_blk, V_))
+            else:
+                bidx = sum((active > b).astype(jnp.int32) for b in buckets[:-1])
+                W_blk, h_top = jax.lax.switch(bidx, cgs2_branches, (W_blk, V_))
+            Q_next, R_blk = _intra_mgs2(W_blk)
+            h_col = jax.lax.dynamic_update_slice_in_dim(h_top, R_blk, active, axis=0)
+            H_ = jax.lax.dynamic_update_slice(H_, h_col, (0, col0))
+            V_ = jax.lax.dynamic_update_slice_in_dim(V_, Q_next, active, axis=0)
+            return V_, H_
+
+        return jax.lax.fori_loop(0, m_steps, body, (V, H))
+
+    if use_weak:
+        prog = _BoundBlockArnoldi(_block_arnoldi, matvec)
+        if bucket is None:
+            bucket = _OrderedDict()
+            _BLOCK_ARNOLDI_CACHE[matvec] = bucket
+        bucket[sub_key] = (_block_arnoldi, _weakref.ref(prog))
+        bucket.move_to_end(sub_key)
+        while len(bucket) > max_entries:
+            bucket.popitem(last=False)
+        return prog
+    elif fb is not None:
+        try:
+            if bucket is None:
+                bucket = _OrderedDict()
+                fb[matvec] = bucket
+                while len(fb) > max_entries:
+                    if hasattr(fb, "popitem"):
+                        fb.pop(next(iter(fb)), None)
+            bucket[sub_key] = _block_arnoldi
+            if hasattr(bucket, "move_to_end"):
+                bucket.move_to_end(sub_key)
+            while len(bucket) > max_entries:
+                bucket.popitem(last=False)
+        except TypeError:
+            pass
+    return _block_arnoldi
 
 
 @jax.jit

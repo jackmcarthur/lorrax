@@ -123,7 +123,7 @@ whole multiplets or refuse (`band_degeneracy.DEFAULT_MODE = "strict"`). The ζ
 band window in `gw_init.py` is checked with
 `check_band_window(..., mode="strict")` against the full mean field: a window
 cannot certify its own edge. On the Si anchor deck a multiplet-splitting edge
-at `nband = 60` gives a 1.957 meV within-star Σ spread; the clean edges 40 and
+at `number_bands = 60` gives a 1.957 meV within-star Σ spread; the clean edges 40 and
 36 give exactly zero.
 
 ## Site register
@@ -134,8 +134,8 @@ that site; `—` means uncertified, and the site warns instead of refusing.
 | site | operator | rtol | ceiling | certified κ | gate |
 |---|---|---|---|---|---|
 | `isdf/core._charge_factor_math` `rank_truncate` | charge Gram `C_q`, PSD | `zeta_rcond` | `n_log` | 1e8 | refuse |
-| `isdf/core._transverse_lu_math` (ridge) | transverse CCT | no truncation | — | κ ≥ 1e12 refuses | refuse |
-| `common/zeta_projection.least_squares_transfer` | small-basis Gram `G_S` | caller `rcond` | `μ_S` | 1e8 | refuse (κ arm only: the route reduces over q before host, so it has no per-q trace for the weight arm) |
+| `isdf/core._factor_c_q_transverse_inverse` (ridge) | transverse CCT | no truncation | — | κ ≥ 1e12 refuses | refuse |
+| `gw/downfold.build_transfer` | small-basis Gram `G_S` | caller `rcond` | `μ_S` | 1e8 | refuse (κ arm only: the route reduces over q before host, so it has no per-q trace for the weight arm) |
 | `gw/epsmat_export.coulomb_whitener` `epsmat V+` | Coulomb Gram `V_q`, PSD | `rcond` (`[epsmat]`) | `N_μ` | 1e8 (κ(V) 6.2e7 unbound at 1e-8, CrI3 6×6) | refuse ([export](../theory/bgw_epsmat_export.md#2-whitening-passivity-and-what-is-represented)) |
 | `centroid/sketch_select` select | sketched candidate Gram `Y^H Y`, PSD by construction | `√ε` relative | point budget (`r′` ≥ budget) | — | reports; see below |
 | `bse/bse_w_exact` TRIM probes | probe independence | relative | block size | — | refuse on deficiency, naming k, block and norm |

@@ -364,7 +364,12 @@ def _resolve_rep_eigh_room(
     *,
     use_live_room: bool = True,
 ) -> float | None:
-    """Return effective per-rank room in bytes for replicated-eigh gates, or ``None`` if unknown."""
+    """Return effective per-rank room in bytes for replicated-eigh gates, or ``None`` if unknown.
+
+    Live room probes (and ``>= 1 GiB`` caller-supplied room values) are quantized via
+    ``lxkit.memory.bucket`` / ``room_or_none(bucketed=True)`` so sub-GiB allocator jitter
+    never flips compiled-kernel routing across iterations.
+    """
     if room_bytes is not None:
         if type(room_bytes).__name__ == "RoomExhausted":
             return 0.0
@@ -373,11 +378,17 @@ def _resolve_rep_eigh_room(
         except (TypeError, ValueError):
             val = float("nan")
         if math.isfinite(val) and val >= 0.0:
+            if val >= float(1 << 30):
+                try:
+                    from lxkit import memory as _lx_mem
+                    return float(_lx_mem.bucket(int(val)))
+                except (ImportError, RuntimeError, ValueError, TypeError):
+                    pass
             return val
     if use_live_room:
         try:
             from lxkit import memory as _lx_mem
-            live = _lx_mem.room_or_none(bucketed=False)
+            live = _lx_mem.room_or_none(bucketed=True)
         except (ImportError, RuntimeError, ValueError, TypeError):
             live = None
         if live is not None:

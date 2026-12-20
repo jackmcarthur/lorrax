@@ -686,7 +686,7 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
                      and not context["z_outer"] and int(context["nz"]) > 1 and physical)
     if use_rk_x0:
         if memory.run():
-            room_rk = int(agreed_chunk(int(memory.room(bucketed=False))))
+            room_rk = int(agreed_chunk(int(memory.room(bucketed=True))))
             rk_budget = min(1 << 30, max(0, room_rk // 6))
         else:
             rk_budget = 1 << 30
@@ -1564,7 +1564,7 @@ def sweep_q_wedge(
         _sweep_room_bytes: int | None = int(room_bytes)
     elif _lx_mem_sweep.run():
         from runtime.aot_memory import agreed_chunk as _agreed_sweep
-        _sweep_room_bytes = int(_agreed_sweep(int(_lx_mem_sweep.room(bucketed=False))))
+        _sweep_room_bytes = int(_agreed_sweep(int(_lx_mem_sweep.room(bucketed=True))))
     else:
         _sweep_room_bytes = None
 

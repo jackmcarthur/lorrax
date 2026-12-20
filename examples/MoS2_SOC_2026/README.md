@@ -8,7 +8,7 @@
 2. Copy `gw_gnppm/`, `gw_ff/`, `run_perlmutter.sbatch`, and the two `.upf` files (copies or symlinks) into your `$PSCRATCH` run directory alongside `MoS2.save/`:
 
 ```bash
-module use /global/cfs/cdirs/m4598/jackm/software/modulefiles
+module use <LORRAX_MODULEFILES>   # see docs/installation/perlmutter.md
 module load lorrax
 
 # Optional (faster, simpler alternative to pw2bgw.x + wfn2hdf.x; standard pw2bgw.x + wfn2hdf.x works too):

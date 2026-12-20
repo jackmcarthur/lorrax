@@ -29,7 +29,7 @@ target, and runs the XLA path (``docs/architecture/decisions.md#xla-reference``)
 a leg whose library is not built is refused by naming its ``.so``.
 
 ``import lxkit.gate`` is stdlib-only: every jax reference sits inside a
-function body.  Contract: ``docs/dev/ffi_gate_contract.md``.
+function body.  Contract: ``docs/architecture/ffi_layout.md``.
 """
 
 from __future__ import annotations

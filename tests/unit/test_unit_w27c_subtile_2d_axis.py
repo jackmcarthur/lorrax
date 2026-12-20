@@ -1341,9 +1341,9 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
         budget_bytes=63.4e9, F_bytes=F_80,
     )
     # With P1-2's 84% headroom target on 2x F_80 (14.6 GB), Sigma picks (3, 2, 192) to stay < 84% of 63.4 GB,
-    # and Wave 34's StreamedBank in_flight=2 acc_b pricing keeps chi0 strictly < 84% at (3, 2, 176).
+    # and synchronous 1x acc_sub pricing lets chi0 pick exact balanced (2, 2, 176) matching stage_inventory.py.
     assert (sp80.n_row_slabs, sp80.n_col_slabs, sp80.R) == (3, 2, 192)
-    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (3, 2, 176)
+    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (2, 2, 176)
 
     # SF-2: MEMORY PLAN models 2D sub-tile "axis" as O(1) with 0.0 B parity vs stage_inventory
     deck80 = inv.Deck(

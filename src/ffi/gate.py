@@ -3,7 +3,7 @@
 Every name is lxkit's own object (one announcement set, one platform key,
 one grammar); :class:`Gate` only defaults its probe to
 ``ffi.common.ffi_loader.probe_target``.  Contract:
-``docs/dev/ffi_gate_contract.md``.
+``docs/architecture/ffi_layout.md``.
 """
 
 from __future__ import annotations

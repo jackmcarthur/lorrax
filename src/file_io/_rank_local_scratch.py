@@ -183,7 +183,7 @@ def _ensure_pool_locked(attr: str, max_workers: int, prefix: str) -> ThreadPoolE
 
 def _get_shared_stripe_pool() -> ThreadPoolExecutor:
     with _POOL_LOCK:
-        return _ensure_pool_locked("_SHARED_STRIPE_POOL", 4, "lorrax-io-stripe")
+        return _ensure_pool_locked("_SHARED_STRIPE_POOL", capped_stripe_workers(4), "lorrax-io-stripe")
 
 def _get_shared_io_pool_locked() -> ThreadPoolExecutor:
     return _ensure_pool_locked("_SHARED_IO_POOL", 4, "lorrax-io-lane")
@@ -797,6 +797,72 @@ def _world_size() -> int:
     return max(1, _jax_proc_int("process_count", 1))
 
 
+_LUSTRE_MAX_TOTAL_OST_THREADS = 256
+_DIRTY_EXTENT_GAP_BYTES = 4 << 20   # Coalesce only adjacent/nearby dirty extents (gap <= 4 MiB)
+_MAX_DIRTY_EXTENTS = 256            # Hard upper bound on tracked disjoint dirty extents
+
+
+def capped_stripe_workers(requested: int, *, n_ranks: int | None = None) -> int:
+    """Cap per-rank parallel I/O stripe workers so aggregate Lustre OST concurrency stays <= 256.
+
+    Defaults ``n_ranks`` to ``jax.process_count()`` when JAX is initialized, else ``1``.
+    Preserves ``requested <= 4`` identically for ``P <= 64`` (``256 // 64 == 4``),
+    scales to ``2`` at ``P = 128`` and ``1`` at ``P >= 256``.
+    """
+    nr = _world_size() if n_ranks is None else int(n_ranks)
+    per_rank_cap = max(1, _LUSTRE_MAX_TOTAL_OST_THREADS // max(1, nr))
+    return max(1, min(int(requested), per_rank_cap))
+
+
+def _coalesce_dirty_extents(
+    extents: Sequence[tuple[int, int]],
+    *,
+    gap_bytes: int = _DIRTY_EXTENT_GAP_BYTES,
+) -> list[tuple[int, int]]:
+    """Merge overlapping or nearby (gap <= ``gap_bytes``) ``(lo, hi)`` dirty byte extents."""
+    if not extents:
+        return []
+    ordered = sorted((int(lo), int(hi)) for lo, hi in extents if int(hi) > int(lo))
+    if not ordered:
+        return []
+    gap = max(0, int(gap_bytes))
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + gap:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _append_dirty_extent(
+    extents: list[tuple[int, int]],
+    lo: int,
+    hi: int,
+    *,
+    gap_bytes: int = _DIRTY_EXTENT_GAP_BYTES,
+) -> list[tuple[int, int]]:
+    """Insert ``(lo, hi)`` into sorted coalesced dirty extents, merging only gaps <= ``gap_bytes``."""
+    lo_i, hi_i = int(lo), int(hi)
+    if hi_i <= lo_i:
+        return list(extents)
+    gap = max(0, int(gap_bytes))
+    if extents:
+        last_lo, last_hi = extents[-1]
+        if lo_i >= last_lo and lo_i <= last_hi + gap:
+            out = list(extents)
+            if hi_i > last_hi:
+                out[-1] = (last_lo, hi_i)
+            return out
+        if lo_i > last_hi + gap:
+            out = list(extents)
+            out.append((lo_i, hi_i))
+            return out
+    return _coalesce_dirty_extents([*extents, (lo_i, hi_i)], gap_bytes=gap)
+
+
 def _current_rank() -> int:
     return _jax_proc_int("process_index", 0)
 
@@ -1131,8 +1197,8 @@ class RankLocalScratchFile(CollectiveIOGuard):
             except Exception:  # noqa: BLE001
                 sc_eff = 4
         self._stripe_count = sc_eff
-        # Cap stripe workers by stripe_count so single-OST (sc=1 at P>=256) avoids LDLM lock contention.
-        self._stripe_workers = max(1, min(int(stripe_workers), min(4, sc_eff)))
+        # Cap stripe workers by stripe_count and unified OST concurrency cap (<= 256 // P).
+        self._stripe_workers = capped_stripe_workers(min(int(stripe_workers), min(4, sc_eff)))
         self._unlink_on_open = bool(unlink_on_open)
         self._want_direct = bool(direct)
         self._direct = False
@@ -1178,7 +1244,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
         self._pending_reads: list[tuple[int, int, Future]] = []
         self._hint_fut: Future | None = None
         self._trailing_lock = threading.Lock()
-        self._dirty_span: tuple[int, int] | None = None
+        self._dirty_extents: list[tuple[int, int]] = []
         self._unevicted_bytes: int = 0
 
         # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes, st_dev, created_file]
@@ -1198,6 +1264,15 @@ class RankLocalScratchFile(CollectiveIOGuard):
     agree_key = property(lambda self: self._io_path, lambda self, v: setattr(self, "_io_path", str(v)))
     _closed = property(lambda self: self._io_closed, lambda self, v: setattr(self, "_io_closed", bool(v)))
     closed = property(lambda self: self._io_closed)
+
+    @property
+    def _dirty_span(self) -> tuple[int, int] | None:
+        """Bounding span of tracked ``_dirty_extents`` (or ``None`` when empty)."""
+        with self._trailing_lock:
+            extents = self._dirty_extents
+            if not extents:
+                return None
+            return (extents[0][0], extents[-1][1])
     total_bytes = property(lambda self: self._total_bytes)
     in_flight_write_bytes = property(lambda self: int(self._in_flight_write_bytes))
     worker_err = property(lambda self: self.current_io_error(), _set_io_err)
@@ -1269,7 +1344,9 @@ class RankLocalScratchFile(CollectiveIOGuard):
                         sc, ss = rank_local_stripe_policy()
                         if self._stripe_count_explicit is None:
                             self._stripe_count = max(1, int(sc))
-                            self._stripe_workers = max(1, min(self._stripe_workers, min(4, self._stripe_count)))
+                            self._stripe_workers = capped_stripe_workers(
+                                min(self._stripe_workers, min(4, self._stripe_count))
+                            )
                         _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
                     except (OSError, RuntimeError, ValueError):
                         pass
@@ -1333,9 +1410,10 @@ class RankLocalScratchFile(CollectiveIOGuard):
     ) -> None:
         """2-slot trailing window with bounded dirty-page-cache ceiling (<= 256 MiB/rank).
 
-        Always kicks non-blocking OST writeback unconditionally. Tracks the full
-        accumulated unevicted byte span ``_dirty_span`` and ``_unevicted_bytes`` so
-        entering pressure or reaching the 256 MiB ceiling never orphans prior writes.
+        Always kicks non-blocking OST writeback unconditionally. Tracks a bounded list of
+        coalesced contiguous dirty extents ``_dirty_extents`` (merging only gaps <= 4 MiB)
+        and ``_unevicted_bytes`` so disjoint writes never span unrelated interior ranges
+        while entering pressure or reaching the 256 MiB ceiling never orphans prior writes.
         """
         nb = int(nbytes)
         if self._direct or nb <= 0:
@@ -1345,49 +1423,53 @@ class RankLocalScratchFile(CollectiveIOGuard):
         sync_file_range_kick(fd, lo_i, nb)
         do_evict = _should_evict_page_cache(force_evict=force_evict)
         cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
-        evict_span: tuple[int, int] | None = None
+        evict_list: list[tuple[int, int]] = []
         with self._trailing_lock:
-            prev_span = self._dirty_span
+            prev_extents = self._dirty_extents
             prev_bytes = self._unevicted_bytes
             new_bytes = prev_bytes + nb
             if do_evict and nb < cap:
                 # 2-slot trailing overlap under pressure: evict full accumulated prior
-                # span (zero orphans) while the just-kicked range sits in the trailing slot.
-                evict_span = prev_span
-                self._dirty_span = (lo_i, hi_i)
+                # extents (zero orphans) while the just-kicked range sits in the trailing slot.
+                evict_list = prev_extents
+                self._dirty_extents = [(lo_i, hi_i)]
                 self._unevicted_bytes = nb
             elif do_evict or new_bytes >= cap:
-                # Reached 256 MiB dirty cap (or single write >= cap): evict merged span & reset.
-                evict_span = (
-                    (lo_i, hi_i) if prev_span is None
-                    else (min(prev_span[0], lo_i), max(prev_span[1], hi_i))
-                )
-                self._dirty_span = None
+                # Reached 256 MiB dirty cap (or single write >= cap): evict coalesced extents & reset.
+                evict_list = _append_dirty_extent(prev_extents, lo_i, hi_i)
+                self._dirty_extents = []
                 self._unevicted_bytes = 0
             else:
-                self._dirty_span = (
-                    (lo_i, hi_i) if prev_span is None
-                    else (min(prev_span[0], lo_i), max(prev_span[1], hi_i))
-                )
-                self._unevicted_bytes = new_bytes
-        if evict_span is not None and evict_span[1] > evict_span[0]:
-            evict_written_range(fd, evict_span[0], evict_span[1] - evict_span[0])
+                next_extents = _append_dirty_extent(prev_extents, lo_i, hi_i)
+                if len(next_extents) > _MAX_DIRTY_EXTENTS:
+                    # Keep extent list strictly bounded without spanning large gaps.
+                    evict_list = prev_extents
+                    self._dirty_extents = [(lo_i, hi_i)]
+                    self._unevicted_bytes = nb
+                else:
+                    self._dirty_extents = next_extents
+                    self._unevicted_bytes = new_bytes
+        for ev_lo, ev_hi in evict_list:
+            if ev_hi > ev_lo:
+                evict_written_range(fd, ev_lo, ev_hi - ev_lo)
 
     def flush_trailing_eviction(self, *, force_evict: bool = False) -> None:
-        """Drain and evict the final trailing dirty span (if any)."""
+        """Drain and evict all trailing dirty extents (if any)."""
         fd = self._fd
         do_evict = _should_evict_page_cache(force_evict=force_evict)
         cap = int(_UNEVICTED_DIRTY_CAP_BYTES)
         with self._trailing_lock:
-            prev = self._dirty_span
+            prev_extents = self._dirty_extents
             prev_bytes = self._unevicted_bytes
-            if prev is not None and (do_evict or prev_bytes >= cap):
-                self._dirty_span = None
+            if prev_extents and (do_evict or prev_bytes >= cap):
+                self._dirty_extents = []
                 self._unevicted_bytes = 0
             else:
-                prev = None
-        if prev is not None and fd is not None and not self._direct and prev[1] > prev[0]:
-            evict_written_range(fd, prev[0], prev[1] - prev[0])
+                prev_extents = []
+        if prev_extents and fd is not None and not self._direct:
+            for ev_lo, ev_hi in prev_extents:
+                if ev_hi > ev_lo:
+                    evict_written_range(fd, ev_lo, ev_hi - ev_lo)
 
     def _direct_aware_io(
         self, dispatch_name: str, fd: int, arr, file_offset: int, nbytes: int,
@@ -1659,7 +1741,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
             self.flush_trailing_eviction()
         else:
             with self._trailing_lock:
-                self._dirty_span = None
+                self._dirty_extents = []
                 self._unevicted_bytes = 0
         self.drain_hints()
 
@@ -1691,7 +1773,7 @@ class RankLocalScratchFile(CollectiveIOGuard):
                 try:
                     os.ftruncate(self._fd, 0)
                     with self._trailing_lock:
-                        self._dirty_span = None
+                        self._dirty_extents = []
                         self._unevicted_bytes = 0
                     self.reserved = self._reserve_or_truncate_and_promise(self._fd, new_nb, reserve=True)
                 except OSError as exc:

@@ -15,7 +15,7 @@ README is the per-script inventory, this page the machine reference.
 | Filesystems | `/work2` streams at 70 MB/s, `/scratch2` at 560 MB/s, node `/tmp` is local XFS |
 | Login nodes | RLIMIT_NPROC 300 (`make -j4` at most); no containers or `srun`; `sbatch` allowed |
 | dev queue | at most 2 jobs / 40 nodes; `sbatch --parsable` prints the job id on its last line |
-| MPI | Intel MPI 2020.4 on the host, hybrid-mounted into the container; provider policy in [transports §3](../transports.md#intel-mpi-provider) |
+| MPI | Intel MPI 2020.4 on the host, hybrid-mounted into the container; provider policy in [transports](../transports.md#intel-mpi-provider) |
 
 ## 2. What gets built, and where
 
@@ -75,7 +75,7 @@ A cold start of a new allocation depends on artifacts no repo script
 rebuilds:
 
 1. the container image `py312.sif` (no `.def` recipe in the repo);
-2. the venv `$WORK/lorrax_env/.venv` (jax 0.9.1; no lockfile-to-venv script);
+2. the venv `$WORK/lorrax_env/.venv` (jax 0.12.0.1; no lockfile-to-venv script);
 3. an end-to-end multi-rank MPI-IO smoke; the overlay's first multi-rank use
    in a job is the real gate.
 

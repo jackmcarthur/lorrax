@@ -63,7 +63,7 @@ layout='face', enable_active_range=False) -> GemmPlan``
     products, like the axis layout's, use the device-bounds active-range
     kernel on CUDA and ROCm and bounded JAX dot panels on cpu
     (``ACTIVE_LOCAL_ROUTE``).
-    See ``docs/services/distrib_la/api.md`` § Active ranges.
+    See ``docs/services/distrib_la.md`` § Active ranges.
 ``project_out(Y, Q, n_valid=None, *, mesh, panel_bytes, spec, chunk=128, norms=True)``, ``column_norms(Y, *, mesh, panel_bytes, spec)``
     ``Y <- (1 - Q Q^H) Y`` IN PLACE on a column face ``(q, R, n)`` at
     ``P(None,None,flat)`` (every mesh axis flattened), ``Q`` replicated,

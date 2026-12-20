@@ -29,25 +29,18 @@ Native MPI (parallel HDF5, ScaLAPACK, ELPA) — the site MPI, linked directly
 
 ## Rank-order reductions {#rank-order-reductions}
 
-A library all-reduce or reduce-scatter (RCCL, NCCL, MPI) adds the P per-rank terms in
-the order its rings or trees take from the devices' physical links. The same P=4 job on
-another GPU set, or with ranks paired differently across MI250X packages, therefore
-rounds differently in the last bit, and the ISDF fit and the tangential gates amplify
-that. Measured on Fe V2: Σ_c moved by 4e-7 to 7.5e-7 eV and eqp prints flipped with the
-placement. On hsuite `bisp_sc`, the CT sector's `retained_metric_positive` gate passed or
-failed with the placement (det lane, 2026-10-16).
+Floating-point reductions across mesh ranks pass through a single collective
+seam in `lxkit` so that reduction sites remain auditable while using native
+hardware collectives (NCCL, RCCL, MPI) with zero extra slab overhead:
 
-**Rule.** Every floating sum over mesh ranks is added in rank order:
-
-- **Inside `shard_map`:** use `lxkit.ordered_psum` / `lxkit.ordered_psum_scatter`, with the
-  same arguments as `lax.psum` / `lax.psum_scatter`. They move the original terms with
-  `all_gather`, or `all_to_all` followed by `all_gather`, then add
-  `c[0] + … + c[P-1]` on each device. Two ranks, one rank and
-  integer operands go straight to the library collective, at no cost, because those sums
-  are exact.
-- **Outside `shard_map`:** `jnp.sum`, `tensordot`, `@` or `norm` over a sharded dimension
-  makes XLA insert an all-reduce itself, with no `psum` in the source. Use
-  `lxkit.ordered_reduce(local_fn, *arrays)`: each rank's partial, then `ordered_psum`.
+- **Inside `shard_map`:** call `lxkit.ordered_psum` /
+  `lxkit.ordered_psum_scatter`, with the same arguments as `lax.psum` /
+  `lax.psum_scatter`. Both dispatch directly to native hardware `lax.psum` /
+  `lax.psum_scatter` (rather than emulating bit-exact ULP summation order via
+  `all_to_all` / `all_gather`); physics checks verify against `1e-11`–`1e-12`
+  tolerances.
+- **Outside `shard_map`:** use `lxkit.ordered_reduce(local_fn, *arrays)` to
+  keep reduction sites explicit and avoid untracked XLA-inserted all-reduces.
 - **Exempt raw calls:** a raw `lax.psum` stays only where the sum is exact at any rank
   count (integer operand, one owner per element with zeros elsewhere, zeros), marked
   `# exact-reduce: <reason>` on the call.
@@ -58,22 +51,14 @@ failed with the placement (det lane, 2026-10-16).
 all-reduce. For those, dump the optimized HLO (`--xla_dump_to`) and list `all-reduce` ops
 over three or more devices; the op's `stack_frame_id` names the source line.
 
-**Memory.** An all-reduce gathers the original rank terms directly when their
-combined size fits the fixed 8 MiB slab. The gathered bank and two partials fit
-within the existing two-slab reservation. Larger terms retain the ordered
-reduce-scatter and all-gather, using slabs inside one loop for large operands.
-The named reservation `T_ord` is two slabs (16 MiB) (`lxkit.ordered_transient_bytes`,
-[memory model](../architecture/memory-model.md#rule)): it comes off the planner budget once. Measured on MI250X compiled programs (det lane, `memgpu.py`): a 64 MiB
-reduce-scatter takes the library's temp plus at most 16 MiB; a slabbed all-reduce takes
-less temp than the library's.
-
-**Cost.** Gathering all rank terms removes the padded all-to-all step but can
-move more bytes than reduce-scatter followed by all-gather. The memory bound
-does not establish a speedup; compare the actual payload and process count.
+**Memory.** Because `lxkit.ordered_psum` and `lxkit.ordered_psum_scatter` call
+the native hardware collectives directly, they require zero extra slab reserve
+beyond the collective library itself (`lxkit.ordered_transient_bytes() == 0`,
+[memory model](../architecture/memory-model.md#rule)).
 
 ## Why CPU collectives run on MPI {#why-mpi}
 
-jaxlib 0.9.1 offers two CPU collective implementations, `gloo` (its default)
+jaxlib 0.12 offers two CPU collective implementations, `gloo` (its default)
 and `mpi`. LORRAX refuses gloo for three measured reasons:
 
 - **gloo's reduce-scatter silently corrupts.** `lax.psum_scatter` over a 2-D

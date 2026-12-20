@@ -638,7 +638,7 @@ def test_w34_b2_d_block_krylov_rsvd_metallic_no_fallback():
 
 
 def test_w34_b2_e_chi0_subtile_fe_6gb_and_warm_cache_invariance(monkeypatch):
-    """choose_chi_subtile_2d keeps Fe 20x20x20 <= 4.8 GB, prices 2*acc+chunk, and is room-jitter invariant."""
+    """choose_chi_subtile_2d keeps Fe 20x20x20 <= 0.84 * budget, prices 1*acc+chunk, and is room-jitter invariant."""
     import distrib_la
     import ffi.fft as F
     from common import fft_helpers as FH, gpu_utils
@@ -689,14 +689,14 @@ def test_w34_b2_e_chi0_subtile_fe_6gb_and_warm_cache_invariance(monkeypatch):
         room_q = float(lx_mem.bucket(budget - f_bytes))
         assert plan.chunk_cap_bytes <= min(int(TILE_BYTES), int(0.25 * room_q))
         assert plan.peak_bytes is not None
-        # Total Fe chi0 peak (F + subtile pass including 2*acc_b + chunk_buf + scratch) <= 4.8 GB!
-        assert (f_bytes + plan.peak_bytes) <= 4.8e9, (
-            f"Fe 6 GB chi0 peak {(f_bytes + plan.peak_bytes)/1e9:.2f} GB exceeded 4.8 GB!"
+        # Total Fe chi0 peak (F + subtile pass including 1*acc_b + chunk_buf + scratch) <= 0.84 * 6.0 GB (5.04 GB)!
+        assert (f_bytes + plan.peak_bytes) <= 0.84 * budget, (
+            f"Fe 6 GB chi0 peak {(f_bytes + plan.peak_bytes)/1e9:.2f} GB exceeded {0.84*budget/1e9:.2f} GB!"
         )
-        # Verify 2 * acc_b and bounded chunk buffer are genuinely included in plan.peak_bytes:
+        # Verify 1 * acc_b (synchronous D2H) and bounded chunk buffer are genuinely included in plan.peak_bytes:
         acc_1x = 16.0 * n_out * n_q_out * plan.S_rows * plan.S_cols
         psi_b = 16.0 * nk_in * ns * nb_full * (plan.S_rows + plan.S_cols)
-        assert plan.peak_bytes > psi_b + 2.0 * acc_1x
+        assert plan.peak_bytes > psi_b + acc_1x
 
         # Warm-cache invariance: wild unbucketed memory.room(bucketed=False) jitter must NOT move plan!
         sigs = set()

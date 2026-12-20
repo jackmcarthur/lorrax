@@ -1928,10 +1928,19 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 if stage_plan is not None:
                     _r_loc = float(stage_plan.bucketed_room_bytes)
                 else:
+                    from lxkit import memory as _lx_mem
+
                     try:
-                        _r_loc = float(device_budget_bytes())
-                    except Exception:
-                        _r_loc = 0.0
+                        _live_r = _lx_mem.room_or_none(bucketed=True)
+                    except (ImportError, RuntimeError, ValueError, TypeError):
+                        _live_r = None
+                    if _live_r is not None:
+                        _r_loc = float(_live_r)
+                    else:
+                        try:
+                            _r_loc = float(device_budget_bytes())
+                        except Exception:
+                            _r_loc = 0.0
                 b_q_loc = choose_q_batch_width(
                     nq_arg, int(chi0_q.shape[1]), mesh_xy, float(_r_loc),
                     matrices_per_q=5.0, max_mult=16, allow_batch_reshard=True,

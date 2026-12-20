@@ -1,4 +1,4 @@
-"""ISDF core primitives: ψ + centroids -> ζ interpolation vectors; see docs/architecture/zeta_fit_face_psi_cct.md."""
+"""ISDF core primitives: ψ + centroids -> ζ interpolation vectors; see docs/architecture/zeta_fit_mubatch.md."""
 import math
 import os
 from functools import lru_cache, partial
@@ -41,7 +41,7 @@ from distrib_la import (                                            # noqa: E402
 
 
 def host_rss_gb() -> float:
-    """This process's resident set size in GB, from ``/proc/self/status``; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """This process's resident set size in GB, from ``/proc/self/status``; see docs/architecture/zeta_fit_mubatch.md."""
     try:
         with open("/proc/self/status", "r") as fh:
             for line in fh:
@@ -103,7 +103,7 @@ def _ordered_pair_normal_equations_sharded(normal_eq, q_neg_idx, sharding):
 
 
 def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
-	"""Complete an LR normal equation to the conjugation-closed LR+RL set; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Complete an LR normal equation to the conjugation-closed LR+RL set; see docs/architecture/zeta_fit_mubatch.md."""
 	if getattr(normal_eq, "ndim", 0) < 1:
 		raise ValueError(
 			"complete_ordered_pair_normal_equations: normal_eq must have a "
@@ -132,7 +132,7 @@ def complete_ordered_pair_normal_equations(normal_eq, q_neg_idx):
 
 
 def _conv_kpair_static_gamma(gamma, ns: int):
-	"""Host-stable monomial data for the conv_kpair attribute ABI; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Host-stable monomial data for the conv_kpair attribute ABI; see docs/architecture/zeta_fit_mubatch.md."""
 	if gamma is None:
 		return (np.arange(ns, dtype=np.int64),
 		        np.ones(ns, dtype=np.complex128))
@@ -399,7 +399,7 @@ def c_q_downfold(
 # own pad: the shared plan's ``k`` is the array's own full band extent
 # (``BandSlices.b4`` IS padded to the world size — an existing invariant,
 # not a new one), and ``weight_l``/``weight_r`` zero out whatever the L/R
-# window does not cover.  See docs/architecture/zeta_fit_face_psi_cct.md.
+# window does not cover.  See docs/architecture/zeta_fit_mubatch.md.
 # ============================================================================
 
 
@@ -1642,7 +1642,7 @@ def _identity_pad_block_diagonal(
     donate: bool = False,
     scratch_dir: str | None = None,
 ) -> jax.Array:
-    """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_mubatch.md."""
     from common.q_store import is_q_store, iter_q_store_slots, try_wrap_q_store
 
     nq, n_rmu, n_rmu2 = M.shape
@@ -1716,7 +1716,7 @@ def _identity_pad_program(sharding, n_rmu, n_rmu_logical, donate: bool = False):
 
 
 def _resolve_solver_kind(vertex_mu_L: int, solver_kind: str, **_) -> str:
-    """Resolve ``auto`` to the one factor each ζ channel runs; see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Resolve ``auto`` to the one factor each ζ channel runs; see docs/architecture/zeta_fit_mubatch.md.
 
     A current channel (``vertex_mu_L != 0``) runs the hoisted pivoted LU
     (``'lu'``).  The charge channel runs the rank-truncated pseudo-inverse on
@@ -1741,7 +1741,7 @@ def _policy_mode():
 
 
 def _close_the_cut(spectrum, keep, *, where: str, exclude=None):
-    """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_mubatch.md."""
     v = jnp.asarray(spectrum)
     keep = jnp.asarray(keep, dtype=bool)
     n = v.shape[-1]
@@ -1877,7 +1877,7 @@ def _report_the_cut(figures, *, where: str, kappa_certified, rcond: float) -> No
 
 
 def _certify_the_cut(spectrum, keep, *, kappa_certified, exclude=None):
-    """GATE the ζ rank cut against the certified regime: the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """GATE the ζ rank cut against the certified regime: the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_mubatch.md."""
     if _policy_mode() == "off":
         return {}
     mag = jnp.abs(spectrum)
@@ -1908,7 +1908,7 @@ def _certify_the_cut(spectrum, keep, *, kappa_certified, exclude=None):
 
 
 def _charge_factor_math(C_log, *, n_log: int, rcond: float, rank_log: bool):
-    """The per-q dense factor arithmetic of the dense refit (:func:`solve_zeta_charge_dense`): ``(F, figures)`` (``isdf.cplus.factor``, whole-tile local eigh); the face factor runs the same kernel on the checked face eigh (:func:`_factor_c_q_face`); see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """The per-q dense factor arithmetic of the dense refit (:func:`solve_zeta_charge_dense`): ``(F, figures)`` (``isdf.cplus.factor``, whole-tile local eigh); the face factor runs the same kernel on the checked face eigh (:func:`_factor_c_q_face`); see docs/architecture/zeta_fit_mubatch.md."""
     from isdf import cplus
     return cplus.factor(C_log, rcond=rcond, rank_log=rank_log, n_log=n_log)
 
@@ -2733,7 +2733,7 @@ def precompile_charge_factor_ahead(
 
 def solve_zeta_charge_dense(C, Z, *, charge_zeta_solve: str,
                             zeta_rcond: float, rank_log: bool = True):
-    """THE producer's charge-ζ solve on ONE whole, unpadded (n_μ, n_μ) tile: ``(ζ, figures)``, the figures for ``isdf.cplus.report`` after the program; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """THE producer's charge-ζ solve on ONE whole, unpadded (n_μ, n_μ) tile: ``(ζ, figures)``, the figures for ``isdf.cplus.report`` after the program; see docs/architecture/zeta_fit_mubatch.md."""
     mode = str(charge_zeta_solve).strip().lower()
     if mode == 'cholesky':
         raise ValueError("solve_zeta_charge_dense: charge_zeta_solve='cholesky' is retired (2026-09-25); the charge solve is 'rank_truncate' — refit this ζ.")
@@ -2924,7 +2924,7 @@ def factor_c_q(
     room_bytes: int | None = None,
     stage_plan=None,
 ) -> jax.Array:
-    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_mubatch.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
     assert n_rmu == n_rmu2, f"C_q must be square, got {n_rmu} x {n_rmu2}"
     if n_rmu_logical is None:
@@ -3001,7 +3001,7 @@ def _whole_tile_solve_kind(solver_kind):
 
 
 def zeta_factor_resident(L_q, lu_piv, mesh_xy, *, solver_kind):
-    """Lay a whole-tile ζ factor out ONCE on its q owners, where the back-solve reads it (R4); see docs/architecture/zeta_fit_face_psi_cct.md.
+    """Lay a whole-tile ζ factor out ONCE on its q owners, where the back-solve reads it (R4); see docs/architecture/zeta_fit_mubatch.md.
 
     Returns ``(L_q, lu_piv)``.  A whole-tile array factor ``(nq, μ, μ)`` at
     ``P(None,'x','y')`` moves to the batch layout ``(ceil(nq/P)·P, μ, μ)`` at

@@ -12,7 +12,7 @@ default and refusals in the [input reference](../input_reference.md#td-agw)
 ## Run {#run}
 
 ```bash
-lx run --pool <POOL> -N 1 -G 4 -n 4 -- python3 -u -m tdagw.tdgw_jax -i tdgw.toml
+srun -N 1 -n 4 --gpus-per-node=4 python3 -u -m tdagw.tdgw_jax -i tdgw.toml
 ```
 
 One rank per GPU; the k axis is sharded over every device. In
@@ -53,10 +53,10 @@ geometry = "slab"
 
 [lorrax]
 system = "bundle"
-bundle_input = ".../k8_df6000r8_c1_e9000_42v_n112/gnppm.in"
-dipole_file = ".../12_bseprod_prep/dipole.h5"
-eqp_file = ".../37_bseprod_c9000_p16/eqp1.dat"
-isdf_zeta = ".../55_dfold_df6000r8_w88_144/tmp/zeta_q.h5"
+bundle_input = "/path/to/gw_run/lorrax.in"
+dipole_file = "/path/to/prep/dipole.h5"
+eqp_file = "/path/to/gw_run/eqp1.dat"
+isdf_zeta = "/path/to/downfold/tmp/zeta.h5"
 model = "isdf"
 method = "cfm4"
 dt = 50                 # as; or "auto" (the gate's largest stable step)
@@ -166,7 +166,7 @@ chunks out of its steady rate and names them (in the stiff-split run the last
 chunk holds 6 steps, not 5, and runs at 16.8 s per fs against 7.59). Here only the
 first compiles. Chunks 2–6 make 200 ΔΣ calls in 33.95 s over
 2.5 fs (80 calls and 13.58 s per fs), so one call costs at most 0.170 s,
-consistent with STEPLAB's isolated 0.161 s per call (the bound also carries the
+consistent with the isolated 0.161 s per call (the bound also carries the
 step's non-ΔΣ work). The gate's own figure in this run, 0.347 s, held the
 first-use builds of the new module's kconv kernels (a cold kernel cache); the
 summary prints the steady bound beside it for that reason. The field is still in
@@ -227,7 +227,7 @@ collision_basis = "instantaneous"
 collision_screening = "joint"
 collision_statistics = "retarded_reference"
 collision_hamiltonian = "reference"
-collision_source = ".../04_gw_oneshot_mpa_eqp/oneshot.in"
+collision_source = "/path/to/gw_tangential/lorrax.in"
 collision = "raw"
 collision_refresh_sweep = "active"
 collision_in_scattering = "full"
@@ -319,8 +319,8 @@ needs `system = "bundle"` on a `compute_mode = gn_ppm` run; the keys are in the
 ```toml
 [lorrax]
 system = "bundle"
-bundle_input = "<07>/oneshot.in"          # a GN-PPM GW deck
-dipole_file = "<07>/dipole.h5"
+bundle_input = "/path/to/gw_gnppm/lorrax.in"  # a GN-PPM GW deck
+dipole_file = "/path/to/prep/dipole.h5"
 model = "isdf"
 method = "cfm4"
 dt = 25.0
@@ -386,7 +386,7 @@ states the fixed point (δχ0 = 0, W = W0 and the poles bitwise the run's at
 ρ_eq); each refresh line adds the walls, the invalid-mode count and flips,
 max|ΔΩ| and max|δW|/|W0| at both supports. `collision_frozen_bands = [n, m]`
 re-sweeps only the frozen bands next to the window: the rates survive it, Re Σ
-does not (§1.6).
+does not ([TD-aGW dynamical §1.6](../theory/td_agw_dynamical.md#active-space)).
 
 Refreshed screening is a measured prototype, not a production setting. On the
 516 drives the subtracted form keeps `C[rho_eq]` at the t0 rates, and the
@@ -405,7 +405,7 @@ cannot stand in for a joint retarded/lesser response-and-noise realization.
 
 ```toml
 collision_screening = "tangential"       # historical example: currently refused
-collision_source = "../04_gw_oneshot_mpa_eqp/oneshot.in"   # the SPM GW deck (default: bundle_input)
+collision_source = "/path/to/gw_tangential/lorrax.in"     # the tangential GW deck (default: bundle_input)
 collision_refresh_sweep = "active"
 collision_refresh_fs = 0.25
 # collision_rebase = "auto"               # on for tangential: C[rho_eq] on W(t)
@@ -453,6 +453,5 @@ fs): the scheme is still fourth-order `cfm4` with the same error constant, so
 accuracy keeps the step at 50 as. One correction with the linear predictor is
 stable only with the split and is third order with 125× the error, so it saves
 nothing. Converged (Anderson) Gauss nodes are not recommended: they cost 1.8–2.0×
-more ΔΣ calls at matched error (branch `feat/td-agw-implicit-nodes-2026-10-17`,
-not merged). The 6×6 and synthetic operating points and the reasons behind them
+more ΔΣ calls at matched error. The 6×6 and synthetic operating points and the reasons behind them
 are on [choosing a method](../theory/td_agw_propagation.md#choosing).

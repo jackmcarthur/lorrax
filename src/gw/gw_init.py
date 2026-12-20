@@ -2220,7 +2220,7 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
              k_unfold_plan=None, psi_nmu_parent=None, psi_mun_parent=None,
              psi_faces_carrier=None,
              preloaded_current=None):
-	"""Fit missing charge/current ζ channels from their typed parents, preserving independent reuse; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Fit missing charge/current ζ channels from their typed parents, preserving independent reuse; see docs/architecture/zeta_fit_mubatch.md."""
 	from common.gamma_matrices import set_gamma_contract_mode
 	representation = resolve_four_current_representation(
 		cfg.bispinor, cfg.bispinor_gw)
@@ -5189,7 +5189,7 @@ def prepare_isdf_and_wavefunctions(
 	defer_restart_close: bool = False,
 	return_v_host_spill: bool | None = None,
 ):
-	"""Produce authenticated ISDF state; see docs/architecture/zeta_fit_face_psi_cct.md."""
+	"""Produce authenticated ISDF state; see docs/architecture/zeta_fit_mubatch.md."""
 	from common.wfn_transforms import load_centroids_band_chunked
 	from .gw_output import restart_tensor_writes_enabled
 	from .restart_q_storage import (resolve_restart_q_storage_for_run,

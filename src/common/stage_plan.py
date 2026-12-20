@@ -95,6 +95,8 @@ def choose_q_batch_width(
 
     dt = np.dtype(dtype)
     mat_bytes = float(n_i) * float(n_i) * float(dt.itemsize)
+    if max_stage_bytes is not None and int(max_stage_bytes) < int(mat_bytes):
+        return 1
     budget = float(room_fraction) * float(room_bytes)
 
     if op is not None:
@@ -110,11 +112,13 @@ def choose_q_batch_width(
         max_b = int((budget - whole_ws) // max(1.0, float(matrices_per_q) * tile))
         if p == 1:
             k = min(int(max_mult), max_b, n_q_i)
+            if max_stage_bytes is not None:
+                k = min(k, int(max_stage_bytes) // max(1, int(mat_bytes)))
             return (1 << (k.bit_length() - 1)) if k >= 2 else 1
         k = min(int(max_mult), max_b // p, max(1, n_q_i // p))
 
     if max_stage_bytes is not None:
-        k = min(k, max(1, int(max_stage_bytes) // max(1, int(mat_bytes))))
+        k = min(k, int(max_stage_bytes) // max(1, int(mat_bytes)))
     return (1 << (k.bit_length() - 1)) * p if k >= 1 else 1
 
 
@@ -245,6 +249,7 @@ def choose_q_tier(
     disk_policy: str | None = None,
     tier_pin: str | None = None,
     scratch_available: bool = True,
+    is_cpu: bool = False,
 ) -> Tier:
     """Deterministic 3-tier selector over already-agreed scalars (ZERO collectives inside)."""
     nb, dev_room, host_cap = max(0.0, float(nbytes_per_rank)), max(0.0, float(room_bytes)), max(0.0, float(host_budget_bytes))
@@ -261,7 +266,7 @@ def choose_q_tier(
         return "disk"
     if nb <= float(device_headroom_frac) * dev_room:
         return "device"
-    if dpol == "off" or not scratch_available or nb <= float(host_headroom_frac) * host_cap:
+    if dpol == "off" or bool(is_cpu) or not scratch_available or nb <= float(host_headroom_frac) * host_cap:
         return "host"
     return "disk"
 
@@ -282,6 +287,7 @@ def plan_stage_memory(
     execution_plan: GWExecutionPlan | None = None,
     entry_room_override: int | float | None = None,
     host_budget_override: int | float | None = None,
+    is_cpu: bool = False,
 ) -> StagePlan:
     """Compute a frozen :class:`StagePlan` ONCE at stage entry (AT MOST ONE ``memory.room(bucketed=False)``)."""
     budget_bytes = int(execution_plan.device_budget_bytes) if execution_plan is not None else max(0, int(gpu_utils.device_budget_bytes()))
@@ -308,6 +314,7 @@ def plan_stage_memory(
         tier = choose_q_tier(
             nb, room_bytes=rem_dev, host_budget_bytes=rem_host,
             disk_policy=dpol, tier_pin=tpin, scratch_available=not scratch_disabled,
+            is_cpu=bool(is_cpu),
         )
         tiers_out[str(role)] = tier
         if tier == "device":

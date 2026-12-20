@@ -62,6 +62,7 @@ from ._rank_local_scratch import (
     _should_evict_page_cache,
     acquire_shared_stripe_pool,
     align_bytes as _qspill_align,
+    capped_stripe_workers,
     detach_host_array,
     evict_written_range,
     fadvise_dontneed as _qspill_fadvise_dontneed,
@@ -1003,7 +1004,7 @@ class AsyncContiguousH5RowPrefetcher(CollectiveIOGuard):
         self._r_loc = int(r_loc)
         self._dev_blocks = list(dev_blocks)
         self._strip_bytes = int(strip_bytes)
-        self._io_threads = max(1, int(io_threads))
+        self._io_threads = capped_stripe_workers(io_threads)
         self._stripe_bytes = max(4096, int(stripe_bytes))
         self._fd: int | None = None
         self._lane: SerialLane | None = None
@@ -1562,7 +1563,7 @@ class SlabPrefetcher(CollectiveIOGuard):
         self._shard_shape = None if shard_shape is None else tuple(int(s) for s in shard_shape)
         self._req_dtype = None if dtype is None else np.dtype(dtype)
         self._max_inflight = max(1, min(2, int(max_inflight)))
-        self._io_threads = max(1, int(io_threads))
+        self._io_threads = capped_stripe_workers(io_threads)
         self._strip_bytes = int(strip_bytes)
         self._stripe_bytes = max(4096, int(stripe_bytes))
         self._as_numpy = bool(as_numpy)
@@ -2566,7 +2567,7 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
         self._mesh = mesh
         self._group = str(group or "").strip("/")
         self._strip_bytes = int(strip_bytes)
-        self._io_threads = max(1, int(io_threads))
+        self._io_threads = capped_stripe_workers(io_threads)
         self._stripe_bytes = max(4096, int(stripe_bytes))
         self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in self._mesh.local_devices)
         self._infos: dict[str, tuple[int, tuple[int, ...], np.dtype, tuple[int, ...]]] = {}
@@ -2580,17 +2581,25 @@ class _ContigMultiDatasetWriter(CollectiveIOGuard):
                 _nd_byte_strides(sh_t, int(dt_n.itemsize)),
             )
         self._pool_ref_held: bool = False
+        self._lane: SerialLane | None = None
+        self._stripe_pool: ThreadPoolExecutor | None = None
         self._fd: int | None = _open_fd_agreed(
             self._path, os.O_RDWR, stage="slab_io.contig_writer_open",
         )
+        init_err: BaseException | None = None
         try:
-            self._lane: SerialLane | None = SerialLane(_get_shared_io_pool)
+            self._lane = SerialLane(_get_shared_io_pool)
             pool = acquire_shared_stripe_pool()
             self._pool_ref_held = True
-            self._stripe_pool: ThreadPoolExecutor | None = (
-                pool if self._io_threads > 1 else None
-            )
+            self._stripe_pool = pool if self._io_threads > 1 else None
+        except BaseException as exc:  # noqa: BLE001
+            init_err = exc
+            self.record_io_error(exc)
+        try:
+            self.agree_io("open", extra_error=init_err)
         except BaseException:
+            self._lane = None
+            self._stripe_pool = None
             if self._pool_ref_held:
                 self._pool_ref_held = False
                 release_shared_stripe_pool()

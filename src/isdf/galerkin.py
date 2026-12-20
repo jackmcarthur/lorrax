@@ -1422,31 +1422,70 @@ def _mask_and_transpose_kernel(mesh: Mesh, yspec: P, xspec: P):
     return _run
 
 
+def _spread_pad_diag_local(g_loc, nb_i: int, px: int):
+    """Inside ``shard_map(P(None, 'x', 'y'))``, stamp distinct positive spread pad sentinels.
+
+    Computes the per-k Gershgorin upper bound ``bound = max_r sum_{c < nb} |G[k,r,c]| + 1``
+    on the physical block ``[:nb, :nb]`` via sharded collectives (zero replicated ``n_pad^2``
+    mask), zeros pad off-diagonals for exact decoupling, and writes strictly increasing pad
+    diagonals ``bound * (2 + (g - nb) / n_pad)`` so pad modes never form a degenerate cluster
+    and sort strictly into ``vals[:, nb:]``.
+    """
+    from lxkit import ordered_psum
+    ix = jax.lax.axis_index('x')
+    iy = jax.lax.axis_index('y')
+    lm, ln = int(g_loc.shape[1]), int(g_loc.shape[2])
+    n_pad = max(1, px * lm)
+    r = ix * lm + jnp.arange(lm)
+    c = iy * ln + jnp.arange(ln)
+    phys_mask = (r[:, None] < nb_i) & (c[None, :] < nb_i)
+    phys_abs = jnp.where(phys_mask[None, :, :], jnp.abs(g_loc), jnp.zeros((), dtype=g_loc.real.dtype))
+    row_sum = ordered_psum(jnp.sum(phys_abs, axis=2), 'y')
+    bound = jax.lax.pmax(jnp.max(row_sum, axis=1), 'x') + jnp.asarray(1.0, dtype=row_sum.dtype)
+    is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb_i)
+    spread = (
+        jnp.asarray(2.0, dtype=bound.dtype)
+        + jnp.maximum(0, r - nb_i).astype(bound.dtype) / jnp.asarray(float(n_pad), dtype=bound.dtype)
+    )
+    pad_vals = (bound[:, None, None] * spread[None, :, None]).astype(g_loc.dtype)
+    return jnp.where(
+        phys_mask[None, :, :],
+        g_loc,
+        jnp.where(is_pad_diag[None, :, :], pad_vals, jnp.zeros((), dtype=g_loc.dtype)),
+    )
+
+
+@lru_cache(maxsize=32)
+def _loewdin_spread_pad_kernel(mesh: Mesh, nb: int):
+    """Cached sharded kernel placing distinct spread sentinels on pad diagonals ``g >= nb``."""
+    px = int(mesh.shape['x'])
+    nb_i = int(nb)
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
+             out_specs=P(None, 'x', 'y'), check_vma=False)
+    def _local(g_loc):
+        return _spread_pad_diag_local(g_loc, nb_i, px)
+
+    return jax.jit(_local, out_shardings=face)
+
+
 @lru_cache(maxsize=32)
 def _weighted_gram_kernel(mesh: Mesh, nb: int):
     """Fused weighted-nodal band Gram: ``raw * weights -> panel_matmul(C) -> physical Gram``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
     from runtime.tiles import TILE_BYTES
-    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    px = int(mesh.shape['x'])
+    nb_i = int(nb)
     face = NamedSharding(mesh, P(None, 'x', 'y'))
 
     @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
              out_specs=P(None, 'x', 'y'), check_vma=False)
     def _phys_local(g_loc):
         g_loc = jnp.conj(g_loc)
-        ix = jax.lax.axis_index('x')
-        iy = jax.lax.axis_index('y')
-        lm, ln = g_loc.shape[1], g_loc.shape[2]
-        if px == py and lm == ln:
-            idx = jnp.arange(lm)
-            g = ix * lm + idx
-            add = jnp.where(ix == iy, (g >= nb).astype(g_loc.dtype),
-                            jnp.zeros((), g_loc.dtype))
-            return g_loc.at[:, idx, idx].add(add[None, :])
-        r = ix * lm + jnp.arange(lm)
-        c = iy * ln + jnp.arange(ln)
-        is_pad_diag = (r[:, None] == c[None, :]) & (r[:, None] >= nb)
-        return g_loc + is_pad_diag.astype(g_loc.dtype)[None, :, :]
+        if int(g_loc.shape[1]) * px <= nb_i:
+            return g_loc
+        return _spread_pad_diag_local(g_loc, nb_i, px)
 
     @cuda_lhs_jit(mesh, out_shardings=face)
     def _gram(raw, weights):
@@ -1475,19 +1514,22 @@ def _coeff_matmul_kernel(mesh: Mesh):
 
 
 @lru_cache(maxsize=32)
-def _loewdin_local_kernel(mesh: Mesh):
+def _loewdin_local_kernel(mesh: Mesh, nb: int | None = None):
     """Fused rank-consistent local ``G^{-1/2}`` for small ``(nk, n, n)`` Grams (``n <= 64``).
 
     Gathers the tiny face-sharded Gram, symmetrizes, diagonalizes via
     ``distrib_la.eigh_local``, broadcasts rank-(0,0)'s eigenvalues and inverse
     square root via ``lxkit.ordered_psum`` for bit-identical cross-rank
     consensus, and slices back onto ``P(None, 'x', 'y')`` in one tiny HLO.
+    When ``nb`` is provided (padded ``nb < n``), decoupled pad modes ``j >= nb``
+    receive unit weight ``1.0`` so the pad block of ``G^{-1/2}`` stays clean ``I``.
     """
     from distrib_la import eigh_local
     from lxkit import ordered_psum
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     rep = NamedSharding(mesh, P())
+    nb_cut = None if nb is None else int(nb)
 
     @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
              out_specs=(P(None, 'x', 'y'), P()), check_vma=False)
@@ -1509,6 +1551,9 @@ def _loewdin_local_kernel(mesh: Mesh):
         vals = jnp.where(vec_fin[:, None], vals, jnp.nan)
         safe_vals = jnp.where(vals > 0.0, vals, jnp.ones_like(vals))
         inv_sqrt = jnp.where(vals > 0.0, safe_vals ** -0.5, jnp.zeros_like(vals))
+        if nb_cut is not None:
+            col_idx = jnp.arange(vals.shape[-1])
+            inv_sqrt = jnp.where(col_idx[None, :] < nb_cut, inv_sqrt, jnp.ones_like(vals))
         scaled = vecs * inv_sqrt[:, None, :]
         inv_full = jnp.matmul(scaled, jnp.conj(jnp.swapaxes(vecs, 1, 2)))
         if px * py > 1:
@@ -1562,8 +1607,18 @@ def _scale_inv_sqrt(z, v):
 
 
 @lru_cache(maxsize=None)
-def _scale_inv_sqrt_kernel(mesh: Mesh):
-    return jax.jit(_scale_inv_sqrt,
+def _scale_inv_sqrt_kernel(mesh: Mesh, nb: int | None = None):
+    nb_cut = None if nb is None else int(nb)
+    if nb_cut is None:
+        return jax.jit(_scale_inv_sqrt,
+                       out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+
+    def _scale_padded(z, v):
+        col_idx = jnp.arange(v.shape[-1])
+        scale = jnp.where(col_idx[None, :] < nb_cut, v ** -0.5, jnp.ones_like(v))
+        return z * scale[:, None, :]
+
+    return jax.jit(_scale_padded,
                    out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
 
 
@@ -1642,6 +1697,7 @@ def _compact_rows_kernel(mesh: Mesh, nb: int):
 
 @lru_cache(maxsize=None)
 def _physical_gram_kernel(mesh: Mesh, nb: int):
+    """Legacy unit-padded conjugate helper (production Grams use ``_weighted_gram_kernel`` + ``_loewdin`` spread sentinels)."""
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
 
     @partial(shard_map, mesh=mesh, in_specs=P(None, 'x', 'y'),
@@ -2001,7 +2057,13 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     """Distributed ``G^{-1/2}`` per k and ``max_k ||G_k - 1||_2``.
 
     A Gram whose smallest eigenvalue is within ``nb`` ulp of its largest
-    is singular to roundoff and is refused. Dummy band pads have G=1.
+    is singular to roundoff and is refused. Whenever ``n_bands < n_pad``,
+    decoupled pad diagonals ``g >= nb`` are replaced with strictly distinct
+    positive spread sentinels above the physical Gershgorin bound before
+    eigensolving so rocSOLVER/cuSOLVERMp never see a degenerate pad cluster;
+    roundoff floor and ``max|vals - 1|`` are evaluated strictly on physical
+    modes ``vals[:, :nb]``, and the decoupled pad block of ``inv_half`` is
+    kept clean (identity).
     For small ``gram.shape[-1] <= _LOEWDIN_LOCAL_MAX_N`` (when
     ``LORRAX_FORCE_DISTRIBUTED_LA`` is not set), routes to the cached
     rank-consistent local ``eigh_local`` kernel instead of distributed
@@ -2018,35 +2080,40 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if not isinstance(gram, jax.Array):
         gram = device_put_process_local(gram, face)
+    has_pad = 0 < nb < n_pad
+    gram_solve = _loewdin_spread_pad_kernel(mesh_xy, nb)(gram) if has_pad else gram
+    pad_nb = nb if has_pad else None
     use_local = (n_pad <= _LOEWDIN_LOCAL_MAX_N
                  and not lx_memory.force_distributed_la())
     if use_local:
-        inv_half, vals = _loewdin_local_kernel(mesh_xy)(gram)
+        inv_half, vals = _loewdin_local_kernel(mesh_xy, pad_nb)(gram_solve)
         vals_host = np.asarray(gather_to_host(vals))
-        floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
-        if not (np.all(np.isfinite(vals_host)) and np.all(vals_host > floor[:, None])):
+        vals_phys = vals_host[:, :nb] if has_pad else vals_host
+        floor = nb * np.finfo(np.float64).eps * np.abs(vals_phys).max(axis=-1)
+        if not (np.all(np.isfinite(vals_host)) and np.all(vals_phys > floor[:, None])):
             raise ValueError(
                 "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
-                f"not positive definite (min eigenvalue {float(vals_host.min()):.3e}, "
+                f"not positive definite (min eigenvalue {float(vals_phys.min()):.3e}, "
                 f"roundoff floor {float(floor.max()):.3e}); "
                 "the centroid set does not resolve the fitted window")
-        return inv_half, float(np.max(np.abs(vals_host - 1.0)))
+        return inv_half, float(np.max(np.abs(vals_phys - 1.0)))
     vals, vecs = linalg_plan('eigh', mesh_xy, backend='distributed',
         n=n_pad, batched_route='auto',
-        budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram)
+        budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram_solve)
     vals_host = np.asarray(gather_to_host(vals))
-    floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
-    if not (np.all(np.isfinite(vals_host)) and np.all(vals_host > floor[:, None])):
+    vals_phys = vals_host[:, :nb] if has_pad else vals_host
+    floor = nb * np.finfo(np.float64).eps * np.abs(vals_phys).max(axis=-1)
+    if not (np.all(np.isfinite(vals_host)) and np.all(vals_phys > floor[:, None])):
         raise ValueError(
             "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
-            f"not positive definite (min eigenvalue {float(vals_host.min()):.3e}, "
+            f"not positive definite (min eigenvalue {float(vals_phys.min()):.3e}, "
             f"roundoff floor {float(floor.max()):.3e}); "
             "the centroid set does not resolve the fitted window")
-    scaled = _scale_inv_sqrt_kernel(mesh_xy)(vecs, vals)
+    scaled = _scale_inv_sqrt_kernel(mesh_xy, pad_nb)(vecs, vals)
     inv_half = _run_priced('nodal Loewdin inverse root',
                            _panel_matmul_kernel(mesh_xy, transb='C'),
                            (scaled, vecs), mesh_xy)
-    return inv_half, float(np.max(np.abs(vals_host - 1.0)))
+    return inv_half, float(np.max(np.abs(vals_phys - 1.0)))
 
 
 def _orbit_labels(indices, lattice, sym, what: str):

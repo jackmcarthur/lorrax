@@ -14,10 +14,9 @@ diag(−1, 1, −1), translation (0, ½, 0)). LDA (`input_dft = 'pz'`) on the PB
 stored). The indirect gap is 0.072 eV, the occupied set is three bands and
 time reversal is broken. At Γ each band density of bands 1–7 is invariant
 under the header's four operations to 3e-10. Built 2026-09-30 by QE 7.4.1
-SCF → NSCF → pw2bgw with the SOC branch-selection patch, then wfn2hdf
-(`runs/H2/07_fixturefix_20260930` in the sandbox); `scf_receipt.json` is the
-registered SCF parser's receipt. It is a software fixture, not a converged
-physical reference.
+SCF → NSCF → pw2bgw with the SOC branch-selection patch, then wfn2hdf;
+`scf_receipt.json` is the registered SCF parser's receipt. It is a software
+fixture, not a converged physical reference.
 
 Why not H2⁺, and why not GGA: with one electron |m| = ρ at every grid point
 to round-off. QE's spin-polarized gradient correlation (`gcc_spin`,
@@ -35,7 +34,7 @@ finite.
 2s at −64 eV and 2p at −22 eV lie 20 eV below the 3s band), 25 Ry cutoff,
 Fermi-Dirac k_BT = 0.01 Ry, 3 × 3 × 3 k-grid (27 full, 4 stored), 14 scalar
 bands, E_F = 1.99 eV. Built 2026-09-29 by QE 7.5 SCF → NSCF → pw2bgw →
-wfn2hdf (`runs/Na/31_hsuite_fixture_20260929` in the sandbox). It is the
+wfn2hdf. It is the
 smallest metal with a ≥ 4 eV-gapped semicore manifold. The WFN has one band
 above the deck's 13: the ζ fit's right window must have a measured upper gap,
 and the SC energy ladder (13 padded to 14 at P4) must hold the velocity's
@@ -43,7 +42,7 @@ bands. The Na stages run in `run/na/`.
 
 Na's pristine `kin_ion.h5` is a fixed input beside its WFN and pseudopotential;
 metallic occupations and SC presets do not change this operator. It comes from
-the passing P4 suite at `496985a8a` (job 60203773), where its numeric members
+a passing P4 qualification run, where its numeric members
 were compared with the former Na generator reference. `kin_ion_provenance.json`
 binds the three input files by SHA-256; staging refuses a changed file. The
 normal GW reader still checks the operator's spinor, band and k-storage
@@ -56,7 +55,7 @@ four-component stages retain that coverage and their numerical references.
 |---|---|---|
 | kmeans | `centroid.kmeans_cli` | symmetric (orbit-closed) charge centroids |
 | onebody | `psp.get_onebody_mtxels` | unified single-pass `onebody.h5` (`/kin_ion` + `/dipole` with analytic V_NL velocity) |
-| gnppm | `gw.gw_jax` | fresh ζ fit, GN-PPM one-shot, `head_correction = full`, spectral_shell band extrapolation, local linalg |
+| gnppm | `gw.gw_jax` | fresh ζ fit, GN-PPM one-shot, `head_correction = full`, spectral_shell band extrapolation, automatic dense-LA routing |
 | bse | `bse.bse_jax` | TDA Davidson on the GN-PPM restart bundle, screened direct term (D + V − W) |
 | bse_full | `bse.bse_jax` | the full (non-Tamm–Dancoff) BSE on the `bse` stage's window (1 valence × 2 conduction bands, 2 roots), `full_bse = true`, `full_bse_solver = davidson` (structure-preserving Davidson, residual stop 0.01 meV, `solver_max_iter = 40`), on the scissored energies below; the rank-0 root table is compared with `chain.ATOL["bse_ev"]` |
 | bse_full_dense | `bse.bse_jax` | the same operator with `full_bse_solver = dense` (assembled K, at most 4096 transitions; its input file drops `solver_max_iter`, which `bse_jax` refuses under the dense solve). It has its own reference, and its roots must equal `bse_full`'s within `chain.ATOL["bse_ev"]` = 0.1 meV (`CHECKS["bse_full_dense"]["stdout_twin"]`, `chain.stdout_twin_problems`; the existing `twin` rule compares h5 members only) |
@@ -73,7 +72,7 @@ four-component stages retain that coverage and their numerical references.
 | bse_bisp | `bse.bse_jax` | TDA Davidson after `bisp_sc` on the four-component restart: the final map's W0 = V + W_c,CC(0) (charge sector only) |
 | kmeans_auto_refine | `centroid.kmeans_cli` | 1.0 production centroid defaults: `n_centroids auto` + `--refine auto` against `gnppm.in` (`--out-suffix _auto_refine`). H₂⁻ is an insulator (`ifmax = 3` at every k) on an IBZ-unfolded 5 × 5 × 1 uniform k-grid with 4 nonsymmorphic spatial operations, so `refine_policy` activates Coulomb refinement, on the default step (`--refine-step face`: `REQUIRED_LINES` asks for its `band sketch` line), onto a fine invariant centroid lattice (bcc Na is a metal, where `refine_policy` cleanly declines via `refine_occupations`). Self-verified (`chain.auto_refine_centroid_problems` + `REQUIRED_LINES`): strict `J` descent, fine lattice multiple of the FFT box, WFN 4-op orbit closure; leaves `interp_points.dat`, `interp_points.out`, and stored `.npz` references untouched |
 | na_onebody | `psp.get_onebody_mtxels` | unified `na/onebody.h5` (`--components dipole,parallel_transport`): q→0 velocity plus the parallel-transport link artifact beside fixed `fixture_na/kin_ion.h5` |
-| na_sc | `gw.gw_jax` | metal tangential QSGW, 2 maps to a 1.5 eV criterion, production defaults: Fermi-Dirac fixed-N occupations and metal head, `number_bands_protected = 8` (QP matrix 1–8, tail 9–13), 2s and 2p read on two coarse windows at η 5 eV, `sc_semicore = dft`, the rigid tail with min(Z, 1/Z) weights, spectral_shell extrapolation, held Σ windows re-planned on escape, `write_qsgw_datasets`, the unnamed `sc_head_update`, which resolves to `parallel_transport` (the 3³ links fail `GATE pt_head_window_hybridized`, so the map runs with the Σ term D_kΔH zeroed) with its per-map head block, distributed linalg |
+| na_sc | `gw.gw_jax` | metal tangential QSGW, 2 maps to a 1.5 eV criterion, production defaults: Fermi-Dirac fixed-N occupations and metal head, `number_bands_protected = 8` (QP matrix 1–8, tail 9–13), 2s and 2p read on two coarse windows at η 5 eV, `sc_semicore = dft`, the rigid tail with min(Z, 1/Z) weights, spectral_shell extrapolation, held Σ windows re-planned on escape, `write_qsgw_datasets`, the unnamed `sc_head_update`, which resolves to `parallel_transport` (the 3³ links fail `GATE pt_head_window_hybridized`, so the map runs with the Σ term D_kΔH zeroed) with its per-map head block, automatic dense-LA routing (distributed path exercised via `LORRAX_FORCE_DISTRIBUTED_LA=1`, as on opt-in `bisp_sc3`) |
 
 The default chain has 20 driver stages (80 rank records at P4; 19 stages compared against stored `.npz` references plus the self-verified `kmeans_auto_refine` stage). Every stage deck is written in canonical 1.0 `lorrax.in` TOML syntax. Na reads the
 fixed kinetic/ionic input; it is not counted as an executed or compared stage.
@@ -143,8 +142,7 @@ Not covered:
 - `full_static_cohsex` and the 2-D slab head;
 - the linearity of the transverse terms in alpha^2: the scale is an
   import-time constant (`LORRAX_DIAG_ALPHA_FS_SCALE`), and every stage runs in
-  one process, so it is a separate two-process P4 leg
-  (`tests/test_bispinor_transverse_terms.py` module docstring).
+  one process, so it is checked separately (see `tests/unit/test_unit_bispinor.py`).
 
 The bispinor stages run last: their fresh ζ fit rewrites the `tmp/` restart
 the scalar restarted steps read.
@@ -152,8 +150,8 @@ the scalar restarted steps read.
 ## Commands
 
 [Contributing](../../docs/contributing.md#the-test-suite) owns the canonical
-invocation (`lx run -N 1 -G 4 -n 4 -- python -m pytest tests/hsuite`) and the
-regenerate command.
+invocation (`srun -N 1 -n 4 --gpus-per-node=4 python -m pytest tests/hsuite`)
+and the regenerate command.
 
 `--only` accepts driver-stage names from the table; unknown names, including
 the removed `na_kin_ion`, refuse rather than pass an empty selection. The Na
@@ -224,7 +222,8 @@ work and I/O.
 
 ## Steady compiles (`bisp_sc3`)
 
-The opt-in stage `bisp_sc3` runs the `bisp_sc` deck on the face route for
+The opt-in stage `bisp_sc3` runs the `bisp_sc` deck on the distributed face
+route (`LORRAX_FORCE_DISTRIBUTED_LA=1` at P4) for
 three maps (it ends unconverged by design and has no reference). Its check
 reads the SC maps' compile receipts: from map 2 on nothing compiles, and no
 program carries a host callback. JAX 0.12 can store callback programs in its
@@ -232,5 +231,5 @@ persistent cache; the no-callback condition here checks the intended device path
 Run it a second time on the same `--cache-dir` and its receipts show what a
 warm process still compiles.
 
-    lx run -N 1 -G 4 -n 4 -- python3 -m tests.hsuite.chain --out DIR --cache-dir CACHE \
+    srun -N 1 -n 4 --gpus-per-node=4 python3 -m tests.hsuite.chain --out DIR --cache-dir CACHE \
         --only kmeans onebody onebody_bisp bisp_sc3

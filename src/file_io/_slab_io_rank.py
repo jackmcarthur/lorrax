@@ -11,12 +11,13 @@ of output ``o``, padded to the page size, at ``o·S + start_s`` (``S = Σ_s
 padded_s``), so outputs ``[o0, o1)`` are one contiguous run.  On read, each
 segment's rectangles go back to their places in the local tile.
 
-Write: a drain thread moves a finished segment's records off the device in
-64 MiB pieces through JAX host arrays (pinned host memory where the platform
-has it), at most :data:`PIECES_IN_FLIGHT` staged per rank, and I/O threads
-write them while the devices compute the next segment.  Read: one run ahead
-of the consumer.  Every record carries a digest taken on the device at write
-and checked on the device at read.
+Write: the calling (main) thread stages a finished segment's records off the
+device synchronously in bounded strips (64 MiB pieces for ``kind="file"``, or
+bounded direct host copies for ``kind="host"``; ``_drain = None`` — zero
+off-thread JAX/PJRT activity, Law 1), and shared background I/O workers execute
+pure-host POSIX ``os.pwrite`` on staged buffers (at most :data:`PIECES_IN_FLIGHT`
+staged per rank).  Read: one run ahead of the consumer.  Every record carries a
+digest taken on the device at write and checked on the device at read.
 
 The service chooses, once per file and with no setting: O_DIRECT where the
 platform and filesystem accept it (aligned pieces; else plain buffered I/O),
@@ -63,11 +64,13 @@ from ._rank_local_scratch import (
     RankLocalScratchFile,
     _adjust_dev_promised_locked,
     _dev_of_path,
-    _get_shared_stripe_pool,
     _should_evict_page_cache,
+    acquire_shared_stripe_pool,
+    capped_stripe_workers,
     detach_host_array,
     fadvise_dontneed,
     fstype_of_path,
+    release_shared_stripe_pool,
 )
 
 log = get_logger(__name__)
@@ -469,6 +472,8 @@ class StreamedBank(CollectiveIOGuard):
         self._row_scratch_lock = threading.Lock()
         self._row_scratch_pool: list[mmap.mmap] = []
         self._pool = None
+        self._pool_acquired = False
+        self._io_threads = capped_stripe_workers(IO_THREADS)
         error = None
         try:
             if kind == "file":
@@ -513,7 +518,21 @@ class StreamedBank(CollectiveIOGuard):
             self._close_stores()
             self.fits = False
         if self.fits:
-            self._pool = _get_shared_stripe_pool()
+            pool_err: BaseException | None = None
+            try:
+                self._pool = acquire_shared_stripe_pool()
+                self._pool_acquired = True
+            except BaseException as exc:
+                pool_err = exc
+            try:
+                agree_io_error(pool_err, path=self.dir, stage="streamed_bank.pool")
+            except BaseException:
+                if self._pool_acquired:
+                    self._pool_acquired = False
+                    self._pool = None
+                    release_shared_stripe_pool()
+                self._close_stores()
+                raise
         with _PROMISE_LOCK:
             self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
                              if kind == "file" else 0)
@@ -746,9 +765,10 @@ class StreamedBank(CollectiveIOGuard):
     def _stage_and_submit_segment(self, p, carry, digest, outputs, work) -> None:
         """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
         try:
+            max_inflight = max(1, min(int(PIECES_IN_FLIGHT), int(self._io_threads)))
             for program, row, o, a in work:
-                # Bound staged host RAM to PIECES_IN_FLIGHT pieces per rank.
-                while len(self._inflight) >= PIECES_IN_FLIGHT:
+                # Bound staged host RAM and concurrent OST writes per rank.
+                while len(self._inflight) >= max_inflight:
                     self._retire()
                 # Main-thread JAX dispatch + synchronous D2H copy (never off-thread!).
                 host = (program(carry, np.int64(row)) if a is None
@@ -968,6 +988,7 @@ class StreamedBank(CollectiveIOGuard):
             jobs = [(o * self.S + self.starts[s] + qa * r * c * 16, (qb - qa) * r * c * 16)
                     for o0, o1 in runs for o in range(o0, o1) for s, (r, c) in enumerate(self.shapes)]
         n, local, futures = sum(length for _, length in jobs), {}, []
+        tasks: list[tuple] = []
         try:
             for d in self.devices:
                 store = self.stores[d]
@@ -987,10 +1008,28 @@ class StreamedBank(CollectiveIOGuard):
                 buf = self._free.pop(fit[0]) if fit else _aligned(n)
                 local[d], target, at = buf, memoryview(buf), 0
                 for first, length in jobs:
-                    futures.append(self._pool.submit(store.read, target[at:at + length], first)
-                                   if q_span is None else
-                                   self._pool.submit(self._read_rows, store, target[at:at + length], first))
+                    if q_span is None:
+                        tasks.append((store.read, (target[at:at + length], first)))
+                    else:
+                        tasks.append((self._read_rows, (store, target[at:at + length], first)))
                     at += length
+            max_workers = max(1, int(self._io_threads))
+            if len(tasks) <= max_workers:
+                work_items = list(tasks)
+            else:
+                def _run_read_bucket(items):
+                    for fn, fn_args in items:
+                        fn(*fn_args)
+
+                buckets: list[list[tuple]] = [[] for _ in range(max_workers)]
+                for idx, task in enumerate(tasks):
+                    buckets[idx % max_workers].append(task)
+                work_items = [
+                    bucket[0] if len(bucket) == 1 else (_run_read_bucket, (bucket,))
+                    for bucket in buckets if bucket
+                ]
+            for fn, fn_args in work_items:
+                futures.append(self._pool.submit(fn, *fn_args))
         except BaseException as exc:
             self._read_error = self._read_error or exc
             if futures:
@@ -1097,6 +1136,9 @@ class StreamedBank(CollectiveIOGuard):
 
     def _release_io_resources(self) -> None:
         self._pool = None
+        if getattr(self, "_pool_acquired", False):
+            self._pool_acquired = False
+            release_shared_stripe_pool()
         write_bufs, self._write_bufs = self._write_bufs, []
         for buf in write_bufs:
             if isinstance(buf, mmap.mmap) and not buf.closed:

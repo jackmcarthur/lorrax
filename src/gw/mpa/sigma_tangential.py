@@ -793,7 +793,7 @@ def _build_tangential_lg_realizer(
 
     is_window = R is not None
     partner_is_untransposed = (not is_window) and bool(partner_is_untransposed)
-    trs_measured = bool(getattr(policy, "trs_measured", True))
+    trs_measured = bool(policy.trs_measured)
     fixed_mask = (
         np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
         if trs_measured else np.zeros(qids.size, dtype=bool)
@@ -2048,7 +2048,7 @@ def choose_tangential_w_layout(
     Returns ``(layout, resident_bytes_per_rank)``:
       1. ``"axis"``  iff ``prefer_axis`` and ``res_axis <= 0.35 * budget_bytes``
       2. ``"local"`` iff ``prefer_axis`` and ``linalg != "distributed"`` and
-         ``nq >= P // 2`` and ``factor_components == 1`` and
+         ``nq >= P`` and ``factor_components == 1`` and
          ``res_local <= 0.40 * budget_bytes``
       3. ``"face"``  otherwise.
     """
@@ -2216,7 +2216,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
 
     Follows Axis 1 of the unified 3-axis Sigma tiling law for scalar stores:
     ``"axis"`` when resident factors <= 0.35 * budget (and panels fit);
-    else ``"local"`` (slab-sliced ``batch_gram``) when ``nq >= P // 2`` and
+    else ``"local"`` (slab-sliced ``batch_gram``) when ``nq >= P`` and
     ``local_res <= 0.40 * budget`` (and not forced distributed);
     else ``"face"``.
     """

@@ -492,14 +492,14 @@ def test_w34_b1_c_unified_3axis_chooser_canonical_regimes_and_warm_cache(monkeyp
     assert fe_40g["peak_bytes"] <= 0.85 * 40.0e9, fe_40g
 
     # 3. MoS2 8x8 at 32 GB (Nk=9, Nq=5 < P/2=8, N_mu=60k, Kmax=8000, nb=20032, nb_sig=1216)
-    #    -> ("face", (4, 4))
+    #    -> ("face", (5, 3)): 15 slabs < 16 slabs for (4, 4) under min-area sort key.
     mos2 = choose_sigma_3axis_plan(
         nk=9, n_parent=5, n_w=5, n_mu=60000, nb=20032, nb_sig=1216, ns=1, kmax=8000,
         mesh_xy=_fake_mesh(4, 4), kgrid=(3, 3, 1), budget_bytes=32.0e9,
         scratch_fn=_a100_scratch((3, 3, 1), 1),
     )
     assert mos2["w_layout"] == "face", mos2
-    assert mos2["slab_grid"] == (4, 4), mos2
+    assert mos2["slab_grid"] == (5, 3), mos2
     assert mos2["peak_bytes"] <= 0.85 * 32.0e9, mos2
 
     # 4. Also verify AST of ppm_tau_kernel contains ZERO calls to .room(...)

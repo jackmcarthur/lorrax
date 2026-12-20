@@ -1415,7 +1415,7 @@ per node, the GW $\chi_0$ build), the Dyson solves on the **full** $q$ set (a
 general drive breaks the point group; the GW runs below use the IBZ wedge),
 the pole model, and the window Σ. From the GW stage walls of the 471 and 516
 runs (`gwjax.out` MAJOR-STAGE TIMING; 4 × A100-SXM4-80GB, one rank per GPU,
-`linalg = local`, the runs' allocator), with Dyson scaled from the wedge to
+local dense-LA route, the runs' allocator), with Dyson scaled from the wedge to
 the full zone:
 
 | system (bands in the sums) | $N_k$, $N_\mu$ | $\chi_0$ static + probe | Dyson, full $q$ | window Σ | refresh | frozen `apply` |
@@ -1581,7 +1581,7 @@ Automated gates covering these components:
   degenerate unitary covariance ($1.6\times 10^{-15}$), Hermitian $\Gamma, D$,
   fixed-point convergence ($4.1\times 10^{-14}$), and exact $t_0$ reproduction
   at $\rho^{\rm eq}$.
-- **`tests/tdagw/test_spm_refresh_cpu.py`, `_dynsig_516_case.py`, `_spm_refresh_516_case.py`**:
+- **`tests/tdagw/_dynsig_516_case.py`, `_spm_refresh_516_case.py`**:
   verify CrI₃ 516 4×A100 loader/stored-$W_0$ parity ($\le 7\times 10^{-16}$),
   frozen propagation bit-identity, dressed $E^3$ pulse scaling, tangential
   equilibrium refit bit-identity, and zero perturbation to equilibrium GW outputs.

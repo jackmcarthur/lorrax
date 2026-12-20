@@ -388,6 +388,31 @@ def _tangential_micro_row_bytes(
     )
 
 
+def _max_r_fitting(
+    s_mu: int,
+    s_nu: int,
+    rb_micro: float,
+    rem: float,
+    scr_fn,
+) -> int:
+    """Integer binary search for max ``r in [1..s_mu]`` with ``r * rb_micro + scr_fn(r * s_nu) <= rem`` (0 if none)."""
+    s_m, s_n = max(1, int(s_mu)), max(1, int(s_nu))
+    rb_raw, rem_f = float(rb_micro), float(rem)
+    if math.isnan(rb_raw):
+        return 0
+    rb = max(0.0, rb_raw)
+    if not (rem_f >= rb + float(scr_fn(s_n))):
+        return 0
+    lo, hi = 1, s_m
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if float(mid) * rb + float(scr_fn(mid * s_n)) <= rem_f:
+            lo = mid
+        else:
+            hi = mid - 1
+    return int(lo)
+
+
 def choose_sigma_3axis_plan(
     *,
     nk: int,
@@ -484,12 +509,23 @@ def choose_sigma_3axis_plan(
     max_r = min(cap, local_rows if rc_list is None else min(local_rows, len(rc_list) + 1))
     max_c = min(cap, local_cols if cc_list is None else min(local_cols, len(cc_list) + 1))
     candidates = sorted(
-        (0 if abs(nr - nc) <= 1 else 1, nr * nc, abs(nr - nc), nc, nr)
+        (nr * nc, abs(nr - nc), nc, nr)
         for nr in range(1, max_r + 1)
         for nc in range(1, max_c + 1)
     )
+    # Slab overhead weight in micro-tile window units: balances outer slab loads
+    # (psi/W synthesis) against inner row-window count ``n_win`` so barely-fitting
+    # tiny-R grids (e.g. R=1..24 out of S_mu=4167 -> n_win=174+) yield smoothly to
+    # the next slightly finer grid with large R and small n_win, while keeping
+    # cost = area * (_SLAB_COST_WEIGHT + n_win) monotonically non-increasing in budget.
+    _SLAB_COST_WEIGHT = 3
+    best_fit = None
+    best_key = None
     fallback_best = None
-    for _bal, _area, _diff, nc, nr in candidates:
+    for area, diff, nc, nr in candidates:
+        # Exact branch-and-bound lower bound: even with n_win=1, cost >= area * (_SLAB_COST_WEIGHT + 1).
+        if best_key is not None and area * (_SLAB_COST_WEIGHT + 1) > best_key[0]:
+            break
         s_mu, slab_rc = _slab_extent(local_rows, nr, rc_list)
         s_nu, _ = _slab_extent(local_cols, nc, cc_list)
         sum_b = float(nb) * (float(s_mu) + (float(s_nu) if conj_on_load else 2.0 * float(s_nu)))
@@ -500,13 +536,9 @@ def choose_sigma_3axis_plan(
             n_parent=n_parent, partner=eff_partner,
             fused_w=eff_fused_w, static=bool(static),
         )
-        m_scr_hi = _scr(s_mu * s_nu)
-        m_avail = target - (m_res + m_psi + m_w + m_scr_hi)
-        if m_avail < rb_micro:
-            # Re-check with 1-row scratch in case small R lowers split-arm scratch.
-            m_scr_1 = _scr(s_nu)
-            m_avail = target - (m_res + m_psi + m_w + m_scr_1)
-        if m_avail < rb_micro:
+        rem = target - (m_res + m_psi + m_w)
+        r_fit = _max_r_fitting(s_mu, s_nu, rb_micro, rem, _scr)
+        if r_fit < 1:
             cand_peak = m_res + m_psi + m_w + _scr(s_nu) + rb_micro
             if fallback_best is None or cand_peak < fallback_best["peak_bytes"]:
                 fallback_best = dict(
@@ -519,11 +551,14 @@ def choose_sigma_3axis_plan(
                 )
             continue
         if rc_list is None:
-            r_val = max(1, min(int(s_mu), int(m_avail // rb_micro)))
+            r_val = int(r_fit)
             n_win = max(1, -(-int(s_mu) // r_val))
         else:
+            row_b = max(1, int(math.ceil(rb_micro)))
             r_val, wins = plan_windows(
-                int(s_mu), int(math.ceil(rb_micro)), lambda c=slab_rc: c, tile_bytes=m_avail)
+                int(s_mu), row_b, lambda c=slab_rc: c,
+                tile_bytes=float(r_fit) * float(row_b),
+            )
             r_val, n_win = int(r_val), len(wins)
         m_micro = float(r_val) * rb_micro
         m_scr = _scr(r_val * s_nu)
@@ -537,10 +572,13 @@ def choose_sigma_3axis_plan(
             m_micro=float(m_micro), m_scratch=float(m_scr),
         )
         if m_peak <= target:
-            return entry
-        if fallback_best is None or m_peak < fallback_best["peak_bytes"]:
+            cand_key = (area * (_SLAB_COST_WEIGHT + int(n_win)), area, diff, nc, nr)
+            if best_key is None or cand_key < best_key:
+                best_key = cand_key
+                best_fit = entry
+        elif fallback_best is None or m_peak < fallback_best["peak_bytes"]:
             fallback_best = entry
-    return fallback_best
+    return best_fit if best_fit is not None else fallback_best
 
 
 def choose_sigma_subtile_plan(
@@ -672,15 +710,19 @@ def choose_sigma_subtile_plan(
         return plan_windows(local_rows, row_b, c_fn, tile_bytes=tile_bytes)
 
     def _micro_tile_budget_for(s_m: int, s_n: int, target_b: float, *, m_w: float = 0.0) -> float:
-        """Exact 3-axis micro-tile budget: ``target_b - M_psi - M_W - M_scratch``."""
-        psi_sub = _psi_sub_for(int(s_m), int(s_n))
-        scr_fn = _scratch_for(int(s_n))
-        scr_hi = float(scr_fn(int(s_m)))
-        avail = float(target_b) - psi_sub - float(m_w) - scr_hi
-        rb_n = max(1.0, _row_bytes_for(int(s_n)))
-        if avail < rb_n:
-            avail = float(target_b) - psi_sub - float(m_w) - float(scr_fn(1))
-        return max(0.0, avail)
+        """Exact 3-axis micro-tile budget: max ``r * rb`` solving ``r * rb + scr(r) <= rem``."""
+        s_m_i, s_n_i = max(1, int(s_m)), max(1, int(s_n))
+        psi_sub = _psi_sub_for(s_m_i, s_n_i)
+        rem = float(target_b) - psi_sub - float(m_w)
+        rb_n = max(1.0, _row_bytes_for(s_n_i))
+        scr_rows = _scratch_for(s_n_i)
+        r_fit = _max_r_fitting(
+            s_m_i, s_n_i, rb_n, rem,
+            lambda pairs: float(scr_rows(max(1, int(pairs) // s_n_i))),
+        )
+        if r_fit < 1:
+            return 0.0
+        return float(r_fit) * float(math.ceil(rb_n))
 
     if not analytical:
         def _build_subtile_2d(req_r: int, req_c: int, *, tile_bytes: float | None = None):
@@ -856,7 +898,10 @@ def choose_sigma_subtile_plan(
             safety=0.90, max_slabs=32,
             max_row_slabs=(None if analytical else len(row_cuts) + 1),
             max_col_slabs=(None if analytical else len(col_cuts) + 1),
-            ns=int(sizes_d["ns"]), n_tau_eff=(1 if static else n_tau_eff),
+            ns=int(sizes_d["ns"]),
+            # No "face" SUMMA fallback is reachable for static / tangential synthesis callers;
+            # disable the SUMMA crossover cap so they do not slam into 32x32 R=1.
+            n_tau_eff=(None if (static or is_tangential_synth or has_w_extra) else n_tau_eff),
             build_fn=(None if analytical else _build_adaptive),
             verify_need_fn=_verify_act, headroom_target_bytes=headroom_target,
             on_pass_target=_on_pass_target)

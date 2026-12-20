@@ -77,7 +77,7 @@ $W = \operatorname{diag}(w_\nu)$ of the nodes: one non-negative weight per
 node orbit, the least-squares (NNLS) solution of
 $\Phi_k^\dagger W \Phi_k = 1$ over all coarse $k$, folded onto the orbits a
 block of nodes at a time (a solve that does not converge refuses,
-`GATE quadrature_metric_nnls`). $W$ is invariant under the node permutation of
+`GATE nonnegative_quadratic`). $W$ is invariant under the node permutation of
 every crystal operation. A per-$k$ Löwdin step then makes
 the coefficients exactly orthonormal:
 
@@ -125,7 +125,7 @@ eigensolve. Each such stage has two routes, admitted by the memory model
 ([memory model](../architecture/memory-model.md)) from the compiled program's
 price: `q-batched` (whole $N_B \times N_B$ matrices of a rank's own q rows
 after one face→q exchange) and `face` (one q at a time, tiled over the mesh;
-`linalg = distributed` pins it).
+selected automatically when `q-batched` exceeds the device budget).
 
 The fit writes $c$, $\Phi$, $G^{-1/2}$, the node FFT indices and the states
 at the targets to `galerkin_dft.h5` beside the deck (format 6). A later run
@@ -219,7 +219,7 @@ of §7.
 
 Two routes put GW energies on the path. They are mutually exclusive.
 
-- **`qp_rotations_file qp_wfn_rotations.h5`, the full QP Hamiltonian.** The GW
+- **`--qp-rotations qp_wfn_rotations.h5`, the full QP Hamiltonian.** The GW
   run's QP eigensystem $H_\mathrm{QP} = U\,\mathrm{diag}(E_\mathrm{QP})\,U^\dagger$
   (in the DFT basis) rotates the compact rows,
   $C_\mathrm{QP}[k] = U[k]^T C[k]$, so the same build gives
@@ -288,7 +288,7 @@ the deck, j-averaged radial functions: QE `projwfc`'s projector). With
 `--velocity` it also reads the stored velocity $v^a_{nm} = \langle
 nk|\partial_{k_a}H|mk\rangle$ of the WFN's states. Each operator is carried
 into the nodal frame as $C^T O\, C^*$ and interpolated with the same node-pair
-sum as $f(H)$. On the `qp_rotations_file` route only the eigenvectors change: $U$
+sum as $f(H)$. On the `--qp-rotations` route only the eigenvectors change: $U$
 is unitary on the fitted window, so the operator image is the same.
 
 **Velocity.** `dipole.h5` (`psp.get_dipole_mtxels`, $p + i[V_\mathrm{NL}, r]$)
@@ -296,7 +296,7 @@ belongs to a DFT `WFN.h5`; for QSGW, run on the SC run's `WFN_qp.h5` with its
 `dipole_qsgw.h5`, $U^\dagger(v_\mathrm{DFT} + D_k\Delta H)U$ between the same
 states with their `band_energies`. The file's basis and WFN fingerprint are
 checked and its `velocity` attribute is printed. A QP velocity with no
-$\Sigma$ term refuses, and so does `--velocity` with `qp_rotations_file` or
+$\Sigma$ term refuses, and so does `--velocity` with `--qp-rotations` or
 `--eqp-file`: the DFT velocity with QP energies is not $\partial_k
 H_\mathrm{QP}$ (on a scissored toy model it gives a moment 22 % low).
 
@@ -431,7 +431,13 @@ compiles once. A $Q$ that stops on the `solver_max_iter` cap refuses
 cost one scan row each, so `--q-per-segment` (default 16) raises each
 segment's point count to at least that floor; `--q-per-segment 1` keeps the
 deck's counts. The cost that grows with the number of $Q$ is the htransform
-of $\psi_c(k+Q)$.
+of $\psi_c(k+Q)$. Note that GPU-resident `V_stack`
+(`16·(n_Q + n_cert)·N_μ² / P`) and 1D-sharded `psi_cQ_X/Y`
+(`32·(n_Q + n_cert)·N_k·n_c·n_s·N_μ / √P`, doubled with `psi_vQ_X/Y` in
+`full_bse`) also scale linearly with $n_Q$
+([memory model § Class IV](../architecture/memory-model.md#class-4-drivers));
+for large $N_\mu$ or long paths, partition the path into shorter segments or
+[downfold](../downfold.md) the GW bundle first.
 
 **The symmetry test.** $E_S(Q)$ must be equal at $Q$ and at its point-group
 images, and an interpolation error breaks this. Gates evaluated only on
@@ -476,10 +482,10 @@ or `gamma` at a reciprocal-lattice point, where the production $q = 0$ tile is u
 | `number_val_bands_fine` / `number_cond_bands_fine` | 4 / 4 | BSE window, in bands |
 | `solver` / `davidson_tol_mev` | `davidson` / 0.01 | per-$Q$ solver: Davidson to a residual below the tolerance (meV) |
 | `number_eigenvalues` / `solver_max_iter` | 6 / auto | roots per $Q$; iteration cap: Davidson max(30, min(200, n/2)) at transition dimension n |
-| `--band-degeneracy` | `strict` | a window edge inside a multiplet refuses (`snap` widens it, `off` proceeds); checked on the loader window and the htransform conduction window |
+| `band_degeneracy` | `strict` | deck key: a window edge inside a multiplet refuses (`snap` widens it, `off` proceeds); checked on the loader window and the htransform conduction window |
 | `--refit-guard-bands` | 4 | guard bands of the refit's $f(H)$ window above the ζ window; 0 must fail the tile identity |
 | `--a-band` | top band | band whose bandwidth sets $a$ in $f$ (§3) |
-| `--w-coarse-grid` | unset | sample W on a coarse sub-grid and trigonometrically interpolate it to the BSE grid with the srlr long-range model fitted on the sub-grid (the restart's `W0_lr` decimated to it); the model is the deck key `w_head_densify`, whose only value is `srlr` |
+| `--w-coarse-grid` | unset | sample W on a coarse sub-grid and trigonometrically interpolate it to the BSE grid with the built-in `srlr` long-range model fitted on the sub-grid (the restart's `W0_lr` decimated to it) |
 
 A downfolded GW bundle ([downfold](../downfold.md)) works here too, including
 `kgrid_fine` and `--w-coarse-grid` when the bundle carries transported `W0_lr`
@@ -506,8 +512,7 @@ qp_wfn_rotations.h5 | --eqp-file eqp1.dat] [--color spin] [--color orbital:d]
 | `htransform_rank_multiplier`, `htransform_qrcp_seed` | removed | refused by name (`GATE htransform_qrcp_retired`): the nodal basis has no rank search; delete the lines |
 | `-wfn` / `--wfn-file` | the deck's `wfn_file` | another WFN, for example `WFN_qp.h5` |
 | `-o` / `--output-file`, `--report-file` | `bandstructure.dat`, `htransform.out` | outputs |
-| `linalg` | `local` | `distributed` pins the `face` route of the top-block solves; otherwise each stage's route is admitted from its compiled price (§2) |
-| `get_centroids_fi`, `kgrid_fine`, `wfn_fi_min`/`wfn_fi_max`, `wfn_fi_q_chunk` | off | BSE handoff: fine-grid ψ at the coarse centroids (`bse_setup.compute_wfns_fi`); keep at least 4 bands between `wfn_fi_max` and the top of the window |
+| `get_centroids_fi`, `kgrid_fine`, `number_val_bands_fine`/`number_cond_bands_fine` (`LORRAX_WFN_FI_Q_CHUNK` env) | off | BSE handoff: fine-grid ψ at the coarse centroids (`bse_setup.compute_wfns_fi`); keep at least 4 guard bands above the BSE conduction window (`number_cond_bands_fine`) |
 | `--plot` | off | show the band plot |
 
 ## 9. Refusals and limits
@@ -517,13 +522,13 @@ qp_wfn_rotations.h5 | --eqp-file eqp1.dat] [--color spin] [--color orbital:d]
 | the nodal fit refuses: centroids not orbit-closed | the centroid file was not made in orbit-aware mode | regenerate it with `centroid.kmeans_cli` (orbit mode) |
 | `[warn] nodal metric eps` | $\varepsilon > 0.1$: too few nodes for the fitted window | at least $22\,(b_1-b_0)$ orbit-closed ISDF centroids |
 | `top_block_not_converged` | a top-block window residual above $10^{-6}$ after 128 steps | inspect the fitted window, spectral separation and nodal metric; an iteration failure alone does not prove too few nodes |
-| `quadrature_metric_nnls` | the orbit-tied NNLS did not converge | check orbit closure and the node count |
+| `nonnegative_quadratic` | the orbit-tied NNLS did not converge | check orbit closure and the node count |
 | `htransform_qrcp_retired` | `htransform_rank_multiplier` or `htransform_qrcp_seed` in the deck | delete the line |
 | `f-shoulder` | a returned band is absent from $f(H)$ at some coarse $k$ | add guard bands |
 | Newton not converged | $\max|f(x) - y| > 10^{-12}$ Ry after 50 steps | a returned band lies in the flat part of $f$; add guard bands or set `--a-band` |
 | standalone window cuts the occupied bands | `nval` ≠ occupied bands | set `nval` to the occupied count |
-| QP block not inside the fitted window | `qp_rotations_file` block extends past $[b_0, b_1)$ | widen `ncond` |
-| conflicting QP sources | `WFN_qp.h5` with `--eqp-file` or `qp_rotations_file` | give one |
+| QP block not inside the fitted window | `--qp-rotations` block extends past $[b_0, b_1)$ | widen `ncond` |
+| conflicting QP sources | `WFN_qp.h5` with `--eqp-file` or `--qp-rotations` | give one |
 | `orbital_totals_t0_gap` | `--velocity` totals at $T = 0$ with overlapping bands or a fractional count | set `occ_smearing_width_ry` |
 | `orbital_totals_empty_band`, `htransform_moments_window` | no returned band lies wholly above $\mu$ + 10 kT; the top returned band holds more than $10^{-6}$ occupation | raise `ncond` |
 | exciton bands: no `K_POINTS {crystal_b}` block; `interp` on a bulk deck or on IBZ-only ζ; `ongrid` at an off-grid $Q$; failed `bse`-window certificate | §7 gives each condition | add the path block; use `refit` on a bulk deck, or a full-BZ `zeta_q.h5` for `interp`; use `interp` or `refit` off the grid; widen the refit's guard bands or use `--refit-window zeta` |
